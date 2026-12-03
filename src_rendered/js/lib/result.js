@@ -48,12 +48,12 @@ function result__optionUnwrapOr(o, default_) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
     return default_;
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
     const v = __xar_m.val;
     return v;
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Transforms a Some payload with a pure unary function while preserving None. */
@@ -62,12 +62,12 @@ function result__optionMap(o, f) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
     return Result__None();
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
     const v = __xar_m.val;
     return Result__Some(f(v));
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Chains a fallible Option-returning step over Some, short-circuiting on None. */
@@ -76,12 +76,12 @@ function result__optionAndThen(o, f) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
     return Result__None();
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
     const v = __xar_m.val;
     return f(v);
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Returns the primary Option when present, falling back to an alternative Option on None. */
@@ -90,11 +90,11 @@ function result__optionOr(o, alt) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
     return alt;
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
-    return o;
-  } else {
-    return null;
   }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
+    return o;
+  }
+  return null;
 }
 
 /** Extracts the payload from Ok or yields the fallback on Err without raising. */
@@ -104,12 +104,12 @@ function result__resultUnwrapOr(r, default_) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
     const v = __xar_m.val;
     return v;
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
     const _e = __xar_m.err;
     return default_;
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged. */
@@ -119,12 +119,12 @@ function result__resultMap(r, f) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
     const v = __xar_m.val;
     return Result__Ok(f(v));
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
     const e = __xar_m.err;
     return Result__Err(e);
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged. */
@@ -134,12 +134,12 @@ function result__resultMapErr(r, f) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
     const v = __xar_m.val;
     return Result__Ok(v);
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
     const e = __xar_m.err;
     return Result__Err(f(e));
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err. */
@@ -149,12 +149,12 @@ function result__resultAndThen(r, f) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
     const v = __xar_m.val;
     return f(v);
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
     const e = __xar_m.err;
     return Result__Err(e);
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Converts Ok to Some and discards any Err payload as None. */
@@ -164,12 +164,12 @@ function result__resultToOption(r) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
     const v = __xar_m.val;
     return Result__Some(v);
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
     const _e = __xar_m.err;
     return Result__None();
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Promotes an Option into a Result, supplying the given error value when absent. */
@@ -178,12 +178,12 @@ function result__optionToResult(o, e) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
     return Result__Err(e);
-  } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Some")) {
     const v = __xar_m.val;
     return Result__Ok(v);
-  } else {
-    return null;
   }
+  return null;
 }
 
 /** Safe map lookup returning Some even when the stored value is nil, or None if absent. */

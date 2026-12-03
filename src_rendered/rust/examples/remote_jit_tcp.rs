@@ -78,7 +78,31 @@ fn ast_bounded_p(form: Val, max_nodes: i64, max_depth: i64) -> bool {
 /// so malformed requests are dropped before reaching the JIT sandbox.
 // local
 fn valid_req_fields_p(reply_pid: Val, reply_port: Val, code: Val, fn_name: Val) -> bool {
-    (if al_truthy(pidp(reply_pid)) { (if numberp(reply_port) { (if (reply_port >= 1024) { (if (reply_port <= 65535) { (if pairp(code) { (if al_truthy(ast_bounded_p(code, 4096, 64)) { (stringp(fn_name) && ((fn_name.len() > 0) && (fn_name.len() <= 128))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    if al_truthy(pidp(reply_pid)) {
+        if numberp(reply_port) {
+            if (reply_port >= 1024) {
+                if (reply_port <= 65535) {
+                    if pairp(code) {
+                        if al_truthy(ast_bounded_p(code, 4096, 64)) {
+                            (stringp(fn_name) && ((fn_name.len() > 0) && (fn_name.len() <= 128)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
@@ -127,11 +151,17 @@ pub fn srv_loop() -> Val {
                 }
                 JitMsg::JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(valid_req_fields_p(reply_pid, reply_port, code, fn_name)) => {
                     let sb_res = xa_jit_sandbox(code, fn_name, vec![payload], "none", 1048576, 100000);
-                    let jit_ans = (if (vecp(sb_res) && al_eq(al_at(sb_res, 0), sym("ok"))) { al_at(sb_res, 1) } else { vec![sym("sandbox-err"), sb_res] });
-                    xa_try((|| {
-    node_connect(2, "127.0.0.1", reply_port);
-    send(reply_pid, JitMsg::JitResp(sym("remote-jit-ok"), self_(), jit_ans))
-}));
+                    let jit_ans = if (vecp(sb_res) && al_eq(al_at(sb_res, 0), sym("ok"))) {
+                        al_at(sb_res, 1)
+                    } else {
+                        vec![sym("sandbox-err"), sb_res]
+                    };
+                    xa_try(
+                        (|| {
+                            node_connect(2, "127.0.0.1", reply_port);
+                            send(reply_pid, JitMsg::JitResp(sym("remote-jit-ok"), self_(), jit_ans))
+                        })
+                    );
                     srv_loop()
                 }
                 _ => {
@@ -154,24 +184,40 @@ pub fn run_server(port: Port) -> Val {
 pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
     node_connect(1, "127.0.0.1", srv_port);
     let remote_main = make_pid(1, 1);
-    let code = vec![vec![sym("def"), sym("agent-task"), vec![sym("m")], vec![sym("list"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("kind")]], vec![sym("*"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("n")]], 2], vec![sym("len"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("v")]]]]]];
-    let m: PayloadMap = HashMap::from([(sym("kind"), sym("shipped-ast")), (sym("n"), bigint("1000000000000000000000000000000")), (sym("v"), vec![10, 20, 30, 40])]);
+    let code = vec![
+        vec![
+            sym("def"),
+            sym("agent-task"),
+            vec![sym("m")],
+            vec![
+                sym("list"),
+                vec![sym("get"), sym("m"), vec![sym("quote"), sym("kind")]],
+                vec![sym("*"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("n")]], 2],
+                vec![sym("len"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("v")]]]
+            ]
+        ]
+    ];
+    let m: PayloadMap = HashMap::from([
+        (sym("kind"), sym("shipped-ast")),
+        (sym("n"), bigint("1000000000000000000000000000000")),
+        (sym("v"), vec![10, 20, 30, 40])
+    ]);
     let _s = send(remote_main, JitMsg::JitReq(self_(), cli_port, code, "agent-task", m));
     let ans = {
-    let __xar_msg = recv_timeout(5000); // recv-match
-    match __xar_msg {
-        None => {
-            panic!("{}", "Remote JIT client timed out");
-        }
-        Some(__xar_m) => {
-            match __xar_m {
-                JitMsg::JitResp(tag, worker, res) => {
-                    vec![tag, worker, res]
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                panic!("{}", "Remote JIT client timed out");
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    JitMsg::JitResp(tag, worker, res) => {
+                        vec![tag, worker, res]
+                    }
                 }
             }
         }
-    }
-};
+    };
     send(remote_main, JitMsg::JitBye);
     ans
 }
@@ -179,14 +225,35 @@ pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
 /// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 // !caps: (!actors !exec)
 pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: Port) -> Val {
-    send(parent, sys_exec(vec![comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", concat("(", port.to_string(), ")")], ""))
+    send(
+        parent,
+        sys_exec(
+            vec![
+                comp,
+                "--jit-aln",
+                srv_lp,
+                "--call",
+                "run-server",
+                "--args",
+                concat("(", port.to_string(), ")")
+            ],
+            ""
+        )
+    )
 }
 
 /// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 // local
 // !caps: !exec
 fn mk_priv_dir() -> String {
-    let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "");
+    let ex = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""
+        ],
+        ""
+    );
     let rc = nth(0, ex);
     let td = rstrip_nl_loop(nth(1, ex), (nth(1, ex)).len());
     if ((rc == 0) && (td.len() > 0) && (al_at(td, 0) == 47)) {
@@ -200,7 +267,14 @@ fn mk_priv_dir() -> String {
 // local
 // !caps: !exec
 fn random_port() -> Port {
-    let r = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
+    let r = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"
+        ],
+        ""
+    );
     let out = rstrip_nl_loop(nth(1, r), (nth(1, r)).len());
     if ((nth(0, r) == 0) && (out.len() > 0)) {
         (out as i64)
@@ -223,23 +297,23 @@ pub fn demo(compiler_bin: String) -> Val {
     let _wait = recv_timeout(400);
     let res = run_client(p1, p2);
     let _srv_done = {
-    let __xar_msg = recv_timeout(2000); // recv-match
-    match __xar_msg {
-        None => {
-            None
-        }
-        Some(__xar_m) => {
-            if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                let _rc = head(__xar_m);
-                let _out = head(tail(__xar_m));
-                let _err = head(tail(tail(__xar_m)));
-                true
-            } else {
+        let __xar_msg = recv_timeout(2000); // recv-match
+        match __xar_msg {
+            None => {
                 None
             }
+            Some(__xar_m) => {
+                if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                    let _rc = head(__xar_m);
+                    let _out = head(tail(__xar_m));
+                    let _err = head(tail(tail(__xar_m)));
+                    true
+                } else {
+                    None
+                }
+            }
         }
-    }
-};
+    };
     let _rm = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
     res
 }

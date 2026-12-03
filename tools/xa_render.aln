@@ -235,6 +235,108 @@
     (xar-indent2 lvl)
     (xar-indent lvl)))
 
+;; Return one indentation step string for any supported human target language.
+(def xar-lang-unit ((lang str)) -> str
+  (cond
+    ((xar-str-eq2 lang "js" "ts") "  ")
+    ((equal lang "go") "\t")
+    (t "    ")))
+
+;; Tail-recursively prepend PAD after every non-trailing newline that is not followed by another newline.
+(def xar-indent-cont-loop ((s str) (i i64) (n i64) (pad str) (seg i64) (acc xar-StrList)) -> str
+  (let ((pos (string-find s "\n" i)))
+    (if (fx< pos 0)
+      (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc)))
+      (let ((nxt (fx+ pos 1)))
+        (if (or (fx>= nxt n) (fx= (at s nxt) 10))
+          (xar-indent-cont-loop s nxt n pad nxt (cons (sub s seg nxt) acc))
+          (xar-indent-cont-loop s nxt n pad nxt (cons pad (cons (sub s seg nxt) acc))))))))
+
+;; Align continuation lines (lines 2..N) of a multi-line expression string S to indent prefix PAD.
+(def xar-indent-cont ((s str) (pad str)) -> str
+  (if (or (fx= (len pad) 0) (fx< (string-find s "\n" 0) 0))
+    s
+    (xar-indent-cont-loop s 0 (len s) pad 0 nil)))
+
+;; Check whether a sequence of rendered items contains any newline or exceeds LIMIT columns on one line.
+(def xar-list-needs-wrap-p ((items xar-StrList) (total i64) (limit i64)) -> bool
+  (if (null items)
+    (fx> total limit)
+    (let ((it (car items)))
+      (if (fx>= (string-find it "\n" 0) 0)
+        t
+        (let ((next-tot (fx+ total (fx+ (len it) (if (null (cdr items)) 0 2)))))
+          (if (fx> next-tot limit)
+            t
+            (xar-list-needs-wrap-p (cdr items) next-tot limit)))))))
+
+;; Render wrapped delimited items one per indented line, optionally omitting the trailing comma on the last item.
+(def xar-fmt-delim-items-loop ((items xar-StrList) (unit str) (trail bool) (acc xar-StrList)) -> str
+  (if (null items)
+    (bytes-concat (reverse acc))
+    (let* ((it (xar-indent-cont (car items) unit))
+           (rem (cdr items))
+           (end-s (if (or (not (null rem)) trail) ",\n" "\n")))
+      (xar-fmt-delim-items-loop rem unit trail (cons (cat unit it end-s) acc)))))
+
+;; Format OPEN + ITEMS + CLOSE inline when short and single-line, or wrapped across indented lines when long.
+(def xar-fmt-delim ((open str) (close str) (items xar-StrList) (unit str) (trail bool) (limit i64)) -> str
+  (cond
+    ((null items) (cat open close))
+    ((and (null (cdr items)) (fx< (string-find (car items) "\n" 0) 0))
+     (cat open (car items) close))
+    ((xar-list-needs-wrap-p items (fx+ (len open) (len close)) limit)
+     (cat open "\n" (xar-fmt-delim-items-loop items unit trail nil) close))
+    (t (cat open (string-join items ", ") close))))
+
+;; Render wrapped binary-operator operands with trailing OP and no newline before `)` so Go ASI, JS/TS, Rust, Python, and Erlang all parse cleanly.
+(def xar-fmt-bin-chain-loop ((parts xar-StrList) (op str) (unit str) (first bool) (acc xar-StrList)) -> str
+  (if (null parts)
+    (bytes-concat (reverse acc))
+    (let* ((it (xar-indent-cont (car parts) unit))
+           (rem (cdr parts))
+           (pfx (if first "(" unit))
+           (end-s (if (null rem) ")" (cat " " op "\n"))))
+      (xar-fmt-bin-chain-loop rem op unit nil (cons (cat pfx it end-s) acc)))))
+
+;; Format an n-ary logical operator chain inline when short, or wrapped inside parens with trailing operators when long.
+(def xar-fmt-bin-chain ((parts xar-StrList) (op str) (unit str) (limit i64)) -> str
+  (let* ((sep (cat " " op " "))
+         (np (xar-proper-list-len parts))
+         (gaps (if (fx> np 1) (fx- np 1) 0)))
+    (if (not (xar-list-needs-wrap-p parts (fx+ 2 (fx* (len op) gaps)) limit))
+      (cat "(" (string-join parts sep) ")")
+      (xar-fmt-bin-chain-loop parts op unit t nil))))
+
+;; Scan string S for any newline occurring at delimiter depth 0 outside quoted string literals.
+(def xar-has-depth0-nl-loop ((s str) (i i64) (n i64) (depth i64) (in-str i64) (esc bool)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((cc (at s i)))
+      (cond
+        ((not (fx= in-str 0))
+         (cond
+           (esc (xar-has-depth0-nl-loop s (fx+ i 1) n depth in-str nil))
+           ((fx= cc 92) (xar-has-depth0-nl-loop s (fx+ i 1) n depth in-str t))
+           ((fx= cc in-str) (xar-has-depth0-nl-loop s (fx+ i 1) n depth 0 nil))
+           (t (xar-has-depth0-nl-loop s (fx+ i 1) n depth in-str nil))))
+        ((or (fx= cc 34) (fx= cc 39))
+         (xar-has-depth0-nl-loop s (fx+ i 1) n depth cc nil))
+        ((or (fx= cc 40) (fx= cc 91) (fx= cc 123))
+         (xar-has-depth0-nl-loop s (fx+ i 1) n (fx+ depth 1) 0 nil))
+        ((or (fx= cc 41) (fx= cc 93) (fx= cc 125))
+         (xar-has-depth0-nl-loop s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) 0 nil))
+        ((and (fx= cc 10) (fx= depth 0)) t)
+        (t (xar-has-depth0-nl-loop s (fx+ i 1) n depth 0 nil))))))
+
+;; Parenthesize a multi-line Python condition whenever a newline occurs at delimiter depth 0 so `if`/`elif`/`case` headers stay syntax-valid.
+(def xar-wrap-py-cond ((c str)) -> str
+  (cond
+    ((fx< (string-find c "\n" 0) 0) c)
+    ((xar-has-depth0-nl-loop c 0 (len c) 0 0 nil)
+     (cat "(\n    " (xar-indent-cont c "    ") "\n)"))
+    (t c)))
+
 ;; Convert a 0..15 nibble into its lowercase ASCII hexadecimal byte.
 (def xar-hex-nibble ((v i64)) -> str
   (if (fx< v 10)
@@ -2723,8 +2825,8 @@
       ((and (not local) (equal hn "not") (fx= n 1))
        (xar-not-str (xar-render-cond (car args) env stbl lang) lang))
       ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
-       (cat "(" (string-join (xar-render-cond-list args env stbl lang nil)
-                            (cat " " (xar-cond-op hn lang) " ")) ")"))
+       (xar-fmt-bin-chain (xar-render-cond-list args env stbl lang nil)
+         (xar-cond-op hn lang) (xar-lang-unit lang) 96))
       (t
        (let ((rb (if (and (not local) (pairp expr) (symbolp (car expr)))
                    (xar-render-raw-bool-call hn args n env stbl lang)
@@ -2746,41 +2848,57 @@
     ((xar-static-bool-p (car xs) env) (xar-all-static-bool-p (cdr xs) env))
     (t nil)))
 
+;; Format a single-branch conditional expression inline when short, or across indented lines when long or multi-line.
+(def xar-fmt-cond-expr ((fc str) (thn str) (els str) (lang str)) -> str
+  (let* ((u (xar-lang-unit lang))
+         (inline
+           (xar-lang-case lang
+             (cat "(" thn " if " fc " else " els ")")
+             (cat "(" fc " ? " thn " : " els ")")
+             (cat "(if " fc " { " thn " } else { " els " })"))))
+    (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+      inline
+      (xar-lang-case lang
+        (cat "(\n" u (xar-indent-cont thn u) "\n" u "if " (xar-indent-cont fc u) "\n" u "else " (xar-indent-cont els u) "\n)")
+        (cat "(\n" u (xar-indent-cont fc u) "\n" u u "? " (xar-indent-cont thn (cat u u)) "\n" u u ": " (xar-indent-cont els (cat u u)) "\n)")
+        (cat "if " (xar-indent-cont fc u) " {\n" u (xar-indent-cont thn u) "\n} else {\n" u (xar-indent-cont els u) "\n}")))))
+
 ;; Lower value-position `and`/`or` into short-circuit ternaries or `al_or` thunks so the deciding
 ;; operand is returned without re-evaluation.
 (def xar-andor-value-str (hn first rest-s first-s first-bool all-bool env stbl lang)
   (cond
     (all-bool
-     (cat "(" first-s " " (xar-cond-op hn lang) " " rest-s ")"))
+     (let* ((op (xar-cond-op hn lang))
+            (u (xar-lang-unit lang))
+            (inline (cat "(" first-s " " op " " rest-s ")")))
+       (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+         inline
+         (cat "(\n" u (xar-indent-cont first-s u) " " op "\n" u (xar-indent-cont rest-s u) "\n)"))))
     ((and first-bool (equal hn "and"))
      (let ((fc (xar-render-cond first env stbl lang)))
-       (xar-lang-case lang
-         (cat "(" rest-s " if " fc " else None)")
-         (cat "(" fc " ? " rest-s " : null)")
-         (cat "(if " fc " { " rest-s " } else { None })"))))
+       (xar-fmt-cond-expr fc rest-s (xar-lit-nil lang) lang)))
     ((and first-bool (equal hn "or"))
      (let ((fc (xar-render-cond first env stbl lang)))
-       (xar-lang-case lang
-         (cat "(True if " fc " else " rest-s ")")
-         (cat "(" fc " ? true : " rest-s ")")
-         (cat "(if " fc " { true } else { " rest-s " })"))))
+       (xar-fmt-cond-expr fc (xar-lit-true lang) rest-s lang)))
     ((equal hn "and")
      (let ((c (xar-truthy-call first-s lang)))
-       (xar-lang-case lang
-         (cat "(" rest-s " if " c " else None)")
-         (cat "(" c " ? " rest-s " : null)")
-         (cat "(if " c " { " rest-s " } else { None })"))))
+       (xar-fmt-cond-expr c rest-s (xar-lit-nil lang) lang)))
     ((xar-atom-expr-p first)
      (let ((c (xar-truthy-call first-s lang)))
-       (xar-lang-case lang
-         (cat "(" first-s " if " c " else " rest-s ")")
-         (cat "(" c " ? " first-s " : " rest-s ")")
-         (cat "(if " c " { " first-s " } else { " rest-s " })"))))
+       (xar-fmt-cond-expr c first-s rest-s lang)))
     (t
-     (xar-lang-case lang
-       (cat "al_or(" first-s ", lambda: " rest-s ")")
-       (cat "al_or(" first-s ", () => " rest-s ")")
-       (cat "al_or(" first-s ", || " rest-s ")")))))
+     (let* ((u (xar-lang-unit lang))
+            (inline
+              (xar-lang-case lang
+                (cat "al_or(" first-s ", lambda: " rest-s ")")
+                (cat "al_or(" first-s ", () => " rest-s ")")
+                (cat "al_or(" first-s ", || " rest-s ")"))))
+       (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+         inline
+         (xar-lang-case lang
+           (cat "al_or(\n" u (xar-indent-cont first-s u) ",\n" u "lambda: " (xar-indent-cont rest-s u) "\n)")
+           (cat "al_or(\n" u (xar-indent-cont first-s u) ",\n" u "() => " (xar-indent-cont rest-s u) "\n)")
+           (cat "al_or(\n" u (xar-indent-cont first-s u) ",\n" u "|| " (xar-indent-cont rest-s u) "\n)")))))))
 
 ;; `and` / `or` in value position: Alien returns the deciding operand, nil is the only false.
 (def xar-render-andor-tail (hn args env stbl lang)
@@ -3131,10 +3249,8 @@
 (def xar-render-quote-list (xs lang acc)
   (cond
     ((null xs)
-     (let ((inner (string-join (reverse acc) ", ")))
-       (if (equal lang "rust")
-         (cat "vec![" inner "]")
-         (cat "[" inner "]"))))
+     (let ((items (reverse acc)))
+       (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]" items (xar-lang-unit lang) nil 100)))
     ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
      (xar-render-quote-list (cdr xs) lang (cons (xar-render-quote (car xs) lang) acc)))
     (t
@@ -3376,6 +3492,14 @@
         (bind (nm env2) (xar-env-alloc-wild sym env "py" t)
           (xar-py-let-expr-prep (cdr bnds) outer-env env2 stbl (cons nm acc-ps) (cons rstr acc-as)))))))
 
+;; Format an immediately invoked Python lambda inline when short, or across indented lines when long.
+(def xar-py-fmt-iife-lambda ((ps-s str) (body-s str) (arg-s str)) -> str
+  (let ((inline (cat "(lambda " ps-s ": " body-s ")(" arg-s ")")))
+    (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+      inline
+      (cat "(\n    lambda " ps-s ":\n        " (xar-indent-cont body-s "        ")
+           "\n)(" (xar-indent-cont arg-s "    ") ")"))))
+
 ;; Lower expression-position `(let ...)` in Python to an immediately invoked lambda preserving
 ;; parallel binding semantics.
 (def xar-py-let-expr (bnds body env stbl)
@@ -3386,8 +3510,7 @@
     (t
      (bind (ps as env2) (xar-py-let-expr-prep bnds env env stbl nil nil)
        (let ((bstr (xar-render-progn-expr body env2 stbl "py")))
-         (cat "(lambda " (string-join ps ", ") ": " bstr ")("
-                        (string-join as ", ") ")"))))))
+         (xar-py-fmt-iife-lambda (string-join ps ", ") bstr (string-join as ", ")))))))
 
 ;; Lower expression-position `(let* ...)` in Python to nested immediately invoked lambdas preserving
 ;; sequential scoping.
@@ -3401,7 +3524,7 @@
       (bind (sym _ht _ty) (xar-split-let-lhs lhs)
         (bind (nm env2) (xar-env-alloc-wild sym env "py" t)
           (let ((inner (xar-py-letstar-expr (cdr bnds) body env2 stbl)))
-            (cat "(lambda " nm ": " inner ")(" rstr ")")))))))
+            (xar-py-fmt-iife-lambda nm inner rstr)))))))
 
 ;; Lower expression-position `(mv-let ...)`/`(bind ...)` in Python via starred tuple unpacking into a
 ;; lambda.
@@ -3411,7 +3534,7 @@
       (cat "(" pstr ", " (xar-render-progn-expr body env stbl "py") ")[-1]")
       (bind (ps env2) (xar-py-bind-unique vars env "py" nil)
         (let ((bstr (xar-render-progn-expr body env2 stbl "py")))
-          (cat "(lambda " (string-join ps ", ") ": " bstr ")(*(" pstr "))"))))))
+          (xar-py-fmt-iife-lambda (string-join ps ", ") bstr (cat "*(" pstr ")")))))))
 
 ;; The default clause of `case` is keyed `else` or `t` (`otherwise` is an ordinary key in Alien).
 (def xar-case-default-p (kpat)
@@ -3578,11 +3701,11 @@
     (xar-lang-case lang "{}" "new Map()" "HashMap::new()")
     (let* ((vals (xar-render-expr-list args env stbl lang nil))
            (pairs (xar-render-map-pairs vals lang nil))
-           (joined (string-join pairs ", ")))
+           (u (xar-lang-unit lang)))
       (xar-lang-case lang
-        (cat "{" joined "}")
-        (cat "new Map([" joined "])")
-        (cat "HashMap::from([" joined "])")))))
+        (xar-fmt-delim "{" "}" pairs u nil 96)
+        (xar-fmt-delim "new Map([" "])" pairs u nil 96)
+        (xar-fmt-delim "HashMap::from([" "])" pairs u nil 96)))))
 
 ;; Wrap recursive ADT constructor arguments in `Box::new(...)` for Rust enum variants that
 ;; self-reference.
@@ -3726,10 +3849,7 @@
        (let ((c (xar-render-cond (car args) env stbl lang))
              (th (xar-render-expr (cadr args) env stbl lang))
              (el (if (fx>= n 3) (xar-render-expr (car (cddr args)) env stbl lang) (xar-lit-nil lang))))
-         (cond
-           ((equal lang "py") (cat "(" th " if " c " else " el ")"))
-           ((xar-str-eq2 lang "js" "ts") (cat "(" c " ? " th " : " el ")"))
-           (t (cat "(if " c " { " th " } else { " el " })")))))
+         (xar-fmt-cond-expr c th el lang)))
       ((and (or (equal hn "vec-ref") (equal hn "at") (equal hn "i64-vec-ref")
                 (equal hn "f32-vec-ref") (equal hn "i32-vec-ref") (equal hn "u8-vec-ref"))
             (fx= n 2))
@@ -3865,9 +3985,7 @@
        (xar-lit-nil lang))
       ((xar-str-eq2 hn "list" "vec")
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (if (equal lang "rust")
-           (cat "vec![" (string-join vals ", ") "]")
-           (cat "[" (string-join vals ", ") "]"))))
+         (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]" vals (xar-lang-unit lang) nil 100)))
       ((and (equal hn "make-map") (fx= n 0))
        (cond
          ((equal lang "py") "{}")
@@ -3927,11 +4045,11 @@
                         vals0)))
            (if (and (equal lang "rust") (null vals))
              ctor
-             (cat ctor "(" (string-join vals ", ") ")")))))
+             (xar-fmt-delim (cat ctor "(") ")" vals (xar-lang-unit lang) nil 100)))))
       (t
        (let ((fn (xar-env-lookup-in (str hd) env stbl lang))
              (vals (xar-render-expr-list args env stbl lang nil)))
-         (cat fn "(" (string-join vals ", ") ")"))))))
+         (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100))))))
 
 ;; Resolve a variant constructor symbol across qualified, module-local, imported, and top-level ADT
 ;; entries in the symbol table.
@@ -4053,16 +4171,14 @@
        (xar-env-lookup-in (str expr) env stbl lang)))
     ((vecp expr)
      (let ((vals (xar-render-expr-list (xar-vec-to-list expr) env stbl lang nil)))
-       (if (equal lang "rust")
-         (cat "vec![" (string-join vals ", ") "]")
-         (cat "[" (string-join vals ", ") "]"))))
+       (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]" vals (xar-lang-unit lang) nil 100)))
     ((pairp expr)
      (let ((hd (car expr)))
        (if (symbolp hd)
          (xar-render-builtin-expr expr env stbl lang)
          (let* ((fn (xar-wrap-recv (xar-render-expr hd env stbl lang)))
                 (vals (xar-render-expr-list (cdr expr) env stbl lang nil)))
-           (cat fn "(" (string-join vals ", ") ")")))))
+           (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100)))))
     (t (xar-lit-nil lang))))
 
 ;;; ============================================================================
@@ -4449,8 +4565,8 @@
                          (t (cat "(" cond-s " and " g-expr ")")))))
                 (if (and (not has-g) (equal cond-s "True"))
                   b-expr
-                  (cat "(" b-expr " if " full-cond " else "
-                    (xar-py-match-expr-loop mv rem env stbl is-adt) ")"))))))))))
+                  (xar-fmt-cond-expr full-cond b-expr
+                    (xar-py-match-expr-loop mv rem env stbl is-adt) "py"))))))))))
 
 ;; Lower expression-position `(recv-match ...)` in Python using `recv()` or `recv_timeout(...)` with
 ;; an `:after` timeout branch.
@@ -4460,7 +4576,7 @@
       (if (not has-after)
         (bind (mv env2) (xar-env-alloc '__xar_m env "py" t)
           (let ((body-s (xar-py-match-expr-loop mv pcls env2 stbl is-adt)))
-            (cat "(lambda " mv ": " body-s ")(recv())")))
+            (xar-py-fmt-iife-lambda mv body-s "recv()")))
         (bind (msgv env1) (xar-env-alloc '__xar_msg env "py" t)
           (bind (mv env2) (xar-env-alloc '__xar_m env1 "py" t)
             (let* ((tstr (xar-render-expr to-e env stbl "py"))
@@ -4470,8 +4586,9 @@
                              (xar-py-match-expr-loop mv pcls env2 stbl is-adt)))
                    (val-expr (if (null pcls)
                                "None"
-                               (cat "(lambda " mv ": " m-expr ")(" msgv "[1])"))))
-              (cat "(lambda " msgv ": (" a-expr " if (" msgv " is None) else " val-expr "))(recv_timeout(" tstr "))"))))))))
+                               (xar-py-fmt-iife-lambda mv m-expr (cat msgv "[1]"))))
+                   (cond-body (xar-fmt-cond-expr (cat "(" msgv " is None)") a-expr val-expr "py")))
+              (xar-py-fmt-iife-lambda msgv cond-body (cat "recv_timeout(" tstr ")")))))))))
 
 ;; Wrap a Python expression-mode match body or guard in an immediately invoked lambda binding
 ;; extracted pattern variables.
@@ -4746,7 +4863,15 @@
                            g0))
                      (guards (if has-g (cons g1 guards0) guards0))
                      (pad (xar-indent lvl))
-                     (gstr (if (null guards) "" (cat " if " (string-join (reverse guards) " and "))))
+                     (graw (if (null guards)
+                             ""
+                             (let ((gs (reverse guards)))
+                               (if (null (cdr gs))
+                                 (car gs)
+                                 (xar-fmt-bin-chain gs "and" "    " 96)))))
+                     (gstr (if (null guards)
+                             ""
+                             (cat " if " (xar-indent-cont (xar-wrap-py-cond graw) pad))))
                      (hdr (cat pad "case " pstr gstr ":\n"))
                      (norm-s (xar-py-star-norm-lines svs (fx+ lvl 1) nil))
                      (b1 (if (null raw-body) (list nil) raw-body))
@@ -5028,103 +5153,172 @@
                (cond-s (xar-prepend-prev-negs prev-conds c1 lang))
                (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil))
                (hdr
-                 (cond
-                   ((equal lang "py")
-                    (cat pad (if first "if " "elif ") cond-s ":\n"))
-                   ((equal lang "rust")
-                    (cat pad (if first "if " "} else if ") cond-s " {\n"))
-                   (t
-                    (cat pad (if first "if (" "} else if (") cond-s ") {\n")))))
+                 (xar-fmt-if-hdr pad
+                   (cond
+                     (first "if")
+                     ((equal lang "py") "elif")
+                     (t "} else if"))
+                   cond-s
+                   lang)))
           (xar-render-if-match-or-guarded scrut (cdr alts) guard body rem mode lvl env stbl lang nil is-adt
             (cons cond-base prev-conds)
             (cons bstr (cons bnd-s (cons hdr acc)))))))))
 
-;; Lower a `match` into an `if`/`elif`/`else` (or `if`/`else if`/`else`) statement chain across Python
-;; fallback, JS/TS, and Rust fallback.
-(def xar-render-if-match-clauses (scrut clauses mode lvl env stbl lang first is-adt acc)
+;; Format a JS/TS/Python/Rust `if` or `else if` header line, indenting multi-line conditions cleanly.
+(def xar-fmt-if-hdr ((pad str) (kw str) (cstr str) (lang str)) -> str
+  (cond
+    ((equal lang "py")
+     (let ((wc (xar-indent-cont (xar-wrap-py-cond cstr) pad)))
+       (cat pad kw " " wc ":\n")))
+    ((xar-str-eq2 lang "js" "ts")
+     (cat pad kw " (" (xar-indent-cont cstr pad) ") {\n"))
+    (t
+     (cat pad kw " " (xar-indent-cont cstr pad) " {\n"))))
+
+;; Emit sequential return-mode `if` blocks for JS/TS `match` clauses so `:when` guards use bound
+;; local `const` declarations instead of giant inline arrow-function IIFEs.
+(def xar-render-js-ret-match-clauses (scrut clauses lvl env stbl lang is-adt acc)
   (if (null clauses)
-    (if (not (equal mode "void"))
-      (let* ((pad (xar-lang-indent lang lvl))
-             (ret-nil
-               (cond
-                 ((equal lang "py")
-                  (if first
-                    (xar-emit-ret-str "None" mode lvl lang)
-                    (cat pad "else:\n" (xar-emit-ret-str "None" mode (fx+ lvl 1) lang))))
-                 ((xar-str-eq2 lang "js" "ts")
-                  (if first
-                    (cat pad "return null;\n")
-                    (cat pad "} else {\n" (xar-lang-indent lang (fx+ lvl 1)) "return null;\n" pad "}\n")))
-                 (t
-                  (if first
-                    (cat pad "None\n")
-                    (cat pad "} else {\n" (xar-lang-indent lang (fx+ lvl 1)) "None\n" pad "}\n"))))))
-        (bytes-concat (reverse (cons ret-nil acc))))
-      (let ((cls (if (and (not first) (not (equal lang "py")))
-                   (cons (cat (xar-lang-indent lang lvl) "}\n") acc)
-                   acc)))
-        (bytes-concat (reverse cls))))
-    (let* ((cl (car clauses))
-           (rem (cdr clauses)))
+    (bytes-concat (reverse (cons (cat (xar-lang-indent lang lvl) "return null;\n") acc)))
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
       (if (not (pairp cl))
-        (xar-render-if-match-clauses scrut rem mode lvl env stbl lang first is-adt acc)
+        (xar-render-js-ret-match-clauses scrut rem lvl env stbl lang is-adt acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
           (let ((body (if (null raw-body) (list nil) raw-body)))
             (if (xar-pat-has-or-binds-in-p pat env stbl)
               (let ((alts (xar-pat-expand-ors-in pat env stbl)))
                 (if has-g
-                  (xar-render-if-match-or-guarded scrut alts guard body rem mode lvl env stbl lang first is-adt nil acc)
-                  (xar-render-if-match-clauses scrut (xar-or-plain-clauses alts body rem) mode lvl env stbl lang first is-adt acc)))
+                  (xar-render-if-match-or-guarded scrut alts guard body rem "ret" lvl env stbl lang t is-adt nil acc)
+                  (xar-render-js-ret-match-clauses scrut (xar-or-plain-clauses alts body rem) lvl env stbl lang is-adt acc)))
               (let* ((is-wild (or (eq pat '_) (and is-adt (eq pat t))))
                      (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
-                     (base-true (xar-str-eq2 cond-base "True" "true"))
+                     (base-true (equal cond-base "true"))
                      (is-else (and (not has-g) base-true))
                      (pad (xar-lang-indent lang lvl))
+                     (pad1 (xar-lang-indent lang (fx+ lvl 1)))
                      (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
-                (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
-                  (let* ((gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl lang) nil))
-                         (cond-s
-                           (cond
-                             ((not has-g) cond-base)
-                             (base-true gstr)
-                             ((equal lang "py") (cat cond-base " and " gstr))
-                             (t (cat cond-base " && " gstr))))
-                         (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil)))
-                    (cond
-                      ((equal lang "py")
-                       (let ((hdr
-                               (cond
-                                 ((and first is-else) nil)
-                                 (first (cat pad "if " cond-s ":\n"))
-                                 (is-else (cat pad "else:\n"))
-                                 (t (cat pad "elif " cond-s ":\n")))))
-                         (cond
-                           ((null hdr)
-                            (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
-                              (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
-                                (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
-                           (is-else
-                            (bytes-concat (reverse (cons bstr (cons bnd-s (cons hdr acc))))))
-                           (t
+                (cond
+                  (is-else
+                   (bind (env2 bs0) (xar-emit-pat-binds bnds lvl env lang nil)
+                     (let ((b0 (xar-render-stmts body "ret" lvl env2 stbl lang nil)))
+                       (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                  ((and base-true has-g)
+                   (if (null bnds)
+                     (let* ((gstr (xar-render-cond guard env stbl lang))
+                            (hdr (xar-fmt-if-hdr pad "if" gstr lang))
+                            (bstr (xar-render-stmts body "ret" (fx+ lvl 1) env stbl lang nil))
+                            (blk (cat hdr bstr pad "}\n")))
+                       (xar-render-js-ret-match-clauses scrut rem lvl env stbl lang is-adt (cons blk acc)))
+                     (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
+                       (let* ((gstr (xar-render-cond guard env2 stbl lang))
+                              (ghdr (xar-fmt-if-hdr pad1 "if" gstr lang))
+                              (bstr (xar-render-stmts body "ret" (fx+ lvl 2) env2 stbl lang nil))
+                              (blk (cat pad "{\n" bnd-s ghdr bstr pad1 "}\n" pad "}\n")))
+                         (xar-render-js-ret-match-clauses scrut rem lvl env stbl lang is-adt (cons blk acc))))))
+                  (t
+                   (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
+                     (let* ((hdr (xar-fmt-if-hdr pad "if" cond-base lang))
+                            (inner
+                              (if has-g
+                                (let* ((gstr (xar-render-cond guard env2 stbl lang))
+                                       (ghdr (xar-fmt-if-hdr pad1 "if" gstr lang))
+                                       (bstr (xar-render-stmts body "ret" (fx+ lvl 2) env2 stbl lang nil)))
+                                  (cat bnd-s ghdr bstr pad1 "}\n"))
+                                (cat bnd-s (xar-render-stmts body "ret" (fx+ lvl 1) env2 stbl lang nil))))
+                            (blk (cat hdr inner pad "}\n")))
+                       (xar-render-js-ret-match-clauses scrut rem lvl env stbl lang is-adt (cons blk acc))))))))))))))
+
+;; Lower a `match` into an `if`/`elif`/`else` (or `if`/`else if`/`else`) statement chain across Python
+;; fallback, JS/TS, and Rust fallback.
+(def xar-render-if-match-clauses (scrut clauses mode lvl env stbl lang first is-adt acc)
+  (cond
+    ((and first (null acc) (xar-str-eq2 lang "js" "ts") (equal mode "ret"))
+     (xar-render-js-ret-match-clauses scrut clauses lvl env stbl lang is-adt nil))
+    ((null clauses)
+     (if (not (equal mode "void"))
+       (let* ((pad (xar-lang-indent lang lvl))
+              (ret-nil
+                (cond
+                  ((equal lang "py")
+                   (if first
+                     (xar-emit-ret-str "None" mode lvl lang)
+                     (cat pad "else:\n" (xar-emit-ret-str "None" mode (fx+ lvl 1) lang))))
+                  ((xar-str-eq2 lang "js" "ts")
+                   (if first
+                     (cat pad "return null;\n")
+                     (cat pad "} else {\n" (xar-lang-indent lang (fx+ lvl 1)) "return null;\n" pad "}\n")))
+                  (t
+                   (if first
+                     (cat pad "None\n")
+                     (cat pad "} else {\n" (xar-lang-indent lang (fx+ lvl 1)) "None\n" pad "}\n"))))))
+         (bytes-concat (reverse (cons ret-nil acc))))
+       (let ((cls (if (and (not first) (not (equal lang "py")))
+                    (cons (cat (xar-lang-indent lang lvl) "}\n") acc)
+                    acc)))
+         (bytes-concat (reverse cls)))))
+    (t
+     (let* ((cl (car clauses))
+            (rem (cdr clauses)))
+       (if (not (pairp cl))
+         (xar-render-if-match-clauses scrut rem mode lvl env stbl lang first is-adt acc)
+         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
+           (let ((body (if (null raw-body) (list nil) raw-body)))
+             (if (xar-pat-has-or-binds-in-p pat env stbl)
+               (let ((alts (xar-pat-expand-ors-in pat env stbl)))
+                 (if has-g
+                   (xar-render-if-match-or-guarded scrut alts guard body rem mode lvl env stbl lang first is-adt nil acc)
+                   (xar-render-if-match-clauses scrut (xar-or-plain-clauses alts body rem) mode lvl env stbl lang first is-adt acc)))
+               (let* ((is-wild (or (eq pat '_) (and is-adt (eq pat t))))
+                      (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
+                      (base-true (xar-str-eq2 cond-base "True" "true"))
+                      (is-else (and (not has-g) base-true))
+                      (pad (xar-lang-indent lang lvl))
+                      (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
+                 (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
+                   (let* ((gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl lang) nil))
+                          (cond-s
+                            (cond
+                              ((not has-g) cond-base)
+                              (base-true gstr)
+                              ((equal lang "py")
+                               (xar-fmt-bin-chain (list cond-base gstr) "and" "    " 96))
+                              (t
+                               (xar-fmt-bin-chain (list cond-base gstr) "&&" (xar-lang-unit lang) 96))))
+                          (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil)))
+                     (cond
+                       ((equal lang "py")
+                        (let ((hdr
+                                (cond
+                                  ((and first is-else) nil)
+                                  (first (xar-fmt-if-hdr pad "if" cond-s "py"))
+                                  (is-else (cat pad "else:\n"))
+                                  (t (xar-fmt-if-hdr pad "elif" cond-s "py")))))
+                          (cond
+                            ((null hdr)
+                             (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                               (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
+                                 (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                            (is-else
+                             (bytes-concat (reverse (cons bstr (cons bnd-s (cons hdr acc))))))
+                            (t
+                             (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
+                               (cons bstr (cons bnd-s (cons hdr acc))))))))
+                       ((and first is-else)
+                        (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
+                          (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                            (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                       (t
+                        (let ((hdr
+                                (cond
+                                  (first (xar-fmt-if-hdr pad "if" cond-s lang))
+                                  (is-else (cat pad "} else {\n"))
+                                  (t (xar-fmt-if-hdr pad "} else if" cond-s lang)))))
+                          (if is-else
+                            (let ((endb (cat pad "}\n")))
+                              (bytes-concat (reverse (cons endb (cons bstr (cons bnd-s (cons hdr acc)))))))
                             (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
-                              (cons bstr (cons bnd-s (cons hdr acc))))))))
-                      ((and first is-else)
-                       (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
-                         (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
-                           (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
-                      (t
-                       (let ((hdr
-                               (cond
-                                 (first
-                                  (cat pad (if (equal lang "rust") "if " "if (") cond-s (if (equal lang "rust") " {\n" ") {\n")))
-                                 (is-else (cat pad "} else {\n"))
-                                 (t
-                                  (cat pad (if (equal lang "rust") "} else if " "} else if (") cond-s (if (equal lang "rust") " {\n" ") {\n"))))))
-                         (if is-else
-                           (let ((endb (cat pad "}\n")))
-                             (bytes-concat (reverse (cons endb (cons bstr (cons bnd-s (cons hdr acc)))))))
-                           (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
-                             (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))))
+                              (cons bstr (cons bnd-s (cons hdr acc)))))))))))))))))))
 
 ;; Rust native `match` pattern check & compiler
 ;; Check whether a pattern can be lowered to a native Rust `match` arm (literals, wildcards, `or`,
@@ -5272,21 +5466,22 @@
 ;; Emit a rendered expression as a void statement, a `result = ...` contract binding, or a function
 ;; return expression.
 (def xar-emit-ret-str (s mode lvl lang)
-  (let ((pad (xar-lang-indent lang lvl)))
+  (let* ((pad (xar-lang-indent lang lvl))
+         (s2 (xar-indent-cont s pad)))
     (cond
       ((equal mode "void")
        (if (equal lang "py")
-         (cat pad s "\n")
-         (cat pad s ";\n")))
+         (cat pad s2 "\n")
+         (cat pad s2 ";\n")))
       ((equal mode "result")
        (if (equal lang "py")
-         (cat pad "result = " s "\n")
-         (cat pad "let result = " s ";\n")))
+         (cat pad "result = " s2 "\n")
+         (cat pad "let result = " s2 ";\n")))
       ((equal lang "py")
-       (cat pad "return " s "\n"))
-      ((xar-str-eq2 lang "js" "ts") (cat pad "return " s ";\n"))
+       (cat pad "return " s2 "\n"))
+      ((xar-str-eq2 lang "js" "ts") (cat pad "return " s2 ";\n"))
       (t
-       (cat pad s "\n")))))
+       (cat pad s2 "\n")))))
 
 ;; Emit an empty-body fallback (`return nil` in value modes, `pass` in Python void mode, or empty
 ;; string in brace languages).
@@ -5377,17 +5572,18 @@
 ;; Format a single local binding line with optional gradual type annotation and `!unique` trailing
 ;; comment.
 (def xar-emit-let-line (nm rstr ty-s is-u pad lang)
-  (let ((tann (if (null ty-s) "" (cat ": " ty-s)))
+  (let ((r2 (xar-indent-cont rstr pad))
+        (tann (if (null ty-s) "" (cat ": " ty-s)))
         (ucmt (if is-u (if (equal lang "py") "  # !unique" " // !unique") "")))
     (cond
       ((equal lang "py")
-       (cat pad nm tann " = " rstr ucmt "\n"))
+       (cat pad nm tann " = " r2 ucmt "\n"))
       ((equal lang "js")
-       (cat pad "const " nm " = " rstr ";" ucmt "\n"))
+       (cat pad "const " nm " = " r2 ";" ucmt "\n"))
       ((equal lang "ts")
-       (cat pad "const " nm tann " = " rstr ";" ucmt "\n"))
+       (cat pad "const " nm tann " = " r2 ";" ucmt "\n"))
       (t
-       (cat pad "let " nm tann " = " rstr ";" ucmt "\n")))))
+       (cat pad "let " nm tann " = " r2 ";" ucmt "\n")))))
 
 ;; Render a prepared list of parallel `let` bindings into indented target-language declaration
 ;; statements.
@@ -5454,13 +5650,13 @@
   (let* ((pad (xar-lang-indent lang lvl))
          (cstr (xar-render-cond tst env stbl lang))
          (hdr
-           (cond
-             ((equal lang "py")
-              (cat pad (if is-first "if " "elif ") cstr ":\n"))
-             ((xar-str-eq2 lang "js" "ts")
-              (cat pad (if is-first "if (" "} else if (") cstr ") {\n"))
-             (t
-              (cat pad (if is-first "if " "} else if ") cstr " {\n"))))
+           (xar-fmt-if-hdr pad
+             (cond
+               (is-first "if")
+               ((equal lang "py") "elif")
+               (t "} else if"))
+             cstr
+             lang))
          (thn-s (xar-render-stmts (list thn) mode (fx+ lvl 1) env stbl lang nil))
          (acc1 (cons thn-s (cons hdr acc))))
     (cond
@@ -5527,13 +5723,13 @@
                   (bytes-concat (reverse (cons (cat pad "}\n") acc2))))))
             (let* ((cstr (xar-render-cond tst env stbl lang))
                    (hdr
-                     (cond
-                       ((equal lang "py")
-                        (cat pad (if is-first "if " "elif ") cstr ":\n"))
-                       ((xar-str-eq2 lang "js" "ts")
-                        (cat pad (if is-first "if (" "} else if (") cstr ") {\n"))
-                       (t
-                        (cat pad (if is-first "if " "} else if ") cstr " {\n"))))
+                     (xar-fmt-if-hdr pad
+                       (cond
+                         (is-first "if")
+                         ((equal lang "py") "elif")
+                         (t "} else if"))
+                       cstr
+                       lang))
                    (bstr (xar-render-stmts body mode (fx+ lvl 1) env stbl lang nil)))
               (xar-render-cond-chain rem mode lvl env stbl lang nil
                 (cons bstr (cons hdr acc))))))))))
@@ -6452,7 +6648,9 @@
                             (bstr (if (null ens)
                                     (xar-render-stmts body "ret" 1 env1 stbl-tp "rust" nil)
                                     (let ((res-bind (if (null (cdr body))
-                                                      (cat "    let result = " (xar-render-expr (car body) env1 stbl-tp "rust") ";\n")
+                                                      (cat "    let result = "
+                                                           (xar-indent-cont (xar-render-expr (car body) env1 stbl-tp "rust") "    ")
+                                                           ";\n")
                                                       (cat "    let result = {\n"
                                                            (xar-render-stmts body "ret" 2 env1 stbl-tp "rust" nil)
                                                            "    };\n"))))
@@ -9390,7 +9588,7 @@
 (def xar-go-render-quote-list (xs acc)
   (cond
     ((null xs)
-     (cat "[]any{" (string-join (reverse acc) ", ") "}"))
+     (xar-fmt-delim "[]any{" "}" (reverse acc) "\t" t 96))
     ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
      (xar-go-render-quote-list (cdr xs) (cons (xar-go-render-quote (car xs)) acc)))
     (t
@@ -9475,8 +9673,8 @@
       ((and (not local) (equal hn "not") (fx= n 1))
        (cat "(!" (xar-go-wrap-recv (xar-go-render-cond (car args) env stbl)) ")"))
       ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
-       (cat "(" (string-join (xar-go-render-cond-list args env stbl nil)
-                             (if (equal hn "and") " && " " || ")) ")"))
+       (xar-fmt-bin-chain (xar-go-render-cond-list args env stbl nil)
+         (if (equal hn "and") "&&" "||") "\t" 96))
       (t
        (let ((s (xar-go-render-expr expr env stbl)))
          (if (xar-static-bool-p expr env) s (cat "alTruthy(" s ")")))))))
@@ -9489,11 +9687,16 @@
       ((fx= n 1) (xar-go-render-expr (car args) env stbl))
       ((xar-all-static-bool-p args env)
        (let ((vals (xar-go-render-expr-list args env stbl nil)))
-         (cat "(" (string-join vals (if (equal hn "and") " && " " || ")) ")")))
+         (xar-fmt-bin-chain vals (if (equal hn "and") "&&" "||") "\t" 96)))
       (t
-       (let ((first-s (xar-go-render-expr (car args) env stbl))
-             (rest-s (xar-go-render-andor hn (cdr args) env stbl)))
-         (cat (if (equal hn "and") "alAnd(" "alOr(") first-s ", func() any { return " rest-s " })"))))))
+       (let* ((first-s (xar-go-render-expr (car args) env stbl))
+              (rest-s (xar-go-render-andor hn (cdr args) env stbl))
+              (fn (if (equal hn "and") "alAnd" "alOr"))
+              (inline (cat fn "(" first-s ", func() any { return " rest-s " })")))
+         (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+           inline
+           (cat fn "(\n\t" (xar-indent-cont first-s "\t") ",\n\tfunc() any {\n\t\treturn "
+                (xar-indent-cont rest-s "\t\t") "\n\t},\n)")))))))
 
 ;; Map Alien arithmetic, bitwise, and comparison primitives to their corresponding Go infix operator tokens.
 (def xar-go-infix-op (hn)
@@ -9581,7 +9784,7 @@
     "map[any]any{}"
     (let* ((vals (xar-go-render-expr-list args env stbl nil))
            (pairs (xar-go-render-map-pairs vals nil)))
-      (cat "map[any]any{" (string-join pairs ", ") "}"))))
+      (xar-fmt-delim "map[any]any{" "}" pairs "\t" t 96))))
 
 ;; Format struct or ADT variant constructor arguments as exported `Field: val` Go composite-literal entries.
 (def xar-go-struct-lit-fields (fnames vals kw acc)
@@ -9656,7 +9859,7 @@
       ((equal hn "->>")
        (xar-go-render-expr (xar-desugar-thread args env) env stbl))
       ((equal hn "__xa_vec_lit")
-       (cat "[]any{" (string-join (xar-go-render-expr-list args env stbl nil) ", ") "}"))
+       (xar-fmt-delim "[]any{" "}" (xar-go-render-expr-list args env stbl nil) "\t" t 96))
       ((xar-str-eq2 hn "and" "or")
        (xar-go-render-andor hn args env stbl))
       ((and (equal hn "eq") (fx= n 2))
@@ -9735,7 +9938,7 @@
        (cat "alTail(alTail(" (xar-go-render-expr (car args) env stbl) "))"))
       ((and (equal hn "list") (fx= n 0)) "nil")
       ((xar-str-eq2 hn "list" "vec")
-       (cat "[]any{" (string-join (xar-go-render-expr-list args env stbl nil) ", ") "}"))
+       (xar-fmt-delim "[]any{" "}" (xar-go-render-expr-list args env stbl nil) "\t" t 96))
       ((and (equal hn "make-map") (fx= n 0)) "map[any]any{}")
       ((equal hn "map") (xar-go-render-map-expr args env stbl))
       ((and (equal hn "funcall") (fx>= n 1))
@@ -9777,7 +9980,7 @@
       (t
        (let ((fn (xar-go-env-lookup hn env stbl))
              (vals (xar-go-render-expr-list args env stbl nil)))
-         (cat fn "(" (string-join vals ", ") ")"))))))
+         (xar-fmt-delim (cat fn "(") ")" vals "\t" t 96))))))
 
 ;; Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 (def xar-go-render-expr (expr env stbl)
@@ -9793,14 +9996,14 @@
        (cat (xar-go-lookup-pascal (str expr) env stbl (xar-env-kw env)) "{}")
        (xar-go-env-lookup (str expr) env stbl)))
     ((vecp expr)
-     (cat "[]any{" (string-join (xar-go-render-expr-list (xar-vec-to-list expr) env stbl nil) ", ") "}"))
+     (xar-fmt-delim "[]any{" "}" (xar-go-render-expr-list (xar-vec-to-list expr) env stbl nil) "\t" t 96))
     ((pairp expr)
      (let ((hd (car expr)))
        (if (symbolp hd)
          (xar-go-render-builtin-expr expr env stbl)
          (let ((fn (xar-go-wrap-recv (xar-go-render-expr hd env stbl)))
                (vals (xar-go-render-expr-list (cdr expr) env stbl nil)))
-           (cat fn "(" (string-join vals ", ") ")")))))
+           (xar-fmt-delim (cat fn "(") ")" vals "\t" t 96)))))
     (t "nil")))
 
 ;; ---- Go Pattern Matching (match / recv-match) ----
@@ -9816,11 +10019,12 @@
 (def xar-go-pat-list (pats scrut env stbl)
   (if (null pats)
     (cat "(" scrut " == nil)")
-    (cat "(alIsPair(" scrut ") && "
-      (xar-go-pat-cond (car pats) (cat "alHead(" scrut ")") env stbl)
-      " && "
-      (xar-go-pat-list (cdr pats) (cat "alTail(" scrut ")") env stbl)
-      ")")))
+    (let* ((c0 (xar-go-pat-cond (car pats) (cat "alHead(" scrut ")") env stbl))
+           (c1 (xar-go-pat-list (cdr pats) (cat "alTail(" scrut ")") env stbl))
+           (parts (if (equal c0 "true")
+                    (list (cat "alIsPair(" scrut ")") c1)
+                    (list (cat "alIsPair(" scrut ")") c0 c1))))
+      (xar-fmt-bin-chain parts "&&" "\t" 96))))
 
 ;; Compile a `(vec ...)` match pattern into a Go `alIsVec` + length check conjoined with indexed element predicates.
 (def xar-go-pat-vec (pats idx n scrut env stbl acc)
@@ -9955,17 +10159,47 @@
          (t acc))))
     (t acc)))
 
+;; Collect struct sub-field predicates directly from a bound typed variable SV instead of repeating type assertions.
+(def xar-go-pat-struct-fields-direct (fields args sv env stbl acc)
+  (if (or (null fields) (null args))
+    (reverse acc)
+    (let* ((f (xar-go-field-name (str (car fields)) (xar-go-stbl-kw stbl)))
+           (sub (xar-go-pat-cond (car args) (cat sv "." f) env stbl)))
+      (xar-go-pat-struct-fields-direct (cdr fields) (cdr args) sv env stbl
+        (if (equal sub "true") acc (cons sub acc))))))
+
+;; Collect pattern variable bindings directly from a bound typed variable SV instead of repeating type assertions.
+(def xar-go-pat-collect-struct-binds-direct (fields args sv env stbl acc)
+  (if (or (null fields) (null args))
+    acc
+    (let* ((f (xar-go-field-name (str (car fields)) (xar-go-stbl-kw stbl)))
+           (facc (cat sv "." f)))
+      (xar-go-pat-collect-struct-binds-direct (cdr fields) (cdr args) sv env stbl
+        (xar-go-pat-collect-binds (car args) facc env stbl acc)))))
+
+;; Detect whether PAT is a direct struct or ADT variant pattern, returning `(values t sname fields pargs)`.
+(def xar-go-match-struct-pat-info (pat env stbl)
+  (let ((kw (xar-go-stbl-kw stbl)))
+    (cond
+      ((and (symbolp pat) (xar-adt-zero-field-in-p pat env stbl))
+       (values t (xar-go-lookup-pascal (str pat) env stbl kw) nil nil))
+      ((and (pairp pat) (symbolp (car pat)) (xar-stbl-has-in-p (str (car pat)) env stbl))
+       (let ((hn (str (car pat))))
+         (values t (xar-go-lookup-pascal hn env stbl kw) (xar-stbl-get-fields-in hn env stbl) (cdr pat))))
+      (t (values nil nil nil nil)))))
+
 ;; Emit Go `:=` (or `_ =`) binding statements for collected pattern variables and return the extended lexical scope.
 (def xar-go-emit-pat-binds (bnds lvl env acc)
   (if (null bnds)
     (values env (bytes-concat (reverse acc)))
     (let* ((sym (car (car bnds)))
            (aexpr (cdr (car bnds)))
-           (pad (xar-go-indent lvl)))
+           (pad (xar-go-indent lvl))
+           (a2 (xar-indent-cont aexpr pad)))
       (bind (nm env2) (xar-go-env-alloc-wild sym env)
         (let ((line (if (equal nm "_")
-                      (cat pad "_ = " aexpr "\n")
-                      (cat pad nm " := " aexpr "\n"))))
+                      (cat pad "_ = " a2 "\n")
+                      (cat pad nm " := " a2 "\n"))))
           (xar-go-emit-pat-binds (cdr bnds) lvl env2 (cons line acc)))))))
 
 ;; Pair bound pattern variable names with their accessor expressions to build a Go guard closure's parameter and argument lists.
@@ -9977,56 +10211,156 @@
            (ax (cdr b)))
       (xar-go-guard-bind-parts (cdr bnds) env2 (cons (cat nm " any") acc-p) (cons ax acc-a)))))
 
-;; Render a `:when` match guard in Go, wrapping it in an inline `func(...) bool` closure when pattern variables are in scope.
+;; Render a `:when` match guard in Go, wrapping it in a readable `func(...) bool` closure when pattern variables are in scope.
 (def xar-go-render-guard-with-binds (guard bnds env2 stbl)
   (let ((gstr (xar-go-render-cond guard env2 stbl)))
     (if (null bnds)
       gstr
       (bind (ps as) (xar-go-guard-bind-parts bnds env2 nil nil)
-        (cat "func(" (string-join ps ", ") ") bool { return " gstr " }(" (string-join as ", ") ")")))))
+        (let* ((ps-s (string-join ps ", "))
+               (as-s (string-join as ", "))
+               (inline (cat "func(" ps-s ") bool { return " gstr " }(" as-s ")")))
+          (if (and (fx<= (len inline) 88) (fx< (string-find inline "\n" 0) 0))
+            inline
+            (cat "func(" ps-s ") bool {\n\treturn " (xar-indent-cont gstr "\t") "\n}(" as-s ")")))))))
 
-;; Emit an `if` / `else if` / `else` chain for Alien `match` clauses with pattern predicates, bindings, and `:when` guards.
-(def xar-go-render-match-clauses (scrut clauses mode lvl env stbl first is-adt multi-ret acc)
+;; Emit sequential return-mode Go `if` blocks for Alien `match` clauses using native `if v, ok := scrut.(T); ok` checks.
+(def xar-go-render-ret-match-clauses (scrut clauses lvl env stbl is-adt multi-ret acc)
   (if (null clauses)
-    (if (not (equal mode "void"))
-      (let* ((pad (xar-go-indent lvl))
-             (ret-nil (if first
-                        (xar-go-emit-ret-str "nil" mode lvl multi-ret)
-                        (cat pad "} else {\n" (xar-go-emit-ret-str "nil" mode (fx+ lvl 1) multi-ret) pad "}\n"))))
-        (bytes-concat (reverse (cons ret-nil acc))))
-      (let ((cls (if (not first) (cons (cat (xar-go-indent lvl) "}\n") acc) acc)))
-        (bytes-concat (reverse cls))))
+    (bytes-concat (reverse (cons (xar-go-emit-ret-str "nil" "ret" lvl multi-ret) acc)))
     (let ((cl (car clauses))
           (rem (cdr clauses)))
       (if (not (pairp cl))
-        (xar-go-render-match-clauses scrut rem mode lvl env stbl first is-adt multi-ret acc)
+        (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
           (let* ((body (if (null raw-body) (list nil) raw-body))
                  (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
-                 (cond-base (if is-wild "true" (xar-go-pat-cond pat scrut env stbl)))
-                 (base-true (equal cond-base "true"))
-                 (is-else (and (not has-g) base-true))
                  (pad (xar-go-indent lvl))
-                 (bnds (if is-wild nil (reverse (xar-go-pat-collect-binds pat scrut env stbl nil)))))
-            (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 1) env nil)
-              (let* ((gstr (if has-g (xar-go-render-guard-with-binds guard bnds env2 stbl) nil))
-                     (cond-s (cond
-                               ((not has-g) cond-base)
-                               (base-true gstr)
-                               (t (cat cond-base " && " gstr))))
-                     (bstr (xar-go-render-stmts body mode (fx+ lvl 1) env2 stbl multi-ret nil)))
-                (if (and first is-else)
-                  (bind (_e bs0) (xar-go-emit-pat-binds bnds lvl env nil)
-                    (let ((b0 (xar-go-render-stmts body mode lvl env2 stbl multi-ret nil)))
-                      (bytes-concat (reverse (cons b0 (cons bs0 acc))))))
-                  (let ((hdr (cond
-                               (first (cat pad "if " cond-s " {\n"))
-                               (is-else (cat pad "} else {\n"))
-                               (t (cat pad "} else if " cond-s " {\n")))))
-                    (if is-else
-                      (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons bnd-s (cons hdr acc))))))
-                      (xar-go-render-match-clauses scrut rem mode lvl env stbl nil is-adt multi-ret
-                        (cons bstr (cons bnd-s (cons hdr acc)))))))))))))))
+                 (pad1 (xar-go-indent (fx+ lvl 1))))
+            (bind (is-sp sname fields pargs)
+              (if is-wild (values nil nil nil nil) (xar-go-match-struct-pat-info pat env stbl))
+              (if is-sp
+                (bind (sv env-s) (xar-go-env-alloc '__xar_v env)
+                  (let* ((sub-conds (xar-go-pat-struct-fields-direct fields pargs sv env stbl nil))
+                         (bnds (reverse (xar-go-pat-collect-struct-binds-direct fields pargs sv env stbl nil))))
+                    (cond
+                      ((and (null sub-conds) (null bnds))
+                       (let* ((inner
+                                (if has-g
+                                  (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env stbl) pad1))
+                                         (bstr (xar-go-render-stmts body "ret" (fx+ lvl 2) env stbl multi-ret nil)))
+                                    (cat pad1 "if " gstr " {\n" bstr pad1 "}\n"))
+                                  (xar-go-render-stmts body "ret" (fx+ lvl 1) env stbl multi-ret nil)))
+                              (blk (cat pad "if _, ok := " scrut ".(" sname "); ok {\n" inner pad "}\n")))
+                         (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc))))
+                      ((null sub-conds)
+                       (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 1) env-s nil)
+                         (let* ((inner
+                                  (if has-g
+                                    (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env2 stbl) pad1))
+                                           (bstr (xar-go-render-stmts body "ret" (fx+ lvl 2) env2 stbl multi-ret nil)))
+                                      (cat bnd-s pad1 "if " gstr " {\n" bstr pad1 "}\n"))
+                                    (cat bnd-s (xar-go-render-stmts body "ret" (fx+ lvl 1) env2 stbl multi-ret nil))))
+                                (blk (cat pad "if " sv ", ok := " scrut ".(" sname "); ok {\n" inner pad "}\n")))
+                           (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc)))))
+                      (t
+                       (let* ((sub-c (if (null (cdr sub-conds))
+                                       (car sub-conds)
+                                       (xar-fmt-bin-chain sub-conds "&&" "\t" 92)))
+                              (sv-used (or (not (null bnds)) (xar-str-contains-p sub-c sv)))
+                              (sv-lhs (if sv-used sv "_"))
+                              (pad2 (xar-go-indent (fx+ lvl 2))))
+                         (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 2) env-s nil)
+                           (let* ((inner2
+                                    (if has-g
+                                      (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env2 stbl) pad2))
+                                             (bstr (xar-go-render-stmts body "ret" (fx+ lvl 3) env2 stbl multi-ret nil)))
+                                        (cat bnd-s pad2 "if " gstr " {\n" bstr pad2 "}\n"))
+                                      (cat bnd-s (xar-go-render-stmts body "ret" (fx+ lvl 2) env2 stbl multi-ret nil))))
+                                  (blk (cat pad "if " sv-lhs ", ok := " scrut ".(" sname "); ok {\n"
+                                            pad1 "if " (xar-indent-cont sub-c pad1) " {\n"
+                                            inner2
+                                            pad1 "}\n"
+                                            pad "}\n")))
+                             (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc)))))))))
+                (let* ((cond-base (if is-wild "true" (xar-go-pat-cond pat scrut env stbl)))
+                       (base-true (equal cond-base "true"))
+                       (is-else (and (not has-g) base-true))
+                       (bnds (if is-wild nil (reverse (xar-go-pat-collect-binds pat scrut env stbl nil)))))
+                  (cond
+                    (is-else
+                     (bind (env2 bs0) (xar-go-emit-pat-binds bnds lvl env nil)
+                       (let ((b0 (xar-go-render-stmts body "ret" lvl env2 stbl multi-ret nil)))
+                         (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                    ((and base-true has-g)
+                     (if (null bnds)
+                       (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env stbl) pad))
+                              (bstr (xar-go-render-stmts body "ret" (fx+ lvl 1) env stbl multi-ret nil))
+                              (blk (cat pad "if " gstr " {\n" bstr pad "}\n")))
+                         (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc)))
+                       (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 1) env nil)
+                         (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env2 stbl) pad1))
+                                (bstr (xar-go-render-stmts body "ret" (fx+ lvl 2) env2 stbl multi-ret nil))
+                                (blk (cat pad "{\n" bnd-s pad1 "if " gstr " {\n" bstr pad1 "}\n" pad "}\n")))
+                           (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc))))))
+                    (t
+                     (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 1) env nil)
+                       (let* ((inner
+                                (if has-g
+                                  (let* ((gstr (xar-indent-cont (xar-go-render-cond guard env2 stbl) pad1))
+                                         (bstr (xar-go-render-stmts body "ret" (fx+ lvl 2) env2 stbl multi-ret nil)))
+                                    (cat bnd-s pad1 "if " gstr " {\n" bstr pad1 "}\n"))
+                                  (cat bnd-s (xar-go-render-stmts body "ret" (fx+ lvl 1) env2 stbl multi-ret nil))))
+                              (blk (cat pad "if " (xar-indent-cont cond-base pad) " {\n" inner pad "}\n")))
+                         (xar-go-render-ret-match-clauses scrut rem lvl env stbl is-adt multi-ret (cons blk acc)))))))))))))))
+
+;; Emit an `if` / `else if` / `else` chain (or sequential `if` blocks in return mode) for Alien `match` clauses.
+(def xar-go-render-match-clauses (scrut clauses mode lvl env stbl first is-adt multi-ret acc)
+  (cond
+    ((and first (null acc) (not (equal mode "void")))
+     (xar-go-render-ret-match-clauses scrut clauses lvl env stbl is-adt multi-ret nil))
+    ((null clauses)
+     (if (not (equal mode "void"))
+       (let* ((pad (xar-go-indent lvl))
+              (ret-nil (if first
+                         (xar-go-emit-ret-str "nil" mode lvl multi-ret)
+                         (cat pad "} else {\n" (xar-go-emit-ret-str "nil" mode (fx+ lvl 1) multi-ret) pad "}\n"))))
+         (bytes-concat (reverse (cons ret-nil acc))))
+       (let ((cls (if (not first) (cons (cat (xar-go-indent lvl) "}\n") acc) acc)))
+         (bytes-concat (reverse cls)))))
+    (t
+     (let ((cl (car clauses))
+           (rem (cdr clauses)))
+       (if (not (pairp cl))
+         (xar-go-render-match-clauses scrut rem mode lvl env stbl first is-adt multi-ret acc)
+         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
+           (let* ((body (if (null raw-body) (list nil) raw-body))
+                  (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
+                  (cond-base (if is-wild "true" (xar-go-pat-cond pat scrut env stbl)))
+                  (base-true (equal cond-base "true"))
+                  (is-else (and (not has-g) base-true))
+                  (pad (xar-go-indent lvl))
+                  (bnds (if is-wild nil (reverse (xar-go-pat-collect-binds pat scrut env stbl nil)))))
+             (bind (env2 bnd-s) (xar-go-emit-pat-binds bnds (fx+ lvl 1) env nil)
+               (let* ((gstr (if has-g (xar-go-render-guard-with-binds guard bnds env2 stbl) nil))
+                      (cond-s (cond
+                                ((not has-g) cond-base)
+                                (base-true gstr)
+                                (t (xar-fmt-bin-chain (list cond-base gstr) "&&" "\t" 92))))
+                      (cond-i (xar-indent-cont cond-s pad))
+                      (bstr (xar-go-render-stmts body mode (fx+ lvl 1) env2 stbl multi-ret nil)))
+                 (if (and first is-else)
+                   (bind (_e bs0) (xar-go-emit-pat-binds bnds lvl env nil)
+                     (let ((b0 (xar-go-render-stmts body mode lvl env2 stbl multi-ret nil)))
+                       (bytes-concat (reverse (cons b0 (cons bs0 acc))))))
+                   (let ((hdr (cond
+                                (first (cat pad "if " cond-i " {\n"))
+                                (is-else (cat pad "} else {\n"))
+                                (t (cat pad "} else if " cond-i " {\n")))))
+                     (if is-else
+                       (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons bnd-s (cons hdr acc))))))
+                       (xar-go-render-match-clauses scrut rem mode lvl env stbl nil is-adt multi-ret
+                         (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))
 
 ;; ---- Go Statements (let, let*, par-let, mv-let, if, cond, case, match, recv-match) ----
 
@@ -10044,12 +10378,13 @@
 
 ;; Emit a rendered Go expression as a `return` statement in return mode or a bare call / `_ =` statement in void mode.
 (def xar-go-emit-ret-str (s mode lvl _multi-ret)
-  (let ((pad (xar-go-indent lvl)))
+  (let* ((pad (xar-go-indent lvl))
+         (s2 (xar-indent-cont s pad)))
     (if (equal mode "void")
       (if (xar-go-call-stmt-p s)
-        (cat pad s "\n")
-        (cat pad "_ = " s "\n"))
-      (cat pad "return " s "\n"))))
+        (cat pad s2 "\n")
+        (cat pad "_ = " s2 "\n"))
+      (cat pad "return " s2 "\n"))))
 
 ;; Emit a fallback `return nil` statement for empty return-mode blocks, or empty text in void mode.
 (def xar-go-emit-pass (mode lvl multi-ret)
@@ -10059,11 +10394,12 @@
 
 ;; Format a single Go local binding as `_ =`, typed `var`, or short `:=` declaration with optional `// !unique` marker.
 (def xar-go-emit-let-line (nm rstr ty-s is-u pad)
-  (let ((ucmt (if is-u " // !unique" "")))
+  (let ((r2 (xar-indent-cont rstr pad))
+        (ucmt (if is-u " // !unique" "")))
     (cond
-      ((equal nm "_") (cat pad "_ = " rstr ucmt "\n"))
-      ((not (null ty-s)) (cat pad "var " nm " " ty-s " = " rstr ucmt "\n"))
-      (t (cat pad nm " := " rstr ucmt "\n")))))
+      ((equal nm "_") (cat pad "_ = " r2 ucmt "\n"))
+      ((not (null ty-s)) (cat pad "var " nm " " ty-s " = " r2 ucmt "\n"))
+      (t (cat pad nm " := " r2 ucmt "\n")))))
 
 ;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings.
 (def xar-go-let-prep-loop (bnds outer-env env stbl acc)
@@ -10128,7 +10464,7 @@
 ;; Render nested `(if ...)` trees as flat Go `if` / `else if` / `else` chains, omitting empty `else` blocks in void mode.
 (def xar-go-render-if-chain (tst thn els mode lvl env stbl is-first multi-ret acc)
   (let* ((pad (xar-go-indent lvl))
-         (cstr (xar-go-render-cond tst env stbl))
+         (cstr (xar-indent-cont (xar-go-render-cond tst env stbl) pad))
          (hdr (cat pad (if is-first "if " "} else if ") cstr " {\n"))
          (thn-s (xar-go-render-stmts (list thn) mode (fx+ lvl 1) env stbl multi-ret nil))
          (acc1 (cons thn-s (cons hdr acc))))
@@ -10176,12 +10512,12 @@
                  (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons hdr acc))))))))
             (no-body
              (bind (cv env2) (xar-go-env-alloc '__xar_cond env)
-               (let* ((tstr (xar-go-render-expr tst env stbl))
+               (let* ((tstr (xar-indent-cont (xar-go-render-expr tst env stbl) pad))
                       (hdr (cat pad (if is-first "if " "} else if ") cv " := " tstr "; alTruthy(" cv ") {\n"))
                       (bstr (xar-go-emit-ret-str cv mode (fx+ lvl 1) multi-ret)))
                  (xar-go-render-cond-chain rem mode lvl env2 stbl nil multi-ret (cons bstr (cons hdr acc))))))
             (t
-             (let* ((cstr (xar-go-render-cond tst env stbl))
+             (let* ((cstr (xar-indent-cont (xar-go-render-cond tst env stbl) pad))
                     (hdr (cat pad (if is-first "if " "} else if ") cstr " {\n"))
                     (bstr (xar-go-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil)))
                (xar-go-render-cond-chain rem mode lvl env stbl nil multi-ret
@@ -10227,8 +10563,8 @@
 
 ;; Render `(case ...)` as a Go `switch`, binding the key to a local variable first so composite literals cannot collide with `{`.
 (def xar-go-render-case-stmt (key clauses mode lvl env stbl multi-ret)
-  (let ((kstr (xar-go-render-expr key env stbl))
-        (pad (xar-go-indent lvl)))
+  (let* ((pad (xar-go-indent lvl))
+         (kstr (xar-indent-cont (xar-go-render-expr key env stbl) pad)))
     ;; Bind key into a local variable first so composite literals never collide with switch `{`.
     (bind (kv env2) (xar-go-env-alloc '__xar_case_k env)
       (cat pad kv " := " kstr "\n"
@@ -10238,8 +10574,8 @@
 
 ;; Render `(match ...)` in Go by binding the scrutinee once and emitting the clause `if`/`else if` chain.
 (def xar-go-render-match-stmt (scrut clauses mode lvl env stbl multi-ret)
-  (let* ((sstr (xar-go-render-expr scrut env stbl))
-         (pad (xar-go-indent lvl))
+  (let* ((pad (xar-go-indent lvl))
+         (sstr (xar-indent-cont (xar-go-render-expr scrut env stbl) pad))
          (is-adt (xar-match-adt-in-p clauses env stbl)))
     (bind (mv env2) (xar-go-env-alloc '__xar_m env)
       (cat pad mv " := " sstr "\n"
@@ -10347,13 +10683,13 @@
              ((and (equal hn "setq") (fx= (xar-proper-list-len args) 2) (symbolp (car args)))
               (let* ((pad (xar-go-indent lvl))
                      (vnm (xar-go-env-lookup (str (car args)) env stbl))
-                     (val (xar-go-render-expr (cadr args) env stbl))
+                     (val (xar-indent-cont (xar-go-render-expr (cadr args) env stbl) pad))
                      (asgn (cat pad vnm " = " val "\n"))
                      (tail (if (equal mode "void") "" (cat pad "return " vnm "\n"))))
                 (bytes-concat (reverse (cons (cat asgn tail) acc)))))
              ((and (equal hn "while") (pairp args))
               (let* ((pad (xar-go-indent lvl))
-                     (cstr (xar-go-render-cond (car args) env stbl))
+                     (cstr (xar-indent-cont (xar-go-render-cond (car args) env stbl) pad))
                      (bstr (xar-go-render-stmts (cdr args) "void" (fx+ lvl 1) env stbl nil nil))
                      (loop-s (cat pad "for " cstr " {\n" bstr pad "}\n"))
                      (tail (if (equal mode "void") "" (xar-go-emit-ret-str "nil" mode lvl multi-ret))))
@@ -10365,8 +10701,8 @@
                      (call (cat "alCatchReturn(func() any {\n" bstr pad "})")))
                 (bytes-concat (reverse (cons (xar-go-emit-ret-str call mode lvl multi-ret) acc)))))
              ((equal hn "return-val")
-              (let* ((vstr (if (null args) "nil" (xar-go-render-expr (car args) env stbl)))
-                     (pad (xar-go-indent lvl)))
+              (let* ((pad (xar-go-indent lvl))
+                     (vstr (if (null args) "nil" (xar-indent-cont (xar-go-render-expr (car args) env stbl) pad))))
                 (bytes-concat (reverse (cons (cat pad "alReturnVal(" vstr ")\n") acc)))))
              ((equal hn "values")
               (let* ((vals (xar-go-render-expr-list args env stbl nil))
@@ -10374,15 +10710,15 @@
                      (pad (xar-go-indent lvl)))
                 (cond
                   ((equal mode "void")
-                   (bytes-concat (reverse (cons (cat pad "_ = alValues(" (string-join vals ", ") ")\n") acc))))
+                   (bytes-concat (reverse (cons (cat pad "_ = alValues(" (xar-indent-cont (string-join vals ", ") pad) ")\n") acc))))
                   ((fx= n 0)
                    (bytes-concat (reverse (cons (cat pad "return nil\n") acc))))
                   ((fx= n 1)
-                   (bytes-concat (reverse (cons (cat pad "return " (car vals) "\n") acc))))
+                   (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (car vals) pad) "\n") acc))))
                   (multi-ret
-                   (bytes-concat (reverse (cons (cat pad "return " (string-join vals ", ") "\n") acc))))
+                   (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (string-join vals ", ") pad) "\n") acc))))
                   (t
-                   (bytes-concat (reverse (cons (cat pad "return alValues(" (string-join vals ", ") ")\n") acc)))))))
+                   (bytes-concat (reverse (cons (cat pad "return alValues(" (xar-indent-cont (string-join vals ", ") pad) ")\n") acc)))))))
              (t
               (let ((estr (xar-go-render-expr cur env stbl)))
                 (bytes-concat (reverse (cons (xar-go-emit-ret-str estr mode lvl multi-ret) acc))))))))
@@ -11715,7 +12051,7 @@
 ;; Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
 (def xar-erl-quote-list (xs kw acc)
   (cond
-    ((null xs) (cat "[" (string-join (reverse acc) ", ") "]"))
+    ((null xs) (xar-fmt-delim "[" "]" (reverse acc) "    " nil 100))
     ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
      (xar-erl-quote-list (cdr xs) kw (cons (xar-erl-render-quote (car xs) kw) acc)))
     (t
@@ -11882,8 +12218,8 @@
          (values (cat "(not " s ")") u1)))
       ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
        (bind (parts u1) (xar-erl-cond-list args env stbl nil)
-         (let ((op (if (equal hn "and") " andalso " " orelse ")))
-           (values (cat "(" (string-join parts op) ")") u1))))
+         (let ((op (if (equal hn "and") "andalso" "orelse")))
+           (values (xar-fmt-bin-chain parts op "    " 96) u1))))
       (t
        (bind (s u1) (xar-erl-expr expr env stbl nil 0)
          (if (xar-erl-static-bool-p expr env)
@@ -12219,7 +12555,7 @@
           (cpad (xar-indent (fx+ lvl 1))))
       (bind (tstr u2) (xar-erl-expr thn env1 stbl t blvl)
         (bind (estr u3) (xar-erl-expr els (xar-erl-env-with-used env1 u2) stbl t blvl)
-          (values (cat "case " cstr " of\n"
+          (values (cat "case " (xar-indent-cont cstr pad) " of\n"
                        (xar-erl-fmt-branch cpad "true" tstr blvl) ";\n"
                        (xar-erl-fmt-branch cpad "false" estr blvl) "\n"
                        pad "end")
@@ -12260,32 +12596,52 @@
                      (cpad (xar-indent (fx+ lvl 1))))
                  (bind (bstr u2) (xar-erl-render-body body env1 stbl t clvl)
                    (bind (rest-s u3) (xar-erl-render-cond-loop rem (xar-erl-env-with-used env1 u2) stbl clvl)
-                     (values (cat "case " cstr " of\n"
+                     (values (cat "case " (xar-indent-cont cstr pad) " of\n"
                                   cpad "true -> " bstr ";\n"
                                   cpad "false -> " rest-s "\n"
                                   pad "end")
                              u3))))))))))))
 
+;; Format an Erlang delimited list or argument list (never emitting a trailing comma) aligned to indent LVL.
+(def xar-erl-fmt-delim ((open str) (close str) (items xar-StrList) (lvl i64) (limit i64)) -> str
+  (xar-indent-cont (xar-fmt-delim open close items "    " nil limit) (xar-indent lvl)))
+
 ;; and / or in value position (preserves Alien deciding-operand semantics)
 (def xar-erl-render-andor (hn args env stbl lvl)
-  (let ((n (xar-proper-list-len args)))
+  (let ((n (xar-proper-list-len args))
+        (pad (xar-indent lvl))
+        (cpad (xar-indent (fx+ lvl 1)))
+        (bpad (xar-indent (fx+ lvl 2))))
     (cond
       ((fx= n 0) (values (if (equal hn "and") "true" "nil") (xar-erl-env-used env)))
       ((fx= n 1) (xar-erl-expr (car args) env stbl nil lvl))
       ((xar-erl-all-static-bool-p args env)
        (bind (parts u1) (xar-erl-expr-list args env stbl nil)
-         (let ((op (if (equal hn "and") " andalso " " orelse ")))
-           (values (cat "(" (string-join parts op) ")") u1))))
+         (let ((op (if (equal hn "and") "andalso" "orelse")))
+           (values (xar-indent-cont (xar-fmt-bin-chain parts op "    " 96) pad) u1))))
       ((equal hn "and")
        (bind (cstr u1) (xar-erl-cond (car args) env stbl)
-         (bind (rstr u2) (xar-erl-render-andor hn (cdr args) (xar-erl-env-with-used env u1) stbl lvl)
-           (values (cat "case " cstr " of true -> " rstr "; false -> nil end") u2))))
+         (bind (rstr u2) (xar-erl-render-andor hn (cdr args) (xar-erl-env-with-used env u1) stbl (fx+ lvl 2))
+           (let ((inline (cat "case " cstr " of true -> " rstr "; false -> nil end")))
+             (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+               (values inline u2)
+               (values (cat "case " (xar-indent-cont cstr pad) " of\n"
+                            cpad "true ->\n" bpad rstr ";\n"
+                            cpad "false -> nil\n"
+                            pad "end")
+                       u2))))))
       (t
        (bind (fstr u1) (xar-erl-expr (car args) env stbl nil lvl)
          (bind (vnm env1) (xar-erl-fresh-tmp "AlOr" (xar-erl-env-with-used env u1))
-           (bind (rstr u2) (xar-erl-render-andor hn (cdr args) env1 stbl lvl)
-             (values (cat "case " fstr " of " vnm " when " vnm " =/= nil, " vnm " =/= false -> " vnm "; _ -> " rstr " end")
-                     u2))))))))
+           (bind (rstr u2) (xar-erl-render-andor hn (cdr args) env1 stbl (fx+ lvl 2))
+             (let ((inline (cat "case " fstr " of " vnm " when " vnm " =/= nil, " vnm " =/= false -> " vnm "; _ -> " rstr " end")))
+               (if (and (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
+                 (values inline u2)
+                 (values (cat "case " fstr " of\n"
+                              cpad vnm " when " vnm " =/= nil, " vnm " =/= false -> " vnm ";\n"
+                              cpad "_ ->\n" bpad rstr "\n"
+                              pad "end")
+                         u2))))))))))
 
 ;; case (Alien multi-key equality dispatch)
 (def xar-erl-case-guard-list (vnm keys kw acc)
@@ -12600,12 +12956,15 @@
          (values (cat lhit "(" (string-join avals ", ") ")") u1)))
       ;; Quotes & quasiquotes
       ((equal hn "quote")
-       (values (if (pairp args) (xar-erl-render-quote (car args) kw) "nil") u))
+       (values (if (pairp args)
+                 (xar-indent-cont (xar-erl-render-quote (car args) kw) (xar-indent lvl))
+                 "nil")
+               u))
       ((equal hn "quasiquote")
        (if (pairp args) (xar-erl-render-qq (car args) env stbl) (values "nil" u)))
       ((equal hn "__xa_vec_lit")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_vec([" (string-join avals ", ") "])") u1)))
+         (values (xar-erl-fmt-delim "al_vec([" "])" avals lvl 100) u1)))
       ;; Thread-last macro (shared desugarer per One Reader invariant)
       ((equal hn "->>")
        (xar-erl-expr (xar-desugar-thread args env) env stbl in-seq lvl))
@@ -12835,10 +13194,10 @@
          (values (cat "al_cdr(al_cdr(" a0 "))") u1)))
       ((equal hn "list")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "[" (string-join avals ", ") "]") u1)))
+         (values (xar-erl-fmt-delim "[" "]" avals lvl 100) u1)))
       ((equal hn "vec")
        (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-         (values (cat "al_vec([" (string-join avals ", ") "])") u1)))
+         (values (xar-erl-fmt-delim "al_vec([" "])" avals lvl 100) u1)))
       ((and (equal hn "nth") (fx= n 2))
        (bind (i u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (xs u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
@@ -12963,7 +13322,7 @@
       (t
        (let ((target (xar-erl-resolve-call-target hn env stbl)))
          (bind (avals u1) (xar-erl-expr-list args env stbl nil)
-           (values (cat target "(" (string-join avals ", ") ")") u1)))))))
+           (values (xar-erl-fmt-delim (cat target "(") ")" avals lvl 100) u1)))))))
 
 ;; ---- Top-level declaration renderers (records, data types, defuns, macros, defvars) ----
 
@@ -15741,7 +16100,7 @@
                            (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
                            (rs-ok (not (xar-str-contains-p rs "WrapElse(_)")))
                            (er-ok (not (xar-str-contains-p er "{wrapelse, _} -> Else")))
-                           (go-ok (xar-has-all go "else__2 := __xar_m." ".Item" "return else__2"))
+                           (go-ok (xar-has-all go "if __xar_v, ok := __xar_m.(" "else__2 := __xar_v.Item" "return else__2"))
                            (rej-asym (xar-st-render-raises-all-p aforms (list "py" "js" "ts" "rust" "go" "erl")))
                            (rej-guard (xar-st-render-raises-all-p forms (list "rust" "erl" "go")))
                            (ok (and py-ok js-ok py-run js-run rs-ok er-ok go-ok rej-asym rej-guard)))
@@ -16416,7 +16775,80 @@
                                            " n23=" (if n23-chk "t" "nil") " n24=" (if n24-chk "t" "nil") " n25=" (if n25-chk "t" "nil")
                                            " errs=" py-err "|" js-err "|" mts-err "|" ts-err "|" mrs-err "|" lrs-err))))))))))))))))))))
 
-;; Dispatch one numbered self-test case (1..32) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Compute the longest single line length in a rendered output string for readability checks.
+(def xar-st-max-line-len-loop ((s str) (i i64) (n i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx< nl 0) n nl))
+           (ln (fx- end i))
+           (mx2 (if (fx> ln mx) ln mx)))
+      (xar-st-max-line-len-loop s (fx+ end 1) n mx2))))
+
+;; Verify multi-line formatting across Go, JS, TS, Python, Rust, and Erlang avoids giant single-line match/guard/list/and chains.
+(def xar-st-readable-multiline (td) (!io !fs !exec)
+  (let* ((src (cat
+                "(data (Option a) (None) (Some (val a)))\n"
+                "(data Req (JitReq (reply-pid pid) (reply-port i64) (code list) (fn-name str) (payload map)) (Bye))\n"
+                "(def unwrap-pos ((opt (Option i64)) (fallback i64 (>= fallback 0))) -> (i64 (>= result 0))\n"
+                "  (match opt\n"
+                "    (None fallback)\n"
+                "    ((Some v) :when (> v 0) v)\n"
+                "    ((Some _) fallback)))\n"
+                "(def handle-req ((r Req)) -> i64\n"
+                "  (match r\n"
+                "    ((JitReq reply-pid reply-port code fn-name payload) :when (and (>= reply-port 1024) (<= reply-port 65535))\n"
+                "     reply-port)\n"
+                "    (Bye 0)))\n"
+                "(def big-struct (a b c d e f g h)\n"
+                "  (list 'summary (list 'alpha a 'beta b 'gamma c 'delta d) (list 'epsilon e 'zeta f 'eta g 'theta h)))\n"
+                "(def long-and (a b c d e f)\n"
+                "  (and (numberp a) (> a 0) (numberp b) (> b 0) (numberp c) (> c 0) (numberp d) (> d 0) (numberp e) (numberp f)))\n"
+                "(def bad-subpat ((opt (Option any))) -> i64\n"
+                "  (match opt ((Some (cons 1)) 5) (_ 0)))\n"
+                "(def long-py-guard ((opt (Option i64)) (a i64) (b i64) (c i64) (d i64)) -> i64\n"
+                "  (match opt ((Some v) :when (and (> v 0) (> a 0) (> b 0) (> c 0) (> d 0) (< v 100) (< a 100) (< b 100) (< c 100)) v) (_ -1)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "readable-multiline" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (bind (py _1 _2 _3 _4) (xar-render-program-src src forms "py" nil)
+          (bind (js _5 _6 _7 _8) (xar-render-program-src src forms "js" nil)
+            (bind (ts _9 _10 _11 _12) (xar-render-program-src src forms "ts" nil)
+              (bind (rs _13 _14 _15 _16) (xar-render-program-src src forms "rust" nil)
+                (bind (go _17 _18 _19 _20) (xar-render-program-src src forms "go" nil)
+                  (bind (er _21 _22 _23 _24) (xar-render-program-src src forms "erl" nil)
+                    (xar-with-py-js-check td "ml" py js py-ok py-err js-ok js-err
+                      (bind (go-ok go-err) (xar-st-go-check-one td "ml" go)
+                        (let ((ep (xar-path-join td "alien_mod.erl")))
+                          (write-file ep er)
+                          (bind (er-ok er-err) (xar-validate-erl ep td)
+                            (xar-safe-unlink ep)
+                            (let* ((mx-py (xar-st-max-line-len-loop py 0 (len py) 0))
+                                   (mx-js (xar-st-max-line-len-loop js 0 (len js) 0))
+                                   (mx-ts (xar-st-max-line-len-loop ts 0 (len ts) 0))
+                                   (mx-rs (xar-st-max-line-len-loop rs 0 (len rs) 0))
+                                   (mx-go (xar-st-max-line-len-loop go 0 (len go) 0))
+                                   (mx-er (xar-st-max-line-len-loop er 0 (len er) 0))
+                                   (go-clean (and (xar-str-contains-p go "if __xar_v, ok := __xar_m.(Some); ok")
+                                                  (xar-str-contains-p go "if __xar_v, ok := __xar_m.(JitReq); ok")
+                                                  (xar-str-contains-p go "if _, ok := __xar_m.(Some); ok {\n\t\tif false {")
+                                                  (not (xar-str-contains-p go "func() bool { _, ok :="))
+                                                  (not (xar-str-contains-p go "&& func("))))
+                                   (js-clean (and (xar-str-contains-p js "const replyPid = __xar_m.replyPid;")
+                                                  (not (xar-str-contains-p js "&& ((replyPid"))))
+                                   (py-clean (and (xar-str-contains-p py "\n            (a > 0) and\n")
+                                                  (equal (xar-wrap-py-cond "(a) and\n(b)") "(\n    (a) and\n    (b)\n)")))
+                                   (lens-ok (and (fx<= mx-py 125) (fx<= mx-rs 125) (fx<= mx-go 105) (fx<= mx-er 175)))
+                                   (ok (and py-ok js-ok go-ok er-ok go-clean js-clean py-clean lens-ok)))
+                              (xar-st-report "readable-multiline" ok
+                                (cat "py=" (str mx-py) " js=" (str mx-js) " ts=" (str mx-ts)
+                                     " rs=" (str mx-rs) " go=" (str mx-go) " erl=" (str mx-er)
+                                     " syn=" (xar-okstr py-ok py-err) "/" (xar-okstr js-ok js-err)
+                                     "/" (xar-okstr go-ok go-err) "/" (xar-okstr er-ok er-err)
+                                     " clean=" (if go-clean "t" "nil") "/" (if js-clean "t" "nil") "/" (if py-clean "t" "nil"))))))))))))))))))
+
+;; Dispatch one numbered self-test case (1..33) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -16451,6 +16883,7 @@
     (30 (xar-st-sol-1-shebang-eof td))
     (31 (xar-st-neon-n23-n24-n25 td))
     (32 (xar-st-else-or-patterns td))
+    (33 (xar-st-readable-multiline td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -16551,11 +16984,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 28 29 30 31 32 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 6 10 12 16 21 22 28 29 30 31 32 33 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 32 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 33 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -16715,8 +17148,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 32))
-                (xar-err (cat "invalid --st-case index (expected 1..32): " sidx)))
+               ((or (fx< idx 1) (fx> idx 33))
+                (xar-err (cat "invalid --st-case index (expected 1..33): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

@@ -163,7 +163,11 @@ function xaStdEscRun(s, idx, lim) {
     return idx;
   } else {
     const cc = al_at(s, idx);
-    if ((al_equal(cc, 92n) || al_equal(cc, 34n) || al_equal(cc, 10n) || al_equal(cc, 9n) || al_equal(cc, 13n))) {
+    if ((al_equal(cc, 92n) ||
+      al_equal(cc, 34n) ||
+      al_equal(cc, 10n) ||
+      al_equal(cc, 9n) ||
+      al_equal(cc, 13n))) {
       return idx;
     } else {
       return xaStdEscRun(s, (idx + 1n), lim);
@@ -511,7 +515,10 @@ function xaStdIsWs(cc) {
  * 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
  */
 function xaStdIsDelim(cc) {
-  return ((al_bool((cc < 60n)) && al_bool((!(((576482214255011328n >> (cc & 63n)) & 1n) === 0n)))) || al_bool((cc === 96n)));
+  return (
+    (al_bool((cc < 60n)) && al_bool((!(((576482214255011328n >> (cc & 63n)) & 1n) === 0n)))) ||
+    al_bool((cc === 96n))
+  );
 }
 
 /** Advances past a ';' line comment up to (without consuming) the terminating LF or EOF. */
@@ -694,7 +701,11 @@ function xaStdIsIntStr(s) {
  */
 function xaStdFlExpEnd(s, i, n) {
   if (((i < n) && (al_equal(al_at(s, i), 101n) || al_equal(al_at(s, i), 69n)))) {
-    const j = ((((i + 1n) < n) && (al_equal(al_at(s, (i + 1n)), 45n) || al_equal(al_at(s, (i + 1n)), 43n))) ? (i + 2n) : (i + 1n));
+    const j = (
+      (((i + 1n) < n) && (al_equal(al_at(s, (i + 1n)), 45n) || al_equal(al_at(s, (i + 1n)), 43n)))
+        ? (i + 2n)
+        : (i + 1n)
+    );
     const k = xaStdF64ScanDigits(s, j, n);
     if (al_equal(k, j)) {
       return -1n;
@@ -735,7 +746,10 @@ function xaStdParseAtom(s, idx, end, cc) {
     return true;
   } else {
     const text = al_sub(s, idx, end);
-    if ((al_bool((cc === 45n)) || (al_bool((cc === 43n)) || (al_bool((cc >= 48n)) && al_bool((cc <= 57n)))))) {
+    if ((
+      al_bool((cc === 45n)) ||
+      (al_bool((cc === 43n)) || (al_bool((cc >= 48n)) && al_bool((cc <= 57n))))
+    )) {
       if (al_truthy(xaStdIsIntStr(text))) {
         return al_int(text);
       } else if (al_truthy(xaStdFlLitP(text))) {
@@ -807,7 +821,11 @@ function xaStdBuildListRev(ritems, acc) {
 
 /** Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position. */
 function xaStdDotPenultP(ritems) {
-  return (pairp(ritems) ? (pairp(tail(ritems)) ? (pairp(tail(tail(ritems))) ? xaStdDotP(nth(1n, ritems)) : null) : null) : null);
+  return (
+    pairp(ritems)
+      ? (pairp(tail(ritems)) ? (pairp(tail(tail(ritems))) ? xaStdDotP(nth(1n, ritems)) : null) : null)
+      : null
+  );
 }
 
 /** Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list. */
@@ -955,7 +973,30 @@ function xaStdSymScan(s, i, n) {
 function xaStdSymNeedsBar(s) {
   const n = al_len(s);
   const cc = ((n === 0n) ? 0n : al_at(s, 0n));
-  return ((n === 0n) ? true : ((cc === 35n) ? true : (((cc === 46n) && (n === 1n)) ? true : (al_equal(s, "nil") ? true : al_or((((cc === 45n) || (cc === 43n) || ((cc >= 48n) && (cc <= 57n))) ? al_or(xaStdIsIntStr(s), () => xaStdFlLitP(s)) : null), () => xaStdSymScan(s, 0n, n))))));
+  return (
+    (n === 0n)
+      ? true
+      : (
+        (cc === 35n)
+          ? true
+          : (
+            ((cc === 46n) && (n === 1n))
+              ? true
+              : (
+                al_equal(s, "nil")
+                  ? true
+                  : al_or(
+                    (
+                      ((cc === 45n) || (cc === 43n) || ((cc >= 48n) && (cc <= 57n)))
+                        ? al_or(xaStdIsIntStr(s), () => xaStdFlLitP(s))
+                        : null
+                    ),
+                    () => xaStdSymScan(s, 0n, n)
+                  )
+              )
+          )
+      )
+  );
 }
 
 /** Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape. */
@@ -1253,15 +1294,27 @@ function xaStdJxIn(s, i, n, lo, hi) {
 
 /** Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF. */
 function xaStdJxSeq4(s, i, n, c) {
-  return (al_truthy(((c === 240n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 144n, 191n) : ((c === 244n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 143n) : xaStdJxCont(s, al_wrap((i + 1n)), n)))) ? (al_truthy(xaStdJxCont(s, al_wrap((i + 2n)), n)) ? xaStdJxCont(s, al_wrap((i + 3n)), n) : null) : null);
+  return (
+    al_truthy(((c === 240n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 144n, 191n) : ((c === 244n) ? xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 143n) : xaStdJxCont(s, al_wrap((i + 1n)), n))))
+      ? (al_truthy(xaStdJxCont(s, al_wrap((i + 2n)), n)) ? xaStdJxCont(s, al_wrap((i + 3n)), n) : null)
+      : null
+  );
 }
 
 /** Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates. */
 function xaStdJxSeq3(s, i, n, c) {
   if ((c === 224n)) {
-    return (al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 160n, 191n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
+    return (
+      al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 160n, 191n))
+        ? xaStdJxCont(s, al_wrap((i + 2n)), n)
+        : null
+    );
   } else if ((c === 237n)) {
-    return (al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 159n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
+    return (
+      al_truthy(xaStdJxIn(s, al_wrap((i + 1n)), n, 128n, 159n))
+        ? xaStdJxCont(s, al_wrap((i + 2n)), n)
+        : null
+    );
   } else {
     return (al_truthy(xaStdJxCont(s, al_wrap((i + 1n)), n)) ? xaStdJxCont(s, al_wrap((i + 2n)), n) : null);
   }
@@ -1681,7 +1734,10 @@ function xaStdKcmpLoop(stk) {
  */
 function xaStdDeco(k) {
   const r = xaStdKr(k);
-  return cons(r, cons(((r === 3n) ? String(k) : ((r === 8n) ? String(k) : ((r === 10n) ? String(k) : k))), k));
+  return cons(
+    r,
+    cons(((r === 3n) ? String(k) : ((r === 8n) ? String(k) : ((r === 10n) ? String(k) : k))), k)
+  );
 }
 
 /** Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop. */
@@ -1740,13 +1796,13 @@ function xaStdMsMerge(a, b, acc, dir) {
   } else if ((b === null)) {
     return xaStdMsRevOnto(a, acc);
   } else if (al_truthy((() => {
-  const c = xaStdDcmp(head(a), head(b));
-  if ((dir === 1n)) {
-    return al_bool((c <= 0n));
-  } else {
-    return al_bool((c >= 0n));
-  }
-})())) {
+    const c = xaStdDcmp(head(a), head(b));
+    if ((dir === 1n)) {
+      return al_bool((c <= 0n));
+    } else {
+      return al_bool((c >= 0n));
+    }
+  })())) {
     return xaStdMsMerge(tail(a), b, cons(head(a), acc), dir);
   } else {
     return xaStdMsMerge(a, tail(b), cons(head(b), acc), dir);

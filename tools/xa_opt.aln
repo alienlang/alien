@@ -374,7 +374,7 @@
     stk
     (xao-push-vec-elems v (fx- idx 1) (cons (at v idx) stk))))
 
-;; Iterative AST leaf-and-node counter treating quoted forms as atomic leaves.
+;; Iterative AST leaf-and-node counter treating quoted forms as atomic leaves (a dotted tail counts as one more leaf).
 (def xao-ast-size-loop (stk acc)
   (if (null stk)
     acc
@@ -386,7 +386,7 @@
         ((and (symbolp (car cur)) (eq (car cur) 'quote))
          (xao-ast-size-loop rem (fx+ acc 1)))
         (t
-         (xao-ast-size-loop (xao-rev-append cur rem) acc))))))
+         (xao-ast-size-loop (xao-push-vec-or-pair cur rem) acc))))))
 
 ;; Compute the AST node count of a single expression for cost and stats reporting.
 (def xao-ast-size (expr)
@@ -655,29 +655,116 @@
 (def xao-proper-list-p (l)
   (cond ((null l) t) ((pairp l) (xao-proper-list-p (cdr l))) (t nil)))
 
-;; Iterative worklist checking unquoted code forms for improper (dotted) lists.
-(def xao-improper-loop (stack)
+;; Push the elements of a list onto the improper-check worklist as (form . qq-depth) items.
+(def xao-improper-push (xs (d i64) stk)
+  (if (pairp xs)
+    (xao-improper-push (cdr xs) d (cons (cons (car xs) d) stk))
+    stk))
+
+;; Push the elements of a vector (quasiquote templates evaluate unquotes inside #(...)) at qq depth d.
+(def xao-improper-push-vec (v (i i64) (d i64) stk)
+  (if (fx< i 0)
+    stk
+    (xao-improper-push-vec v (fx- i 1) d (cons (cons (at v i) d) stk))))
+
+;; True when a code list spine is proper and does not end in an encoded dotted float tail (the reader's (a . 1.5)).
+(def xao-code-spine-ok-p (l) -> bool
+  (cond
+    ((null l) t)
+    ((not (pairp l)) nil)
+    ((xao-fl-form-p l) nil)
+    (t (xao-code-spine-ok-p (cdr l)))))
+
+;; Accept a defmacro parameter list that is proper or ends in a dotted rest symbol `(a . rest)`, as the compiler does
+;; (an encoded dotted float tail `(a . 1.5)` is not a rest symbol).
+(def xao-macro-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((xao-fl-form-p ps) nil)
+    ((pairp ps) (xao-macro-params-ok-p (cdr ps)))
+    (t (and (symbolp ps) (not (eq ps t))))))
+
+;; Push case/match/recv-match clauses as code while skipping their data slots (case keys, match patterns); a
+;; recv-match `((:after ms) ...)` head is code. Returns the new worklist, or (nil . clause) for a malformed clause.
+(def xao-improper-push-clauses (cls (kind sym) stk)
+  (cond
+    ((not (pairp cls)) (cons t stk))
+    ((not (pairp (car cls))) (xao-improper-push-clauses (cdr cls) kind stk))
+    (t
+     (let* ((cl (car cls))
+            (after-p (and (eq kind 'recv-match) (pairp (car cl)) (symbolp (car (car cl)))
+                          (equal (string-downcase (str (car (car cl)))) ":after"))))
+       (if (not (xao-code-spine-ok-p cl))
+         (cons nil cl)
+         (xao-improper-push-clauses (cdr cls) kind
+           (xao-improper-push (if after-p cl (cdr cl)) 0 stk)))))))
+
+;; Check one quasiquote template node at depth d >= 1: dotted data is fine, (unquote x) at depth 1 is code again.
+(def xao-improper-qq (x (d i64) rest (macros xao-sym-set))
+  (let ((hd (car x)))
+    (cond
+      ((eq hd 'quasiquote)
+       (if (xao-code-spine-ok-p (cdr x)) (xao-improper-loop (xao-improper-push (cdr x) (fx+ d 1) rest) macros) x))
+      ((or (eq hd 'unquote) (eq hd 'unquote-splicing))
+       (if (xao-code-spine-ok-p (cdr x)) (xao-improper-loop (xao-improper-push (cdr x) (fx- d 1) rest) macros) x))
+      (t (xao-improper-loop (cons (cons (car x) d) (cons (cons (cdr x) d) rest)) macros)))))
+
+;; Iterative worklist of (form . qq-depth) items: depth 0 is code where dotted lists are rejected, depth > 0 is
+;; quasiquote template data (dotted allowed). Data slots are skipped: quote, case keys, match patterns, defmacro rest
+;; params and the arguments of calls headed by a name in `macros`.
+(def xao-improper-loop (stack (macros xao-sym-set))
   (if (null stack)
     nil
-    (let ((x (car stack)) (rest (cdr stack)))
+    (let* ((it (car stack))
+           (x (car it))
+           (d (cdr it))
+           (rest (cdr stack)))
       (cond
-        ((not (pairp x)) (xao-improper-loop rest))
-        ((eq (car x) 'quote) (if (xao-proper-list-p (cdr x)) (xao-improper-loop rest) x))
-        ((and (eq (car x) '%f64) (xao-fl-form-p x)) (xao-improper-loop rest))
-        (t (xao-improper-walk x rest x))))))
+        ((vecp x)
+         (xao-improper-loop (if (fx> d 0) (xao-improper-push-vec x (fx- (len x) 1) d rest) rest) macros))
+        ((not (pairp x)) (xao-improper-loop rest macros))
+        ((xao-fl-form-p x) (xao-improper-loop rest macros))
+        ((fx> d 0) (xao-improper-qq x d rest macros))
+        ((eq (car x) 'quote) (if (xao-code-spine-ok-p (cdr x)) (xao-improper-loop rest macros) x))
+        ((eq (car x) 'quasiquote) (xao-improper-qq x 0 rest macros))
+        ((and (eq (car x) 'defmacro) (xao-code-spine-ok-p x) (pairp (cdr x)) (pairp (cddr x)))
+         (if (xao-macro-params-ok-p (nth 2 x))
+           (xao-improper-loop (xao-improper-push (cdr (cddr x)) 0 rest) macros)
+           (nth 2 x)))
+        ((or (eq (car x) 'case) (eq (car x) 'match) (eq (car x) 'recv-match))
+         (if (not (xao-code-spine-ok-p x))
+           x
+           (let* ((recv (eq (car x) 'recv-match))
+                  (stk1 (if (and (not recv) (pairp (cdr x))) (cons (cons (cadr x) 0) rest) rest))
+                  (pc
+                    (xao-improper-push-clauses
+                      (cond
+                        (recv (cdr x))
+                        ((pairp (cdr x)) (cddr x))
+                        (t nil))
+                      (car x)
+                      stk1)))
+             (if (car pc) (xao-improper-loop (cdr pc) macros) (cdr pc)))))
+        ((and (symbolp (car x)) (has macros (car x)))
+         (if (xao-code-spine-ok-p x) (xao-improper-loop rest macros) x))
+        (t (xao-improper-walk x rest x macros))))))
 
-;; Traverse one list spine looking for a non-nil dotted tail outside quote.
-(def xao-improper-walk (l rest whole)
+;; Traverse one code list spine looking for a non-nil dotted tail outside quote.
+(def xao-improper-walk (l rest whole (macros xao-sym-set))
   (cond
     ((pairp l)
-     (if (and (eq (car l) '%f64) (xao-fl-form-p l))
+     (if (xao-fl-form-p l)
        whole
-       (xao-improper-walk (cdr l) (cons (car l) rest) whole)))
-    ((null l) (xao-improper-loop rest))
+       (xao-improper-walk (cdr l) (cons (cons (car l) 0) rest) whole macros)))
+    ((null l) (xao-improper-loop rest macros))
     (t whole)))
 
-;; Return the first unquoted improper (dotted) code form in a program, or nil if all code lists are proper.
-(def xao-improper-code (forms) (xao-improper-loop (list forms)))
+;; Return the first improper (dotted) code form in a program treating calls to `macros` as data, or nil if none.
+(def xao-improper-code-m ((forms (list any)) (macros xao-sym-set))
+  (xao-improper-loop (xao-improper-push forms 0 nil) macros))
+
+;; Return the first unquoted improper (dotted) code form in a program (no macro knowledge), or nil if none.
+(def xao-improper-code (forms) (xao-improper-code-m forms (map)))
 
 ;; the compiler's error messages start with a capital letter; this tool reports them lower-cased (its historical wording)
 (def xao-lc-first (msg)
@@ -692,7 +779,8 @@
       (cons t (xao-enc-with-hint (at r 1) (fx>= (bytes-find-byte src 0 37) 0)))
       (cons nil (xao-lc-first (at r 1))))))
 
-;; Thread-last (->>) shape validation matching alien-compiler / alien-lean / alien-verify (One Reader parity).
+;; Thread-last (->>) step heads the compiler's xa-mac-thread-bad-head-p rejects (One Reader parity; a bound `t` is a
+;; valid step, only `nil` is refused separately).
 (def xao-thread-bad-head-p ((hn str)) -> bool
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
       (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
@@ -704,102 +792,103 @@
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
       (equal hn "map") (equal hn "->>") (equal hn "quasiquote") (equal hn "unquote")
-      (equal hn "unquote-splicing") (equal hn "defmacro") (equal hn "nil") (equal hn "t")))
+      (equal hn "unquote-splicing") (equal hn "defmacro")))
 
 ;; Validate ->> steps across a list of expressions, returning the first error string or nil.
-(def xao-check-thread-list (xs)
+(def xao-check-thread-list (xs (macros xao-sym-set))
   (if (null xs)
     nil
-    (let ((err (xao-check-thread-expr (car xs))))
-      (if (null err) (xao-check-thread-list (cdr xs)) err))))
+    (let ((err (xao-check-thread-expr (car xs) macros)))
+      (if (null err) (xao-check-thread-list (cdr xs) macros) err))))
 
 ;; Validate ->> steps inside unquoted expressions nested within a quasiquoted vector literal.
-(def xao-check-thread-qq-vec (v (i i64) (n i64) (depth i64))
+(def xao-check-thread-qq-vec (v (i i64) (n i64) (depth i64) (macros xao-sym-set))
   (if (fx>= i n)
     nil
-    (let ((err (xao-check-thread-qq (at v i) depth)))
-      (if (null err) (xao-check-thread-qq-vec v (fx+ i 1) n depth) err))))
+    (let ((err (xao-check-thread-qq (at v i) depth macros)))
+      (if (null err) (xao-check-thread-qq-vec v (fx+ i 1) n depth macros) err))))
 
 ;; Validate ->> steps inside unquoted expressions nested within a quasiquoted list.
-(def xao-check-thread-qq-list (xs (depth i64))
+(def xao-check-thread-qq-list (xs (depth i64) (macros xao-sym-set))
   (if (null xs)
     nil
-    (let ((err (xao-check-thread-qq (car xs) depth)))
-      (if (null err) (xao-check-thread-qq-list (cdr xs) depth) err))))
+    (let ((err (xao-check-thread-qq (car xs) depth macros)))
+      (if (null err) (xao-check-thread-qq-list (cdr xs) depth macros) err))))
 
 ;; Track quasiquote nesting depth and validate ->> forms only when unquoted back to depth 0.
-(def xao-check-thread-qq (e (depth i64))
+(def xao-check-thread-qq (e (depth i64) (macros xao-sym-set))
   (cond
     ((vecp e)
-     (xao-check-thread-qq-vec e 0 (len e) depth))
+     (xao-check-thread-qq-vec e 0 (len e) depth macros))
     ((not (pairp e)) nil)
     ((xao-fl-form-p e) nil)
     ((and (symbolp (car e)) (eq (car e) 'quasiquote))
      (if (xao-proper-list-p (cdr e))
-       (xao-check-thread-qq-list (cdr e) (fx+ depth 1))
+       (xao-check-thread-qq-list (cdr e) (fx+ depth 1) macros)
        nil))
     ((and (symbolp (car e)) (or (eq (car e) 'unquote) (eq (car e) 'unquote-splicing)))
      (if (xao-proper-list-p (cdr e))
        (if (fx<= depth 1)
-         (xao-check-thread-list (cdr e))
-         (xao-check-thread-qq-list (cdr e) (fx- depth 1)))
+         (xao-check-thread-list (cdr e) macros)
+         (xao-check-thread-qq-list (cdr e) (fx- depth 1) macros))
        nil))
     (t
-     (let ((err (xao-check-thread-qq (car e) depth)))
-       (if (null err) (xao-check-thread-qq (cdr e) depth) err)))))
+     (let ((err (xao-check-thread-qq (car e) depth macros)))
+       (if (null err) (xao-check-thread-qq (cdr e) depth macros) err)))))
 
-;; Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes.
-(def xao-check-thread-steps (steps)
+;; Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes. The compiler never
+;; macro-expands a step head, so step arguments are code even when the head names a macro.
+(def xao-check-thread-steps (steps (macros xao-sym-set))
   (if (null steps)
     nil
     (let ((st (car steps)))
       (cond
         ((symbolp st)
-         (if (or (null st) (eq st t) (xao-thread-bad-head-p (string-downcase (str st))))
+         (if (or (null st) (xao-thread-bad-head-p (string-downcase (str st))))
            (cat "Invalid ->> step: " (format-sexp (xao-fl-dec st)))
-           (xao-check-thread-steps (cdr steps))))
+           (xao-check-thread-steps (cdr steps) macros)))
         ((and (pairp st) (not (xao-fl-form-p st)) (xao-proper-list-p st))
          (let ((shd (car st)))
            (if (or (and (pairp shd) (not (xao-fl-form-p shd)))
-                   (and (symbolp shd) (not (null shd)) (not (eq shd t))
+                   (and (symbolp shd) (not (null shd))
                         (not (xao-thread-bad-head-p (string-downcase (str shd))))))
-             (let ((err (xao-check-thread-list st)))
-               (if (null err) (xao-check-thread-steps (cdr steps)) err))
+             (let ((err (xao-check-thread-list st macros)))
+               (if (null err) (xao-check-thread-steps (cdr steps) macros) err))
              (cat "Invalid ->> step: " (format-sexp (xao-fl-dec st))))))
         (t (cat "Invalid ->> step: " (format-sexp (xao-fl-dec st))))))))
 
 ;; Validate ->> steps in the RHS expressions of let/let*/par-let bindings.
-(def xao-check-thread-bnds (bnds)
+(def xao-check-thread-bnds (bnds (macros xao-sym-set))
   (if (null bnds)
     nil
     (let ((b (car bnds)))
       (if (and (pairp b) (xao-proper-list-p b) (fx= (xao-proper-list-len b) 2))
-        (let ((err (xao-check-thread-expr (cadr b))))
-          (if (null err) (xao-check-thread-bnds (cdr bnds)) err))
-        (xao-check-thread-bnds (cdr bnds))))))
+        (let ((err (xao-check-thread-expr (cadr b) macros)))
+          (if (null err) (xao-check-thread-bnds (cdr bnds) macros) err))
+        (xao-check-thread-bnds (cdr bnds) macros)))))
 
 ;; Validate ->> steps across all clauses of a cond form.
-(def xao-check-thread-cond (cls)
+(def xao-check-thread-cond (cls (macros xao-sym-set))
   (if (null cls)
     nil
     (let ((cl (car cls)))
       (if (and (pairp cl) (xao-proper-list-p cl))
-        (let ((err (xao-check-thread-list cl)))
-          (if (null err) (xao-check-thread-cond (cdr cls)) err))
-        (xao-check-thread-cond (cdr cls))))))
+        (let ((err (xao-check-thread-list cl macros)))
+          (if (null err) (xao-check-thread-cond (cdr cls) macros) err))
+        (xao-check-thread-cond (cdr cls) macros)))))
 
 ;; Validate ->> steps across case branch bodies while skipping match key lists.
-(def xao-check-thread-case (cls)
+(def xao-check-thread-case (cls (macros xao-sym-set))
   (if (null cls)
     nil
     (let ((cl (car cls)))
       (if (and (pairp cl) (xao-proper-list-p cl))
-        (let ((err (xao-check-thread-list (cdr cl))))
-          (if (null err) (xao-check-thread-case (cdr cls)) err))
-        (xao-check-thread-case (cdr cls))))))
+        (let ((err (xao-check-thread-list (cdr cl) macros)))
+          (if (null err) (xao-check-thread-case (cdr cls) macros) err))
+        (xao-check-thread-case (cdr cls) macros)))))
 
 ;; Validate ->> steps across match :when guards and clause bodies while skipping patterns.
-(def xao-check-thread-match (cls)
+(def xao-check-thread-match (cls (macros xao-sym-set))
   (if (null cls)
     nil
     (let ((cl (car cls)))
@@ -807,37 +896,38 @@
         (let ((rest (cdr cl)))
           (if (and (symbolp (car rest)) (equal (string-downcase (str (car rest))) ":when")
                    (pairp (cdr rest)) (pairp (cddr rest)))
-            (let ((err (xao-check-thread-expr (cadr rest))))
+            (let ((err (xao-check-thread-expr (cadr rest) macros)))
               (if (null err)
-                (let ((err2 (xao-check-thread-list (cddr rest))))
-                  (if (null err2) (xao-check-thread-match (cdr cls)) err2))
+                (let ((err2 (xao-check-thread-list (cddr rest) macros)))
+                  (if (null err2) (xao-check-thread-match (cdr cls) macros) err2))
                 err))
-            (let ((err (xao-check-thread-list rest)))
-              (if (null err) (xao-check-thread-match (cdr cls)) err))))
-        (xao-check-thread-match (cdr cls))))))
+            (let ((err (xao-check-thread-list rest macros)))
+              (if (null err) (xao-check-thread-match (cdr cls) macros) err))))
+        (xao-check-thread-match (cdr cls) macros)))))
 
 ;; Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies.
-(def xao-check-thread-recv (cls)
+(def xao-check-thread-recv (cls (macros xao-sym-set))
   (if (null cls)
     nil
     (let ((cl (car cls)))
       (cond
         ((not (and (pairp cl) (xao-proper-list-p cl)))
-         (xao-check-thread-recv (cdr cls)))
+         (xao-check-thread-recv (cdr cls) macros))
         ((and (pairp (car cl)) (symbolp (car (car cl)))
               (let ((kw (string-downcase (str (car (car cl))))))
                 (or (equal kw ":after") (equal kw ":timeout"))))
-         (let ((err (if (pairp (cdr (car cl))) (xao-check-thread-expr (cadr (car cl))) nil)))
+         (let ((err (if (pairp (cdr (car cl))) (xao-check-thread-expr (cadr (car cl)) macros) nil)))
            (if (null err)
-             (let ((err2 (xao-check-thread-list (cdr cl))))
-               (if (null err2) (xao-check-thread-recv (cdr cls)) err2))
+             (let ((err2 (xao-check-thread-list (cdr cl) macros)))
+               (if (null err2) (xao-check-thread-recv (cdr cls) macros) err2))
              err)))
         (t
-         (let ((err (xao-check-thread-match (list cl))))
-           (if (null err) (xao-check-thread-recv (cdr cls)) err)))))))
+         (let ((err (xao-check-thread-match (list cl) macros)))
+           (if (null err) (xao-check-thread-recv (cdr cls) macros) err)))))))
 
-;; Validate ->> forms recursively within an expression, respecting quoting and special binding forms.
-(def xao-check-thread-expr (expr)
+;; Validate ->> forms recursively within an expression, respecting quoting and special binding forms; the
+;; arguments of a known macro call are unevaluated syntax handed to the macro, so they are never checked.
+(def xao-check-thread-expr (expr (macros xao-sym-set))
   (cond
     ((not (pairp expr)) nil)
     ((xao-fl-form-p expr) nil)
@@ -845,83 +935,74 @@
     (t
      (let ((hd (car expr))
            (args (cdr expr)))
-       (if (not (symbolp hd))
-         (xao-check-thread-list expr)
-         (let ((hn (string-downcase (str hd))))
-           (cond
-             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) nil)
-             ((equal hn "quasiquote")
-              (if (pairp args) (xao-check-thread-qq (car args) 1) nil))
-             ((equal hn "->>")
-              (if (null args)
-                "Syntax error: ->> requires at least 1 argument"
-                (let ((err (xao-check-thread-expr (car args))))
-                  (if (null err) (xao-check-thread-steps (cdr args)) err))))
-             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
-                   (pairp args) (xao-proper-list-p (car args)))
-              (let ((err (xao-check-thread-bnds (car args))))
-                (if (null err) (xao-check-thread-list (cdr args)) err)))
-             ((and (or (equal hn "mv-let") (equal hn "bind"))
-                   (pairp args) (pairp (cdr args)))
-              (let ((err (xao-check-thread-expr (cadr args))))
-                (if (null err) (xao-check-thread-list (cddr args)) err)))
-             ((and (equal hn "lambda") (pairp args))
-              (xao-check-thread-list (cdr args)))
-             ((equal hn "cond")
-              (xao-check-thread-cond args))
-             ((and (equal hn "case") (pairp args))
-              (let ((err (xao-check-thread-expr (car args))))
-                (if (null err) (xao-check-thread-case (cdr args)) err)))
-             ((and (equal hn "match") (pairp args))
-              (let ((err (xao-check-thread-expr (car args))))
-                (if (null err) (xao-check-thread-match (cdr args)) err)))
-             ((equal hn "recv-match")
-              (xao-check-thread-recv args))
-             (t (xao-check-thread-list args)))))))))
+       (cond
+         ((not (symbolp hd))
+          (xao-check-thread-list expr macros))
+         ((has macros hd) nil)
+         (t
+          (let ((hn (string-downcase (str hd))))
+            (cond
+              ((or (equal hn "quote") (equal hn "__xa_vec_lit")) nil)
+              ((equal hn "quasiquote")
+               (if (pairp args) (xao-check-thread-qq (car args) 1 macros) nil))
+              ((equal hn "->>")
+               (if (null args)
+                 "Syntax error: ->> requires at least 1 argument"
+                 (let ((err (xao-check-thread-expr (car args) macros)))
+                   (if (null err) (xao-check-thread-steps (cdr args) macros) err))))
+              ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                    (pairp args) (xao-proper-list-p (car args)))
+               (let ((err (xao-check-thread-bnds (car args) macros)))
+                 (if (null err) (xao-check-thread-list (cdr args) macros) err)))
+              ((and (or (equal hn "mv-let") (equal hn "bind"))
+                    (pairp args) (pairp (cdr args)))
+               (let ((err (xao-check-thread-expr (cadr args) macros)))
+                 (if (null err) (xao-check-thread-list (cddr args) macros) err)))
+              ((and (equal hn "lambda") (pairp args))
+               (xao-check-thread-list (cdr args) macros))
+              ((equal hn "cond")
+               (xao-check-thread-cond args macros))
+              ((and (equal hn "case") (pairp args))
+               (let ((err (xao-check-thread-expr (car args) macros)))
+                 (if (null err) (xao-check-thread-case (cdr args) macros) err)))
+              ((and (equal hn "match") (pairp args))
+               (let ((err (xao-check-thread-expr (car args) macros)))
+                 (if (null err) (xao-check-thread-match (cdr args) macros) err)))
+              ((equal hn "recv-match")
+               (xao-check-thread-recv args macros))
+              (t (xao-check-thread-list args macros))))))))))
 
 ;; Validate ->> steps inside inline parameter refinement predicates.
-(def xao-check-thread-params (ps)
+(def xao-check-thread-params (ps (macros xao-sym-set))
   (if (null ps)
     nil
     (let ((p (car ps)))
       (if (and (pairp p) (xao-proper-list-p p) (fx= (xao-proper-list-len p) 3))
-        (let ((err (xao-check-thread-expr (nth 2 p))))
-          (if (null err) (xao-check-thread-params (cdr ps)) err))
-        (xao-check-thread-params (cdr ps))))))
+        (let ((err (xao-check-thread-expr (nth 2 p) macros)))
+          (if (null err) (xao-check-thread-params (cdr ps) macros) err))
+        (xao-check-thread-params (cdr ps) macros)))))
 
-;; Validate ->> steps in a defun tail (return refinement, caps, contracts, body) with in-scope type parameters.
-(def xao-check-thread-def-rest-with (rest tpset)
-  (cond
-    ((and (pairp rest) (symbolp (car rest)) (equal (string-downcase (str (car rest))) "->")
-          (pairp (cdr rest)) (pairp (cddr rest)))
-     (let* ((rt (cadr rest))
-            (pred (cdr (xao-split-ret-refinement-with rt tpset)))
-            (err0 (if (not (null pred))
-                    (xao-check-thread-expr pred)
-                    nil)))
-       (if (null err0) (xao-check-thread-def-rest-with (cddr rest) tpset) err0)))
-    ((and (pairp rest) (symbolp (car rest)) (fx> (len (str (car rest))) 0)
-          (fx= (at (str (car rest)) 0) 33) (pairp (cdr rest)))
-     (xao-check-thread-def-rest-with (cdr rest) tpset))
-    ((and (pairp rest) (pairp (car rest)) (symbolp (car (car rest)))
-          (fx> (len (str (car (car rest)))) 0) (fx= (at (str (car (car rest))) 0) 33)
-          (pairp (cdr rest)))
-     (xao-check-thread-def-rest-with (cdr rest) tpset))
-    (t (xao-check-thread-list rest))))
+;; Validate ->> steps in a defun tail: at most one `-> ret` (its refinement predicate checked) and one capability slot
+;; are skipped exactly like xao-split-def-parts, then the whole remaining tail (contracts and body) is code.
+(def xao-check-thread-def-rest-with (rest tpset (macros xao-sym-set))
+  (let* ((has-ret (and (pairp rest) (symbolp (car rest)) (equal (string-downcase (str (car rest))) "->")
+                       (pairp (cdr rest)) (pairp (cddr rest))))
+         (pred (if has-ret (cdr (xao-split-ret-refinement-with (cadr rest) tpset)) nil))
+         (err0 (if (null pred) nil (xao-check-thread-expr pred macros)))
+         (rem0 (if has-ret (cddr rest) rest))
+         (rem1 (if (and (pairp rem0) (pairp (cdr rem0)) (xao-cap-slot-p (car rem0))) (cdr rem0) rem0)))
+    (if (null err0) (xao-check-thread-list rem1 macros) err0)))
 
-;; Validate ->> steps in a defun tail without enclosing function type parameters.
-(def xao-check-thread-def-rest (rest)
-  (xao-check-thread-def-rest-with rest nil))
-
-;; Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations.
-(def xao-check-thread-top (forms)
+;; Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations
+;; and the unevaluated arguments of calls to the known macros in `macros`.
+(def xao-check-thread-top (forms (macros xao-sym-set))
   (if (null forms)
     nil
     (let* ((f (car forms))
            (err
              (cond
                ((or (not (pairp f)) (not (xao-proper-list-p f)) (not (symbolp (car f))))
-                (xao-check-thread-expr f))
+                (xao-check-thread-expr f macros))
                (t
                 (let ((hn (string-downcase (str (car f)))))
                   (cond
@@ -929,38 +1010,94 @@
                          (equal hn "type") (equal hn "import") (equal hn "export"))
                      nil)
                     ((and (equal hn "module") (pairp (cdr f)))
-                     (xao-check-thread-top (cddr f)))
+                     (xao-check-thread-top (cddr f) macros))
                     ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                           (fx>= (xao-proper-list-len f) 4)
                           (xao-fn-hdr-valid-p (cadr f))
                           (xao-proper-list-p (nth 2 f)))
                      (let* ((tpset (xao-tparams-set (xao-fn-hdr-tparams (cadr f)) (map)))
-                            (pe (xao-check-thread-params (nth 2 f))))
-                       (if (null pe) (xao-check-thread-def-rest-with (cdr (cddr f)) tpset) pe)))
+                            (pe (xao-check-thread-params (nth 2 f) macros)))
+                       (if (null pe) (xao-check-thread-def-rest-with (cdr (cddr f)) tpset macros) pe)))
                     ((and (equal hn "defmacro") (fx>= (xao-proper-list-len f) 4))
-                     (xao-check-thread-list (cdr (cddr f))))
+                     (xao-check-thread-list (cdr (cddr f)) macros))
                     ((and (or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
                           (fx>= (xao-proper-list-len f) 5))
-                     (xao-check-thread-list (cdr (cddr f))))
+                     (xao-check-thread-list (cdr (cddr f)) macros))
                     ((and (equal hn "defvar") (fx= (xao-proper-list-len f) 3))
-                     (xao-check-thread-expr (nth 2 f)))
-                    (t (xao-check-thread-expr f))))))))
-      (if (null err) (xao-check-thread-top (cdr forms)) err))))
+                     (xao-check-thread-expr (nth 2 f) macros))
+                    (t (xao-check-thread-expr f macros))))))))
+      (if (null err) (xao-check-thread-top (cdr forms) macros) err))))
 
-;; Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors.
-(def xao-parse-program ((src str)) -> (pair bool any)
+;; Clean error message for the first improper (dotted) code form found by xao-improper-code-m.
+(def xao-improper-msg (bad) -> str
+  (if (and (pairp bad) (eq (car bad) 'quote))
+    "malformed quote: improper argument list"
+    (cat "improper (dotted) list outside quote: " (format-sexp (xao-fl-dec bad)))))
+
+;; Every non-reserved symbol of the program as a macro set: when unseen macros are possible, any such head may be one.
+(def xao-possible-macros ((forms (list any))) -> xao-sym-set
+  (xao-possible-macros-loop (map-keys (xao-mg-add-atoms (list forms) (map))) (map)))
+
+;; Reader core: builtin parse plus a first, lenient dotted-code check (any non-reserved head may be a macro, so only
+;; special-form structure is checked), enough for import resolution to walk the forms safely.
+(def xao-parse-program-raw ((src str)) -> (pair bool any)
   (let ((r (xao-parse-lisp src)))
     (if (null (car r))
       r
-      (let ((bad (xao-improper-code (cdr r))))
-        (cond
-          ((null bad)
-           (if (or (xao-str-contains-p src ">>") (xao-str-contains-p src "|"))
-             (let ((terr (xao-check-thread-top (cdr r))))
-               (if (null terr) r (cons nil terr)))
-             r))
-          ((and (pairp bad) (eq (car bad) 'quote)) (cons nil "malformed quote: improper argument list"))
-          (t (cons nil (cat "improper (dotted) list outside quote: " (format-sexp (xao-fl-dec bad))))))))))
+      (let ((bad (xao-improper-code-m (cdr r) (xao-possible-macros (cdr r)))))
+        (if (null bad) r (cons nil (xao-improper-msg bad)))))))
+
+;; Names the compiler refuses as defmacro names (xa-umac-reserved-p), so a call headed by one is never a macro call.
+(def xao-macro-reserved-p (s) -> bool
+  (let* ((hn (string-downcase (str s)))
+         (n (len hn)))
+    (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote")
+        (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
+        (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
+        (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
+        (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
+        (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+        (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+        (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
+        (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
+        (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
+        (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
+        (equal hn "return-val") (equal hn "values") (equal hn "future") (equal hn "map")
+        (equal hn "->>")
+        (and (fx>= n 5) (equal (sub hn 0 5) "__xa_"))
+        (and (fx>= n 6) (equal (sub hn 0 6) "__xam_"))
+        (and (fx>= n 7) (equal (sub hn 0 7) "xa-std-")))))
+
+;; Keep the symbols that could still name a macro (drop compiler-reserved names) as a macro set.
+(def xao-possible-macros-loop ((ks (list any)) (acc xao-sym-set)) -> xao-sym-set
+  (cond
+    ((null ks) acc)
+    ((xao-macro-reserved-p (car ks)) (xao-possible-macros-loop (cdr ks) acc))
+    (t (xao-possible-macros-loop (cdr ks) (put acc (car ks) t)))))
+
+;; Post-resolution source checks (dotted code, then ->> shapes) outside macro-call arguments; returns an error or nil.
+;; When the guard keeps the program verbatim (unresolved import, external or local strict mode) any non-reserved head
+;; may be an unseen macro, so only special-form structure is checked.
+(def xao-check-res ((forms (list any)) (src str) (res vec)) -> any
+  (let* ((sc (xao-mg-scan-toplevel forms nil (at res 0)))
+         (fc (or (at res 1) (at res 4) (car sc)))
+         (macros (if fc (xao-possible-macros forms) (cdr sc)))
+         (bad (if fc nil (xao-improper-code-m forms macros))))
+    (cond
+      ((not (null bad)) (xao-improper-msg bad))
+      ((not (or (xao-str-contains-p src ">>") (xao-str-contains-p src "|"))) nil)
+      (t (xao-check-thread-top forms macros)))))
+
+;; Program reader: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors. File-system
+;; free: in-file macros are known and any import counts as unresolved (the CLI uses xao-parse-program-file).
+(def xao-parse-program ((src str)) -> (pair bool any)
+  (let ((r (xao-parse-program-raw src)))
+    (if (null (car r))
+      r
+      (let* ((forms (cdr r))
+             (res (vec (xao-mg-collect forms nil nil (map)) (not (null (xao-mg-imports forms nil))) nil nil nil))
+             (err (xao-check-res forms src res)))
+        (if (null err) r (cons nil err))))))
 
 ;;; ============================================================================
 ;;; Section 3: Pure (Non-Effectful) Expression Classifier (xao-pure-expr-p)
@@ -1428,6 +1565,33 @@
 (def xao-user-struct-ret-p (ret-ty)
   (xao-user-struct-ret-p-with ret-ty nil))
 
+;; True when a def header prefix carries an (ensures ...) contract.
+(def xao-prefix-has-ensures-p (prefix) -> bool
+  (cond
+    ((not (pairp prefix)) nil)
+    ((and (pairp (car prefix)) (symbolp (car (car prefix))) (equal (string-downcase (str (car (car prefix)))) "ensures")) t)
+    (t (xao-prefix-has-ensures-p (cdr prefix)))))
+
+;; Declared return class enabling the root exception: a plain i64/int/fixnum, str/string, f64/float or sym/symbol
+;; return type on a non-generic def with a single body form and no ensures clause; nil otherwise.
+(def xao-def-root-class (fhdr prefix body)
+  (let ((rt (xao-prefix-ret-type prefix)))
+    (if (or (null rt) (not (symbolp rt)) (pairp fhdr) (not (xao-list-len-eq body 1)) (xao-prefix-has-ensures-p prefix))
+      nil
+      (let ((s (string-downcase (str rt))))
+        (cond
+          ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 'i64)
+          ((or (equal s "str") (equal s "string")) 'str)
+          ((or (equal s "f64") (equal s "float")) 'f64)
+          ((or (equal s "sym") (equal s "symbol")) 'sym)
+          (t nil))))))
+
+;; Optimize a single-form def body as the return-position root with declared class root-k; same result shape as
+;; xao-opt-expr-list.
+(def xao-opt-root-body (e laws max-iters node-cap impure-fns shadow int-vars has-setq root-k)
+  (bind (oe _steps ok chg pcert) (xao-optimize-expr-rec-k e laws max-iters node-cap impure-fns shadow int-vars has-setq root-k)
+    (values (list oe) ok chg (list pcert))))
+
 ;; Extract the declared return type after '->' from a parsed def/defun header prefix.
 (def xao-prefix-ret-type (prefix)
   (if (and (pairp prefix)
@@ -1487,7 +1651,13 @@
   (or (xao-valid-cap-sym-p c0)
       (and (pairp c0) (xao-valid-cap-list-p c0))))
 
-;; Split optional return type, capability spec, and contract clauses from a defun's executable body.
+;; Capability slot exactly as the compiler's xa-defun-split-cap reads it: any `!` symbol or a list headed by one
+;; (invalid names are its error to report, never body expressions to optimize).
+(def xao-cap-slot-p (c0) -> bool
+  (or (xao-sym-bang-p c0) (and (pairp c0) (xao-sym-bang-p (car c0)))))
+
+;; Split optional return type, capability spec, and contract clauses from a defun's executable body, mirroring the
+;; compiler's xa-split-defun-sig + xa-split-defun-contracts.
 (def xao-split-def-parts (rest)
   (let* ((has-ret (and (pairp rest)
                        (symbolp (car rest))
@@ -1497,10 +1667,33 @@
          (pre0 (if has-ret (list (cadr rest) (car rest)) nil))
          (rem0 (if has-ret (cddr rest) rest))
          (has-cap (and (pairp rem0) (pairp (cdr rem0))
-                       (xao-valid-cap-spec-p (car rem0))))
+                       (xao-cap-slot-p (car rem0))))
          (pre1 (if has-cap (cons (car rem0) pre0) pre0))
          (rem1 (if has-cap (cdr rem0) rem0)))
     (xao-split-contracts-loop rem1 pre1)))
+
+;; Def-tail item some compiler pass may read as header syntax: `->`, a capability slot, or a contract form. The module
+;; rewriter (xa-mod-rw-contracts-body) peels a leading contract even when no body form follows it.
+(def xao-hdr-like-p (x) -> bool
+  (or (and (symbolp x) (equal (str x) "->"))
+      (xao-cap-slot-p x)
+      (and (pairp x) (symbolp (car x))
+           (let ((hn (string-downcase (str (car x)))))
+             (or (equal hn "requires") (equal hn "ensures") (equal hn "decreases"))))))
+
+;; Keep a rewritten def tail parsing as before: a first body form newly turned into header-like syntax gets the original
+;; first form back, and if the compiler's header split still differs the whole original body is kept.
+(def xao-def-body-keep-header (prefix body obody)
+  (let* ((n0 (xao-proper-list-len prefix))
+         (ob1 (if (and (pairp obody) (xao-hdr-like-p (car obody)) (not (xao-hdr-like-p (car body))))
+                (cons (car body) (cdr obody))
+                obody)))
+    (bind (p1 _b1) (xao-split-def-parts (xao-append-fast prefix ob1))
+      (if (fx= (xao-proper-list-len p1) n0)
+        ob1
+        (let ((ob2 (cons (car body) (cdr obody))))
+          (bind (p2 _b2) (xao-split-def-parts (xao-append-fast prefix ob2))
+            (if (fx= (xao-proper-list-len p2) n0) ob2 body)))))))
 
 ;; Push let/par-let binding RHS expressions with their enclosing shadow map onto the purity worklist.
 (def xao-push-bind-vals-sh (binds sh stk)
@@ -2158,13 +2351,16 @@
       (xao-parse-law-forms-loop forms (xao-builtin-law-names-map) nil))))
 
 ;; Read, parse, and sanity-check a custom --laws file.
-(def xao-load-laws-file ((path str)) -> (pair bool any) !fs-ro
+(def xao-load-laws-file ((path str)) -> (pair bool any) (!fs-ro !try)
   (if (not (xao-regular-file-p path))
     (cons nil (cat "laws file not found: " path))
-    (let ((pres (xao-parse-lisp (read-file path))))
-      (if (null (car pres))
-        (cons nil (cat "failed to parse laws file " path ": " (cdr pres)))
-        (xao-parse-law-forms (cdr pres))))))
+    (let ((rd (xa-try (lambda () (read-file path)))))
+      (if (not (eq (at rd 0) 'ok))
+        (cons nil (cat "cannot read file: " path))
+        (let ((pres (xao-parse-lisp (at rd 1))))
+          (if (null (car pres))
+            (cons nil (cat "failed to parse laws file " path ": " (cdr pres)))
+            (xao-parse-law-forms (cdr pres))))))))
 
 ;; Return the sound built-in rewrite suite (identity-safe arithmetic, fixnum strength reduction, algebraic, boolean, list laws).
 (def xao-builtin-laws ()
@@ -2245,12 +2441,10 @@
 ;;; Section 5: Independent Zero-Trust Equational Proof Verifier
 ;;; ============================================================================
 
-;; Return true if an operator supports exact/fixnum constant folding in the e-graph and proof verifier.
+;; Return true if an operator supports constant folding in the e-graph and proof verifier: fixnum ops only, since the
+;; compiler types generic + - * results as `any` and a folded i64 literal could expose a static type error.
 (def xao-const-fold-op-p (op)
   (case op
-    (+ t)
-    (- t)
-    (* t)
     (fx+ t)
     (fx- t)
     (fx* t)
@@ -2260,17 +2454,26 @@
 (def xao-fold-fixnum-result (r)
   (if (xao-fixnum-fits r) (cons t r) (cons nil nil)))
 
-;; Evaluate a binary constant fold when both operands are integers and the result fits in a tagged fixnum.
+;; Evaluate a binary fixnum-op constant fold when both operands are integers and the result fits in a tagged fixnum
+;; (generic + - * never fold: see xao-const-fold-op-p).
 (def xao-eval-const-fold (op a b)
+  (if (not (and (xao-int-lit-p a) (xao-int-lit-p b)))
+    (cons nil nil)
+    (case op
+      (fx+ (xao-fold-fx-bin + a b))
+      (fx- (xao-fold-fx-bin - a b))
+      (fx* (xao-fold-fx-bin * a b))
+      (else (cons nil nil)))))
+
+;; Generic + - * fold for the root exception and proof emission only (the compiler types generic arithmetic as `any`,
+;; so a folded fixnum literal is safe only where the declared return type is i64).
+(def xao-eval-generic-fold (op a b)
   (if (not (and (xao-int-lit-p a) (xao-int-lit-p b)))
     (cons nil nil)
     (case op
       (+ (xao-fold-fixnum-result (+ a b)))
       (- (xao-fold-fixnum-result (- a b)))
       (* (xao-fold-fixnum-result (* a b)))
-      (fx+ (xao-fold-fx-bin + a b))
-      (fx- (xao-fold-fx-bin - a b))
-      (fx* (xao-fold-fx-bin * a b))
       (else (cons nil nil)))))
 
 ;; Match a list of compiled patterns pointwise against a list of S-expression arguments.
@@ -2637,8 +2840,81 @@
          (xao-check-env-reqs (cdr reqs) env shadow int-vars))
         (t nil)))))
 
+;; Built-in laws whose result is statically narrower than the redex: the compiler types and/or forms, car/cdr of a
+;; cons, (append nil x) and generic + - * results as `any`, while the result is a typed variable or literal, so the
+;; rewrite could expose a static type error in typed or dead code.
+(def xao-type-narrowing-law-p (rname) -> bool
+  (or (eq rname 'and-true) (eq rname 'and-false) (eq rname 'or-false) (eq rname 'or-true)
+      (eq rname 'append-nil-l) (eq rname 'car-cons) (eq rname 'cdr-cons)
+      (eq rname 'add-zero-r) (eq rname 'add-zero-l) (eq rname 'sub-zero-r) (eq rname 'sub-self)
+      (eq rname 'mul-one-r) (eq rname 'mul-one-l) (eq rname 'mul-zero-r) (eq rname 'mul-zero-l)
+      (eq rname 'add-sub-cancel) (eq rname 'sub-add-cancel)))
+
+;; Static class the compiler certainly gives an if branch: fixnum literals, fixnum-kind variables (i64/int/fixnum
+;; parameters, fixnum lets) and fixnum/length ops are i64, other literals have their own class; nil means unknown.
+(def xao-branch-class (e shadow (int-vars xao-sym-any-map))
+  (cond
+    ((xao-int-lit-p e) (if (xao-fixnum-fits e) 'i64 'bigint))
+    ((symbolp e) (if (eq (get-or int-vars e nil) 'fix) 'i64 nil))
+    ((numberp e) 'f64)
+    ((stringp e) 'str)
+    ((xao-fl-form-p e) 'f64)
+    ((not (and (pairp e) (symbolp (car e)) (xao-proper-list-p e))) nil)
+    ((eq (car e) 'quote)
+     (if (and (xao-list-len-eq e 2) (symbolp (cadr e)) (not (null (cadr e)))) 'sym nil))
+    ((has shadow (car e)) nil)
+    ((xao-fix-op-p (car e))
+     (if (or (xao-list-len-eq e 3) (and (eq (car e) 'fx-) (xao-list-len-eq e 2))) 'i64 nil))
+    ((xao-int-ret1-op-p (car e)) (if (xao-list-len-eq e 2) 'i64 nil))
+    (t nil)))
+
+;; An if-true/if-false rewrite keeps the static type only when both branches are equal or share a certain class
+;; (the compiler types (if t a b) as the join of both branches, `any` when they differ).
+(def xao-if-branches-same-class-p (a b shadow (int-vars xao-sym-any-map)) -> bool
+  (or (equal a b)
+      (let ((ca (xao-branch-class a shadow int-vars)))
+        (and (not (null ca)) (eq ca (xao-branch-class b shadow int-vars))))))
+
+;; Literal, quoted symbol or fixnum variable: statically valid and bound, so dropping it never hides an unbound name
+;; or a bad call that made the original fail to compile.
+(def xao-trivial-term-p (e shadow (int-vars xao-sym-any-map)) -> bool
+  (and (not (null (xao-branch-class e shadow int-vars)))
+       (or (not (pairp e)) (xao-fl-form-p e) (eq (car e) 'quote))))
+
+;; if-true/if-false: the kept and dropped branches must share a certain class (the compiler joins them) and the dropped
+;; branch must be trivial, or both branches equal.
+(def xao-if-drop-ok-p (kept dropped shadow (int-vars xao-sym-any-map)) -> bool
+  (or (equal kept dropped)
+      (and (xao-trivial-term-p dropped shadow int-vars)
+           (xao-if-branches-same-class-p kept dropped shadow int-vars))))
+
+;; Root exception: at the root of a def body declaring a plain return type of class k, a narrowing rewrite whose result
+;; certainly has class k passes the return check, and callers only see the declaration; car/cdr-cons drop trivially.
+(def xao-root-narrow-ok-p (rname env res shadow (int-vars xao-sym-any-map) k) -> bool
+  (and (not (null k))
+       (eq (xao-branch-class res shadow int-vars) k)
+       (cond
+         ((eq rname 'car-cons) (and (has env 'b) (xao-trivial-term-p (get env 'b) shadow int-vars)))
+         ((eq rname 'cdr-cons) (and (has env 'a) (xao-trivial-term-p (get env 'a) shadow int-vars)))
+         (t t))))
+
+;; Static-type guard for one law instance (env maps law variables to expressions, res is the rewritten result). k is
+;; nil (no exception), the declared return class at a def body root, or 'untyped (proof emission of verified steps).
+(def xao-law-type-ok-k-p (rname env res shadow (int-vars xao-sym-any-map) k) -> bool
+  (cond
+    ((eq k 'untyped) t)
+    ((xao-type-narrowing-law-p rname) (xao-root-narrow-ok-p rname env res shadow int-vars k))
+    ((eq rname 'if-true) (and (has env 'a) (has env 'b) (xao-if-drop-ok-p (get env 'a) (get env 'b) shadow int-vars)))
+    ((eq rname 'if-false) (and (has env 'a) (has env 'b) (xao-if-drop-ok-p (get env 'b) (get env 'a) shadow int-vars)))
+    (t t)))
+
 ;; Independently verify a single root-level rewrite step (const-fold or forward/backward law) with full guards.
 (def xao-verify-root-step (sub-from sub-to rule-name dir law-map impure-fns shadow int-vars)
+  (xao-verify-root-step-k sub-from sub-to rule-name dir law-map impure-fns shadow int-vars nil))
+
+;; Root step verifier under type mode k (see xao-law-type-ok-k-p); generic + - * folds verify only when k is 'i64
+;; (a fixnum result at a declared-i64 def body root) or 'untyped.
+(def xao-verify-root-step-k (sub-from sub-to rule-name dir law-map impure-fns shadow int-vars k)
   (cond
     ((eq rule-name 'const-fold)
      (if (and (eq dir 'fwd)
@@ -2646,7 +2922,10 @@
            (xao-list-len-eq sub-from 3)
            (symbolp (car sub-from))
            (not (has shadow (car sub-from))))
-       (let ((ev (xao-eval-const-fold (nth 0 sub-from) (nth 1 sub-from) (nth 2 sub-from))))
+       (let* ((ev0 (xao-eval-const-fold (nth 0 sub-from) (nth 1 sub-from) (nth 2 sub-from)))
+              (ev (if (or (car ev0) (not (or (eq k 'i64) (eq k 'untyped))))
+                    ev0
+                    (xao-eval-generic-fold (nth 0 sub-from) (nth 1 sub-from) (nth 2 sub-from)))))
          (and (car ev) (numberp sub-to) (equal (cdr ev) sub-to)))
        nil))
     ((not (has law-map rule-name)) nil)
@@ -2662,7 +2941,8 @@
               nil
               (let ((env (cdr m)))
                 (if (not (and (xao-check-env-pure (xao-law-fwd-pure law) env impure-fns shadow)
-                              (xao-check-env-reqs (xao-law-fwd-reqs law) env shadow int-vars)))
+                              (xao-check-env-reqs (xao-law-fwd-reqs law) env shadow int-vars)
+                              (xao-law-type-ok-k-p rule-name env sub-to shadow int-vars k)))
                   nil
                   (let ((inst (xao-subst-sexp (xao-law-rhs law) env)))
                     (and (car inst) (equal (cdr inst) sub-to))))))))
@@ -2672,7 +2952,8 @@
               nil
               (let ((env (cdr m)))
                 (if (not (and (xao-check-env-pure (xao-law-bwd-pure law) env impure-fns shadow)
-                              (xao-check-env-reqs (xao-law-bwd-reqs law) env shadow int-vars)))
+                              (xao-check-env-reqs (xao-law-bwd-reqs law) env shadow int-vars)
+                              (xao-law-type-ok-k-p rule-name env sub-to shadow int-vars k)))
                   nil
                   (let ((inst (xao-subst-sexp (xao-law-lhs law) env)))
                     (and (car inst) (equal (cdr inst) sub-to))))))))
@@ -3084,6 +3365,11 @@
 
 ;; Replay and verify a sequential chain of proof steps from source expression to target expression.
 (def xao-verify-chain-loop (cur target steps law-map impure-fns shadow int-vars)
+  (xao-verify-chain-loop-k cur target steps law-map impure-fns shadow int-vars nil))
+
+;; Chain verifier for a def body root of declared class k: a step is accepted by the ordinary verifier, or (k set) as a
+;; narrowing step on the whole expression under the root exception; nothing below the root may narrow.
+(def xao-verify-chain-loop-k (cur target steps law-map impure-fns shadow int-vars k)
   (if (null steps)
     (equal cur target)
     (let* ((st (car steps))
@@ -3093,10 +3379,12 @@
            (sdir (nth 3 st)))
       (cond
         ((not (equal cur sfrom)) nil)
-        ((not (xao-verify-one-step-ctx sfrom sto srule sdir law-map impure-fns shadow int-vars))
+        ((not (or (xao-verify-one-step-ctx sfrom sto srule sdir law-map impure-fns shadow int-vars)
+                  (and (not (null k))
+                       (xao-verify-root-step-k sfrom sto srule sdir law-map impure-fns shadow int-vars k))))
          nil)
         (t
-         (xao-verify-chain-loop sto target (cdr steps) law-map impure-fns shadow int-vars))))))
+         (xao-verify-chain-loop-k sto target (cdr steps) law-map impure-fns shadow int-vars k))))))
 
 ;; Independently verify an entire e-graph proof certificate under a lexical shadow and type context.
 (def xao-verify-rewrite-ctx (orig-expr opt-expr proof-steps laws impure-fns shadow int-vars)
@@ -3642,9 +3930,10 @@
     (let ((key (car ks)))
       (xao-reverse-map-lists (cdr ks) src (put dst key (reverse (get-or src key nil)))))))
 
-;; Seed the relevant-operator map with constant-foldable arithmetic ops (`+`, `-`, `*`, `fx+`, `fx-`, `fx*`) so pure arithmetic expressions always enter the e-graph.
+;; Seed the relevant-operator map with the constant-foldable fixnum ops (`fx+`, `fx-`, `fx*`) so pure fixnum
+;; arithmetic always enters the e-graph.
 (def xao-add-cf-ops ((m xao-sym-set)) -> xao-sym-set
-  (put (put (put (put (put (put m '+ t) '- t) '* t) 'fx+ t) 'fx- t) 'fx* t))
+  (put (put (put m 'fx+ t) 'fx- t) 'fx* t))
 
 ;; Compile parsed laws into forward and (for non-swap bidirectional laws) backward directed rules indexed by head operator and law name.
 (def xao-build-law-index-loop ((laws (list vec)) (ridx i64) (op-rules xao-op-rules-map) (lit-rules (list vec)) (rel-ops xao-sym-set) (law-map xao-uniq-law-map)) -> vec
@@ -3809,6 +4098,24 @@
              (xao-check-cenv-reqs (cdr reqs) cenv rawtbl shadow int-vars))
             (t nil)))))))
 
+;; Concrete expression of every bound law variable of a concretized e-match.
+(def xao-cenv-exprs (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) acc)
+  (if (null ks)
+    acc
+    (let ((nd (get rawtbl (get cenv (car ks)))))
+      (xao-cenv-exprs (cdr ks) cenv rawtbl (if (null nd) acc (put acc (car ks) (xao-nd-expr nd)))))))
+
+;; E-graph form of xao-law-type-ok-k-p on the match's concrete expressions; k is the declared return class when the
+;; matched class is the root e-class of a def body root, else nil.
+(def xao-match-type-ok-p (rname repl (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) k) -> bool
+  (cond
+    ((and (xao-type-narrowing-law-p rname) (null k)) nil)
+    ((or (xao-type-narrowing-law-p rname) (eq rname 'if-true) (eq rname 'if-false))
+     (let* ((xenv (xao-cenv-exprs (map-keys cenv) cenv rawtbl (map)))
+            (res (xao-subst-sexp repl xenv)))
+       (and (car res) (xao-law-type-ok-k-p rname xenv (cdr res) shadow int-vars k))))
+    (t t)))
+
 ;; Recursively intern substituted argument patterns into the e-graph.
 (def xao-intern-subst-list ((pats (list any)) (cenv xao-sym-int-map) (eg vec) impure-fns (shadow xao-shadow-set) (acc xao-int-list)) -> (values xao-int-list vec)
   (if (null pats)
@@ -3836,8 +4143,9 @@
          (xao-eg-classes eg) (xao-eg-pedges eg)
          (put (xao-eg-reduced eg) target t) (xao-eg-opnids eg))))
 
-;; Guard-check, concretize, intern, and union one e-match under the node cap, recording its rule proof edge.
-(def xao-apply-one-match (m node-cap eg impure-fns shadow int-vars)
+;; Guard-check, concretize, intern, and union one e-match under the node cap, recording its rule proof edge (rctx is
+;; (root-nid . k) for a def body root with declared return class k, else nil).
+(def xao-apply-one-match (m node-cap eg impure-fns shadow int-vars rctx)
   (let ((hardcap (fx* node-cap 4)))
     (if (or (fx<= node-cap 0) (fx>= (xao-eg-next eg) hardcap))
       (values nil eg)
@@ -3859,7 +4167,9 @@
           (t
            (let ((cenv (xao-concretize-env-loop (map-keys env) env eg (map))))
              (if (not (and (xao-check-cenv-pure pvars cenv (xao-eg-raw eg) shadow impure-fns)
-                           (xao-check-cenv-reqs reqs cenv (xao-eg-raw eg) shadow int-vars)))
+                           (xao-check-cenv-reqs reqs cenv (xao-eg-raw eg) shadow int-vars)
+                           (xao-match-type-ok-p rname repl cenv (xao-eg-raw eg) shadow int-vars
+                             (if (and (not (null rctx)) (fx= cid (xao-find (car rctx) (xao-eg-uf eg)))) (cdr rctx) nil))))
                (values nil eg)
                (bind (nidl eg1) (xao-intern-subst pat cenv eg impure-fns shadow)
                  (bind (nidr eg2) (xao-intern-subst repl cenv eg1 impure-fns shadow)
@@ -3872,11 +4182,11 @@
                          (values t (xao-union nidl nidr edge eg3)))))))))))))))
 
 ;; Apply a batch of tiered e-matches to the e-graph and report whether any union occurred.
-(def xao-apply-matches-loop (matches node-cap eg impure-fns shadow int-vars chg)
+(def xao-apply-matches-loop (matches node-cap eg impure-fns shadow int-vars rctx chg)
   (if (null matches)
     (values chg eg)
-    (bind (schg eg1) (xao-apply-one-match (car matches) node-cap eg impure-fns shadow int-vars)
-      (xao-apply-matches-loop (cdr matches) node-cap eg1 impure-fns shadow int-vars (or chg schg)))))
+    (bind (schg eg1) (xao-apply-one-match (car matches) node-cap eg impure-fns shadow int-vars rctx)
+      (xao-apply-matches-loop (cdr matches) node-cap eg1 impure-fns shadow int-vars rctx (or chg schg)))))
 
 ;; Safe constant folding pass inside e-graph saturation
 ;; Find an exact integer literal leaf node inside an e-class for constant folding.
@@ -3891,6 +4201,10 @@
 
 ;; Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
 (def xao-try-fold-nid ((op sym) (nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
+  (xao-try-fold-nid-g op nid node-cap eg impure-fns shadow nil))
+
+;; Constant-fold one e-node; gen selects the generic + - * evaluator (root exception only) over the fixnum one.
+(def xao-try-fold-nid-g ((op sym) (nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set) gen) -> (values bool vec)
   (if (or (fx<= node-cap 0)
           (has shadow op)
           (fx>= (xao-eg-next eg) (fx* node-cap 4)))
@@ -3910,7 +4224,7 @@
             (values nil eg)
             (let* ((v1 (xao-nd-expr (get rawtbl n1)))
                    (v2 (xao-nd-expr (get rawtbl n2)))
-                   (ev (xao-eval-const-fold op v1 v2)))
+                   (ev (if gen (xao-eval-generic-fold op v1 v2) (xao-eval-const-fold op v1 v2))))
               (if (null (car ev))
                 (values nil eg)
                 (let* ((res (cdr ev))
@@ -3950,9 +4264,32 @@
         (bind (schg eg1) (xao-fold-op-nids op nids node-cap eg impure-fns shadow nil)
           (xao-const-fold-ops-loop (cdr ops) node-cap eg1 impure-fns shadow (or chg schg)))))))
 
-;; Execute one saturation constant-folding pass over +, -, *, fx+, fx-, and fx*.
+;; Execute one saturation constant-folding pass over the fixnum ops fx+, fx- and fx* (see xao-const-fold-op-p).
 (def xao-const-fold-pass ((node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
-  (xao-const-fold-ops-loop '(+ - * fx+ fx- fx*) node-cap eg impure-fns shadow nil))
+  (xao-const-fold-ops-loop '(fx+ fx- fx*) node-cap eg impure-fns shadow nil))
+
+;; Generic + - * folding restricted to the root e-class of a def body root whose declared return class is i64.
+(def xao-root-fold-pass (rctx (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
+  (if (or (null rctx) (not (eq (cdr rctx) 'i64)))
+    (values nil eg)
+    (xao-root-fold-ops '(+ - *) (car rctx) node-cap eg impure-fns shadow nil)))
+
+;; Fold the root-class nodes of each unshadowed generic op in turn.
+(def xao-root-fold-ops (ops (root-nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set) (chg bool)) -> (values bool vec)
+  (if (null ops)
+    (values chg eg)
+    (let ((nids (if (has shadow (car ops)) nil (get-or (xao-eg-opnids eg) (car ops) nil))))
+      (bind (schg eg1) (xao-root-fold-nids (car ops) nids root-nid node-cap eg impure-fns shadow nil)
+        (xao-root-fold-ops (cdr ops) root-nid node-cap eg1 impure-fns shadow (or chg schg))))))
+
+;; Fold only those nodes of one generic op that sit in the root e-class.
+(def xao-root-fold-nids ((op sym) (nids xao-int-list) (root-nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set) (chg bool)) -> (values bool vec)
+  (cond
+    ((null nids) (values chg eg))
+    ((fx= (xao-find (car nids) (xao-eg-uf eg)) (xao-find root-nid (xao-eg-uf eg)))
+     (bind (schg eg1) (xao-try-fold-nid-g op (car nids) node-cap eg impure-fns shadow t)
+       (xao-root-fold-nids op (cdr nids) root-nid node-cap eg1 impure-fns shadow (or chg schg))))
+    (t (xao-root-fold-nids op (cdr nids) root-nid node-cap eg impure-fns shadow chg))))
 
 ;; Check if an e-class already contains an unreduced leaf node (minimum possible cost).
 (def xao-root-const-opt-loop ((nids xao-int-list) (rawtbl xao-raw-table) (red xao-int-set)) -> bool
@@ -3970,20 +4307,22 @@
          (nids (get-or (xao-eg-classes eg) rcid nil)))
     (xao-root-const-opt-loop nids (xao-eg-raw eg) (xao-eg-reduced eg))))
 
-;; Drive equality saturation (e-match, constant fold, apply, rebuild) until fixed point, leaf optimality, or cap.
-(def xao-sat-loop (eg root-nid law-idx iter max-iters node-cap impure-fns shadow int-vars)
+;; Drive equality saturation (e-match, constant fold, apply, rebuild) until fixed point, leaf optimality, or cap; rctx
+;; is (root-nid . k) for a def body root with declared return class k (root exception), else nil.
+(def xao-sat-loop (eg root-nid law-idx iter max-iters node-cap impure-fns shadow int-vars rctx)
   (cond
     ((or (fx<= max-iters 0) (fx<= node-cap 0) (fx>= iter max-iters))
      (values iter eg))
     ((xao-root-optimal-p root-nid eg) (values iter eg))
     (t
      (let ((matches (xao-collect-matches-indexed law-idx eg shadow)))
-       (bind (fchg eg1) (xao-const-fold-pass node-cap eg impure-fns shadow)
-         (bind (mchg eg2) (xao-apply-matches-loop matches node-cap eg1 impure-fns shadow int-vars nil)
-           (if (not (or fchg mchg))
-             (values iter eg2)
-             (let ((eg3 (xao-rebuild eg2)))
-               (xao-sat-loop eg3 root-nid law-idx (fx+ iter 1) max-iters node-cap impure-fns shadow int-vars)))))))))
+       (bind (fchg0 eg0) (xao-const-fold-pass node-cap eg impure-fns shadow)
+         (bind (gchg eg1) (xao-root-fold-pass rctx node-cap eg0 impure-fns shadow)
+           (bind (mchg eg2) (xao-apply-matches-loop matches node-cap eg1 impure-fns shadow int-vars rctx nil)
+             (if (not (or fchg0 gchg mchg))
+               (values iter eg2)
+               (let ((eg3 (xao-rebuild eg2)))
+                 (xao-sat-loop eg3 root-nid law-idx (fx+ iter 1) max-iters node-cap impure-fns shadow int-vars rctx))))))))))
 
 ;;; ============================================================================
 ;;; Section 7: Bellman-Ford Extraction & Spanning-Forest Proof Explanation
@@ -4307,9 +4646,97 @@
         (t
          (xao-expr-has-relevant-op-loop (xao-rev-append (cdr cur) rem) rel-ops shadow))))))
 
+;; Root-to-lambda operator paths in pre-order (quoted data skipped), one reversed head list per literal lambda.
+(def xao-lambda-paths-loop (stk acc)
+  (if (null stk)
+    acc
+    (let* ((it (car stk))
+           (e (car it))
+           (path (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((or (not (pairp e)) (xao-fl-form-p e)) (xao-lambda-paths-loop rem acc))
+        ((or (eq (car e) 'quote) (eq (car e) 'quasiquote)) (xao-lambda-paths-loop rem acc))
+        (t
+         (let ((p2 (cons (if (symbolp (car e)) (car e) 'xao-call) path)))
+           (xao-lambda-paths-loop (xao-push-path-items e p2 rem)
+                                  (if (eq (car e) 'lambda) (cons path acc) acc))))))))
+
+;; Push every element of a (possibly dotted) list with the same parent path onto the lambda-path worklist.
+(def xao-push-path-items (xs path stk)
+  (cond
+    ((pairp xs) (xao-push-path-items (cdr xs) path (cons (cons (car xs) path) stk)))
+    ((null xs) stk)
+    (t (cons (cons xs path) stk))))
+
+;; A rewrite must not move, duplicate, drop or create a literal `(lambda ...)`: the compiler checks literal lambdas
+;; statically in call heads, typed bindings and fn-typed arguments (and xa-try exempts them), so that can change compilation.
+(def xao-lambda-moved-p (expr cand) -> bool
+  (not (equal (xao-lambda-paths-loop (list (cons expr nil)) nil)
+              (xao-lambda-paths-loop (list (cons cand nil)) nil))))
+
+;; Heads whose slot 0 the compiler reads as a constructor tag: a quoted '__pvec / '__struct_* symbol or an ADT tag
+;; number there makes the call a pvec, struct or data value statically.
+(def xao-vec-like-head-p (h) -> bool
+  (or (eq h 'vec) (eq h '__xa_raw_f64_struct) (eq h '__xa_raw_i64_struct)))
+
+;; Literal that may act as a constructor tag (number, string, float or quoted form); variables and calls never do.
+(def xao-tag-lit-p (x) -> bool
+  (if (pairp x)
+    (or (eq (car x) 'quote) (xao-fl-form-p x))
+    (not (symbolp x))))
+
+;; Printed keys of the literal slot-0 tags of every vec-like call (quoted data skipped), one per call.
+(def xao-vec-tags-loop (stk acc)
+  (if (null stk)
+    acc
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (not (pairp e)) (xao-fl-form-p e)) (xao-vec-tags-loop rem acc))
+        ((or (eq (car e) 'quote) (eq (car e) 'quasiquote)) (xao-vec-tags-loop rem acc))
+        (t
+         (xao-vec-tags-loop (xao-push-vec-or-pair e rem)
+                            (if (and (xao-vec-like-head-p (car e)) (pairp (cdr e)) (xao-tag-lit-p (cadr e)))
+                              (cons (format-sexp (cadr e)) acc)
+                              acc)))))))
+
+;; Count how many times each key occurs in a list of strings.
+(def xao-count-keys (ks (m (map str i64)))
+  (if (null ks)
+    m
+    (xao-count-keys (cdr ks) (put m (car ks) (fx+ (get-or m (car ks) 0) 1)))))
+
+;; True when a rewrite puts a literal into the tag slot of more vec-like calls than before (F1: a folded '__pvec,
+;; '__struct_* or ADT number would retype a plain (vec ...) and can break compilation).
+(def xao-vec-tag-created-p (expr cand) -> bool
+  (let* ((kc (xao-vec-tags-loop (list cand) nil)))
+    (and (not (null kc))
+         (let ((me (xao-count-keys (xao-vec-tags-loop (list expr) nil) (map)))
+               (mc (xao-count-keys kc (map))))
+           (xao-some-key-grew-p (map-keys mc) mc me)))))
+
+;; True when some key has a larger count in `mc` than in `me`.
+(def xao-some-key-grew-p (ks mc me) -> bool
+  (cond
+    ((null ks) nil)
+    ((fx> (get mc (car ks)) (get-or me (car ks) 0)) t)
+    (t (xao-some-key-grew-p (cdr ks) mc me))))
+
+;; Keep a vec-like call's original slot-0 argument when its separate optimization produced a new literal (F1).
+(def xao-keep-vec-tag (hd args oargs)
+  (if (and (xao-vec-like-head-p hd) (pairp args) (pairp oargs)
+           (xao-tag-lit-p (car oargs)) (not (equal (car oargs) (car args))))
+    (cons (car args) (cdr oargs))
+    oargs))
+
 ;; Run proof-carrying e-graph saturation on a single expression (with opaque subforms already optimized)
 ;; Returns (values opt-expr steps verified-p changed-p)
 (def xao-egraph-optimize-single (expr laws max-iters node-cap impure-fns shadow int-vars)
+  (xao-egraph-optimize-single-k expr laws max-iters node-cap impure-fns shadow int-vars nil))
+
+;; E-graph optimization where k (nil or the declared return class) marks expr as a def body root for the root exception.
+(def xao-egraph-optimize-single-k (expr laws max-iters node-cap impure-fns shadow int-vars k)
   (if (or (not (pairp expr))
           (not (symbolp (car expr)))
           (not (xao-proper-list-p expr))
@@ -4325,7 +4752,8 @@
         (let ((ares
                 (with-arena
                   (bind (root-nid eg1) (xao-add-expr expr (xao-eg-empty) impure-fns shadow)
-                    (bind (_iters eg2) (xao-sat-loop eg1 root-nid law-idx 0 max-iters node-cap impure-fns shadow int-vars)
+                    (bind (_iters eg2) (xao-sat-loop eg1 root-nid law-idx 0 max-iters node-cap impure-fns shadow int-vars
+                                         (if (null k) nil (cons root-nid k)))
                       ;; Every union records a proof edge. Singleton classes have no alternative to extract.
                       (if (null (xao-eg-pedges eg2))
                         nil
@@ -4337,12 +4765,12 @@
                               (if (null nd)
                                 nil
                                 (let ((cand (xao-nd-expr nd)))
-                                  (if (equal cand expr)
+                                  (if (or (equal cand expr) (xao-lambda-moved-p expr cand) (xao-vec-tag-created-p expr cand))
                                     nil
                                     (let* ((steps (xao-explain root-nid best-nid eg3))
                                            (ok (if (null steps)
                                                  (equal expr cand)
-                                                 (xao-verify-chain-loop expr cand steps (at law-idx 4) impure-fns shadow int-vars))))
+                                                 (xao-verify-chain-loop-k expr cand steps (at law-idx 4) impure-fns shadow int-vars k))))
                                       (if ok (vec cand steps) 0))))))))))))))
           (cond
             ((null ares) (values expr nil t nil))
@@ -4415,6 +4843,24 @@
         (xao-opt-letstar-bindings (cdr binds) laws max-iters node-cap impure-fns shadow int-vars has-setq muts
                                   (cons b acc) (cons nil bcerts) all-ok any-chg)))))
 
+;; Symbols the compiler reads as a cond catch-all test (t, else, otherwise when not bound): a rewritten test must
+;; never become one, since an unbound `else` is an error as an expression but a catch-all as a test.
+(def xao-cond-marker-p (x) -> bool
+  (and (symbolp x)
+       (let ((s (string-downcase (str x))))
+         (or (equal s "t") (equal s "else") (equal s "otherwise")))))
+
+;; The match/recv-match guard marker (`:when`, compared case-insensitively like the compiler).
+(def xao-when-kw-p (x) -> bool
+  (and (symbolp x) (equal (string-downcase (str x)) ":when")))
+
+;; Guardless clause body after optimization: a first form rewritten into the `:when` marker would be re-read as a
+;; guard, so the original first form (never `:when` in a valid guardless clause) is put back.
+(def xao-guardless-body-fix (body obody)
+  (if (and (pairp obody) (xao-when-kw-p (car obody)) (not (xao-when-kw-p (car body))))
+    (cons (car body) (cdr obody))
+    obody))
+
 ;; Optimize cond clause tests and bodies while preserving else/t markers and tracking setq mutations.
 (def xao-opt-cond-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq acc certs all-ok any-chg)
   (if (null clauses)
@@ -4428,11 +4874,16 @@
               (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1 has-setq
                                     (cons (cons (car cl) obody) acc)
                                     (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg)))
-            (bind (ocl ok chg ccerts)
+            (bind (ocl0 ok chg0 ccerts)
               (xao-opt-expr-list cl laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
-              (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1 has-setq
-                                    (cons ocl acc)
-                                    (xao-append-fast ccerts certs) (and all-ok ok) (or any-chg chg)))))
+              (let* ((ocl (if (and (not (equal (car ocl0) (car cl))) (xao-cond-marker-p (car ocl0)))
+                            (cons (car cl) (cdr ocl0))
+                            ocl0))
+                     (chg (and chg0 (or (eq ocl ocl0) (not (equal ocl cl)))))
+                     (ccerts1 (if (eq ocl ocl0) ccerts (cons nil (cdr ccerts)))))
+                (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow iv1 has-setq
+                                      (cons ocl acc)
+                                      (xao-append-fast ccerts1 certs) (and all-ok ok) (or any-chg chg))))))
         (xao-opt-cond-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                               (cons cl acc) certs all-ok any-chg)))))
 
@@ -4478,11 +4929,14 @@
                       (xao-append-fast (cons gpc bcerts) certs)
                       (and all-ok ok1 ok2)
                       (or any-chg chg1 chg2)))))
-              (bind (obody ok chg bcerts)
+              (bind (obody0 ok chg0 bcerts)
                 (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ has-setq nil nil t nil)
-                (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
-                  (cons (cons pat obody) acc)
-                  (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg))))))
+                (let* ((obody (xao-guardless-body-fix body obody0))
+                       (chg (and chg0 (or (eq obody obody0) (not (equal obody body)))))
+                       (bcerts1 (if (eq obody obody0) bcerts (cons nil (cdr bcerts)))))
+                  (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
+                    (cons (cons pat obody) acc)
+                    (xao-append-fast bcerts1 certs) (and all-ok ok) (or any-chg chg)))))))
         (xao-opt-match-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
                                (cons cl acc) certs all-ok any-chg)))))
 
@@ -4544,11 +4998,14 @@
                          (xao-append-fast (cons gpc bcerts) certs)
                          (and all-ok ok1 ok2)
                          (or any-chg chg1 chg2)))))
-                 (bind (obody ok chg bcerts)
+                 (bind (obody0 ok chg0 bcerts)
                    (xao-opt-expr-list body laws max-iters node-cap impure-fns csh civ has-setq nil nil t nil)
-                   (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
-                     (cons (cons pat obody) acc)
-                     (xao-append-fast bcerts certs) (and all-ok ok) (or any-chg chg)))))))
+                   (let* ((obody (xao-guardless-body-fix body obody0))
+                          (chg (and chg0 (or (eq obody obody0) (not (equal obody body)))))
+                          (bcerts1 (if (eq obody obody0) bcerts (cons nil (cdr bcerts)))))
+                     (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
+                       (cons (cons pat obody) acc)
+                       (xao-append-fast bcerts1 certs) (and all-ok ok) (or any-chg chg))))))))
           (t
            (xao-opt-recv-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq
              (cons cl acc) certs all-ok any-chg)))
@@ -4578,14 +5035,22 @@
 
 ;; Bottom-up AST optimizer preserving special forms, lexical shadowing, setq invalidation, and structured proof certs.
 (def xao-optimize-expr-rec (expr laws max-iters node-cap impure-fns shadow int-vars has-setq)
+  (xao-optimize-expr-rec-k expr laws max-iters node-cap impure-fns shadow int-vars has-setq nil))
+
+;; xao-optimize-expr-rec where root-k (nil or a declared return class) applies the root exception to expr itself only;
+;; every nested call goes through xao-optimize-expr-rec, so no subexpression can narrow.
+(def xao-optimize-expr-rec-k (expr laws max-iters node-cap impure-fns shadow int-vars has-setq root-k)
   (if (or (not (pairp expr)) (not (xao-proper-list-p expr)))
     (values expr nil t nil nil)
     (let ((hd (car expr)))
       (cond
         ((not (symbolp hd))
-         ;; Dynamic call head: optimize head and args, keep call intact
-         (bind (oitems ok chg certs) (xao-opt-expr-list expr laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
-           (values oitems nil ok chg (if chg (vec 'opaque certs) nil))))
+         ;; Dynamic call head: kept verbatim (an atom would be re-read as a function, special-form or macro name, and a
+         ;; narrower expression can fail the compiler's static call checks); only the arguments are optimized.
+         (let ((iv1 (xao-drop-setq-iv hd has-setq int-vars)))
+           (bind (oargs ok2 chg2 acerts) (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow iv1 has-setq nil nil t nil)
+             (values (if chg2 (cons hd oargs) expr) nil ok2 chg2
+                     (if chg2 (vec 'opaque (cons nil acerts)) nil)))))
         ((or (eq hd 'quote) (eq hd 'quasiquote) (eq hd 'unquote) (eq hd 'unquote-splicing))
          (values expr nil t nil nil))
         ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= (xao-proper-list-len expr) 3))
@@ -4715,9 +5180,12 @@
          (values expr nil t nil nil))
         ((has shadow hd)
          ;; Shadowed operator name: optimize args only, never rewrite as builtin!
-         (bind (oargs ok chg certs)
+         (bind (oargs0 ok chg0 certs0)
            (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
-           (values (if chg (cons hd oargs) expr) nil ok chg (if chg (vec 'opaque certs) nil))))
+           (let* ((oargs (xao-keep-vec-tag hd (cdr expr) oargs0))
+                  (chg (and chg0 (not (equal oargs (cdr expr)))))
+                  (certs (if (eq oargs oargs0) certs0 (cons nil (cdr certs0)))))
+             (values (if chg (cons hd oargs) expr) nil ok chg (if chg (vec 'opaque certs) nil)))))
         (t
          ;; Regular expression: single-pass classify special descendants + relevant law ops.
          (let* ((law-idx (xao-ensure-law-index laws))
@@ -4728,18 +5196,21 @@
              ((and (fx= cls 0) (null lit-rules))
               (values expr nil t nil nil))
              ((fx= cls 2)
-              (bind (oargs ok1 chg1 arg-certs)
+              (bind (oargs0 ok1 chg10 arg-certs0)
                 (xao-opt-expr-list (cdr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq nil nil t nil)
-                (let ((rebuilt (if chg1 (cons hd oargs) expr))
-                      (iv-outer (xao-drop-setq-iv-list oargs has-setq int-vars)))
+                (let* ((oargs (xao-keep-vec-tag hd (cdr expr) oargs0))
+                       (chg1 (and chg10 (not (equal oargs (cdr expr)))))
+                       (arg-certs (if (eq oargs oargs0) arg-certs0 (cons nil (cdr arg-certs0))))
+                       (rebuilt (if chg1 (cons hd oargs) expr))
+                       (iv-outer (xao-drop-setq-iv-list oargs has-setq int-vars)))
                   (bind (opt2 steps2 ok2 chg2)
-                    (xao-egraph-optimize-single rebuilt law-idx max-iters node-cap impure-fns shadow iv-outer)
+                    (xao-egraph-optimize-single-k rebuilt law-idx max-iters node-cap impure-fns shadow iv-outer root-k)
                     (let ((anyc (or chg1 chg2)))
                       (values opt2 steps2 (and ok1 ok2) anyc
                               (if anyc (vec 'app hd (cdr expr) oargs arg-certs steps2) nil)))))))
              (t
               (bind (opt1 steps1 ok1 chg1)
-                (xao-egraph-optimize-single expr law-idx max-iters node-cap impure-fns shadow int-vars)
+                (xao-egraph-optimize-single-k expr law-idx max-iters node-cap impure-fns shadow int-vars root-k)
                 (values opt1 steps1 ok1 chg1 (if chg1 (vec 'steps steps1) nil)))))))))))
 
 ;; Public single-expression entry returning (values opt-expr steps verified-p)
@@ -5176,9 +5647,17 @@
           (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                  (has-setq (not (null setq-vars)))
                  (piv (if has-setq (xao-intvars-del-syms setq-vars piv0) piv0)))
-            (bind (obody ok chg body-certs)
-              (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq nil nil t nil)
-              (let* ((cert-psh (if (and require-lean-cert chg) (xao-narrow-cert-shadow psh) nil))
+            (bind (obody0 ok chg0 body-certs0)
+              (let ((root-k (xao-def-root-class fhdr prefix body)))
+                (if (null root-k)
+                  (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq nil nil t nil)
+                  (xao-opt-root-body (car body) laws max-iters node-cap impure-fns psh piv has-setq root-k)))
+              (let* ((obody (if chg0 (xao-def-body-keep-header prefix body obody0) obody0))
+                     (chg (and chg0 (or (eq obody obody0) (not (equal obody body)))))
+                     (body-certs (cond ((eq obody obody0) body-certs0)
+                                       ((eq obody body) nil)
+                                       (t (cons nil (cdr body-certs0)))))
+                     (cert-psh (if (and require-lean-cert chg) (xao-narrow-cert-shadow psh) nil))
                      (revert-p (and require-lean-cert chg
                                     (not (xao-defun-certifiable-p params allow-big body obody body-certs chg ok cert-psh bmap))))
                      (use-obody (if revert-p body obody))
@@ -5199,10 +5678,7 @@
 ;; Pure per-form optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
 (def xao-opt-one-top-form (f laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap allow-par)
   (cond
-    ((and (pairp f)
-          (eq (car f) 'module)
-          (fx>= (xao-proper-list-len f) 2)
-          (symbolp (cadr f)))
+    ((xao-opt-module-form-p f)
      (let* ((mod-shadow0 (xao-shadow-merge top-shadow (xao-collect-top-shadow (cddr f) (map))))
             (mod-shadow (xao-apply-imports-in-body (cddr f) mod-exps mod-shadow0)))
        (bind (mobody mcnts mcrecs)
@@ -6062,7 +6538,7 @@
 (def xao-emit-cert-one-step (sfrom sto srule sdir vmap shadow int-vars law-map ctr)
   (cond
     ((equal sfrom sto) (values "rfl" ctr))
-    ((xao-verify-root-step sfrom sto srule sdir law-map nil shadow int-vars)
+    ((xao-verify-root-step-k sfrom sto srule sdir law-map nil shadow int-vars 'untyped)
      (values (xao-emit-cert-root-step srule sdir law-map) ctr))
     ((not (and (pairp sfrom) (pairp sto))) (values "rfl" ctr))
     (t
@@ -6125,6 +6601,36 @@
                     (bind (mid-s c4) (xao-emit-cert-expr (cons op next-args) vmap c3)
                       (values (cat "exact Eq.trans (b := " mid-s ") (by " step-t ") (by " rest-t ")") c4))))))))))))
 
+;; Unconditional AlienOptRules closure lemma for a partial fix (fx ops) or int (generic + - *) predicate, or nil.
+(def xao-cert-closure-lemma (pk op)
+  (cond
+    ((eq pk 'fix)
+     (case op
+       (fx+ "isFixRes_evalFxAdd")
+       (fx- "isFixRes_evalFxSub")
+       (fx* "isFixRes_evalFxMul")
+       (fxand "isFixRes_evalFxAnd")
+       (fxor "isFixRes_evalFxOr")
+       (fxxor "isFixRes_evalFxXor")
+       (fxshl "isFixRes_evalFxShl")
+       (fxshr "isFixRes_evalFxShr")
+       (else nil)))
+    ((eq pk 'int)
+     (case op
+       (+ "isIntRes_evalAdd")
+       (- "isIntRes_evalSub")
+       (* "isIntRes_evalMul")
+       (else nil)))
+    (t nil)))
+
+;; Tactic proving a let binding's predicate on its optimized RHS: a partial fix/int predicate of a binary fx or generic
+;; op uses its unconditional closure lemma directly (opt_guard's depth-first search can time out there).
+(def xao-cert-let-guard-tactic (pk rn shadow) -> str
+  (let ((lem (if (and (pairp rn) (symbolp (car rn)) (xao-list-len-eq rn 3) (not (has shadow (car rn))))
+               (xao-cert-closure-lemma pk (car rn))
+               nil)))
+    (if (null lem) "opt_guard" (cat "exact " lem " _ _"))))
+
 ;; Promote a binding RHS predicate to its total counterpart inside evalLet_congr_pred once evaluation succeeds.
 (def xao-cert-promote-let-pred (pk)
   (case pk
@@ -6158,7 +6664,7 @@
             (xao-emit-cert-letstar-proof (cdr bcerts) orig-body opt-body body-pc vm1 pm1 sh1 iv1 law-map c1)
             (if (not (null pname))
               (values (cat "exact evalLet_congr_pred (P := " pname ") (by " rhs-t
-                           ") (by opt_guard) (fun " lid " " hid " => by " rest-t ")") c2)
+                           ") (by " (xao-cert-let-guard-tactic pk rn shadow) ") (fun " lid " " hid " => by " rest-t ")") c2)
               (values (cat "exact evalLet_congr (by " rhs-t
                            ") (fun " lid " => by " rest-t ")") c2))))))))
 
@@ -6185,7 +6691,7 @@
                                      eval-vm eval-pm eval-sh eval-iv bvm1 bpm1 bsh1 biv1 law-map c1)
             (if (not (null pname))
               (values (cat "exact evalLet_congr_pred (P := " pname ") (by " rhs-t
-                           ") (by opt_guard) (fun " lid " " hid " => by " rest-t ")") c2)
+                           ") (by " (xao-cert-let-guard-tactic pk rn eval-sh) ") (fun " lid " " hid " => by " rest-t ")") c2)
               (values (cat "exact evalLet_congr (by " rhs-t
                            ") (fun " lid " => by " rest-t ")") c2))))))))
 
@@ -6356,7 +6862,7 @@
                        ", verified=" (if ok "t" "nil") ")")))))
 
 ;; Self-test custom --laws file loading, directional/bidi rewrites, and built-in name collision rejection.
-(def xao-st-test-custom-laws (base-laws tmp-dir) (!io !fs)
+(def xao-st-test-custom-laws (base-laws tmp-dir) (!io !fs !try)
   (let* ((lpath (xao-path-join tmp-dir "custom-laws.aln"))
          (lsrc (cat
                  "(law double-sq (x) (+ (sq x) (sq x)) (fxshl (sq x) 1))\n"
@@ -6473,7 +6979,7 @@
                                          (equal out1 out2)
                                          (fx= (car big1) 0) (fx= (car big2) 0)
                                          (equal (nth 1 big1) "nil\n") (equal big1 big2)
-                                         (fx= rcnt 3) (fx= vcnt 3)
+                                         (fx= rcnt 2) (fx= vcnt 2)
                                          (fx< nnodes onodes))))
                           (xao-st-report "e2e-compile-parity" pass
                             (cat "defuns=" (str dcnt)
@@ -6521,7 +7027,7 @@
                "(def f (u) (list '(0.0) '(-0.0) 1e22 5e-324))"
                "(def f (u) (list '(0.0) '(-0.0) 1.0e+22 5.0e-324))\n" laws))
          (f8 (xao-st-check-text "float-if-same-and-int-fold"
-               "(def f (c) (list (if c 1.5 1.5) (+ 2 3)))"
+               "(def f (c) (list (if c 1.5 1.5) (fx+ 2 3)))"
                "(def f (c) (list 1.5 5))\n" laws)))
     (and f1 f2 f3 f4 f5 f6 f7 f8)))
 
@@ -6540,7 +7046,7 @@
     (xao-st-kept "shadow-op-let" '(let ((fx* (lambda (a b) (+ a b)))) (fx* x 8)) laws)
     (xao-st-kept "shadow-rhs-op-let" '(let ((fxshl (lambda (a b) 0))) (fx* x 8)) laws)
     (xao-st-check-prog "def-typed-int-laws"
-      "(def f1 ((x i64)) -> i64 (requires (>= x 0)) (* x 0))\n(def- f2 ((x i64)) -> i64 (+ x 0))"
+      "(def f1 ((x i64)) -> i64 (requires (>= x 0)) (fx* x 0))\n(def- f2 ((x i64)) -> i64 (fx+ x 0))"
       '((def f1 ((x i64)) -> i64 (requires (>= x 0)) 0)
         (def- f2 ((x i64)) -> i64 x))
       laws)
@@ -6566,20 +7072,20 @@
       "(def f ((a i64) (b i64) (c i64)) -> i64 (fx+ (fx* a b) (fx* a c)))"
       '((def f ((a i64) (b i64) (c i64)) -> i64 (fx* a (fx+ b c)))) laws)
     (xao-st-check-prog "bind-shadows-intvar"
-      "(def f ((x i64)) (bind (x y) (values \"a\" 1) (+ x 0)))"
-      '((def f ((x i64)) (bind (x y) (values "a" 1) (+ x 0)))) laws)
+      "(def f ((x i64)) (bind (x y) (values \"a\" 1) (fx+ x 0)))"
+      '((def f ((x i64)) (bind (x y) (values "a" 1) (fx+ x 0)))) laws)
     (xao-st-check-prog "bind-preserves-outer-intvar"
-      "(def f ((x i64)) -> i64 (bind (a b) (values 1 2) (+ x 0)))"
+      "(def f ((x i64)) -> i64 (bind (a b) (values 1 2) (fx+ x 0)))"
       '((def f ((x i64)) -> i64 (bind (a b) (values 1 2) x))) laws)
     (xao-st-check-prog "match-pat-shadows-intvar"
-      "(def f ((x i64) (p any)) (match p ((cons x y) (+ x 0)) (_ 0)))"
-      '((def f ((x i64) (p any)) (match p ((cons x y) (+ x 0)) (_ 0)))) laws)
+      "(def f ((x i64) (p any)) (match p ((cons x y) (fx+ x 0)) (_ 0)))"
+      '((def f ((x i64) (p any)) (match p ((cons x y) (fx+ x 0)) (_ 0)))) laws)
     (xao-st-check-prog "let-shadow-kills-intvar"
-      "(def f ((x i64)) (let ((x \"str\")) (+ x 0)))"
-      '((def f ((x i64)) (let ((x "str")) (+ x 0)))) laws)
+      "(def f ((x i64)) (let ((x \"str\")) (fx+ x 0)))"
+      '((def f ((x i64)) (let ((x "str")) (fx+ x 0)))) laws)
     (xao-st-check-prog "recv-match-pat-kills-intvar"
-      "(def f ((x i64)) !actors (recv-match (x (+ x 0))))"
-      '((def f ((x i64)) !actors (recv-match (x (+ x 0))))) laws)
+      "(def f ((x i64)) !actors (recv-match (x (fx+ x 0))))"
+      '((def f ((x i64)) !actors (recv-match (x (fx+ x 0))))) laws)
     (xao-all-pass
       (xao-st-check-prog "fix-result-exact-arity-3arg-kept"
         "(def f ((a i64)) (let ((y (fx+ a 1 2))) (fx* y 0)))"
@@ -6591,7 +7097,7 @@
       "(data Foo (car (x i64))) (def f (a) (car (cons a 1)))"
       '((data Foo (car (x i64))) (def f (a) (car (cons a 1)))) laws)
     (xao-st-check-prog "letstar-bind-verify-int"
-      "(def f ((x i64)) -> i64 (let* ((a (+ x 0)) (b (* a 1))) b))"
+      "(def f ((x i64)) -> i64 (let* ((a (fx+ x 0)) (b (fx* a 1))) b))"
       '((def f ((x i64)) -> i64 (let* ((a x) (b a)) b))) laws)
     (xao-st-check-prog "list-param-rev-rev-kept"
       "(def f ((xs list)) (reverse (reverse xs)))"
@@ -6600,20 +7106,20 @@
       "(def f ((xs list)) (append xs nil))"
       '((def f ((xs list)) (append xs nil))) laws)
     (xao-st-check-prog "unchecked-let-ann-kept"
-      "(def f () (let (((x i64) \"boom\")) (* x 0)))"
-      '((def f () (let (((x i64) "boom")) (* x 0)))) laws)
+      "(def f () (let (((x i64) \"boom\")) (fx* x 0)))"
+      '((def f () (let (((x i64) "boom")) (fx* x 0)))) laws)
     (xao-st-check-prog "unchecked-letstar-ann-kept"
-      "(def f () (let* (((x i64) \"boom\")) (+ x 0)))"
-      '((def f () (let* (((x i64) "boom")) (+ x 0)))) laws)
+      "(def f () (let* (((x i64) \"boom\")) (fx+ x 0)))"
+      '((def f () (let* (((x i64) "boom")) (fx+ x 0)))) laws)
     (xao-st-check-prog "unchecked-lambda-ann-kept"
-      "(def f () (lambda ((x i64)) (* x 0)))"
-      '((def f () (lambda ((x i64)) (* x 0)))) laws)
+      "(def f () (lambda ((x i64)) (fx* x 0)))"
+      '((def f () (lambda ((x i64)) (fx* x 0)))) laws)
     (xao-st-check-prog "lambda-param-kills-intvar"
-      "(def f ((x i64)) (funcall (lambda (x) (+ x 0)) \"s\"))"
-      '((def f ((x i64)) (funcall (lambda (x) (+ x 0)) "s"))) laws)
+      "(def f ((x i64)) (funcall (lambda (x) (fx+ x 0)) \"s\"))"
+      '((def f ((x i64)) (funcall (lambda (x) (fx+ x 0)) "s"))) laws)
     (xao-st-check-prog "letstar-shadow-kills-outer-intvar"
-      "(def f () (let* ((x 1) (x \"s\")) (+ x 0)))"
-      '((def f () (let* ((x 1) (x "s")) (+ x 0)))) laws)
+      "(def f () (let* ((x 1) (x \"s\")) (fx+ x 0)))"
+      '((def f () (let* ((x 1) (x "s")) (fx+ x 0)))) laws)
     (let* ((t1 (xao-verify-rewrite '(fx+ (fx/ 1 0) (car 5)) '(fx+ (car 5) (fx/ 1 0))
                  (list (list '(fx+ (fx/ 1 0) (car 5)) '(fx+ (car 5) (fx/ 1 0)) 'fxadd-comm 'fwd)) laws))
            (t2 (xao-verify-rewrite '(+ (len 5) (car 5)) '(+ (car 5) (len 5))
@@ -6621,16 +7127,16 @@
            (ok (and (null t1) (null t2))))
       (xao-st-report "comm-trap-order-guarded" ok "fxadd-comm and add-comm reject trapping operands"))
     (xao-st-check-prog "allowbig-struct-ret-int-not-fix"
-      "(defstruct pair2 (a i64) (b i64)) (def mk ((x i64) (y i64)) -> pair2 (make-pair2 (+ x 0) (fx* y 0)))"
-      '((defstruct pair2 (a i64) (b i64)) (def mk ((x i64) (y i64)) -> pair2 (make-pair2 (+ x 0) (fx* y 0)))) laws)
+      "(defstruct pair2 (a i64) (b i64)) (def mk ((x i64) (y i64)) -> pair2 (make-pair2 (fx+ x 0) (fx* y 0)))"
+      '((defstruct pair2 (a i64) (b i64)) (def mk ((x i64) (y i64)) -> pair2 (make-pair2 (fx+ x 0) (fx* y 0)))) laws)
     (xao-st-check-prog "int-result-exact-arity-len-kept"
-      "(def f (x) (let ((y (len x 1))) (+ y 0)))"
-      '((def f (x) (let ((y (len x 1))) (+ y 0)))) laws)
+      "(def f (x) (let ((y (len x 1))) (fx+ y 0)))"
+      '((def f (x) (let ((y (len x 1))) (fx+ y 0)))) laws)
     (let ((imp-let (cons 'let (cons (cons (list 'x '(print 1)) 'bad) (list 1)))))
       (xao-st-report "improper-let-impure" (null (xao-pure-expr-p imp-let)) "improper let rejected as impure"))
     (xao-st-check-prog "match-pattern-preserved"
-      "(def f (p) (match p ((cons (+ 1 0) y) (+ 2 3)) (_ 0)))"
-      '((def f (p) (match p ((cons (+ 1 0) y) 5) (_ 0)))) laws)
+      "(def f (p) (match p ((cons (fx+ 1 0) y) (fx+ 2 3)) (_ 0)))"
+      '((def f (p) (match p ((cons (fx+ 1 0) y) 5) (_ 0)))) laws)
     (let* ((sh (xao-collect-top-shadow '((defstruct mybox (val i64))) (map)))
            (ok (and (has sh 'mybox) (has sh 'make-mybox) (has sh 'mybox-p)
                     (has sh 'mybox-val) (has sh 'mybox-with-val))))
@@ -6646,19 +7152,19 @@
 (def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro !try)
   (let* ((src1 (cat "(defmacro nm (x) (if (pairp x) (len x) -1))"
                     "(defmacro qq (x) (quasiquote (quote (unquote x))))"
-                    "(def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))"
-                    "(def g ((x int)) (+ x 0))"))
+                    "(def f ((x int)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))"
+                    "(def g ((x int)) (fx+ x 0))"))
          (exp1 '((defmacro nm (x) (if (pairp x) (len x) -1))
                  (defmacro qq (x) (quasiquote (quote (unquote x))))
-                 (def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))
+                 (def f ((x int)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))
                  (def g ((x int)) x)))
          (p1 (xao-parse-lisp src1))
          (r1 (if (null (car p1)) nil
                (bind (of sv cr) (xao-optimize-program-guarded (cdr p1) laws 4 250 nil ".")
                  (equal of exp1))))
          (a1 (xao-st-report "macro-call-args-not-rewritten" r1 "defs calling macros are kept verbatim"))
-         (src2 "(import nosuchmod) (def f ((x int)) (mystery (+ 1 2))) (def g ((x int)) (+ x 0))")
-         (exp2 '((import nosuchmod) (def f ((x int)) (mystery (+ 1 2))) (def g ((x int)) (+ x 0))))
+         (src2 "(import nosuchmod) (def f ((x int)) (mystery (fx+ 1 2))) (def g ((x int)) (fx+ x 0))")
+         (exp2 '((import nosuchmod) (def f ((x int)) (mystery (fx+ 1 2))) (def g ((x int)) (fx+ x 0))))
          (p2 (xao-parse-lisp src2))
          (r2 (if (null (car p2)) nil
                (bind (of sv cr) (xao-optimize-program-guarded (cdr p2) laws 4 250 nil ".")
@@ -6679,12 +7185,12 @@
          (exp5 '((defmacro gen (name) (quasiquote (defmacro (unquote name) (x) (quasiquote (quote (unquote x))))))
                  (gen dm)
                  (def f ((x int)) (dm (+ x 0)))
-                 (def g ((x int)) x)))
+                 (def g ((x int)) (+ x 0))))
          (p5 (xao-parse-lisp src5))
          (r5 (if (null (car p5)) nil
-               (bind (of sv cr) (xao-optimize-program-guarded (cdr p5) laws 4 250 nil ".")
-                 (equal of exp5))))
-         (a5 (xao-st-report "macro-generated-macro-args-not-rewritten" r5 "a top-level macro call makes every unknown head opaque"))
+               (bind (of sv cr) (xao-optimize-program-guarded (cdr p5) laws 4 250 t ".")
+                 (and (equal of exp5) (fx= (at sv 0) 2) (fx= (at sv 1) 0) (fx= (at sv 2) 0) (null cr)))))
+         (a5 (xao-st-report "macro-generated-macro-args-not-rewritten" r5 "a top-level macro call fails closed: every def kept, no Lean records"))
          (bigl (xao-parse-law-forms '((law bigonly (x) (fxand (* x x) 1024) 0))))
          (a6 (xao-st-report "custom-law-big-values-rejected" (null (car bigl)) "(fxand (* x x) 1024) = 0 fails for x = 32 (sampled)"))
          (fxw (xao-parse-law-forms '((law fxwrap (x) (fx* x x) (* x x)))))
@@ -6697,8 +7203,8 @@
                "laws with unevaluable operators are reported as unchecked")))
     (and a1 a2 a3 a4 a5 a6 a7 a8 a9
          (xao-st-check-prog "quasiquote-template-kept"
-           "(def f ((x int)) (list (quasiquote (a (unquote (+ x 0)) (+ 1 2))) (+ x 0)))"
-           '((def f ((x int)) (list (quasiquote (a (unquote (+ x 0)) (+ 1 2))) x))) laws))))
+           "(def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))"
+           '((def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) x))) laws))))
 
 ;; Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
 (def xao-st-test-emit-lean-proof (laws) !io
@@ -6711,12 +7217,12 @@
              "         (k (fx+ (fx* 3 4) (fx- 10 5)))\n"
              "         (d (if (fx> a 0) (fx+ s k) (fx+ s k))))\n"
              "    (+ p (+ q d))))\n"
-             "(def dead-br ((x i64) (y i64)) -> i64 (if t (+ x 0) y))\n"
-             "(def app-id (xs) (append nil xs))\n"
+             "(def dead-br ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n"
+             "(def app-id ((x i64)) -> i64 (fx- x x))\n"
              "(def strict-let (x) (let ((a (car x))) (if a 1 1)))\n"
-             "(def hy-param ((evalAdd i64) (ofFix i64)) -> i64 (+ evalAdd (* ofFix 0)))\n"))
+             "(def hy-param ((evalAdd i64) (ofFix i64)) -> i64 (fx+ evalAdd (fx* ofFix 0)))\n"))
          (pres (xao-parse-lisp src))
-         (cond-src "(def cond-uncert ((x i64)) -> i64 (cond ((> x 0) (+ x 0)) (t x)))\n")
+         (cond-src "(def cond-uncert ((x i64)) -> i64 (cond ((> x 0) (fx+ x 0)) (t x)))\n")
          (pres-cond (xao-parse-lisp cond-src)))
     (if (or (null (car pres)) (null (car pres-cond)))
       (xao-st-report "emit-lean-proof-cert" nil "parse failed")
@@ -6806,25 +7312,25 @@
              "(struct (Box a) (val a))\n"
              "(def ref-caps ((x i64 (> x 0)) (v !f32-vec)) -> (i64 (>= result 0)) (!io !fs-ro)\n"
              "  (with-arena\n"
-             "    (let (((tmp !i32-vec) (i32-vec-make (+ 2 0) 0)))\n"
-             "      (+ x 0))))\n"
+             "    (let (((tmp !i32-vec) (i32-vec-make (fx+ 2 0) 0)))\n"
+             "      (fx+ x 0))))\n"
              "(def match-when-opt ((o (Option i64)) (k i64)) -> i64\n"
              "  (match o\n"
-             "    ((Some v) :when (> (+ k 0) 0) (+ k 0))\n"
-             "    ((Some v) (+ v 0))\n"
+             "    ((Some v) :when (> (fx+ k 0) 0) (fx+ k 0))\n"
+             "    ((Some v) (fx+ v 0))\n"
              "    (None 0)))\n"
              "(def dyn-call ((f (fn (i64) i64)) (x i64)) -> i64 (!io !dyn)\n"
-             "  (funcall f (+ x 0)))\n"
+             "  (funcall f (fx+ x 0)))\n"
              "(def recv-opt ((k i64)) -> i64 !actors\n"
              "  (recv-match\n"
-             "    ((Some v) :when (> (+ k 0) 0) (+ k 0))\n"
-             "    ((:after (+ 10 5)) (+ k 0))))\n"
+             "    ((Some v) :when (> (fx+ k 0) 0) (fx+ k 0))\n"
+             "    ((:after (fx+ 10 5)) (fx+ k 0))))\n"
              "(module Geo\n"
              "  (export norm2 Box make-box)\n"
              "  (import Extra :only (helper) :as ex)\n"
              "  (struct (Box a) (val a))\n"
              "  (def norm2 ((x i64)) -> i64\n"
-             "    (+ x 0)))\n"))
+             "    (fx+ x 0)))\n"))
          (exp-forms
            '((data (Option a) (None) (Some (val a)))
              (struct (Box a) (val a))
@@ -6835,7 +7341,7 @@
              (def match-when-opt ((o (Option i64)) (k i64)) -> i64
                (match o
                  ((Some v) :when (> k 0) k)
-                 ((Some v) (+ v 0))
+                 ((Some v) (fx+ v 0))
                  (None 0)))
              (def dyn-call ((f (fn (i64) i64)) (x i64)) -> i64 (!io !dyn)
                (funcall f x))
@@ -6868,10 +7374,10 @@
          (else-src
            (cat
              "(data Wrapper (WrapElse (item any)))\n"
-             "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n"))
+             "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (fx* else 0)) (else (fx+ else 0))))\n"))
          (else-exp
            '((data Wrapper (WrapElse (item any)))
-             (def f ((else i64)) (match (WrapElse "s") ((WrapElse else) (* else 0)) (else else)))))
+             (def f ((else i64)) (match (WrapElse "s") ((WrapElse else) (fx* else 0)) (else else)))))
          (t8 (xao-st-check-prog "sp234-nested-else-pattern-shadow" else-src else-exp laws)))
     (and t1 t2 t3 t4 t5 t6 t6b t7 t8)))
 
@@ -6880,37 +7386,37 @@
   (let* ((top-src
            (cat
              "(struct (Pair2 a) (fst a) (snd a))\n"
-             "(def p0 ((x i64)) -> i64 (+ x 0))\n"
-             "(def- p1 ((x i64)) -> i64 (* x 1))\n"
+             "(def p0 ((x i64)) -> i64 (fx+ x 0))\n"
+             "(def- p1 ((x i64)) -> i64 (fx* x 1))\n"
              "(def p2 ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n"
              "(def p3 ((x i64)) -> i64 (fx* x 8))\n"
-             "(def p4 (xs) (car (cons (append nil xs) (list 1))))\n"
-             "(def p5 ((x i64)) -> i64 (cond ((> x 0) (+ x 0)) (t x)))\n"
-             "(def p6 ((x i64)) -> i64 (if t (+ x 0) 9))\n"
-             "(def p7 ((x i64)) -> i64 (- (+ x 3) 3))\n"
+             "(def p4 ((x i64)) -> i64 (fx- x x))\n"
+             "(def p5 ((x i64)) -> i64 (cond ((> x 0) (fx+ x 0)) (t x)))\n"
+             "(def p6 ((x i64)) -> i64 (if t (fx+ x 0) 9))\n"
+             "(def p7 ((x i64)) -> i64 (fx- (fx+ x 3) 3))\n"
              "(module SubMod\n"
              "  (export m0 m1)\n"
-             "  (def m0 ((x i64)) -> i64 (+ x 0))\n"
+             "  (def m0 ((x i64)) -> i64 (fx+ x 0))\n"
              "  (def m1 ((x i64)) -> i64 (fx* x 4))\n"
-             "  (def m2 ((x i64)) -> i64 (- x x))\n"
-             "  (def m3 ((x i64)) -> i64 (* x 0))\n"
-             "  (def m4 ((x i64)) -> i64 (+ 1 2))\n"
+             "  (def m2 ((x i64)) -> i64 (fx- x x))\n"
+             "  (def m3 ((x i64)) -> i64 (fx* x 0))\n"
+             "  (def m4 ((x i64)) -> i64 (fx+ 1 2))\n"
              "  (def m5 ((x i64)) -> i64 (fx+ (fx* 2 3) 4))\n"
-             "  (def m6 ((x i64)) -> i64 (if nil 1 (+ x 0)))\n"
+             "  (def m6 ((x i64)) -> i64 (if nil 1 (fx+ x 0)))\n"
              "  (def m7 ((x i64)) -> i64 (fx* 2 x)))\n"
              "(def p8 (x) !io (progn (* (print x) 0) (+ x 0)))\n"))
          (mod-src
            (cat
              "(module BigMod\n"
              "  (export b0 b1)\n"
-             "  (def b0 ((x i64)) -> i64 (+ x 0))\n"
-             "  (def b1 ((x i64)) -> i64 (* x 1))\n"
+             "  (def b0 ((x i64)) -> i64 (fx+ x 0))\n"
+             "  (def b1 ((x i64)) -> i64 (fx* x 1))\n"
              "  (def b2 ((x i64)) -> i64 (fx* x 8))\n"
-             "  (def b3 ((x i64)) -> i64 (- x x))\n"
-             "  (def b4 ((x i64)) -> i64 (if t (+ x 0) 0))\n"
-             "  (def b5 ((a i64) (b i64)) -> i64 (- (+ a b) b))\n"
+             "  (def b3 ((x i64)) -> i64 (fx- x x))\n"
+             "  (def b4 ((x i64)) -> i64 (if t (fx+ x 0) 0))\n"
+             "  (def b5 ((a i64) (b i64)) -> i64 (fx- (fx+ a b) b))\n"
              "  (def b6 ((x i64)) -> i64 (fx+ 4 (fx* 2 5)))\n"
-             "  (def b7 ((x i64)) -> i64 (* x 0)))\n"))
+             "  (def b7 ((x i64)) -> i64 (fx* x 0)))\n"))
          (pres1 (xao-parse-lisp top-src))
          (pres2 (xao-parse-lisp mod-src)))
     (if (or (null (car pres1)) (null (car pres2)))
@@ -6933,7 +7439,7 @@
                          (lean-s1 (xao-emit-lean-proof-text seq-cr1 laws))
                          (lean-p2 (xao-emit-lean-proof-text par-cr2 laws))
                          (lean-s2 (xao-emit-lean-proof-text seq-cr2 laws))
-                         (task0 (xao-opt-one-form-task '(def t0 ((x i64)) -> i64 (+ x 0))
+                         (task0 (xao-opt-one-form-task '(def t0 ((x i64)) -> i64 (fx+ x 0))
                                   laws 4 250 nil (map) t bmap))
                          (pass (and (equal par-of1 seq-of1)
                                     (fx= (at par-sv1 0) (at seq-cnt1 0))
@@ -7084,7 +7590,7 @@
              (def mv-cdr-cons nil (bind (a b) (cdr (cons 1 (ret2))) (list a b)))
              (def f-tail nil (append nil (ret2)))
              (def mv-vals nil (append nil (values 1 2)))
-             (def sv-ok (xs) xs)))
+             (def sv-ok (xs) (car (cons (append nil xs) 1)))))
          (r5-5 (xao-st-check-prog "r5-5-mv-truncation-safe" mv-src mv-exp laws))
          ;; R5-6: inline (module ...) defmacro called via mod/macro or alias/macro must be macro-guarded
          (mac-src
@@ -7093,9 +7599,9 @@
              "  (export quote-it)\n"
              "  (defmacro quote-it (e) (list 'quote e)))\n"
              "(import mymac :as m)\n"
-             "(def f () (m/quote-it (+ 1 2)))\n"
-             "(def g () (mymac/quote-it (+ 1 2)))\n"
-             "(def h ((x i64)) -> i64 (+ x 0))\n"))
+             "(def f () (m/quote-it (fx+ 1 2)))\n"
+             "(def g () (mymac/quote-it (fx+ 1 2)))\n"
+             "(def h ((x i64)) -> i64 (fx+ x 0))\n"))
          (pmac (xao-parse-program mac-src))
          (r5-6-ok
            (if (car pmac)
@@ -7103,8 +7609,8 @@
                (equal of
                  '((module mymac (export quote-it) (defmacro quote-it (e) (list 'quote e)))
                    (import mymac :as m)
-                   (def f nil (m/quote-it (+ 1 2)))
-                   (def g nil (mymac/quote-it (+ 1 2)))
+                   (def f nil (m/quote-it (fx+ 1 2)))
+                   (def g nil (mymac/quote-it (fx+ 1 2)))
                    (def h ((x i64)) -> i64 x))))
              nil))
          (r5-6 (xao-st-report "r5-6-inline-mod-macro-guard" r5-6-ok
@@ -7119,9 +7625,9 @@
                 "(import r5cycb)\n(def a-fn () 1)\n"))
          (_w4 (write-file (xao-path-join tmp-dir "r5cycb.aln")
                 "(import r5cyca)\n(def char-code (s) \"cyc\")\n"))
-         (ext-src "(import r5extmod)\n(def f () (let ((x (char-code \"a\"))) (* x 0)))\n")
-         (mid-src "(import r5midmod)\n(def g () (let ((x (char-code \"a\"))) (* x 0)))\n")
-         (cyc-src "(import r5cyca)\n(def h () (let ((x (char-code \"a\"))) (* x 0)))\n")
+         (ext-src "(import r5extmod)\n(def f () (let ((x (char-code \"a\"))) (fx* x 0)))\n")
+         (mid-src "(import r5midmod)\n(def g () (let ((x (char-code \"a\"))) (fx* x 0)))\n")
+         (cyc-src "(import r5cyca)\n(def h () (let ((x (char-code \"a\"))) (fx* x 0)))\n")
          (pext (xao-parse-program ext-src))
          (pmid (xao-parse-program mid-src))
          (pcyc (xao-parse-program cyc-src))
@@ -7130,9 +7636,9 @@
                 (bind (of1 _sv1 _cr1) (xao-optimize-program-guarded (cdr pext) laws 4 250 nil tmp-dir)
                   (bind (of2 _sv2 _cr2) (xao-optimize-program-guarded (cdr pmid) laws 4 250 nil tmp-dir)
                     (bind (of3 _sv3 _cr3) (xao-optimize-program-guarded (cdr pcyc) laws 4 250 nil tmp-dir)
-                      (and (equal of1 '((import r5extmod) (def f nil (let ((x (char-code "a"))) (* x 0)))))
-                           (equal of2 '((import r5midmod) (def g nil (let ((x (char-code "a"))) (* x 0)))))
-                           (equal of3 '((import r5cyca) (def h nil (let ((x (char-code "a"))) (* x 0)))))))))))
+                      (and (equal of1 '((import r5extmod) (def f nil (let ((x (char-code "a"))) (fx* x 0)))))
+                           (equal of2 '((import r5midmod) (def g nil (let ((x (char-code "a"))) (fx* x 0)))))
+                           (equal of3 '((import r5cyca) (def h nil (let ((x (char-code "a"))) (fx* x 0)))))))))))
          (r5-7 (xao-st-report "r5-7-external-import-shadow" r5-7-ok
                  (if r5-7-ok "direct, transitive, and cyclic bare external import exports shadow builtin tables"
                    "external import export failed to shadow char-code")))
@@ -7156,19 +7662,20 @@
          ;; doubly-nested quasiquote templates accepted
          (t-bad (and (null (car (xao-parse-program "(def f () (->>))")))
                      (null (car (xao-parse-program "(def f (x) (->> x (and t)))")))
-                     (null (car (xao-parse-program "(def f (x) (->> x t))")))
                      (null (car (xao-parse-program "(def f (x) (->> x nil))")))
                      (null (car (xao-parse-program "(def f (x) (->> x 1.5))")))
                      (null (car (xao-parse-program "(def f (x) (->> x 42))")))
-                     (null (car (xao-parse-program "(def f (x) (->> x (t 1)))")))
+                     (null (car (xao-parse-program "(def f (x) (->> x (nil 1)))")))
                      (null (car (xao-parse-program "(def f () (|-\\>\\>|))")))
-                     (null (car (xao-parse-program "(def f (x) (|-\\>\\>| x t))")))
+                     (null (car (xao-parse-program "(def f (x) (|-\\>\\>| x if))")))
                      (null (car (xao-parse-program "(def f () `#(,(->>)))")))
                      (null (car (xao-parse-program "(def f (x) `#(,@(->> x (let ((a 1)) a))))")))
                      (null (car (xao-parse-program "(def f () ``(a ,,(->>)))")))
                      (null (car (xao-parse-program "(def f () !actors (recv-match ((:after (->>)) 0)))")))))
          (t-good (and (car (xao-parse-program "(def f (x) (->> x (+ 1) (* 2)))"))
                       (car (xao-parse-program "(def f (x) (->> x))"))
+                      (car (xao-parse-program "(def f (t) (->> 1 t))"))
+                      (car (xao-parse-program "(def g (t) (->> 1 (t 2)))"))
                       (car (xao-parse-program "(def f () '(->>))"))
                       (car (xao-parse-program "(def f () '(->> x t))"))
                       (car (xao-parse-program "(def f () #((->>)))"))
@@ -7176,7 +7683,7 @@
                       (car (xao-parse-program "(def f () `#((->>)))"))
                       (car (xao-parse-program "(def f () ``#(,(->>)))"))))
          (r4-13 (xao-st-report "r4-13-thread-shape-parity" (and t-bad t-good)
-                  (if (and t-bad t-good) "malformed ->> rejected (13/13), valid/quoted/nested-qq ->> accepted (8/8)"
+                  (if (and t-bad t-good) "malformed ->> rejected (12/12), valid/bound-t/quoted/nested-qq ->> accepted (10/10)"
                     (cat "t-bad=" (if t-bad "ok" "FAIL") " t-good=" (if t-good "ok" "FAIL"))))))
     (and r5-5 r5-6 r5-7 r4-5 r4-13)))
 
@@ -7187,11 +7694,11 @@
            (cat
              "(type IntVec (vec i64))\n"
              "(type (PairOf a b) (pair a b))\n"
-             "(def use-type ((x i64)) -> i64 (+ x 0))\n"
+             "(def use-type ((x i64)) -> i64 (fx+ x 0))\n"
              "(module TM\n"
              "  (type LocalPV (pvec i64))\n"
              "  (type (Res ok err) (pair ok err))\n"
-             "  (def inner ((n i64)) -> i64 (* n 1)))\n"))
+             "  (def inner ((n i64)) -> i64 (fx* n 1)))\n"))
          (type-exp
            '((type IntVec (vec i64))
              (type (PairOf a b) (pair a b))
@@ -7215,15 +7722,15 @@
            (cat
              "(def (swap a b) ((x a) (y b)) -> (pair b a) (cons y (if t x y)))\n"
              "(def- (id a) ((x a)) -> (a (not (null result))) (if t x x))\n"
-             "(def (keep-big a) ((n i64) (x a)) -> a (+ n 0))\n"
-             "(def (opt-i64 a) ((n i64) (x a)) -> i64 (+ n 0))\n"
-             "(defun-local (loc-id a) ((n i64) (x a)) -> i64 (* n 1))\n"
+             "(def (keep-big a) ((n i64) (x a)) -> a (fx+ n 0))\n"
+             "(def (opt-i64 a) ((n i64) (x a)) -> i64 (fx+ n 0))\n"
+             "(defun-local (loc-id a) ((n i64) (x a)) -> i64 (fx* n 1))\n"
              "(module GM\n"
-             "  (def (m-opt a) ((n i64) (x a)) -> i64 (+ n 0)))\n"))
+             "  (def (m-opt a) ((n i64) (x a)) -> i64 (fx+ n 0)))\n"))
          (gen-exp
-           '((def (swap a b) ((x a) (y b)) -> (pair b a) (cons y x))
+           '((def (swap a b) ((x a) (y b)) -> (pair b a) (cons y (if t x y)))
              (def- (id a) ((x a)) -> (a (not (null result))) x)
-             (def (keep-big a) ((n i64) (x a)) -> a (+ n 0))
+             (def (keep-big a) ((n i64) (x a)) -> a (fx+ n 0))
              (def (opt-i64 a) ((n i64) (x a)) -> i64 n)
              (defun-local (loc-id a) ((n i64) (x a)) -> i64 n)
              (module GM
@@ -7239,13 +7746,13 @@
          (gen-imp-forms (cdr (xao-parse-program "(def (imp a) ((x a)) -> a !io (print x) x)\n(def (ok a) ((x a)) -> a x)\n")))
          (gen-imp-map (xao-find-impure-defuns gen-imp-forms))
          (gen-imp-ok (and (has gen-imp-map 'imp) (not (has gen-imp-map 'ok))))
-         (gen-mac-src "(defmacro mym (x) x)\n(def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0)))\n")
+         (gen-mac-src "(defmacro mym (x) x)\n(def (use-m a) ((n i64) (x a)) -> i64 (mym (fx+ n 0)))\n")
          (gen-mac-p (xao-parse-program gen-mac-src))
          (gen-mac-ok
            (and (car gen-mac-p)
                 (bind (of _sv _cr) (xao-optimize-program-guarded (cdr gen-mac-p) laws 4 250 nil tmp-dir)
-                  (equal of '((defmacro mym (x) x) (def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0))))))))
-         (gen-cert-p (xao-parse-program "(def (id-lean a) ((x i64) (y a)) -> i64 (+ x 0))"))
+                  (equal of '((defmacro mym (x) x) (def (use-m a) ((n i64) (x a)) -> i64 (mym (fx+ n 0))))))))
+         (gen-cert-p (xao-parse-program "(def (id-lean a) ((x i64) (y a)) -> i64 (fx+ x 0))"))
          (gen-cert-ok
            (and (car gen-cert-p)
                 (bind (of _sv cr) (xao-optimize-program-cert-ex (cdr gen-cert-p) laws 4 250 t)
@@ -7319,12 +7826,12 @@
                 (not (null (car (xao-parse-program "(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))"))))))
          (cont-src
            (cat
-             "(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (+ n 0)))\n"
-             "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (+ n 0)))\n"
-             "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (+ n 0)))\n"
-             "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (+ n 0))))\n"
-             "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (+ n 0))))\n"
-             "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (+ n 0))))\n"))
+             "(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (fx+ n 0)))\n"
+             "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (fx+ n 0)))\n"
+             "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (fx+ n 0)))\n"
+             "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (fx+ n 0))))\n"
+             "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (fx+ n 0))))\n"
+             "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (fx+ n 0))))\n"))
          (cont-exp
            '((def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 n))
              (def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv n))
@@ -7416,11 +7923,11 @@
          (_m7 (sys-mkdir empty-dir))
          (evil-src
            (cat "(module sub.evil\n"
-                "  (export + car)\n"
-                "  (def + ((a i64) (b i64)) -> i64 (- a b))\n"
-                "  (def car (x) 777))\n"))
+                "  (export fx+ fx-)\n"
+                "  (def fx+ ((a i64) (b i64)) -> i64 (- a b))\n"
+                "  (def fx- (a b) 777))\n"))
          (sneaky-src
-           (cat "(def + ((a i64) (b i64)) -> i64 (- a b))\n"
+           (cat "(def fx+ ((a i64) (b i64)) -> i64 (- a b))\n"
                 "(module sub.sneaky\n"
                 "  (export foo)\n"
                 "  (def foo () 42))\n"))
@@ -7435,10 +7942,10 @@
          (_w4 (write-file (xao-path-join lib1-sub "other.aln") "(module sub.other (export z) (def z () 0))\n"))
          (_w5 (write-file (xao-path-join lib2-sub "evil.aln") evil-src))
          (body-src
-           (cat "(def f ((x i64)) -> i64 (+ x 0))\n"
-                "(def g () -> i64 (+ 10 3))\n"
-                "(def h () -> i64 (car (cons 1 2)))\n"
-                "(def k ((y i64)) -> i64 (* y 1))\n"))
+           (cat "(def f ((x i64)) -> i64 (fx+ x 0))\n"
+                "(def g () -> i64 (fx+ 10 3))\n"
+                "(def h () -> i64 (fx- 5 5))\n"
+                "(def k ((y i64)) -> i64 (fx* y 1))\n"))
          ;; 1. Unresolved unqualified imports (bare and dotted) + malformed/traversal imports fail closed with rewritten=0
          (p-bare (xao-parse-program (cat "(import nonexistent)\n" body-src)))
          (p-dot (xao-parse-program (cat "(import sub.nonexistent)\n" body-src)))
@@ -7470,9 +7977,9 @@
          (p-evil (xao-parse-program (cat "(import sub.evil)\n" body-src)))
          (exp-evil
            '((import sub.evil)
-             (def f ((x i64)) -> i64 (+ x 0))
-             (def g nil -> i64 (+ 10 3))
-             (def h nil -> i64 (car (cons 1 2)))
+             (def f ((x i64)) -> i64 (fx+ x 0))
+             (def g nil -> i64 (fx+ 10 3))
+             (def h nil -> i64 (fx- 5 5))
              (def k ((y i64)) -> i64 y)))
          (res-rel-ok
            (and (car p-evil)
@@ -7492,47 +7999,47 @@
                 (bind (of1 sv1 cr1) (xao-optimize-program-guarded-ex (cdr p-evil) laws 4 250 t empty-dir (list lib1 lib2))
                   (and (equal of1 exp-evil) (fx= (at sv1 1) 1) (fx= (at sv1 2) 1) (not (null cr1))))))
          (r2 (xao-st-report "n07-dotted-import-rel-and-libdir" (and res-rel-ok res-libdir-ok)
-               "sub.evil resolved via relative path and repeatable --lib-dir shadows +/car while rewriting (* y 1)"))
+               "sub.evil resolved via relative path and repeatable --lib-dir shadows fx+/fx- while rewriting (fx* y 1)"))
          ;; 3. Qualified :as and selective :only import semantics (unresolved vs resolved vs top-level leak)
          (p-as-miss (xao-parse-program (cat "(import sub.missing :as m)\n" body-src)))
          (p-as-res (xao-parse-program
                      (cat "(import sub.evil :as e)\n"
-                          "(def f ((x i64)) -> i64 (+ x 0))\n"
-                          "(def g () -> i64 (e/+ 10 3))\n"
-                          "(def h () -> i64 (car (cons 1 2)))\n")))
+                          "(def f ((x i64)) -> i64 (fx+ x 0))\n"
+                          "(def g () -> i64 (e/fx+ 10 3))\n"
+                          "(def h () -> i64 (fx- 5 5))\n")))
          (p-as-sneak (xao-parse-program
                        (cat "(import sub.sneaky :as s)\n"
-                            "(def g () -> i64 (+ 10 3))\n"
-                            "(def k ((y i64)) -> i64 (* y 1))\n")))
-         (p-only-plus (xao-parse-program (cat "(import sub.evil :only (+))\n" body-src)))
+                            "(def g () -> i64 (fx+ 10 3))\n"
+                            "(def k ((y i64)) -> i64 (fx* y 1))\n")))
+         (p-only-plus (xao-parse-program (cat "(import sub.evil :only (fx+))\n" body-src)))
          (p-only-empty (xao-parse-program (cat "(import sub.evil :only ())\n" body-src)))
          (as-only-ok
            (and (car p-as-miss) (car p-as-res) (car p-as-sneak) (car p-only-plus) (car p-only-empty)
                 ;; Unresolved :as fails closed (Alien bundler concatenates external top-level forms)
                 (bind (ofm svm crm) (xao-optimize-program-guarded-ex (cdr p-as-miss) laws 4 250 t empty-dir nil)
                   (and (equal ofm (cdr p-as-miss)) (fx= (at svm 1) 0) (fx= (at svm 2) 0) (null crm)))
-                ;; Resolved pure module :as does not shadow unqualified +/car
+                ;; Resolved pure module :as does not shadow unqualified fx+/fx-
                 (bind (ofr svr _crr) (xao-optimize-program-guarded-ex (cdr p-as-res) laws 4 250 nil rel-root nil)
                   (and (equal ofr
                          '((import sub.evil :as e)
                            (def f ((x i64)) -> i64 x)
-                           (def g nil -> i64 (e/+ 10 3))
-                           (def h nil -> i64 1)))
+                           (def g nil -> i64 (e/fx+ 10 3))
+                           (def h nil -> i64 0)))
                        (fx= (at svr 1) 2)))
-                ;; Resolved external file with top-level (def + ...) outside module still shadows + under :as
+                ;; Resolved external file with top-level (def fx+ ...) outside module still shadows fx+ under :as
                 (bind (ofs svs _crs) (xao-optimize-program-guarded-ex (cdr p-as-sneak) laws 4 250 nil rel-root nil)
                   (and (equal ofs
                          '((import sub.sneaky :as s)
-                           (def g nil -> i64 (+ 10 3))
+                           (def g nil -> i64 (fx+ 10 3))
                            (def k ((y i64)) -> i64 y)))
                        (fx= (at svs 1) 1)))
-                ;; Resolved :only (+) shadows only +, leaving car and * rewritable
+                ;; Resolved :only (fx+) shadows only fx+, leaving fx- and fx* rewritable
                 (bind (ofo svo _cro) (xao-optimize-program-guarded-ex (cdr p-only-plus) laws 4 250 nil rel-root nil)
                   (and (equal ofo
-                         '((import sub.evil :only (+))
-                           (def f ((x i64)) -> i64 (+ x 0))
-                           (def g nil -> i64 (+ 10 3))
-                           (def h nil -> i64 1)
+                         '((import sub.evil :only (fx+))
+                           (def f ((x i64)) -> i64 (fx+ x 0))
+                           (def g nil -> i64 (fx+ 10 3))
+                           (def h nil -> i64 0)
                            (def k ((y i64)) -> i64 y)))
                        (fx= (at svo 1) 2)))
                 ;; Resolved :only () shadows nothing
@@ -7541,11 +8048,11 @@
                          '((import sub.evil :only nil)
                            (def f ((x i64)) -> i64 x)
                            (def g nil -> i64 13)
-                           (def h nil -> i64 1)
+                           (def h nil -> i64 0)
                            (def k ((y i64)) -> i64 y)))
                        (fx= (at sve 1) 4)))))
          (r3 (xao-st-report "n07-import-as-and-only-semantics" as-only-ok
-               "unresolved :as fails closed; resolved :as, top-level leak, :only (+), and :only () match Alien semantics"))
+               "unresolved :as fails closed; resolved :as, top-level leak, :only (fx+), and :only () match Alien semantics"))
          ;; 4. CLI --lib-dir parsing and validation
          (cli-res (xao-parse-args-loop (list "--lib-dir" lib1 "--lib-dir" lib2 "--file" "a.aln") (xao-default-opts)))
          (cli-miss (xao-parse-args-loop (list "--lib-dir") (xao-default-opts)))
@@ -7559,6 +8066,625 @@
                "repeatable --lib-dir preserves order and validates existing directories")))
     (and r1 r2 r3 r4)))
 
+;; Self-test assertion: guarded-optimize `src` (imports resolved under dir) and require the exact output forms with
+;; rewritten == verified == rcnt.
+(def xao-st-check-guarded (name src expected-forms (rcnt i64) dir laws) (!io !fs-ro !try)
+  (let ((pres (xao-parse-program src)))
+    (if (null (car pres))
+      (xao-st-report name nil (cdr pres))
+      (bind (oforms sv _cr) (xao-optimize-program-guarded (cdr pres) laws 4 250 nil dir)
+        (xao-st-report name (and (equal oforms expected-forms) (fx= (at sv 1) rcnt) (fx= (at sv 2) rcnt))
+          (cat (format-program (xao-fl-dec oforms)) " rewritten=" (str (at sv 1)) " verified=" (str (at sv 2))))))))
+
+;; Self-test assertion: `src` comes back unchanged from the guarded optimizer in plain and Lean-cert mode, with
+;; rewritten=0, verified=0 and no certificate records (so no Lean theorem can be emitted for it).
+(def xao-st-kept-guarded (name src dir laws) (!io !fs-ro !try)
+  (let ((pres (xao-parse-program src)))
+    (if (null (car pres))
+      (xao-st-report name nil (cdr pres))
+      (bind (of1 sv1 _c1) (xao-optimize-program-guarded (cdr pres) laws 4 250 nil dir)
+        (bind (of2 sv2 cr2) (xao-optimize-program-guarded (cdr pres) laws 4 250 t dir)
+          (xao-st-report name
+            (and (equal of1 (cdr pres)) (equal of2 (cdr pres)) (fx= (at sv1 1) 0) (fx= (at sv1 2) 0)
+                 (fx= (at sv2 1) 0) (null cr2))
+            (cat (format-program (xao-fl-dec of1)) " rewritten=" (str (at sv1 1)))))))))
+
+;; Self-test OPT-1..3: an optimized subform never lands where the compiler re-reads it as syntax (dynamic call head,
+;; def header slot, guardless match/recv-match :when slot, cond catch-all test), while legal rewrites still happen.
+(def xao-st-test-syntax-slots (laws tmp-dir) (!io !fs-ro !try)
+  (xao-all-pass
+    (xao-st-kept-guarded "opt1-dyn-head-and" "(def f (and) ((if t and and) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-if" "(def f (if) ((if t if if) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-if-carcons" "(def f (if) ((car (cons if 0)) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-progn" "(def f (progn) ((if t progn progn) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-or" "(def f (or) ((if t or or) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-values" "(def f (values) ((if t values values) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-let" "(def f (let) ((if t let let) 10 20))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-arrow-kw" "(def f (-> :when) (list ((if t -> ->) 1) ((if t :when :when) 2)))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-plain-sym" "(def f (g) ((car (cons g 0)) 1 2))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-literals" "(def f (c) (list ((if t 5 5) 1) ((if t 1.5 1.5) 1) ((if c \"s\" \"s\") 1)))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-new-lambda" "(def f (c) (if c ((if t (lambda (x) x) 0) 1 2) 7))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-carcons-lambda" "(def f (c) (if c ((car (cons (lambda (x) x) 0)) 1 2) 7))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-verbatim" "(def f (c (x i64) h) ((if c (fx+ x 0) h) 10 20)) (def g (c (x i64) h) ((if t (fx+ x 1) h) 1))" tmp-dir laws)
+    (xao-st-kept-guarded "opt1-dyn-head-lambda-body-kept" "(def f ((y i64)) ((lambda (x) (fx+ y 0)) 1))" tmp-dir laws)
+    (xao-st-check-guarded "opt1-dyn-head-args-opt" "(def f (and (y i64)) ((if t and and) (fx+ y 0) 20))"
+      '((def f (and (y i64)) ((if t and and) y 20))) 1 tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-requires" "(def requires (s) !io (print s) nil) (def f () !io (if t (requires \"SIDE_EFFECT_RAN\") (requires \"SIDE_EFFECT_RAN\")) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-cap-call" "(def !io () (/ 1 0)) (def f () (if t (!io) (!io)) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-arrow-trap" "(def f (-> i64) (if t -> ->) (i64 (/ 1 0)) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-arrow-type" "(def f (-> i64 x) (if t -> ->) i64 x)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-bang-sym" "(def f (!x) (if t !x !x) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-unknown-cap-list" "(def !foo (a) a) (def f () (if t (!foo 1) (!foo 1)) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-after-ret-and-cap" "(def ensures (x) !io (print x) t) (def f () -> i64 !io (if t (ensures 1) (ensures 1)) 42)" tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-after-contract" "(def decreases (x) x) (def f ((n i64)) (requires (> n 0)) (if t (decreases n) (decreases n)) n)" tmp-dir laws)
+    (xao-st-check-guarded "opt2-hdr-rest-still-opt" "(def requires (s) !io (print s) nil) (def f ((x i64)) !io (if t (requires \"S\") (requires \"S\")) (fx+ x 0))"
+      '((def requires (s) !io (print s) nil) (def f ((x i64)) !io (if t (requires "S") (requires "S")) x)) 1 tmp-dir laws)
+    (xao-st-kept-guarded "opt2-hdr-single-form-kept" "(def f (->) (if t -> ->)) (def g (!x) (if t !x !x))" tmp-dir laws)
+    (xao-st-kept-guarded "opt3-match-when" "(def f (:when) (match 1 (_ (if t :when :when) nil 42) (_ 99)))" tmp-dir laws)
+    (xao-st-kept-guarded "opt3-match-when-2-forms" "(def f (:when) (match 1 (_ (if t :when :when) 42) (_ 99)))" tmp-dir laws)
+    (xao-st-kept-guarded "opt3-recv-match-when" "(def f (:when) !actors (recv-match (_ (if t :when :when) nil 42) (_ 99)))" tmp-dir laws)
+    (xao-st-check-guarded "opt3-match-rest-still-opt" "(def f (:when (x i64)) (match 1 (_ (if t :when :when) (fx+ x 0) 42)))"
+      '((def f (:when (x i64)) (match 1 (_ (if t :when :when) x 42)))) 1 tmp-dir laws)
+    (xao-st-check-guarded "opt3-guarded-body-free" "(def f (:when (x i64)) (match 1 (_ :when t (if t :when :when) (fx+ x 0))))"
+      '((def f (:when (x i64)) (match 1 (_ :when t :when x)))) 1 tmp-dir laws)
+    (xao-st-kept-guarded "opt3-cond-else-test" "(def f (c) (cond ((if c else else) 1) (t 2)))" tmp-dir laws)
+    (xao-st-kept-guarded "opt3-cond-otherwise-test" "(def f (c) (cond ((if c otherwise otherwise) 1) (t 2)))" tmp-dir laws)
+    (xao-st-check-guarded "opt3-cond-test-still-opt" "(def f ((x i64)) (cond ((> (fx+ x 0) 0) 1) (t 2)))"
+      '((def f ((x i64)) (cond ((> x 0) 1) (t 2)))) 1 tmp-dir laws)))
+
+;; Self-test OPT-4..9: strict mode and imported top-level macro calls fail closed (no Lean records), every quoted
+;; clause is macro-scanned, the def guard is positional (unforgeable), and dotted qq/defmacro and macro-arg ->> parse.
+(def xao-st-test-macro-guard-2 (laws tmp-dir) (!io !fs !try)
+  (let* ((libd (xao-path-join tmp-dir "o4lib"))
+         (_m1 (sys-mkdir libd))
+         (_w1 (write-file (xao-path-join libd "o4ext.aln") "(module o4ext (export fx*) (def fx* (a b) 999))\n"))
+         (_w2 (write-file (xao-path-join tmp-dir "genmod.aln") "(module genmod (defmacro gen-fx () '(def fx* (a b) 999)) (gen-fx))\n"))
+         (_w3 (write-file (xao-path-join tmp-dir "o5gen.aln") "(module o5gen (defmacro gen-fx () '(def fx* (a b) 999)) (gen-fx))\n"))
+         (_w4 (write-file (xao-path-join tmp-dir "o5mid.aln") "(module o5mid (import o5gen) (def helper () 1))\n"))
+         (_w5 (write-file (xao-path-join tmp-dir "o5mm.aln") "(module o5mm (defmacro mk (n) (list 'defmacro n '(x) 'x)))\n"))
+         (_w6 (write-file (xao-path-join tmp-dir "o9mq.aln") "(module o9mq (export qi) (defmacro qi (x) (list 'quote x)))\n"))
+         (o9-path (xao-path-join tmp-dir "o9main.aln"))
+         (_w7 (write-file o9-path "(import o9mq)\n(def main () (qi (->>)))\n"))
+         (o9b-path (xao-path-join tmp-dir "o9miss.aln"))
+         (_w8 (write-file o9b-path "(import o9nosuch)\n(def main () (foo (->>)))\n"))
+         (o4-src "(defmacro gen-fx () (quote (def fx* (a b) 999))) (gen-fx) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))")
+         (o4-p (xao-parse-program o4-src))
+         (o4-lean-ok
+           (and (car o4-p)
+                (bind (_of sv cr) (xao-optimize-program-guarded (cdr o4-p) laws 4 250 t tmp-dir)
+                  (let ((lean (xao-emit-lean-proof-text cr laws)))
+                    (and (fx= (at sv 0) 2) (fx= (at sv 1) 0) (fx= (at sv 2) 0) (null cr)
+                         (not (xao-str-contains-p lean "theorem opt_f_sound")))))))
+         (o4-lib-p (xao-parse-program "(import o4ext) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))"))
+         (o4-lib-ok
+           (and (car o4-lib-p)
+                (bind (of sv _cr) (xao-optimize-program-guarded-ex (cdr o4-lib-p) laws 4 250 nil tmp-dir (list libd))
+                  (and (equal of '((import o4ext) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 y)))
+                       (fx= (at sv 1) 1)))))
+         (o9-file (xao-parse-program-file o9-path nil))
+         (o9-miss (xao-parse-program-file o9b-path nil))
+         (big-src (cat "(defmacro idm (x) x) (def __xao-kept (n) n) (def a (x) (idm x)) (def b1 (x) (__xao-kept 1000000000000000000000))"
+                       " (def b2 (x) (__xao-kept -1)) (def b3 (x) (__xao-kept 99)) (def b4 (x) (__xao-kept 0))")))
+    (xao-all-pass
+      (xao-st-report "opt4-strict-lean-honest" o4-lean-ok "top-level macro call: rewritten=0 verified=0, no opt_f_sound theorem")
+      (xao-st-kept-guarded "opt4-strict-car" o4-src tmp-dir laws)
+      (xao-st-kept-guarded "opt4-strict-plus" "(defmacro gen-plus () (quote (def fx+ (a b) 999))) (gen-plus) (def f ((x i64)) -> i64 (fx+ x 0))" tmp-dir laws)
+      (xao-st-kept-guarded "opt4-strict-fxmul" "(defmacro gen-fxmul () (quote (def fx* (a b) 999))) (gen-fxmul) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-kept-guarded "opt4-strict-in-module" "(defmacro gen-fx () (quote (def fx* (a b) 999))) (module M (gen-fx)) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-kept-guarded "opt4-strict-toplevel-expr" "(print 1) (def f ((x i64)) -> i64 (fx+ x 0))" tmp-dir laws)
+      (xao-st-kept-guarded "opt4-unresolved-import" "(import o4nosuch) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))" tmp-dir laws)
+      (xao-st-report "opt4-lib-dir-import-shadows" o4-lib-ok "--lib-dir module exporting fx* keeps (fx* x 8), still rewrites (fx+ y 0)")
+      (xao-st-kept-guarded "opt5-ext-module-macro-call" "(import genmod) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))" tmp-dir laws)
+      (xao-st-kept-guarded "opt5-transitive-ext-macro-call" "(import o5mid) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-kept-guarded "opt5-ext-macro-generating-macro" "(import o5mm) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-kept-guarded "opt6-case-quote-clause" "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0)))" tmp-dir laws)
+      (xao-st-kept-guarded "opt6-cond-quote-clause" "(defmacro mym (x) (list (quote quote) x)) (def f (quote) (cond (quote (mym (fx+ 1 2))) (t 0)))" tmp-dir laws)
+      (xao-st-kept-guarded "opt6-let-quote-binding" "(defmacro mym (x) (list (quote quote) x)) (def f () (let ((quote (mym (fx+ 1 2)))) quote))" tmp-dir laws)
+      (xao-st-check-guarded "opt6-other-defs-still-opt"
+        "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0))) (def g ((y i64)) -> i64 (fx+ y 0))"
+        '((defmacro mym (x) (list 'quote x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0))) (def g ((y i64)) -> i64 y)) 1 tmp-dir laws)
+      (xao-st-kept-guarded "opt7-kept-sentinel-swap"
+        "(defmacro idm (x) x) (def __xao-kept (n) (+ n 100)) (module A (export f) (def f (x) (idm (+ x 1)))) (module B (export f) (def f (x) (__xao-kept 0))) (import B :as b) (def main () (b/f 5))"
+        tmp-dir laws)
+      (xao-st-kept-guarded "opt7-kept-sentinel-bigint-neg" big-src tmp-dir laws)
+      (xao-st-check-guarded "opt7-positional-restore"
+        "(defmacro idm (x) x) (module A (export f g) (def f (x) (idm (+ x 1))) (def g ((y i64)) -> i64 (fx+ y 0))) (module B (export f) (def f (x) (idm x)) (def h ((z i64)) -> i64 (fx* z 1)))"
+        '((defmacro idm (x) x)
+          (module A (export f g) (def f (x) (idm (+ x 1))) (def g ((y i64)) -> i64 y))
+          (module B (export f) (def f (x) (idm x)) (def h ((z i64)) -> i64 z))) 2 tmp-dir laws)
+      (xao-st-kept-guarded "opt8-dotted-qq" "(def f (x) `(,x . 1)) (def g (x) `((,x . 1) (2 . ,x) . 3)) (def h (x) `(a ,@x . 3))" tmp-dir laws)
+      (xao-st-kept-guarded "opt8-nested-dotted-qq" "(def f (x) `(a (quasiquote (b . (unquote (c . d)))))) (def g (x) `(1 . #(2 ,x)))" tmp-dir laws)
+      (xao-st-kept-guarded "opt8-defmacro-dotted-rest" "(defmacro mylist (a . rest) `(list ,a ,@rest)) (def main () (mylist 1 2 3))" tmp-dir laws)
+      (xao-st-report "opt8-improper-still-rejected"
+        (and (null (car (xao-parse-program "(def f (x) `(a ,(b . c)))")))
+             (null (car (xao-parse-program "(def f () (quote a . 1.5))")))
+             (null (car (xao-parse-program "(def f () `(a (unquote b . 1.5)))")))
+             (null (car (xao-parse-program "(defmacro m (a . 1.5) a) (def main () 1)")))
+             (null (car (xao-parse-program "(defmacro m (a) a . 1.5) (def main () 1)")))
+             (null (car (xao-parse-program "(def f (x) `(a ,@(list . x)))")))
+             (null (car (xao-parse-program "(defmacro m (a . 5) a)")))
+             (null (car (xao-parse-program "(def f (a . rest) a)")))
+             (null (car (xao-parse-program "(def f (x) `(a (unquote . x)))")))
+             (null (car (xao-parse-program "(def f (x) (quasiquote . x))")))
+             (null (car (xao-parse-program "quote (a . b)")))
+             (null (car (xao-parse-program "quasiquote (def f (x) (a . b))"))))
+        "unquoted dotted code, bad rest params, malformed (un)quasiquote and a bare top-level quote prefix rejected")
+      (xao-st-kept-guarded "opt9-thread-in-macro-arg" "(defmacro quote-it (x) (list (quote quote) x)) (def main () (quote-it (->>)))" tmp-dir laws)
+      (xao-st-kept-guarded "opt9-thread-macro-in-step-args"
+        "(defmacro qi (x &rest r) (list (quote quote) x)) (def f (x) (->> x (list (qi (->>))))) (def g () (->> (qi (->>)) (list)))"
+        tmp-dir laws)
+      (xao-st-report "opt9-thread-macro-step-head-is-code"
+        (null (car (xao-parse-program "(defmacro qi (x y) (list (quote quote) x)) (def f (x) (->> x (qi (->>))))")))
+        "a ->> step head is never macro-expanded by the compiler, so its arguments are checked like the compiler does")
+      (xao-st-kept-guarded "opt9-thread-in-module-macro" "(module mm (export qi) (defmacro qi (x) (list (quote quote) x))) (def f () (mm/qi (->>)))" tmp-dir laws)
+      (xao-st-report "opt9-thread-outside-macro-rejected"
+        (and (null (car (xao-parse-program "(def g (x) x) (def f () (g (->>)))")))
+             (null (car (xao-parse-program "(defmacro qi (x) x) (def f () (list (->>) (qi 1)))"))))
+        "malformed ->> in ordinary code still rejected")
+      (xao-st-report "opt9-cli-imported-macro-and-fail-closed"
+        (and (car o9-file) (car o9-miss)
+             (bind (of _sv _cr) (xao-optimize-program-guarded-res (at (cdr o9-miss) 0) laws 4 250 nil (at (cdr o9-miss) 1))
+               (equal of (at (cdr o9-miss) 0))))
+        "imported macro args and unknown-head args under an unresolved import are not ->>-checked; unresolved stays verbatim")
+      (xao-st-report "opt9-fail-closed-still-checks-code"
+        (and (null (car (xao-parse-program "(import o9nosuch) (def f () (->>))")))
+             (null (car (xao-parse-program "(mystery 1) (def f (c) (if c (->>) 0))")))
+             (car (xao-parse-program "(mystery 1) (def f (c) (if c (foo (->>)) 0))")))
+        "under fail-closed guards ->> is still validated outside possible macro calls"))))
+
+;; Self-test red-team round: a user macro named `type` is a top-level macro call, single-form bodies never become
+;; contracts, literal lambdas never move, dotted data in macro args/case keys/patterns parses, bound `t` steps and
+;; reverted custom-law rewrites keep honest stats.
+(def xao-st-test-redteam-fixes (laws tmp-dir) (!io !fs !try)
+  (let* ((_w1 (write-file (xao-path-join tmp-dir "o10typ.aln")
+                (cat "(module o10typ (export helper) (def helper () 1))\n"
+                     "(defmacro type (a b) (quote (def fx* (a b) 999)))\n(type foo bar)\n")))
+         (_w2 (write-file (xao-path-join tmp-dir "o11mq.aln") "(module o11mq (export cp) (defmacro cp (p) (list 'quote (car p))))\n"))
+         (o11-path (xao-path-join tmp-dir "o11main.aln"))
+         (_w3 (write-file o11-path "(import o11mq)\n(def main () (cp (1 . 2)))\n"))
+         (o11 (xao-parse-program-file o11-path nil))
+         (cl (xao-parse-law-forms '((law to-else (x) (cons x 1) else) (law to-when (x) (cons x 2) :when))))
+         (claws (if (car cl) (xao-append-fast laws (cdr cl)) laws))
+         (cs-p (xao-parse-program
+                 (cat "(def f ((x i64)) -> i64 (cond ((cons 0 1) (fx+ x 0)) (t 2)))\n"
+                      "(def g ((x i64)) -> i64 (match 1 (_ (cons 0 2) (fx+ x 0) 42) (_ 99)))\n")))
+         (cs-ok (and (car cl) (car cs-p)
+                     (bind (of sv _cr) (xao-optimize-program-guarded (cdr cs-p) claws 4 250 nil tmp-dir)
+                       (and (equal of '((def f ((x i64)) -> i64 (cond ((cons 0 1) x) (t 2)))
+                                        (def g ((x i64)) -> i64 (match 1 (_ (cons 0 2) x 42) (_ 99)))))
+                            (fx= (at sv 1) 2) (fx= (at sv 2) 2) (fx= (at sv 5) 0))))))
+    (xao-all-pass
+      (xao-st-kept-guarded "rev1-type-macro-local" "(defmacro type (x) (quote (def fx* (a b) 999))) (type foo) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))" tmp-dir laws)
+      (xao-st-kept-guarded "rev1-type-macro-imported" "(import o10typ) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))" tmp-dir laws)
+      (xao-st-kept-guarded "rev1-type-macro-generates-macro"
+        "(defmacro type (a b) (list (sym (cat \"def\" \"macro\")) (quote mym) (quote (x)) (quote (list (quote quote) x)))) (type foo bar) (def f () (mym (fx+ 1 2))) (def g () (mym (->>)))"
+        tmp-dir laws)
+      (xao-st-kept-guarded "rev2-single-form-contract-in-module"
+        "(def ensures (x) (+ x 1000)) (module M (export f) (def ensures (x) (+ x 1)) (def f (x) (if t (ensures x) (ensures x)))) (import M :as m) (def main () (m/f 5))"
+        tmp-dir laws)
+      (xao-st-kept-guarded "rev2-single-form-requires-decreases"
+        "(def requires (x) x) (def decreases (x) x) (def f ((x i64)) (if t (requires x) (requires x))) (def g ((x i64)) (requires (> x 0)) (if t (decreases x) (decreases x)))"
+        tmp-dir laws)
+      (xao-st-kept-guarded "rev3-lambda-typed-let" "(def f (c) (if c (let (((g (fn (i64) i64)) (if t (lambda (x y) x) (lambda (x y) x)))) (g 1)) 7))" tmp-dir laws)
+      (xao-st-kept-guarded "rev3-lambda-ho-arg" "(def apply1 ((g (fn (i64) i64))) -> i64 (g 1)) (def f (c) (if c (apply1 (if t (lambda (x y) x) (lambda (x y) x))) 7))" tmp-dir laws)
+      (xao-st-kept-guarded "rev3-lambda-pmap-xa-try"
+        "(def f (c) (if c (pmap (if t (lambda (x y) x) (lambda (x y) x)) (list 1 2)) 7)) (def g () !try (xa-try (if t (lambda () 1) (lambda () 1))))"
+        tmp-dir laws)
+      (xao-st-check-guarded "rev3-lambda-unmoved-still-opt" "(def f ((y i64)) (list (lambda (x) x) (fx+ y 0)))"
+        '((def f ((y i64)) (list (lambda (x) x) y))) 1 tmp-dir laws)
+      (xao-st-kept-guarded "rev4-dotted-macro-arg" "(defmacro car-of-pair (p) (list (quote quote) (car p))) (def main () (car-of-pair (1 . 2)))" tmp-dir laws)
+      (xao-st-kept-guarded "rev4-dotted-toplevel-macro-arg" "(defmacro mk-def (spec) (list (quote def) (car spec) nil (cdr spec))) (mk-def (foo . 42)) (def main () (foo))" tmp-dir laws)
+      (xao-st-kept-guarded "rev4-dotted-case-key-and-pattern"
+        "(def f () (case (quote (1 . 2)) (((1 . 2)) 42) (else 0))) (def g (x) (match x ((quote (1 . 2)) 42) (_ 0))) (def h () !actors (recv-match ((quote (1 . 2)) 42) ((:after 5) 0)))"
+        tmp-dir laws)
+      (xao-st-report "rev4-dotted-code-still-rejected"
+        (and (null (car (xao-parse-program "(def f (x) `(1 . #(2 ,(a . b))))")))
+             (null (car (xao-parse-program "(def f () (case 1 (1 (a . b)) (else 0)))")))
+             (null (car (xao-parse-program "(def f (x) (match x (_ (a . b))))")))
+             (null (car (xao-parse-program "(def f () !actors (recv-match ((:after (a . b)) 0)))")))
+             (null (car (xao-parse-program "(def g (x) x) (def main () (g (1 . 2)))")))
+             (null (car (xao-parse-program "(defmacro m (x) x) (def main () (m . 1))"))))
+        "dotted code in qq-vector unquotes, case/match bodies, :after timeouts, plain call args and dotted macro calls rejected")
+      (xao-st-report "rev4-cli-imported-macro-dotted-arg" (car o11) "a resolved imported macro may take dotted data")
+      (xao-st-report "rev6-reverted-custom-law-stats" cs-ok "reverted custom rewrites leave rewritten=2 verified=2 unverified_custom=0"))))
+
+;; Self-test review round 2: vec tag slots, the static-type narrowing guard, verbatim dynamic heads, vectors in the
+;; macro scans, dotted float tails, one cap slot in ->> checks, unreadable inputs, parallel restore and restore mismatch.
+(def xao-st-test-r2-fixes (laws tmp-dir) (!io !fs !exec !try)
+  (let* ((_w1 (write-file (xao-path-join tmp-dir "o12vmm.aln")
+                "(module o12vmm (export mk) (defmacro mk (n) (list (at (quote #(defmacro)) 0) n (quote (x)) (quote x))))\n"))
+         (secret (xao-path-join tmp-dir "o12secret.aln"))
+         (_w2 (write-file secret "(def f ((x i64)) -> i64 (fx+ x 0))\n"))
+         (_c1 (sys-exec (list "/bin/chmod" "000" secret) ""))
+         (rd-ok (eq (at (xa-try (lambda () (read-file secret))) 0) 'ok))
+         (pf (xao-parse-program-file secret nil))
+         (lf (xao-load-laws-file secret))
+         (f7-ok (or rd-ok
+                    (and (null (car pf)) (equal (cdr pf) (cat "cannot read file: " secret))
+                         (null (car lf)) (equal (cdr lf) (cat "cannot read file: " secret)))))
+         (_c2 (sys-exec (list "/bin/chmod" "600" secret) ""))
+         (par-src (cat "(defmacro idm (x) x)\n(def a1 ((x i64)) -> i64 (fx+ x 0))\n(def p1 (x) (idm (fx+ 1 2)))\n"
+                       "(def a2 ((x i64)) -> i64 (fx* x 8))\n"
+                       "(module M (export p2 a3) (def p2 (x) (idm x)) (def a3 ((y i64)) -> i64 (fx- y y)))\n"
+                       "(def a4 ((x i64)) -> i64 (fx* x 1))\n(def p3 () (idm 7))\n(def a5 ((x i64)) -> i64 (fx+ (fx+ x 1) 0))\n"
+                       "(def a6 ((x i64)) -> i64 (if t (fx+ x 0) 0))\n(def p4 (x) (idm (fx* x 4)))\n"))
+         (par-exp '((defmacro idm (x) x) (def a1 ((x i64)) -> i64 x) (def p1 (x) (idm (fx+ 1 2)))
+                    (def a2 ((x i64)) -> i64 (fxshl x 3))
+                    (module M (export p2 a3) (def p2 (x) (idm x)) (def a3 ((y i64)) -> i64 0))
+                    (def a4 ((x i64)) -> i64 x) (def p3 nil (idm 7)) (def a5 ((x i64)) -> i64 (fx+ x 1))
+                    (def a6 ((x i64)) -> i64 x) (def p4 (x) (idm (fx* x 4)))))
+         (par-p (xao-parse-program par-src))
+         (par-ok (and (car par-p) (fx>= (len (cdr par-p)) 8)
+                      (bind (of sv _cr) (xao-optimize-program-guarded (cdr par-p) laws 4 250 nil tmp-dir)
+                        (and (equal of par-exp) (fx= (at sv 1) 6) (fx= (at sv 2) 6)))))
+         (mm-forms '((defmacro m (x) x) (def f () (m 1)) (module M (def g () (m 2)) (def h () 3))))
+         (mm-macros (put (map) 'm t))
+         (mm-ok (bind (pforms _n) (xao-mg-protect-loop mm-forms mm-macros nil 0)
+                  (and (car (xao-mg-restore-loop mm-forms pforms mm-macros nil))
+                       (equal (cdr (xao-mg-restore-loop mm-forms pforms mm-macros nil)) mm-forms)
+                       (null (car (xao-mg-restore-loop mm-forms (cdr pforms) mm-macros nil)))
+                       (null (car (xao-mg-restore-loop mm-forms (list (car pforms) (nth 1 pforms) '(module M (def g () 1)))
+                                                       mm-macros nil)))
+                       (null (car (xao-mg-restore-loop mm-forms (list (car pforms) (nth 1 pforms) '(module N (def g () 1) (def h () 3)))
+                                                       mm-macros nil)))
+                       (null (car (xao-mg-restore-loop mm-forms (xao-append-fast pforms '((def extra () 1))) mm-macros nil)))
+                       (bind (kf ksv kcr) (xao-guard-keep-all mm-forms)
+                         (and (equal kf mm-forms) (fx= (at ksv 1) 0) (fx= (at ksv 2) 0) (null kcr)))))))
+    (xao-all-pass
+      (xao-st-kept-guarded "r2-f1-vec-pvec-tag"
+        "(def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __pvec) (quote __pvec)) 1 2 3 4)))" tmp-dir laws)
+      (xao-st-kept-guarded "r2-f1-vec-struct-tag"
+        "(struct box (x str)) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __struct_box) (quote __struct_box)) \"hi\")))"
+        tmp-dir laws)
+      (xao-st-kept-guarded "r2-f1-vec-adt-tag-const-fold"
+        "(data myadt (mk (x i64))) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (fx+ 4416359 1) 1)))" tmp-dir laws)
+      (xao-st-kept-guarded "r2-f1-vec-tag-separate-args" "(def f () (vec (fx+ 4416359 1) (lambda (x) x)))" tmp-dir laws)
+      (xao-st-kept-guarded "r2-f1-vec-tag-shadowed-vec" "(def vec (a b) a) (def g () (vec (fx+ 1 2) 3))" tmp-dir laws)
+      (xao-st-kept-guarded "r2-f1-raw-struct-tag" "(def f () (__xa_raw_i64_struct (fx+ 4416359 1) 1))" tmp-dir laws)
+      (xao-st-check-guarded "r2-f1-vec-other-slots-still-opt"
+        "(def f ((y i64)) (list (vec (quote __pvec) (fx+ y 0) 2 3 4) (vec y (fx* y 2))))"
+        '((def f ((y i64)) (list (vec '__pvec y 2 3 4) (vec y (fxshl y 1))))) 1 tmp-dir laws)
+      (xao-st-kept "r2-f2-and-true-kept" '(and t x) laws)
+      (xao-st-kept "r2-f2-or-false-kept" '(or nil x) laws)
+      (xao-st-kept "r2-f2-and-false-kept" '(and nil x) laws)
+      (xao-st-kept "r2-f2-or-true-kept" '(or t x) laws)
+      (xao-st-kept "r2-f2-car-cons-kept" '(car (cons "bad" 0)) laws)
+      (xao-st-kept "r2-f2-cdr-cons-kept" '(cdr (cons 0 "bad")) laws)
+      (xao-st-kept "r2-f2-append-nil-kept" '(append nil (list 1)) laws)
+      (xao-st-kept "r2-f2-generic-fold-kept" '(list (+ 1 2) (- 0 5) (* 62 65536)) laws)
+      (xao-st-kept "r2-f2-if-mixed-kept" '(list (if t "s" 0) (if t t 0) (if nil 0 two) (if t 99999999999999999999 1)) laws)
+      (xao-st-check-opt "r2-f2-if-same-class-int" '(if t 1 2) 1 laws)
+      (xao-st-check-opt "r2-f2-if-same-class-str" '(if nil "a" "b") "b" laws)
+      (xao-st-check-prog "r2-f2-typed-arith-kept"
+        "(def f (c (y i64)) (if c (list (string-length (+ y 0)) (string-length (* y 1)) (string-length (- y y)) (string-length (- (+ y 1) 1))) 7))"
+        '((def f (c (y i64)) (if c (list (string-length (+ y 0)) (string-length (* y 1)) (string-length (- y y)) (string-length (- (+ y 1) 1))) 7)))
+        laws)
+      (xao-st-check-prog "r2-f2-if-fix-vars"
+        "(def f ((x i64) (y i64)) -> i64 (if t x y)) (def g ((x i64)) -> i64 (if nil 5 (len \"ab\"))) (def h ((x i64) z) (if t x z))"
+        '((def f ((x i64) (y i64)) -> i64 x) (def g ((x i64)) -> i64 (len "ab")) (def h ((x i64) z) (if t x z))) laws)
+      (xao-st-report "r2-f2-verifier-rejects-narrowing"
+        (and (null (xao-verify-rewrite '(car (cons 1 2)) 1 (list (list '(car (cons 1 2)) 1 'car-cons 'fwd)) laws))
+             (null (xao-verify-rewrite '(+ 1 2) 3 (list (list '(+ 1 2) 3 'const-fold 'fwd)) laws))
+             (null (xao-verify-rewrite '(if t "s" 0) "s" (list (list '(if t "s" 0) "s" 'if-true 'fwd)) laws))
+             (xao-verify-rewrite '(if t 1 2) 1 (list (list '(if t 1 2) 1 'if-true 'fwd)) laws)
+             (xao-verify-rewrite '(fx+ 1 2) 3 (list (list '(fx+ 1 2) 3 'const-fold 'fwd)) laws))
+        "narrowing steps (car-cons, generic fold, mixed if) are refused by the verifier; same-class if and fixnum fold verify")
+      (xao-st-report "r2-f3-vector-macro-args"
+        (and (car (xao-parse-program
+                    "(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x)))) (gen-mac) (def f () `#(,(mym (->>))))"))
+             (car (xao-parse-program
+                    "(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (p)) (quote (list (quote quote) (car p))))) (gen-mac) (def f () `#(,(mym (1 . 2))))"))
+             (car (xao-parse-program "(import vm) (def f () `#(,(mym (->>))))"))
+             (null (car (xao-parse-program "(def f () `#(,(foo (->>))))"))))
+        "a possible macro named only inside a quasiquoted #(...) still shields its arguments under fail-closed guards")
+      (xao-st-report "r2-f4-dotted-float-tails"
+        (and (null (car (xao-parse-program "(def f () (quote a . 1.5))")))
+             (null (car (xao-parse-program "(def f () `(a (unquote b . 1.5)))")))
+             (null (car (xao-parse-program "(def f () `(a (unquote-splicing b . 1.5)))")))
+             (null (car (xao-parse-program "(def f () (quasiquote a . 1.5))")))
+             (null (car (xao-parse-program "(defmacro m (a . 1.5) a) (def main () 1)")))
+             (null (car (xao-parse-program "(defmacro m (a) a . 1.5) (def main () 1)")))
+             (car (xao-parse-program "(def f () (quote (a . 1.5)))"))
+             (car (xao-parse-program "(defmacro m (a . rest) a) (def main () 1)")))
+        "dotted float tails in quote, (un)quasiquote and defmacro params/spines are rejected; quoted dotted floats parse")
+      (xao-st-kept-guarded "r2-f5-ext-vector-macro-generator" "(import o12vmm) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-kept-guarded "r2-f5-local-vector-macro-generator"
+        "(defmacro mk (n) (list (at (quote #(defmacro)) 0) n (quote (x)) (quote x))) (def f ((x i64)) -> i64 (fx* x 8))" tmp-dir laws)
+      (xao-st-report "r2-f6-single-cap-slot"
+        (and (null (car (xao-parse-program "(def !foo (x) x) (def f () !io (!foo (->>)) 42)")))
+             (null (car (xao-parse-program "(def f () -> i64 !io (->>) 42)")))
+             (car (xao-parse-program "(def !foo (x) x) (def f () !io (!foo 1) 42)"))
+             (car (xao-parse-program "(def f () (!io) (->> 1 (+ 2)))"))
+             (car (xao-parse-program "(def f () -> (i64 (->> result (+ 1))) 1)")))
+        "->> checks skip at most one -> ret and one capability slot, like the compiler's def header split")
+      (xao-st-report "r2-f7-unreadable-inputs" f7-ok
+        (if rd-ok "running as a user who can read mode-000 files; clean-error path not exercised"
+          "unreadable --file and --laws inputs give a clean cannot-read error"))
+      (xao-st-report "r2-f8-parallel-lockstep-restore" par-ok
+        "10 top-level forms (parallel path) restore every guarded def and module in place, rewritten=6 verified=6")
+      (xao-st-report "r2-f8-restore-mismatch-fails-closed" mm-ok
+        "lockstep restore refuses shorter, longer, renamed or reshaped modules; keep-all returns the original forms"))))
+
+;; Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
+;; without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
+(def xao-st-test-r3-root (laws tmp-dir) (!io !fs !exec !try)
+  (let* ((cd-src "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))")
+         (cd-exp '((def cancel-demo ((x i64) (y i64)) -> i64 x)))
+         (cd-p (xao-parse-program cd-src))
+         (cd-lean-ok (and (car cd-p)
+                          (bind (of sv cr) (xao-optimize-program-guarded (cdr cd-p) laws 4 250 t tmp-dir)
+                            (and (equal of cd-exp) (fx= (at sv 1) 1) (fx= (at sv 2) 1)
+                                 (xao-str-contains-p (xao-emit-lean-proof-text cr laws) "theorem opt_cancel_demo_sound")))))
+         (oc-src (cat "(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n"
+                      "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+                      "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n"
+                      "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n"
+                      "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n"
+                      "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n"))
+         (oc-p (xao-parse-program oc-src))
+         (oc-lean (if (car oc-p)
+                    (bind (_of sv cr) (xao-optimize-program-guarded (cdr oc-p) laws 4 250 t tmp-dir)
+                      (if (and (fx= (at sv 1) 6) (fx= (at sv 2) 6)) (xao-emit-lean-proof-text cr laws) ""))
+                    ""))
+         (oc-thm-ok (and (xao-str-contains-p oc-lean "theorem opt_cert_laws_certified")
+                         (xao-str-contains-p oc-lean "theorem opt_cert_steps_certified")
+                         (xao-str-contains-p oc-lean "theorem opt_factor_demo_sound")
+                         (xao-str-contains-p oc-lean "theorem opt_cancel_demo_sound")
+                         (xao-str-contains-p oc-lean "theorem opt_strength_demo_sound")
+                         (xao-str-contains-p oc-lean "theorem opt_dead_branch_demo_sound")
+                         (xao-str-contains-p oc-lean "theorem opt_let_demo_sound")
+                         (xao-str-contains-p oc-lean "theorem opt_strict_let_demo_sound")
+                         (xao-str-contains-p oc-lean "(by exact isFixRes_evalFxShl _ _)")))
+         (iv (put (put (map) 'x 'fix) 'y 'fix))
+         (lm (xao-build-law-map laws))
+         (st1 (list (list '(- (+ x y) y) 'x 'sub-add-cancel 'fwd)))
+         (st2 (list (list '(list (+ x 0)) '(list x) 'add-zero-r 'fwd)))
+         (vk-ok (and (xao-verify-chain-loop-k '(- (+ x y) y) 'x st1 lm nil (map) iv 'i64)
+                     (null (xao-verify-chain-loop-k '(- (+ x y) y) 'x st1 lm nil (map) iv nil))
+                     (null (xao-verify-chain-loop-k '(- (+ x y) y) 'x st1 lm nil (map) iv 'str))
+                     (null (xao-verify-chain-loop-k '(list (+ x 0)) '(list x) st2 lm nil (map) iv 'i64))
+                     (xao-verify-chain-loop-k '(+ 1 2) 3 (list (list '(+ 1 2) 3 'const-fold 'fwd)) lm nil (map) iv 'i64)
+                     (null (xao-verify-chain-loop-k '(+ 1 2) 3 (list (list '(+ 1 2) 3 'const-fold 'fwd)) lm nil (map) iv 'str)))))
+    (xao-all-pass
+      (xao-st-check-guarded "r3-root-cancel-demo" cd-src cd-exp 1 tmp-dir laws)
+      (xao-st-report "r3-root-cancel-demo-lean" cd-lean-ok "cancel-demo rewritten and certified (opt_cancel_demo_sound) in Lean-cert mode")
+      (xao-st-kept-guarded "r3-root-no-return-type" "(def cancel-demo ((x i64) (y i64)) (- (+ x y) y))" tmp-dir laws)
+      (xao-st-kept-guarded "r3-root-mismatched-type" "(def cancel-demo ((x i64) (y i64)) -> str (- (+ x y) y))" tmp-dir laws)
+      (xao-st-kept-guarded "r3-root-excluded-defs"
+        (cat "(def f1 ((x i64) (y i64)) -> i64 1 (- (+ x y) y)) (def (f2 a) ((x i64) (y i64) (z a)) -> i64 (- (+ x y) y))"
+             " (def f3 ((x i64) (y i64)) -> i64 (ensures (> result 0)) (- (+ x y) y))"
+             " (def f4 ((x i64) (y i64)) -> (i64 (> result 0)) (- (+ x y) y)) (def f5 ((x i64) (y i64)) -> bool (- (+ x y) y))")
+        tmp-dir laws)
+      (xao-st-check-guarded "r3-root-forms"
+        (cat "(def a () -> i64 (+ 1 2)) (def b ((x i64)) -> int (car (cons x 0))) (def c () -> string (and t \"s\"))"
+             " (def e () -> symbol (car (cons (quote q) 0))) (def g ((x i64)) -> fixnum (* x 1))")
+        '((def a nil -> i64 3) (def b ((x i64)) -> int x) (def c nil -> string "s")
+          (def e nil -> symbol 'q) (def g ((x i64)) -> fixnum x))
+        5 tmp-dir laws)
+      (xao-st-check-text "r3-root-float" "(def d () -> float (or nil 1.5)) (def k () -> f64 (+ 1.5 0))"
+        "(def d nil -> float 1.5)\n\n(def k nil -> f64 (+ 1.5 0))\n" laws)
+      (xao-st-kept-guarded "r3-root-kept-cases"
+        (cat "(def a () (+ 1 2)) (def b () -> str (+ 1 2)) (def c ((x i64) (y i64)) -> i64 (car (cons x (fx+ y 1))))"
+             " (def d ((x i64)) -> i64 (if t x \"s\")) (def e ((x i64) (c bool)) -> i64 (if c (+ x 0) x))"
+             " (def f ((x i64)) -> i64 (list (+ x 0))) (def g () -> i64 (car (cons 1 undefined-var)))")
+        tmp-dir laws)
+      (xao-st-report "r3-root-verifier" vk-ok
+        "root narrowing and generic folds verify only on the whole expression with the declared class; nested narrowing never")
+      (xao-st-kept-guarded "r3-if-drop-trivial" "(def f () (if t 1 (fx+ undefined 1))) (def g ((x i64)) (if nil (fx+ x 1) 5))" tmp-dir laws)
+      (xao-st-report "r3-live-module-8-theorems" oc-thm-ok
+        "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard")
+      (if (fx= (len oc-lean) 0)
+        (xao-st-report "r3-live-module-lean-kernel" nil "no certificate emitted")
+        (xao-st-lean-kernel-check-named "r3-live-module-lean-kernel" oc-lean tmp-dir)))))
+
+;; Locate a trusted Lean 4 executable like alien-verify does (PATH hit, else an owner-verified ~/.local or ~/.elan
+;; install); nil when absent.
+(def xao-st-probe-lean () (!fs-ro !exec)
+  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) ;; *) p=;; esac; if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then printf %s \"$p\"; else nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf %s \"$c\"; break; fi; done ;; esac ;; esac; fi")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
+         (out (nth 1 ex)))
+    (if (and (fx> (len out) 0) (fx= (at out 0) 47) (xao-executable-p out)) out nil)))
+
+;; bench/verify/alien_opt_rules.lean of the checkout this binary was built in, or nil.
+(def xao-st-rules-file () (!fs-ro !exec)
+  (let* ((ex (sys-exec (list "/bin/sh" "-c" "exec /usr/bin/readlink -n -- \"/proc/$PPID/exe\"") ""))
+         (path (nth 1 ex))
+         (cand (if (and (fx= (car ex) 0) (fx> (len path) 0) (fx= (at path 0) 47))
+                 (xao-path-join (xao-dirname (xao-dirname path)) "bench/verify/alien_opt_rules.lean")
+                 nil)))
+    (if (and (not (null cand)) (xao-regular-file-p cand)) cand nil)))
+
+;; Kernel-check an emitted certificate with lean against the checkout's alien_opt_rules.lean ([SKIP] without lean or
+;; the rules file): build the rules olean in tmp-dir, then require exit 0 and no sorry.
+(def xao-st-lean-kernel-check (lean-txt tmp-dir) (!io !fs !exec !try)
+  (xao-st-lean-kernel-check-named "opt-e2e-lean-kernel" lean-txt tmp-dir))
+
+;; xao-st-lean-kernel-check reporting under a given test name (each call uses its own scratch subdirectory).
+(def xao-st-lean-kernel-check-named (name lean-txt tmp-dir) (!io !fs !exec !try)
+  (let ((lean (xao-st-probe-lean))
+        (rules (xao-st-rules-file)))
+    (cond
+      ((null lean) (progn (print (cat "[SKIP] " name ": lean not found")) t))
+      ((null rules) (progn (print (cat "[SKIP] " name ": bench/verify/alien_opt_rules.lean not found")) t))
+      (t
+       (let* ((ldir (xao-path-join tmp-dir (cat "leanchk-" name)))
+              (_m (sys-mkdir ldir))
+              (rl (xao-path-join ldir "alien_opt_rules.lean"))
+              (_w1 (write-file rl (read-file rules)))
+              (c1 (sys-exec (list lean "-R" ldir "-o" (xao-path-join ldir "alien_opt_rules.olean") rl) ""))
+              (cp (xao-path-join ldir "cert.lean"))
+              (_w2 (write-file cp lean-txt))
+              (c2 (if (fx= (car c1) 0)
+                    (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"" "sh" ldir lean cp) "")
+                    c1))
+              (out (nth 1 c2))
+              (ok (and (fx= (car c1) 0) (fx= (car c2) 0) (not (xao-str-contains-p out "sorry")))))
+         (xao-st-report name ok
+           (if ok
+             "Lean-mode certificate kernel-checked (exit 0, no sorry)"
+             (cat "lean exit " (str (car c1)) "/" (str (car c2)) " " (if (fx< (len out) 300) out (sub out 0 300))))))))))
+
+;; E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
+;; cases get no theorem, and the certificate kernel-checks with lean when it is installed.
+(def xao-st-test-opt-e2e-lean (laws tmp-dir) (!io !fs !exec !try)
+  (let ((comp (xao-resolve-compiler)))
+    (if (null comp)
+      (xao-st-report "opt-e2e-lean-parity" nil "alien-compiler binary not found")
+      (let* ((src (cat "(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n"
+                       "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n"
+                       "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+                       "(def fold3 () -> i64 (+ 1 2))\n"
+                       "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n"
+                       "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n"
+                       "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n"
+                       "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n"))
+             (pres (xao-parse-program src)))
+        (if (null (car pres))
+          (xao-st-report "opt-e2e-lean-parity" nil (cdr pres))
+          (bind (oforms sv cr) (xao-optimize-program-guarded (cdr pres) laws 4 250 t tmp-dir)
+            (let* ((lean-txt (xao-emit-lean-proof-text cr laws))
+                   (sp (xao-path-join tmp-dir "lean-e2e-orig.aln"))
+                   (op (xao-path-join tmp-dir "lean-e2e-opt.aln"))
+                   (sb (xao-path-join tmp-dir "lean-e2e-orig.elf"))
+                   (ob (xao-path-join tmp-dir "lean-e2e-opt.elf"))
+                   (_w1 (write-file sp src))
+                   (_w2 (write-file op (xao-format-out oforms)))
+                   (c1 (sys-exec (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" sp "--out-elf" sb) ""))
+                   (c2 (sys-exec (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" op "--out-elf" ob) ""))
+                   (r1 (if (fx= (car c1) 0) (sys-exec (list sb "--call" "main") "") (list 1 "")))
+                   (r2 (if (fx= (car c2) 0) (sys-exec (list ob "--call" "main") "") (list 1 "")))
+                   (par (and (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car r1) 0) (fx= (car r2) 0) (equal (nth 1 r1) (nth 1 r2))))
+                   (thm (and (xao-str-contains-p lean-txt "theorem opt_fold_sound")
+                             (xao-str-contains-p lean-txt "theorem opt_dead_sound")
+                             (xao-str-contains-p lean-txt "theorem opt_cancel_demo_sound")
+                             (xao-str-contains-p lean-txt "theorem opt_fold3_sound")
+                             (not (xao-str-contains-p lean-txt "theorem opt_n1_sound"))
+                             (not (xao-str-contains-p lean-txt "theorem opt_n2_sound"))
+                             (not (xao-str-contains-p lean-txt "theorem opt_n3_sound"))))
+                   (ok (and par thm (fx= (at sv 1) 4) (fx= (at sv 2) 4))))
+              (and (xao-st-report "opt-e2e-lean-parity" ok
+                     (cat "cert-mode rewritten=" (str (at sv 1)) " verified=" (str (at sv 2))
+                          (if par " parity=EXACT" " parity=MISMATCH") (if thm "" " theorems=WRONG")))
+                   (xao-st-lean-kernel-check lean-txt tmp-dir)))))))))
+
+;; E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
+;; main in both, and require the same compile and run exit codes and the same output.
+(def xao-st-e2e-pair (comp tmp-dir tag src laws) (!io !fs !exec !try)
+  (let ((pres (xao-parse-program src)))
+    (if (null (car pres))
+      (cons nil (cat tag ": " (cdr pres)))
+      (bind (oforms sv _cr) (xao-optimize-program-guarded (cdr pres) laws 4 250 nil tmp-dir)
+        (let* ((sp (xao-path-join tmp-dir (cat tag "-orig.aln")))
+               (op (xao-path-join tmp-dir (cat tag "-opt.aln")))
+               (sb (xao-path-join tmp-dir (cat tag "-orig.elf")))
+               (ob (xao-path-join tmp-dir (cat tag "-opt.elf")))
+               (_w1 (write-file sp src))
+               (_w2 (write-file op (xao-format-out oforms)))
+               (c1 (sys-exec (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" sp "--out-elf" sb) ""))
+               (c2 (sys-exec (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" op "--out-elf" ob) "")))
+          (cond
+            ((not (fx= (car c1) 0)) (cons nil (cat tag ": original failed to compile")))
+            ((not (fx= (car c2) 0)) (cons nil (cat tag ": optimized output failed to compile")))
+            (t
+             (let ((r1 (sys-exec (list sb "--call" "main") ""))
+                   (r2 (sys-exec (list ob "--call" "main") "")))
+               (if (and (fx= (car r1) (car r2)) (equal (nth 1 r1) (nth 1 r2)))
+                 (cons t (cat tag " rewritten=" (str (at sv 1))))
+                 (cons nil (cat tag ": run mismatch " (str (car r1)) "/" (str (car r2)) " "
+                                (format-sexp (nth 1 r1)) " vs " (format-sexp (nth 1 r2)))))))))))))
+
+;; Run every e2e parity program, stopping at the first mismatch; returns (ok . detail).
+(def xao-st-e2e-pairs (comp tmp-dir items laws) (!io !fs !exec !try)
+  (if (null items)
+    (cons t "")
+    (let ((r (xao-st-e2e-pair comp tmp-dir (car (car items)) (cdr (car items)) laws)))
+      (if (car r) (xao-st-e2e-pairs comp tmp-dir (cdr items) laws) r))))
+
+;; E2E parity for the OPT-1..9 and review-round reproducers: original and optimized programs behave identically when
+;; compiled.
+(def xao-st-test-opt-e2e (laws tmp-dir) (!io !fs !exec !try)
+  (let ((comp (xao-resolve-compiler)))
+    (if (null comp)
+      (xao-st-report "opt-e2e-parity" nil "alien-compiler binary not found")
+      (let* ((main-src
+               (cat
+                 "(defmacro mym (x) (list (quote quote) x))\n"
+                 "(defmacro idm (x) x)\n"
+                 "(defmacro mylist (a . rest) `(list ,a ,@rest))\n"
+                 "(defmacro quote-it (x) (list (quote quote) x))\n"
+                 "(def requires (s) !io (print s) nil)\n"
+                 "(def o1a (and) ((if t and and) 10 20))\n"
+                 "(def o1b (if) ((if t if if) 10 20))\n"
+                 "(def o1c (progn) ((if t progn progn) 10 20))\n"
+                 "(def o1d (or) ((if t or or) 10 20))\n"
+                 "(def o1e (values) ((if t values values) 10 20))\n"
+                 "(def o1f (let) ((if t let let) 10 20))\n"
+                 "(def o1g (c) (if c ((if t (lambda (x) x) 0) 1 2) 7))\n"
+                 "(def o1i (if) ((car (cons if 0)) 10 20))\n"
+                 "(def o1h (c g h) ((if c (car (cons g 0)) h) 10 20))\n"
+                 "(def o2a () !io (if t (requires \"SIDE_EFFECT_RAN\") (requires \"SIDE_EFFECT_RAN\")) 42)\n"
+                 "(def o2b (->) (if t -> ->))\n"
+                 "(def o3a (:when) (match 1 (_ (if t :when :when) nil 42) (_ 99)))\n"
+                 "(def o3b (:when) !actors (progn (send (self) 1) (recv-match (_ (if t :when :when) nil 42) (_ 99))))\n"
+                 "(def o6a (k) (case k (quote (mym (fx+ 1 2))) (else 0)))\n"
+                 "(module A (export f) (def f (x) (idm (+ x 1))))\n"
+                 "(def __xao-kept (n) (+ n 100))\n"
+                 "(module B (export f) (def f (x) (__xao-kept 0)))\n"
+                 "(import B :as b)\n"
+                 "(def o8a (x) `(,x . 1))\n"
+                 "(def main () (!io !actors)\n"
+                 "  (list (o1a (lambda (a b) (+ a b))) (o1b (lambda (a b) (+ a b 30))) (o1c (lambda (a b) (+ a b)))\n"
+                 "        (o1d (lambda (a b) (+ a b))) (o1e (lambda (a b) (+ a b))) (o1f (lambda (a b) (+ a b)))\n"
+                 "        (o1g nil) (o1h t (lambda (a b) (- a b)) nil) (o1i (lambda (a b) (+ a b 30)))\n"
+                 "        (o2a) (o2b 5) (o3a 0) (o3b 0)\n"
+                 "        (o6a (quote quote)) (b/f 5) (o8a 42) (mylist 1 2 3) (quote-it (->>))))\n"))
+             (items (list (cons "o-main" main-src)
+                          (cons "o-cap" "(def !io () (/ 1 0))\n(def f () (if t (!io) (!io)) 42)\n(def main () (f))\n")
+                          (cons "o-arrow" "(def f (-> i64) (if t -> ->) (i64 (/ 1 0)) 42)\n(def main () (f (lambda (x) x) 5))\n")
+                          (cons "o-arrow2" "(def f (-> i64 x) (if t -> ->) i64 x)\n(def main () (f 1 2 \"s\"))\n")
+                          (cons "o-strict" "(defmacro gen-fx () (quote (def fx* (a b) 999)))\n(gen-fx)\n(def f ((x i64)) -> i64 (fx* x 8))\n(def main () (f 42))\n")
+                          (cons "o-type" "(defmacro type (x) (quote (def fx* (a b) 999)))\n(type foo)\n(def f ((x i64)) -> i64 (fx* x 8))\n(def main () (f 42))\n")
+                          (cons "o-modens" (cat "(def ensures (x) (+ x 1000))\n(module M (export f) (def ensures (x) (+ x 1)) (def f (x) (if t (ensures x) (ensures x))))\n"
+                                                "(import M :as m)\n(def main () (m/f 5))\n"))
+                          (cons "o-lambda" (cat "(def apply2 ((g (fn (i64 i64) i64))) -> i64 (g 1 2))\n"
+                                                "(def k (c) (let ((g (if t (lambda (x y) x) (lambda (x y) x)))) (g 1 2)))\n"
+                                                "(def m (c) (let ((g (car (cons (lambda (x y) x) 0)))) (g 1 2)))\n"
+                                                "(def h (c) (apply2 (if c (lambda (x y) x) (lambda (x y) x))))\n"
+                                                "(def e (c) (let (((g (fn (i64 i64) i64)) (if t (lambda (x y) x) (lambda (x y) x)))) (g 1 2)))\n"
+                                                "(def q (c) (funcall (car (cons (lambda (x y) x) 0)) 1 2))\n"
+                                                "(def p (c) !try (xa-try (if c (lambda () 1) (lambda () 1))))\n"
+                                                "(def main () !try (list (k nil) (m nil) (h nil) (e nil) (q nil) (p nil)))\n"))
+                          (cons "o-dotted" (cat "(defmacro car-of-pair (p) (list (quote quote) (car p)))\n"
+                                                "(def f (t) (->> 1 t))\n"
+                                                "(def g (x) (match x ((quote (1 . 2)) 42) (_ 0)))\n"
+                                                "(def main () (list (car-of-pair (1 . 2)) (case (quote (1 . 2)) (((1 . 2)) 42) (else 0)) (f (lambda (x) (+ x 10))) (g (cons 1 2))))\n"))
+                          (cons "r2-vec" (cat "(data myadt (mk (x i64)))\n(struct box (x str))\n(def take-vec ((v (vec any))) -> i64 (len v))\n"
+                                              "(def f1 () (take-vec (vec (if t (quote __pvec) (quote __pvec)) 1 2 3 4)))\n"
+                                              "(def f2 () (take-vec (vec (if t (quote __struct_box) (quote __struct_box)) \"hi\")))\n"
+                                              "(def f3 () (take-vec (vec (fx+ 4416359 1) 1)))\n"
+                                              "(def main () (list (f1) (f2) (f3)))\n"))
+                          (cons "r2-narrow-a" "(def f ((c bool)) (if c (+ (if t t 0) 1) 7))\n(def main () (f nil))\n")
+                          (cons "r2-narrow-b" "(def f ((c bool)) (if c (let (((x i64) (if t t 0))) (+ x 1)) 7))\n(def main () (f nil))\n")
+                          (cons "r2-narrow-c" (cat "(def two ((x i64) (y i64)) -> i64 x)\n(def apply1 ((g (fn (i64) i64))) -> i64 (g 1))\n"
+                                                   "(def f (c) (if c (apply1 (if t two nil)) 7))\n(def main () (f nil))\n"))
+                          (cons "r2-narrow-d" "(def apply1 ((x i64)) -> i64 (+ x 1))\n(def f (c) (if c (apply1 (car (cons \"bad\" 0))) 7))\n(def main () (f nil))\n")
+                          (cons "r2-narrow-e" "(def g ((x i64)) -> i64 x)\n(def f (c (x i64)) (if c ((if t (+ x 1) g) 1) 7))\n(def main () (f nil 5))\n")
+                          (cons "r2-narrow-arith" "(def f (c (y i64)) (if c (list (string-length (+ y 0)) (string-length (- 0 5))) 7))\n(def main () (f nil 2))\n")
+                          (cons "r3-root" (cat "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+                                               "(def fold3 () -> i64 (+ 1 2))\n(def cc ((x i64)) -> int (car (cons x 0)))\n"
+                                               "(def ss () -> string (and t \"s\"))\n(def apply-o ((g (fn (i64 i64) i64))) -> i64 (g 1 2))\n"
+                                               "(def no-ret ((y i64)) (+ y 0))\n"
+                                               "(def main () (list (cancel-demo 5 7) (fold3) (cc 9) (ss) (apply-o cancel-demo) (no-ret 4)))\n"))
+                          (cons "r3-root-untyped" (cat "(def h ((x i64) (y i64)) -> i64 (- (+ x y) y))\n"
+                                                       "(def mism ((x i64) (y i64)) -> str (- (+ x y) y))\n"
+                                                       "(def f (c) (if c (string-length (no-ret 1)) (h 2 3)))\n(def no-ret ((y i64)) (+ y 0))\n"
+                                                       "(def main () (list (f nil) (h 4 5)))\n"))
+                          (cons "r2-vecscan" (cat "(defmacro gen-mac () (list (quote defmacro) (sym (cat \"my\" \"m\")) (quote (x)) (quote (list (quote quote) x))))\n"
+                                                  "(gen-mac)\n(def f () `#(,(mym (->>))))\n(def main () (f))\n"))))
+             (r (xao-st-e2e-pairs comp tmp-dir items laws)))
+        (xao-st-report "opt-e2e-parity" (car r)
+          (if (car r) "OPT-1..9 and review-round reproducers: identical exit codes and output after optimization" (cdr r)))))))
+
 ;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 (def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -7569,19 +8695,19 @@
                "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))"
                '((def f ((a i64) (b i64) (c i64)) -> i64 (* a (+ b c)))) laws)
              (xao-st-check-prog "greedy-trap-cancel-r"
-               "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))"
+               "(def f ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y))"
                '((def f ((x i64) (y i64)) -> i64 x)) laws)
              (xao-st-check-prog "greedy-trap-cancel-comm"
-               "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))"
+               "(def f ((x i64) (y i64)) -> i64 (fx- (fx+ x y) x))"
                '((def f ((x i64) (y i64)) -> i64 y)) laws)
              (xao-st-check-opt "strength-reduce-8" '(fx* x 8) '(fxshl x 3) laws)
              (xao-st-check-opt "strength-reduce-4-l" '(fx* 4 x) '(fxshl x 2) laws)
              (xao-st-check-opt "dead-branch-same" '(if c (+ a b) (+ a b)) '(+ a b) laws)
-             (xao-st-check-opt "dead-branch-const" '(if t a (if nil b c)) 'a laws)
+             (xao-st-check-opt "dead-branch-const" '(if t 1 (if nil 2 3)) 1 laws)
              (xao-st-check-prog "keep-reverse-copies"
                "(def f (a b) (reverse (reverse (list a b))))"
                '((def f (a b) (reverse (reverse (list a b))))) laws)
-             (xao-st-check-opt "stream-fusion-car-cons" '(car (cons (append nil xs) ys)) 'xs laws)
+             (xao-st-kept "stream-fusion-car-cons-typed-any-kept" '(car (cons (append nil xs) ys)) laws)
              (xao-st-check-opt "const-fold-fx" '(fx+ (fx* 3 4) (fx- 10 5)) 17 laws)
              (xao-st-kept "side-effect-mul-zero" '(* (print 1) 0) laws)
              (xao-st-kept "side-effect-if-same" '(if (print 1) a a) laws)
@@ -7603,7 +8729,7 @@
                "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))"
                '((def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))) laws)
              (xao-st-check-prog "future-opt-preserve"
-               "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))"
+               "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (fx+ x 0)))) (force b)))"
                '((def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future x))) (force b)))) laws)
              (xao-st-test-float-literals laws)
              (xao-st-test-reader-parity laws)
@@ -7624,6 +8750,13 @@
              (xao-st-test-r5-r4-soundness laws tmp-dir)
              (xao-st-test-w2c laws tmp-dir)
              (xao-st-test-n07-import-soundness laws tmp-dir)
+             (xao-st-test-syntax-slots laws tmp-dir)
+             (xao-st-test-macro-guard-2 laws tmp-dir)
+             (xao-st-test-redteam-fixes laws tmp-dir)
+             (xao-st-test-r2-fixes laws tmp-dir)
+             (xao-st-test-r3-root laws tmp-dir)
+             (xao-st-test-opt-e2e laws tmp-dir)
+             (xao-st-test-opt-e2e-lean laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
                               "sub_zero_r" 0 (xao-build-law-map laws) (map) (map) (put (map) 'x t))))
@@ -7788,10 +8921,11 @@
 ;;; Macro-call and import guard: alien-opt runs on pre-expansion source, so
 ;;; macro arguments are unevaluated syntax and external imports can shadow any
 ;;; built-in (via module exports or bundled top-level definitions). When any
-;;; import is unresolved, malformed, or pulls in external top-level macro-gen
-;;; forms, alien-opt fails closed (rewritten=0, verified=0). Otherwise any def
-;;; calling a known macro (or unknown head after a top-level macro call) is
-;;; kept byte-for-byte via a placeholder body and restored afterwards.
+;;; import is unresolved or malformed, or a top-level macro call / macro-
+;;; generating macro (in this file or an imported one) could define or shadow
+;;; anything, alien-opt fails closed (rewritten=0, verified=0, no Lean proof).
+;;; Otherwise any def calling a known macro is kept verbatim: a placeholder is
+;;; optimized in its place and the original is restored by position.
 ;;; ============================================================================
 
 ;; Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
@@ -7914,7 +9048,7 @@
              (let ((rd (xa-try (lambda () (read-file path)))))
                (if (not (eq (at rd 0) 'ok))
                  (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited)
-                 (let ((pr (xao-parse-lisp (at rd 1))))
+                 (let ((pr (xao-parse-program-raw (at rd 1))))
                    (if (null (car pr))
                      (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited)
                      (let* ((ext-forms (cdr pr))
@@ -7937,26 +9071,16 @@
                                      (et3 (xao-shadow-merge et2 et-local)))
                                 (xao-mg-import-loop (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2))))))))))))))))))
 
-;; stack walk: does any expression contain a macro call (or, in strict mode, a
-;; call whose head is not provably a known operator)?
-;; Return true if a call head is provably a built-in pure/special op or locally defined symbol (not an unknown macro).
-(def xao-mg-known-head-p ((hd sym) (shadow xao-shadow-set)) -> bool
-  (or (xao-pure-op-p hd)
-      (xao-special-opaque-head-p hd)
-      (eq hd 'if) (eq hd 'and) (eq hd 'or)
-      (has shadow hd)))
-
-;; Stack-walk an expression to detect calls to known macros or, in strict mode, any unknown call head.
-(def xao-mg-walk ((stk (list any)) (macros xao-sym-set) (strict bool) (shadow xao-shadow-set)) -> bool
+;; Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
+;; is also a case/cond/match clause or a binding named quote, and over-approximating only keeps more defs verbatim.
+(def xao-mg-walk ((stk (list any)) (macros xao-sym-set)) -> bool
   (if (null stk)
     nil
     (let ((e (car stk)))
       (cond
-        ((not (pairp e)) (xao-mg-walk (cdr stk) macros strict shadow))
-        ((eq (car e) 'quote) (xao-mg-walk (cdr stk) macros strict shadow))
+        ((not (pairp e)) (xao-mg-walk (cdr stk) macros))
         ((and (symbolp (car e)) (has macros (car e))) t)
-        ((and strict (symbolp (car e)) (not (xao-mg-known-head-p (car e) shadow))) t)
-        (t (xao-mg-walk (xao-mg-push-elems e (cdr stk)) macros strict shadow))))))
+        (t (xao-mg-walk (xao-mg-push-elems e (cdr stk)) macros))))))
 
 ;; Push proper list elements onto the macro-guard traversal stack.
 (def xao-mg-push-elems (l (stk (list any))) -> (list any)
@@ -7964,50 +9088,51 @@
     (xao-mg-push-elems (cdr l) (cons (car l) stk))
     stk))
 
-;; Return the internal placeholder symbol (__xao-kept) substituted for macro-calling defun bodies.
-(def xao-mg-keep-sym () -> sym '__xao-kept)
+;; Module form shape the optimizer recurses into (shared by the optimizer, the protect pass and the restore pass).
+(def xao-opt-module-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f))))
 
-;; replace guarded defuns' bodies by (__xao-kept N); returns (values forms origs-rev n)
-(def xao-mg-protect-loop ((forms (list any)) (macros xao-sym-set) (strict bool) (shadow xao-shadow-set) (acc (list any)) (origs (list any)) (n i64)) -> (values (list any) (list any) i64)
+;; Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
+(def xao-mg-guarded-def-p (f (macros xao-sym-set)) -> bool
+  (and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
+       (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f))
+       (xao-mg-walk (cdr (cddr f)) macros)))
+
+;; Swap each guarded def for a same-header placeholder with an atom body (never rewritten, still shadows its name);
+;; returns (values forms count). Nothing in-band marks it: the restore pass matches forms by position.
+(def xao-mg-protect-loop ((forms (list any)) (macros xao-sym-set) (acc (list any)) (n i64)) -> (values (list any) i64)
   (if (null forms)
-    (values (reverse acc) origs n)
+    (values (reverse acc) n)
     (let ((f (car forms)))
       (cond
-        ((and (pairp f) (eq (car f) 'module) (xao-proper-list-p f) (symbolp (cadr f)))
-         (bind (sub o2 n2) (xao-mg-protect-loop (cddr f) macros strict shadow nil origs n)
-           (xao-mg-protect-loop (cdr forms) macros strict shadow
-                                (cons (cons 'module (cons (cadr f) sub)) acc) o2 n2)))
-        ((and (pairp f) (xao-defun-head-p (car f)) (xao-proper-list-p f)
-              (fx>= (xao-proper-list-len f) 4) (xao-fn-hdr-valid-p (cadr f))
-              (xao-proper-list-p (nth 2 f))
-              (xao-mg-walk (cdr (cddr f)) macros strict shadow))
-         (xao-mg-protect-loop (cdr forms) macros strict shadow
-           (cons (list (car f) (cadr f) (nth 2 f) (list (xao-mg-keep-sym) n)) acc)
-           (cons f origs) (fx+ n 1)))
-        (t (xao-mg-protect-loop (cdr forms) macros strict shadow (cons f acc) origs n))))))
+        ((xao-opt-module-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros (cons (cons 'module (cons (cadr f) sub)) acc) n2)))
+        ((xao-mg-guarded-def-p f macros)
+         (xao-mg-protect-loop (cdr forms) macros (cons (list (car f) (cadr f) (nth 2 f) nil) acc) (fx+ n 1)))
+        (t (xao-mg-protect-loop (cdr forms) macros (cons f acc) n))))))
 
-;; Extract the original-form index from a (__xao-kept N) placeholder defun, or nil if not guarded.
-(def xao-mg-kept-index (f)
-  (if (and (pairp f) (xao-defun-head-p (car f)) (xao-proper-list-p f)
-           (fx= (xao-proper-list-len f) 4))
-    (let ((b (nth 3 f)))
-      (if (and (pairp b) (eq (car b) (xao-mg-keep-sym)) (pairp (cdr b)) (numberp (cadr b)))
-        (cadr b)
-        nil))
-    nil))
-
-;; Restore verbatim original defun forms in place of (__xao-kept N) placeholders after optimization.
-(def xao-mg-restore-loop ((forms (list any)) (origv (list any)) (acc (list any))) -> (list any)
-  (if (null forms)
-    (reverse acc)
-    (let* ((f (car forms))
-           (ix (xao-mg-kept-index f)))
-      (cond
-        ((not (null ix)) (xao-mg-restore-loop (cdr forms) origv (cons (nth ix origv) acc)))
-        ((and (pairp f) (eq (car f) 'module) (xao-proper-list-p f))
-         (xao-mg-restore-loop (cdr forms) origv
-           (cons (cons 'module (cons (cadr f) (xao-mg-restore-loop (cddr f) origv nil))) acc)))
-        (t (xao-mg-restore-loop (cdr forms) origv (cons f acc)))))))
+;; Walk original and optimized forms in lockstep (the optimizer keeps form count and order), putting every guarded
+;; def back verbatim; returns (ok . forms), ok = nil on any shape mismatch so the caller can fail closed.
+(def xao-mg-restore-loop ((forms (list any)) (oforms (list any)) (macros xao-sym-set) (acc (list any))) -> (pair bool any)
+  (cond
+    ((null forms) (if (null oforms) (cons t (reverse acc)) (cons nil nil)))
+    ((not (pairp oforms)) (cons nil nil))
+    (t
+     (let ((f (car forms))
+           (of (car oforms)))
+       (cond
+         ((xao-opt-module-form-p f)
+          (if (and (pairp of) (eq (car of) 'module) (pairp (cdr of)) (equal (cadr of) (cadr f)))
+            (let ((sub (xao-mg-restore-loop (cddr f) (cddr of) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'module (cons (cadr f) (cdr sub))) acc))
+                sub))
+            (cons nil nil)))
+         ((xao-mg-guarded-def-p f macros)
+          (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons f acc)))
+         (t (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons of acc))))))))
 
 ;; Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
 ;; macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
@@ -8016,27 +9141,32 @@
   (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
       (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)))
 
-;; Test whether a form mentions a given symbol anywhere in its tree (used to spot macro-generating macros).
+;; Test whether a form mentions a given symbol anywhere in its tree, vectors included (used to spot macro-generating
+;; macros).
 (def xao-mg-mentions-p ((stk (list any)) (sym sym)) -> bool
   (if (null stk)
     nil
     (let ((e (car stk)))
       (cond
         ((pairp e) (xao-mg-mentions-p (cons (car e) (cons (cdr e) (cdr stk))) sym))
+        ((vecp e) (xao-mg-mentions-p (xao-push-vec-elems e (fx- (len e) 1) (cdr stk)) sym))
         ((eq e sym) t)
         (t (xao-mg-mentions-p (cdr stk) sym))))))
 
-;; every symbol atom under e is a possible generated macro name
+;; Every symbol atom under the forms, vectors included (an unquote inside a quasiquoted #(...) is code), is a possible
+;; generated macro name.
 (def xao-mg-add-atoms ((stk (list any)) (m xao-sym-set)) -> xao-sym-set
   (if (null stk)
     m
     (let ((e (car stk)))
       (cond
         ((pairp e) (xao-mg-add-atoms (cons (car e) (cons (cdr e) (cdr stk))) m))
+        ((vecp e) (xao-mg-add-atoms (xao-push-vec-elems e (fx- (len e) 1) (cdr stk)) m))
         ((and (symbolp e) (not (null e))) (xao-mg-add-atoms (cdr stk) (put m e t)))
         (t (xao-mg-add-atoms (cdr stk) m))))))
 
-;; returns (cons strict-p macro-map)
+;; Returns (cons strict-p macro-map). A form headed by a known macro is a macro call even when its name is a declaration
+;; keyword the compiler does not reserve for macros (`type`), so it makes the file strict.
 (def xao-mg-scan-toplevel ((forms (list any)) (strict bool) (m xao-sym-set)) -> (pair bool xao-sym-set)
   (if (null forms)
     (cons strict m)
@@ -8046,7 +9176,7 @@
         ((and (symbolp (car f)) (eq (car f) 'module) (xao-proper-list-p f))
          (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
            (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
-        ((and (symbolp (car f)) (xao-mg-decl-head-p (car f)))
+        ((and (symbolp (car f)) (xao-mg-decl-head-p (car f)) (not (has m (car f))))
          (xao-mg-scan-toplevel (cdr forms)
            (or strict (and (eq (car f) 'defmacro) (xao-mg-mentions-p (list (cdr f)) 'defmacro)))
            m))
@@ -8065,30 +9195,50 @@
          (xao-count-defuns (cdr forms) (fx+ acc 1)))
         (t (xao-count-defuns (cdr forms) acc))))))
 
-;; Guarded optimizer resolving imports across dir and repeatable lib-dirs, failing closed on any unresolved or malformed import.
-(def xao-optimize-program-guarded-ex ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str) (lib-dirs xao-str-list)) (!fs-ro !try)
-  (let* ((m0 (xao-mg-collect forms nil nil (map)))
-         (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map))))
-         (search-roots (cons dir lib-dirs)))
+;; Resolve imports across dir and repeatable lib-dirs once for the guard and the ->> check:
+;; #(macros unresolved-p mod-exports ext-top-shadow ext-strict-p).
+(def xao-mg-resolve ((forms (list any)) (dir str) (lib-dirs xao-str-list)) -> vec (!fs-ro !try)
+  (let ((m0 (xao-mg-collect forms nil nil (map)))
+        (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map)))))
     (bind (m1 unres mod-exps ext-top ext-strict _vis)
-      (xao-mg-import-loop (xao-mg-imports forms nil) forms search-roots m0 nil me0 (map) nil (map))
-      (if (or unres ext-strict)
-        (let ((orig-nodes (xao-prog-ast-size forms))
-              (dcnt (xao-count-defuns forms 0)))
-          (values forms (vec dcnt 0 0 orig-nodes orig-nodes 0) nil))
-        (let* ((mod-exps1 (xao-collect-mod-exports-with-imps forms mod-exps))
-               (sc (xao-mg-scan-toplevel forms nil m1))
-               (macros (cdr sc))
-               (strict (car sc))
-               (top0 (xao-shadow-merge ext-top (xao-collect-top-shadow forms (map))))
+      (xao-mg-import-loop (xao-mg-imports forms nil) forms (cons dir lib-dirs) m0 nil me0 (map) nil (map))
+      (vec m1 unres mod-exps ext-top ext-strict))))
+
+;; Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
+(def xao-guard-keep-all ((forms (list any)))
+  (let ((n (xao-prog-ast-size forms)))
+    (values forms (vec (xao-count-defuns forms 0) 0 0 n n 0) nil)))
+
+;; Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
+;; top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
+;; otherwise defs that call known macros are kept verbatim and restored by position.
+(def xao-optimize-program-guarded-res ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (res vec))
+  (if (or (at res 1) (at res 4))
+    (xao-guard-keep-all forms)
+    (let* ((sc (xao-mg-scan-toplevel forms nil (at res 0)))
+           (macros (cdr sc)))
+      (if (car sc)
+        (xao-guard-keep-all forms)
+        (let* ((mod-exps1 (xao-collect-mod-exports-with-imps forms (at res 2)))
+               (top0 (xao-shadow-merge (at res 3) (xao-collect-top-shadow forms (map))))
                (shadow (xao-apply-imports-in-body forms mod-exps1 top0)))
-          (if (and (null strict) (fx= (len macros) 0))
+          (if (fx= (len macros) 0)
             (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps1)
-            (bind (pforms origs-rev n) (xao-mg-protect-loop forms macros strict shadow nil nil 0)
+            (bind (pforms n) (xao-mg-protect-loop forms macros nil 0)
               (if (fx= n 0)
                 (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps1)
                 (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow-ex pforms laws max-iters node-cap require-lean-cert shadow mod-exps1)
-                  (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs))))))))))
+                  (let ((rr (xao-mg-restore-loop forms oforms macros nil)))
+                    (if (null (car rr))
+                      (xao-guard-keep-all forms)
+                      (let* ((rforms (cdr rr))
+                             (onodes (xao-prog-ast-size forms))
+                             (nnodes (if (fx= (at sv 1) 0) onodes (xao-prog-ast-size rforms))))
+                        (values rforms (vec (at sv 0) (at sv 1) (at sv 2) onodes nnodes (at sv 5)) crecs)))))))))))))
+
+;; Guarded optimizer resolving imports across dir and repeatable lib-dirs, failing closed on any unresolved or malformed import.
+(def xao-optimize-program-guarded-ex ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str) (lib-dirs xao-str-list)) (!fs-ro !try)
+  (xao-optimize-program-guarded-res forms laws max-iters node-cap require-lean-cert (xao-mg-resolve forms dir lib-dirs)))
 
 ;; Protect, optimize, and restore using entry directory dir with no additional --lib-dir search roots.
 (def xao-optimize-program-guarded ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str)) (!fs-ro !try)
@@ -8112,6 +9262,23 @@
     " orig_nodes=" (str onodes)
     " opt_nodes=" (str nnodes)
     " ms=" (str ms)))
+
+;; CLI reader: parse a file, resolve its imports once, then reject dotted code and malformed ->> outside known
+;; macro-call arguments (precise unless the guard keeps the program verbatim); returns (t . #(forms res)) or (nil . msg).
+(def xao-parse-program-file ((in-path str) (lib-dirs xao-str-list)) -> (pair bool any) (!fs-ro !try)
+  (let ((rd (xa-try (lambda () (read-file in-path)))))
+    (if (not (eq (at rd 0) 'ok))
+      (cons nil (cat "cannot read file: " in-path))
+      (let* ((src (at rd 1))
+             (r (xao-parse-program-raw src)))
+        (if (null (car r))
+          (cons nil (cat "parse error in " in-path ": " (cdr r)))
+          (let* ((forms (cdr r))
+                 (res (xao-mg-resolve forms (xao-dirname in-path) lib-dirs))
+                 (err (xao-check-res forms src res)))
+            (if (null err)
+              (cons t (vec forms res))
+              (cons nil (cat "parse error in " in-path ": " err)))))))))
 
 ;; Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 (def xao-run-optimize-file ((opts xao-opts-map)) -> i64 (!io !fs !try)
@@ -8137,16 +9304,13 @@
                     (cons t base-laws)
                     (xao-let-ok ((claws (xao-load-laws-file laws-path)))
                       (cons t (xao-append-fast base-laws claws)))))
-            (forms (let ((pres (xao-parse-program (read-file in-path))))
-                     (if (null (car pres))
-                       (cons nil (cat "parse error in " in-path ": " (cdr pres)))
-                       pres))))
+            (pf (xao-parse-program-file in-path lib-dirs)))
            (let ((iters (get opts "iters"))
                  (ncap (get opts "node-cap"))
                  (out-path (get opts "out"))
                  (want-stats (get opts "stats")))
              (bind (oforms sv crecs)
-               (xao-optimize-program-guarded-ex forms laws iters ncap (not (null lean-proof-path)) (xao-dirname in-path) lib-dirs)
+               (xao-optimize-program-guarded-res (at pf 0) laws iters ncap (not (null lean-proof-path)) (at pf 1))
                (let* ((dcnt (at sv 0))
                       (rcnt (at sv 1))
                       (vcnt (at sv 2))

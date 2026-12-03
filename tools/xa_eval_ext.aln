@@ -221,25 +221,31 @@
 ;; Returns updated evaluator state with the active with-arena nesting depth updated.
 (def xae-genv-with-arena-depth ((genv vec) (nad i64)) -> vec (put genv 15 nad))
 
-;; Searches a lexical association list for a binding entry by pointer-equal key.
+;; Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 (def (xae-lenv-find k v) ((sym k) (lenv (list (pair k v)))) -> any
   (if (null lenv)
     nil
-    (let ((ent (car lenv)))
-      (if (eq (car ent) sym)
-        ent
-        (xae-lenv-find sym (cdr lenv))))))
+    (let ((ent (car lenv)) (rest (cdr lenv)))
+      (cond
+        ((eq (car ent) sym) ent)
+        ((null rest) nil)
+        (t
+         (let ((next (car rest)))
+           (if (eq (car next) sym)
+             next
+             (xae-lenv-find sym (cdr rest)))))))))
 
-;; Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
+;; Private missing-binding marker keeps bound nil distinct from an absent global.
+(def xae-unbound-sentinel () nil)
+
+;; Resolves lexical bindings first and tests absence with one global HAMT lookup.
 (def xae-env-lookup ((sym sym) (lenv xae-lenv) (genv vec))
   (let ((ent (xae-lenv-find sym lenv)))
     (if ent
       (cdr ent)
-      (let* ((bm (xae-genv-bindings genv))
-             (v (get bm sym)))
+      (let ((v (get-or (xae-genv-bindings genv) sym xae-unbound-sentinel)))
         (cond
-          (v v)
-          ((has bm sym) nil)
+          ((not (eq v xae-unbound-sentinel)) v)
           ((eq sym 't) t)
           (t (xae-raise (cat "Unbound symbol: " (str sym)))))))))
 
@@ -1200,8 +1206,10 @@
   (cond
     ((symbolp expr) (values (xae-env-lookup expr lenv genv) genv))
     ((pairp expr)
-     (bind (v ng) (xae-eval-nt-raw-d expr lenv genv d)
-       (values (xae-single v) ng)))
+     (if (fx>= d (xae-max-depth genv))
+       (xae-raise "Maximum recursion depth exceeded")
+       (bind (v ng) (xae-eval-raw-d expr lenv genv (fx+ d 1))
+         (values (xae-single v) ng))))
     (t (values expr genv))))
 
 ;; Evaluates atoms directly and truncates any multi-value expression result to its first value.
@@ -1310,12 +1318,11 @@
          (xae-raise (cat "Invalid " who " binding: " (xae-format-sexp b))))))
     (t (xae-raise (cat "Malformed " who " bindings list")))))
 
-;; Prepends evaluated (key . value) binding pairs onto an association list.
+;; Prepends evaluated binding pairs in order, reusing the immutable entries.
 (def (xae-bind-pairs k v) ((pairs (list (pair k v))) (lenv (list (pair k v)))) -> (list (pair k v))
   (if (null pairs)
     lenv
-    (let ((p (car pairs)))
-      (xae-bind-pairs (cdr pairs) (cons (cons (car p) (cdr p)) lenv)))))
+    (xae-bind-pairs (cdr pairs) (cons (car pairs) lenv))))
 
 ;; Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 (def xae-eval-letstar-bnds (bnds lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -1573,6 +1580,12 @@
     (equal (values (xae-b-equal arg-vals genv) genv))
     (cadr (values (xae-b-cadr arg-vals genv) genv))
     (cddr (values (xae-b-cddr arg-vals genv) genv))
+    (mod (values (xae-b-mod arg-vals genv) genv))
+    ((get map-get) (values (xae-b-map-get arg-vals genv) genv))
+    (put (values (xae-b-put arg-vals genv) genv))
+    (map-put (values (xae-b-map-put arg-vals genv) genv))
+    (numberp (values (xae-b-numberp arg-vals genv) genv))
+    (symbolp (values (xae-b-symbolp arg-vals genv) genv))
     (else
      (let ((g-sync (xae-sync-depth genv d)))
        (bind (v ng) (xae-dispatch-builtin bname arg-vals g-sync)

@@ -74,7 +74,11 @@ demo() ->
     E = a__to_(3, 4, fun dbl/1),
     F = doto([1, 2], car(), cdr()),
     G = let_ok((x(parse_positive(7)))(y(parse_positive((x + 3)))), [ok | (y * 2)]),
-    H = cond_let(v(lookup_pos(Scores, "beta"), (v + 100)), v(lookup_pos(Scores, "alpha"), (v + 5)), else_(0)),
+    H = cond_let(
+        v(lookup_pos(Scores, "beta"), (v + 100)),
+        v(lookup_pos(Scores, "alpha"), (v + 5)),
+        else_(0)
+    ),
     I = some_to_(Scores, lookup_pos("alpha"), fun safe_half/1, fun inc/1),
     J = some_to_(Scores, lookup_pos("beta"), fun safe_half/1, fun inc/1),
     K = as_to_(3, n, (n + 7), (n * 2), (100 - n)),
@@ -83,8 +87,27 @@ demo() ->
     Nt = score_val(make_score(42)),
     Lr = let_result((x(check_pos_res(7)))(y(check_pos_res((x + 3)))), result:ok((y * 2))),
     Ls = let_some((x(lookup_pos_opt(Scores, "alpha")))(y(result:some(5))), result:some((x + y))),
-    Dw = do_with('result/option-and-then', (x(lookup_pos_opt(Scores, "alpha")))(a_wild(result:some(0)), y(result:some(2))), result:some((x * y))),
-    ['macros-ok', ['when', A, unless, B, 'if-let', C, 'when-let', D], [thread, E, doto, F, 'let-ok', G, 'cond-let', H], ['some-ok', I, 'some-nil', J, as, K, 'cond', L, 'and-let', M], [newtype, Nt, 'let-result', result:result_unwrap_or(Lr, 0), 'let-some', result:option_unwrap_or(Ls, 0), 'do-with', result:option_unwrap_or(Dw, 0)]].
+    Dw = do_with(
+        'result/option-and-then',
+        (x(lookup_pos_opt(Scores, "alpha")))(a_wild(result:some(0)), y(result:some(2))),
+        result:some((x * y))
+    ),
+    [
+        'macros-ok',
+        ['when', A, unless, B, 'if-let', C, 'when-let', D],
+        [thread, E, doto, F, 'let-ok', G, 'cond-let', H],
+        ['some-ok', I, 'some-nil', J, as, K, 'cond', L, 'and-let', M],
+        [
+            newtype,
+            Nt,
+            'let-result',
+            result:result_unwrap_or(Lr, 0),
+            'let-some',
+            result:option_unwrap_or(Ls, 0),
+            'do-with',
+            result:option_unwrap_or(Dw, 0)
+        ]
+    ].
 
 al_toplevel() ->
     newtype(score, i64).

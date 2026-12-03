@@ -180,48 +180,17 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
-;; Byte-by-byte equality loop backing prefix and substring matching.
-(def xan-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
-  (cond
-    ((fx>= j nlen) t)
-    ((fx= (at hay (fx+ pos j)) (at needle j))
-     (xan-match-at-loop hay pos needle (fx+ j 1) nlen))
-    (t nil)))
-
-;; Return true if string begins with the literal prefix.
+;; Recognize a literal byte prefix without an interpreted per-byte loop.
 (def xan-str-starts-with-p ((s str) (pfx str)) -> bool
-  (let ((slen (len s))
-        (plen (len pfx)))
-    (if (fx< slen plen)
-      nil
-      (xan-match-at-loop s 0 pfx 0 plen))))
+  (string-eq-at s 0 pfx))
 
-;; Scan haystack offsets for a literal needle substring.
-(def xan-str-contains-loop ((hay str) (pos i64) (maxpos i64) (needle str) (nlen i64)) -> bool
-  (cond
-    ((fx> pos maxpos) nil)
-    ((xan-match-at-loop hay pos needle 0 nlen) t)
-    (t (xan-str-contains-loop hay (fx+ pos 1) maxpos needle nlen))))
-
-;; Return true if haystack contains the literal substring.
+;; Return true if a literal byte substring is present.
 (def xan-str-contains-p ((hay str) (needle str)) -> bool
-  (let ((hlen (len hay))
-        (nlen (len needle)))
-    (cond
-      ((fx= nlen 0) t)
-      ((fx< hlen nlen) nil)
-      (t (xan-str-contains-loop hay 0 (fx- hlen nlen) needle nlen)))))
+  (fx>= (string-find hay needle 0) 0))
 
-;; Accumulate strings interleaved with a separator into a byte buffer.
-(def xan-join-loop ((items xan-StrList) (sep str) (first bool) (acc xan-StrList)) -> str
-  (if (null items)
-    (bytes-concat (reverse acc))
-    (let ((acc1 (if first acc (cons sep acc))))
-      (xan-join-loop (cdr items) sep nil (cons (car items) acc1)))))
-
-;; Concatenate a list of strings with a separator.
+;; Join fragments without allocating a second list for separators.
 (def xan-join ((items xan-StrList) (sep str)) -> str
-  (if (null items) "" (xan-join-loop items sep t nil)))
+  (string-join items sep))
 
 ;; Escape quotes, backslashes, and control characters for --json diagnostic output.
 (def xan-json-esc-loop ((s str) (i i64) (n i64) (acc xan-StrList)) -> str
@@ -3422,8 +3391,20 @@
   (cons (+ (car l1) (car l2))
         (xan-lin-merge-coeffs (cdr l1) (cdr l2) nil)))
 
-;; Negate a canonical linear form (multiplying constant and all coefficients by -1).
-(def xan-lin-neg (l) (xan-lin-scale l -1))
+;; Negate ordered exact nonzero coefficients, sharing the last result cell with the final list.
+(def xan-lin-neg-coeffs (cs acc)
+  (if (null cs)
+    (reverse acc)
+    (let* ((p (car cs))
+           (neg (cons (car p) (- 0 (cdr p))))
+           (rem (cdr cs)))
+      (if (null rem)
+        (xan-rev-append acc (list neg))
+        (xan-lin-neg-coeffs rem (cons neg acc))))))
+
+;; Negate a canonical linear form directly: exact negation cannot introduce zero coefficients.
+(def xan-lin-neg (l)
+  (cons (- 0 (car l)) (xan-lin-neg-coeffs (cdr l) nil)))
 
 ;; Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic.
 (def xan-lin-sub (l1 l2) (xan-lin-add l1 (xan-lin-neg l2)))
@@ -3446,14 +3427,17 @@
         ((> (car p) v) 0)
         (t (xan-lin-coeff (cdr cs) v))))))
 
-;; Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening.
+;; Return the gcd across sparse coefficients, stopping at a unit coefficient.
 (def xan-lin-coeffs-gcd (cs g)
   (if (null cs)
     g
-    (let ((ng (xan-gcd g (cdr (car cs)))))
-      (if (= ng 1)
+    (let ((c (cdr (car cs))))
+      (if (or (eq c 1) (eq c -1))
         1
-        (xan-lin-coeffs-gcd (cdr cs) ng)))))
+        (let ((ng (xan-gcd g c)))
+          (if (= ng 1)
+            1
+            (xan-lin-coeffs-gcd (cdr cs) ng)))))))
 
 ;; Verify that a positive divisor d evenly divides every variable coefficient of a linear form.
 (def xan-lin-all-div-p (cs d)
@@ -4634,13 +4618,6 @@
                   (xan-s-gcd-norm-loop (cdr act) (put bank bn nlin) (fx+ bn 1)
                     (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
              (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
-
-;; Negate every variable coefficient in a sparse linear combination while preserving variable order.
-(def xan-lin-neg-coeffs (cs acc)
-  (if (null cs)
-    (reverse acc)
-    (let ((p (car cs)))
-      (xan-lin-neg-coeffs (cdr cs) (cons (cons (car p) (- 0 (cdr p))) acc)))))
 
 ;; Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
 ;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.

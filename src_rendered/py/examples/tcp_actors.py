@@ -93,7 +93,13 @@ def run_client(server_port: Port) -> list[Any]:
 # Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 # !caps: (!actors !exec)
 def spawn_server(parent: Pid, program: str, server_port: Port, client_port: Port):
-    return send(parent, sys_exec([program, "--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")], ""))
+    return send(
+        parent,
+        sys_exec(
+            [program, "--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")],
+            ""
+        )
+    )
 
 # Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 # !caps: (!io !net !exec !actors)
@@ -105,9 +111,37 @@ def demo():
     parent = self()
     program = al_list_head_or(sys_argv(), "")
     _worker = spawn(spawn_server, [parent, program, server_port, client_port])
-    early_exit = (lambda __xar_msg: (None if (__xar_msg is None) else (lambda __xar_m: ((lambda rc, _out, _err: raise_err(("Actor server exited early with code " + str(rc))))(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(200))
+    early_exit = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda rc, _out, _err: raise_err(("Actor server exited early with code " + str(rc))))(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                            if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(200))
     result = (early_exit if al_truthy(early_exit) else run_client(server_port))
-    server_rc = (lambda __xar_msg: (-1 if (__xar_msg is None) else (lambda __xar_m: ((lambda rc, _out, _err: rc)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(2000))
+    server_rc = (
+        lambda __xar_msg:
+            (
+                -1
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda rc, _out, _err: rc)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                            if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(2000))
     if (pairp(result) and al_eq(head(result), sym("tcp-actors-ok")) and al_num_eq(server_rc, 0)):
         return result
     else:

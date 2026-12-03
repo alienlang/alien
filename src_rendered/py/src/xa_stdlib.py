@@ -136,7 +136,11 @@ def xa_std_esc_run(s, idx, lim):
         return idx
     else:
         cc = al_at(s, idx)
-        if (al_equal(cc, 92) or al_equal(cc, 34) or al_equal(cc, 10) or al_equal(cc, 9) or al_equal(cc, 13)):
+        if (al_equal(cc, 92) or
+            al_equal(cc, 34) or
+            al_equal(cc, 10) or
+            al_equal(cc, 9) or
+            al_equal(cc, 13)):
             return idx
         else:
             return xa_std_esc_run(s, (idx + 1), lim)
@@ -430,7 +434,10 @@ def xa_std_is_ws(cc):
 # Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 # 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 def xa_std_is_delim(cc):
-    return ((al_bool((cc < 60)) and al_bool((not al_num_eq(((576482214255011328 >> (cc & 63)) & 1), 0)))) or al_bool(al_num_eq(cc, 96)))
+    return (
+        (al_bool((cc < 60)) and al_bool((not al_num_eq(((576482214255011328 >> (cc & 63)) & 1), 0)))) or
+        al_bool(al_num_eq(cc, 96))
+    )
 
 # Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 def xa_std_skip_comment(s, idx, n):
@@ -578,7 +585,11 @@ def xa_std_is_int_str(s):
 # Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
 def xa_std_fl_exp_end(s, i, n):
     if ((i < n) and (al_equal(al_at(s, i), 101) or al_equal(al_at(s, i), 69))):
-        j = ((i + 2) if (((i + 1) < n) and (al_equal(al_at(s, (i + 1)), 45) or al_equal(al_at(s, (i + 1)), 43))) else (i + 1))
+        j = (
+            (i + 2)
+            if (((i + 1) < n) and (al_equal(al_at(s, (i + 1)), 45) or al_equal(al_at(s, (i + 1)), 43)))
+            else (i + 1)
+        )
         k = xa_std_f64_scan_digits(s, j, n)
         if al_equal(k, j):
             return -1
@@ -613,14 +624,19 @@ def xa_std_parse_atom(s, idx, end, cc):
         return True
     else:
         text = al_sub(s, idx, end)
-        if (al_bool(al_num_eq(cc, 45)) or (al_bool(al_num_eq(cc, 43)) or (al_bool((cc >= 48)) and al_bool((cc <= 57))))):
+        if (
+            al_bool(al_num_eq(cc, 45)) or
+            (al_bool(al_num_eq(cc, 43)) or (al_bool((cc >= 48)) and al_bool((cc <= 57))))
+        ):
             if al_truthy(xa_std_is_int_str(text)):
                 return al_int(text)
             elif al_truthy(xa_std_fl_lit_p(text)):
                 return xa_std_f64_parse(text)
             else:
                 return string_to_symbol(text)
-        elif (al_num_eq(n, 3) and (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and al_equal(string_downcase(text), "nil")):
+        elif (al_num_eq(n, 3) and
+            (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and
+            al_equal(string_downcase(text), "nil")):
             return None
         else:
             return string_to_symbol(text)
@@ -668,7 +684,15 @@ def xa_std_build_list_rev(ritems, acc):
 
 # Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 def xa_std_dot_penult_p(ritems):
-    return (((xa_std_dot_p(nth(1, ritems)) if pairp(tail(tail(ritems))) else None) if pairp(tail(ritems)) else None) if pairp(ritems) else None)
+    return (
+        (
+            (xa_std_dot_p(nth(1, ritems)) if pairp(tail(tail(ritems))) else None)
+            if pairp(tail(ritems))
+            else None
+        )
+        if pairp(ritems)
+        else None
+    )
 
 # Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
 def xa_std_close_list(ritems):
@@ -791,7 +815,30 @@ def xa_std_sym_scan(s, i, n):
 def xa_std_sym_needs_bar(s):
     n = al_len(s)
     cc = (0 if al_num_eq(n, 0) else al_at(s, 0))
-    return (True if al_num_eq(n, 0) else (True if al_num_eq(cc, 35) else (True if (al_num_eq(cc, 46) and al_num_eq(n, 1)) else (True if al_equal(s, "nil") else al_or((al_or(xa_std_is_int_str(s), lambda: xa_std_fl_lit_p(s)) if (al_num_eq(cc, 45) or al_num_eq(cc, 43) or ((cc >= 48) and (cc <= 57))) else None), lambda: xa_std_sym_scan(s, 0, n))))))
+    return (
+        True
+        if al_num_eq(n, 0)
+        else (
+            True
+            if al_num_eq(cc, 35)
+            else (
+                True
+                if (al_num_eq(cc, 46) and al_num_eq(n, 1))
+                else (
+                    True
+                    if al_equal(s, "nil")
+                    else al_or(
+                        (
+                            al_or(xa_std_is_int_str(s), lambda: xa_std_fl_lit_p(s))
+                            if (al_num_eq(cc, 45) or al_num_eq(cc, 43) or ((cc >= 48) and (cc <= 57)))
+                            else None
+                        ),
+                        lambda: xa_std_sym_scan(s, 0, n)
+                    )
+                )
+            )
+        )
+    )
 
 # Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 def xa_std_sym_bar_run(s, i, n):
@@ -1031,16 +1078,36 @@ def xa_std_jx_in(s, i, n, lo, hi):
 
 # Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 def xa_std_jx_seq4(s, i, n, c):
-    return ((xa_std_jx_cont(s, al_wrap((i + 3)), n) if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) else None) if al_truthy((xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) if al_num_eq(c, 240) else (xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) if al_num_eq(c, 244) else xa_std_jx_cont(s, al_wrap((i + 1)), n)))) else None)
+    return (
+        (
+            xa_std_jx_cont(s, al_wrap((i + 3)), n)
+            if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n))
+            else None
+        )
+        if al_truthy((xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) if al_num_eq(c, 240) else (xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) if al_num_eq(c, 244) else xa_std_jx_cont(s, al_wrap((i + 1)), n))))
+        else None
+    )
 
 # Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 def xa_std_jx_seq3(s, i, n, c):
     if al_num_eq(c, 224):
-        return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) else None)
+        return (
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+            if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191))
+            else None
+        )
     elif al_num_eq(c, 237):
-        return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) else None)
+        return (
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+            if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159))
+            else None
+        )
     else:
-        return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) else None)
+        return (
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+            if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n))
+            else None
+        )
 
 # Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
 def xa_std_jx_seq(s, i, n, c):
@@ -1387,7 +1454,13 @@ def xa_std_kcmp_loop(stk):
 # merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
 def xa_std_deco(k):
     r = xa_std_kr(k)
-    return cons(r, cons((str(k) if al_num_eq(r, 3) else (str(k) if al_num_eq(r, 8) else (str(k) if al_num_eq(r, 10) else k))), k))
+    return cons(
+        r,
+        cons(
+            (str(k) if al_num_eq(r, 3) else (str(k) if al_num_eq(r, 8) else (str(k) if al_num_eq(r, 10) else k))),
+            k
+        )
+    )
 
 # Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
 def xa_std_dcmp_aux(r, x, y):
@@ -1436,7 +1509,10 @@ def xa_std_ms_merge(a, b, acc, dir):
         return xa_std_ms_rev_onto(b, acc)
     elif (b is None):
         return xa_std_ms_rev_onto(a, acc)
-    elif al_truthy((lambda c: (al_bool((c <= 0)) if al_num_eq(dir, 1) else al_bool((c >= 0))))(xa_std_dcmp(head(a), head(b)))):
+    elif al_truthy((
+        lambda c:
+            (al_bool((c <= 0)) if al_num_eq(dir, 1) else al_bool((c >= 0)))
+    )(xa_std_dcmp(head(a), head(b)))):
         return xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
     else:
         return xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)

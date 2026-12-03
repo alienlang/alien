@@ -1,13 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 362" width="820" height="362" role="img" aria-label="Code &amp; Compiled Binary Footprint (6 Languages)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 392" width="820" height="392" role="img" aria-label="Code &amp; Compiled Binary Footprint (6 Languages)">
   <title>Code &amp; Compiled Binary Footprint (6 Languages)</title>
   <desc>Two-panel comparison of source lines of code and compiled binary or bytecode sizes across all 6 languages (lower is better).</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
-  <rect x="0.5" y="0.5" width="819" height="361" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="819" height="391" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
   <text x="22" y="29" font-size="16" font-weight="700" fill="#1f2328">Code &amp; Compiled Binary Footprint (6 Languages)</text>
   <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · Full 4-workload Mini-Alien implementation (bench/mini_alien.*)</text>
-  <rect x="22.0" y="60.0" width="380.0" height="266.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="22.0" y="60.0" width="380.0" height="296.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Source Size (Total LOC &amp; Est. Tokens)</text>
   <text x="36.0" y="97.0" font-size="10" fill="#57606a">Compact 1-token defaults with gradual types</text>
   <text x="36.0" y="118.0" font-size="10.5" font-weight="700" fill="#1f2328">Alien</text>
@@ -34,9 +34,9 @@
   <text x="388.0" y="268.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">3,178 LOC · ~19.0k tok</text>
   <rect x="36.0" y="273.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="273.5" width="352.0" height="9.5" rx="3" fill="#0284c7"/>
-  <rect x="36.0" y="296.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="212.0" y="310.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien source: 1.87x &lt; Rust · 2.16x &lt; C · 2.42x &lt; Go</text>
-  <rect x="418.0" y="60.0" width="380.0" height="266.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="36.0" y="326.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="212.0" y="340.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien source: 46% smaller vs Rust · 54% vs C · 59% vs Go</text>
+  <rect x="418.0" y="60.0" width="380.0" height="296.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="432.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Compiled Binary / Bytecode (KB / MB)</text>
   <text x="432.0" y="97.0" font-size="10" fill="#57606a">Alien emits fully static 0-libc ELF64 binaries</text>
   <text x="432.0" y="118.0" font-size="10.5" font-weight="600" fill="#57606a">Erlang (BEAM OTP 26)</text>
@@ -63,7 +63,10 @@
   <text x="784.0" y="268.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">4.82 MB</text>
   <rect x="432.0" y="273.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="432.0" y="273.5" width="300.5" height="9.5" rx="3" fill="#b45309"/>
-  <rect x="432.0" y="296.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="608.0" y="310.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien static ELF64: 12x–14x &lt; Go · 10x–12x &lt; Rust -O</text>
-  <text x="22" y="350" font-size="9.8" fill="#6e7781">Source: bench/results.json · Python (CPython 3.12.16) is interpreted · Erlang is BEAM bytecode (.beam) · Decimal SI KB/MB</text>
+  <text x="432.0" y="298.0" font-size="10.5" font-weight="600" fill="#57606a">Python (CPython 3.12)</text>
+  <text x="784.0" y="298.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">interpreted (n/a)</text>
+  <rect x="432.0" y="303.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="432.0" y="326.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="608.0" y="340.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien static ELF64: 92% smaller vs Go · 90% vs Rust -O</text>
+  <text x="22" y="380" font-size="9.8" fill="#6e7781">Source: bench/results.json · Python (CPython 3.12.16) is interpreted · Erlang is BEAM bytecode (.beam) · Decimal SI KB/MB</text>
 </svg>

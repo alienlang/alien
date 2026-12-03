@@ -176,7 +176,10 @@ func seqBody(body any) any {
 // Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name.
 // local
 func checkBindingPair(bnd any, who any) any {
-	if (pairp(bnd) && pairp(alTail(bnd)) && (alTail(alTail(bnd)) == nil) && alTruthy(validBinderP(alHead(bnd)))) {
+	if (pairp(bnd) &&
+		pairp(alTail(bnd)) &&
+		(alTail(alTail(bnd)) == nil) &&
+		alTruthy(validBinderP(alHead(bnd)))) {
 		return true
 	} else {
 		panic(alCat(who, ": expected binding (var expr) with a valid variable symbol"))
@@ -243,7 +246,45 @@ func expandLetOk(bnds any, body any, rgs any, vgs any, idx any) any {
 		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
 		vsym := alSym(alCat(alStr(vgs), alCat("_", alStr(idx))))
 		rest := expandLetOk(alTail(bnds), body, rgs, vgs, (idx + 1))
-		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("if"), []any{alSym("match"), rsym, []any{[]any{alSym("or"), []any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")}, []any{alSym("cons"), nil, alSym("_")}, []any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")}}, []any{alSym("quote"), true}}, []any{alSym("_"), nil}}, rsym, []any{alSym("let"), []any{[]any{var_, []any{alSym("match"), rsym, []any{[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{[]any{alSym("cons"), true, vsym}, vsym}, []any{[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym}, []any{alSym("_"), alQuasiquote(alList(alSym("error"), "let-ok: expected ok/err result"))}}}}, rest}}}
+		return []any{
+			alSym("let"),
+			[]any{[]any{rsym, expr}},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("match"),
+					rsym,
+					[]any{
+						[]any{
+							alSym("or"),
+							[]any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")},
+							[]any{alSym("cons"), nil, alSym("_")},
+							[]any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")},
+						},
+						[]any{alSym("quote"), true},
+					},
+					[]any{alSym("_"), nil},
+				},
+				rsym,
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							var_,
+							[]any{
+								alSym("match"),
+								rsym,
+								[]any{[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym},
+								[]any{[]any{alSym("cons"), true, vsym}, vsym},
+								[]any{[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym},
+								[]any{alSym("_"), alQuasiquote(alList(alSym("error"), "let-ok: expected ok/err result"))},
+							},
+						},
+					},
+					rest,
+				},
+			},
+		}
 	}
 }
 
@@ -346,7 +387,13 @@ func validFnSymP(s any) any {
 		return nil
 	} else {
 		low := stringDowncase(alStr(s))
-		return ((!(alEqual(low, "_"))) && ((stringFind(low, "|", 0) >= 0) || (stringFind("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", alCat("|", alCat(low, "|")), 0) < 0)))
+		return ((!(alEqual(low, "_"))) &&
+			((stringFind(low, "|", 0) >= 0) ||
+				(stringFind(
+					"|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+					alCat("|", alCat(low, "|")),
+					0,
+				) < 0)))
 	}
 }
 
@@ -354,7 +401,11 @@ func validFnSymP(s any) any {
 // validating constructor symbols, proper-list bindings, and non-empty body.
 // local
 func parseAdtLet(arg1 any, rest any, defC1 any, defC2 any, who any) any {
-	hc := (pairp(arg1) && symbolp(alHead(arg1)) && pairp(alTail(arg1)) && symbolp(nth(1, arg1)) && (alTail(alTail(arg1)) == nil))
+	hc := (pairp(arg1) &&
+		symbolp(alHead(arg1)) &&
+		pairp(alTail(arg1)) &&
+		symbolp(nth(1, arg1)) &&
+		(alTail(alTail(arg1)) == nil))
 	c1 := func() any { if alTruthy(hc) { return alHead(arg1) }; return alSym(defC1) }()
 	c2 := func() any { if alTruthy(hc) { return nth(1, arg1) }; return alSym(defC2) }()
 	bnds := func() any { if alTruthy(hc) { return func() any { if pairp(rest) { return alHead(rest) }; return func() any { panic(alCat(who, ": expected bindings and body")) }() }() }; return arg1 }()
@@ -384,7 +435,16 @@ func expandLetResult(bnds any, body any, rgs any, idx any, okCtor any, errCtor a
 		expr := nth(1, b)
 		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
 		rest := expandLetResult(alTail(bnds), body, rgs, (idx + 1), okCtor, errCtor)
-		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("match"), rsym, []any{[]any{errCtor, alSym("_")}, rsym}, []any{[]any{okCtor, var_}, rest}}}
+		return []any{
+			alSym("let"),
+			[]any{[]any{rsym, expr}},
+			[]any{
+				alSym("match"),
+				rsym,
+				[]any{[]any{errCtor, alSym("_")}, rsym},
+				[]any{[]any{okCtor, var_}, rest},
+			},
+		}
 	}
 }
 
@@ -399,7 +459,11 @@ func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor 
 		expr := nth(1, b)
 		osym := alSym(alCat(alStr(ogs), alCat("_", alStr(idx))))
 		rest := expandLetSome(alTail(bnds), body, ogs, (idx + 1), someCtor, noneCtor)
-		return []any{alSym("let"), []any{[]any{osym, expr}}, []any{alSym("match"), osym, []any{[]any{noneCtor}, osym}, []any{[]any{someCtor, var_}, rest}}}
+		return []any{
+			alSym("let"),
+			[]any{[]any{osym, expr}},
+			[]any{alSym("match"), osym, []any{[]any{noneCtor}, osym}, []any{[]any{someCtor, var_}, rest}},
+		}
 	}
 }
 
@@ -430,10 +494,20 @@ func expandAndLet(bnds any, body any, vgs any, idx any, lastVsym any) any {
 // Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
 // local
 func validTypeIdentP(s any) any {
-	return alAnd(validBinderP(s), func() any { return func() any {
-	low := stringDowncase(alStr(s))
-	return ((stringFind(low, "|", 0) >= 0) || (stringFind("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", alCat("|", alCat(low, "|")), 0) < 0))
-}() })
+	return alAnd(
+		validBinderP(s),
+		func() any {
+			return func() any {
+				low := stringDowncase(alStr(s))
+				return ((stringFind(low, "|", 0) >= 0) ||
+					(stringFind(
+						"|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+						alCat("|", alCat(low, "|")),
+						0,
+					) < 0))
+			}()
+		},
+	)
 }
 
 // Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
@@ -475,11 +549,36 @@ func checkNewtypeHdr(hdr any) any {
 // Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
 // local
 func validTypeSymP(s any) any {
-	return alAnd(symbolp(s), func() any { return func() any {
-	low := stringDowncase(alStr(s))
-	n := alLen(low)
-	return alAnd((n > 0), func() any { return alAnd((!(alEqual(low, "_"))), func() any { return alAnd((!(alAt(low, 0) == 47)), func() any { return alAnd((!(alAt(low, (n - 1)) == 47)), func() any { return func() any { if (alAt(low, 0) == 33) { return (n > 1) }; return validSymP(s) }() }) }) }) })
-}() })
+	return alAnd(
+		symbolp(s),
+		func() any {
+			return func() any {
+				low := stringDowncase(alStr(s))
+				n := alLen(low)
+				return alAnd(
+					(n > 0),
+					func() any {
+						return alAnd(
+							(!(alEqual(low, "_"))),
+							func() any {
+								return alAnd(
+									(!(alAt(low, 0) == 47)),
+									func() any {
+										return alAnd(
+											(!(alAt(low, (n - 1)) == 47)),
+											func() any {
+												return func() any { if (alAt(low, 0) == 33) { return (n > 1) }; return validSymP(s) }()
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
 }
 
 // Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
@@ -488,7 +587,12 @@ func doWithShadowedP(bfLow any, bnds any) any {
 	if ((bnds == nil) || (alTail(bnds) == nil)) {
 		return nil
 	} else {
-		return alOr(alEqual(stringDowncase(alStr(alHead(alHead(bnds)))), bfLow), func() any { return doWithShadowedP(bfLow, alTail(bnds)) })
+		return alOr(
+			alEqual(stringDowncase(alStr(alHead(alHead(bnds)))), bfLow),
+			func() any {
+				return doWithShadowedP(bfLow, alTail(bnds))
+			},
+		)
 	}
 }
 
@@ -669,21 +773,33 @@ func letSome(arg1 any, rest ...any) any {
 // macro
 func newtype(hdr any, baseType any, rest ...any) any {
 	_h := checkNewtypeHdr(hdr)
-	_t := func() any { if (alTruthy(validTypeSymP(baseType)) || (pairp(baseType) && alTruthy(properListP(baseType)) && alTruthy(validTypeSymP(alHead(baseType))) && pairp(alTail(baseType)))) { return true }; return func() any { panic(alCat("newtype: invalid base type ", formatSexp(baseType))) }() }()
-	field := func() any {
-	if (rest == nil) {
-		return alSym("val")
-	} else if (pairp(rest) && (alTail(rest) == nil)) {
-		f := alHead(rest)
-		if (alTruthy(validBinderP(f)) && (!(alEqual(alStr(f), "_"))) && (!(alEqual(stringDowncase(alStr(f)), "p")))) {
-			return f
+	_t := func() any {
+		if (alTruthy(validTypeSymP(baseType)) ||
+			(pairp(baseType) &&
+				alTruthy(properListP(baseType)) &&
+				alTruthy(validTypeSymP(alHead(baseType))) &&
+				pairp(alTail(baseType)))) {
+			return true
 		} else {
-			panic(alCat("newtype: invalid field name ", formatSexp(f)))
+			panic(alCat("newtype: invalid base type ", formatSexp(baseType)))
 		}
-	} else {
-		panic("newtype: expected (newtype Name BaseType [field-name])")
-	}
-}()
+	}()
+	field := func() any {
+		if (rest == nil) {
+			return alSym("val")
+		} else if (pairp(rest) && (alTail(rest) == nil)) {
+			f := alHead(rest)
+			if (alTruthy(validBinderP(f)) &&
+				(!(alEqual(alStr(f), "_"))) &&
+				(!(alEqual(stringDowncase(alStr(f)), "p")))) {
+				return f
+			} else {
+				panic(alCat("newtype: invalid field name ", formatSexp(f)))
+			}
+		} else {
+			panic("newtype: expected (newtype Name BaseType [field-name])")
+		}
+	}()
 	return alQuasiquote(alList(alSym("struct"), alUnquote(hdr), alList(alList(alUnquote(field), alUnquote(baseType)))))
 }
 
@@ -707,7 +823,11 @@ func doWith(bindFn any, bindings any, body ...any) any {
 			return expandDoWith(bindFn, bindings, body, alQuasiquote(alSym("d#")), 0)
 		} else {
 			bfsym := alQuasiquote(alSym("bf#"))
-			return []any{alSym("let"), []any{[]any{bfsym, bindFn}}, expandDoWith(bfsym, bindings, body, alQuasiquote(alSym("d#")), 0)}
+			return []any{
+				alSym("let"),
+				[]any{[]any{bfsym, bindFn}},
+				expandDoWith(bfsym, bindings, body, alQuasiquote(alSym("d#")), 0),
+			}
 		}
 	}
 }

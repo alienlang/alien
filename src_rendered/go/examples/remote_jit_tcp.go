@@ -171,7 +171,37 @@ func astBoundedP(form any, maxNodes int64, maxDepth int64) bool {
 // so malformed requests are dropped before reaching the JIT sandbox.
 // local
 func validReqFieldsP(replyPid any, replyPort any, code any, fnName any) bool {
-	return alAnd(pidp(replyPid), func() any { return alAnd(numberp(replyPort), func() any { return alAnd((replyPort >= 1024), func() any { return alAnd((replyPort <= 65535), func() any { return alAnd(pairp(code), func() any { return alAnd(astBoundedP(code, 4096, 64), func() any { return (stringp(fnName) && (alLen(fnName) > 0) && (alLen(fnName) <= 128)) }) }) }) }) }) })
+	return alAnd(
+		pidp(replyPid),
+		func() any {
+			return alAnd(
+				numberp(replyPort),
+				func() any {
+					return alAnd(
+						(replyPort >= 1024),
+						func() any {
+							return alAnd(
+								(replyPort <= 65535),
+								func() any {
+									return alAnd(
+										pairp(code),
+										func() any {
+											return alAnd(
+												astBoundedP(code, 4096, 64),
+												func() any {
+													return (stringp(fnName) && (alLen(fnName) > 0) && (alLen(fnName) <= 128))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
@@ -213,24 +243,28 @@ func srvLoop() any {
 		return alSym("timeout")
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(JitBye); return ok }() {
+		if _, ok := __xar_m.(JitBye); ok {
 			return alSym("bye")
-		} else if func() bool { _, ok := __xar_m.(JitReq); return ok }() && func(replyPid any, replyPort any, code any, fnName any, payload any) bool { return alTruthy(validReqFieldsP(replyPid, replyPort, code, fnName)) }(__xar_m.(JitReq).ReplyPid, __xar_m.(JitReq).ReplyPort, __xar_m.(JitReq).Code, __xar_m.(JitReq).FnName, __xar_m.(JitReq).Payload) {
-			replyPid := __xar_m.(JitReq).ReplyPid
-			replyPort := __xar_m.(JitReq).ReplyPort
-			code := __xar_m.(JitReq).Code
-			fnName := __xar_m.(JitReq).FnName
-			payload := __xar_m.(JitReq).Payload
-			sbRes := xaJitSandbox(code, fnName, []any{payload}, "none", 1048576, 100000)
-			jitAns := func() any { if (vecp(sbRes) && alEq(alAt(sbRes, 0), alSym("ok"))) { return alAt(sbRes, 1) }; return []any{alSym("sandbox-err"), sbRes} }()
-			xaTry(func() any {
-	nodeConnect(2, "127.0.0.1", replyPort)
-	return send(replyPid, JitResp{Tag: alSym("remote-jit-ok"), Worker: self(), Ans: jitAns})
-})
-			return srvLoop()
-		} else {
-			return srvLoop()
 		}
+		if __xar_v, ok := __xar_m.(JitReq); ok {
+			replyPid := __xar_v.ReplyPid
+			replyPort := __xar_v.ReplyPort
+			code := __xar_v.Code
+			fnName := __xar_v.FnName
+			payload := __xar_v.Payload
+			if alTruthy(validReqFieldsP(replyPid, replyPort, code, fnName)) {
+				sbRes := xaJitSandbox(code, fnName, []any{payload}, "none", 1048576, 100000)
+				jitAns := func() any { if (vecp(sbRes) && alEq(alAt(sbRes, 0), alSym("ok"))) { return alAt(sbRes, 1) }; return []any{alSym("sandbox-err"), sbRes} }()
+				xaTry(
+					func() any {
+						nodeConnect(2, "127.0.0.1", replyPort)
+						return send(replyPid, JitResp{Tag: alSym("remote-jit-ok"), Worker: self(), Ans: jitAns})
+					},
+				)
+				return srvLoop()
+			}
+		}
+		return srvLoop()
 	}
 }
 
@@ -246,25 +280,43 @@ func runServer(port Port) any {
 func runClient(srvPort Port, cliPort Port) []any {
 	nodeConnect(1, "127.0.0.1", srvPort)
 	remoteMain := makePid(1, 1)
-	code := []any{[]any{alSym("def"), alSym("agent-task"), []any{alSym("m")}, []any{alSym("list"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("kind")}}, []any{alSym("*"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("n")}}, 2}, []any{alSym("len"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("v")}}}}}}
-	var m PayloadMap = map[any]any{alSym("kind"): alSym("shipped-ast"), alSym("n"): alBigInt("1000000000000000000000000000000"), alSym("v"): []any{10, 20, 30, 40}}
-	_s := send(remoteMain, JitReq{ReplyPid: self(), ReplyPort: cliPort, Code: code, FnName: "agent-task", Payload: m})
+	code := []any{
+		[]any{
+			alSym("def"),
+			alSym("agent-task"),
+			[]any{alSym("m")},
+			[]any{
+				alSym("list"),
+				[]any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("kind")}},
+				[]any{alSym("*"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("n")}}, 2},
+				[]any{alSym("len"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("v")}}},
+			},
+		},
+	}
+	var m PayloadMap = map[any]any{
+		alSym("kind"): alSym("shipped-ast"),
+		alSym("n"): alBigInt("1000000000000000000000000000000"),
+		alSym("v"): []any{10, 20, 30, 40},
+	}
+	_s := send(
+		remoteMain,
+		JitReq{ReplyPid: self(), ReplyPort: cliPort, Code: code, FnName: "agent-task", Payload: m},
+	)
 	ans := func() any {
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		panic("Remote JIT client timed out")
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if func() bool { _, ok := __xar_m.(JitResp); return ok }() {
-			tag := __xar_m.(JitResp).Tag
-			worker := __xar_m.(JitResp).Worker
-			res := __xar_m.(JitResp).Ans
-			return []any{tag, worker, res}
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			panic("Remote JIT client timed out")
 		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(JitResp); ok {
+				tag := __xar_v.Tag
+				worker := __xar_v.Worker
+				res := __xar_v.Ans
+				return []any{tag, worker, res}
+			}
 			return nil
 		}
-	}
-}()
+	}()
 	send(remoteMain, JitBye{})
 	return ans
 }
@@ -272,14 +324,27 @@ func runClient(srvPort Port, cliPort Port) []any {
 // Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 // !caps: (!actors !exec)
 func spawnSrv(parent AlPid, comp string, srvLp string, port Port) any {
-	return send(parent, sysExec([]any{comp, "--jit-aln", srvLp, "--call", "run-server", "--args", alCat("(", alStr(port), ")")}, ""))
+	return send(
+		parent,
+		sysExec(
+			[]any{comp, "--jit-aln", srvLp, "--call", "run-server", "--args", alCat("(", alStr(port), ")")},
+			"",
+		),
+	)
 }
 
 // Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 // local
 // !caps: !exec
 func mkPrivDir() string {
-	ex := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""}, "")
+	ex := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\"",
+		},
+		"",
+	)
 	rc := nth(0, ex)
 	td := rstripNlLoop(nth(1, ex), alLen(nth(1, ex)))
 	if ((rc == 0) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
@@ -293,7 +358,14 @@ func mkPrivDir() string {
 // local
 // !caps: !exec
 func randomPort() Port {
-	r := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"}, "")
+	r := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))",
+		},
+		"",
+	)
 	out := rstripNlLoop(nth(1, r), alLen(nth(1, r)))
 	if ((nth(0, r) == 0) && (alLen(out) > 0)) {
 		return alInt(out)
@@ -316,21 +388,22 @@ func demo(compilerBin string) any {
 	_wait := recvTimeout(400)
 	res := runClient(p1, p2)
 	_srvDone := func() any {
-	__xar_msg := alRecvTimeout(2000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) && true && (alIsPair(alTail(__xar_m)) && true && (alIsPair(alTail(alTail(__xar_m))) && true && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-			_rc := alHead(__xar_m)
-			_out := alHead(alTail(__xar_m))
-			_err := alHead(alTail(alTail(__xar_m)))
-			return true
+		__xar_msg := alRecvTimeout(2000) // recv-match
+		if __xar_msg == nil {
+			return nil
 		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				_rc := alHead(__xar_m)
+				_out := alHead(alTail(__xar_m))
+				_err := alHead(alTail(alTail(__xar_m)))
+				return true
+			}
 			return nil
 		}
-	}
-}()
+	}()
 	_rm := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
 	return res
 }

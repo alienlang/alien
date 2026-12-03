@@ -178,9 +178,15 @@ pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
     debug_assert!((fallback >= 0));
     let result = {
         match opt {
-            Option::None => { fallback }
-            Option::Some(v) if (v > 0) => { v }
-            Option::Some(_) => { fallback }
+            Option::None => {
+                fallback
+            }
+            Option::Some(v) if (v > 0) => {
+                v
+            }
+            Option::Some(_) => {
+                fallback
+            }
         }
     };
     debug_assert!((result >= 0));
@@ -195,25 +201,33 @@ pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
 // [Alien pure view (go) | 2 fns, 1 structs | 0 effectful]
 package alien
 
-type Option[A any] interface { isOption() }
+type Option[A any] interface {
+	isOption()
+}
+
 type None[A any] struct{}
-type Some[A any] struct { Val A }
+type Some[A any] struct {
+	Val A
+}
 
 // Extracts a positive payload, falling back to a non-negative default.
 func unwrapPositive(opt Option[int64], fallback int64) int64 {
 	alAssert((fallback >= 0), "requires")
 	result := func() int64 {
 		__xar_m := opt
-		if func() bool { _, ok := __xar_m.(None); return ok }() {
+		if _, ok := __xar_m.(None); ok {
 			return fallback
-		} else if func() bool { _, ok := __xar_m.(Some); return ok }() && func(v any) bool { return (v > 0) }(__xar_m.(Some).Val) {
-			v := __xar_m.(Some).Val
-			return v
-		} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-			return fallback
-		} else {
-			return nil
 		}
+		if __xar_v, ok := __xar_m.(Some); ok {
+			v := __xar_v.Val
+			if (v > 0) {
+				return v
+			}
+		}
+		if _, ok := __xar_m.(Some); ok {
+			return fallback
+		}
+		return nil
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -221,28 +235,38 @@ func unwrapPositive(opt Option[int64], fallback int64) int64 {
 // ... (semantics helpers & demo() omitted for brevity)
 ```
 
-**Erlang (`build/alien --file unwrap.aln --render erl`):**
+**Python (`build/alien --file unwrap.aln --render py`):**
 
-```erlang
-% [Alien pure view (erlang) | 2 fns, 1 structs | 0 effectful]
--module(alien_mod).
--export([unwrap_positive/2, demo/0]).
+```python
+# [Alien pure view (python) | 2 fns, 1 structs | 0 effectful]
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Generic, TypeVar
+A = TypeVar("A")
 
-%% -type option(A) :: {none} | {some, A}.
+@dataclass(frozen=True)
+class None_(Generic[A]):
+    pass
 
-%% Extracts a positive payload, falling back to a non-negative default.
-% -spec unwrap_positive(option(integer()), integer()) -> integer().
-unwrap_positive(Opt, Fallback) ->
-    al_assert((Fallback >= 0), "requires"),
-    Result_1 = case Opt of
-        {none} -> Fallback;
-        {some, V} when (V > 0) -> V;
-        {some, _} -> Fallback;
-        _ -> nil
-    end,
-    al_assert((Result_1 >= 0), "ensures"),
-    Result_1.
-%% ... (demo/0 & semantics helpers omitted for brevity)
+@dataclass(frozen=True)
+class Some(Generic[A]):
+    val: A
+
+Option = None_[A] | Some[A]
+
+# Extracts a positive payload, falling back to a non-negative default.
+def unwrap_positive(opt: Option[int], fallback: int) -> int:
+    assert (fallback >= 0), "requires"
+    match opt:
+        case None_():
+            result = fallback
+        case Some(v) if (v > 0):
+            result = v
+        case Some(_):
+            result = fallback
+    assert (result >= 0), "ensures"
+    return result
+# ... (demo() omitted for brevity)
 ```
 
 Configure Git so `git diff` automatically renders `.aln` files in your preferred language:
@@ -355,6 +379,21 @@ build/alien --file actors.aln --run main
 # => 369
 ```
 
+> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
+>
+> ```lisp
+> (defmacro await-sum (fn ms &rest jobs)
+>   (if (null jobs)
+>     0
+>     `(progn
+>        (spawn ,fn (list (self) ,@(car jobs)))
+>        (+ (await-sum ,fn ,ms ,@(cdr jobs))
+>           (recv-match ((Result _ v#) v#) ((:after ,ms) 0))))))
+>
+> (def main () !actors
+>   (await-sum worker 2000 (1 12) (2 15)))  ; => 369 (scales to N workers)
+> ```
+
 See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
 
 ### 6. Fast Edit-Eval Loop & Hardened Sandboxes
@@ -426,11 +465,11 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
 
-Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
+Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Compile time** and **runtime** are shown separately:
 
-![Pure Compile Time: Cold Build Only](docs/assets/bench-compile-time.svg)
+![Compile Time](docs/assets/bench-compile-time.svg)
 
-![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
+![Runtime Comparison](docs/assets/bench-steady-state.svg)
 
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
@@ -445,7 +484,7 @@ Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
+In runtime comparison on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*

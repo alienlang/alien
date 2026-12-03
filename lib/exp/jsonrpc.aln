@@ -394,15 +394,16 @@
          (fx< (bytes-find-byte s 0 13) 0)
          (if (car (parse-single-frame s)) t nil)))
 
-  ;; Validates that a pre-encoded frame is a valid single-line JSON-RPC 2.0 object frame whose raw wire JSON also parses
-  ;; inside a batch array "[...]" within exp.json's 128-level nesting limit (blocking shadowed duplicate-key depth escapes).
+  ;; Validates a pre-encoded single-line JSON-RPC object at its actual wire depth, without parsing it twice.
   (def- valid-batch-item-str-p (s) -> bool
     (and (stringp s)
          (fx> (len s) 0)
          (fx< (bytes-find-byte s 0 10) 0)
          (fx< (bytes-find-byte s 0 13) 0)
-         (not (null (car (parse-single-frame s))))
-         (not (null (car (json/parse (cat "[" s "]")))))))
+         (let ((pr (json/parse (cat "[" s "]"))))
+           (and (car pr)
+                (fx= (len (cdr pr)) 1)
+                (not (null (car (validate-object-frame (at (cdr pr) 0)))))))))
 
   ;; Checks that every string element in a proper list satisfies valid-batch-item-str-p.
   (def- valid-batch-items-p (xs) -> bool

@@ -124,7 +124,10 @@ export namespace macros {
   /** Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name. */
   // local
   function checkBindingPair(bnd: unknown, who: unknown): unknown {
-    if ((pairp(bnd) && pairp(tail(bnd)) && (tail(tail(bnd)) === null) && al_truthy(validBinderP(head(bnd))))) {
+    if ((pairp(bnd) &&
+      pairp(tail(bnd)) &&
+      (tail(tail(bnd)) === null) &&
+      al_truthy(validBinderP(head(bnd))))) {
       return true;
     } else {
       throw new Error((who + ": expected binding (var expr) with a valid variable symbol"));
@@ -193,7 +196,45 @@ export namespace macros {
       const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
       const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
       const rest = expandLetOk(tail(bnds), body, rgs, vgs, (idx + 1n));
-      return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), null, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), true]], [sym("_"), null]], rsym, [sym("let"), [[var_, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), true, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]];
+      return [
+        sym("let"),
+        [[rsym, expr]],
+        [
+          sym("if"),
+          [
+            sym("match"),
+            rsym,
+            [
+              [
+                sym("or"),
+                [sym("cons"), [sym("quote"), sym("err")], sym("_")],
+                [sym("cons"), null, sym("_")],
+                [sym("vec"), [sym("quote"), sym("err")], sym("_")]
+              ],
+              [sym("quote"), true]
+            ],
+            [sym("_"), null]
+          ],
+          rsym,
+          [
+            sym("let"),
+            [
+              [
+                var_,
+                [
+                  sym("match"),
+                  rsym,
+                  [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym],
+                  [[sym("cons"), true, vsym], vsym],
+                  [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym],
+                  [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
+                ]
+              ]
+            ],
+            rest
+          ]
+        ]
+      ];
     }
   }
 
@@ -298,7 +339,17 @@ export namespace macros {
       return null;
     } else {
       const low = stringDowncase(String(s));
-      return (al_bool((!(al_equal(low, "_")))) && (al_bool((stringFind(low, "|", 0n) >= 0n)) || al_bool((stringFind("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", ("|" + (low + "|")), 0n) < 0n))));
+      return (
+        al_bool((!(al_equal(low, "_")))) &&
+        (
+          al_bool((stringFind(low, "|", 0n) >= 0n)) ||
+          al_bool((stringFind(
+            "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+            ("|" + (low + "|")),
+            0n
+          ) < 0n))
+        )
+      );
     }
   }
 
@@ -308,10 +359,24 @@ export namespace macros {
    */
   // local
   function parseAdtLet(arg1: unknown, rest: unknown, defC1: unknown, defC2: unknown, who: unknown): unknown {
-    const hc = (pairp(arg1) && (symbolp(head(arg1)) && (pairp(tail(arg1)) && (symbolp(nth(1n, arg1)) && al_bool((tail(tail(arg1)) === null))))));
+    const hc = (
+      pairp(arg1) &&
+      (
+        symbolp(head(arg1)) &&
+        (pairp(tail(arg1)) && (symbolp(nth(1n, arg1)) && al_bool((tail(tail(arg1)) === null))))
+      )
+    );
     const c1 = (al_truthy(hc) ? head(arg1) : stringToSymbol(defC1));
     const c2 = (al_truthy(hc) ? nth(1n, arg1) : stringToSymbol(defC2));
-    const bnds = (al_truthy(hc) ? (pairp(rest) ? head(rest) : (() => { throw new Error((who + ": expected bindings and body")); })()) : arg1);
+    const bnds = (
+      al_truthy(hc)
+        ? (
+          pairp(rest)
+            ? head(rest)
+            : (() => { throw new Error((who + ": expected bindings and body")); })()
+        )
+        : arg1
+    );
     const body = (al_truthy(hc) ? tail(rest) : rest);
     if ((al_truthy(hc) && (!(al_truthy(validFnSymP(c1)) && al_truthy(validFnSymP(c2)))))) {
       throw new Error((who + ": invalid constructor pair " + formatSexp(arg1)));
@@ -338,7 +403,11 @@ export namespace macros {
       const expr = nth(1n, b);
       const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
       const rest = expandLetResult(tail(bnds), body, rgs, (idx + 1n), okCtor, errCtor);
-      return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[errCtor, sym("_")], rsym], [[okCtor, var_], rest]]];
+      return [
+        sym("let"),
+        [[rsym, expr]],
+        [sym("match"), rsym, [[errCtor, sym("_")], rsym], [[okCtor, var_], rest]]
+      ];
     }
   }
 
@@ -386,10 +455,21 @@ export namespace macros {
   /** Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'. */
   // local
   function validTypeIdentP(s: unknown): unknown {
-    return (al_truthy(validBinderP(s)) ? (() => {
-    const low = stringDowncase(String(s));
-    return (al_bool((stringFind(low, "|", 0n) >= 0n)) || al_bool((stringFind("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", ("|" + (low + "|")), 0n) < 0n)));
-  })() : null);
+    return (
+      al_truthy(validBinderP(s))
+        ? (() => {
+          const low = stringDowncase(String(s));
+          return (
+            al_bool((stringFind(low, "|", 0n) >= 0n)) ||
+            al_bool((stringFind(
+              "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+              ("|" + (low + "|")),
+              0n
+            ) < 0n))
+          );
+        })()
+        : null
+    );
   }
 
   /** Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name). */
@@ -399,7 +479,11 @@ export namespace macros {
       return true;
     } else {
       const tp = head(ps);
-      const low = (al_truthy(validTypeIdentP(tp)) ? stringDowncase(String(tp)) : (() => { throw new Error(("newtype: invalid type parameter " + formatSexp(tp))); })());
+      const low = (
+        al_truthy(validTypeIdentP(tp))
+          ? stringDowncase(String(tp))
+          : (() => { throw new Error(("newtype: invalid type parameter " + formatSexp(tp))); })()
+      );
       if (al_truthy(member(low, seen))) {
         throw new Error(("newtype: duplicate type parameter " + formatSexp(tp)));
       } else {
@@ -431,11 +515,31 @@ export namespace macros {
   /** Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'. */
   // local
   function validTypeSymP(s: unknown): unknown {
-    return (symbolp(s) ? (() => {
-    const low = stringDowncase(String(s));
-    const n = al_len(low);
-    return ((n > 0n) ? ((!(al_equal(low, "_"))) ? ((!(al_at(low, 0n) === 47n)) ? ((!(al_at(low, (n - 1n)) === 47n)) ? ((al_at(low, 0n) === 33n) ? al_bool((n > 1n)) : validSymP(s)) : null) : null) : null) : null);
-  })() : null);
+    return (
+      symbolp(s)
+        ? (() => {
+          const low = stringDowncase(String(s));
+          const n = al_len(low);
+          return (
+            (n > 0n)
+              ? (
+                (!(al_equal(low, "_")))
+                  ? (
+                    (!(al_at(low, 0n) === 47n))
+                      ? (
+                        (!(al_at(low, (n - 1n)) === 47n))
+                          ? ((al_at(low, 0n) === 33n) ? al_bool((n > 1n)) : validSymP(s))
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          );
+        })()
+        : null
+    );
   }
 
   /** Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely. */
@@ -444,7 +548,11 @@ export namespace macros {
     if (((bnds === null) || (tail(bnds) === null))) {
       return null;
     } else {
-      return (al_equal(stringDowncase(String(head(head(bnds)))), bfLow) ? true : doWithShadowedP(bfLow, tail(bnds)));
+      return (
+        al_equal(stringDowncase(String(head(head(bnds)))), bfLow)
+          ? true
+          : doWithShadowedP(bfLow, tail(bnds))
+      );
     }
   }
 
@@ -635,15 +743,25 @@ export namespace macros {
   // macro
   export function newtype(hdr: unknown, baseType: unknown, ...rest: readonly unknown[]): unknown {
     const _h = checkNewtypeHdr(hdr);
-    const _t = ((al_truthy(validTypeSymP(baseType)) || (pairp(baseType) && al_truthy(properListP(baseType)) && al_truthy(validTypeSymP(head(baseType))) && pairp(tail(baseType)))) ? true : (() => { throw new Error(("newtype: invalid base type " + formatSexp(baseType))); })());
+    const _t = (
+      (al_truthy(validTypeSymP(baseType)) ||
+        (pairp(baseType) &&
+          al_truthy(properListP(baseType)) &&
+          al_truthy(validTypeSymP(head(baseType))) &&
+          pairp(tail(baseType))))
+        ? true
+        : (() => { throw new Error(("newtype: invalid base type " + formatSexp(baseType))); })()
+    );
     const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
-    const f = head(rest);
-    if ((al_truthy(validBinderP(f)) && (!(al_equal(String(f), "_"))) && (!(al_equal(stringDowncase(String(f)), "p"))))) {
-      return f;
-    } else {
-      throw new Error(("newtype: invalid field name " + formatSexp(f)));
-    }
-  })() : (() => { throw new Error("newtype: expected (newtype Name BaseType [field-name])"); })()));
+      const f = head(rest);
+      if ((al_truthy(validBinderP(f)) &&
+        (!(al_equal(String(f), "_"))) &&
+        (!(al_equal(stringDowncase(String(f)), "p"))))) {
+        return f;
+      } else {
+        throw new Error(("newtype: invalid field name " + formatSexp(f)));
+      }
+    })() : (() => { throw new Error("newtype: expected (newtype Name BaseType [field-name])"); })()));
     return [sym("struct"), hdr, [[field, baseType]]];
   }
 

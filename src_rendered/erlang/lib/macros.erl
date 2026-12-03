@@ -85,7 +85,10 @@ seq_body(Body) ->
 %% Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name.
 % local
 check_binding_pair(Bnd, Who) ->
-    case ((is_list(Bnd) andalso Bnd =/= []) andalso al_pairp(al_cdr(Bnd)) andalso al_null(al_cdr(al_cdr(Bnd))) andalso al_truthy(valid_binder_p(al_car(Bnd)))) of
+    case ((is_list(Bnd) andalso Bnd =/= []) andalso
+        al_pairp(al_cdr(Bnd)) andalso
+        al_null(al_cdr(al_cdr(Bnd))) andalso
+        al_truthy(valid_binder_p(al_car(Bnd)))) of
         true -> true;
         false -> error((Who ++ ": expected binding (var expr) with a valid variable symbol"))
     end.
@@ -142,7 +145,37 @@ expand_let_ok(Bnds, Body, Rgs, Vgs, Idx) ->
             Rsym = al_sym((al_str(Rgs) ++ ("_" ++ al_str(Idx)))),
             Vsym = al_sym((al_str(Vgs) ++ ("_" ++ al_str(Idx)))),
             Rest = expand_let_ok(al_cdr(Bnds), Body, Rgs, Vgs, (Idx + 1)),
-            ['let', [[Rsym, Expr]], ['if', [match, Rsym, [['or', [cons, [quote, err], '_'], [cons, nil, '_'], [vec, [quote, err], '_']], [quote, true]], ['_', nil]], Rsym, ['let', [[Var, [match, Rsym, [[cons, [quote, ok], Vsym], Vsym], [[cons, true, Vsym], Vsym], [[vec, [quote, ok], Vsym], Vsym], ['_', [error, "let-ok: expected ok/err result"]]]]], Rest]]]
+            [
+                'let',
+                [[Rsym, Expr]],
+                [
+                    'if',
+                    [
+                        match,
+                        Rsym,
+                        [['or', [cons, [quote, err], '_'], [cons, nil, '_'], [vec, [quote, err], '_']], [quote, true]],
+                        ['_', nil]
+                    ],
+                    Rsym,
+                    [
+                        'let',
+                        [
+                            [
+                                Var,
+                                [
+                                    match,
+                                    Rsym,
+                                    [[cons, [quote, ok], Vsym], Vsym],
+                                    [[cons, true, Vsym], Vsym],
+                                    [[vec, [quote, ok], Vsym], Vsym],
+                                    ['_', [error, "let-ok: expected ok/err result"]]
+                                ]
+                            ]
+                        ],
+                        Rest
+                    ]
+                ]
+            ]
     end.
 
 %% Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
@@ -244,14 +277,24 @@ valid_fn_sym_p(S) ->
         true -> nil;
         false ->
             Low = string:lowercase(al_str(S)),
-            ((not (Low =:= "_")) andalso ((string_find(Low, "|", 0) >= 0) orelse (string_find("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", ("|" ++ (Low ++ "|")), 0) < 0)))
+            ((not (Low =:= "_")) andalso
+                ((string_find(Low, "|", 0) >= 0) orelse
+                    (string_find(
+                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                        ("|" ++ (Low ++ "|")),
+                        0
+                    ) < 0)))
     end.
 
 %% Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
 %% validating constructor symbols, proper-list bindings, and non-empty body.
 % local
 parse_adt_let(Arg1, Rest, DefC1, DefC2, Who) ->
-    Hc = ((is_list(Arg1) andalso Arg1 =/= []) andalso is_atom(al_car(Arg1)) andalso al_pairp(al_cdr(Arg1)) andalso is_atom(al_nth(1, Arg1)) andalso al_null(al_cdr(al_cdr(Arg1)))),
+    Hc = ((is_list(Arg1) andalso Arg1 =/= []) andalso
+        is_atom(al_car(Arg1)) andalso
+        al_pairp(al_cdr(Arg1)) andalso
+        is_atom(al_nth(1, Arg1)) andalso
+        al_null(al_cdr(al_cdr(Arg1)))),
     C1 = case al_truthy(Hc) of
         true -> al_car(Arg1);
         false -> al_sym(DefC1)
@@ -272,7 +315,8 @@ parse_adt_let(Arg1, Rest, DefC1, DefC2, Who) ->
         true -> al_cdr(Rest);
         false -> Rest
     end,
-    case (al_truthy(Hc) andalso (not (al_truthy(valid_fn_sym_p(C1)) andalso al_truthy(valid_fn_sym_p(C2))))) of
+    case (al_truthy(Hc) andalso
+        (not (al_truthy(valid_fn_sym_p(C1)) andalso al_truthy(valid_fn_sym_p(C2))))) of
         true -> error((Who ++ ": invalid constructor pair " ++ format_sexp(Arg1)));
         false -> case al_null(proper_list_p(Bnds)) of
             true -> error((Who ++ ": bindings must be a proper list"));
@@ -345,10 +389,19 @@ expand_and_let(Bnds, Body, Vgs, Idx, LastVsym) ->
 %% Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
 % local
 valid_type_ident_p(S) ->
-    case al_truthy(valid_binder_p(S)) of true -> begin
-        Low = string:lowercase(al_str(S)),
-        ((string_find(Low, "|", 0) >= 0) orelse (string_find("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", ("|" ++ (Low ++ "|")), 0) < 0))
-    end; false -> nil end.
+    case al_truthy(valid_binder_p(S)) of
+        true ->
+            begin
+                Low = string:lowercase(al_str(S)),
+                ((string_find(Low, "|", 0) >= 0) orelse
+                    (string_find(
+                        "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+                        ("|" ++ (Low ++ "|")),
+                        0
+                    ) < 0))
+            end;
+        false -> nil
+    end.
 
 %% Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
 % local
@@ -375,7 +428,9 @@ check_newtype_hdr(Hdr) ->
             true -> true;
             false -> error(("newtype: invalid type name " ++ format_sexp(Hdr)))
         end;
-        false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso al_truthy(proper_list_p(Hdr)) andalso al_truthy(valid_type_ident_p(al_car(Hdr)))) of
+        false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
+            al_truthy(proper_list_p(Hdr)) andalso
+            al_truthy(valid_type_ident_p(al_car(Hdr)))) of
             true -> case al_pairp(al_cdr(Hdr)) of
                 true -> check_newtype_tparams(al_cdr(Hdr), [string:lowercase(al_str(al_car(Hdr)))]);
                 false -> error(("newtype: generic type header expects at least 1 type parameter " ++ format_sexp(Hdr)))
@@ -387,21 +442,46 @@ check_newtype_hdr(Hdr) ->
 %% Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
 % local
 valid_type_sym_p(S) ->
-    case is_atom(S) of true -> begin
-        Low = string:lowercase(al_str(S)),
-        N = al_len(Low),
-        case (N > 0) of true -> case (not (Low =:= "_")) of true -> case (not (al_at(Low, 0) == 47)) of true -> case (not (al_at(Low, (N - 1)) == 47)) of true -> case (al_at(Low, 0) == 33) of
-            true -> (N > 1);
-            false -> valid_sym_p(S)
-        end; false -> nil end; false -> nil end; false -> nil end; false -> nil end
-    end; false -> nil end.
+    case is_atom(S) of
+        true ->
+            begin
+                Low = string:lowercase(al_str(S)),
+                N = al_len(Low),
+                case (N > 0) of
+                    true ->
+                        case (not (Low =:= "_")) of
+                            true ->
+                                case (not (al_at(Low, 0) == 47)) of
+                                    true ->
+                                        case (not (al_at(Low, (N - 1)) == 47)) of
+                                            true ->
+                                                case (al_at(Low, 0) == 33) of
+                                                    true -> (N > 1);
+                                                    false -> valid_sym_p(S)
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
 
 %% Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
 % local
 do_with_shadowed_p(BfLow, Bnds) ->
     case ((Bnds =:= nil orelse Bnds =:= []) orelse al_null(al_cdr(Bnds))) of
         true -> nil;
-        false -> case (string:lowercase(al_str(al_car(al_car(Bnds)))) =:= BfLow) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> do_with_shadowed_p(BfLow, al_cdr(Bnds)) end
+        false ->
+            case (string:lowercase(al_str(al_car(al_car(Bnds)))) =:= BfLow) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    do_with_shadowed_p(BfLow, al_cdr(Bnds))
+            end
     end.
 
 %% Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
@@ -578,7 +658,11 @@ let_some(Arg1, Rest) ->
 % @macro
 newtype(Hdr, BaseType, Rest) ->
     _H = check_newtype_hdr(Hdr),
-    _T = case (al_truthy(valid_type_sym_p(BaseType)) orelse ((is_list(BaseType) andalso BaseType =/= []) andalso al_truthy(proper_list_p(BaseType)) andalso al_truthy(valid_type_sym_p(al_car(BaseType))) andalso al_pairp(al_cdr(BaseType)))) of
+    _T = case (al_truthy(valid_type_sym_p(BaseType)) orelse
+        ((is_list(BaseType) andalso BaseType =/= []) andalso
+            al_truthy(proper_list_p(BaseType)) andalso
+            al_truthy(valid_type_sym_p(al_car(BaseType))) andalso
+            al_pairp(al_cdr(BaseType)))) of
         true -> true;
         false -> error(("newtype: invalid base type " ++ format_sexp(BaseType)))
     end,
@@ -586,7 +670,9 @@ newtype(Hdr, BaseType, Rest) ->
         true -> val;
         false -> case ((is_list(Rest) andalso Rest =/= []) andalso al_null(al_cdr(Rest))) of
             true -> F = al_car(Rest),
-            case (al_truthy(valid_binder_p(F)) andalso (not (al_str(F) =:= "_")) andalso (not (string:lowercase(al_str(F)) =:= "p"))) of
+            case (al_truthy(valid_binder_p(F)) andalso
+                (not (al_str(F) =:= "_")) andalso
+                (not (string:lowercase(al_str(F)) =:= "p"))) of
                 true -> F;
                 false -> error(("newtype: invalid field name " ++ format_sexp(F)))
             end;
@@ -599,7 +685,8 @@ newtype(Hdr, BaseType, Rest) ->
 %% direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
 % @macro
 do_with(BindFn, Bindings, Body) ->
-    case (not (al_truthy(valid_fn_sym_p(BindFn)) orelse ((is_list(BindFn) andalso BindFn =/= []) andalso al_truthy(proper_list_p(BindFn))))) of
+    case (not (al_truthy(valid_fn_sym_p(BindFn)) orelse
+        ((is_list(BindFn) andalso BindFn =/= []) andalso al_truthy(proper_list_p(BindFn))))) of
         true -> error(("do-with: invalid bind function " ++ format_sexp(BindFn)));
         false -> case al_null(proper_list_p(Bindings)) of
             true -> error("do-with: bindings must be a proper list");
@@ -610,7 +697,8 @@ do_with(BindFn, Bindings, Body) ->
                     false -> _Bs = check_bnds_for(Bindings, "do-with"),
                     case (Bindings =:= nil orelse Bindings =:= []) of
                         true -> ['let', [['bf#', BindFn]], seq_body(Body)];
-                        false -> case (is_atom(BindFn) andalso al_null(do_with_shadowed_p(string:lowercase(al_str(BindFn)), Bindings))) of
+                        false -> case (is_atom(BindFn) andalso
+                            al_null(do_with_shadowed_p(string:lowercase(al_str(BindFn)), Bindings))) of
                             true -> expand_do_with(BindFn, Bindings, Body, 'd#', 0);
                             false -> Bfsym = 'bf#',
                             ['let', [[Bfsym, BindFn]], expand_do_with(Bfsym, Bindings, Body, 'd#', 0)]

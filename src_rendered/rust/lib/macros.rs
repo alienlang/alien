@@ -49,11 +49,14 @@ pub mod macros {
                 None
             } else if (low == "unquote-splicing") {
                 None
-            } else if ((n >= 5) && ((&low[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) {
+            } else if ((n >= 5) &&
+                ((&low[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) {
                 None
-            } else if ((n >= 6) && ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) {
+            } else if ((n >= 6) &&
+                ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) {
                 None
-            } else if ((n >= 7) && ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
+            } else if ((n >= 7) &&
+                ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
                 None
             } else {
                 true
@@ -82,7 +85,10 @@ pub mod macros {
     /// Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name.
     // local
     fn check_binding_pair(bnd: Val, who: Val) -> Val {
-        if (pairp(bnd) && pairp(tail(bnd)) && tail(tail(bnd)).is_none() && al_truthy(valid_binder_p(head(bnd)))) {
+        if (pairp(bnd) &&
+            pairp(tail(bnd)) &&
+            tail(tail(bnd)).is_none() &&
+            al_truthy(valid_binder_p(head(bnd)))) {
             true
         } else {
             panic!("{}", concat(who, ": expected binding (var expr) with a valid variable symbol"));
@@ -149,7 +155,45 @@ pub mod macros {
             let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
             let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1));
-            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("if"), vec![sym("match"), rsym, vec![vec![sym("or"), vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")], vec![sym("cons"), None, sym("_")], vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]], vec![sym("quote"), true]], vec![sym("_"), None]], rsym, vec![sym("let"), vec![vec![var, vec![sym("match"), rsym, vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![vec![sym("cons"), true, vsym], vsym], vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
+            vec![
+                sym("let"),
+                vec![vec![rsym, expr]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("match"),
+                        rsym,
+                        vec![
+                            vec![
+                                sym("or"),
+                                vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")],
+                                vec![sym("cons"), None, sym("_")],
+                                vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]
+                            ],
+                            vec![sym("quote"), true]
+                        ],
+                        vec![sym("_"), None]
+                    ],
+                    rsym,
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                var,
+                                vec![
+                                    sym("match"),
+                                    rsym,
+                                    vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym],
+                                    vec![vec![sym("cons"), true, vsym], vsym],
+                                    vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym],
+                                    vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]
+                                ]
+                            ]
+                        ],
+                        rest
+                    ]
+                ]
+            ]
         }
     }
 
@@ -252,7 +296,17 @@ pub mod macros {
             None
         } else {
             let low = string_downcase(s.to_string());
-            ((!(low == "_")) && ((string_find(low, "|", 0) >= 0) || (string_find("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", concat("|", concat(low, "|")), 0) < 0)))
+            (
+                (!(low == "_")) &&
+                (
+                    (string_find(low, "|", 0) >= 0) ||
+                    (string_find(
+                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                        concat("|", concat(low, "|")),
+                        0
+                    ) < 0)
+                )
+            )
         }
     }
 
@@ -260,10 +314,24 @@ pub mod macros {
     /// validating constructor symbols, proper-list bindings, and non-empty body.
     // local
     fn parse_adt_let(arg1: Val, rest: Val, def_c1: Val, def_c2: Val, who: Val) -> Val {
-        let hc = (pairp(arg1) && (symbolp(head(arg1)) && (pairp(tail(arg1)) && (symbolp(nth(1, arg1)) && tail(tail(arg1)).is_none()))));
+        let hc = (
+            pairp(arg1) &&
+            (
+                symbolp(head(arg1)) &&
+                (pairp(tail(arg1)) && (symbolp(nth(1, arg1)) && tail(tail(arg1)).is_none()))
+            )
+        );
         let c1 = (if al_truthy(hc) { head(arg1) } else { string_to_symbol(def_c1) });
         let c2 = (if al_truthy(hc) { nth(1, arg1) } else { string_to_symbol(def_c2) });
-        let bnds = (if al_truthy(hc) { (if pairp(rest) { head(rest) } else { panic!("{}", concat(who, ": expected bindings and body")) }) } else { arg1 });
+        let bnds = if al_truthy(hc) {
+            if pairp(rest) {
+                head(rest)
+            } else {
+                panic!("{}", concat(who, ": expected bindings and body"))
+            }
+        } else {
+            arg1
+        };
         let body = (if al_truthy(hc) { tail(rest) } else { rest });
         if (al_truthy(hc) && (!(al_truthy(valid_fn_sym_p(c1)) && al_truthy(valid_fn_sym_p(c2))))) {
             panic!("{}", concat(who, ": invalid constructor pair ", format_sexp(arg1)));
@@ -290,7 +358,11 @@ pub mod macros {
             let expr = nth(1, b);
             let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_result(tail(bnds), body, rgs, (idx + 1), ok_ctor, err_ctor);
-            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("match"), rsym, vec![vec![err_ctor, sym("_")], rsym], vec![vec![ok_ctor, var], rest]]]
+            vec![
+                sym("let"),
+                vec![vec![rsym, expr]],
+                vec![sym("match"), rsym, vec![vec![err_ctor, sym("_")], rsym], vec![vec![ok_ctor, var], rest]]
+            ]
         }
     }
 
@@ -305,7 +377,11 @@ pub mod macros {
             let expr = nth(1, b);
             let osym = string_to_symbol(concat(ogs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor);
-            vec![sym("let"), vec![vec![osym, expr]], vec![sym("match"), osym, vec![vec![none_ctor], osym], vec![vec![some_ctor, var], rest]]]
+            vec![
+                sym("let"),
+                vec![vec![osym, expr]],
+                vec![sym("match"), osym, vec![vec![none_ctor], osym], vec![vec![some_ctor, var], rest]]
+            ]
         }
     }
 
@@ -328,7 +404,11 @@ pub mod macros {
             let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
             let rem = tail(bnds);
             let rest = expand_and_let(rem, body, vgs, (idx + 1), vsym);
-            let then_expr = (if (rem.is_none() && body.is_none()) { vsym } else { vec![sym("let"), vec![vec![var, vsym]], rest] });
+            let then_expr = if (rem.is_none() && body.is_none()) {
+                vsym
+            } else {
+                vec![sym("let"), vec![vec![var, vsym]], rest]
+            };
             vec![sym("let"), vec![vec![vsym, expr]], vec![sym("if"), vsym, then_expr, None]]
         }
     }
@@ -336,10 +416,21 @@ pub mod macros {
     /// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
     // local
     fn valid_type_ident_p(s: Val) -> Val {
-        (if al_truthy(valid_binder_p(s)) { {
-        let low = string_downcase(s.to_string());
-        ((string_find(low, "|", 0) >= 0) || (string_find("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", concat("|", concat(low, "|")), 0) < 0))
-    } } else { None })
+        if al_truthy(valid_binder_p(s)) {
+            {
+                let low = string_downcase(s.to_string());
+                (
+                    (string_find(low, "|", 0) >= 0) ||
+                    (string_find(
+                        "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+                        concat("|", concat(low, "|")),
+                        0
+                    ) < 0)
+                )
+            }
+        } else {
+            None
+        }
     }
 
     /// Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
@@ -349,7 +440,11 @@ pub mod macros {
             true
         } else {
             let tp = head(ps);
-            let low = (if al_truthy(valid_type_ident_p(tp)) { string_downcase(tp.to_string()) } else { panic!("{}", concat("newtype: invalid type parameter ", format_sexp(tp))) });
+            let low = if al_truthy(valid_type_ident_p(tp)) {
+                string_downcase(tp.to_string())
+            } else {
+                panic!("{}", concat("newtype: invalid type parameter ", format_sexp(tp)))
+            };
             if al_truthy(member(low, seen)) {
                 panic!("{}", concat("newtype: duplicate type parameter ", format_sexp(tp)));
             } else {
@@ -381,11 +476,31 @@ pub mod macros {
     /// Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
     // local
     fn valid_type_sym_p(s: Val) -> Val {
-        (if symbolp(s) { {
-        let low = string_downcase(s.to_string());
-        let n = low.len();
-        (if (n > 0) { (if (!(low == "_")) { (if (!(al_at(low, 0) == 47)) { (if (!(al_at(low, (n - 1)) == 47)) { (if (al_at(low, 0) == 33) { (n > 1) } else { valid_sym_p(s) }) } else { None }) } else { None }) } else { None }) } else { None })
-    } } else { None })
+        if symbolp(s) {
+            {
+                let low = string_downcase(s.to_string());
+                let n = low.len();
+                if (n > 0) {
+                    if (!(low == "_")) {
+                        if (!(al_at(low, 0) == 47)) {
+                            if (!(al_at(low, (n - 1)) == 47)) {
+                                (if (al_at(low, 0) == 33) { (n > 1) } else { valid_sym_p(s) })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
     }
 
     /// Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
@@ -394,7 +509,11 @@ pub mod macros {
         if (bnds.is_none() || tail(bnds).is_none()) {
             None
         } else {
-            (if (string_downcase(head(head(bnds)).to_string()) == bf_low) { true } else { do_with_shadowed_p(bf_low, tail(bnds)) })
+            if (string_downcase(head(head(bnds)).to_string()) == bf_low) {
+                true
+            } else {
+                do_with_shadowed_p(bf_low, tail(bnds))
+            }
         }
     }
 
@@ -406,7 +525,11 @@ pub mod macros {
         } else {
             let b = head(bnds);
             let var = head(b);
-            let p = (if (var.to_string() == "_") { string_to_symbol(concat(dgs.to_string(), concat("_", idx.to_string()))) } else { var });
+            let p = if (var.to_string() == "_") {
+                string_to_symbol(concat(dgs.to_string(), concat("_", idx.to_string())))
+            } else {
+                var
+            };
             let k = vec![sym("lambda"), vec![p], expand_do_with(bf, tail(bnds), body, dgs, (idx + 1))];
             vec![bf, nth(1, b), k]
         }
@@ -575,15 +698,25 @@ pub mod macros {
     // macro
     pub fn newtype(hdr: Val, base_type: Val, rest: Val) -> Val {
         let _h = check_newtype_hdr(hdr);
-        let _t = (if (al_truthy(valid_type_sym_p(base_type)) || (pairp(base_type) && al_truthy(proper_list_p(base_type)) && al_truthy(valid_type_sym_p(head(base_type))) && pairp(tail(base_type)))) { true } else { panic!("{}", concat("newtype: invalid base type ", format_sexp(base_type))) });
-        let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
-        let f = head(rest);
-        if (al_truthy(valid_binder_p(f)) && (!(f.to_string() == "_")) && (!(string_downcase(f.to_string()) == "p"))) {
-            f
+        let _t = if (al_truthy(valid_type_sym_p(base_type)) ||
+                (pairp(base_type) &&
+                    al_truthy(proper_list_p(base_type)) &&
+                    al_truthy(valid_type_sym_p(head(base_type))) &&
+                    pairp(tail(base_type)))) {
+            true
         } else {
-            panic!("{}", concat("newtype: invalid field name ", format_sexp(f)));
-        }
-    } } else { panic!("{}", "newtype: expected (newtype Name BaseType [field-name])") }) });
+            panic!("{}", concat("newtype: invalid base type ", format_sexp(base_type)))
+        };
+        let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
+            let f = head(rest);
+            if (al_truthy(valid_binder_p(f)) &&
+                (!(f.to_string() == "_")) &&
+                (!(string_downcase(f.to_string()) == "p"))) {
+                f
+            } else {
+                panic!("{}", concat("newtype: invalid field name ", format_sexp(f)));
+            }
+        } } else { panic!("{}", "newtype: expected (newtype Name BaseType [field-name])") }) });
         vec![sym("struct"), hdr, vec![vec![field, base_type]]]
     }
 
@@ -603,7 +736,8 @@ pub mod macros {
             let _bs = check_bnds_for(bindings, "do-with");
             if bindings.is_none() {
                 vec![sym("let"), vec![vec![sym("bf#"), bind_fn]], seq_body(body)]
-            } else if (symbolp(bind_fn) && (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
+            } else if (symbolp(bind_fn) &&
+                (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
                 expand_do_with(bind_fn, bindings, body, sym("d#"), 0)
             } else {
                 let bfsym = sym("bf#");
