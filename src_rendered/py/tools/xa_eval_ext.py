@@ -4577,22 +4577,52 @@ def xae_bmac_build(fname, bname, caps, op, kinds, asym, gsym):
         return cons(sym("def"), cons(fname, cons([asym, gsym], cons(caps, body))))
 
 # Defines a pure 0-to-3-arg builtin handler delegating to a native Alien primitive after arity/type checks.
-defmacro(xae_def_b, fname(bname, op, _rest, kinds), xae_bmac_build(fname, bname, None, op, kinds, quasiquote(a_), quasiquote(g_)))
+# macro
+def xae_def_b(fname, bname, op, *kinds):
+    return xae_bmac_build(fname, bname, None, op, kinds, sym("a#"), sym("g#"))
 
 # Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
-defmacro(xae_def_b_cap, fname(bname, caps, op, _rest, kinds), xae_bmac_build(fname, bname, caps, op, kinds, quasiquote(a_), quasiquote(g_)))
+# macro
+def xae_def_b_cap(fname, bname, caps, op, *kinds):
+    return xae_bmac_build(fname, bname, caps, op, kinds, sym("a#"), sym("g#"))
 
 # Defines a 2-arg indexed-read builtin supporting negative indexing and caller-specific out-of-bounds errors.
-defmacro(xae_def_b_ref, fname(bname, ckind, ikind, len_fn, ref_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(ref_fn)(v_, ridx_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-ref: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))(al_equal(bname, "pvec-ref")))(xae_bmac_wrap_arg([sym("cadr"), asym], ikind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+# macro
+def xae_def_b_ref(fname, bname, ckind, ikind, len_fn, ref_fn):
+    asym = sym("a#")
+    gsym = sym("g#")
+    c_expr = xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)
+    i_expr = xae_bmac_wrap_arg([sym("cadr"), asym], ikind, bname)
+    is_pvec = al_equal(bname, "pvec-ref")
+    oob_expr = ([sym("xae-raise-nonl"), "pvec-ref: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])
+    return [sym("def"), fname, [asym, gsym], [sym("xae-arity2"), asym, bname], [sym("let*"), [[sym("v#"), c_expr], [sym("idx#"), i_expr], [sym("n#"), [len_fn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0], [sym(">="), sym("ridx#"), sym("n#")]], oob_expr, [ref_fn, sym("v#"), sym("ridx#")]]]]
 
 # Defines a 3-arg indexed-write builtin supporting negative indexing and caller-specific out-of-bounds errors.
-defmacro(xae_def_b_set, fname(bname, ckind, vkind, len_fn, set_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda v_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity3(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda val_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(set_fn)(v_, ridx_, val_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(v_expr)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-set: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))(al_equal(bname, "pvec-set")))(xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)))([sym("xae-expect-int"), [sym("cadr"), asym], bname]))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+# macro
+def xae_def_b_set(fname, bname, ckind, vkind, len_fn, set_fn):
+    asym = sym("a#")
+    gsym = sym("g#")
+    c_expr = xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)
+    i_expr = [sym("xae-expect-int"), [sym("cadr"), asym], bname]
+    v_expr = xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)
+    is_pvec = al_equal(bname, "pvec-set")
+    oob_expr = ([sym("xae-raise-nonl"), "pvec-set: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])
+    return [sym("def"), fname, [asym, gsym], [sym("xae-arity3"), asym, bname], [sym("let*"), [[sym("v#"), c_expr], [sym("idx#"), i_expr], [sym("val#"), v_expr], [sym("n#"), [len_fn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0], [sym(">="), sym("ridx#"), sym("n#")]], oob_expr, [set_fn, sym("v#"), sym("ridx#"), sym("val#")]]]]
 
 # Defines a binary typed-vector builtin that checks equal vector lengths before delegating to the native op.
-defmacro(xae_def_b_veclen2, fname(bname, vkind, len_fn, op), (lambda asym: (lambda gsym: (lambda a_expr: (lambda b_expr: (lambda mm: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda x_, y_: (xae_raise(unquote(mm)) if (not al_num_eq(unquote(len_fn)(x_), unquote(len_fn)(y_))) else unquote(op)(x_, y_)))(unquote(a_expr), unquote(b_expr)))))(((bname + " length mismatch") if (al_equal(bname, "f32-vec-add") or al_equal(bname, "i32-vec-add")) else "Index out of bounds")))(xae_bmac_wrap_arg([sym("cadr"), asym], vkind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], vkind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+# macro
+def xae_def_b_veclen2(fname, bname, vkind, len_fn, op):
+    asym = sym("a#")
+    gsym = sym("g#")
+    a_expr = xae_bmac_wrap_arg([sym("car"), asym], vkind, bname)
+    b_expr = xae_bmac_wrap_arg([sym("cadr"), asym], vkind, bname)
+    mm = ((bname + " length mismatch") if (al_equal(bname, "f32-vec-add") or al_equal(bname, "i32-vec-add")) else "Index out of bounds")
+    return [sym("def"), fname, [asym, gsym], [sym("xae-arity2"), asym, bname], [sym("let"), [[sym("x#"), a_expr], [sym("y#"), b_expr]], [sym("if"), [sym("not"), [sym("fx="), [len_fn, sym("x#")], [len_fn, sym("y#")]]], [sym("xae-raise"), mm], [op, sym("x#"), sym("y#")]]]]
 
 # Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length.
-defmacro(xae_def_b_bytes_at, fname(bname, width, op), quasiquote(def_(unquote(fname), a_(g_), xae_arity2(a_, unquote(bname)), (lambda s_: (lambda off_: (lambda n_: (xae_raise("Index out of bounds") if ((not (numberp(off_) and al_truthy(xae_fix61p(off_)))) or (off_ < 0) or ((off_ + unquote(width)) > n_)) else unquote(op)(s_, off_)))(al_len(s_)))(head(tail(a_))))(xae_expect_str(head(a_), unquote(bname))))))
+# macro
+def xae_def_b_bytes_at(fname, bname, width, op):
+    return [sym("def"), fname, [sym("a#"), sym("g#")], [sym("xae-arity2"), sym("a#"), bname], [sym("let*"), [[sym("s#"), [sym("xae-expect-str"), [sym("car"), sym("a#")], bname]], [sym("off#"), [sym("cadr"), sym("a#")]], [sym("n#"), [sym("len"), sym("s#")]]], [sym("if"), [sym("or"), [sym("not"), [sym("and"), [sym("numberp"), sym("off#")], [sym("xae-fix61p"), sym("off#")]]], [sym("<"), sym("off#"), 0], [sym(">"), [sym("+"), sym("off#"), width], sym("n#")]], [sym("xae-raise"), "Index out of bounds"], [op, sym("s#"), sym("off#")]]]]
 
 xae_def_b(xae_b_cons, "cons", cons, any, any)
 

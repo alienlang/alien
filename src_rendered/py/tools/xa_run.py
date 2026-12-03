@@ -61,13 +61,44 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Short-circuiting Result binder: (t . val) binds val; (nil . err) returns early.
-defmacro(xar_let_ok, bnds(_rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b: quasiquote((lambda res_: (res_ if (head(res_) is None) else (lambda unquote: xar_let_ok(unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds))))
+# macro
+def xar_let_ok(bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-ok"), tail(bnds), *body]]]]
 
 # Result binder invoking custom error handler (evar ebody) on (nil . err).
-defmacro(xar_let_ok_with, err_spec(bnds, _rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b, evar, ebody: quasiquote((lambda res_: ((lambda unquote: unquote(ebody))(tail(res_)) if (head(res_) is None) else (lambda unquote: xar_let_ok_with(unquote(err_spec), unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds), head(err_spec), head(tail(err_spec)))))
+# macro
+def xar_let_ok_with(err_spec, bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        evar = head(err_spec)
+        ebody = head(tail(err_spec))
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-ok-with"), err_spec, tail(bnds), *body]]]]
 
 # Tagged-error binder invoking custom error handler (evar ebody) on ('err . msg).
-defmacro(xar_let_err_with, err_spec(bnds, _rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b, evar, ebody: quasiquote((lambda res_: ((lambda unquote: unquote(ebody))(tail(res_)) if al_eq(head(res_), sym("err")) else (lambda unquote: xar_let_err_with(unquote(err_spec), unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds), head(err_spec), head(tail(err_spec)))))
+# macro
+def xar_let_err_with(err_spec, bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        evar = head(err_spec)
+        ebody = head(tail(err_spec))
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("eq"), [sym("car"), sym("res#")], [sym("quote"), sym("err")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-err-with"), err_spec, tail(bnds), *body]]]]
 
 # List of strings (CLI arguments, path segments, module names).
 type XarStrList = list[str]

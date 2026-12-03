@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 365 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 385 fns, 0 structs | 17 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3866,6 +3866,64 @@ def xaire_rt_unbox_f64(v: Any, dgen: XaaeGenSet, mem: XaaeMemMap):
     else:
         return (None, [sym("trap"), "type", "expected f64 or number"])
 
+# Dereferences an index argument and requires a 61-bit fixnum (or raw i64), rejecting BigInts and non-integers.
+def xaire_req_fixnum(v: Any, dgen: XaaeGenSet, opname: str):
+    ok, dv = xaire_deref(v, dgen)
+    if (ok is None):
+        return (None, dv)
+    elif al_truthy(xaire_tag_head_p(dv, sym("xaire-i64"))):
+        return (True, nth(1, dv))
+    elif al_truthy(xaire_fixnum_p(dv)):
+        return (True, dv)
+    else:
+        return (None, [sym("trap"), "type", (opname + ": index must be fixnum")])
+
+# Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
+def xaire_clamp_str_idx(idx: int, slen: int) -> int:
+    i1 = ((idx + slen) if (idx < 0) else idx)
+    if (i1 < 0):
+        return 0
+    elif (i1 > slen):
+        return slen
+    else:
+        return i1
+
+# Tail-recursively indexes a list (host pairs or tag-1 hrefs) for `rt_b_nth`, returning nil past the end.
+def xaire_rt_nth_loop(i: int, xs: Any, dgen: XaaeGenSet, mem: XaaeMemMap):
+    ok, dv = xaire_deref_mem(xs, dgen, mem)
+    if (ok is None):
+        return (None, dv)
+    elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
+        if al_num_eq(i, 0):
+            return (True, [head(dv)])
+        else:
+            return xaire_rt_nth_loop((i - 1), tail(dv), dgen, mem)
+    else:
+        return (True, [None])
+
+# Tail-recursively reverses a list (host pairs or tag-1 hrefs) stopping at any non-pair, matching `rt_b_reverse`.
+def xaire_rt_reverse_loop(xs: Any, acc: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap):
+    ok, dv = xaire_deref_mem(xs, dgen, mem)
+    if (ok is None):
+        return (None, dv)
+    elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
+        return xaire_rt_reverse_loop(tail(dv), cons(head(dv), acc), dgen, mem)
+    else:
+        return (True, acc)
+
+# Converts an f64 to a signed 64-bit integer with exact IEEE-754 range checks matching `rt_b_f64_to_int`.
+def xaire_rt_f64_to_int(fv: float, astk: XaaeArenaStack):
+    bits = xaire_f64_to_bits(fv)
+    abs_bits = (bits % xaire_i64_half())
+    if (abs_bits >= 4890909195324358656):
+        if al_num_eq(bits, 14114281232179134464):
+            return (True, [xaire_wrap_arena(xaire_i64_min(), astk)])
+        else:
+            return (None, [sym("trap"), "overflow", "f64->int: float out of i64 range or NaN"])
+    else:
+        iv = f64_to_int(fv)
+        return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
+
 # Runtime routine fallback for call.rt / tailcall.rt
 def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
     astk = xaire_st_astk(st)
@@ -4112,6 +4170,171 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
                     return (True, [al_at(dv, idx)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_char_code_at expects 2 args"])
+    elif al_equal(rname, "rt_b_string_ref"):
+        if al_num_eq(xaire_list_len(vals), 2):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (not stringp(dv)):
+                return (None, [sym("trap"), "type", "rt_b_string_ref expects string"])
+            else:
+                okf, iv = xaire_req_fixnum(nth(1, vals), dgen, "rt_b_string_ref")
+                if (okf is None):
+                    return (None, iv)
+                else:
+                    oki, idx = xaire_resolve_idx(iv, al_len(dv), "rt_b_string_ref")
+                    if (oki is None):
+                        return (None, idx)
+                    else:
+                        return (True, [xaire_wrap_arena(string_ref(dv, idx), astk)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_string_ref expects 2 args"])
+    elif al_equal(rname, "rt_b_char_code"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (not stringp(dv)):
+                return (None, [sym("trap"), "type", "rt_b_char_code expects string"])
+            else:
+                return (True, [(0 if al_num_eq(al_len(dv), 0) else char_code(dv))])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_char_code expects 1 arg"])
+    elif al_equal(rname, "rt_b_substring"):
+        if al_num_eq(xaire_list_len(vals), 3):
+            okd, ds = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, ds)
+            elif (not stringp(ds)):
+                return (None, [sym("trap"), "type", "rt_b_substring expects string"])
+            else:
+                ok1, s0 = xaire_req_fixnum(nth(1, vals), dgen, "rt_b_substring")
+                if (ok1 is None):
+                    return (None, s0)
+                else:
+                    ok2, e0 = xaire_req_fixnum(nth(2, vals), dgen, "rt_b_substring")
+                    if (ok2 is None):
+                        return (None, e0)
+                    else:
+                        slen = al_len(ds)
+                        si = xaire_clamp_str_idx(s0, slen)
+                        ei = xaire_clamp_str_idx(e0, slen)
+                        return (True, [xaire_wrap_arena(("" if (ei <= si) else al_sub(ds, si, ei)), astk)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_substring expects 3 args"])
+    elif al_equal(rname, "rt_b_string_downcase"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (not stringp(dv)):
+                return (None, [sym("trap"), "type", "rt_b_string_downcase expects string"])
+            else:
+                return (True, [xaire_wrap_arena(string_downcase(dv), astk)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_string_downcase expects 1 arg"])
+    elif al_equal(rname, "rt_b_string_to_number"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (not stringp(dv)):
+                return (None, [sym("trap"), "type", "rt_b_string_to_number expects string"])
+            else:
+                iv = string_to_number(dv)
+                return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_string_to_number expects 1 arg"])
+    elif al_equal(rname, "rt_b_string_to_symbol"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif (not stringp(dv)):
+                return (None, [sym("trap"), "type", "rt_b_string_to_symbol expects string"])
+            else:
+                return (True, [string_to_symbol(dv)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_string_to_symbol expects 1 arg"])
+    elif al_equal(rname, "rt_b_sym"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dv)
+            elif ((not (dv is None)) and symbolp(dv)):
+                return (True, [dv])
+            elif stringp(dv):
+                return (True, [string_to_symbol(dv)])
+            elif al_truthy(slicep(dv)):
+                return (True, [string_to_symbol(slice_to_string(dv))])
+            else:
+                return (None, [sym("trap"), "type", "rt_b_sym expects symbol, string, or slice"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_sym expects 1 arg"])
+    elif al_equal(rname, "rt_b_int"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
+            if (okd is None):
+                return (None, dv)
+            elif al_truthy(xaire_raw_p(dv)):
+                return (None, [sym("trap"), "type", "rt_b_int expects number, f64, or string"])
+            elif (numberp(dv) and (not f64p(dv))):
+                return (True, [(dv if al_truthy(xaire_fixnum_p(dv)) else xaire_wrap_arena(dv, astk))])
+            elif stringp(dv):
+                iv = string_to_number(dv)
+                return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
+            elif f64p(dv):
+                return xaire_rt_f64_to_int(dv, astk)
+            else:
+                return (None, [sym("trap"), "type", "rt_b_int expects number, f64, or string"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_int expects 1 arg"])
+    elif al_equal(rname, "rt_b_f64"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
+            if (okd is None):
+                return (None, dv)
+            elif al_truthy(xaire_raw_p(dv)):
+                return (None, [sym("trap"), "type", "rt_b_f64 expects number or string"])
+            elif f64p(dv):
+                return (True, [xaire_wrap_arena(dv, astk)])
+            elif numberp(dv):
+                return (True, [xaire_wrap_arena(f64(dv), astk)])
+            elif stringp(dv):
+                return (True, [xaire_wrap_arena(f64(dv), astk)])
+            else:
+                return (None, [sym("trap"), "type", "rt_b_f64 expects number or string"])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_f64 expects 1 arg"])
+    elif al_equal(rname, "rt_b_f64_to_int"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okf, fv = xaire_rt_unbox_f64(nth(0, vals), dgen, mem)
+            if (okf is None):
+                return (None, fv)
+            else:
+                return xaire_rt_f64_to_int(fv, astk)
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_f64_to_int expects 1 arg"])
+    elif al_equal(rname, "rt_b_nth"):
+        if al_num_eq(xaire_list_len(vals), 2):
+            okf, idx = xaire_req_fixnum(nth(0, vals), dgen, "rt_b_nth")
+            if (okf is None):
+                return (None, idx)
+            elif (idx < 0):
+                return (True, [None])
+            else:
+                return xaire_rt_nth_loop(idx, nth(1, vals), dgen, mem)
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_nth expects 2 args"])
+    elif al_equal(rname, "rt_b_reverse"):
+        if al_num_eq(xaire_list_len(vals), 1):
+            okr, revl = xaire_rt_reverse_loop(nth(0, vals), None, dgen, mem)
+            if (okr is None):
+                return (None, revl)
+            else:
+                return (True, [xaire_wrap_arena(revl, astk)])
+        else:
+            return (None, [sym("trap"), "arity", "rt_b_reverse expects 1 arg"])
     elif (al_equal(rname, "rt_str_append2") or al_equal(rname, "rt_b_string_append")):
         if (al_equal(rname, "rt_str_append2") and (not al_num_eq(xaire_list_len(vals), 2))):
             return (None, [sym("trap"), "arity", "rt_str_append2 expects 2 args"])
@@ -4145,6 +4368,25 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
                         return (None, [sym("trap"), "type", (rname + " expects map")])
                     else:
                         return (True, [dm.get(dk)])
+        else:
+            return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
+    elif (al_equal(rname, "rt_b_map_has") or al_equal(rname, "rt_b_map_has_sym_raw") or al_equal(rname, "rt_b_map_has_raw")):
+        if al_num_eq(xaire_list_len(vals), 2):
+            okd, dm = xaire_deref(nth(0, vals), dgen)
+            if (okd is None):
+                return (None, dm)
+            elif (not mapp(dm)):
+                return (None, [sym("trap"), "type", (rname + " expects map")])
+            else:
+                okc, err = xaire_check_no_dead_wl([nth(1, vals)], dgen, agen)
+                if (okc is None):
+                    return (None, err)
+                else:
+                    okd2, dk = xaire_deref(nth(1, vals), dgen)
+                    if (okd2 is None):
+                        return (None, dk)
+                    else:
+                        return (True, [(True if (dk in dm) else None)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
     elif (al_equal(rname, "rt_b_map_put") or al_equal(rname, "rt_fbip_map_put")):
@@ -5775,7 +6017,7 @@ def xaire_push_tail_rg(rg, st):
         return st
     else:
         cstk = xaire_st_cstk(st)
-        ncstk = ([[sym("root-rg"), None, None, None, None, -1, None, None, [rg]]] if (cstk is None) else ((lambda fr: cons([sym("root-rg"), None, None, None, None, -1, None, None, xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("root-rg")) else (lambda fr: cons([nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk))))
+        ncstk = ([[sym("root-rg"), None, None, None, None, -1, None, None, [rg]]] if (cstk is None) else ((lambda fr: cons([sym("root-rg"), None, None, None, None, -1, None, None, xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("root-rg")) else ((lambda fr: cons([sym("try-frame"), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr)), nth(9, fr), nth(10, fr), nth(11, fr)], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("try-frame")) else (lambda fr: cons([nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)))))
         return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
 
 # Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
@@ -5952,6 +6194,28 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
         return xaire_call_rt("rt_b_vec_set", vals, st)
     elif al_equal(bname, "string-length"):
         return xaire_call_rt("rt_b_string_length", vals, st)
+    elif al_equal(bname, "string-ref"):
+        return xaire_call_rt("rt_b_string_ref", vals, st)
+    elif al_equal(bname, "char-code"):
+        return xaire_call_rt("rt_b_char_code", vals, st)
+    elif (al_equal(bname, "sub") or al_equal(bname, "substring")):
+        return xaire_call_rt("rt_b_substring", vals, st)
+    elif al_equal(bname, "string-downcase"):
+        return xaire_call_rt("rt_b_string_downcase", vals, st)
+    elif al_equal(bname, "string-to-number"):
+        return xaire_call_rt("rt_b_string_to_number", vals, st)
+    elif al_equal(bname, "string-to-symbol"):
+        return xaire_call_rt("rt_b_string_to_symbol", vals, st)
+    elif al_equal(bname, "sym"):
+        return xaire_call_rt("rt_b_sym", vals, st)
+    elif al_equal(bname, "int"):
+        return xaire_call_rt("rt_b_int", vals, st)
+    elif al_equal(bname, "f64"):
+        return xaire_call_rt("rt_b_f64", vals, st)
+    elif al_equal(bname, "f64->int"):
+        return xaire_call_rt("rt_b_f64_to_int", vals, st)
+    elif al_equal(bname, "nth"):
+        return xaire_call_rt("rt_b_nth", vals, st)
     elif (al_equal(bname, "char-code-at") or al_equal(bname, "byte")):
         return xaire_call_rt("rt_b_char_code_at", vals, st)
     elif (al_equal(bname, "cat") or al_equal(bname, "string-append")):
@@ -5960,6 +6224,8 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
         return xaire_call_rt("rt_b_make_map", vals, st)
     elif (al_equal(bname, "get") or al_equal(bname, "map-get")):
         return xaire_call_rt("rt_b_map_get", vals, st)
+    elif (al_equal(bname, "has") or al_equal(bname, "map-has")):
+        return xaire_call_rt("rt_b_map_has", vals, st)
     elif al_equal(bname, "map-put"):
         return xaire_call_rt("rt_b_map_put", vals, st)
     elif al_equal(bname, "put"):
@@ -5990,8 +6256,71 @@ def xaire_save_call_result_count(dsts: XaaeAnyList, rvals: XaaeAnyList, env: Xaa
     else:
         return xaire_save_result_count(env, sym("xaire-call-results"), nth(0, head(dsts)), xaire_list_len(rvals))
 
+# Returns engine state with its Thread Context slot map replaced, preserving all other fields.
+def xaire_st_with_tc(st: XaaeAnyList, ntc: XaaeMemMap) -> XaaeAnyList:
+    return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), ntc, nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+
+# Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
+def xaire_insts_has_clo_self_p(insts: XaaeAnyVec, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_equal(nth(2, al_vec_ref(insts, i)), "l.clo.self"):
+        return True
+    else:
+        return xaire_insts_has_clo_self_p(insts, al_wrap((i + 1)), n)
+
+# Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`.
+def xaire_fn_uses_clo_self_p(fn: XaaeAnyList) -> bool:
+    eblk = (nth(4, fn)).get(nth(5, fn))
+    if (eblk is None):
+        return None
+    else:
+        insts = nth(3, eblk)
+        return xaire_insts_has_clo_self_p(insts, 0, al_len(insts))
+
+# Extracts the string error payload from a `(trap kind msg)` tuple for `xa-try`'s `#(err msg)` result.
+def xaire_trap_err_msg(trap_res: XaaeAnyList) -> str:
+    m = nth(2, trap_res)
+    if stringp(m):
+        return m
+    else:
+        return xaire_format_val(m)
+
+# Walks the call stack to locate the nearest enclosing `'try-frame` and its outer remainder.
+def xaire_find_try_frame(cstk: XaaeAnyList):
+    if (cstk is None):
+        return (None, None)
+    elif al_eq(head(head(cstk)), sym("try-frame")):
+        return (head(cstk), tail(cstk))
+    else:
+        return xaire_find_try_frame(tail(cstk))
+
+# Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
+def xaire_restore_try_st(tf: XaaeAnyList, outer_cstk: XaaeAnyList, nastk: XaaeArenaStack, ndgen: XaaeGenSet, st: XaaeAnyList) -> XaaeAnyList:
+    return [nth(1, tf), nth(2, tf), nth(3, tf), nth(4, tf), outer_cstk, nth(10, tf), nastk, xaire_st_ngen(st), ndgen, xaire_st_agen(st), xaire_st_mem(st), xaire_st_hp(st), xaire_st_tc(st), xaire_st_fuel(st), xaire_st_cyc(st), xaire_st_data(st), xaire_st_fmap(st), xaire_st_chkf(st), xaire_st_nfid(st), nth(5, tf), xaire_st_asize(st), nth(6, tf)]
+
+# Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
+def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: XaaeAnyList, st: XaaeAnyList):
+    ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, tf), xaire_st_dgen(st))
+    nastk = head(ua)
+    ndgen = tail(ua)
+    st_out = xaire_restore_try_st(tf, outer_cstk, nastk, ndgen, st)
+    err_vec = xaire_wrap_arena([sym("err"), xaire_trap_err_msg(trap_res)], nastk)
+    return xaire_return_rvals([err_vec], nth(7, tf), nth(9, tf), st_out)
+
+# Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
+def xaire_unwind_trap(res: XaaeAnyList, st: XaaeAnyList):
+    if (pairp(res) and al_eq(head(res), sym("trap")) and (not al_equal(nth(1, res), "fuel"))):
+        tf, outer_cstk = xaire_find_try_frame(xaire_st_cstk(st))
+        if (tf is None):
+            return (None, res)
+        else:
+            return xaire_unwind_trap_frame(res, tf, outer_cstk, st)
+    else:
+        return (None, res)
+
 # Delivers runtime/builtin return values to the current call's destinations, or directly
-# to the caller frame (popping stale catches) on tail calls.
+# to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
 def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     fn = xaire_st_fn(st)
     blk = xaire_st_blk(st)
@@ -6005,7 +6334,7 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
         facts = nth(4, ins)
         ok2, nenv = xaire_bind_dsts_loop(dsts, xaire_fit_mv_vals(rvals, xaire_list_len(dsts), None), xaire_save_call_result_count(dsts, rvals, env), facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
-            return (None, nenv)
+            return xaire_unwind_trap(nenv, st)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
     else:
@@ -6016,8 +6345,19 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
             fr = head(cstk)
             rgs = nth(8, fr)
             okrg, rvals1 = xaire_apply_frame_rgs(rgs, rvals, dgen, mem)
-            if (okrg is None):
-                return (None, rvals1)
+            if al_eq(head(fr), sym("try-frame")):
+                if (okrg is None):
+                    return xaire_unwind_trap_frame(rvals1, fr, tail(cstk), st)
+                else:
+                    ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, fr), dgen)
+                    nastk = head(ua)
+                    ndgen = tail(ua)
+                    st_out = xaire_restore_try_st(fr, tail(cstk), nastk, ndgen, st)
+                    v0 = (head(rvals1) if pairp(rvals1) else None)
+                    ok_vec = xaire_wrap_arena([sym("ok"), v0], nastk)
+                    return xaire_return_rvals([ok_vec], nth(7, fr), nth(9, fr), st_out)
+            elif (okrg is None):
+                return xaire_unwind_trap(rvals1, st)
             elif al_eq(head(fr), sym("root-rg")):
                 return (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
             else:
@@ -6033,12 +6373,58 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
                 rfacts = nth(4, rins)
                 ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals1), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1, rfn)))
                 if (ok2 is None):
-                    return (None, nenv)
+                    return xaire_unwind_trap(nenv, st)
                 else:
                     return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
 
+# Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
+# !caps: !io
+def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+    if (not al_num_eq(xaire_list_len(vals), 1)):
+        return (None, [sym("trap"), "arity", "rt_b_write_stdout expects 1 arg"])
+    else:
+        okd, dv = xaire_deref(nth(0, vals), xaire_st_dgen(st))
+        if (okd is None):
+            return (None, dv)
+        elif (not stringp(dv)):
+            return (None, [sym("trap"), "type", "rt_b_write_stdout expects string"])
+        else:
+            tc = xaire_st_tc(st)
+            cap = tc.get(-3)
+            st1 = (xaire_st_with_tc(st, map_put(tc, -3, cons(sym("capture"), cons(dv, tail(cap))))) if (pairp(cap) and al_eq(head(cap), sym("capture"))) else (write_stdout(dv), st)[-1])
+            okr, res = xaire_return_rvals([True], dsts, is_tail, st1)
+            if (not (okr is None)):
+                return (True, res)
+            else:
+                return (None, [sym("xaire-halt"), res, xaire_st_tc(st1)])
+
+# Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
+# !caps: !io
+def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+    if (not al_num_eq(xaire_list_len(vals), 1)):
+        return (None, [sym("trap"), "arity", "rt_b_xa_try expects 1 arg"])
+    else:
+        clo_v = nth(0, vals)
+        ok, dc = xaire_deref(clo_v, xaire_st_dgen(st))
+        if (ok is None):
+            return (None, dc)
+        elif (not al_truthy(xaire_tag_head_p(dc, sym("xaire-clo")))):
+            return (None, [sym("trap"), "type", "xa-try expects a function"])
+        else:
+            nfid = xaire_st_nfid(st)
+            try_fid = nfid
+            astk = xaire_st_astk(st)
+            tf = [sym("try-frame"), xaire_st_fn(st), xaire_st_blk(st), xaire_st_pc(st), xaire_st_env(st), xaire_st_cfid(st), xaire_st_cur_clo(st), dsts, None, is_tail, xaire_st_kstk(st), xaire_list_len(astk)]
+            st_try = [xaire_st_fn(st), xaire_st_blk(st), xaire_st_pc(st), xaire_st_env(st), cons(tf, xaire_st_cstk(st)), None, astk, xaire_st_ngen(st), xaire_st_dgen(st), xaire_st_agen(st), xaire_st_mem(st), xaire_st_hp(st), xaire_st_tc(st), xaire_st_fuel(st), xaire_st_cyc(st), xaire_st_data(st), xaire_st_fmap(st), xaire_st_chkf(st), (nfid + 1), try_fid, xaire_st_asize(st), xaire_st_cur_clo(st)]
+            okc, res = xaire_exec_clo_call(clo_v, None, None, True, st_try)
+            if (not (okc is None)):
+                return (True, res)
+            else:
+                return xaire_unwind_trap(res, st_try)
+
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
+# !caps: !io
 def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     ok, dc = xaire_deref(clo_v, xaire_st_dgen(st))
     if (ok is None):
@@ -6056,20 +6442,26 @@ def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, i
             nargs = xaire_list_len(call_args)
             if al_num_eq(nparams, nargs):
                 return xaire_exec_call_clo(callee, call_args, clo_v, dsts, is_tail, st)
-            elif ((ncaps > 0) and al_num_eq(nparams, (ncaps + nargs))):
+            elif ((ncaps > 0) and (not al_truthy(xaire_fn_uses_clo_self_p(callee))) and al_num_eq(nparams, (ncaps + nargs))):
                 return xaire_exec_call_clo(callee, xaire_append(caps, call_args), clo_v, dsts, is_tail, st)
-            elif al_num_eq(nparams, (1 + nargs)):
+            elif ((ncaps > 0) and (not al_truthy(xaire_fn_uses_clo_self_p(callee))) and al_num_eq(nparams, (1 + nargs))):
                 return xaire_exec_call_clo(callee, cons(dc, call_args), clo_v, dsts, is_tail, st)
             else:
                 return (None, [sym("trap"), "arity", ("call.clo arity mismatch to " + cname)])
         else:
-            okb, rvals = xaire_call_builtin_vals(cname, xaire_append(caps, call_args), st)
-            if al_eq(okb, sym("unknown")):
-                return (None, [sym("trap"), "user", ("call.clo: unknown closure target " + cname)])
-            elif (okb is None):
-                return (None, rvals)
+            bargs = xaire_append(caps, call_args)
+            if al_equal(cname, "write-stdout"):
+                return xaire_exec_write_stdout(bargs, dsts, is_tail, st)
+            elif al_equal(cname, "xa-try"):
+                return xaire_exec_xa_try(bargs, dsts, is_tail, st)
             else:
-                return xaire_return_rvals(rvals, dsts, is_tail, st)
+                okb, rvals = xaire_call_builtin_vals(cname, bargs, st)
+                if al_eq(okb, sym("unknown")):
+                    return (None, [sym("trap"), "user", ("call.clo: unknown closure target " + cname)])
+                elif (okb is None):
+                    return (None, rvals)
+                else:
+                    return xaire_return_rvals(rvals, dsts, is_tail, st)
 
 # Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
 def xaire_flatten_apply_tail(xs: Any, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList):
@@ -6097,6 +6489,7 @@ def xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMa
         return xaire_flatten_apply_args(tail(args), dgen, mem, cons(head(args), acc))
 
 # Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
+# !caps: !io
 def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
     dsts = nth(1, inst)
     op = nth(2, inst)
@@ -6852,6 +7245,10 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
                         return (None, fargs)
                     else:
                         return xaire_exec_clo_call(head(vals), fargs, dsts, None, st)
+            elif al_equal(rname, "rt_b_write_stdout"):
+                return xaire_exec_write_stdout(vals, dsts, None, st)
+            elif al_equal(rname, "rt_b_xa_try"):
+                return xaire_exec_xa_try(vals, dsts, None, st)
             else:
                 okr, rvals = xaire_call_rt(rname, vals, st)
                 if (okr is None):
@@ -7394,6 +7791,7 @@ def xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap):
 
 # Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 # `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
+# !caps: !io
 def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
     op = nth(1, term)
     args = nth(2, term)
@@ -7457,30 +7855,33 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
             else:
                 fr = head(cstk)
                 rgs = nth(8, fr)
-                okrg, rvals1 = xaire_apply_frame_rgs(rgs, rvals, dgen, mem)
-                if (okrg is None):
-                    return (None, rvals1)
-                elif al_eq(head(fr), sym("root-rg")):
-                    return (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
+                if al_eq(head(fr), sym("try-frame")):
+                    return xaire_return_rvals(rvals, None, True, st)
                 else:
-                    rfn = nth(0, fr)
-                    rblk = nth(1, fr)
-                    rpc = nth(2, fr)
-                    renv = nth(3, fr)
-                    rdsts = nth(4, fr)
-                    rfid = nth(5, fr)
-                    rclo = nth(6, fr)
-                    nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
-                    ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st))
-                    nastk = head(ad)
-                    ndgen = tail(ad)
-                    rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
-                    rfacts = nth(4, rins)
-                    ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals1), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)))
-                    if (ok2 is None):
-                        return (None, nenv)
+                    okrg, rvals1 = xaire_apply_frame_rgs(rgs, rvals, dgen, mem)
+                    if (okrg is None):
+                        return (None, rvals1)
+                    elif al_eq(head(fr), sym("root-rg")):
+                        return (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
                     else:
-                        return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                        rfn = nth(0, fr)
+                        rblk = nth(1, fr)
+                        rpc = nth(2, fr)
+                        renv = nth(3, fr)
+                        rdsts = nth(4, fr)
+                        rfid = nth(5, fr)
+                        rclo = nth(6, fr)
+                        nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
+                        ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st))
+                        nastk = head(ad)
+                        ndgen = tail(ad)
+                        rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
+                        rfacts = nth(4, rins)
+                        ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals1), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)))
+                        if (ok2 is None):
+                            return (None, nenv)
+                        else:
+                            return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
     elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
@@ -7539,6 +7940,10 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                             return (None, fargs)
                         else:
                             return xaire_exec_clo_call(head(vals), fargs, None, True, st1)
+                elif al_equal(rname, "rt_b_write_stdout"):
+                    return xaire_exec_write_stdout(vals, None, True, st1)
+                elif al_equal(rname, "rt_b_xa_try"):
+                    return xaire_exec_xa_try(vals, None, True, st1)
                 else:
                     okr, rvals = xaire_call_rt(rname, vals, st1)
                     if (okr is None):
@@ -7600,9 +8005,14 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
         ok, rvals = (xaire_eval_ops_loop(tail(args), env, mdata, vt, None) if pairp(args) else (True, None))
         if (ok is None):
             return (None, rvals)
+        elif (rvals is None):
+            return (None, [sym("trap"), kind, kind])
         else:
-            msg = (kind if (rvals is None) else xaire_join_sp(xaire_fmt_vals_list(rvals, None)))
-            return (None, [sym("trap"), kind, msg])
+            okf, parts = xaire_fmt_trap_vals(rvals, dgen, mem, None)
+            if (okf is None):
+                return (None, parts)
+            else:
+                return (None, [sym("trap"), kind, xaire_join_sp(parts)])
     elif al_equal(op, "h.case"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.case expects scrutinee"])
@@ -7625,13 +8035,13 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
     else:
         return (None, [sym("trap"), "user", ("unsupported terminator: " + op)])
 
-# Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
+# Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame`.
 def xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: int) -> XaaeAnyList:
     if (cstk is None):
         return None
     else:
         fr = head(cstk)
-        if (al_eq(head(fr), sym("root-rg")) or (nth(5, fr) < target_fid)):
+        if (al_eq(head(fr), sym("root-rg")) or al_eq(head(fr), sym("try-frame")) or (nth(5, fr) < target_fid)):
             return cstk
         else:
             return xaire_unwind_cstk_to(tail(cstk), target_fid)
@@ -7640,10 +8050,23 @@ def xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: int) -> XaaeAnyList:
 def xaire_fmt_vals_list(vals: XaaeAnyList, acc: XaaeStrList) -> XaaeStrList:
     return xaire_list_map_loop(xaire_format_val, vals, acc)
 
-# Main trampoline step loop (100% tail-recursive)
-def xaire_step_loop(st: XaaeAnyList) -> XaaeAnyList:
+# Formats `(trap kind arg...)` operands with strings unquoted (matching `error` / `xa-try`) and arena/href deref.
+def xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeStrList):
+    if (vals is None):
+        return (True, reverse(acc))
+    else:
+        ok, dv = xaire_deref(head(vals), dgen)
+        if (ok is None):
+            return (None, dv)
+        else:
+            s = (dv if stringp(dv) else xaire_format_val(xaire_reify_mem_val(dv, mem, dgen, 0)))
+            return xaire_fmt_trap_vals(tail(vals), dgen, mem, cons(s, acc))
+
+# Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
+# !caps: !io
+def xaire_step_loop(st: XaaeAnyList):
     if (xaire_st_fuel(st) <= 0):
-        return [sym("trap"), "fuel", "fuel limit exhausted"]
+        return ([sym("trap"), "fuel", "fuel limit exhausted"], xaire_st_tc(st))
     else:
         blk = xaire_st_blk(st)
         pc = xaire_st_pc(st)
@@ -7651,16 +8074,28 @@ def xaire_step_loop(st: XaaeAnyList) -> XaaeAnyList:
         ninsts = al_len(insts)
         if (pc < ninsts):
             ok, res = xaire_exec_inst(al_vec_ref(insts, pc), st)
-            if (ok is None):
-                return res
-            else:
+            if (not (ok is None)):
                 return xaire_step_loop(res)
+            else:
+                ok2, res2 = xaire_unwind_trap(res, st)
+                if (not (ok2 is None)):
+                    return xaire_step_loop(res2)
+                elif (pairp(res2) and al_eq(head(res2), sym("xaire-halt"))):
+                    return (nth(1, res2), nth(2, res2))
+                else:
+                    return (res2, xaire_st_tc(st))
         else:
             ok, res = xaire_exec_term(nth(4, blk), st)
-            if (ok is None):
-                return res
-            else:
+            if (not (ok is None)):
                 return xaire_step_loop(res)
+            else:
+                ok2, res2 = xaire_unwind_trap(res, st)
+                if (not (ok2 is None)):
+                    return xaire_step_loop(res2)
+                elif (pairp(res2) and al_eq(head(res2), sym("xaire-halt"))):
+                    return (nth(1, res2), nth(2, res2))
+                else:
+                    return (res2, xaire_st_tc(st))
 
 # Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
 def xaire_coerce_cli_arg(arg: Any, pty: Any):
@@ -7715,46 +8150,71 @@ def xaire_materialize_raw_data_loop(keys: XaaeStrList, mdata: XaaeStrMap, mem: X
         else:
             return xaire_materialize_raw_data_loop(tail(keys), mdata, mem, dptr)
 
-# Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
-# binds coerced CLI args, and starts the trampoline step loop.
-def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
+# Extracts the concatenated stdout string recorded in TC slot -3 when running with I/O capture enabled.
+def xaire_tc_captured_stdout(tc: XaaeMemMap) -> str:
+    cap = tc.get(-3)
+    if (pairp(cap) and al_eq(head(cap), sym("capture"))):
+        return bytes_concat(reverse(tail(cap)))
+    else:
+        return ""
+
+# Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
+# with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
+# !caps: !io
+def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool, capture_io: bool):
     mdata0 = nth(2, mod)
     fmap = nth(3, mod)
     forder = nth(4, mod)
     fname = (fn_name_opt if (not (fn_name_opt is None)) else ("xa_main" if ("xa_main" in fmap) else ("main" if ("main" in fmap) else al_list_head_or(forder, "xa_main"))))
     entry_fn = fmap.get(fname)
     if (entry_fn is None):
-        return [sym("trap"), "user", ("function not found: " + fname)]
+        return ([sym("trap"), "user", ("function not found: " + fname)], "")
     else:
         mdata, mem = xaire_materialize_raw_data_loop(map_keys(mdata0), mdata0, {}, 134217728)
         fparams = nth(2, entry_fn)
         cargs = xaire_coerce_cli_args(cli_args, fparams, None)
         bmap = nth(4, entry_fn)
         eblk = bmap.get(nth(5, entry_fn))
-        tc = xaire_tc_init()
+        tc0 = xaire_tc_init()
+        tc = (map_put(tc0, -3, cons(sym("capture"), None)) if al_truthy(capture_io) else tc0)
         ok, env1 = xaire_bind_params_loop(fparams, cargs, {}, check_facts, {}, mem, fname)
         if (ok is None):
-            return env1
+            return (env1, "")
         else:
             ok2, env2 = xaire_bind_params_loop(nth(2, eblk), cargs, env1, check_facts, {}, mem, (fname + ":entry"))
             if (ok2 is None):
-                return env2
+                return (env2, "")
             else:
-                res = xaire_step_loop([entry_fn, eblk, 0, env2, None, None, None, 1, {}, {}, mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, {}, None])
+                res, final_tc = xaire_step_loop([entry_fn, eblk, 0, env2, None, None, None, 1, {}, {}, mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, {}, None])
                 erets = nth(3, entry_fn)
                 en = xaire_list_len(erets)
-                if (pairp(res) and al_eq(head(res), sym("done")) and (not al_truthy(xaire_var_results_p(nth(7, entry_fn)))) and (en >= 1) and (xaire_list_len(tail(res)) < en)):
-                    return cons(sym("done"), xaire_fit_mv_vals(tail(res), en, None))
-                else:
-                    return res
+                fres = (cons(sym("done"), xaire_fit_mv_vals(tail(res), en, None)) if (pairp(res) and al_eq(head(res), sym("done")) and (not al_truthy(xaire_var_results_p(nth(7, entry_fn)))) and (en >= 1) and (xaire_list_len(tail(res)) < en)) else res)
+                return (fres, xaire_tc_captured_stdout(final_tc))
+
+# Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
+# binds coerced CLI args, and starts the trampoline step loop.
+# !caps: !io
+def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
+    res, _out = xaire_eval_module_opts(mod, fn_name_opt, cli_args, fuel, check_facts, None)
+    return res
 
 # Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
+# !caps: !io
 def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
         return [sym("trap"), "parse", tail(mr)]
     else:
         return xaire_eval_module(tail(mr), fn_name, args, fuel, check_facts)
+
+# Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
+# !caps: !io
+def xaire_run_src_io(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool):
+    mr = xaire_parse_module(src)
+    if al_truthy(xaire_err_p(mr)):
+        return ([sym("trap"), "parse", tail(mr)], "")
+    else:
+        return xaire_eval_module_opts(tail(mr), fn_name, args, fuel, check_facts, True)
 
 # Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
 def xaire_res_ok_str(res: XaaeAnyList) -> str:
@@ -7772,14 +8232,25 @@ def xaire_res_ok_str(res: XaaeAnyList) -> str:
         return ("(fact-fail " + (format_sexp(nth(1, res)) + ")"))
 
 # Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
+# !caps: !io
 def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, acc: XaaeAnyList) -> XaaeAnyList:
-    res = xaire_run_src(src, fn, args, fuel, chk)
+    res, _out = xaire_run_src_io(src, fn, args, fuel, chk)
     tag = head(res)
     pass_ = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
     return cons([name, pass_, xaire_res_ok_str(res), exp_val], acc)
 
+# Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
+# !caps: !io
+def xaire_st_check_io(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, exp_out: str, acc: XaaeAnyList) -> XaaeAnyList:
+    res, out = xaire_run_src_io(src, fn, args, fuel, chk)
+    tag = head(res)
+    res_ok = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
+    pass_ = (al_equal(out, exp_out) if al_truthy(res_ok) else None)
+    return cons([name, pass_, (xaire_res_ok_str(res) + (" stdout=" + format_sexp(out))), (exp_val + (" stdout=" + format_sexp(exp_out)))], acc)
+
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 # fact-check, and privileged-op regression suite.
+# !caps: !io
 def xaire_run_all_self_tests() -> XaaeAnyList:
     acc = None
     m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
@@ -7924,7 +8395,35 @@ def xaire_run_all_self_tests() -> XaaeAnyList:
     acc_72 = xaire_st_check("47.m4b_alloca_icache", m47, "xa_main", None, 1000, None, sym("done"), "(values 0 0 12345 67890 t)", acc_71)
     m48 = "(air-module m48\n                 (data s1 string \"abcdefghij\")\n                 (func xa_main () -> (i64 i64 b1)\n                   (block entry ()\n                     (= x (h.const (data s1)))\n                     (= (w0 i64) (l.load i64 x (i 14)))\n                     (= (w1 i64) (l.load i64 x (i 22)))\n                     (= (m1 i64) (l.and w1 (i 65535)))\n                     (= (e b1) (l.eq m1 (i 27241)))\n                     (ret w0 w1 e))))"
     acc_73 = xaire_st_check("48.str_word_load", m48, "xa_main", None, 1000, None, sym("done"), "(values 7523094288207667809 27241 t)", acc_72)
-    return reverse(acc_73)
+    m48a = "(air-module m48a\n                  (func xa_main () -> (val val val)\n                    (block entry ()\n                      (= s1 (h.const (str \"hi\\n\")))\n                      (= s2 (h.const (str \"\")))\n                      (= s3 (h.const (str \"!\")))\n                      (= r1 (call.rt (sym rt_b_write_stdout) s1))\n                      (= r2 (call.rt (sym rt_b_write_stdout) s2))\n                      (= wclo (h.clo.new __xa_b_write-stdout))\n                      (= r3 (call.clo wclo s3))\n                      (ret r1 r2 r3))))"
+    acc_74 = xaire_st_check_io("48a.rt_write_stdout_ok", m48a, "xa_main", None, 1000, None, sym("done"), "(values t t t)", "hi\n!", acc_73)
+    m48b = "(air-module m48b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"tail\")))\n                      (tailcall.rt (sym rt_b_write_stdout) s))))"
+    acc_75 = xaire_st_check_io("48b.rt_write_stdout_tail", m48b, "xa_main", None, 1000, None, sym("done"), "t", "tail", acc_74)
+    m48c = "(air-module m48c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 123))\n                      (= r (call.rt (sym rt_b_write_stdout) x))\n                      (ret r))))"
+    acc_76 = xaire_st_check("48c.rt_write_stdout_type_trap", m48c, "xa_main", None, 1000, None, sym("trap"), "type", acc_75)
+    m49a = "(air-module m49a\n                  (func xa_main () -> (val val val val val val val val val val val)\n                    (block entry ()\n                      (= s (h.const (str \"AbC\")))\n                      (= i0 (h.const 0)) (= ineg1 (h.const -1)) (= i1 (h.const 1)) (= i2 (h.const 2))\n                      (= c0 (call.rt (sym rt_b_string_ref) s i0))\n                      (= cm1 (call.rt (sym rt_b_string_ref) s ineg1))\n                      (= cc (call.rt (sym rt_b_char_code) c0))\n                      (= sub1 (call.rt (sym rt_b_substring) s i1 ineg1))\n                      (= low (call.rt (sym rt_b_string_downcase) s))\n                      (= numstr (h.const (str \"-42\")))\n                      (= nval (call.rt (sym rt_b_string_to_number) numstr))\n                      (= sym1 (call.rt (sym rt_b_string_to_symbol) low))\n                      (= sym2 (call.rt (sym rt_b_sym) (str \"Hi\")))\n                      (= iv (call.rt (sym rt_b_int) numstr))\n                      (= fv (call.rt (sym rt_b_f64) (str \"1.5\")))\n                      (= cn (h.const nil)) (= p2 (h.cons i2 cn)) (= p1 (h.cons i1 p2))\n                      (= rev (call.rt (sym rt_b_reverse) p1))\n                      (= nth0 (call.rt (sym rt_b_nth) i0 rev))\n                      (ret c0 cm1 cc sub1 low nval sym1 sym2 iv fv nth0))))"
+    acc_77 = xaire_st_check("49a.rt_string_ref_and_helpers", m49a, "xa_main", None, 1000, None, sym("done"), "(values \"A\" \"C\" 65 \"b\" \"abc\" -42 abc hi -42 1.5 2)", acc_76)
+    m49b = "(air-module m49b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= i3 (h.const 3))\n                      (= r (call.rt (sym rt_b_string_ref) s i3))\n                      (ret r))))"
+    acc_78 = xaire_st_check("49b.rt_string_ref_oob_hi", m49b, "xa_main", None, 1000, None, sym("trap"), "bounds", acc_77)
+    m49c = "(air-module m49c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= im4 (h.const -4))\n                      (= r (call.rt (sym rt_b_string_ref) s im4))\n                      (ret r))))"
+    acc_79 = xaire_st_check("49c.rt_string_ref_oob_lo", m49c, "xa_main", None, 1000, None, sym("trap"), "bounds", acc_78)
+    m49d = "(air-module m49d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 99))\n                      (= i0 (h.const 0))\n                      (= r (call.rt (sym rt_b_string_ref) x i0))\n                      (ret r))))"
+    acc_80 = xaire_st_check("49d.rt_string_ref_non_str", m49d, "xa_main", None, 1000, None, sym("trap"), "type", acc_79)
+    m49e = "(air-module m49e\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= big (h.const 18446744073709551616))\n                      (= r (call.rt (sym rt_b_string_ref) s big))\n                      (ret r))))"
+    acc_81 = xaire_st_check("49e.rt_string_ref_bigint_idx", m49e, "xa_main", None, 1000, None, sym("trap"), "type", acc_80)
+    m50a = "(air-module m50a\n                  (func xa_main () -> (val val val val val val val)\n                    (block entry ()\n                      (= m0 (call.rt (sym rt_b_make_map)))\n                      (= ka (h.const (str \"a\"))) (= v1 (h.const 1))\n                      (= kb (h.const (str \"b\"))) (= vnil (h.const nil))\n                      (= kc (h.const (sym c))) (= v0 (h.const 0))\n                      (= kz (h.const (str \"z\")))\n                      (= m1 (h.map.put m0 ka v1))\n                      (= m2 (h.map.put m1 kb vnil))\n                      (= m3 (h.map.put m2 kc v0))\n                      (= h1 (call.rt (sym rt_b_map_has) m3 ka))\n                      (= h2 (call.rt (sym rt_b_map_has) m3 kb))\n                      (= h3 (call.rt (sym rt_b_map_has) m3 kz))\n                      (= h4 (call.rt (sym rt_b_map_has_raw) m3 kb))\n                      (= h5 (call.rt (sym rt_b_map_has_sym_raw) m3 kc))\n                      (= hclo (h.clo.new __xa_b_map-has))\n                      (= h6 (call.clo hclo m3 kb))\n                      (= h7 (call.clo hclo m3 kz))\n                      (ret h1 h2 h3 h4 h5 h6 h7))))"
+    acc_82 = xaire_st_check("50a.rt_map_has_present_nil_absent", m50a, "xa_main", None, 1000, None, sym("done"), "(values t t nil t t t nil)", acc_81)
+    m50b = "(air-module m50b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 42))\n                      (= k (h.const (str \"a\")))\n                      (= r (call.rt (sym rt_b_map_has) x k))\n                      (ret r))))"
+    acc_83 = xaire_st_check("50b.rt_map_has_type_trap", m50b, "xa_main", None, 1000, None, sym("trap"), "type", acc_82)
+    m51a = "(air-module m51a\n                  (func th_ok () -> (val) (block entry () (= a (h.const 1)) (= b (h.const 2)) (= s (h.add a b)) (ret s)))\n                  (func th_div0 () -> (val) (block entry () (= a (h.const 1)) (= z (h.const 0)) (= q (h.div a z)) (ret q)))\n                  (func th_err () -> (val) (block entry () (= m (h.const (str \"boom\"))) (trap (sym user) m)))\n                  (func th_oob () -> (val) (block entry () (= s (h.const (str \"a\"))) (= i5 (h.const 5)) (= r (call.rt (sym rt_b_string_ref) s i5)) (ret r)))\n                  (func th_arity ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func th_tail () -> (val) (block entry () (= c77 (h.const 77)) (ret c77)))\n                  (func xa_main () -> (val val val val val val)\n                    (block entry ()\n                      (= c1 (h.clo.new th_ok))\n                      (= r1 (call.rt (sym rt_b_xa_try) c1))\n                      (= c2 (h.clo.new th_div0))\n                      (= r2 (call.rt (sym rt_b_xa_try) c2))\n                      (= i0 (h.const 0)) (= t2 (h.vec.ref r2 i0))\n                      (= c3 (h.clo.new th_err))\n                      (= r3 (call.rt (sym rt_b_xa_try) c3))\n                      (= c4 (h.clo.new th_oob))\n                      (= r4 (call.rt (sym rt_b_xa_try) c4))\n                      (= t4 (h.vec.ref r4 i0))\n                      (= c5 (h.clo.new th_arity))\n                      (= r5 (call.rt (sym rt_b_xa_try) c5))\n                      (= t5 (h.vec.ref r5 i0))\n                      (= c6 (h.clo.new th_tail))\n                      (= tclo (h.clo.new __xa_b_xa-try))\n                      (= r6 (call.clo tclo c6))\n                      (ret r1 t2 r3 t4 t5 r6))))"
+    acc_84 = xaire_st_check("51a.rt_xa_try_ok_and_traps", m51a, "xa_main", None, 2000, None, sym("done"), "(values #(ok 3) err #(err \"boom\") err err #(ok 77))", acc_83)
+    m51b = "(air-module m51b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 42))\n                      (= r (call.rt (sym rt_b_xa_try) x))\n                      (ret r))))"
+    acc_85 = xaire_st_check("51b.rt_xa_try_nonfn_trap", m51b, "xa_main", None, 1000, None, sym("trap"), "type", acc_84)
+    m51c = "(air-module m51c\n                  (func th_inner_err () -> (val) (block entry () (= m (h.const (str \"inner\"))) (trap (sym user) m)))\n                  (func th_nested1 () -> (val) (block entry () (= ci (h.clo.new th_inner_err)) (tailcall.rt (sym rt_b_xa_try) ci)))\n                  (func th_ok1 () -> (val) (block entry () (= c1 (h.const 1)) (ret c1)))\n                  (func th_after () -> (val)\n                    (block entry ()\n                      (= c1 (h.clo.new th_ok1))\n                      (= _r (call.rt (sym rt_b_xa_try) c1))\n                      (= m (h.const (str \"after-inner\")))\n                      (trap (sym user) m)))\n                  (func th_nonfn () -> (val) (block entry () (= x (h.const 42)) (= r (call.rt (sym rt_b_xa_try) x)) (ret r)))\n                  (func th_ret_escape () -> (val) (block entry () (= c99 (h.const 99)) (h.catch-ret c99)))\n                  (func th_inner_catch () -> (val)\n                    (block entry ()\n                      (h.catch.enter (blk h))\n                      (= c99 (h.const 99))\n                      (h.catch-ret c99))\n                    (block h ((v val)) (ret v)))\n                  (func th_arena_err () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= s (h.const (str \"side\")))\n                      (= _w (call.rt (sym rt_b_write_stdout) s))\n                      (= m (h.const (str \"arena-boom\")))\n                      (trap (sym user) m)))\n                  (func th_bad_rg_helper () -> (val) (block entry () (= s (h.const (str \"not-fix\"))) (ret s)))\n                  (func th_bad_rg () -> (val) (block entry () (tailcall th_bad_rg_helper (attr ret-guard fix))))\n                  (func xa_main () -> (val val val val val val val)\n                    (block entry ()\n                      (= i0 (h.const 0))\n                      (= cn1 (h.clo.new th_nested1))\n                      (= r1 (call.rt (sym rt_b_xa_try) cn1))\n                      (= ca (h.clo.new th_after))\n                      (= r2 (call.rt (sym rt_b_xa_try) ca))\n                      (= cnf (h.clo.new th_nonfn))\n                      (= r3 (call.rt (sym rt_b_xa_try) cnf))\n                      (= t3 (h.vec.ref r3 i0))\n                      (h.catch.enter (blk ch))\n                      (= cre (h.clo.new th_ret_escape))\n                      (= r4 (call.rt (sym rt_b_xa_try) cre))\n                      (h.catch.exit)\n                      (jump cj r4))\n                    (block ch ((cv val)) (jump cj cv))\n                    (block cj ((cr val))\n                      (= i0b (h.const 0))\n                      (= t4 (h.vec.ref cr i0b))\n                      (= cic (h.clo.new th_inner_catch))\n                      (= r5 (call.rt (sym rt_b_xa_try) cic))\n                      (h.arena.enter)\n                      (= c10 (h.const 10)) (= c20 (h.const 20))\n                      (= outer_p (h.cons c10 c20))\n                      (= cae (h.clo.new th_arena_err))\n                      (= r6 (call.rt (sym rt_b_xa_try) cae))\n                      (= oh (h.car outer_p))\n                      (= _ev (h.arena.exit oh))\n                      (= crg (h.clo.new th_bad_rg))\n                      (= r7 (call.rt (sym rt_b_xa_try) crg))\n                      (= t7 (h.vec.ref r7 i0b))\n                      (ret r1 r2 t3 t4 r5 r6 t7))))"
+    acc_86 = xaire_st_check_io("51c.rt_xa_try_nested_barrier_arena_rg", m51c, "xa_main", None, 5000, None, sym("done"), "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)", "side", acc_85)
+    m51d = "(air-module m51d\n                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= cs (h.clo.new spin))\n                      (= r (call.rt (sym rt_b_xa_try) cs))\n                      (ret r))))"
+    acc_87 = xaire_st_check("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", None, 200, None, sym("trap"), "fuel", acc_86)
+    return reverse(acc_87)
 
 # Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
 # zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.

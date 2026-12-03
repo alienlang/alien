@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 583 fns, 0 structs | 161 effectful]
+// [Alien pure view (go) | 610 fns, 0 structs | 163 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 package alien
 
@@ -199,6 +199,8 @@ type XalUniqAnyMap = map[string]any
 type XalOwnerMaskMap = map[string]struct{ Head int64; Tail int64 }
 
 type XalUniqOwnerMaskMap = map[string]struct{ Head int64; Tail int64 }
+
+type XalStrPair = struct{ Head string; Tail string }
 
 type XalStrIntPair = struct{ Head string; Tail int64 }
 
@@ -1646,8 +1648,22 @@ func xalPackSymsLoop(syms XalStrList, acc XalStrList) string {
 	}
 }
 
-// Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
-func xalPackExportsLoop(exps XalVecList, locMap XalIntMap, xcloMap XalIntMap, acc XalStrList) string {
+// Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
+func xalParseCdataRef(sym string, clen int64, need int64) any {
+	if ((alLen(sym) >= 7) && alTruthy(stringEqAt(sym, 0, "@cdata+"))) {
+		off, ok := xalParseIntSlice(sym, 7, alLen(sym))
+		if (alTruthy(ok) && (off >= 0) && (alWrap((off + need)) <= clen)) {
+			return off
+		} else {
+			panic(alCat("Malformed @cdata offset: ", sym))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Pack EXPORT entries, replacing local xclo/cstr symbols (and @cdata+<off> refs) with validated direct .cdata offsets.
+func xalPackExportsLoop(exps XalVecList, locMap XalIntMap, xcloMap XalIntMap, clen int64, acc XalStrList) string {
 	if (exps == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -1657,14 +1673,30 @@ func xalPackExportsLoop(exps XalVecList, locMap XalIntMap, xcloMap XalIntMap, ac
 		cstr := alAt(e, 2)
 		ar := alAt(e, 3)
 		a0 := alCons(fn, alCons(bytesU32(alLen(fn)), acc))
-		xoff := alGet(xcloMap, clo)
-		a1 := func() any { if alTruthy(xoff) { return alCons(bytesU32(xoff), a0) }; return alCons(clo, alCons(bytesU32(alLen(clo)), alCons(bytesU32(4294967295), a0))) }()
-		lv := alGet(locMap, cstr)
-		if (alTruthy(lv) && (((lv >> 29) & 3) == 3)) {
+		xoff0 := xalParseCdataRef(clo, clen, 16)
+		xoff := func() any { if (xoff0 == nil) { return alGet(xcloMap, clo) }; return xoff0 }()
+		a1 := func() any {
+	if (xoff == nil) {
+		return alCons(clo, alCons(bytesU32(alLen(clo)), alCons(bytesU32(4294967295), a0)))
+	} else if ((xoff >= 0) && (alWrap((xoff + 16)) <= clen)) {
+		return alCons(bytesU32(xoff), a0)
+	} else {
+		panic(alCat("Malformed EXPORT local closure offset: ", clo))
+	}
+}()
+		coff0 := xalParseCdataRef(cstr, clen, 8)
+		lv := func() any { if (coff0 == nil) { return alGet(locMap, cstr) }; return nil }()
+		if (!(coff0 == nil)) {
+			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(bytesU32(coff0), a1)))
+		} else if (alTruthy(lv) && (((lv >> 29) & 3) == 3)) {
 			coff := (lv & 536870911)
-			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, alCons(bytesU32(ar), alCons(bytesU32(coff), a1)))
+			if ((coff >= 0) && (alWrap((coff + 8)) <= clen)) {
+				return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(bytesU32(coff), a1)))
+			} else {
+				panic(alCat("Malformed EXPORT local cstring offset: ", cstr))
+			}
 		} else {
-			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, alCons(bytesU32(ar), alCons(cstr, alCons(bytesU32(alLen(cstr)), alCons(bytesU32(4294967295), a1)))))
+			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(cstr, alCons(bytesU32(alLen(cstr)), alCons(bytesU32(4294967295), a1)))))
 		}
 	}
 }
@@ -1724,25 +1756,82 @@ func xalUnpackU64Map(bin string) XalIntMap {
 	}
 }
 
-// Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
-func xalBuildObjArch(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList, isA64 bool) []any {
+// Build a lookup map from every .cdata label to its local byte offset for compact XAO7 BTBL packing.
+func xalBuildCdataOffMap(defs []XalStrIntPair, mp XalIntMap) XalIntMap {
+	if (defs == nil) {
+		return mp
+	} else {
+		d := alHead(defs)
+		return xalBuildCdataOffMap(alTail(defs), alPut(mp, alHead(d), alTail(d)))
+	}
+}
+
+// Pack one BTBL closure or cstring field as a direct .cdata u32 offset (rejecting out-of-bounds local defs) or external symbol name.
+func xalPackBtblField(sym string, cmap XalIntMap, clen int64, need int64, acc XalStrList) XalStrList {
+	if ((alLen(sym) >= 7) && alTruthy(stringEqAt(sym, 0, "@cdata+"))) {
+		off, ok := xalParseIntSlice(sym, 7, alLen(sym))
+		if (alTruthy(ok) && (off >= 0) && (alWrap((off + need)) <= clen)) {
+			return alCons(bytesU32(off), acc)
+		} else {
+			panic(alCat("Malformed BTBL @cdata offset: ", sym))
+		}
+	} else {
+		off := alGet(cmap, sym)
+		if (!(off == nil)) {
+			if ((off >= 0) && (alWrap((off + need)) <= clen)) {
+				return alCons(bytesU32(off), acc)
+			} else {
+				panic(alCat("Malformed BTBL local .cdata offset: ", sym))
+			}
+		} else {
+			return alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(4294967295), acc)))
+		}
+	}
+}
+
+// Pack BTBL (clo . cstr) pairs into compact XAO7 binary records.
+func xalPackBtblLoop(btbl []XalStrPair, cmap XalIntMap, clen int64, acc XalStrList) string {
+	if (btbl == nil) {
+		if (acc == nil) {
+			return ""
+		} else {
+			return bytesConcat(reverse(acc))
+		}
+	} else {
+		e := alHead(btbl)
+		__th_1 := acc
+		__th_2 := xalPackBtblField(alHead(e), cmap, clen, 16, __th_1)
+		__th_3 := xalPackBtblField(alTail(e), cmap, clen, 1, __th_2)
+		return xalPackBtblLoop(alTail(btbl), cmap, clen, __th_3)
+	}
+}
+
+// Assemble the 25-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs, exports, and BTBL.
+func xalBuildObjFull(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList, isA64 bool, btbl []XalStrPair, userTextEnd any) []any {
 	rt := alOr(isRt, func() any { return alOr(alEqual(objId, "_runtime"), func() any { return alOr(alEqual(objId, "rt"), func() any { return alOr(alEqual(objId, "runtime"), func() any { return xalHasStartDef(textDefs) }) }) }) })
 	hasPfx := alAnd((!alTruthy(rt)), func() any { return xalObjHasLocalPfx(objId) })
+	clen := alLen(cdataB)
+	cmap := func() any { if (btbl == nil) { return map[any]any{} }; return xalBuildCdataOffMap(cdataDefs, map[any]any{}) }()
 	tdBin, lm1 := xalSplitDefs(textDefs, objId, hasPfx, 0, alLen(textB), map[any]any{}, xalBodyNameClosures(cdataDefs, map[any]any{}))
 	gdBin, lm2 := xalSplitDefs(gdataDefs, objId, hasPfx, 1, alLen(gdataB), lm1, nil)
 	mdBin, lm3 := xalSplitDefs(mdataDefs, objId, hasPfx, 2, alLen(mdataB), lm2, nil)
-	cdBin, xcBin, lm4, xcloMap := xalSplitCdataDefs(cdataDefs, []any{objId, hasPfx, alLen(cdataB)}, lm3)
+	cdBin, xcBin, lm4, xcloMap := xalSplitCdataDefs(cdataDefs, []any{objId, hasPfx, clen}, lm3)
 	trIdx, smap1, srev1, cnt1 := xalInternRels(textRel32, lm4, map[any]any{}, nil, 0)
 	crIdx, _smap2, srev2, _cnt2 := xalInternRels(cdataRel64, lm4, smap1, srev1, cnt1)
-	return []any{objId, initSym, rt, textB, gdataB, mdataB, cdataB, tdBin, gdBin, mdBin, cdBin, func() any { if alTruthy(isA64) { return xalPackRelPairsA64(trIdx) }; return xalPackRelPairs(trIdx) }(), xalPackRelPairs(crIdx), func() any { if (srev2 == nil) { return "" }; return xalPackSymsLoop(reverse(srev2), nil) }(), func() any { if (exports == nil) { return "" }; return xalPackExportsLoop(exports, lm4, xcloMap, nil) }(), xcBin, "", "", "", "", nil, nil, func() any { if alTruthy(isA64) { return true }; return nil }()}
+	return []any{objId, initSym, rt, textB, gdataB, mdataB, cdataB, tdBin, gdBin, mdBin, cdBin, func() any { if alTruthy(isA64) { return xalPackRelPairsA64(trIdx) }; return xalPackRelPairs(trIdx) }(), xalPackRelPairs(crIdx), func() any { if (srev2 == nil) { return "" }; return xalPackSymsLoop(reverse(srev2), nil) }(), func() any { if (exports == nil) { return "" }; return xalPackExportsLoop(exports, lm4, xcloMap, clen, nil) }(), xcBin, "", "", "", "", nil, nil, func() any { if alTruthy(isA64) { return true }; return nil }(), func() any { if (btbl == nil) { return "" }; return xalPackBtblLoop(btbl, cmap, clen, nil) }(), userTextEnd}
+}
+
+// Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
+func xalBuildObjArch(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList, isA64 bool) []any {
+	return xalBuildObjFull(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, isA64, nil, nil)
 }
 
 // Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
 func xalBuildObj(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList) []any {
-	return xalBuildObjArch(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, nil)
+	return xalBuildObjFull(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, nil, nil, nil)
 }
 
-// XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag)
+// XAO2 (wire magic "XAO7" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag, BTBL & user_text_end)
 func xalEncodeXao2(obj []any) string {
 	objId := alAt(obj, 0)
 	initSym := alAt(obj, 1)
@@ -1766,16 +1855,72 @@ func xalEncodeXao2(obj []any) string {
 	uc := alAt(obj, 17)
 	ce := alAt(obj, 18)
 	cc := alAt(obj, 19)
-	return bytesConcat([]any{"XAO6", bytesU32(flags), bytesU32(alLen(objId)), bytesU32(alLen(initS)), bytesU32(alLen(tb)), bytesU32(alLen(gb)), bytesU32(alLen(mb)), bytesU32(alLen(cb)), bytesU32(alLen(td)), bytesU32(alLen(gd)), bytesU32(alLen(md)), bytesU32(alLen(cd)), bytesU32(alLen(tr)), bytesU32(alLen(cr)), bytesU32(alLen(rs)), bytesU32(alLen(ex)), bytesU32(alLen(xc)), bytesU32(alLen(ue)), bytesU32(alLen(uc)), bytesU32(alLen(ce)), bytesU32(alLen(cc)), objId, initS, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc})
+	bt := func() any { if (alLen(obj) > 23) { return alAt(obj, 23) }; return "" }()
+	ute := func() any { if (alLen(obj) > 24) { return alAt(obj, 24) }; return nil }()
+	uteU32 := func() any { if (ute == nil) { return 4294967295 }; return ute }()
+	return bytesConcat([]any{"XAO7", bytesU32(flags), bytesU32(alLen(objId)), bytesU32(alLen(initS)), bytesU32(alLen(tb)), bytesU32(alLen(gb)), bytesU32(alLen(mb)), bytesU32(alLen(cb)), bytesU32(alLen(td)), bytesU32(alLen(gd)), bytesU32(alLen(md)), bytesU32(alLen(cd)), bytesU32(alLen(tr)), bytesU32(alLen(cr)), bytesU32(alLen(rs)), bytesU32(alLen(ex)), bytesU32(alLen(xc)), bytesU32(alLen(ue)), bytesU32(alLen(uc)), bytesU32(alLen(ce)), bytesU32(alLen(cc)), bytesU32(alLen(bt)), bytesU32(uteU32), objId, initS, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt})
 }
 
-// Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
+// Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+func xalValidateBtblBin(bin string, pos int64, n int64, clen int64) bool {
+	if (pos == n) {
+		return true
+	} else if (alWrap((pos + 4)) > n) {
+		return nil
+	} else {
+		o1 := xalReadU32At(bin, pos)
+		ok1, p1 := func() any {
+	if (o1 == 4294967295) {
+		if (alWrap((pos + 8)) > n) {
+			return alValues(nil, 0)
+		} else {
+			sl := xalReadU32At(bin, alWrap((pos + 4)))
+			np := alWrap((pos + alWrap((8 + sl))))
+			if ((sl >= 0) && (np <= n)) {
+				return alValues(true, np)
+			} else {
+				return alValues(nil, 0)
+			}
+		}
+	} else if ((o1 >= 0) && (alWrap((o1 + 16)) <= clen)) {
+		return alValues(true, alWrap((pos + 4)))
+	} else {
+		return alValues(nil, 0)
+	}
+}()
+		if ((!alTruthy(ok1)) || (alWrap((p1 + 4)) > n)) {
+			return nil
+		} else {
+			o2 := xalReadU32At(bin, p1)
+			if (o2 == 4294967295) {
+				if (alWrap((p1 + 8)) > n) {
+					return nil
+				} else {
+					sl2 := xalReadU32At(bin, alWrap((p1 + 4)))
+					np2 := alWrap((p1 + alWrap((8 + sl2))))
+					if ((sl2 >= 0) && (np2 <= n)) {
+						return xalValidateBtblBin(bin, np2, n, clen)
+					} else {
+						return nil
+					}
+				}
+			} else if ((o2 >= 0) && (alWrap((o2 + 1)) <= clen)) {
+				return xalValidateBtblBin(bin, alWrap((p1 + 4)), n, clen)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 func xalDecodeXao2(raw string) any {
 	n := alLen(raw)
-	if ((n < 84) || (!(alTruthy(stringEqAt(raw, 0, "XAO6"))))) {
-		panic("Invalid XAO6 magic or truncated header")
+	if ((n < 92) || (!(alTruthy(stringEqAt(raw, 0, "XAO7"))))) {
+		panic("Invalid XAO7 magic or truncated header")
 	} else {
 		flags := xalReadU32At(raw, 4)
+		isA64 := (!((flags & 16) == 0))
 		lId := xalCheckSecLen(xalReadU32At(raw, 8), "obj_id")
 		lIn := xalCheckSecLen(xalReadU32At(raw, 12), "init_sym")
 		lTb := xalCheckSecLen(xalReadU32At(raw, 16), "text")
@@ -1795,7 +1940,10 @@ func xalDecodeXao2(raw string) any {
 		lUc := xalCheckSecLen(xalReadU32At(raw, 72), "uchk")
 		lCe := xalCheckSecLen(xalReadU32At(raw, 76), "cexp")
 		lCc := xalCheckSecLen(xalReadU32At(raw, 80), "cchk")
-		p0 := 84
+		lBt := xalCheckSecLen(xalReadU32At(raw, 84), "btbl")
+		uteRaw := xalReadU32At(raw, 88)
+		ute := func() any { if (uteRaw == 4294967295) { return nil }; return uteRaw }()
+		p0 := 92
 		p1 := alWrap((p0 + lId))
 		p2 := alWrap((p1 + lIn))
 		p3 := alWrap((p2 + lTb))
@@ -1815,17 +1963,22 @@ func xalDecodeXao2(raw string) any {
 		p17 := alWrap((p16 + lUc))
 		p18 := alWrap((p17 + lCe))
 		p19 := alWrap((p18 + lCc))
+		p20 := alWrap((p19 + lBt))
 		if ((!((lTr & 7) == 0)) || (!((lCr & 7) == 0))) {
-			panic("Malformed XAO6 relocation table length")
-		} else if (!(p19 == n)) {
-			panic("Corrupted XAO6 payload length mismatch")
+			panic("Malformed XAO7 relocation table length")
+		} else if (!(p20 == n)) {
+			panic("Corrupted XAO7 payload length mismatch")
+		} else if ((!(ute == nil)) && ((ute < 0) || (ute > lTb) || (alTruthy(isA64) && (!((ute & 3) == 0))))) {
+			panic("Malformed XAO7 user_text_end")
+		} else if (!(alTruthy(xalValidateBtblBin(raw, p19, p20, lCb)))) {
+			panic("Malformed XAO7 btbl section")
 		} else {
-			return alValues([]any{xalSliceOpt(raw, p0, p1), func() any { if ((flags & 2) == 0) { return nil }; return xalSliceOpt(raw, p1, p2) }(), (!((flags & 1) == 0)), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), (!((flags & 4) == 0)), (!((flags & 8) == 0)), (!((flags & 16) == 0))}, nil)
+			return alValues([]any{xalSliceOpt(raw, p0, p1), func() any { if ((flags & 2) == 0) { return nil }; return xalSliceOpt(raw, p1, p2) }(), (!((flags & 1) == 0)), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), (!((flags & 4) == 0)), (!((flags & 8) == 0)), isA64, xalSliceOpt(raw, p19, p20), ute}, nil)
 		}
 	}
 }
 
-// Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
+// Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 // !caps: (!fs-ro !try)
 func xalLoadXao2File(key string, path string) (any, any) {
 	raw := xalReadAuthentic(key, path)
@@ -1987,6 +2140,18 @@ func xalSerExportsLoop(bin string, pos int64, n int64, acc XalStrList) XalStrLis
 	}
 }
 
+// Serialize packed binary BTBL records into XAO1 'BTBL <clo> <cstr>' lines.
+func xalSerBtblLoop(bin string, pos int64, n int64, acc XalStrList) XalStrList {
+	if (pos >= n) {
+		return acc
+	} else {
+		clo, p1 := xalReadExpFieldStr(bin, pos)
+		cstr, p2 := xalReadExpFieldStr(bin, p1)
+		ln := bytesConcat([]any{"BTBL ", xalEsc(clo), " ", xalEsc(cstr), "\n"})
+		return xalSerBtblLoop(bin, p2, n, alCons(ln, acc))
+	}
+}
+
 // Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
 func xalSerUniqLinesLoop(tag string, bin string, pos int64, n int64, acc XalStrList) XalStrList {
 	if (pos >= n) {
@@ -2056,6 +2221,8 @@ func xalSerializeXao1(obj []any) string {
 	ee := alAt(obj, 20)
 	pi := alAt(obj, 21)
 	isA64 := alVecGetOr(obj, 22, nil)
+	bt := func() any { if (alLen(obj) > 23) { return alAt(obj, 23) }; return "" }()
+	ute := func() any { if (alLen(obj) > 24) { return alAt(obj, 24) }; return nil }()
 	a0 := []any{alCat("XAO1 ", objId, "\n")}
 	a0a := func() any { if alTruthy(isA64) { return alCons("ARCH aarch64\n", a0) }; return a0 }()
 	a1 := alCons(alCat("INIT ", func() any { if alTruthy(initSym) { return initSym }; return "NONE" }(), "\n"), a0a)
@@ -2082,7 +2249,9 @@ func xalSerializeXao1(obj []any) string {
 	a12b := xalSerDefsLoop("CDATA_DEF", xc, 0, alLen(xc), a12)
 	a13 := xalSerRelsLoop("CDATA_REL64", cr, 0, alLen(cr), sv, a12b)
 	a14 := xalSerExportsLoop(ex, 0, alLen(ex), a13)
-	a14u := xalSerUniqLinesLoop("UNIQ_EXPORT", ue, 0, alLen(ue), a14)
+	a14b := xalSerBtblLoop(bt, 0, alLen(bt), a14)
+	a14t := func() any { if (ute == nil) { return a14b }; return alCons(alCat("USER_TEXT_END ", alStr(ute), "\n"), a14b) }()
+	a14u := xalSerUniqLinesLoop("UNIQ_EXPORT", ue, 0, alLen(ue), a14t)
 	a14c := xalSerUniqLinesLoop("UNIQ_CHECKED", uc, 0, alLen(uc), a14u)
 	a14ce := xalSerUniqLinesLoop("CAP_EXPORT", ce, 0, alLen(ce), a14c)
 	a14cc := xalSerUniqLinesLoop("CAP_CHECKED", cc, 0, alLen(cc), a14ce)
@@ -2226,6 +2395,91 @@ func xalParseExpArgs(s string, p0 int64, end int64) (any, any) {
 	}
 }
 
+// Parse '<clo> <cstr>' arguments from an XAO1 BTBL directive.
+func xalParseBtblArgs(s string, p0 int64, end int64) (any, any) {
+	a0, a1 := xalNextTok(s, p0, end)
+	if (a0 < 0) {
+		return nil, nil
+	} else {
+		b0, b1 := xalNextTok(s, a1, end)
+		if (b0 < 0) {
+			return nil, nil
+		} else {
+			c0, _c1 := xalNextTok(s, b1, end)
+			if (c0 >= 0) {
+				return nil, nil
+			} else {
+				n1 := xalUnescSlice(s, a0, a1)
+				n2 := xalUnescSlice(s, b0, b1)
+				if ((!(n1 == nil)) && (!(n2 == nil))) {
+					return alCons(n1, n2), true
+				} else {
+					return nil, nil
+				}
+			}
+		}
+	}
+}
+
+// Validate '@cdata+<off>' and local CDATA_DEF symbol refs in parsed XAO1 EXPORT or BTBL entries against .cdata length.
+func xalCheckBtblFieldBounds(sym string, cmap XalIntMap, clen int64, need int64, objId string, tag string) any {
+	if ((alLen(sym) >= 7) && alTruthy(stringEqAt(sym, 0, "@cdata+"))) {
+		off, ok := xalParseIntSlice(sym, 7, alLen(sym))
+		if (alTruthy(ok) && (off >= 0) && (alWrap((off + need)) <= clen)) {
+			return nil
+		} else {
+			return alCat("Object ", alCat(objId, alCat(": ", alCat(tag, alCat(" @cdata offset out of range: ", sym)))))
+		}
+	} else {
+		off := alGet(cmap, sym)
+		if ((!(off == nil)) && ((off < 0) || (alWrap((off + need)) > clen))) {
+			return alCat("Object ", alCat(objId, alCat(": ", alCat(tag, alCat(" local symbol offset out of range: ", sym)))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Validate all parsed XAO1 EXPORT entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+func xalCheckExportsBounds(exps XalVecList, cmap XalIntMap, clen int64, objId string) any {
+	if (exps == nil) {
+		return nil
+	} else {
+		e := alHead(exps)
+		e1 := xalCheckBtblFieldBounds(alAt(e, 1), cmap, clen, 16, objId, "EXPORT")
+		if alTruthy(e1) {
+			return e1
+		} else {
+			e2 := xalCheckBtblFieldBounds(alAt(e, 2), cmap, clen, 8, objId, "EXPORT")
+			if alTruthy(e2) {
+				return e2
+			} else {
+				return xalCheckExportsBounds(alTail(exps), cmap, clen, objId)
+			}
+		}
+	}
+}
+
+// Validate all parsed XAO1 BTBL entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+func xalCheckBtblBounds(btbl []XalStrPair, cmap XalIntMap, clen int64, objId string) any {
+	if (btbl == nil) {
+		return nil
+	} else {
+		e := alHead(btbl)
+		e1 := xalCheckBtblFieldBounds(alHead(e), cmap, clen, 16, objId, "BTBL")
+		if alTruthy(e1) {
+			return e1
+		} else {
+			e2 := xalCheckBtblFieldBounds(alTail(e), cmap, clen, 1, objId, "BTBL")
+			if alTruthy(e2) {
+				return e2
+			} else {
+				return xalCheckBtblBounds(alTail(btbl), cmap, clen, objId)
+			}
+		}
+	}
+}
+
 // Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
 func xalParseUniqArgs(s string, p0 int64, end int64) (any, any, any) {
 	a0, a1 := xalNextTok(s, p0, end)
@@ -2272,12 +2526,13 @@ func xalParseFlagArg(s string, p0 int64, end int64) (any, any) {
 	}
 }
 
-// Parse state vec (27 slots):
+// Parse state vec (30 slots):
 //  0:obj-id 1:init-sym 2:tlen 3:tb 4:tdefs 5:trels
 //  6:glen 7:gb 8:gdefs 9:mlen 10:mb 11:mdefs
 // 12:clen 13:cb 14:cdefs 15:crels 16:exps 17:uexp-map 18:uchk-map
 // 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
 // 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
+// 27:btbl 28:user-text-end 29:seen-ute
 // Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
 func xalCheckDefsBounds(defs []XalStrIntPair, secLen int64, disallowEmpty bool, kind string, objId string) any {
 	if (defs == nil) {
@@ -2313,6 +2568,9 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 	gdefs := reverse(alAt(st, 8))
 	mdefs := reverse(alAt(st, 11))
 	cdefs := reverse(alAt(st, 14))
+	exps := reverse(alAt(st, 16))
+	btbl := reverse(alAt(st, 27))
+	ute := alAt(st, 28)
 	defErr := func() any {
 	if (objId == nil) {
 		return nil
@@ -2329,7 +2587,18 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 				if alTruthy(e3) {
 					return e3
 				} else {
-					return xalCheckDefsBounds(cdefs, alLen(cb), true, "CDATA_DEF", objId)
+					e4 := xalCheckDefsBounds(cdefs, alLen(cb), true, "CDATA_DEF", objId)
+					if alTruthy(e4) {
+						return e4
+					} else {
+						cmap := func() any { if ((exps == nil) && (btbl == nil)) { return map[any]any{} }; return xalBuildCdataOffMap(cdefs, map[any]any{}) }()
+						e5 := xalCheckExportsBounds(exps, cmap, alLen(cb), objId)
+						if alTruthy(e5) {
+							return e5
+						} else {
+							return xalCheckBtblBounds(btbl, cmap, alLen(cb), objId)
+						}
+					}
 				}
 			}
 		}
@@ -2345,6 +2614,8 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 		return alValues(nil, alCat("Object ", objId, ": TEXT_LEN mismatch"))
 	} else if (alTruthy(isA64) && (!((alLen(tb) & 3) == 0))) {
 		return alValues(nil, alCat("Object ", objId, ": malformed AArch64 .text length (not a multiple of 4)"))
+	} else if ((!(ute == nil)) && ((ute < 0) || (ute > alLen(tb)) || (alTruthy(isA64) && (!((ute & 3) == 0))))) {
+		return alValues(nil, alCat("Object ", objId, ": malformed USER_TEXT_END"))
 	} else if (alTruthy(isA64) && alTruthy(sawX64Rel)) {
 		return alValues(nil, alCat("Object ", objId, ": TEXT_REL32 not valid in ARCH aarch64 object"))
 	} else if ((!alTruthy(isA64)) && alTruthy(sawA64Rel)) {
@@ -2358,7 +2629,7 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 	} else if alTruthy(defErr) {
 		return alValues(nil, defErr)
 	} else {
-		obj0 := xalBuildObjArch(objId, initSym, nil, tb, tdefs, reverse(alAt(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(alAt(st, 15)), reverse(alAt(st, 16)), isA64)
+		obj0 := xalBuildObjFull(objId, initSym, nil, tb, tdefs, reverse(alAt(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(alAt(st, 15)), exps, isA64, btbl, ute)
 		obj1 := alPut(alPut(alPut(alPut(alPut(alPut(obj0, 16, xalPackU64Map(alAt(st, 17))), 17, xalPackU64Map(alAt(st, 18))), 18, xalPackU64Map(alAt(st, 19))), 19, xalPackU64Map(alAt(st, 20))), 20, alAt(st, 21)), 21, alAt(st, 22))
 		return alValues(obj1, nil)
 	}
@@ -2381,7 +2652,7 @@ func xalParseA64RelLine(text string, r0 int64, l1 int64, lineno int64, st []any,
 	}
 }
 
-// Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
+// Dispatch and parse a single non-empty XAO1 directive line into the 30-slot parser state vector.
 func xalXao1Line(text string, l0 int64, l1 int64, lineno int64, st []any) any {
 	k0, k1 := xalNextTok(text, l0, l1)
 	tag := alSub(text, k0, k1)
@@ -2466,6 +2737,34 @@ func xalXao1Line(text string, l0 int64, l1 int64, lineno int64, st []any) any {
 			return alValues(alPut(st, 16, alCons(exp, alAt(st, 16))), nil, nil)
 		} else {
 			return alValues(nil, nil, alCat("Line ", alStr(lineno), ": malformed EXPORT"))
+		}
+	} else if alEqual(tag, "BTBL") {
+		bt, ok := xalParseBtblArgs(text, r0, l1)
+		if alTruthy(ok) {
+			return alValues(alPut(st, 27, alCons(bt, alAt(st, 27))), nil, nil)
+		} else {
+			return alValues(nil, nil, alCat("Line ", alStr(lineno), ": malformed BTBL"))
+		}
+	} else if alEqual(tag, "USER_TEXT_END") {
+		if alTruthy(alAt(st, 29)) {
+			return alValues(nil, nil, alCat("Line ", alStr(lineno), ": Duplicate USER_TEXT_END directive in XAO1"))
+		} else {
+			a0, a1 := xalNextTok(text, r0, l1)
+			if (a0 < 0) {
+				return alValues(nil, nil, alCat("Line ", alStr(lineno), ": missing USER_TEXT_END value"))
+			} else {
+				b0, _b1 := xalNextTok(text, a1, l1)
+				if (b0 >= 0) {
+					return alValues(nil, nil, alCat("Line ", alStr(lineno), ": malformed USER_TEXT_END"))
+				} else {
+					v, ok := xalParseIntSlice(text, a0, a1)
+					if alTruthy(xalXao1SecLenOk(v, ok)) {
+						return alValues(alPut(alPut(st, 28, v), 29, true), nil, nil)
+					} else {
+						return alValues(nil, nil, alCat("Line ", alStr(lineno), ": bad USER_TEXT_END"))
+					}
+				}
+			}
 		}
 	} else if alEqual(tag, "UNIQ_EXPORT") {
 		nm, um, ok := xalParseUniqArgs(text, r0, l1)
@@ -2626,7 +2925,7 @@ func xalParseXao1Loop(text string, pos int64, n int64, lineno int64, st []any) a
 func xalParseXao1(text string) (any, any) {
 	r := func() any {
 	// with-arena
-	obj, err := xalParseXao1Loop(text, 0, alLen(text), 1, []any{nil, nil, -1, "", nil, nil, -1, "", nil, -1, "", nil, -1, "", nil, nil, nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, nil, nil, nil, nil})
+	obj, err := xalParseXao1Loop(text, 0, alLen(text), 1, []any{nil, nil, -1, "", nil, nil, -1, "", nil, -1, "", nil, -1, "", nil, nil, nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, nil, nil, nil, nil, nil, nil, nil})
 	return []any{obj, err}
 }()
 	return alAt(r, 0), alAt(r, 1)
@@ -4163,12 +4462,12 @@ func xalP1GmdataStart(iobjs []XalIdxObjPair, spec []any, curDlen int64, datavadd
 }
 
 // Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
-// Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
-func xalReadExpVaOrSym(bin string, pos int64, cdataVa int64, cdataLen int64) any {
+// Decode an EXPORT closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+func xalReadExpVaOrSym(bin string, pos int64, cdataVa int64, cdataLen int64, need int64) any {
 	off := xalReadU32At(bin, pos)
 	if (off == 4294967295) {
 		return xalReadStrAt(bin, alWrap((pos + 4)))
-	} else if ((off < 0) || (off > cdataLen) || (alWrap((off + 8)) > cdataLen)) {
+	} else if ((off < 0) || (alWrap((off + need)) > cdataLen)) {
 		panic("export cdata offset out of range")
 	} else {
 		return alValues(alWrap((cdataVa + off)), alWrap((pos + 4)))
@@ -4183,8 +4482,8 @@ func xalCollectExpsObj(bin string, pos int64, n int64, cinfo XalIntPair, seen Xa
 		cdataVa := alHead(cinfo)
 		cdataLen := alTail(cinfo)
 		fn, p1 := xalReadStrAt(bin, pos)
-		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen)
-		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen)
+		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen, 16)
+		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen, 8)
 		ar := xalU32ToI32(xalReadU32At(bin, p3))
 		np := alWrap((p3 + 4))
 		extNow := alOr(hasExt, func() any { return (stringp(cloV) || stringp(cstrV)) })
@@ -4198,10 +4497,19 @@ func xalCollectExpsObj(bin string, pos int64, n int64, cinfo XalIntPair, seen Xa
 	}
 }
 
+// Build the 24-byte public xa_exports_table terminator (carrying BTBL magic 1112817986 when BTBL follows).
+func xalExportsTermBytes(hasBtbl bool) string {
+	if alTruthy(hasBtbl) {
+		return bytesConcat([]any{bytesU64(0), bytesU64(1112817986), bytesU64(0)})
+	} else {
+		return xalZeros(24)
+	}
+}
+
 // Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-func xalCollectExpsAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, seen XalStrSet, dups XalVecMap, hasExt bool, nExps int64, chunks XalStrList) []any {
+func xalCollectExpsAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, hasBtbl bool, seen XalStrSet, dups XalVecMap, hasExt bool, nExps int64, chunks XalStrList) []any {
 	if (iobjs == nil) {
-		fastBytes := func() any { if (alTruthy(hasExt) || (alLen(dups) > 0)) { return nil }; return bytesConcat(reverse(alCons(xalZeros(24), chunks))) }()
+		fastBytes := func() any { if (alTruthy(hasExt) || (alLen(dups) > 0)) { return nil }; return bytesConcat(reverse(alCons(xalExportsTermBytes(hasBtbl), chunks))) }()
 		return []any{nExps, dups, hasExt, fastBytes}
 	} else {
 		pair := alHead(iobjs)
@@ -4210,18 +4518,134 @@ func xalCollectExpsAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, seen XalStrSe
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (elen == 0) {
-			return xalCollectExpsAll(alTail(iobjs), cvaMap, seen, dups, hasExt, nExps, chunks)
+			return xalCollectExpsAll(alTail(iobjs), cvaMap, hasBtbl, seen, dups, hasExt, nExps, chunks)
 		} else {
 			r := xalCollectExpsObj(ebin, 0, elen, alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))), seen, dups, hasExt, nExps, chunks)
-			return xalCollectExpsAll(alTail(iobjs), cvaMap, alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4))
+			return xalCollectExpsAll(alTail(iobjs), cvaMap, hasBtbl, alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4))
 		}
 	}
 }
 
 // Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-func xalCollectExpsFast(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap) (any, any, any, any) {
-	r := xalCollectExpsAll(iobjs, cvaMap, map[any]any{}, map[any]any{}, nil, 0, nil)
+func xalCollectExpsFast(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, hasBtbl bool) (any, any, any, any) {
+	r := xalCollectExpsAll(iobjs, cvaMap, hasBtbl, map[any]any{}, map[any]any{}, nil, 0, nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
+}
+
+// Decode a BTBL closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+func xalReadBtblVaOrSym(bin string, pos int64, cdataVa int64, cdataLen int64, need int64) any {
+	off := xalReadU32At(bin, pos)
+	if (off == 4294967295) {
+		return xalReadStrAt(bin, alWrap((pos + 4)))
+	} else if ((off < 0) || (alWrap((off + need)) > cdataLen)) {
+		panic("btbl cdata offset out of range")
+	} else {
+		return alValues(alWrap((cdataVa + off)), alWrap((pos + 4)))
+	}
+}
+
+// Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
+func xalObjBarrierVa(obj []any, idx int64, toffsMap XalIdxIntMap, isA64 bool, objVlists any) any {
+	tlen := alLen(alAt(obj, 3))
+	vlist := func() any { if (alTruthy(isA64) && alTruthy(objVlists)) { return alGet(objVlists, idx) }; return nil }()
+	vbytes := func() any { if (vlist == nil) { return 0 }; return alWrap((xalListLen(vlist) * 16)) }()
+	totTlen := alWrap((tlen + vbytes))
+	ute := func() any { if (alLen(obj) > 24) { return alAt(obj, 24) }; return nil }()
+	effUte := func() any {
+	if (!(ute == nil)) {
+		return ute
+	} else if alTruthy(alAt(obj, 2)) {
+		return 0
+	} else if (vbytes > 0) {
+		return tlen
+	} else {
+		return nil
+	}
+}()
+	if ((!(effUte == nil)) && (effUte < totTlen)) {
+		return alWrap((4194304 + alWrap((alGet(toffsMap, idx) + effUte))))
+	} else {
+		return nil
+	}
+}
+
+// Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
+func xalCollectBtblBin(bin string, pos int64, n int64, cinfo XalIntPair, hasExt bool, nBt int64, chunks XalStrList) []any {
+	if (pos >= n) {
+		return []any{hasExt, nBt, chunks}
+	} else {
+		cdataVa := alHead(cinfo)
+		cdataLen := alTail(cinfo)
+		cloV, p1 := xalReadBtblVaOrSym(bin, pos, cdataVa, cdataLen, 16)
+		cstrV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 1)
+		extNow := alOr(hasExt, func() any { return (stringp(cloV) || stringp(cstrV)) })
+		nch := func() any { if alTruthy(extNow) { return nil }; return alCons(bytesU64(0), alCons(bytesU64(cloV), alCons(bytesU64(cstrV), chunks))) }()
+		return xalCollectBtblBin(bin, p2, n, cinfo, extNow, alWrap((nBt + 1)), nch)
+	}
+}
+
+// Scan a legacy non-runtime object's EXPORT table as fallback BTBL entries when the object carries no BTBL section.
+func xalCollectBtblExpFallback(bin string, pos int64, n int64, cinfo XalIntPair, hasExt bool, nBt int64, chunks XalStrList) []any {
+	if (pos >= n) {
+		return []any{hasExt, nBt, chunks}
+	} else {
+		cdataVa := alHead(cinfo)
+		cdataLen := alTail(cinfo)
+		_fn, p1 := xalReadStrAt(bin, pos)
+		cloV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 16)
+		cstrV, p3 := xalReadBtblVaOrSym(bin, p2, cdataVa, cdataLen, 1)
+		_chk := xalCheckRange(bin, p3, 4, "btbl fallback arity")
+		extNow := alOr(hasExt, func() any { return (stringp(cloV) || stringp(cstrV)) })
+		nch := func() any { if alTruthy(extNow) { return nil }; return alCons(bytesU64(0), alCons(bytesU64(cloV), alCons(bytesU64(cstrV), chunks))) }()
+		return xalCollectBtblExpFallback(bin, alWrap((p3 + 4)), n, cinfo, extNow, alWrap((nBt + 1)), nch)
+	}
+}
+
+// Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
+func xalCollectBtblAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, toffsMap XalIdxIntMap, isA64 bool, objVlists any, hasExt bool, nBt int64, chunks XalStrList) []any {
+	if (iobjs == nil) {
+		fastBytes := func() any {
+	if (nBt == 0) {
+		return ""
+	} else if alTruthy(hasExt) {
+		return nil
+	} else {
+		return bytesConcat(reverse(alCons(xalZeros(24), chunks)))
+	}
+}()
+		return []any{nBt, hasExt, fastBytes}
+	} else {
+		pair := alHead(iobjs)
+		idx := alHead(pair)
+		obj := alTail(pair)
+		cinfo := alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6)))
+		btbin := func() any { if (alLen(obj) > 23) { return alAt(obj, 23) }; return "" }()
+		btlen := alLen(btbin)
+		ebin := alAt(obj, 14)
+		elen := alLen(ebin)
+		r := func() any {
+	if (btlen > 0) {
+		return xalCollectBtblBin(btbin, 0, btlen, cinfo, hasExt, nBt, chunks)
+	} else if ((!(alTruthy(alAt(obj, 2)))) && (elen > 0)) {
+		return xalCollectBtblExpFallback(ebin, 0, elen, cinfo, hasExt, nBt, chunks)
+	} else {
+		return []any{hasExt, nBt, chunks}
+	}
+}()
+		ext1 := alAt(r, 0)
+		n1 := alAt(r, 1)
+		ch1 := alAt(r, 2)
+		barVa := xalObjBarrierVa(obj, idx, toffsMap, isA64, objVlists)
+		n2 := func() any { if alTruthy(barVa) { return alWrap((n1 + 1)) }; return n1 }()
+		ch2 := func() any { if ((barVa == nil) || alTruthy(ext1)) { return ch1 }; return alCons(bytesU64(barVa), alCons(bytesU64(0), alCons(bytesU64(1), ch1))) }()
+		return xalCollectBtblAll(alTail(iobjs), cvaMap, toffsMap, isA64, objVlists, ext1, n2, ch2)
+	}
+}
+
+// Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
+func xalCollectBtblFast(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, toffsMap XalIdxIntMap, isA64 bool, objVlists any) (any, any, any) {
+	r := xalCollectBtblAll(iobjs, cvaMap, toffsMap, isA64, objVlists, nil, 0, nil)
+	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
 }
 
 // Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
@@ -4295,7 +4719,7 @@ func xalScanXcloDefsLoop(xbin string, pos int64, n int64, cva int64, cdataLen in
 		s0 := alWrap((pos + 8))
 		sym := xalReadSliceAt(xbin, s0, slen, "xclo def sym")
 		s1 := alWrap((s0 + slen))
-		if ((off < 0) || (off > cdataLen) || (alWrap((off + 8)) > cdataLen)) {
+		if ((off < 0) || (alWrap((off + 16)) > cdataLen)) {
 			panic("xclo def offset out of range")
 		} else if alTruthy(alGet(needMap, sym)) {
 			return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, alPut(symVa, sym, alWrap((cva + off))))
@@ -4358,8 +4782,8 @@ func xalCollectExtExpObj(bin string, pos int64, n int64, cinfo XalIntPair, symVa
 		cdataVa := alHead(cinfo)
 		cdataLen := alTail(cinfo)
 		_fn, p1 := xalReadStrAt(bin, pos)
-		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen)
-		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen)
+		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen, 16)
+		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen, 8)
 		_chk := xalCheckRange(bin, p3, 4, "export arity")
 		mm1 := func() any { if (stringp(cloV) && (!(alTruthy(alGet(symVa, cloV)))) && (!(alTruthy(alGet(mm, cloV))))) { return alPut(mm, cloV, true) }; return mm }()
 		mr1 := func() any { if (stringp(cloV) && (!(alTruthy(alGet(symVa, cloV)))) && (!(alTruthy(alGet(mm, cloV))))) { return alCons(cloV, mr) }; return mr }()
@@ -4397,8 +4821,8 @@ func xalBuildExpsSlowObj(bin string, pos int64, n int64, cinfo XalIntPair, dups 
 		cdataVa := alHead(cinfo)
 		cdataLen := alTail(cinfo)
 		fn, p1 := xalReadStrAt(bin, pos)
-		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen)
-		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen)
+		cloV, p2 := xalReadExpVaOrSym(bin, p1, cdataVa, cdataLen, 16)
+		cstrV, p3 := xalReadExpVaOrSym(bin, p2, cdataVa, cdataLen, 8)
 		ar := xalU32ToI32(xalReadU32At(bin, p3))
 		np := alWrap((p3 + 4))
 		drec := alGet(dups, fn)
@@ -4425,9 +4849,9 @@ func xalBuildExpsSlowObj(bin string, pos int64, n int64, cinfo XalIntPair, dups 
 }
 
 // Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-func xalBuildExpsSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, dups XalVecMap, dupDone XalStrSet, symVa XalIntMap, mm XalStrSet, mr XalStrList, chunks XalStrList) []any {
+func xalBuildExpsSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, hasBtbl bool, dups XalVecMap, dupDone XalStrSet, symVa XalIntMap, mm XalStrSet, mr XalStrList, chunks XalStrList) []any {
 	if (iobjs == nil) {
-		return []any{func() any { if alTruthy(mr) { return "" }; return bytesConcat(reverse(alCons(xalZeros(24), chunks))) }(), mm, mr}
+		return []any{func() any { if alTruthy(mr) { return "" }; return bytesConcat(reverse(alCons(xalExportsTermBytes(hasBtbl), chunks))) }(), mm, mr}
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
@@ -4435,17 +4859,145 @@ func xalBuildExpsSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, dups XalVec
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (elen == 0) {
-			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, dups, dupDone, symVa, mm, mr, chunks)
+			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, hasBtbl, dups, dupDone, symVa, mm, mr, chunks)
 		} else {
 			r := xalBuildExpsSlowObj(ebin, 0, elen, alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))), dups, dupDone, symVa, mm, mr, chunks)
-			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, dups, alAt(r, 0), symVa, alAt(r, 1), alAt(r, 2), alAt(r, 3))
+			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, hasBtbl, dups, alAt(r, 0), symVa, alAt(r, 1), alAt(r, 2), alAt(r, 3))
 		}
 	}
 }
 
 // Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 func xalBuildExpsSlow(iobjs []XalIdxObjPair, cfg []any, symVa XalIntMap, mm XalStrSet, mr XalStrList) (any, any, any) {
-	r := xalBuildExpsSlowAll(iobjs, alAt(cfg, 0), alAt(cfg, 1), map[any]any{}, symVa, mm, mr, nil)
+	r := xalBuildExpsSlowAll(iobjs, alAt(cfg, 0), alAt(cfg, 2), alAt(cfg, 1), map[any]any{}, symVa, mm, mr, nil)
+	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
+}
+
+// Collect unresolved external closure/cstring symbols from one object's packed BTBL section.
+func xalCollectExtBtblBin(bin string, pos int64, n int64, cinfo XalIntPair, symVa XalIntMap, mm XalStrSet, mr XalStrList) []any {
+	if (pos >= n) {
+		return []any{mm, mr}
+	} else {
+		cdataVa := alHead(cinfo)
+		cdataLen := alTail(cinfo)
+		cloV, p1 := xalReadBtblVaOrSym(bin, pos, cdataVa, cdataLen, 16)
+		cstrV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 1)
+		mm1 := func() any { if (stringp(cloV) && (!(alTruthy(alGet(symVa, cloV)))) && (!(alTruthy(alGet(mm, cloV))))) { return alPut(mm, cloV, true) }; return mm }()
+		mr1 := func() any { if (stringp(cloV) && (!(alTruthy(alGet(symVa, cloV)))) && (!(alTruthy(alGet(mm, cloV))))) { return alCons(cloV, mr) }; return mr }()
+		mm2 := func() any { if (stringp(cstrV) && (!(alTruthy(alGet(symVa, cstrV)))) && (!(alTruthy(alGet(mm1, cstrV))))) { return alPut(mm1, cstrV, true) }; return mm1 }()
+		mr2 := func() any { if (stringp(cstrV) && (!(alTruthy(alGet(symVa, cstrV)))) && (!(alTruthy(alGet(mm1, cstrV))))) { return alCons(cstrV, mr1) }; return mr1 }()
+		return xalCollectExtBtblBin(bin, p2, n, cinfo, symVa, mm2, mr2)
+	}
+}
+
+// Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
+func xalCollectExtBtblAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, symVa XalIntMap, mm XalStrSet, mr XalStrList) (any, any) {
+	if (iobjs == nil) {
+		return mm, mr
+	} else {
+		pair := alHead(iobjs)
+		idx := alHead(pair)
+		obj := alTail(pair)
+		cinfo := alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6)))
+		btbin := func() any { if (alLen(obj) > 23) { return alAt(obj, 23) }; return "" }()
+		btlen := alLen(btbin)
+		ebin := alAt(obj, 14)
+		elen := alLen(ebin)
+		if (btlen > 0) {
+			r := xalCollectExtBtblBin(btbin, 0, btlen, cinfo, symVa, mm, mr)
+			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
+		} else if ((!(alTruthy(alAt(obj, 2)))) && (elen > 0)) {
+			r := xalCollectExtExpObj(ebin, 0, elen, cinfo, symVa, mm, mr)
+			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
+		} else {
+			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, mm, mr)
+		}
+	}
+}
+
+// Resolve and emit one object's packed BTBL records on the slow path (when external symbol refs exist).
+func xalBuildBtblSlowBin(bin string, pos int64, n int64, cinfo XalIntPair, symVa XalIntMap, mm XalStrSet, mr XalStrList, chunks XalStrList) []any {
+	if (pos >= n) {
+		return []any{mm, mr, chunks}
+	} else {
+		cdataVa := alHead(cinfo)
+		cdataLen := alTail(cinfo)
+		cloV, p1 := xalReadBtblVaOrSym(bin, pos, cdataVa, cdataLen, 16)
+		cstrV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 1)
+		cloVa := func() any { if stringp(cloV) { return alGet(symVa, cloV) }; return cloV }()
+		cstrVa := func() any { if stringp(cstrV) { return alGet(symVa, cstrV) }; return cstrV }()
+		if (alTruthy(cloVa) && alTruthy(cstrVa)) {
+			return xalBuildBtblSlowBin(bin, p2, n, cinfo, symVa, mm, mr, func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }())
+		} else {
+			mm1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mm }; return alPut(mm, cstrV, true) }()
+			mr1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mr }; return alCons(cstrV, mr) }()
+			mm2 := func() any { if (alTruthy(cloVa) || alTruthy(alGet(mm1, cloV))) { return mm1 }; return alPut(mm1, cloV, true) }()
+			mr2 := func() any { if (alTruthy(cloVa) || alTruthy(alGet(mm1, cloV))) { return mr1 }; return alCons(cloV, mr1) }()
+			return xalBuildBtblSlowBin(bin, p2, n, cinfo, symVa, mm2, mr2, chunks)
+		}
+	}
+}
+
+// Resolve and emit a legacy non-runtime object's EXPORT records as BTBL entries on the slow path.
+func xalBuildBtblSlowExp(bin string, pos int64, n int64, cinfo XalIntPair, symVa XalIntMap, mm XalStrSet, mr XalStrList, chunks XalStrList) []any {
+	if (pos >= n) {
+		return []any{mm, mr, chunks}
+	} else {
+		cdataVa := alHead(cinfo)
+		cdataLen := alTail(cinfo)
+		_fn, p1 := xalReadStrAt(bin, pos)
+		cloV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 16)
+		cstrV, p3 := xalReadBtblVaOrSym(bin, p2, cdataVa, cdataLen, 1)
+		_chk := xalCheckRange(bin, p3, 4, "btbl slow fallback arity")
+		np := alWrap((p3 + 4))
+		cloVa := func() any { if stringp(cloV) { return alGet(symVa, cloV) }; return cloV }()
+		cstrVa := func() any { if stringp(cstrV) { return alGet(symVa, cstrV) }; return cstrV }()
+		if (alTruthy(cloVa) && alTruthy(cstrVa)) {
+			return xalBuildBtblSlowExp(bin, np, n, cinfo, symVa, mm, mr, func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }())
+		} else {
+			mm1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mm }; return alPut(mm, cstrV, true) }()
+			mr1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mr }; return alCons(cstrV, mr) }()
+			mm2 := func() any { if (alTruthy(cloVa) || alTruthy(alGet(mm1, cloV))) { return mm1 }; return alPut(mm1, cloV, true) }()
+			mr2 := func() any { if (alTruthy(cloVa) || alTruthy(alGet(mm1, cloV))) { return mr1 }; return alCons(cloV, mr1) }()
+			return xalBuildBtblSlowExp(bin, np, n, cinfo, symVa, mm2, mr2, chunks)
+		}
+	}
+}
+
+// Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
+func xalBuildBtblSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, toffsMap XalIdxIntMap, isA64 bool, objVlists any, symVa XalIntMap, mm XalStrSet, mr XalStrList, chunks XalStrList) []any {
+	if (iobjs == nil) {
+		return []any{func() any { if alTruthy(mr) { return "" }; return bytesConcat(reverse(alCons(xalZeros(24), chunks))) }(), mm, mr}
+	} else {
+		pair := alHead(iobjs)
+		idx := alHead(pair)
+		obj := alTail(pair)
+		cinfo := alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6)))
+		btbin := func() any { if (alLen(obj) > 23) { return alAt(obj, 23) }; return "" }()
+		btlen := alLen(btbin)
+		ebin := alAt(obj, 14)
+		elen := alLen(ebin)
+		r := func() any {
+	if (btlen > 0) {
+		return xalBuildBtblSlowBin(btbin, 0, btlen, cinfo, symVa, mm, mr, chunks)
+	} else if ((!(alTruthy(alAt(obj, 2)))) && (elen > 0)) {
+		return xalBuildBtblSlowExp(ebin, 0, elen, cinfo, symVa, mm, mr, chunks)
+	} else {
+		return []any{mm, mr, chunks}
+	}
+}()
+		mm1 := alAt(r, 0)
+		mr1 := alAt(r, 1)
+		ch1 := alAt(r, 2)
+		barVa := xalObjBarrierVa(obj, idx, toffsMap, isA64, objVlists)
+		ch2 := func() any { if ((barVa == nil) || alTruthy(mr1)) { return ch1 }; return alCons(bytesU64(barVa), alCons(bytesU64(0), alCons(bytesU64(1), ch1))) }()
+		return xalBuildBtblSlowAll(alTail(iobjs), cvaMap, toffsMap, isA64, objVlists, symVa, mm1, mr1, ch2)
+	}
+}
+
+// Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
+func xalBuildBtblSlow(iobjs []XalIdxObjPair, cfg []any, symVa XalIntMap, mm XalStrSet, mr XalStrList) (any, any, any) {
+	r := xalBuildBtblSlowAll(iobjs, alAt(cfg, 0), alAt(cfg, 1), alAt(cfg, 2), alAt(cfg, 3), symVa, mm, mr, nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
 }
 
@@ -5308,10 +5860,13 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVecList, outElf string, bssSize i
 								if alTruthy(err5) {
 									return alValues(nil, err5)
 								} else {
-									nExps, dups, hasExt, fastExpBytes := xalCollectExpsFast(iobjs, cvaMap)
+									nBtbl, hasBtExt, fastBtBytes := xalCollectBtblFast(iobjs, cvaMap, toffsMap, isA64, objVlists)
+									hasBtbl := (nBtbl > 0)
+									nExps, dups, hasExt, fastExpBytes := xalCollectExpsFast(iobjs, cvaMap, hasBtbl)
 									d4a := alWrap((d4 + xalAlignPad(d4, 8)))
 									sv5b := alPut(symVa5, "xa_exports_table", alWrap((datavaddr + d4a)))
-									d5 := alWrap((d4a + alWrap((alWrap((nExps * 24)) + 24))))
+									expTblBytes := alWrap((alWrap((alWrap((nExps + 1)) * 24)) + func() any { if alTruthy(hasBtbl) { return alWrap((alWrap((nBtbl + 1)) * 24)) }; return 0 }()))
+									d5 := alWrap((d4a + expTblBytes))
 									d5a := alWrap((d5 + xalAlignPad(d5, 8)))
 									needProf := (!(alTruthy(alGet(sv5b, "xa_prof_table"))))
 									sv5c := func() any { if alTruthy(needProf) { return alPut(sv5b, "xa_prof_table", alWrap((datavaddr + d5a))) }; return sv5b }()
@@ -5324,15 +5879,26 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVecList, outElf string, bssSize i
 										return alValues(nil, "Missing entry symbol '_start'")
 									} else {
 										vasMap0, mm1, mr1, missIobjs := xalResolveAllObjs(iobjs, symVa0)
-										mm1e, mr1e := func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaMap, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
+										mm1e0, mr1e0 := func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaMap, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
+										mm1e, mr1e := func() any { if alTruthy(hasBtExt) { return xalCollectExtBtblAll(iobjs, cvaMap, symVa0, mm1e0, mr1e0) }; return alValues(mm1e0, mr1e0) }()
 										needLazy := alAnd((!(mr1e == nil)), func() any { return xalHasXcloSym(mr1e) })
 										symVa := func() any { if alTruthy(needLazy) { return xalResolveLazyXclo(iobjs, cvaMap, mm1e, symVa0) }; return symVa0 }()
 										vasMap, mm2, mr2 := func() any { if alTruthy(needLazy) { return xalReresolveMissedObjs(missIobjs, symVa, vasMap0, map[any]any{}, nil) }; return alValues(vasMap0, mm1, mr1) }()
 										mm3, mr3 := xalCheckSymList(initSyms, symVa, mm2, mr2)
-										expBytes, _mm4, mr4 := func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaMap, dups}, symVa, mm3, mr3) }()
+										pubExpBytes, mm4a, mr4a := func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaMap, dups, hasBtbl}, symVa, mm3, mr3) }()
+										btBytes, _mm4, mr4 := func() any {
+	if (!alTruthy(hasBtbl)) {
+		return alValues("", mm4a, mr4a)
+	} else if alTruthy(fastBtBytes) {
+		return alValues(fastBtBytes, mm4a, mr4a)
+	} else {
+		return xalBuildBtblSlow(iobjs, []any{cvaMap, toffsMap, isA64, objVlists}, symVa, mm4a, mr4a)
+	}
+}()
 										if alTruthy(mr4) {
 											return alValues(nil, xalFormatMissing(reverse(mr4)))
 										} else {
+											expBytes := func() any { if alTruthy(hasBtbl) { return bytesConcat([]any{pubExpBytes, btBytes}) }; return pubExpBytes }()
 											pjobs := xalBuildPatchJobs(iobjs, toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, nil)
 											pmap, perr := xalRunPatchJobs(pjobs, workers)
 											if alTruthy(perr) {
@@ -5428,7 +5994,7 @@ func xalLinkEmitElf64(st []any) (any, any) {
 		ep0 := xalAlignPad(dl4, 8)
 		ch9a := func() any { if (ep0 > 0) { return alCons(xalZeros(ep0), ch9) }; return ch9 }()
 		ch10 := alCons(expBytes, ch9a)
-		dl5 := alWrap((dl4 + alWrap((ep0 + alWrap((alWrap((nExps * 24)) + 24))))))
+		dl5 := alWrap((dl4 + alWrap((ep0 + alLen(expBytes)))))
 		pp1 := xalAlignPad(dl5, 8)
 		ch10a := func() any { if (pp1 > 0) { return alCons(xalZeros(pp1), ch10) }; return ch10 }()
 		ch11 := func() any { if alTruthy(needProf) { return alCons(bytesU64(0), ch10a) }; return ch10a }()
@@ -5803,26 +6369,26 @@ func xalTailStr(s string, maxn int64) string {
 	}
 }
 
-// Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
+// Map a legacy XAO1 compiler entrypoint name to its direct binary XAO7 counterpart.
 func xalXao6EntryName(fn string) any {
 	if alEqual(fn, "xa-compile-xao") {
-		return "xa-compile-xao6"
+		return "xa-compile-xao7"
 	} else if alEqual(fn, "xa-compile-xao-a64") {
-		return "xa-compile-xao6-a64"
+		return "xa-compile-xao7-a64"
 	} else if alEqual(fn, "xa-compile-xao-air-x64") {
-		return "xa-compile-xao6-air-x64"
+		return "xa-compile-xao7-air-x64"
 	} else if alEqual(fn, "xa-compile-stdlib-xao") {
-		return "xa-compile-stdlib-xao6"
+		return "xa-compile-stdlib-xao7"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-a64") {
-		return "xa-compile-stdlib-xao6-a64"
+		return "xa-compile-stdlib-xao7-a64"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-air-x64") {
-		return "xa-compile-stdlib-xao6-air-x64"
+		return "xa-compile-stdlib-xao7-air-x64"
 	} else if alEqual(fn, "xa-compile-rt-xao") {
-		return "xa-compile-rt-xao6"
+		return "xa-compile-rt-xao7"
 	} else if alEqual(fn, "xa-compile-rt-xao-a64") {
-		return "xa-compile-rt-xao6-a64"
+		return "xa-compile-rt-xao7-a64"
 	} else if alEqual(fn, "xa-compile-rt-xao-air-x64") {
-		return "xa-compile-rt-xao6-air-x64"
+		return "xa-compile-rt-xao7-air-x64"
 	} else {
 		return nil
 	}
@@ -5885,7 +6451,7 @@ func xalCompileOneXaoNt(cmd XalStrList, outXao2 string, label string, cacheDir s
 			return alCat("Compiler produced empty .xao for ", label)
 		} else {
 			raw := readFile(tmpXao1)
-			if ((alLen(raw) >= 84) && alTruthy(stringEqAt(raw, 0, "XAO6"))) {
+			if ((alLen(raw) >= 92) && alTruthy(stringEqAt(raw, 0, "XAO7"))) {
 				if (alTruthy(sysRename(tmpXao1, outXao2)) && alTruthy(xalAtomicWriteTs(hmacSha256(key, xalMacMsg(outXao2, raw)), xalMacPath(outXao2), 384, alCat(tag, "m"), ts))) {
 					return nil
 				} else {
@@ -6314,7 +6880,7 @@ func xalSigFileNameFor(target any) string {
 
 // Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 func xalCompilerCacheKey(target string, compBytes string) string {
-	return xalHash16Multi([]any{"private-xao-v6b", target, sha256(compBytes)})
+	return xalHash16Multi([]any{"private-xao-v7", target, sha256(compBytes)})
 }
 
 // Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
@@ -10309,7 +10875,7 @@ func xalParseCli(args XalStrList, opts []any) (any, any) {
 				if (alEqual(be, "elf") || alEqual(be, "air-m4b")) {
 					return xalParseCli(alTail(rem), func() any { if (alLen(opts) > 9) { return alPut(opts, 9, be) }; return opts }())
 				} else if alEqual(be, "air") {
-					return nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"
+					return nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"
 				} else {
 					return nil, alCat("Invalid --backend (expected elf or air-m4b): ", be)
 				}
@@ -10483,9 +11049,9 @@ func xalPrintBuildText(st []any) any {
 	return print(bytesConcat([]any{"Built ", alAt(st, 0), " (", alStr(alAt(st, 18)), " B, ", alStr(alAt(st, 5)), " engines, cache ", alStr(alAt(st, 7)), "/", alStr(alAt(st, 4)), " hits) in ", xalFmtMs10(alAt(st, 17)), " ms (scan=", xalFmtMs10(alAt(st, 13)), ", compile=", xalFmtMs10(alAt(st, 14)), ", load=", xalFmtMs10(alAt(st, 15)), ", link=", xalFmtMs10(alAt(st, 16)), ")"}))
 }
 
-// Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO6 round-trips.
+// Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 func xalStNameEscape() any {
-	txt := alCat("XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")
+	txt := alCat("XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")
 	o1, e1 := xalParseXao1(txt)
 	if alTruthy(e1) {
 		return alCat("name-escape parse: ", e1)
@@ -10913,9 +11479,9 @@ func xalStA64Xao6AndParse() any {
 		if alTruthy(e2) {
 			return alCat("a64 XAO6 decode failed: ", e2)
 		} else if ((xalReadU32At(enc, 4) & 16) == 0) {
-			return "a64 XAO6 flags bit 4 (16) not set"
-		} else if (!((alLen(o2) == 23) && alTruthy(alAt(o2, 22)))) {
-			return "a64 XAO6 decode did not set slot 22 = t"
+			return "a64 XAO7 flags bit 4 (16) not set"
+		} else if (!((alLen(o2) == 25) && alTruthy(alAt(o2, 22)))) {
+			return "a64 XAO7 decode did not set slot 22 = t"
 		} else {
 			ser := xalSerializeXao1(o2)
 			if (stringFind(ser, "ARCH aarch64\n", 0) < 0) {
@@ -11221,17 +11787,217 @@ func xalStInitFreezeTopOrder() any {
 	}
 }
 
-// Run all AArch64 and init-freeze-top linker self-test suites in sequence.
+// Verify a linked ELF64's xa_exports_table + BTBL + barrier layout at file offset exp-off for one architecture.
+func xalStCheckBtblElf(elf string, expOff int64, cva int64, rtVa int64, objBarVa int64, tag string) any {
+	e0Cstr := xalReadU64At(elf, expOff)
+	e0Clo := xalReadU64At(elf, alWrap((expOff + 8)))
+	e0Ar := xalReadU64At(elf, alWrap((expOff + 16)))
+	t0Q0 := xalReadU64At(elf, alWrap((expOff + 24)))
+	t0Q1 := xalReadU64At(elf, alWrap((expOff + 32)))
+	t0Q2 := xalReadU64At(elf, alWrap((expOff + 40)))
+	b0Q0 := xalReadU64At(elf, alWrap((expOff + 48)))
+	b0Q1 := xalReadU64At(elf, alWrap((expOff + 56)))
+	b0Q2 := xalReadU64At(elf, alWrap((expOff + 64)))
+	b1Cstr := xalReadU64At(elf, alWrap((expOff + 72)))
+	b1Clo := xalReadU64At(elf, alWrap((expOff + 80)))
+	b2Cstr := xalReadU64At(elf, alWrap((expOff + 96)))
+	b2Clo := xalReadU64At(elf, alWrap((expOff + 104)))
+	b3Cstr := xalReadU64At(elf, alWrap((expOff + 120)))
+	b3Clo := xalReadU64At(elf, alWrap((expOff + 128)))
+	b4Q0 := xalReadU64At(elf, alWrap((expOff + 144)))
+	b4Q1 := xalReadU64At(elf, alWrap((expOff + 152)))
+	b4Q2 := xalReadU64At(elf, alWrap((expOff + 160)))
+	endQ0 := xalReadU64At(elf, alWrap((expOff + 168)))
+	endQ1 := xalReadU64At(elf, alWrap((expOff + 176)))
+	endQ2 := xalReadU64At(elf, alWrap((expOff + 184)))
+	if (!((e0Cstr == alWrap((cva + 72))) && (e0Clo == cva) && (e0Ar == 1))) {
+		return alCat(tag, ": public export entry mismatch")
+	} else if (!((t0Q0 == 0) && (t0Q1 == 1112817986) && (t0Q2 == 0))) {
+		return alCat(tag, ": BTBL sentinel terminator mismatch")
+	} else if (!((b0Q0 == 1) && (b0Q1 == 0) && (b0Q2 == rtVa))) {
+		return alCat(tag, ": runtime barrier entry mismatch")
+	} else if (!((b1Cstr == alWrap((cva + 72))) && (b1Clo == cva))) {
+		return alCat(tag, ": BTBL public entry mismatch")
+	} else if (!((b2Cstr == alWrap((cva + 80))) && (b2Clo == alWrap((cva + 24))))) {
+		return alCat(tag, ": BTBL private def- entry mismatch")
+	} else if (!((b3Cstr == alWrap((cva + 80))) && (b3Clo == alWrap((cva + 48))))) {
+		return alCat(tag, ": BTBL lifted-lambda entry mismatch")
+	} else if (!((b4Q0 == 1) && (b4Q1 == 0) && (b4Q2 == objBarVa))) {
+		return alCat(tag, ": object non-user barrier entry mismatch")
+	} else if (!((endQ0 == 0) && (endQ1 == 0) && (endQ2 == 0))) {
+		return alCat(tag, ": BTBL trailing zero terminator mismatch")
+	} else {
+		return nil
+	}
+}
+
+// Verify M1/M2 short-closure (< 16B) guards across XAO1 parse, lazy xclo:* link, binary XAO7 EXPORT, and valid slow BTBL.
+// !caps: (!fs !exec !actors !try)
+func xalStBtblShortCloGuards(rx1 []any) any {
+	_s1, es1 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
+	_s2, es2 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
+	_s3, es3 := xalParseXao1("XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
+	oaShort, eoaS := xalParseXao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_DEF xclo:short_f 0\nEND\n")
+	obShort, eobS := xalParseXao1("XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:short_f o_b_xen_1\nEND\n")
+	oaOk, eoaOk := xalParseXao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 24\nCDATA_HEX 000000000000000000000000000000000000000000000000\nCDATA_DEF xclo:ext_f 0\nEND\n")
+	obOk, eobOk := xalParseXao1("XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:ext_f o_b_xen_1\nEND\n")
+	if (es1 == nil) {
+		return "short local EXPORT closure (< 16B) was not rejected at parse time"
+	} else if (es2 == nil) {
+		return "short local BTBL xclo closure (< 16B) was not rejected at parse time"
+	} else if (es3 == nil) {
+		return "short local BTBL global closure (< 16B) was not rejected at parse time"
+	} else if (alTruthy(eoaS) || alTruthy(eobS) || alTruthy(eoaOk) || alTruthy(eobOk)) {
+		return alCat("cross-object BTBL fixture parse failed: ", alOr(eoaS, func() any { return alOr(eobS, func() any { return alOr(eoaOk, func() any { return eobOk }) }) }))
+	} else {
+		xshortRes := xaTry(func() any {
+	return xalLinkXaoObjects([]any{rx1, oaShort, obShort}, "/dev/null", 65536, 1)
+})
+		badExpBin := bytesConcat([]any{bytesU32(1), "f", bytesU32(16), bytesU32(0), bytesU32(0)})
+		okBtBin := bytesConcat([]any{bytesU32(0), bytesU32(0)})
+		obBinBase := alPut(alPut(alPut(xalBuildObjFull("o_x_", nil, nil, xalBytesOf([]any{195}), nil, nil, "", nil, "", nil, xalZeros(24), nil, nil, nil, nil, nil, nil), 14, badExpBin), 23, okBtBin), 24, 1)
+		binExpRes := xaTry(func() any {
+	return xalLinkXaoObjects([]any{rx1, obBinBase}, "/dev/null", 65536, 1)
+})
+		if (!(alEq(alAt(xshortRes, 0), alSym("err")))) {
+			return "cross-object 8B lazy xclo:* BTBL target was not rejected at link time"
+		} else if (!(alEq(alAt(binExpRes, 0), alSym("err")))) {
+			return "binary XAO7 8B local EXPORT closure alongside BTBL was not rejected at link time"
+		} else {
+			td, tdErr := xalMktempDir("xa_btbl_slow")
+			if alTruthy(tdErr) {
+				return tdErr
+			} else {
+				elfP := xalPathJoin(td, "slow_bt.elf")
+				_st, slErr := xalLinkXaoObjects([]any{rx1, oaOk, obOk}, elfP, 65536, 1)
+				xalRmTempDir(td)
+				if alTruthy(slErr) {
+					return alCat("valid cross-object lazy xclo:* BTBL slow link failed: ", slErr)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Self-test verifying XAO7 BTBL + USER_TEXT_END round-trips, stale XAO6 rejection, and x86-64/AArch64 ELF64 BTBL layouts.
+// !caps: (!fs !exec !actors !try)
+func xalStBtblAndXao7() any {
+	cdataHex := xalHexEncode(bytesConcat([]any{xalZeros(72), "pub", xalZeros(5), "prv", xalZeros(5)}))
+	rtX64Txt := "XAO1 _runtime\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n"
+	oX64Txt := bytesConcat([]any{"XAO1 o_bt_\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\n", "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xlam_0 8\nTEXT_DEF init_bt 12\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX ", cdataHex, "\n", "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n", "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n", "EXPORT pub xclo:pub o_bt_xen_1 1\n", "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n", "USER_TEXT_END 12\nEND\n"})
+	rtA64Txt := "XAO1 _runtime\nARCH aarch64\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n"
+	oA64Txt := bytesConcat([]any{"XAO1 o_bt_\nARCH aarch64\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c0035fd6c0035fd6c0035fd6c0035fd6\n", "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xfn_lam_0 8\nTEXT_DEF init_bt 12\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX ", cdataHex, "\n", "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n", "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n", "EXPORT pub xclo:pub o_bt_xen_1 1\n", "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n", "USER_TEXT_END 12\nEND\n"})
+	staleXao6 := bytesConcat([]any{"XAO6", xalZeros(88)})
+	decStale := xaTry(func() any {
+	return xalDecodeXao2(staleXao6)
+})
+	truncBt := bytesConcat([]any{"XAO7", xalZeros(80), bytesU32(4), bytesU32(4294967295), bytesU32(0)})
+	decTruncBt := xaTry(func() any {
+	return xalDecodeXao2(truncBt)
+})
+	if (!(alEq(alAt(decStale, 0), alSym("err")))) {
+		return "stale XAO6 magic was not rejected by XAO7 decoder"
+	} else if (!(alEq(alAt(decTruncBt, 0), alSym("err")))) {
+		return "truncated XAO7 btbl section was not rejected by decoder"
+	} else {
+		_bad1, eb1 := xalParseXao1("XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 1\nUSER_TEXT_END 2\nEND\n")
+		_bad2, eb2 := xalParseXao1("XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 8\nEND\n")
+		_bad3, eb3 := xalParseXao1("XAO1 o_b_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nUSER_TEXT_END 2\nEND\n")
+		_bad4, eb4 := xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n")
+		_bad5, eb5 := xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")
+		if (eb1 == nil) {
+			return "duplicate USER_TEXT_END was not rejected"
+		} else if (eb2 == nil) {
+			return "out-of-bounds USER_TEXT_END was not rejected"
+		} else if (eb3 == nil) {
+			return "unaligned AArch64 USER_TEXT_END was not rejected"
+		} else if (eb4 == nil) {
+			return "out-of-bounds BTBL @cdata offset was not rejected"
+		} else if ((eb5 == nil) || (stringFind(eb5, "EXPORT @cdata offset out of range", 0) < 0)) {
+			return "out-of-bounds EXPORT @cdata offset was not rejected"
+		} else {
+			rx1, er1 := xalParseXao1(rtX64Txt)
+			ox1, eo1 := xalParseXao1(oX64Txt)
+			ra1, era1 := xalParseXao1(rtA64Txt)
+			oa1, eoa1 := xalParseXao1(oA64Txt)
+			if (alTruthy(er1) || alTruthy(eo1) || alTruthy(era1) || alTruthy(eoa1)) {
+				return alCat("btbl XAO1 parse failed: ", alOr(er1, func() any { return alOr(eo1, func() any { return alOr(era1, func() any { return eoa1 }) }) }))
+			} else {
+				gerr := xalStBtblShortCloGuards(rx1)
+				if alTruthy(gerr) {
+					return gerr
+				} else {
+					ex1 := xalEncodeXao2(ox1)
+					ea1 := xalEncodeXao2(oa1)
+					dx1, edx1 := xalDecodeXao2(ex1)
+					da1, eda1 := xalDecodeXao2(ea1)
+					if (alTruthy(edx1) || alTruthy(eda1)) {
+						return alCat("btbl XAO7 decode failed: ", alOr(edx1, func() any { return eda1 }))
+					} else if ((!(alTruthy(stringEqAt(ex1, 0, "XAO7")))) || (!(alTruthy(stringEqAt(ea1, 0, "XAO7"))))) {
+						return "XAO7 magic missing from encoded object"
+					} else if ((!(alLen(dx1) == 25)) || (!(alAt(dx1, 24) == 12)) || (alLen(alAt(dx1, 23)) == 0)) {
+						return "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch"
+					} else if ((!(alLen(da1) == 25)) || (!(alAt(da1, 24) == 12)) || (alLen(alAt(da1, 23)) == 0)) {
+						return "a64 XAO7 BTBL/USER_TEXT_END decode mismatch"
+					} else {
+						sx1 := xalSerializeXao1(dx1)
+						sa1 := xalSerializeXao1(da1)
+						if ((stringFind(sx1, "BTBL @cdata+24 @cdata+80\n", 0) < 0) || (stringFind(sx1, "USER_TEXT_END 12\n", 0) < 0) || (stringFind(sa1, "BTBL @cdata+48 @cdata+80\n", 0) < 0) || (stringFind(sa1, "USER_TEXT_END 12\n", 0) < 0)) {
+							return "XAO1 serializer missing BTBL or USER_TEXT_END lines"
+						} else {
+							rx2, _er2 := xalParseXao1(xalSerializeXao1(rx1))
+							ox2, eo2 := xalParseXao1(sx1)
+							ra2, _era2 := xalParseXao1(xalSerializeXao1(ra1))
+							oa2, eoa2 := xalParseXao1(sa1)
+							if (alTruthy(eo2) || alTruthy(eoa2)) {
+								return alCat("btbl XAO1 round-trip parse failed: ", alOr(eo2, func() any { return eoa2 }))
+							} else {
+								td, tdErr := xalMktempDir("xa_btbl_test")
+								if alTruthy(tdErr) {
+									return tdErr
+								} else {
+									elfX64 := xalPathJoin(td, "bt_x64.elf")
+									elfA64 := xalPathJoin(td, "bt_a64.elf")
+									_s1, l1 := xalLinkXaoObjects([]any{rx2, ox2}, elfX64, 65536, 1)
+									_s2, l2 := xalLinkXaoObjects([]any{ra2, oa2}, elfA64, 65536, 1)
+									if (alTruthy(l1) || alTruthy(l2)) {
+										xalRmTempDir(td)
+										return alCat("btbl link failed: ", alOr(l1, func() any { return l2 }))
+									} else {
+										bx := readFile(elfX64)
+										ba := readFile(elfA64)
+										xalRmTempDir(td)
+										cx := xalStCheckBtblElf(bx, 4184, 4198400, 4194480, 4194508, "x86-64 btbl")
+										if alTruthy(cx) {
+											return cx
+										} else {
+											return xalStCheckBtblElf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 func xalStA64Tests() any {
 	e0 := xalStInitFreezeTopOrder()
 	e1 := func() any { if alTruthy(e0) { return e0 }; return xalStA64Xao6AndParse() }()
 	e2 := func() any { if alTruthy(e1) { return e1 }; return xalStA64LinkAndRelocs() }()
 	e3 := func() any { if alTruthy(e2) { return e2 }; return xalStA64VeneerAndGuards() }()
-	if alTruthy(e3) {
-		return e3
+	e4 := func() any { if alTruthy(e3) { return e3 }; return xalStA64FwdVeneerAndGuards() }()
+	if alTruthy(e4) {
+		return e4
 	} else {
-		return xalStA64FwdVeneerAndGuards()
+		return xalStBtblAndXao7()
 	}
 }
 
@@ -11251,7 +12017,7 @@ func xalRunSelfTestAll() (any, any) {
 	if (xalRcCorpusPath() == nil) {
 		print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
 	}
-	print(alCat(func() any { if (rerr == nil) { return "[PASS] " }; return "[FAIL] " }(), "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO6/relocs/veneers", func() any { if (rerr == nil) { return "" }; return alCat(": ", rerr) }()))
+	print(alCat(func() any { if (rerr == nil) { return "[PASS] " }; return "[FAIL] " }(), "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers", func() any { if (rerr == nil) { return "" }; return alCat(": ", rerr) }()))
 	if alTruthy(rerr) {
 		return nil, rerr
 	} else {

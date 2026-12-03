@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 867 fns, 0 structs | 133 effectful]
+# [Alien pure view (python) | 875 fns, 0 structs | 133 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1614,7 +1614,7 @@ def xa_maybe_trace_fn(fname, params, body, mod):
     else:
         return cons(params, body)
 
-# Compile every top-level function in module order into the module's IR buffer.
+# Compile every top-level function and its immediate lifted lambdas in module order into the module's IR buffer.
 def xa_compile_defuns_loop(names, mod):
     if (names is None):
         return mod
@@ -1626,8 +1626,10 @@ def xa_compile_defuns_loop(names, mod):
         body = nth(3, frec)
         flbl = xa_fn_lbl_of(fid, fname, mod)
         tr = xa_maybe_trace_fn(fname, params, body, mod)
-        mod2 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, mod)
-        return xa_compile_defuns_loop(tail(names), mod2)
+        __th_1 = mod
+        __th_2 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, __th_1)
+        __th_3 = xa_compile_lambdas_loop(__th_2)
+        return xa_compile_defuns_loop(tail(names), __th_3)
 
 # Drain and compile all lifted lambda bodies (including nested lambdas discovered during lambda compilation) until empty.
 def xa_compile_lambdas_loop(mod):
@@ -2497,13 +2499,14 @@ def xa_parse_uint_until(s, i, n, end_ch, acc, got_p):
         else:
             return None
 
-# Extract the owning function id encoded in a lifted-lambda closure label (`xclo_lam_f<fid>_*`), or `nil`.
-def xa_parse_lam_btbl_fid(lbl):
-    p = string_find(lbl, "xclo_lam_f", 0)
-    if (p < 0):
-        return None
+# Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`.
+def xa_parse_lam_btbl_fid(lbl, objpfx):
+    pl = al_len(objpfx)
+    n = al_len(lbl)
+    if ((n >= al_wrap((pl + 12))) and (al_num_eq(pl, 0) or al_truthy(string_eq_at(lbl, 0, objpfx))) and al_truthy(string_eq_at(lbl, pl, "xclo_lam_f"))):
+        return xa_parse_uint_until(lbl, al_wrap((pl + 10)), n, 95, 0, None)
     else:
-        return xa_parse_uint_until(lbl, al_wrap((p + 10)), al_len(lbl), 95, 0, None)
+        return None
 
 # Emit `BTBL` entries mapping lifted-lambda closure labels to their owning function's name symbol.
 def xa_emit_data_lam_btbl_loop(items, mod, acc):
@@ -2513,7 +2516,7 @@ def xa_emit_data_lam_btbl_loop(items, mod, acc):
         it = head(items)
         if (pairp(it) and al_equal(head(it), 0) and pairp(tail(it)) and stringp(nth(1, it))):
             clbl = nth(1, it)
-            fid = xa_parse_lam_btbl_fid(clbl)
+            fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod))
             if (fid is None):
                 return xa_emit_data_lam_btbl_loop(tail(items), mod, acc)
             else:
@@ -3687,6 +3690,55 @@ def xa_xao_fmt_exports(names, mod, acc):
         p2 = xa_cat5(" ", xa_xao_esc(elbl), " ", str(arity), "\n")
         return xa_xao_fmt_exports(tail(names), mod, cons((p1 + p2), acc))
 
+# Extract the byte offset of the synthetic `xbt_end` boundary label from `tdefs` and strip it from exported defs.
+def xa_xao_extract_user_text_end(defs, lbl, acc):
+    if (defs is None):
+        return cons(None, reverse(acc))
+    else:
+        d = head(defs)
+        if al_equal(head(d), lbl):
+            return cons(tail(d), xa_rev_prepend(acc, tail(defs)))
+        else:
+            return xa_xao_extract_user_text_end(tail(defs), lbl, cons(d, acc))
+
+# Format `BTBL <clbl> <elbl>` XAO1 lines for every module function (public and private `def-`).
+def xa_xao_fmt_btbl_funs(names, mod, acc):
+    if (names is None):
+        return acc
+    else:
+        fname = head(names)
+        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
+        fid = head(frec)
+        clbl = xa_clo_lbl_of(fid, fname, mod)
+        elbl = xa_obj_sym("xen_", fid, mod)
+        ln = xa_cat5("BTBL ", xa_xao_esc(clbl), " ", xa_xao_esc(elbl), "\n")
+        return xa_xao_fmt_btbl_funs(tail(names), mod, cons(ln, acc))
+
+# Format `BTBL <clbl> <elbl>` XAO1 lines for lifted-lambda closure labels owned by module functions.
+def xa_xao_fmt_btbl_lams(items, mod, acc):
+    if (items is None):
+        return acc
+    else:
+        it = head(items)
+        if (pairp(it) and al_equal(head(it), 0) and pairp(tail(it)) and stringp(nth(1, it))):
+            clbl = nth(1, it)
+            fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod))
+            if (fid is None):
+                return xa_xao_fmt_btbl_lams(tail(items), mod, acc)
+            else:
+                elbl = xa_obj_sym("xen_", fid, mod)
+                ln = xa_cat5("BTBL ", xa_xao_esc(clbl), " ", xa_xao_esc(elbl), "\n")
+                return xa_xao_fmt_btbl_lams(tail(items), mod, cons(ln, acc))
+        else:
+            return xa_xao_fmt_btbl_lams(tail(items), mod, acc)
+
+# Conditionally format a `USER_TEXT_END <off>` XAO1 directive when a non-user tail boundary is recorded.
+def xa_xao_fmt_user_text_end(ute, acc):
+    if (ute is None):
+        return acc
+    else:
+        return cons(xa_cat3("USER_TEXT_END ", str(ute), "\n"), acc)
+
 # Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
 def xa_xao_pu_mask(pu, idx, acc):
     if (pu is None):
@@ -3828,8 +3880,8 @@ def xa_xao_fmt_glob_flag(mod, key, line, acc):
     else:
         return acc
 
-# Serialize x86-64 compiled text, data, relocations, exports, uniqueness, and capability metadata into an `XAO1` text object.
-def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod):
+# Serialize x86-64 compiled text, data, relocations, exports, backtrace table, uniqueness, and capability metadata into `XAO1`.
+def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod, user_text_end):
     a0 = cons(xa_cat3("XAO1 ", objid, "\n"), None)
     a1 = cons(xa_cat3("INIT ", initsym, "\n"), a0)
     a2 = cons(xa_cat3("TEXT_LEN ", str(head(tres)), "\n"), a1)
@@ -3847,8 +3899,11 @@ def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod):
     a11 = xa_xao_fmt_defs("CDATA_DEF", nth(2, cres), a10)
     a12 = xa_xao_fmt_rels("CDATA_REL64", nth(3, cres), a11)
     a13 = xa_xao_fmt_exports(expnames, mod, a12)
+    a13b = xa_xao_fmt_btbl_funs(xa_cmod_xcmfunord(mod), mod, a13)
+    a13c = xa_xao_fmt_btbl_lams(xa_cmod_xcmdata(mod), mod, a13b)
+    a13d = xa_xao_fmt_user_text_end(user_text_end, a13c)
     pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod), xa_cmod_xcmlocals(mod), None)
-    __th_1 = a13
+    __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
     __th_4 = xa_xao_fmt_cap_exports(pubs, mod, __th_3)
@@ -4351,8 +4406,62 @@ def xa_xao6_glob_flag_p(mod, key):
     hit = (None if (globs is None) else xa_sb_get(key, globs))
     return (al_bool((not (hit is None))) and al_equal(tail(hit), 1))
 
-# Assemble the complete binary `XAO6` object container (header, flags, section bytes, defs, relocs, exports, and uniq/cap maps).
-def xa_xao6_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod, is_a64):
+# Build a lookup map from every `.cdata` label to its local byte offset for compact `XAO7` `btbl` packing.
+def xa_xao7_build_cdata_map(defs, mp):
+    if (defs is None):
+        return mp
+    else:
+        d = head(defs)
+        return xa_xao7_build_cdata_map(tail(defs), map_put(mp, head(d), tail(d)))
+
+# Pack one `BTBL` symbol field as a direct `.cdata` offset when local (rejecting out-of-bounds local defs), else as an external symbol name.
+def xa_xao7_pack_btbl_field(sym_2, cmap, clen, need, acc):
+    off = cmap.get(sym_2)
+    if (not (off is None)):
+        if ((off >= 0) and (al_wrap((off + need)) <= clen)):
+            return cons(bytes_u32(off), acc)
+        else:
+            raise RuntimeError(("Malformed XAO7 BTBL local .cdata offset: " + sym_2))
+    else:
+        return cons(sym_2, cons(bytes_u32(al_len(sym_2)), cons(bytes_u32(4294967295), acc)))
+
+# Pack `BTBL` `(clo, cstr)` records for all module functions (public and private `def-`) into `XAO7` binary chunks.
+def xa_xao7_pack_btbl_funs(names, mod, cmap, clen, acc):
+    if (names is None):
+        return acc
+    else:
+        fname = head(names)
+        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
+        fid = head(frec)
+        clbl = xa_clo_lbl_of(fid, fname, mod)
+        elbl = xa_obj_sym("xen_", fid, mod)
+        __th_1 = acc
+        __th_2 = xa_xao7_pack_btbl_field(clbl, cmap, clen, 16, __th_1)
+        __th_3 = xa_xao7_pack_btbl_field(elbl, cmap, clen, 1, __th_2)
+        return xa_xao7_pack_btbl_funs(tail(names), mod, cmap, clen, __th_3)
+
+# Pack `BTBL` `(clo, cstr)` records for lifted-lambda closure labels owned by module functions into `XAO7` binary chunks.
+def xa_xao7_pack_btbl_lams(items, mod, cmap, clen, acc):
+    if (items is None):
+        return acc
+    else:
+        it = head(items)
+        if (pairp(it) and al_equal(head(it), 0) and pairp(tail(it)) and stringp(nth(1, it))):
+            clbl = nth(1, it)
+            fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod))
+            if (fid is None):
+                return xa_xao7_pack_btbl_lams(tail(items), mod, cmap, clen, acc)
+            else:
+                elbl = xa_obj_sym("xen_", fid, mod)
+                __th_1 = acc
+                __th_2 = xa_xao7_pack_btbl_field(clbl, cmap, clen, 16, __th_1)
+                __th_3 = xa_xao7_pack_btbl_field(elbl, cmap, clen, 1, __th_2)
+                return xa_xao7_pack_btbl_lams(tail(items), mod, cmap, clen, __th_3)
+        else:
+            return xa_xao7_pack_btbl_lams(tail(items), mod, cmap, clen, acc)
+
+# Assemble the complete binary `XAO7` object container (header, flags, section bytes, defs, relocs, exports, btbl, and uniq/cap maps).
+def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod, is_a64, user_text_end):
     tb = nth(1, tres)
     tdefs = nth(2, tres)
     trels0 = nth(3, tres)
@@ -4379,6 +4488,11 @@ def xa_xao6_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
     srev2 = nth(2, ir2)
     rs_bin = ("" if (srev2 is None) else xa_xao6_pack_syms_loop(reverse(srev2), None))
     ex_bin = ("" if (expnames is None) else xa_xao6_pack_exports_loop(expnames, mod, lm4, xclo_map, None))
+    cmap = xa_xao7_build_cdata_map(cdefs, {})
+    bt_acc0 = xa_xao7_pack_btbl_funs(xa_cmod_xcmfunord(mod), mod, cmap, al_len(cb), None)
+    bt_acc1 = xa_xao7_pack_btbl_lams(xa_cmod_xcmdata(mod), mod, cmap, al_len(cb), bt_acc0)
+    bt_bin = ("" if (bt_acc1 is None) else bytes_concat(reverse(bt_acc1)))
+    ute_u32 = (4294967295 if (user_text_end is None) else user_text_end)
     td_bin = head(td_pr)
     gd_bin = head(gd_pr)
     md_bin = head(md_pr)
@@ -4393,11 +4507,11 @@ def xa_xao6_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
     pure_ind = xa_xao6_glob_flag_p(mod, " ?xi ")
     init_s = (initsym if al_truthy(initsym) else "")
     flags = ((1 if al_truthy(rt) else 0) | ((2 if al_truthy(initsym) else 0) | ((4 if al_truthy(eff_esc) else 0) | ((8 if al_truthy(pure_ind) else 0) | (16 if al_truthy(is_a64) else 0)))))
-    return bytes_concat(["XAO6", bytes_u32(flags), bytes_u32(al_len(objid)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td_bin)), bytes_u32(al_len(gd_bin)), bytes_u32(al_len(md_bin)), bytes_u32(al_len(cd_bin)), bytes_u32(al_len(tr_bin)), bytes_u32(al_len(cr_bin)), bytes_u32(al_len(rs_bin)), bytes_u32(al_len(ex_bin)), bytes_u32(al_len(xc_bin)), bytes_u32(al_len(ue_bin)), bytes_u32(al_len(uc_bin)), bytes_u32(al_len(ce_bin)), bytes_u32(al_len(cc_bin)), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin])
+    return bytes_concat(["XAO7", bytes_u32(flags), bytes_u32(al_len(objid)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td_bin)), bytes_u32(al_len(gd_bin)), bytes_u32(al_len(md_bin)), bytes_u32(al_len(cd_bin)), bytes_u32(al_len(tr_bin)), bytes_u32(al_len(cr_bin)), bytes_u32(al_len(rs_bin)), bytes_u32(al_len(ex_bin)), bytes_u32(al_len(xc_bin)), bytes_u32(al_len(ue_bin)), bytes_u32(al_len(uc_bin)), bytes_u32(al_len(ce_bin)), bytes_u32(al_len(cc_bin)), bytes_u32(al_len(bt_bin)), bytes_u32(ute_u32), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin, bt_bin])
 
-# Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary.
+# Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 # !caps: (!jit !io !try)
-def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p):
+def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
@@ -4418,37 +4532,42 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p
     mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
     mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(mod1b), mod1b)
     mod3 = xa_compile_lambdas_loop(mod2)
-    mod4 = xa_xao_opt_hooks(mod3, forcehooks)
+    bt_end_lbl = (objid + "xbt_end")
+    mod3b = xa_emit(mod3, label(bt_end_lbl))
+    mod4 = xa_xao_opt_hooks(mod3b, forcehooks)
     initlbl = ("xa_init_" + objid)
     mod5 = xa_compile_init_program_as(initlbl, mod4)
     optcode = xa_peephole_for_mod(reverse(xa_cmod_xcmcode(mod5)), mod5)
-    tres = (xa_xao_enc_text_bin(optcode) if al_truthy(xao6_p) else xa_xao_enc_text(optcode))
+    tres0 = (xa_xao_enc_text_bin(optcode) if al_truthy(xao7_p) else xa_xao_enc_text(optcode))
+    ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None)
+    user_text_end = head(ute_pr)
+    tres = [nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)]
     g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None)
     g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2)
     g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3)
-    gres = (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(g4)))
+    gres = (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(g4)))
     m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None)
-    mres = (xa_xao_enc_data_bin(reverse(m1)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(m1)))
+    mres = (xa_xao_enc_data_bin(reverse(m1)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(m1)))
     c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None)
     c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1)
     c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2)
     c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3)
     c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4)
-    cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(c5)))
+    cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(c5)))
     expnames = xa_export_names_for(mod5)
-    if al_truthy(xao6_p):
-        return xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None)
+    if al_truthy(xao7_p):
+        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     else:
-        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
 
 # Compile one x86-64 module into text-format `XAO1` object representation.
 # !caps: (!jit !io !try)
 def xa_compile_xao_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 
-# Compile one x86-64 module into compact binary `XAO6` object representation.
+# Compile one x86-64 module into compact binary `XAO7` object representation.
 # !caps: (!jit !io !try)
-def xa_compile_xao6_core(forms0, objid, extalist, forcehooks, ifitems):
+def xa_compile_xao7_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
 
 # Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO1` text object.
@@ -4459,27 +4578,27 @@ def xa_compile_rt_xao():
     gres = [0, "", None, None]
     mres = [0, "", None, None]
     cres = xa_xao_enc_data(rtdata)
-    return xa_xao_format("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new())
+    return xa_xao_format("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
 
-# Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO6` binary object.
-def xa_compile_rt_xao6():
+# Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO7` binary object.
+def xa_compile_rt_xao7():
     rtcode = reverse(xa_rt_emit_all_code_onto(None))
     rtdata = reverse(xa_rt_emit_all_data_onto(None))
     tres = xa_xao_enc_text_bin(rtcode)
     gres = [0, "", None, None]
     mres = [0, "", None, None]
     cres = xa_xao_enc_data_bin(rtdata)
-    return xa_xao6_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), None)
+    return xa_xao7_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), None, 0)
 
 # Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
 # !caps: (!jit !io !try)
 def xa_compile_stdlib_xao():
     return xa_compile_xao_core(xa_std_embedded_forms(), "std_", None, True, None)
 
-# Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled.
+# Compile the embedded standard library into a linkable `std_` `XAO7` binary object with stdlib hooks enabled.
 # !caps: (!jit !io !try)
-def xa_compile_stdlib_xao6():
-    return xa_compile_xao6_core(xa_std_embedded_forms(), "std_", None, True, None)
+def xa_compile_stdlib_xao7():
+    return xa_compile_xao7_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
 def xa_xao_chk_extalist(xs):
@@ -4549,11 +4668,11 @@ def xa_compile_xao(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao_core(forms, objid, head(u), None, tail(u))
 
-# Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
+# Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO7` binary object.
 # !caps: (!jit !io !try)
-def xa_compile_xao6(forms, objid, extforms):
+def xa_compile_xao7(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
-    return xa_compile_xao6_core(forms, objid, head(u), None, tail(u))
+    return xa_compile_xao7_core(forms, objid, head(u), None, tail(u))
 
 # Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
 def xa_xao_fmt_rels_a64(rels, acc):
@@ -4565,7 +4684,7 @@ def xa_xao_fmt_rels_a64(rels, acc):
         return xa_xao_fmt_rels_a64(tail(rels), cons(ln, acc))
 
 # Serialize an AArch64 compiled object (with `ARCH aarch64` header) into `XAO1` text format.
-def xa_xao_format_a64(objid, initsym, tres, gres, mres, cres, expnames, mod):
+def xa_xao_format_a64(objid, initsym, tres, gres, mres, cres, expnames, mod, user_text_end):
     a0 = cons(xa_cat3("XAO1 ", objid, "\n"), None)
     a0a = cons("ARCH aarch64\n", a0)
     a1 = cons(xa_cat3("INIT ", initsym, "\n"), a0a)
@@ -4584,8 +4703,11 @@ def xa_xao_format_a64(objid, initsym, tres, gres, mres, cres, expnames, mod):
     a11 = xa_xao_fmt_defs("CDATA_DEF", nth(2, cres), a10)
     a12 = xa_xao_fmt_rels("CDATA_REL64", nth(3, cres), a11)
     a13 = xa_xao_fmt_exports(expnames, mod, a12)
+    a13b = xa_xao_fmt_btbl_funs(xa_cmod_xcmfunord(mod), mod, a13)
+    a13c = xa_xao_fmt_btbl_lams(xa_cmod_xcmdata(mod), mod, a13b)
+    a13d = xa_xao_fmt_user_text_end(user_text_end, a13c)
     pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod), xa_cmod_xcmlocals(mod), None)
-    __th_1 = a13
+    __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
     __th_4 = xa_xao_fmt_cap_exports(pubs, mod, __th_3)
@@ -4665,9 +4787,9 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
     else:
         return [[sym("lbl"), "xfn___xa_parse_lisp"], [sym("b"), "xfn:xa-std-parse-lisp"], [sym("lbl"), "xfn___xa_format_sexp"], [sym("b"), "xfn:xa-std-format-sexp"], [sym("lbl"), "xfn___xa_format_program"], [sym("b"), "xfn:xa-std-format-program"], [sym("lbl"), "xfn___xa_sort_keys"], [sym("b"), "xfn:xa-std-sort-keys"], [sym("lbl"), "xfn___xa_f64_parse"], [sym("b"), "xfn:xa-std-f64-parse"]]
 
-# Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`.
+# Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 # !caps: (!jit !io !try)
-def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p):
+def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
@@ -4702,50 +4824,59 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     data_map = xa_be_a64_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
     lfuncs = xa_air_mod_funcs(lmod)
-    u_res = xa_be_a64_compile_mod_loop_opts(lfuncs, fn_lbl_map, data_map, cmod0b, None, None, None)
+    f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
+    u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, None, None)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
     u_irs = nth(0, u_pl)
-    cmod0c = xa_be_a64_cmod_reset_code(nth(1, u_pl))
+    cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl))
+    t_res = (xa_air_ok([None, cmod0c1]) if (tail(f_sp) is None) else xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, None))
+    t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
+    t_irs = nth(0, t_pl)
+    cmod0c = xa_be_a64_cmod_reset_code(nth(1, t_pl))
     hook_ir = xa_xao_opt_hooks_a64(local_set, forcehooks)
     initlbl = ("xa_init_" + objid)
     ipr = xa_be_a64_init_program_ir_as(initlbl, True, cmod0c, top_fn, fn_lbl_map)
     mod5 = head(ipr)
     init_ir = tail(ipr)
-    code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_be_a64_flatten_irs(u_irs, None))))
-    tres = (xa_be_a64_enc_text_xao_bin(code_forms) if al_truthy(xao6_p) else xa_be_a64_enc_text_xao(code_forms))
+    bt_end_lbl = (objid + "xbt_end")
+    code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_be_a64_flatten_irs(t_irs, cons([sym("lbl"), bt_end_lbl], xa_be_a64_flatten_irs(u_irs, None))))))
+    tres0 = (xa_be_a64_enc_text_xao_bin(code_forms) if al_truthy(xao7_p) else xa_be_a64_enc_text_xao(code_forms))
+    ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None)
+    user_text_end = head(ute_pr)
+    tres = [nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)]
     g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None)
     g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2)
     g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3)
     ga = xa_be_a64_x86data_to_a64_loop(reverse(g4), None)
-    gres = (xa_be_a64_enc_data_xao_bin(ga) if al_truthy(xao6_p) else xa_be_a64_enc_data_xao(ga))
+    gres = (xa_be_a64_enc_data_xao_bin(ga) if al_truthy(xao7_p) else xa_be_a64_enc_data_xao(ga))
     m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None)
     ma = xa_be_a64_x86data_to_a64_loop(reverse(m1), None)
-    mres = (xa_be_a64_enc_data_xao_bin(ma) if al_truthy(xao6_p) else xa_be_a64_enc_data_xao(ma))
+    mres = (xa_be_a64_enc_data_xao_bin(ma) if al_truthy(xao7_p) else xa_be_a64_enc_data_xao(ma))
     c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None)
     c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1)
     c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2)
     c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3)
     c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4)
     ca = xa_be_a64_x86data_to_a64_loop(reverse(c5), None)
-    cres = (xa_be_a64_enc_data_xao_bin(ca) if al_truthy(xao6_p) else xa_be_a64_enc_data_xao(ca))
+    cres = (xa_be_a64_enc_data_xao_bin(ca) if al_truthy(xao7_p) else xa_be_a64_enc_data_xao(ca))
     expnames = xa_export_names_for(mod5)
-    if al_truthy(xao6_p):
-        return xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, True)
+    if al_truthy(xao7_p):
+        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, True, user_text_end)
     else:
-        return xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        return xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
 
 # Compile one AArch64 module into `XAO1` text format.
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 
-# Compile one AArch64 module into `XAO6` binary format.
+# Compile one AArch64 module into `XAO7` binary format.
 # !caps: (!jit !io !try)
-def xa_compile_xao6_a64_core(forms0, objid, extalist, forcehooks, ifitems):
+def xa_compile_xao7_a64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
 
-# Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO6`.
-def xa_compile_rt_xao_a64_fmt(xao6_p):
+# Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+def xa_compile_rt_xao_a64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64")
     rt_mod = head(rt_pr)
     rt_fn_lbl_map = tail(rt_pr)
@@ -4761,21 +4892,21 @@ def xa_compile_rt_xao_a64_fmt(xao6_p):
     def_lbls = (lambda __th_1: (lambda __th_2: xa_be_a64_collect_lbls_into(rt_data0, __th_2))(xa_be_a64_collect_lbls_into(rt_code, __th_1)))(xa_sb_put("xa_bss_base", True, {}))
     jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None)
     rt_data = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), extra_c)
-    tres = (xa_be_a64_enc_text_xao_bin(rt_code) if al_truthy(xao6_p) else xa_be_a64_enc_text_xao(rt_code))
+    tres = (xa_be_a64_enc_text_xao_bin(rt_code) if al_truthy(xao7_p) else xa_be_a64_enc_text_xao(rt_code))
     gres = [0, "", None, None]
     mres = [0, "", None, None]
-    cres = (xa_be_a64_enc_data_xao_bin(rt_data) if al_truthy(xao6_p) else xa_be_a64_enc_data_xao(rt_data))
-    if al_truthy(xao6_p):
-        return xa_xao6_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), True)
+    cres = (xa_be_a64_enc_data_xao_bin(rt_data) if al_truthy(xao7_p) else xa_be_a64_enc_data_xao(rt_data))
+    if al_truthy(xao7_p):
+        return xa_xao7_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), True, 0)
     else:
-        return xa_xao_format_a64("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new())
+        return xa_xao_format_a64("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
 
 # Compile the AArch64 runtime into `XAO1` text format.
 def xa_compile_rt_xao_a64():
     return xa_compile_rt_xao_a64_fmt(None)
 
-# Compile the AArch64 runtime into `XAO6` binary format.
-def xa_compile_rt_xao6_a64():
+# Compile the AArch64 runtime into `XAO7` binary format.
+def xa_compile_rt_xao7_a64():
     return xa_compile_rt_xao_a64_fmt(True)
 
 # Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
@@ -4783,10 +4914,10 @@ def xa_compile_rt_xao6_a64():
 def xa_compile_stdlib_xao_a64():
     return xa_compile_xao_a64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
-# Compile the embedded standard library for AArch64 into a `std_` `XAO6` object.
+# Compile the embedded standard library for AArch64 into a `std_` `XAO7` object.
 # !caps: (!jit !io !try)
-def xa_compile_stdlib_xao6_a64():
-    return xa_compile_xao6_a64_core(xa_std_embedded_forms(), "std_", None, True, None)
+def xa_compile_stdlib_xao7_a64():
+    return xa_compile_xao7_a64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
 # !caps: (!jit !io !try)
@@ -4794,11 +4925,11 @@ def xa_compile_xao_a64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao_a64_core(forms, objid, head(u), None, tail(u))
 
-# Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
+# Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO7` object.
 # !caps: (!jit !io !try)
-def xa_compile_xao6_a64(forms, objid, extforms):
+def xa_compile_xao7_a64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
-    return xa_compile_xao6_a64_core(forms, objid, head(u), None, tail(u))
+    return xa_compile_xao7_a64_core(forms, objid, head(u), None, tail(u))
 
 # Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 # when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
@@ -4902,9 +5033,9 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
         return xa_air_xao_x64_par_merge(res_vec, 0, nworkers, cmodp, new_id, None, xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp))
 
 # Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
-# x86-64 codegen for the portable runtime) into `XAO1` text or `XAO6` binary, with externs and interface items.
+# x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 # !caps: (!jit !io !try)
-def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p):
+def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
     _pchk = xa_check_pure_syntax(mforms)
     mod0a = xa_cmod_new()
@@ -4935,48 +5066,58 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, mod1ty)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
-    u_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(lmod), mod_data, fn_lbl_map, data_map, cmod0b)
+    lfuncs = xa_air_mod_funcs(lmod)
+    f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
+    u_res = xa_air_xao_x64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
     u_irs = nth(0, u_pl)
-    cmod0c = xa_cmod_upd(nth(1, u_pl), _code, None)
+    cmod0c1 = xa_cmod_upd(nth(1, u_pl), _code, None)
+    t_res = (xa_air_ok([None, cmod0c1]) if (tail(f_sp) is None) else xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1))
+    t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
+    t_irs = nth(0, t_pl)
+    cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None)
     hook_ir = xa_xao_opt_hooks_air_x64(local_set, forcehooks)
     initlbl = ("xa_init_" + objid)
     ipr = xa_air_xao_x64_init_ir_as(initlbl, True, cmod0c, top_fn, fn_lbl_map)
     mod5 = head(ipr)
     init_ir = tail(ipr)
-    code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_air_xao_x64_flatten_irs(u_irs, mod5, None))))
-    tres = (xa_xao_enc_text_bin(code_forms) if al_truthy(xao6_p) else xa_xao_enc_text(code_forms))
+    bt_end_lbl = (objid + "xbt_end")
+    code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_air_xao_x64_flatten_irs(t_irs, mod5, xa_asm(xa_air_xao_x64_flatten_irs(u_irs, mod5, None), label(bt_end_lbl))))))
+    tres0 = (xa_xao_enc_text_bin(code_forms) if al_truthy(xao7_p) else xa_xao_enc_text(code_forms))
+    ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None)
+    user_text_end = head(ute_pr)
+    tres = [nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)]
     g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None)
     g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2)
     g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3)
-    gres = (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(g4)))
+    gres = (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(g4)))
     m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None)
-    mres = (xa_xao_enc_data_bin(reverse(m1)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(m1)))
+    mres = (xa_xao_enc_data_bin(reverse(m1)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(m1)))
     c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None)
     c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1)
     c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2)
     c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3)
     c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4)
-    cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(c5)))
+    cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(c5)))
     expnames = xa_export_names_for(mod5)
-    if al_truthy(xao6_p):
-        return xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None)
+    if al_truthy(xao7_p):
+        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     else:
-        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
 
 # Compile one x86-64 AIR module into text-format `XAO1`.
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 
-# Compile one x86-64 AIR module into binary `XAO6`.
+# Compile one x86-64 AIR module into binary `XAO7`.
 # !caps: (!jit !io !try)
-def xa_compile_xao6_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
+def xa_compile_xao7_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
 
 # Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
-# a linkable x86-64 `_runtime` `XAO1`/`XAO6` object (plus an `xa_init__rt_` routine if it interns literals).
-def xa_compile_rt_xao_air_x64_fmt(xao6_p):
+# a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+def xa_compile_rt_xao_air_x64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64")
     rt_mod = head(rt_pr)
     rt_fn_lbl_map = tail(rt_pr)
@@ -5005,21 +5146,21 @@ def xa_compile_rt_xao_air_x64_fmt(xao6_p):
     def_lbls = xa_air_m4b_collect_data_lbls(rt_code, xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", True, None)))
     jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None)
     rt_data = xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, jit_syms), extra_c)
-    tres = (xa_xao_enc_text_bin(rt_code) if al_truthy(xao6_p) else xa_xao_enc_text(rt_code))
-    gres = ([0, "", None, None] if (g4 is None) else (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao6_p) else xa_xao_enc_data(reverse(g4))))
+    tres = (xa_xao_enc_text_bin(rt_code) if al_truthy(xao7_p) else xa_xao_enc_text(rt_code))
+    gres = ([0, "", None, None] if (g4 is None) else (xa_xao_enc_data_bin(reverse(g4)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(g4))))
     mres = [0, "", None, None]
-    cres = (xa_xao_enc_data_bin(rt_data) if al_truthy(xao6_p) else xa_xao_enc_data(rt_data))
-    if al_truthy(xao6_p):
-        return xa_xao6_format("_runtime", ("xa_init__rt_" if al_truthy(need_init) else None), True, tres, gres, mres, cres, None, xa_cmod_new(), None)
+    cres = (xa_xao_enc_data_bin(rt_data) if al_truthy(xao7_p) else xa_xao_enc_data(rt_data))
+    if al_truthy(xao7_p):
+        return xa_xao7_format("_runtime", ("xa_init__rt_" if al_truthy(need_init) else None), True, tres, gres, mres, cres, None, xa_cmod_new(), None, 0)
     else:
-        return xa_xao_format("_runtime", ("xa_init__rt_" if al_truthy(need_init) else "NONE"), tres, gres, mres, cres, None, xa_cmod_new())
+        return xa_xao_format("_runtime", ("xa_init__rt_" if al_truthy(need_init) else "NONE"), tres, gres, mres, cres, None, xa_cmod_new(), 0)
 
 # Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
 def xa_compile_rt_xao_air_x64():
     return xa_compile_rt_xao_air_x64_fmt(None)
 
-# Compile the x86-64 portable runtime into a `_runtime` `XAO6` binary object.
-def xa_compile_rt_xao6_air_x64():
+# Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
+def xa_compile_rt_xao7_air_x64():
     return xa_compile_rt_xao_air_x64_fmt(True)
 
 # Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled.
@@ -5027,10 +5168,10 @@ def xa_compile_rt_xao6_air_x64():
 def xa_compile_stdlib_xao_air_x64():
     return xa_compile_xao_air_x64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
-# Compile the embedded standard library into an x86-64 AIR `std_` `XAO6` object with stdlib hooks enabled.
+# Compile the embedded standard library into an x86-64 AIR `std_` `XAO7` object with stdlib hooks enabled.
 # !caps: (!jit !io !try)
-def xa_compile_stdlib_xao6_air_x64():
-    return xa_compile_xao6_air_x64_core(xa_std_embedded_forms(), "std_", None, True, None)
+def xa_compile_stdlib_xao7_air_x64():
+    return xa_compile_xao7_air_x64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`.
 # !caps: (!jit !io !try)
@@ -5038,11 +5179,11 @@ def xa_compile_xao_air_x64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao_air_x64_core(forms, objid, head(u), None, tail(u))
 
-# Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO6`.
+# Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO7`.
 # !caps: (!jit !io !try)
-def xa_compile_xao6_air_x64(forms, objid, extforms):
+def xa_compile_xao7_air_x64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
-    return xa_compile_xao6_air_x64_core(forms, objid, head(u), None, tail(u))
+    return xa_compile_xao7_air_x64_core(forms, objid, head(u), None, tail(u))
 
 # Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
 def xa_xif_head_in_p(f, names):
@@ -9521,7 +9662,7 @@ def xa_air_opt_verify_hmod(sb, hmod):
 
 # Lower reconstructed forms into AIR-H and run verified H->L optimization for AIR text emission.
 def xa_air_lower_and_opt(cmod, rforms, top_fn):
-    lr = xa_air_lower_mod_forms_opts("module", rforms, top_fn, True)
+    lr = xa_air_lower_mod_forms_opts("module", rforms, top_fn, xa_air_l_cmod_pure_clo_p(cmod, True))
     if al_truthy(xa_air_err_p(lr)):
         raise RuntimeError(tail(lr))
     else:
@@ -10101,8 +10242,9 @@ def xa_air_par_lower_chunk(task):
     chunk_defs = nth(1, task)
     fn_sigs = nth(2, task)
     top_fn = nth(3, task)
+    pure_clo_p = nth(4, task)
     st0 = xa_air_l_mk_st(fn_sigs, {}, None, base_did)
-    st0a = xa_air_l_st_set_opts(st0, True, None, None, top_fn)
+    st0a = xa_air_l_st_set_opts(st0, pure_clo_p, None, None, top_fn)
     return xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
 
 # Merge parallel lowering worker results into flat `(funcs . data)` lists, propagating any worker error.
@@ -10142,11 +10284,12 @@ def xa_air_par_lower_cmod_opts(cmod0, top_fn, fix_eff_p):
     else:
         fn_sigs = nth(0, tail(sr))
         defs = nth(1, tail(sr))
+        pure_clo_p = xa_air_l_cmod_pure_clo_p(cmod0, True)
         n_defs = xa_list_len(defs)
         nworkers = 8
         qd = al_div(n_defs, nworkers)
         rd = (n_defs % nworkers)
-        tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, None, None, None, None)
+        tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, pure_clo_p, None, None, None)
         res_vec = pmap_vec(xa_air_par_lower_chunk, tasks)
         mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None)
         return cons((xa_air_l_fix_effects(head(mpr)) if al_truthy(fix_eff_p) else head(mpr)), tail(mpr))
@@ -10201,7 +10344,7 @@ def xa_air_par_fused_chunk(task):
     top_fn = nth(7, task)
     prof = nth(8, task)
     st0 = xa_air_l_mk_st(fn_sigs, {}, None, base_did)
-    st0a = xa_air_l_st_set_opts(st0, True, None, None, top_fn)
+    st0a = xa_air_l_st_set_opts(st0, xa_air_l_cmod_pure_clo_p(cmodp, True), None, None, top_fn)
     lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
     if al_truthy(xa_air_err_p(lr)):
         raise RuntimeError(tail(lr))

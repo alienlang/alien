@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 583 fns, 0 structs | 161 effectful]
+# [Alien pure view (python) | 610 fns, 0 structs | 163 effectful]
 # effects: sys-exec=31, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -83,6 +83,8 @@ type XalUniqAnyMap = dict[str, Any]
 type XalOwnerMaskMap = dict[str, tuple[int, int]]
 
 type XalUniqOwnerMaskMap = dict[str, tuple[int, int]]
+
+type XalStrPair = tuple[str, str]
 
 type XalStrIntPair = tuple[str, int]
 
@@ -1248,8 +1250,19 @@ def xal_pack_syms_loop(syms: XalStrList, acc: XalStrList) -> str:
         s = head(syms)
         return xal_pack_syms_loop(tail(syms), cons(s, cons(bytes_u32(al_len(s)), acc)))
 
-# Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
-def xal_pack_exports_loop(exps: XalVecList, loc_map: XalIntMap, xclo_map: XalIntMap, acc: XalStrList) -> str:
+# Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
+def xal_parse_cdata_ref(sym_2: str, clen: int, need: int):
+    if ((al_len(sym_2) >= 7) and al_truthy(string_eq_at(sym_2, 0, "@cdata+"))):
+        off, ok = xal_parse_int_slice(sym_2, 7, al_len(sym_2))
+        if (al_truthy(ok) and (off >= 0) and (al_wrap((off + need)) <= clen)):
+            return off
+        else:
+            raise RuntimeError(("Malformed @cdata offset: " + sym_2))
+    else:
+        return None
+
+# Pack EXPORT entries, replacing local xclo/cstr symbols (and @cdata+<off> refs) with validated direct .cdata offsets.
+def xal_pack_exports_loop(exps: XalVecList, loc_map: XalIntMap, xclo_map: XalIntMap, clen: int, acc: XalStrList) -> str:
     if (exps is None):
         return bytes_concat(reverse(acc))
     else:
@@ -1259,14 +1272,21 @@ def xal_pack_exports_loop(exps: XalVecList, loc_map: XalIntMap, xclo_map: XalInt
         cstr = al_at(e, 2)
         ar = al_at(e, 3)
         a0 = cons(fn, cons(bytes_u32(al_len(fn)), acc))
-        xoff = xclo_map.get(clo)
-        a1 = (cons(bytes_u32(xoff), a0) if al_truthy(xoff) else cons(clo, cons(bytes_u32(al_len(clo)), cons(bytes_u32(4294967295), a0))))
-        lv = loc_map.get(cstr)
-        if (al_truthy(lv) and al_num_eq(((lv >> 29) & 3), 3)):
+        xoff0 = xal_parse_cdata_ref(clo, clen, 16)
+        xoff = (xclo_map.get(clo) if (xoff0 is None) else xoff0)
+        a1 = (cons(clo, cons(bytes_u32(al_len(clo)), cons(bytes_u32(4294967295), a0))) if (xoff is None) else (cons(bytes_u32(xoff), a0) if ((xoff >= 0) and (al_wrap((xoff + 16)) <= clen)) else raise_err(("Malformed EXPORT local closure offset: " + clo))))
+        coff0 = xal_parse_cdata_ref(cstr, clen, 8)
+        lv = (loc_map.get(cstr) if (coff0 is None) else None)
+        if (not (coff0 is None)):
+            return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, clen, cons(bytes_u32(ar), cons(bytes_u32(coff0), a1)))
+        elif (al_truthy(lv) and al_num_eq(((lv >> 29) & 3), 3)):
             coff = (lv & 536870911)
-            return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, cons(bytes_u32(ar), cons(bytes_u32(coff), a1)))
+            if ((coff >= 0) and (al_wrap((coff + 8)) <= clen)):
+                return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, clen, cons(bytes_u32(ar), cons(bytes_u32(coff), a1)))
+            else:
+                raise RuntimeError(("Malformed EXPORT local cstring offset: " + cstr))
         else:
-            return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, cons(bytes_u32(ar), cons(cstr, cons(bytes_u32(al_len(cstr)), cons(bytes_u32(4294967295), a1)))))
+            return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, clen, cons(bytes_u32(ar), cons(cstr, cons(bytes_u32(al_len(cstr)), cons(bytes_u32(4294967295), a1)))))
 
 # Check whether a .text definition list defines '_start', identifying the runtime object.
 def xal_has_start_def(defs: list[XalStrIntPair]) -> bool:
@@ -1312,23 +1332,69 @@ def xal_unpack_u64_map(bin: str) -> XalIntMap:
     else:
         return xal_unpack_u64_map_loop(bin, 0, al_len(bin), {})
 
-# Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
-def xal_build_obj_arch(obj_id: str, init_sym, is_rt: bool, text_b: str, text_defs: list[XalStrIntPair], text_rel32: list[XalIntStrPair], gdata_b: str, gdata_defs: list[XalStrIntPair], mdata_b: str, mdata_defs: list[XalStrIntPair], cdata_b: str, cdata_defs: list[XalStrIntPair], cdata_rel64: list[XalIntStrPair], exports: XalVecList, is_a64: bool) -> list[Any]:
+# Build a lookup map from every .cdata label to its local byte offset for compact XAO7 BTBL packing.
+def xal_build_cdata_off_map(defs: list[XalStrIntPair], mp: XalIntMap) -> XalIntMap:
+    if (defs is None):
+        return mp
+    else:
+        d = head(defs)
+        return xal_build_cdata_off_map(tail(defs), map_put(mp, head(d), tail(d)))
+
+# Pack one BTBL closure or cstring field as a direct .cdata u32 offset (rejecting out-of-bounds local defs) or external symbol name.
+def xal_pack_btbl_field(sym_2: str, cmap: XalIntMap, clen: int, need: int, acc: XalStrList) -> XalStrList:
+    if ((al_len(sym_2) >= 7) and al_truthy(string_eq_at(sym_2, 0, "@cdata+"))):
+        off, ok = xal_parse_int_slice(sym_2, 7, al_len(sym_2))
+        if (al_truthy(ok) and (off >= 0) and (al_wrap((off + need)) <= clen)):
+            return cons(bytes_u32(off), acc)
+        else:
+            raise RuntimeError(("Malformed BTBL @cdata offset: " + sym_2))
+    else:
+        off = cmap.get(sym_2)
+        if (not (off is None)):
+            if ((off >= 0) and (al_wrap((off + need)) <= clen)):
+                return cons(bytes_u32(off), acc)
+            else:
+                raise RuntimeError(("Malformed BTBL local .cdata offset: " + sym_2))
+        else:
+            return cons(sym_2, cons(bytes_u32(al_len(sym_2)), cons(bytes_u32(4294967295), acc)))
+
+# Pack BTBL (clo . cstr) pairs into compact XAO7 binary records.
+def xal_pack_btbl_loop(btbl: list[XalStrPair], cmap: XalIntMap, clen: int, acc: XalStrList) -> str:
+    if (btbl is None):
+        if (acc is None):
+            return ""
+        else:
+            return bytes_concat(reverse(acc))
+    else:
+        e = head(btbl)
+        __th_1 = acc
+        __th_2 = xal_pack_btbl_field(head(e), cmap, clen, 16, __th_1)
+        __th_3 = xal_pack_btbl_field(tail(e), cmap, clen, 1, __th_2)
+        return xal_pack_btbl_loop(tail(btbl), cmap, clen, __th_3)
+
+# Assemble the 25-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs, exports, and BTBL.
+def xal_build_obj_full(obj_id: str, init_sym, is_rt: bool, text_b: str, text_defs: list[XalStrIntPair], text_rel32: list[XalIntStrPair], gdata_b: str, gdata_defs: list[XalStrIntPair], mdata_b: str, mdata_defs: list[XalStrIntPair], cdata_b: str, cdata_defs: list[XalStrIntPair], cdata_rel64: list[XalIntStrPair], exports: XalVecList, is_a64: bool, btbl: list[XalStrPair], user_text_end) -> list[Any]:
     rt = (is_rt if al_truthy(is_rt) else (True if al_equal(obj_id, "_runtime") else (True if al_equal(obj_id, "rt") else (True if al_equal(obj_id, "runtime") else xal_has_start_def(text_defs)))))
     has_pfx = (xal_obj_has_local_pfx(obj_id) if (not al_truthy(rt)) else None)
+    clen = al_len(cdata_b)
+    cmap = ({} if (btbl is None) else xal_build_cdata_off_map(cdata_defs, {}))
     td_bin, lm1 = xal_split_defs(text_defs, obj_id, has_pfx, 0, al_len(text_b), {}, xal_body_name_closures(cdata_defs, {}))
     gd_bin, lm2 = xal_split_defs(gdata_defs, obj_id, has_pfx, 1, al_len(gdata_b), lm1, None)
     md_bin, lm3 = xal_split_defs(mdata_defs, obj_id, has_pfx, 2, al_len(mdata_b), lm2, None)
-    cd_bin, xc_bin, lm4, xclo_map = xal_split_cdata_defs(cdata_defs, [obj_id, has_pfx, al_len(cdata_b)], lm3)
+    cd_bin, xc_bin, lm4, xclo_map = xal_split_cdata_defs(cdata_defs, [obj_id, has_pfx, clen], lm3)
     tr_idx, smap1, srev1, cnt1 = xal_intern_rels(text_rel32, lm4, {}, None, 0)
     cr_idx, _smap2, srev2, _cnt2 = xal_intern_rels(cdata_rel64, lm4, smap1, srev1, cnt1)
-    return [obj_id, init_sym, rt, text_b, gdata_b, mdata_b, cdata_b, td_bin, gd_bin, md_bin, cd_bin, (xal_pack_rel_pairs_a64(tr_idx) if al_truthy(is_a64) else xal_pack_rel_pairs(tr_idx)), xal_pack_rel_pairs(cr_idx), ("" if (srev2 is None) else xal_pack_syms_loop(reverse(srev2), None)), ("" if (exports is None) else xal_pack_exports_loop(exports, lm4, xclo_map, None)), xc_bin, "", "", "", "", None, None, (True if al_truthy(is_a64) else None)]
+    return [obj_id, init_sym, rt, text_b, gdata_b, mdata_b, cdata_b, td_bin, gd_bin, md_bin, cd_bin, (xal_pack_rel_pairs_a64(tr_idx) if al_truthy(is_a64) else xal_pack_rel_pairs(tr_idx)), xal_pack_rel_pairs(cr_idx), ("" if (srev2 is None) else xal_pack_syms_loop(reverse(srev2), None)), ("" if (exports is None) else xal_pack_exports_loop(exports, lm4, xclo_map, clen, None)), xc_bin, "", "", "", "", None, None, (True if al_truthy(is_a64) else None), ("" if (btbl is None) else xal_pack_btbl_loop(btbl, cmap, clen, None)), user_text_end]
+
+# Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
+def xal_build_obj_arch(obj_id: str, init_sym, is_rt: bool, text_b: str, text_defs: list[XalStrIntPair], text_rel32: list[XalIntStrPair], gdata_b: str, gdata_defs: list[XalStrIntPair], mdata_b: str, mdata_defs: list[XalStrIntPair], cdata_b: str, cdata_defs: list[XalStrIntPair], cdata_rel64: list[XalIntStrPair], exports: XalVecList, is_a64: bool) -> list[Any]:
+    return xal_build_obj_full(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, is_a64, None, None)
 
 # Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
 def xal_build_obj(obj_id: str, init_sym, is_rt: bool, text_b: str, text_defs: list[XalStrIntPair], text_rel32: list[XalIntStrPair], gdata_b: str, gdata_defs: list[XalStrIntPair], mdata_b: str, mdata_defs: list[XalStrIntPair], cdata_b: str, cdata_defs: list[XalStrIntPair], cdata_rel64: list[XalIntStrPair], exports: XalVecList) -> list[Any]:
-    return xal_build_obj_arch(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, None)
+    return xal_build_obj_full(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, None, None, None)
 
-# XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag)
+# XAO2 (wire magic "XAO7" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag, BTBL & user_text_end)
 def xal_encode_xao2(obj: list[Any]) -> str:
     obj_id = al_at(obj, 0)
     init_sym = al_at(obj, 1)
@@ -1352,15 +1418,47 @@ def xal_encode_xao2(obj: list[Any]) -> str:
     uc = al_at(obj, 17)
     ce = al_at(obj, 18)
     cc = al_at(obj, 19)
-    return bytes_concat(["XAO6", bytes_u32(flags), bytes_u32(al_len(obj_id)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td)), bytes_u32(al_len(gd)), bytes_u32(al_len(md)), bytes_u32(al_len(cd)), bytes_u32(al_len(tr)), bytes_u32(al_len(cr)), bytes_u32(al_len(rs)), bytes_u32(al_len(ex)), bytes_u32(al_len(xc)), bytes_u32(al_len(ue)), bytes_u32(al_len(uc)), bytes_u32(al_len(ce)), bytes_u32(al_len(cc)), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc])
+    bt = (al_at(obj, 23) if (al_len(obj) > 23) else "")
+    ute = (al_at(obj, 24) if (al_len(obj) > 24) else None)
+    ute_u32 = (4294967295 if (ute is None) else ute)
+    return bytes_concat(["XAO7", bytes_u32(flags), bytes_u32(al_len(obj_id)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td)), bytes_u32(al_len(gd)), bytes_u32(al_len(md)), bytes_u32(al_len(cd)), bytes_u32(al_len(tr)), bytes_u32(al_len(cr)), bytes_u32(al_len(rs)), bytes_u32(al_len(ex)), bytes_u32(al_len(xc)), bytes_u32(al_len(ue)), bytes_u32(al_len(uc)), bytes_u32(al_len(ce)), bytes_u32(al_len(cc)), bytes_u32(al_len(bt)), bytes_u32(ute_u32), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt])
 
-# Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
+# Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+def xal_validate_btbl_bin(bin: str, pos: int, n: int, clen: int) -> bool:
+    if al_num_eq(pos, n):
+        return True
+    elif (al_wrap((pos + 4)) > n):
+        return None
+    else:
+        o1 = xal_read_u32_at(bin, pos)
+        ok1, p1 = (((None, 0) if (al_wrap((pos + 8)) > n) else (lambda sl: (lambda np: ((True, np) if ((sl >= 0) and (np <= n)) else (None, 0)))(al_wrap((pos + al_wrap((8 + sl))))))(xal_read_u32_at(bin, al_wrap((pos + 4))))) if al_num_eq(o1, 4294967295) else ((True, al_wrap((pos + 4))) if ((o1 >= 0) and (al_wrap((o1 + 16)) <= clen)) else (None, 0)))
+        if ((not al_truthy(ok1)) or (al_wrap((p1 + 4)) > n)):
+            return None
+        else:
+            o2 = xal_read_u32_at(bin, p1)
+            if al_num_eq(o2, 4294967295):
+                if (al_wrap((p1 + 8)) > n):
+                    return None
+                else:
+                    sl2 = xal_read_u32_at(bin, al_wrap((p1 + 4)))
+                    np2 = al_wrap((p1 + al_wrap((8 + sl2))))
+                    if ((sl2 >= 0) and (np2 <= n)):
+                        return xal_validate_btbl_bin(bin, np2, n, clen)
+                    else:
+                        return None
+            elif ((o2 >= 0) and (al_wrap((o2 + 1)) <= clen)):
+                return xal_validate_btbl_bin(bin, al_wrap((p1 + 4)), n, clen)
+            else:
+                return None
+
+# Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 def xal_decode_xao2(raw: str):
     n = al_len(raw)
-    if ((n < 84) or (not al_truthy(string_eq_at(raw, 0, "XAO6")))):
-        raise RuntimeError("Invalid XAO6 magic or truncated header")
+    if ((n < 92) or (not al_truthy(string_eq_at(raw, 0, "XAO7")))):
+        raise RuntimeError("Invalid XAO7 magic or truncated header")
     else:
         flags = xal_read_u32_at(raw, 4)
+        is_a64 = al_bool((not al_num_eq((flags & 16), 0)))
         l_id = xal_check_sec_len(xal_read_u32_at(raw, 8), "obj_id")
         l_in = xal_check_sec_len(xal_read_u32_at(raw, 12), "init_sym")
         l_tb = xal_check_sec_len(xal_read_u32_at(raw, 16), "text")
@@ -1380,7 +1478,10 @@ def xal_decode_xao2(raw: str):
         l_uc = xal_check_sec_len(xal_read_u32_at(raw, 72), "uchk")
         l_ce = xal_check_sec_len(xal_read_u32_at(raw, 76), "cexp")
         l_cc = xal_check_sec_len(xal_read_u32_at(raw, 80), "cchk")
-        p0 = 84
+        l_bt = xal_check_sec_len(xal_read_u32_at(raw, 84), "btbl")
+        ute_raw = xal_read_u32_at(raw, 88)
+        ute = (None if al_num_eq(ute_raw, 4294967295) else ute_raw)
+        p0 = 92
         p1 = al_wrap((p0 + l_id))
         p2 = al_wrap((p1 + l_in))
         p3 = al_wrap((p2 + l_tb))
@@ -1400,14 +1501,19 @@ def xal_decode_xao2(raw: str):
         p17 = al_wrap((p16 + l_uc))
         p18 = al_wrap((p17 + l_ce))
         p19 = al_wrap((p18 + l_cc))
+        p20 = al_wrap((p19 + l_bt))
         if ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
-            raise RuntimeError("Malformed XAO6 relocation table length")
-        elif (not al_num_eq(p19, n)):
-            raise RuntimeError("Corrupted XAO6 payload length mismatch")
+            raise RuntimeError("Malformed XAO7 relocation table length")
+        elif (not al_num_eq(p20, n)):
+            raise RuntimeError("Corrupted XAO7 payload length mismatch")
+        elif ((not (ute is None)) and ((ute < 0) or (ute > l_tb) or (al_truthy(is_a64) and (not al_num_eq((ute & 3), 0))))):
+            raise RuntimeError("Malformed XAO7 user_text_end")
+        elif (not al_truthy(xal_validate_btbl_bin(raw, p19, p20, l_cb))):
+            raise RuntimeError("Malformed XAO7 btbl section")
         else:
-            return ([xal_slice_opt(raw, p0, p1), (None if al_num_eq((flags & 2), 0) else xal_slice_opt(raw, p1, p2)), al_bool((not al_num_eq((flags & 1), 0))), xal_slice_opt(raw, p2, p3), xal_slice_opt(raw, p3, p4), xal_slice_opt(raw, p4, p5), xal_slice_opt(raw, p5, p6), xal_slice_opt(raw, p6, p7), xal_slice_opt(raw, p7, p8), xal_slice_opt(raw, p8, p9), xal_slice_opt(raw, p9, p10), xal_slice_opt(raw, p10, p11), xal_slice_opt(raw, p11, p12), xal_slice_opt(raw, p12, p13), xal_slice_opt(raw, p13, p14), xal_slice_opt(raw, p14, p15), xal_slice_opt(raw, p15, p16), xal_slice_opt(raw, p16, p17), xal_slice_opt(raw, p17, p18), xal_slice_opt(raw, p18, p19), al_bool((not al_num_eq((flags & 4), 0))), al_bool((not al_num_eq((flags & 8), 0))), al_bool((not al_num_eq((flags & 16), 0)))], None)
+            return ([xal_slice_opt(raw, p0, p1), (None if al_num_eq((flags & 2), 0) else xal_slice_opt(raw, p1, p2)), al_bool((not al_num_eq((flags & 1), 0))), xal_slice_opt(raw, p2, p3), xal_slice_opt(raw, p3, p4), xal_slice_opt(raw, p4, p5), xal_slice_opt(raw, p5, p6), xal_slice_opt(raw, p6, p7), xal_slice_opt(raw, p7, p8), xal_slice_opt(raw, p8, p9), xal_slice_opt(raw, p9, p10), xal_slice_opt(raw, p10, p11), xal_slice_opt(raw, p11, p12), xal_slice_opt(raw, p12, p13), xal_slice_opt(raw, p13, p14), xal_slice_opt(raw, p14, p15), xal_slice_opt(raw, p15, p16), xal_slice_opt(raw, p16, p17), xal_slice_opt(raw, p17, p18), xal_slice_opt(raw, p18, p19), al_bool((not al_num_eq((flags & 4), 0))), al_bool((not al_num_eq((flags & 8), 0))), is_a64, xal_slice_opt(raw, p19, p20), ute], None)
 
-# Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
+# Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 # !caps: (!fs-ro !try)
 def xal_load_xao2_file(key: str, path: str):
     raw = xal_read_authentic(key, path)
@@ -1530,6 +1636,16 @@ def xal_ser_exports_loop(bin: str, pos: int, n: int, acc: XalStrList) -> XalStrL
         ln = bytes_concat(["EXPORT ", xal_esc(fn), " ", xal_esc(clo), " ", xal_esc(cstr), " ", str(ar), "\n"])
         return xal_ser_exports_loop(bin, al_wrap((p3 + 4)), n, cons(ln, acc))
 
+# Serialize packed binary BTBL records into XAO1 'BTBL <clo> <cstr>' lines.
+def xal_ser_btbl_loop(bin: str, pos: int, n: int, acc: XalStrList) -> XalStrList:
+    if (pos >= n):
+        return acc
+    else:
+        clo, p1 = xal_read_exp_field_str(bin, pos)
+        cstr, p2 = xal_read_exp_field_str(bin, p1)
+        ln = bytes_concat(["BTBL ", xal_esc(clo), " ", xal_esc(cstr), "\n"])
+        return xal_ser_btbl_loop(bin, p2, n, cons(ln, acc))
+
 # Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
 def xal_ser_uniq_lines_loop(tag: str, bin: str, pos: int, n: int, acc: XalStrList) -> XalStrList:
     if (pos >= n):
@@ -1592,6 +1708,8 @@ def xal_serialize_xao1(obj: list[Any]) -> str:
     ee = al_at(obj, 20)
     pi = al_at(obj, 21)
     is_a64 = al_vec_get_or(obj, 22, None)
+    bt = (al_at(obj, 23) if (al_len(obj) > 23) else "")
+    ute = (al_at(obj, 24) if (al_len(obj) > 24) else None)
     a0 = [("XAO1 " + obj_id + "\n")]
     a0a = (cons("ARCH aarch64\n", a0) if al_truthy(is_a64) else a0)
     a1 = cons(("INIT " + (init_sym if al_truthy(init_sym) else "NONE") + "\n"), a0a)
@@ -1609,7 +1727,9 @@ def xal_serialize_xao1(obj: list[Any]) -> str:
     a12b = xal_ser_defs_loop("CDATA_DEF", xc, 0, al_len(xc), a12)
     a13 = xal_ser_rels_loop("CDATA_REL64", cr, 0, al_len(cr), sv, a12b)
     a14 = xal_ser_exports_loop(ex, 0, al_len(ex), a13)
-    a14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", ue, 0, al_len(ue), a14)
+    a14b = xal_ser_btbl_loop(bt, 0, al_len(bt), a14)
+    a14t = (a14b if (ute is None) else cons(("USER_TEXT_END " + str(ute) + "\n"), a14b))
+    a14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", ue, 0, al_len(ue), a14t)
     a14c = xal_ser_uniq_lines_loop("UNIQ_CHECKED", uc, 0, al_len(uc), a14u)
     a14ce = xal_ser_uniq_lines_loop("CAP_EXPORT", ce, 0, al_len(ce), a14c)
     a14cc = xal_ser_uniq_lines_loop("CAP_CHECKED", cc, 0, al_len(cc), a14ce)
@@ -1726,6 +1846,74 @@ def xal_parse_exp_args(s: str, p0: int, end: int):
                         else:
                             return (None, None)
 
+# Parse '<clo> <cstr>' arguments from an XAO1 BTBL directive.
+def xal_parse_btbl_args(s: str, p0: int, end: int):
+    a0, a1 = xal_next_tok(s, p0, end)
+    if (a0 < 0):
+        return (None, None)
+    else:
+        b0, b1 = xal_next_tok(s, a1, end)
+        if (b0 < 0):
+            return (None, None)
+        else:
+            c0, _c1 = xal_next_tok(s, b1, end)
+            if (c0 >= 0):
+                return (None, None)
+            else:
+                n1 = xal_unesc_slice(s, a0, a1)
+                n2 = xal_unesc_slice(s, b0, b1)
+                if ((not (n1 is None)) and (not (n2 is None))):
+                    return (cons(n1, n2), True)
+                else:
+                    return (None, None)
+
+# Validate '@cdata+<off>' and local CDATA_DEF symbol refs in parsed XAO1 EXPORT or BTBL entries against .cdata length.
+def xal_check_btbl_field_bounds(sym_2: str, cmap: XalIntMap, clen: int, need: int, obj_id: str, tag: str):
+    if ((al_len(sym_2) >= 7) and al_truthy(string_eq_at(sym_2, 0, "@cdata+"))):
+        off, ok = xal_parse_int_slice(sym_2, 7, al_len(sym_2))
+        if (al_truthy(ok) and (off >= 0) and (al_wrap((off + need)) <= clen)):
+            return None
+        else:
+            return ("Object " + (obj_id + (": " + (tag + (" @cdata offset out of range: " + sym_2)))))
+    else:
+        off = cmap.get(sym_2)
+        if ((not (off is None)) and ((off < 0) or (al_wrap((off + need)) > clen))):
+            return ("Object " + (obj_id + (": " + (tag + (" local symbol offset out of range: " + sym_2)))))
+        else:
+            return None
+
+# Validate all parsed XAO1 EXPORT entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+def xal_check_exports_bounds(exps: XalVecList, cmap: XalIntMap, clen: int, obj_id: str):
+    if (exps is None):
+        return None
+    else:
+        e = head(exps)
+        e1 = xal_check_btbl_field_bounds(al_at(e, 1), cmap, clen, 16, obj_id, "EXPORT")
+        if al_truthy(e1):
+            return e1
+        else:
+            e2 = xal_check_btbl_field_bounds(al_at(e, 2), cmap, clen, 8, obj_id, "EXPORT")
+            if al_truthy(e2):
+                return e2
+            else:
+                return xal_check_exports_bounds(tail(exps), cmap, clen, obj_id)
+
+# Validate all parsed XAO1 BTBL entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+def xal_check_btbl_bounds(btbl: list[XalStrPair], cmap: XalIntMap, clen: int, obj_id: str):
+    if (btbl is None):
+        return None
+    else:
+        e = head(btbl)
+        e1 = xal_check_btbl_field_bounds(head(e), cmap, clen, 16, obj_id, "BTBL")
+        if al_truthy(e1):
+            return e1
+        else:
+            e2 = xal_check_btbl_field_bounds(tail(e), cmap, clen, 1, obj_id, "BTBL")
+            if al_truthy(e2):
+                return e2
+            else:
+                return xal_check_btbl_bounds(tail(btbl), cmap, clen, obj_id)
+
 # Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
 def xal_parse_uniq_args(s: str, p0: int, end: int):
     a0, a1 = xal_next_tok(s, p0, end)
@@ -1763,12 +1951,13 @@ def xal_parse_flag_arg(s: str, p0: int, end: int):
             else:
                 return (None, None)
 
-# Parse state vec (27 slots):
+# Parse state vec (30 slots):
 #  0:obj-id 1:init-sym 2:tlen 3:tb 4:tdefs 5:trels
 #  6:glen 7:gb 8:gdefs 9:mlen 10:mb 11:mdefs
 # 12:clen 13:cb 14:cdefs 15:crels 16:exps 17:uexp-map 18:uchk-map
 # 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
 # 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
+# 27:btbl 28:user-text-end 29:seen-ute
 # Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
 def xal_check_defs_bounds(defs: list[XalStrIntPair], sec_len: int, disallow_empty: bool, kind: str, obj_id: str):
     if (defs is None):
@@ -1801,7 +1990,10 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
     gdefs = reverse(al_at(st, 8))
     mdefs = reverse(al_at(st, 11))
     cdefs = reverse(al_at(st, 14))
-    def_err = (None if (obj_id is None) else (lambda e1: (e1 if al_truthy(e1) else (lambda e2: (e2 if al_truthy(e2) else (lambda e3: (e3 if al_truthy(e3) else xal_check_defs_bounds(cdefs, al_len(cb), True, "CDATA_DEF", obj_id)))(xal_check_defs_bounds(mdefs, al_len(mb), True, "MDATA_DEF", obj_id))))(xal_check_defs_bounds(gdefs, al_len(gb), True, "GDATA_DEF", obj_id))))(xal_check_defs_bounds(tdefs, al_len(tb), None, "TEXT_DEF", obj_id)))
+    exps = reverse(al_at(st, 16))
+    btbl = reverse(al_at(st, 27))
+    ute = al_at(st, 28)
+    def_err = (None if (obj_id is None) else (lambda e1: (e1 if al_truthy(e1) else (lambda e2: (e2 if al_truthy(e2) else (lambda e3: (e3 if al_truthy(e3) else (lambda e4: (e4 if al_truthy(e4) else (lambda cmap: (lambda e5: (e5 if al_truthy(e5) else xal_check_btbl_bounds(btbl, cmap, al_len(cb), obj_id)))(xal_check_exports_bounds(exps, cmap, al_len(cb), obj_id)))(({} if ((exps is None) and (btbl is None)) else xal_build_cdata_off_map(cdefs, {})))))(xal_check_defs_bounds(cdefs, al_len(cb), True, "CDATA_DEF", obj_id))))(xal_check_defs_bounds(mdefs, al_len(mb), True, "MDATA_DEF", obj_id))))(xal_check_defs_bounds(gdefs, al_len(gb), True, "GDATA_DEF", obj_id))))(xal_check_defs_bounds(tdefs, al_len(tb), None, "TEXT_DEF", obj_id)))
     if (obj_id is None):
         return (None, "Missing XAO1 header")
     elif (saw_end is None):
@@ -1812,6 +2004,8 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
         return (None, ("Object " + obj_id + ": TEXT_LEN mismatch"))
     elif (al_truthy(is_a64) and (not al_num_eq((al_len(tb) & 3), 0))):
         return (None, ("Object " + obj_id + ": malformed AArch64 .text length (not a multiple of 4)"))
+    elif ((not (ute is None)) and ((ute < 0) or (ute > al_len(tb)) or (al_truthy(is_a64) and (not al_num_eq((ute & 3), 0))))):
+        return (None, ("Object " + obj_id + ": malformed USER_TEXT_END"))
     elif (al_truthy(is_a64) and al_truthy(saw_x64_rel)):
         return (None, ("Object " + obj_id + ": TEXT_REL32 not valid in ARCH aarch64 object"))
     elif ((not al_truthy(is_a64)) and al_truthy(saw_a64_rel)):
@@ -1825,7 +2019,7 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
     elif al_truthy(def_err):
         return (None, def_err)
     else:
-        obj0 = xal_build_obj_arch(obj_id, init_sym, None, tb, tdefs, reverse(al_at(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(al_at(st, 15)), reverse(al_at(st, 16)), is_a64)
+        obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, reverse(al_at(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(al_at(st, 15)), exps, is_a64, btbl, ute)
         obj1 = map_put(map_put(map_put(map_put(map_put(map_put(obj0, 16, xal_pack_u64_map(al_at(st, 17))), 17, xal_pack_u64_map(al_at(st, 18))), 18, xal_pack_u64_map(al_at(st, 19))), 19, xal_pack_u64_map(al_at(st, 20))), 20, al_at(st, 21)), 21, al_at(st, 22))
         return (obj1, None)
 
@@ -1843,7 +2037,7 @@ def xal_parse_a64_rel_line(text: str, r0: int, l1: int, lineno: int, st: list[An
     else:
         return (None, None, ("Line " + str(lineno) + ": malformed " + tag))
 
-# Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
+# Dispatch and parse a single non-empty XAO1 directive line into the 30-slot parser state vector.
 def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
     k0, k1 = xal_next_tok(text, l0, l1)
     tag = al_sub(text, k0, k1)
@@ -1918,6 +2112,29 @@ def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
             return (map_put(st, 16, cons(exp, al_at(st, 16))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed EXPORT"))
+    elif al_equal(tag, "BTBL"):
+        bt, ok = xal_parse_btbl_args(text, r0, l1)
+        if al_truthy(ok):
+            return (map_put(st, 27, cons(bt, al_at(st, 27))), None, None)
+        else:
+            return (None, None, ("Line " + str(lineno) + ": malformed BTBL"))
+    elif al_equal(tag, "USER_TEXT_END"):
+        if al_truthy(al_at(st, 29)):
+            return (None, None, ("Line " + str(lineno) + ": Duplicate USER_TEXT_END directive in XAO1"))
+        else:
+            a0, a1 = xal_next_tok(text, r0, l1)
+            if (a0 < 0):
+                return (None, None, ("Line " + str(lineno) + ": missing USER_TEXT_END value"))
+            else:
+                b0, _b1 = xal_next_tok(text, a1, l1)
+                if (b0 >= 0):
+                    return (None, None, ("Line " + str(lineno) + ": malformed USER_TEXT_END"))
+                else:
+                    v, ok = xal_parse_int_slice(text, a0, a1)
+                    if al_truthy(xal_xao1_sec_len_ok(v, ok)):
+                        return (map_put(map_put(st, 28, v), 29, True), None, None)
+                    else:
+                        return (None, None, ("Line " + str(lineno) + ": bad USER_TEXT_END"))
     elif al_equal(tag, "UNIQ_EXPORT"):
         nm, um, ok = xal_parse_uniq_args(text, r0, l1)
         if al_truthy(ok):
@@ -2050,7 +2267,7 @@ def xal_parse_xao1_loop(text: str, pos: int, n: int, lineno: int, st: list[Any])
 
 # Parse XAO1 ASCII compiler output inside a temporary arena into a packed XaoObject.
 def xal_parse_xao1(text: str):
-    r = (lambda obj, err: [obj, err])(*(xal_parse_xao1_loop(text, 0, al_len(text), 1, [None, None, -1, "", None, None, -1, "", None, -1, "", None, -1, "", None, None, None, {}, {}, {}, {}, None, None, None, None, None, None])))
+    r = (lambda obj, err: [obj, err])(*(xal_parse_xao1_loop(text, 0, al_len(text), 1, [None, None, -1, "", None, None, -1, "", None, -1, "", None, -1, "", None, None, None, {}, {}, {}, {}, None, None, None, None, None, None, None, None, None])))
     return (al_at(r, 0), al_at(r, 1))
 
 # Check whether a byte is Lisp whitespace recognized by the signature scanner.
@@ -3279,12 +3496,12 @@ def xal_p1_gmdata_start(iobjs: list[XalIdxObjPair], spec: list[Any], cur_dlen: i
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
-# Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
-def xal_read_exp_va_or_sym(bin: str, pos: int, cdata_va: int, cdata_len: int):
+# Decode an EXPORT closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+def xal_read_exp_va_or_sym(bin: str, pos: int, cdata_va: int, cdata_len: int, need: int):
     off = xal_read_u32_at(bin, pos)
     if al_num_eq(off, 4294967295):
         return xal_read_str_at(bin, al_wrap((pos + 4)))
-    elif ((off < 0) or (off > cdata_len) or (al_wrap((off + 8)) > cdata_len)):
+    elif ((off < 0) or (al_wrap((off + need)) > cdata_len)):
         raise RuntimeError("export cdata offset out of range")
     else:
         return (al_wrap((cdata_va + off)), al_wrap((pos + 4)))
@@ -3297,8 +3514,8 @@ def xal_collect_exps_obj(bin: str, pos: int, n: int, cinfo: XalIntPair, seen: Xa
         cdata_va = head(cinfo)
         cdata_len = tail(cinfo)
         fn, p1 = xal_read_str_at(bin, pos)
-        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len)
-        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len)
+        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len, 16)
+        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len, 8)
         ar = xal_u32_to_i32(xal_read_u32_at(bin, p3))
         np = al_wrap((p3 + 4))
         ext_now = (has_ext if al_truthy(has_ext) else (stringp(clo_v) or stringp(cstr_v)))
@@ -3309,10 +3526,17 @@ def xal_collect_exps_obj(bin: str, pos: int, n: int, cinfo: XalIntPair, seen: Xa
             nch = (None if (al_truthy(ext_now) or (al_len(dups) > 0)) else cons(bytes_u64(ar), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks))))
             return xal_collect_exps_obj(bin, np, n, cinfo, nseen, dups, ext_now, al_wrap((n_exps + 1)), nch)
 
+# Build the 24-byte public xa_exports_table terminator (carrying BTBL magic 1112817986 when BTBL follows).
+def xal_exports_term_bytes(has_btbl: bool) -> str:
+    if al_truthy(has_btbl):
+        return bytes_concat([bytes_u64(0), bytes_u64(1112817986), bytes_u64(0)])
+    else:
+        return xal_zeros(24)
+
 # Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-def xal_collect_exps_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, seen: XalStrSet, dups: XalVecMap, has_ext: bool, n_exps: int, chunks: XalStrList) -> list[Any]:
+def xal_collect_exps_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, has_btbl: bool, seen: XalStrSet, dups: XalVecMap, has_ext: bool, n_exps: int, chunks: XalStrList) -> list[Any]:
     if (iobjs is None):
-        fast_bytes = (None if (al_truthy(has_ext) or (al_len(dups) > 0)) else bytes_concat(reverse(cons(xal_zeros(24), chunks))))
+        fast_bytes = (None if (al_truthy(has_ext) or (al_len(dups) > 0)) else bytes_concat(reverse(cons(xal_exports_term_bytes(has_btbl), chunks))))
         return [n_exps, dups, has_ext, fast_bytes]
     else:
         pair = head(iobjs)
@@ -3321,15 +3545,94 @@ def xal_collect_exps_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, seen
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if al_num_eq(elen, 0):
-            return xal_collect_exps_all(tail(iobjs), cva_map, seen, dups, has_ext, n_exps, chunks)
+            return xal_collect_exps_all(tail(iobjs), cva_map, has_btbl, seen, dups, has_ext, n_exps, chunks)
         else:
             r = xal_collect_exps_obj(ebin, 0, elen, cons(cva_map.get(idx), al_len(al_at(obj, 6))), seen, dups, has_ext, n_exps, chunks)
-            return xal_collect_exps_all(tail(iobjs), cva_map, al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
+            return xal_collect_exps_all(tail(iobjs), cva_map, has_btbl, al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
 # Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-def xal_collect_exps_fast(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap):
-    r = xal_collect_exps_all(iobjs, cva_map, {}, {}, None, 0, None)
+def xal_collect_exps_fast(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, has_btbl: bool):
+    r = xal_collect_exps_all(iobjs, cva_map, has_btbl, {}, {}, None, 0, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+
+# Decode a BTBL closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+def xal_read_btbl_va_or_sym(bin: str, pos: int, cdata_va: int, cdata_len: int, need: int):
+    off = xal_read_u32_at(bin, pos)
+    if al_num_eq(off, 4294967295):
+        return xal_read_str_at(bin, al_wrap((pos + 4)))
+    elif ((off < 0) or (al_wrap((off + need)) > cdata_len)):
+        raise RuntimeError("btbl cdata offset out of range")
+    else:
+        return (al_wrap((cdata_va + off)), al_wrap((pos + 4)))
+
+# Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
+def xal_obj_barrier_va(obj: list[Any], idx: int, toffs_map: XalIdxIntMap, is_a64: bool, obj_vlists):
+    tlen = al_len(al_at(obj, 3))
+    vlist = (obj_vlists.get(idx) if (al_truthy(is_a64) and al_truthy(obj_vlists)) else None)
+    vbytes = (0 if (vlist is None) else al_wrap((xal_list_len(vlist) * 16)))
+    tot_tlen = al_wrap((tlen + vbytes))
+    ute = (al_at(obj, 24) if (al_len(obj) > 24) else None)
+    eff_ute = (ute if (not (ute is None)) else (0 if al_truthy(al_at(obj, 2)) else (tlen if (vbytes > 0) else None)))
+    if ((not (eff_ute is None)) and (eff_ute < tot_tlen)):
+        return al_wrap((4194304 + al_wrap((toffs_map.get(idx) + eff_ute))))
+    else:
+        return None
+
+# Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
+def xal_collect_btbl_bin(bin: str, pos: int, n: int, cinfo: XalIntPair, has_ext: bool, n_bt: int, chunks: XalStrList) -> list[Any]:
+    if (pos >= n):
+        return [has_ext, n_bt, chunks]
+    else:
+        cdata_va = head(cinfo)
+        cdata_len = tail(cinfo)
+        clo_v, p1 = xal_read_btbl_va_or_sym(bin, pos, cdata_va, cdata_len, 16)
+        cstr_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 1)
+        ext_now = (has_ext if al_truthy(has_ext) else (stringp(clo_v) or stringp(cstr_v)))
+        nch = (None if al_truthy(ext_now) else cons(bytes_u64(0), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks))))
+        return xal_collect_btbl_bin(bin, p2, n, cinfo, ext_now, al_wrap((n_bt + 1)), nch)
+
+# Scan a legacy non-runtime object's EXPORT table as fallback BTBL entries when the object carries no BTBL section.
+def xal_collect_btbl_exp_fallback(bin: str, pos: int, n: int, cinfo: XalIntPair, has_ext: bool, n_bt: int, chunks: XalStrList) -> list[Any]:
+    if (pos >= n):
+        return [has_ext, n_bt, chunks]
+    else:
+        cdata_va = head(cinfo)
+        cdata_len = tail(cinfo)
+        _fn, p1 = xal_read_str_at(bin, pos)
+        clo_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 16)
+        cstr_v, p3 = xal_read_btbl_va_or_sym(bin, p2, cdata_va, cdata_len, 1)
+        _chk = xal_check_range(bin, p3, 4, "btbl fallback arity")
+        ext_now = (has_ext if al_truthy(has_ext) else (stringp(clo_v) or stringp(cstr_v)))
+        nch = (None if al_truthy(ext_now) else cons(bytes_u64(0), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks))))
+        return xal_collect_btbl_exp_fallback(bin, al_wrap((p3 + 4)), n, cinfo, ext_now, al_wrap((n_bt + 1)), nch)
+
+# Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
+def xal_collect_btbl_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, toffs_map: XalIdxIntMap, is_a64: bool, obj_vlists, has_ext: bool, n_bt: int, chunks: XalStrList) -> list[Any]:
+    if (iobjs is None):
+        fast_bytes = ("" if al_num_eq(n_bt, 0) else (None if al_truthy(has_ext) else bytes_concat(reverse(cons(xal_zeros(24), chunks)))))
+        return [n_bt, has_ext, fast_bytes]
+    else:
+        pair = head(iobjs)
+        idx = head(pair)
+        obj = tail(pair)
+        cinfo = cons(cva_map.get(idx), al_len(al_at(obj, 6)))
+        btbin = (al_at(obj, 23) if (al_len(obj) > 23) else "")
+        btlen = al_len(btbin)
+        ebin = al_at(obj, 14)
+        elen = al_len(ebin)
+        r = (xal_collect_btbl_bin(btbin, 0, btlen, cinfo, has_ext, n_bt, chunks) if (btlen > 0) else (xal_collect_btbl_exp_fallback(ebin, 0, elen, cinfo, has_ext, n_bt, chunks) if ((not al_truthy(al_at(obj, 2))) and (elen > 0)) else [has_ext, n_bt, chunks]))
+        ext1 = al_at(r, 0)
+        n1 = al_at(r, 1)
+        ch1 = al_at(r, 2)
+        bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists)
+        n2 = (al_wrap((n1 + 1)) if al_truthy(bar_va) else n1)
+        ch2 = (ch1 if ((bar_va is None) or al_truthy(ext1)) else cons(bytes_u64(bar_va), cons(bytes_u64(0), cons(bytes_u64(1), ch1))))
+        return xal_collect_btbl_all(tail(iobjs), cva_map, toffs_map, is_a64, obj_vlists, ext1, n2, ch2)
+
+# Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
+def xal_collect_btbl_fast(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, toffs_map: XalIdxIntMap, is_a64: bool, obj_vlists):
+    r = xal_collect_btbl_all(iobjs, cva_map, toffs_map, is_a64, obj_vlists, None, 0, None)
+    return (al_at(r, 0), al_at(r, 1), al_at(r, 2))
 
 # Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
 # Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
@@ -3391,7 +3694,7 @@ def xal_scan_xclo_defs_loop(xbin: str, pos: int, n: int, cva: int, cdata_len: in
         s0 = al_wrap((pos + 8))
         sym_2 = xal_read_slice_at(xbin, s0, slen, "xclo def sym")
         s1 = al_wrap((s0 + slen))
-        if ((off < 0) or (off > cdata_len) or (al_wrap((off + 8)) > cdata_len)):
+        if ((off < 0) or (al_wrap((off + 16)) > cdata_len)):
             raise RuntimeError("xclo def offset out of range")
         elif al_truthy(need_map.get(sym_2)):
             return xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, map_put(sym_va, sym_2, al_wrap((cva + off))))
@@ -3443,8 +3746,8 @@ def xal_collect_ext_exp_obj(bin: str, pos: int, n: int, cinfo: XalIntPair, sym_v
         cdata_va = head(cinfo)
         cdata_len = tail(cinfo)
         _fn, p1 = xal_read_str_at(bin, pos)
-        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len)
-        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len)
+        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len, 16)
+        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len, 8)
         _chk = xal_check_range(bin, p3, 4, "export arity")
         mm1 = (map_put(mm, clo_v, True) if (stringp(clo_v) and (not al_truthy(sym_va.get(clo_v))) and (not al_truthy(mm.get(clo_v)))) else mm)
         mr1 = (cons(clo_v, mr) if (stringp(clo_v) and (not al_truthy(sym_va.get(clo_v))) and (not al_truthy(mm.get(clo_v)))) else mr)
@@ -3477,8 +3780,8 @@ def xal_build_exps_slow_obj(bin: str, pos: int, n: int, cinfo: XalIntPair, dups:
         cdata_va = head(cinfo)
         cdata_len = tail(cinfo)
         fn, p1 = xal_read_str_at(bin, pos)
-        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len)
-        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len)
+        clo_v, p2 = xal_read_exp_va_or_sym(bin, p1, cdata_va, cdata_len, 16)
+        cstr_v, p3 = xal_read_exp_va_or_sym(bin, p2, cdata_va, cdata_len, 8)
         ar = xal_u32_to_i32(xal_read_u32_at(bin, p3))
         np = al_wrap((p3 + 4))
         drec = dups.get(fn)
@@ -3501,9 +3804,9 @@ def xal_build_exps_slow_obj(bin: str, pos: int, n: int, cinfo: XalIntPair, dups:
                 return xal_build_exps_slow_obj(bin, np, n, cinfo, dups, ndone, sym_va, mm2, mr2, chunks)
 
 # Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-def xal_build_exps_slow_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, dups: XalVecMap, dup_done: XalStrSet, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> list[Any]:
+def xal_build_exps_slow_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, has_btbl: bool, dups: XalVecMap, dup_done: XalStrSet, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> list[Any]:
     if (iobjs is None):
-        return [("" if al_truthy(mr) else bytes_concat(reverse(cons(xal_zeros(24), chunks)))), mm, mr]
+        return [("" if al_truthy(mr) else bytes_concat(reverse(cons(xal_exports_term_bytes(has_btbl), chunks)))), mm, mr]
     else:
         pair = head(iobjs)
         idx = head(pair)
@@ -3511,14 +3814,120 @@ def xal_build_exps_slow_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, d
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if al_num_eq(elen, 0):
-            return xal_build_exps_slow_all(tail(iobjs), cva_map, dups, dup_done, sym_va, mm, mr, chunks)
+            return xal_build_exps_slow_all(tail(iobjs), cva_map, has_btbl, dups, dup_done, sym_va, mm, mr, chunks)
         else:
             r = xal_build_exps_slow_obj(ebin, 0, elen, cons(cva_map.get(idx), al_len(al_at(obj, 6))), dups, dup_done, sym_va, mm, mr, chunks)
-            return xal_build_exps_slow_all(tail(iobjs), cva_map, dups, al_at(r, 0), sym_va, al_at(r, 1), al_at(r, 2), al_at(r, 3))
+            return xal_build_exps_slow_all(tail(iobjs), cva_map, has_btbl, dups, al_at(r, 0), sym_va, al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 def xal_build_exps_slow(iobjs: list[XalIdxObjPair], cfg: list[Any], sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList):
-    r = xal_build_exps_slow_all(iobjs, al_at(cfg, 0), al_at(cfg, 1), {}, sym_va, mm, mr, None)
+    r = xal_build_exps_slow_all(iobjs, al_at(cfg, 0), al_at(cfg, 2), al_at(cfg, 1), {}, sym_va, mm, mr, None)
+    return (al_at(r, 0), al_at(r, 1), al_at(r, 2))
+
+# Collect unresolved external closure/cstring symbols from one object's packed BTBL section.
+def xal_collect_ext_btbl_bin(bin: str, pos: int, n: int, cinfo: XalIntPair, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList) -> list[Any]:
+    if (pos >= n):
+        return [mm, mr]
+    else:
+        cdata_va = head(cinfo)
+        cdata_len = tail(cinfo)
+        clo_v, p1 = xal_read_btbl_va_or_sym(bin, pos, cdata_va, cdata_len, 16)
+        cstr_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 1)
+        mm1 = (map_put(mm, clo_v, True) if (stringp(clo_v) and (not al_truthy(sym_va.get(clo_v))) and (not al_truthy(mm.get(clo_v)))) else mm)
+        mr1 = (cons(clo_v, mr) if (stringp(clo_v) and (not al_truthy(sym_va.get(clo_v))) and (not al_truthy(mm.get(clo_v)))) else mr)
+        mm2 = (map_put(mm1, cstr_v, True) if (stringp(cstr_v) and (not al_truthy(sym_va.get(cstr_v))) and (not al_truthy(mm1.get(cstr_v)))) else mm1)
+        mr2 = (cons(cstr_v, mr1) if (stringp(cstr_v) and (not al_truthy(sym_va.get(cstr_v))) and (not al_truthy(mm1.get(cstr_v)))) else mr1)
+        return xal_collect_ext_btbl_bin(bin, p2, n, cinfo, sym_va, mm2, mr2)
+
+# Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
+def xal_collect_ext_btbl_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList):
+    if (iobjs is None):
+        return (mm, mr)
+    else:
+        pair = head(iobjs)
+        idx = head(pair)
+        obj = tail(pair)
+        cinfo = cons(cva_map.get(idx), al_len(al_at(obj, 6)))
+        btbin = (al_at(obj, 23) if (al_len(obj) > 23) else "")
+        btlen = al_len(btbin)
+        ebin = al_at(obj, 14)
+        elen = al_len(ebin)
+        if (btlen > 0):
+            r = xal_collect_ext_btbl_bin(btbin, 0, btlen, cinfo, sym_va, mm, mr)
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+        elif ((not al_truthy(al_at(obj, 2))) and (elen > 0)):
+            r = xal_collect_ext_exp_obj(ebin, 0, elen, cinfo, sym_va, mm, mr)
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+        else:
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, mm, mr)
+
+# Resolve and emit one object's packed BTBL records on the slow path (when external symbol refs exist).
+def xal_build_btbl_slow_bin(bin: str, pos: int, n: int, cinfo: XalIntPair, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> list[Any]:
+    if (pos >= n):
+        return [mm, mr, chunks]
+    else:
+        cdata_va = head(cinfo)
+        cdata_len = tail(cinfo)
+        clo_v, p1 = xal_read_btbl_va_or_sym(bin, pos, cdata_va, cdata_len, 16)
+        cstr_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 1)
+        clo_va = (sym_va.get(clo_v) if stringp(clo_v) else clo_v)
+        cstr_va = (sym_va.get(cstr_v) if stringp(cstr_v) else cstr_v)
+        if (al_truthy(clo_va) and al_truthy(cstr_va)):
+            return xal_build_btbl_slow_bin(bin, p2, n, cinfo, sym_va, mm, mr, (chunks if al_truthy(mr) else cons(bytes_u64(0), cons(bytes_u64(clo_va), cons(bytes_u64(cstr_va), chunks)))))
+        else:
+            mm1 = (mm if (al_truthy(cstr_va) or al_truthy(mm.get(cstr_v))) else map_put(mm, cstr_v, True))
+            mr1 = (mr if (al_truthy(cstr_va) or al_truthy(mm.get(cstr_v))) else cons(cstr_v, mr))
+            mm2 = (mm1 if (al_truthy(clo_va) or al_truthy(mm1.get(clo_v))) else map_put(mm1, clo_v, True))
+            mr2 = (mr1 if (al_truthy(clo_va) or al_truthy(mm1.get(clo_v))) else cons(clo_v, mr1))
+            return xal_build_btbl_slow_bin(bin, p2, n, cinfo, sym_va, mm2, mr2, chunks)
+
+# Resolve and emit a legacy non-runtime object's EXPORT records as BTBL entries on the slow path.
+def xal_build_btbl_slow_exp(bin: str, pos: int, n: int, cinfo: XalIntPair, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> list[Any]:
+    if (pos >= n):
+        return [mm, mr, chunks]
+    else:
+        cdata_va = head(cinfo)
+        cdata_len = tail(cinfo)
+        _fn, p1 = xal_read_str_at(bin, pos)
+        clo_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 16)
+        cstr_v, p3 = xal_read_btbl_va_or_sym(bin, p2, cdata_va, cdata_len, 1)
+        _chk = xal_check_range(bin, p3, 4, "btbl slow fallback arity")
+        np = al_wrap((p3 + 4))
+        clo_va = (sym_va.get(clo_v) if stringp(clo_v) else clo_v)
+        cstr_va = (sym_va.get(cstr_v) if stringp(cstr_v) else cstr_v)
+        if (al_truthy(clo_va) and al_truthy(cstr_va)):
+            return xal_build_btbl_slow_exp(bin, np, n, cinfo, sym_va, mm, mr, (chunks if al_truthy(mr) else cons(bytes_u64(0), cons(bytes_u64(clo_va), cons(bytes_u64(cstr_va), chunks)))))
+        else:
+            mm1 = (mm if (al_truthy(cstr_va) or al_truthy(mm.get(cstr_v))) else map_put(mm, cstr_v, True))
+            mr1 = (mr if (al_truthy(cstr_va) or al_truthy(mm.get(cstr_v))) else cons(cstr_v, mr))
+            mm2 = (mm1 if (al_truthy(clo_va) or al_truthy(mm1.get(clo_v))) else map_put(mm1, clo_v, True))
+            mr2 = (mr1 if (al_truthy(clo_va) or al_truthy(mm1.get(clo_v))) else cons(clo_v, mr1))
+            return xal_build_btbl_slow_exp(bin, np, n, cinfo, sym_va, mm2, mr2, chunks)
+
+# Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
+def xal_build_btbl_slow_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, toffs_map: XalIdxIntMap, is_a64: bool, obj_vlists, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> list[Any]:
+    if (iobjs is None):
+        return [("" if al_truthy(mr) else bytes_concat(reverse(cons(xal_zeros(24), chunks)))), mm, mr]
+    else:
+        pair = head(iobjs)
+        idx = head(pair)
+        obj = tail(pair)
+        cinfo = cons(cva_map.get(idx), al_len(al_at(obj, 6)))
+        btbin = (al_at(obj, 23) if (al_len(obj) > 23) else "")
+        btlen = al_len(btbin)
+        ebin = al_at(obj, 14)
+        elen = al_len(ebin)
+        r = (xal_build_btbl_slow_bin(btbin, 0, btlen, cinfo, sym_va, mm, mr, chunks) if (btlen > 0) else (xal_build_btbl_slow_exp(ebin, 0, elen, cinfo, sym_va, mm, mr, chunks) if ((not al_truthy(al_at(obj, 2))) and (elen > 0)) else [mm, mr, chunks]))
+        mm1 = al_at(r, 0)
+        mr1 = al_at(r, 1)
+        ch1 = al_at(r, 2)
+        bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists)
+        ch2 = (ch1 if ((bar_va is None) or al_truthy(mr1)) else cons(bytes_u64(bar_va), cons(bytes_u64(0), cons(bytes_u64(1), ch1))))
+        return xal_build_btbl_slow_all(tail(iobjs), cva_map, toffs_map, is_a64, obj_vlists, sym_va, mm1, mr1, ch2)
+
+# Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
+def xal_build_btbl_slow(iobjs: list[XalIdxObjPair], cfg: list[Any], sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList):
+    r = xal_build_btbl_slow_all(iobjs, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 3), sym_va, mm, mr, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2))
 
 # Take at most the first k elements from a list (used to bound missing-symbol diagnostics).
@@ -4228,10 +4637,13 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: str, bss_
                                 if al_truthy(err5):
                                     return (None, err5)
                                 else:
-                                    n_exps, dups, has_ext, fast_exp_bytes = xal_collect_exps_fast(iobjs, cva_map)
+                                    n_btbl, has_bt_ext, fast_bt_bytes = xal_collect_btbl_fast(iobjs, cva_map, toffs_map, is_a64, obj_vlists)
+                                    has_btbl = al_bool((n_btbl > 0))
+                                    n_exps, dups, has_ext, fast_exp_bytes = xal_collect_exps_fast(iobjs, cva_map, has_btbl)
                                     d4a = al_wrap((d4 + xal_align_pad(d4, 8)))
                                     sv5b = map_put(sym_va5, "xa_exports_table", al_wrap((datavaddr + d4a)))
-                                    d5 = al_wrap((d4a + al_wrap((al_wrap((n_exps * 24)) + 24))))
+                                    exp_tbl_bytes = al_wrap((al_wrap((al_wrap((n_exps + 1)) * 24)) + (al_wrap((al_wrap((n_btbl + 1)) * 24)) if al_truthy(has_btbl) else 0)))
+                                    d5 = al_wrap((d4a + exp_tbl_bytes))
                                     d5a = al_wrap((d5 + xal_align_pad(d5, 8)))
                                     need_prof = al_bool((not al_truthy(sv5b.get("xa_prof_table"))))
                                     sv5c = (map_put(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) if al_truthy(need_prof) else sv5b)
@@ -4244,15 +4656,18 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: str, bss_
                                         return (None, "Missing entry symbol '_start'")
                                     else:
                                         vas_map0, mm1, mr1, miss_iobjs = xal_resolve_all_objs(iobjs, sym_va0)
-                                        mm1e, mr1e = (xal_collect_ext_exp_all(iobjs, cva_map, sym_va0, mm1, mr1) if al_truthy(has_ext) else (mm1, mr1))
+                                        mm1e0, mr1e0 = (xal_collect_ext_exp_all(iobjs, cva_map, sym_va0, mm1, mr1) if al_truthy(has_ext) else (mm1, mr1))
+                                        mm1e, mr1e = (xal_collect_ext_btbl_all(iobjs, cva_map, sym_va0, mm1e0, mr1e0) if al_truthy(has_bt_ext) else (mm1e0, mr1e0))
                                         need_lazy = (xal_has_xclo_sym(mr1e) if (not (mr1e is None)) else None)
                                         sym_va = (xal_resolve_lazy_xclo(iobjs, cva_map, mm1e, sym_va0) if al_truthy(need_lazy) else sym_va0)
                                         vas_map, mm2, mr2 = (xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_map0, {}, None) if al_truthy(need_lazy) else (vas_map0, mm1, mr1))
                                         mm3, mr3 = xal_check_sym_list(init_syms, sym_va, mm2, mr2)
-                                        exp_bytes, _mm4, mr4 = ((fast_exp_bytes, mm3, mr3) if al_truthy(fast_exp_bytes) else xal_build_exps_slow(iobjs, [cva_map, dups], sym_va, mm3, mr3))
+                                        pub_exp_bytes, mm4a, mr4a = ((fast_exp_bytes, mm3, mr3) if al_truthy(fast_exp_bytes) else xal_build_exps_slow(iobjs, [cva_map, dups, has_btbl], sym_va, mm3, mr3))
+                                        bt_bytes, _mm4, mr4 = (("", mm4a, mr4a) if (not al_truthy(has_btbl)) else ((fast_bt_bytes, mm4a, mr4a) if al_truthy(fast_bt_bytes) else xal_build_btbl_slow(iobjs, [cva_map, toffs_map, is_a64, obj_vlists], sym_va, mm4a, mr4a)))
                                         if al_truthy(mr4):
                                             return (None, xal_format_missing(reverse(mr4)))
                                         else:
+                                            exp_bytes = (bytes_concat([pub_exp_bytes, bt_bytes]) if al_truthy(has_btbl) else pub_exp_bytes)
                                             pjobs = xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, None)
                                             pmap, perr = xal_run_patch_jobs(pjobs, workers)
                                             if al_truthy(perr):
@@ -4333,7 +4748,7 @@ def xal_link_emit_elf64(st: list[Any]):
         ep0 = xal_align_pad(dl4, 8)
         ch9a = (cons(xal_zeros(ep0), ch9) if (ep0 > 0) else ch9)
         ch10 = cons(exp_bytes, ch9a)
-        dl5 = al_wrap((dl4 + al_wrap((ep0 + al_wrap((al_wrap((n_exps * 24)) + 24))))))
+        dl5 = al_wrap((dl4 + al_wrap((ep0 + al_len(exp_bytes)))))
         pp1 = xal_align_pad(dl5, 8)
         ch10a = (cons(xal_zeros(pp1), ch10) if (pp1 > 0) else ch10)
         ch11 = (cons(bytes_u64(0), ch10a) if al_truthy(need_prof) else ch10a)
@@ -4617,26 +5032,26 @@ def xal_tail_str(s: str, maxn: int) -> str:
     else:
         return al_sub(s, al_wrap((n - maxn)), n)
 
-# Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
+# Map a legacy XAO1 compiler entrypoint name to its direct binary XAO7 counterpart.
 def xal_xao6_entry_name(fn: str):
     if al_equal(fn, "xa-compile-xao"):
-        return "xa-compile-xao6"
+        return "xa-compile-xao7"
     elif al_equal(fn, "xa-compile-xao-a64"):
-        return "xa-compile-xao6-a64"
+        return "xa-compile-xao7-a64"
     elif al_equal(fn, "xa-compile-xao-air-x64"):
-        return "xa-compile-xao6-air-x64"
+        return "xa-compile-xao7-air-x64"
     elif al_equal(fn, "xa-compile-stdlib-xao"):
-        return "xa-compile-stdlib-xao6"
+        return "xa-compile-stdlib-xao7"
     elif al_equal(fn, "xa-compile-stdlib-xao-a64"):
-        return "xa-compile-stdlib-xao6-a64"
+        return "xa-compile-stdlib-xao7-a64"
     elif al_equal(fn, "xa-compile-stdlib-xao-air-x64"):
-        return "xa-compile-stdlib-xao6-air-x64"
+        return "xa-compile-stdlib-xao7-air-x64"
     elif al_equal(fn, "xa-compile-rt-xao"):
-        return "xa-compile-rt-xao6"
+        return "xa-compile-rt-xao7"
     elif al_equal(fn, "xa-compile-rt-xao-a64"):
-        return "xa-compile-rt-xao6-a64"
+        return "xa-compile-rt-xao7-a64"
     elif al_equal(fn, "xa-compile-rt-xao-air-x64"):
-        return "xa-compile-rt-xao6-air-x64"
+        return "xa-compile-rt-xao7-air-x64"
     else:
         return None
 
@@ -4690,7 +5105,7 @@ def xal_compile_one_xao_nt(cmd: XalStrList, out_xao2: str, label: str, cache_dir
             return ("Compiler produced empty .xao for " + label)
         else:
             raw = read_file(tmp_xao1)
-            if ((al_len(raw) >= 84) and al_truthy(string_eq_at(raw, 0, "XAO6"))):
+            if ((al_len(raw) >= 92) and al_truthy(string_eq_at(raw, 0, "XAO7"))):
                 if (al_truthy(sys_rename(tmp_xao1, out_xao2)) and al_truthy(xal_atomic_write_ts(hmac_sha256(key, xal_mac_msg(out_xao2, raw)), xal_mac_path(out_xao2), 384, (tag + "m"), ts))):
                     return None
                 else:
@@ -5013,7 +5428,7 @@ def xal_sig_file_name_for(target) -> str:
 
 # Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 def xal_compiler_cache_key(target: str, comp_bytes: str) -> str:
-    return xal_hash16_multi(["private-xao-v6b", target, sha256(comp_bytes)])
+    return xal_hash16_multi(["private-xao-v7", target, sha256(comp_bytes)])
 
 # Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
 def xal_manifest_key_loop(fstats: XalVecList, acc: XalStrList) -> str:
@@ -8233,7 +8648,7 @@ def xal_parse_cli(args: XalStrList, opts: list[Any]):
                 if (al_equal(be, "elf") or al_equal(be, "air-m4b")):
                     return xal_parse_cli(tail(rem), (map_put(opts, 9, be) if (al_len(opts) > 9) else opts))
                 elif al_equal(be, "air"):
-                    return (None, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
+                    return (None, "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)")
                 else:
                     return (None, ("Invalid --backend (expected elf or air-m4b): " + be))
         elif al_equal(flag, "--workers"):
@@ -8373,9 +8788,9 @@ def xal_print_build_json(st: list[Any]):
 def xal_print_build_text(st: list[Any]):
     return print(bytes_concat(["Built ", al_at(st, 0), " (", str(al_at(st, 18)), " B, ", str(al_at(st, 5)), " engines, cache ", str(al_at(st, 7)), "/", str(al_at(st, 4)), " hits) in ", xal_fmt_ms10(al_at(st, 17)), " ms (scan=", xal_fmt_ms10(al_at(st, 13)), ", compile=", xal_fmt_ms10(al_at(st, 14)), ", load=", xal_fmt_ms10(al_at(st, 15)), ", link=", xal_fmt_ms10(al_at(st, 16)), ")"]))
 
-# Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO6 round-trips.
+# Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 def xal_st_name_escape():
-    txt = ("XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n" + "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")
+    txt = ("XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n" + "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")
     o1, e1 = xal_parse_xao1(txt)
     if al_truthy(e1):
         return ("name-escape parse: " + e1)
@@ -8671,9 +9086,9 @@ def xal_st_a64_xao6_and_parse():
         if al_truthy(e2):
             return ("a64 XAO6 decode failed: " + e2)
         elif al_num_eq((xal_read_u32_at(enc, 4) & 16), 0):
-            return "a64 XAO6 flags bit 4 (16) not set"
-        elif (not (al_num_eq(al_len(o2), 23) and al_truthy(al_at(o2, 22)))):
-            return "a64 XAO6 decode did not set slot 22 = t"
+            return "a64 XAO7 flags bit 4 (16) not set"
+        elif (not (al_num_eq(al_len(o2), 25) and al_truthy(al_at(o2, 22)))):
+            return "a64 XAO7 decode did not set slot 22 = t"
         else:
             ser = xal_serialize_xao1(o2)
             if (string_find(ser, "ARCH aarch64\n", 0) < 0):
@@ -8955,17 +9370,191 @@ def xal_st_init_freeze_top_order():
     else:
         return None
 
-# Run all AArch64 and init-freeze-top linker self-test suites in sequence.
+# Verify a linked ELF64's xa_exports_table + BTBL + barrier layout at file offset exp-off for one architecture.
+def xal_st_check_btbl_elf(elf: str, exp_off: int, cva: int, rt_va: int, obj_bar_va: int, tag: str):
+    e0_cstr = xal_read_u64_at(elf, exp_off)
+    e0_clo = xal_read_u64_at(elf, al_wrap((exp_off + 8)))
+    e0_ar = xal_read_u64_at(elf, al_wrap((exp_off + 16)))
+    t0_q0 = xal_read_u64_at(elf, al_wrap((exp_off + 24)))
+    t0_q1 = xal_read_u64_at(elf, al_wrap((exp_off + 32)))
+    t0_q2 = xal_read_u64_at(elf, al_wrap((exp_off + 40)))
+    b0_q0 = xal_read_u64_at(elf, al_wrap((exp_off + 48)))
+    b0_q1 = xal_read_u64_at(elf, al_wrap((exp_off + 56)))
+    b0_q2 = xal_read_u64_at(elf, al_wrap((exp_off + 64)))
+    b1_cstr = xal_read_u64_at(elf, al_wrap((exp_off + 72)))
+    b1_clo = xal_read_u64_at(elf, al_wrap((exp_off + 80)))
+    b2_cstr = xal_read_u64_at(elf, al_wrap((exp_off + 96)))
+    b2_clo = xal_read_u64_at(elf, al_wrap((exp_off + 104)))
+    b3_cstr = xal_read_u64_at(elf, al_wrap((exp_off + 120)))
+    b3_clo = xal_read_u64_at(elf, al_wrap((exp_off + 128)))
+    b4_q0 = xal_read_u64_at(elf, al_wrap((exp_off + 144)))
+    b4_q1 = xal_read_u64_at(elf, al_wrap((exp_off + 152)))
+    b4_q2 = xal_read_u64_at(elf, al_wrap((exp_off + 160)))
+    end_q0 = xal_read_u64_at(elf, al_wrap((exp_off + 168)))
+    end_q1 = xal_read_u64_at(elf, al_wrap((exp_off + 176)))
+    end_q2 = xal_read_u64_at(elf, al_wrap((exp_off + 184)))
+    if (not (al_num_eq(e0_cstr, al_wrap((cva + 72))) and al_num_eq(e0_clo, cva) and al_num_eq(e0_ar, 1))):
+        return (tag + ": public export entry mismatch")
+    elif (not (al_num_eq(t0_q0, 0) and al_num_eq(t0_q1, 1112817986) and al_num_eq(t0_q2, 0))):
+        return (tag + ": BTBL sentinel terminator mismatch")
+    elif (not (al_num_eq(b0_q0, 1) and al_num_eq(b0_q1, 0) and al_num_eq(b0_q2, rt_va))):
+        return (tag + ": runtime barrier entry mismatch")
+    elif (not (al_num_eq(b1_cstr, al_wrap((cva + 72))) and al_num_eq(b1_clo, cva))):
+        return (tag + ": BTBL public entry mismatch")
+    elif (not (al_num_eq(b2_cstr, al_wrap((cva + 80))) and al_num_eq(b2_clo, al_wrap((cva + 24))))):
+        return (tag + ": BTBL private def- entry mismatch")
+    elif (not (al_num_eq(b3_cstr, al_wrap((cva + 80))) and al_num_eq(b3_clo, al_wrap((cva + 48))))):
+        return (tag + ": BTBL lifted-lambda entry mismatch")
+    elif (not (al_num_eq(b4_q0, 1) and al_num_eq(b4_q1, 0) and al_num_eq(b4_q2, obj_bar_va))):
+        return (tag + ": object non-user barrier entry mismatch")
+    elif (not (al_num_eq(end_q0, 0) and al_num_eq(end_q1, 0) and al_num_eq(end_q2, 0))):
+        return (tag + ": BTBL trailing zero terminator mismatch")
+    else:
+        return None
+
+# Verify M1/M2 short-closure (< 16B) guards across XAO1 parse, lazy xclo:* link, binary XAO7 EXPORT, and valid slow BTBL.
+# !caps: (!fs !exec !actors !try)
+def xal_st_btbl_short_clo_guards(rx1: list[Any]):
+    _s1, es1 = xal_parse_xao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
+    _s2, es2 = xal_parse_xao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
+    _s3, es3 = xal_parse_xao1("XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
+    oa_short, eoa_s = xal_parse_xao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_DEF xclo:short_f 0\nEND\n")
+    ob_short, eob_s = xal_parse_xao1("XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:short_f o_b_xen_1\nEND\n")
+    oa_ok, eoa_ok = xal_parse_xao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 24\nCDATA_HEX 000000000000000000000000000000000000000000000000\nCDATA_DEF xclo:ext_f 0\nEND\n")
+    ob_ok, eob_ok = xal_parse_xao1("XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:ext_f o_b_xen_1\nEND\n")
+    if (es1 is None):
+        return "short local EXPORT closure (< 16B) was not rejected at parse time"
+    elif (es2 is None):
+        return "short local BTBL xclo closure (< 16B) was not rejected at parse time"
+    elif (es3 is None):
+        return "short local BTBL global closure (< 16B) was not rejected at parse time"
+    elif (al_truthy(eoa_s) or al_truthy(eob_s) or al_truthy(eoa_ok) or al_truthy(eob_ok)):
+        return ("cross-object BTBL fixture parse failed: " + (eoa_s if al_truthy(eoa_s) else (eob_s if al_truthy(eob_s) else (eoa_ok if al_truthy(eoa_ok) else eob_ok))))
+    else:
+        xshort_res = xa_try((lambda : xal_link_xao_objects([rx1, oa_short, ob_short], "/dev/null", 65536, 1)))
+        bad_exp_bin = bytes_concat([bytes_u32(1), "f", bytes_u32(16), bytes_u32(0), bytes_u32(0)])
+        ok_bt_bin = bytes_concat([bytes_u32(0), bytes_u32(0)])
+        ob_bin_base = map_put(map_put(map_put(xal_build_obj_full("o_x_", None, None, xal_bytes_of([195]), None, None, "", None, "", None, xal_zeros(24), None, None, None, None, None, None), 14, bad_exp_bin), 23, ok_bt_bin), 24, 1)
+        bin_exp_res = xa_try((lambda : xal_link_xao_objects([rx1, ob_bin_base], "/dev/null", 65536, 1)))
+        if (not al_eq(al_at(xshort_res, 0), sym("err"))):
+            return "cross-object 8B lazy xclo:* BTBL target was not rejected at link time"
+        elif (not al_eq(al_at(bin_exp_res, 0), sym("err"))):
+            return "binary XAO7 8B local EXPORT closure alongside BTBL was not rejected at link time"
+        else:
+            td, td_err = xal_mktemp_dir("xa_btbl_slow")
+            if al_truthy(td_err):
+                return td_err
+            else:
+                elf_p = xal_path_join(td, "slow_bt.elf")
+                _st, sl_err = xal_link_xao_objects([rx1, oa_ok, ob_ok], elf_p, 65536, 1)
+                xal_rm_temp_dir(td)
+                if al_truthy(sl_err):
+                    return ("valid cross-object lazy xclo:* BTBL slow link failed: " + sl_err)
+                else:
+                    return None
+
+# Self-test verifying XAO7 BTBL + USER_TEXT_END round-trips, stale XAO6 rejection, and x86-64/AArch64 ELF64 BTBL layouts.
+# !caps: (!fs !exec !actors !try)
+def xal_st_btbl_and_xao7():
+    cdata_hex = xal_hex_encode(bytes_concat([xal_zeros(72), "pub", xal_zeros(5), "prv", xal_zeros(5)]))
+    rt_x64_txt = "XAO1 _runtime\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n"
+    o_x64_txt = bytes_concat(["XAO1 o_bt_\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\n", "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xlam_0 8\nTEXT_DEF init_bt 12\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX ", cdata_hex, "\n", "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n", "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n", "EXPORT pub xclo:pub o_bt_xen_1 1\n", "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n", "USER_TEXT_END 12\nEND\n"])
+    rt_a64_txt = "XAO1 _runtime\nARCH aarch64\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n"
+    o_a64_txt = bytes_concat(["XAO1 o_bt_\nARCH aarch64\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c0035fd6c0035fd6c0035fd6c0035fd6\n", "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xfn_lam_0 8\nTEXT_DEF init_bt 12\n", "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX ", cdata_hex, "\n", "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n", "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n", "EXPORT pub xclo:pub o_bt_xen_1 1\n", "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n", "USER_TEXT_END 12\nEND\n"])
+    stale_xao6 = bytes_concat(["XAO6", xal_zeros(88)])
+    dec_stale = xa_try((lambda : xal_decode_xao2(stale_xao6)))
+    trunc_bt = bytes_concat(["XAO7", xal_zeros(80), bytes_u32(4), bytes_u32(4294967295), bytes_u32(0)])
+    dec_trunc_bt = xa_try((lambda : xal_decode_xao2(trunc_bt)))
+    if (not al_eq(al_at(dec_stale, 0), sym("err"))):
+        return "stale XAO6 magic was not rejected by XAO7 decoder"
+    elif (not al_eq(al_at(dec_trunc_bt, 0), sym("err"))):
+        return "truncated XAO7 btbl section was not rejected by decoder"
+    else:
+        _bad1, eb1 = xal_parse_xao1("XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 1\nUSER_TEXT_END 2\nEND\n")
+        _bad2, eb2 = xal_parse_xao1("XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 8\nEND\n")
+        _bad3, eb3 = xal_parse_xao1("XAO1 o_b_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nUSER_TEXT_END 2\nEND\n")
+        _bad4, eb4 = xal_parse_xao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n")
+        _bad5, eb5 = xal_parse_xao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")
+        if (eb1 is None):
+            return "duplicate USER_TEXT_END was not rejected"
+        elif (eb2 is None):
+            return "out-of-bounds USER_TEXT_END was not rejected"
+        elif (eb3 is None):
+            return "unaligned AArch64 USER_TEXT_END was not rejected"
+        elif (eb4 is None):
+            return "out-of-bounds BTBL @cdata offset was not rejected"
+        elif ((eb5 is None) or (string_find(eb5, "EXPORT @cdata offset out of range", 0) < 0)):
+            return "out-of-bounds EXPORT @cdata offset was not rejected"
+        else:
+            rx1, er1 = xal_parse_xao1(rt_x64_txt)
+            ox1, eo1 = xal_parse_xao1(o_x64_txt)
+            ra1, era1 = xal_parse_xao1(rt_a64_txt)
+            oa1, eoa1 = xal_parse_xao1(o_a64_txt)
+            if (al_truthy(er1) or al_truthy(eo1) or al_truthy(era1) or al_truthy(eoa1)):
+                return ("btbl XAO1 parse failed: " + (er1 if al_truthy(er1) else (eo1 if al_truthy(eo1) else (era1 if al_truthy(era1) else eoa1))))
+            else:
+                gerr = xal_st_btbl_short_clo_guards(rx1)
+                if al_truthy(gerr):
+                    return gerr
+                else:
+                    ex1 = xal_encode_xao2(ox1)
+                    ea1 = xal_encode_xao2(oa1)
+                    dx1, edx1 = xal_decode_xao2(ex1)
+                    da1, eda1 = xal_decode_xao2(ea1)
+                    if (al_truthy(edx1) or al_truthy(eda1)):
+                        return ("btbl XAO7 decode failed: " + (edx1 if al_truthy(edx1) else eda1))
+                    elif ((not al_truthy(string_eq_at(ex1, 0, "XAO7"))) or (not al_truthy(string_eq_at(ea1, 0, "XAO7")))):
+                        return "XAO7 magic missing from encoded object"
+                    elif ((not al_num_eq(al_len(dx1), 25)) or (not al_num_eq(al_at(dx1, 24), 12)) or al_num_eq(al_len(al_at(dx1, 23)), 0)):
+                        return "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch"
+                    elif ((not al_num_eq(al_len(da1), 25)) or (not al_num_eq(al_at(da1, 24), 12)) or al_num_eq(al_len(al_at(da1, 23)), 0)):
+                        return "a64 XAO7 BTBL/USER_TEXT_END decode mismatch"
+                    else:
+                        sx1 = xal_serialize_xao1(dx1)
+                        sa1 = xal_serialize_xao1(da1)
+                        if ((string_find(sx1, "BTBL @cdata+24 @cdata+80\n", 0) < 0) or (string_find(sx1, "USER_TEXT_END 12\n", 0) < 0) or (string_find(sa1, "BTBL @cdata+48 @cdata+80\n", 0) < 0) or (string_find(sa1, "USER_TEXT_END 12\n", 0) < 0)):
+                            return "XAO1 serializer missing BTBL or USER_TEXT_END lines"
+                        else:
+                            rx2, _er2 = xal_parse_xao1(xal_serialize_xao1(rx1))
+                            ox2, eo2 = xal_parse_xao1(sx1)
+                            ra2, _era2 = xal_parse_xao1(xal_serialize_xao1(ra1))
+                            oa2, eoa2 = xal_parse_xao1(sa1)
+                            if (al_truthy(eo2) or al_truthy(eoa2)):
+                                return ("btbl XAO1 round-trip parse failed: " + (eo2 if al_truthy(eo2) else eoa2))
+                            else:
+                                td, td_err = xal_mktemp_dir("xa_btbl_test")
+                                if al_truthy(td_err):
+                                    return td_err
+                                else:
+                                    elf_x64 = xal_path_join(td, "bt_x64.elf")
+                                    elf_a64 = xal_path_join(td, "bt_a64.elf")
+                                    _s1, l1 = xal_link_xao_objects([rx2, ox2], elf_x64, 65536, 1)
+                                    _s2, l2 = xal_link_xao_objects([ra2, oa2], elf_a64, 65536, 1)
+                                    if (al_truthy(l1) or al_truthy(l2)):
+                                        xal_rm_temp_dir(td)
+                                        return ("btbl link failed: " + (l1 if al_truthy(l1) else l2))
+                                    else:
+                                        bx = read_file(elf_x64)
+                                        ba = read_file(elf_a64)
+                                        xal_rm_temp_dir(td)
+                                        cx = xal_st_check_btbl_elf(bx, 4184, 4198400, 4194480, 4194508, "x86-64 btbl")
+                                        if al_truthy(cx):
+                                            return cx
+                                        else:
+                                            return xal_st_check_btbl_elf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
+
+# Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 # !caps: (!fs !exec !actors !try)
 def xal_st_a64_tests():
     e0 = xal_st_init_freeze_top_order()
     e1 = (e0 if al_truthy(e0) else xal_st_a64_xao6_and_parse())
     e2 = (e1 if al_truthy(e1) else xal_st_a64_link_and_relocs())
     e3 = (e2 if al_truthy(e2) else xal_st_a64_veneer_and_guards())
-    if al_truthy(e3):
-        return e3
+    e4 = (e3 if al_truthy(e3) else xal_st_a64_fwd_veneer_and_guards())
+    if al_truthy(e4):
+        return e4
     else:
-        return xal_st_a64_fwd_veneer_and_guards()
+        return xal_st_btbl_and_xao7()
 
 # Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 # !caps: (!io !fs !exec !actors !try)
@@ -8973,7 +9562,7 @@ def xal_run_self_test_all():
     rerr = (lambda e0: (lambda e1: (lambda e2: (xal_st_a64_tests() if (e2 is None) else e2))((xal_st_cache_checks() if (e1 is None) else e1)))((xal_st_name_escape() if (e0 is None) else e0)))(xal_st_reader_parity())
     if (xal_rc_corpus_path() is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
-    print((("[PASS] " if (rerr is None) else "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO6/relocs/veneers" + ("" if (rerr is None) else (": " + rerr))))
+    print((("[PASS] " if (rerr is None) else "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ("" if (rerr is None) else (": " + rerr))))
     if al_truthy(rerr):
         return (None, rerr)
     else:

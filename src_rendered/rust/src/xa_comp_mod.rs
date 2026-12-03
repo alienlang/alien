@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 867 fns, 0 structs | 133 effectful]
+// [Alien pure view (rust) | 875 fns, 0 structs | 133 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1841,7 +1841,7 @@ pub fn xa_maybe_trace_fn(fname: Val, params: Val, body: Val, mod_: Val) -> Val {
     }
 }
 
-/// Compile every top-level function in module order into the module's IR buffer.
+/// Compile every top-level function and its immediate lifted lambdas in module order into the module's IR buffer.
 pub fn xa_compile_defuns_loop(names: Val, mod_: Val) -> Val {
     if names.is_none() {
         mod_
@@ -1853,8 +1853,10 @@ pub fn xa_compile_defuns_loop(names: Val, mod_: Val) -> Val {
         let body = nth(3, frec);
         let flbl = xa_fn_lbl_of(fid, fname, mod_);
         let tr = xa_maybe_trace_fn(fname, params, body, mod_);
-        let mod2 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, mod_);
-        xa_compile_defuns_loop(tail(names), mod2)
+        let __th_1 = mod_;
+        let __th_2 = xa_compile_fn_common(flbl, fname, head(tr), tail(tr), None, None, __th_1);
+        let __th_3 = xa_compile_lambdas_loop(__th_2);
+        xa_compile_defuns_loop(tail(names), __th_3)
     }
 }
 
@@ -2877,13 +2879,14 @@ pub fn xa_parse_uint_until(s: Val, i: Val, n: Val, end_ch: Val, acc: Val, got_p:
     }
 }
 
-/// Extract the owning function id encoded in a lifted-lambda closure label (`xclo_lam_f<fid>_*`), or `nil`.
-pub fn xa_parse_lam_btbl_fid(lbl: Val) -> Val {
-    let p = string_find(lbl, "xclo_lam_f", 0);
-    if (p < 0) {
-        None
+/// Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`.
+pub fn xa_parse_lam_btbl_fid(lbl: Val, objpfx: Val) -> Val {
+    let pl = objpfx.len();
+    let n = lbl.len();
+    if ((n >= al_wrap((pl + 12))) && ((pl == 0) || al_truthy(string_eq_at(lbl, 0, objpfx))) && al_truthy(string_eq_at(lbl, pl, "xclo_lam_f"))) {
+        xa_parse_uint_until(lbl, al_wrap((pl + 10)), n, 95, 0, None)
     } else {
-        xa_parse_uint_until(lbl, al_wrap((p + 10)), lbl.len(), 95, 0, None)
+        None
     }
 }
 
@@ -2895,7 +2898,7 @@ pub fn xa_emit_data_lam_btbl_loop(items: Val, mod_: Val, acc: Val) -> Val {
         let it = head(items);
         if (pairp(it) && (head(it) == 0) && pairp(tail(it)) && stringp(nth(1, it))) {
             let clbl = nth(1, it);
-            let fid = xa_parse_lam_btbl_fid(clbl);
+            let fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod_));
             if fid.is_none() {
                 xa_emit_data_lam_btbl_loop(tail(items), mod_, acc)
             } else {
@@ -4256,6 +4259,66 @@ pub fn xa_xao_fmt_exports(names: Val, mod_: Val, acc: Val) -> Val {
     }
 }
 
+/// Extract the byte offset of the synthetic `xbt_end` boundary label from `tdefs` and strip it from exported defs.
+pub fn xa_xao_extract_user_text_end(defs: Val, lbl: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        cons(None, reverse(acc))
+    } else {
+        let d = head(defs);
+        if (head(d) == lbl) {
+            cons(tail(d), xa_rev_prepend(acc, tail(defs)))
+        } else {
+            xa_xao_extract_user_text_end(tail(defs), lbl, cons(d, acc))
+        }
+    }
+}
+
+/// Format `BTBL <clbl> <elbl>` XAO1 lines for every module function (public and private `def-`).
+pub fn xa_xao_fmt_btbl_funs(names: Val, mod_: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fname = head(names);
+        let frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod_)));
+        let fid = head(frec);
+        let clbl = xa_clo_lbl_of(fid, fname, mod_);
+        let elbl = xa_obj_sym("xen_", fid, mod_);
+        let ln = xa_cat5("BTBL ", xa_xao_esc(clbl), " ", xa_xao_esc(elbl), "\n");
+        xa_xao_fmt_btbl_funs(tail(names), mod_, cons(ln, acc))
+    }
+}
+
+/// Format `BTBL <clbl> <elbl>` XAO1 lines for lifted-lambda closure labels owned by module functions.
+pub fn xa_xao_fmt_btbl_lams(items: Val, mod_: Val, acc: Val) -> Val {
+    if items.is_none() {
+        acc
+    } else {
+        let it = head(items);
+        if (pairp(it) && (head(it) == 0) && pairp(tail(it)) && stringp(nth(1, it))) {
+            let clbl = nth(1, it);
+            let fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod_));
+            if fid.is_none() {
+                xa_xao_fmt_btbl_lams(tail(items), mod_, acc)
+            } else {
+                let elbl = xa_obj_sym("xen_", fid, mod_);
+                let ln = xa_cat5("BTBL ", xa_xao_esc(clbl), " ", xa_xao_esc(elbl), "\n");
+                xa_xao_fmt_btbl_lams(tail(items), mod_, cons(ln, acc))
+            }
+        } else {
+            xa_xao_fmt_btbl_lams(tail(items), mod_, acc)
+        }
+    }
+}
+
+/// Conditionally format a `USER_TEXT_END <off>` XAO1 directive when a non-user tail boundary is recorded.
+pub fn xa_xao_fmt_user_text_end(ute: Val, acc: Val) -> Val {
+    if ute.is_none() {
+        acc
+    } else {
+        cons(xa_cat3("USER_TEXT_END ", ute.to_string(), "\n"), acc)
+    }
+}
+
 /// Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
 pub fn xa_xao_pu_mask(pu: Val, idx: Val, acc: Val) -> Val {
     if pu.is_none() {
@@ -4437,8 +4500,8 @@ pub fn xa_xao_fmt_glob_flag(mod_: Val, key: Val, line: Val, acc: Val) -> Val {
     }
 }
 
-/// Serialize x86-64 compiled text, data, relocations, exports, uniqueness, and capability metadata into an `XAO1` text object.
-pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val) -> Val {
+/// Serialize x86-64 compiled text, data, relocations, exports, backtrace table, uniqueness, and capability metadata into `XAO1`.
+pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val, user_text_end: Val) -> Val {
     let a0 = cons(xa_cat3("XAO1 ", objid, "\n"), None);
     let a1 = cons(xa_cat3("INIT ", initsym, "\n"), a0);
     let a2 = cons(xa_cat3("TEXT_LEN ", head(tres).to_string(), "\n"), a1);
@@ -4456,8 +4519,11 @@ pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, 
     let a11 = xa_xao_fmt_defs("CDATA_DEF", nth(2, cres), a10);
     let a12 = xa_xao_fmt_rels("CDATA_REL64", nth(3, cres), a11);
     let a13 = xa_xao_fmt_exports(expnames, mod_, a12);
+    let a13b = xa_xao_fmt_btbl_funs(xa_cmod_xcmfunord(mod_), mod_, a13);
+    let a13c = xa_xao_fmt_btbl_lams(xa_cmod_xcmdata(mod_), mod_, a13b);
+    let a13d = xa_xao_fmt_user_text_end(user_text_end, a13c);
     let pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None);
-    let __th_1 = a13;
+    let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
     let __th_4 = xa_xao_fmt_cap_exports(pubs, mod_, __th_3);
@@ -5074,8 +5140,73 @@ pub fn xa_xao6_glob_flag_p(mod_: Val, key: Val) -> Val {
     ((!hit.is_none()) && (tail(hit) == 1))
 }
 
-/// Assemble the complete binary `XAO6` object container (header, flags, section bytes, defs, relocs, exports, and uniq/cap maps).
-pub fn xa_xao6_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val, is_a64: Val) -> Val {
+/// Build a lookup map from every `.cdata` label to its local byte offset for compact `XAO7` `btbl` packing.
+pub fn xa_xao7_build_cdata_map(defs: Val, mp: Val) -> Val {
+    if defs.is_none() {
+        mp
+    } else {
+        let d = head(defs);
+        xa_xao7_build_cdata_map(tail(defs), map_put(mp, head(d), tail(d)))
+    }
+}
+
+/// Pack one `BTBL` symbol field as a direct `.cdata` offset when local (rejecting out-of-bounds local defs), else as an external symbol name.
+pub fn xa_xao7_pack_btbl_field(sym_2: Val, cmap: Val, clen: Val, need: Val, acc: Val) -> Val {
+    let off = cmap.get(sym_2);
+    if (!off.is_none()) {
+        if ((off >= 0) && (al_wrap((off + need)) <= clen)) {
+            cons(bytes_u32(off), acc)
+        } else {
+            panic!("{}", concat("Malformed XAO7 BTBL local .cdata offset: ", sym_2));
+        }
+    } else {
+        cons(sym_2, cons(bytes_u32(sym_2.len()), cons(bytes_u32(4294967295), acc)))
+    }
+}
+
+/// Pack `BTBL` `(clo, cstr)` records for all module functions (public and private `def-`) into `XAO7` binary chunks.
+pub fn xa_xao7_pack_btbl_funs(names: Val, mod_: Val, cmap: Val, clen: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fname = head(names);
+        let frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod_)));
+        let fid = head(frec);
+        let clbl = xa_clo_lbl_of(fid, fname, mod_);
+        let elbl = xa_obj_sym("xen_", fid, mod_);
+        let __th_1 = acc;
+        let __th_2 = xa_xao7_pack_btbl_field(clbl, cmap, clen, 16, __th_1);
+        let __th_3 = xa_xao7_pack_btbl_field(elbl, cmap, clen, 1, __th_2);
+        xa_xao7_pack_btbl_funs(tail(names), mod_, cmap, clen, __th_3)
+    }
+}
+
+/// Pack `BTBL` `(clo, cstr)` records for lifted-lambda closure labels owned by module functions into `XAO7` binary chunks.
+pub fn xa_xao7_pack_btbl_lams(items: Val, mod_: Val, cmap: Val, clen: Val, acc: Val) -> Val {
+    if items.is_none() {
+        acc
+    } else {
+        let it = head(items);
+        if (pairp(it) && (head(it) == 0) && pairp(tail(it)) && stringp(nth(1, it))) {
+            let clbl = nth(1, it);
+            let fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod_));
+            if fid.is_none() {
+                xa_xao7_pack_btbl_lams(tail(items), mod_, cmap, clen, acc)
+            } else {
+                let elbl = xa_obj_sym("xen_", fid, mod_);
+                let __th_1 = acc;
+                let __th_2 = xa_xao7_pack_btbl_field(clbl, cmap, clen, 16, __th_1);
+                let __th_3 = xa_xao7_pack_btbl_field(elbl, cmap, clen, 1, __th_2);
+                xa_xao7_pack_btbl_lams(tail(items), mod_, cmap, clen, __th_3)
+            }
+        } else {
+            xa_xao7_pack_btbl_lams(tail(items), mod_, cmap, clen, acc)
+        }
+    }
+}
+
+/// Assemble the complete binary `XAO7` object container (header, flags, section bytes, defs, relocs, exports, btbl, and uniq/cap maps).
+pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val, is_a64: Val, user_text_end: Val) -> Val {
     let tb = nth(1, tres);
     let tdefs = nth(2, tres);
     let trels0 = nth(3, tres);
@@ -5102,6 +5233,11 @@ pub fn xa_xao6_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let srev2 = nth(2, ir2);
     let rs_bin = (if srev2.is_none() { "" } else { xa_xao6_pack_syms_loop(reverse(srev2), None) });
     let ex_bin = (if expnames.is_none() { "" } else { xa_xao6_pack_exports_loop(expnames, mod_, lm4, xclo_map, None) });
+    let cmap = xa_xao7_build_cdata_map(cdefs, HashMap::new());
+    let bt_acc0 = xa_xao7_pack_btbl_funs(xa_cmod_xcmfunord(mod_), mod_, cmap, cb.len(), None);
+    let bt_acc1 = xa_xao7_pack_btbl_lams(xa_cmod_xcmdata(mod_), mod_, cmap, cb.len(), bt_acc0);
+    let bt_bin = (if bt_acc1.is_none() { "" } else { bytes_concat(reverse(bt_acc1)) });
+    let ute_u32 = (if user_text_end.is_none() { 4294967295 } else { user_text_end });
     let td_bin = head(td_pr);
     let gd_bin = head(gd_pr);
     let md_bin = head(md_pr);
@@ -5116,12 +5252,12 @@ pub fn xa_xao6_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let pure_ind = xa_xao6_glob_flag_p(mod_, " ?xi ");
     let init_s = (if al_truthy(initsym) { initsym } else { "" });
     let flags = ((if al_truthy(rt) { 1 } else { 0 }) | ((if al_truthy(initsym) { 2 } else { 0 }) | ((if al_truthy(eff_esc) { 4 } else { 0 }) | ((if al_truthy(pure_ind) { 8 } else { 0 }) | (if al_truthy(is_a64) { 16 } else { 0 })))));
-    bytes_concat(vec!["XAO6", bytes_u32(flags), bytes_u32(objid.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td_bin.len()), bytes_u32(gd_bin.len()), bytes_u32(md_bin.len()), bytes_u32(cd_bin.len()), bytes_u32(tr_bin.len()), bytes_u32(cr_bin.len()), bytes_u32(rs_bin.len()), bytes_u32(ex_bin.len()), bytes_u32(xc_bin.len()), bytes_u32(ue_bin.len()), bytes_u32(uc_bin.len()), bytes_u32(ce_bin.len()), bytes_u32(cc_bin.len()), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin])
+    bytes_concat(vec!["XAO7", bytes_u32(flags), bytes_u32(objid.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td_bin.len()), bytes_u32(gd_bin.len()), bytes_u32(md_bin.len()), bytes_u32(cd_bin.len()), bytes_u32(tr_bin.len()), bytes_u32(cr_bin.len()), bytes_u32(rs_bin.len()), bytes_u32(ex_bin.len()), bytes_u32(xc_bin.len()), bytes_u32(ue_bin.len()), bytes_u32(uc_bin.len()), bytes_u32(ce_bin.len()), bytes_u32(cc_bin.len()), bytes_u32(bt_bin.len()), bytes_u32(ute_u32), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin, bt_bin])
 }
 
-/// Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary.
+/// Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao6_p: Val) -> Val {
+pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
@@ -5142,28 +5278,33 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     let mod1b = xa_cmod_upd(mod1ty, _inline, inltbl);
     let mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(mod1b), mod1b);
     let mod3 = xa_compile_lambdas_loop(mod2);
-    let mod4 = xa_xao_opt_hooks(mod3, forcehooks);
+    let bt_end_lbl = concat(objid, "xbt_end");
+    let mod3b = xa_emit(mod3, label(bt_end_lbl));
+    let mod4 = xa_xao_opt_hooks(mod3b, forcehooks);
     let initlbl = concat("xa_init_", objid);
     let mod5 = xa_compile_init_program_as(initlbl, mod4);
     let optcode = xa_peephole_for_mod(reverse(xa_cmod_xcmcode(mod5)), mod5);
-    let tres = (if al_truthy(xao6_p) { xa_xao_enc_text_bin(optcode) } else { xa_xao_enc_text(optcode) });
+    let tres0 = (if al_truthy(xao7_p) { xa_xao_enc_text_bin(optcode) } else { xa_xao_enc_text(optcode) });
+    let ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None);
+    let user_text_end = head(ute_pr);
+    let tres = vec![nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)];
     let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None);
     let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2);
     let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3);
-    let gres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
+    let gres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
     let m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None);
-    let mres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
+    let mres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
     let c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None);
     let c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1);
     let c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2);
     let c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3);
     let c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4);
-    let cres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
+    let cres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
     let expnames = xa_export_names_for(mod5);
-    if al_truthy(xao6_p) {
-        xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None)
+    if al_truthy(xao7_p) {
+        xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     } else {
-        xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
     }
 }
 
@@ -5173,9 +5314,9 @@ pub fn xa_compile_xao_core(forms0: Val, objid: Val, extalist: Val, forcehooks: V
     xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 }
 
-/// Compile one x86-64 module into compact binary `XAO6` object representation.
+/// Compile one x86-64 module into compact binary `XAO7` object representation.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
+pub fn xa_compile_xao7_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true)
 }
 
@@ -5187,18 +5328,18 @@ pub fn xa_compile_rt_xao() -> Val {
     let gres = vec![0, "", None, None];
     let mres = vec![0, "", None, None];
     let cres = xa_xao_enc_data(rtdata);
-    xa_xao_format("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new())
+    xa_xao_format("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
 }
 
-/// Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO6` binary object.
-pub fn xa_compile_rt_xao6() -> Val {
+/// Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO7` binary object.
+pub fn xa_compile_rt_xao7() -> Val {
     let rtcode = reverse(xa_rt_emit_all_code_onto(None));
     let rtdata = reverse(xa_rt_emit_all_data_onto(None));
     let tres = xa_xao_enc_text_bin(rtcode);
     let gres = vec![0, "", None, None];
     let mres = vec![0, "", None, None];
     let cres = xa_xao_enc_data_bin(rtdata);
-    xa_xao6_format("_runtime", None, true, tres, gres, mres, cres, None, xa_cmod_new(), None)
+    xa_xao7_format("_runtime", None, true, tres, gres, mres, cres, None, xa_cmod_new(), None, 0)
 }
 
 /// Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
@@ -5207,10 +5348,10 @@ pub fn xa_compile_stdlib_xao() -> Val {
     xa_compile_xao_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
-/// Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled.
+/// Compile the embedded standard library into a linkable `std_` `XAO7` binary object with stdlib hooks enabled.
 // !caps: (!jit !io !try)
-pub fn xa_compile_stdlib_xao6() -> Val {
-    xa_compile_xao6_core(xa_std_embedded_forms(), "std_", None, true, None)
+pub fn xa_compile_stdlib_xao7() -> Val {
+    xa_compile_xao7_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
@@ -5312,11 +5453,11 @@ pub fn xa_compile_xao(forms: Val, objid: Val, extforms: Val) -> Val {
     xa_compile_xao_core(forms, objid, head(u), None, tail(u))
 }
 
-/// Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
+/// Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO7` binary object.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6(forms: Val, objid: Val, extforms: Val) -> Val {
+pub fn xa_compile_xao7(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
-    xa_compile_xao6_core(forms, objid, head(u), None, tail(u))
+    xa_compile_xao7_core(forms, objid, head(u), None, tail(u))
 }
 
 /// Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
@@ -5331,7 +5472,7 @@ pub fn xa_xao_fmt_rels_a64(rels: Val, acc: Val) -> Val {
 }
 
 /// Serialize an AArch64 compiled object (with `ARCH aarch64` header) into `XAO1` text format.
-pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val) -> Val {
+pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, cres: Val, expnames: Val, mod_: Val, user_text_end: Val) -> Val {
     let a0 = cons(xa_cat3("XAO1 ", objid, "\n"), None);
     let a0a = cons("ARCH aarch64\n", a0);
     let a1 = cons(xa_cat3("INIT ", initsym, "\n"), a0a);
@@ -5350,8 +5491,11 @@ pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: V
     let a11 = xa_xao_fmt_defs("CDATA_DEF", nth(2, cres), a10);
     let a12 = xa_xao_fmt_rels("CDATA_REL64", nth(3, cres), a11);
     let a13 = xa_xao_fmt_exports(expnames, mod_, a12);
+    let a13b = xa_xao_fmt_btbl_funs(xa_cmod_xcmfunord(mod_), mod_, a13);
+    let a13c = xa_xao_fmt_btbl_lams(xa_cmod_xcmdata(mod_), mod_, a13b);
+    let a13d = xa_xao_fmt_user_text_end(user_text_end, a13c);
     let pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None);
-    let __th_1 = a13;
+    let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
     let __th_4 = xa_xao_fmt_cap_exports(pubs, mod_, __th_3);
@@ -5445,9 +5589,9 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
     }
 }
 
-/// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`.
+/// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao6_p: Val) -> Val {
+pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
@@ -5482,37 +5626,46 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod(None, hmod);
     let lfuncs = xa_air_mod_funcs(lmod);
-    let u_res = xa_be_a64_compile_mod_loop_opts(lfuncs, fn_lbl_map, data_map, cmod0b, None, None, None);
+    let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+    let u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, None, None);
     let u_pl = (if al_truthy(xa_air_err_p(u_res)) { panic!("{}", tail(u_res)) } else { tail(u_res) });
     let u_irs = nth(0, u_pl);
-    let cmod0c = xa_be_a64_cmod_reset_code(nth(1, u_pl));
+    let cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl));
+    let t_res = (if tail(f_sp).is_none() { xa_air_ok(vec![None, cmod0c1]) } else { xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, None) });
+    let t_pl = (if al_truthy(xa_air_err_p(t_res)) { panic!("{}", tail(t_res)) } else { tail(t_res) });
+    let t_irs = nth(0, t_pl);
+    let cmod0c = xa_be_a64_cmod_reset_code(nth(1, t_pl));
     let hook_ir = xa_xao_opt_hooks_a64(local_set, forcehooks);
     let initlbl = concat("xa_init_", objid);
     let ipr = xa_be_a64_init_program_ir_as(initlbl, true, cmod0c, top_fn, fn_lbl_map);
     let mod5 = head(ipr);
     let init_ir = tail(ipr);
-    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_be_a64_flatten_irs(u_irs, None))));
-    let tres = (if al_truthy(xao6_p) { xa_be_a64_enc_text_xao_bin(code_forms) } else { xa_be_a64_enc_text_xao(code_forms) });
+    let bt_end_lbl = concat(objid, "xbt_end");
+    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_be_a64_flatten_irs(t_irs, cons(vec![sym("lbl"), bt_end_lbl], xa_be_a64_flatten_irs(u_irs, None))))));
+    let tres0 = (if al_truthy(xao7_p) { xa_be_a64_enc_text_xao_bin(code_forms) } else { xa_be_a64_enc_text_xao(code_forms) });
+    let ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None);
+    let user_text_end = head(ute_pr);
+    let tres = vec![nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)];
     let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None);
     let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2);
     let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3);
     let ga = xa_be_a64_x86data_to_a64_loop(reverse(g4), None);
-    let gres = (if al_truthy(xao6_p) { xa_be_a64_enc_data_xao_bin(ga) } else { xa_be_a64_enc_data_xao(ga) });
+    let gres = (if al_truthy(xao7_p) { xa_be_a64_enc_data_xao_bin(ga) } else { xa_be_a64_enc_data_xao(ga) });
     let m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None);
     let ma = xa_be_a64_x86data_to_a64_loop(reverse(m1), None);
-    let mres = (if al_truthy(xao6_p) { xa_be_a64_enc_data_xao_bin(ma) } else { xa_be_a64_enc_data_xao(ma) });
+    let mres = (if al_truthy(xao7_p) { xa_be_a64_enc_data_xao_bin(ma) } else { xa_be_a64_enc_data_xao(ma) });
     let c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None);
     let c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1);
     let c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2);
     let c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3);
     let c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4);
     let ca = xa_be_a64_x86data_to_a64_loop(reverse(c5), None);
-    let cres = (if al_truthy(xao6_p) { xa_be_a64_enc_data_xao_bin(ca) } else { xa_be_a64_enc_data_xao(ca) });
+    let cres = (if al_truthy(xao7_p) { xa_be_a64_enc_data_xao_bin(ca) } else { xa_be_a64_enc_data_xao(ca) });
     let expnames = xa_export_names_for(mod5);
-    if al_truthy(xao6_p) {
-        xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, true)
+    if al_truthy(xao7_p) {
+        xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, true, user_text_end)
     } else {
-        xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
     }
 }
 
@@ -5522,14 +5675,14 @@ pub fn xa_compile_xao_a64_core(forms0: Val, objid: Val, extalist: Val, forcehook
     xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 }
 
-/// Compile one AArch64 module into `XAO6` binary format.
+/// Compile one AArch64 module into `XAO7` binary format.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6_a64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
+pub fn xa_compile_xao7_a64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true)
 }
 
-/// Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO6`.
-pub fn xa_compile_rt_xao_a64_fmt(xao6_p: Val) -> Val {
+/// Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+pub fn xa_compile_rt_xao_a64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
@@ -5549,14 +5702,14 @@ pub fn xa_compile_rt_xao_a64_fmt(xao6_p: Val) -> Val {
 };
     let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None);
     let rt_data = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), extra_c);
-    let tres = (if al_truthy(xao6_p) { xa_be_a64_enc_text_xao_bin(rt_code) } else { xa_be_a64_enc_text_xao(rt_code) });
+    let tres = (if al_truthy(xao7_p) { xa_be_a64_enc_text_xao_bin(rt_code) } else { xa_be_a64_enc_text_xao(rt_code) });
     let gres = vec![0, "", None, None];
     let mres = vec![0, "", None, None];
-    let cres = (if al_truthy(xao6_p) { xa_be_a64_enc_data_xao_bin(rt_data) } else { xa_be_a64_enc_data_xao(rt_data) });
-    if al_truthy(xao6_p) {
-        xa_xao6_format("_runtime", None, true, tres, gres, mres, cres, None, xa_cmod_new(), true)
+    let cres = (if al_truthy(xao7_p) { xa_be_a64_enc_data_xao_bin(rt_data) } else { xa_be_a64_enc_data_xao(rt_data) });
+    if al_truthy(xao7_p) {
+        xa_xao7_format("_runtime", None, true, tres, gres, mres, cres, None, xa_cmod_new(), true, 0)
     } else {
-        xa_xao_format_a64("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new())
+        xa_xao_format_a64("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
     }
 }
 
@@ -5565,8 +5718,8 @@ pub fn xa_compile_rt_xao_a64() -> Val {
     xa_compile_rt_xao_a64_fmt(None)
 }
 
-/// Compile the AArch64 runtime into `XAO6` binary format.
-pub fn xa_compile_rt_xao6_a64() -> Val {
+/// Compile the AArch64 runtime into `XAO7` binary format.
+pub fn xa_compile_rt_xao7_a64() -> Val {
     xa_compile_rt_xao_a64_fmt(true)
 }
 
@@ -5576,10 +5729,10 @@ pub fn xa_compile_stdlib_xao_a64() -> Val {
     xa_compile_xao_a64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
-/// Compile the embedded standard library for AArch64 into a `std_` `XAO6` object.
+/// Compile the embedded standard library for AArch64 into a `std_` `XAO7` object.
 // !caps: (!jit !io !try)
-pub fn xa_compile_stdlib_xao6_a64() -> Val {
-    xa_compile_xao6_a64_core(xa_std_embedded_forms(), "std_", None, true, None)
+pub fn xa_compile_stdlib_xao7_a64() -> Val {
+    xa_compile_xao7_a64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
@@ -5589,11 +5742,11 @@ pub fn xa_compile_xao_a64(forms: Val, objid: Val, extforms: Val) -> Val {
     xa_compile_xao_a64_core(forms, objid, head(u), None, tail(u))
 }
 
-/// Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
+/// Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO7` object.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6_a64(forms: Val, objid: Val, extforms: Val) -> Val {
+pub fn xa_compile_xao7_a64(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
-    xa_compile_xao6_a64_core(forms, objid, head(u), None, tail(u))
+    xa_compile_xao7_a64_core(forms, objid, head(u), None, tail(u))
 }
 
 /// Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
@@ -5711,9 +5864,9 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
 }
 
 /// Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
-/// x86-64 codegen for the portable runtime) into `XAO1` text or `XAO6` binary, with externs and interface items.
+/// x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao6_p: Val) -> Val {
+pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
     let _pchk = xa_check_pure_syntax(mforms);
     let mod0a = xa_cmod_new();
@@ -5744,34 +5897,44 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, mod1ty);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod(None, hmod);
-    let u_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(lmod), mod_data, fn_lbl_map, data_map, cmod0b);
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+    let u_res = xa_air_xao_x64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b);
     let u_pl = (if al_truthy(xa_air_err_p(u_res)) { panic!("{}", tail(u_res)) } else { tail(u_res) });
     let u_irs = nth(0, u_pl);
-    let cmod0c = xa_cmod_upd(nth(1, u_pl), _code, None);
+    let cmod0c1 = xa_cmod_upd(nth(1, u_pl), _code, None);
+    let t_res = (if tail(f_sp).is_none() { xa_air_ok(vec![None, cmod0c1]) } else { xa_air_xao_x64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1) });
+    let t_pl = (if al_truthy(xa_air_err_p(t_res)) { panic!("{}", tail(t_res)) } else { tail(t_res) });
+    let t_irs = nth(0, t_pl);
+    let cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None);
     let hook_ir = xa_xao_opt_hooks_air_x64(local_set, forcehooks);
     let initlbl = concat("xa_init_", objid);
     let ipr = xa_air_xao_x64_init_ir_as(initlbl, true, cmod0c, top_fn, fn_lbl_map);
     let mod5 = head(ipr);
     let init_ir = tail(ipr);
-    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_air_xao_x64_flatten_irs(u_irs, mod5, None))));
-    let tres = (if al_truthy(xao6_p) { xa_xao_enc_text_bin(code_forms) } else { xa_xao_enc_text(code_forms) });
+    let bt_end_lbl = concat(objid, "xbt_end");
+    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, xa_air_xao_x64_flatten_irs(t_irs, mod5, xa_asm(xa_air_xao_x64_flatten_irs(u_irs, mod5, None), label(bt_end_lbl))))));
+    let tres0 = (if al_truthy(xao7_p) { xa_xao_enc_text_bin(code_forms) } else { xa_xao_enc_text(code_forms) });
+    let ute_pr = xa_xao_extract_user_text_end(nth(2, tres0), bt_end_lbl, None);
+    let user_text_end = head(ute_pr);
+    let tres = vec![nth(0, tres0), nth(1, tres0), tail(ute_pr), nth(3, tres0)];
     let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(mod5)), mod5, None);
     let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod5)), mod5, g2);
     let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(mod5)), mod5, g3);
-    let gres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
+    let gres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) });
     let m1 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod5)), mod5, None);
-    let mres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
+    let mres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(m1)) } else { xa_xao_enc_data(reverse(m1)) });
     let c1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(mod5)), mod5, None);
     let c2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(mod5)), mod5, c1);
     let c3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod5)), mod5, c2);
     let c4 = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod5)), c3);
     let c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4);
-    let cres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
+    let cres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(c5)) } else { xa_xao_enc_data(reverse(c5)) });
     let expnames = xa_export_names_for(mod5);
-    if al_truthy(xao6_p) {
-        xa_xao6_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None)
+    if al_truthy(xao7_p) {
+        xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     } else {
-        xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
+        xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
     }
 }
 
@@ -5781,15 +5944,15 @@ pub fn xa_compile_xao_air_x64_core(forms0: Val, objid: Val, extalist: Val, force
     xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 }
 
-/// Compile one x86-64 AIR module into binary `XAO6`.
+/// Compile one x86-64 AIR module into binary `XAO7`.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
+pub fn xa_compile_xao7_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true)
 }
 
 /// Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
-/// a linkable x86-64 `_runtime` `XAO1`/`XAO6` object (plus an `xa_init__rt_` routine if it interns literals).
-pub fn xa_compile_rt_xao_air_x64_fmt(xao6_p: Val) -> Val {
+/// a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+pub fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
@@ -5818,14 +5981,14 @@ pub fn xa_compile_rt_xao_air_x64_fmt(xao6_p: Val) -> Val {
     let def_lbls = xa_air_m4b_collect_data_lbls(rt_code, xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, None)));
     let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None);
     let rt_data = xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, jit_syms), extra_c);
-    let tres = (if al_truthy(xao6_p) { xa_xao_enc_text_bin(rt_code) } else { xa_xao_enc_text(rt_code) });
-    let gres = (if g4.is_none() { vec![0, "", None, None] } else { (if al_truthy(xao6_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) }) });
+    let tres = (if al_truthy(xao7_p) { xa_xao_enc_text_bin(rt_code) } else { xa_xao_enc_text(rt_code) });
+    let gres = (if g4.is_none() { vec![0, "", None, None] } else { (if al_truthy(xao7_p) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) }) });
     let mres = vec![0, "", None, None];
-    let cres = (if al_truthy(xao6_p) { xa_xao_enc_data_bin(rt_data) } else { xa_xao_enc_data(rt_data) });
-    if al_truthy(xao6_p) {
-        xa_xao6_format("_runtime", (if al_truthy(need_init) { "xa_init__rt_" } else { None }), true, tres, gres, mres, cres, None, xa_cmod_new(), None)
+    let cres = (if al_truthy(xao7_p) { xa_xao_enc_data_bin(rt_data) } else { xa_xao_enc_data(rt_data) });
+    if al_truthy(xao7_p) {
+        xa_xao7_format("_runtime", (if al_truthy(need_init) { "xa_init__rt_" } else { None }), true, tres, gres, mres, cres, None, xa_cmod_new(), None, 0)
     } else {
-        xa_xao_format("_runtime", (if al_truthy(need_init) { "xa_init__rt_" } else { "NONE" }), tres, gres, mres, cres, None, xa_cmod_new())
+        xa_xao_format("_runtime", (if al_truthy(need_init) { "xa_init__rt_" } else { "NONE" }), tres, gres, mres, cres, None, xa_cmod_new(), 0)
     }
 }
 
@@ -5834,8 +5997,8 @@ pub fn xa_compile_rt_xao_air_x64() -> Val {
     xa_compile_rt_xao_air_x64_fmt(None)
 }
 
-/// Compile the x86-64 portable runtime into a `_runtime` `XAO6` binary object.
-pub fn xa_compile_rt_xao6_air_x64() -> Val {
+/// Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
+pub fn xa_compile_rt_xao7_air_x64() -> Val {
     xa_compile_rt_xao_air_x64_fmt(true)
 }
 
@@ -5845,10 +6008,10 @@ pub fn xa_compile_stdlib_xao_air_x64() -> Val {
     xa_compile_xao_air_x64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
-/// Compile the embedded standard library into an x86-64 AIR `std_` `XAO6` object with stdlib hooks enabled.
+/// Compile the embedded standard library into an x86-64 AIR `std_` `XAO7` object with stdlib hooks enabled.
 // !caps: (!jit !io !try)
-pub fn xa_compile_stdlib_xao6_air_x64() -> Val {
-    xa_compile_xao6_air_x64_core(xa_std_embedded_forms(), "std_", None, true, None)
+pub fn xa_compile_stdlib_xao7_air_x64() -> Val {
+    xa_compile_xao7_air_x64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`.
@@ -5858,11 +6021,11 @@ pub fn xa_compile_xao_air_x64(forms: Val, objid: Val, extforms: Val) -> Val {
     xa_compile_xao_air_x64_core(forms, objid, head(u), None, tail(u))
 }
 
-/// Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO6`.
+/// Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO7`.
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao6_air_x64(forms: Val, objid: Val, extforms: Val) -> Val {
+pub fn xa_compile_xao7_air_x64(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
-    xa_compile_xao6_air_x64_core(forms, objid, head(u), None, tail(u))
+    xa_compile_xao7_air_x64_core(forms, objid, head(u), None, tail(u))
 }
 
 /// Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
@@ -11326,7 +11489,7 @@ pub fn xa_air_opt_verify_hmod(sb: Val, hmod: Val) -> Val {
 
 /// Lower reconstructed forms into AIR-H and run verified H->L optimization for AIR text emission.
 pub fn xa_air_lower_and_opt(cmod: Val, rforms: Val, top_fn: Val) -> Val {
-    let lr = xa_air_lower_mod_forms_opts("module", rforms, top_fn, true);
+    let lr = xa_air_lower_mod_forms_opts("module", rforms, top_fn, xa_air_l_cmod_pure_clo_p(cmod, true));
     if al_truthy(xa_air_err_p(lr)) {
         panic!("{}", tail(lr));
     } else {
@@ -12011,8 +12174,9 @@ pub fn xa_air_par_lower_chunk(task: Val) -> Val {
     let chunk_defs = nth(1, task);
     let fn_sigs = nth(2, task);
     let top_fn = nth(3, task);
+    let pure_clo_p = nth(4, task);
     let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, base_did);
-    let st0a = xa_air_l_st_set_opts(st0, true, None, None, top_fn);
+    let st0a = xa_air_l_st_set_opts(st0, pure_clo_p, None, None, top_fn);
     xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
 }
 
@@ -12058,11 +12222,12 @@ pub fn xa_air_par_lower_cmod_opts(cmod0: Val, top_fn: Val, fix_eff_p: Val) -> Va
     } else {
         let fn_sigs = nth(0, tail(sr));
         let defs = nth(1, tail(sr));
+        let pure_clo_p = xa_air_l_cmod_pure_clo_p(cmod0, true);
         let n_defs = xa_list_len(defs);
         let nworkers = 8;
         let qd = al_div(n_defs, nworkers);
         let rd = al_mod(n_defs, nworkers);
-        let tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, None, None, None, None);
+        let tasks = xa_air_split_chunks_loop(defs, 0, nworkers, qd, rd, 0, 1000000, fn_sigs, top_fn, pure_clo_p, None, None, None);
         let res_vec = pmap_vec(xa_air_par_lower_chunk, tasks);
         let mpr = xa_air_merge_lower_chunks(res_vec, 0, None, None);
         cons((if al_truthy(fix_eff_p) { xa_air_l_fix_effects(head(mpr)) } else { head(mpr) }), tail(mpr))
@@ -12126,7 +12291,7 @@ pub fn xa_air_par_fused_chunk(task: Val) -> Val {
     let top_fn = nth(7, task);
     let prof = nth(8, task);
     let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, base_did);
-    let st0a = xa_air_l_st_set_opts(st0, true, None, None, top_fn);
+    let st0a = xa_air_l_st_set_opts(st0, xa_air_l_cmod_pure_clo_p(cmodp, true), None, None, top_fn);
     let lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None);
     if al_truthy(xa_air_err_p(lr)) {
         panic!("{}", tail(lr));

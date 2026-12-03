@@ -876,7 +876,10 @@ function xaAsmStepsLoop(ops, acc) {
 }
 
 /** Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>. */
-defmacro(xaAsm, acc(_rest, ops), cons(sym("->>"), cons(acc, xaAsmStepsLoop(ops, null))));
+// macro
+function xaAsm(acc, ...ops) {
+  return cons(sym("->>"), cons(acc, xaAsmStepsLoop(ops, null)));
+}
 
 /** Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper. */
 function xaEmitStep(op) {
@@ -917,7 +920,10 @@ function xaEmitStepsLoop(ops, acc) {
 }
 
 /** Compile-time macro threading x86-64 IR instructions directly onto a compiler module state via ->>. */
-defmacro(xaEmit, al_mod(_rest, ops), cons(sym("->>"), cons(mod, xaEmitStepsLoop(ops, null))));
+// macro
+function xaEmit(mod, ...ops) {
+  return cons(sym("->>"), cons(mod, xaEmitStepsLoop(ops, null)));
+}
 
 /**
  * (xa-sys-fn-onto NAME PARAMS BODY ACC) lowers a routine body (the registry-gated public entry point; the ungated

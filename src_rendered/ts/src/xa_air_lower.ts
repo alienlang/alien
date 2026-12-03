@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 492 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 493 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -444,15 +444,9 @@ export function xaAirLStAddCap(st: unknown, capBit: unknown): unknown {
   return xaAirLStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n), (al_vec_ref(c, 12n) | capBit), al_vec_ref(c, 13n), al_vec_ref(c, 14n), al_vec_ref(c, 15n), al_vec_ref(c, 16n), al_vec_ref(c, 17n), al_vec_ref(c, 18n), al_vec_ref(c, 19n), al_vec_ref(c, 20n), al_vec_ref(c, 21n), al_vec_ref(c, 22n), al_vec_ref(c, 23n), al_vec_ref(c, 24n), al_vec_ref(c, 25n)]);
 }
 
-/** Clear the verified-pure-closure flag after encountering an impure closure or capability-bearing function ref. */
-export function xaAirLStClearPureclo(st: unknown): unknown {
-  const c = al_vec_ref(st, 4n);
-  return xaAirLStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n), al_vec_ref(c, 12n), al_vec_ref(c, 13n), al_vec_ref(c, 14n), al_vec_ref(c, 15n), null, al_vec_ref(c, 17n), al_vec_ref(c, 18n), al_vec_ref(c, 19n), al_vec_ref(c, 20n), al_vec_ref(c, 21n), al_vec_ref(c, 22n), al_vec_ref(c, 23n), al_vec_ref(c, 24n), al_vec_ref(c, 25n)]);
-}
-
 /**
- * Configure per-function lowering options: pure-closure mode, entry-function flag, `setq` set, and root
- * function name.
+ * Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
+ * and root function name.
  */
 export function xaAirLStSetOpts(st: unknown, pureCloP: unknown, isMainP: unknown, setqNames: unknown, rootFn: unknown): unknown {
   const c = al_vec_ref(st, 4n);
@@ -3276,30 +3270,36 @@ export function xaAirLEvalArgs(exprs: unknown, env: unknown, tag: unknown, data:
 }
 
 /**
- * Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically pure user
- * function or builtin.
+ * Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically known user
+ * function or non-higher-order builtin whose exact capabilities are verified directly on `h.clo.new`.
  */
-export function xaAirLPureCalleeSymP(s: unknown, env: unknown, fnSigs: unknown): unknown {
-  if ((!symbolp(s))) {
+export function xaAirLDirectCalleeSymP(s: unknown, env: unknown, fnSigs: unknown): unknown {
+  if (((!symbolp(s)) || al_eq(s, true))) {
     return null;
   } else {
     const raw = symbolToString(s);
     const isAlias = xaBiAliasP(raw);
     const nm = (al_truthy(isAlias) ? xaBiName(raw) : raw);
     if (al_truthy(isAlias)) {
-      const bi = xaAirLRtBuiltin(nm);
-      return ((xaOpRequiredCap(nm) === null) ? ((bi === null) ? xaAirLBuiltinSymP(nm) : al_bool((nth(3n, bi) === null))) : null);
+      return (al_truthy(xaAirLBuiltinSymP(nm)) ? al_bool((xaFncapHoKind(nm) === null)) : null);
     } else if (al_truthy(xaSbHasP(nm, env))) {
       return null;
     } else if (al_truthy(xaSbHasP(nm, fnSigs))) {
-      return al_bool((nth(2n, xaSbGetVal(nm, fnSigs)) === 0n));
+      return true;
     } else if (al_truthy(xaAirLBuiltinSymP(nm))) {
-      const bi = xaAirLRtBuiltin(nm);
-      return ((xaOpRequiredCap(nm) === null) ? ((bi === null) ? true : al_bool((nth(3n, bi) === null))) : null);
+      return al_bool((xaFncapHoKind(nm) === null));
     } else {
       return null;
     }
   }
+}
+
+/**
+ * Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
+ * `lambda` whose capabilities are checked directly on its `h.clo.new`.
+ */
+export function xaAirLDirectCalleeP(s: unknown, env: unknown, fnSigs: unknown): unknown {
+  return al_or(xaAirLDirectCalleeSymP(s, env, fnSigs), () => (pairp(s) ? (al_truthy(xaAirProperListP(s)) ? (al_truthy(xaAirLSymEq(head(s), "lambda")) ? (pairp(tail(s)) ? xaAirLKwFreeP("lambda", env, fnSigs) : null) : null) : null) : null));
 }
 
 /** Format a compile-time call arity mismatch error matching legacy compiler wording. */
@@ -3394,7 +3394,7 @@ export function xaAirLPlanBuiltinOpts(fnName: unknown, argc: unknown, args: unkn
     const mx = nth(1n, bi);
     const rtn = nth(2n, bi);
     const cap0 = nth(3n, bi);
-    const cap = ((al_equal(cap0, "dyn") && (al_truthy(pureCloOk) || (pairp(args) && al_truthy(xaAirLPureCalleeSymP(head(args), env, fnSigs))))) ? null : cap0);
+    const cap = ((al_equal(cap0, "dyn") && (al_truthy(pureCloOk) || (pairp(args) && al_truthy(xaAirLDirectCalleeP(head(args), env, fnSigs))))) ? null : cap0);
     if (((argc < mn) || ((mx >= 0n) && (argc > mx)))) {
       return xaAirLArityErr(fnName, mn, mx, argc);
     } else if ((al_equal(rtn, "rt_b_funcall") && (al_wrap((argc - 1n)) > 1030n))) {
@@ -3948,8 +3948,7 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
             const nlifted = cons(lamFn, xaAirLStLifted(stEnd));
             const stBack = xaAirLStRestoreLam(st, stEnd, fnSigs1, nlifted);
             const cattrs = xaAirLCapsAttrs(lamCaps);
-            const stCap0 = xaAirLStAddCap(stBack, lamCaps);
-            const stCap = ((lamCaps === 0n) ? stCap0 : xaAirLStClearPureclo(stCap0));
+            const stCap = xaAirLStAddCap(stBack, lamCaps);
             const cloArgs = cons([sym("imm-sym"), lamName], xaAirLCapVarsLoop(caps, null));
             const cr = xaAirLEmit1Attrs("clo", "val", "h.clo.new", cloArgs, cattrs, stCap);
             return cons(xaAirOk(head(cr)), tail(cr));
@@ -4630,7 +4629,7 @@ export function xaAirLEvalCall(expr: unknown, env: unknown, inTail: unknown, wan
             return xaAirLEvalArgs(tail(args), env, sym("call-fn"), [fnm, nth(1n, sig), nth(2n, sig), inTail, wantMv, nth(3n, sig), nth(4n, sig)], kstk, st);
           } else if ((al_eq(tag, sym("prim-call-rt")) && al_equal(nth(0n, data), "rt_b_apply") && al_truthy(inTail) && al_truthy(xaAirLApplySpreadP(args, env, fnSigs)))) {
             return xaAirLEval(cons(stringToSymbol("__xa_b_funcall"), xaAirLApplySpreadArgs(args, null)), env, inTail, wantMv, kstk, st);
-          } else if ((al_eq(tag, sym("prim-call-rt")) && al_equal(hn, "apply") && al_truthy(inTail) && pairp(args) && pairp(tail(args)) && al_truthy(xaAirProperListP(args)) && (xaListLen(args) <= 7n) && (xaAirLStAdepth(st) === 0n) && (xaAirLStCstack(st) === null) && al_truthy((() => {
+          } else if ((al_eq(tag, sym("prim-call-rt")) && al_equal(hn, "apply") && al_truthy(inTail) && pairp(args) && pairp(tail(args)) && al_truthy(xaAirProperListP(args)) && (xaListLen(args) <= 7n) && (xaAirLStAdepth(st) === 0n) && (xaAirLStCstack(st) === null) && (al_truthy(xaAirLPureCloOkP(st)) || (!(nth(1n, data) === null)) || al_truthy(xaAirLDirectCalleeSymP(head(args), env, fnSigs))) && al_truthy((() => {
   const tg = xaAirLTailRetguardKind(st);
   return (al_bool((tg === null)) || stringp(tg));
 })()))) {
@@ -4779,7 +4778,7 @@ export function xaAirLApplyDispatch(args: unknown, env: unknown, fnSigs: unknown
   const k = al_wrap((xaListLen(args) - 2n));
   const ps = tail(reverse(tail(reverse(args))));
   const lexpr = head(reverse(args));
-  const direct = (symbolp(f) ? ((!(f === null)) ? ((!(al_eq(f, true))) ? ((xaSbHasP(symbolToString(f), env) === null) ? xaSbHasP(symbolToString(f), fnSigs) : null) : null) : null) : null);
+  const direct = xaAirLDirectCalleeSymP(f, env, fnSigs);
   const fsym = stringToSymbol("__xa_ap_f");
   const fv = (al_truthy(direct) ? f : fsym);
   const pnames = xaAirLApNames("__xa_ap_a", 0n, k, null);
@@ -4866,14 +4865,13 @@ export function xaAirLEval(expr: unknown, env: unknown, inTail: unknown, wantMv:
       const fcaps = nth(2n, fh);
       const attrs = xaAirLCapsAttrs(fcaps);
       const st0 = xaAirLStAddCap(st, fcaps);
-      const st1 = ((fcaps === 0n) ? st0 : xaAirLStClearPureclo(st0));
-      const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st1);
+      const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     } else if (al_truthy(xaAirLBuiltinSymP(bnm))) {
       const bi = xaAirLRtBuiltin(bnm);
       const cap = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));
       const attrs = ((cap === null) ? null : [["cap", cap]]);
-      const st0 = ((cap === null) ? st : xaAirLStClearPureclo(xaAirLStAddCap(st, xaAirCapBit(cap))));
+      const st0 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     } else if (al_equal(nm, "t")) {
@@ -6727,13 +6725,27 @@ export function xaAirLScanCmod(cmod: unknown, topFn: unknown, extSigs: unknown):
 }
 
 /**
+ * Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
+ * recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+ */
+export function xaAirLCmodPureCloP(cmod: unknown, pureCloVerified: unknown): unknown {
+  if ((pureCloVerified === null)) {
+    return null;
+  } else {
+    const globs = xaCmodXcmglobs(cmod);
+    const hit = ((globs === null) ? null : xaSbGet(" ?xe ", globs));
+    return (al_bool((!(hit === null))) && al_equal(tail(hit), 0n));
+  }
+}
+
+/**
  * Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
  * interprocedural effects.
  */
 export function xaAirLLowerModCmodOpts(cmod: unknown, topFn: unknown, opts: unknown): unknown {
   const op = xaAirLCmodParseOpts(opts);
   const modName = nth(0n, op);
-  const pureCloVerified = nth(1n, op);
+  const pureCloVerified = xaAirLCmodPureCloP(cmod, nth(1n, op));
   const extSigs = nth(2n, op);
   const mn = (() => {
   const s = xaAirIdentStr(modName);

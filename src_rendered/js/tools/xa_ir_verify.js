@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 392 fns, 0 structs | 54 effectful]
+// [Alien pure view (js) | 403 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -141,40 +141,53 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  *   (let ((var expr) ...))
  *   (guard pred-expr err-expr)
  */
-defmacro(xavBindOk, failFn(steps, _rest, body), ((steps === null) ? ((body === null) ? null : ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body)))) : (() => {
-  const st = head(steps);
-  if (al_eq(head(st), sym("let"))) {
-    return quasiquote((() => {
-  const unquote = null;
-  const cadr = st;
-  return xavBindOk(unquote(failFn), unquote(tail(steps)), unquoteSplicing(body));
-})());
-  } else if (al_eq(head(st), sym("guard"))) {
-    return quasiquote(((!al_truthy(unquote(head(tail(st))))) ? unquote(failFn)(unquote(nth(2n, st))) : xavBindOk(unquote(failFn), unquote(tail(steps)), unquoteSplicing(body))));
+// macro
+function xavBindOk(failFn, steps, ...body) {
+  if ((steps === null)) {
+    if ((body === null)) {
+      return null;
+    } else if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const vars = head(st);
-    const expr = head(tail(st));
-    const okv = head(vars);
-    const errExpr = (pairp(tail(tail(st))) ? nth(2n, st) : head(reverse(vars)));
-    return quasiquote((() => {
-  const [unquote, vars_2] = unquote(expr);
-  if ((unquote(okv) === null)) {
-    return unquote(failFn)(unquote(errExpr));
-  } else {
-    return xavBindOk(unquote(failFn), unquote(tail(steps)), unquoteSplicing(body));
+    const st = head(steps);
+    if (al_eq(head(st), sym("let"))) {
+      return [sym("let*"), head(tail(st)), [sym("xav-bind-ok"), failFn, tail(steps), ...body]];
+    } else if (al_eq(head(st), sym("guard"))) {
+      return [sym("if"), [sym("not"), head(tail(st))], [failFn, nth(2n, st)], [sym("xav-bind-ok"), failFn, tail(steps), ...body]];
+    } else {
+      const vars = head(st);
+      const expr = head(tail(st));
+      const okv = head(vars);
+      const errExpr = (pairp(tail(tail(st))) ? nth(2n, st) : head(reverse(vars)));
+      return [sym("bind"), vars, expr, [sym("if"), [sym("null"), okv], [failFn, errExpr], [sym("xav-bind-ok"), failFn, tail(steps), ...body]]];
+    }
   }
-})());
-  }
-})()));
+}
 
 /** Prepend multiple (list ...) instruction specs onto acc in order. */
-defmacro(xavPushInsts, acc(_rest, specs), ((specs === null) ? acc : quasiquote(cons([unquoteSplicing(head(specs))], xavPushInsts(unquote(acc), unquoteSplicing(tail(specs)))))));
+// macro
+function xavPushInsts(acc, ...specs) {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    return [sym("cons"), [sym("list"), ...head(specs)], [sym("xav-push-insts"), acc, ...tail(specs)]];
+  }
+}
 
 /** Negative fault-injection test builders (unframed / framed with canonical prologue & epilogue). */
-defmacro(xavNegCase, name(noalloc, _rest, insts), quasiquote(cons(unquote(name), [[sym("xa-ir-dump"), unquote(noalloc), null, [unquoteSplicing(insts)]]])));
+// macro
+function xavNegCase(name, noalloc, ...insts) {
+  return [sym("cons"), name, [sym("list"), [sym("list"), [sym("quote"), sym("xa-ir-dump")], noalloc, null, [sym("list"), ...insts]]]];
+}
 
 /** Build a negative IR fault-injection test wrapped in canonical framed prologue/epilogue. */
-defmacro(xavNegFramed, name(noalloc, fnName, nslots, _rest, body), quasiquote(xavNegCase(unquote(name), unquote(noalloc), [0n, unquote(fnName)], [18n, 5n], [1n, 5n, 4n], [20n, unquote(nslots)], [18n, 3n], [18n, 14n], [18n, 15n], unquoteSplicing(body), [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])));
+// macro
+function xavNegFramed(name, noalloc, fnName, nslots, ...body) {
+  return [sym("xav-neg-case"), name, noalloc, [sym("list"), 0n, fnName], [sym("list"), 18n, 5n], [sym("list"), 1n, 5n, 4n], [sym("list"), 20n, nslots], [sym("list"), 18n, 3n], [sym("list"), 18n, 14n], [sym("list"), 18n, 15n], ...body, [sym("list"), 2n, 15n, 5n, -32n], [sym("list"), 2n, 14n, 5n, -24n], [sym("list"), 2n, 3n, 5n, -16n], [sym("list"), 1n, 4n, 5n], [sym("list"), 19n, 5n], [sym("list"), 21n]];
+}
 
 /** Return a 2-value failure tuple for xav-bind-ok error-chaining. */
 /** @param {string} msg */
@@ -1228,7 +1241,7 @@ function xavRtI64UnboxP(tgt) {
 /** Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln) */
 /** @returns {XaiStrSet} */
 function xavRtStrictNoallocSet() {
-  return xavBuildSetLoop(["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk"], new Map());
+  return xavBuildSetLoop(["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk", "rt_arena_unwind_to", "rt_arena_unwind_to_depth"], new Map());
 }
 
 /** Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15) */
@@ -3836,56 +3849,272 @@ function xavPropagateEdges(edges, inStates, wl, fnName) {
   }
 }
 
-/**
- * Pair a block's outgoing abstract state with each CFG successor block for edge propagation.
- * Legacy fixnum guard on block exit:
- *   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
- *   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
- * Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
- */
-/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @returns {bigint} */
-function xavLegacyFallthroughFxMask(imap, s, e, l2b, fallBlk) {
-  const i0 = al_wrap((e - 1n));
-  if ((i0 < al_wrap((s + 1n)))) {
-    return 0n;
-  } else {
-    const ins0 = al_at(imap, i0);
-    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
-    if (((head(ins0) === 5n) && al_equal(nth(1n, ins0), "ne") && al_truthy((() => {
-  const tgt = nth(2n, ins0);
-  return al_or(xavTrapLabelP(tgt), () => (() => {
-  const tk = xavLblKey(tgt);
-  return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
-})());
-})()) && (head(ins1) === 13n) && (nth(2n, ins1) === 7n))) {
-      const tr = nth(1n, ins1);
-      const m0 = xavBit(tr);
-      if ((al_wrap((i0 - 3n)) >= s)) {
-        const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-        const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-        if (((head(ins2) === 25n) && (nth(1n, ins2) === tr) && (head(ins3) === 1n) && (nth(1n, ins3) === tr))) {
-          return (m0 | (xavBit(nth(2n, ins2)) | xavBit(nth(2n, ins3))));
-        } else {
-          return m0;
-        }
-      } else {
-        return m0;
-      }
-    } else {
+/** Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops. */
+/** @param {readonly unknown[]} ins @returns {bigint} */
+function xavGprWriteSuperset(ins) {
+  const op = head(ins);
+  switch (op) {
+    case 9n:
+    case 59n:
+    {
+      return 65535n;
+    }
+    case 18n:
+    case 20n:
+    {
+      return 16n;
+    }
+    case 19n:
+    {
+      return (xavBit(nth(1n, ins)) | 16n);
+    }
+    case 0n:
+    case 3n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 10n:
+    case 13n:
+    case 17n:
+    case 21n:
+    case 22n:
+    case 28n:
+    case 39n:
+    case 41n:
+    case 43n:
+    case 45n:
+    case 46n:
+    case 47n:
+    case 48n:
+    case 49n:
+    case 50n:
+    case 51n:
+    case 60n:
+    case 71n:
+    case 75n:
+    case 79n:
+    case 81n:
+    case 82n:
+    case 83n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 94n:
+    case 95n:
+    case 96n:
+    case 97n:
+    case 98n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 105n:
+    case 106n:
+    case 107n:
+    case 108n:
+    case 109n:
+    case 110n:
+    case 111n:
+    case 112n:
+    case 113n:
+    case 114n:
+    case 115n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 121n:
+    case 122n:
+    case 123n:
+    case 124n:
+    case 125n:
+    case 126n:
+    case 127n:
+    case 128n:
+    case 129n:
+    case 130n:
+    case 131n:
+    case 133n:
+    case 134n:
+    case 136n:
+    case 142n:
+    case 144n:
+    case 150n:
+    case 151n:
+    case 152n:
+    case 153n:
+    case 154n:
+    case 155n:
+    case 156n:
+    case 157n:
+    case 158n:
+    case 159n:
+    case 160n:
+    case 161n:
+    case 162n:
+    {
       return 0n;
+    }
+    default:
+    {
+      const [_r, wm, _xr, _xw] = xavAmirRwMasks(ins);
+      if ((wm === 0n)) {
+        return 65535n;
+      } else {
+        return wm;
+      }
     }
   }
 }
 
-/** Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge. */
-/** @param {XaiIntList} succs @param {readonly unknown[]} st @param {bigint} fallBlk @param {bigint} fxClr @param {XaiEdgeList} acc @returns {XaiEdgeList} */
-function xavPairSuccsFx(succs, st, fallBlk, fxClr, acc) {
+/** Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`. */
+/** @param {XaiIntIntMap} vids @param {bigint} wmask @param {bigint} r @param {bigint} nid */
+function xavVidKillMask(vids, wmask, r, nid) {
+  if ((r >= 16n)) {
+    return [vids, nid];
+  } else if ((!((wmask & xavBit(r)) === 0n))) {
+    return xavVidKillMask(mapPut(vids, r, nid), wmask, al_wrap((r + 1n)), al_wrap((nid + 1n)));
+  } else {
+    return xavVidKillMask(vids, wmask, al_wrap((r + 1n)), nid);
+  }
+}
+
+/** Forward-simulate intra-block register copy equivalence over `[idx, limit)` where equal IDs guarantee bit-identical 64-bit GPR contents. */
+/** @param {XaiInstVec} imap @param {bigint} idx @param {bigint} limit @param {XaiIntIntMap} vids @param {bigint} nid @returns {XaiIntIntMap} */
+function xavVidSimLoop(imap, idx, limit, vids, nid) {
+  if ((idx >= limit)) {
+    return vids;
+  } else {
+    const ins = al_at(imap, idx);
+    const op = head(ins);
+    if ((op === 1n)) {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, mapPut(vids, d, al_map_get_or(vids, s, s)), nid);
+    } else {
+      const wm = xavGprWriteSuperset(ins);
+      if ((wm === 0n)) {
+        return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, vids, nid);
+      } else if ((wm === 65535n)) {
+        return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, new Map(), 16n);
+      } else {
+        const [v2, nid2] = xavVidKillMask(vids, wm, 0n, nid);
+        return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, v2, nid2);
+      }
+    }
+  }
+}
+
+/** Collect the 16-bit mask of all GPRs whose simulated value ID equals `v1` or `v2`. */
+/** @param {XaiIntIntMap} vids @param {bigint} v1 @param {bigint} v2 @param {bigint} r @param {bigint} acc @returns {bigint} */
+function xavVidMatchMaskLoop(vids, v1, v2, r, acc) {
+  if ((r >= 16n)) {
+    return acc;
+  } else {
+    const vr = al_map_get_or(vids, r, r);
+    return xavVidMatchMaskLoop(vids, v1, v2, al_wrap((r + 1n)), (((vr === v1) || (vr === v2)) ? (acc | xavBit(r)) : acc));
+  }
+}
+
+/**
+ * Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
+ * Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+ * Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk */
+function xavFxGuardEdge(imap, s, e, l2b, fallBlk) {
+  const i0 = al_wrap((e - 1n));
+  if ((i0 < al_wrap((s + 1n)))) {
+    return [-1n, 0n];
+  } else {
+    const ins0 = al_at(imap, i0);
+    const op0 = head(ins0);
+    const fxBlk = ((!((op0 === 5n) || (op0 === 6n))) ? -1n : (() => {
+  const cc = nth(1n, ins0);
+  const tgt = nth(2n, ins0);
+  if (al_equal(cc, "ne")) {
+    if ((al_truthy(xavTrapLabelP(tgt)) || al_truthy((() => {
+  const tk = xavLblKey(tgt);
+  return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
+})()))) {
+      return fallBlk;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(cc, "e")) {
+    const tk = xavLblKey(tgt);
+    if ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk)))) {
+      return l2b.get(tk);
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+})());
+    if ((fxBlk < 0n)) {
+      return [-1n, 0n];
+    } else {
+      const ins1 = al_at(imap, al_wrap((i0 - 1n)));
+      if (((head(ins1) === 13n) && (nth(2n, ins1) === 7n))) {
+        const tr = nth(1n, ins1);
+        if (((al_wrap((i0 - 2n)) >= s) && al_truthy((() => {
+  const ins2 = al_at(imap, al_wrap((i0 - 2n)));
+  return (al_bool((head(ins2) === 25n)) && al_bool((nth(1n, ins2) === tr)));
+})()))) {
+          const ins2 = al_at(imap, al_wrap((i0 - 2n)));
+          const r2 = nth(2n, ins2);
+          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 2n)), new Map(), 16n);
+          const v1 = al_map_get_or(vids, tr, tr);
+          const v2 = al_map_get_or(vids, r2, r2);
+          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0n, 0n)];
+        } else {
+          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 1n)), new Map(), 16n);
+          const v1 = al_map_get_or(vids, tr, tr);
+          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
+        }
+      } else if (((i0 >= al_wrap((s + 2n))) && (((head(ins1) === 28n) && (nth(1n, ins1) === nth(2n, ins1))) || ((head(ins1) === 10n) && (nth(2n, ins1) === 0n))) && al_truthy((() => {
+  const ins2 = al_at(imap, al_wrap((i0 - 2n)));
+  return (al_bool((head(ins2) === 31n)) && (al_bool((nth(1n, ins2) === nth(1n, ins1))) && al_bool((nth(2n, ins2) === 7n))));
+})()))) {
+        const tmp = nth(1n, al_at(imap, al_wrap((i0 - 2n))));
+        if (((al_wrap((i0 - 3n)) >= s) && al_truthy((() => {
+  const ins3 = al_at(imap, al_wrap((i0 - 3n)));
+  return (al_bool((head(ins3) === 25n)) && al_bool((nth(1n, ins3) === tmp)));
+})()))) {
+          const ins3 = al_at(imap, al_wrap((i0 - 3n)));
+          const r2 = nth(2n, ins3);
+          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 3n)), new Map(), 16n);
+          const v1 = al_map_get_or(vids, tmp, tmp);
+          const v2 = al_map_get_or(vids, r2, r2);
+          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0n, 0n)];
+        } else {
+          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 2n)), new Map(), 16n);
+          const v1 = al_map_get_or(vids, tmp, tmp);
+          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
+        }
+      } else {
+        return [-1n, 0n];
+      }
+    }
+  }
+}
+
+/** Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`). */
+/** @param {XaiIntList} succs @param {readonly unknown[]} st @param {bigint} fxBlk @param {bigint} fxClr @param {XaiEdgeList} acc @returns {XaiEdgeList} */
+function xavPairSuccsFx(succs, st, fxBlk, fxClr, acc) {
   if ((succs === null)) {
     return acc;
   } else {
     const sb = head(succs);
-    const est = (((!(fxClr === 0n)) && (sb === fallBlk)) ? xavMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), (nth(9n, st) & ((fxClr ^ 65535n) & 65535n))) : st);
-    return xavPairSuccsFx(tail(succs), st, fallBlk, fxClr, cons(cons(sb, est), acc));
+    const est = (((!(fxClr === 0n)) && (sb === fxBlk)) ? xavMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), (nth(9n, st) & ((fxClr ^ 65535n) & 65535n))) : st);
+    return xavPairSuccsFx(tail(succs), st, fxBlk, fxClr, cons(cons(sb, est), acc));
   }
 }
 
@@ -3913,8 +4142,8 @@ function xavCfgWorklist(wl, inStates, nb, bmap, imap, llist, l2b, fnName, rtTbls
         return [null, inStates, fnNoalloc, err];
       } else {
         const na2 = (al_truthy(fnNoalloc) ? fnNoalloc : xavFlagP(nth(2n, outSt), 512n));
-        const fxClr = xavLegacyFallthroughFxMask(imap, s, e, l2b, al_wrap((b + 1n)));
-        const allEdges = xavPairSuccsFx(succs, outSt, al_wrap((b + 1n)), fxClr, catchEdges);
+        const [fxBlk, fxClr] = xavFxGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)));
+        const allEdges = xavPairSuccsFx(succs, outSt, fxBlk, fxClr, catchEdges);
         const [pok, in2, wl2, perr] = xavPropagateEdges(allEdges, inStates, rem, fnName);
         if ((pok === null)) {
           return [null, in2, na2, perr];
@@ -5112,7 +5341,7 @@ function xavRunCheckEncoder(comp, td) {
 
 /** Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject. */
 function xavNegativeTests() {
-  return [xavNegCase("neg-stack-unbalanced", null, [0n, "xfn_neg1"], [10n, 7n, 0n], [5n, "e", ".L1"], [18n, 0n], [0n, ".L1"], [21n]), xavNegCase("neg-stack-ret-non0", null, [0n, "xfn_neg2"], [18n, 0n], [21n]), xavNegCase("neg-leaf-clobber-rbx", null, [0n, "xfn_neg3"], [4n, 3n, 8n], [21n]), xavNegCase("neg-framed-missing-r14-restore", null, [0n, "xfn_neg4"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 14n, 16n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-float-in-gc-slot", null, "xfn_neg5", 4n, [20n, 7n], [92n, 0n, 7n], [96n, 5n, -40n, 0n]), xavNegFramed("neg-raw-gpr-in-gc-slot-at-call", null, "xfn_neg6", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-load32-raw-in-gc-slot-at-call", null, "xfn_neg6b", 4n, [20n, 7n], [135n, 0n, 7n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-ror32-raw-in-gc-slot-at-call", null, "xfn_neg6c", 4n, [20n, 7n], [4n, 0n, 8n], [137n, 0n, 3n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-bswap32-raw-in-gc-slot-at-call", null, "xfn_neg6d", 4n, [20n, 7n], [4n, 0n, 8n], [138n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-store32-taints-gc-slot-at-call", null, "xfn_neg6e", 4n, [20n, 7n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [136n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-caller-saved-r9-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg8"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 8n], [9n, "xfn_foo"], [23n, 0n, 9n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-caller-saved-xmm12-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg9"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [92n, 12n, 7n], [9n, "xfn_foo"], [92n, 0n, 0n], [86n, 0n, 12n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-sib-idx-rsp", null, [0n, "xfn_neg10"], [44n, 0n, 3n, 4n], [21n]), xavNegFramed("neg-write-retaddr", null, "xfn_neg11", 3n, [4n, 0n, 0n], [3n, 5n, 8n, 0n]), xavNegFramed("neg-c1-sandbox-tick-dead", null, "xfn_neg12", 3n, [9n, "rt_sandbox_tick"], [4n, 13n, 0n]), xavNegCase("neg-c2-leaf-rbp-clobber", null, [0n, "xfn_neg13"], [4n, 5n, 8n], [21n]), xavNegCase("neg-c2-unsaved-rbx-restore", null, [0n, "xfn_neg14"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 0n], [18n, 14n], [18n, 15n], [4n, 3n, 16n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c2-push-before-rbp", null, [0n, "xfn_neg15"], [18n, 0n], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c3-pre-prodone-retaddr", null, [0n, "xfn_neg16"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [4n, 0n, 0n], [3n, 5n, 8n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-c3-sib-retaddr", null, "xfn_neg17", 3n, [4n, 1n, 1n], [4n, 0n, 0n], [45n, 5n, 1n, 0n]), xavNegFramed("neg-c3-rsp-retaddr", null, "xfn_neg18", 3n, [4n, 0n, 0n], [3n, 4n, 40n, 0n]), xavNegFramed("neg-c3-32b-overflow", null, "xfn_neg19", 3n, [12n, 4n, 8n], [113n, 0n, 0n, 0n], [107n, 5n, -40n, 0n]), xavNegFramed("neg-c4-nslots-too-big", null, "xfn_neg20", 100n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-c4-push-raw-gc", null, "xfn_neg21", 4n, [92n, 0n, 7n], [93n, 0n, 0n], [18n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-c4-launder-raw-add", null, "xfn_neg22", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-c5-noalloc-gap", true, [0n, "xfn_neg23"], [18n, 5n], [1n, 5n, 4n], [4n, 0n, 0n], [20n, 0n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c6-fallthrough-eof", null, [0n, "xfn_neg24"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 0n, 8n]), xavNegCase("neg-c6-call-dead-label", null, [0n, "xfn_victim"], [4n, 0n, 8n], [21n], [0n, ".Lsecret"], [4n, 13n, 0n], [21n], [0n, "xfn_neg25"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [9n, ".Lsecret"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-h1-axpy-xmm8", null, "xfn_neg26", 3n, [92n, 8n, 7n], [9n, "rt_b_f64_vec_axpy"], [92n, 0n, 0n], [86n, 0n, 8n]), xavNegCase("neg-h2-user-call-rdx", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg27"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 2n, 16n], [9n, "xfn_foo"], [23n, 0n, 2n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-h3-r12-rewind", null, [0n, "xfn_neg28"], [12n, 12n, 65536n], [21n]), xavNegFramed("neg-h3-r12-stale-gc", null, "xfn_neg29", 3n, [1n, 3n, 12n], [11n, 3n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [1n, 12n, 3n]), xavNegCase("neg-f1-unframed-gc-call", null, [0n, "xfn_neg30"], [12n, 4n, 8n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [11n, 4n, 8n], [21n]), xavNegCase("neg-f1-f64-at-call", true, [0n, "xfn_neg31$f64"], [12n, 4n, 8n], [9n, "rt_b_at"], [11n, 4n, 8n], [21n]), xavNegFramed("neg-f2-rt-at-xmm0", null, "xfn_neg32", 3n, [92n, 0n, 7n], [9n, "rt_b_at"], [86n, 0n, 0n]), xavNegFramed("neg-f3-raw-imm-gc-slot", null, "xfn_neg33", 4n, [20n, 7n], [4n, 0n, 5n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegFramed("neg-f3-push-pop-raw-rbx", null, "xfn_neg34", 4n, [20n, 7n], [36n, 3n, 1n], [18n, 3n], [19n, 3n], [9n, "rt_gc"]), xavNegFramed("neg-f3-syscall-raw-gc", null, "xfn_neg35", 4n, [20n, 7n], [4n, 0n, 24n], [53n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegCase("neg-f4-rt-gadget-lbl", null, [0n, "xfn_neg36"], [4n, 0n, 8n], [21n], [0n, "rt_evil"], [4n, 13n, 0n], [21n]), xavNegCase("neg-f4-empty-jtbl-spoof", null, [0n, "xfn_neg37"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 10n, "xfn_other.Lctbl_0"], [44n, 0n, 10n, 1n], [60n, 0n]), xavNegFramed("neg-f3-lea-r10-raw", null, "xfn_neg38", 4n, [20n, 7n], [36n, 10n, 3n], [14n, 3n, 10n, 1n], [9n, "rt_gc"]), xavNegFramed("neg-f3-imul-raw-imm", null, "xfn_neg39", 4n, [20n, 7n], [4n, 0n, 13n], [4n, 1n, 5n], [36n, 0n, 3n], [37n, 0n, 1n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegFramed("neg-map-keys-xmm-clobber", null, "xfn_neg40", 3n, [92n, 0n, 7n], [9n, "rt_b_map_keys"], [86n, 0n, 0n]), xavNegCase("neg-r5-8-push-r15", null, [0n, "xfn_clobber_r15_via_push"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [11n, 4n, 8n], [4n, 0n, 7992n], [18n, 0n], [4n, 15n, 0n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-r5-8-nslots-smash", null, [0n, "xfn_smash_nslots"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [11n, 4n, 40n], [20n, 999999n], [12n, 4n, 24n], [20n, 7n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-r5-8-pop-protected", null, "xfn_pop_prot", 3n, [19n, 0n], [18n, 0n]), xavNegFramed("neg-r5-9-corrupt-gc-ptr", null, "xfn_corrupt_gc_ptr", 4n, [20n, 7n], [4n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-r5-9-codeptr-gc", null, [0n, "xfn_other"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-r5-9-codeptr-add4-gc", null, [0n, "xfn_other2"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_add4_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other2"], [11n, 0n, 4n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-r5-9-lea-rm-forge-gc", null, "xfn_lea_rm_forge", 4n, [20n, 7n], [4n, 0n, 0n], [14n, 0n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-rev-h1-epilogue-add-rsp-rbp", null, [0n, "xfn_rev_h1a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [11n, 4n, 8n], [4n, 0n, 0n], [18n, 0n], [19n, 5n], [21n]), xavNegCase("neg-rev-h1-preframe-pop-rbp", null, [0n, "xfn_rev_h1b"], [18n, 5n], [19n, 0n], [18n, 0n], [19n, 5n], [21n]), xavNegCase("neg-rev-h2-incomplete-pro-pushi", null, [0n, "xfn_rev_h2a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [20n, 1n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-rev-h2-incomplete-pro-raw-push", null, [0n, "xfn_rev_h2b"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-rev-h3-and-ri-tag-forge", null, "xfn_rev_h3a", 4n, [20n, 7n], [4n, 0n, 7n], [31n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-not-r-tag-forge", null, "xfn_rev_h3b", 4n, [20n, 7n], [4n, 0n, 8n], [62n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-neg-nil-tag-forge", null, "xfn_rev_h3c", 4n, [20n, 7n], [4n, 0n, 7n], [61n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-sub-rr-nil-tag-forge", null, "xfn_rev_h3d", 4n, [20n, 7n], [4n, 0n, 8n], [4n, 1n, 7n], [24n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-rev-m2-xstr-code-fn", null, [0n, "xstr_fake_code"], [4n, 0n, 0n], [21n], [0n, "xfn_rev_m2a"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xstr_fake_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-rev-m2-xstr-local-lbl", null, "xfn_rev_m2b", 4n, [20n, 7n], [0n, "xstr_local_code"], [15n, 0n, "xstr_local_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-covers-uninit", null, "xfn_neggcd1", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-covers-stale", null, "xfn_neggcd2", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [142n, 5n, -8n, 4n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-below-roots", null, "xfn_neggcd3", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 2n]), xavNegFramed("neg-gcd-count-exceeds-frame", null, "xfn_neggcd4", 3n, [142n, 5n, -8n, 4n]), xavNegFramed("neg-gcd-live-slot-uncounted", null, "xfn_neggcd5", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-read-never-written", null, "xfn_neggcd6", 3n, [12n, 4n, 16n], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-merge-raw-in-scanned-slot", null, "xfn_neggcd7", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [10n, 7n, 0n], [5n, "e", ".Lgcd7"], [142n, 5n, -8n, 4n], [0n, ".Lgcd7"], [4n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-staged-outside-window", null, "xfn_neggcd8", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [142n, 5n, -48n, 7n], [14n, 6n, 5n, -48n], [4n, 7n, 2n], [9n, "rt_b_list"]), xavNegFramed("neg-gcd-count-above-limit", null, "xfn_neggcd9", 3n, [12n, 4n, 512n], [142n, 5n, -8n, 55n]), xavNegFramed("neg-gcd-count-covers-raw-float", null, "xfn_neggcd10", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 4n, 8n, 0n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-movss-uninit-read", null, "xfn_neggcd11", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [115n, 4n, 8n, 0n], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-unaligned-movsd-uninit-read", null, "xfn_neggcd12", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 5n, -44n, 0n], [2n, 0n, 5n, -48n]), xavNegFramed("neg-gcd-stale-movss-launder", null, "xfn_neggcd13", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -48n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [115n, 5n, -48n, 0n], [2n, 1n, 5n, -48n]), xavNegFramed("neg-gcd-partial-gpr-below-window", null, "xfn_neggcd14", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 1n, 12345n], [136n, 5n, -40n, 1n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-unaligned-gpr-below-window", null, "xfn_neggcd15", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [3n, 5n, -48n, 0n], [4n, 1n, 12345n], [3n, 5n, -44n, 1n], [142n, 5n, -8n, 5n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"])];
+  return [xavNegCase("neg-stack-unbalanced", null, [0n, "xfn_neg1"], [10n, 7n, 0n], [5n, "e", ".L1"], [18n, 0n], [0n, ".L1"], [21n]), xavNegCase("neg-stack-ret-non0", null, [0n, "xfn_neg2"], [18n, 0n], [21n]), xavNegCase("neg-leaf-clobber-rbx", null, [0n, "xfn_neg3"], [4n, 3n, 8n], [21n]), xavNegCase("neg-framed-missing-r14-restore", null, [0n, "xfn_neg4"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 14n, 16n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-float-in-gc-slot", null, "xfn_neg5", 4n, [20n, 7n], [92n, 0n, 7n], [96n, 5n, -40n, 0n]), xavNegFramed("neg-raw-gpr-in-gc-slot-at-call", null, "xfn_neg6", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-load32-raw-in-gc-slot-at-call", null, "xfn_neg6b", 4n, [20n, 7n], [135n, 0n, 7n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-ror32-raw-in-gc-slot-at-call", null, "xfn_neg6c", 4n, [20n, 7n], [4n, 0n, 8n], [137n, 0n, 3n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-bswap32-raw-in-gc-slot-at-call", null, "xfn_neg6d", 4n, [20n, 7n], [4n, 0n, 8n], [138n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-store32-taints-gc-slot-at-call", null, "xfn_neg6e", 4n, [20n, 7n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [136n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-caller-saved-r9-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg8"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 8n], [9n, "xfn_foo"], [23n, 0n, 9n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-caller-saved-xmm12-clobber", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg9"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [92n, 12n, 7n], [9n, "xfn_foo"], [92n, 0n, 0n], [86n, 0n, 12n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-sib-idx-rsp", null, [0n, "xfn_neg10"], [44n, 0n, 3n, 4n], [21n]), xavNegFramed("neg-write-retaddr", null, "xfn_neg11", 3n, [4n, 0n, 0n], [3n, 5n, 8n, 0n]), xavNegFramed("neg-c1-sandbox-tick-dead", null, "xfn_neg12", 3n, [9n, "rt_sandbox_tick"], [4n, 13n, 0n]), xavNegCase("neg-c2-leaf-rbp-clobber", null, [0n, "xfn_neg13"], [4n, 5n, 8n], [21n]), xavNegCase("neg-c2-unsaved-rbx-restore", null, [0n, "xfn_neg14"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 0n], [18n, 14n], [18n, 15n], [4n, 3n, 16n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c2-push-before-rbp", null, [0n, "xfn_neg15"], [18n, 0n], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c3-pre-prodone-retaddr", null, [0n, "xfn_neg16"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [4n, 0n, 0n], [3n, 5n, 8n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-c3-sib-retaddr", null, "xfn_neg17", 3n, [4n, 1n, 1n], [4n, 0n, 0n], [45n, 5n, 1n, 0n]), xavNegFramed("neg-c3-rsp-retaddr", null, "xfn_neg18", 3n, [4n, 0n, 0n], [3n, 4n, 40n, 0n]), xavNegFramed("neg-c3-32b-overflow", null, "xfn_neg19", 3n, [12n, 4n, 8n], [113n, 0n, 0n, 0n], [107n, 5n, -40n, 0n]), xavNegFramed("neg-c4-nslots-too-big", null, "xfn_neg20", 100n, [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-c4-push-raw-gc", null, "xfn_neg21", 4n, [92n, 0n, 7n], [93n, 0n, 0n], [18n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-c4-launder-raw-add", null, "xfn_neg22", 4n, [20n, 7n], [92n, 0n, 7n], [93n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-c5-noalloc-gap", true, [0n, "xfn_neg23"], [18n, 5n], [1n, 5n, 4n], [4n, 0n, 0n], [20n, 0n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-c6-fallthrough-eof", null, [0n, "xfn_neg24"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 0n, 8n]), xavNegCase("neg-c6-call-dead-label", null, [0n, "xfn_victim"], [4n, 0n, 8n], [21n], [0n, ".Lsecret"], [4n, 13n, 0n], [21n], [0n, "xfn_neg25"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [9n, ".Lsecret"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-h1-axpy-xmm8", null, "xfn_neg26", 3n, [92n, 8n, 7n], [9n, "rt_b_f64_vec_axpy"], [92n, 0n, 0n], [86n, 0n, 8n]), xavNegCase("neg-h2-user-call-rdx", null, [0n, "xfn_foo"], [4n, 0n, 8n], [21n], [0n, "xfn_neg27"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 2n, 16n], [9n, "xfn_foo"], [23n, 0n, 2n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-h3-r12-rewind", null, [0n, "xfn_neg28"], [12n, 12n, 65536n], [21n]), xavNegFramed("neg-h3-r12-stale-gc", null, "xfn_neg29", 3n, [1n, 3n, 12n], [11n, 3n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [1n, 12n, 3n]), xavNegCase("neg-f1-unframed-gc-call", null, [0n, "xfn_neg30"], [12n, 4n, 8n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [11n, 4n, 8n], [21n]), xavNegCase("neg-f1-f64-at-call", true, [0n, "xfn_neg31$f64"], [12n, 4n, 8n], [9n, "rt_b_at"], [11n, 4n, 8n], [21n]), xavNegFramed("neg-f2-rt-at-xmm0", null, "xfn_neg32", 3n, [92n, 0n, 7n], [9n, "rt_b_at"], [86n, 0n, 0n]), xavNegFramed("neg-f3-raw-imm-gc-slot", null, "xfn_neg33", 4n, [20n, 7n], [4n, 0n, 5n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegFramed("neg-f3-push-pop-raw-rbx", null, "xfn_neg34", 4n, [20n, 7n], [36n, 3n, 1n], [18n, 3n], [19n, 3n], [9n, "rt_gc"]), xavNegFramed("neg-f3-syscall-raw-gc", null, "xfn_neg35", 4n, [20n, 7n], [4n, 0n, 24n], [53n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegCase("neg-f4-rt-gadget-lbl", null, [0n, "xfn_neg36"], [4n, 0n, 8n], [21n], [0n, "rt_evil"], [4n, 13n, 0n], [21n]), xavNegCase("neg-f4-empty-jtbl-spoof", null, [0n, "xfn_neg37"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 10n, "xfn_other.Lctbl_0"], [44n, 0n, 10n, 1n], [60n, 0n]), xavNegFramed("neg-f3-lea-r10-raw", null, "xfn_neg38", 4n, [20n, 7n], [36n, 10n, 3n], [14n, 3n, 10n, 1n], [9n, "rt_gc"]), xavNegFramed("neg-f3-imul-raw-imm", null, "xfn_neg39", 4n, [20n, 7n], [4n, 0n, 13n], [4n, 1n, 5n], [36n, 0n, 3n], [37n, 0n, 1n], [3n, 5n, -40n, 0n], [9n, "rt_gc"]), xavNegFramed("neg-map-keys-xmm-clobber", null, "xfn_neg40", 3n, [92n, 0n, 7n], [9n, "rt_b_map_keys"], [86n, 0n, 0n]), xavNegCase("neg-r5-8-push-r15", null, [0n, "xfn_clobber_r15_via_push"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [11n, 4n, 8n], [4n, 0n, 7992n], [18n, 0n], [4n, 15n, 0n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-r5-8-nslots-smash", null, [0n, "xfn_smash_nslots"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [11n, 4n, 40n], [20n, 999999n], [12n, 4n, 24n], [20n, 7n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-r5-8-pop-protected", null, "xfn_pop_prot", 3n, [19n, 0n], [18n, 0n]), xavNegFramed("neg-r5-9-corrupt-gc-ptr", null, "xfn_corrupt_gc_ptr", 4n, [20n, 7n], [4n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-r5-9-codeptr-gc", null, [0n, "xfn_other"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-r5-9-codeptr-add4-gc", null, [0n, "xfn_other2"], [4n, 0n, 0n], [21n], [0n, "xfn_codeptr_add4_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xfn_other2"], [11n, 0n, 4n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-r5-9-lea-rm-forge-gc", null, "xfn_lea_rm_forge", 4n, [20n, 7n], [4n, 0n, 0n], [14n, 0n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-rev-h1-epilogue-add-rsp-rbp", null, [0n, "xfn_rev_h1a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [11n, 4n, 8n], [4n, 0n, 0n], [18n, 0n], [19n, 5n], [21n]), xavNegCase("neg-rev-h1-preframe-pop-rbp", null, [0n, "xfn_rev_h1b"], [18n, 5n], [19n, 0n], [18n, 0n], [19n, 5n], [21n]), xavNegCase("neg-rev-h2-incomplete-pro-pushi", null, [0n, "xfn_rev_h2a"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [20n, 1n], [18n, 14n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegCase("neg-rev-h2-incomplete-pro-raw-push", null, [0n, "xfn_rev_h2b"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 0n], [18n, 15n], [2n, 15n, 5n, -32n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-rev-h3-and-ri-tag-forge", null, "xfn_rev_h3a", 4n, [20n, 7n], [4n, 0n, 7n], [31n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-not-r-tag-forge", null, "xfn_rev_h3b", 4n, [20n, 7n], [4n, 0n, 8n], [62n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-neg-nil-tag-forge", null, "xfn_rev_h3c", 4n, [20n, 7n], [4n, 0n, 7n], [61n, 0n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-rev-h3-sub-rr-nil-tag-forge", null, "xfn_rev_h3d", 4n, [20n, 7n], [4n, 0n, 8n], [4n, 1n, 7n], [24n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegCase("neg-rev-m2-xstr-code-fn", null, [0n, "xstr_fake_code"], [4n, 0n, 0n], [21n], [0n, "xfn_rev_m2a"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [15n, 0n, "xstr_fake_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavNegFramed("neg-rev-m2-xstr-local-lbl", null, "xfn_rev_m2b", 4n, [20n, 7n], [0n, "xstr_local_code"], [15n, 0n, "xstr_local_code"], [11n, 0n, 2n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-covers-uninit", null, "xfn_neggcd1", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-covers-stale", null, "xfn_neggcd2", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [142n, 5n, -8n, 4n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-count-below-roots", null, "xfn_neggcd3", 3n, [12n, 4n, 16n], [142n, 5n, -8n, 2n]), xavNegFramed("neg-gcd-count-exceeds-frame", null, "xfn_neggcd4", 3n, [142n, 5n, -8n, 4n]), xavNegFramed("neg-gcd-live-slot-uncounted", null, "xfn_neggcd5", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-read-never-written", null, "xfn_neggcd6", 3n, [12n, 4n, 16n], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-merge-raw-in-scanned-slot", null, "xfn_neggcd7", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [10n, 7n, 0n], [5n, "e", ".Lgcd7"], [142n, 5n, -8n, 4n], [0n, ".Lgcd7"], [4n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-staged-outside-window", null, "xfn_neggcd8", 3n, [12n, 4n, 16n], [142n, 5n, -40n, 7n], [142n, 5n, -48n, 7n], [14n, 6n, 5n, -48n], [4n, 7n, 2n], [9n, "rt_b_list"]), xavNegFramed("neg-gcd-count-above-limit", null, "xfn_neggcd9", 3n, [12n, 4n, 512n], [142n, 5n, -8n, 55n]), xavNegFramed("neg-gcd-count-covers-raw-float", null, "xfn_neggcd10", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 4n, 8n, 0n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-movss-uninit-read", null, "xfn_neggcd11", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [115n, 4n, 8n, 0n], [2n, 0n, 5n, -40n]), xavNegFramed("neg-gcd-unaligned-movsd-uninit-read", null, "xfn_neggcd12", 3n, [12n, 4n, 16n], [92n, 0n, 7n], [96n, 5n, -44n, 0n], [2n, 0n, 5n, -48n]), xavNegFramed("neg-gcd-stale-movss-launder", null, "xfn_neggcd13", 3n, [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -48n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [115n, 5n, -48n, 0n], [2n, 1n, 5n, -48n]), xavNegFramed("neg-gcd-partial-gpr-below-window", null, "xfn_neggcd14", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 1n, 12345n], [136n, 5n, -40n, 1n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-gcd-unaligned-gpr-below-window", null, "xfn_neggcd15", 3n, [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [3n, 5n, -48n, 0n], [4n, 1n, 12345n], [3n, 5n, -44n, 1n], [142n, 5n, -8n, 5n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-n20-or-clobbered-alias", null, "xfn_negn20a", 4n, [20n, 7n], [4n, 0n, 8n], [4n, 6n, 8n], [1n, 7n, 0n], [4n, 7n, 7n], [25n, 0n, 6n], [13n, 0n, 7n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-n20-add-not-or-guard", null, "xfn_negn20b", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [23n, 0n, 6n], [13n, 0n, 7n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-n20-wrong-edge-je", null, "xfn_negn20c", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [25n, 0n, 6n], [13n, 0n, 7n], [5n, "e", ".Ln20c_ok"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [0n, ".Ln20c_ok"], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"]), xavNegFramed("neg-n20-test-mask6-incomplete", null, "xfn_negn20d", 4n, [20n, 7n], [4n, 0n, 7n], [4n, 6n, 8n], [1n, 7n, 0n], [25n, 0n, 6n], [13n, 0n, 6n], [5n, "ne", "rt_err_not_num"], [1n, 0n, 7n], [23n, 0n, 6n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"])];
 }
 
 /** Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted. */
@@ -5217,6 +5446,22 @@ function xavRunPosTargetsLoop(targets, comp, td, totFns, totInsts, verbose) {
 function xavWriteCmpIReg(td) {
   const lp = (td + "/reg_cmp_i.aln");
   const _w = writeFile(lp, ("(def leaf-le (a b) (<= a b))\n" + "(def leaf-ge (a b) (>= a b))\n" + "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" + "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"));
+  return lp;
+}
+
+/** Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path. */
+/** @param {string} td @caps !fs @returns {string} */
+function xavWriteN20Reg(td) {
+  const lp = (td + "/reg_n20.aln");
+  const _w = writeFile(lp, ("(def comb ((i i64) (n i64) (acc i64)) -> i64\n" + "  (if (>= i n)\n" + "    acc\n" + "    (let ((xs (list 0 i)))\n" + "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n" + "(def add-nth ((xs (list i64)) (x i64)) -> i64\n" + "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n" + "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n"));
+  return lp;
+}
+
+/** Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path. */
+/** @param {string} td @caps !fs @returns {string} */
+function xavWriteN22Reg(td) {
+  const lp = (td + "/reg_n22.aln");
+  const _w = writeFile(lp, ("(def throw2 () (return-val (values 10 20)))\n" + "(def throw3 () (return-val (values 10 20 30)))\n" + "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n" + "(def throw-loop ((i i64) (n i64))\n" + "  (if (>= i n)\n" + "    (return-val (values i (+ i 1) (+ i 2)))\n" + "    (if (= i 3)\n" + "      (return-val (values 100 200))\n" + "      (throw-loop (+ i 1) n))))\n" + "(def throw-arena ((x i64))\n" + "  (with-arena\n" + "    (let ((xs (list x (+ x 1))))\n" + "      (return-val (values (car xs) (car (cdr xs)))))))\n" + "(def main ()\n" + "  (list\n" + "    (mv-let (a b) (catch-return (throw2)) (list a b))\n" + "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n" + "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n" + "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n" + "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n" + "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"));
   return lp;
 }
 
@@ -6831,7 +7076,10 @@ function xavAmirMemInfo(ins) {
  *   1: nslots        (int >= 0 from prologue push-i)
  *   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
  *                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
- *                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
+ *                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd;
+ *                     11=r9-catch-ptr: r9 holds a checked non-null catch-frame pointer from gs:[208];
+ *                     12=mv-marker-ok: gs:[224]==rsp proven; 13=r11-mv-cnt: r11==gs:[216] while bit 12 set;
+ *                     14=mv-regs-clean: rdx/rcx/r8 untouched since user call or catch-handler entry)
  *   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
  *   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
  *   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -7052,7 +7300,7 @@ function xavAmirStMerge(old, new_, fnName, blk) {
   } else {
     const structFl = (fl1 & 1087n);
     const dirtyFl = ((fl1 | fl2) & 448n);
-    const proFl = ((fl1 & fl2) & 512n);
+    const proFl = ((fl1 & fl2) & 31232n);
     const mfl = ((structFl | (dirtyFl | proFl)) | al_wrap((((xavHi(fl1) > xavHi(fl2)) ? xavHi(fl1) : xavHi(fl2)) << 16n)));
     return [true, xavAmirMkSt(rsp1, ((ns2 < ns1) ? ns2 : ns1), mfl, (nth(3n, old) & nth(3n, new_)), (nth(4n, old) & nth(4n, new_)), xavVkJoin(nth(5n, old), nth(5n, new_)), xavRslotsMerge(nth(6n, old), nth(6n, new_)), nth(7n, old), (nth(8n, old) & nth(8n, new_)), (nth(9n, old) | nth(9n, new_)))];
   }
@@ -7446,7 +7694,17 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       const f1 = (al_truthy(isRest3) ? xavFlagClr(flags, 64n) : ((!((wmask & 8n) === 0n)) ? xavFlagSet(flags, 64n) : flags));
       const f2 = (al_truthy(isRest14) ? xavFlagClr(f1, 128n) : ((!((wmask & 16384n) === 0n)) ? xavFlagSet(f1, 128n) : f1));
       const f3 = (al_truthy(isRest15) ? xavFlagClr(f2, 256n) : ((!((wmask & 32768n) === 0n)) ? xavFlagSet(f2, 256n) : f2));
-      const f4 = (al_truthy(isUncountedCsSave) ? xavFlagSet(f3, xavAmirCsSavedBit(nth(3n, ins))) : f3);
+      const f3b = ((!((wmask & 512n) === 0n)) ? xavFlagClr(f3, 2048n) : f3);
+      const mvCmovP = xavAmirMvCmovOkP(prevIns, ins, (al_truthy(xavFlagP(f3b, 4096n)) ? (al_truthy(xavFlagP(f3b, 8192n)) ? xavFlagP(f3b, 16384n) : null) : null), vk);
+      const f3c = (((op === 18n) || (op === 19n) || (op === 20n) || (!((wmask & 16n) === 0n)) || (((op === 71n) || (op === 150n)) && ((nth(1n, ins) === 224n) || (nth(1n, ins) === 216n)))) ? xavFlagClr(f3b, 28672n) : (((op === 70n) && (nth(1n, ins) === 11n) && (nth(2n, ins) === 216n) && al_truthy(xavFlagP(f3b, 4096n))) ? xavFlagSet(f3b, 8192n) : (() => {
+  const fc0 = ((!((wmask & 2048n) === 0n)) ? xavFlagClr(f3b, 8192n) : f3b);
+  if (((!al_truthy(mvCmovP)) && (!((wmask & 262n) === 0n)))) {
+    return xavFlagClr(fc0, 16384n);
+  } else {
+    return fc0;
+  }
+})()));
+      const f4 = (al_truthy(isUncountedCsSave) ? xavFlagSet(f3c, xavAmirCsSavedBit(nth(3n, ins))) : f3c);
       const soffs1 = (al_truthy(isUncountedCsSave) ? mapPut(soffs, nth(3n, ins), disp) : soffs);
       const w12 = al_bool((!((wmask & 4096n) === 0n)));
       const notw = ((wmask ^ 65535n) & 65535n);
@@ -7534,7 +7792,7 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         } else {
           const poff = al_wrap((rsp + 8n));
           const rtag = ((al_truthy(framed) && (poff <= -16n)) ? rslots.get(poff) : null);
-          const nfl = ((r === 5n) ? xavFlagClr(f4, 575n) : xavFlagClr(f4, 512n));
+          const nfl = ((r === 5n) ? xavFlagClr(f4, 2623n) : xavFlagClr(f4, 512n));
           const nsoffs = ((r === 5n) ? new Map() : soffs1);
           const nrslots = ((al_truthy(framed) && rslots.has(poff)) ? mapDel(rslots, poff) : rslots);
           const popVk = (al_eq(rtag, sym("nfx")) ? 1n : (al_eq(rtag, sym("uninit")) ? 3n : ((!(rtag === null)) ? 2n : 3n)));
@@ -7547,7 +7805,7 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         if ((!(al_truthy(framed) && al_truthy(rbpSaved)))) {
           return [null, st, (fnName + "@" + String(idx) + ": illegal mov rsp, rbp")];
         } else {
-          return [true, xavAmirMkSt(-8n, nslots, xavFlagClr(f4, 571n), am1, b1, vk, new Map(), new Map(), aux1, nfx), null];
+          return [true, xavAmirMkSt(-8n, nslots, xavFlagClr(f4, 2619n), am1, b1, vk, new Map(), new Map(), aux1, nfx), null];
         }
       } else if (((op === 12n) && (nth(1n, ins) === 4n))) {
         const k = nth(2n, ins);
@@ -7601,7 +7859,15 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           const naux = xavAmirPackAux(0n, ((aux1 >> 16n) & 49160n), 0n);
           const nnfx0 = (nfx & ((gset ^ 65535n) & 65535n));
           const nnfx = xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt));
-          return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), nam, nb1, vk1, ((al_truthy(isGcCall) && al_truthy(framed) && al_truthy(xavFlagP(f4, 1024n))) ? xavAmirUninitBelowWindow(al_wrap((rsp + 8n)), -8n, nslots, rslots, true) : rslots), soffs1, naux, nnfx), null];
+          const nflCall = (() => {
+  const fc = xavFlagClr(f4, 31232n);
+  if (al_truthy(isUserCall)) {
+    return xavFlagSet(fc, 16384n);
+  } else {
+    return fc;
+  }
+})();
+          return [true, xavAmirMkSt(rsp, nslots, nflCall, nam, nb1, vk1, ((al_truthy(isGcCall) && al_truthy(framed) && al_truthy(xavFlagP(f4, 1024n))) ? xavAmirUninitBelowWindow(al_wrap((rsp + 8n)), -8n, nslots, rslots, true) : rslots), soffs1, naux, nnfx), null];
         }
       } else if ((op === 21n)) {
         if ((!(rsp === 0n))) {
@@ -7641,6 +7907,12 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       } else {
         if ((!((wmask & 16n) === 0n))) {
           return [null, st, (fnName + "@" + String(idx) + ": unauthorized write to rsp")];
+        } else if (al_truthy(mvCmovP)) {
+          const d = nth(2n, ins);
+          const s = nth(3n, ins);
+          const nvk = xavVkSet(vk, d, 1n);
+          const nnfx = xavNfxPut(nfx, d, al_or(xavNfxP(nfx, d), () => xavNfxP(nfx, s)));
+          return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, nvk, rslots, soffs1, aux1, nnfx), null];
         } else {
           const [nvk, nrslots, nnfx] = xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed, hasPushi, nhi, amask, aux, vk, rslots, nfx, codeLbls);
           return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, nvk, nrslots, soffs1, aux1, nnfx), null];
@@ -7661,10 +7933,87 @@ function xavVkClobberMaskLoop(vk, mask, r) {
   }
 }
 
+/**
+ * Return true when `ins` is a multi-value nil-clamping `cmovle` right after `cmp r11, k`
+ * with proven `gs:[224] == rsp`, `r11 == gs:[216]`, and a tagged fallback operand `src`.
+ */
+/** @param {readonly unknown[]} ins @param {boolean} mvCntOk @param {bigint} vk @returns {boolean} */
+function xavAmirMvCmovOkP(prevIns, ins, mvCntOk, vk) {
+  return (al_truthy(mvCntOk) ? ((!(prevIns === null)) ? ((head(prevIns) === 10n) ? ((nth(1n, prevIns) === 11n) ? ((head(ins) === 76n) ? (al_equal(nth(1n, ins), "le") ? ((xavVkGet(vk, nth(3n, ins)) === 1n) ? (() => {
+  const k = nth(2n, prevIns);
+  const d = nth(2n, ins);
+  return ((al_bool((k === 1n)) && al_bool((d === 2n))) || ((al_bool((k === 2n)) && al_bool((d === 1n))) || (al_bool((k === 3n)) && al_bool((d === 8n)))));
+})() : null) : null) : null) : null) : null) : null) : null);
+}
+
+/**
+ * Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
+ * proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @returns {boolean} */
+function xavAmirFallthroughMvMarkerP(imap, s, e, l2b, fallBlk) {
+  return ((al_wrap((e - s)) >= 3n) ? (() => {
+  const i2 = al_at(imap, al_wrap((e - 3n)));
+  const i1 = al_at(imap, al_wrap((e - 2n)));
+  const i0 = al_at(imap, al_wrap((e - 1n)));
+  return ((head(i2) === 70n) ? ((nth(2n, i2) === 224n) ? ((head(i1) === 22n) ? ((nth(1n, i1) === nth(1n, i2)) ? ((nth(2n, i1) === 4n) ? (((head(i0) === 5n) || (head(i0) === 6n)) ? (al_equal(nth(1n, i0), "ne") ? (() => {
+  const tgt = nth(2n, i0);
+  return al_or(xavTrapLabelP(tgt), () => (() => {
+  const tk = xavLblKey(tgt);
+  return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
+})());
+})() : null) : null) : null) : null) : null) : null) : null);
+})() : null);
+}
+
+/**
+ * Return true when basic block `[s, e)` ends with `(70 9 208) (10 9 0) (5 "e" "rt_unwind_return")`,
+ * proving `r9` holds a valid non-null catch-frame pointer on the fallthrough edge.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @returns {boolean} */
+function xavAmirFallthroughCatchPtrP(imap, s, e) {
+  return (al_bool((al_wrap((e - s)) >= 3n)) && (al_equal(al_at(imap, al_wrap((e - 3n))), [70n, 9n, 208n]) && (al_equal(al_at(imap, al_wrap((e - 2n))), [10n, 9n, 0n]) && al_equal(al_at(imap, al_wrap((e - 1n))), [5n, "e", "rt_unwind_return"]))));
+}
+
+/**
+ * Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
+ * that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
+ */
+/** @param {XaiInstVec} imap @param {bigint} idx @param {bigint} end @returns {boolean} */
+function xavAmirCatchArenaUnwindP(imap, idx, end) {
+  return (al_bool((al_wrap((idx + 20n)) === end)) && (al_equal(al_at(imap, idx), [18n, 7n]) && (al_equal(al_at(imap, al_wrap((idx + 1n))), [18n, 2n]) && (al_equal(al_at(imap, al_wrap((idx + 2n))), [18n, 1n]) && (al_equal(al_at(imap, al_wrap((idx + 3n))), [18n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 4n))), [18n, 9n]) && (al_equal(al_at(imap, al_wrap((idx + 5n))), [1n, 10n, 4n]) && (al_equal(al_at(imap, al_wrap((idx + 6n))), [31n, 4n, -16n]) && (al_equal(al_at(imap, al_wrap((idx + 7n))), [18n, 10n]) && (al_equal(al_at(imap, al_wrap((idx + 8n))), [12n, 4n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 9n))), [2n, 7n, 9n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 10n))), [1n, 6n, 9n]) && (al_equal(al_at(imap, al_wrap((idx + 11n))), [9n, "rt_arena_unwind_to"]) && (al_equal(al_at(imap, al_wrap((idx + 12n))), [11n, 4n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 13n))), [19n, 10n]) && (al_equal(al_at(imap, al_wrap((idx + 14n))), [1n, 4n, 10n]) && (al_equal(al_at(imap, al_wrap((idx + 15n))), [19n, 9n]) && (al_equal(al_at(imap, al_wrap((idx + 16n))), [19n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 17n))), [19n, 1n]) && (al_equal(al_at(imap, al_wrap((idx + 18n))), [19n, 2n]) && al_equal(al_at(imap, al_wrap((idx + 19n))), [19n, 7n])))))))))))))))))))));
+}
+
+/**
+ * Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
+ * publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
+ */
+/** @param {XaiInstVec} imap @param {bigint} idx @param {bigint} end @returns {boolean} */
+function xavAmirCatchRetTailP(imap, idx, end) {
+  return ((al_wrap((idx + 11n)) === end) ? (al_truthy((() => {
+  const i0 = al_at(imap, idx);
+  return (pairp(i0) && (al_bool((xavListLen(i0) === 3n)) && (al_bool((head(i0) === 4n)) && (al_bool((nth(1n, i0) === 11n)) && (numberp(nth(2n, i0)) && (al_bool((nth(2n, i0) >= 2n)) && al_bool((nth(2n, i0) <= 8n))))))));
+})()) ? (al_equal(al_at(imap, al_wrap((idx + 1n))), [71n, 216n, 11n]) && (al_equal(al_at(imap, al_wrap((idx + 2n))), [2n, 10n, 9n, 16n]) && (al_equal(al_at(imap, al_wrap((idx + 3n))), [71n, 224n, 10n]) && (al_equal(al_at(imap, al_wrap((idx + 4n))), [2n, 10n, 9n, 0n]) && (al_equal(al_at(imap, al_wrap((idx + 5n))), [71n, 208n, 10n]) && (al_equal(al_at(imap, al_wrap((idx + 6n))), [2n, 5n, 9n, 8n]) && (al_equal(al_at(imap, al_wrap((idx + 7n))), [2n, 4n, 9n, 16n]) && (al_equal(al_at(imap, al_wrap((idx + 8n))), [2n, 11n, 9n, 24n]) && (al_equal(al_at(imap, al_wrap((idx + 9n))), [1n, 0n, 7n]) && al_equal(al_at(imap, al_wrap((idx + 10n))), [60n, 11n])))))))))) : null) : null);
+}
+
 /** Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`. */
 /** @param {bigint} idx @param {bigint} end @param {XaiInstVec} imap @param {readonly unknown[]} st @param {string} fnName @param {boolean} isJtbl @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {XaiEdgeList} catchEdges @param {bigint} prevVk @param {bigint} prevAux @param {bigint} prevNfx */
 function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, l2b, rtTbls, codeLbls, catchEdges, prevIns, prevVk, prevAux, prevNfx) {
   if ((idx >= end)) {
+    return [true, st, catchEdges, null];
+  } else if ((al_truthy(xavAmirCatchArenaUnwindP(imap, idx, end)) && al_truthy((() => {
+  const rsp = nth(0n, st);
+  const fl = nth(2n, st);
+  const soffs = nth(7n, st);
+  return (al_truthy(xavFlagP(fl, 2048n)) ? (al_truthy(xavFlagP(fl, 1n)) ? (al_truthy(xavFlagP(fl, 2n)) ? (al_bool((!(al_truthy(xavFlagP(fl, 512n))))) && (al_bool((rsp <= -16n)) && (al_bool(((rsp & 7n) === 0n)) && al_bool((!(al_truthy(xavAmirSoffsOverlapP(mapKeys(soffs), soffs, al_wrap((rsp - 32n)), al_wrap((rsp + 8n)))))))))) : null) : null) : null);
+})()))) {
+    const nst = xavAmirMkSt(nth(0n, st), nth(1n, st), xavFlagClr(nth(2n, st), 29184n), ((nth(3n, st) & 53256n) | 4096n), (nth(4n, st) & 53256n), xavVkClobberMaskLoop(nth(5n, st), 3137n, 0n), nth(6n, st), nth(7n, st), xavAmirPackAux(0n, ((nth(8n, st) >> 16n) & 49160n), 0n), (nth(9n, st) & 62398n));
+    return [true, nst, catchEdges, null];
+  } else if ((al_truthy(xavAmirCatchRetTailP(imap, idx, end)) && al_truthy((() => {
+  const rsp = nth(0n, st);
+  const fl = nth(2n, st);
+  return (al_truthy(xavFlagP(fl, 2048n)) ? (al_truthy(xavFlagP(fl, 1n)) ? (al_truthy(xavFlagP(fl, 2n)) ? (al_bool((!(al_truthy(xavFlagP(fl, 512n))))) && (al_bool((rsp <= 0n)) && al_bool(((rsp & 7n) === 0n)))) : null) : null) : null);
+})()))) {
     return [true, st, catchEdges, null];
   } else {
     const ins = al_at(imap, idx);
@@ -7679,7 +8028,7 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, l2b, rtTbls
       const ce2 = (((head(ins) === 15n) && l2b.has(xavLblKey(nth(2n, ins)))) ? (() => {
   const hblk = l2b.get(xavLblKey(nth(2n, ins)));
   const hvk = xavVkSet(xavVkClobberMaskLoop(nth(5n, nst), 4038n, 0n), 0n, 1n);
-  const hst = xavAmirMkSt(nth(0n, nst), nth(1n, nst), xavFlagClr(nth(2n, nst), 512n), 4096n, 0n, hvk, nth(6n, nst), nth(7n, nst), xavAmirPackAux(0n, ((nth(8n, nst) >> 16n) & 49160n), 0n), (nth(9n, nst) & 53256n));
+  const hst = xavAmirMkSt(nth(0n, nst), nth(1n, nst), xavFlagSet(xavFlagClr(nth(2n, nst), 14848n), 16384n), 4096n, 0n, hvk, nth(6n, nst), nth(7n, nst), xavAmirPackAux(0n, ((nth(8n, nst) >> 16n) & 49160n), 0n), (nth(9n, nst) & 53256n));
   return cons(cons(hblk, hst), catchEdges);
 })() : catchEdges);
       return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, nst, fnName, metaNgc, isJtbl, l2b, rtTbls, codeLbls, ce2, ins, curVk, curAux, curNfx);
@@ -7796,87 +8145,33 @@ function xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
 }
 
 /**
- * Path-sensitive fixnum tag-guard check on block exit -> 16-bit mask of regs proven fixnum on fall-blk:
- *   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
- *   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
- * Requires slow != fall-blk (either a trap label or a distinct local block)!
+ * Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
+ * and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
  */
-/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @returns {bigint} */
-function xavAmirFallthroughFxMask(imap, s, e, l2b, fallBlk) {
-  const i0 = al_wrap((e - 1n));
-  if ((i0 < al_wrap((s + 1n)))) {
-    return 0n;
-  } else {
-    const ins0 = al_at(imap, i0);
-    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
-    const jneOk = ((head(ins0) === 5n) ? (al_equal(nth(1n, ins0), "ne") ? (() => {
-  const tgt = nth(2n, ins0);
-  return al_or(xavTrapLabelP(tgt), () => (() => {
-  const tk = xavLblKey(tgt);
-  return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
-})());
-})() : null) : null);
-    if ((!al_truthy(jneOk))) {
-      return 0n;
-    } else if (((head(ins1) === 13n) && (nth(2n, ins1) === 7n))) {
-      const r = nth(1n, ins1);
-      const m0 = xavBit(r);
-      if (((al_wrap((i0 - 3n)) >= s) && al_truthy((() => {
-  const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-  const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-  return (al_bool((head(ins2) === 25n)) && (al_bool((nth(1n, ins2) === r)) && (al_bool((head(ins3) === 1n)) && al_bool((nth(1n, ins3) === r)))));
-})()))) {
-        const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-        const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-        return (m0 | (xavBit(nth(2n, ins2)) | xavBit(nth(2n, ins3))));
-      } else if (((al_wrap((i0 - 2n)) >= s) && al_truthy((() => {
-  const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-  return (al_bool((head(ins2) === 1n)) && al_bool((nth(1n, ins2) === r)));
-})()))) {
-        return (m0 | xavBit(nth(2n, al_at(imap, al_wrap((i0 - 2n))))));
-      } else {
-        return m0;
-      }
-    } else if (((i0 >= al_wrap((s + 2n))) && (((head(ins1) === 28n) && (nth(1n, ins1) === nth(2n, ins1))) || ((head(ins1) === 10n) && (nth(2n, ins1) === 0n))) && al_truthy((() => {
-  const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-  return (al_bool((head(ins2) === 31n)) && (al_bool((nth(1n, ins2) === nth(1n, ins1))) && al_bool((nth(2n, ins2) === 7n))));
-})()))) {
-      const tmp = nth(1n, al_at(imap, al_wrap((i0 - 2n))));
-      if ((al_wrap((i0 - 3n)) >= s)) {
-        const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-        if (((head(ins3) === 1n) && (nth(1n, ins3) === tmp))) {
-          return xavBit(nth(2n, ins3));
-        } else {
-          return xavBit(tmp);
-        }
-      } else {
-        return xavBit(tmp);
-      }
-    } else {
-      return 0n;
-    }
-  }
-}
-
-/** Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge. */
-/** @param {XaiIntList} succs @param {readonly unknown[]} st @param {bigint} fallBlk @param {bigint} fxMask @param {XaiEdgeList} acc @returns {XaiEdgeList} */
-function xavAmirMakeEdgesFx(succs, st, fallBlk, fxMask, acc) {
+/** @param {XaiIntList} succs @param {readonly unknown[]} st @param {bigint} fallBlk @param {bigint} fxBlk @param {bigint} fxMask @param {boolean} catchFallP @param {boolean} mvFallP @param {XaiEdgeList} acc @returns {XaiEdgeList} */
+function xavAmirMakeEdgesFx(succs, st, fallBlk, fxBlk, fxMask, catchFallP, mvFallP, acc) {
   if ((succs === null)) {
     return acc;
   } else {
     const sb = head(succs);
-    const est = (((!(fxMask === 0n)) && (sb === fallBlk)) ? (() => {
+    const doFx = (al_bool((!(fxMask === 0n))) && al_bool((sb === fxBlk)));
+    const doCp = (al_truthy(catchFallP) ? al_bool((sb === fallBlk)) : null);
+    const doMv = (al_truthy(mvFallP) ? al_bool((sb === fallBlk)) : null);
+    const est = ((al_truthy(doFx) || al_truthy(doCp) || al_truthy(doMv)) ? (() => {
+  const fl0 = nth(2n, st);
+  const fl1 = (al_truthy(doCp) ? xavFlagSet(fl0, 2048n) : fl0);
+  const nfl = (al_truthy(doMv) ? xavFlagSet(fl1, 4096n) : fl1);
   const aux = nth(8n, st);
   const nfxm = ((fxMask ^ 65535n) & 65535n);
-  const naux = xavAmirPackAux((aux & 65535n), (((aux >> 16n) & 65535n) | fxMask), (((aux >> 32n) & 65535n) & nfxm));
-  const nnfx = (nth(9n, st) & nfxm);
-  return xavAmirMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), naux, nnfx);
+  const naux = (al_truthy(doFx) ? xavAmirPackAux((aux & 65535n), (((aux >> 16n) & 65535n) | fxMask), (((aux >> 32n) & 65535n) & nfxm)) : aux);
+  const nnfx = (al_truthy(doFx) ? (nth(9n, st) & nfxm) : nth(9n, st));
+  return xavAmirMkSt(nth(0n, st), nth(1n, st), nfl, nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), naux, nnfx);
 })() : st);
-    return xavAmirMakeEdgesFx(tail(succs), st, fallBlk, fxMask, cons(cons(sb, est), acc));
+    return xavAmirMakeEdgesFx(tail(succs), st, fallBlk, fxBlk, fxMask, catchFallP, mvFallP, cons(cons(sb, est), acc));
   }
 }
 
-/** Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges. */
+/** Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges. */
 /** @param {XaiIntList} wl @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {XaiStateMap} inStates @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {bigint} steps */
 function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc, rtTbls, codeLbls, steps) {
   if ((wl === null)) {
@@ -7897,8 +8192,10 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
       if ((okB === null)) {
         return [null, errB];
       } else {
-        const fxMask = xavAmirFallthroughFxMask(imap, s, e, l2b, al_wrap((b + 1n)));
-        const allEdges = xavAppendFast(xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxMask, null), cedges);
+        const [fxBlk, fxMask] = xavFxGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)));
+        const catchFallP = xavAmirFallthroughCatchPtrP(imap, s, e);
+        const mvFallP = xavAmirFallthroughMvMarkerP(imap, s, e, l2b, al_wrap((b + 1n)));
+        const allEdges = xavAppendFast(xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxBlk, fxMask, catchFallP, mvFallP, null), cedges);
         const [okP, is2, wl2, errP] = xavAmirPropEdges(allEdges, inStates, rem, fnName);
         if ((okP === null)) {
           return [null, errP];
@@ -8110,11 +8407,14 @@ function xavVerifyLispAir(comp, lispPath, td, tag, m4bP) {
 }
 
 /** Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts))) */
-defmacro(xavAmirNeg, name(fnLbl, metaNgc, noguard, _rest, insts), quasiquote(cons(unquote(name), [sym("xa-air-mir-dump"), "neg", null, null, [[unquote(fnLbl), unquote(metaNgc), 80n, unquote(noguard), [unquoteSplicing(insts)]]]])));
+// macro
+function xavAmirNeg(name, fnLbl, metaNgc, noguard, ...insts) {
+  return [sym("cons"), name, [sym("list"), [sym("quote"), sym("xa-air-mir-dump")], "neg", null, null, [sym("list"), [sym("list"), fnLbl, metaNgc, 80n, noguard, [sym("list"), ...insts]]]]];
+}
 
 /** Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases. */
 function xavAirNegativeTests() {
-  return [cons("air-neg-missing-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1n], [sym("i"), 1n]]], [sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], [sym("block"), sym("ok_blk"), null, [sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("join"), sym("x"), sym("x")]], [sym("block"), sym("join"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("v0"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("ghost_var"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1n], [sym("i"), 1n]]], [sym("br"), sym("c"), sym("left"), sym("right")]], [sym("block"), sym("left"), null, [sym("="), [sym("lv"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("jump"), sym("merge")]], [sym("block"), sym("right"), null, [sym("jump"), sym("merge")]], [sym("block"), sym("merge"), null, [sym("="), [sym("bad"), sym("i64")], [sym("l.add"), sym("lv"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.alloc"), [sym("i"), 24n], [sym("i"), 0n]]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("tailcall.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", [sym("air-module"), sym("m"), [sym("func"), sym("g"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("val")], [sym("h.cons"), sym("x"), sym("x")]], [sym("ret"), sym("c")]]], [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("g")], sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]], [sym("ret"), sym("r")]]]]), xavAmirNeg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0n, true, [0n, "xfn_aneg12"], [4n, 0n, 8n]), xavAmirNeg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0n, true, [0n, "xfn_aneg13"], [7n, 9999n], [21n]), xavAmirNeg("air-mir-neg-missing-guard", "xfn_aneg14", 0n, null, [0n, "xfn_aneg14"], [4n, 0n, 8n], [21n]), xavAmirNeg("air-mir-neg-stack-merge", "xfn_aneg15", 0n, true, [0n, "xfn_aneg15"], [10n, 7n, 0n], [5n, "e", 1n], [18n, 0n], [0n, 1n], [21n]), xavAmirNeg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2n, true, [0n, "xfn_aneg16"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [92n, 0n, 7n], [93n, 0n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1n, true, [0n, "xfn_aneg17"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [140n, "e", 3n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2n, true, [0n, "xfn_aneg18"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [92n, 0n, 7n], [96n, 5n, -24n, 0n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1n, true, [0n, "xfn_aneg19"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [4n, 3n, 16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1n, true, [0n, "xfn_aneg20"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [4n, 0n, 0n], [3n, 5n, 8n, 0n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0n, true, [0n, "xfn_aneg21"], [12n, 4n, 8n], [9n, "rt_b_cons"], [11n, 4n, 8n], [21n]), xavAmirNeg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40n, true, [0n, "xfn_aneg22"], [18n, 5n], [1n, 5n, 4n], [20n, 40n], [18n, 3n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2n, true, [0n, "xfn_aneg23"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 7n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2n, true, [0n, "xfn_aneg24"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [4n, 11n, 2n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1n, true, [0n, "xfn_aneg25"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [15n, 11n, "xjtbl_0"], [44n, 11n, 11n, 0n], [4n, 11n, 12345n], [60n, 11n], [0n, "xjta_0"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2n, true, [0n, "xfn_aneg26"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [1n, 11n, 0n], [31n, 11n, 7n], [28n, 11n, 11n], [5n, "ne", 1n], [0n, 1n], [4n, 11n, 2n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2n, true, [0n, "xfn_aneg27"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 1n], [72n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2n, true, [0n, "xfn_aneg28"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -1n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2n, true, [0n, "xfn_aneg29"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 10n, 12n, 16n], [9n, "rt_b_equal"], [1n, 12n, 10n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2n, true, [0n, "xfn_aneg30"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 10n, 12n], [9n, "rt_b_equal"], [11n, 10n, 1n], [3n, 5n, -24n, 10n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2n, true, [0n, "xfn_aneg31"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [9n, "rt_b_cons"], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2n, true, [0n, "xfn_aneg32"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 10n, 12n, -4096n], [14n, 12n, 10n, 8n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2n, true, [0n, "xfn_aneg33"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [11n, 4n, 88n], [20n, 999999n], [12n, 4n, 80n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2n, true, [0n, "xfn_aneg34"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2n, true, [0n, "xfn_aneg35"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [15n, 0n, "xfn_aneg35"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1n, true, [0n, "xfn_aneg36"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [11n, 4n, 8n], [18n, 0n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0n, true, [0n, "xfn_aneg37"], [18n, 5n], [19n, 0n], [18n, 0n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2n, true, [0n, "xfn_aneg38"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [31n, 0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2n, true, [0n, "xfn_aneg39"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 8n], [62n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2n, true, [0n, "xfn_aneg40"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [61n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2n, true, [0n, "xfn_aneg41"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [148n, 0n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2n, true, [0n, "xfn_aneg42"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [0n, "xstr_mir_code"], [15n, 0n, "xstr_mir_code"], [11n, 0n, 2n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4n, true, [0n, "xfn_aneg43"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4n, true, [0n, "xfn_aneg44"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [142n, 5n, -8n, 4n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4n, true, [0n, "xfn_aneg45"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -8n, 2n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4n, true, [0n, "xfn_aneg46"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4n, true, [0n, "xfn_aneg47"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4n, true, [0n, "xfn_aneg48"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -40n, 7n], [10n, 7n, 0n], [5n, "e", 1n], [142n, 5n, -8n, 4n], [0n, 1n], [4n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4n, true, [0n, "xfn_aneg49"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -40n, 7n], [14n, 6n, 5n, -40n], [4n, 7n, 1n], [9n, "rt_b_list"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60n, true, [0n, "xfn_aneg50"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 512n], [142n, 5n, -8n, 55n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4n, true, [0n, "xfn_aneg51"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [115n, 5n, -40n, 0n], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5n, true, [0n, "xfn_aneg52"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -48n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [96n, 5n, -44n, 0n], [2n, 0n, 5n, -48n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5n, true, [0n, "xfn_aneg53"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [3n, 5n, -48n, 0n], [142n, 5n, -8n, 4n], [4n, 1n, 12345n], [136n, 5n, -48n, 1n], [142n, 5n, -8n, 5n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [4n, 0n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), cons("air-neg-catch-nonhandler", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("h.catch.enter"), [sym("blk"), sym("hnd")]], [sym("h.catch.exit")], [sym("ret"), sym("x")]], [sym("block"), sym("hnd"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]]]), cons("air-neg-catch-ptr-param", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("h.catch.enter"), [sym("blk"), sym("hnd")]], [sym("h.catch.exit")], [sym("ret"), sym("x")]], [sym("block"), sym("hnd"), [[sym("p"), sym("ptr")]], [sym("attrs"), sym("handler")], [sym("ret"), sym("x")]]]]), xavAmirNeg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2n, true, [0n, "xfn_aneg55"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 11n, 5n, -1n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2n, true, [0n, "xfn_aneg56"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 11n, 12345n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2n, true, [0n, "xfn_aneg57"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 11n, 16n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2n, true, [0n, "xfn_aneg58"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 11n, 5n], [14n, 11n, 11n, -1n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2n, true, [0n, "xfn_aneg59"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 11n, 13n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])];
+  return [cons("air-neg-missing-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1n], [sym("i"), 1n]]], [sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], [sym("block"), sym("ok_blk"), null, [sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("join"), sym("x"), sym("x")]], [sym("block"), sym("join"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("v0"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("ghost_var"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1n], [sym("i"), 1n]]], [sym("br"), sym("c"), sym("left"), sym("right")]], [sym("block"), sym("left"), null, [sym("="), [sym("lv"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("jump"), sym("merge")]], [sym("block"), sym("right"), null, [sym("jump"), sym("merge")]], [sym("block"), sym("merge"), null, [sym("="), [sym("bad"), sym("i64")], [sym("l.add"), sym("lv"), [sym("i"), 1n]]], [sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.alloc"), [sym("i"), 24n], [sym("i"), 0n]]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("tailcall.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", [sym("air-module"), sym("m"), [sym("func"), sym("g"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("val")], [sym("h.cons"), sym("x"), sym("x")]], [sym("ret"), sym("c")]]], [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("g")], sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]], [sym("ret"), sym("r")]]]]), xavAmirNeg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0n, true, [0n, "xfn_aneg12"], [4n, 0n, 8n]), xavAmirNeg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0n, true, [0n, "xfn_aneg13"], [7n, 9999n], [21n]), xavAmirNeg("air-mir-neg-missing-guard", "xfn_aneg14", 0n, null, [0n, "xfn_aneg14"], [4n, 0n, 8n], [21n]), xavAmirNeg("air-mir-neg-stack-merge", "xfn_aneg15", 0n, true, [0n, "xfn_aneg15"], [10n, 7n, 0n], [5n, "e", 1n], [18n, 0n], [0n, 1n], [21n]), xavAmirNeg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2n, true, [0n, "xfn_aneg16"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [92n, 0n, 7n], [93n, 0n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1n, true, [0n, "xfn_aneg17"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [140n, "e", 3n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2n, true, [0n, "xfn_aneg18"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [92n, 0n, 7n], [96n, 5n, -24n, 0n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1n, true, [0n, "xfn_aneg19"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [4n, 3n, 16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1n, true, [0n, "xfn_aneg20"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [4n, 0n, 0n], [3n, 5n, 8n, 0n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0n, true, [0n, "xfn_aneg21"], [12n, 4n, 8n], [9n, "rt_b_cons"], [11n, 4n, 8n], [21n]), xavAmirNeg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40n, true, [0n, "xfn_aneg22"], [18n, 5n], [1n, 5n, 4n], [20n, 40n], [18n, 3n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2n, true, [0n, "xfn_aneg23"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 7n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2n, true, [0n, "xfn_aneg24"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [4n, 11n, 2n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1n, true, [0n, "xfn_aneg25"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [15n, 11n, "xjtbl_0"], [44n, 11n, 11n, 0n], [4n, 11n, 12345n], [60n, 11n], [0n, "xjta_0"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2n, true, [0n, "xfn_aneg26"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [1n, 11n, 0n], [31n, 11n, 7n], [28n, 11n, 11n], [5n, "ne", 1n], [0n, 1n], [4n, 11n, 2n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2n, true, [0n, "xfn_aneg27"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 1n], [72n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2n, true, [0n, "xfn_aneg28"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -1n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2n, true, [0n, "xfn_aneg29"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 10n, 12n, 16n], [9n, "rt_b_equal"], [1n, 12n, 10n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2n, true, [0n, "xfn_aneg30"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 10n, 12n], [9n, "rt_b_equal"], [11n, 10n, 1n], [3n, 5n, -24n, 10n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2n, true, [0n, "xfn_aneg31"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [9n, "rt_b_cons"], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2n, true, [0n, "xfn_aneg32"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 10n, 12n, -4096n], [14n, 12n, 10n, 8n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2n, true, [0n, "xfn_aneg33"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [11n, 4n, 88n], [20n, 999999n], [12n, 4n, 80n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2n, true, [0n, "xfn_aneg34"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [11n, 0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2n, true, [0n, "xfn_aneg35"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [15n, 0n, "xfn_aneg35"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1n, true, [0n, "xfn_aneg36"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [12n, 4n, 64n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [11n, 4n, 8n], [18n, 0n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0n, true, [0n, "xfn_aneg37"], [18n, 5n], [19n, 0n], [18n, 0n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2n, true, [0n, "xfn_aneg38"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [31n, 0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2n, true, [0n, "xfn_aneg39"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 8n], [62n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2n, true, [0n, "xfn_aneg40"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [61n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2n, true, [0n, "xfn_aneg41"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [148n, 0n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2n, true, [0n, "xfn_aneg42"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [0n, "xstr_mir_code"], [15n, 0n, "xstr_mir_code"], [11n, 0n, 2n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4n, true, [0n, "xfn_aneg43"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -8n, 4n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4n, true, [0n, "xfn_aneg44"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [142n, 5n, -8n, 4n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4n, true, [0n, "xfn_aneg45"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -8n, 2n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4n, true, [0n, "xfn_aneg46"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4n, true, [0n, "xfn_aneg47"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4n, true, [0n, "xfn_aneg48"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -40n, 7n], [10n, 7n, 0n], [5n, "e", 1n], [142n, 5n, -8n, 4n], [0n, 1n], [4n, 0n, 1n], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4n, true, [0n, "xfn_aneg49"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [142n, 5n, -40n, 7n], [14n, 6n, 5n, -40n], [4n, 7n, 1n], [9n, "rt_b_list"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60n, true, [0n, "xfn_aneg50"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 512n], [142n, 5n, -8n, 55n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4n, true, [0n, "xfn_aneg51"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -40n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [115n, 5n, -40n, 0n], [2n, 0n, 5n, -40n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5n, true, [0n, "xfn_aneg52"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [3n, 5n, -48n, 0n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [92n, 0n, 0n], [96n, 5n, -44n, 0n], [2n, 0n, 5n, -48n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5n, true, [0n, "xfn_aneg53"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [12n, 4n, 16n], [4n, 0n, 8n], [3n, 5n, -40n, 0n], [3n, 5n, -48n, 0n], [142n, 5n, -8n, 4n], [4n, 1n, 12345n], [136n, 5n, -48n, 1n], [142n, 5n, -8n, 5n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [4n, 0n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), cons("air-neg-catch-nonhandler", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("h.catch.enter"), [sym("blk"), sym("hnd")]], [sym("h.catch.exit")], [sym("ret"), sym("x")]], [sym("block"), sym("hnd"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]]]), cons("air-neg-catch-ptr-param", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("h.catch.enter"), [sym("blk"), sym("hnd")]], [sym("h.catch.exit")], [sym("ret"), sym("x")]], [sym("block"), sym("hnd"), [[sym("p"), sym("ptr")]], [sym("attrs"), sym("handler")], [sym("ret"), sym("x")]]]]), xavAmirNeg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2n, true, [0n, "xfn_aneg55"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [14n, 11n, 5n, -1n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2n, true, [0n, "xfn_aneg56"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 11n, 12345n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2n, true, [0n, "xfn_aneg57"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 11n, 16n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2n, true, [0n, "xfn_aneg58"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 11n, 5n], [14n, 11n, 11n, -1n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2n, true, [0n, "xfn_aneg59"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 11n, 13n], [11n, 11n, -5n], [2n, 0n, 11n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-n22-rbp-write-fallthrough", "xfn_aneg60", 3n, true, [0n, "xfn_aneg60"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [2n, 5n, 9n, 8n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-n22-rbp-write-no-catch-prov", "xfn_aneg61", 3n, true, [0n, "xfn_aneg61"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 0n], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 10n, 9n, 0n], [71n, 208n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]), xavAmirNeg("air-mir-neg-n22-rbp-write-r9-clobbered", "xfn_aneg62", 3n, true, [0n, "xfn_aneg62"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [4n, 9n, 123n], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 10n, 9n, 0n], [71n, 208n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]), xavAmirNeg("air-mir-neg-n22-rbp-write-bad-merge", "xfn_aneg63", 3n, true, [0n, "xfn_aneg63"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [10n, 7n, 0n], [5n, "e", ".Ln22_bad"], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [7n, ".Ln22_join"], [0n, ".Ln22_bad"], [4n, 9n, 0n], [0n, ".Ln22_join"], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 10n, 9n, 0n], [71n, 208n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]), xavAmirNeg("air-mir-neg-n22-tail-missing-jmp", "xfn_aneg64", 3n, true, [0n, "xfn_aneg64"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 10n, 9n, 0n], [71n, 208n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [21n]), xavAmirNeg("air-mir-neg-n22-arena-and-rsp-no-prov", "xfn_aneg65", 3n, true, [0n, "xfn_aneg65"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 0n], [18n, 7n], [18n, 2n], [18n, 1n], [18n, 8n], [18n, 9n], [1n, 10n, 4n], [31n, 4n, -16n], [18n, 10n], [12n, 4n, 8n], [2n, 7n, 9n, 8n], [1n, 6n, 9n], [9n, "rt_arena_unwind_to"], [11n, 4n, 8n], [19n, 10n], [1n, 4n, 10n], [19n, 9n], [19n, 8n], [19n, 1n], [19n, 2n], [19n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66", 3n, true, [0n, "xfn_aneg66"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [18n, 7n], [18n, 2n], [18n, 1n], [18n, 8n], [18n, 9n], [1n, 10n, 4n], [31n, 4n, -16n], [18n, 10n], [12n, 4n, 8n], [2n, 7n, 9n, 8n], [1n, 6n, 9n], [9n, "rt_b_cons"], [11n, 4n, 8n], [19n, 10n], [1n, 4n, 10n], [19n, 9n], [19n, 8n], [19n, 1n], [19n, 2n], [19n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67", 3n, true, [0n, "xfn_aneg67"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 0n, ".Lh58"], [7n, ".Lend58"], [0n, ".Lh58"], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend58"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]), xavAmirNeg("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68", 3n, true, [0n, "xfn_aneg68"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 0n, ".Lh59"], [7n, ".Lend59"], [0n, ".Lh59"], [70n, 11n, 224n], [22n, 11n, 4n], [5n, "ne", ".Lend59"], [70n, 11n, 216n], [4n, 2n, 1n], [4n, 0n, 7n], [10n, 11n, 1n], [76n, "le", 2n, 0n], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend59"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])];
 }
 
 /**
@@ -8493,27 +8793,55 @@ function xavStGcdSummary(rg, leg, rest) {
   }
 }
 
+/** Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals. */
+/** @param {bigint} af @param {bigint} mf @param {bigint} mi @caps !io */
+function xavCollectAirRegN22(rmap, af, mf, mi, verbose) {
+  const r1 = rmap.get("air:reg_n22:air");
+  const r2 = rmap.get("air:reg_n22:m4b");
+  const r3 = rmap.get("air:reg_n22:o2");
+  if (((r1 === null) || (al_at(r1, 0n) === null))) {
+    return [null, af, mf, mi, ("reg_n22 (--backend air): " + ((r1 === null) ? "missing worker result" : al_at(r1, 1n)))];
+  } else if (((r2 === null) || (al_at(r2, 0n) === null))) {
+    return [null, af, mf, mi, ("reg_n22 (--backend air-m4b): " + ((r2 === null) ? "missing worker result" : al_at(r2, 1n)))];
+  } else if (((r3 === null) || (al_at(r3, 0n) === null))) {
+    return [null, af, mf, mi, ("reg_n22 (--backend air -O2): " + ((r3 === null) ? "missing worker result" : al_at(r3, 1n)))];
+  } else {
+    if (al_truthy(verbose)) {
+      print(("  [OK] reg_n22 --backend air: air_fns=" + String(al_at(r1, 2n)) + " mir_fns=" + String(al_at(r1, 3n)) + " mir_insts=" + String(al_at(r1, 4n))));
+      print(("  [OK] reg_n22 --backend air-m4b: air_fns=" + String(al_at(r2, 2n)) + " mir_fns=" + String(al_at(r2, 3n)) + " mir_insts=" + String(al_at(r2, 4n))));
+      print(("  [OK] reg_n22 --backend air -O2: air_fns=" + String(al_at(r3, 2n)) + " mir_fns=" + String(al_at(r3, 3n)) + " mir_insts=" + String(al_at(r3, 4n))));
+    }
+    return [true, al_wrap((af + al_wrap((al_at(r1, 2n) + al_wrap((al_at(r2, 2n) + al_at(r3, 2n))))))), al_wrap((mf + al_wrap((al_at(r1, 3n) + al_wrap((al_at(r2, 3n) + al_at(r3, 3n))))))), al_wrap((mi + al_wrap((al_at(r1, 4n) + al_wrap((al_at(r2, 4n) + al_at(r3, 4n))))))), null];
+  }
+}
+
 /** Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string. */
 /** @param {string} comp @param {string} td @param {bigint} jobs @caps (!io !fs !exec !actors !try) */
 function xavRunAirSuiteJobs(comp, td, verbose, jobs) {
   const rtTbls = xavMakeRtTables();
-  const airJobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", null], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"], [sym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"], [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"], [sym("neg-air"), "neg:air"]];
+  const n22Lp = xavWriteN22Reg(td);
+  const airJobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", null], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"], [sym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"], [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"], [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null], [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true], [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"], [sym("neg-air"), "neg:air"]];
   const rmap = xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs);
-  const [okP, af, mf, mi, errP] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
-  if ((okP === null)) {
-    return [null, errP];
+  const [okP0, af0, mf0, mi0, errP0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
+  if ((okP0 === null)) {
+    return [null, errP0];
   } else {
-    const rn = rmap.get("neg:air");
-    if ((rn === null)) {
-      return [null, "AIR negative test suite missing worker result"];
+    const [okP, af, mf, mi, errP] = xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose);
+    if ((okP === null)) {
+      return [null, errP];
     } else {
-      if (pairp(al_at(rn, 3n))) {
-        xavPrintLines(al_at(rn, 3n));
-      }
-      if ((al_at(rn, 0n) === null)) {
-        return [null, String(al_at(rn, 4n))];
+      const rn = rmap.get("neg:air");
+      if ((rn === null)) {
+        return [null, "AIR negative test suite missing worker result"];
       } else {
-        return [true, ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rn, 1n)) + "/" + String(al_at(rn, 2n)))];
+        if (pairp(al_at(rn, 3n))) {
+          xavPrintLines(al_at(rn, 3n));
+        }
+        if ((al_at(rn, 0n) === null)) {
+          return [null, String(al_at(rn, 4n))];
+        } else {
+          return [true, ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rn, 1n)) + "/" + String(al_at(rn, 2n)))];
+        }
       }
     }
   }
@@ -8559,14 +8887,16 @@ function xavRunAirSuite(comp, td, verbose) {
 }
 
 /**
- * Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+ * Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
  * AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
  */
 /** @param {string} comp @param {string} td @param {bigint} jobs @caps (!io !fs !exec !actors !try) */
 function xavRunSelfTest(comp, td, verbose, jobs) {
   const rtTbls = xavMakeRtTables();
   const ciLp = xavWriteCmpIReg(td);
-  const allJobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], [sym("enc"), "enc"], [sym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true], [sym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", null], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null], [sym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", null], [sym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", null], [sym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true], [sym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true], [sym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", null], [sym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", null], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], [sym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true], [sym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", null], [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"], [sym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"], [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"], [sym("gcd"), "gcd"], [sym("neg-leg"), "neg:leg"], [sym("neg-air"), "neg:air"]];
+  const n20Lp = xavWriteN20Reg(td);
+  const n22Lp = xavWriteN22Reg(td);
+  const allJobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], [sym("enc"), "enc"], [sym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true], [sym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", null], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", null], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", null], [sym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", null], [sym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", null], [sym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true], [sym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true], [sym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", null], [sym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", null], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], [sym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true], [sym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", null], [sym("leg"), "leg:reg_n20:o2", n20Lp, "reg_n20_o2", true], [sym("leg"), "leg:reg_n20:o1", n20Lp, "reg_n20_o1", null], [sym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"], [sym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"], [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"], [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null], [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true], [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"], [sym("gcd"), "gcd"], [sym("neg-leg"), "neg:leg"], [sym("neg-air"), "neg:air"]];
   const rmap = xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs);
   const [okPos, totFns0, totInsts0, errPos] = xavCollectLegPos(xavSelfTestTargets(), rmap, 0n, 0n, verbose);
   if ((okPos === null)) {
@@ -8574,13 +8904,19 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
   } else {
     const rci1 = rmap.get("leg:reg_cmp_i:o1");
     const rci2 = rmap.get("leg:reg_cmp_i:o2");
+    const rn20a = rmap.get("leg:reg_n20:o1");
+    const rn20b = rmap.get("leg:reg_n20:o2");
     if (((rci1 === null) || (al_at(rci1, 0n) === null))) {
       return [null, ("reg_cmp_i -O1: " + ((rci1 === null) ? "missing worker result" : al_at(rci1, 1n)))];
     } else if (((rci2 === null) || (al_at(rci2, 0n) === null))) {
       return [null, ("reg_cmp_i -O2: " + ((rci2 === null) ? "missing worker result" : al_at(rci2, 1n)))];
+    } else if (((rn20a === null) || (al_at(rn20a, 0n) === null))) {
+      return [null, ("reg_n20 -O1: " + ((rn20a === null) ? "missing worker result" : al_at(rn20a, 1n)))];
+    } else if (((rn20b === null) || (al_at(rn20b, 0n) === null))) {
+      return [null, ("reg_n20 -O2: " + ((rn20b === null) ? "missing worker result" : al_at(rn20b, 1n)))];
     } else {
-      const totFns = al_wrap((totFns0 + al_wrap((al_at(rci1, 2n) + al_at(rci2, 2n)))));
-      const totInsts = al_wrap((totInsts0 + al_wrap((al_at(rci1, 3n) + al_at(rci2, 3n)))));
+      const totFns = al_wrap((totFns0 + al_wrap((al_wrap((al_at(rci1, 2n) + al_at(rci2, 2n))) + al_wrap((al_at(rn20a, 2n) + al_at(rn20b, 2n)))))));
+      const totInsts = al_wrap((totInsts0 + al_wrap((al_wrap((al_at(rci1, 3n) + al_at(rci2, 3n))) + al_wrap((al_at(rn20a, 3n) + al_at(rn20b, 3n)))))));
       const rnLeg = rmap.get("neg:leg");
       if ((rnLeg === null)) {
         return [null, "legacy negative test suite missing worker result"];
@@ -8591,31 +8927,36 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
         if ((al_at(rnLeg, 0n) === null)) {
           return [null, String(al_at(rnLeg, 4n))];
         } else {
-          const [okAp, af, mf, mi, errAp] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
-          if ((okAp === null)) {
-            return [null, ("AIR verification failed: " + errAp)];
+          const [okAp0, af0, mf0, mi0, errAp0] = xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0n, 0n, 0n, verbose);
+          if ((okAp0 === null)) {
+            return [null, ("AIR verification failed: " + errAp0)];
           } else {
-            const rnAir = rmap.get("neg:air");
-            if ((rnAir === null)) {
-              return [null, "AIR verification failed: missing negative test worker result"];
+            const [okAp, af, mf, mi, errAp] = xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose);
+            if ((okAp === null)) {
+              return [null, ("AIR verification failed: " + errAp)];
             } else {
-              if (pairp(al_at(rnAir, 3n))) {
-                xavPrintLines(al_at(rnAir, 3n));
-              }
-              if ((al_at(rnAir, 0n) === null)) {
-                return [null, ("AIR verification failed: " + String(al_at(rnAir, 4n)))];
+              const rnAir = rmap.get("neg:air");
+              if ((rnAir === null)) {
+                return [null, "AIR verification failed: missing negative test worker result"];
               } else {
-                const renc = rmap.get("enc");
-                if ((renc === null)) {
-                  return [null, "encoder cross-check failed: missing worker result"];
+                if (pairp(al_at(rnAir, 3n))) {
+                  xavPrintLines(al_at(rnAir, 3n));
+                }
+                if ((al_at(rnAir, 0n) === null)) {
+                  return [null, ("AIR verification failed: " + String(al_at(rnAir, 4n)))];
                 } else {
-                  if (stringp(al_at(renc, 2n))) {
-                    print(al_at(renc, 2n));
-                  }
-                  if ((al_at(renc, 0n) === null)) {
-                    return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
+                  const renc = rmap.get("enc");
+                  if ((renc === null)) {
+                    return [null, "encoder cross-check failed: missing worker result"];
                   } else {
-                    return xavStGcdSummary(rmap.get("gcd"), ("targets=4x2 fns=" + String(totFns) + " insts=" + String(totInsts) + " neg_rejected=" + String(al_at(rnLeg, 1n)) + "/" + String(al_at(rnLeg, 2n))), ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n)) + " " + al_at(renc, 1n)));
+                    if (stringp(al_at(renc, 2n))) {
+                      print(al_at(renc, 2n));
+                    }
+                    if ((al_at(renc, 0n) === null)) {
+                      return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
+                    } else {
+                      return xavStGcdSummary(rmap.get("gcd"), ("targets=4x2 fns=" + String(totFns) + " insts=" + String(totInsts) + " neg_rejected=" + String(al_at(rnLeg, 1n)) + "/" + String(al_at(rnLeg, 2n))), ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n)) + " " + al_at(renc, 1n)));
+                    }
                   }
                 }
               }
@@ -8640,7 +8981,7 @@ function xavPrintHelp() {
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-  print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
+  print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check");
   print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");
@@ -8832,13 +9173,21 @@ function xavRunFileMode(cfg, td, t0) {
   if ((!al_truthy(xavFileExistsP(lp)))) {
     return xavFinish(td, t0, null, ("source file not found: " + lp));
   } else if (al_truthy(airP)) {
-    const [ok1, m1, af1, mf1, mi1] = xavVerifyLispAir(comp, lp, td, "file_air", null);
+    const rtTbls = xavMakeRtTables();
+    const [ok1, m1, af1, mf1, mi1] = xavVerifyLispAirRt(comp, lp, td, "file_air", null, rtTbls);
     if ((ok1 === null)) {
       return xavFinish(td, t0, null, (lp + " (--backend air): " + m1));
     } else {
-      const [ok2, m2, af2, mf2, mi2] = xavVerifyLispAir(comp, lp, td, "file_m4b", true);
+      const [ok2, m2, af2, mf2, mi2] = xavVerifyLispAirRt(comp, lp, td, "file_m4b", true, rtTbls);
       if ((ok2 === null)) {
         return xavFinish(td, t0, null, (lp + " (--backend air-m4b): " + m2));
+      } else if (al_truthy(o2Only)) {
+        const [ok3, m3, af3, mf3, mi3] = xavVerifyLispAirO2Rt(comp, lp, td, "file_air_o2", rtTbls);
+        if ((ok3 === null)) {
+          return xavFinish(td, t0, null, (lp + " (--backend air -O2): " + m3));
+        } else {
+          return xavFinish(td, t0, true, ("air-file=" + lp + " air(air_fns=" + String(af1) + ",mir_fns=" + String(mf1) + ",mir_insts=" + String(mi1) + ")" + " air-m4b(air_fns=" + String(af2) + ",mir_fns=" + String(mf2) + ",mir_insts=" + String(mi2) + ")" + " air-o2(air_fns=" + String(af3) + ",mir_fns=" + String(mf3) + ",mir_insts=" + String(mi3) + ")"));
+        }
       } else {
         return xavFinish(td, t0, true, ("air-file=" + lp + " air(air_fns=" + String(af1) + ",mir_fns=" + String(mf1) + ",mir_insts=" + String(mi1) + ")" + " air-m4b(air_fns=" + String(af2) + ",mir_fns=" + String(mf2) + ",mir_insts=" + String(mi2) + ")"));
       }

@@ -8,7 +8,10 @@ pub mod result_io {
 
     /// Captures runtime errors from a thunk into Result; expanded directly over xa-try so inline
     /// effectful lambdas check against caller caps without creating escaping effectful closures.
-    defmacro(try_result, thunk(), quasiquote(from_try(xa_try(unquote(thunk)))));
+    // macro
+    pub fn try_result(thunk: Val) -> Val {
+        vec![sym("from-try"), vec![sym("xa-try"), thunk]]
+    }
 
     /// Reads a file into Ok string content or Err message without aborting on I/O failure.
     // !caps: (!fs-ro !try)

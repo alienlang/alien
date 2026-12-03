@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 392 fns, 0 structs | 54 effectful]
+// [Alien pure view (go) | 403 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -1208,7 +1208,7 @@ func xavRtI64UnboxP(tgt any) any {
 
 // Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 func xavRtStrictNoallocSet() XaiStrSet {
-	return xavBuildSetLoop([]any{"rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk"}, map[any]any{})
+	return xavBuildSetLoop([]any{"rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk", "rt_arena_unwind_to", "rt_arena_unwind_to_depth"}, map[any]any{})
 }
 
 // Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
@@ -3345,52 +3345,168 @@ func xavPropagateEdges(edges XaiEdgeList, inStates XaiStateMap, wl XaiIntList, f
 	}
 }
 
-// Pair a block's outgoing abstract state with each CFG successor block for edge propagation.
-// Legacy fixnum guard on block exit:
-//   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
-//   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
-// Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-func xavLegacyFallthroughFxMask(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
-	i0 := alWrap((e - 1))
-	if (i0 < alWrap((s + 1))) {
+// Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
+func xavGprWriteSuperset(ins []any) int64 {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 9, 59:
+		return 65535
+	case 18, 20:
+		return 16
+	case 19:
+		return (xavBit(nth(1, ins)) | 16)
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162:
 		return 0
-	} else {
-		ins0 := alAt(imap, i0)
-		ins1 := alAt(imap, alWrap((i0 - 1)))
-		if ((alHead(ins0) == 5) && alEqual(nth(1, ins0), "ne") && alTruthy(func() any {
-	tgt := nth(2, ins0)
-	return alOr(xavTrapLabelP(tgt), func() any { return func() any {
-	tk := xavLblKey(tgt)
-	return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
-}() })
-}()) && (alHead(ins1) == 13) && (nth(2, ins1) == 7)) {
-			tr := nth(1, ins1)
-			m0 := xavBit(tr)
-			if (alWrap((i0 - 3)) >= s) {
-				ins2 := alAt(imap, alWrap((i0 - 2)))
-				ins3 := alAt(imap, alWrap((i0 - 3)))
-				if ((alHead(ins2) == 25) && (nth(1, ins2) == tr) && (alHead(ins3) == 1) && (nth(1, ins3) == tr)) {
-					return (m0 | (xavBit(nth(2, ins2)) | xavBit(nth(2, ins3))))
-				} else {
-					return m0
-				}
-			} else {
-				return m0
-			}
+	default:
+		_r, wm, _xr, _xw := xavAmirRwMasks(ins)
+		if (wm == 0) {
+			return 65535
 		} else {
-			return 0
+			return wm
 		}
 	}
 }
 
-// Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge.
-func xavPairSuccsFx(succs XaiIntList, st []any, fallBlk int64, fxClr int64, acc XaiEdgeList) XaiEdgeList {
+// Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`.
+func xavVidKillMask(vids XaiIntIntMap, wmask int64, r int64, nid int64) any {
+	if (r >= 16) {
+		return alValues(vids, nid)
+	} else if (!((wmask & xavBit(r)) == 0)) {
+		return xavVidKillMask(alPut(vids, r, nid), wmask, alWrap((r + 1)), alWrap((nid + 1)))
+	} else {
+		return xavVidKillMask(vids, wmask, alWrap((r + 1)), nid)
+	}
+}
+
+// Forward-simulate intra-block register copy equivalence over `[idx, limit)` where equal IDs guarantee bit-identical 64-bit GPR contents.
+func xavVidSimLoop(imap XaiInstVec, idx int64, limit int64, vids XaiIntIntMap, nid int64) XaiIntIntMap {
+	if (idx >= limit) {
+		return vids
+	} else {
+		ins := alAt(imap, idx)
+		op := alHead(ins)
+		if (op == 1) {
+			d := nth(1, ins)
+			s := nth(2, ins)
+			return xavVidSimLoop(imap, alWrap((idx + 1)), limit, alPut(vids, d, alMapGetOr(vids, s, s)), nid)
+		} else {
+			wm := xavGprWriteSuperset(ins)
+			if (wm == 0) {
+				return xavVidSimLoop(imap, alWrap((idx + 1)), limit, vids, nid)
+			} else if (wm == 65535) {
+				return xavVidSimLoop(imap, alWrap((idx + 1)), limit, map[any]any{}, 16)
+			} else {
+				v2, nid2 := xavVidKillMask(vids, wm, 0, nid)
+				return xavVidSimLoop(imap, alWrap((idx + 1)), limit, v2, nid2)
+			}
+		}
+	}
+}
+
+// Collect the 16-bit mask of all GPRs whose simulated value ID equals `v1` or `v2`.
+func xavVidMatchMaskLoop(vids XaiIntIntMap, v1 int64, v2 int64, r int64, acc int64) int64 {
+	if (r >= 16) {
+		return acc
+	} else {
+		vr := alMapGetOr(vids, r, r)
+		return xavVidMatchMaskLoop(vids, v1, v2, alWrap((r + 1)), func() any { if ((vr == v1) || (vr == v2)) { return (acc | xavBit(r)) }; return acc }())
+	}
+}
+
+// Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
+// Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+// Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
+func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (any, any) {
+	i0 := alWrap((e - 1))
+	if (i0 < alWrap((s + 1))) {
+		return -1, 0
+	} else {
+		ins0 := alAt(imap, i0)
+		op0 := alHead(ins0)
+		fxBlk := func() any {
+	if (!((op0 == 5) || (op0 == 6))) {
+		return -1
+	} else {
+		cc := nth(1, ins0)
+		tgt := nth(2, ins0)
+		if alEqual(cc, "ne") {
+			if (alTruthy(xavTrapLabelP(tgt)) || alTruthy(func() any {
+	tk := xavLblKey(tgt)
+	return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
+}())) {
+				return fallBlk
+			} else {
+				return -1
+			}
+		} else if alEqual(cc, "e") {
+			tk := xavLblKey(tgt)
+			if (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) {
+				return alGet(l2b, tk)
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+	}
+}()
+		if (fxBlk < 0) {
+			return -1, 0
+		} else {
+			ins1 := alAt(imap, alWrap((i0 - 1)))
+			if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) {
+				tr := nth(1, ins1)
+				if ((alWrap((i0 - 2)) >= s) && alTruthy(func() any {
+	ins2 := alAt(imap, alWrap((i0 - 2)))
+	return ((alHead(ins2) == 25) && (nth(1, ins2) == tr))
+}())) {
+					ins2 := alAt(imap, alWrap((i0 - 2)))
+					r2 := nth(2, ins2)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), map[any]any{}, 16)
+					v1 := alMapGetOr(vids, tr, tr)
+					v2 := alMapGetOr(vids, r2, r2)
+					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
+				} else {
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), map[any]any{}, 16)
+					v1 := alMapGetOr(vids, tr, tr)
+					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
+				}
+			} else if ((i0 >= alWrap((s + 2))) && (((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((alHead(ins1) == 10) && (nth(2, ins1) == 0))) && alTruthy(func() any {
+	ins2 := alAt(imap, alWrap((i0 - 2)))
+	return ((alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7))
+}())) {
+				tmp := nth(1, alAt(imap, alWrap((i0 - 2))))
+				if ((alWrap((i0 - 3)) >= s) && alTruthy(func() any {
+	ins3 := alAt(imap, alWrap((i0 - 3)))
+	return ((alHead(ins3) == 25) && (nth(1, ins3) == tmp))
+}())) {
+					ins3 := alAt(imap, alWrap((i0 - 3)))
+					r2 := nth(2, ins3)
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 3)), map[any]any{}, 16)
+					v1 := alMapGetOr(vids, tmp, tmp)
+					v2 := alMapGetOr(vids, r2, r2)
+					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
+				} else {
+					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), map[any]any{}, 16)
+					v1 := alMapGetOr(vids, tmp, tmp)
+					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
+				}
+			} else {
+				return -1, 0
+			}
+		}
+	}
+}
+
+// Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`).
+func xavPairSuccsFx(succs XaiIntList, st []any, fxBlk int64, fxClr int64, acc XaiEdgeList) XaiEdgeList {
 	if (succs == nil) {
 		return acc
 	} else {
 		sb := alHead(succs)
-		est := func() any { if ((!(fxClr == 0)) && (sb == fallBlk)) { return xavMkSt(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), (nth(9, st) & ((fxClr ^ 65535) & 65535))) }; return st }()
-		return xavPairSuccsFx(alTail(succs), st, fallBlk, fxClr, alCons(alCons(sb, est), acc))
+		est := func() any { if ((!(fxClr == 0)) && (sb == fxBlk)) { return xavMkSt(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), (nth(9, st) & ((fxClr ^ 65535) & 65535))) }; return st }()
+		return xavPairSuccsFx(alTail(succs), st, fxBlk, fxClr, alCons(alCons(sb, est), acc))
 	}
 }
 
@@ -3415,8 +3531,8 @@ func xavCfgWorklist(wl XaiIntList, inStates XaiStateMap, nb int64, bmap XaiIntLi
 				return nil, inStates, fnNoalloc, err
 			} else {
 				na2 := alOr(fnNoalloc, func() any { return xavFlagP(nth(2, outSt), 512) })
-				fxClr := xavLegacyFallthroughFxMask(imap, s, e, l2b, alWrap((b + 1)))
-				allEdges := xavPairSuccsFx(succs, outSt, alWrap((b + 1)), fxClr, catchEdges)
+				fxBlk, fxClr := xavFxGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
+				allEdges := xavPairSuccsFx(succs, outSt, fxBlk, fxClr, catchEdges)
 				pok, in2, wl2, perr := xavPropagateEdges(allEdges, inStates, rem, fnName)
 				if (pok == nil) {
 					return nil, in2, na2, perr
@@ -4571,7 +4687,7 @@ func xavRunCheckEncoder(comp string, td string) (any, any) {
 
 // Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
 func xavNegativeTests() any {
-	return []any{xavNegCase("neg-stack-unbalanced", nil, []any{0, "xfn_neg1"}, []any{10, 7, 0}, []any{5, "e", ".L1"}, []any{18, 0}, []any{0, ".L1"}, []any{21}), xavNegCase("neg-stack-ret-non0", nil, []any{0, "xfn_neg2"}, []any{18, 0}, []any{21}), xavNegCase("neg-leaf-clobber-rbx", nil, []any{0, "xfn_neg3"}, []any{4, 3, 8}, []any{21}), xavNegCase("neg-framed-missing-r14-restore", nil, []any{0, "xfn_neg4"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 14, 16}, []any{2, 15, 5, -32}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, []any{20, 7}, []any{92, 0, 7}, []any{96, 5, -40, 0}), xavNegFramed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, []any{20, 7}, []any{92, 0, 7}, []any{93, 0, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, []any{20, 7}, []any{135, 0, 7, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, []any{20, 7}, []any{4, 0, 8}, []any{137, 0, 3}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, []any{20, 7}, []any{4, 0, 8}, []any{138, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, []any{20, 7}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{136, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-caller-saved-r9-clobber", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg8"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 9, 8}, []any{9, "xfn_foo"}, []any{23, 0, 9}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-caller-saved-xmm12-clobber", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg9"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{92, 12, 7}, []any{9, "xfn_foo"}, []any{92, 0, 0}, []any{86, 0, 12}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-sib-idx-rsp", nil, []any{0, "xfn_neg10"}, []any{44, 0, 3, 4}, []any{21}), xavNegFramed("neg-write-retaddr", nil, "xfn_neg11", 3, []any{4, 0, 0}, []any{3, 5, 8, 0}), xavNegFramed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, []any{9, "rt_sandbox_tick"}, []any{4, 13, 0}), xavNegCase("neg-c2-leaf-rbp-clobber", nil, []any{0, "xfn_neg13"}, []any{4, 5, 8}, []any{21}), xavNegCase("neg-c2-unsaved-rbx-restore", nil, []any{0, "xfn_neg14"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 0}, []any{18, 14}, []any{18, 15}, []any{4, 3, 16}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c2-push-before-rbp", nil, []any{0, "xfn_neg15"}, []any{18, 0}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c3-pre-prodone-retaddr", nil, []any{0, "xfn_neg16"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{4, 0, 0}, []any{3, 5, 8, 0}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, []any{4, 1, 1}, []any{4, 0, 0}, []any{45, 5, 1, 0}), xavNegFramed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, []any{4, 0, 0}, []any{3, 4, 40, 0}), xavNegFramed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, []any{12, 4, 8}, []any{113, 0, 0, 0}, []any{107, 5, -40, 0}), xavNegFramed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, []any{92, 0, 7}, []any{93, 0, 0}, []any{18, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, []any{20, 7}, []any{92, 0, 7}, []any{93, 0, 0}, []any{11, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-c5-noalloc-gap", true, []any{0, "xfn_neg23"}, []any{18, 5}, []any{1, 5, 4}, []any{4, 0, 0}, []any{20, 0}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c6-fallthrough-eof", nil, []any{0, "xfn_neg24"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 0, 8}), xavNegCase("neg-c6-call-dead-label", nil, []any{0, "xfn_victim"}, []any{4, 0, 8}, []any{21}, []any{0, ".Lsecret"}, []any{4, 13, 0}, []any{21}, []any{0, "xfn_neg25"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{9, ".Lsecret"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, []any{92, 8, 7}, []any{9, "rt_b_f64_vec_axpy"}, []any{92, 0, 0}, []any{86, 0, 8}), xavNegCase("neg-h2-user-call-rdx", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg27"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 2, 16}, []any{9, "xfn_foo"}, []any{23, 0, 2}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-h3-r12-rewind", nil, []any{0, "xfn_neg28"}, []any{12, 12, 65536}, []any{21}), xavNegFramed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, []any{1, 3, 12}, []any{11, 3, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{1, 12, 3}), xavNegCase("neg-f1-unframed-gc-call", nil, []any{0, "xfn_neg30"}, []any{12, 4, 8}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{11, 4, 8}, []any{21}), xavNegCase("neg-f1-f64-at-call", true, []any{0, "xfn_neg31$f64"}, []any{12, 4, 8}, []any{9, "rt_b_at"}, []any{11, 4, 8}, []any{21}), xavNegFramed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, []any{92, 0, 7}, []any{9, "rt_b_at"}, []any{86, 0, 0}), xavNegFramed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, []any{20, 7}, []any{4, 0, 5}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, []any{20, 7}, []any{36, 3, 1}, []any{18, 3}, []any{19, 3}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, []any{20, 7}, []any{4, 0, 24}, []any{53}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegCase("neg-f4-rt-gadget-lbl", nil, []any{0, "xfn_neg36"}, []any{4, 0, 8}, []any{21}, []any{0, "rt_evil"}, []any{4, 13, 0}, []any{21}), xavNegCase("neg-f4-empty-jtbl-spoof", nil, []any{0, "xfn_neg37"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{15, 10, "xfn_other.Lctbl_0"}, []any{44, 0, 10, 1}, []any{60, 0}), xavNegFramed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, []any{20, 7}, []any{36, 10, 3}, []any{14, 3, 10, 1}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, []any{20, 7}, []any{4, 0, 13}, []any{4, 1, 5}, []any{36, 0, 3}, []any{37, 0, 1}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegFramed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, []any{92, 0, 7}, []any{9, "rt_b_map_keys"}, []any{86, 0, 0}), xavNegCase("neg-r5-8-push-r15", nil, []any{0, "xfn_clobber_r15_via_push"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{11, 4, 8}, []any{4, 0, 7992}, []any{18, 0}, []any{4, 15, 0}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-r5-8-nslots-smash", nil, []any{0, "xfn_smash_nslots"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{11, 4, 40}, []any{20, 999999}, []any{12, 4, 24}, []any{20, 7}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, []any{19, 0}, []any{18, 0}), xavNegFramed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, []any{20, 7}, []any{4, 0, 0}, []any{11, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-r5-9-codeptr-gc", nil, []any{0, "xfn_other"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_codeptr_gc"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xfn_other"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-r5-9-codeptr-add4-gc", nil, []any{0, "xfn_other2"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_codeptr_add4_gc"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xfn_other2"}, []any{11, 0, 4}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, []any{20, 7}, []any{4, 0, 0}, []any{14, 0, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-rev-h1-epilogue-add-rsp-rbp", nil, []any{0, "xfn_rev_h1a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{11, 4, 8}, []any{4, 0, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h1-preframe-pop-rbp", nil, []any{0, "xfn_rev_h1b"}, []any{18, 5}, []any{19, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h2-incomplete-pro-pushi", nil, []any{0, "xfn_rev_h2a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{20, 1}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h2-incomplete-pro-raw-push", nil, []any{0, "xfn_rev_h2b"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 0}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, []any{20, 7}, []any{4, 0, 7}, []any{31, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, []any{20, 7}, []any{4, 0, 8}, []any{62, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, []any{20, 7}, []any{4, 0, 7}, []any{61, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, []any{20, 7}, []any{4, 0, 8}, []any{4, 1, 7}, []any{24, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-rev-m2-xstr-code-fn", nil, []any{0, "xstr_fake_code"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_rev_m2a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xstr_fake_code"}, []any{11, 0, 2}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, []any{20, 7}, []any{0, "xstr_local_code"}, []any{15, 0, "xstr_local_code"}, []any{11, 0, 2}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-covers-uninit", nil, "xfn_neggcd1", 3, []any{12, 4, 16}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-covers-stale", nil, "xfn_neggcd2", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{142, 5, -8, 4}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, []any{12, 4, 16}, []any{142, 5, -8, 2}), xavNegFramed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, []any{142, 5, -8, 4}), xavNegFramed("neg-gcd-live-slot-uncounted", nil, "xfn_neggcd5", 3, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, []any{12, 4, 16}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-merge-raw-in-scanned-slot", nil, "xfn_neggcd7", 3, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{10, 7, 0}, []any{5, "e", ".Lgcd7"}, []any{142, 5, -8, 4}, []any{0, ".Lgcd7"}, []any{4, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-staged-outside-window", nil, "xfn_neggcd8", 3, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{142, 5, -48, 7}, []any{14, 6, 5, -48}, []any{4, 7, 2}, []any{9, "rt_b_list"}), xavNegFramed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, []any{12, 4, 512}, []any{142, 5, -8, 55}), xavNegFramed("neg-gcd-count-covers-raw-float", nil, "xfn_neggcd10", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{96, 4, 8, 0}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-movss-uninit-read", nil, "xfn_neggcd11", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{115, 4, 8, 0}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-unaligned-movsd-uninit-read", nil, "xfn_neggcd12", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{96, 5, -44, 0}, []any{2, 0, 5, -48}), xavNegFramed("neg-gcd-stale-movss-launder", nil, "xfn_neggcd13", 3, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -48, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{115, 5, -48, 0}, []any{2, 1, 5, -48}), xavNegFramed("neg-gcd-partial-gpr-below-window", nil, "xfn_neggcd14", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 1, 12345}, []any{136, 5, -40, 1}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-unaligned-gpr-below-window", nil, "xfn_neggcd15", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{3, 5, -48, 0}, []any{4, 1, 12345}, []any{3, 5, -44, 1}, []any{142, 5, -8, 5}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"})}
+	return []any{xavNegCase("neg-stack-unbalanced", nil, []any{0, "xfn_neg1"}, []any{10, 7, 0}, []any{5, "e", ".L1"}, []any{18, 0}, []any{0, ".L1"}, []any{21}), xavNegCase("neg-stack-ret-non0", nil, []any{0, "xfn_neg2"}, []any{18, 0}, []any{21}), xavNegCase("neg-leaf-clobber-rbx", nil, []any{0, "xfn_neg3"}, []any{4, 3, 8}, []any{21}), xavNegCase("neg-framed-missing-r14-restore", nil, []any{0, "xfn_neg4"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 14, 16}, []any{2, 15, 5, -32}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, []any{20, 7}, []any{92, 0, 7}, []any{96, 5, -40, 0}), xavNegFramed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, []any{20, 7}, []any{92, 0, 7}, []any{93, 0, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, []any{20, 7}, []any{135, 0, 7, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, []any{20, 7}, []any{4, 0, 8}, []any{137, 0, 3}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, []any{20, 7}, []any{4, 0, 8}, []any{138, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, []any{20, 7}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{136, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-caller-saved-r9-clobber", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg8"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 9, 8}, []any{9, "xfn_foo"}, []any{23, 0, 9}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-caller-saved-xmm12-clobber", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg9"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{92, 12, 7}, []any{9, "xfn_foo"}, []any{92, 0, 0}, []any{86, 0, 12}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-sib-idx-rsp", nil, []any{0, "xfn_neg10"}, []any{44, 0, 3, 4}, []any{21}), xavNegFramed("neg-write-retaddr", nil, "xfn_neg11", 3, []any{4, 0, 0}, []any{3, 5, 8, 0}), xavNegFramed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, []any{9, "rt_sandbox_tick"}, []any{4, 13, 0}), xavNegCase("neg-c2-leaf-rbp-clobber", nil, []any{0, "xfn_neg13"}, []any{4, 5, 8}, []any{21}), xavNegCase("neg-c2-unsaved-rbx-restore", nil, []any{0, "xfn_neg14"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 0}, []any{18, 14}, []any{18, 15}, []any{4, 3, 16}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c2-push-before-rbp", nil, []any{0, "xfn_neg15"}, []any{18, 0}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c3-pre-prodone-retaddr", nil, []any{0, "xfn_neg16"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{4, 0, 0}, []any{3, 5, 8, 0}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, []any{4, 1, 1}, []any{4, 0, 0}, []any{45, 5, 1, 0}), xavNegFramed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, []any{4, 0, 0}, []any{3, 4, 40, 0}), xavNegFramed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, []any{12, 4, 8}, []any{113, 0, 0, 0}, []any{107, 5, -40, 0}), xavNegFramed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, []any{92, 0, 7}, []any{93, 0, 0}, []any{18, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, []any{20, 7}, []any{92, 0, 7}, []any{93, 0, 0}, []any{11, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-c5-noalloc-gap", true, []any{0, "xfn_neg23"}, []any{18, 5}, []any{1, 5, 4}, []any{4, 0, 0}, []any{20, 0}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-c6-fallthrough-eof", nil, []any{0, "xfn_neg24"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 0, 8}), xavNegCase("neg-c6-call-dead-label", nil, []any{0, "xfn_victim"}, []any{4, 0, 8}, []any{21}, []any{0, ".Lsecret"}, []any{4, 13, 0}, []any{21}, []any{0, "xfn_neg25"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{9, ".Lsecret"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, []any{92, 8, 7}, []any{9, "rt_b_f64_vec_axpy"}, []any{92, 0, 0}, []any{86, 0, 8}), xavNegCase("neg-h2-user-call-rdx", nil, []any{0, "xfn_foo"}, []any{4, 0, 8}, []any{21}, []any{0, "xfn_neg27"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 2, 16}, []any{9, "xfn_foo"}, []any{23, 0, 2}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-h3-r12-rewind", nil, []any{0, "xfn_neg28"}, []any{12, 12, 65536}, []any{21}), xavNegFramed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, []any{1, 3, 12}, []any{11, 3, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{1, 12, 3}), xavNegCase("neg-f1-unframed-gc-call", nil, []any{0, "xfn_neg30"}, []any{12, 4, 8}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{11, 4, 8}, []any{21}), xavNegCase("neg-f1-f64-at-call", true, []any{0, "xfn_neg31$f64"}, []any{12, 4, 8}, []any{9, "rt_b_at"}, []any{11, 4, 8}, []any{21}), xavNegFramed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, []any{92, 0, 7}, []any{9, "rt_b_at"}, []any{86, 0, 0}), xavNegFramed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, []any{20, 7}, []any{4, 0, 5}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, []any{20, 7}, []any{36, 3, 1}, []any{18, 3}, []any{19, 3}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, []any{20, 7}, []any{4, 0, 24}, []any{53}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegCase("neg-f4-rt-gadget-lbl", nil, []any{0, "xfn_neg36"}, []any{4, 0, 8}, []any{21}, []any{0, "rt_evil"}, []any{4, 13, 0}, []any{21}), xavNegCase("neg-f4-empty-jtbl-spoof", nil, []any{0, "xfn_neg37"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{15, 10, "xfn_other.Lctbl_0"}, []any{44, 0, 10, 1}, []any{60, 0}), xavNegFramed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, []any{20, 7}, []any{36, 10, 3}, []any{14, 3, 10, 1}, []any{9, "rt_gc"}), xavNegFramed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, []any{20, 7}, []any{4, 0, 13}, []any{4, 1, 5}, []any{36, 0, 3}, []any{37, 0, 1}, []any{3, 5, -40, 0}, []any{9, "rt_gc"}), xavNegFramed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, []any{92, 0, 7}, []any{9, "rt_b_map_keys"}, []any{86, 0, 0}), xavNegCase("neg-r5-8-push-r15", nil, []any{0, "xfn_clobber_r15_via_push"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{11, 4, 8}, []any{4, 0, 7992}, []any{18, 0}, []any{4, 15, 0}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-r5-8-nslots-smash", nil, []any{0, "xfn_smash_nslots"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{11, 4, 40}, []any{20, 999999}, []any{12, 4, 24}, []any{20, 7}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, []any{19, 0}, []any{18, 0}), xavNegFramed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, []any{20, 7}, []any{4, 0, 0}, []any{11, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-r5-9-codeptr-gc", nil, []any{0, "xfn_other"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_codeptr_gc"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xfn_other"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-r5-9-codeptr-add4-gc", nil, []any{0, "xfn_other2"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_codeptr_add4_gc"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xfn_other2"}, []any{11, 0, 4}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, []any{20, 7}, []any{4, 0, 0}, []any{14, 0, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-rev-h1-epilogue-add-rsp-rbp", nil, []any{0, "xfn_rev_h1a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{11, 4, 8}, []any{4, 0, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h1-preframe-pop-rbp", nil, []any{0, "xfn_rev_h1b"}, []any{18, 5}, []any{19, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h2-incomplete-pro-pushi", nil, []any{0, "xfn_rev_h2a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{20, 1}, []any{18, 14}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegCase("neg-rev-h2-incomplete-pro-raw-push", nil, []any{0, "xfn_rev_h2b"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 0}, []any{18, 15}, []any{2, 15, 5, -32}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, []any{20, 7}, []any{4, 0, 7}, []any{31, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, []any{20, 7}, []any{4, 0, 8}, []any{62, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, []any{20, 7}, []any{4, 0, 7}, []any{61, 0}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, []any{20, 7}, []any{4, 0, 8}, []any{4, 1, 7}, []any{24, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegCase("neg-rev-m2-xstr-code-fn", nil, []any{0, "xstr_fake_code"}, []any{4, 0, 0}, []any{21}, []any{0, "xfn_rev_m2a"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 4}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{20, 7}, []any{15, 0, "xstr_fake_code"}, []any{11, 0, 2}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavNegFramed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, []any{20, 7}, []any{0, "xstr_local_code"}, []any{15, 0, "xstr_local_code"}, []any{11, 0, 2}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-covers-uninit", nil, "xfn_neggcd1", 3, []any{12, 4, 16}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-covers-stale", nil, "xfn_neggcd2", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{142, 5, -8, 4}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, []any{12, 4, 16}, []any{142, 5, -8, 2}), xavNegFramed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, []any{142, 5, -8, 4}), xavNegFramed("neg-gcd-live-slot-uncounted", nil, "xfn_neggcd5", 3, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, []any{12, 4, 16}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-merge-raw-in-scanned-slot", nil, "xfn_neggcd7", 3, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{10, 7, 0}, []any{5, "e", ".Lgcd7"}, []any{142, 5, -8, 4}, []any{0, ".Lgcd7"}, []any{4, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-staged-outside-window", nil, "xfn_neggcd8", 3, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{142, 5, -48, 7}, []any{14, 6, 5, -48}, []any{4, 7, 2}, []any{9, "rt_b_list"}), xavNegFramed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, []any{12, 4, 512}, []any{142, 5, -8, 55}), xavNegFramed("neg-gcd-count-covers-raw-float", nil, "xfn_neggcd10", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{96, 4, 8, 0}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-movss-uninit-read", nil, "xfn_neggcd11", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{115, 4, 8, 0}, []any{2, 0, 5, -40}), xavNegFramed("neg-gcd-unaligned-movsd-uninit-read", nil, "xfn_neggcd12", 3, []any{12, 4, 16}, []any{92, 0, 7}, []any{96, 5, -44, 0}, []any{2, 0, 5, -48}), xavNegFramed("neg-gcd-stale-movss-launder", nil, "xfn_neggcd13", 3, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -48, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{115, 5, -48, 0}, []any{2, 1, 5, -48}), xavNegFramed("neg-gcd-partial-gpr-below-window", nil, "xfn_neggcd14", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 1, 12345}, []any{136, 5, -40, 1}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-gcd-unaligned-gpr-below-window", nil, "xfn_neggcd15", 3, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{3, 5, -48, 0}, []any{4, 1, 12345}, []any{3, 5, -44, 1}, []any{142, 5, -8, 5}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-n20-or-clobbered-alias", nil, "xfn_negn20a", 4, []any{20, 7}, []any{4, 0, 8}, []any{4, 6, 8}, []any{1, 7, 0}, []any{4, 7, 7}, []any{25, 0, 6}, []any{13, 0, 7}, []any{5, "ne", "rt_err_not_num"}, []any{1, 0, 7}, []any{23, 0, 6}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-n20-add-not-or-guard", nil, "xfn_negn20b", 4, []any{20, 7}, []any{4, 0, 7}, []any{4, 6, 8}, []any{1, 7, 0}, []any{23, 0, 6}, []any{13, 0, 7}, []any{5, "ne", "rt_err_not_num"}, []any{1, 0, 7}, []any{23, 0, 6}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-n20-wrong-edge-je", nil, "xfn_negn20c", 4, []any{20, 7}, []any{4, 0, 7}, []any{4, 6, 8}, []any{1, 7, 0}, []any{25, 0, 6}, []any{13, 0, 7}, []any{5, "e", ".Ln20c_ok"}, []any{1, 0, 7}, []any{23, 0, 6}, []any{3, 5, -40, 0}, []any{0, ".Ln20c_ok"}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}), xavNegFramed("neg-n20-test-mask6-incomplete", nil, "xfn_negn20d", 4, []any{20, 7}, []any{4, 0, 7}, []any{4, 6, 8}, []any{1, 7, 0}, []any{25, 0, 6}, []any{13, 0, 6}, []any{5, "ne", "rt_err_not_num"}, []any{1, 0, 7}, []any{23, 0, 6}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"})}
 }
 
 // Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
@@ -4674,6 +4790,22 @@ func xavRunPosTargetsLoop(targets XaiStrPairList, comp string, td string, totFns
 func xavWriteCmpIReg(td string) string {
 	lp := alCat(td, "/reg_cmp_i.aln")
 	_w := writeFile(lp, alCat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))
+	return lp
+}
+
+// Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path.
+// !caps: !fs
+func xavWriteN20Reg(td string) string {
+	lp := alCat(td, "/reg_n20.aln")
+	_w := writeFile(lp, alCat("(def comb ((i i64) (n i64) (acc i64)) -> i64\n", "  (if (>= i n)\n", "    acc\n", "    (let ((xs (list 0 i)))\n", "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n", "(def add-nth ((xs (list i64)) (x i64)) -> i64\n", "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n", "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n"))
+	return lp
+}
+
+// Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path.
+// !caps: !fs
+func xavWriteN22Reg(td string) string {
+	lp := alCat(td, "/reg_n22.aln")
+	_w := writeFile(lp, alCat("(def throw2 () (return-val (values 10 20)))\n", "(def throw3 () (return-val (values 10 20 30)))\n", "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n", "(def throw-loop ((i i64) (n i64))\n", "  (if (>= i n)\n", "    (return-val (values i (+ i 1) (+ i 2)))\n", "    (if (= i 3)\n", "      (return-val (values 100 200))\n", "      (throw-loop (+ i 1) n))))\n", "(def throw-arena ((x i64))\n", "  (with-arena\n", "    (let ((xs (list x (+ x 1))))\n", "      (return-val (values (car xs) (car (cdr xs)))))))\n", "(def main ()\n", "  (list\n", "    (mv-let (a b) (catch-return (throw2)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n", "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n", "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n", "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"))
 	return lp
 }
 
@@ -6199,7 +6331,10 @@ func xavAmirMemInfo(ins any) any {
 //   1: nslots        (int >= 0 from prologue push-i)
 //   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
 //                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
-//                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
+//                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd;
+//                     11=r9-catch-ptr: r9 holds a checked non-null catch-frame pointer from gs:[208];
+//                     12=mv-marker-ok: gs:[224]==rsp proven; 13=r11-mv-cnt: r11==gs:[216] while bit 12 set;
+//                     14=mv-regs-clean: rdx/rcx/r8 untouched since user call or catch-handler entry)
 //   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 //   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 //   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -6428,7 +6563,7 @@ func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) any {
 	} else {
 		structFl := (fl1 & 1087)
 		dirtyFl := ((fl1 | fl2) & 448)
-		proFl := ((fl1 & fl2) & 512)
+		proFl := ((fl1 & fl2) & 31232)
 		mfl := ((structFl | (dirtyFl | proFl)) | alWrap((func() any { if (xavHi(fl1) > xavHi(fl2)) { return xavHi(fl1) }; return xavHi(fl2) }() << 16)))
 		return alValues(true, xavAmirMkSt(rsp1, func() any { if (ns2 < ns1) { return ns2 }; return ns1 }(), mfl, (nth(3, old) & nth(3, new_2)), (nth(4, old) & nth(4, new_2)), xavVkJoin(nth(5, old), nth(5, new_2)), xavRslotsMerge(nth(6, old), nth(6, new_2)), nth(7, old), (nth(8, old) & nth(8, new_2)), (nth(9, old) | nth(9, new_2))))
 	}
@@ -6809,7 +6944,23 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 		return f2
 	}
 }()
-			f4 := func() any { if alTruthy(isUncountedCsSave) { return xavFlagSet(f3, xavAmirCsSavedBit(nth(3, ins))) }; return f3 }()
+			f3b := func() any { if (!((wmask & 512) == 0)) { return xavFlagClr(f3, 2048) }; return f3 }()
+			mvCmovP := xavAmirMvCmovOkP(prevIns, ins, alAnd(xavFlagP(f3b, 4096), func() any { return alAnd(xavFlagP(f3b, 8192), func() any { return xavFlagP(f3b, 16384) }) }), vk)
+			f3c := func() any {
+	if ((op == 18) || (op == 19) || (op == 20) || (!((wmask & 16) == 0)) || (((op == 71) || (op == 150)) && ((nth(1, ins) == 224) || (nth(1, ins) == 216)))) {
+		return xavFlagClr(f3b, 28672)
+	} else if ((op == 70) && (nth(1, ins) == 11) && (nth(2, ins) == 216) && alTruthy(xavFlagP(f3b, 4096))) {
+		return xavFlagSet(f3b, 8192)
+	} else {
+		fc0 := func() any { if (!((wmask & 2048) == 0)) { return xavFlagClr(f3b, 8192) }; return f3b }()
+		if ((!alTruthy(mvCmovP)) && (!((wmask & 262) == 0))) {
+			return xavFlagClr(fc0, 16384)
+		} else {
+			return fc0
+		}
+	}
+}()
+			f4 := func() any { if alTruthy(isUncountedCsSave) { return xavFlagSet(f3c, xavAmirCsSavedBit(nth(3, ins))) }; return f3c }()
 			soffs1 := func() any { if alTruthy(isUncountedCsSave) { return alPut(soffs, nth(3, ins), disp) }; return soffs }()
 			w12 := (!((wmask & 4096) == 0))
 			notw := ((wmask ^ 65535) & 65535)
@@ -6929,7 +7080,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				} else {
 					poff := alWrap((rsp + 8))
 					rtag := func() any { if (alTruthy(framed) && (poff <= -16)) { return alGet(rslots, poff) }; return nil }()
-					nfl := func() any { if (r == 5) { return xavFlagClr(f4, 575) }; return xavFlagClr(f4, 512) }()
+					nfl := func() any { if (r == 5) { return xavFlagClr(f4, 2623) }; return xavFlagClr(f4, 512) }()
 					nsoffs := func() any { if (r == 5) { return map[any]any{} }; return soffs1 }()
 					nrslots := func() any { if (alTruthy(framed) && alHas(rslots, poff)) { return alDel(rslots, poff) }; return rslots }()
 					popVk := func() any {
@@ -6952,7 +7103,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				if (!(alTruthy(framed) && alTruthy(rbpSaved))) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": illegal mov rsp, rbp"))
 				} else {
-					return alValues(true, xavAmirMkSt(-8, nslots, xavFlagClr(f4, 571), am1, b1, vk, map[any]any{}, map[any]any{}, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(-8, nslots, xavFlagClr(f4, 2619), am1, b1, vk, map[any]any{}, map[any]any{}, aux1, nfx), nil)
 				}
 			} else if ((op == 12) && (nth(1, ins) == 4)) {
 				k := nth(2, ins)
@@ -7006,7 +7157,15 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					naux := xavAmirPackAux(0, ((aux1 >> 16) & 49160), 0)
 					nnfx0 := (nfx & ((gset ^ 65535) & 65535))
 					nnfx := xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt))
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), nam, nb1, vk1, func() any { if (alTruthy(isGcCall) && alTruthy(framed) && alTruthy(xavFlagP(f4, 1024))) { return xavAmirUninitBelowWindow(alWrap((rsp + 8)), -8, nslots, rslots, true) }; return rslots }(), soffs1, naux, nnfx), nil)
+					nflCall := func() any {
+	fc := xavFlagClr(f4, 31232)
+	if alTruthy(isUserCall) {
+		return xavFlagSet(fc, 16384)
+	} else {
+		return fc
+	}
+}()
+					return alValues(true, xavAmirMkSt(rsp, nslots, nflCall, nam, nb1, vk1, func() any { if (alTruthy(isGcCall) && alTruthy(framed) && alTruthy(xavFlagP(f4, 1024))) { return xavAmirUninitBelowWindow(alWrap((rsp + 8)), -8, nslots, rslots, true) }; return rslots }(), soffs1, naux, nnfx), nil)
 				}
 			} else if (op == 21) {
 				if (!(rsp == 0)) {
@@ -7046,6 +7205,12 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 			} else {
 				if (!((wmask & 16) == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unauthorized write to rsp"))
+				} else if alTruthy(mvCmovP) {
+					d := nth(2, ins)
+					s := nth(3, ins)
+					nvk := xavVkSet(vk, d, 1)
+					nnfx := xavNfxPut(nfx, d, alOr(xavNfxP(nfx, d), func() any { return xavNfxP(nfx, s) }))
+					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, rslots, soffs1, aux1, nnfx), nil)
 				} else {
 					nvk, nrslots, nnfx := xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed, hasPushi, nhi, amask, aux, vk, rslots, nfx, codeLbls)
 					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1, nnfx), nil)
@@ -7065,10 +7230,72 @@ func xavVkClobberMaskLoop(vk int64, mask int64, r int64) int64 {
 	}
 }
 
+// Return true when `ins` is a multi-value nil-clamping `cmovle` right after `cmp r11, k`
+// with proven `gs:[224] == rsp`, `r11 == gs:[216]`, and a tagged fallback operand `src`.
+func xavAmirMvCmovOkP(prevIns any, ins []any, mvCntOk bool, vk int64) bool {
+	return alAnd(mvCntOk, func() any { return alAnd((!(prevIns == nil)), func() any { return alAnd((alHead(prevIns) == 10), func() any { return alAnd((nth(1, prevIns) == 11), func() any { return alAnd((alHead(ins) == 76), func() any { return alAnd(alEqual(nth(1, ins), "le"), func() any { return alAnd((xavVkGet(vk, nth(3, ins)) == 1), func() any { return func() any {
+	k := nth(2, prevIns)
+	d := nth(2, ins)
+	return (((k == 1) && (d == 2)) || ((k == 2) && (d == 1)) || ((k == 3) && (d == 8)))
+}() }) }) }) }) }) }) })
+}
+
+// Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
+// proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
+func xavAmirFallthroughMvMarkerP(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) bool {
+	return alAnd((alWrap((e - s)) >= 3), func() any { return func() any {
+	i2 := alAt(imap, alWrap((e - 3)))
+	i1 := alAt(imap, alWrap((e - 2)))
+	i0 := alAt(imap, alWrap((e - 1)))
+	return alAnd((alHead(i2) == 70), func() any { return alAnd((nth(2, i2) == 224), func() any { return alAnd((alHead(i1) == 22), func() any { return alAnd((nth(1, i1) == nth(1, i2)), func() any { return alAnd((nth(2, i1) == 4), func() any { return alAnd(((alHead(i0) == 5) || (alHead(i0) == 6)), func() any { return alAnd(alEqual(nth(1, i0), "ne"), func() any { return func() any {
+	tgt := nth(2, i0)
+	return alOr(xavTrapLabelP(tgt), func() any { return func() any {
+	tk := xavLblKey(tgt)
+	return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
+}() })
+}() }) }) }) }) }) }) })
+}() })
+}
+
+// Return true when basic block `[s, e)` ends with `(70 9 208) (10 9 0) (5 "e" "rt_unwind_return")`,
+// proving `r9` holds a valid non-null catch-frame pointer on the fallthrough edge.
+func xavAmirFallthroughCatchPtrP(imap XaiInstVec, s int64, e int64) bool {
+	return ((alWrap((e - s)) >= 3) && alEqual(alAt(imap, alWrap((e - 3))), []any{70, 9, 208}) && alEqual(alAt(imap, alWrap((e - 2))), []any{10, 9, 0}) && alEqual(alAt(imap, alWrap((e - 1))), []any{5, "e", "rt_unwind_return"}))
+}
+
+// Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
+// that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
+func xavAmirCatchArenaUnwindP(imap XaiInstVec, idx int64, end int64) bool {
+	return ((alWrap((idx + 20)) == end) && alEqual(alAt(imap, idx), []any{18, 7}) && alEqual(alAt(imap, alWrap((idx + 1))), []any{18, 2}) && alEqual(alAt(imap, alWrap((idx + 2))), []any{18, 1}) && alEqual(alAt(imap, alWrap((idx + 3))), []any{18, 8}) && alEqual(alAt(imap, alWrap((idx + 4))), []any{18, 9}) && alEqual(alAt(imap, alWrap((idx + 5))), []any{1, 10, 4}) && alEqual(alAt(imap, alWrap((idx + 6))), []any{31, 4, -16}) && alEqual(alAt(imap, alWrap((idx + 7))), []any{18, 10}) && alEqual(alAt(imap, alWrap((idx + 8))), []any{12, 4, 8}) && alEqual(alAt(imap, alWrap((idx + 9))), []any{2, 7, 9, 8}) && alEqual(alAt(imap, alWrap((idx + 10))), []any{1, 6, 9}) && alEqual(alAt(imap, alWrap((idx + 11))), []any{9, "rt_arena_unwind_to"}) && alEqual(alAt(imap, alWrap((idx + 12))), []any{11, 4, 8}) && alEqual(alAt(imap, alWrap((idx + 13))), []any{19, 10}) && alEqual(alAt(imap, alWrap((idx + 14))), []any{1, 4, 10}) && alEqual(alAt(imap, alWrap((idx + 15))), []any{19, 9}) && alEqual(alAt(imap, alWrap((idx + 16))), []any{19, 8}) && alEqual(alAt(imap, alWrap((idx + 17))), []any{19, 1}) && alEqual(alAt(imap, alWrap((idx + 18))), []any{19, 2}) && alEqual(alAt(imap, alWrap((idx + 19))), []any{19, 7}))
+}
+
+// Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
+// publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
+func xavAmirCatchRetTailP(imap XaiInstVec, idx int64, end int64) bool {
+	return alAnd((alWrap((idx + 11)) == end), func() any { return alAnd(func() any {
+	i0 := alAt(imap, idx)
+	return (pairp(i0) && (xavListLen(i0) == 3) && (alHead(i0) == 4) && (nth(1, i0) == 11) && numberp(nth(2, i0)) && (nth(2, i0) >= 2) && (nth(2, i0) <= 8))
+}(), func() any { return (alEqual(alAt(imap, alWrap((idx + 1))), []any{71, 216, 11}) && alEqual(alAt(imap, alWrap((idx + 2))), []any{2, 10, 9, 16}) && alEqual(alAt(imap, alWrap((idx + 3))), []any{71, 224, 10}) && alEqual(alAt(imap, alWrap((idx + 4))), []any{2, 10, 9, 0}) && alEqual(alAt(imap, alWrap((idx + 5))), []any{71, 208, 10}) && alEqual(alAt(imap, alWrap((idx + 6))), []any{2, 5, 9, 8}) && alEqual(alAt(imap, alWrap((idx + 7))), []any{2, 4, 9, 16}) && alEqual(alAt(imap, alWrap((idx + 8))), []any{2, 11, 9, 24}) && alEqual(alAt(imap, alWrap((idx + 9))), []any{1, 0, 7}) && alEqual(alAt(imap, alWrap((idx + 10))), []any{60, 11})) }) })
+}
+
 // Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64) (any, any, any, any) {
+func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64) any {
 	if (idx >= end) {
-		return true, st, catchEdges, nil
+		return alValues(true, st, catchEdges, nil)
+	} else if (alTruthy(xavAmirCatchArenaUnwindP(imap, idx, end)) && alTruthy(func() any {
+	rsp := nth(0, st)
+	fl := nth(2, st)
+	soffs := nth(7, st)
+	return alAnd(xavFlagP(fl, 2048), func() any { return alAnd(xavFlagP(fl, 1), func() any { return alAnd(xavFlagP(fl, 2), func() any { return ((!(alTruthy(xavFlagP(fl, 512)))) && (rsp <= -16) && ((rsp & 7) == 0) && (!(alTruthy(xavAmirSoffsOverlapP(mapKeys(soffs), soffs, alWrap((rsp - 32)), alWrap((rsp + 8))))))) }) }) })
+}())) {
+		nst := xavAmirMkSt(nth(0, st), nth(1, st), xavFlagClr(nth(2, st), 29184), ((nth(3, st) & 53256) | 4096), (nth(4, st) & 53256), xavVkClobberMaskLoop(nth(5, st), 3137, 0), nth(6, st), nth(7, st), xavAmirPackAux(0, ((nth(8, st) >> 16) & 49160), 0), (nth(9, st) & 62398))
+		return alValues(true, nst, catchEdges, nil)
+	} else if (alTruthy(xavAmirCatchRetTailP(imap, idx, end)) && alTruthy(func() any {
+	rsp := nth(0, st)
+	fl := nth(2, st)
+	return alAnd(xavFlagP(fl, 2048), func() any { return alAnd(xavFlagP(fl, 1), func() any { return alAnd(xavFlagP(fl, 2), func() any { return ((!(alTruthy(xavFlagP(fl, 512)))) && (rsp <= 0) && ((rsp & 7) == 0)) }) }) })
+}())) {
+		return alValues(true, st, catchEdges, nil)
 	} else {
 		ins := alAt(imap, idx)
 		isLast := (idx == alWrap((end - 1)))
@@ -7077,13 +7304,13 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 		curNfx := nth(9, st)
 		ok, nst, err := xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, alAnd(isLast, func() any { return isJtbl }), l2b, rtTbls, codeLbls)
 		if (ok == nil) {
-			return nil, st, catchEdges, err
+			return alValues(nil, st, catchEdges, err)
 		} else {
 			ce2 := func() any {
 	if ((alHead(ins) == 15) && alHas(l2b, xavLblKey(nth(2, ins)))) {
 		hblk := alGet(l2b, xavLblKey(nth(2, ins)))
 		hvk := xavVkSet(xavVkClobberMaskLoop(nth(5, nst), 4038, 0), 0, 1)
-		hst := xavAmirMkSt(nth(0, nst), nth(1, nst), xavFlagClr(nth(2, nst), 512), 4096, 0, hvk, nth(6, nst), nth(7, nst), xavAmirPackAux(0, ((nth(8, nst) >> 16) & 49160), 0), (nth(9, nst) & 53256))
+		hst := xavAmirMkSt(nth(0, nst), nth(1, nst), xavFlagSet(xavFlagClr(nth(2, nst), 14848), 16384), 4096, 0, hvk, nth(6, nst), nth(7, nst), xavAmirPackAux(0, ((nth(8, nst) >> 16) & 49160), 0), (nth(9, nst) & 53256))
 		return alCons(alCons(hblk, hst), catchEdges)
 	} else {
 		return catchEdges
@@ -7195,88 +7422,35 @@ func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, l
 	}
 }
 
-// Path-sensitive fixnum tag-guard check on block exit -> 16-bit mask of regs proven fixnum on fall-blk:
-//   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
-//   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
-// Requires slow != fall-blk (either a trap label or a distinct local block)!
-func xavAmirFallthroughFxMask(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
-	i0 := alWrap((e - 1))
-	if (i0 < alWrap((s + 1))) {
-		return 0
-	} else {
-		ins0 := alAt(imap, i0)
-		ins1 := alAt(imap, alWrap((i0 - 1)))
-		jneOk := alAnd((alHead(ins0) == 5), func() any { return alAnd(alEqual(nth(1, ins0), "ne"), func() any { return func() any {
-	tgt := nth(2, ins0)
-	return alOr(xavTrapLabelP(tgt), func() any { return func() any {
-	tk := xavLblKey(tgt)
-	return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
-}() })
-}() }) })
-		if (!alTruthy(jneOk)) {
-			return 0
-		} else if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) {
-			r := nth(1, ins1)
-			m0 := xavBit(r)
-			if ((alWrap((i0 - 3)) >= s) && alTruthy(func() any {
-	ins2 := alAt(imap, alWrap((i0 - 2)))
-	ins3 := alAt(imap, alWrap((i0 - 3)))
-	return ((alHead(ins2) == 25) && (nth(1, ins2) == r) && (alHead(ins3) == 1) && (nth(1, ins3) == r))
-}())) {
-				ins2 := alAt(imap, alWrap((i0 - 2)))
-				ins3 := alAt(imap, alWrap((i0 - 3)))
-				return (m0 | (xavBit(nth(2, ins2)) | xavBit(nth(2, ins3))))
-			} else if ((alWrap((i0 - 2)) >= s) && alTruthy(func() any {
-	ins2 := alAt(imap, alWrap((i0 - 2)))
-	return ((alHead(ins2) == 1) && (nth(1, ins2) == r))
-}())) {
-				return (m0 | xavBit(nth(2, alAt(imap, alWrap((i0 - 2))))))
-			} else {
-				return m0
-			}
-		} else if ((i0 >= alWrap((s + 2))) && (((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((alHead(ins1) == 10) && (nth(2, ins1) == 0))) && alTruthy(func() any {
-	ins2 := alAt(imap, alWrap((i0 - 2)))
-	return ((alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7))
-}())) {
-			tmp := nth(1, alAt(imap, alWrap((i0 - 2))))
-			if (alWrap((i0 - 3)) >= s) {
-				ins3 := alAt(imap, alWrap((i0 - 3)))
-				if ((alHead(ins3) == 1) && (nth(1, ins3) == tmp)) {
-					return xavBit(nth(2, ins3))
-				} else {
-					return xavBit(tmp)
-				}
-			} else {
-				return xavBit(tmp)
-			}
-		} else {
-			return 0
-		}
-	}
-}
-
-// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge.
-func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxMask int64, acc XaiEdgeList) XaiEdgeList {
+// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
+// and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
+func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, fxMask int64, catchFallP bool, mvFallP bool, acc XaiEdgeList) XaiEdgeList {
 	if (succs == nil) {
 		return acc
 	} else {
 		sb := alHead(succs)
+		doFx := ((!(fxMask == 0)) && (sb == fxBlk))
+		doCp := alAnd(catchFallP, func() any { return (sb == fallBlk) })
+		doMv := alAnd(mvFallP, func() any { return (sb == fallBlk) })
 		est := func() any {
-	if ((!(fxMask == 0)) && (sb == fallBlk)) {
+	if (alTruthy(doFx) || alTruthy(doCp) || alTruthy(doMv)) {
+		fl0 := nth(2, st)
+		fl1 := func() any { if alTruthy(doCp) { return xavFlagSet(fl0, 2048) }; return fl0 }()
+		nfl := func() any { if alTruthy(doMv) { return xavFlagSet(fl1, 4096) }; return fl1 }()
 		aux := nth(8, st)
 		nfxm := ((fxMask ^ 65535) & 65535)
-		naux := xavAmirPackAux((aux & 65535), (((aux >> 16) & 65535) | fxMask), (((aux >> 32) & 65535) & nfxm))
-		nnfx := (nth(9, st) & nfxm)
-		return xavAmirMkSt(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), naux, nnfx)
+		naux := func() any { if alTruthy(doFx) { return xavAmirPackAux((aux & 65535), (((aux >> 16) & 65535) | fxMask), (((aux >> 32) & 65535) & nfxm)) }; return aux }()
+		nnfx := func() any { if alTruthy(doFx) { return (nth(9, st) & nfxm) }; return nth(9, st) }()
+		return xavAmirMkSt(nth(0, st), nth(1, st), nfl, nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), naux, nnfx)
 	} else {
 		return st
 	}
 }()
-		return xavAmirMakeEdgesFx(alTail(succs), st, fallBlk, fxMask, alCons(alCons(sb, est), acc))
+		return xavAmirMakeEdgesFx(alTail(succs), st, fallBlk, fxBlk, fxMask, catchFallP, mvFallP, alCons(alCons(sb, est), acc))
 	}
 }
 
-// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
+// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
 func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, steps int64) any {
 	if (wl == nil) {
 		return alValues(true, "OK")
@@ -7296,8 +7470,10 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 			if (okB == nil) {
 				return alValues(nil, errB)
 			} else {
-				fxMask := xavAmirFallthroughFxMask(imap, s, e, l2b, alWrap((b + 1)))
-				allEdges := xavAppendFast(xavAmirMakeEdgesFx(succs, outSt, alWrap((b + 1)), fxMask, nil), cedges)
+				fxBlk, fxMask := xavFxGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
+				catchFallP := xavAmirFallthroughCatchPtrP(imap, s, e)
+				mvFallP := xavAmirFallthroughMvMarkerP(imap, s, e, l2b, alWrap((b + 1)))
+				allEdges := xavAppendFast(xavAmirMakeEdgesFx(succs, outSt, alWrap((b + 1)), fxBlk, fxMask, catchFallP, mvFallP, nil), cedges)
 				okP, is2, wl2, errP := xavAmirPropEdges(allEdges, inStates, rem, fnName)
 				if (okP == nil) {
 					return alValues(nil, errP)
@@ -7507,7 +7683,7 @@ func xavAmirNeg(name any, fnLbl any, metaNgc any, noguard any, insts ...any) any
 
 // Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 func xavAirNegativeTests() any {
-	return []any{alCons("air-neg-missing-term", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}}}}), alCons("air-neg-mid-block-term", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("ret"), alSym("x")}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-bad-jump-target", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("jump"), alSym("nonexistent_blk")}}}}), alCons("air-neg-bad-br-target", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("b1")}, []any{alSym("l.eq"), []any{alSym("i"), 1}, []any{alSym("i"), 1}}}, []any{alSym("br"), alSym("c"), alSym("ok_blk"), alSym("missing_else")}}, []any{alSym("block"), alSym("ok_blk"), nil, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-bad-block-arity", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("jump"), alSym("join"), alSym("x"), alSym("x")}}, []any{alSym("block"), alSym("join"), []any{[]any{alSym("y"), alSym("val")}}, []any{alSym("ret"), alSym("y")}}}}), alCons("air-neg-dup-ssa-def", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.add"), alSym("v0"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-undef-ssa-use", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.add"), alSym("ghost_var"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-non-dom-use", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("b1")}, []any{alSym("l.eq"), []any{alSym("i"), 1}, []any{alSym("i"), 1}}}, []any{alSym("br"), alSym("c"), alSym("left"), alSym("right")}}, []any{alSym("block"), alSym("left"), nil, []any{alSym("="), []any{alSym("lv"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("jump"), alSym("merge")}}, []any{alSym("block"), alSym("right"), nil, []any{alSym("jump"), alSym("merge")}}, []any{alSym("block"), alSym("merge"), nil, []any{alSym("="), []any{alSym("bad"), alSym("i64")}, []any{alSym("l.add"), alSym("lv"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-p1-ptr-across-safepoint", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("x"), alSym("x")}}, []any{alSym("="), []any{alSym("w"), alSym("i64")}, []any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("p"), []any{alSym("i"), 0}}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-untagged-alloc", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.alloc"), []any{alSym("i"), 24}, []any{alSym("i"), 0}}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("x"), alSym("x")}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-ptr-passed-to-call", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_print")}, alSym("p")}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-ptr-tailcall", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_b_print")}, alSym("p")}}}}), alCons("air-neg-p1-lying-callee-attrs", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("g"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("val")}, []any{alSym("h.cons"), alSym("x"), alSym("x")}}, []any{alSym("ret"), alSym("c")}}}, []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call"), []any{alSym("sym"), alSym("g")}, alSym("x")}}, []any{alSym("="), []any{alSym("w"), alSym("i64")}, []any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("p"), []any{alSym("i"), 0}}}, []any{alSym("ret"), alSym("r")}}}}), xavAmirNeg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, []any{0, "xfn_aneg12"}, []any{4, 0, 8}), xavAmirNeg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, []any{0, "xfn_aneg13"}, []any{7, 9999}, []any{21}), xavAmirNeg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, []any{0, "xfn_aneg14"}, []any{4, 0, 8}, []any{21}), xavAmirNeg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, []any{0, "xfn_aneg15"}, []any{10, 7, 0}, []any{5, "e", 1}, []any{18, 0}, []any{0, 1}, []any{21}), xavAmirNeg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, []any{0, "xfn_aneg16"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{92, 0, 7}, []any{93, 0, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, []any{0, "xfn_aneg17"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{140, "e", 3}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, []any{0, "xfn_aneg18"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{92, 0, 7}, []any{96, 5, -24, 0}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, []any{0, "xfn_aneg19"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{4, 3, 16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, []any{0, "xfn_aneg20"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{4, 0, 0}, []any{3, 5, 8, 0}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, []any{0, "xfn_aneg21"}, []any{12, 4, 8}, []any{9, "rt_b_cons"}, []any{11, 4, 8}, []any{21}), xavAmirNeg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, []any{0, "xfn_aneg22"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 40}, []any{18, 3}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, []any{0, "xfn_aneg23"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{2, 0, 7, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, []any{0, "xfn_aneg24"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{4, 11, 2}, []any{37, 0, 11}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, []any{0, "xfn_aneg25"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{15, 11, "xjtbl_0"}, []any{44, 11, 11, 0}, []any{4, 11, 12345}, []any{60, 11}, []any{0, "xjta_0"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, []any{0, "xfn_aneg26"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{1, 11, 0}, []any{31, 11, 7}, []any{28, 11, 11}, []any{5, "ne", 1}, []any{0, 1}, []any{4, 11, 2}, []any{37, 0, 11}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, []any{0, "xfn_aneg27"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 1}, []any{72, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, []any{0, "xfn_aneg28"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{2, 0, 5, -1}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, []any{0, "xfn_aneg29"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 10, 12, 16}, []any{9, "rt_b_equal"}, []any{1, 12, 10}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, []any{0, "xfn_aneg30"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 10, 12}, []any{9, "rt_b_equal"}, []any{11, 10, 1}, []any{3, 5, -24, 10}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, []any{0, "xfn_aneg31"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{9, "rt_b_cons"}, []any{3, 5, -24, 1}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, []any{0, "xfn_aneg32"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 10, 12, -4096}, []any{14, 12, 10, 8}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, []any{0, "xfn_aneg33"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{11, 4, 88}, []any{20, 999999}, []any{12, 4, 80}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, []any{0, "xfn_aneg34"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 0}, []any{11, 0, 1}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, []any{0, "xfn_aneg35"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{15, 0, "xfn_aneg35"}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, []any{0, "xfn_aneg36"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{11, 4, 8}, []any{18, 0}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, []any{0, "xfn_aneg37"}, []any{18, 5}, []any{19, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, []any{0, "xfn_aneg38"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{31, 0, 1}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, []any{0, "xfn_aneg39"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 8}, []any{62, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, []any{0, "xfn_aneg40"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{61, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, []any{0, "xfn_aneg41"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{148, 0, 0, 0, 0, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, []any{0, "xfn_aneg42"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{0, "xstr_mir_code"}, []any{15, 0, "xstr_mir_code"}, []any{11, 0, 2}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4, true, []any{0, "xfn_aneg43"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4, true, []any{0, "xfn_aneg44"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{142, 5, -8, 4}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4, true, []any{0, "xfn_aneg45"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -8, 2}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4, true, []any{0, "xfn_aneg46"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4, true, []any{0, "xfn_aneg47"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4, true, []any{0, "xfn_aneg48"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{10, 7, 0}, []any{5, "e", 1}, []any{142, 5, -8, 4}, []any{0, 1}, []any{4, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4, true, []any{0, "xfn_aneg49"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{14, 6, 5, -40}, []any{4, 7, 1}, []any{9, "rt_b_list"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60, true, []any{0, "xfn_aneg50"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 512}, []any{142, 5, -8, 55}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4, true, []any{0, "xfn_aneg51"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{115, 5, -40, 0}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5, true, []any{0, "xfn_aneg52"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -48, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{96, 5, -44, 0}, []any{2, 0, 5, -48}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5, true, []any{0, "xfn_aneg53"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{3, 5, -48, 0}, []any{142, 5, -8, 4}, []any{4, 1, 12345}, []any{136, 5, -48, 1}, []any{142, 5, -8, 5}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{4, 0, 7}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), alCons("air-neg-catch-nonhandler", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("h.catch.enter"), []any{alSym("blk"), alSym("hnd")}}, []any{alSym("h.catch.exit")}, []any{alSym("ret"), alSym("x")}}, []any{alSym("block"), alSym("hnd"), []any{[]any{alSym("y"), alSym("val")}}, []any{alSym("ret"), alSym("y")}}}}), alCons("air-neg-catch-ptr-param", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("h.catch.enter"), []any{alSym("blk"), alSym("hnd")}}, []any{alSym("h.catch.exit")}, []any{alSym("ret"), alSym("x")}}, []any{alSym("block"), alSym("hnd"), []any{[]any{alSym("p"), alSym("ptr")}}, []any{alSym("attrs"), alSym("handler")}, []any{alSym("ret"), alSym("x")}}}}), xavAmirNeg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2, true, []any{0, "xfn_aneg55"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 11, 5, -1}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2, true, []any{0, "xfn_aneg56"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 11, 12345}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2, true, []any{0, "xfn_aneg57"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 11, 16}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2, true, []any{0, "xfn_aneg58"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 11, 5}, []any{14, 11, 11, -1}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2, true, []any{0, "xfn_aneg59"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 11, 13}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21})}
+	return []any{alCons("air-neg-missing-term", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}}}}), alCons("air-neg-mid-block-term", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("ret"), alSym("x")}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-bad-jump-target", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("jump"), alSym("nonexistent_blk")}}}}), alCons("air-neg-bad-br-target", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("b1")}, []any{alSym("l.eq"), []any{alSym("i"), 1}, []any{alSym("i"), 1}}}, []any{alSym("br"), alSym("c"), alSym("ok_blk"), alSym("missing_else")}}, []any{alSym("block"), alSym("ok_blk"), nil, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-bad-block-arity", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("jump"), alSym("join"), alSym("x"), alSym("x")}}, []any{alSym("block"), alSym("join"), []any{[]any{alSym("y"), alSym("val")}}, []any{alSym("ret"), alSym("y")}}}}), alCons("air-neg-dup-ssa-def", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.add"), alSym("v0"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-undef-ssa-use", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("v0"), alSym("i64")}, []any{alSym("l.add"), alSym("ghost_var"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-non-dom-use", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("b1")}, []any{alSym("l.eq"), []any{alSym("i"), 1}, []any{alSym("i"), 1}}}, []any{alSym("br"), alSym("c"), alSym("left"), alSym("right")}}, []any{alSym("block"), alSym("left"), nil, []any{alSym("="), []any{alSym("lv"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("x")}}, []any{alSym("jump"), alSym("merge")}}, []any{alSym("block"), alSym("right"), nil, []any{alSym("jump"), alSym("merge")}}, []any{alSym("block"), alSym("merge"), nil, []any{alSym("="), []any{alSym("bad"), alSym("i64")}, []any{alSym("l.add"), alSym("lv"), []any{alSym("i"), 1}}}, []any{alSym("ret"), alSym("x")}}}}), alCons("air-neg-p1-ptr-across-safepoint", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("x"), alSym("x")}}, []any{alSym("="), []any{alSym("w"), alSym("i64")}, []any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("p"), []any{alSym("i"), 0}}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-untagged-alloc", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.alloc"), []any{alSym("i"), 24}, []any{alSym("i"), 0}}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("x"), alSym("x")}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-ptr-passed-to-call", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_print")}, alSym("p")}}, []any{alSym("ret"), alSym("r")}}}}), alCons("air-neg-p1-ptr-tailcall", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("tailcall.rt"), []any{alSym("sym"), alSym("rt_b_print")}, alSym("p")}}}}), alCons("air-neg-p1-lying-callee-attrs", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("g"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("c"), alSym("val")}, []any{alSym("h.cons"), alSym("x"), alSym("x")}}, []any{alSym("ret"), alSym("c")}}}, []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("="), []any{alSym("p"), alSym("ptr")}, []any{alSym("l.addr"), alSym("x")}}, []any{alSym("="), []any{alSym("r"), alSym("val")}, []any{alSym("call"), []any{alSym("sym"), alSym("g")}, alSym("x")}}, []any{alSym("="), []any{alSym("w"), alSym("i64")}, []any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("p"), []any{alSym("i"), 0}}}, []any{alSym("ret"), alSym("r")}}}}), xavAmirNeg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, []any{0, "xfn_aneg12"}, []any{4, 0, 8}), xavAmirNeg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, []any{0, "xfn_aneg13"}, []any{7, 9999}, []any{21}), xavAmirNeg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, []any{0, "xfn_aneg14"}, []any{4, 0, 8}, []any{21}), xavAmirNeg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, []any{0, "xfn_aneg15"}, []any{10, 7, 0}, []any{5, "e", 1}, []any{18, 0}, []any{0, 1}, []any{21}), xavAmirNeg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, []any{0, "xfn_aneg16"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{92, 0, 7}, []any{93, 0, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, []any{0, "xfn_aneg17"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{140, "e", 3}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, []any{0, "xfn_aneg18"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{92, 0, 7}, []any{96, 5, -24, 0}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, []any{0, "xfn_aneg19"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{4, 3, 16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, []any{0, "xfn_aneg20"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{4, 0, 0}, []any{3, 5, 8, 0}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, []any{0, "xfn_aneg21"}, []any{12, 4, 8}, []any{9, "rt_b_cons"}, []any{11, 4, 8}, []any{21}), xavAmirNeg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, []any{0, "xfn_aneg22"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 40}, []any{18, 3}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, []any{0, "xfn_aneg23"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{2, 0, 7, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, []any{0, "xfn_aneg24"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{4, 11, 2}, []any{37, 0, 11}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, []any{0, "xfn_aneg25"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{15, 11, "xjtbl_0"}, []any{44, 11, 11, 0}, []any{4, 11, 12345}, []any{60, 11}, []any{0, "xjta_0"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, []any{0, "xfn_aneg26"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{1, 11, 0}, []any{31, 11, 7}, []any{28, 11, 11}, []any{5, "ne", 1}, []any{0, 1}, []any{4, 11, 2}, []any{37, 0, 11}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, []any{0, "xfn_aneg27"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 1}, []any{72, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, []any{0, "xfn_aneg28"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{2, 0, 5, -1}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, []any{0, "xfn_aneg29"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 10, 12, 16}, []any{9, "rt_b_equal"}, []any{1, 12, 10}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, []any{0, "xfn_aneg30"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 10, 12}, []any{9, "rt_b_equal"}, []any{11, 10, 1}, []any{3, 5, -24, 10}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, []any{0, "xfn_aneg31"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{9, "rt_b_cons"}, []any{3, 5, -24, 1}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, []any{0, "xfn_aneg32"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 10, 12, -4096}, []any{14, 12, 10, 8}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, []any{0, "xfn_aneg33"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{11, 4, 88}, []any{20, 999999}, []any{12, 4, 80}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, []any{0, "xfn_aneg34"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 0}, []any{11, 0, 1}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, []any{0, "xfn_aneg35"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{15, 0, "xfn_aneg35"}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, []any{0, "xfn_aneg36"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{18, 3}, []any{12, 4, 64}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{11, 4, 8}, []any{18, 0}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, []any{0, "xfn_aneg37"}, []any{18, 5}, []any{19, 0}, []any{18, 0}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, []any{0, "xfn_aneg38"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{31, 0, 1}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, []any{0, "xfn_aneg39"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 8}, []any{62, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, []any{0, "xfn_aneg40"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{61, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, []any{0, "xfn_aneg41"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 0, 7}, []any{148, 0, 0, 0, 0, 0}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, []any{0, "xfn_aneg42"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{0, "xstr_mir_code"}, []any{15, 0, "xstr_mir_code"}, []any{11, 0, 2}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4, true, []any{0, "xfn_aneg43"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -8, 4}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4, true, []any{0, "xfn_aneg44"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{142, 5, -8, 4}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4, true, []any{0, "xfn_aneg45"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -8, 2}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4, true, []any{0, "xfn_aneg46"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4, true, []any{0, "xfn_aneg47"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4, true, []any{0, "xfn_aneg48"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{10, 7, 0}, []any{5, "e", 1}, []any{142, 5, -8, 4}, []any{0, 1}, []any{4, 0, 1}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4, true, []any{0, "xfn_aneg49"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{142, 5, -40, 7}, []any{14, 6, 5, -40}, []any{4, 7, 1}, []any{9, "rt_b_list"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60, true, []any{0, "xfn_aneg50"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 512}, []any{142, 5, -8, 55}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4, true, []any{0, "xfn_aneg51"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -40, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{115, 5, -40, 0}, []any{2, 0, 5, -40}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5, true, []any{0, "xfn_aneg52"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{3, 5, -48, 0}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{92, 0, 0}, []any{96, 5, -44, 0}, []any{2, 0, 5, -48}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5, true, []any{0, "xfn_aneg53"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{12, 4, 16}, []any{4, 0, 8}, []any{3, 5, -40, 0}, []any{3, 5, -48, 0}, []any{142, 5, -8, 4}, []any{4, 1, 12345}, []any{136, 5, -48, 1}, []any{142, 5, -8, 5}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{4, 0, 7}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), alCons("air-neg-catch-nonhandler", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("h.catch.enter"), []any{alSym("blk"), alSym("hnd")}}, []any{alSym("h.catch.exit")}, []any{alSym("ret"), alSym("x")}}, []any{alSym("block"), alSym("hnd"), []any{[]any{alSym("y"), alSym("val")}}, []any{alSym("ret"), alSym("y")}}}}), alCons("air-neg-catch-ptr-param", []any{alSym("air-module"), alSym("m"), []any{alSym("func"), alSym("f"), []any{[]any{alSym("x"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{alSym("block"), alSym("entry"), []any{[]any{alSym("x"), alSym("val")}}, []any{alSym("h.catch.enter"), []any{alSym("blk"), alSym("hnd")}}, []any{alSym("h.catch.exit")}, []any{alSym("ret"), alSym("x")}}, []any{alSym("block"), alSym("hnd"), []any{[]any{alSym("p"), alSym("ptr")}}, []any{alSym("attrs"), alSym("handler")}, []any{alSym("ret"), alSym("x")}}}}), xavAmirNeg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2, true, []any{0, "xfn_aneg55"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{14, 11, 5, -1}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2, true, []any{0, "xfn_aneg56"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 11, 12345}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2, true, []any{0, "xfn_aneg57"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{4, 11, 16}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2, true, []any{0, "xfn_aneg58"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 11, 5}, []any{14, 11, 11, -1}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2, true, []any{0, "xfn_aneg59"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 2}, []any{18, 3}, []any{20, 7}, []any{12, 4, 64}, []any{1, 11, 13}, []any{11, 11, -5}, []any{2, 0, 11, 0}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}, []any{9, "rt_b_cons"}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-n22-rbp-write-fallthrough", "xfn_aneg60", 3, true, []any{0, "xfn_aneg60"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{70, 9, 208}, []any{10, 9, 0}, []any{5, "e", "rt_unwind_return"}, []any{2, 5, 9, 8}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-n22-rbp-write-no-catch-prov", "xfn_aneg61", 3, true, []any{0, "xfn_aneg61"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 9, 0}, []any{4, 11, 2}, []any{71, 216, 11}, []any{2, 10, 9, 16}, []any{71, 224, 10}, []any{2, 10, 9, 0}, []any{71, 208, 10}, []any{2, 5, 9, 8}, []any{2, 4, 9, 16}, []any{2, 11, 9, 24}, []any{1, 0, 7}, []any{60, 11}), xavAmirNeg("air-mir-neg-n22-rbp-write-r9-clobbered", "xfn_aneg62", 3, true, []any{0, "xfn_aneg62"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{70, 9, 208}, []any{10, 9, 0}, []any{5, "e", "rt_unwind_return"}, []any{4, 9, 123}, []any{4, 11, 2}, []any{71, 216, 11}, []any{2, 10, 9, 16}, []any{71, 224, 10}, []any{2, 10, 9, 0}, []any{71, 208, 10}, []any{2, 5, 9, 8}, []any{2, 4, 9, 16}, []any{2, 11, 9, 24}, []any{1, 0, 7}, []any{60, 11}), xavAmirNeg("air-mir-neg-n22-rbp-write-bad-merge", "xfn_aneg63", 3, true, []any{0, "xfn_aneg63"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{10, 7, 0}, []any{5, "e", ".Ln22_bad"}, []any{70, 9, 208}, []any{10, 9, 0}, []any{5, "e", "rt_unwind_return"}, []any{7, ".Ln22_join"}, []any{0, ".Ln22_bad"}, []any{4, 9, 0}, []any{0, ".Ln22_join"}, []any{4, 11, 2}, []any{71, 216, 11}, []any{2, 10, 9, 16}, []any{71, 224, 10}, []any{2, 10, 9, 0}, []any{71, 208, 10}, []any{2, 5, 9, 8}, []any{2, 4, 9, 16}, []any{2, 11, 9, 24}, []any{1, 0, 7}, []any{60, 11}), xavAmirNeg("air-mir-neg-n22-tail-missing-jmp", "xfn_aneg64", 3, true, []any{0, "xfn_aneg64"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{70, 9, 208}, []any{10, 9, 0}, []any{5, "e", "rt_unwind_return"}, []any{4, 11, 2}, []any{71, 216, 11}, []any{2, 10, 9, 16}, []any{71, 224, 10}, []any{2, 10, 9, 0}, []any{71, 208, 10}, []any{2, 5, 9, 8}, []any{2, 4, 9, 16}, []any{2, 11, 9, 24}, []any{1, 0, 7}, []any{21}), xavAmirNeg("air-mir-neg-n22-arena-and-rsp-no-prov", "xfn_aneg65", 3, true, []any{0, "xfn_aneg65"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{4, 9, 0}, []any{18, 7}, []any{18, 2}, []any{18, 1}, []any{18, 8}, []any{18, 9}, []any{1, 10, 4}, []any{31, 4, -16}, []any{18, 10}, []any{12, 4, 8}, []any{2, 7, 9, 8}, []any{1, 6, 9}, []any{9, "rt_arena_unwind_to"}, []any{11, 4, 8}, []any{19, 10}, []any{1, 4, 10}, []any{19, 9}, []any{19, 8}, []any{19, 1}, []any{19, 2}, []any{19, 7}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66", 3, true, []any{0, "xfn_aneg66"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{70, 9, 208}, []any{10, 9, 0}, []any{5, "e", "rt_unwind_return"}, []any{18, 7}, []any{18, 2}, []any{18, 1}, []any{18, 8}, []any{18, 9}, []any{1, 10, 4}, []any{31, 4, -16}, []any{18, 10}, []any{12, 4, 8}, []any{2, 7, 9, 8}, []any{1, 6, 9}, []any{9, "rt_b_cons"}, []any{11, 4, 8}, []any{19, 10}, []any{1, 4, 10}, []any{19, 9}, []any{19, 8}, []any{19, 1}, []any{19, 2}, []any{19, 7}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67", 3, true, []any{0, "xfn_aneg67"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{15, 0, ".Lh58"}, []any{7, ".Lend58"}, []any{0, ".Lh58"}, []any{1, 3, 2}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{0, ".Lend58"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}), xavAmirNeg("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68", 3, true, []any{0, "xfn_aneg68"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 3}, []any{18, 3}, []any{18, 14}, []any{18, 15}, []any{15, 0, ".Lh59"}, []any{7, ".Lend59"}, []any{0, ".Lh59"}, []any{70, 11, 224}, []any{22, 11, 4}, []any{5, "ne", ".Lend59"}, []any{70, 11, 216}, []any{4, 2, 1}, []any{4, 0, 7}, []any{10, 11, 1}, []any{76, "le", 2, 0}, []any{1, 3, 2}, []any{4, 7, 8}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{0, ".Lend59"}, []any{2, 15, 5, -32}, []any{2, 14, 5, -24}, []any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21})}
 }
 
 // Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
@@ -7872,27 +8048,55 @@ func xavStGcdSummary(rg any, leg string, rest string) any {
 	}
 }
 
+// Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals.
+// !caps: !io
+func xavCollectAirRegN22(rmap any, af int64, mf int64, mi int64, verbose any) any {
+	r1 := alGet(rmap, "air:reg_n22:air")
+	r2 := alGet(rmap, "air:reg_n22:m4b")
+	r3 := alGet(rmap, "air:reg_n22:o2")
+	if ((r1 == nil) || (alAt(r1, 0) == nil)) {
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
+	} else if ((r2 == nil) || (alAt(r2, 0) == nil)) {
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air-m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
+	} else if ((r3 == nil) || (alAt(r3, 0) == nil)) {
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air -O2): ", func() any { if (r3 == nil) { return "missing worker result" }; return alAt(r3, 1) }()))
+	} else {
+		if alTruthy(verbose) {
+			print(alCat("  [OK] reg_n22 --backend air: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+			print(alCat("  [OK] reg_n22 --backend air-m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
+			print(alCat("  [OK] reg_n22 --backend air -O2: air_fns=", alStr(alAt(r3, 2)), " mir_fns=", alStr(alAt(r3, 3)), " mir_insts=", alStr(alAt(r3, 4))))
+		}
+		return alValues(true, alWrap((af + alWrap((alAt(r1, 2) + alWrap((alAt(r2, 2) + alAt(r3, 2))))))), alWrap((mf + alWrap((alAt(r1, 3) + alWrap((alAt(r2, 3) + alAt(r3, 3))))))), alWrap((mi + alWrap((alAt(r1, 4) + alWrap((alAt(r2, 4) + alAt(r3, 4))))))), nil)
+	}
+}
+
 // Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunAirSuiteJobs(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
-	airJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"}, []any{alSym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"}, []any{alSym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"}, []any{alSym("neg-air"), "neg:air"}}
+	n22Lp := xavWriteN22Reg(td)
+	airJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"}, []any{alSym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"}, []any{alSym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"}, []any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil}, []any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true}, []any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"}, []any{alSym("neg-air"), "neg:air"}}
 	rmap := xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs)
-	okP, af, mf, mi, errP := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
-	if (okP == nil) {
-		return nil, errP
+	okP0, af0, mf0, mi0, errP0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
+	if (okP0 == nil) {
+		return nil, errP0
 	} else {
-		rn := alGet(rmap, "neg:air")
-		if (rn == nil) {
-			return nil, "AIR negative test suite missing worker result"
+		okP, af, mf, mi, errP := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
+		if (okP == nil) {
+			return nil, errP
 		} else {
-			if pairp(alAt(rn, 3)) {
-				xavPrintLines(alAt(rn, 3))
-			}
-			if (alAt(rn, 0) == nil) {
-				return nil, alStr(alAt(rn, 4))
+			rn := alGet(rmap, "neg:air")
+			if (rn == nil) {
+				return nil, "AIR negative test suite missing worker result"
 			} else {
-				return true, alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
+				if pairp(alAt(rn, 3)) {
+					xavPrintLines(alAt(rn, 3))
+				}
+				if (alAt(rn, 0) == nil) {
+					return nil, alStr(alAt(rn, 4))
+				} else {
+					return true, alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
+				}
 			}
 		}
 	}
@@ -7931,13 +8135,15 @@ func xavRunAirSuite(comp string, td string, verbose any) any {
 	return xavRunAirSuiteJobs(comp, td, verbose, 8)
 }
 
-// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+// Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
 // AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
 	ciLp := xavWriteCmpIReg(td)
-	allJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("enc"), "enc"}, []any{alSym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true}, []any{alSym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil}, []any{alSym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil}, []any{alSym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true}, []any{alSym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true}, []any{alSym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil}, []any{alSym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true}, []any{alSym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", nil}, []any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"}, []any{alSym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"}, []any{alSym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"}, []any{alSym("gcd"), "gcd"}, []any{alSym("neg-leg"), "neg:leg"}, []any{alSym("neg-air"), "neg:air"}}
+	n20Lp := xavWriteN20Reg(td)
+	n22Lp := xavWriteN22Reg(td)
+	allJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("enc"), "enc"}, []any{alSym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true}, []any{alSym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil}, []any{alSym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil}, []any{alSym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true}, []any{alSym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true}, []any{alSym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil}, []any{alSym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true}, []any{alSym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", nil}, []any{alSym("leg"), "leg:reg_n20:o2", n20Lp, "reg_n20_o2", true}, []any{alSym("leg"), "leg:reg_n20:o1", n20Lp, "reg_n20_o1", nil}, []any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"}, []any{alSym("air-o2"), "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"}, []any{alSym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"}, []any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil}, []any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true}, []any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"}, []any{alSym("gcd"), "gcd"}, []any{alSym("neg-leg"), "neg:leg"}, []any{alSym("neg-air"), "neg:air"}}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
 	okPos, totFns0, totInsts0, errPos := xavCollectLegPos(xavSelfTestTargets(), rmap, 0, 0, verbose)
 	if (okPos == nil) {
@@ -7945,13 +8151,19 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	} else {
 		rci1 := alGet(rmap, "leg:reg_cmp_i:o1")
 		rci2 := alGet(rmap, "leg:reg_cmp_i:o2")
+		rn20a := alGet(rmap, "leg:reg_n20:o1")
+		rn20b := alGet(rmap, "leg:reg_n20:o2")
 		if ((rci1 == nil) || (alAt(rci1, 0) == nil)) {
 			return nil, alCat("reg_cmp_i -O1: ", func() any { if (rci1 == nil) { return "missing worker result" }; return alAt(rci1, 1) }())
 		} else if ((rci2 == nil) || (alAt(rci2, 0) == nil)) {
 			return nil, alCat("reg_cmp_i -O2: ", func() any { if (rci2 == nil) { return "missing worker result" }; return alAt(rci2, 1) }())
+		} else if ((rn20a == nil) || (alAt(rn20a, 0) == nil)) {
+			return nil, alCat("reg_n20 -O1: ", func() any { if (rn20a == nil) { return "missing worker result" }; return alAt(rn20a, 1) }())
+		} else if ((rn20b == nil) || (alAt(rn20b, 0) == nil)) {
+			return nil, alCat("reg_n20 -O2: ", func() any { if (rn20b == nil) { return "missing worker result" }; return alAt(rn20b, 1) }())
 		} else {
-			totFns := alWrap((totFns0 + alWrap((alAt(rci1, 2) + alAt(rci2, 2)))))
-			totInsts := alWrap((totInsts0 + alWrap((alAt(rci1, 3) + alAt(rci2, 3)))))
+			totFns := alWrap((totFns0 + alWrap((alWrap((alAt(rci1, 2) + alAt(rci2, 2))) + alWrap((alAt(rn20a, 2) + alAt(rn20b, 2)))))))
+			totInsts := alWrap((totInsts0 + alWrap((alWrap((alAt(rci1, 3) + alAt(rci2, 3))) + alWrap((alAt(rn20a, 3) + alAt(rn20b, 3)))))))
 			rnLeg := alGet(rmap, "neg:leg")
 			if (rnLeg == nil) {
 				return nil, "legacy negative test suite missing worker result"
@@ -7962,31 +8174,36 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 				if (alAt(rnLeg, 0) == nil) {
 					return nil, alStr(alAt(rnLeg, 4))
 				} else {
-					okAp, af, mf, mi, errAp := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
-					if (okAp == nil) {
-						return nil, alCat("AIR verification failed: ", errAp)
+					okAp0, af0, mf0, mi0, errAp0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
+					if (okAp0 == nil) {
+						return nil, alCat("AIR verification failed: ", errAp0)
 					} else {
-						rnAir := alGet(rmap, "neg:air")
-						if (rnAir == nil) {
-							return nil, "AIR verification failed: missing negative test worker result"
+						okAp, af, mf, mi, errAp := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
+						if (okAp == nil) {
+							return nil, alCat("AIR verification failed: ", errAp)
 						} else {
-							if pairp(alAt(rnAir, 3)) {
-								xavPrintLines(alAt(rnAir, 3))
-							}
-							if (alAt(rnAir, 0) == nil) {
-								return nil, alCat("AIR verification failed: ", alStr(alAt(rnAir, 4)))
+							rnAir := alGet(rmap, "neg:air")
+							if (rnAir == nil) {
+								return nil, "AIR verification failed: missing negative test worker result"
 							} else {
-								renc := alGet(rmap, "enc")
-								if (renc == nil) {
-									return nil, "encoder cross-check failed: missing worker result"
+								if pairp(alAt(rnAir, 3)) {
+									xavPrintLines(alAt(rnAir, 3))
+								}
+								if (alAt(rnAir, 0) == nil) {
+									return nil, alCat("AIR verification failed: ", alStr(alAt(rnAir, 4)))
 								} else {
-									if stringp(alAt(renc, 2)) {
-										print(alAt(renc, 2))
-									}
-									if (alAt(renc, 0) == nil) {
-										return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
+									renc := alGet(rmap, "enc")
+									if (renc == nil) {
+										return nil, "encoder cross-check failed: missing worker result"
 									} else {
-										return xavStGcdSummary(alGet(rmap, "gcd"), alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2))), alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1)))
+										if stringp(alAt(renc, 2)) {
+											print(alAt(renc, 2))
+										}
+										if (alAt(renc, 0) == nil) {
+											return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
+										} else {
+											return xavStGcdSummary(alGet(rmap, "gcd"), alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2))), alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1)))
+										}
 									}
 								}
 							}
@@ -8011,7 +8228,7 @@ func xavPrintHelp() any {
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
 	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-	print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
+	print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check")
 	print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
@@ -8196,13 +8413,21 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	if (!alTruthy(xavFileExistsP(lp))) {
 		return xavFinish(td, t0, nil, alCat("source file not found: ", lp))
 	} else if alTruthy(airP) {
-		ok1, m1, af1, mf1, mi1 := xavVerifyLispAir(comp, lp, td, "file_air", nil)
+		rtTbls := xavMakeRtTables()
+		ok1, m1, af1, mf1, mi1 := xavVerifyLispAirRt(comp, lp, td, "file_air", nil, rtTbls)
 		if (ok1 == nil) {
 			return xavFinish(td, t0, nil, alCat(lp, " (--backend air): ", m1))
 		} else {
-			ok2, m2, af2, mf2, mi2 := xavVerifyLispAir(comp, lp, td, "file_m4b", true)
+			ok2, m2, af2, mf2, mi2 := xavVerifyLispAirRt(comp, lp, td, "file_m4b", true, rtTbls)
 			if (ok2 == nil) {
 				return xavFinish(td, t0, nil, alCat(lp, " (--backend air-m4b): ", m2))
+			} else if alTruthy(o2Only) {
+				ok3, m3, af3, mf3, mi3 := xavVerifyLispAirO2Rt(comp, lp, td, "file_air_o2", rtTbls)
+				if (ok3 == nil) {
+					return xavFinish(td, t0, nil, alCat(lp, " (--backend air -O2): ", m3))
+				} else {
+					return xavFinish(td, t0, true, alCat("air-file=", lp, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")", " air-o2(air_fns=", alStr(af3), ",mir_fns=", alStr(mf3), ",mir_insts=", alStr(mi3), ")"))
+				}
 			} else {
 				return xavFinish(td, t0, true, alCat("air-file=", lp, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")"))
 			}

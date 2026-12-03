@@ -2,17 +2,22 @@
 // effects: sys-exec=1, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+
+import * as result from "./result";
 
 export namespace result_io {
-  import * as result from "./result";
-
   // export: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
 
   /**
    * Captures runtime errors from a thunk into Result; expanded directly over xa-try so inline
    * effectful lambdas check against caller caps without creating escaping effectful closures.
    */
-  defmacro(tryResult, thunk(), quasiquote(fromTry(xaTry(unquote(thunk)))));
+  // macro
+  export function tryResult(thunk: unknown): unknown {
+    return [sym("from-try"), [sym("xa-try"), thunk]];
+  }
 
   /** Reads a file into Ok string content or Err message without aborting on I/O failure. */
   /** @caps (!fs-ro !try) */

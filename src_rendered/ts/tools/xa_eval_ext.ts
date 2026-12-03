@@ -5840,84 +5840,58 @@ export function xaeBmacBuild(fname: unknown, bname: unknown, caps: unknown, op: 
 }
 
 /** Defines a pure 0-to-3-arg builtin handler delegating to a native Alien primitive after arity/type checks. */
-defmacro(xaeDefB, fname(bname, op, _rest, kinds), xaeBmacBuild(fname, bname, null, op, kinds, quasiquote(a_), quasiquote(g_)));
+// macro
+export function xaeDefB(fname: unknown, bname: unknown, op: unknown, ...kinds: readonly unknown[]): unknown {
+  return xaeBmacBuild(fname, bname, null, op, kinds, sym("a#"), sym("g#"));
+}
 
 /** Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive. */
-defmacro(xaeDefBCap, fname(bname, caps, op, _rest, kinds), xaeBmacBuild(fname, bname, caps, op, kinds, quasiquote(a_), quasiquote(g_)));
+// macro
+export function xaeDefBCap(fname: unknown, bname: unknown, caps: unknown, op: unknown, ...kinds: readonly unknown[]): unknown {
+  return xaeBmacBuild(fname, bname, caps, op, kinds, sym("a#"), sym("g#"));
+}
 
 /** Defines a 2-arg indexed-read builtin supporting negative indexing and caller-specific out-of-bounds errors. */
-defmacro(xaeDefBRef, fname(bname, ckind, ikind, lenFn, refFn), (() => {
-  const asym = quasiquote(a_);
-  const gsym = quasiquote(g_);
+// macro
+export function xaeDefBRef(fname: unknown, bname: unknown, ckind: unknown, ikind: unknown, lenFn: unknown, refFn: unknown): unknown {
+  const asym = sym("a#");
+  const gsym = sym("g#");
   const cExpr = xaeBmacWrapArg([sym("car"), asym], ckind, bname);
   const iExpr = xaeBmacWrapArg([sym("cadr"), asym], ikind, bname);
   const isPvec = al_equal(bname, "pvec-ref");
   const oobExpr = (al_truthy(isPvec) ? [sym("xae-raise-nonl"), "pvec-ref: index out of bounds"] : [sym("xae-raise"), "Index out of bounds"]);
-  return quasiquote(def(unquote(fname), unquote(asym)(unquote(gsym)), xaeArity2(unquote(asym), unquote(bname)), (() => {
-  const v_ = unquote(cExpr);
-  const idx_ = unquote(iExpr);
-  const n_ = unquote(lenFn)(v_);
-  const ridx_ = ((idx_ < 0n) ? (idx_ + n_) : idx_);
-  if (((ridx_ < 0n) || (ridx_ >= n_))) {
-    return unquote(oobExpr);
-  } else {
-    return unquote(refFn)(v_, ridx_);
-  }
-})()));
-})());
+  return [sym("def"), fname, [asym, gsym], [sym("xae-arity2"), asym, bname], [sym("let*"), [[sym("v#"), cExpr], [sym("idx#"), iExpr], [sym("n#"), [lenFn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0n], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0n], [sym(">="), sym("ridx#"), sym("n#")]], oobExpr, [refFn, sym("v#"), sym("ridx#")]]]];
+}
 
 /** Defines a 3-arg indexed-write builtin supporting negative indexing and caller-specific out-of-bounds errors. */
-defmacro(xaeDefBSet, fname(bname, ckind, vkind, lenFn, setFn), (() => {
-  const asym = quasiquote(a_);
-  const gsym = quasiquote(g_);
+// macro
+export function xaeDefBSet(fname: unknown, bname: unknown, ckind: unknown, vkind: unknown, lenFn: unknown, setFn: unknown): unknown {
+  const asym = sym("a#");
+  const gsym = sym("g#");
   const cExpr = xaeBmacWrapArg([sym("car"), asym], ckind, bname);
   const iExpr = [sym("xae-expect-int"), [sym("cadr"), asym], bname];
   const vExpr = xaeBmacWrapArg([sym("nth"), 2n, asym], vkind, bname);
   const isPvec = al_equal(bname, "pvec-set");
   const oobExpr = (al_truthy(isPvec) ? [sym("xae-raise-nonl"), "pvec-set: index out of bounds"] : [sym("xae-raise"), "Index out of bounds"]);
-  return quasiquote(def(unquote(fname), unquote(asym)(unquote(gsym)), xaeArity3(unquote(asym), unquote(bname)), (() => {
-  const v_ = unquote(cExpr);
-  const idx_ = unquote(iExpr);
-  const val_ = unquote(vExpr);
-  const n_ = unquote(lenFn)(v_);
-  const ridx_ = ((idx_ < 0n) ? (idx_ + n_) : idx_);
-  if (((ridx_ < 0n) || (ridx_ >= n_))) {
-    return unquote(oobExpr);
-  } else {
-    return unquote(setFn)(v_, ridx_, val_);
-  }
-})()));
-})());
+  return [sym("def"), fname, [asym, gsym], [sym("xae-arity3"), asym, bname], [sym("let*"), [[sym("v#"), cExpr], [sym("idx#"), iExpr], [sym("val#"), vExpr], [sym("n#"), [lenFn, sym("v#")]], [sym("ridx#"), [sym("if"), [sym("<"), sym("idx#"), 0n], [sym("+"), sym("idx#"), sym("n#")], sym("idx#")]]], [sym("if"), [sym("or"), [sym("<"), sym("ridx#"), 0n], [sym(">="), sym("ridx#"), sym("n#")]], oobExpr, [setFn, sym("v#"), sym("ridx#"), sym("val#")]]]];
+}
 
 /** Defines a binary typed-vector builtin that checks equal vector lengths before delegating to the native op. */
-defmacro(xaeDefBVeclen2, fname(bname, vkind, lenFn, op), (() => {
-  const asym = quasiquote(a_);
-  const gsym = quasiquote(g_);
+// macro
+export function xaeDefBVeclen2(fname: unknown, bname: unknown, vkind: unknown, lenFn: unknown, op: unknown): unknown {
+  const asym = sym("a#");
+  const gsym = sym("g#");
   const aExpr = xaeBmacWrapArg([sym("car"), asym], vkind, bname);
   const bExpr = xaeBmacWrapArg([sym("cadr"), asym], vkind, bname);
   const mm = ((al_equal(bname, "f32-vec-add") || al_equal(bname, "i32-vec-add")) ? (bname + " length mismatch") : "Index out of bounds");
-  return quasiquote(def(unquote(fname), unquote(asym)(unquote(gsym)), xaeArity2(unquote(asym), unquote(bname)), (() => {
-  const x_ = unquote(aExpr);
-  const y_ = unquote(bExpr);
-  if ((!(unquote(lenFn)(x_) === unquote(lenFn)(y_)))) {
-    return xaeRaise(unquote(mm));
-  } else {
-    return unquote(op)(x_, y_);
-  }
-})()));
-})());
+  return [sym("def"), fname, [asym, gsym], [sym("xae-arity2"), asym, bname], [sym("let"), [[sym("x#"), aExpr], [sym("y#"), bExpr]], [sym("if"), [sym("not"), [sym("fx="), [lenFn, sym("x#")], [lenFn, sym("y#")]]], [sym("xae-raise"), mm], [op, sym("x#"), sym("y#")]]]];
+}
 
 /** Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length. */
-defmacro(xaeDefBBytesAt, fname(bname, width, op), quasiquote(def(unquote(fname), a_(g_), xaeArity2(a_, unquote(bname)), (() => {
-  const s_ = xaeExpectStr(head(a_), unquote(bname));
-  const off_ = head(tail(a_));
-  const n_ = al_len(s_);
-  if (((!(numberp(off_) && al_truthy(xaeFix61p(off_)))) || (off_ < 0n) || ((off_ + unquote(width)) > n_))) {
-    return xaeRaise("Index out of bounds");
-  } else {
-    return unquote(op)(s_, off_);
-  }
-})())));
+// macro
+export function xaeDefBBytesAt(fname: unknown, bname: unknown, width: unknown, op: unknown): unknown {
+  return [sym("def"), fname, [sym("a#"), sym("g#")], [sym("xae-arity2"), sym("a#"), bname], [sym("let*"), [[sym("s#"), [sym("xae-expect-str"), [sym("car"), sym("a#")], bname]], [sym("off#"), [sym("cadr"), sym("a#")]], [sym("n#"), [sym("len"), sym("s#")]]], [sym("if"), [sym("or"), [sym("not"), [sym("and"), [sym("numberp"), sym("off#")], [sym("xae-fix61p"), sym("off#")]]], [sym("<"), sym("off#"), 0n], [sym(">"), [sym("+"), sym("off#"), width], sym("n#")]], [sym("xae-raise"), "Index out of bounds"], [op, sym("s#"), sym("off#")]]]];
+}
 
 xaeDefB(xaeBCons, "cons", cons, any, any);
 

@@ -1,5 +1,12 @@
 # [Alien pure view (python) | 4 fns, 0 structs | 4 effectful]
 # effects: sys-exec=1, io=1
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 
 # module result_io
 
@@ -9,7 +16,9 @@ import result
 
 # Captures runtime errors from a thunk into Result; expanded directly over xa-try so inline
 # effectful lambdas check against caller caps without creating escaping effectful closures.
-defmacro(try_result, thunk(), quasiquote(from_try(xa_try(unquote(thunk)))))
+# macro
+def result_io__try_result(thunk):
+    return [sym("from-try"), [sym("xa-try"), thunk]]
 
 # Reads a file into Ok string content or Err message without aborting on I/O failure.
 # !caps: (!fs-ro !try)

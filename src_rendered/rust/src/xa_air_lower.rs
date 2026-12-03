@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 492 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 493 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -382,14 +382,8 @@ pub fn xa_air_l_st_add_cap(st: Val, cap_bit: Val) -> Val {
     xa_air_l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], (c[12] | cap_bit), c[13], c[14], c[15], c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23], c[24], c[25]])
 }
 
-/// Clear the verified-pure-closure flag after encountering an impure closure or capability-bearing function ref.
-pub fn xa_air_l_st_clear_pureclo(st: Val) -> Val {
-    let c = st[4];
-    xa_air_l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], None, c[17], c[18], c[19], c[20], c[21], c[22], c[23], c[24], c[25]])
-}
-
-/// Configure per-function lowering options: pure-closure mode, entry-function flag, `setq` set, and root
-/// function name.
+/// Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
+/// and root function name.
 pub fn xa_air_l_st_set_opts(st: Val, pure_clo_p: Val, is_main_p: Val, setq_names: Val, root_fn: Val) -> Val {
     let c = st[4];
     xa_air_l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], pure_clo_p, is_main_p, c[18], c[19], setq_names, c[21], c[22], c[23], root_fn, c[25]])
@@ -3141,29 +3135,33 @@ pub fn xa_air_l_eval_args(exprs: Val, env: Val, tag: Val, data: Val, kstk: Val, 
     xa_air_l_eval_args_last(exprs, None, env, tag, data, kstk, st)
 }
 
-/// Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically pure user
-/// function or builtin.
-pub fn xa_air_l_pure_callee_sym_p(s: Val, env: Val, fn_sigs: Val) -> Val {
-    if (!symbolp(s)) {
+/// Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically known user
+/// function or non-higher-order builtin whose exact capabilities are verified directly on `h.clo.new`.
+pub fn xa_air_l_direct_callee_sym_p(s: Val, env: Val, fn_sigs: Val) -> Val {
+    if ((!symbolp(s)) || al_eq(s, true)) {
         None
     } else {
         let raw = symbol_to_string(s);
         let is_alias = xa_bi_alias_p(raw);
         let nm = (if al_truthy(is_alias) { xa_bi_name(raw) } else { raw });
         if al_truthy(is_alias) {
-            let bi = xa_air_l_rt_builtin(nm);
-            (if xa_op_required_cap(nm).is_none() { (if bi.is_none() { xa_air_l_builtin_sym_p(nm) } else { (nth(3, bi)).is_none() }) } else { None })
+            (if al_truthy(xa_air_l_builtin_sym_p(nm)) { xa_fncap_ho_kind(nm).is_none() } else { None })
         } else if al_truthy(xa_sb_has_p(nm, env)) {
             None
         } else if al_truthy(xa_sb_has_p(nm, fn_sigs)) {
-            (nth(2, xa_sb_get_val(nm, fn_sigs)) == 0)
+            true
         } else if al_truthy(xa_air_l_builtin_sym_p(nm)) {
-            let bi = xa_air_l_rt_builtin(nm);
-            (if xa_op_required_cap(nm).is_none() { (if bi.is_none() { true } else { (nth(3, bi)).is_none() }) } else { None })
+            xa_fncap_ho_kind(nm).is_none()
         } else {
             None
         }
     }
+}
+
+/// Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
+/// `lambda` whose capabilities are checked directly on its `h.clo.new`.
+pub fn xa_air_l_direct_callee_p(s: Val, env: Val, fn_sigs: Val) -> Val {
+    al_or(xa_air_l_direct_callee_sym_p(s, env, fn_sigs), || (if pairp(s) { (if al_truthy(xa_air_proper_list_p(s)) { (if al_truthy(xa_air_l_sym_eq(head(s), "lambda")) { (if pairp(tail(s)) { xa_air_l_kw_free_p("lambda", env, fn_sigs) } else { None }) } else { None }) } else { None }) } else { None }))
 }
 
 /// Format a compile-time call arity mismatch error matching legacy compiler wording.
@@ -3258,7 +3256,7 @@ pub fn xa_air_l_plan_builtin_opts(fn_name: Val, argc: Val, args: Val, env: Val, 
         let mx = nth(1, bi);
         let rtn = nth(2, bi);
         let cap0 = nth(3, bi);
-        let cap = (if ((cap0 == "dyn") && (al_truthy(pure_clo_ok) || (pairp(args) && al_truthy(xa_air_l_pure_callee_sym_p(head(args), env, fn_sigs))))) { None } else { cap0 });
+        let cap = (if ((cap0 == "dyn") && (al_truthy(pure_clo_ok) || (pairp(args) && al_truthy(xa_air_l_direct_callee_p(head(args), env, fn_sigs))))) { None } else { cap0 });
         if ((argc < mn) || ((mx >= 0) && (argc > mx))) {
             xa_air_l_arity_err(fn_name, mn, mx, argc)
         } else if ((rtn == "rt_b_funcall") && (al_wrap((argc - 1)) > 1030)) {
@@ -3790,8 +3788,7 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                         let nlifted = cons(lam_fn, xa_air_l_st_lifted(st_end));
                         let st_back = xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted);
                         let cattrs = xa_air_l_caps_attrs(lam_caps);
-                        let st_cap0 = xa_air_l_st_add_cap(st_back, lam_caps);
-                        let st_cap = (if (lam_caps == 0) { st_cap0 } else { xa_air_l_st_clear_pureclo(st_cap0) });
+                        let st_cap = xa_air_l_st_add_cap(st_back, lam_caps);
                         let clo_args = cons(vec![sym("imm-sym"), lam_name], xa_air_l_cap_vars_loop(caps, None));
                         let cr = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", clo_args, cattrs, st_cap);
                         cons(xa_air_ok(head(cr)), tail(cr))
@@ -4454,7 +4451,7 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                         xa_air_l_eval_args(tail(args), env, sym("call-fn"), vec![fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
                     } else if (al_eq(tag, sym("prim-call-rt")) && (nth(0, data) == "rt_b_apply") && al_truthy(in_tail) && al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))) {
                         xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
-                    } else if (al_eq(tag, sym("prim-call-rt")) && (hn == "apply") && al_truthy(in_tail) && pairp(args) && pairp(tail(args)) && al_truthy(xa_air_proper_list_p(args)) && (xa_list_len(args) <= 7) && (xa_air_l_st_adepth(st) == 0) && xa_air_l_st_cstack(st).is_none() && al_truthy({
+                    } else if (al_eq(tag, sym("prim-call-rt")) && (hn == "apply") && al_truthy(in_tail) && pairp(args) && pairp(tail(args)) && al_truthy(xa_air_proper_list_p(args)) && (xa_list_len(args) <= 7) && (xa_air_l_st_adepth(st) == 0) && xa_air_l_st_cstack(st).is_none() && (al_truthy(xa_air_l_pure_clo_ok_p(st)) || (!(nth(1, data)).is_none()) || al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) && al_truthy({
     let tg = xa_air_l_tail_retguard_kind(st);
     (tg.is_none() || stringp(tg))
 })) {
@@ -4595,7 +4592,7 @@ pub fn xa_air_l_apply_dispatch(args: Val, env: Val, fn_sigs: Val) -> Val {
     let k = al_wrap((xa_list_len(args) - 2));
     let ps = tail(reverse(tail(reverse(args))));
     let lexpr = head(reverse(args));
-    let direct = (if symbolp(f) { (if (!f.is_none()) { (if (!(al_eq(f, true))) { (if (xa_sb_has_p(symbol_to_string(f), env)).is_none() { xa_sb_has_p(symbol_to_string(f), fn_sigs) } else { None }) } else { None }) } else { None }) } else { None });
+    let direct = xa_air_l_direct_callee_sym_p(f, env, fn_sigs);
     let fsym = string_to_symbol("__xa_ap_f");
     let fv = (if al_truthy(direct) { f } else { fsym });
     let pnames = xa_air_l_ap_names("__xa_ap_a", 0, k, None);
@@ -4678,14 +4675,13 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
             let fcaps = nth(2, fh);
             let attrs = xa_air_l_caps_attrs(fcaps);
             let st0 = xa_air_l_st_add_cap(st, fcaps);
-            let st1 = (if (fcaps == 0) { st0 } else { xa_air_l_st_clear_pureclo(st0) });
-            let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st1);
+            let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else if al_truthy(xa_air_l_builtin_sym_p(bnm)) {
             let bi = xa_air_l_rt_builtin(bnm);
             let cap = (if bi.is_none() { xa_op_required_cap(bnm) } else { nth(3, bi) });
             let attrs = (if cap.is_none() { None } else { vec![vec!["cap", cap]] });
-            let st0 = (if cap.is_none() { st } else { xa_air_l_st_clear_pureclo(xa_air_l_st_add_cap(st, xa_air_cap_bit(cap))) });
+            let st0 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
             let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else if (nm == "t") {
@@ -6482,12 +6478,24 @@ pub fn xa_air_l_scan_cmod(cmod: Val, top_fn: Val, ext_sigs: Val) -> Val {
     }
 }
 
+/// Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
+/// recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+pub fn xa_air_l_cmod_pure_clo_p(cmod: Val, pure_clo_verified: Val) -> Val {
+    if pure_clo_verified.is_none() {
+        None
+    } else {
+        let globs = xa_cmod_xcmglobs(cmod);
+        let hit = (if globs.is_none() { None } else { xa_sb_get(" ?xe ", globs) });
+        ((!hit.is_none()) && (tail(hit) == 0))
+    }
+}
+
 /// Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 /// interprocedural effects.
 pub fn xa_air_l_lower_mod_cmod_opts(cmod: Val, top_fn: Val, opts: Val) -> Val {
     let op = xa_air_l_cmod_parse_opts(opts);
     let mod_name = nth(0, op);
-    let pure_clo_verified = nth(1, op);
+    let pure_clo_verified = xa_air_l_cmod_pure_clo_p(cmod, nth(1, op));
     let ext_sigs = nth(2, op);
     let mn = {
     let s = xa_air_ident_str(mod_name);

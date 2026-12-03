@@ -55,7 +55,9 @@ type XaCompExprPairList[A, B] = list[tuple[A, B]]
 
 # Discovered pure macro (via alien-fmt --discover-macros)
 # Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
-defmacro(xa_ctx_restore_car, saved(res), quasiquote(xa_ctx_restore_slot(unquote(saved), head(unquote(res)))))
+# macro
+def xa_ctx_restore_car(saved, res):
+    return [sym("xa-ctx-restore-slot"), saved, [sym("car"), res]]
 
 # Append a single encoded IR instruction into the current compilation module's code buffer.
 def xa_emit_seq(mod, ins):

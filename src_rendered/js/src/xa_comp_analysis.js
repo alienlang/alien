@@ -528,34 +528,30 @@ function xaFnctxFieldsAlist() {
 }
 
 /** Functional record-update macro for `xa-cmod`; binds non-symbol targets once to avoid duplicate evaluation. */
-defmacro(xaCmodUpd, al_mod(_rest, kvs), (() => {
+// macro
+function xaCmodUpd(mod, ...kvs) {
   const fields = xaCmodFieldsAlist();
   const kvmap = xaUpdParseKvs(kvs, fields, null);
   if (symbolp(mod)) {
     return cons(sym("make-xa-cmod"), xaUpdBuildArgs(fields, mod, kvmap, null));
   } else {
-    const mv = quasiquote(m_);
-    return quasiquote((() => {
-  const unquote = unquote(mod);
-  return unquote(cons(sym("make-xa-cmod"), xaUpdBuildArgs(fields, mv, kvmap, null)));
-})());
+    const mv = sym("m#");
+    return [sym("let"), [[mv, mod]], cons(sym("make-xa-cmod"), xaUpdBuildArgs(fields, mv, kvmap, null))];
   }
-})());
+}
 
 /** Functional record-update macro for `xa-fnctx`; binds non-symbol targets once to avoid duplicate evaluation. */
-defmacro(xaFnctxUpd, ctx(_rest, kvs), (() => {
+// macro
+function xaFnctxUpd(ctx, ...kvs) {
   const fields = xaFnctxFieldsAlist();
   const kvmap = xaUpdParseKvs(kvs, fields, null);
   if (symbolp(ctx)) {
     return cons(sym("make-xa-fnctx"), xaUpdBuildArgs(fields, ctx, kvmap, null));
   } else {
-    const cv = quasiquote(c_);
-    return quasiquote((() => {
-  const unquote = unquote(ctx);
-  return unquote(cons(sym("make-xa-fnctx"), xaUpdBuildArgs(fields, cv, kvmap, null)));
-})());
+    const cv = sym("c#");
+    return [sym("let"), [[cv, ctx]], cons(sym("make-xa-fnctx"), xaUpdBuildArgs(fields, cv, kvmap, null))];
   }
-})());
+}
 
 /** Expands a list of string keys into `(equal v ...)` test forms for `xa-str-in` and `xa-str-case`. */
 // local
@@ -601,28 +597,40 @@ function xaStrCaseClauses(v, cls, acc) {
 }
 
 /** Stage-0 string membership macro expanding to `equal` tests while evaluating non-atomic scrutinees once. */
-defmacro(xaStrIn, v(_rest, ks), ((ks === null) ? ((symbolp(v) || stringp(v) || numberp(v)) ? null : quasiquote((() => {
-  unquote(v);
-  return null;
-})())) : ((tail(ks) === null) ? quasiquote(al_equal(unquote(v), unquote(head(ks)))) : ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true)))) ? cons(sym("or"), xaStrEqList(v, ks, null)) : (() => {
-  const sv = quasiquote(v_);
-  return quasiquote((() => {
-  const unquote = unquote(v);
-  return unquote(cons(sym("or"), xaStrEqList(sv, ks, null)));
-})());
-})()))));
+// macro
+function xaStrIn(v, ...ks) {
+  if ((ks === null)) {
+    if ((symbolp(v) || stringp(v) || numberp(v))) {
+      return null;
+    } else {
+      return [sym("progn"), v, null];
+    }
+  } else if ((tail(ks) === null)) {
+    return [sym("equal"), v, head(ks)];
+  } else if ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true))))) {
+    return cons(sym("or"), xaStrEqList(v, ks, null));
+  } else {
+    const sv = sym("v#");
+    return [sym("let"), [[sv, v]], cons(sym("or"), xaStrEqList(sv, ks, null))];
+  }
+}
 
 /** Stage-0 string dispatch macro expanding to `cond` over `equal` tests with single scrutinee evaluation. */
-defmacro(xaStrCase, v(_rest, clauses), ((clauses === null) ? ((symbolp(v) || stringp(v) || numberp(v)) ? null : quasiquote((() => {
-  unquote(v);
-  return null;
-})())) : ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true)))) ? cons(sym("cond"), xaStrCaseClauses(v, clauses, null)) : (() => {
-  const sv = quasiquote(v_);
-  return quasiquote((() => {
-  const unquote = unquote(v);
-  return unquote(cons(sym("cond"), xaStrCaseClauses(sv, clauses, null)));
-})());
-})())));
+// macro
+function xaStrCase(v, ...clauses) {
+  if ((clauses === null)) {
+    if ((symbolp(v) || stringp(v) || numberp(v))) {
+      return null;
+    } else {
+      return [sym("progn"), v, null];
+    }
+  } else if ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true))))) {
+    return cons(sym("cond"), xaStrCaseClauses(v, clauses, null));
+  } else {
+    const sv = sym("v#");
+    return [sym("let"), [[sv, v]], cons(sym("cond"), xaStrCaseClauses(sv, clauses, null))];
+  }
+}
 
 /** Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables. */
 function xaCmodNew() {

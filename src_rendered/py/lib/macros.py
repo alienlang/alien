@@ -162,7 +162,7 @@ def macros__expand_let_ok(bnds, body, rgs, vgs, idx):
         rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
         vsym = string_to_symbol((str(vgs) + ("_" + str(idx))))
         rest = macros__expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1))
-        return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), None, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), True]], [sym("_"), None]], rsym, [sym("let"), [[var, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), True, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), quasiquote(raise_err("let-ok: expected ok/err result"))]]]], rest]]]
+        return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), None, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), True]], [sym("_"), None]], rsym, [sym("let"), [[var, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), True, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
 
 # Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
 # and returning the tested value directly when a clause has no body forms.
@@ -379,38 +379,107 @@ def macros__expand_do_with(bf, bnds, body, dgs, idx):
         return [bf, nth(1, b), k]
 
 # Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
-defmacro(when, None, (quasiquote((None if al_truthy(unquote(cond)) else None)) if (body is None) else (quasiquote((unquote(head(body)) if al_truthy(unquote(cond)) else None)) if (tail(body) is None) else quasiquote((unquote_splicing(body) if al_truthy(unquote(cond)) else None)))))
+# macro
+def macros__when(cond, *body):
+    if (body is None):
+        return [sym("if"), cond, None, None]
+    elif (tail(body) is None):
+        return [sym("if"), cond, head(body), None]
+    else:
+        return [sym("if"), cond, [sym("progn"), *body], None]
 
 # Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
-defmacro(unless, None, (quasiquote((None if al_truthy(unquote(cond)) else None)) if (body is None) else (quasiquote((None if al_truthy(unquote(cond)) else unquote(head(body)))) if (tail(body) is None) else quasiquote((None if al_truthy(unquote(cond)) else unquote_splicing(body))))))
+# macro
+def macros__unless(cond, *body):
+    if (body is None):
+        return [sym("if"), cond, None, None]
+    elif (tail(body) is None):
+        return [sym("if"), cond, None, head(body)]
+    else:
+        return [sym("if"), cond, None, [sym("progn"), *body]]
 
 # Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
 # or evaluates the optional single else expression (default nil) otherwise.
-defmacro(if_let, bnd(then, _rest, else_), (lambda _ok: (raise_err("if-let: expected at most 1 else expression") if (pairp(else_) and pairp(tail(else_))) else (lambda else_expr: quasiquote((lambda val_: ((lambda unquote: unquote(then))(val_) if al_truthy(val_) else unquote(else_expr)))(unquote(nth(1, bnd)))))((None if (else_ is None) else head(else_)))))(macros__check_binding_pair(bnd, "if-let")))
+# macro
+def macros__if_let(bnd, then, *else_):
+    _ok = macros__check_binding_pair(bnd, "if-let")
+    if (pairp(else_) and pairp(tail(else_))):
+        raise RuntimeError("if-let: expected at most 1 else expression")
+    else:
+        else_expr = (None if (else_ is None) else head(else_))
+        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], then], else_expr]]
 
 # Evaluates the binding expression once and runs body with the var bound when truthy, else nil.
-defmacro(when_let, bnd(_rest, body), (lambda _ok: (quasiquote((lambda val_: (None if al_truthy(val_) else None))(unquote(nth(1, bnd)))) if (body is None) else (quasiquote((lambda val_: ((lambda unquote: unquote(head(body)))(val_) if al_truthy(val_) else None))(unquote(nth(1, bnd)))) if (tail(body) is None) else quasiquote((lambda val_: ((lambda unquote: unquote_splicing(body))(val_) if al_truthy(val_) else None))(unquote(nth(1, bnd)))))))(macros__check_binding_pair(bnd, "when-let")))
+# macro
+def macros__when_let(bnd, *body):
+    _ok = macros__check_binding_pair(bnd, "when-let")
+    if (body is None):
+        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), None, None]]
+    elif (tail(body) is None):
+        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], head(body)], None]]
+    else:
+        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], [sym("progn"), *body]], None]]
 
 # Thread-first macro: pipes x as the first argument through each successive step form or symbol.
-defmacro(_to_, x(_rest, steps), macros__thread_first_loop(x, steps))
+# macro
+def macros___to_(x, *steps):
+    return macros__thread_first_loop(x, steps)
 
 # Evaluates expr once, threads it as the first argument into each step, and returns that original value.
-defmacro(doto, expr(_rest, steps), (expr if (steps is None) else (lambda vs: (lambda forms: quasiquote((lambda unquote: (unquote_splicing(forms), unquote(vs))[-1])(unquote(expr))))(macros__doto_steps(vs, steps, None)))(quasiquote(v_))))
+# macro
+def macros__doto(expr, *steps):
+    if (steps is None):
+        return expr
+    else:
+        vs = sym("v#")
+        forms = macros__doto_steps(vs, steps, None)
+        return [sym("let"), [[vs, expr]], *forms, vs]
 
 # Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
-defmacro(let_ok, bnds(_rest, body), (raise_err("let-ok: bindings must be a proper list") if (macros__proper_list_p(bnds) is None) else (lambda _ok: macros__expand_let_ok(bnds, body, quasiquote(r_), quasiquote(v_), 0))(macros__check_bnds_for(bnds, "let-ok"))))
+# macro
+def macros__let_ok(bnds, *body):
+    if (macros__proper_list_p(bnds) is None):
+        raise RuntimeError("let-ok: bindings must be a proper list")
+    else:
+        _ok = macros__check_bnds_for(bnds, "let-ok")
+        return macros__expand_let_ok(bnds, body, sym("r#"), sym("v#"), 0)
 
 # Sequential conditional binding form executing the first truthy clause, with optional final (else ...).
-defmacro(cond_let, _rest(clauses), macros__expand_cond_let(clauses, quasiquote(t_), 0))
+# macro
+def macros__cond_let(*clauses):
+    return macros__expand_cond_let(clauses, sym("t#"), 0)
 
 # Nil-safe thread-first pipeline that short-circuits and returns nil if x or any step yields nil.
-defmacro(some_to_, x(_rest, forms), (raise_err("some->: steps must be a proper list") if (macros__proper_list_p(forms) is None) else macros__expand_some_thread(x, forms, quasiquote(s_), 0)))
+# macro
+def macros__some_to_(x, *forms):
+    if (macros__proper_list_p(forms) is None):
+        raise RuntimeError("some->: steps must be a proper list")
+    else:
+        return macros__expand_some_thread(x, forms, sym("s#"), 0)
 
 # Threads expr through forms by re-binding name in a let*, allowing placement in any argument slot.
-defmacro(as_to_, expr(name, _rest, forms), (raise_err(("as->: invalid binding variable " + format_sexp(name))) if (macros__valid_binder_p(name) is None) else (raise_err("as->: forms must be a proper list") if (macros__proper_list_p(forms) is None) else (expr if (forms is None) else quasiquote((lambda unquote: (lambda unquote_splicing: unquote(name))(macros__as_thread_bindings(name, forms)))(unquote(expr)))))))
+# macro
+def macros__as_to_(expr, name, *forms):
+    if (macros__valid_binder_p(name) is None):
+        raise RuntimeError(("as->: invalid binding variable " + format_sexp(name)))
+    elif (macros__proper_list_p(forms) is None):
+        raise RuntimeError("as->: forms must be a proper list")
+    elif (forms is None):
+        return expr
+    else:
+        return [sym("let*"), [[name, expr], *(macros__as_thread_bindings(name, forms))], name]
 
 # Threads expr through test/form pairs, applying each step (thread-first) only when its test is truthy.
-defmacro(cond_to_, expr(_rest, clauses), (raise_err("cond->: clauses must be a proper list") if (macros__proper_list_p(clauses) is None) else (expr if (clauses is None) else (lambda vgs: (lambda v0: [sym("let"), [[v0, expr]], macros__expand_cond_thread(v0, clauses, vgs, 1)])(string_to_symbol((str(vgs) + "_0"))))(quasiquote(v_)))))
+# macro
+def macros__cond_to_(expr, *clauses):
+    if (macros__proper_list_p(clauses) is None):
+        raise RuntimeError("cond->: clauses must be a proper list")
+    elif (clauses is None):
+        return expr
+    else:
+        vgs = sym("v#")
+        v0 = string_to_symbol((str(vgs) + "_0"))
+        return [sym("let"), [[v0, expr]], macros__expand_cond_thread(v0, clauses, vgs, 1)]
 
 # SRFI-2 style short-circuiting sequential let*.
 # Evaluates each (var expr) left-to-right; if any expr is nil, returns nil
@@ -419,21 +488,58 @@ defmacro(cond_to_, expr(_rest, clauses), (raise_err("cond->: clauses must be a p
 #   - non-empty body -> evaluates (progn ,@body)
 #   - empty body, non-empty bindings -> returns the last bound var's value
 #   - empty bindings and empty body -> returns t
-defmacro(and_let_star_, bindings(_rest, body), (raise_err("and-let*: bindings must be a proper list") if (macros__proper_list_p(bindings) is None) else (raise_err("and-let*: body must be a proper list") if (macros__proper_list_p(body) is None) else (lambda _ok: macros__expand_and_let(bindings, body, quasiquote(a_), 0, None))(macros__check_bnds_for(bindings, "and-let*")))))
+# macro
+def macros__and_let_star_(bindings, *body):
+    if (macros__proper_list_p(bindings) is None):
+        raise RuntimeError("and-let*: bindings must be a proper list")
+    elif (macros__proper_list_p(body) is None):
+        raise RuntimeError("and-let*: body must be a proper list")
+    else:
+        _ok = macros__check_bnds_for(bindings, "and-let*")
+        return macros__expand_and_let(bindings, body, sym("a#"), 0, None)
 
 # Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
 # or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
-defmacro(let_result, arg1(_rest, rest), (lambda p: macros__expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), 0, nth(0, p), nth(1, p)))(macros__parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result")))
+# macro
+def macros__let_result(arg1, *rest):
+    p = macros__parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result")
+    return macros__expand_let_result(nth(2, p), nth(3, p), sym("r#"), 0, nth(0, p), nth(1, p))
 
 # Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
 # or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
-defmacro(let_some, arg1(_rest, rest), (lambda p: macros__expand_let_some(nth(2, p), nth(3, p), quasiquote(o_), 0, nth(0, p), nth(1, p)))(macros__parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some")))
+# macro
+def macros__let_some(arg1, *rest):
+    p = macros__parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some")
+    return macros__expand_let_some(nth(2, p), nth(3, p), sym("o#"), 0, nth(0, p), nth(1, p))
 
 # Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
 # write (struct Name ((field BaseType))) directly since modules expand before user macros).
-defmacro(newtype, hdr(base_type, _rest, rest), (lambda _h: (lambda _t: (lambda field: quasiquote(struct(unquote(hdr), unquote(field)(unquote(base_type))())))((sym("val") if (rest is None) else ((lambda f: (f if (al_truthy(macros__valid_binder_p(f)) and (not al_equal(str(f), "_")) and (not al_equal(string_downcase(str(f)), "p"))) else raise_err(("newtype: invalid field name " + format_sexp(f)))))(head(rest)) if (pairp(rest) and (tail(rest) is None)) else raise_err("newtype: expected (newtype Name BaseType [field-name])")))))((True if (al_truthy(macros__valid_type_sym_p(base_type)) or (pairp(base_type) and al_truthy(macros__proper_list_p(base_type)) and al_truthy(macros__valid_type_sym_p(head(base_type))) and pairp(tail(base_type)))) else raise_err(("newtype: invalid base type " + format_sexp(base_type))))))(macros__check_newtype_hdr(hdr)))
+# macro
+def macros__newtype(hdr, base_type, *rest):
+    _h = macros__check_newtype_hdr(hdr)
+    _t = (True if (al_truthy(macros__valid_type_sym_p(base_type)) or (pairp(base_type) and al_truthy(macros__proper_list_p(base_type)) and al_truthy(macros__valid_type_sym_p(head(base_type))) and pairp(tail(base_type)))) else raise_err(("newtype: invalid base type " + format_sexp(base_type))))
+    field = (sym("val") if (rest is None) else ((lambda f: (f if (al_truthy(macros__valid_binder_p(f)) and (not al_equal(str(f), "_")) and (not al_equal(string_downcase(str(f)), "p"))) else raise_err(("newtype: invalid field name " + format_sexp(f)))))(head(rest)) if (pairp(rest) and (tail(rest) is None)) else raise_err("newtype: expected (newtype Name BaseType [field-name])")))
+    return [sym("struct"), hdr, [[field, base_type]]]
 
 # Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
 # direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
-defmacro(do_with, bind_fn(bindings, _rest, body), (raise_err(("do-with: invalid bind function " + format_sexp(bind_fn))) if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))) else (raise_err("do-with: bindings must be a proper list") if (macros__proper_list_p(bindings) is None) else (raise_err("do-with: body must be a proper list") if (macros__proper_list_p(body) is None) else (raise_err("do-with: expected body") if (body is None) else (lambda _bs: ([sym("let"), [[quasiquote(bf_), bind_fn]], macros__seq_body(body)] if (bindings is None) else (macros__expand_do_with(bind_fn, bindings, body, quasiquote(d_), 0) if (symbolp(bind_fn) and (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)) else (lambda bfsym: [sym("let"), [[bfsym, bind_fn]], macros__expand_do_with(bfsym, bindings, body, quasiquote(d_), 0)])(quasiquote(bf_)))))(macros__check_bnds_for(bindings, "do-with")))))))
+# macro
+def macros__do_with(bind_fn, bindings, *body):
+    if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))):
+        raise RuntimeError(("do-with: invalid bind function " + format_sexp(bind_fn)))
+    elif (macros__proper_list_p(bindings) is None):
+        raise RuntimeError("do-with: bindings must be a proper list")
+    elif (macros__proper_list_p(body) is None):
+        raise RuntimeError("do-with: body must be a proper list")
+    elif (body is None):
+        raise RuntimeError("do-with: expected body")
+    else:
+        _bs = macros__check_bnds_for(bindings, "do-with")
+        if (bindings is None):
+            return [sym("let"), [[sym("bf#"), bind_fn]], macros__seq_body(body)]
+        elif (symbolp(bind_fn) and (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)):
+            return macros__expand_do_with(bind_fn, bindings, body, sym("d#"), 0)
+        else:
+            bfsym = sym("bf#")
+            return [sym("let"), [[bfsym, bind_fn]], macros__expand_do_with(bfsym, bindings, body, sym("d#"), 0)]
 
