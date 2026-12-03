@@ -11880,7 +11880,7 @@
         pr1))))
 
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused 8-worker pipeline for >=160 defs).
-(def xa-be-a64-build-elf-from-air (forms caps-str shk pure o2) !jit
+(def xa-be-a64-build-elf-from-air (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-m4a-prep-cmod forms caps-str shk pure o2))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -11956,11 +11956,11 @@
         (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map)))))
 
 ;; Compile Alien AST forms to a packed Linux AArch64 ELF64 image with default full-caps, shaken, pure settings.
-(def xa-be-a64-compile-elf-packed (forms) !jit
+(def xa-be-a64-compile-elf-packed (forms) (!jit !io !try)
   (xa-be-a64-build-elf-from-air forms "all" t t nil))
 
 ;; Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.
-(def xa-be-a64-compile-to-elf-file (aln-path out-elf-path) (!jit !fs)
+(def xa-be-a64-compile-to-elf-file (aln-path out-elf-path) (!jit !fs !io !try)
   (let* ((src (read-file aln-path))
          (forms (xa-std-parse-lisp src))
          (packed (xa-be-a64-build-elf-from-air forms "all" t t nil)))
@@ -12116,10 +12116,12 @@
     (xa-be-a64-emit-jit code-forms udata ext-tbl jitvbase)))
 
 ;; Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
-(def xa-be-a64-compile-jit (forms symalist jitvbase) !jit
+(def xa-be-a64-compile-jit (forms symalist jitvbase) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
-         (mod0 (xa-cmod-new))
+         (no-tc (xa-cli-no-typecheck-p))
+         (mod0a (xa-cmod-new))
+         (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
          (mod1 (xa-scan-top-loop mforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
@@ -12127,7 +12129,7 @@
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
-(def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps)
+(def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (_dchk (xa-sbx-check-depth forms))
          (_chk (xa-check-no-internal-ops forms))
@@ -12143,8 +12145,9 @@
          (_nstd (xa-sb-check-no-std-redef expanded))
          (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
          (cspec (xa-sandbox-caps-spec caps))
+         (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
          (mod0a (xa-cmod-new))
-         (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil (list nil cspec t))))
+         (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
          (mod1 (xa-scan-top-loop pforms mod0))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (xa-shake-mod mod1u nil))

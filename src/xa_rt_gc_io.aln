@@ -181,6 +181,7 @@
     (xa-rt-data-cstr "rt_fl_profjson" "--profile-json")
     (xa-rt-data-cstr "rt_fl_compd" "--compile-daemon")
     (xa-rt-data-cstr "rt_fl_sbworker" "--sandbox-worker")
+    (xa-rt-data-cstr "rt_fl_notypecheck" "--no-typecheck")
     (xa-rt-data-cstr "rt_msg_prof_hdr" "PROFILE_TOP:\n")
     (xa-rt-data-cstr "rt_msg_prof_calls" " calls=")
     (xa-rt-data-cstr "rt_msg_prof_cyc" " cycles=")
@@ -4570,7 +4571,7 @@
       (list "rt_fl_call" "rt_fl_arg" "rt_fl_args" "rt_fl_filearg" "rt_fl_filearg2" "rt_fl_lisparg" "rt_fl_lispman" "rt_fl_out" "rt_fl_outelf" "rt_fl_outelfraw" "rt_fl_jitlisp" "rt_fl_rinit" "rt_fl_rstep" "rt_fl_rreply" "rt_fl_tsep" "rt_fl_sfile")
       "rt_vcf_val")
     (xa-rt-emit-vcf-chain-onto
-      (list "rt_fl_raw" "rt_fl_fmtprog" "rt_fl_gcstats" "rt_fl_profile" "rt_fl_profjson" "rt_fl_sbworker" "rt_fl_compd")
+      (list "rt_fl_raw" "rt_fl_fmtprog" "rt_fl_gcstats" "rt_fl_profile" "rt_fl_profjson" "rt_fl_sbworker" "rt_fl_compd" "rt_fl_notypecheck")
       "rt_vcf_next")
     (label "rt_vcf_unknown")
     (xa-rt-emit-vcf-write-onto "rt_msg_vcf_err" nil)
