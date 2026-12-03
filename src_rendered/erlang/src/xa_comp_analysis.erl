@@ -11152,7 +11152,11 @@ end),
                                                     true -> error(("Module error: identifier cannot contain '/': " ++ Tname));
                                                     false -> true
                                                 end,
-                                                _Ok_5 = xa_mod_chk_priv_loop([F], Privmap, nil),
+                                                Ownmod_3 = case al_truthy(Hassl_2) of
+                                                    true -> xa_mod_priv_of_fn(Tname);
+                                                    false -> nil
+                                                end,
+                                                _Ok_5 = xa_mod_chk_priv_loop(al_cdr(al_cdr(F)), Privmap, Ownmod_3),
                                                 xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_2), [F | Acc]);
                                             false ->
                                                 _Ok_6 = xa_mod_chk_priv_loop([F], Privmap, nil),

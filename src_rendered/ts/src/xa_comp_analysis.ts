@@ -11119,7 +11119,8 @@ export function xaModEnforceLoop(forms: unknown, privmap: unknown, hasauth: unkn
           const hassl = al_bool((stringFind(tname, "/", 0n) >= 0n));
           const cr = ((al_truthy(hassl) && al_truthy(hasauth)) ? xaModAcConsume(("typ:" + tname), authcounts) : cons(true, authcounts));
           const _auth = ((head(cr) === null) ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + tname)); })() : true);
-          const _ok = xaModChkPrivLoop([f], privmap, null);
+          const ownmod = (al_truthy(hassl) ? xaModPrivOfFn(tname) : null);
+          const _ok = xaModChkPrivLoop(tail(tail(f)), privmap, ownmod);
           return xaModEnforceLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
         } else {
           const _ok = xaModChkPrivLoop([f], privmap, null);

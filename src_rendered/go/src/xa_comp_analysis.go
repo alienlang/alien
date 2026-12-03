@@ -11074,7 +11074,8 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, acc a
 					hassl := (stringFind(tname, "/", 0) >= 0)
 					cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaModAcConsume(alCat("typ:", tname), authcounts) }; return alCons(true, authcounts) }()
 					_auth := func() any { if (alHead(cr) == nil) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", tname)) }() }; return true }()
-					_ok := xaModChkPrivLoop([]any{f}, privmap, nil)
+					ownmod := func() any { if alTruthy(hassl) { return xaModPrivOfFn(tname) }; return nil }()
+					_ok := xaModChkPrivLoop(alTail(alTail(f)), privmap, ownmod)
 					return xaModEnforceLoop(alTail(forms), privmap, hasauth, alTail(cr), alCons(f, acc))
 				} else {
 					_ok := xaModChkPrivLoop([]any{f}, privmap, nil)

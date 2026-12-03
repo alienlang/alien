@@ -9003,7 +9003,8 @@ def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, acc):
                     hassl = al_bool((string_find(tname, "/", 0) >= 0))
                     cr = (xa_mod_ac_consume(("typ:" + tname), authcounts) if (al_truthy(hassl) and al_truthy(hasauth)) else cons(True, authcounts))
                     _auth = (raise_err(("Module error: identifier cannot contain '/': " + tname)) if (head(cr) is None) else True)
-                    _ok = xa_mod_chk_priv_loop([f], privmap, None)
+                    ownmod = (xa_mod_priv_of_fn(tname) if al_truthy(hassl) else None)
+                    _ok = xa_mod_chk_priv_loop(tail(tail(f)), privmap, ownmod)
                     return xa_mod_enforce_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
                 else:
                     _ok = xa_mod_chk_priv_loop([f], privmap, None)
