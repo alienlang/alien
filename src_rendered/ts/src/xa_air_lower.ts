@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 494 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 527 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4245,31 +4245,349 @@ export function xaAirLEmitRawCheckedRef(sub: unknown, objV: unknown, ci: unknown
   return cons(head(resr), st10);
 }
 
-/** Validate that all keys in a `case` clause are distinct 61-bit fixnums eligible for a dense `switch` terminator. */
-export function xaAirLCaseCollectKeys(keys: unknown, seen: unknown, kacc: unknown): unknown {
-  if ((keys === null)) {
-    return cons(seen, reverse(kacc));
+/** Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128). */
+export function xaAirLSymcaseAsciiP(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if ((al_at(s, i) >= 128n)) {
+    return null;
   } else {
-    const k = head(keys);
-    if ((numberp(k) && al_truthy(xaAirLFixnumFits(k)) && (xaSbHasP(k, seen) === null))) {
-      return xaAirLCaseCollectKeys(tail(keys), xaSbPut(k, true, seen), cons(k, kacc));
-    } else {
+    return xaAirLSymcaseAsciiP(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped). */
+export function xaAirLSymcaseByteAt(s: unknown, sel: unknown): unknown {
+  if ((sel >= 0n)) {
+    return al_at(s, sel);
+  } else if ((sel === -1n)) {
+    return al_at(s, al_wrap((al_len(s) - 1n)));
+  } else if ((sel <= -100n)) {
+    const k = al_wrap((-100n - sel));
+    const lst = al_wrap((al_len(s) - 1n));
+    return al_at(s, ((k < lst) ? k : lst));
+  } else {
+    return al_at(s, (al_len(s) >> 1n));
+  }
+}
+
+/** Pack symbol length and up to two sampled bytes into a compact hash pre-key. */
+export function xaAirLSymcaseKey(s: unknown, sel1: unknown, sel2: unknown): unknown {
+  const n = al_len(s);
+  const b1 = ((sel1 === null) ? 0n : xaAirLSymcaseByteAt(s, sel1));
+  const b2 = ((sel2 === null) ? 0n : xaAirLSymcaseByteAt(s, sel2));
+  return al_wrap((al_wrap((n << 16n)) + al_wrap((al_wrap((b1 << 8n)) + b2))));
+}
+
+/** Combine symbol length and three sampled bytes via shifts and XOR when two bytes cannot disambiguate all keys. */
+export function xaAirLSymcaseKey3(s: unknown, sel1: unknown, sel2: unknown, sel3: unknown): unknown {
+  const n = al_len(s);
+  const b1 = xaAirLSymcaseByteAt(s, sel1);
+  const b2 = xaAirLSymcaseByteAt(s, sel2);
+  const b3 = xaAirLSymcaseByteAt(s, sel3);
+  return (((al_wrap((n << 18n)) ^ al_wrap((b1 << 11n))) ^ al_wrap((b2 << 5n))) ^ b3);
+}
+
+/** Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint). */
+export function xaAirLSymcaseCandsLoop(cur: unknown, lim: unknown, acc: unknown): unknown {
+  if ((cur >= lim)) {
+    return reverse(cons(-2n, cons(-1n, acc)));
+  } else {
+    return xaAirLSymcaseCandsLoop(al_wrap((cur + 1n)), lim, cons(cur, acc));
+  }
+}
+
+/** Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names. */
+export function xaAirLSymcaseClampCandsLoop(cur: unknown, lim: unknown, acc: unknown): unknown {
+  if ((cur >= lim)) {
+    return reverse(acc);
+  } else {
+    return xaAirLSymcaseClampCandsLoop(al_wrap((cur + 1n)), lim, cons(al_wrap((-100n - cur)), acc));
+  }
+}
+
+/** Take at most `n` leading elements of `xs` to bound the 3-byte selector triple search. */
+export function xaAirLSymcaseTake(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return reverse(acc);
+  } else {
+    return xaAirLSymcaseTake(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry. */
+export function xaAirLSymcasePairKeys(syms: unknown, sel1: unknown, sel2: unknown, seen: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(syms);
+    const k = xaAirLSymcaseKey(head(it), sel1, sel2);
+    if (al_truthy(xaSbHasP(k, seen))) {
       return null;
+    } else {
+      return xaAirLSymcasePairKeys(tail(syms), sel1, sel2, xaSbPut(k, true, seen), cons(cons(k, it), acc));
     }
   }
 }
 
-/**
- * Inspect `case` clauses to verify all non-default keys are unique fixnums with at least 4 total keys
- * for dense switch lowering.
- */
-export function xaAirLCaseDenseLoop(cls: unknown, seen: unknown, nkeys: unknown, armsRev: unknown): unknown {
-  if ((cls === null)) {
-    if ((nkeys >= 4n)) {
-      return [reverse(armsRev), null];
-    } else {
+/** Test whether a 3-byte selector triple assigns a unique pre-key to every symbol entry. */
+export function xaAirLSymcasePairKeys3(syms: unknown, sel1: unknown, sel2: unknown, sel3: unknown, seen: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(syms);
+    const k = xaAirLSymcaseKey3(head(it), sel1, sel2, sel3);
+    if (al_truthy(xaSbHasP(k, seen))) {
       return null;
+    } else {
+      return xaAirLSymcasePairKeys3(tail(syms), sel1, sel2, sel3, xaSbPut(k, true, seen), cons(cons(k, it), acc));
     }
+  }
+}
+
+/** Search pairs of byte-offset selectors for a collision-free symbol pre-key. */
+export function xaAirLSymcaseFindSels2(syms: unknown, c1: unknown, rem2: unknown, allc: unknown): unknown {
+  if ((c1 === null)) {
+    return null;
+  } else if ((rem2 === null)) {
+    const nx = tail(c1);
+    if (((nx === null) || (tail(nx) === null))) {
+      return null;
+    } else {
+      return xaAirLSymcaseFindSels2(syms, nx, tail(nx), allc);
+    }
+  } else {
+    const res = xaAirLSymcasePairKeys(syms, head(c1), head(rem2), null, null);
+    if ((!(res === null))) {
+      return [head(c1), head(rem2), res];
+    } else {
+      return xaAirLSymcaseFindSels2(syms, c1, tail(rem2), allc);
+    }
+  }
+}
+
+/** Try single byte-offset selectors first before falling back to 2-byte selector pairs. */
+export function xaAirLSymcaseFindSels1(syms: unknown, cands: unknown, allc: unknown): unknown {
+  if ((cands === null)) {
+    return xaAirLSymcaseFindSels2(syms, allc, (pairp(allc) ? tail(allc) : null), allc);
+  } else {
+    const res = xaAirLSymcasePairKeys(syms, head(cands), null, null, null);
+    if ((!(res === null))) {
+      return [head(cands), null, res];
+    } else {
+      return xaAirLSymcaseFindSels1(syms, tail(cands), allc);
+    }
+  }
+}
+
+/** Search ordered selector triples from the candidate list for a collision-free 3-byte pre-key. */
+export function xaAirLSymcaseFindSels3(syms: unknown, c1: unknown, c2: unknown, c3: unknown): unknown {
+  if ((c1 === null)) {
+    return null;
+  } else if (((c2 === null) || (tail(c2) === null))) {
+    if ((tail(c1) === null)) {
+      return null;
+    } else {
+      const n2 = tail(tail(c1));
+      return xaAirLSymcaseFindSels3(syms, tail(c1), n2, (pairp(n2) ? tail(n2) : null));
+    }
+  } else if ((c3 === null)) {
+    return xaAirLSymcaseFindSels3(syms, c1, tail(c2), tail(tail(c2)));
+  } else {
+    const r = xaAirLSymcasePairKeys3(syms, head(c1), head(c2), head(c3), null, null);
+    if ((!(r === null))) {
+      return [head(c1), head(c2), head(c3), r];
+    } else {
+      return xaAirLSymcaseFindSels3(syms, c1, c2, tail(c3));
+    }
+  }
+}
+
+/** Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols. */
+export function xaAirLSymcaseFindSels(syms: unknown, minlen: unknown, maxlen: unknown): unknown {
+  const res0 = xaAirLSymcasePairKeys(syms, null, null, null, null);
+  if ((!(res0 === null))) {
+    return [null, null, null, res0];
+  } else {
+    const lim = ((minlen < 16n) ? minlen : 16n);
+    const clim = ((maxlen < 16n) ? maxlen : 16n);
+    const cands = xaAppendFast(xaAirLSymcaseCandsLoop(0n, lim, null), xaAirLSymcaseClampCandsLoop(lim, clim, null));
+    const r12 = xaAirLSymcaseFindSels1(syms, cands, cands);
+    if ((!(r12 === null))) {
+      return [head(r12), nth(1n, r12), null, nth(2n, r12)];
+    } else {
+      const r3 = xaAirLSymcasePairKeys3(syms, 0n, -2n, -1n, null, null);
+      if ((!(r3 === null))) {
+        return [0n, -2n, -1n, r3];
+      } else {
+        const tc = xaAirLSymcaseTake(cands, 12n, null);
+        return xaAirLSymcaseFindSels3(syms, tc, (pairp(tc) ? tail(tc) : null), ((pairp(tc) && pairp(tail(tc))) ? tail(tail(tc)) : null));
+      }
+    }
+  }
+}
+
+/** Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing. */
+export function xaAirLSymcaseNextPow2(n: unknown, p: unknown): unknown {
+  if ((p >= n)) {
+    return p;
+  } else {
+    return xaAirLSymcaseNextPow2(n, al_wrap((p * 2n)));
+  }
+}
+
+/** Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot. */
+export function xaAirLSymcaseTrySlots(klist: unknown, mask: unknown, mult: unknown, sh: unknown, smap: unknown): unknown {
+  if ((klist === null)) {
+    return smap;
+  } else {
+    const it = head(klist);
+    const key = head(it);
+    const slot = ((al_wrap((key * mult)) >> (sh & 63n)) & mask);
+    if (al_truthy(xaSbHasP(slot, smap))) {
+      return null;
+    } else {
+      return xaAirLSymcaseTrySlots(tail(klist), mask, mult, sh, xaSbPut(slot, tail(it), smap));
+    }
+  }
+}
+
+/** Search candidate right-shift amounts for a collision-free multiplicative perfect hash. */
+export function xaAirLSymcaseTryShifts(klist: unknown, mask: unknown, mult: unknown, shifts: unknown): unknown {
+  if ((shifts === null)) {
+    return null;
+  } else {
+    const sh = head(shifts);
+    const hit = xaAirLSymcaseTrySlots(klist, mask, mult, sh, null);
+    if ((!(hit === null))) {
+      return cons(sh, hit);
+    } else {
+      return xaAirLSymcaseTryShifts(klist, mask, mult, tail(shifts));
+    }
+  }
+}
+
+/** Search candidate hash multipliers for a collision-free slot mapping. */
+export function xaAirLSymcaseTryMults(klist: unknown, mask: unknown, mults: unknown, shifts: unknown): unknown {
+  if ((mults === null)) {
+    return null;
+  } else {
+    const mult = head(mults);
+    const hit = xaAirLSymcaseTryShifts(klist, mask, mult, shifts);
+    if ((!(hit === null))) {
+      return cons(mult, hit);
+    } else {
+      return xaAirLSymcaseTryMults(klist, mask, tail(mults), shifts);
+    }
+  }
+}
+
+/** Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash. */
+export function xaAirLSymcaseTryMs(klist: unknown, ms: unknown, mults: unknown, shifts: unknown): unknown {
+  if ((ms === null)) {
+    return null;
+  } else {
+    const m = head(ms);
+    const hit = xaAirLSymcaseTryMults(klist, al_wrap((m - 1n)), mults, shifts);
+    if ((!(hit === null))) {
+      return [m, head(hit), head(tail(hit)), tail(tail(hit))];
+    } else {
+      return xaAirLSymcaseTryMs(klist, tail(ms), mults, shifts);
+    }
+  }
+}
+
+/** Solve an O(1) multiplicative perfect hash `(sel1 sel2 msz mult sh smap sel3)` for a symbol `case`, or nil. */
+export function xaAirLSymcaseSolve(syms: unknown, cnt: unknown, minlen: unknown, maxlen: unknown): unknown {
+  const sels = xaAirLSymcaseFindSels(syms, minlen, maxlen);
+  if ((sels === null)) {
+    return null;
+  } else {
+    const sel1 = head(sels);
+    const sel2 = nth(1n, sels);
+    const sel3 = nth(2n, sels);
+    const klist = nth(3n, sels);
+    const m0 = xaAirLSymcaseNextPow2(cnt, 4n);
+    const m1 = ((al_wrap((m0 * 2n)) < 256n) ? al_wrap((m0 * 2n)) : 256n);
+    const m2 = ((al_wrap((m0 * 4n)) < 256n) ? al_wrap((m0 * 4n)) : 256n);
+    const ms = ((m0 > 256n) ? null : ((m0 === 256n) ? [256n] : ((m1 === m2) ? [m0, m1] : [m0, m1, m2])));
+    const s1 = [16n, 8n, 0n, 12n, 4n, 20n, 24n, 28n, 22n, 18n, 14n, 10n, 6n, 2n, 26n, 30n, 32n, 34n, 36n];
+    const h1 = xaAirLSymcaseTryMs(klist, ms, [1n], [0n, 8n, 16n, 1n, 2n, 4n, 12n, 20n]);
+    const sol = ((!(h1 === null)) ? h1 : xaAirLSymcaseTryMs(klist, ms, [1103515245n, 1664525n, 2147483629n, 1597334677n, 2050157723n, 1839767929n, 134775813n, 2000000033n, 1013904223n, 48271n], s1));
+    if ((sol === null)) {
+      return null;
+    } else {
+      return [sel1, sel2, head(sol), nth(1n, sol), nth(2n, sol), nth(3n, sol), sel3];
+    }
+  }
+}
+
+/** Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match. */
+export function xaAirLCaseScanKeys(keys: unknown, armIdx: unknown, pst: unknown, keptP: unknown): unknown {
+  if ((keys === null)) {
+    return cons(keptP, pst);
+  } else {
+    const k = head(keys);
+    const rem = tail(keys);
+    const seenSym = nth(0n, pst);
+    const seenFx = nth(1n, pst);
+    const seenNil = nth(2n, pst);
+    const tArm = nth(3n, pst);
+    const pi = nth(4n, pst);
+    const nonphf = nth(5n, pst);
+    const fi = nth(6n, pst);
+    const allRev = nth(7n, pst);
+    if ((k === null)) {
+      if (al_truthy(seenNil)) {
+        return xaAirLCaseScanKeys(rem, armIdx, pst, keptP);
+      } else {
+        return xaAirLCaseScanKeys(rem, armIdx, [seenSym, seenFx, true, tArm, pi, nonphf, fi, cons([null, null, armIdx], allRev)], true);
+      }
+    } else if ((al_eq(k, true) || (symbolp(k) && al_equal(stringDowncase(symbolToString(k)), "t")))) {
+      if ((!(tArm === null))) {
+        return xaAirLCaseScanKeys(rem, armIdx, pst, keptP);
+      } else {
+        return xaAirLCaseScanKeys(rem, armIdx, [seenSym, seenFx, seenNil, armIdx, pi, nonphf, fi, cons([true, true, armIdx], allRev)], true);
+      }
+    } else if (symbolp(k)) {
+      const orig = symbolToString(k);
+      const low = stringDowncase(orig);
+      if (al_truthy(xaSbHasP(low, seenSym))) {
+        return xaAirLCaseScanKeys(rem, armIdx, pst, keptP);
+      } else {
+        const nsym = xaSbPut(low, true, seenSym);
+        const slen = al_len(low);
+        if (((slen >= 1n) && (slen < 256n) && al_truthy(xaAirLSymcaseAsciiP(low, 0n, slen)))) {
+          const pc = nth(1n, pi);
+          const nmin = ((pc === 0n) ? slen : ((slen < nth(2n, pi)) ? slen : nth(2n, pi)));
+          const nmax = ((pc === 0n) ? slen : ((slen > nth(3n, pi)) ? slen : nth(3n, pi)));
+          const npi = [cons([low, orig, armIdx], nth(0n, pi)), al_wrap((pc + 1n)), nmin, nmax];
+          return xaAirLCaseScanKeys(rem, armIdx, [nsym, seenFx, seenNil, tArm, npi, nonphf, fi, cons([sym("phf-sym"), orig, armIdx], allRev)], true);
+        } else {
+          return xaAirLCaseScanKeys(rem, armIdx, [nsym, seenFx, seenNil, tArm, pi, cons([orig, armIdx], nonphf), fi, cons([sym("nonphf-sym"), orig, armIdx], allRev)], true);
+        }
+      }
+    } else if ((numberp(k) && (!f64p(k)) && al_truthy(xaAirLFixnumFits(k)))) {
+      if (al_truthy(xaSbHasP(k, seenFx))) {
+        return xaAirLCaseScanKeys(rem, armIdx, pst, keptP);
+      } else {
+        const nfx = xaSbPut(k, true, seenFx);
+        const fc = nth(1n, fi);
+        const nmin = ((fc === 0n) ? k : ((k < nth(2n, fi)) ? k : nth(2n, fi)));
+        const nmax = ((fc === 0n) ? k : ((k > nth(3n, fi)) ? k : nth(3n, fi)));
+        const nfi = [cons(cons(k, armIdx), nth(0n, fi)), al_wrap((fc + 1n)), nmin, nmax];
+        return xaAirLCaseScanKeys(rem, armIdx, [seenSym, nfx, seenNil, tArm, pi, nonphf, nfi, cons([sym("fix"), k, armIdx], allRev)], true);
+      }
+    } else {
+      return xaAirLCaseScanKeys(rem, armIdx, [seenSym, seenFx, seenNil, tArm, pi, nonphf, fi, cons([sym("other"), k, armIdx], allRev)], true);
+    }
+  }
+}
+
+/** Scan `case` clauses up to the first default clause; return `(pst arms def-body)` or nil on malformed syntax. */
+export function xaAirLCaseScanClauses(cls: unknown, pst: unknown, armsRev: unknown, nextArm: unknown): unknown {
+  if ((cls === null)) {
+    return [pst, reverse(armsRev), null];
   } else {
     const cl = head(cls);
     const rem = tail(cls);
@@ -4279,24 +4597,19 @@ export function xaAirLCaseDenseLoop(cls: unknown, seen: unknown, nkeys: unknown,
       const hd = head(cl);
       const body = tail(cl);
       if (al_truthy(xaAirLIsCaseDefaultP(hd))) {
-        if (((rem === null) && (nkeys >= 4n))) {
-          return [reverse(armsRev), body];
-        } else {
-          return null;
-        }
+        return [pst, reverse(armsRev), body];
       } else if ((pairp(hd) && (!al_truthy(xaAirProperListP(hd))))) {
         return null;
       } else {
         const keys = ((hd === null) ? null : (pairp(hd) ? hd : [hd]));
         if ((keys === null)) {
-          return null;
+          return xaAirLCaseScanClauses(rem, pst, armsRev, nextArm);
         } else {
-          const kr = xaAirLCaseCollectKeys(keys, seen, null);
-          if ((kr === null)) {
-            return null;
+          const kr = xaAirLCaseScanKeys(keys, nextArm, pst, null);
+          if (al_truthy(head(kr))) {
+            return xaAirLCaseScanClauses(rem, tail(kr), cons(cons(nextArm, body), armsRev), al_wrap((nextArm + 1n)));
           } else {
-            const uKeys = tail(kr);
-            return xaAirLCaseDenseLoop(rem, head(kr), al_wrap((nkeys + xaListLen(uKeys))), cons(cons(uKeys, body), armsRev));
+            return xaAirLCaseScanClauses(rem, tail(kr), armsRev, nextArm);
           }
         }
       }
@@ -4304,48 +4617,421 @@ export function xaAirLCaseDenseLoop(cls: unknown, seen: unknown, nkeys: unknown,
   }
 }
 
-/** Return `(arms default-body)` when a `case` form qualifies for a dense integer `switch` jump table, else nil. */
-export function xaAirLCaseDenseIntP(cls: unknown): unknown {
-  return xaAirLCaseDenseLoop(cls, new Map(), 0n, null);
-}
-
-/** Build `sw-arm` terminator operands mapping each integer key in a clause to its target arm block. */
-export function xaAirLMkSwArmsLoop(keys: unknown, blkName: unknown, margs: unknown, acc: unknown): unknown {
-  if ((keys === null)) {
+/** Keep only keys that can still match in the fallback chain after tag-partitioned symbol PHF and/or fixnum dispatch. */
+export function xaAirLCaseFilterRem(items: unknown, useSym: unknown, useFx: unknown, acc: unknown): unknown {
+  if ((items === null)) {
     return reverse(acc);
   } else {
-    return xaAirLMkSwArmsLoop(tail(keys), blkName, margs, cons([sym("sw-arm"), head(keys), [sym("blk-ref"), blkName, margs]], acc));
+    const it = head(items);
+    const kd = nth(0n, it);
+    const rem = tail(items);
+    if ((al_eq(kd, sym("phf-sym")) || al_eq(kd, sym("nonphf-sym")))) {
+      if (al_truthy(useSym)) {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, acc);
+      } else {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, cons([sym("sym"), nth(1n, it), nth(2n, it)], acc));
+      }
+    } else if (al_eq(kd, true)) {
+      if (al_truthy(useSym)) {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, acc);
+      } else {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, cons(it, acc));
+      }
+    } else if (al_eq(kd, sym("fix"))) {
+      if (al_truthy(useFx)) {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, acc);
+      } else {
+        return xaAirLCaseFilterRem(rem, useSym, useFx, cons(it, acc));
+      }
+    } else {
+      return xaAirLCaseFilterRem(rem, useSym, useFx, cons(it, acc));
+    }
   }
 }
 
-/** Allocate a fresh arm block per dense `case` clause and construct the initial list of `sw-arm` switch targets. */
-export function xaAirLPrepSwArms(armSpecs: unknown, margs: unknown, st: unknown, blkBodyAcc: unknown, swArmsAcc: unknown): unknown {
-  if ((armSpecs === null)) {
-    return [reverse(blkBodyAcc), swArmsAcc, st];
+/** Plan fast-path `case` lowering (symbol PHF and/or fixnum switch/BST plus remaining chain), or nil to use the linear chain. */
+export function xaAirLCasePlan(cls: unknown): unknown {
+  const initPst = [new Map(), new Map(), null, null, [null, 0n, 0n, 0n], null, [null, 0n, 0n, 0n], null];
+  const sc = xaAirLCaseScanClauses(cls, initPst, null, 0n);
+  if ((sc === null)) {
+    return null;
   } else {
-    const as = head(armSpecs);
-    const keys = head(as);
-    const body = tail(as);
-    const br = xaAirLFreshBlk("swa_", st);
+    const pst = nth(0n, sc);
+    const arms = nth(1n, sc);
+    const defBody = nth(2n, sc);
+    const tArm = nth(3n, pst);
+    const pi = nth(4n, pst);
+    const phfSyms = reverse(nth(0n, pi));
+    const phfCnt = nth(1n, pi);
+    const phfMin = nth(2n, pi);
+    const phfMax = nth(3n, pi);
+    const nonphf = reverse(nth(5n, pst));
+    const fi = nth(6n, pst);
+    const fxItems = reverse(nth(0n, fi));
+    const fxCnt = nth(1n, fi);
+    const fxMin = nth(2n, fi);
+    const fxMax = nth(3n, fi);
+    const allItems = reverse(nth(7n, pst));
+    const sol = (((phfCnt >= 4n) && (phfCnt <= 256n)) ? xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax) : null);
+    const useSym = al_bool((!(sol === null)));
+    const useFx = al_bool((fxCnt >= 4n));
+    if (((!al_truthy(useSym)) && (!al_truthy(useFx)))) {
+      return null;
+    } else {
+      const symSpec = (al_truthy(useSym) ? [sol, phfMin, phfMax, tArm, nonphf] : null);
+      const fxSpec = (al_truthy(useFx) ? [fxItems, fxCnt, fxMin, fxMax] : null);
+      const remItems = xaAirLCaseFilterRem(allItems, useSym, useFx, null);
+      return [arms, defBody, symSpec, fxSpec, remItems];
+    }
+  }
+}
+
+/** Allocate one shared arm block per reachable `case` clause and return `(arm-blk-map arm-blks st)`. */
+export function xaAirLCaseAllocArms(arms: unknown, abMap: unknown, abAcc: unknown, st: unknown): unknown {
+  if ((arms === null)) {
+    return [abMap, reverse(abAcc), st];
+  } else {
+    const a = head(arms);
+    const br = xaAirLFreshBlk("csa_", st);
     const ab = head(br);
-    const swas = xaAirLMkSwArmsLoop(keys, ab, margs, null);
-    return xaAirLPrepSwArms(tail(armSpecs), margs, tail(br), cons(cons(ab, body), blkBodyAcc), xaAppendFast(swArmsAcc, swas));
+    return xaAirLCaseAllocArms(tail(arms), xaSbPut(head(a), ab, abMap), cons(cons(ab, tail(a)), abAcc), tail(br));
   }
 }
 
-/** Rebuild `sw-arm` targets reusing allocated arm blocks with the post-`sw-b` mutable-variable block arguments. */
-export function xaAirLPrepSwArmsReuse(armSpecs: unknown, armBlks: unknown, margs: unknown, swArmsAcc: unknown): unknown {
-  if (((armSpecs === null) || (armBlks === null))) {
-    return swArmsAcc;
+/** Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`). */
+export function xaAirLSymcaseEmitByte(nm: unknown, ln: unknown, lm1Opt: unknown, sel: unknown, st: unknown): unknown {
+  if ((sel >= 0n)) {
+    const rb = xaAirLEmit1("csb", "i8", "l.load", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("imm-i"), al_wrap((14n + sel))]], st);
+    return xaAirLEmit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb));
+  } else if ((sel === -1n)) {
+    const ri = ((lm1Opt === null) ? xaAirLEmit1("csi", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), 1n]], st) : cons(lm1Opt, st));
+    const rb = xaAirLEmit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1n], [sym("imm-i"), 14n]], tail(ri));
+    return xaAirLEmit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb));
+  } else if ((sel <= -100n)) {
+    const k = al_wrap((-100n - sel));
+    const rl = ((lm1Opt === null) ? xaAirLEmit1("csl", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), 1n]], st) : cons(lm1Opt, st));
+    const rc = xaAirLEmit1("csc", "b1", "l.ult", [[sym("var"), head(rl)], [sym("imm-i"), k]], tail(rl));
+    const ri = xaAirLEmit1("csi", "i64", "l.select", [[sym("var"), head(rc)], [sym("var"), head(rl)], [sym("imm-i"), k]], tail(rc));
+    const rb = xaAirLEmit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1n], [sym("imm-i"), 14n]], tail(ri));
+    return xaAirLEmit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb));
   } else {
-    const keys = head(head(armSpecs));
-    const ab = head(head(armBlks));
-    const swas = xaAirLMkSwArmsLoop(keys, ab, margs, null);
-    return xaAirLPrepSwArmsReuse(tail(armSpecs), tail(armBlks), margs, xaAppendFast(swArmsAcc, swas));
+    const ri = xaAirLEmit1("csi", "i64", "l.shr", [[sym("var"), ln], [sym("imm-i"), 1n]], st);
+    const rb = xaAirLEmit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1n], [sym("imm-i"), 14n]], tail(ri));
+    return xaAirLEmit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb));
   }
 }
 
-/** Lower each dense `switch` arm block sequentially, finishing with the default block once all arms are emitted. */
+/** Emit AIR-L instructions computing the packed length+bytes hash pre-key matching `xa-air-l-symcase-key`/`key3`. */
+export function xaAirLSymcaseEmitKey(nm: unknown, ln: unknown, lm1Opt: unknown, sel1: unknown, sel2: unknown, sel3: unknown, st: unknown): unknown {
+  if ((!(sel3 === null))) {
+    const k0 = xaAirLEmit1("csk", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 18n]], st);
+    const b1 = xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel1, tail(k0));
+    const s1 = xaAirLEmit1("css", "i64", "l.shl", [[sym("var"), head(b1)], [sym("imm-i"), 11n]], tail(b1));
+    const k1 = xaAirLEmit1("csk", "i64", "l.xor", [[sym("var"), head(k0)], [sym("var"), head(s1)]], tail(s1));
+    const b2 = xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel2, tail(k1));
+    const s2 = xaAirLEmit1("css", "i64", "l.shl", [[sym("var"), head(b2)], [sym("imm-i"), 5n]], tail(b2));
+    const k2 = xaAirLEmit1("csk", "i64", "l.xor", [[sym("var"), head(k1)], [sym("var"), head(s2)]], tail(s2));
+    const b3 = xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel3, tail(k2));
+    return xaAirLEmit1("csk", "i64", "l.xor", [[sym("var"), head(k2)], [sym("var"), head(b3)]], tail(b3));
+  } else {
+    const k0 = xaAirLEmit1("csk", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 16n]], st);
+    const k1 = ((sel1 === null) ? k0 : (() => {
+  const b1 = xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel1, tail(k0));
+  const s1 = xaAirLEmit1("css", "i64", "l.shl", [[sym("var"), head(b1)], [sym("imm-i"), 8n]], tail(b1));
+  return xaAirLEmit1("csk", "i64", "l.or", [[sym("var"), head(k0)], [sym("var"), head(s1)]], tail(s1));
+})());
+    if ((sel2 === null)) {
+      return k1;
+    } else {
+      const b2 = xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel2, tail(k1));
+      return xaAirLEmit1("csk", "i64", "l.or", [[sym("var"), head(k1)], [sym("var"), head(b2)]], tail(b2));
+    }
+  }
+}
+
+/** Build dense `sw-arm` entries for all `0..lim-1` PHF slots, allocating a verification block for each occupied slot. */
+export function xaAirLSymcaseBuildSlots(idx: unknown, lim: unknown, smap: unknown, abMap: unknown, missB: unknown, margs: unknown, swAcc: unknown, sbAcc: unknown, st: unknown): unknown {
+  if ((idx >= lim)) {
+    return [reverse(swAcc), reverse(sbAcc), st];
+  } else {
+    const hit = xaSbGetVal(idx, smap);
+    if ((hit === null)) {
+      return xaAirLSymcaseBuildSlots(al_wrap((idx + 1n)), lim, smap, abMap, missB, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), missB, margs]], swAcc), sbAcc, st);
+    } else {
+      const br = xaAirLFreshBlk("css_", st);
+      const sb = head(br);
+      const ab = xaSbGetVal(nth(2n, hit), abMap);
+      return xaAirLSymcaseBuildSlots(al_wrap((idx + 1n)), lim, smap, abMap, missB, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), sb, margs]], swAcc), cons([sb, nth(1n, hit), ab], sbAcc), tail(br));
+    }
+  }
+}
+
+/** Emit exact `h.eq` symbol verification blocks for every occupied PHF slot. */
+export function xaAirLSymcaseEmitSlotBlks(sblks: unknown, subj: unknown, missB: unknown, st: unknown): unknown {
+  if ((sblks === null)) {
+    return st;
+  } else {
+    const it = head(sblks);
+    const sb = nth(0n, it);
+    const orig = nth(1n, it);
+    const ab = nth(2n, it);
+    const st1 = xaAirLOpenBlkMut(sb, null, null, st);
+    const sr = xaAirLEmitSym(orig, st1);
+    const er = xaAirLEmit1("cse", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(sr)]], tail(sr));
+    const st2 = xaAirLCloseBlk(xaAirLBrTerm(head(er), ab, missB, tail(er)), tail(er));
+    return xaAirLSymcaseEmitSlotBlks(tail(sblks), subj, missB, st2);
+  }
+}
+
+/** Emit the linear `h.eq` tail chain for excluded non-PHF symbol keys (empty, >= 256 bytes, or non-ASCII). */
+export function xaAirLSymcaseEmitNonphf(items: unknown, subj: unknown, abMap: unknown, defB: unknown, st: unknown): unknown {
+  const it = head(items);
+  const rem = tail(items);
+  const ab = xaSbGetVal(nth(1n, it), abMap);
+  const sr = xaAirLEmitSym(nth(0n, it), st);
+  const er = xaAirLEmit1("csne", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(sr)]], tail(sr));
+  if ((rem === null)) {
+    return xaAirLCloseBlk(xaAirLBrTerm(head(er), ab, defB, tail(er)), tail(er));
+  } else {
+    const br = xaAirLFreshBlk("csnt_", tail(er));
+    const nb = head(br);
+    const __th_1 = br;
+    const __th_2 = tail(__th_1);
+    const __th_3 = xaAirLCloseBlk(xaAirLBrTerm(head(er), ab, nb, tail(br)), __th_2);
+    const __th_4 = xaAirLOpenBlkMut(nb, null, null, __th_3);
+    return xaAirLSymcaseEmitNonphf(rem, subj, abMap, defB, __th_4);
+  }
+}
+
+/** Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks. */
+export function xaAirLSymcaseEmit(symB: unknown, subj: unknown, symSpec: unknown, abMap: unknown, defB: unknown, st: unknown): unknown {
+  const sol = nth(0n, symSpec);
+  const minlen = nth(1n, symSpec);
+  const maxlen = nth(2n, symSpec);
+  const tArm = nth(3n, symSpec);
+  const nonphf = nth(4n, symSpec);
+  const sel1 = nth(0n, sol);
+  const sel2 = nth(1n, sol);
+  const msz = nth(2n, sol);
+  const mult = nth(3n, sol);
+  const sh = nth(4n, sol);
+  const smap = nth(5n, sol);
+  const sel3 = nth(6n, sol);
+  const mr = ((nonphf === null) ? cons(defB, st) : xaAirLFreshBlk("csnp_", st));
+  const missB = head(mr);
+  const st0 = xaAirLOpenBlkMut(symB, null, null, tail(mr));
+  const st1 = ((tArm === null) ? st0 : (() => {
+  const tab = xaSbGetVal(tArm, abMap);
+  const tv = xaAirLEmitT(st0);
+  const te = xaAirLEmit1("cst", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(tv)]], tail(tv));
+  const bp = xaAirLFreshBlk("csph_", tail(te));
+  const __th_1 = bp;
+  const __th_2 = tail(__th_1);
+  const __th_3 = xaAirLCloseBlk(xaAirLBrTerm(head(te), tab, head(bp), tail(bp)), __th_2);
+  return xaAirLOpenBlkMut(head(bp), null, null, __th_3);
+})());
+  const nmr = xaAirLEmit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), subj], [sym("imm-i"), 5n]], st1);
+  const nm = head(nmr);
+  const lnr = xaAirLEmit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6n]], tail(nmr));
+  const ln = head(lnr);
+  const lres = ((minlen === maxlen) ? (() => {
+  const r = xaAirLEmit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr));
+  return [null, head(r), tail(r)];
+})() : (() => {
+  const dr = xaAirLEmit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr));
+  const r = xaAirLEmit1("cslk", "b1", "l.ule", [[sym("var"), head(dr)], [sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr));
+  return [((minlen === 1n) ? head(dr) : null), head(r), tail(r)];
+})());
+  const lm1Opt = nth(0n, lres);
+  const lokV = nth(1n, lres);
+  const bh = xaAirLFreshBlk("csh_", nth(2n, lres));
+  const st2 = (() => {
+  const __th_1 = bh;
+  const __th_2 = tail(__th_1);
+  const __th_3 = xaAirLCloseBlk(xaAirLBrTerm(lokV, head(bh), missB, tail(bh)), __th_2);
+  return xaAirLOpenBlkMut(head(bh), null, null, __th_3);
+})();
+  const sr = (((sel1 === null) && (sel2 === null) && (sel3 === null) && (mult === 1n) && (sh === 16n)) ? cons(ln, st2) : (() => {
+  const kr = xaAirLSymcaseEmitKey(nm, ln, lm1Opt, sel1, sel2, sel3, st2);
+  const pr = ((mult === 1n) ? kr : xaAirLEmit1("csm", "i64", "l.mul", [[sym("var"), head(kr)], [sym("imm-i"), mult]], tail(kr)));
+  if ((sh === 0n)) {
+    return pr;
+  } else {
+    return xaAirLEmit1("csh", "i64", "l.shr", [[sym("var"), head(pr)], [sym("imm-i"), sh]], tail(pr));
+  }
+})());
+  const slr = xaAirLEmit1("cssl", "i64", "l.and", [[sym("var"), head(sr)], [sym("imm-i"), al_wrap((msz - 1n))]], tail(sr));
+  const margs = xaAirLMutBlkArgs(tail(slr));
+  const slb = xaAirLSymcaseBuildSlots(0n, msz, smap, abMap, missB, margs, null, null, tail(slr));
+  const swArms = nth(0n, slb);
+  const sblks = nth(1n, slb);
+  const swTerm = xaAirMkTerm("switch", cons([sym("var"), head(slr)], xaAppendFast(swArms, [[sym("blk-ref"), missB, margs]])), null, null);
+  const st3 = xaAirLCloseBlk(swTerm, nth(2n, slb));
+  const st4 = xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3);
+  if ((nonphf === null)) {
+    return st4;
+  } else {
+    return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, null, null, st4));
+  }
+}
+
+/** Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort. */
+export function xaAirLCaseFxRuns(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLCaseFxRuns(tail(xs), cons([head(xs)], acc));
+  }
+}
+
+/** Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key. */
+export function xaAirLCaseFxMerge(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else if ((head(head(a)) < head(head(b)))) {
+    return xaAirLCaseFxMerge(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaAirLCaseFxMerge(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Perform one pairwise merge pass over a list of sorted fixnum-key runs. */
+export function xaAirLCaseFxMergePass(runs: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaAirLCaseFxMergePass(tail(tail(runs)), cons(xaAirLCaseFxMerge(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Sort `(key . arm-idx)` runs to a single ascending list using bottom-up merge sort. */
+export function xaAirLCaseFxSortLoop(runs: unknown): unknown {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaAirLCaseFxSortLoop(xaAirLCaseFxMergePass(runs, null));
+  }
+}
+
+/** Build `sw-arm` operands mapping each fixnum `(key . arm-idx)` entry to its shared arm block. */
+export function xaAirLCaseFxMkArms(items: unknown, abMap: unknown, margs: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    const ab = xaSbGetVal(tail(it), abMap);
+    return xaAirLCaseFxMkArms(tail(items), abMap, margs, cons([sym("sw-arm"), head(it), [sym("blk-ref"), ab, margs]], acc));
+  }
+}
+
+/** Emit a balanced binary search tree of `l.lt`/`l.eq` compares over sorted vector `arr` using an explicit worklist. */
+export function xaAirLCaseFxEmitBst(work: unknown, arr: unknown, kv: unknown, abMap: unknown, defB: unknown, st: unknown): unknown {
+  if ((work === null)) {
+    return st;
+  } else {
+    const item = head(work);
+    const rem = tail(work);
+    const blk = nth(0n, item);
+    const lo = nth(1n, item);
+    const hi = nth(2n, item);
+    const openP = nth(3n, item);
+    const n = al_wrap((hi - lo));
+    const st0 = (al_truthy(openP) ? st : xaAirLOpenBlkMut(blk, null, null, st));
+    if ((n === 1n)) {
+      const e0 = al_vec_ref(arr, lo);
+      const ab0 = xaSbGetVal(tail(e0), abMap);
+      const cr = xaAirLEmit1("csbe", "b1", "l.eq", [[sym("var"), kv], [sym("imm-i"), head(e0)]], st0);
+      const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(cr), ab0, defB, tail(cr)), tail(cr));
+      return xaAirLCaseFxEmitBst(rem, arr, kv, abMap, defB, st1);
+    } else if ((n === 2n)) {
+      const e0 = al_vec_ref(arr, lo);
+      const ab0 = xaSbGetVal(tail(e0), abMap);
+      const br1 = xaAirLFreshBlk("csb_", st0);
+      const cr = xaAirLEmit1("csbe", "b1", "l.eq", [[sym("var"), kv], [sym("imm-i"), head(e0)]], tail(br1));
+      const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(cr), ab0, head(br1), tail(cr)), tail(cr));
+      return xaAirLCaseFxEmitBst(cons([head(br1), al_wrap((lo + 1n)), hi, null], rem), arr, kv, abMap, defB, st1);
+    } else {
+      const mid = al_wrap((lo + (n >> 1n)));
+      const piv = head(al_vec_ref(arr, mid));
+      const brl = xaAirLFreshBlk("csbl_", st0);
+      const brr = xaAirLFreshBlk("csbr_", tail(brl));
+      const cr = xaAirLEmit1("csbl", "b1", "l.lt", [[sym("var"), kv], [sym("imm-i"), piv]], tail(brr));
+      const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(cr), head(brl), head(brr), tail(cr)), tail(cr));
+      return xaAirLCaseFxEmitBst(cons([head(brl), lo, mid, null], cons([head(brr), mid, hi, null], rem)), arr, kv, abMap, defB, st1);
+    }
+  }
+}
+
+/** Emit fixnum `case` dispatch inside `int-b`: unbox `k`, then emit a dense/small `switch` or O(log n) balanced BST. */
+export function xaAirLCaseFxEmit(intB: unknown, subj: unknown, bitsOpt: unknown, fxSpec: unknown, abMap: unknown, defB: unknown, st: unknown): unknown {
+  const fxItems = nth(0n, fxSpec);
+  const fxCnt = nth(1n, fxSpec);
+  const fxMin = nth(2n, fxSpec);
+  const fxMax = nth(3n, fxSpec);
+  const span = ((fxMax - fxMin) + 1n);
+  const denseP = (al_bool((span > 0n)) && (al_bool((span <= 256n)) && al_bool((span <= (al_wrap((2n * fxCnt)) + 8n)))));
+  const st0 = xaAirLOpenBlkMut(intB, null, null, st);
+  const wr = ((bitsOpt === null) ? xaAirLEmit1("sww", "i64", "l.val.bits", [[sym("var"), subj]], st0) : cons(bitsOpt, st0));
+  const kr = xaAirLEmit1("swk", "i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3n]], tail(wr));
+  if ((al_truthy(denseP) || (fxCnt < 8n))) {
+    const margs = xaAirLMutBlkArgs(tail(kr));
+    const swArms = xaAirLCaseFxMkArms(fxItems, abMap, margs, null);
+    const swTerm = xaAirMkTerm("switch", cons([sym("var"), head(kr)], xaAppendFast(swArms, [[sym("blk-ref"), defB, margs]])), null, null);
+    return xaAirLCloseBlk(swTerm, tail(kr));
+  } else {
+    const sorted = xaAirLCaseFxSortLoop(xaAirLCaseFxRuns(fxItems, null));
+    const arr = xaAirListToVec(sorted);
+    return xaAirLCaseFxEmitBst([[intB, 0n, fxCnt, true]], arr, head(kr), abMap, defB, tail(kr));
+  }
+}
+
+/** Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item. */
+export function xaAirLCaseEmitRemTest(it: unknown, subj: unknown, st: unknown): unknown {
+  const kd = nth(0n, it);
+  const k = nth(1n, it);
+  if (al_eq(kd, null)) {
+    return xaAirLEmit1("c", "b1", "h.null?", [[sym("var"), subj]], st);
+  } else if (al_eq(kd, true)) {
+    const r0 = xaAirLEmitT(st);
+    return xaAirLEmit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0));
+  } else if (al_eq(kd, sym("sym"))) {
+    const r0 = xaAirLEmitSym(k, st);
+    return xaAirLEmit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0));
+  } else if (al_eq(kd, sym("fix"))) {
+    const r0 = xaAirLEmitInt(k, st);
+    return xaAirLEmit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0));
+  } else {
+    const r0 = xaAirLQuoteEval(k, st);
+    return xaAirLEmit1("c", "b1", "h.equal", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0));
+  }
+}
+
+/** Emit the remaining linear chain over keys not handled by symbol PHF or fixnum dispatch, falling through to `def-b`. */
+export function xaAirLCaseEmitRemChain(items: unknown, subj: unknown, abMap: unknown, defB: unknown, st: unknown): unknown {
+  const it = head(items);
+  const rem = tail(items);
+  const ab = xaSbGetVal(nth(2n, it), abMap);
+  const cr = xaAirLCaseEmitRemTest(it, subj, st);
+  if ((rem === null)) {
+    return xaAirLCloseBlk(xaAirLBrTerm(head(cr), ab, defB, tail(cr)), tail(cr));
+  } else {
+    const br = xaAirLFreshBlk("csr_", tail(cr));
+    const nb = head(br);
+    const __th_1 = br;
+    const __th_2 = tail(__th_1);
+    const __th_3 = xaAirLCloseBlk(xaAirLBrTerm(head(cr), ab, nb, tail(br)), __th_2);
+    const __th_4 = xaAirLOpenBlkMut(nb, null, null, __th_3);
+    return xaAirLCaseEmitRemChain(rem, subj, abMap, defB, __th_4);
+  }
+}
+
+/** Lower each fast-path `case` arm block sequentially, finishing with the default block once all arms are emitted. */
 export function xaAirLStepSwArm(armBlks: unknown, defB: unknown, defBody: unknown, env: unknown, inTail: unknown, wantMv: unknown, jblk: unknown, jcnt: unknown, kstk: unknown, st: unknown): unknown {
   if ((armBlks === null)) {
     const st1 = xaAirLOpenBlkMut(defB, null, null, st);
@@ -4370,37 +5056,53 @@ export function xaAirLStepSwArm(armBlks: unknown, defB: unknown, defBody: unknow
   }
 }
 
-/**
- * Lower a qualifying integer `case` into a fixnum tag check, arithmetic shift unbox, AIR `switch`
- * terminator, and arm lowering sequence.
- */
-export function xaAirLEmitDenseSwitch(subj: unknown, spec: unknown, env: unknown, inTail: unknown, wantMv: unknown, kstk: unknown, st: unknown): unknown {
-  const armSpecs = nth(0n, spec);
-  const defBody = nth(1n, spec);
-  const margs = xaAirLMutBlkArgs(st);
-  const pr = xaAirLPrepSwArms(armSpecs, margs, st, null, null);
-  const armBlks = nth(0n, pr);
-  const swArms = nth(1n, pr);
-  const st1 = nth(2n, pr);
-  const brd = xaAirLFreshBlk("swd_", st1);
+/** Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain. */
+export function xaAirLEmitCasePlan(subj: unknown, plan: unknown, env: unknown, inTail: unknown, wantMv: unknown, kstk: unknown, st: unknown): unknown {
+  const arms = nth(0n, plan);
+  const defBody = nth(1n, plan);
+  const symSpec = nth(2n, plan);
+  const fxSpec = nth(3n, plan);
+  const remItems = nth(4n, plan);
+  const hasSym = al_bool((!(symSpec === null)));
+  const hasFx = al_bool((!(fxSpec === null)));
+  const hasRem = al_bool((!(remItems === null)));
+  const ar = xaAirLCaseAllocArms(arms, new Map(), null, st);
+  const abMap = nth(0n, ar);
+  const armBlks = nth(1n, ar);
+  const brd = xaAirLFreshBlk("csd_", nth(2n, ar));
   const defB = head(brd);
-  const brs = xaAirLFreshBlk("sws_", tail(brd));
-  const swB = head(brs);
-  const brj = xaAirLFreshBlk("swj_", tail(brs));
+  const brj = xaAirLFreshBlk("csj_", tail(brd));
   const jblk = head(brj);
-  const st2 = tail(brj);
-  const wr = xaAirLEmit1("sww", "i64", "l.val.bits", [[sym("var"), subj]], st2);
-  const w = head(wr);
-  const tgr = xaAirLEmit1("swtg", "i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7n]], tail(wr));
-  const isf = xaAirLEmit1("swfx", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0n]], tail(tgr));
-  const st3 = xaAirLCloseBlk(xaAirLBrTerm(head(isf), swB, defB, tail(isf)), tail(isf));
-  const st4 = xaAirLOpenBlkMut(swB, null, null, st3);
-  const margsSw = xaAirLMutBlkArgs(st4);
-  const skr = xaAirLEmit1("swk", "i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3n]], st4);
-  const swArms2 = ((margsSw === null) ? swArms : xaAirLPrepSwArmsReuse(armSpecs, armBlks, margsSw, null));
-  const swTerm = xaAirMkTerm("switch", cons([sym("var"), head(skr)], xaAppendFast(swArms2, [[sym("blk-ref"), defB, margsSw]])), null, null);
-  const st5 = xaAirLCloseBlk(swTerm, tail(skr));
-  return xaAirLStepSwArm(armBlks, defB, defBody, env, inTail, wantMv, jblk, 0n, kstk, st5);
+  const brn = (al_truthy(hasRem) ? xaAirLFreshBlk("csn_", tail(brj)) : cons(defB, tail(brj)));
+  const nextB = head(brn);
+  const brs = (al_truthy(hasSym) ? xaAirLFreshBlk("cssy_", tail(brn)) : cons(null, tail(brn)));
+  const symB = head(brs);
+  const bri = (al_truthy(hasFx) ? xaAirLFreshBlk("csi_", tail(brs)) : cons(null, tail(brs)));
+  const intB = head(bri);
+  const st1 = tail(bri);
+  const st2 = ((al_truthy(hasSym) && al_truthy(hasFx)) ? (() => {
+  const brc = xaAirLFreshBlk("csci_", st1);
+  const chkB = head(brc);
+  const wr = xaAirLEmit1("csw", "i64", "l.val.bits", [[sym("var"), subj]], tail(brc));
+  const tgr = xaAirLEmit1("cstg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
+  const iss = xaAirLEmit1("cssm", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 3n]], tail(tgr));
+  const sa = xaAirLCloseBlk(xaAirLBrTerm(head(iss), symB, chkB, tail(iss)), tail(iss));
+  const sb = xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, sa);
+  const sc = xaAirLOpenBlkMut(chkB, null, null, sb);
+  const isf = xaAirLEmit1("csfx", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0n]], sc);
+  const sd = xaAirLCloseBlk(xaAirLBrTerm(head(isf), intB, nextB, tail(isf)), tail(isf));
+  return xaAirLCaseFxEmit(intB, subj, head(wr), fxSpec, abMap, defB, sd);
+})() : (al_truthy(hasSym) ? (() => {
+  const iss = xaAirLEmit1("cssm", "b1", "h.is", [[sym("imm-kind"), "symbol"], [sym("var"), subj]], st1);
+  const sa = xaAirLCloseBlk(xaAirLBrTerm(head(iss), symB, nextB, tail(iss)), tail(iss));
+  return xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, sa);
+})() : (() => {
+  const isf = xaAirLEmit1("csfx", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), subj]], st1);
+  const sa = xaAirLCloseBlk(xaAirLBrTerm(head(isf), intB, nextB, tail(isf)), tail(isf));
+  return xaAirLCaseFxEmit(intB, subj, null, fxSpec, abMap, defB, sa);
+})()));
+  const st3 = (al_truthy(hasRem) ? xaAirLCaseEmitRemChain(remItems, subj, abMap, defB, xaAirLOpenBlkMut(nextB, null, null, st2)) : st2);
+  return xaAirLStepSwArm(armBlks, defB, defBody, env, inTail, wantMv, jblk, 0n, kstk, st3);
 }
 
 /**
@@ -5498,9 +6200,9 @@ export function xaAirLCont(vres: unknown, kstk: unknown, st: unknown): unknown {
         const nr = xaAirLEmitNil(st);
         return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, rem, tail(nr));
       } else {
-        const swspec = xaAirLCaseDenseIntP(cls);
-        if ((!(swspec === null))) {
-          return xaAirLEmitDenseSwitch(subj, swspec, env, inTail, wantMv, rem, st);
+        const plan = xaAirLCasePlan(cls);
+        if ((!(plan === null))) {
+          return xaAirLEmitCasePlan(subj, plan, env, inTail, wantMv, rem, st);
         } else {
           const brj = xaAirLFreshBlk("csj_", st);
           return xaAirLStepCaseClause(cls, subj, env, inTail, wantMv, head(brj), 0n, rem, tail(brj));

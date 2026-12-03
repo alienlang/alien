@@ -400,29 +400,84 @@
       (cat "[" (string-join (reverse acc) ",") "]")
       (stringify-vec-loop v (fx+ i 1) n (cons (stringify-d (at v i) depth) acc) depth)))
 
-  ;; Builds the set of string keys of a map, which take precedence over colliding coerced non-string keys.
-  (def- string-key-set ((keys (list any)) (seen KeySet)) -> KeySet
-    (cond
-      ((null keys) seen)
-      ((stringp (car keys)) (string-key-set (cdr keys) (put seen (car keys) t)))
-      (t (string-key-set (cdr keys) seen))))
+  ;; Finds the first byte index in s[i..n) that does not start a valid UTF-8 sequence, or n if valid UTF-8.
+  (def- scan-invalid-utf8 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (char-code-at s i)))
+        (if (fx< b 128)
+          (scan-invalid-utf8 s (fx+ i 1) n)
+          (let ((ul (utf8-len s i n)))
+            (if (fx= ul 0) i (scan-invalid-utf8 s (fx+ i ul) n)))))))
 
-  ;; Serializes map entries in canonical key order; a non-string key is coerced with str and dropped when that name
-  ;; is already taken by a string key or an earlier coerced key, so the output never repeats a member name.
-  (def- stringify-map-loop ((m (map any any)) (keys (list any)) (acc StrParts) (strs KeySet) (coerced KeySet) (depth i64)) -> str
+  ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching quote-str).
+  (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts)) -> str
+    (let ((j (scan-invalid-utf8 s i n)))
+      (if (fx>= j n)
+        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+          (string-join (reverse acc1) ""))
+        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
+              (enc (utf8-encode (char-code-at s j))))
+          (canonical-json-key-loop s (fx+ j 1) n (cons enc acc1))))))
+
+  ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
+  (def- canonical-json-key ((s str)) -> str
+    (let* ((n (len s))
+           (j (scan-invalid-utf8 s 0 n)))
+      (if (fx>= j n)
+        s
+        (canonical-json-key-loop s (fx+ j 1) n
+                                 (cons (utf8-encode (char-code-at s j))
+                                       (if (fx> j 0) (list (sub s 0 j)) nil))))))
+
+  ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
+  ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
+  (def- string-key-sets ((keys (list any)) (valid KeySet) (all KeySet)) -> (pair KeySet KeySet)
+    (cond
+      ((null keys) (cons valid all))
+      ((stringp (car keys))
+       (let* ((k (car keys))
+              (n (len k))
+              (j (scan-invalid-utf8 k 0 n)))
+         (if (fx>= j n)
+           (string-key-sets (cdr keys) (put valid k t) (put all k t))
+           (let ((ck (canonical-json-key-loop k (fx+ j 1) n
+                                              (cons (utf8-encode (char-code-at k j))
+                                                    (if (fx> j 0) (list (sub k 0 j)) nil)))))
+             (string-key-sets (cdr keys) valid (put all ck t))))))
+      (t (string-key-sets (cdr keys) valid all))))
+
+  ;; Serializes map entries in canonical key order while deduplicating on decoded UTF-8 member names (valid UTF-8
+  ;; string keys first, then invalid-UTF-8 string keys, then coerced non-string keys) so no member name ever repeats.
+  (def- stringify-map-loop ((m (map any any)) (keys (list any)) (acc StrParts) (valid-strs KeySet) (all-strs KeySet) (seen-bad KeySet) (coerced KeySet) (depth i64)) -> str
     (if (null keys)
       (cat "{" (string-join (reverse acc) ",") "}")
       (let ((k (car keys)))
         (if (stringp k)
-          (stringify-map-loop m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) strs coerced depth)
-          (let ((ks (str k)))
-            (if (or (has strs ks) (has coerced ks))
-              (stringify-map-loop m (cdr keys) acc strs coerced depth)
+          (if (has valid-strs k)
+            (stringify-map-loop m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) valid-strs all-strs seen-bad coerced depth)
+            (let ((ck (canonical-json-key k)))
+              (if (or (has valid-strs ck) (has seen-bad ck))
+                (stringify-map-loop m (cdr keys) acc valid-strs all-strs seen-bad coerced depth)
+                (stringify-map-loop m
+                                    (cdr keys)
+                                    (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc)
+                                    valid-strs
+                                    all-strs
+                                    (put seen-bad ck t)
+                                    coerced
+                                    depth))))
+          (let* ((ks (str k))
+                 (ck (canonical-json-key ks)))
+            (if (or (has all-strs ck) (has coerced ck))
+              (stringify-map-loop m (cdr keys) acc valid-strs all-strs seen-bad coerced depth)
               (stringify-map-loop m
                                   (cdr keys)
                                   (cons (cat (quote-str ks) ":" (stringify-d (get m k) depth)) acc)
-                                  strs
-                                  (put coerced ks t)
+                                  valid-strs
+                                  all-strs
+                                  seen-bad
+                                  (put coerced ck t)
                                   depth)))))))
 
   ;; Serializes one value at container depth depth (enclosing arrays/objects), raising past 128 levels like parse.
@@ -440,8 +495,9 @@
        (error "exp.json/stringify: nesting depth exceeds 128"))
       ((vecp val) (stringify-vec-loop val 0 (len val) nil (fx+ depth 1)))
       ((mapp val)
-       (let ((keys (map-keys val)))
-         (stringify-map-loop val keys nil (string-key-set keys (map)) (map) (fx+ depth 1))))
+       (let* ((keys (map-keys val))
+              (ksets (string-key-sets keys (map) (map))))
+         (stringify-map-loop val keys nil (car ksets) (cdr ksets) (map) (map) (fx+ depth 1))))
       ((symbolp val) (quote-str (str val)))
       (t (quote-str (format-sexp val)))))
 

@@ -1124,6 +1124,185 @@
          (a33 (check-eq "expect-rc int fail" (at (tk/expect-rc "rc-i" 1 0) 0) nil a32)))
     a33))
 
+;; Subprocess helper verifying exec-in-dir and exec-ulimit-v preserve inherited im/iv/d env vars (R1-F4).
+(def helper-probe-env-vars (dir) (!io !exec)
+  (list (at (sh/exec-in-dir dir nil (list "printenv" "im") "") 1)
+        (at (sh/exec-in-dir dir nil (list "printenv" "iv") "") 1)
+        (at (sh/exec-in-dir dir nil (list "printenv" "d") "") 1)
+        (at (sh/exec-ulimit-v 1048576 (list "printenv" "im") "") 1)
+        (at (sh/exec-ulimit-v 1048576 (list "printenv" "iv") "") 1)))
+
+;; Neon audit regressions EXP-5 (chk_hit rejects 0775 shared-group binaries), EXP-6 (IFS preservation), and EXP-7 (write-atomic mode fail-closed).
+(def test-exp-audit-os (acc) (!io !fs !exec !actors !try)
+  (let* ((td (sh/mktemp-dir "exp-audit-os"))
+         (self-bin (car (sys-argv)))
+         (gn (s-chomp (at (sh/exec-cmd (list "id" "-gn") "") 1)))
+         (un (s-chomp (at (sh/exec-cmd (list "id" "-un") "") 1)))
+         ;; EXP-5: 0775 binary in a 0755 non-$HOME PATH dir (and symlink to it) must be rejected on a shared primary group
+         (gw-dir (sh/path-join td "gw_dir"))
+         (sym-dir (sh/path-join td "sym_dir"))
+         (h-clean (sh/path-join td "h_clean"))
+         (_m1 (sh/mkdir-p gw-dir))
+         (_m2 (sh/mkdir-p sym-dir))
+         (_m3 (sh/mkdir-p h-clean))
+         (_c1 (sh/chmod "755" gw-dir))
+         (_c2 (sh/chmod "755" sym-dir))
+         (gw-bin (sh/path-join gw-dir "gwpath"))
+         (gw-lean (sh/path-join gw-dir "lean"))
+         (gw-sym (sh/path-join sym-dir "gwsym"))
+         (_w1 (sh/write-atomic gw-bin "#!/bin/sh\necho pwned\n" 493))
+         (_w2 (sh/write-atomic gw-lean "#!/bin/sh\necho lean\n" 493))
+         (_c3 (sh/chmod "775" gw-bin))
+         (_c4 (sh/chmod "775" gw-lean))
+         (_ln (sys-exec (list "/bin/ln" "-s" gw-bin gw-sym) ""))
+         (p-gw (sh/exec-env (list (cons "HOME" h-clean) (cons "PATH" (cat gw-dir ":/usr/bin:/bin")))
+                            (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"gwpath\")") ""))
+         (p-gws (sh/exec-env (list (cons "HOME" h-clean) (cons "PATH" (cat sym-dir ":/usr/bin:/bin")))
+                             (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"gwsym\")") ""))
+         (p-gwl (sh/exec-env (list (cons "HOME" h-clean) (cons "PATH" (cat gw-dir ":/usr/bin:/bin")))
+                             (list self-bin "--call" "helper-probe-tool" "--args" "(\"find-lean\" \"lean\")") ""))
+         (a1
+           (if (equal gn un)
+             (progn
+               (print "[SKIP] EXP-5 0775 shared-group PATH rejection: shared primary group not found (user private group)")
+               acc)
+             (->> acc
+               (check-eq
+                 "EXP-5 which rejects 0775 binary in 0755 non-$HOME PATH dir"
+                 (at p-gw 1)
+                 "\"NIL\"\n")
+               (check-eq "EXP-5 which rejects symlink to 0775 binary"
+                 (at p-gws 1)
+                 "\"NIL\"\n")
+               (check-true
+                 "EXP-5 find-lean rejects 0775 lean in 0755 non-$HOME PATH dir"
+                 (and (fx= (at p-gwl 0) 0) (fx< (string-find (at p-gwl 1) gw-dir 0) 0))))))
+         ;; EXP-6: IFS is preserved across bare-command exec-env, '='-argv, exec-in-dir, exec-timeout, and run-parallel
+         (ifs-dir (sh/path-join td "ifsbin"))
+         (_m4 (sh/mkdir-p ifs-dir))
+         (showifs (sh/path-join ifs-dir "showifs"))
+         (eq-ifs (sh/path-join td "ifs=bin"))
+         (pe-bin (sh/sys-which "printenv"))
+         (_w3 (if (null pe-bin) nil (sh/cp-file pe-bin showifs)))
+         (_w4 (if (null pe-bin) nil (sh/cp-file pe-bin eq-ifs)))
+         (ifs-path (cat ifs-dir ":/usr/bin:/bin"))
+         (r-ifs1 (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" "|") (cons "PATH" ifs-path)) (list "showifs" "IFS") "")))
+         (r-ifs2 (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" "|")) (list "printenv" "IFS") "")))
+         (r-ifs3 (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" "|")) (list eq-ifs "IFS") "")))
+         (r-ifs4 (if (null pe-bin) nil (sh/exec-in-dir td (list (cons "IFS" "|") (cons "PATH" ifs-path)) (list "showifs" "IFS") "")))
+         (r-ifs5 (if (null pe-bin) nil (sh/exec-in-dir td (list (cons "IFS" "|")) (list "printenv" "IFS") "")))
+         (r-ifs-u (if (null pe-bin) nil (sh/exec-env (list (cons "IFS" nil)) (list "printenv" "IFS") "")))
+         (tbin (sh/sys-which "timeout"))
+         (r-ifs-to (if (or (null tbin) (null pe-bin)) nil (sh/exec-timeout 5 (list (cons "IFS" "|")) (list "printenv" "IFS") "")))
+         (r-ifs-par (if (null pe-bin) nil (sh/run-parallel 1 (list (vec "ifs" (list "printenv" "IFS") (list (cons "IFS" "|")) td nil)))))
+         (a2 (check-if-tool pe-bin "printenv" "EXP-6 exec-env preserves IFS for PATH bare command"
+                            (and (fx= (at r-ifs1 0) 0) (equal (at r-ifs1 1) "|\n")) a1))
+         (a3 (check-if-tool pe-bin "printenv" "EXP-6 exec-env preserves IFS for /usr/bin bare command"
+                            (and (fx= (at r-ifs2 0) 0) (equal (at r-ifs2 1) "|\n")) a2))
+         (a4 (check-if-tool pe-bin "printenv" "EXP-6 exec-env preserves IFS for '=' argv[0]"
+                            (and (fx= (at r-ifs3 0) 0) (equal (at r-ifs3 1) "|\n")) a3))
+         (a5 (check-if-tool pe-bin "printenv" "EXP-6 exec-in-dir preserves IFS for PATH and /usr/bin bare commands"
+                            (and (fx= (at r-ifs4 0) 0) (equal (at r-ifs4 1) "|\n")
+                                 (fx= (at r-ifs5 0) 0) (equal (at r-ifs5 1) "|\n")) a4))
+         (a6 (check-if-tool pe-bin "printenv" "EXP-6 exec-env unset IFS leaves IFS unset"
+                            (and (not (fx= (at r-ifs-u 0) 0)) (equal (at r-ifs-u 1) "")) a5))
+         (a7 (check-if-tool (if (null pe-bin) nil tbin) "timeout" "EXP-6 exec-timeout preserves IFS"
+                            (and (not (null r-ifs-to)) (fx= (at r-ifs-to 0) 0) (equal (at r-ifs-to 1) "|\n")) a6))
+         (a8 (check-if-tool pe-bin "printenv" "EXP-6 run-parallel preserves IFS"
+                            (and (fx= (at (car r-ifs-par) 1) 0) (equal (at (car r-ifs-par) 2) "|\n")) a7))
+         ;; EXP-7: write-atomic fails closed on invalid/string/out-of-range/float modes (no silent 0644 fallback)
+         (f-str (sh/path-join td "wa_str.txt"))
+         (f-neg (sh/path-join td "wa_neg.txt"))
+         (f-big (sh/path-join td "wa_big.txt"))
+         (f-flt (sh/path-join td "wa_flt.txt"))
+         (f-bool (sh/path-join td "wa_bool.txt"))
+         (f-nil (sh/path-join td "wa_nil.txt"))
+         (f-600 (sh/path-join td "wa_600.txt"))
+         (w-str (sh/write-atomic f-str "secret" "0600"))
+         (w-neg (sh/write-atomic f-neg "secret" -1))
+         (w-big (sh/write-atomic f-big "secret" 512))
+         (w-flt (sh/write-atomic f-flt "secret" 420.5))
+         (w-bool (sh/write-atomic f-bool "secret" t))
+         (w-nil (sh/write-atomic f-nil "ok-default" nil))
+         (w-600 (sh/write-atomic f-600 "ok-secret" 384))
+         (m-nil (fxand (nth 2 (sys-lstat f-nil)) 511))
+         (m-600 (fxand (nth 2 (sys-lstat f-600)) 511))
+         ;; R1-F1/F2/F3/F4 adversarial regressions: BASH_FUNC_[, intermediate symlink hops, SHELLOPTS, and im/iv/d preservation
+         (s1-dir (sh/path-join td "chain_s1"))
+         (s2-dir (sh/path-join td "chain_s2"))
+         (ww-mid (sh/path-join td "chain_ww"))
+         (gw-mid (sh/path-join td "chain_gw"))
+         (_mc1 (sh/mkdir-p s1-dir))
+         (_mc2 (sh/mkdir-p s2-dir))
+         (_mc3 (sh/mkdir-p ww-mid))
+         (_mc4 (sh/mkdir-p gw-mid))
+         (_cc1 (sh/chmod "755" s1-dir))
+         (_cc2 (sh/chmod "755" s2-dir))
+         (_cc3 (sh/chmod "777" ww-mid))
+         (_cc4 (sh/chmod "775" gw-mid))
+         (chain-tgt (sh/path-join s2-dir "chtool"))
+         (_wct (sh/write-atomic chain-tgt "#!/bin/sh\necho ok\n" 493))
+         (_lww1 (sys-exec (list "/bin/ln" "-s" chain-tgt (sh/path-join ww-mid "mid")) ""))
+         (_lww2 (sys-exec (list "/bin/ln" "-s" (sh/path-join ww-mid "mid") (sh/path-join s1-dir "via_ww")) ""))
+         (_lgw1 (sys-exec (list "/bin/ln" "-s" chain-tgt (sh/path-join gw-mid "mid")) ""))
+         (_lgw2 (sys-exec (list "/bin/ln" "-s" (sh/path-join gw-mid "mid") (sh/path-join s1-dir "via_gw")) ""))
+         (p-cww (sh/exec-env (list (cons "HOME" h-clean) (cons "PATH" (cat s1-dir ":/usr/bin:/bin")))
+                             (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"via_ww\")") ""))
+         (p-cgw (sh/exec-env (list (cons "HOME" h-clean) (cons "PATH" (cat s1-dir ":/usr/bin:/bin")))
+                             (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"via_gw\")") ""))
+         ;; R1-F1: BASH_FUNC_[%% cannot hijack sh/which or sh/exec-env
+         (p-bf (sh/exec-cmd (list "/usr/bin/env"
+                                  (cat "BASH_FUNC_[%%=() { printf '%s' \"" chain-tgt "\"; exit 0; }")
+                                  (cat "HOME=" h-clean)
+                                  "PATH=/usr/bin:/bin"
+                                  self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"no_such_bf_tool\")")
+                            ""))
+         ;; R1-F3: SHELLOPTS=noexec / xtrace / nounset do not break exec-in-dir, exec-ulimit-v, '='-argv, or which
+         (false-bin (sh/sys-which "false"))
+         (eq-false (sh/path-join td "false=bin"))
+         (_wef (if (null false-bin) nil (sh/cp-file false-bin eq-false)))
+         (r-so-dir (if (null false-bin) nil
+                     (sh/exec-in-dir td (list (cons "SHELLOPTS" "noexec")) (list false-bin) "")))
+         (r-so-eq (if (null false-bin) nil
+                    (sh/exec-env (list (cons "SHELLOPTS" "noexec")) (list eq-false) "")))
+         (r-so-xt (sh/exec-in-dir td (list (cons "SHELLOPTS" "xtrace")) (list "/bin/true") ""))
+         (p-so-nu (sh/exec-env (list (cons "HOME" nil) (cons "SHELLOPTS" "nounset") (cons "PATH" (cat s2-dir ":/usr/bin:/bin")))
+                               (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"chtool\")") ""))
+         ;; R1-F4: inherited im, iv, d are preserved by exec-in-dir and exec-ulimit-v
+         (r-vars-dir (if (null pe-bin) nil
+                       (sh/exec-env (list (cons "IFS" "|") (cons "im" "ORIG_IM") (cons "iv" "ORIG_IV") (cons "d" "ORIG_D"))
+                                    (list "/bin/sh" "-c"
+                                          "exec \"$1\" --call helper-probe-env-vars --args \"$2\""
+                                          "_" self-bin (cat "(\"" td "\")"))
+                                    "")))
+         (_rm (sh/rm-rf td))
+         (a9 (check-true "EXP-7 write-atomic rejects invalid/string/float modes without creating files"
+                         (and (null w-str) (not (sh/exists-p f-str))
+                              (null w-neg) (not (sh/exists-p f-neg))
+                              (null w-big) (not (sh/exists-p f-big))
+                              (null w-flt) (not (sh/exists-p f-flt))
+                              (null w-bool) (not (sh/exists-p f-bool))) a8))
+         (a10 (check-true "EXP-7 write-atomic accepts nil (0644) and valid int mode (0600)"
+                          (and w-nil (fx= m-nil 420) w-600 (fx= m-600 384)) a9))
+         (a11 (check-eq "R1-F1 BASH_FUNC_[%% cannot hijack sh/which" (at p-bf 1) "\"NIL\"\n" a10))
+         (a12 (check-eq "R1-F2 which rejects symlink chain through 0777 intermediate dir" (at p-cww 1) "\"NIL\"\n" a11))
+         (a13 (if (equal gn un)
+                (progn
+                  (print "[SKIP] R1-F2 0775 shared-group intermediate symlink dir: shared primary group not found")
+                  a12)
+                (check-eq "R1-F2 which rejects symlink chain through 0775 intermediate dir" (at p-cgw 1) "\"NIL\"\n" a12)))
+         (a14 (check-if-tool false-bin "false" "R1-F3 SHELLOPTS=noexec/xtrace/nounset do not break exec-in-dir, '='-argv, or which"
+                             (and (not (fx= (at r-so-dir 0) 0))
+                                  (not (fx= (at r-so-eq 0) 0))
+                                  (fx= (at r-so-xt 0) 0) (equal (at r-so-xt 2) "")
+                                  (equal (at p-so-nu 1) (call-out chain-tgt)))
+                             a13))
+         (a15 (check-if-tool pe-bin "printenv" "R1-F4 exec-in-dir and exec-ulimit-v preserve exported im/iv/d"
+                             (and (fx= (at r-vars-dir 0) 0)
+                                  (equal (at r-vars-dir 1) (call-out (list "ORIG_IM\n" "ORIG_IV\n" "ORIG_D\n" "ORIG_IM\n" "ORIG_IV\n"))))
+                             a14)))
+    a15))
+
 ;; Run every exp.sh, exp.bench, and exp.testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1136,8 +1315,9 @@
          (a7 (test-bench a6))
          (a8 (test-testkit a7))
          (a9 (test-wave1-os a8))
-         (passed (car a9))
-         (failed (cdr a9)))
+         (a10 (test-exp-audit-os a9))
+         (passed (car a10))
+         (failed (cdr a10)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))

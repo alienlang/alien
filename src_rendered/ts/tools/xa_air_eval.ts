@@ -5749,6 +5749,8 @@ export function xaireHostLoadShortcut(op: string, mty: unknown, base: unknown, o
       }
     } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) && (off === 3n))) {
       return [true, xaireMkI64(4294967296n)];
+    } else if (((al_eq(dv, true) || ((!(dv === null)) && symbolp(dv))) && al_equal(mty, "val") && (off === 5n))) {
+      return [true, (al_eq(dv, true) ? "t" : stringDowncase(symbolToString(dv)))];
     } else if (((!(dv === null)) && symbolp(dv) && (off === 13n))) {
       return [true, xaireMkI64(0n)];
     } else if ((off === -5n)) {
@@ -10199,7 +10201,9 @@ export function xaireRunAllSelfTests(): XaaeAnyList {
   const acc_86 = xaireStCheckIo("51c.rt_xa_try_nested_barrier_arena_rg", m51c, "xa_main", null, 5000n, null, sym("done"), "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)", "side", acc_85);
   const m51d = "(air-module m51d\n                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= cs (h.clo.new spin))\n                      (= r (call.rt (sym rt_b_xa_try) cs))\n                      (ret r))))";
   const acc_87 = xaireStCheck("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", null, 200n, null, sym("trap"), "fuel", acc_86);
-  return reverse(acc_87);
+  const m52 = "(air-module m52\n                 (func xa_main () -> (i64 i64 i64 i64 i64)\n                   (block entry ()\n                     (= s (h.const (sym FooBar)))\n                     (= nm (l.load val s (i 5)))\n                     (= (ln i64) (l.load i64 nm (i 6)))\n                     (= (b0 i8) (l.load i8 nm (i 14)))\n                     (= (b0z i64) (l.zext i64 b0))\n                     (= (i5 i64) (l.sub ln (i 1)))\n                     (= (bl i8) (l.loadx i8 nm i5 (i 1) (i 14)))\n                     (= (blz i64) (l.zext i64 bl))\n                     (= tv (h.const t))\n                     (= tnm (l.load val tv (i 5)))\n                     (= (tln i64) (l.load i64 tnm (i 6)))\n                     (= (tb i8) (l.load i8 tnm (i 14)))\n                     (= (tbz i64) (l.zext i64 tb))\n                     (ret ln b0z blz tln tbz))))";
+  const acc_88 = xaireStCheck("52.sym_name_load", m52, "xa_main", null, 1000n, null, sym("done"), "(values 6 102 114 1 116)", acc_87);
+  return reverse(acc_88);
 }
 
 /**

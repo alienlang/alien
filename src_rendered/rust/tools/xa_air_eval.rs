@@ -5658,6 +5658,8 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
             }
         } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) && (off == 3)) {
             (true, xaire_mk_i64(4294967296))
+        } else if ((al_eq(dv, true) || ((!dv.is_none()) && symbolp(dv))) && (mty == "val") && (off == 5)) {
+            (true, (if al_eq(dv, true) { "t" } else { string_downcase(symbol_to_string(dv)) }))
         } else if ((!dv.is_none()) && symbolp(dv) && (off == 13)) {
             (true, xaire_mk_i64(0))
         } else if (off == -5) {
@@ -10086,7 +10088,9 @@ pub fn xaire_run_all_self_tests() -> XaaeAnyList {
     let acc_86 = xaire_st_check_io("51c.rt_xa_try_nested_barrier_arena_rg", m51c, "xa_main", None, 5000, None, sym("done"), "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)", "side", acc_85);
     let m51d = "(air-module m51d\n                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= cs (h.clo.new spin))\n                      (= r (call.rt (sym rt_b_xa_try) cs))\n                      (ret r))))";
     let acc_87 = xaire_st_check("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", None, 200, None, sym("trap"), "fuel", acc_86);
-    reverse(acc_87)
+    let m52 = "(air-module m52\n                 (func xa_main () -> (i64 i64 i64 i64 i64)\n                   (block entry ()\n                     (= s (h.const (sym FooBar)))\n                     (= nm (l.load val s (i 5)))\n                     (= (ln i64) (l.load i64 nm (i 6)))\n                     (= (b0 i8) (l.load i8 nm (i 14)))\n                     (= (b0z i64) (l.zext i64 b0))\n                     (= (i5 i64) (l.sub ln (i 1)))\n                     (= (bl i8) (l.loadx i8 nm i5 (i 1) (i 14)))\n                     (= (blz i64) (l.zext i64 bl))\n                     (= tv (h.const t))\n                     (= tnm (l.load val tv (i 5)))\n                     (= (tln i64) (l.load i64 tnm (i 6)))\n                     (= (tb i8) (l.load i8 tnm (i 14)))\n                     (= (tbz i64) (l.zext i64 tb))\n                     (ret ln b0z blz tln tbz))))";
+    let acc_88 = xaire_st_check("52.sym_name_load", m52, "xa_main", None, 1000, None, sym("done"), "(values 6 102 114 1 116)", acc_87);
+    reverse(acc_88)
 }
 
 /// Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and

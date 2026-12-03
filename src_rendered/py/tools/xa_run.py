@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 81 effectful]
-# effects: sys-exec=34, io=1
+# [Alien pure view (python) | 185 fns, 0 structs | 81 effectful]
+# effects: sys-exec=34, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -118,38 +118,48 @@ type XarTagResult = tuple[str, Any]
 # Tagged tuple vector returned by compilation or self-test helpers.
 type XarVecRes = list[Any]
 
-# Write non-empty text to stdout without duplicating a trailing newline.
-# !caps: !io
+# Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
+# !caps: (!io !try)
 def xar_write_stdout(s: str) -> Any:
-    n = al_len(s)
-    if al_num_eq(n, 0):
+    if al_num_eq(al_len(s), 0):
         return None
-    elif al_num_eq(al_at(s, -1), 10):
-        return print(al_sub(s, 0, al_wrap((n - 1))))
     else:
-        return print(s)
+        _r = xa_try((lambda : write_stdout(s)))
+        return None
 
-# Write non-empty text to fd 2 via print-err without duplicating a trailing newline.
-# !caps: !io
+# Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
+# !caps: (!io !fs-ro !exec !try)
 def xar_print_err_raw(s: str, n: int) -> Any:
-    if al_num_eq(al_at(s, -1), 10):
+    if al_num_eq(al_at(s, al_wrap((n - 1))), 10):
         return print_err(al_sub(s, 0, al_wrap((n - 1))))
     else:
-        return print_err(s)
+        cat_bin = ("/usr/bin/cat" if al_truthy(xar_executable_p("/usr/bin/cat")) else "/bin/cat")
+        sp = xa_try((lambda : proc_spawn(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", ("exec " + cat_bin + " >&2")])))
+        if (not al_eq(al_at(sp, 0), sym("ok"))):
+            return print_err(s)
+        else:
+            h = al_at(sp, 1)
+            wr = xa_try((lambda : (proc_write(h, s), proc_write(h, None), True)[-1]))
+            _cl = (None if al_eq(al_at(wr, 0), sym("ok")) else xa_try((lambda : proc_write(h, None))))
+            wt = xa_try((lambda : proc_wait(h)))
+            if (al_eq(al_at(wr, 0), sym("ok")) and al_eq(al_at(wt, 0), sym("ok")) and al_num_eq(al_at(wt, 1), 0)):
+                return None
+            else:
+                return print_err(s)
 
 # Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
-# !caps: (!io !fs-ro)
+# !caps: (!io !fs-ro !exec !try)
 def xar_write_stderr(s: str) -> Any:
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
-    elif (not (sys_stat("/dev/stderr") is None)):
+    elif (not (xar_try_stat("/dev/stderr") is None)):
         return xar_print_err_raw(s, n)
     else:
         return xar_write_stdout(s)
 
-# Relay captured child stdout and stderr faithfully without adding spurious blank lines.
-# !caps: (!io !fs-ro)
+# Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines.
+# !caps: (!io !fs-ro !exec !try)
 def xar_forward_io(out: str, err: str) -> Any:
     xar_write_stdout(out)
     xar_write_stderr(err)
@@ -163,7 +173,7 @@ def xar_norm_rc(rc: int) -> int:
         return rc
 
 # Print an alien-run error line to stderr and return the requested process exit code.
-# !caps: (!io !fs-ro)
+# !caps: (!io !fs-ro !exec !try)
 def xar_err(msg: str, code: int) -> int:
     xar_write_stderr(("alien-run: error: " + msg + "\n"))
     return code
@@ -1055,16 +1065,25 @@ def xar_real_self_dir(argv0: str) -> str:
     else:
         return ""
 
-# Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
+# POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
+# intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
+# verifies owner under $HOME, and rejects world/untrusted-group writable hits, intermediate symlink dirs, and ancestors.
+def xar_sh_trust_fns() -> str:
+    return "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )"
+
+# Resolve a bare binary name on trusted absolute PATH entries, skipping empty/relative/dot entries and verifying owner/permissions.
 # !caps: (!fs-ro !exec !try)
 def xar_which(name: str) -> Any:
-    ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "")
-    rc = nth(0, ex)
-    out = xar_strip_one_nl(nth(1, ex))
-    if (al_num_eq(rc, 0) and al_truthy(xar_abs_path_p(out)) and al_truthy(xar_regular_file_p(out)) and al_truthy(xar_executable_p(out))):
-        return out
-    else:
+    if (al_num_eq(al_len(name), 0) or al_equal(name, ".") or al_equal(name, "..") or (bytes_find_byte(name, 0, 47) >= 0) or al_truthy(xar_has_bad_ctrl_p(name))):
         return None
+    else:
+        ex = sys_exec(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", (xar_sh_trust_fns() + "; case \"$1\" in ''|.|..|*/*) exit 1;; esac; path_hit \"$1\""), "_", name], "")
+        rc = nth(0, ex)
+        out = xar_strip_one_nl(nth(1, ex))
+        if (al_num_eq(rc, 0) and al_truthy(xar_abs_path_p(out)) and (not al_truthy(xar_has_bad_ctrl_p(out))) and al_truthy(xar_regular_file_p(out)) and al_truthy(xar_executable_p(out))):
+            return out
+        else:
+            return None
 
 # Join candidate binary names onto an absolute directory path for sibling probing.
 def xar_join_abs_all(dir: str, names: XarStrList, acc: XarStrList) -> XarStrList:
@@ -1915,7 +1934,7 @@ def xar_run_compiled(bin_path: str, script_path: str, script_args: XarStrList) -
     return xar_norm_rc(rc)
 
 # Emit compiler diagnostics on failed script compilation and return its normalized exit code.
-# !caps: (!io !fs-ro)
+# !caps: (!io !fs-ro !exec !try)
 def xar_report_compile_fail(cres: XarVecRes) -> int:
     rc = al_vec_get_or(cres, 1, 1)
     out = al_vec_get_or(cres, 2, "")

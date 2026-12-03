@@ -262,7 +262,21 @@
   ;; M10: integer literals are capped at 4300 digits (linear-time rejection)
   (assert-true "M10 4300 digits ok" (car (json/parse (one-then-zeros 4299 ""))))
   (assert-false "M10 4301 digits rejected" (car (json/parse (one-then-zeros 4300 ""))))
-  (assert-false "M10 -4301 digits rejected" (car (json/parse (cat "-" (one-then-zeros 4300 ""))))))
+  (assert-false "M10 -4301 digits rejected" (car (json/parse (cat "-" (one-then-zeros 4300 "")))))
+  ;; EXP-10: invalid-UTF-8 keys colliding with valid-UTF-8 keys or other invalid/coerced keys never duplicate members
+  (let* ((k-bad (bytes-byte 255))
+         (k-good (bytes-concat (list (bytes-byte 195) (bytes-byte 191))))
+         (s-col (json/stringify (put (put (map) k-bad "from-bad") k-good "from-good")))
+         (k-b1 (bytes-concat (list (bytes-byte 195) (bytes-byte 191) (bytes-byte 255))))
+         (k-b2 (bytes-concat (list (bytes-byte 255) (bytes-byte 255))))
+         (s-two-bad (json/stringify (put (put (map) k-b1 1) k-b2 2)))
+         (s-bad-sym (json/stringify (put (put (map) k-bad "str-bad") (string-to-symbol k-good) "sym-good")))
+         (s-good-sym (json/stringify (put (put (map) k-good "str-good") (string-to-symbol k-bad) "sym-bad"))))
+    (assert-equal "EXP-10 valid UTF-8 key beats invalid 0xFF key" (cat "{\"" k-good "\":\"from-good\"}") s-col)
+    (assert-equal "EXP-10 two colliding invalid UTF-8 keys emit one member" -1 (string-find s-two-bad "," 0))
+    (assert-true "EXP-10 two colliding invalid keys parse" (car (json/parse s-two-bad)))
+    (assert-equal "EXP-10 invalid string key beats colliding symbol key" "{\"\\u00ff\":\"str-bad\"}" s-bad-sym)
+    (assert-equal "EXP-10 valid string key beats invalid-UTF-8 symbol key" (cat "{\"" k-good "\":\"str-good\"}") s-good-sym)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. exp.path Tests
@@ -474,7 +488,39 @@
   (let* ((interior-corrupt "{\"turn\": 1}\n{not json}\n{\"turn\": 3}\n")
          (res (jsonl/parse-lines-recover interior-corrupt)))
     (assert-false "interior corruption not recovered" (car res))
-    (assert-true "interior error mentions line 2" (>= (string-find (cdr res) "line 2" 0) 0))))
+    (assert-true "interior error mentions line 2" (>= (string-find (cdr res) "line 2" 0) 0)))
+
+  ;; EXP-4: complete newline-terminated corrupt records MUST report error, never recover as truncated tail
+  (bind (st1 tail1) (jsonl/parse-lines-recover "{\"a\":1}\n{corrupt}\n")
+    (assert-false "EXP-4 LF-terminated corrupt fails" (car st1))
+    (assert-true "EXP-4 LF-terminated corrupt mentions line 2" (>= (string-find (cdr st1) "line 2" 0) 0))
+    (assert-equal "EXP-4 LF-terminated corrupt tail nil" nil tail1))
+  (bind (st2 tail2) (jsonl/parse-lines-recover "{\"a\":1}\n{corrupt}\n\n")
+    (assert-false "EXP-4 LF+blank corrupt fails" (car st2))
+    (assert-true "EXP-4 LF+blank corrupt mentions line 2" (>= (string-find (cdr st2) "line 2" 0) 0))
+    (assert-equal "EXP-4 LF+blank corrupt tail nil" nil tail2))
+  (bind (st3 tail3) (jsonl/parse-lines-recover "{\"a\":1}\n{corrupt}\r\n")
+    (assert-false "EXP-4 CRLF-terminated corrupt fails" (car st3))
+    (assert-equal "EXP-4 CRLF-terminated corrupt tail nil" nil tail3))
+  (bind (st4 tail4) (jsonl/parse-lines-recover "{\"a\":1}\n{corrupt}\n   ")
+    (assert-false "EXP-4 LF+spaces corrupt fails" (car st4))
+    (assert-equal "EXP-4 LF+spaces corrupt tail nil" nil tail4))
+  (bind (st5 tail5) (jsonl/parse-lines-recover "{corrupt}\n")
+    (assert-false "EXP-4 single-line LF corrupt fails" (car st5))
+    (assert-true "EXP-4 single-line LF mentions line 1" (>= (string-find (cdr st5) "line 1" 0) 0))
+    (assert-equal "EXP-4 single-line LF tail nil" nil tail5))
+
+  ;; EXP-9: unterminated incomplete tail preserves trailing and leading whitespace verbatim
+  (bind (st9 tail9) (jsonl/parse-lines-recover "{\"a\":1}\n{\"msg\":\"hello ")
+    (assert-true "EXP-9 status ok" (car st9))
+    (assert-equal "EXP-9 record count" 1 (len (cdr st9)))
+    (assert-equal "EXP-9 tail keeps trailing space" "{\"msg\":\"hello " tail9)
+    (let ((rejoined (json/parse (cat tail9 "world\"}"))))
+      (assert-true "EXP-9 rejoined parses" (car rejoined))
+      (assert-equal "EXP-9 rejoined msg" "hello world" (json/get-str (cdr rejoined) "msg" ""))))
+  (bind (st9b tail9b) (jsonl/parse-lines-recover "  {\"msg\":\"a ")
+    (assert-true "EXP-9b status ok" (car st9b))
+    (assert-equal "EXP-9b tail keeps leading and trailing spaces" "  {\"msg\":\"a " tail9b)))
 
 ;; ---------------------------------------------------------------------------
 ;; Runner Entry Point

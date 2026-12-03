@@ -446,18 +446,26 @@
 (def check-audit-h2 (w comp alien) (!io !fs !exec)
   (let* ((be (sh/exec-cmd (list comp "--call" "xa-be-x64-selftest") ""))
          (be-rc (at be 0))
-         (be-out (s/rstrip-nl (cat (at be 1) (at be 2)))))
-    (if (or (not (fx= be-rc 0)) (not (selftest-ok-out-p be-out)))
-      (progn
-        (print (cat "FAIL: xa-be-x64-selftest (H2) (rc=" (str be-rc) "): " be-out))
-        nil)
-      (car (diff-air w comp alien "h2_big_shift"
-             (string-join
-               (list "(def run ()"
-                     "  (let ((k 576460752303423488))"
-                     "    (list (fxshl 1 59) (fxshl 3 k) (fxshr k 58) (fxand k 63))))")
-               "\n")
-             "run" nil)))))
+         (be-out (s/rstrip-nl (cat (at be 1) (at be 2))))
+         (ae (sh/exec-cmd (list comp "--call" "xa-be-x64-adj-evict-selftest") ""))
+         (ae-out (s/rstrip-nl (cat (at ae 1) (at ae 2)))))
+    (cond
+      ((or (not (fx= be-rc 0)) (not (selftest-ok-out-p be-out)))
+       (progn
+         (print (cat "FAIL: xa-be-x64-selftest (H2) (rc=" (str be-rc) "): " be-out))
+         nil))
+      ((or (not (fx= (at ae 0) 0)) (not (equal ae-out "t")))
+       (progn
+         (print (cat "FAIL: xa-be-x64-adj-evict-selftest (rc=" (str (at ae 0)) "): " ae-out))
+         nil))
+      (t
+       (car (diff-air w comp alien "h2_big_shift"
+              (string-join
+                (list "(def run ()"
+                      "  (let ((k 576460752303423488))"
+                      "    (list (fxshl 1 59) (fxshl 3 k) (fxshr k 58) (fxand k 63))))")
+                "\n")
+              "run" nil))))))
 
 ;; Verify Audit 6c (H3): closure capability escape rejection at compile time and verifier tamper rejection.
 (def check-audit-h3 (w comp alien) (!io !fs !exec)
