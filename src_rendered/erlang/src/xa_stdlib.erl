@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_tok_loop/4, xa_std_tok_comment/4, xa_std_tok_str/4, xa_std_tok_bar/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/1, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_attach/5, xa_std_parse_end/2, xa_std_parse_loop/4, xa_std_parse_rparen/4, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/5, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_sort_keys/1]).
+-export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_tok_loop/4, xa_std_tok_comment/4, xa_std_tok_str/4, xa_std_tok_bar/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/1, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_attach/5, xa_std_parse_end/2, xa_std_parse_loop/4, xa_std_parse_rparen/4, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/5, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_sort_keys/1]).
 
 %% Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 xa_std_lparen() ->
@@ -480,7 +480,7 @@ xa_std_scan_run(S, Idx, N, Term) ->
             end
     end.
 
-%% Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+%% Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 xa_std_scan_str(S, Idx, N, Acc, Term) ->
     E = xa_std_scan_run(S, Idx, N, Term),
     Acc2 = case (E > Idx) of
@@ -491,10 +491,10 @@ xa_std_scan_str(S, Idx, N, Acc, Term) ->
         true -> case ((E < N) andalso (al_at(S, E) =:= Term)) of
             true -> [(E + 1) | xa_std_join_rev(Acc2)];
             false ->
-                error(case (Term =:= 34) of
+                [nil | case (Term =:= 34) of
     true -> "Unterminated string literal";
     false -> "Unterminated |symbol|"
-end)
+end]
         end;
         false -> case (al_at(S, E) =:= Term) of
             true -> [(E + 1) | xa_std_join_rev(Acc2)];
@@ -508,10 +508,10 @@ xa_std_scan_str_esc(S, Idx, N, Acc, Term) ->
     Rep = xa_std_unesc(Nxtch),
     xa_std_scan_str(S, (Idx + 2), N, [Rep | Acc], Term).
 
-%% Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+%% Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 xa_std_tok_loop(S, Idx, N, Acc) ->
     case (Idx >= N) of
-        true -> lists:reverse(Acc);
+        true -> [true | lists:reverse(Acc)];
         false ->
             Cc = char_code(string_ref(S, Idx)),
             case al_truthy(xa_std_is_ws(Cc)) of
@@ -562,14 +562,20 @@ xa_std_tok_str(S, Idx, N, Acc) ->
     Res = xa_std_scan_str(S, Idx, N, nil, 34),
     Nidx = al_car(Res),
     Sv = al_cdr(Res),
-    xa_std_tok_loop(S, Nidx, N, [[4 | Sv] | Acc]).
+    case (Nidx =:= nil orelse Nidx =:= []) of
+        true -> [nil | Sv];
+        false -> xa_std_tok_loop(S, Nidx, N, [[4 | Sv] | Acc])
+    end.
 
 %% |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
 xa_std_tok_bar(S, Idx, N, Acc) ->
     Res = xa_std_scan_str(S, Idx, N, nil, 124),
     Nidx = al_car(Res),
     Sv = al_cdr(Res),
-    xa_std_tok_loop(S, Nidx, N, [[7 | Sv] | Acc]).
+    case (Nidx =:= nil orelse Nidx =:= []) of
+        true -> [nil | Sv];
+        false -> xa_std_tok_loop(S, Nidx, N, [[7 | Sv] | Acc])
+    end.
 
 %% Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 xa_std_all_digits(S, Idx, N) ->
@@ -716,18 +722,18 @@ xa_std_close_list(Ritems) ->
         false -> xa_std_fix_dots(Ritems, nil)
     end.
 
-%% Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+%% Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
 xa_std_close_vec(Ritems) ->
     case al_truthy(xa_std_dot_penult_p(Ritems)) of
-        true -> error("Dotted pair syntax not allowed inside vector literal");
-        false -> al_apply(vec, xa_std_fix_dots(Ritems, nil))
+        true -> [nil | "Dotted pair syntax not allowed inside vector literal"];
+        false -> [true | al_apply(vec, xa_std_fix_dots(Ritems, nil))]
     end.
 
-%% Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+%% Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
 xa_std_close_frame(Fkind, Ritems) ->
     case (Fkind =:= 2) of
         true -> xa_std_close_vec(Ritems);
-        false -> xa_std_close_list(Ritems)
+        false -> [true | xa_std_close_list(Ritems)]
     end.
 
 %% Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
@@ -741,11 +747,11 @@ end, Qc),
     Nqstk = [nil | al_cdr(Qstk)],
     xa_std_parse_loop(Toks, Nstk, Kstk, Nqstk).
 
-%% Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+%% Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
 xa_std_parse_end(Stk, Qstk) ->
     case (al_pairp(al_cdr(Stk)) orelse (not al_null(al_car(Qstk)))) of
-        true -> error("Unclosed '(' or '#(' or dangling quote");
-        false -> xa_std_fix_dots(al_car(Stk), nil)
+        true -> al_vec([err, "Unclosed '(' or '#(' or dangling quote"]);
+        false -> al_vec([ok, xa_std_fix_dots(al_car(Stk), nil)])
     end.
 
 %% Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
@@ -779,19 +785,22 @@ xa_std_parse_loop(Toks, Stk, Kstk, Qstk) ->
             end
     end.
 
-%% Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+%% Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
 xa_std_parse_rparen(Rem, Stk, Kstk, Qstk) ->
     case al_null(al_cdr(Stk)) of
-        true -> error("Unexpected ')'");
+        true -> al_vec([err, "Unexpected ')'"]);
         false -> case (not al_null(al_car(Qstk))) of
-            true -> error("Dangling quote before ')'");
+            true -> al_vec([err, "Dangling quote before ')'"]);
             false -> Closed = xa_std_close_frame(al_car(Kstk), al_car(Stk)),
-            xa_std_attach(Closed, al_cdr(Stk), al_cdr(Kstk), al_cdr(Qstk), Rem)
+            case al_null(al_car(Closed)) of
+                true -> al_vec([err, al_cdr(Closed)]);
+                false -> xa_std_attach(al_cdr(Closed), al_cdr(Stk), al_cdr(Kstk), al_cdr(Qstk), Rem)
+            end
         end
     end.
 
-%% Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
-xa_std_parse_lisp(Src) ->
+%% Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+xa_std_parse_lisp_try(Src) ->
     N = al_len(Src),
     Start = case ((N >= 2) andalso (char_code(string_ref(Src, 0)) =:= 35) andalso (char_code(string_ref(Src, 1)) =:= 33)) of
         true ->
@@ -802,8 +811,19 @@ xa_std_parse_lisp(Src) ->
             end;
         false -> 0
     end,
-    Toks = xa_std_tok_loop(Src, Start, N, nil),
-    xa_std_parse_loop(Toks, [nil], [0], [nil]).
+    Tres = xa_std_tok_loop(Src, Start, N, nil),
+    case al_null(al_car(Tres)) of
+        true -> al_vec([err, al_cdr(Tres)]);
+        false -> xa_std_parse_loop(al_cdr(Tres), [nil], [0], [nil])
+    end.
+
+%% Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+xa_std_parse_lisp(Src) ->
+    R = xa_std_parse_lisp_try(Src),
+    case (al_at(R, 0) =:= ok) of
+        true -> al_at(R, 1);
+        false -> error(al_at(R, 1))
+    end.
 
 %% ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
 %% A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
@@ -1692,6 +1712,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

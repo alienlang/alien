@@ -1,15 +1,62 @@
-// [Alien pure view (rust) | 475 fns, 0 structs | 123 effectful]
+// [Alien pure view (rust) | 475 fns, 0 structs | 110 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+pub type XalStrList = Vec<String>;
+
+pub type XalIntList = Vec<i64>;
+
+pub type XalVecList = Vec<Vec<Val>>;
+
+pub type XalIntMap = HashMap<String, i64>;
+
+pub type XalStrSet = HashMap<String, bool>;
+
+pub type XalVecMap = HashMap<String, Vec<Val>>;
+
+pub type XalIdxIntMap = HashMap<i64, i64>;
+
+pub type XalIdxSet = HashMap<i64, bool>;
+
+pub type XalIdxStrMap = HashMap<i64, String>;
+
+pub type XalIdxVecMap = HashMap<i64, Vec<Val>>;
+
+pub type XalUniqStrSet = HashMap<String, bool>;
+
+pub type XalUniqIntMap = HashMap<String, i64>;
+
+pub type XalUniqVecMap = HashMap<String, Vec<Val>>;
+
+pub type XalUniqAnyMap = HashMap<String, Val>;
+
+pub type XalOwnerMaskMap = HashMap<String, (i64, i64)>;
+
+pub type XalUniqOwnerMaskMap = HashMap<String, (i64, i64)>;
+
+pub type XalStrIntPair = (String, i64);
+
+pub type XalIntStrPair = (i64, String);
+
+pub type XalIntPair = (i64, i64);
+
+pub type XalIdxObjPair = (i64, Vec<Val>);
+
+pub type XalStrAnyPair = (String, Val);
+
+pub type XalStrV256 = Vec<Vec<String>>;
+
+pub type XalIntV256 = Vec<Vec<i64>>;
+
 /// Return the smaller of two fixnum integers.
-pub fn xal_min2(a: Val, b: Val) -> Val {
+pub fn xal_min2(a: i64, b: i64) -> i64 {
     if (a < b) {
         a
     } else {
@@ -18,7 +65,7 @@ pub fn xal_min2(a: Val, b: Val) -> Val {
 }
 
 /// Return the larger of two fixnum integers.
-pub fn xal_max2(a: Val, b: Val) -> Val {
+pub fn xal_max2(a: i64, b: i64) -> i64 {
     if (a > b) {
         a
     } else {
@@ -27,7 +74,7 @@ pub fn xal_max2(a: Val, b: Val) -> Val {
 }
 
 /// Tail-recursive accumulator helper counting elements in a list.
-pub fn xal_list_len_acc(xs: Val, acc: Val) -> Val {
+pub fn xal_list_len_acc<A>(xs: Vec<A>, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else {
@@ -36,12 +83,12 @@ pub fn xal_list_len_acc(xs: Val, acc: Val) -> Val {
 }
 
 /// Compute list length in O(1) stack space.
-pub fn xal_list_len(xs: Val) -> Val {
+pub fn xal_list_len<A>(xs: Vec<A>) -> i64 {
     xal_list_len_acc(xs, 0)
 }
 
 /// Reverse-append a list onto an accumulator in O(n) tail-recursive steps.
-pub fn xal_rev_append(xs: Val, acc: Val) -> Val {
+pub fn xal_rev_append<A>(xs: Vec<A>, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         acc
     } else {
@@ -50,7 +97,7 @@ pub fn xal_rev_append(xs: Val, acc: Val) -> Val {
 }
 
 /// Compute the byte padding needed to round offset n up to a multiple of align.
-pub fn xal_align_pad(n: Val, align: Val) -> Val {
+pub fn xal_align_pad(n: i64, align: i64) -> i64 {
     let rem = al_mod(n, align);
     if (rem == 0) {
         0
@@ -60,12 +107,12 @@ pub fn xal_align_pad(n: Val, align: Val) -> Val {
 }
 
 /// Round a byte offset or size up to the next 4 KiB ELF page boundary.
-pub fn xal_page_align_4096(n: Val) -> Val {
+pub fn xal_page_align_4096(n: i64) -> i64 {
     (al_wrap((n + 4095)) & -4096)
 }
 
 /// Slice bytes [p0, p1) from a binary string, returning empty string when p0 >= p1.
-pub fn xal_slice_opt(s: Val, p0: Val, p1: Val) -> Val {
+pub fn xal_slice_opt(s: String, p0: i64, p1: i64) -> String {
     if (p0 >= p1) {
         ""
     } else {
@@ -74,7 +121,7 @@ pub fn xal_slice_opt(s: Val, p0: Val, p1: Val) -> Val {
 }
 
 /// Repeat a byte chunk cnt times via exponentiation-by-squaring for fast padding generation.
-pub fn xal_repeat_chunk(chunk: Val, cnt: Val, acc: Val) -> Val {
+pub fn xal_repeat_chunk(chunk: String, cnt: i64, acc: XalStrList) -> String {
     if (cnt <= 0) {
         bytes_concat(acc)
     } else {
@@ -89,7 +136,7 @@ pub fn xal_repeat_chunk(chunk: Val, cnt: Val, acc: Val) -> Val {
 }
 
 /// Allocate a zero-filled binary string of n bytes using 8-byte word chunks plus tail bytes.
-pub fn xal_zeros(n: Val) -> Val {
+pub fn xal_zeros(n: i64) -> String {
     if (n <= 0) {
         ""
     } else {
@@ -108,7 +155,7 @@ pub fn xal_zeros(n: Val) -> Val {
 }
 
 /// Generate n bytes of x86-64 single-byte NOP (0x90) instructions for .text alignment padding.
-pub fn xal_nops(n: Val) -> Val {
+pub fn xal_nops(n: i64) -> String {
     if (n <= 0) {
         ""
     } else {
@@ -117,7 +164,7 @@ pub fn xal_nops(n: Val) -> Val {
 }
 
 /// Generate n bytes of 4-byte AArch64 NOP (0xD503201F) instructions for .text alignment padding.
-pub fn xal_a64_nops(n: Val) -> Val {
+pub fn xal_a64_nops(n: i64) -> String {
     if (n <= 0) {
         ""
     } else if (!((n & 3) == 0)) {
@@ -128,7 +175,7 @@ pub fn xal_a64_nops(n: Val) -> Val {
 }
 
 /// Tail-recursively convert a list of byte values into a binary string.
-pub fn xal_bytes_of_loop(bs: Val, acc: Val) -> Val {
+pub fn xal_bytes_of_loop(bs: XalIntList, acc: XalStrList) -> String {
     if bs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -137,12 +184,12 @@ pub fn xal_bytes_of_loop(bs: Val, acc: Val) -> Val {
 }
 
 /// Pack a list of unsigned byte integers into a binary string.
-pub fn xal_bytes_of(bs: Val) -> Val {
+pub fn xal_bytes_of(bs: XalIntList) -> String {
     xal_bytes_of_loop(bs, None)
 }
 
 /// Sign-extend a 32-bit unsigned integer into a signed fixnum.
-pub fn xal_u32_to_i32(u: Val) -> Val {
+pub fn xal_u32_to_i32(u: i64) -> i64 {
     if (u >= 2147483648) {
         al_wrap((u - 4294967296))
     } else {
@@ -151,7 +198,7 @@ pub fn xal_u32_to_i32(u: Val) -> Val {
 }
 
 /// Bounds-check a binary slice [pos, pos+rlen) against buffer length and the 256 MiB section cap.
-pub fn xal_check_range(buf: Val, pos: Val, rlen: Val, what: Val) -> Val {
+pub fn xal_check_range(buf: String, pos: i64, rlen: i64, what: String) -> Val {
     let n = buf.len();
     if ((pos < 0) || (pos > n) || (rlen < 0) || (rlen > 268435456) || (rlen > al_wrap((n - pos)))) {
         panic!("{}", concat("Truncated or malformed binary ", what));
@@ -161,7 +208,7 @@ pub fn xal_check_range(buf: Val, pos: Val, rlen: Val, what: Val) -> Val {
 }
 
 /// Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap.
-pub fn xal_check_sec_len(v: Val, what: Val) -> Val {
+pub fn xal_check_sec_len(v: i64, what: String) -> i64 {
     if ((v < 0) || (v > 268435456)) {
         panic!("{}", concat("Invalid or oversized section length: ", what));
     } else {
@@ -170,25 +217,25 @@ pub fn xal_check_sec_len(v: Val, what: Val) -> Val {
 }
 
 /// Bounds-check and read a little-endian u32 from a binary buffer at pos.
-pub fn xal_read_u32_at(buf: Val, pos: Val) -> Val {
+pub fn xal_read_u32_at(buf: String, pos: i64) -> i64 {
     xal_check_range(buf, pos, 4, "u32");
     bytes_u32_at(buf, pos)
 }
 
 /// Bounds-check and read a little-endian u64 from a binary buffer at pos.
-pub fn xal_read_u64_at(buf: Val, pos: Val) -> Val {
+pub fn xal_read_u64_at(buf: String, pos: i64) -> i64 {
     xal_check_range(buf, pos, 8, "u64");
     bytes_u64_at(buf, pos)
 }
 
 /// Bounds-check and extract a binary slice of length rlen starting at pos.
-pub fn xal_read_slice_at(buf: Val, pos: Val, rlen: Val, what: Val) -> Val {
+pub fn xal_read_slice_at(buf: String, pos: i64, rlen: i64, what: String) -> String {
     xal_check_range(buf, pos, rlen, what);
     xal_slice_opt(buf, pos, al_wrap((pos + rlen)))
 }
 
 /// Read a u32-length-prefixed string at pos and return the string plus the next byte offset.
-pub fn xal_read_str_at(buf: Val, pos: Val) -> Val {
+pub fn xal_read_str_at(buf: String, pos: i64) -> Val {
     let slen = xal_read_u32_at(buf, pos);
     let s0 = al_wrap((pos + 4));
     (xal_read_slice_at(buf, s0, slen, "string"), al_wrap((s0 + slen)))
@@ -196,7 +243,7 @@ pub fn xal_read_str_at(buf: Val, pos: Val) -> Val {
 
 /// 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
 /// Split up to remaining elements off the front of a list for 256-way vector chunking.
-pub fn xal_split_prefix(xs: Val, remaining: Val, acc: Val) -> Val {
+pub fn xal_split_prefix<A>(xs: Vec<A>, remaining: i64, acc: Vec<A>) -> Val {
     if (xs.is_none() || (remaining <= 0)) {
         (reverse(acc), xs)
     } else {
@@ -205,7 +252,7 @@ pub fn xal_split_prefix(xs: Val, remaining: Val, acc: Val) -> Val {
 }
 
 /// Partition a flat list into 256-element vector blocks to build a bounded-stack 2-level vector.
-pub fn xal_v256_chunks(xs: Val, acc: Val) -> Val {
+pub fn xal_v256_chunks<A>(xs: Vec<A>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
     if xs.is_none() {
         apply(vec, reverse(acc))
     } else {
@@ -215,7 +262,7 @@ pub fn xal_v256_chunks(xs: Val, acc: Val) -> Val {
 }
 
 /// Convert a list into a 2-level 256-way vector for O(1) indexed relocation lookup.
-pub fn xal_list_to_v256(xs: Val) -> Val {
+pub fn xal_list_to_v256<A>(xs: Vec<A>) -> Vec<Vec<A>> {
     if xs.is_none() {
         vec![]
     } else {
@@ -224,7 +271,7 @@ pub fn xal_list_to_v256(xs: Val) -> Val {
 }
 
 /// Bounds-checked O(1) lookup into a 2-level 256-way vector by flat index.
-pub fn xal_v256_ref(v: Val, idx: Val) -> Val {
+pub fn xal_v256_ref<A>(v: Vec<Vec<A>>, idx: i64) -> A {
     let hi = (idx >> 8);
     let lo = (idx & 255);
     if ((idx < 0) || (hi >= v.len())) {
@@ -240,7 +287,7 @@ pub fn xal_v256_ref(v: Val, idx: Val) -> Val {
 }
 
 /// Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
-pub fn xal_u64bin_to_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+pub fn xal_u64bin_to_v256_loop(bin: String, pos: i64, n: i64, acc: XalIntList) -> XalIntV256 {
     if (pos >= n) {
         xal_list_to_v256(reverse(acc))
     } else {
@@ -249,7 +296,7 @@ pub fn xal_u64bin_to_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Unpack a packed u64 address table binary into an O(1) 256-way vector.
-pub fn xal_u64bin_to_v256(bin: Val) -> Val {
+pub fn xal_u64bin_to_v256(bin: String) -> XalIntV256 {
     let n = bin.len();
     if (!((n & 7) == 0)) {
         panic!("{}", "Truncated u64 table");
@@ -262,7 +309,7 @@ pub fn xal_u64bin_to_v256(bin: Val) -> Val {
 
 /// String comparison & 100% tail-recursive natural bottom-up merge sort
 /// Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
-pub fn xal_str_cmp_loop(a: Val, b: Val, i: Val, lim: Val) -> Val {
+pub fn xal_str_cmp_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
     if (i >= lim) {
         0
     } else {
@@ -279,7 +326,7 @@ pub fn xal_str_cmp_loop(a: Val, b: Val, i: Val, lim: Val) -> Val {
 }
 
 /// Return true if string a is lexicographically less than string b.
-pub fn xal_str_lt_(a: Val, b: Val) -> Val {
+pub fn xal_str_lt_(a: String, b: String) -> bool {
     let la = a.len();
     let lb = b.len();
     let lim = (if (la < lb) { la } else { lb });
@@ -292,7 +339,7 @@ pub fn xal_str_lt_(a: Val, b: Val) -> Val {
 }
 
 /// Merge two sorted lists of (string . value) pairs in ascending car order.
-pub fn xal_merge_str_car(a: Val, b: Val, acc: Val) -> Val {
+pub fn xal_merge_str_car<V>(a: Vec<(String, V)>, b: Vec<(String, V)>, acc: Vec<(String, V)>) -> Vec<(String, V)> {
     if a.is_none() {
         xal_rev_append(acc, b)
     } else if b.is_none() {
@@ -305,7 +352,7 @@ pub fn xal_merge_str_car(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Pairwise-merge adjacent sorted runs of (string . value) pairs.
-pub fn xal_merge_str_pass(runs: Val, acc: Val) -> Val {
+pub fn xal_merge_str_pass<V>(runs: Vec<Vec<(String, V)>>, acc: Vec<Vec<(String, V)>>) -> Vec<Vec<(String, V)>> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -316,7 +363,7 @@ pub fn xal_merge_str_pass(runs: Val, acc: Val) -> Val {
 }
 
 /// Extract ascending natural runs from a list of (string . value) pairs for bottom-up merge sort.
-pub fn xal_runs_str_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xal_runs_str_car<V>(xs: Vec<(String, V)>, cur_rev: Vec<(String, V)>, runs: Vec<Vec<(String, V)>>) -> Vec<Vec<(String, V)>> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -330,7 +377,7 @@ pub fn xal_runs_str_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Repeatedly merge sorted (string . value) runs until a single sorted list remains.
-pub fn xal_msort_str_runs(runs: Val) -> Val {
+pub fn xal_msort_str_runs<V>(runs: Vec<Vec<(String, V)>>) -> Vec<(String, V)> {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -341,7 +388,7 @@ pub fn xal_msort_str_runs(runs: Val) -> Val {
 }
 
 /// Tail-recursively sort an association list by ascending string key for deterministic output.
-pub fn xal_sort_by_car_str(xs: Val) -> Val {
+pub fn xal_sort_by_car_str<V>(xs: Vec<(String, V)>) -> Vec<(String, V)> {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -350,7 +397,7 @@ pub fn xal_sort_by_car_str(xs: Val) -> Val {
 }
 
 /// Merge two sorted lists of strings in ascending lexicographical order.
-pub fn xal_merge_str_list(a: Val, b: Val, acc: Val) -> Val {
+pub fn xal_merge_str_list(a: XalStrList, b: XalStrList, acc: XalStrList) -> XalStrList {
     if a.is_none() {
         xal_rev_append(acc, b)
     } else if b.is_none() {
@@ -363,7 +410,7 @@ pub fn xal_merge_str_list(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Pairwise-merge adjacent sorted runs of strings.
-pub fn xal_merge_str_list_pass(runs: Val, acc: Val) -> Val {
+pub fn xal_merge_str_list_pass(runs: Vec<XalStrList>, acc: Vec<XalStrList>) -> Vec<XalStrList> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -374,7 +421,7 @@ pub fn xal_merge_str_list_pass(runs: Val, acc: Val) -> Val {
 }
 
 /// Extract ascending natural runs from a string list for bottom-up merge sort.
-pub fn xal_runs_str_list(xs: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xal_runs_str_list(xs: XalStrList, cur_rev: XalStrList, runs: Vec<XalStrList>) -> Vec<XalStrList> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -388,7 +435,7 @@ pub fn xal_runs_str_list(xs: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Repeatedly merge sorted string runs until one sorted list remains.
-pub fn xal_msort_str_list_runs(runs: Val) -> Val {
+pub fn xal_msort_str_list_runs(runs: Vec<XalStrList>) -> XalStrList {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -399,7 +446,7 @@ pub fn xal_msort_str_list_runs(runs: Val) -> Val {
 }
 
 /// Tail-recursively sort a list of strings lexicographically for canonical cache/table hashing.
-pub fn xal_sort_str_list(xs: Val) -> Val {
+pub fn xal_sort_str_list(xs: XalStrList) -> XalStrList {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -408,7 +455,7 @@ pub fn xal_sort_str_list(xs: Val) -> Val {
 }
 
 /// Merge two sorted lists of (fixnum . value) pairs in ascending car order.
-pub fn xal_merge_fx_car(a: Val, b: Val, acc: Val) -> Val {
+pub fn xal_merge_fx_car<V>(a: Vec<(i64, V)>, b: Vec<(i64, V)>, acc: Vec<(i64, V)>) -> Vec<(i64, V)> {
     if a.is_none() {
         xal_rev_append(acc, b)
     } else if b.is_none() {
@@ -421,7 +468,7 @@ pub fn xal_merge_fx_car(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Pairwise-merge adjacent sorted runs of (fixnum . value) pairs.
-pub fn xal_merge_fx_pass(runs: Val, acc: Val) -> Val {
+pub fn xal_merge_fx_pass<V>(runs: Vec<Vec<(i64, V)>>, acc: Vec<Vec<(i64, V)>>) -> Vec<Vec<(i64, V)>> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -432,7 +479,7 @@ pub fn xal_merge_fx_pass(runs: Val, acc: Val) -> Val {
 }
 
 /// Extract ascending natural runs from a list of (fixnum . value) pairs.
-pub fn xal_runs_fx_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xal_runs_fx_car<V>(xs: Vec<(i64, V)>, cur_rev: Vec<(i64, V)>, runs: Vec<Vec<(i64, V)>>) -> Vec<Vec<(i64, V)>> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -446,7 +493,7 @@ pub fn xal_runs_fx_car(xs: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Repeatedly merge sorted (fixnum . value) runs until one sorted list remains.
-pub fn xal_msort_fx_runs(runs: Val) -> Val {
+pub fn xal_msort_fx_runs<V>(runs: Vec<Vec<(i64, V)>>) -> Vec<(i64, V)> {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -457,7 +504,7 @@ pub fn xal_msort_fx_runs(runs: Val) -> Val {
 }
 
 /// Sort relocation or offset pairs in ascending fixnum order for single-pass binary patching.
-pub fn xal_sort_by_car_fx(xs: Val) -> Val {
+pub fn xal_sort_by_car_fx<V>(xs: Vec<(i64, V)>) -> Vec<(i64, V)> {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -467,7 +514,7 @@ pub fn xal_sort_by_car_fx(xs: Val) -> Val {
 
 /// Sort job vectors descending by slot `slot` (for LPT scheduling)
 /// Merge two descending-sorted lists of vectors keyed by fixnum element at slot.
-pub fn xal_merge_vdesc(a: Val, b: Val, slot: Val, acc: Val) -> Val {
+pub fn xal_merge_vdesc(a: XalVecList, b: XalVecList, slot: i64, acc: XalVecList) -> XalVecList {
     if a.is_none() {
         xal_rev_append(acc, b)
     } else if b.is_none() {
@@ -480,7 +527,7 @@ pub fn xal_merge_vdesc(a: Val, b: Val, slot: Val, acc: Val) -> Val {
 }
 
 /// Pairwise-merge adjacent descending-sorted vector runs by slot.
-pub fn xal_merge_vdesc_pass(runs: Val, slot: Val, acc: Val) -> Val {
+pub fn xal_merge_vdesc_pass(runs: Vec<XalVecList>, slot: i64, acc: Vec<XalVecList>) -> Vec<XalVecList> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -491,7 +538,7 @@ pub fn xal_merge_vdesc_pass(runs: Val, slot: Val, acc: Val) -> Val {
 }
 
 /// Extract descending natural runs of job vectors by slot for Longest-Processing-Time scheduling.
-pub fn xal_runs_vdesc(xs: Val, slot: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xal_runs_vdesc(xs: XalVecList, slot: i64, cur_rev: XalVecList, runs: Vec<XalVecList>) -> Vec<XalVecList> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -505,7 +552,7 @@ pub fn xal_runs_vdesc(xs: Val, slot: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Repeatedly merge descending vector runs until a single sorted list remains.
-pub fn xal_msort_vdesc_runs(runs: Val, slot: Val) -> Val {
+pub fn xal_msort_vdesc_runs(runs: Vec<XalVecList>, slot: i64) -> XalVecList {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -516,7 +563,7 @@ pub fn xal_msort_vdesc_runs(runs: Val, slot: Val) -> Val {
 }
 
 /// Sort parallel compile job vectors descending by estimated cost (size) for LPT load balancing.
-pub fn xal_sort_vdesc(xs: Val, slot: Val) -> Val {
+pub fn xal_sort_vdesc(xs: XalVecList, slot: i64) -> XalVecList {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -526,7 +573,7 @@ pub fn xal_sort_vdesc(xs: Val, slot: Val) -> Val {
 
 /// Path Helpers
 /// Scan backward from index i to find the last occurrence of byte b, or -1 if absent.
-pub fn xal_rfind_byte(s: Val, b: Val, i: Val) -> Val {
+pub fn xal_rfind_byte(s: String, b: i64, i: i64) -> i64 {
     if (i < 0) {
         -1
     } else if (al_at(s, i) == b) {
@@ -537,7 +584,7 @@ pub fn xal_rfind_byte(s: Val, b: Val, i: Val) -> Val {
 }
 
 /// Return the parent directory portion of a POSIX path.
-pub fn xal_path_dirname(p: Val) -> Val {
+pub fn xal_path_dirname(p: String) -> String {
     let n = p.len();
     let idx = xal_rfind_byte(p, 47, al_wrap((n - 1)));
     if (idx < 0) {
@@ -550,7 +597,7 @@ pub fn xal_path_dirname(p: Val) -> Val {
 }
 
 /// Return the final filename component of a POSIX path.
-pub fn xal_path_basename(p: Val) -> Val {
+pub fn xal_path_basename(p: String) -> String {
     let n = p.len();
     let idx = xal_rfind_byte(p, 47, al_wrap((n - 1)));
     if (idx < 0) {
@@ -561,7 +608,7 @@ pub fn xal_path_basename(p: Val) -> Val {
 }
 
 /// Join two path components with a single slash, omitting empty or '.' prefixes.
-pub fn xal_path_join(a: Val, b: Val) -> Val {
+pub fn xal_path_join(a: String, b: String) -> String {
     let la = a.len();
     if ((la == 0) || (a == ".")) {
         b
@@ -573,7 +620,7 @@ pub fn xal_path_join(a: Val, b: Val) -> Val {
 }
 
 /// Strip the trailing '.ext' suffix from a filename when a dot appears after index 0.
-pub fn xal_strip_ext(name: Val) -> Val {
+pub fn xal_strip_ext(name: String) -> String {
     let n = name.len();
     let idx = xal_rfind_byte(name, 46, al_wrap((n - 1)));
     if (idx > 0) {
@@ -584,12 +631,12 @@ pub fn xal_strip_ext(name: Val) -> Val {
 }
 
 /// Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.').
-pub fn xal_is_stem_ok(c: Val) -> Val {
+pub fn xal_is_stem_ok(c: i64) -> bool {
     (((c >= 48) && (c <= 57)) || (((c >= 65) && (c <= 90)) || (((c >= 97) && (c <= 122)) || ((c == 95) || ((c == 45) || (c == 46))))))
 }
 
 /// Collapse runs of unsafe path characters into single underscores to form a safe cache stem.
-pub fn xal_safe_stem_loop(s: Val, i: Val, n: Val, in_bad: Val, acc: Val) -> Val {
+pub fn xal_safe_stem_loop(s: String, i: i64, n: i64, in_bad: bool, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -605,7 +652,7 @@ pub fn xal_safe_stem_loop(s: Val, i: Val, n: Val, in_bad: Val, acc: Val) -> Val 
 }
 
 /// Sanitize a source filename stem for cache artifact naming, using fallback if empty.
-pub fn xal_safe_stem(raw: Val, fallback: Val) -> Val {
+pub fn xal_safe_stem(raw: String, fallback: String) -> String {
     let res = xal_safe_stem_loop(raw, 0, raw.len(), None, None);
     if (res.len() == 0) {
         fallback
@@ -616,7 +663,7 @@ pub fn xal_safe_stem(raw: Val, fallback: Val) -> Val {
 
 /// Create each missing directory prefix along dir using sys-mkdir.
 // !caps: !fs-rw
-pub fn xal_mkdir_p_loop(dir: Val, pos: Val, n: Val) -> Val {
+pub fn xal_mkdir_p_loop(dir: String, pos: i64, n: i64) -> bool {
     if (pos >= n) {
         sys_mkdir(dir)
     } else {
@@ -634,7 +681,7 @@ pub fn xal_mkdir_p_loop(dir: Val, pos: Val, n: Val) -> Val {
 
 /// Ensure a directory and all its parents exist on disk.
 // !caps: !fs
-pub fn xal_mkdir_p(dir: Val) -> Val {
+pub fn xal_mkdir_p(dir: String) -> bool {
     if ((dir == "") || (dir == ".") || (dir == "/")) {
         true
     } else {
@@ -649,7 +696,7 @@ pub fn xal_mkdir_p(dir: Val) -> Val {
 
 /// Write bytes to a timestamped temp file beside path and atomically rename into place.
 // !caps: (!io !fs)
-pub fn xal_atomic_write_ts(data: Val, path: Val, mode: Val, tag: Val, ts: Val) -> Val {
+pub fn xal_atomic_write_ts(data: String, path: String, mode: i64, tag: String, ts: String) -> bool {
     let dir = xal_path_dirname(path);
     let base = xal_path_basename(path);
     let tmp = xal_path_join(dir, concat(".tmp_", tag, "_", ts, "_", base));
@@ -665,24 +712,24 @@ pub fn xal_atomic_write_ts(data: Val, path: Val, mode: Val, tag: Val, ts: Val) -
 
 /// Atomically write a file using the current nanosecond clock to disambiguate temp names.
 // !caps: (!io !fs)
-pub fn xal_atomic_write(data: Val, path: Val, mode: Val, tag: Val) -> Val {
+pub fn xal_atomic_write(data: String, path: String, mode: i64, tag: String) -> bool {
     xal_atomic_write_ts(data, path, mode, tag, sys_time_ns().to_string())
 }
 
 /// Construct the domain-separated HMAC-SHA256 input binding an artifact's basename and exact bytes.
-pub fn xal_mac_msg(path: Val, data: Val) -> Val {
+pub fn xal_mac_msg(path: String, data: String) -> String {
     let base = xal_path_basename(path);
     bytes_concat(vec!["alien-xao-cache-v1\n", base.len().to_string(), ":", base, "\n", data])
 }
 
 /// Derive the sidecar HMAC-SHA256 tag path ('<path>.mac') for a cached artifact.
-pub fn xal_mac_path(path: Val) -> Val {
+pub fn xal_mac_path(path: String) -> String {
     concat(path, ".mac")
 }
 
 /// Read a non-directory file under xa-try, returning nil if missing or unreadable.
 // !caps: (!fs-ro !try)
-pub fn xal_read_regular(path: Val) -> Val {
+pub fn xal_read_regular(path: String) -> Val {
     let st = sys_stat(path);
     if (st.is_none() || al_truthy(nth(3, st))) {
         None
@@ -693,7 +740,7 @@ pub fn xal_read_regular(path: Val) -> Val {
 
 /// Read a non-directory file directly without !try for !actors worker contexts.
 // !caps: !fs-ro
-pub fn xal_read_regular_notry(path: Val) -> Val {
+pub fn xal_read_regular_notry(path: String) -> Val {
     let st = sys_stat(path);
     if (st.is_none() || al_truthy(nth(3, st))) {
         None
@@ -704,7 +751,7 @@ pub fn xal_read_regular_notry(path: Val) -> Val {
 
 /// Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
 // !caps: (!fs-ro !try)
-pub fn xal_read_authentic(key: Val, path: Val) -> Val {
+pub fn xal_read_authentic(key: String, path: String) -> Val {
     let data = xal_read_regular(path);
     let mac = xal_read_regular(xal_mac_path(path));
     if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
@@ -716,7 +763,7 @@ pub fn xal_read_authentic(key: Val, path: Val) -> Val {
 
 /// Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 // !caps: !fs-ro
-pub fn xal_read_authentic_notry(key: Val, path: Val) -> Val {
+pub fn xal_read_authentic_notry(key: String, path: String) -> Val {
     let data = xal_read_regular_notry(path);
     let mac = xal_read_regular_notry(xal_mac_path(path));
     if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
@@ -728,13 +775,13 @@ pub fn xal_read_authentic_notry(key: Val, path: Val) -> Val {
 
 /// Return true if a cached file exists and passes HMAC-SHA256 authentication under key.
 // !caps: (!fs-ro !try)
-pub fn xal_authentic_p(key: Val, path: Val) -> Val {
+pub fn xal_authentic_p(key: String, path: String) -> bool {
     (!(xal_read_authentic(key, path)).is_none())
 }
 
 /// Keep the authenticated object bytes for decoding after the entire plan has passed validation.
 // !caps: (!fs-ro !try)
-pub fn xal_read_plan_objects(key: Val, paths: Val, acc: Val) -> Val {
+pub fn xal_read_plan_objects(key: String, paths: XalStrList, acc: XalStrList) -> Val {
     if paths.is_none() {
         (reverse(acc), true)
     } else {
@@ -749,7 +796,7 @@ pub fn xal_read_plan_objects(key: Val, paths: Val, acc: Val) -> Val {
 
 /// Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag.
 // !caps: (!io !fs)
-pub fn xal_atomic_write_auth_ts(key: Val, data: Val, path: Val, mode: Val, tag: Val, ts: Val) -> Val {
+pub fn xal_atomic_write_auth_ts(key: String, data: String, path: String, mode: i64, tag: String, ts: String) -> bool {
     if al_truthy(xal_atomic_write_ts(data, path, mode, tag, ts)) {
         xal_atomic_write_ts(hmac_sha256(key, xal_mac_msg(path, data)), xal_mac_path(path), 384, concat(tag, "m"), ts)
     } else {
@@ -759,17 +806,17 @@ pub fn xal_atomic_write_auth_ts(key: Val, data: Val, path: Val, mode: Val, tag: 
 
 /// Atomically write an authenticated cache artifact and sidecar tag using a fresh timestamp.
 // !caps: (!io !fs)
-pub fn xal_atomic_write_auth(key: Val, data: Val, path: Val, mode: Val, tag: Val) -> Val {
+pub fn xal_atomic_write_auth(key: String, data: String, path: String, mode: i64, tag: String) -> bool {
     xal_atomic_write_auth_ts(key, data, path, mode, tag, sys_time_ns().to_string())
 }
 
 /// Return the POSIX shell guard validating ancestor ownership and non-world/group-writable permissions (with UPG check).
-pub fn xal_check_ancestors_script() -> Val {
+pub fn xal_check_ancestors_script() -> String {
     concat("pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ")
 }
 
 /// Return the shell script that verifies/generates the per-user 0600 XAO HMAC key outside the cache directory.
-pub fn xal_cache_secret_script() -> Val {
+pub fn xal_cache_secret_script() -> String {
     concat("set -eu; PATH=/usr/bin:/bin; umask 077; me=$(id -u); ", "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; kd=$(dirname -- \"$kf\"); ", "else kd=${XDG_CONFIG_HOME:-${HOME:?HOME not set}/.config}/alien; kf=$kd/xao-cache.key; fi; ", "case $kf in /*) ;; *) exit 1;; esac; [ ! -L \"$kd\" ]; directory=$(realpath -m -- \"$kd\"); ", xal_check_ancestors_script(), "if [ -z \"${ALIEN_XAO_KEY_FILE:-}\" ]; then mkdir -p -- \"$directory\"; fi; kd=$directory; kf=$kd/$(basename -- \"$kf\"); ", "[ -d \"$kd\" ] && [ ! -L \"$kd\" ]; [ \"$(stat -c %u -- \"$kd\")\" = \"$me\" ]; ", "m=$(stat -c %a -- \"$kd\"); [ $((0$m & 022)) -eq 0 ]; ", "if [ ! -e \"$kf\" ] && [ ! -L \"$kf\" ]; then t=$(mktemp -- \"$kd/.key.XXXXXX\"); ", "head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > \"$t\"; { mv -n -- \"$t\" \"$kf\" || true; }; rm -f -- \"$t\"; fi; ", "[ -f \"$kf\" ] && [ ! -L \"$kf\" ]; [ \"$(stat -c %u -- \"$kf\")\" = \"$me\" ]; ", "m=$(stat -c %a -- \"$kf\"); [ $((0$m & 077)) -eq 0 ]; [ \"$(stat -c %h -- \"$kf\")\" = 1 ]; ", "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\"")
 }
 
@@ -797,7 +844,7 @@ pub fn xal_resolve_cache_secret() -> Val {
 
 /// Verify output ancestor permissions and create a private 0700 staging directory beside the final ELF path.
 // !caps: (!fs !exec)
-pub fn xal_output_staging(path: Val) -> Val {
+pub fn xal_output_staging(path: String) -> Val {
     let dir = xal_path_dirname(path);
     let check = concat("set -eu; umask 077; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); ", xal_check_ancestors_script(), "/usr/bin/mkdir -p -- \"$directory\"; ", "exec /usr/bin/mktemp -d -- \"$directory/.alien-xao.XXXXXXXX\"");
     let res = sys_exec(vec!["/bin/sh", "-c", check, "_", dir], "");
@@ -811,7 +858,7 @@ pub fn xal_output_staging(path: Val) -> Val {
 
 /// Write the linked ELF64 executable (mode 0755) into a trusted staging dir and atomically rename it into place.
 // !caps: (!fs !exec !try)
-pub fn xal_publish_elf(data: Val, path: Val) -> Val {
+pub fn xal_publish_elf(data: String, path: String) -> bool {
     let (staging, err) = xal_output_staging(path);
     if al_truthy(err) {
         None
@@ -828,7 +875,7 @@ pub fn xal_publish_elf(data: Val, path: Val) -> Val {
 }
 
 /// Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string.
-pub fn xal_hex_ch(n: Val) -> Val {
+pub fn xal_hex_ch(n: i64) -> String {
     match n {
         0 => {
             "0"
@@ -882,12 +929,12 @@ pub fn xal_hex_ch(n: Val) -> Val {
 }
 
 /// Format a 32-bit unsigned integer as an 8-character lowercase hexadecimal string.
-pub fn xal_u32_hex8(u: Val) -> Val {
+pub fn xal_u32_hex8(u: i64) -> String {
     bytes_concat(vec![xal_hex_ch(((u >> 28) & 15)), xal_hex_ch(((u >> 24) & 15)), xal_hex_ch(((u >> 20) & 15)), xal_hex_ch(((u >> 16) & 15)), xal_hex_ch(((u >> 12) & 15)), xal_hex_ch(((u >> 8) & 15)), xal_hex_ch(((u >> 4) & 15)), xal_hex_ch((u & 15))])
 }
 
 /// Tail-recursively hex-encode a raw byte string into lowercase ASCII hex.
-pub fn xal_hex_bytes_loop(d: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xal_hex_bytes_loop(d: String, i: i64, n: i64, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -897,17 +944,17 @@ pub fn xal_hex_bytes_loop(d: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Compute the full 64-character lowercase SHA-256 hex digest of a byte string.
-pub fn xal_hash16(s: Val) -> Val {
+pub fn xal_hash16(s: String) -> String {
     xal_hex_bytes_loop(sha256(s), 0, 32, None)
 }
 
 /// Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming.
-pub fn xal_hash8(s: Val) -> Val {
+pub fn xal_hash8(s: String) -> String {
     (&xal_hash16(s)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
 }
 
 /// SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts.
-pub fn xal_hash16_multi_loop(xs: Val, acc: Val) -> Val {
+pub fn xal_hash16_multi_loop(xs: XalStrList, acc: XalStrList) -> String {
     if xs.is_none() {
         xal_hash16(bytes_concat(reverse(acc)))
     } else {
@@ -916,12 +963,12 @@ pub fn xal_hash16_multi_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Compute a length-prefixed SHA-256 content identity over a list of byte strings.
-pub fn xal_hash16_multi(xs: Val) -> Val {
+pub fn xal_hash16_multi(xs: XalStrList) -> String {
     xal_hash16_multi_loop(xs, None)
 }
 
 /// Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters.
-pub fn xal_bytes_hex_loop(b: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xal_bytes_hex_loop(b: String, i: i64, n: i64, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -931,13 +978,13 @@ pub fn xal_bytes_hex_loop(b: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Hash a string with SHA-256 and return its lowercase hex digest.
-pub fn xal_sha256_hex(s: Val) -> Val {
+pub fn xal_sha256_hex(s: String) -> String {
     let d = sha256(s);
     xal_bytes_hex_loop(d, 0, d.len(), None)
 }
 
 /// Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing.
-pub fn xal_frame_parts_loop(xs: Val, acc: Val) -> Val {
+pub fn xal_frame_parts_loop(xs: XalStrList, acc: XalStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -947,12 +994,12 @@ pub fn xal_frame_parts_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Compute an unambiguous SHA-256 hex digest over framed multi-part inputs.
-pub fn xal_sha256_multi_hex(xs: Val) -> Val {
+pub fn xal_sha256_multi_hex(xs: XalStrList) -> String {
     xal_sha256_hex(xal_frame_parts_loop(xs, None))
 }
 
 /// Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
-pub fn xal_hex_nib(c: Val) -> Val {
+pub fn xal_hex_nib(c: i64) -> i64 {
     if ((c >= 48) && (c <= 57)) {
         al_wrap((c - 48))
     } else if ((c >= 97) && (c <= 102)) {
@@ -965,7 +1012,7 @@ pub fn xal_hex_nib(c: Val) -> Val {
 }
 
 /// Decode the remaining (<8 hex chars) byte pairs at the end of a hex-encoded XAO1 section.
-pub fn xal_hex_dec_tail(s: Val, i: Val, end: Val, acc: Val) -> Val {
+pub fn xal_hex_dec_tail(s: String, i: i64, end: i64, acc: XalStrList) -> Val {
     if (i >= end) {
         (bytes_concat(reverse(acc)), None)
     } else {
@@ -980,7 +1027,7 @@ pub fn xal_hex_dec_tail(s: Val, i: Val, end: Val, acc: Val) -> Val {
 }
 
 /// Fast-path decode 8 hex digits (4 bytes) per iteration into little-endian u32 chunks.
-pub fn xal_hex_dec_u32(s: Val, i: Val, lim: Val, end: Val, acc: Val) -> Val {
+pub fn xal_hex_dec_u32(s: String, i: i64, lim: i64, end: i64, acc: XalStrList) -> Val {
     if (i > lim) {
         xal_hex_dec_tail(s, i, end, acc)
     } else {
@@ -1006,7 +1053,7 @@ pub fn xal_hex_dec_u32(s: Val, i: Val, lim: Val, end: Val, acc: Val) -> Val {
 }
 
 /// Decode an even-length hex slice [start, end) into raw section bytes.
-pub fn xal_hex_decode(s: Val, start: Val, end: Val) -> Val {
+pub fn xal_hex_decode(s: String, start: i64, end: i64) -> Val {
     let len_2 = al_wrap((end - start));
     if (len_2 == 0) {
         ("", None)
@@ -1018,7 +1065,7 @@ pub fn xal_hex_decode(s: Val, start: Val, end: Val) -> Val {
 }
 
 /// Tail-recursively encode raw section bytes into lowercase hexadecimal.
-pub fn xal_hex_enc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xal_hex_enc_loop(s: String, i: i64, n: i64, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -1028,12 +1075,12 @@ pub fn xal_hex_enc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Encode a binary string into lowercase hexadecimal for XAO1 ASCII serialization.
-pub fn xal_hex_encode(s: Val) -> Val {
+pub fn xal_hex_encode(s: String) -> String {
     xal_hex_enc_loop(s, 0, s.len(), None)
 }
 
 /// Parse unsigned decimal digits within a slice, guarding against fixnum overflow.
-pub fn xal_parse_int_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
+pub fn xal_parse_int_digits(s: String, i: i64, end: i64, acc: i64) -> Val {
     if (i >= end) {
         (acc, true)
     } else {
@@ -1051,7 +1098,7 @@ pub fn xal_parse_int_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
 }
 
 /// Parse an optional-sign decimal integer directly from a string slice without allocating substrings.
-pub fn xal_parse_int_slice(s: Val, start: Val, end: Val) -> Val {
+pub fn xal_parse_int_slice(s: String, start: i64, end: i64) -> Val {
     if (start >= end) {
         (0, None)
     } else if (al_at(s, start) == 45) {
@@ -1071,7 +1118,7 @@ pub fn xal_parse_int_slice(s: Val, start: Val, end: Val) -> Val {
 }
 
 /// Check that every byte in [i, end) is an ASCII decimal digit.
-pub fn xal_all_digits_slice(s: Val, i: Val, end: Val) -> Val {
+pub fn xal_all_digits_slice(s: String, i: i64, end: i64) -> bool {
     if (i >= end) {
         true
     } else {
@@ -1085,7 +1132,7 @@ pub fn xal_all_digits_slice(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Test whether slice [start, end) syntactically represents an optional-sign decimal integer.
-pub fn xal_is_int_slice(s: Val, start: Val, end: Val) -> Val {
+pub fn xal_is_int_slice(s: String, start: i64, end: i64) -> bool {
     if (start >= end) {
         None
     } else if (al_at(s, start) == 45) {
@@ -1096,7 +1143,7 @@ pub fn xal_is_int_slice(s: Val, start: Val, end: Val) -> Val {
 }
 
 /// Parse unsigned decimal digits up to the signed 61-bit fixnum maximum for capability/uniqueness masks.
-pub fn xal_parse_u60_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
+pub fn xal_parse_u60_digits(s: String, i: i64, end: i64, acc: i64) -> Val {
     if (i >= end) {
         (acc, true)
     } else {
@@ -1115,7 +1162,7 @@ pub fn xal_parse_u60_digits(s: Val, i: Val, end: Val, acc: Val) -> Val {
 }
 
 /// Parse a non-negative 60-bit mask integer directly from a string slice.
-pub fn xal_parse_u60_slice(s: Val, start: Val, end: Val) -> Val {
+pub fn xal_parse_u60_slice(s: String, start: i64, end: i64) -> Val {
     if (start >= end) {
         (0, None)
     } else {
@@ -1124,20 +1171,20 @@ pub fn xal_parse_u60_slice(s: Val, start: Val, end: Val) -> Val {
 }
 
 /// Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals.
-pub fn xal_obj_has_local_pfx(obj_id: Val) -> Val {
+pub fn xal_obj_has_local_pfx(obj_id: String) -> bool {
     let n = obj_id.len();
     ((n >= 3) && ((!(obj_id == "_runtime")) && ((al_at(obj_id, 0) == 111) && (al_at(obj_id, al_wrap((n - 1))) == 95))))
 }
 
 /// Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
-pub fn xal_body_suffix_p(sym_2: Val) -> Val {
+pub fn xal_body_suffix_p(sym_2: String) -> bool {
     let n = sym_2.len();
     (if (n >= 5) { string_eq_at(sym_2, al_wrap((n - 5)), "_body") } else { None })
 }
 
 /// Every compiler-emitted public function has a corresponding closure.
 /// Older XAO1 compilers also emitted tail entries under xfn:*_body.
-pub fn xal_body_name_closures(defs: Val, acc: Val) -> Val {
+pub fn xal_body_name_closures(defs: Vec<XalStrIntPair>, acc: XalStrSet) -> XalStrSet {
     if defs.is_none() {
         acc
     } else {
@@ -1147,17 +1194,17 @@ pub fn xal_body_name_closures(defs: Val, acc: Val) -> Val {
 }
 
 /// Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
-pub fn xal_is_private_sym(sym_2: Val, obj_id: Val, has_pfx: Val) -> Val {
+pub fn xal_is_private_sym(sym_2: String, obj_id: String, has_pfx: bool) -> bool {
     (if al_truthy(has_pfx) { string_eq_at(sym_2, 0, obj_id) } else { None })
 }
 
 /// Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
-pub fn xal_is_private_text_sym(sym_2: Val, body_closures: Val) -> Val {
+pub fn xal_is_private_text_sym(sym_2: String, body_closures: XalStrSet) -> bool {
     al_or(string_eq_at(sym_2, 0, "xbody:"), || (if al_truthy(string_eq_at(sym_2, 0, "xfn:")) { (if al_truthy(xal_body_suffix_p(sym_2)) { (!(body_closures.contains_key(concat("xclo:", xal_slice_opt(sym_2, 4, sym_2.len()))))) } else { None }) } else { None }))
 }
 
 /// Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off
-pub fn xal_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_len: Val, loc_map: Val, body_closures: Val, gacc: Val) -> Val {
+pub fn xal_split_defs_loop(defs: Vec<XalStrIntPair>, obj_id: String, has_pfx: bool, sec: i64, sec_len: i64, loc_map: XalIntMap, body_closures: Val, gacc: XalStrList) -> Vec<Val> {
     if defs.is_none() {
         vec![(if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), loc_map]
     } else {
@@ -1176,13 +1223,13 @@ pub fn xal_split_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_l
 }
 
 /// Partition section definitions into packed global defs binary and a local target-code map.
-pub fn xal_split_defs(defs: Val, obj_id: Val, has_pfx: Val, sec: Val, sec_len: Val, loc_map: Val, body_closures: Val) -> Val {
+pub fn xal_split_defs(defs: Vec<XalStrIntPair>, obj_id: String, has_pfx: bool, sec: i64, sec_len: i64, loc_map: XalIntMap, body_closures: Val) -> Val {
     let r = xal_split_defs_loop(defs, obj_id, has_pfx, sec, sec_len, loc_map, body_closures, None);
     (al_at(r, 0), al_at(r, 1))
 }
 
 /// Split cdata defs into (other-global-defs-bin, xclo-defs-bin, updated-loc-map, local-xclo-map)
-pub fn xal_split_cdata_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, clen: Val, loc_map: Val, xclo_map: Val, gacc: Val, xacc: Val) -> Val {
+pub fn xal_split_cdata_defs_loop(defs: Vec<XalStrIntPair>, obj_id: String, has_pfx: bool, clen: i64, loc_map: XalIntMap, xclo_map: XalIntMap, gacc: XalStrList, xacc: XalStrList) -> Vec<Val> {
     if defs.is_none() {
         vec![(if gacc.is_none() { "" } else { bytes_concat(reverse(gacc)) }), (if xacc.is_none() { "" } else { bytes_concat(reverse(xacc)) }), loc_map, xclo_map]
     } else {
@@ -1203,13 +1250,13 @@ pub fn xal_split_cdata_defs_loop(defs: Val, obj_id: Val, has_pfx: Val, clen: Val
 }
 
 /// Partition .cdata defs into global defs, deferred xclo:* closure defs, and unit-local offset maps.
-pub fn xal_split_cdata_defs(defs: Val, meta: Val, loc_map: Val) -> Val {
+pub fn xal_split_cdata_defs(defs: Vec<XalStrIntPair>, meta: Vec<Val>, loc_map: XalIntMap) -> Val {
     let r = xal_split_cdata_defs_loop(defs, al_at(meta, 0), al_at(meta, 1), al_at(meta, 2), loc_map, HashMap::new(), None, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Resolve relocations against local target codes or intern external symbol names into dense indices.
-pub fn xal_intern_rels_loop(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: Val, out: Val) -> Val {
+pub fn xal_intern_rels_loop(rels: Vec<XalIntStrPair>, loc_map: XalIntMap, smap: XalIntMap, srev: XalStrList, cnt: i64, out: Vec<XalIntPair>) -> Vec<Val> {
     if rels.is_none() {
         vec![reverse(out), smap, srev, cnt]
     } else {
@@ -1231,13 +1278,13 @@ pub fn xal_intern_rels_loop(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: 
 }
 
 /// Intern a section's relocations into local target codes and external symbol table indices.
-pub fn xal_intern_rels(rels: Val, loc_map: Val, smap: Val, srev: Val, cnt: Val) -> Val {
+pub fn xal_intern_rels(rels: Vec<XalIntStrPair>, loc_map: XalIntMap, smap: XalIntMap, srev: XalStrList, cnt: i64) -> Val {
     let r = xal_intern_rels_loop(rels, loc_map, smap, srev, cnt, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Serialize sorted (offset . target_code) relocation pairs into packed 8-byte binary records.
-pub fn xal_pack_rel_pairs_loop(rps: Val, acc: Val) -> Val {
+pub fn xal_pack_rel_pairs_loop(rps: Vec<XalIntPair>, acc: XalStrList) -> String {
     if rps.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -1247,7 +1294,7 @@ pub fn xal_pack_rel_pairs_loop(rps: Val, acc: Val) -> Val {
 }
 
 /// Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table.
-pub fn xal_pack_rel_pairs(rps: Val) -> Val {
+pub fn xal_pack_rel_pairs(rps: Vec<XalIntPair>) -> String {
     if rps.is_none() {
         ""
     } else {
@@ -1256,7 +1303,7 @@ pub fn xal_pack_rel_pairs(rps: Val) -> Val {
 }
 
 /// Pair each AArch64 relocation with its low 29-bit byte offset so sorting ignores the 3-bit kind tag.
-pub fn xal_tag_off29(rps: Val, acc: Val) -> Val {
+pub fn xal_tag_off29<V>(rps: Vec<(i64, V)>, acc: Vec<(i64, (i64, V))>) -> Vec<(i64, (i64, V))> {
     if rps.is_none() {
         reverse(acc)
     } else {
@@ -1266,7 +1313,7 @@ pub fn xal_tag_off29(rps: Val, acc: Val) -> Val {
 }
 
 /// Strip temporary 29-bit sort keys after ordering AArch64 relocations by byte offset.
-pub fn xal_untag_rel_pairs(tagged: Val, acc: Val) -> Val {
+pub fn xal_untag_rel_pairs<V>(tagged: Vec<(i64, V)>, acc: Vec<V>) -> Vec<V> {
     if tagged.is_none() {
         reverse(acc)
     } else {
@@ -1275,7 +1322,7 @@ pub fn xal_untag_rel_pairs(tagged: Val, acc: Val) -> Val {
 }
 
 /// Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table.
-pub fn xal_pack_rel_pairs_a64(rps: Val) -> Val {
+pub fn xal_pack_rel_pairs_a64(rps: Vec<XalIntPair>) -> String {
     if rps.is_none() {
         ""
     } else {
@@ -1284,7 +1331,7 @@ pub fn xal_pack_rel_pairs_a64(rps: Val) -> Val {
 }
 
 /// Serialize interned external symbol names into u32-length-prefixed binary records.
-pub fn xal_pack_syms_loop(syms: Val, acc: Val) -> Val {
+pub fn xal_pack_syms_loop(syms: XalStrList, acc: XalStrList) -> String {
     if syms.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -1294,7 +1341,7 @@ pub fn xal_pack_syms_loop(syms: Val, acc: Val) -> Val {
 }
 
 /// Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
-pub fn xal_pack_exports_loop(exps: Val, loc_map: Val, xclo_map: Val, acc: Val) -> Val {
+pub fn xal_pack_exports_loop(exps: XalVecList, loc_map: XalIntMap, xclo_map: XalIntMap, acc: XalStrList) -> String {
     if exps.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -1317,7 +1364,7 @@ pub fn xal_pack_exports_loop(exps: Val, loc_map: Val, xclo_map: Val, acc: Val) -
 }
 
 /// Check whether a .text definition list defines '_start', identifying the runtime object.
-pub fn xal_has_start_def(defs: Val) -> Val {
+pub fn xal_has_start_def(defs: Vec<XalStrIntPair>) -> bool {
     if defs.is_none() {
         None
     } else if (caar(defs) == "_start") {
@@ -1328,7 +1375,7 @@ pub fn xal_has_start_def(defs: Val) -> Val {
 }
 
 /// Serialize a sorted string->u64 map into packed binary [u32 slen, name, u64 val] entries.
-pub fn xal_pack_u64_map_loop(keys: Val, mp: Val, acc: Val) -> Val {
+pub fn xal_pack_u64_map_loop(keys: XalStrList, mp: XalIntMap, acc: XalStrList) -> String {
     if keys.is_none() {
         if acc.is_none() {
             ""
@@ -1337,12 +1384,12 @@ pub fn xal_pack_u64_map_loop(keys: Val, mp: Val, acc: Val) -> Val {
         }
     } else {
         let k = head(keys);
-        xal_pack_u64_map_loop(tail(keys), mp, cons(bytes_u64(mp.get(k)), cons(k, cons(bytes_u32(k.len()), acc))))
+        xal_pack_u64_map_loop(tail(keys), mp, cons(bytes_u64(al_map_get_or(mp, k, 0)), cons(k, cons(bytes_u32(k.len()), acc))))
     }
 }
 
 /// Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form.
-pub fn xal_pack_u64_map(mp: Val) -> Val {
+pub fn xal_pack_u64_map(mp: XalIntMap) -> String {
     let keys = map_keys(mp);
     if keys.is_none() {
         ""
@@ -1352,7 +1399,7 @@ pub fn xal_pack_u64_map(mp: Val) -> Val {
 }
 
 /// Tail-recursively unpack [u32 slen, name, u64 val] entries into a HAMT map.
-pub fn xal_unpack_u64_map_loop(bin: Val, pos: Val, n: Val, mp: Val) -> Val {
+pub fn xal_unpack_u64_map_loop(bin: String, pos: i64, n: i64, mp: XalIntMap) -> XalIntMap {
     if (pos >= n) {
         mp
     } else {
@@ -1363,7 +1410,7 @@ pub fn xal_unpack_u64_map_loop(bin: Val, pos: Val, n: Val, mp: Val) -> Val {
 }
 
 /// Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
-pub fn xal_unpack_u64_map(bin: Val) -> Val {
+pub fn xal_unpack_u64_map(bin: String) -> XalIntMap {
     if (bin.len() == 0) {
         HashMap::new()
     } else {
@@ -1372,7 +1419,7 @@ pub fn xal_unpack_u64_map(bin: Val) -> Val {
 }
 
 /// Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
-pub fn xal_build_obj_arch(obj_id: Val, init_sym: Val, is_rt: Val, text_b: Val, text_defs: Val, text_rel32: Val, gdata_b: Val, gdata_defs: Val, mdata_b: Val, mdata_defs: Val, cdata_b: Val, cdata_defs: Val, cdata_rel64: Val, exports: Val, is_a64: Val) -> Val {
+pub fn xal_build_obj_arch(obj_id: String, init_sym: Val, is_rt: bool, text_b: String, text_defs: Vec<XalStrIntPair>, text_rel32: Vec<XalIntStrPair>, gdata_b: String, gdata_defs: Vec<XalStrIntPair>, mdata_b: String, mdata_defs: Vec<XalStrIntPair>, cdata_b: String, cdata_defs: Vec<XalStrIntPair>, cdata_rel64: Vec<XalIntStrPair>, exports: XalVecList, is_a64: bool) -> Vec<Val> {
     let rt = (if al_truthy(is_rt) { is_rt } else { (if (obj_id == "_runtime") { true } else { (if (obj_id == "rt") { true } else { (if (obj_id == "runtime") { true } else { xal_has_start_def(text_defs) }) }) }) });
     let has_pfx = (if (!al_truthy(rt)) { xal_obj_has_local_pfx(obj_id) } else { None });
     let (td_bin, lm1) = xal_split_defs(text_defs, obj_id, has_pfx, 0, text_b.len(), HashMap::new(), xal_body_name_closures(cdata_defs, HashMap::new()));
@@ -1385,16 +1432,16 @@ pub fn xal_build_obj_arch(obj_id: Val, init_sym: Val, is_rt: Val, text_b: Val, t
 }
 
 /// Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
-pub fn xal_build_obj(obj_id: Val, init_sym: Val, is_rt: Val, text_b: Val, text_defs: Val, text_rel32: Val, gdata_b: Val, gdata_defs: Val, mdata_b: Val, mdata_defs: Val, cdata_b: Val, cdata_defs: Val, cdata_rel64: Val, exports: Val) -> Val {
+pub fn xal_build_obj(obj_id: String, init_sym: Val, is_rt: bool, text_b: String, text_defs: Vec<XalStrIntPair>, text_rel32: Vec<XalIntStrPair>, gdata_b: String, gdata_defs: Vec<XalStrIntPair>, mdata_b: String, mdata_defs: Vec<XalStrIntPair>, cdata_b: String, cdata_defs: Vec<XalStrIntPair>, cdata_rel64: Vec<XalIntStrPair>, exports: XalVecList) -> Vec<Val> {
     xal_build_obj_arch(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, None)
 }
 
 /// XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag)
-pub fn xal_encode_xao2(obj: Val) -> Val {
+pub fn xal_encode_xao2(obj: Vec<Val>) -> String {
     let obj_id = al_at(obj, 0);
     let init_sym = al_at(obj, 1);
     let init_s = (if al_truthy(init_sym) { init_sym } else { "" });
-    let is_a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+    let is_a64 = al_vec_get_or(obj, 22, None);
     let flags = ((if al_truthy(al_at(obj, 2)) { 1 } else { 0 }) | ((if al_truthy(init_sym) { 2 } else { 0 }) | ((if al_truthy(al_at(obj, 20)) { 4 } else { 0 }) | ((if al_truthy(al_at(obj, 21)) { 8 } else { 0 }) | (if al_truthy(is_a64) { 16 } else { 0 })))));
     let tb = al_at(obj, 3);
     let gb = al_at(obj, 4);
@@ -1417,7 +1464,7 @@ pub fn xal_encode_xao2(obj: Val) -> Val {
 }
 
 /// Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
-pub fn xal_decode_xao2(raw: Val) -> Val {
+pub fn xal_decode_xao2(raw: String) -> Val {
     let n = raw.len();
     if ((n < 84) || (!(al_truthy(string_eq_at(raw, 0, "XAO6"))))) {
         panic!("{}", "Invalid XAO6 magic or truncated header");
@@ -1474,7 +1521,7 @@ pub fn xal_decode_xao2(raw: Val) -> Val {
 
 /// Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
 // !caps: (!fs-ro !try)
-pub fn xal_load_xao2_file(key: Val, path: Val) -> Val {
+pub fn xal_load_xao2_file(key: String, path: String) -> Val {
     let raw = xal_read_authentic(key, path);
     if raw.is_none() {
         (None, concat("Missing or unauthenticated XAO2 cache file: ", path))
@@ -1485,7 +1532,7 @@ pub fn xal_load_xao2_file(key: Val, path: Val) -> Val {
 
 /// XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
 /// Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
-pub fn xal_unpack_syms_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+pub fn xal_unpack_syms_v256_loop(bin: String, pos: i64, n: i64, acc: XalStrList) -> XalStrV256 {
     if (pos >= n) {
         xal_list_to_v256(reverse(acc))
     } else {
@@ -1495,13 +1542,13 @@ pub fn xal_unpack_syms_v256_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary.
-pub fn xal_unpack_syms_v256(bin: Val) -> Val {
+pub fn xal_unpack_syms_v256(bin: String) -> XalStrV256 {
     xal_unpack_syms_v256_loop(bin, 0, bin.len(), None)
 }
 
 /// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
 /// Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
-pub fn xal_esc_rep(c: Val) -> Val {
+pub fn xal_esc_rep(c: i64) -> Val {
     if (c == 92) {
         "\\\\"
     } else if (c == 32) {
@@ -1518,7 +1565,7 @@ pub fn xal_esc_rep(c: Val) -> Val {
 }
 
 /// Tail-recursively escape special characters in a symbol name for XAO1 ASCII serialization.
-pub fn xal_esc_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+pub fn xal_esc_loop(s: String, i: i64, n: i64, start: i64, acc: XalStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
     } else {
@@ -1532,7 +1579,7 @@ pub fn xal_esc_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
 }
 
 /// Escape an arbitrary symbol name into a single whitespace-free XAO1 ASCII token (empty -> \e).
-pub fn xal_esc(s: Val) -> Val {
+pub fn xal_esc(s: String) -> String {
     if (s.len() == 0) {
         "\\e"
     } else {
@@ -1541,7 +1588,7 @@ pub fn xal_esc(s: Val) -> Val {
 }
 
 /// Reverse of xal-esc on text[a,b): returns the name, or nil when the token holds a malformed escape.
-pub fn xal_unesc_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> Val {
+pub fn xal_unesc_loop(s: String, i: i64, b: i64, start: i64, acc: XalStrList) -> Val {
     if (i >= b) {
         bytes_concat(reverse(cons((&s[start..b] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
     } else if (!(al_at(s, i) == 92)) {
@@ -1560,7 +1607,7 @@ pub fn xal_unesc_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> Val {
 }
 
 /// Unescape an XAO1 symbol token slice (decoding \e to empty string), returning nil on malformed escapes.
-pub fn xal_unesc_slice(s: Val, a: Val, b: Val) -> Val {
+pub fn xal_unesc_slice(s: String, a: i64, b: i64) -> Val {
     if ((al_wrap((b - a)) == 2) && (al_at(s, a) == 92) && (al_at(s, al_wrap((a + 1))) == 101)) {
         ""
     } else {
@@ -1569,7 +1616,7 @@ pub fn xal_unesc_slice(s: Val, a: Val, b: Val) -> Val {
 }
 
 /// Serialize packed binary section definitions into XAO1 '<TAG> <sym> <off>' lines.
-pub fn xal_ser_defs_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+pub fn xal_ser_defs_loop(tag: String, bin: String, pos: i64, n: i64, acc: XalStrList) -> XalStrList {
     if (pos >= n) {
         acc
     } else {
@@ -1584,7 +1631,7 @@ pub fn xal_ser_defs_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -> Val 
 }
 
 /// Serialize packed x86-64 relocations into XAO1 '<TAG> <off> <sym>' lines.
-pub fn xal_ser_rels_loop(tag: Val, bin: Val, pos: Val, n: Val, sv256: Val, acc: Val) -> Val {
+pub fn xal_ser_rels_loop(tag: String, bin: String, pos: i64, n: i64, sv256: XalStrV256, acc: XalStrList) -> XalStrList {
     if (pos >= n) {
         acc
     } else {
@@ -1597,7 +1644,7 @@ pub fn xal_ser_rels_loop(tag: Val, bin: Val, pos: Val, n: Val, sv256: Val, acc: 
 }
 
 /// Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'.
-pub fn xal_read_exp_field_str(bin: Val, pos: Val) -> Val {
+pub fn xal_read_exp_field_str(bin: String, pos: i64) -> Val {
     let off = xal_read_u32_at(bin, pos);
     if (off == 4294967295) {
         xal_read_str_at(bin, al_wrap((pos + 4)))
@@ -1607,7 +1654,7 @@ pub fn xal_read_exp_field_str(bin: Val, pos: Val) -> Val {
 }
 
 /// Serialize packed binary EXPORT records into XAO1 ASCII lines.
-pub fn xal_ser_exports_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+pub fn xal_ser_exports_loop(bin: String, pos: i64, n: i64, acc: XalStrList) -> XalStrList {
     if (pos >= n) {
         acc
     } else {
@@ -1621,7 +1668,7 @@ pub fn xal_ser_exports_loop(bin: Val, pos: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
-pub fn xal_ser_uniq_lines_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -> Val {
+pub fn xal_ser_uniq_lines_loop(tag: String, bin: String, pos: i64, n: i64, acc: XalStrList) -> XalStrList {
     if (pos >= n) {
         acc
     } else {
@@ -1633,7 +1680,7 @@ pub fn xal_ser_uniq_lines_loop(tag: Val, bin: Val, pos: Val, n: Val, acc: Val) -
 }
 
 /// Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name.
-pub fn xal_a64_rel_tag(kind: Val) -> Val {
+pub fn xal_a64_rel_tag(kind: i64) -> String {
     match kind {
         0 => {
             "TEXT_REL_A64_CALL26"
@@ -1654,7 +1701,7 @@ pub fn xal_a64_rel_tag(kind: Val) -> Val {
 }
 
 /// Serialize packed AArch64 relocations (unpacking kind and 29-bit offset) into XAO1 ASCII lines.
-pub fn xal_ser_a64_rels_loop(bin: Val, pos: Val, n: Val, sv256: Val, acc: Val) -> Val {
+pub fn xal_ser_a64_rels_loop(bin: String, pos: i64, n: i64, sv256: XalStrV256, acc: XalStrList) -> XalStrList {
     if (pos >= n) {
         acc
     } else {
@@ -1670,7 +1717,7 @@ pub fn xal_ser_a64_rels_loop(bin: Val, pos: Val, n: Val, sv256: Val, acc: Val) -
 }
 
 /// Serialize an in-memory XaoObject back into canonical XAO1 ASCII format.
-pub fn xal_serialize_xao1(obj: Val) -> Val {
+pub fn xal_serialize_xao1(obj: Vec<Val>) -> String {
     let obj_id = al_at(obj, 0);
     let init_sym = al_at(obj, 1);
     let tb = al_at(obj, 3);
@@ -1692,7 +1739,7 @@ pub fn xal_serialize_xao1(obj: Val) -> Val {
     let cc = al_at(obj, 19);
     let ee = al_at(obj, 20);
     let pi = al_at(obj, 21);
-    let is_a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+    let is_a64 = al_vec_get_or(obj, 22, None);
     let a0 = vec![concat("XAO1 ", obj_id, "\n")];
     let a0a = (if al_truthy(is_a64) { cons("ARCH aarch64\n", a0) } else { a0 });
     let a1 = cons(concat("INIT ", (if al_truthy(init_sym) { init_sym } else { "NONE" }), "\n"), a0a);
@@ -1728,12 +1775,12 @@ pub fn xal_serialize_xao1(obj: Val) -> Val {
 
 /// XAO1 ASCII Parser (zero-line-copy fast path using string-find)
 /// Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
-pub fn xal_is_line_ws(c: Val) -> Val {
+pub fn xal_is_line_ws(c: i64) -> bool {
     ((c == 32) || ((c == 9) || (c == 13)))
 }
 
 /// Advance past leading horizontal whitespace within an XAO1 line slice.
-pub fn xal_skip_ws_l(s: Val, i: Val, end: Val) -> Val {
+pub fn xal_skip_ws_l(s: String, i: i64, end: i64) -> i64 {
     if ((i < end) && al_truthy(xal_is_line_ws(al_at(s, i)))) {
         xal_skip_ws_l(s, al_wrap((i + 1)), end)
     } else {
@@ -1742,7 +1789,7 @@ pub fn xal_skip_ws_l(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Retreat past trailing horizontal whitespace within an XAO1 line slice.
-pub fn xal_trim_ws_r(s: Val, start: Val, i: Val) -> Val {
+pub fn xal_trim_ws_r(s: String, start: i64, i: i64) -> i64 {
     if ((i > start) && al_truthy(xal_is_line_ws(al_at(s, al_wrap((i - 1)))))) {
         xal_trim_ws_r(s, start, al_wrap((i - 1)))
     } else {
@@ -1751,7 +1798,7 @@ pub fn xal_trim_ws_r(s: Val, start: Val, i: Val) -> Val {
 }
 
 /// Scan forward to the next whitespace byte or line end to delimit an XAO1 token.
-pub fn xal_scan_nonws(s: Val, i: Val, end: Val) -> Val {
+pub fn xal_scan_nonws(s: String, i: i64, end: i64) -> i64 {
     if ((i < end) && (!(al_truthy(xal_is_line_ws(al_at(s, i)))))) {
         xal_scan_nonws(s, al_wrap((i + 1)), end)
     } else {
@@ -1760,7 +1807,7 @@ pub fn xal_scan_nonws(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Return the [start, end) bounds of the next whitespace-separated token in an XAO1 line.
-pub fn xal_next_tok(s: Val, i: Val, end: Val) -> Val {
+pub fn xal_next_tok(s: String, i: i64, end: i64) -> Val {
     let t0 = xal_skip_ws_l(s, i, end);
     if (t0 >= end) {
         (-1, -1)
@@ -1770,7 +1817,7 @@ pub fn xal_next_tok(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Parse '<sym> <offset>' arguments from an XAO1 *_DEF directive.
-pub fn xal_parse_def_args(s: Val, p0: Val, end: Val) -> Val {
+pub fn xal_parse_def_args(s: String, p0: i64, end: i64) -> Val {
     let (a0, a1) = xal_next_tok(s, p0, end);
     if (a0 < 0) {
         (None, 0, None)
@@ -1796,7 +1843,7 @@ pub fn xal_parse_def_args(s: Val, p0: Val, end: Val) -> Val {
 }
 
 /// Parse '<offset> <sym>' arguments from an XAO1 *_REL* directive.
-pub fn xal_parse_rel_args(s: Val, p0: Val, end: Val) -> Val {
+pub fn xal_parse_rel_args(s: String, p0: i64, end: i64) -> Val {
     let (a0, a1) = xal_next_tok(s, p0, end);
     if (a0 < 0) {
         (0, None, None)
@@ -1822,7 +1869,7 @@ pub fn xal_parse_rel_args(s: Val, p0: Val, end: Val) -> Val {
 }
 
 /// Parse '<fn> <clo> <cstr> <arity>' arguments from an XAO1 EXPORT directive.
-pub fn xal_parse_exp_args(s: Val, p0: Val, end: Val) -> Val {
+pub fn xal_parse_exp_args(s: String, p0: i64, end: i64) -> Val {
     let (a0, a1) = xal_next_tok(s, p0, end);
     if (a0 < 0) {
         (None, None)
@@ -1860,7 +1907,7 @@ pub fn xal_parse_exp_args(s: Val, p0: Val, end: Val) -> Val {
 }
 
 /// Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
-pub fn xal_parse_uniq_args(s: Val, p0: Val, end: Val) -> Val {
+pub fn xal_parse_uniq_args(s: String, p0: i64, end: i64) -> Val {
     let (a0, a1) = xal_next_tok(s, p0, end);
     if (a0 < 0) {
         (None, 0, None)
@@ -1886,7 +1933,7 @@ pub fn xal_parse_uniq_args(s: Val, p0: Val, end: Val) -> Val {
 }
 
 /// Parse a strict 0/1 boolean flag argument from EFF_ESCAPE or PURE_IND_CALL directives.
-pub fn xal_parse_flag_arg(s: Val, p0: Val, end: Val) -> Val {
+pub fn xal_parse_flag_arg(s: String, p0: i64, end: i64) -> Val {
     let (a0, a1) = xal_next_tok(s, p0, end);
     if (a0 < 0) {
         (None, None)
@@ -1912,7 +1959,7 @@ pub fn xal_parse_flag_arg(s: Val, p0: Val, end: Val) -> Val {
 /// 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
 /// 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
 /// Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
-pub fn xal_check_defs_bounds(defs: Val, sec_len: Val, disallow_empty: Val, kind: Val, obj_id: Val) -> Val {
+pub fn xal_check_defs_bounds(defs: Vec<XalStrIntPair>, sec_len: i64, disallow_empty: bool, kind: String, obj_id: String) -> Val {
     if defs.is_none() {
         None
     } else {
@@ -1928,7 +1975,7 @@ pub fn xal_check_defs_bounds(defs: Val, sec_len: Val, disallow_empty: Val, kind:
 }
 
 /// Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
-pub fn xal_xao1_finish(st: Val, saw_end: Val) -> Val {
+pub fn xal_xao1_finish(st: Vec<Val>, saw_end: bool) -> Val {
     let obj_id = al_at(st, 0);
     let init_sym = al_at(st, 1);
     let tlen = al_at(st, 2);
@@ -1994,12 +2041,12 @@ pub fn xal_xao1_finish(st: Val, saw_end: Val) -> Val {
 }
 
 /// Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
-pub fn xal_xao1_sec_len_ok(v: Val, ok: Val) -> Val {
+pub fn xal_xao1_sec_len_ok(v: i64, ok: bool) -> bool {
     (if al_truthy(ok) { ((v >= 0) && (v <= 268435456)) } else { None })
 }
 
 /// Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state.
-pub fn xal_parse_a64_rel_line(text: Val, r0: Val, l1: Val, lineno: Val, st: Val, kind: Val, tag: Val) -> Val {
+pub fn xal_parse_a64_rel_line(text: String, r0: i64, l1: i64, lineno: i64, st: Vec<Val>, kind: i64, tag: String) -> Val {
     let (off, sym_2, ok) = xal_parse_rel_args(text, r0, l1);
     if (al_truthy(ok) && (off >= 0) && (off < 536870912) && ((kind == 3) || ((off & 3) == 0))) {
         let packed = (al_wrap((kind << 29)) | off);
@@ -2011,7 +2058,7 @@ pub fn xal_parse_a64_rel_line(text: Val, r0: Val, l1: Val, lineno: Val, st: Val,
 }
 
 /// Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
-pub fn xal_xao1_line(text: Val, l0: Val, l1: Val, lineno: Val, st: Val) -> Val {
+pub fn xal_xao1_line(text: String, l0: i64, l1: i64, lineno: i64, st: Vec<Val>) -> Val {
     let (k0, k1) = xal_next_tok(text, l0, l1);
     let tag = (&text[k0..k1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let r0 = xal_skip_ws_l(text, k1, l1);
@@ -2227,7 +2274,7 @@ pub fn xal_xao1_line(text: Val, l0: Val, l1: Val, lineno: Val, st: Val) -> Val {
 }
 
 /// Stream through XAO1 text line by line without copying lines until END or EOF.
-pub fn xal_parse_xao1_loop(text: Val, pos: Val, n: Val, lineno: Val, st: Val) -> Val {
+pub fn xal_parse_xao1_loop(text: String, pos: i64, n: i64, lineno: i64, st: Vec<Val>) -> Val {
     if (pos >= n) {
         xal_xao1_finish(st, None)
     } else {
@@ -2252,7 +2299,7 @@ pub fn xal_parse_xao1_loop(text: Val, pos: Val, n: Val, lineno: Val, st: Val) ->
 }
 
 /// Parse XAO1 ASCII compiler output inside a temporary arena into a packed XaoObject.
-pub fn xal_parse_xao1(text: Val) -> Val {
+pub fn xal_parse_xao1(text: String) -> Val {
     let r = {
     let (obj, err) = xal_parse_xao1_loop(text, 0, text.len(), 1, vec![None, None, -1, "", None, None, -1, "", None, -1, "", None, -1, "", None, None, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, None, None, None, None, None]);
     vec![obj, err]
@@ -2261,17 +2308,17 @@ pub fn xal_parse_xao1(text: Val) -> Val {
 }
 
 /// Check whether a byte is Lisp whitespace recognized by the signature scanner.
-pub fn xal_is_lisp_ws(c: Val) -> Val {
+pub fn xal_is_lisp_ws(c: i64) -> bool {
     ((c == 32) || ((c == 10) || ((c == 9) || ((c == 13) || ((c == 12) || ((c == 11) || ((c >= 28) && (c <= 31))))))))
 }
 
 /// Check whether a byte delimits a Lisp atom token in the signature scanner.
-pub fn xal_is_lisp_delim(c: Val) -> Val {
+pub fn xal_is_lisp_delim(c: i64) -> bool {
     al_or(xal_is_lisp_ws(c), || ((c == 40) || ((c == 41) || ((c == 34) || ((c == 39) || ((c == 59) || ((c == 44) || (c == 96))))))))
 }
 
 /// Skip a double-quoted Lisp string literal while respecting backslash escapes.
-pub fn xal_skip_lisp_str(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_skip_lisp_str(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         n
     } else {
@@ -2288,7 +2335,7 @@ pub fn xal_skip_lisp_str(s: Val, i: Val, n: Val) -> Val {
 
 /// |...| symbol token (only at a token start, like the compiler's reader): runs to the matching unescaped `|`
 /// (backslash escapes the next byte); an unterminated one runs to the end of the text.
-pub fn xal_skip_bar_sym(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_skip_bar_sym(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         n
     } else {
@@ -2305,11 +2352,8 @@ pub fn xal_skip_bar_sym(s: Val, i: Val, n: Val) -> Val {
 
 /// Symbol name of a |...| token, decoded by the compiler's own reader (case folding and escapes included).
 /// An unreadable token (unterminated) keeps its raw text.
-// !caps: !try
-pub fn xal_bar_name(raw: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(raw)
-}));
+pub fn xal_bar_name(raw: String) -> String {
+    let r = try_parse_lisp(raw);
     if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1)) && symbolp(head(al_at(r, 1)))) {
         (head(al_at(r, 1))).to_string()
     } else {
@@ -2318,7 +2362,7 @@ pub fn xal_bar_name(raw: Val) -> Val {
 }
 
 /// Scan to the end of a Lisp atom and track whether any uppercase ASCII letter requires downcasing.
-pub fn xal_scan_lisp_atom(s: Val, i: Val, n: Val, has_up: Val) -> Val {
+pub fn xal_scan_lisp_atom(s: String, i: i64, n: i64, has_up: bool) -> Val {
     if (i >= n) {
         (i, has_up)
     } else {
@@ -2332,7 +2376,7 @@ pub fn xal_scan_lisp_atom(s: Val, i: Val, n: Val, has_up: Val) -> Val {
 }
 
 /// Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
-pub fn xal_cap_name_mask(c: Val) -> Val {
+pub fn xal_cap_name_mask(c: String) -> i64 {
     if (c == "io") {
         1
     } else if (c == "fs-ro") {
@@ -2359,7 +2403,7 @@ pub fn xal_cap_name_mask(c: Val) -> Val {
 }
 
 /// Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation.
-pub fn xal_cap_tok_mask(tok: Val) -> Val {
+pub fn xal_cap_tok_mask(tok: String) -> i64 {
     let n = tok.len();
     if ((n >= 2) && (al_at(tok, 0) == 33)) {
         xal_cap_name_mask((&tok[1..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -2369,7 +2413,7 @@ pub fn xal_cap_tok_mask(tok: Val) -> Val {
 }
 
 /// Store a positive uniqueness/capability bitmask for name, deleting any stale zero entry.
-pub fn xal_put_nonzero_mask(mp: Val, nm: Val, mask: Val) -> Val {
+pub fn xal_put_nonzero_mask(mp: XalIntMap, nm: String, mask: i64) -> XalIntMap {
     if (mask > 0) {
         map_put(mp, nm, mask)
     } else if mp.contains_key(nm) {
@@ -2380,7 +2424,7 @@ pub fn xal_put_nonzero_mask(mp: Val, nm: Val, mask: Val) -> Val {
 }
 
 /// Record a top-level public or private defun signature and its uniqueness/capability masks.
-pub fn xal_rec_defun(meta: Val, umask: Val, cmask: Val, defuns: Val, ldefuns: Val, top_ord: Val, mst: Val) -> Val {
+pub fn xal_rec_defun(meta: Vec<Val>, umask: i64, cmask: i64, defuns: XalIntMap, ldefuns: XalIntMap, top_ord: Vec<XalStrIntPair>, mst: Vec<Val>) -> Val {
     let kind = al_at(meta, 0);
     let name = al_at(meta, 1);
     let pc = al_at(meta, 2);
@@ -2394,7 +2438,7 @@ pub fn xal_rec_defun(meta: Val, umask: Val, cmask: Val, defuns: Val, ldefuns: Va
 }
 
 /// Qualify module-local definitions as '<mod>/<name>' and promote exported defs to public signatures.
-pub fn xal_finalize_mod_defs_loop(cur_mod: Val, mexp: Val, mdefs: Val, defuns: Val, ldefuns: Val, top_ord: Val, uniqs: Val, caps: Val) -> Val {
+pub fn xal_finalize_mod_defs_loop(cur_mod: String, mexp: XalStrSet, mdefs: XalVecList, defuns: XalIntMap, ldefuns: XalIntMap, top_ord: Vec<XalStrIntPair>, uniqs: XalIntMap, caps: XalIntMap) -> Val {
     if mdefs.is_none() {
         (defuns, ldefuns, top_ord, uniqs, caps)
     } else {
@@ -2415,8 +2459,7 @@ pub fn xal_finalize_mod_defs_loop(cur_mod: Val, mexp: Val, mdefs: Val, defuns: V
 }
 
 /// Build a set of raw unqualified function names defined inside the current (module ...) block.
-// !unique: acc: !map, -> !map
-pub fn xal_mdefs_raw_map(mdefs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_mdefs_raw_map(mdefs: XalVecList, acc: XalUniqStrSet) -> XalUniqStrSet {
     if mdefs.is_none() {
         acc
     } else {
@@ -2425,7 +2468,7 @@ pub fn xal_mdefs_raw_map(mdefs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val
 }
 
 /// Propagate unresolved module-body symbol references to top-level refs after excluding module-local defs.
-pub fn xal_flush_mod_refs_loop(ks: Val, mraw: Val, tr: Val) -> Val {
+pub fn xal_flush_mod_refs_loop(ks: XalStrList, mraw: XalStrSet, tr: XalStrSet) -> XalStrSet {
     if ks.is_none() {
         tr
     } else {
@@ -2435,7 +2478,7 @@ pub fn xal_flush_mod_refs_loop(ks: Val, mraw: Val, tr: Val) -> Val {
 }
 
 /// Flush deferred symbol references recorded inside a closed (module ...) block into unit-level references.
-pub fn xal_flush_mod_refs(mst: Val) -> Val {
+pub fn xal_flush_mod_refs(mst: Vec<Val>) -> XalStrSet {
     let mrefs = al_at(mst, 13);
     if (mrefs.len() == 0) {
         al_at(mst, 12)
@@ -2445,7 +2488,7 @@ pub fn xal_flush_mod_refs(mst: Val) -> Val {
 }
 
 /// Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
-pub fn xal_rec_form_def(kind: Val, name: Val, pc: Val, umask: Val, cmask: Val, mst: Val, defuns: Val, ldefuns: Val, top_ord: Val) -> Val {
+pub fn xal_rec_form_def(kind: i64, name: String, pc: i64, umask: i64, cmask: i64, mst: Vec<Val>, defuns: XalIntMap, ldefuns: XalIntMap, top_ord: Vec<XalStrIntPair>) -> Val {
     let cur_mod = al_at(mst, 0);
     let mst0 = map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0);
     if (cur_mod.len() == 0) {
@@ -2457,30 +2500,30 @@ pub fn xal_rec_form_def(kind: Val, name: Val, pc: Val, umask: Val, cmask: Val, m
 }
 
 /// Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation.
-pub fn xal_push_decl_tok(mst: Val, tok: Val) -> Val {
+pub fn xal_push_decl_tok(mst: Vec<Val>, tok: String) -> Vec<Val> {
     let acc = al_at(mst, 6);
     map_put(mst, 6, cons(tok, cons(bytes_u32(tok.len()), acc)))
 }
 
 /// Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches.
-pub fn xal_push_mask_decls_loop(pfx: Val, keys: Val, mp: Val, acc: Val) -> Val {
+pub fn xal_push_mask_decls_loop(pfx: String, keys: XalStrList, mp: XalIntMap, acc: XalStrList) -> XalStrList {
     if keys.is_none() {
         acc
     } else {
         let k = head(keys);
-        let tok = concat(pfx, k, ":", mp.get(k).to_string());
+        let tok = concat(pfx, k, ":", (al_map_get_or(mp, k, 0)).to_string());
         xal_push_mask_decls_loop(pfx, tail(keys), mp, cons(tok, cons(bytes_u32(tok.len()), acc)))
     }
 }
 
 /// Mark the start of a structural top-level declaration (macro/struct/data/import/export) in the fingerprint stream.
-pub fn xal_decl_start(mst: Val, kind: Val) -> Val {
+pub fn xal_decl_start(mst: Vec<Val>, kind: String) -> Vec<Val> {
     let cur_mod = al_at(mst, 0);
     xal_push_decl_tok(xal_push_decl_tok(mst, concat("@", cur_mod)), concat("(", kind))
 }
 
 /// Append sorted uniqueness and capability mask tokens to the declaration stream and return its SHA-256 hash.
-pub fn xal_finish_scan_decls(u2: Val, c2: Val, mst: Val) -> Val {
+pub fn xal_finish_scan_decls(u2: XalIntMap, c2: XalIntMap, mst: Vec<Val>) -> String {
     let ukeys = map_keys(u2);
     let drev1 = (if ukeys.is_none() { al_at(mst, 6) } else { xal_push_mask_decls_loop("!u:", xal_sort_str_list(ukeys), u2, al_at(mst, 6)) });
     let ckeys = map_keys(c2);
@@ -2493,14 +2536,12 @@ pub fn xal_finish_scan_decls(u2: Val, c2: Val, mst: Val) -> Val {
 }
 
 /// Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
-pub fn xal_scan_in_hdr_p(hst: Val) -> Val {
+pub fn xal_scan_in_hdr_p(hst: i64) -> bool {
     ((hst == 9) || ((hst == 10) || ((hst == 12) || ((hst == 13) || (hst == 14)))))
 }
 
 /// Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks.
-// !caps: !try
-// !unique: refs: !map
-pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkind: Val, hname: Val, pc: Val, defuns: Val, ldefuns: Val, top_ord: Val, refs: HashMap<Val, Val>, mst: Val) -> Val {
+pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, hkind: i64, hname: String, pc: i64, defuns: XalIntMap, ldefuns: XalIntMap, top_ord: Vec<XalStrIntPair>, refs: XalUniqStrSet, mst: Vec<Val>) -> Vec<Val> {
     let cur_mod = al_at(mst, 0);
     let in_mod = (!(cur_mod.len() == 0));
     let bdepth = (if al_truthy(in_mod) { 1 } else { 0 });
@@ -2549,7 +2590,7 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
         } else if ((c == 39) || (c == 96) || (c == 44)) {
             let is_spl = ((c == 44) && ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)));
             let ni = (if al_truthy(is_spl) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
-            let nrefs: HashMap<Val, Val> = (if al_truthy(is_spl) { map_put(refs, "xa-std-proper-list-p", true) } else { refs }); // !unique
+            let nrefs: XalUniqStrSet = (if al_truthy(is_spl) { map_put(refs, "xa-std-proper-list-p", true) } else { refs });
             let mst_s = (if al_truthy(is_spl) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), "xa-std-proper-list-p", true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), "xa-std-proper-list-p", true)) }) } else { mst });
             if (depth == bdepth) {
                 xal_scan_loop(s, ni, n, depth, ((c == 39) || (c == 96)), 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_s)
@@ -2618,8 +2659,8 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
             let raw_tok = (if (al_truthy(is_sym) || (!(hst == 0))) { (if (c == 124) { xal_bar_name((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) } else { "" });
             let tok = (if al_truthy(has_up) { string_downcase(raw_tok) } else { raw_tok });
             let is_uspl = (if al_truthy(is_sym) { (tok == "unquote-splicing") } else { None });
-            let nrefs0: HashMap<Val, Val> = (if al_truthy(is_sym) { map_put(refs, tok, true) } else { refs }); // !unique
-            let nrefs: HashMap<Val, Val> = (if al_truthy(is_uspl) { map_put(nrefs0, "xa-std-proper-list-p", true) } else { nrefs0 }); // !unique
+            let nrefs0: XalUniqStrSet = (if al_truthy(is_sym) { map_put(refs, tok, true) } else { refs });
+            let nrefs: XalUniqStrSet = (if al_truthy(is_uspl) { map_put(nrefs0, "xa-std-proper-list-p", true) } else { nrefs0 });
             let mst_tr0 = (if al_truthy(is_sym) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), tok, true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), tok, true)) }) } else { mst });
             let mst_tr = (if al_truthy(is_uspl) { (if al_truthy(in_mod) { map_put(mst_tr0, 13, map_put(al_at(mst_tr0, 13), "xa-std-proper-list-p", true)) } else { map_put(mst_tr0, 12, map_put(al_at(mst_tr0, 12), "xa-std-proper-list-p", true)) }) } else { mst_tr0 });
             if (depth == bdepth) {
@@ -2724,7 +2765,7 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
 }
 
 /// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-pub fn xal_skip_shebang(s: Val, n: Val) -> Val {
+pub fn xal_skip_shebang(s: String, n: i64) -> i64 {
     if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
         let nl = bytes_find_byte(s, 2, 10);
         if (nl < 0) {
@@ -2738,14 +2779,13 @@ pub fn xal_skip_shebang(s: Val, n: Val) -> Val {
 }
 
 /// Run the single-pass signature scanner over a source string to produce module/signature metadata.
-// !caps: !try
-pub fn xal_scan_sigs(src: Val) -> Val {
+pub fn xal_scan_sigs(src: String) -> Vec<Val> {
     let n = src.len();
     xal_scan_loop(src, xal_skip_shebang(src, n), n, 0, None, 0, 0, "", 0, HashMap::new(), HashMap::new(), None, HashMap::new(), vec!["", HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), None, 0, 0, HashMap::new(), 0, HashMap::new(), HashMap::new(), HashMap::new()])
 }
 
 /// Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
-pub fn xal_pack_top_ord_loop(xs: Val, acc: Val) -> Val {
+pub fn xal_pack_top_ord_loop(xs: Vec<XalStrIntPair>, acc: XalStrList) -> String {
     if xs.is_none() {
         if acc.is_none() {
             ""
@@ -2761,7 +2801,7 @@ pub fn xal_pack_top_ord_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Pack candidate external symbol references (excluding locally defined functions) for dependency resolution.
-pub fn xal_pack_ext_cands_loop(keys: Val, defuns: Val, ldefuns: Val, mod_raw: Val, top_refs: Val, acc: Val) -> Val {
+pub fn xal_pack_ext_cands_loop(keys: XalStrList, defuns: XalIntMap, ldefuns: XalIntMap, mod_raw: XalStrSet, top_refs: XalStrSet, acc: XalStrList) -> String {
     if keys.is_none() {
         if acc.is_none() {
             ""
@@ -2779,7 +2819,7 @@ pub fn xal_pack_ext_cands_loop(keys: Val, defuns: Val, ldefuns: Val, mod_raw: Va
 }
 
 /// Pack external module import names (excluding inline-defined modules) into binary records.
-pub fn xal_pack_imports_loop(keys: Val, self_mods: Val, acc: Val) -> Val {
+pub fn xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrList) -> String {
     if keys.is_none() {
         if acc.is_none() {
             ""
@@ -2799,8 +2839,7 @@ pub fn xal_pack_imports_loop(keys: Val, self_mods: Val, acc: Val) -> Val {
 /// Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 /// 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
 /// Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
-// !caps: !try
-pub fn xal_scan_summary(src: Val, sz: Val, mt: Val, hash16: Val) -> Val {
+pub fn xal_scan_summary(src: String, sz: i64, mt: i64, hash16: String) -> Vec<Val> {
     {
         // with-arena
         let sig = xal_scan_sigs(src);
@@ -2824,7 +2863,7 @@ pub fn xal_scan_summary(src: Val, sz: Val, mt: Val, hash16: Val) -> Val {
 
 /// Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
 /// Serialize sorted signature cache map entries into the XSG7 binary blob.
-pub fn xal_enc_sig_entries(keys: Val, cmap: Val, acc: Val) -> Val {
+pub fn xal_enc_sig_entries(keys: XalStrList, cmap: XalVecMap, acc: XalStrList) -> String {
     if keys.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -2860,7 +2899,7 @@ pub fn xal_enc_sig_entries(keys: Val, cmap: Val, acc: Val) -> Val {
 
 /// Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file.
 // !caps: (!io !fs)
-pub fn xal_save_sig_cache(key: Val, cache_path: Val, cmap: Val) -> Val {
+pub fn xal_save_sig_cache(key: String, cache_path: String, cmap: XalVecMap) -> bool {
     let keys = xal_sort_str_list(map_keys(cmap));
     let hdr = vec![bytes_u32(xal_list_len(keys)), "XSG7"];
     let blob = xal_enc_sig_entries(keys, cmap, hdr);
@@ -2868,8 +2907,7 @@ pub fn xal_save_sig_cache(key: Val, cache_path: Val, cmap: Val) -> Val {
 }
 
 /// Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking.
-// !unique: cmap: !map, -> !map
-pub fn xal_dec_sig_entries(buf: Val, pos: Val, n: Val, rem: Val, cmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_dec_sig_entries(buf: String, pos: i64, n: i64, rem: i64, cmap: XalUniqVecMap) -> XalUniqVecMap {
     if (rem <= 0) {
         if (pos == n) {
             cmap
@@ -2914,7 +2952,7 @@ pub fn xal_dec_sig_entries(buf: Val, pos: Val, n: Val, rem: Val, cmap: HashMap<V
 
 /// Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss.
 // !caps: (!fs-ro !try)
-pub fn xal_load_sig_cache(key: Val, cache_path: Val) -> Val {
+pub fn xal_load_sig_cache(key: String, cache_path: String) -> XalVecMap {
     let buf = xal_read_authentic(key, cache_path);
     if buf.is_none() {
         HashMap::new()
@@ -2934,7 +2972,7 @@ pub fn xal_load_sig_cache(key: Val, cache_path: Val) -> Val {
 
 /// Format externs alist
 /// Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
-pub fn xal_fmt_extern_items(xs: Val, acc: Val) -> Val {
+pub fn xal_fmt_extern_items(xs: Vec<XalStrAnyPair>, acc: XalStrList) -> XalStrList {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2955,7 +2993,7 @@ pub fn xal_fmt_extern_items(xs: Val, acc: Val) -> Val {
 }
 
 /// Render the externs signature list written to temporary compiler externs files.
-pub fn xal_format_externs(externs: Val) -> Val {
+pub fn xal_format_externs(externs: Vec<XalStrAnyPair>) -> String {
     if externs.is_none() {
         "()\n"
     } else {
@@ -2965,7 +3003,7 @@ pub fn xal_format_externs(externs: Val) -> Val {
 
 /// Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory.
 // !caps: !fs-ro
-pub fn xal_read_manifest_loop(text: Val, pos: Val, n: Val, man_dir: Val, acc: Val) -> Val {
+pub fn xal_read_manifest_loop(text: String, pos: i64, n: i64, man_dir: String, acc: XalStrList) -> Val {
     if (pos >= n) {
         (reverse(acc), None)
     } else {
@@ -3008,7 +3046,7 @@ pub fn xal_dup_def_name(f: Val) -> Val {
 }
 
 /// Scan one parsed file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
-pub fn xal_dup_scan_forms(forms: Val, path: Val, seen: Val, strict: Val) -> Val {
+pub fn xal_dup_scan_forms(forms: Vec<Val>, path: String, seen: HashMap<String, (String, Val)>, strict: bool) -> Val {
     if forms.is_none() {
         seen
     } else {
@@ -3029,8 +3067,8 @@ pub fn xal_dup_scan_forms(forms: Val, path: Val, seen: Val, strict: Val) -> Val 
 }
 
 /// Parse and check a list of manifest source files for cross-file duplicate definitions.
-// !caps: (!fs-ro !try)
-pub fn xal_dup_scan_files(paths: Val, seen: Val, strict: Val) -> Val {
+// !caps: !fs-ro
+pub fn xal_dup_scan_files(paths: XalStrList, seen: HashMap<String, (String, Val)>, strict: bool) -> Val {
     if paths.is_none() {
         None
     } else {
@@ -3044,12 +3082,9 @@ pub fn xal_dup_scan_files(paths: Val, seen: Val, strict: Val) -> Val {
     }
 }
 
-/// Parse Alien source under xa-try for duplicate-definition checking, returning (nil . nil) on parse error.
-// !caps: !try
-pub fn xal_dup_parse(src: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(src)
-}));
+/// Parse Alien source via pure try-parse-lisp for duplicate-definition checking, returning (nil . nil) on parse error.
+pub fn xal_dup_parse(src: String) -> (bool, Vec<Val>) {
+    let r = try_parse_lisp(src);
     if al_eq(al_at(r, 0), sym("ok")) {
         cons(true, al_at(r, 1))
     } else {
@@ -3058,14 +3093,14 @@ pub fn xal_dup_parse(src: Val) -> Val {
 }
 
 /// Check manifest source files for cross-file duplicate public definitions (private helpers are unit-scoped in XAO).
-// !caps: (!fs-ro !try)
-pub fn xal_manifest_dup_err(paths: Val) -> Val {
+// !caps: !fs-ro
+pub fn xal_manifest_dup_err(paths: XalStrList) -> Val {
     xal_dup_scan_files(paths, HashMap::new(), None)
 }
 
 /// Read and resolve all source file paths from an Alien manifest file.
 // !caps: !fs-ro
-pub fn xal_read_manifest(manifest_path: Val) -> Val {
+pub fn xal_read_manifest(manifest_path: String) -> Val {
     if sys_stat(manifest_path).is_none() {
         (None, concat("Manifest file not found: ", manifest_path))
     } else {
@@ -3075,27 +3110,27 @@ pub fn xal_read_manifest(manifest_path: Val) -> Val {
 }
 
 /// Construct the 64-byte ELF64 ET_EXEC header for x86-64 (EM_X86_64) or AArch64 (EM_AARCH64).
-pub fn xal_pack_ehdr_arch(entry_va: Val, is_a64: Val) -> Val {
+pub fn xal_pack_ehdr_arch(entry_va: i64, is_a64: bool) -> String {
     bytes_concat(vec![bytes_byte(127), "ELF", bytes_byte(2), bytes_byte(1), bytes_byte(1), bytes_byte(0), bytes_u64(0), bytes_u32((if al_truthy(is_a64) { 11993090 } else { 4063234 })), bytes_u32(1), bytes_u64(entry_va), bytes_u64(64), bytes_u64(0), bytes_u32(0), bytes_u32(3670080), bytes_u32(2), bytes_u32(0)])
 }
 
 /// Construct the default x86-64 64-byte ELF64 executable header.
-pub fn xal_pack_ehdr(entry_va: Val) -> Val {
+pub fn xal_pack_ehdr(entry_va: i64) -> String {
     xal_pack_ehdr_arch(entry_va, None)
 }
 
 /// Construct a 56-byte PT_LOAD ELF64 program header with explicit alignment (4 KiB x86-64, 64 KiB AArch64).
-pub fn xal_pack_phdr_align(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz: Val, palign: Val) -> Val {
+pub fn xal_pack_phdr_align(flags: i64, off: i64, vaddr: i64, filesz: i64, memsz: i64, palign: i64) -> String {
     bytes_concat(vec![bytes_u32(1), bytes_u32(flags), bytes_u64(off), bytes_u64(vaddr), bytes_u64(vaddr), bytes_u64(filesz), bytes_u64(memsz), bytes_u64(palign)])
 }
 
 /// Construct a 4 KiB-aligned PT_LOAD ELF64 program header.
-pub fn xal_pack_phdr(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz: Val) -> Val {
+pub fn xal_pack_phdr(flags: i64, off: i64, vaddr: i64, filesz: i64, memsz: i64) -> String {
     xal_pack_phdr_align(flags, off, vaddr, filesz, memsz, 4096)
 }
 
 /// Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
-pub fn xal_reg_defs_loop(defs_bin: Val, pos: Val, n: Val, base_va: Val, sec_len: Val, obj_id: Val, kind: Val, sym_va: Val) -> Val {
+pub fn xal_reg_defs_loop(defs_bin: String, pos: i64, n: i64, base_va: i64, sec_len: i64, obj_id: String, kind: String, sym_va: XalIntMap) -> Vec<Val> {
     if (pos >= n) {
         vec![sym_va, None]
     } else {
@@ -3113,13 +3148,13 @@ pub fn xal_reg_defs_loop(defs_bin: Val, pos: Val, n: Val, base_va: Val, sec_len:
 }
 
 /// Register a section's packed global definitions into the global symbol-to-VA map.
-pub fn xal_reg_defs(defs_bin: Val, base_va: Val, sec_len: Val, meta: Val, sym_va: Val) -> Val {
+pub fn xal_reg_defs(defs_bin: String, base_va: i64, sec_len: i64, meta: Vec<Val>, sym_va: XalIntMap) -> Val {
     let r = xal_reg_defs_loop(defs_bin, 0, defs_bin.len(), base_va, sec_len, al_at(meta, 0), al_at(meta, 1), sym_va);
     (al_at(r, 0), al_at(r, 1))
 }
 
 /// Index objects as (idx . obj)
-pub fn xal_idx_list(xs: Val, idx: Val, acc: Val) -> Val {
+pub fn xal_idx_list<A>(xs: Vec<A>, idx: i64, acc: Vec<(i64, A)>) -> Vec<(i64, A)> {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -3128,7 +3163,7 @@ pub fn xal_idx_list(xs: Val, idx: Val, acc: Val) -> Val {
 }
 
 /// Detect and validate homogeneous target architecture across input objects
-pub fn xal_detect_arch_loop(objs: Val, seen_x64: Val, seen_a64: Val) -> Val {
+pub fn xal_detect_arch_loop(objs: XalVecList, seen_x64: bool, seen_a64: bool) -> Val {
     if objs.is_none() {
         if (al_truthy(seen_x64) && al_truthy(seen_a64)) {
             (None, "Cannot link mixed x86-64 and aarch64 objects")
@@ -3137,7 +3172,7 @@ pub fn xal_detect_arch_loop(objs: Val, seen_x64: Val, seen_a64: Val) -> Val {
         }
     } else {
         let obj = head(objs);
-        let a64 = (if (obj.len() > 22) { al_at(obj, 22) } else { None });
+        let a64 = al_vec_get_or(obj, 22, None);
         let nx64 = (if al_truthy(seen_x64) { seen_x64 } else { (!al_truthy(a64)) });
         let na64 = (if al_truthy(seen_a64) { seen_a64 } else { a64 });
         if (al_truthy(nx64) && al_truthy(na64)) {
@@ -3149,12 +3184,12 @@ pub fn xal_detect_arch_loop(objs: Val, seen_x64: Val, seen_a64: Val) -> Val {
 }
 
 /// Verify all input XaoObjects share one target architecture (x86-64 or aarch64), rejecting mixed links.
-pub fn xal_detect_arch(objs: Val) -> Val {
+pub fn xal_detect_arch(objs: XalVecList) -> Val {
     xal_detect_arch_loop(objs, None, None)
 }
 
 /// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
-pub fn xal_p1_text(iobjs: Val, cur_off: Val, sym_va: Val, toffs_map: Val, init_syms_rev: Val, rt_rev: Val, nonrt_rev: Val, is_a64: Val, ven_counts: Val) -> Val {
+pub fn xal_p1_text(iobjs: Vec<XalIdxObjPair>, cur_off: i64, sym_va: XalIntMap, toffs_map: XalIdxIntMap, init_syms_rev: XalStrList, rt_rev: Vec<XalIdxObjPair>, nonrt_rev: Vec<XalIdxObjPair>, is_a64: bool, ven_counts: Val) -> Vec<Val> {
     if iobjs.is_none() {
         let pad = xal_align_pad(cur_off, 16);
         let init_off = al_wrap((cur_off + pad));
@@ -3162,14 +3197,7 @@ pub fn xal_p1_text(iobjs: Val, cur_off: Val, sym_va: Val, toffs_map: Val, init_s
         let n_init = xal_list_len(init_syms);
         let sym_va2 = map_put(sym_va, "xa_init_program", al_wrap((4194304 + init_off)));
         let init_end = (if al_truthy(is_a64) { al_wrap((init_off + al_wrap((28 + al_wrap((n_init * 4)))))) } else { al_wrap((init_off + al_wrap((10 + al_wrap((n_init * 5)))))) });
-        let n_init_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { {
-    let c = ven_counts.get(-1);
-    if al_truthy(c) {
-        c
-    } else {
-        0
-    }
-} } else { 0 });
+        let n_init_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { al_map_get_or(ven_counts, -1, 0) } else { 0 });
         let codeend = al_wrap((init_end + al_wrap((n_init_ven * 16))));
         if (al_truthy(is_a64) && (al_wrap((codeend - init_off)) > 134217724)) {
             vec![None, None, 0, 0, None, None, None, "xa_init_program: AArch64 .text + veneers exceeds 134217724 bytes", 0]
@@ -3185,14 +3213,7 @@ pub fn xal_p1_text(iobjs: Val, cur_off: Val, sym_va: Val, toffs_map: Val, init_s
         let is_rt = al_at(obj, 2);
         let tlen = (al_at(obj, 3)).len();
         let tdefs = al_at(obj, 7);
-        let n_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { {
-    let c = ven_counts.get(idx);
-    if al_truthy(c) {
-        c
-    } else {
-        0
-    }
-} } else { 0 });
+        let n_ven = (if (al_truthy(is_a64) && al_truthy(ven_counts)) { al_map_get_or(ven_counts, idx, 0) } else { 0 });
         let vbytes = al_wrap((n_ven * 16));
         if (al_truthy(is_a64) && (!((tlen & 3) == 0))) {
             vec![None, None, 0, 0, None, None, None, concat("Object ", obj_id, ": malformed AArch64 .text length (not a multiple of 4)"), 0]
@@ -3215,13 +3236,13 @@ pub fn xal_p1_text(iobjs: Val, cur_off: Val, sym_va: Val, toffs_map: Val, init_s
 }
 
 /// Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
-pub fn xal_p1_text_start(iobjs: Val, is_a64: Val, ven_counts: Val) -> Val {
+pub fn xal_p1_text_start(iobjs: Vec<XalIdxObjPair>, is_a64: bool, ven_counts: Val) -> Vec<Val> {
     xal_p1_text(iobjs, 176, HashMap::new(), HashMap::new(), None, None, None, is_a64, ven_counts)
 }
 
 /// AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 /// Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
-pub fn xal_a64_add_veneer(tva: Val, pc: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+pub fn xal_a64_add_veneer(tva: i64, pc: i64, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
     let delta = al_wrap((tva - pc));
     let abs_d = (if (delta < 0) { al_wrap((0 - delta)) } else { delta });
     if ((abs_d >= thresh) && vmap.get(tva).is_none()) {
@@ -3233,7 +3254,7 @@ pub fn xal_a64_add_veneer(tva: Val, pc: Val, thresh: Val, vmap: Val, vlist_rev: 
 }
 
 /// Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
-pub fn xal_a64_scan_obj_rels(tr: Val, pos: Val, rlen: Val, obj_off: Val, sym_v256: Val, sym_va: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+pub fn xal_a64_scan_obj_rels(tr: String, pos: i64, rlen: i64, obj_off: i64, sym_v256: XalStrV256, sym_va: XalIntMap, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
     if (pos >= rlen) {
         (vmap, vlist_rev, next_voff)
     } else {
@@ -3257,7 +3278,7 @@ pub fn xal_a64_scan_obj_rels(tr: Val, pos: Val, rlen: Val, obj_off: Val, sym_v25
 }
 
 /// Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
-pub fn xal_build_sym_v256_map(iobjs: Val, acc: Val) -> Val {
+pub fn xal_build_sym_v256_map(iobjs: Vec<XalIdxObjPair>, acc: HashMap<i64, XalStrV256>) -> HashMap<i64, XalStrV256> {
     if iobjs.is_none() {
         acc
     } else {
@@ -3273,7 +3294,7 @@ pub fn xal_build_sym_v256_map(iobjs: Val, acc: Val) -> Val {
 }
 
 /// Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-pub fn xal_a64_scan_objs(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sym_va: Val, thresh: Val, obj_vmaps: Val, obj_vlists: Val, ven_counts: Val) -> Val {
+pub fn xal_a64_scan_objs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_v256_map: HashMap<i64, XalStrV256>, sym_va: XalIntMap, thresh: i64, obj_vmaps: HashMap<i64, XalIdxIntMap>, obj_vlists: HashMap<i64, XalIntList>, ven_counts: XalIdxIntMap) -> Val {
     if iobjs.is_none() {
         (obj_vmaps, obj_vlists, ven_counts)
     } else {
@@ -3300,7 +3321,7 @@ pub fn xal_a64_scan_objs(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sym_va: 
 }
 
 /// Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
-pub fn xal_a64_scan_inits(init_syms: Val, cur_off: Val, sym_va: Val, thresh: Val, vmap: Val, vlist_rev: Val, next_voff: Val) -> Val {
+pub fn xal_a64_scan_inits(init_syms: XalStrList, cur_off: i64, sym_va: XalIntMap, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
     if init_syms.is_none() {
         (vmap, vlist_rev, next_voff)
     } else {
@@ -3316,7 +3337,7 @@ pub fn xal_a64_scan_inits(init_syms: Val, cur_off: Val, sym_va: Val, thresh: Val
 }
 
 /// Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-pub fn xal_collect_a64_veneers(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sym_va: Val, init_off: Val, init_syms: Val, init_end: Val, thresh: Val) -> Val {
+pub fn xal_collect_a64_veneers(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_v256_map: HashMap<i64, XalStrV256>, sym_va: XalIntMap, init_off: i64, init_syms: XalStrList, init_end: i64, thresh: i64) -> Vec<Val> {
     let (obj_vmaps, obj_vlists, vc1) = xal_a64_scan_objs(iobjs, toffs_map, sym_v256_map, sym_va, thresh, HashMap::new(), HashMap::new(), HashMap::new());
     let (init_vmap, init_vl_rev, codeend) = xal_a64_scan_inits(init_syms, al_wrap((init_off + 16)), sym_va, thresh, HashMap::new(), None, init_end);
     let init_vl = reverse(init_vl_rev);
@@ -3325,7 +3346,7 @@ pub fn xal_collect_a64_veneers(iobjs: Val, toffs_map: Val, sym_v256_map: Val, sy
 }
 
 /// Check whether two fixnum-keyed maps hold equal values for every listed key.
-pub fn xal_map_fx_keys_eq(ks: Val, m1: Val, m2: Val) -> Val {
+pub fn xal_map_fx_keys_eq(ks: XalIntList, m1: XalIdxIntMap, m2: XalIdxIntMap) -> bool {
     if ks.is_none() {
         true
     } else {
@@ -3339,12 +3360,12 @@ pub fn xal_map_fx_keys_eq(ks: Val, m1: Val, m2: Val) -> Val {
 }
 
 /// Test structural equality of two per-object veneer-count maps for fixed-point convergence.
-pub fn xal_map_fx_eq(m1: Val, m2: Val) -> Val {
+pub fn xal_map_fx_eq(m1: XalIdxIntMap, m2: XalIdxIntMap) -> bool {
     (if (m1.len() == m2.len()) { xal_map_fx_keys_eq(map_keys(m1), m1, m2) } else { None })
 }
 
 /// Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-pub fn xal_p1_layout_a64_loop(iobjs: Val, sym_v256_map: Val, thresh: Val, ven_counts: Val, iter: Val) -> Val {
+pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, sym_v256_map: HashMap<i64, XalStrV256>, thresh: i64, ven_counts: XalIdxIntMap, iter: i64) -> Vec<Val> {
     if (iter >= 64) {
         vec![None, None, 0, 0, None, None, None, None, None, None, None, 0, "AArch64 veneer layout failed to converge"]
     } else {
@@ -3373,7 +3394,7 @@ pub fn xal_p1_layout_a64_loop(iobjs: Val, sym_v256_map: Val, thresh: Val, ven_co
 }
 
 /// Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
-pub fn xal_p1_layout_text(iobjs: Val, is_a64: Val, veneer_thresh: Val) -> Val {
+pub fn xal_p1_layout_text(iobjs: Vec<XalIdxObjPair>, is_a64: bool, veneer_thresh: i64) -> Vec<Val> {
     if al_truthy(is_a64) {
         let sym_v256_map = xal_build_sym_v256_map(iobjs, HashMap::new());
         xal_p1_layout_a64_loop(iobjs, sym_v256_map, veneer_thresh, HashMap::new(), 0)
@@ -3384,7 +3405,7 @@ pub fn xal_p1_layout_text(iobjs: Val, is_a64: Val, veneer_thresh: Val) -> Val {
 }
 
 /// Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
-pub fn xal_p1_cdata_loop(iobjs: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, cva_map: Val) -> Val {
+pub fn xal_p1_cdata_loop(iobjs: Vec<XalIdxObjPair>, cur_dlen: i64, datavaddr: i64, sym_va: XalIntMap, cva_map: XalIdxIntMap) -> Vec<Val> {
     if iobjs.is_none() {
         vec![cur_dlen, sym_va, cva_map, None]
     } else {
@@ -3412,13 +3433,13 @@ pub fn xal_p1_cdata_loop(iobjs: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val,
 }
 
 /// Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
-pub fn xal_p1_cdata(iobjs: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, cva_map: Val) -> Val {
+pub fn xal_p1_cdata(iobjs: Vec<XalIdxObjPair>, cur_dlen: i64, datavaddr: i64, sym_va: XalIntMap, cva_map: XalIdxIntMap) -> Val {
     let r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva_map);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
-pub fn xal_p1_gmdata_loop(iobjs: Val, byte_slot: Val, def_slot: Val, kind: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val, va_map: Val) -> Val {
+pub fn xal_p1_gmdata_loop(iobjs: Vec<XalIdxObjPair>, byte_slot: i64, def_slot: i64, kind: String, cur_dlen: i64, datavaddr: i64, sym_va: XalIntMap, va_map: XalIdxIntMap) -> Vec<Val> {
     if iobjs.is_none() {
         vec![cur_dlen, sym_va, va_map, None]
     } else {
@@ -3444,14 +3465,14 @@ pub fn xal_p1_gmdata_loop(iobjs: Val, byte_slot: Val, def_slot: Val, kind: Val, 
 }
 
 /// Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
-pub fn xal_p1_gmdata_start(iobjs: Val, spec: Val, cur_dlen: Val, datavaddr: Val, sym_va: Val) -> Val {
+pub fn xal_p1_gmdata_start(iobjs: Vec<XalIdxObjPair>, spec: Vec<Val>, cur_dlen: i64, datavaddr: i64, sym_va: XalIntMap) -> Val {
     let r = xal_p1_gmdata_loop(iobjs, al_at(spec, 0), al_at(spec, 1), al_at(spec, 2), cur_dlen, datavaddr, sym_va, HashMap::new());
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
 /// Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
-pub fn xal_read_exp_va_or_sym(bin: Val, pos: Val, cdata_va: Val, cdata_len: Val) -> Val {
+pub fn xal_read_exp_va_or_sym(bin: String, pos: i64, cdata_va: i64, cdata_len: i64) -> Val {
     let off = xal_read_u32_at(bin, pos);
     if (off == 4294967295) {
         xal_read_str_at(bin, al_wrap((pos + 4)))
@@ -3463,7 +3484,7 @@ pub fn xal_read_exp_va_or_sym(bin: Val, pos: Val, cdata_va: Val, cdata_len: Val)
 }
 
 /// Scan one object's packed EXPORT table, emitting fast-path 24-byte entries unless duplicates or external refs appear.
-pub fn xal_collect_exps_obj(bin: Val, pos: Val, n: Val, cinfo: Val, seen: Val, dups: Val, has_ext: Val, n_exps: Val, chunks: Val) -> Val {
+pub fn xal_collect_exps_obj(bin: String, pos: i64, n: i64, cinfo: XalIntPair, seen: XalStrSet, dups: XalVecMap, has_ext: bool, n_exps: i64, chunks: XalStrList) -> Vec<Val> {
     if (pos >= n) {
         vec![seen, dups, has_ext, n_exps, chunks]
     } else {
@@ -3486,7 +3507,7 @@ pub fn xal_collect_exps_obj(bin: Val, pos: Val, n: Val, cinfo: Val, seen: Val, d
 }
 
 /// Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-pub fn xal_collect_exps_all(iobjs: Val, cva_map: Val, seen: Val, dups: Val, has_ext: Val, n_exps: Val, chunks: Val) -> Val {
+pub fn xal_collect_exps_all(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap, seen: XalStrSet, dups: XalVecMap, has_ext: bool, n_exps: i64, chunks: XalStrList) -> Vec<Val> {
     if iobjs.is_none() {
         let fast_bytes = (if (al_truthy(has_ext) || (dups.len() > 0)) { None } else { bytes_concat(reverse(cons(xal_zeros(24), chunks))) });
         vec![n_exps, dups, has_ext, fast_bytes]
@@ -3506,14 +3527,14 @@ pub fn xal_collect_exps_all(iobjs: Val, cva_map: Val, seen: Val, dups: Val, has_
 }
 
 /// Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-pub fn xal_collect_exps_fast(iobjs: Val, cva_map: Val) -> Val {
+pub fn xal_collect_exps_fast(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap) -> Val {
     let r = xal_collect_exps_all(iobjs, cva_map, HashMap::new(), HashMap::new(), None, 0, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
 /// Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
-pub fn xal_resolve_obj_syms_loop(bin: Val, pos: Val, n: Val, sym_va: Val, miss_map: Val, miss_rev: Val, vas_rev: Val, had_miss: Val) -> Val {
+pub fn xal_resolve_obj_syms_loop(bin: String, pos: i64, n: i64, sym_va: XalIntMap, miss_map: XalStrSet, miss_rev: XalStrList, vas_rev: XalStrList, had_miss: bool) -> Vec<Val> {
     if (pos >= n) {
         vec![(if vas_rev.is_none() { "" } else { bytes_concat(reverse(vas_rev)) }), miss_map, miss_rev, had_miss]
     } else {
@@ -3530,13 +3551,13 @@ pub fn xal_resolve_obj_syms_loop(bin: Val, pos: Val, n: Val, sym_va: Val, miss_m
 }
 
 /// Resolve an object's rel-syms binary against global sym-va and accumulate unresolved symbol names.
-pub fn xal_resolve_obj(rbin: Val, sym_va: Val, miss_map: Val, miss_rev: Val) -> Val {
+pub fn xal_resolve_obj(rbin: String, sym_va: XalIntMap, miss_map: XalStrSet, miss_rev: XalStrList) -> Val {
     let r = xal_resolve_obj_syms_loop(rbin, 0, rbin.len(), sym_va, miss_map, miss_rev, None, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
-pub fn xal_resolve_all_objs_loop(iobjs: Val, sym_va: Val, miss_map: Val, miss_rev: Val, vas_map: Val, miss_iobjs: Val) -> Val {
+pub fn xal_resolve_all_objs_loop(iobjs: Vec<XalIdxObjPair>, sym_va: XalIntMap, miss_map: XalStrSet, miss_rev: XalStrList, vas_map: XalIdxStrMap, miss_iobjs: Vec<XalIdxObjPair>) -> Vec<Val> {
     if iobjs.is_none() {
         vec![vas_map, miss_map, miss_rev, reverse(miss_iobjs)]
     } else {
@@ -3553,13 +3574,13 @@ pub fn xal_resolve_all_objs_loop(iobjs: Val, sym_va: Val, miss_map: Val, miss_re
 }
 
 /// Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
-pub fn xal_resolve_all_objs(iobjs: Val, sym_va: Val) -> Val {
+pub fn xal_resolve_all_objs(iobjs: Vec<XalIdxObjPair>, sym_va: XalIntMap) -> Val {
     let r = xal_resolve_all_objs_loop(iobjs, sym_va, HashMap::new(), None, HashMap::new(), None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration.
-pub fn xal_has_xclo_sym(syms: Val) -> Val {
+pub fn xal_has_xclo_sym(syms: XalStrList) -> bool {
     if syms.is_none() {
         None
     } else {
@@ -3573,7 +3594,7 @@ pub fn xal_has_xclo_sym(syms: Val) -> Val {
 }
 
 /// Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
-pub fn xal_scan_xclo_defs_loop(xbin: Val, pos: Val, n: Val, cva: Val, cdata_len: Val, need_map: Val, sym_va: Val) -> Val {
+pub fn xal_scan_xclo_defs_loop(xbin: String, pos: i64, n: i64, cva: i64, cdata_len: i64, need_map: XalStrSet, sym_va: XalIntMap) -> XalIntMap {
     if (pos >= n) {
         sym_va
     } else {
@@ -3593,7 +3614,7 @@ pub fn xal_scan_xclo_defs_loop(xbin: Val, pos: Val, n: Val, cva: Val, cdata_len:
 }
 
 /// Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
-pub fn xal_resolve_lazy_xclo(iobjs: Val, cva_map: Val, need_map: Val, sym_va: Val) -> Val {
+pub fn xal_resolve_lazy_xclo(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap, need_map: XalStrSet, sym_va: XalIntMap) -> XalIntMap {
     if iobjs.is_none() {
         sym_va
     } else {
@@ -3611,7 +3632,7 @@ pub fn xal_resolve_lazy_xclo(iobjs: Val, cva_map: Val, need_map: Val, sym_va: Va
 }
 
 /// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
-pub fn xal_reresolve_missed_objs(miss_iobjs: Val, sym_va: Val, vas_map: Val, mm: Val, mr: Val) -> Val {
+pub fn xal_reresolve_missed_objs(miss_iobjs: Vec<XalIdxObjPair>, sym_va: XalIntMap, vas_map: XalIdxStrMap, mm: XalStrSet, mr: XalStrList) -> Val {
     if miss_iobjs.is_none() {
         (vas_map, mm, mr)
     } else {
@@ -3624,7 +3645,7 @@ pub fn xal_reresolve_missed_objs(miss_iobjs: Val, sym_va: Val, vas_map: Val, mm:
 }
 
 /// Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
-pub fn xal_check_sym_list(syms: Val, sym_va: Val, miss_map: Val, miss_rev: Val) -> Val {
+pub fn xal_check_sym_list(syms: XalStrList, sym_va: XalIntMap, miss_map: XalStrSet, miss_rev: XalStrList) -> Val {
     if syms.is_none() {
         (miss_map, miss_rev)
     } else {
@@ -3638,7 +3659,7 @@ pub fn xal_check_sym_list(syms: Val, sym_va: Val, miss_map: Val, miss_rev: Val) 
 }
 
 /// Collect any external string symbols referenced by exports (only called when has-ext=t)
-pub fn xal_collect_ext_exp_obj(bin: Val, pos: Val, n: Val, cinfo: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+pub fn xal_collect_ext_exp_obj(bin: String, pos: i64, n: i64, cinfo: XalIntPair, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList) -> Vec<Val> {
     if (pos >= n) {
         vec![mm, mr]
     } else {
@@ -3657,7 +3678,7 @@ pub fn xal_collect_ext_exp_obj(bin: Val, pos: Val, n: Val, cinfo: Val, sym_va: V
 }
 
 /// Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
-pub fn xal_collect_ext_exp_all(iobjs: Val, cva_map: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+pub fn xal_collect_ext_exp_all(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList) -> Val {
     if iobjs.is_none() {
         (mm, mr)
     } else {
@@ -3677,7 +3698,7 @@ pub fn xal_collect_ext_exp_all(iobjs: Val, cva_map: Val, sym_va: Val, mm: Val, m
 
 /// Slow-path export table builder (only used when duplicate exports OR external export syms exist!)
 /// Preserves EXACT first-seen insertion order with last-defun-wins via tiny dups & dup-done maps!
-pub fn xal_build_exps_slow_obj(bin: Val, pos: Val, n: Val, cinfo: Val, dups: Val, dup_done: Val, sym_va: Val, mm: Val, mr: Val, chunks: Val) -> Val {
+pub fn xal_build_exps_slow_obj(bin: String, pos: i64, n: i64, cinfo: XalIntPair, dups: XalVecMap, dup_done: XalStrSet, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> Vec<Val> {
     if (pos >= n) {
         vec![dup_done, mm, mr, chunks]
     } else {
@@ -3712,7 +3733,7 @@ pub fn xal_build_exps_slow_obj(bin: Val, pos: Val, n: Val, cinfo: Val, dups: Val
 }
 
 /// Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-pub fn xal_build_exps_slow_all(iobjs: Val, cva_map: Val, dups: Val, dup_done: Val, sym_va: Val, mm: Val, mr: Val, chunks: Val) -> Val {
+pub fn xal_build_exps_slow_all(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap, dups: XalVecMap, dup_done: XalStrSet, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList, chunks: XalStrList) -> Vec<Val> {
     if iobjs.is_none() {
         vec![(if al_truthy(mr) { "" } else { bytes_concat(reverse(cons(xal_zeros(24), chunks))) }), mm, mr]
     } else {
@@ -3731,13 +3752,13 @@ pub fn xal_build_exps_slow_all(iobjs: Val, cva_map: Val, dups: Val, dup_done: Va
 }
 
 /// Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
-pub fn xal_build_exps_slow(iobjs: Val, cfg: Val, sym_va: Val, mm: Val, mr: Val) -> Val {
+pub fn xal_build_exps_slow(iobjs: Vec<XalIdxObjPair>, cfg: Vec<Val>, sym_va: XalIntMap, mm: XalStrSet, mr: XalStrList) -> Val {
     let r = xal_build_exps_slow_all(iobjs, al_at(cfg, 0), al_at(cfg, 1), HashMap::new(), sym_va, mm, mr, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2))
 }
 
 /// Take at most the first k elements from a list (used to bound missing-symbol diagnostics).
-pub fn xal_take_n(xs: Val, k: Val, acc: Val) -> Val {
+pub fn xal_take_n<A>(xs: Vec<A>, k: i64, acc: Vec<A>) -> Vec<A> {
     if (xs.is_none() || (k <= 0)) {
         reverse(acc)
     } else {
@@ -3746,7 +3767,7 @@ pub fn xal_take_n(xs: Val, k: Val, acc: Val) -> Val {
 }
 
 /// Format up to 20 unresolved symbol names (plus remaining count) into a link error message.
-pub fn xal_format_missing(miss_list: Val) -> Val {
+pub fn xal_format_missing(miss_list: XalStrList) -> String {
     let tot = xal_list_len(miss_list);
     let prev = string_join(xal_take_n(miss_list, 20, None), ", ");
     let more = (if (tot > 20) { concat(" (+", (al_wrap((tot - 20))).to_string(), " more)") } else { "" });
@@ -3755,7 +3776,7 @@ pub fn xal_format_missing(miss_list: Val) -> Val {
 
 /// Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
 /// Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
-pub fn xal_resolve_target(tc: Val, base_vas: Val, vas_v256: Val) -> Val {
+pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_v256: XalIntV256) -> Val {
     if (tc >= 2147483648) {
         let bva = al_at(base_vas, ((tc >> 29) & 3));
         if (bva == 0) {
@@ -3769,7 +3790,7 @@ pub fn xal_resolve_target(tc: Val, base_vas: Val, vas_v256: Val) -> Val {
 }
 
 /// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-pub fn xal_patch_text_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Val, pos: Val, rend: Val, base_vas: Val, vas_v256: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
@@ -3799,7 +3820,7 @@ pub fn xal_patch_text_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Val, p
 }
 
 /// Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-pub fn xal_patch_text_a64_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Val, pos: Val, rend: Val, base_vas: Val, vas_v256: Val, a64_cfg: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
@@ -3874,7 +3895,7 @@ pub fn xal_patch_text_a64_loop(tbytes: Val, tlim: Val, text_va: Val, rel_bin: Va
 }
 
 /// Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
-pub fn xal_patch_cdata_loop(cbytes: Val, clen: Val, rel_bin: Val, pos: Val, rlen: Val, base_vas: Val, vas_v256: Val, prev: Val, chunks: Val, obj_id: Val) -> Val {
+pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64, rlen: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rlen) {
         let c2 = (if (prev < clen) { cons((&cbytes[prev..clen] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
@@ -3903,7 +3924,7 @@ pub fn xal_patch_cdata_loop(cbytes: Val, clen: Val, rel_bin: Val, pos: Val, rlen
 /// kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
 /// kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
 /// Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
-pub fn xal_exec_patch_job(job: Val) -> Val {
+pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
     {
         // with-arena
         let kind = al_at(job, 0);
@@ -3911,7 +3932,7 @@ pub fn xal_exec_patch_job(job: Val) -> Val {
         let bvas = al_at(job, 6);
         let vas_v256 = xal_u64bin_to_v256(al_at(job, 7));
         let oid = al_at(job, 8);
-        let a64_cfg = (if (job.len() > 10) { al_at(job, 10) } else { None });
+        let a64_cfg = al_vec_get_or(job, 10, None);
         if (kind == 0) {
             let tb = al_at(job, 2);
             let tr = al_at(job, 3);
@@ -3953,7 +3974,7 @@ pub fn xal_exec_patch_job(job: Val) -> Val {
 
 /// Actor worker loop receiving relocation patch jobs and returning tagged patched byte chunks until nil shutdown.
 // !caps: !actors
-pub fn xal_patch_worker_loop(parent: Val) -> Val {
+pub fn xal_patch_worker_loop(parent: Pid) -> Val {
     let cont = {
     let __xar_msg = recv(); // recv-match
     match __xar_msg {
@@ -3975,7 +3996,7 @@ pub fn xal_patch_worker_loop(parent: Val) -> Val {
 
 /// Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
 // !caps: !actors
-pub fn xal_patch_pool_loop(rem_jobs: Val, pending: Val, pmap: Val, first_err: Val) -> Val {
+pub fn xal_patch_pool_loop(rem_jobs: XalVecList, pending: i64, pmap: HashMap<i64, Val>, first_err: Val) -> Val {
     if (pending <= 0) {
         (pmap, first_err)
     } else {
@@ -3997,7 +4018,7 @@ pub fn xal_patch_pool_loop(rem_jobs: Val, pending: Val, pmap: Val, first_err: Va
 }
 
 /// Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
-pub fn xal_patch_seq_loop(jobs: Val, pmap: Val) -> Val {
+pub fn xal_patch_seq_loop(jobs: XalVecList, pmap: HashMap<i64, Val>) -> Val {
     if jobs.is_none() {
         (pmap, None)
     } else {
@@ -4012,7 +4033,7 @@ pub fn xal_patch_seq_loop(jobs: Val, pmap: Val) -> Val {
 
 /// Spawn n actor workers for parallel relocation patching.
 // !caps: !actors
-pub fn xal_spawn_patch_workers(parent: Val, n: Val, acc: Val) -> Val {
+pub fn xal_spawn_patch_workers(parent: Pid, n: i64, acc: Vec<Pid>) -> Vec<Pid> {
     if (n <= 0) {
         acc
     } else {
@@ -4022,7 +4043,7 @@ pub fn xal_spawn_patch_workers(parent: Val, n: Val, acc: Val) -> Val {
 
 /// Execute relocation patch jobs either sequentially or across a work-stealing LPT actor pool.
 // !caps: !actors
-pub fn xal_run_patch_jobs(jobs: Val, workers: Val) -> Val {
+pub fn xal_run_patch_jobs(jobs: XalVecList, workers: i64) -> Val {
     if jobs.is_none() {
         (HashMap::new(), None)
     } else if ((workers <= 1) || tail(jobs).is_none()) {
@@ -4037,7 +4058,7 @@ pub fn xal_run_patch_jobs(jobs: Val, workers: Val) -> Val {
 }
 
 /// Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
-pub fn xal_build_patch_jobs(iobjs: Val, toffs_map: Val, gva_map: Val, mva_map: Val, cva_map: Val, vas_map: Val, workers: Val, a64_cfg: Val, acc: Val) -> Val {
+pub fn xal_build_patch_jobs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, gva_map: XalIdxIntMap, mva_map: XalIdxIntMap, cva_map: XalIdxIntMap, vas_map: XalIdxStrMap, workers: i64, a64_cfg: Val, acc: XalVecList) -> XalVecList {
     if iobjs.is_none() {
         reverse(acc)
     } else {
@@ -4092,7 +4113,7 @@ pub fn xal_build_patch_jobs(iobjs: Val, toffs_map: Val, gva_map: Val, mva_map: V
 
 /// Final chunk assembly helpers (only ~250 whole-section chunks!)
 /// Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
-pub fn xal_emit_texts_patched(iobjs: Val, toffs_map: Val, cur_off: Val, pmap: Val, is_a64: Val, obj_vlists: Val, chunks: Val) -> Val {
+pub fn xal_emit_texts_patched(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, cur_off: i64, pmap: HashMap<i64, Val>, is_a64: bool, obj_vlists: Val, chunks: XalStrList) -> Val {
     if iobjs.is_none() {
         (cur_off, chunks)
     } else {
@@ -4131,7 +4152,7 @@ pub fn xal_emit_texts_patched(iobjs: Val, toffs_map: Val, cur_off: Val, pmap: Va
 }
 
 /// Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program.
-pub fn xal_emit_init_calls(init_syms: Val, cur_off: Val, sym_va: Val, chunks: Val) -> Val {
+pub fn xal_emit_init_calls(init_syms: XalStrList, cur_off: i64, sym_va: XalIntMap, chunks: XalStrList) -> Val {
     if init_syms.is_none() {
         (al_wrap((cur_off + 2)), cons(xal_bytes_of(vec![201, 195]), chunks), None)
     } else {
@@ -4147,7 +4168,7 @@ pub fn xal_emit_init_calls(init_syms: Val, cur_off: Val, sym_va: Val, chunks: Va
 }
 
 /// Emit AArch64 BL calls (via veneers when out of range) for each unit init routine plus epilogue in xa_init_program.
-pub fn xal_emit_init_calls_a64(init_syms: Val, cur_off: Val, sym_va: Val, veneer_map: Val, veneer_thresh: Val, chunks: Val) -> Val {
+pub fn xal_emit_init_calls_a64(init_syms: XalStrList, cur_off: i64, sym_va: XalIntMap, veneer_map: Val, veneer_thresh: i64, chunks: XalStrList) -> Val {
     if init_syms.is_none() {
         let c1 = cons(bytes_u32(3596551104), cons(bytes_u32(2831252477), cons(bytes_u32(2432697279), chunks)));
         (al_wrap((cur_off + 12)), c1, None)
@@ -4174,7 +4195,7 @@ pub fn xal_emit_init_calls_a64(init_syms: Val, cur_off: Val, sym_va: Val, veneer
 }
 
 /// Emit 16-byte AArch64 x16 absolute-branch veneer trampolines (movz/movk/movk/br x16) for each target VA.
-pub fn xal_emit_a64_veneers(tvas: Val, cur_off: Val, chunks: Val) -> Val {
+pub fn xal_emit_a64_veneers(tvas: XalIntList, cur_off: i64, chunks: XalStrList) -> Val {
     if tvas.is_none() {
         (cur_off, chunks)
     } else {
@@ -4189,7 +4210,7 @@ pub fn xal_emit_a64_veneers(tvas: Val, cur_off: Val, chunks: Val) -> Val {
 }
 
 /// Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
-pub fn xal_emit_cdatas_patched(iobjs: Val, cur_dlen: Val, pmap: Val, chunks: Val) -> Val {
+pub fn xal_emit_cdatas_patched(iobjs: Vec<XalIdxObjPair>, cur_dlen: i64, pmap: HashMap<i64, Val>, chunks: XalStrList) -> Val {
     if iobjs.is_none() {
         (cur_dlen, chunks)
     } else {
@@ -4216,7 +4237,7 @@ pub fn xal_emit_cdatas_patched(iobjs: Val, cur_dlen: Val, pmap: Val, chunks: Val
 }
 
 /// Assemble 8-byte-aligned .gdata or .mdata sections into the ELF data segment chunk list.
-pub fn xal_emit_gmdatas(iobjs: Val, byte_slot: Val, def_slot: Val, cur_dlen: Val, chunks: Val) -> Val {
+pub fn xal_emit_gmdatas(iobjs: Vec<XalIdxObjPair>, byte_slot: i64, def_slot: i64, cur_dlen: i64, chunks: XalStrList) -> Val {
     if iobjs.is_none() {
         (cur_dlen, chunks)
     } else {
@@ -4236,7 +4257,7 @@ pub fn xal_emit_gmdatas(iobjs: Val, byte_slot: Val, def_slot: Val, cur_dlen: Val
 }
 
 /// Sum total packed 8-byte relocation entries across all objects for link statistics.
-pub fn xal_count_rels_loop(objs: Val, slot: Val, acc: Val) -> Val {
+pub fn xal_count_rels_loop(objs: XalVecList, slot: i64, acc: i64) -> i64 {
     if objs.is_none() {
         acc
     } else {
@@ -4245,8 +4266,7 @@ pub fn xal_count_rels_loop(objs: Val, slot: Val, acc: Val) -> Val {
 }
 
 /// Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map.
-// !unique: mp: !map, -> !map
-pub fn xal_collect_all_uexp_bin(bin: Val, pos: Val, n: Val, oi: Val, mp: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_collect_all_uexp_bin(bin: String, pos: i64, n: i64, oi: i64, mp: XalUniqOwnerMaskMap) -> XalUniqOwnerMaskMap {
     if (pos >= n) {
         mp
     } else {
@@ -4257,8 +4277,7 @@ pub fn xal_collect_all_uexp_bin(bin: Val, pos: Val, n: Val, oi: Val, mp: HashMap
 }
 
 /// Collect all exported !unique parameter bitmasks across all linked objects.
-// !unique: mp: !map, -> !map
-pub fn xal_collect_all_uexp(iobjs: Val, mp: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_collect_all_uexp(iobjs: Vec<XalIdxObjPair>, mp: XalUniqOwnerMaskMap) -> XalUniqOwnerMaskMap {
     if iobjs.is_none() {
         mp
     } else {
@@ -4271,7 +4290,7 @@ pub fn xal_collect_all_uexp(iobjs: Val, mp: HashMap<Val, Val>) -> HashMap<Val, V
 }
 
 /// Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
-pub fn xal_opt_strip_u(s: Val) -> Val {
+pub fn xal_opt_strip_u(s: String) -> Val {
     let n = s.len();
     if ((n >= 3) && al_truthy(string_eq_at(s, al_wrap((n - 2)), "$u"))) {
         (&s[0..al_wrap((n - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -4281,7 +4300,7 @@ pub fn xal_opt_strip_u(s: Val) -> Val {
 }
 
 /// Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
-pub fn xal_parse_rel_sym(sym_2: Val) -> Val {
+pub fn xal_parse_rel_sym(sym_2: String) -> Val {
     let n = sym_2.len();
     if ((n >= 5) && al_truthy(string_eq_at(sym_2, 0, "xfn:"))) {
         let raw = string_downcase((&sym_2[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
@@ -4299,7 +4318,7 @@ pub fn xal_parse_rel_sym(sym_2: Val) -> Val {
 }
 
 /// Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-pub fn xal_check_one_uniq(kind: Val, fn_: Val, oi: Val, obj_uchk: Val, all_uexp: Val) -> Val {
+pub fn xal_check_one_uniq(kind: Symbol, fn_: String, oi: i64, obj_uchk: XalIntMap, all_uexp: XalOwnerMaskMap) -> Val {
     let exp = all_uexp.get(fn_);
     if exp.is_none() {
         None
@@ -4319,7 +4338,7 @@ pub fn xal_check_one_uniq(kind: Val, fn_: Val, oi: Val, obj_uchk: Val, all_uexp:
 }
 
 /// Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-pub fn xal_check_obj_uniq_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_uchk: Val, all_uexp: Val) -> Val {
+pub fn xal_check_obj_uniq_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_uchk: XalIntMap, all_uexp: XalOwnerMaskMap) -> Val {
     if (pos >= n) {
         None
     } else {
@@ -4347,7 +4366,7 @@ pub fn xal_check_obj_uniq_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_uchk: V
 }
 
 /// Verify !unique contract consistency for every object's external relocations.
-pub fn xal_verify_uniq_links_loop(iobjs: Val, all_uexp: Val) -> Val {
+pub fn xal_verify_uniq_links_loop(iobjs: Vec<XalIdxObjPair>, all_uexp: XalOwnerMaskMap) -> Val {
     if iobjs.is_none() {
         None
     } else {
@@ -4371,7 +4390,7 @@ pub fn xal_verify_uniq_links_loop(iobjs: Val, all_uexp: Val) -> Val {
 }
 
 /// Run cross-unit !unique contract and non-escaping closure verification across all linked XaoObjects.
-pub fn xal_verify_uniq_links(iobjs: Val) -> Val {
+pub fn xal_verify_uniq_links(iobjs: Vec<XalIdxObjPair>) -> Val {
     {
         // with-arena
         let all_uexp = xal_collect_all_uexp(iobjs, HashMap::new());
@@ -4384,8 +4403,7 @@ pub fn xal_verify_uniq_links(iobjs: Val) -> Val {
 }
 
 /// Aggregate all CAP_EXPORT masks plus global EFF_ESCAPE and PURE_IND_CALL flags across all linked objects.
-// !unique: all_cexp: !map
-pub fn xal_collect_cap_info(iobjs: Val, all_cexp: HashMap<Val, Val>, any_ee: Val, any_pic: Val) -> Val {
+pub fn xal_collect_cap_info(iobjs: Vec<XalIdxObjPair>, all_cexp: XalUniqOwnerMaskMap, any_ee: bool, any_pic: bool) -> Vec<Val> {
     if iobjs.is_none() {
         vec![all_cexp, any_ee, any_pic]
     } else {
@@ -4394,7 +4412,7 @@ pub fn xal_collect_cap_info(iobjs: Val, all_cexp: HashMap<Val, Val>, any_ee: Val
         let obj = tail(pair);
         let ce = al_at(obj, 18);
         let clen = ce.len();
-        let nce: HashMap<Val, Val> = (if (clen == 0) { all_cexp } else { xal_collect_all_uexp_bin(ce, 0, clen, oi, all_cexp) }); // !unique
+        let nce: XalUniqOwnerMaskMap = (if (clen == 0) { all_cexp } else { xal_collect_all_uexp_bin(ce, 0, clen, oi, all_cexp) });
         let nee = (if al_truthy(any_ee) { any_ee } else { al_at(obj, 20) });
         let npic = (if al_truthy(any_pic) { any_pic } else { al_at(obj, 21) });
         xal_collect_cap_info(tail(iobjs), nce, nee, npic)
@@ -4402,7 +4420,7 @@ pub fn xal_collect_cap_info(iobjs: Val, all_cexp: HashMap<Val, Val>, any_ee: Val
 }
 
 /// Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
-pub fn xal_check_one_cap(kind: Val, fn_: Val, oi: Val, obj_ee: Val, obj_cchk: Val, all_cexp: Val) -> Val {
+pub fn xal_check_one_cap(kind: Symbol, fn_: String, oi: i64, obj_ee: bool, obj_cchk: XalIntMap, all_cexp: XalOwnerMaskMap) -> Val {
     let exp = all_cexp.get(fn_);
     if exp.is_none() {
         None
@@ -4443,7 +4461,7 @@ pub fn xal_check_one_cap(kind: Val, fn_: Val, oi: Val, obj_ee: Val, obj_cchk: Va
 }
 
 /// Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-pub fn xal_check_obj_cap_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_ee: Val, obj_cchk: Val, all_cexp: Val) -> Val {
+pub fn xal_check_obj_cap_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_ee: bool, obj_cchk: XalIntMap, all_cexp: XalOwnerMaskMap) -> Val {
     if (pos >= n) {
         None
     } else {
@@ -4471,7 +4489,7 @@ pub fn xal_check_obj_cap_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_ee: Val,
 }
 
 /// Verify capability contract consistency for every object's external relocations.
-pub fn xal_verify_cap_links_loop(iobjs: Val, all_cexp: Val) -> Val {
+pub fn xal_verify_cap_links_loop(iobjs: Vec<XalIdxObjPair>, all_cexp: XalOwnerMaskMap) -> Val {
     if iobjs.is_none() {
         None
     } else {
@@ -4496,7 +4514,7 @@ pub fn xal_verify_cap_links_loop(iobjs: Val, all_cexp: Val) -> Val {
 }
 
 /// Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures.
-pub fn xal_verify_cap_links(iobjs: Val) -> Val {
+pub fn xal_verify_cap_links(iobjs: Vec<XalIdxObjPair>) -> Val {
     {
         // with-arena
         let info = xal_collect_cap_info(iobjs, HashMap::new(), None, None);
@@ -4517,7 +4535,7 @@ pub fn xal_verify_cap_links(iobjs: Val) -> Val {
 /// stats-vec: #(out-elf elf-bytes code-bytes data-bytes bss-bytes symbols exports rel32 rel64)
 /// Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
 // !caps: (!fs !exec !actors !try)
-pub fn xal_link_xao_objects_with_thresh(objs: Val, out_elf: Val, bss_size: Val, workers: Val, veneer_thresh: Val) -> Val {
+pub fn xal_link_xao_objects_with_thresh(objs: XalVecList, out_elf: String, bss_size: i64, workers: i64, veneer_thresh: i64) -> Val {
     if objs.is_none() {
         (None, "Cannot link empty object list")
     } else if ((bss_size < 0) || (bss_size > 268435456)) {
@@ -4625,13 +4643,13 @@ pub fn xal_link_xao_objects_with_thresh(objs: Val, out_elf: Val, bss_size: Val, 
 
 /// Link XaoObjects into an ELF64 executable using the default 128 MiB AArch64 veneer threshold.
 // !caps: (!fs !exec !actors !try)
-pub fn xal_link_xao_objects(objs: Val, out_elf: Val, bss_size: Val, workers: Val) -> Val {
+pub fn xal_link_xao_objects(objs: XalVecList, out_elf: String, bss_size: i64, workers: i64) -> Val {
     xal_link_xao_objects_with_thresh(objs, out_elf, bss_size, workers, 134217728)
 }
 
 /// Concatenate ELF64 headers, patched .text, synthesized xa_init_program, .data segments, and atomically publish the binary.
 // !caps: (!fs !exec !try)
-pub fn xal_link_emit_elf64(st: Val) -> Val {
+pub fn xal_link_emit_elf64(st: Vec<Val>) -> Val {
     let start_va = al_at(st, 0);
     let codeend = al_at(st, 1);
     let dataoff = al_at(st, 2);
@@ -4705,7 +4723,7 @@ pub fn xal_link_emit_elf64(st: Val) -> Val {
 
 /// Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 // !caps: !actors
-pub fn xal_dispatch_init(pids: Val, jobs: Val, pending: Val) -> Val {
+pub fn xal_dispatch_init<A>(pids: Vec<Pid>, jobs: Vec<A>, pending: i64) -> Val {
     if (pids.is_none() || jobs.is_none()) {
         (jobs, pending)
     } else {
@@ -4717,7 +4735,7 @@ pub fn xal_dispatch_init(pids: Val, jobs: Val, pending: Val) -> Val {
 /// 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
 /// Read a source file under xa-try, returning nil on I/O error.
 // !caps: (!fs-ro !try)
-pub fn xal_read_input(path: Val) -> Val {
+pub fn xal_read_input(path: String) -> Val {
     let result = xa_try((|| {
     read_file(path)
 }));
@@ -4730,7 +4748,7 @@ pub fn xal_read_input(path: Val) -> Val {
 
 /// Stat and read a non-directory file without !try for worker actor contexts.
 // !caps: !fs-ro
-pub fn xal_read_input_notry(path: Val) -> Val {
+pub fn xal_read_input_notry(path: String) -> Val {
     let st = sys_stat(path);
     if (st.is_none() || al_truthy(nth(3, st))) {
         None
@@ -4741,7 +4759,7 @@ pub fn xal_read_input_notry(path: Val) -> Val {
 
 /// Stat, read, and SHA-256 hash a worker's assigned batch of source files off the main heap.
 // !caps: (!fs-ro !try)
-pub fn xal_hash_batch_loop(items: Val, acc: Val) -> Val {
+pub fn xal_hash_batch_loop(items: Vec<XalIntStrPair>, acc: XalVecList) -> Vec<Val> {
     if items.is_none() {
         vec![sym("ok"), reverse(acc)]
     } else {
@@ -4766,17 +4784,17 @@ pub fn xal_hash_batch_loop(items: Val, acc: Val) -> Val {
 
 /// Actor worker entrypoint that hashes a batch of source files and replies to the coordinator.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_hash_worker_fn(parent: Val, batch: Val) -> Val {
+pub fn xal_hash_worker_fn(parent: Pid, batch: Vec<XalIntStrPair>) -> Val {
     send(parent, xal_hash_batch_loop(batch, None))
 }
 
 /// Prepend an item into bucket bi of a round-robin worker batch vector.
-pub fn xal_bucket_add(bvec: Val, bi: Val, item: Val) -> Val {
+pub fn xal_bucket_add<A>(bvec: Vec<Vec<A>>, bi: i64, item: A) -> Vec<Vec<A>> {
     map_put(bvec, bi, cons(item, al_at(bvec, bi)))
 }
 
 /// Partition manifest paths round-robin across nw worker buckets for parallel content hashing.
-pub fn xal_split_batches_loop(paths: Val, idx: Val, nw: Val, bvec: Val) -> Val {
+pub fn xal_split_batches_loop(paths: XalStrList, idx: i64, nw: i64, bvec: Vec<Vec<XalIntStrPair>>) -> Vec<Vec<XalIntStrPair>> {
     if paths.is_none() {
         bvec
     } else {
@@ -4786,7 +4804,7 @@ pub fn xal_split_batches_loop(paths: Val, idx: Val, nw: Val, bvec: Val) -> Val {
 }
 
 /// Allocate a vector of n nil slots to hold worker job buckets.
-pub fn xal_make_nil_vec_loop(n: Val, acc: Val) -> Val {
+pub fn xal_make_nil_vec_loop(n: i64, acc: Vec<Vec<XalIntStrPair>>) -> Vec<Vec<XalIntStrPair>> {
     if (n <= 0) {
         apply(vec, acc)
     } else {
@@ -4796,7 +4814,7 @@ pub fn xal_make_nil_vec_loop(n: Val, acc: Val) -> Val {
 
 /// Spawn one content-hashing actor per populated bucket.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_spawn_hash_batches(bvec: Val, i: Val, nw: Val, parent: Val) -> Val {
+pub fn xal_spawn_hash_batches(bvec: Vec<Vec<XalIntStrPair>>, i: i64, nw: i64, parent: Pid) -> Val {
     if (i >= nw) {
         None
     } else {
@@ -4806,7 +4824,7 @@ pub fn xal_spawn_hash_batches(bvec: Val, i: Val, nw: Val, parent: Val) -> Val {
 }
 
 /// Merge a worker's returned (idx, path, size, mtime, hash16) records into the index map.
-pub fn xal_insert_hash_batch(ents: Val, hmap: Val) -> Val {
+pub fn xal_insert_hash_batch(ents: XalVecList, hmap: XalIdxVecMap) -> XalIdxVecMap {
     if ents.is_none() {
         hmap
     } else {
@@ -4817,7 +4835,7 @@ pub fn xal_insert_hash_batch(ents: Val, hmap: Val) -> Val {
 
 /// Collect results from all spawned hashing workers, preserving the first I/O error if any.
 // !caps: !actors
-pub fn xal_recv_hash_batches(rem: Val, hmap: Val, first_err: Val) -> Val {
+pub fn xal_recv_hash_batches(rem: i64, hmap: XalIdxVecMap, first_err: Val) -> Val {
     if (rem <= 0) {
         (hmap, first_err)
     } else {
@@ -4842,7 +4860,7 @@ pub fn xal_recv_hash_batches(rem: Val, hmap: Val, first_err: Val) -> Val {
 }
 
 /// Reconstruct the manifest-ordered fstats list from the index-keyed hash result map.
-pub fn xal_collect_ordered_fstats(hmap: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xal_collect_ordered_fstats(hmap: XalIdxVecMap, i: i64, n: i64, acc: XalVecList) -> XalVecList {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -4852,7 +4870,7 @@ pub fn xal_collect_ordered_fstats(hmap: Val, i: Val, n: Val, acc: Val) -> Val {
 
 /// Stat, read, and SHA-256 hash manifest source files sequentially when workers <= 1 or < 8 files.
 // !caps: (!fs-ro !try)
-pub fn xal_hash_seq_fstats(paths: Val, idx: Val, acc: Val) -> Val {
+pub fn xal_hash_seq_fstats(paths: XalStrList, idx: i64, acc: XalVecList) -> Val {
     if paths.is_none() {
         (reverse(acc), None)
     } else {
@@ -4875,7 +4893,7 @@ pub fn xal_hash_seq_fstats(paths: Val, idx: Val, acc: Val) -> Val {
 
 /// Content-hash all manifest source files (in parallel via actors for >= 8 files) to drive plan and sig caching.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_hash_all_sources(paths: Val, workers: Val) -> Val {
+pub fn xal_hash_all_sources(paths: XalStrList, workers: i64) -> Val {
     let n = xal_list_len(paths);
     if ((workers <= 1) || (n < 8)) {
         xal_hash_seq_fstats(paths, 0, None)
@@ -4895,7 +4913,7 @@ pub fn xal_hash_all_sources(paths: Val, workers: Val) -> Val {
 /// 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
 /// Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
 // !caps: (!fs-ro !try)
-pub fn xal_read_matching_source(path: Val, expected: Val) -> Val {
+pub fn xal_read_matching_source(path: String, expected: String) -> Val {
     let source = xal_read_input(path);
     if (al_truthy(source) && (xal_hash16(source) == expected)) {
         source
@@ -4906,7 +4924,7 @@ pub fn xal_read_matching_source(path: Val, expected: Val) -> Val {
 
 /// Re-read a source file without !try and verify its SHA-256 matches the expected digest (TOCTOU guard).
 // !caps: !fs-ro
-pub fn xal_read_matching_source_notry(path: Val, expected: Val) -> Val {
+pub fn xal_read_matching_source_notry(path: String, expected: String) -> Val {
     let source = xal_read_input_notry(path);
     if (al_truthy(source) && (xal_hash16(source) == expected)) {
         source
@@ -4917,7 +4935,7 @@ pub fn xal_read_matching_source_notry(path: Val, expected: Val) -> Val {
 
 /// Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary.
 // !caps: (!fs-ro !try)
-pub fn xal_scan_matching_source(job: Val) -> Val {
+pub fn xal_scan_matching_source(job: Vec<Val>) -> Val {
     let source = xal_read_matching_source(al_at(job, 1), al_at(job, 4));
     if source.is_none() {
         None
@@ -4928,7 +4946,7 @@ pub fn xal_scan_matching_source(job: Val) -> Val {
 
 /// Actor worker loop receiving signature-scan jobs and replying with scanned summaries until nil shutdown.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_scan_worker_loop(parent: Val) -> Val {
+pub fn xal_scan_worker_loop(parent: Pid) -> Val {
     let cont = {
     let __xar_msg = recv(); // recv-match
     match __xar_msg {
@@ -4950,7 +4968,7 @@ pub fn xal_scan_worker_loop(parent: Val) -> Val {
 
 /// Coordinator loop feeding signature-scan misses to workers and collecting indexed scan results.
 // !caps: !actors
-pub fn xal_scan_pool_loop(rem_jobs: Val, pending: Val, res_map: Val) -> Val {
+pub fn xal_scan_pool_loop(rem_jobs: XalVecList, pending: i64, res_map: HashMap<i64, Val>) -> HashMap<i64, Val> {
     if (pending <= 0) {
         res_map
     } else {
@@ -4981,7 +4999,7 @@ pub fn xal_scan_pool_loop(rem_jobs: Val, pending: Val, res_map: Val) -> Val {
 
 /// Scan signature-cache misses sequentially when workers <= 1 or only one miss exists.
 // !caps: (!fs-ro !try)
-pub fn xal_run_scan_seq(misses: Val, acc: Val) -> Val {
+pub fn xal_run_scan_seq(misses: XalVecList, acc: HashMap<i64, Val>) -> HashMap<i64, Val> {
     if misses.is_none() {
         acc
     } else {
@@ -4993,7 +5011,7 @@ pub fn xal_run_scan_seq(misses: Val, acc: Val) -> Val {
 
 /// Spawn n actor workers for parallel Lisp signature scanning.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_spawn_scan_workers(parent: Val, n: Val, acc: Val) -> Val {
+pub fn xal_spawn_scan_workers(parent: Pid, n: i64, acc: Vec<Pid>) -> Vec<Pid> {
     if (n <= 0) {
         acc
     } else {
@@ -5003,7 +5021,7 @@ pub fn xal_spawn_scan_workers(parent: Val, n: Val, acc: Val) -> Val {
 
 /// Scan all signature-cache misses either sequentially or via an LPT-sorted actor pool.
 // !caps: (!fs-ro !actors !try)
-pub fn xal_run_scan_misses(misses: Val, workers: Val) -> Val {
+pub fn xal_run_scan_misses(misses: XalVecList, workers: i64) -> HashMap<i64, Val> {
     if misses.is_none() {
         HashMap::new()
     } else if ((workers <= 1) || tail(misses).is_none()) {
@@ -5019,7 +5037,7 @@ pub fn xal_run_scan_misses(misses: Val, workers: Val) -> Val {
 
 /// 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
 /// Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
-pub fn xal_tail_str(s: Val, maxn: Val) -> Val {
+pub fn xal_tail_str(s: String, maxn: i64) -> String {
     let n = s.len();
     if (n <= maxn) {
         s
@@ -5029,7 +5047,7 @@ pub fn xal_tail_str(s: Val, maxn: Val) -> Val {
 }
 
 /// Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
-pub fn xal_xao6_entry_name(fn_: Val) -> Val {
+pub fn xal_xao6_entry_name(fn_: String) -> Val {
     if (fn_ == "xa-compile-xao") {
         "xa-compile-xao6"
     } else if (fn_ == "xa-compile-xao-a64") {
@@ -5048,7 +5066,7 @@ pub fn xal_xao6_entry_name(fn_: Val) -> Val {
 }
 
 /// Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
-pub fn xal_xao6_cmd(cmd: Val) -> Val {
+pub fn xal_xao6_cmd(cmd: XalStrList) -> XalStrList {
     if (pairp(cmd) && pairp(tail(cmd)) && pairp(tail(tail(cmd))) && (head(tail(cmd)) == "--call")) {
         let x6 = xal_xao6_entry_name(nth(2, cmd));
         if al_truthy(x6) {
@@ -5062,13 +5080,13 @@ pub fn xal_xao6_cmd(cmd: Val) -> Val {
 }
 
 /// Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
-pub fn xal_xao6_missing_err_p(out_s: Val, err_s: Val) -> Val {
+pub fn xal_xao6_missing_err_p(out_s: String, err_s: String) -> bool {
     ((string_find(err_s, "Unknown exported function", 0) >= 0) || ((string_find(out_s, "Unknown exported function", 0) >= 0) || ((string_find(err_s, "Unknown --call function", 0) >= 0) || (string_find(out_s, "Unknown --call function", 0) >= 0))))
 }
 
 /// Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao_exec(cmd: Val, tmp_xao1: Val) -> Val {
+pub fn xal_compile_one_xao_exec(cmd: XalStrList, tmp_xao1: String) -> Val {
     let x6_cmd = xal_xao6_cmd(cmd);
     if x6_cmd.is_none() {
         sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
@@ -5088,7 +5106,7 @@ pub fn xal_compile_one_xao_exec(cmd: Val, tmp_xao1: Val) -> Val {
 
 /// Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2.
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao_nt(cmd: Val, out_xao2: Val, label: Val, cache_dir: Val, tag: Val, key: Val, ts: Val) -> Val {
+pub fn xal_compile_one_xao_nt(cmd: XalStrList, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String) -> Val {
     let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
     let res = xal_compile_one_xao_exec(cmd, tmp_xao1);
     let rc = head(res);
@@ -5130,21 +5148,21 @@ pub fn xal_compile_one_xao_nt(cmd: Val, out_xao2: Val, label: Val, cache_dir: Va
 
 /// Compile one XAO object with a fresh nanosecond timestamp tag.
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao(cmd: Val, out_xao2: Val, label: Val, cache_dir: Val, tag: Val, key: Val) -> Val {
+pub fn xal_compile_one_xao(cmd: XalStrList, out_xao2: String, label: String, cache_dir: String, tag: String, key: String) -> Val {
     xal_compile_one_xao_nt(cmd, out_xao2, label, cache_dir, tag, key, sys_time_ns().to_string())
 }
 
 /// Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
 /// Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
 // !caps: (!io !fs !exec)
-pub fn xal_exec_iface_job_nt(job: Val, ts: Val) -> Val {
+pub fn xal_exec_iface_job_nt(job: Vec<Val>, ts: String) -> Val {
     let comp = al_at(job, 1);
     let src_path = al_at(job, 2);
     let meta = al_at(job, 4);
     let out = al_at(job, 5);
     let cdir = al_at(meta, 0);
     let idx = al_at(meta, 1);
-    let orig_path = (if (meta.len() > 3) { al_at(meta, 3) } else { src_path });
+    let orig_path = al_vec_get_or(meta, 3, src_path);
     let source = xal_read_matching_source_notry(src_path, al_at(meta, 2));
     let suffix = concat("i", idx.to_string(), "_", ts, ".aln");
     let src_tmp = xal_path_join(cdir, concat(".tmp_isrc_", suffix));
@@ -5179,7 +5197,7 @@ pub fn xal_exec_iface_job_nt(job: Val, ts: Val) -> Val {
 
 /// Execute an 'mexp' job: verify source and HMAC-authenticated macro prelude, run xa-xao-expand-unit, and cache .xme.
 // !caps: (!io !fs !exec)
-pub fn xal_exec_mexp_job_nt(job: Val, ts: Val) -> Val {
+pub fn xal_exec_mexp_job_nt(job: Vec<Val>, ts: String) -> Val {
     let comp = al_at(job, 1);
     let src_path = al_at(job, 2);
     let pre_path = al_at(job, 3);
@@ -5232,7 +5250,7 @@ pub fn xal_exec_mexp_job_nt(job: Val, ts: Val) -> Val {
 
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 // !caps: (!io !fs !exec)
-pub fn xal_exec_compile_job_xao_nt(job: Val, ts: Val) -> Val {
+pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
     let kind = al_at(job, 0);
     let comp = al_at(job, 1);
     let out_xao2 = al_at(job, 5);
@@ -5249,8 +5267,8 @@ pub fn xal_exec_compile_job_xao_nt(job: Val, ts: Val) -> Val {
         let ext_b = al_at(meta, 1);
         let cdir = al_at(meta, 2);
         let idx = al_at(meta, 3);
-        let orig_path = (if (meta.len() > 5) { al_at(meta, 5) } else { src_path });
-        let is_a64 = (if (meta.len() > 6) { al_at(meta, 6) } else { None });
+        let orig_path = al_vec_get_or(meta, 5, src_path);
+        let is_a64 = al_vec_get_or(meta, 6, None);
         let call_fn = (if al_truthy(is_a64) { "xa-compile-xao-a64" } else { "xa-compile-xao" });
         let source = xal_read_matching_source_notry(src_path, al_at(meta, 4));
         let tag = concat("u", idx.to_string());
@@ -5272,7 +5290,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Val, ts: Val) -> Val {
 
 /// Unlink any leftover temporary data or .mac sidecar files from an aborted atomic cache write.
 // !caps: !fs
-pub fn xal_cleanup_atomic_tmps(out_path: Val, tag: Val, ts: Val) -> Val {
+pub fn xal_cleanup_atomic_tmps(out_path: String, tag: String, ts: String) -> Val {
     let dir = xal_path_dirname(out_path);
     let base = xal_path_basename(out_path);
     let mpath = xal_mac_path(out_path);
@@ -5285,7 +5303,7 @@ pub fn xal_cleanup_atomic_tmps(out_path: Val, tag: Val, ts: Val) -> Val {
 
 /// Clean up all temporary input/output/atomic files created by a failed or aborted compile/iface/mexp job.
 // !caps: !fs
-pub fn xal_cleanup_job_tmps(job: Val, ts: Val) -> Val {
+pub fn xal_cleanup_job_tmps(job: Vec<Val>, ts: String) -> Val {
     let kind = al_at(job, 0);
     let out = al_at(job, 5);
     if al_eq(kind, sym("iface")) {
@@ -5327,7 +5345,7 @@ pub fn xal_cleanup_job_tmps(job: Val, ts: Val) -> Val {
 
 /// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
-pub fn xal_exec_compile_job_nt(job: Val, ts: Val) -> Val {
+pub fn xal_exec_compile_job_nt(job: Vec<Val>, ts: String) -> Val {
     if al_eq(al_at(job, 0), sym("iface")) {
         xal_exec_iface_job_nt(job, ts)
     } else if al_eq(al_at(job, 0), sym("mexp")) {
@@ -5339,7 +5357,7 @@ pub fn xal_exec_compile_job_nt(job: Val, ts: Val) -> Val {
 
 /// Run a compile job under xa-try, cleaning up all temporary files if an exception occurs.
 // !caps: (!io !fs !exec !try)
-pub fn xal_exec_compile_job(job: Val) -> Val {
+pub fn xal_exec_compile_job(job: Vec<Val>) -> Val {
     let ts = sys_time_ns().to_string();
     let tr = xa_try((|| {
     xal_exec_compile_job_nt(job, ts)
@@ -5354,7 +5372,7 @@ pub fn xal_exec_compile_job(job: Val) -> Val {
 
 /// Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_comp_worker_loop(parent: Val) -> Val {
+pub fn xal_comp_worker_loop(parent: Pid) -> Val {
     let cont = {
     let __xar_msg = recv(); // recv-match
     match __xar_msg {
@@ -5388,7 +5406,7 @@ pub fn xal_comp_worker_loop(parent: Val) -> Val {
 
 /// Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
 // !caps: !actors
-pub fn xal_comp_pool_loop(rem_jobs: Val, pending: Val, first_err: Val) -> Val {
+pub fn xal_comp_pool_loop(rem_jobs: XalVecList, pending: i64, first_err: Val) -> Val {
     if (pending <= 0) {
         first_err
     } else {
@@ -5420,7 +5438,7 @@ pub fn xal_comp_pool_loop(rem_jobs: Val, pending: Val, first_err: Val) -> Val {
 
 /// Execute compile jobs sequentially, stopping on the first error.
 // !caps: (!io !fs !exec !try)
-pub fn xal_run_compile_seq(jobs: Val) -> Val {
+pub fn xal_run_compile_seq(jobs: XalVecList) -> Val {
     if jobs.is_none() {
         None
     } else {
@@ -5435,7 +5453,7 @@ pub fn xal_run_compile_seq(jobs: Val) -> Val {
 
 /// Spawn n actor workers for parallel XAO/interface/macro-expansion compilation.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_spawn_comp_workers(parent: Val, n: Val, acc: Val) -> Val {
+pub fn xal_spawn_comp_workers(parent: Pid, n: i64, acc: Vec<Pid>) -> Vec<Pid> {
     if (n <= 0) {
         acc
     } else {
@@ -5445,7 +5463,7 @@ pub fn xal_spawn_comp_workers(parent: Val, n: Val, acc: Val) -> Val {
 
 /// Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_run_compile_jobs(jobs: Val, workers: Val) -> Val {
+pub fn xal_run_compile_jobs(jobs: XalVecList, workers: i64) -> Val {
     if jobs.is_none() {
         None
     } else if ((workers <= 1) || tail(jobs).is_none()) {
@@ -5462,7 +5480,7 @@ pub fn xal_run_compile_jobs(jobs: Val, workers: Val) -> Val {
 /// 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
 /// Decode cached objects in manifest order, reusing the authenticated bytes when a plan hit supplied them.
 // !caps: (!fs-ro !try)
-pub fn xal_load_xao2_seq(key: Val, paths: Val, verified_raws: Val, acc: Val) -> Val {
+pub fn xal_load_xao2_seq(key: String, paths: XalStrList, verified_raws: XalStrList, acc: XalVecList) -> Val {
     if paths.is_none() {
         (reverse(acc), None)
     } else {
@@ -5477,17 +5495,17 @@ pub fn xal_load_xao2_seq(key: Val, paths: Val, verified_raws: Val, acc: Val) -> 
 
 /// Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
 /// Return the default x86-64 binary plan cache filename (_plan_v2.bin).
-pub fn xal_plan_file_name() -> Val {
+pub fn xal_plan_file_name() -> String {
     "_plan_v2.bin"
 }
 
 /// Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
-pub fn xal_sig_file_name() -> Val {
+pub fn xal_sig_file_name() -> String {
     "_sigs_v7.bin"
 }
 
 /// Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
-pub fn xal_plan_file_name_for(target: Val) -> Val {
+pub fn xal_plan_file_name_for(target: Val) -> String {
     if (target.is_none() || (target == "x86_64-linux")) {
         "_plan_v2.bin"
     } else {
@@ -5496,7 +5514,7 @@ pub fn xal_plan_file_name_for(target: Val) -> Val {
 }
 
 /// Return the target-qualified binary signature cache filename for the active target architecture.
-pub fn xal_sig_file_name_for(target: Val) -> Val {
+pub fn xal_sig_file_name_for(target: Val) -> String {
     if (target.is_none() || (target == "x86_64-linux")) {
         "_sigs_v7.bin"
     } else {
@@ -5505,12 +5523,12 @@ pub fn xal_sig_file_name_for(target: Val) -> Val {
 }
 
 /// Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
-pub fn xal_compiler_cache_key(target: Val, comp_bytes: Val) -> Val {
+pub fn xal_compiler_cache_key(target: String, comp_bytes: String) -> String {
     xal_hash16_multi(vec!["private-xao-v6", target, comp_bytes])
 }
 
 /// Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
-pub fn xal_manifest_key_loop(fstats: Val, acc: Val) -> Val {
+pub fn xal_manifest_key_loop(fstats: XalVecList, acc: XalStrList) -> String {
     if fstats.is_none() {
         xal_hash16_multi(reverse(acc))
     } else {
@@ -5520,13 +5538,13 @@ pub fn xal_manifest_key_loop(fstats: Val, acc: Val) -> Val {
 }
 
 /// Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
-pub fn xal_manifest_key(comp_key: Val, fstats: Val) -> Val {
+pub fn xal_manifest_key(comp_key: String, fstats: XalVecList) -> String {
     xal_manifest_key_loop(fstats, vec!["xpl2", comp_key])
 }
 
 /// Binary Plan Cache (_plan_v2.bin, magic "XPL2")
 /// Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
-pub fn xal_pack_str_list(xs: Val, acc: Val) -> Val {
+pub fn xal_pack_str_list(xs: XalStrList, acc: XalStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -5537,14 +5555,14 @@ pub fn xal_pack_str_list(xs: Val, acc: Val) -> Val {
 
 /// Atomically write and HMAC-sign the XPL2 manifest plan cache (_plan_v2*.bin).
 // !caps: (!io !fs)
-pub fn xal_save_plan(key: Val, plan_path: Val, mkey: Val, include_stdlib: Val, all_x2_paths: Val) -> Val {
+pub fn xal_save_plan(key: String, plan_path: String, mkey: String, include_stdlib: bool, all_x2_paths: XalStrList) -> bool {
     let hdr = vec![bytes_u32(xal_list_len(all_x2_paths)), bytes_u32((if al_truthy(include_stdlib) { 1 } else { 0 })), mkey, "XPL2"];
     let blob = xal_pack_str_list(all_x2_paths, hdr);
     xal_atomic_write_auth(key, blob, plan_path, 420, "plan")
 }
 
 /// Check whether a decoded cache path string contains an embedded NUL byte.
-pub fn xal_has_nul_p(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_has_nul_p(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
     } else if (al_at(s, i) == 0) {
@@ -5555,7 +5573,7 @@ pub fn xal_has_nul_p(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Reject empty, '.', or '..' path segments when validating paths stored in the plan cache.
-pub fn xal_bad_rel_segs_p(s: Val, i: Val, n: Val, seg_start: Val) -> Val {
+pub fn xal_bad_rel_segs_p(s: String, i: i64, n: i64, seg_start: i64) -> bool {
     if (i >= n) {
         let seg = (&s[seg_start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         ((seg.len() == 0) || ((seg == ".") || (seg == "..")))
@@ -5572,7 +5590,7 @@ pub fn xal_bad_rel_segs_p(s: Val, i: Val, n: Val, seg_start: Val) -> Val {
 }
 
 /// Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
-pub fn xal_valid_plan_path_p(p: Val, cache_dir: Val) -> Val {
+pub fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
     let pn = p.len();
     if ((pn == 0) || al_truthy(xal_has_nul_p(p, 0, pn))) {
         None
@@ -5593,7 +5611,7 @@ pub fn xal_valid_plan_path_p(p: Val, cache_dir: Val) -> Val {
 
 /// Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
 // !caps: !fs-ro
-pub fn xal_dec_plan_paths(buf: Val, pos: Val, n: Val, rem: Val, cache_dir: Val, acc: Val) -> Val {
+pub fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String, acc: XalStrList) -> Val {
     if (rem <= 0) {
         if (pos == n) {
             (reverse(acc), true)
@@ -5616,7 +5634,7 @@ pub fn xal_dec_plan_paths(buf: Val, pos: Val, n: Val, rem: Val, cache_dir: Val, 
 
 /// Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
 // !caps: (!fs-ro !try)
-pub fn xal_try_load_plan(key: Val, plan_path: Val, mkey: Val, cache_dir: Val) -> Val {
+pub fn xal_try_load_plan(key: String, plan_path: String, mkey: String, cache_dir: String) -> Val {
     let buf = xal_read_authentic(key, plan_path);
     if buf.is_none() {
         (None, None, None, None)
@@ -5651,7 +5669,7 @@ pub fn xal_try_load_plan(key: Val, plan_path: Val, mkey: Val, cache_dir: Val) ->
 }
 
 /// Stage 1 helper: check precomputed (idx, read-path, sz, mt, h16) against sig cache keyed by orig-path
-pub fn xal_prep_sources(orig_paths: Val, fstats: Val, sig_cache: Val, hashes_rev: Val, sizes_rev: Val, hits_map: Val, misses_rev: Val) -> Val {
+pub fn xal_prep_sources(orig_paths: XalStrList, fstats: XalVecList, sig_cache: XalVecMap, hashes_rev: XalStrList, sizes_rev: XalIntList, hits_map: XalIdxVecMap, misses_rev: XalVecList) -> Vec<Val> {
     if fstats.is_none() {
         vec![reverse(hashes_rev), reverse(sizes_rev), hits_map, reverse(misses_rev)]
     } else {
@@ -5672,13 +5690,13 @@ pub fn xal_prep_sources(orig_paths: Val, fstats: Val, sig_cache: Val, hashes_rev
 }
 
 /// Split manifest sources into signature-cache hits and scan misses using size, mtime, and SHA-256 hash16.
-pub fn xal_prep_all_sources(orig_paths: Val, fstats: Val, sig_cache: Val) -> Val {
+pub fn xal_prep_all_sources(orig_paths: XalStrList, fstats: XalVecList, sig_cache: XalVecMap) -> Val {
     let r = xal_prep_sources(orig_paths, fstats, sig_cache, None, None, HashMap::new(), None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 }
 
 /// Combine signature-cache hits and newly scanned summaries in manifest order, updating the sig cache and stdlib flag.
-pub fn xal_merge_summaries(paths: Val, idx: Val, hit_map: Val, miss_map: Val, sig_cache: Val, sums_rev: Val, has_std: Val) -> Val {
+pub fn xal_merge_summaries(paths: XalStrList, idx: i64, hit_map: XalIdxVecMap, miss_map: HashMap<i64, Val>, sig_cache: XalVecMap, sums_rev: XalVecList, has_std: bool) -> Vec<Val> {
     if paths.is_none() {
         vec![reverse(sums_rev), sig_cache, has_std]
     } else {
@@ -5692,29 +5710,27 @@ pub fn xal_merge_summaries(paths: Val, idx: Val, hit_map: Val, miss_map: Val, si
 }
 
 /// Merge all unit signature summaries and detect whether any user file defines xa-std-parse-lisp.
-pub fn xal_merge_all_summaries(paths: Val, hit_map: Val, miss_map: Val, sig_cache: Val) -> Val {
+pub fn xal_merge_all_summaries(paths: XalStrList, hit_map: XalIdxVecMap, miss_map: HashMap<i64, Val>, sig_cache: XalVecMap) -> Val {
     let r = xal_merge_summaries(paths, 0, hit_map, miss_map, sig_cache, None, None);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2))
 }
 
 /// Return the first source path whose parallel signature scan failed (e.g., source modified mid-build), or nil.
-pub fn xal_first_missing_scan(jobs: Val, scans: Val) -> Val {
+pub fn xal_first_missing_scan(jobs: XalVecList, scans: HashMap<i64, Val>) -> Val {
     if jobs.is_none() {
         None
     } else {
         let job = head(jobs);
         if al_truthy(scans.get(al_at(job, 0))) {
             xal_first_missing_scan(tail(jobs), scans)
-        } else if (job.len() > 5) {
-            al_at(job, 5)
         } else {
-            al_at(job, 1)
+            al_vec_get_or(job, 5, al_at(job, 1))
         }
     }
 }
 
 /// Advance past one packed EXPORT closure or cstring field (either local u32 offset or length-prefixed symbol).
-pub fn xal_skip_exp_field(ebin: Val, pos: Val) -> Val {
+pub fn xal_skip_exp_field(ebin: String, pos: i64) -> i64 {
     let off = xal_read_u32_at(ebin, pos);
     if (off == 4294967295) {
         let slen = xal_read_u32_at(ebin, al_wrap((pos + 4)));
@@ -5726,8 +5742,7 @@ pub fn xal_skip_exp_field(ebin: Val, pos: Val) -> Val {
 }
 
 /// Seed the global function-arity map from the compiled _stdlib .xao2 object's packed EXPORT table.
-// !unique: gmap: !map, -> !map
-pub fn xal_seed_stdlib_sigs(ebin: Val, pos: Val, n: Val, gmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_seed_stdlib_sigs(ebin: String, pos: i64, n: i64, gmap: XalUniqIntMap) -> XalUniqIntMap {
     if (pos >= n) {
         gmap
     } else {
@@ -5740,7 +5755,7 @@ pub fn xal_seed_stdlib_sigs(ebin: Val, pos: Val, n: Val, gmap: HashMap<Val, Val>
 }
 
 /// Merge one unit's ordered public definitions into global arity, uniqueness, and capability maps (last-def-wins).
-pub fn xal_merge_top_ord_bin(tbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+pub fn xal_merge_top_ord_bin(tbin: String, pos: i64, n: i64, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap) -> Val {
     if (pos >= n) {
         (gmap, umap, cmap)
     } else {
@@ -5751,7 +5766,7 @@ pub fn xal_merge_top_ord_bin(tbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, 
 }
 
 /// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
-pub fn xal_merge_all_sigs_loop(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+pub fn xal_merge_all_sigs_loop(sums: XalVecList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap) -> Val {
     if sums.is_none() {
         (gmap, umap, cmap)
     } else {
@@ -5767,23 +5782,23 @@ pub fn xal_merge_all_sigs_loop(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Va
 }
 
 /// Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
-pub fn xal_merge_all_sigs(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+pub fn xal_merge_all_sigs(sums: XalVecList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap) -> Val {
     xal_merge_all_sigs_loop(sums, gmap, umap, cmap)
 }
 
 /// Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
-pub fn xal_ext_sig_val(sym_2: Val, ar: Val, umap: Val, cmap: Val) -> Val {
+pub fn xal_ext_sig_val(sym_2: String, ar: i64, umap: XalIntMap, cmap: XalIntMap) -> Val {
     let um = {
-    let u = umap.get(sym_2);
-    if (al_truthy(u) && (u > 0)) {
+    let u = al_map_get_or(umap, sym_2, 0);
+    if (u > 0) {
         u
     } else {
         0
     }
 };
     let cm = {
-    let c = cmap.get(sym_2);
-    if (al_truthy(c) && (c > 0)) {
+    let c = al_map_get_or(cmap, sym_2, 0);
+    if (c > 0) {
         c
     } else {
         0
@@ -5799,7 +5814,7 @@ pub fn xal_ext_sig_val(sym_2: Val, ar: Val, umap: Val, cmap: Val) -> Val {
 }
 
 /// Resolve a unit's external candidate symbols against global signature maps into an externs alist.
-pub fn xal_collect_externs_bin(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val, acc: Val) -> Val {
+pub fn xal_collect_externs_bin(cbin: String, pos: i64, n: i64, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, acc: Vec<XalStrAnyPair>) -> Vec<XalStrAnyPair> {
     if (pos >= n) {
         acc
     } else {
@@ -5814,7 +5829,7 @@ pub fn xal_collect_externs_bin(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val
 }
 
 /// Check whether any manifest unit declares external (import ...) dependencies.
-pub fn xal_any_imports_p(sums: Val) -> Val {
+pub fn xal_any_imports_p(sums: XalVecList) -> bool {
     if sums.is_none() {
         None
     } else if ((al_at(head(sums), 6)).len() > 0) {
@@ -5825,7 +5840,7 @@ pub fn xal_any_imports_p(sums: Val) -> Val {
 }
 
 /// Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
-pub fn xal_build_mod_sig_map_loop(keys: Val, gmap: Val, umap: Val, cmap: Val, msm: Val) -> Val {
+pub fn xal_build_mod_sig_map_loop(keys: XalStrList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, msm: HashMap<String, Vec<XalStrAnyPair>>) -> HashMap<String, Vec<XalStrAnyPair>> {
     if keys.is_none() {
         msm
     } else {
@@ -5835,15 +5850,15 @@ pub fn xal_build_mod_sig_map_loop(keys: Val, gmap: Val, umap: Val, cmap: Val, ms
             xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, msm)
         } else {
             let mname = (&k[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let ent = cons(k, xal_ext_sig_val(k, gmap.get(k), umap, cmap));
-            let cur = msm.get(mname);
+            let ent = cons(k, xal_ext_sig_val(k, al_map_get_or(gmap, k, 0), umap, cmap));
+            let cur = al_map_get_or(msm, mname, None);
             xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, map_put(msm, mname, cons(ent, cur)))
         }
     }
 }
 
 /// Build the module->signatures index when at least one unit uses (import ...).
-pub fn xal_build_mod_sig_map(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val {
+pub fn xal_build_mod_sig_map(sums: XalVecList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap) -> HashMap<String, Vec<XalStrAnyPair>> {
     if al_truthy(xal_any_imports_p(sums)) {
         xal_build_mod_sig_map_loop(map_keys(gmap), gmap, umap, cmap, HashMap::new())
     } else {
@@ -5852,8 +5867,7 @@ pub fn xal_build_mod_sig_map(sums: Val, gmap: Val, umap: Val, cmap: Val) -> Val 
 }
 
 /// Build a set of a unit's own public definition names so imported module signatures never shadow self definitions.
-// !unique: acc: !map, -> !map
-pub fn xal_collect_tbin_set(tbin: Val, pos: Val, n: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_collect_tbin_set(tbin: String, pos: i64, n: i64, acc: XalUniqStrSet) -> XalUniqStrSet {
     if (pos >= n) {
         acc
     } else {
@@ -5863,8 +5877,7 @@ pub fn xal_collect_tbin_set(tbin: Val, pos: Val, n: Val, acc: HashMap<Val, Val>)
 }
 
 /// Resolve a unit's candidate symbol references into a deduplicated externs HAMT map.
-// !unique: acc: !map, -> !map
-pub fn xal_collect_externs_map(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val, cmap: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_collect_externs_map(cbin: String, pos: i64, n: i64, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, acc: XalUniqAnyMap) -> XalUniqAnyMap {
     if (pos >= n) {
         acc
     } else {
@@ -5879,8 +5892,7 @@ pub fn xal_collect_externs_map(cbin: Val, pos: Val, n: Val, gmap: Val, umap: Val
 }
 
 /// Add an imported module's exported signatures to a unit's externs map, skipping names defined by the unit itself.
-// !unique: acc: !map, -> !map
-pub fn xal_add_mod_sigs(ents: Val, self_sigs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_add_mod_sigs(ents: Vec<XalStrAnyPair>, self_sigs: XalStrSet, acc: XalUniqAnyMap) -> XalUniqAnyMap {
     if ents.is_none() {
         acc
     } else {
@@ -5895,24 +5907,23 @@ pub fn xal_add_mod_sigs(ents: Val, self_sigs: Val, acc: HashMap<Val, Val>) -> Ha
 }
 
 /// Expand all (import <mod>) declarations in a unit into its externs map.
-// !unique: acc: !map, -> !map
-pub fn xal_collect_import_externs(ibin: Val, pos: Val, n: Val, mod_sig_map: Val, self_sigs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xal_collect_import_externs(ibin: String, pos: i64, n: i64, mod_sig_map: HashMap<String, Vec<XalStrAnyPair>>, self_sigs: XalStrSet, acc: XalUniqAnyMap) -> XalUniqAnyMap {
     if (pos >= n) {
         acc
     } else {
         let (imp_mod, npos) = xal_read_str_at(ibin, pos);
-        let ents = mod_sig_map.get(imp_mod);
+        let ents = al_map_get_or(mod_sig_map, imp_mod, None);
         xal_collect_import_externs(ibin, npos, n, mod_sig_map, self_sigs, xal_add_mod_sigs(ents, self_sigs, acc))
     }
 }
 
 /// Convert a HAMT map into an association list over the given key list.
-pub fn xal_map_to_alist(keys: Val, mp: Val, acc: Val) -> Val {
+pub fn xal_map_to_alist<K, V>(keys: Vec<K>, mp: HashMap<K, V>, acc: Vec<(K, V)>) -> Vec<(K, V)> {
     if keys.is_none() {
         acc
     } else {
-        let k = head(keys);
-        xal_map_to_alist(tail(keys), mp, cons(cons(k, mp.get(k)), acc))
+        let key = head(keys);
+        xal_map_to_alist(tail(keys), mp, cons(cons(key, mp.get(key)), acc))
     }
 }
 
@@ -5923,7 +5934,7 @@ pub fn xal_map_to_alist(keys: Val, mp: Val, acc: Val) -> Val {
 /// sibling names it references; they are part of its object cache key, so a
 /// changed interface recompiles precisely the dependents that use it.
 /// Find the offset of the next LF byte or end-of-text in an XIF1 interface buffer.
-pub fn xal_xif_line_end(text: Val, pos: Val, n: Val) -> Val {
+pub fn xal_xif_line_end(text: String, pos: i64, n: i64) -> i64 {
     let nl = string_find(text, "\n", pos);
     if (nl < 0) {
         n
@@ -5933,7 +5944,7 @@ pub fn xal_xif_line_end(text: Val, pos: Val, n: Val) -> Val {
 }
 
 /// Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes.
-pub fn xal_xif_split_sp(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+pub fn xal_xif_split_sp(s: String, i: i64, n: i64, start: i64, acc: XalStrList) -> Val {
     if (i >= n) {
         if (start < n) {
             let u = xal_unesc_slice(s, start, n);
@@ -5962,7 +5973,7 @@ pub fn xal_xif_split_sp(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
 }
 
 /// Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF.
-pub fn xal_xif_unesc_line_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> Val {
+pub fn xal_xif_unesc_line_loop(s: String, i: i64, b: i64, start: i64, acc: XalStrList) -> Val {
     if (i >= b) {
         bytes_concat(reverse(cons((&s[start..b] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
     } else if ((al_at(s, i) == 10) || (al_at(s, i) == 13)) {
@@ -5983,7 +5994,7 @@ pub fn xal_xif_unesc_line_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> 
 }
 
 /// Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed.
-pub fn xal_xif_unesc_line(s: Val, a: Val, b: Val) -> Val {
+pub fn xal_xif_unesc_line(s: String, a: i64, b: i64) -> Val {
     if (a >= b) {
         None
     } else {
@@ -5992,11 +6003,8 @@ pub fn xal_xif_unesc_line(s: Val, a: Val, b: Val) -> Val {
 }
 
 /// Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
-// !caps: !try
-pub fn xal_xif_valid_meta_p(m: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(m)
-}));
+pub fn xal_xif_valid_meta_p(m: String) -> bool {
+    let r = try_parse_lisp(m);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         None
     } else {
@@ -6012,11 +6020,8 @@ pub fn xal_xif_valid_meta_p(m: Val) -> Val {
 }
 
 /// Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
-// !caps: !try
-pub fn xal_xif_valid_stub_p(name: Val, stub: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(stub)
-}));
+pub fn xal_xif_valid_stub_p(name: String, stub: String) -> bool {
+    let r = try_parse_lisp(stub);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         None
     } else {
@@ -6032,8 +6037,7 @@ pub fn xal_xif_valid_stub_p(name: Val, stub: Val) -> Val {
 }
 
 /// S line body "name arity stub": returns (vec name arity stub-text) or nil
-// !caps: !try
-pub fn xal_xif_parse_sig(body: Val) -> Val {
+pub fn xal_xif_parse_sig(body: String) -> Val {
     let n = body.len();
     let s1 = string_find(body, " ", 0);
     if (s1 <= 0) {
@@ -6062,8 +6066,7 @@ pub fn xal_xif_parse_sig(body: Val) -> Val {
 }
 
 /// Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-// !caps: !try
-pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, sigs: Val) -> Val {
+pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, trigs: XalStrList, metas: XalStrList, sigs: XalVecList) -> Val {
     if (pos >= n) {
         (vec![trigs, reverse(metas), reverse(sigs)], None)
     } else {
@@ -6108,8 +6111,7 @@ pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, s
 }
 
 /// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
-// !caps: !try
-pub fn xal_xif_parse(text: Val) -> Val {
+pub fn xal_xif_parse(text: String) -> Val {
     if (!(al_truthy(string_eq_at(text, 0, "XIF1\n")))) {
         (None, "Invalid interface header")
     } else {
@@ -6118,13 +6120,13 @@ pub fn xal_xif_parse(text: Val) -> Val {
 }
 
 /// Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
-pub fn xal_xif_path(cache_dir: Val, comp_key: Val, h16: Val) -> Val {
+pub fn xal_xif_path(cache_dir: String, comp_key: String, h16: String) -> String {
     xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif3", h16]), ".xif"))
 }
 
 /// Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
 // !caps: (!fs-ro !try)
-pub fn xal_xif_collect_loop(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, idx: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, jobs_rev: Val, out_rev: Val) -> Val {
+pub fn xal_xif_collect_loop(orig_paths: XalStrList, paths: XalStrList, hashes: XalStrList, sizes: XalIntList, idx: i64, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, jobs_rev: XalVecList, out_rev: XalStrList) -> Val {
     if paths.is_none() {
         (reverse(jobs_rev), reverse(out_rev))
     } else {
@@ -6138,7 +6140,7 @@ pub fn xal_xif_collect_loop(orig_paths: Val, paths: Val, hashes: Val, sizes: Val
 
 /// Authenticate and parse every unit's .xif interface file into an index->interface map.
 // !caps: (!fs-ro !try)
-pub fn xal_xif_load_all(xps: Val, secret: Val, idx: Val, acc: Val) -> Val {
+pub fn xal_xif_load_all(xps: XalStrList, secret: String, idx: i64, acc: XalIdxVecMap) -> Val {
     if xps.is_none() {
         (acc, None)
     } else {
@@ -6158,7 +6160,7 @@ pub fn xal_xif_load_all(xps: Val, secret: Val, idx: Val, acc: Val) -> Val {
 
 /// Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_ensure_ifaces(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, workers: Val) -> Val {
+pub fn xal_ensure_ifaces(orig_paths: XalStrList, paths: XalStrList, hashes: XalStrList, sizes: XalIntList, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, workers: i64) -> Val {
     let (jobs, xps) = xal_xif_collect_loop(orig_paths, paths, hashes, sizes, 0, comp_key, cache_dir, compiler_bin, secret, None, None);
     let jerr = xal_run_compile_jobs(jobs, workers);
     if al_truthy(jerr) {
@@ -6183,7 +6185,7 @@ pub fn xal_ensure_ifaces(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, c
 /// tag and confuse every cross-module accessor. Modules that only USE a type
 /// carry no meta for it, so they are unaffected.
 /// Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
-pub fn xal_xif_meta_name_loop(m: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+pub fn xal_xif_meta_name_loop(m: String, i: i64, n: i64, start: i64, acc: XalStrList) -> Val {
     if (i >= n) {
         None
     } else if (al_at(m, i) == 34) {
@@ -6202,7 +6204,7 @@ pub fn xal_xif_meta_name_loop(m: Val, i: Val, n: Val, start: Val, acc: Val) -> V
 }
 
 /// Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
-pub fn xal_xif_meta_name(m: Val) -> Val {
+pub fn xal_xif_meta_name(m: String) -> Val {
     let q1 = string_find(m, "\"", 0);
     if (q1 >= 0) {
         xal_xif_meta_name_loop(m, al_wrap((q1 + 1)), m.len(), al_wrap((q1 + 1)), None)
@@ -6212,7 +6214,7 @@ pub fn xal_xif_meta_name(m: Val) -> Val {
 }
 
 /// Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
-pub fn xal_xif_dup_metas(ms: Val, idx: Val, paths: Val, seen: Val) -> Val {
+pub fn xal_xif_dup_metas(ms: XalStrList, idx: i64, paths: XalStrList, seen: XalIntMap) -> (Val, XalIntMap) {
     if ms.is_none() {
         cons(None, seen)
     } else {
@@ -6231,7 +6233,7 @@ pub fn xal_xif_dup_metas(ms: Val, idx: Val, paths: Val, seen: Val) -> Val {
 }
 
 /// Enforce that every struct/data type name across the manifest is defined by at most one module.
-pub fn xal_xif_dup_check(i: Val, n: Val, imap: Val, paths: Val, seen: Val) -> Val {
+pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap) -> Val {
     if (i >= n) {
         None
     } else {
@@ -6245,29 +6247,29 @@ pub fn xal_xif_dup_check(i: Val, n: Val, imap: Val, paths: Val, seen: Val) -> Va
 }
 
 /// Index XIF1 trigger tokens to the list of unit indices that provide matching struct/data metadata.
-pub fn xal_xif_index_trigs(trigs: Val, idx: Val, tmap: Val) -> Val {
+pub fn xal_xif_index_trigs(trigs: XalStrList, idx: i64, tmap: HashMap<String, XalIntList>) -> HashMap<String, XalIntList> {
     if trigs.is_none() {
         tmap
     } else {
-        xal_xif_index_trigs(tail(trigs), idx, map_put(tmap, head(trigs), cons(idx, tmap.get(head(trigs)))))
+        xal_xif_index_trigs(tail(trigs), idx, map_put(tmap, head(trigs), cons(idx, al_map_get_or(tmap, head(trigs), None))))
     }
 }
 
 /// Index XIF1 typed/unique function signatures by full name and by module prefix.
-pub fn xal_xif_index_sigs(sigs: Val, idx: Val, smap: Val, msmap: Val) -> Val {
+pub fn xal_xif_index_sigs(sigs: XalVecList, idx: i64, smap: XalVecMap, msmap: HashMap<String, XalStrList>) -> Vec<Val> {
     if sigs.is_none() {
         vec![smap, msmap]
     } else {
         let sg = head(sigs);
         let nm = al_at(sg, 0);
         let sl = string_find(nm, "/", 0);
-        let nms = (if (sl > 0) { map_put(msmap, (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cons(nm, msmap.get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) } else { msmap });
+        let nms = (if (sl > 0) { map_put(msmap, (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), cons(nm, al_map_get_or(msmap, (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None))) } else { msmap });
         xal_xif_index_sigs(tail(sigs), idx, map_put(smap, nm, vec![idx, al_at(sg, 1), al_at(sg, 2)]), nms)
     }
 }
 
 /// Build the cross-module trigger, signature, and module-prefix maps across all loaded XIF1 interfaces.
-pub fn xal_xif_index_loop(i: Val, n: Val, imap: Val, tmap: Val, smap: Val, msmap: Val) -> Val {
+pub fn xal_xif_index_loop(i: i64, n: i64, imap: XalIdxVecMap, tmap: HashMap<String, XalIntList>, smap: XalVecMap, msmap: HashMap<String, XalStrList>) -> Vec<Val> {
     if (i >= n) {
         vec![tmap, smap, msmap]
     } else {
@@ -6279,13 +6281,13 @@ pub fn xal_xif_index_loop(i: Val, n: Val, imap: Val, tmap: Val, smap: Val, msmap
 }
 
 /// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map
-pub fn xal_xif_context(imap: Val, n: Val) -> Val {
+pub fn xal_xif_context(imap: XalIdxVecMap, n: i64) -> Vec<Val> {
     let ix = xal_xif_index_loop(0, n, imap, HashMap::new(), HashMap::new(), HashMap::new());
     vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2)]
 }
 
 /// Arity map of generated/typed names so unqualified siblings resolve as externs
-pub fn xal_xif_seed_gmap(names: Val, smap: Val, gmap: Val) -> Val {
+pub fn xal_xif_seed_gmap(names: XalStrList, smap: XalVecMap, gmap: XalIntMap) -> XalIntMap {
     if names.is_none() {
         gmap
     } else {
@@ -6295,7 +6297,7 @@ pub fn xal_xif_seed_gmap(names: Val, smap: Val, gmap: Val) -> Val {
 }
 
 /// Collect the set of signature names defined by the current unit so it never imports its own XIF stubs.
-pub fn xal_xif_self_names(sigs: Val, acc: Val) -> Val {
+pub fn xal_xif_self_names(sigs: XalVecList, acc: XalStrSet) -> XalStrSet {
     if sigs.is_none() {
         acc
     } else {
@@ -6304,7 +6306,7 @@ pub fn xal_xif_self_names(sigs: Val, acc: Val) -> Val {
 }
 
 /// Record all sibling unit indices (excluding self) triggered by a referenced symbol.
-pub fn xal_xif_add_idxs(idxs: Val, self_: Val, mods: Val) -> Val {
+pub fn xal_xif_add_idxs(idxs: XalIntList, self_: i64, mods: XalIdxSet) -> XalIdxSet {
     if idxs.is_none() {
         mods
     } else {
@@ -6313,7 +6315,7 @@ pub fn xal_xif_add_idxs(idxs: Val, self_: Val, mods: Val) -> Val {
 }
 
 /// Record a referenced sibling XIF1 signature name when owned by a different unit.
-pub fn xal_xif_add_sig(nm: Val, self_: Val, smap: Val, sigs: Val) -> Val {
+pub fn xal_xif_add_sig(nm: String, self_: i64, smap: XalVecMap, sigs: XalStrSet) -> XalStrSet {
     let rec = smap.get(nm);
     if (al_truthy(rec) && (!(al_at(rec, 0) == self_))) {
         map_put(sigs, nm, true)
@@ -6323,7 +6325,7 @@ pub fn xal_xif_add_sig(nm: Val, self_: Val, smap: Val, sigs: Val) -> Val {
 }
 
 /// Record all sibling XIF1 signature names exported by an imported module.
-pub fn xal_xif_add_sig_names(names: Val, self_: Val, smap: Val, sigs: Val) -> Val {
+pub fn xal_xif_add_sig_names(names: XalStrList, self_: i64, smap: XalVecMap, sigs: XalStrSet) -> XalStrSet {
     if names.is_none() {
         sigs
     } else {
@@ -6332,27 +6334,27 @@ pub fn xal_xif_add_sig_names(names: Val, self_: Val, smap: Val, sigs: Val) -> Va
 }
 
 /// Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on.
-pub fn xal_xif_scan_cands(cbin: Val, pos: Val, n: Val, self_: Val, ictx: Val, mods: Val, sigs: Val) -> Val {
+pub fn xal_xif_scan_cands(cbin: String, pos: i64, n: i64, self_: i64, ictx: Vec<Val>, mods: XalIdxSet, sigs: XalStrSet) -> Vec<Val> {
     if (pos >= n) {
         vec![mods, sigs]
     } else {
         let (tok, np) = xal_read_str_at(cbin, pos);
-        xal_xif_scan_cands(cbin, np, n, self_, ictx, xal_xif_add_idxs((al_at(ictx, 1)).get(tok), self_, mods), xal_xif_add_sig(tok, self_, al_at(ictx, 2), sigs))
+        xal_xif_scan_cands(cbin, np, n, self_, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), tok, None), self_, mods), xal_xif_add_sig(tok, self_, al_at(ictx, 2), sigs))
     }
 }
 
 /// Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures.
-pub fn xal_xif_scan_imports(ibin: Val, pos: Val, n: Val, self_: Val, ictx: Val, mods: Val, sigs: Val) -> Val {
+pub fn xal_xif_scan_imports(ibin: String, pos: i64, n: i64, self_: i64, ictx: Vec<Val>, mods: XalIdxSet, sigs: XalStrSet) -> Vec<Val> {
     if (pos >= n) {
         vec![mods, sigs]
     } else {
         let (m, np) = xal_read_str_at(ibin, pos);
-        xal_xif_scan_imports(ibin, np, n, self_, ictx, xal_xif_add_idxs((al_at(ictx, 1)).get(concat("mod:", m)), self_, mods), xal_xif_add_sig_names((al_at(ictx, 3)).get(m), self_, al_at(ictx, 2), sigs))
+        xal_xif_scan_imports(ibin, np, n, self_, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), concat("mod:", m), None), self_, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self_, al_at(ictx, 2), sigs))
     }
 }
 
 /// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
-pub fn xal_xif_meta_items(idxs: Val, imap: Val, acc: Val) -> Val {
+pub fn xal_xif_meta_items(idxs: XalIntList, imap: XalIdxVecMap, acc: XalStrList) -> XalStrList {
     if idxs.is_none() {
         acc
     } else {
@@ -6361,7 +6363,7 @@ pub fn xal_xif_meta_items(idxs: Val, imap: Val, acc: Val) -> Val {
 }
 
 /// Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
-pub fn xal_xif_meta_items_one(metas: Val, acc: Val) -> Val {
+pub fn xal_xif_meta_items_one(metas: XalStrList, acc: XalStrList) -> XalStrList {
     if metas.is_none() {
         acc
     } else {
@@ -6370,7 +6372,7 @@ pub fn xal_xif_meta_items_one(metas: Val, acc: Val) -> Val {
 }
 
 /// Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
-pub fn xal_xif_sig_items(names: Val, smap: Val, acc: Val) -> Val {
+pub fn xal_xif_sig_items(names: XalStrList, smap: XalVecMap, acc: XalStrList) -> XalStrList {
     if names.is_none() {
         acc
     } else {
@@ -6380,7 +6382,7 @@ pub fn xal_xif_sig_items(names: Val, smap: Val, acc: Val) -> Val {
 }
 
 /// Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
-pub fn xal_xif_pairs(xs: Val, acc: Val) -> Val {
+pub fn xal_xif_pairs(xs: XalIntList, acc: Vec<XalIntPair>) -> Vec<XalIntPair> {
     if xs.is_none() {
         acc
     } else {
@@ -6389,7 +6391,7 @@ pub fn xal_xif_pairs(xs: Val, acc: Val) -> Val {
 }
 
 /// Extract the sorted fixnum unit indices back out of dummy-paired tuples.
-pub fn xal_xif_cars(xs: Val, acc: Val) -> Val {
+pub fn xal_xif_cars<A, B>(xs: Vec<(A, B)>, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -6398,12 +6400,12 @@ pub fn xal_xif_cars(xs: Val, acc: Val) -> Val {
 }
 
 /// Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
-pub fn xal_xif_sort_fx(xs: Val) -> Val {
+pub fn xal_xif_sort_fx(xs: XalIntList) -> XalIntList {
     xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
 }
 
 /// Interface item text for module `self` (or "" when it references no sibling interface names)
-pub fn xal_xif_text_for(self_: Val, cbin: Val, ibin: Val, ictx: Val) -> Val {
+pub fn xal_xif_text_for(self_: i64, cbin: String, ibin: String, ictx: Vec<Val>) -> String {
     let r1 = xal_xif_scan_cands(cbin, 0, cbin.len(), self_, ictx, HashMap::new(), HashMap::new());
     let r2 = (if (ibin.len() == 0) { r1 } else { xal_xif_scan_imports(ibin, 0, ibin.len(), self_, ictx, al_at(r1, 0), al_at(r1, 1)) });
     let mods = al_at(r2, 0);
@@ -6420,7 +6422,7 @@ pub fn xal_xif_text_for(self_: Val, cbin: Val, ibin: Val, ictx: Val) -> Val {
 }
 
 /// Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
-pub fn xal_xif_drop_self(exts: Val, self_names: Val, acc: Val) -> Val {
+pub fn xal_xif_drop_self<V>(exts: Vec<(String, V)>, self_names: XalStrSet, acc: Vec<(String, V)>) -> Vec<(String, V)> {
     if exts.is_none() {
         reverse(acc)
     } else {
@@ -6429,7 +6431,7 @@ pub fn xal_xif_drop_self(exts: Val, self_names: Val, acc: Val) -> Val {
 }
 
 /// Combine per-unit structural declaration hashes into one manifest-wide hash for cache coherence.
-pub fn xal_collect_global_decls_h16(sums: Val, has_any: Val, acc: Val) -> Val {
+pub fn xal_collect_global_decls_h16(sums: XalVecList, has_any: bool, acc: XalStrList) -> String {
     if sums.is_none() {
         if al_truthy(has_any) {
             xal_hash16_multi(reverse(acc))
@@ -6443,7 +6445,7 @@ pub fn xal_collect_global_decls_h16(sums: Val, has_any: Val, acc: Val) -> Val {
 }
 
 /// Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
-pub fn xal_mac_tolower(c: Val) -> Val {
+pub fn xal_mac_tolower(c: i64) -> i64 {
     if ((c >= 65) && (c <= 90)) {
         al_wrap((c + 32))
     } else {
@@ -6452,12 +6454,12 @@ pub fn xal_mac_tolower(c: Val) -> Val {
 }
 
 /// Check whether a byte terminates a Lisp symbol token during defmacro prescanning.
-pub fn xal_mac_delim_p(c: Val) -> Val {
+pub fn xal_mac_delim_p(c: i64) -> bool {
     ((c <= 32) || ((c == 40) || ((c == 41) || ((c == 59) || ((c == 34) || ((c == 39) || ((c == 44) || (c == 96))))))))
 }
 
 /// Skip from ';' to the end of the line during defmacro prescanning.
-pub fn xal_mac_skip_cmt(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_mac_skip_cmt(s: String, i: i64, n: i64) -> i64 {
     if ((i >= n) || (al_at(s, i) == 10)) {
         i
     } else {
@@ -6466,7 +6468,7 @@ pub fn xal_mac_skip_cmt(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Skip a double-quoted string literal (respecting backslash escapes) during defmacro prescanning.
-pub fn xal_mac_skip_str(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_mac_skip_str(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         n
     } else {
@@ -6482,12 +6484,12 @@ pub fn xal_mac_skip_str(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
-pub fn xal_mac_match_at_p(s: Val, i: Val, n: Val) -> Val {
+pub fn xal_mac_match_at_p(s: String, i: i64, n: i64) -> bool {
     (if (al_wrap((i + 8)) <= n) { (if (xal_mac_tolower(al_at(s, i)) == 100) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 1)))) == 101) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 2)))) == 102) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 3)))) == 109) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 4)))) == 97) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 5)))) == 99) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 6)))) == 114) { (if (xal_mac_tolower(al_at(s, al_wrap((i + 7)))) == 111) { (if (al_wrap((i + 8)) == n) { true } else { xal_mac_delim_p(al_at(s, al_wrap((i + 8)))) }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
-pub fn xal_mac_bar_unesc(c: Val) -> Val {
+pub fn xal_mac_bar_unesc(c: i64) -> i64 {
     if (c == 110) {
         10
     } else if (c == 116) {
@@ -6504,7 +6506,7 @@ pub fn xal_mac_bar_unesc(c: Val) -> Val {
 }
 
 /// Return the expected lowercase ASCII byte at offset pos of 'defmacro'.
-pub fn xal_mac_defmacro_byte(pos: Val) -> Val {
+pub fn xal_mac_defmacro_byte(pos: i64) -> i64 {
     if (pos == 0) {
         100
     } else if (pos == 1) {
@@ -6527,7 +6529,7 @@ pub fn xal_mac_defmacro_byte(pos: Val) -> Val {
 }
 
 /// Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'.
-pub fn xal_mac_scan_bar(s: Val, idx: Val, n: Val, pos: Val, ok: Val) -> Val {
+pub fn xal_mac_scan_bar(s: String, idx: i64, n: i64, pos: i64, ok: bool) -> (bool, i64) {
     if (idx >= n) {
         cons(None, n)
     } else {
@@ -6550,7 +6552,7 @@ pub fn xal_mac_scan_bar(s: Val, idx: Val, n: Val, pos: Val, ok: Val) -> Val {
 }
 
 /// Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro.
-pub fn xal_may_have_defmacro_loop(s: Val, i: Val, n: Val, prev_delim: Val) -> Val {
+pub fn xal_may_have_defmacro_loop(s: String, i: i64, n: i64, prev_delim: bool) -> bool {
     if (i >= n) {
         None
     } else {
@@ -6577,7 +6579,7 @@ pub fn xal_may_have_defmacro_loop(s: Val, i: Val, n: Val, prev_delim: Val) -> Va
 }
 
 /// Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
-pub fn xal_may_have_defmacro_p(s: Val) -> Val {
+pub fn xal_may_have_defmacro_p(s: Val) -> bool {
     if s.is_none() {
         None
     } else {
@@ -6588,7 +6590,7 @@ pub fn xal_may_have_defmacro_p(s: Val) -> Val {
 
 /// Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
 // !caps: (!fs-ro !try)
-pub fn xal_any_has_defmacro_loop(fstats: Val) -> Val {
+pub fn xal_any_has_defmacro_loop(fstats: XalVecList) -> Val {
     if fstats.is_none() {
         (None, None)
     } else {
@@ -6608,7 +6610,7 @@ pub fn xal_any_has_defmacro_loop(fstats: Val) -> Val {
 
 /// Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction.
 // !caps: (!fs-ro !try)
-pub fn xal_package_unit_srcs_loop(fstats: Val, acc: Val, shas_rev: Val) -> Val {
+pub fn xal_package_unit_srcs_loop(fstats: XalVecList, acc: XalStrList, shas_rev: XalStrList) -> Val {
     if fstats.is_none() {
         (bytes_concat(reverse(acc)), reverse(shas_rev), None)
     } else {
@@ -6625,13 +6627,13 @@ pub fn xal_package_unit_srcs_loop(fstats: Val, acc: Val, shas_rev: Val) -> Val {
 }
 
 /// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
-pub fn xal_xme_path(cache_dir: Val, comp_key: Val, idx: Val, src_sha: Val, pre_sha: Val) -> Val {
+pub fn xal_xme_path(cache_dir: String, comp_key: String, idx: i64, src_sha: String, pre_sha: String) -> String {
     xal_path_join(cache_dir, concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme2", idx.to_string(), src_sha, pre_sha]), ".xme"))
 }
 
 /// Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses.
 // !caps: (!fs-ro !try)
-pub fn xal_xme_collect_loop(fstats: Val, src_shas: Val, pre_path: Val, pre_sha: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, queued: Val, jobs_rev: Val, paths_rev: Val) -> Val {
+pub fn xal_xme_collect_loop(fstats: XalVecList, src_shas: XalStrList, pre_path: String, pre_sha: String, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, queued: XalStrSet, jobs_rev: XalVecList, paths_rev: XalStrList) -> Val {
     if fstats.is_none() {
         (reverse(jobs_rev), reverse(paths_rev))
     } else {
@@ -6651,7 +6653,7 @@ pub fn xal_xme_collect_loop(fstats: Val, src_shas: Val, pre_path: Val, pre_sha: 
 
 /// Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation.
 // !caps: (!fs-ro !try)
-pub fn xal_xme_load_fstats(xps: Val, secret: Val, idx: Val, fstats_rev: Val) -> Val {
+pub fn xal_xme_load_fstats(xps: XalStrList, secret: String, idx: i64, fstats_rev: XalVecList) -> Val {
     if xps.is_none() {
         (reverse(fstats_rev), None)
     } else {
@@ -6667,7 +6669,7 @@ pub fn xal_xme_load_fstats(xps: Val, secret: Val, idx: Val, fstats_rev: Val) -> 
 
 /// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme).
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_prepare_macro_fstats(user_paths: Val, fstats: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, nw: Val) -> Val {
+pub fn xal_prepare_macro_fstats(user_paths: XalStrList, fstats: XalVecList, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, nw: i64) -> Val {
     let (has_mac, herr) = xal_any_has_defmacro_loop(fstats);
     if al_truthy(herr) {
         (None, None, herr)
@@ -6747,7 +6749,7 @@ pub fn xal_prepare_macro_fstats(user_paths: Val, fstats: Val, comp_key: Val, cac
 
 /// Compute each unit's obj-id, externs + XIF1 slice, and content cache key, queuing parallel 'user' compile jobs for HMAC cache misses.
 // !caps: (!fs-ro !try)
-pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, idx: Val, compiler_bin: Val, compiler_key: Val, cache_dir: Val, secret: Val, gmap: Val, umap: Val, cmap: Val, mod_sig_map: Val, global_decls_h16: Val, ictx: Val, is_a64: Val, used_ids: Val, x2paths_rev: Val, jobs_rev: Val, uhits: Val, umisses: Val) -> Val {
+pub fn xal_plan_user_objs(orig_paths: XalStrList, paths: XalStrList, hashes: XalStrList, sizes: XalIntList, sums: XalVecList, idx: i64, compiler_bin: String, compiler_key: String, cache_dir: String, secret: String, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, mod_sig_map: HashMap<String, Vec<XalStrAnyPair>>, global_decls_h16: String, ictx: Vec<Val>, is_a64: bool, used_ids: XalStrSet, x2paths_rev: XalStrList, jobs_rev: XalVecList, uhits: i64, umisses: i64) -> Vec<Val> {
     if paths.is_none() {
         vec![reverse(x2paths_rev), reverse(jobs_rev), uhits, umisses]
     } else {
@@ -6763,7 +6765,7 @@ pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, 
         let ibin = al_at(sum_2, 6);
         let exts_raw = (if (ibin.len() == 0) { xal_collect_externs_bin(cbin, 0, cbin.len(), gmap, umap, cmap, None) } else { {
     let self_sigs = xal_collect_tbin_set(al_at(sum_2, 4), 0, (al_at(sum_2, 4)).len(), HashMap::new());
-    let em0: HashMap<Val, Val> = xal_collect_externs_map(cbin, 0, cbin.len(), gmap, umap, cmap, HashMap::new()); // !unique
+    let em0: XalUniqAnyMap = xal_collect_externs_map(cbin, 0, cbin.len(), gmap, umap, cmap, HashMap::new());
     let em1 = xal_collect_import_externs(ibin, 0, ibin.len(), mod_sig_map, self_sigs, em0);
     xal_map_to_alist(map_keys(em1), em1, None)
 } });
@@ -6786,11 +6788,11 @@ pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, 
 
 /// Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context.
 // !caps: (!fs-ro !try)
-pub fn xal_plan_all_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, cfg: Val) -> Val {
+pub fn xal_plan_all_objs(orig_paths: XalStrList, paths: XalStrList, hashes: XalStrList, sizes: XalIntList, sums: XalVecList, cfg: Vec<Val>) -> Val {
     let gmap = al_at(cfg, 3);
     let umap = al_at(cfg, 4);
     let cmap = al_at(cfg, 5);
-    let is_a64 = (if (cfg.len() > 8) { al_at(cfg, 8) } else { None });
+    let is_a64 = al_vec_get_or(cfg, 8, None);
     let mod_sig_map = xal_build_mod_sig_map(sums, gmap, umap, cmap);
     let gdecls = xal_collect_global_decls_h16(sums, None, None);
     let r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), is_a64, HashMap::new(), None, None, 0, 0);
@@ -6798,18 +6800,18 @@ pub fn xal_plan_all_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, s
 }
 
 /// Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.
-pub fn xal_ns_to_ms10(ns: Val) -> Val {
+pub fn xal_ns_to_ms10(ns: i64) -> i64 {
     al_wrap(al_div(al_wrap((ns + 50000)), 100000))
 }
 
 /// Format tenths of a millisecond as '<whole>.<frac>'.
-pub fn xal_fmt_ms10(ms10: Val) -> Val {
+pub fn xal_fmt_ms10(ms10: i64) -> String {
     concat((al_wrap(al_div(ms10, 10))).to_string(), ".", (al_mod(ms10, 10)).to_string())
 }
 
 /// Shared load+link tail for both plan-hit fast path and full incremental build path
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_finish_build(all_x2s: Val, verified_raws: Val, meta: Val, t_tot0: Val, scan_ns: Val, comp_ns: Val) -> Val {
+pub fn xal_finish_build(all_x2s: XalStrList, verified_raws: XalStrList, meta: Vec<Val>, t_tot0: i64, scan_ns: i64, comp_ns: i64) -> Val {
     let out_elf = al_at(meta, 0);
     let manifest_path = al_at(meta, 1);
     let compiler_bin = al_at(meta, 2);
@@ -6848,7 +6850,7 @@ pub fn xal_finish_build(all_x2s: Val, verified_raws: Val, meta: Val, t_tot0: Val
 /// Reap temp files orphaned by a killed link: ONLY regular, user-owned, non-symlink files named
 /// `.tmp_*` directly inside the validated cache dir and older than ALIEN_XAO_TMP_AGE_MIN minutes
 /// (default 60; a non-numeric value falls back to 60). Live links keep their temps younger than that.
-pub fn xal_reap_stale_tmps_script() -> Val {
+pub fn xal_reap_stale_tmps_script() -> String {
     concat("age=${ALIEN_XAO_TMP_AGE_MIN:-60}; case \"$age\" in ''|*[!0-9]*) age=60;; esac; ", "/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" ", "-name '.tmp_*' -mmin \"+$age\" -delete 2>/dev/null || true; ")
 }
 
@@ -6859,13 +6861,13 @@ pub fn xal_reap_stale_tmps_script() -> Val {
 /// old-format file is removed ONLY together with its regular, user-owned, non-symlink sidecar (look-alike user files
 /// without a sidecar stay), and an old-format sidecar whose data file is gone is removed as an orphan.
 /// Regular, user-owned, non-symlink files directly inside the validated cache dir only.
-pub fn xal_reap_old_format_script() -> Val {
+pub fn xal_reap_old_format_script() -> String {
     concat("/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" ", "-regextype posix-extended -regex '.*/(_sigs_v[1-5][.]bin|_plan_v1[.]bin|[^/]+_[0-9a-f]{16}[.]xao2|xif_[0-9a-f]{16}[.]xif|xme_[0-9a-f]{16}[.]xme)([.]mac)?' ", "-exec /bin/sh -c 'for f; do case \"$f\" in ", "*.mac) d=${f%.mac}; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then /bin/rm -f -- \"$f\"; fi;; ", "*) m=\"$f.mac\"; if [ -f \"$m\" ] && [ ! -L \"$m\" ] && [ -O \"$m\" ]; then /bin/rm -f -- \"$f\" \"$m\"; fi;; ", "esac; done' _ {} + 2>/dev/null || true; ")
 }
 
 /// Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
 // !caps: !exec
-pub fn xal_prepare_cache_dir(path: Val) -> Val {
+pub fn xal_prepare_cache_dir(path: String) -> Val {
     let check = concat("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); ", xal_check_ancestors_script(), "/usr/bin/mkdir -p -- \"$directory\"; [ \"$(/usr/bin/stat -c %u -- \"$directory\")\" = \"$me\" ]; ", "mode=$(/usr/bin/stat -c %a -- \"$directory\"); [ \"$mode\" = 700 ]; ", "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 ", "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); ", "[ -z \"$bad\" ]; ", xal_reap_stale_tmps_script(), xal_reap_old_format_script(), "printf %s \"$directory\"");
     let res = sys_exec(vec!["/bin/sh", "-c", check, "_", path], "");
     if (head(res) == 0) {
@@ -6876,12 +6878,12 @@ pub fn xal_prepare_cache_dir(path: Val) -> Val {
 }
 
 /// Return the POSIX shell snippet canonicalizing --out-elf into target realpath (out_r), parent realpath (out_p), and symlink-preserving path (out_d).
-pub fn xal_sh_resolve_out_script() -> Val {
+pub fn xal_sh_resolve_out_script() -> String {
     concat("[ -n \"$out\" ] || exit 2; ", "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; ", "t=$out; while [ \"${t%/}\" != \"$t\" ] && [ \"$t\" != \"/\" ]; do t=${t%/}; done; ", "case \"$t\" in ", "/) out_p=/; out_d=/ ;; ", "*/*) d=${t%/*}; d=${d:-/}; b=${t##*/}; ", "out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; ", "case \"$b\" in ''|.) out_d=$out_p ;; ..) out_d=$(/usr/bin/realpath -m -- \"$out_p/..\") || exit 2 ;; *) out_d=${out_p%/}/$b ;; esac ;; ", ".|..) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=$out_r ;; ", "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$t ;; ", "esac; ")
 }
 
 /// Turn a tagged cache-alias probe result (key:/plan:/cache:/stage:) into a clear error message.
-pub fn xal_format_cache_alias(raw: Val) -> Val {
+pub fn xal_format_cache_alias(raw: String) -> String {
     if ((raw.len() >= 4) && ((&raw[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "key:")) {
         concat("XAO output aliases the XAO cache key file: ", (&raw[4..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else if ((raw.len() >= 5) && ((&raw[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "plan:")) {
@@ -6898,7 +6900,7 @@ pub fn xal_format_cache_alias(raw: Val) -> Val {
 /// Refuse --out-elf aliasing the cache key file, plan file, cache dir (or any path inside it),
 /// or the private staging dir — even when --out-elf does not exist yet or is a dangling symlink.
 // !caps: !exec
-pub fn xal_output_cache_alias(output: Val, cache_dir: Val, key_path: Val, plan_path: Val, staging_dir: Val) -> Val {
+pub fn xal_output_cache_alias(output: String, cache_dir: Val, key_path: Val, plan_path: Val, staging_dir: Val) -> Val {
     let check = concat("out=$1; cdir=$2; kf=$3; pf=$4; sdir=$5; ", xal_sh_resolve_out_script(), "in_dir() { [ \"$1\" = \"$2\" ] && return 0; case \"$2\" in /) return 0;; *) case \"$1\" in \"$2\"/*) return 0;; esac;; esac; return 1; }; ", "same_p() { [ \"$out\" -ef \"$1\" ] && return 0; r=$(/usr/bin/realpath -m -- \"$1\") || exit 2; [ \"$out_r\" = \"$r\" ] || [ \"$out_d\" = \"$r\" ]; }; ", "if [ -z \"$kf\" ]; then ", "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; ", "elif [ -n \"${XDG_CONFIG_HOME:-}\" ]; then kf=$XDG_CONFIG_HOME/alien/xao-cache.key; ", "elif [ -n \"${HOME:-}\" ]; then kf=$HOME/.config/alien/xao-cache.key; fi; fi; ", "if [ -n \"$kf\" ] && same_p \"$kf\"; then printf 'key:%s' \"$kf\" || exit 2; exit 0; fi; ", "if [ -n \"$pf\" ] && same_p \"$pf\"; then printf 'plan:%s' \"$pf\" || exit 2; exit 0; fi; ", "if [ -n \"$cdir\" ]; then cr=$(/usr/bin/realpath -m -- \"$cdir\") || exit 2; ", "if [ \"$out\" -ef \"$cdir\" ] || in_dir \"$out_r\" \"$cr\" || in_dir \"$out_d\" \"$cr\" || in_dir \"$out_p\" \"$cr\"; then printf 'cache:%s' \"$cr\" || exit 2; exit 0; fi; fi; ", "if [ -n \"$sdir\" ]; then sr=$(/usr/bin/realpath -m -- \"$sdir\") || exit 2; ", "if [ \"$out\" -ef \"$sdir\" ] || in_dir \"$out_r\" \"$sr\" || in_dir \"$out_d\" \"$sr\" || in_dir \"$out_p\" \"$sr\"; then printf 'stage:%s' \"$sr\" || exit 2; exit 0; fi; fi; ", "exit 1");
     let res = sys_exec(vec!["/bin/sh", "-c", check, "_", output, (if cache_dir.is_none() { "" } else { cache_dir }), (if key_path.is_none() { "" } else { key_path }), (if plan_path.is_none() { "" } else { plan_path }), (if staging_dir.is_none() { "" } else { staging_dir })], "");
     if (head(res) == 0) {
@@ -6912,7 +6914,7 @@ pub fn xal_output_cache_alias(output: Val, cache_dir: Val, key_path: Val, plan_p
 
 /// Check in bounded argv batches (falling back to size 1 on E2BIG) whether --out-elf aliases any build input file.
 // !caps: !exec
-pub fn xal_output_input_alias_loop(output: Val, inputs: Val, batch_size: Val) -> Val {
+pub fn xal_output_input_alias_loop(output: String, inputs: XalStrList, batch_size: i64) -> Val {
     if inputs.is_none() {
         (None, None)
     } else {
@@ -6933,12 +6935,12 @@ pub fn xal_output_input_alias_loop(output: Val, inputs: Val, batch_size: Val) ->
 
 /// Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file.
 // !caps: !exec
-pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
+pub fn xal_output_input_alias(output: String, inputs: XalStrList) -> Val {
     xal_output_input_alias_loop(output, inputs, 16)
 }
 
 /// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
-pub fn xal_norm_target(tgt: Val) -> Val {
+pub fn xal_norm_target(tgt: String) -> Val {
     if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
         "x86_64-linux"
     } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux")) {
@@ -6950,7 +6952,7 @@ pub fn xal_norm_target(tgt: Val) -> Val {
 
 /// Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_build_manifest_target(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val, target: Val) -> Val {
+pub fn xal_build_manifest_target(manifest_path: String, out_elf: String, compiler_bin: String, cache_dir: String, wb_pair: XalIntPair, target: Val) -> Val {
     let ntgt = xal_norm_target((if (target.is_none() || (target == "")) { "x86_64-linux" } else { target }));
     if ntgt.is_none() {
         (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", target))
@@ -7001,13 +7003,13 @@ pub fn xal_build_manifest_target(manifest_path: Val, out_elf: Val, compiler_bin:
 
 /// Incremental manifest builder entrypoint defaulting to x86_64-linux.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_build_manifest(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val) -> Val {
+pub fn xal_build_manifest(manifest_path: String, out_elf: String, compiler_bin: String, cache_dir: String, wb_pair: XalIntPair) -> Val {
     xal_build_manifest_target(manifest_path, out_elf, compiler_bin, cache_dir, wb_pair, "x86_64-linux")
 }
 
 /// Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_rt_compile_worker(parent: Val, job: Val) -> Val {
+pub fn xal_rt_compile_worker(parent: Pid, job: Vec<Val>) -> Val {
     let err = xal_exec_compile_job(job);
     send(parent, vec![sym("rt-done"), self_(), err])
 }
@@ -7031,7 +7033,7 @@ pub fn xal_join_rt_actor(rt_pid: Val) -> Val {
 
 /// Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, _stdlib, XIF1 interfaces, and parallel user .xao2 builds.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, rt_x2: Val, rt_hit: Val, rt_seq_job: Val, manifest_path: Val, out_elf: Val, compiler_bin: Val, comp_key: Val, compiler_label: Val, secret: Val, target: Val, is_a64: Val, cache_dir: Val, nw: Val, bss_size: Val, t_scan0: Val) -> Val {
+pub fn xal_incr_pipeline(user_paths: XalStrList, fstats: XalVecList, rt_x2: String, rt_hit: bool, rt_seq_job: Val, manifest_path: String, out_elf: String, compiler_bin: String, comp_key: String, compiler_label: String, secret: String, target: String, is_a64: bool, cache_dir: String, nw: i64, bss_size: i64, t_scan0: i64) -> Vec<Val> {
     let n_user = xal_list_len(user_paths);
     let (eff_paths, eff_fstats, mac_err) = xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_bin, secret, nw);
     if al_truthy(mac_err) {
@@ -7098,7 +7100,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, rt_x2: Val, rt_hit: Val, 
 
 /// Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_build_manifest_private(manifest_path: Val, out_elf: Val, compiler: Val, cache_dir: Val, wb_pair: Val) -> Val {
+pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compiler: Vec<Val>, cache_dir: String, wb_pair: XalIntPair) -> Val {
     let workers = head(wb_pair);
     let bss_size = tail(wb_pair);
     let t_tot0 = sys_time_ns();
@@ -7106,9 +7108,9 @@ pub fn xal_build_manifest_private(manifest_path: Val, out_elf: Val, compiler: Va
     let comp_key = al_at(compiler, 1);
     let compiler_label = al_at(compiler, 2);
     let secret = al_at(compiler, 3);
-    let raw_target = (if (compiler.len() > 4) { al_at(compiler, 4) } else { "x86_64-linux" });
-    let key_path = (if (compiler.len() > 5) { al_at(compiler, 5) } else { None });
-    let staging_dir = (if (compiler.len() > 6) { al_at(compiler, 6) } else { None });
+    let raw_target = al_vec_get_or(compiler, 4, "x86_64-linux");
+    let key_path = al_vec_get_or(compiler, 5, None);
+    let staging_dir = al_vec_get_or(compiler, 6, None);
     let target = xal_norm_target((if (raw_target.is_none() || (raw_target == "")) { "x86_64-linux" } else { raw_target }));
     let is_a64 = (target == "aarch64-linux");
     if target.is_none() {
@@ -7181,7 +7183,7 @@ pub fn xal_build_manifest_private(manifest_path: Val, out_elf: Val, compiler: Va
 }
 
 /// Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
-pub fn xal_emit_rip(code_rev: Val, rels_rev: Val, cur_len: Val, pfx_bytes: Val, sym_2: Val) -> Val {
+pub fn xal_emit_rip(code_rev: XalStrList, rels_rev: Vec<XalIntStrPair>, cur_len: i64, pfx_bytes: String, sym_2: String) -> Val {
     let plen = pfx_bytes.len();
     let rel_off = al_wrap((cur_len + plen));
     let nc = cons(bytes_u32(0), cons(pfx_bytes, code_rev));
@@ -7190,12 +7192,12 @@ pub fn xal_emit_rip(code_rev: Val, rels_rev: Val, cur_len: Val, pfx_bytes: Val, 
 }
 
 /// Self-test helper appending literal machine code bytes to the synthetic object code buffer.
-pub fn xal_emit_raw(code_rev: Val, cur_len: Val, b: Val) -> Val {
+pub fn xal_emit_raw(code_rev: XalStrList, cur_len: i64, b: String) -> Val {
     (cons(b, code_rev), al_wrap((cur_len + b.len())))
 }
 
 /// Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
-pub fn xal_self_test_build_obj2() -> Val {
+pub fn xal_self_test_build_obj2() -> Vec<Val> {
     let (c1, r1, l1) = xal_emit_rip(None, None, 0, xal_bytes_of(vec![72, 141, 5]), "xg_const_val");
     let (c2, l2) = xal_emit_raw(c1, l1, xal_bytes_of(vec![72, 199, 0, 10, 0, 0, 0]));
     let (c3, r3, l3) = xal_emit_rip(c2, r1, l2, xal_bytes_of(vec![72, 141, 5]), "xm_mut_accum");
@@ -7222,14 +7224,17 @@ pub fn xal_self_test_build_obj2() -> Val {
 }
 
 /// Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
-// !caps: !try
 pub fn xal_run_self_test_sigs() -> Val {
     let sample = bytes_concat(vec!["; comment (def fake (x) x)\n", "(def g-str () \"(def in-str (a) a)\")\n", "'(def quoted-fn (q) q)\n", "'\"str-clears-quote\" (def after-str (s) s)\n", "(defun add-two ; inline comment\n", "  (a b) (+ a b *ext-g* (ext-fn a)))\n", "(def- helper () nil)\n", "(def zero-nil nil 7)\n"]);
     let sig = xal_scan_sigs(sample);
     let df = al_at(sig, 0);
     let ldf = al_at(sig, 1);
     let refs = al_at(sig, 3);
-    let ext_str = xal_format_externs(vec![cons("ext-fn", 1), cons("mut", cons(1, 1)), cons("log1", cons(1, cons(0, 1))), cons("um", cons(2, cons(1, 257)))]);
+    let ext_e0: XalStrAnyPair = cons("ext-fn", 1);
+    let ext_e1: XalStrAnyPair = cons("mut", cons(1, 1));
+    let ext_e2: XalStrAnyPair = cons("log1", cons(1, cons(0, 1)));
+    let ext_e3: XalStrAnyPair = cons("um", cons(2, cons(1, 257)));
+    let ext_str = xal_format_externs(vec![ext_e0, ext_e1, ext_e2, ext_e3]);
     if (!((df.len() == 4) && (df.get("g-str") == 0) && (df.get("after-str") == 1) && (df.get("add-two") == 2) && (df.get("zero-nil") == 0))) {
         "Self-test failed: bad defuns map"
     } else if (!((ldf.len() == 1) && (ldf.get("helper") == 0))) {
@@ -7343,7 +7348,6 @@ pub fn xal_run_self_test_sigs() -> Val {
 }
 
 /// Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
-// !caps: !try
 pub fn xal_run_self_test_xif() -> Val {
     let txt = bytes_concat(vec!["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"]);
     let (rec, err) = xal_xif_parse(txt);
@@ -7494,7 +7498,7 @@ pub fn xal_st_dollar_u_checks() -> Val {
 }
 
 /// Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
-pub fn xal_st_cap_roundtrip(raw: Val) -> Val {
+pub fn xal_st_cap_roundtrip(raw: String) -> Val {
     let (o, pe) = xal_parse_xao1(raw);
     if al_truthy(pe) {
         (None, pe)
@@ -7586,7 +7590,7 @@ pub fn xal_st_cap_link_checks() -> Val {
 
 /// Create a mode-0700 private temporary directory for linker self-tests.
 // !caps: !exec
-pub fn xal_mktemp_dir(pfx: Val) -> Val {
+pub fn xal_mktemp_dir(pfx: String) -> Val {
     let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "");
     let rc = head(ex);
     let out = head(tail(ex));
@@ -7614,7 +7618,7 @@ pub fn xal_rm_temp_dir(dir: Val) -> Val {
 /// Expected defuns come from builtin parse-lisp; the scanner must report the same (name . arity) set, keep scanning code
 /// that follows tokens such as '|;| '|"| '|)|, and never leak comment/string/bar-token text into the symbol references.
 /// Extract the expected public (name . arity) map from builtin parse-lisp output for reader-parity testing.
-pub fn xal_rc_expected_defs(forms: Val, acc: Val) -> Val {
+pub fn xal_rc_expected_defs(forms: Vec<Val>, acc: XalIntMap) -> XalIntMap {
     if forms.is_none() {
         acc
     } else if (pairp(head(forms)) && symbolp(head(head(forms))) && (head(head(forms)).to_string() == "def") && pairp(tail(head(forms))) && symbolp(head(tail(head(forms)))) && pairp(tail(tail(head(forms))))) {
@@ -7625,10 +7629,10 @@ pub fn xal_rc_expected_defs(forms: Val, acc: Val) -> Val {
 }
 
 /// Check that two defun arity maps agree on every key in ks.
-pub fn xal_rc_map_same(a: Val, b: Val, ks: Val) -> Val {
+pub fn xal_rc_map_same(a: XalIntMap, b: XalIntMap, ks: XalStrList) -> bool {
     if ks.is_none() {
         true
-    } else if (!(b.contains_key(head(ks)) && (a.get(head(ks)) == b.get(head(ks))))) {
+    } else if (!(b.contains_key(head(ks)) && (al_map_get_or(a, head(ks), -1) == al_map_get_or(b, head(ks), -2)))) {
         None
     } else {
         xal_rc_map_same(a, b, tail(ks))
@@ -7636,11 +7640,8 @@ pub fn xal_rc_map_same(a: Val, b: Val, ks: Val) -> Val {
 }
 
 /// Assert that xal-scan-sigs extracts the exact same public defun arities as builtin parse-lisp on a sample.
-// !caps: !try
-pub fn xal_rc_check_text(label: Val, txt: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(txt)
-}));
+pub fn xal_rc_check_text(label: String, txt: String) -> Val {
+    let r = try_parse_lisp(txt);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         concat(label, ": compiler reader rejects the sample: ", al_at(r, 1))
     } else {
@@ -7668,7 +7669,7 @@ pub fn xal_rc_corpus_path() -> Val {
 }
 
 /// Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.
-// !caps: (!fs-ro !try)
+// !caps: !fs-ro
 pub fn xal_st_reader_parity() -> Val {
     let s1 = bytes_concat(vec!["(def f1 (x) (+ x 1) '|;| (+ x 1000))\n", "(def |g h| (a b) '|\"| (zz a))\n", "(def f3 () '|)| (def-not 1))\n", "(def f4 (q) (ref-after |a b| |;| q))\n", "(def f5 () \"(def in-str (a) a) |\" ; (def in-comment () 1) |\n", "  (def |f 6| () 1))\n"]);
     let e1 = xal_rc_check_text("sample", s1);
@@ -7777,7 +7778,7 @@ pub fn xal_run_self_test() -> Val {
 /// Options vec (9 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
 /// Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
-pub fn xal_parse_cli(args: Val, opts: Val) -> Val {
+pub fn xal_parse_cli(args: XalStrList, opts: Vec<Val>) -> Val {
     if args.is_none() {
         (opts, None)
     } else {
@@ -7851,7 +7852,7 @@ pub fn xal_parse_cli(args: Val, opts: Val) -> Val {
 }
 
 /// Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
-pub fn xalj_hex_nibble(v: Val) -> Val {
+pub fn xalj_hex_nibble(v: i64) -> String {
     if (v < 10) {
         bytes_byte(al_wrap((48 + v)))
     } else {
@@ -7860,7 +7861,7 @@ pub fn xalj_hex_nibble(v: Val) -> Val {
 }
 
 /// Escape a special or invalid byte into its JSON string escape sequence.
-pub fn xalj_json_esc_char(cc: Val) -> Val {
+pub fn xalj_json_esc_char(cc: i64) -> String {
     if (cc == 92) {
         "\\\\"
     } else if (cc == 34) {
@@ -7877,14 +7878,14 @@ pub fn xalj_json_esc_char(cc: Val) -> Val {
 }
 
 /// Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
-pub fn xalj_cont_at_p(s: Val, i: Val, n: Val, lo: Val, hi: Val) -> Val {
+pub fn xalj_cont_at_p(s: String, i: i64, n: i64, lo: i64, hi: i64) -> bool {
     ((i < n) && ((al_at(s, i) >= lo) && (al_at(s, i) <= hi)))
 }
 
 /// Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
 /// byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
 /// surrogate, > U+10FFFF, truncated, lone continuation).
-pub fn xalj_utf8_len(s: Val, i: Val, n: Val) -> Val {
+pub fn xalj_utf8_len(s: String, i: i64, n: i64) -> i64 {
     let c = al_at(s, i);
     if ((c >= 194) && (c <= 223)) {
         if al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) {
@@ -7935,7 +7936,7 @@ pub fn xalj_utf8_len(s: Val, i: Val, n: Val) -> Val {
 
 /// Valid UTF-8 passes through unchanged; every byte of an invalid sequence
 /// becomes \u00XX; quote, backslash and controls are escaped.
-pub fn xalj_json_esc_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val) -> Val {
+pub fn xalj_json_esc_loop(s: String, i: i64, n: i64, seg: i64, acc: XalStrList) -> String {
     if (i >= n) {
         let acc2 = (if (i > seg) { cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
         bytes_concat(reverse(acc2))
@@ -7961,17 +7962,17 @@ pub fn xalj_json_esc_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val) -> Val {
 }
 
 /// Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop.
-pub fn xal_json_esc_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xal_json_esc_loop(s: String, i: i64, n: i64, acc: XalStrList) -> String {
     xalj_json_esc_loop(s, i, n, i, acc)
 }
 
 /// Format a string as a double-quoted JSON string literal.
-pub fn xal_json_str(s: Val) -> Val {
+pub fn xal_json_str(s: String) -> String {
     bytes_concat(vec!["\"", xal_json_esc_loop(s, 0, s.len(), None), "\""])
 }
 
 /// Format a Lisp boolean as JSON 'true' or 'false'.
-pub fn xal_json_bool(b: Val) -> Val {
+pub fn xal_json_bool(b: bool) -> String {
     if al_truthy(b) {
         "true"
     } else {
@@ -7981,13 +7982,13 @@ pub fn xal_json_bool(b: Val) -> Val {
 
 /// Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
 // !caps: !io
-pub fn xal_print_build_json(st: Val) -> Val {
+pub fn xal_print_build_json(st: Vec<Val>) -> Val {
     print(bytes_concat(vec!["{\n", "  \"out_elf\": ", xal_json_str(al_at(st, 0)), ",\n", "  \"manifest\": ", xal_json_str(al_at(st, 1)), ",\n", "  \"compiler\": ", xal_json_str(al_at(st, 2)), ",\n", "  \"cache_dir\": ", xal_json_str(al_at(st, 3)), ",\n", "  \"total_objects\": ", (al_at(st, 4)).to_string(), ",\n", "  \"user_objects\": ", (al_at(st, 5)).to_string(), ",\n", "  \"include_stdlib\": ", xal_json_bool(al_at(st, 6)), ",\n", "  \"hits\": ", (al_at(st, 7)).to_string(), ",\n", "  \"misses\": ", (al_at(st, 8)).to_string(), ",\n", "  \"user_hits\": ", (al_at(st, 9)).to_string(), ",\n", "  \"user_misses\": ", (al_at(st, 10)).to_string(), ",\n", "  \"rt_hit\": ", xal_json_bool(al_at(st, 11)), ",\n", "  \"stdlib_hit\": ", xal_json_bool(al_at(st, 12)), ",\n", "  \"scan_ms\": ", xal_fmt_ms10(al_at(st, 13)), ",\n", "  \"compile_ms\": ", xal_fmt_ms10(al_at(st, 14)), ",\n", "  \"load_ms\": ", xal_fmt_ms10(al_at(st, 15)), ",\n", "  \"link_ms\": ", xal_fmt_ms10(al_at(st, 16)), ",\n", "  \"total_ms\": ", xal_fmt_ms10(al_at(st, 17)), ",\n", "  \"elf_bytes\": ", (al_at(st, 18)).to_string(), ",\n", "  \"code_bytes\": ", (al_at(st, 19)).to_string(), ",\n", "  \"data_bytes\": ", (al_at(st, 20)).to_string(), ",\n", "  \"symbols\": ", (al_at(st, 21)).to_string(), ",\n", "  \"exports\": ", (al_at(st, 22)).to_string(), ",\n", "  \"rel32\": ", (al_at(st, 23)).to_string(), ",\n", "  \"rel64\": ", (al_at(st, 24)).to_string(), "\n", "}"]))
 }
 
 /// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
-pub fn xal_print_build_text(st: Val) -> Val {
+pub fn xal_print_build_text(st: Vec<Val>) -> Val {
     print(bytes_concat(vec!["Built ", al_at(st, 0), " (", (al_at(st, 18)).to_string(), " B, ", (al_at(st, 5)).to_string(), " engines, cache ", (al_at(st, 7)).to_string(), "/", (al_at(st, 4)).to_string(), " hits) in ", xal_fmt_ms10(al_at(st, 17)), " ms (scan=", xal_fmt_ms10(al_at(st, 13)), ", compile=", xal_fmt_ms10(al_at(st, 14)), ", load=", xal_fmt_ms10(al_at(st, 15)), ", link=", xal_fmt_ms10(al_at(st, 16)), ")"]))
 }
 
@@ -8027,7 +8028,7 @@ pub fn xal_st_name_escape() -> Val {
 
 /// Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
 /// Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
-pub fn xal_st_hex_ok_p(h: Val) -> Val {
+pub fn xal_st_hex_ok_p(h: String) -> bool {
     ((h.len() == 64) && (h == string_downcase(h)))
 }
 
@@ -8061,7 +8062,7 @@ pub fn xal_st_cache_checks_1() -> Val {
 
 /// Self-test verifying private cache dir validation, stale .tmp_ reaping, legacy-format cleanup, and preservation of user files.
 // !caps: (!fs !exec !try)
-pub fn xal_st_cache_dir_checks(td: Val) -> Val {
+pub fn xal_st_cache_dir_checks(td: String) -> Val {
     let old_t = xal_path_join(td, ".tmp_mall_123.aln");
     let new_t = xal_path_join(td, ".tmp_mall_456.aln");
     let keep = xal_path_join(td, "keep_x.xao2");
@@ -8168,7 +8169,7 @@ pub fn xal_st_cache_dir_checks(td: Val) -> Val {
 
 /// A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files.
 // !caps: (!fs !exec !try)
-pub fn xal_st_refused_dir_check(td: Val) -> Val {
+pub fn xal_st_refused_dir_check(td: String) -> Val {
     let bad = xal_path_join(td, "refused");
     let t1 = xal_path_join(bad, ".tmp_old_1.aln");
     let o1 = xal_path_join(bad, "_plan_v1.bin");
@@ -8196,7 +8197,7 @@ pub fn xal_st_refused_dir_check(td: Val) -> Val {
 
 /// Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic.
 // !caps: !exec
-pub fn xal_st_alias_expect_hit(label: Val, out: Val, cdir: Val, kfile: Val, pfile: Val, sdir: Val, want_sub: Val) -> Val {
+pub fn xal_st_alias_expect_hit(label: String, out: String, cdir: Val, kfile: Val, pfile: Val, sdir: Val, want_sub: String) -> Val {
     let (hit, err) = xal_output_cache_alias(out, cdir, kfile, pfile, sdir);
     if al_truthy(err) {
         concat("cache-alias self-test (", label, "): unexpected check error: ", err)
@@ -8211,7 +8212,7 @@ pub fn xal_st_alias_expect_hit(label: Val, out: Val, cdir: Val, kfile: Val, pfil
 
 /// Self-test assertion requiring xal-output-cache-alias to accept a valid non-aliasing output path.
 // !caps: !exec
-pub fn xal_st_alias_expect_ok(label: Val, out: Val, cdir: Val, kfile: Val, pfile: Val, sdir: Val) -> Val {
+pub fn xal_st_alias_expect_ok(label: String, out: String, cdir: Val, kfile: Val, pfile: Val, sdir: Val) -> Val {
     let (hit, err) = xal_output_cache_alias(out, cdir, kfile, pfile, sdir);
     if al_truthy(err) {
         concat("cache-alias self-test (", label, "): unexpected check error: ", err)
@@ -8224,7 +8225,7 @@ pub fn xal_st_alias_expect_ok(label: Val, out: Val, cdir: Val, kfile: Val, pfile
 
 /// End-to-end CLI self-test asserting that alien-link rejects an aliased --out-elf before writing or staging.
 // !caps: !exec
-pub fn xal_st_cli_alias_reject(label: Val, exe: Val, kf: Val, man: Val, comp: Val, cdir: Val, out: Val, want_sub: Val) -> Val {
+pub fn xal_st_cli_alias_reject(label: String, exe: String, kf: Val, man: String, comp: String, cdir: String, out: String, want_sub: String) -> Val {
     let cmd = (if al_truthy(kf) { vec!["/usr/bin/env", concat("ALIEN_XAO_KEY_FILE=", kf), exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] } else { vec![exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] });
     let r = sys_exec(cmd, "");
     let comb = concat(head(tail(r)), nth(2, r));
@@ -8239,7 +8240,7 @@ pub fn xal_st_cli_alias_reject(label: Val, exe: Val, kf: Val, man: Val, comp: Va
 
 /// Comprehensive self-test covering cache-dir, key-file, plan-file, staging-dir, symlink, and input aliasing guards.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_st_cache_alias_checks(td: Val) -> Val {
+pub fn xal_st_cache_alias_checks(td: String) -> Val {
     let exe = head(sys_argv());
     let cdir = xal_path_join(td, "acache");
     let cdir2 = xal_path_join(td, "acache2");
@@ -8661,18 +8662,19 @@ pub fn xal_run_self_test_all() -> Val {
 }
 
 /// Return the single-line CLI usage string for alien-link.
-pub fn xal_usage_line() -> Val {
+pub fn xal_usage_line() -> String {
     "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
-pub fn xal_help_arg_p(cli_args: Val) -> Val {
-    (pairp(cli_args) && ((head(cli_args) == "--help") || (head(cli_args) == "-h")))
+pub fn xal_help_arg_p(cli_args: XalStrList) -> bool {
+    let arg0 = al_list_head_or(cli_args, "");
+    ((arg0 == "--help") || (arg0 == "-h"))
 }
 
 /// Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xa_cli_main() -> Val {
+pub fn xa_cli_main() -> i64 {
     let argv = sys_argv();
     let cli_args = (if argv.is_none() { None } else { tail(argv) });
     if al_truthy(xal_help_arg_p(cli_args)) {

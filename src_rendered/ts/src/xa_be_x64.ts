@@ -58,6 +58,19 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** Backend x86-64 type aliases (Wave 1+2 parameterized containers). */
+export type XaBeX64StrList = readonly string[];
+
+export type XaBeX64I64List = readonly bigint[];
+
+export type XaBeX64I64Pair = [bigint, bigint];
+
+export type XaBeX64SlotMap = ReadonlyMap<bigint, bigint>;
+
+export type XaBeX64RegOffList = readonly [string, bigint][];
+
+export type XaBeX64Alist<K, V> = readonly [K, V][];
+
 /**
  * Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
  * ([-2^60, 2^60 - 1]) so immediate constants can avoid heap bigint boxing.
@@ -78,7 +91,7 @@ export function xaBeX64I32Fits(n: unknown): unknown {
  * Round a non-negative byte size up to the next multiple of the alignment
  * boundary for stack frames, SIMD spill slots, and static data objects.
  */
-export function xaBeX64AlignUp(n: unknown, align: unknown): unknown {
+export function xaBeX64AlignUp(n: bigint, align: bigint): bigint {
   if (((align <= 1n) || (n <= 0n))) {
     if ((n < 0n)) {
       return 0n;
@@ -96,7 +109,7 @@ export function xaBeX64AlignUp(n: unknown, align: unknown): unknown {
 }
 
 /** Return the larger of two fixnums; used when sizing per-function staging slots. */
-export function xaBeX64Max2(a: unknown, b: unknown): unknown {
+export function xaBeX64Max2(a: bigint, b: bigint): bigint {
   if ((a >= b)) {
     return a;
   } else {
@@ -108,7 +121,7 @@ export function xaBeX64Max2(a: unknown, b: unknown): unknown {
  * Structural membership predicate over a list; used to avoid forbidden scratch
  * registers when picking temporary GPRs or XMM registers.
  */
-export function xaBeX64InListP(x: unknown, xs: unknown): unknown {
+export function xaBeX64InListP<A>(x: A, xs: readonly A[]): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(x, head(xs))) {
@@ -140,7 +153,7 @@ export function xaBeX64JoinErrs(errs: unknown): unknown {
 }
 
 /** Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1. */
-export function xaBeX64HexDigit(cc: unknown): unknown {
+export function xaBeX64HexDigit(cc: bigint): bigint {
   if (((cc >= 48n) && (cc <= 57n))) {
     return al_wrap((cc - 48n));
   } else if (((cc >= 97n) && (cc <= 102n))) {
@@ -207,7 +220,7 @@ export function xaBeX64NormQvalPushVec(v: unknown, i: unknown, n: unknown, stk: 
 }
 
 /** Convert a compile-time map literal into an association list for quote serialization. */
-export function xaBeX64NormQvalMapAlist(ks: unknown, m: unknown, acc: unknown): unknown {
+export function xaBeX64NormQvalMapAlist<Tk, Tv>(ks: readonly Tk[], m: ReadonlyMap<Tk, Tv>, acc: XaBeX64Alist<Tk, Tv>): XaBeX64Alist<Tk, Tv> {
   if ((ks === null)) {
     return reverse(acc);
   } else {
@@ -323,7 +336,7 @@ export function xaBeX64FnArity(fname: unknown, fnLblMap: unknown): unknown {
  * Return all 25 caller-saved x86-64 registers (9 GPRs + 16 XMMs) clobbered
  * across C/runtime ABI calls.
  */
-export function xaBeX64CClobbers(): unknown {
+export function xaBeX64CClobbers(): XaBeX64StrList {
   return ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
 }
 
@@ -331,7 +344,7 @@ export function xaBeX64CClobbers(): unknown {
  * Identify runtime entry points that use the variadic (argc, argv_ptr) ABI
  * instead of fixed SysV argument registers.
  */
-export function xaBeX64RtVariadicP(rtName: unknown): unknown {
+export function xaBeX64RtVariadicP(rtName: string): boolean {
   return (al_equal(rtName, "rt_b_vec") || (al_equal(rtName, "rt_b_list") || (al_equal(rtName, "rt_b_append") || (al_equal(rtName, "rt_b_string_append") || (al_equal(rtName, "rt_b_print") || (al_equal(rtName, "rt_b_print_err") || (al_equal(rtName, "rt_b_funcall") || (al_equal(rtName, "rt_b_apply") || (al_equal(rtName, "rt_b_error") || (al_equal(rtName, "rt_b_add") || (al_equal(rtName, "rt_b_sub") || (al_equal(rtName, "rt_b_mul") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_xa_jit_sandbox") || (al_equal(rtName, "rt_b_xa_jit_sandbox_stats") || al_equal(rtName, "rt_b_xa_jit_sandbox_isolated"))))))))))))))));
 }
 
@@ -339,7 +352,7 @@ export function xaBeX64RtVariadicP(rtName: unknown): unknown {
  * Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
  * safepoint flags and avoid forcing a counted GC frame.
  */
-export function xaBeX64RtNogcP(rtName: unknown): unknown {
+export function xaBeX64RtNogcP(rtName: string): boolean {
   return (al_equal(rtName, "rt_b_fx_add") || (al_equal(rtName, "rt_b_fx_sub") || (al_equal(rtName, "rt_b_fx_mul") || (al_equal(rtName, "rt_b_fx_div") || (al_equal(rtName, "rt_b_fx_mod") || (al_equal(rtName, "rt_b_fx_lt") || (al_equal(rtName, "rt_b_fx_gt") || (al_equal(rtName, "rt_b_fx_le") || (al_equal(rtName, "rt_b_fx_ge") || (al_equal(rtName, "rt_b_fx_eq") || (al_equal(rtName, "rt_b_fxand") || (al_equal(rtName, "rt_b_fxor") || (al_equal(rtName, "rt_b_fxxor") || (al_equal(rtName, "rt_b_fxshl") || (al_equal(rtName, "rt_b_fxshr") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_null") || (al_equal(rtName, "rt_b_not") || (al_equal(rtName, "rt_b_pairp") || (al_equal(rtName, "rt_b_symbolp") || (al_equal(rtName, "rt_b_stringp") || (al_equal(rtName, "rt_b_numberp") || (al_equal(rtName, "rt_b_functionp") || (al_equal(rtName, "rt_b_vecp") || (al_equal(rtName, "rt_b_mapp") || (al_equal(rtName, "rt_b_pidp") || (al_equal(rtName, "rt_b_slicep") || (al_equal(rtName, "rt_b_futurep") || (al_equal(rtName, "rt_b_f64p") || (al_equal(rtName, "rt_b_f64_vecp") || (al_equal(rtName, "rt_b_i64_vecp") || (al_equal(rtName, "rt_b_f32_vecp") || (al_equal(rtName, "rt_b_i32_vecp") || (al_equal(rtName, "rt_b_u8_vecp") || (al_equal(rtName, "rt_b_eq") || (al_equal(rtName, "rt_b_equal") || (al_equal(rtName, "rt_equal_bool") || (al_equal(rtName, "rt_cmp") || (al_equal(rtName, "rt_cmp_i") || (al_equal(rtName, "rt_b_len") || (al_equal(rtName, "rt_b_length") || (al_equal(rtName, "rt_b_vec_len") || (al_equal(rtName, "rt_b_string_length") || (al_equal(rtName, "rt_b_slice_len") || (al_equal(rtName, "rt_b_map_len") || (al_equal(rtName, "rt_b_f64_vec_len") || (al_equal(rtName, "rt_b_i64_vec_len") || (al_equal(rtName, "rt_b_f32_vec_len") || (al_equal(rtName, "rt_b_i32_vec_len") || (al_equal(rtName, "rt_b_u8_vec_len") || (al_equal(rtName, "rt_b_char_code") || (al_equal(rtName, "rt_b_char_code_at") || (al_equal(rtName, "rt_b_string_eq_at") || (al_equal(rtName, "rt_b_string_find") || (al_equal(rtName, "rt_b_f64_lt") || (al_equal(rtName, "rt_b_f64_gt") || (al_equal(rtName, "rt_b_f64_eq") || (al_equal(rtName, "rt_b_i32_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_find") || (al_equal(rtName, "rt_b_u8_vec_sum") || (al_equal(rtName, "rt_b_slice_ref") || (al_equal(rtName, "rt_b_slice_eq") || (al_equal(rtName, "rt_slice_chk") || (al_equal(rtName, "rt_map_get_str_range") || (al_equal(rtName, "rt_str_range_eq") || (al_equal(rtName, "rt_b_map_has") || (al_equal(rtName, "rt_b_map_get") || (al_equal(rtName, "rt_b_map_get_raw") || (al_equal(rtName, "rt_b_map_has_raw") || (al_equal(rtName, "rt_b_map_get_sym_raw") || (al_equal(rtName, "rt_b_map_has_sym_raw") || (al_equal(rtName, "rt_b_bytes_byte") || (al_equal(rtName, "rt_b_bytes_u32_at") || (al_equal(rtName, "rt_b_bytes_find_byte") || (al_equal(rtName, "rt_b_bytes_skip_ws") || (al_equal(rtName, "rt_b_unix_close") || (al_equal(rtName, "rt_rem_slot") || (al_equal(rtName, "rt_arena_enter") || (al_equal(rtName, "rt_arena_exit_mv") || (al_equal(rtName, "rt_arena_unwind_to") || (al_equal(rtName, "rt_arena_unwind_to_depth") || (al_equal(rtName, "rt_f64_unbox") || (al_equal(rtName, "rt_val_to_i64") || (al_equal(rtName, "rt_b_recv_stash_take") || (al_equal(rtName, "rt_b_recv_stash_put") || (al_equal(rtName, "rt_b_recv_deadline") || (al_equal(rtName, "rt_b_lt") || (al_equal(rtName, "rt_b_gt") || (al_equal(rtName, "rt_b_le") || (al_equal(rtName, "rt_b_ge") || (al_equal(rtName, "rt_b_num_eq") || (al_equal(rtName, "rt_b_nth") || (al_equal(rtName, "rt_f64_both") || (al_equal(rtName, "rt_big_cmp_abs") || (al_equal(rtName, "rt_el_core") || (al_equal(rtName, "rt_ryu_ent_mv") || al_equal(rtName, "rt_sha256_blocks_shani"))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
@@ -742,7 +755,7 @@ export function xaBeX64VregsHasSimdP(vregs: unknown, i: unknown, n: unknown): un
 }
 
 /** Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots. */
-export function xaBeX64SplitRawSlots(i: unknown, maxIdx: unknown, simdM: unknown, s16Acc: unknown, s8Acc: unknown): unknown {
+export function xaBeX64SplitRawSlots(i: bigint, maxIdx: bigint, simdM: unknown, s16Acc: XaBeX64I64List, s8Acc: XaBeX64I64List): [XaBeX64I64List, XaBeX64I64List] {
   if ((i > maxIdx)) {
     return cons(reverse(s16Acc), reverse(s8Acc));
   } else if (al_truthy(xaSbHasP(i, simdM))) {
@@ -753,7 +766,7 @@ export function xaBeX64SplitRawSlots(i: unknown, maxIdx: unknown, simdM: unknown
 }
 
 /** Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot. */
-export function xaBeX64Map16bSlots(slots: unknown, basePos: unknown, m: unknown): unknown {
+export function xaBeX64Map16bSlots(slots: XaBeX64I64List, basePos: bigint, m: XaBeX64SlotMap): XaBeX64SlotMap {
   if ((slots === null)) {
     return m;
   } else {
@@ -763,7 +776,7 @@ export function xaBeX64Map16bSlots(slots: unknown, basePos: unknown, m: unknown)
 }
 
 /** Assign 8-byte negative rbp offsets to each scalar raw spill slot. */
-export function xaBeX64Map8bSlots(slots: unknown, basePos: unknown, m: unknown): unknown {
+export function xaBeX64Map8bSlots(slots: XaBeX64I64List, basePos: bigint, m: XaBeX64SlotMap): XaBeX64SlotMap {
   if ((slots === null)) {
     return m;
   } else {
@@ -773,7 +786,7 @@ export function xaBeX64Map8bSlots(slots: unknown, basePos: unknown, m: unknown):
 }
 
 /** Unwrap RA saved-root entries into a plain list of callee-saved GPR names. */
-export function xaBeX64ExtractRootRegs(savedRoots: unknown, acc: unknown): unknown {
+export function xaBeX64ExtractRootRegs(savedRoots: unknown, acc: XaBeX64StrList): XaBeX64StrList {
   if ((savedRoots === null)) {
     return reverse(acc);
   } else {
@@ -784,7 +797,7 @@ export function xaBeX64ExtractRootRegs(savedRoots: unknown, acc: unknown): unkno
 }
 
 /** Assign 8-byte negative rbp save offsets for callee-saved roots in uncounted frames. */
-export function xaBeX64MapSavedRegs(regs: unknown, basePos: unknown, acc: unknown): unknown {
+export function xaBeX64MapSavedRegs(regs: XaBeX64StrList, basePos: bigint, acc: XaBeX64RegOffList): XaBeX64RegOffList {
   if ((regs === null)) {
     return reverse(acc);
   } else {
@@ -794,7 +807,7 @@ export function xaBeX64MapSavedRegs(regs: unknown, basePos: unknown, acc: unknow
 }
 
 /** Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM). */
-export function xaBeX64CountParamsKinds(params: unknown, gcnt: unknown, fcnt: unknown): unknown {
+export function xaBeX64CountParamsKinds(params: unknown, gcnt: bigint, fcnt: bigint): XaBeX64I64Pair {
   if ((params === null)) {
     return cons(gcnt, fcnt);
   } else {
@@ -809,7 +822,7 @@ export function xaBeX64CountParamsKinds(params: unknown, gcnt: unknown, fcnt: un
 }
 
 /** Count GPR versus FP/SIMD call arguments to detect extra-arg staging needs. */
-export function xaBeX64CountArgsKinds(args: unknown, gcnt: unknown, fcnt: unknown, valtbl: unknown): unknown {
+export function xaBeX64CountArgsKinds(args: unknown, gcnt: bigint, fcnt: bigint, valtbl: unknown): XaBeX64I64Pair {
   if ((args === null)) {
     return cons(gcnt, fcnt);
   } else {
@@ -1304,7 +1317,7 @@ export function xaBeX64OpXmmId(xloc: unknown): unknown {
 }
 
 /** Return the first candidate register id not present in the forbidden set. */
-export function xaBeX64PickTempLoop(cands: unknown, forbid: unknown): unknown {
+export function xaBeX64PickTempLoop(cands: XaBeX64I64List, forbid: XaBeX64I64List): bigint {
   if ((cands === null)) {
     return 0n;
   } else if (al_truthy(xaBeX64InListP(head(cands), forbid))) {
@@ -1315,12 +1328,12 @@ export function xaBeX64PickTempLoop(cands: unknown, forbid: unknown): unknown {
 }
 
 /** Pick a temporary GPR outside the forbidden list (preferring caller-saved regs) for save/restore use. */
-export function xaBeX64PickGprTemp(forbid: unknown): unknown {
+export function xaBeX64PickGprTemp(forbid: XaBeX64I64List): bigint {
   return xaBeX64PickTempLoop([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], forbid);
 }
 
 /** Pick a temporary XMM register outside the forbidden list (preferring xmm15/xmm14 first). */
-export function xaBeX64PickXmmTemp(forbid: unknown): unknown {
+export function xaBeX64PickXmmTemp(forbid: XaBeX64I64List): bigint {
   return xaBeX64PickTempLoop([15n, 14n, 0n, 1n, 2n, 3n], forbid);
 }
 
@@ -1551,7 +1564,7 @@ export function xaBeX64EmitI32ListData(xs: unknown, cm: unknown): unknown {
 }
 
 /** Tail-recursively convert a vector slice to a list. */
-export function xaBeX64VecToListLoop(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaBeX64VecToListLoop<A>(v: readonly A[], i: bigint, n: bigint, acc: readonly A[]): readonly A[] {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -8433,34 +8446,32 @@ export function xaBeX64BoolJoinInfo(blk: unknown, bid: unknown, useCntM: unknown
             const a0s = xaAirInstArgs(ins0);
             if ((!(pairp(d0s) && (tail(d0s) === null) && al_equal(xaAirVDstName(head(d0s)), cname) && al_equal(xaSbGetVal(cname, useCntM), 1n)))) {
               return null;
-            } else {
-              if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
+            } else if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 0n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 0n)))));
 })()))) {
-                if (al_equal(op0, "l.eq")) {
-                  return [fbref, tbref];
-                } else {
-                  return [tbref, fbref];
-                }
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
+              if (al_equal(op0, "l.eq")) {
+                return [fbref, tbref];
+              } else {
+                return [tbref, fbref];
+              }
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 1n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 1n)))));
 })()))) {
+              return [tbref, fbref];
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
+              const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
+              const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
+              if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
                 return [tbref, fbref];
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
-                const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
-                const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
-                if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
-                  return [tbref, fbref];
-                } else {
-                  return null;
-                }
               } else {
                 return null;
               }
+            } else {
+              return null;
             }
           } else {
             return null;

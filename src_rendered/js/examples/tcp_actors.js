@@ -19,6 +19,11 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -34,8 +39,12 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 
-/** @typedef {{ _tag: "TcpReq", n: unknown, values: readonly unknown[] } | { _tag: "TcpOk", tag: string, doubled: unknown, count: bigint }} TcpMsg */
-/** @param {unknown} n @param {readonly unknown[]} values @returns {TcpMsg} */
+/** @typedef {bigint} Port */
+
+/** @typedef {readonly bigint[]} PayloadVec */
+
+/** @typedef {{ _tag: "TcpReq", n: unknown, values: PayloadVec } | { _tag: "TcpOk", tag: string, doubled: unknown, count: bigint }} TcpMsg */
+/** @param {unknown} n @param {PayloadVec} values @returns {TcpMsg} */
 function TcpReq(n, values) { return { _tag: "TcpReq", n, values }; }
 /** @param {string} tag @param {unknown} doubled @param {bigint} count @returns {TcpMsg} */
 function TcpOk(tag, doubled, count) { return { _tag: "TcpOk", tag, doubled, count }; }
@@ -52,7 +61,7 @@ function validTcpReqP(n, vals) {
 
 /** Builds the TcpOk reply carrying twice the received integer and the vector's element count. */
 // local
-/** @param {readonly unknown[]} vals */
+/** @param {PayloadVec} vals @returns {TcpMsg} */
 function buildTcpReply(n, vals) {
   return TcpOk(sym("tcp-actors-ok"), (n * 2n), al_len(vals));
 }
@@ -61,7 +70,7 @@ function buildTcpReply(n, vals) {
  * TCP / Actor shell functions
  * Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
  */
-/** @param {bigint} serverPort @param {bigint} clientPort @caps (!actors !net) */
+/** @param {Port} serverPort @param {Port} clientPort @caps (!actors !net) */
 function runServer(serverPort, clientPort) {
   nodeListen(1n, serverPort);
   const __xar_msg = recvTimeout(2000n); // recv-match
@@ -81,7 +90,7 @@ function runServer(serverPort, clientPort) {
 }
 
 /** Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds. */
-/** @param {bigint} serverPort @caps (!actors !net) */
+/** @param {Port} serverPort @caps (!actors !net) @returns {readonly unknown[]} */
 function runClient(serverPort) {
   nodeConnect(1n, "127.0.0.1", serverPort);
   send(makePid(1n, 1n), TcpReq(1000000000000000000000000000000n, [10n, 20n, 30n, 40n]));
@@ -102,7 +111,7 @@ function runClient(serverPort) {
 }
 
 /** Background actor that re-execs this binary with --call run-server and forwards its exit tuple. */
-/** @param {Pid} parent @param {string} program @param {bigint} serverPort @param {bigint} clientPort @caps (!actors !exec) */
+/** @param {Pid} parent @param {string} program @param {Port} serverPort @param {Port} clientPort @caps (!actors !exec) */
 function spawnServer(parent, program, serverPort, clientPort) {
   return send(parent, sysExec([program, "--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")], ""));
 }
@@ -115,7 +124,7 @@ function demo() {
   const clientPort = (serverPort + 1n);
   const _ = nodeListen(2n, clientPort);
   const parent = self();
-  const program = head(sysArgv());
+  const program = al_list_head_or(sysArgv(), "");
   const _worker = spawn(spawnServer, [parent, program, serverPort, clientPort]);
   const earlyExit = (() => {
   const __xar_msg = recvTimeout(200n); // recv-match

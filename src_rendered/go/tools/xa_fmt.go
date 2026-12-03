@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 383 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 389 fns, 0 structs | 18 effectful]
 // effects: sys-exec=9, pmap=2
 package alien
 
@@ -69,6 +69,28 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -105,9 +127,35 @@ func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
+func alListHeadOr(xs any, d any) any {
+	if xs == nil {
+		return d
+	}
+	switch v := xs.(type) {
+	case AlPair:
+		return v.Head
+	case []any:
+		if len(v) == 0 {
+			return d
+		}
+		return v[0]
+	default:
+		panic("list-head-or: expected list")
+	}
+}
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -158,18 +206,31 @@ func xafStUnchanged(name any, src any, flags any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("s#"), alUnquote(src))), alList(alSym("xaf-st-case"), alUnquote(name), alSym("s#"), alSym("s#"), alUnquote(flags))))
 }
 
+// Shared type aliases for common formatter containers and pure higher-order callbacks.
+type XafStrList = []string
+
+type XafStrSet = map[string]bool
+
+type XafStrMap = map[string]string
+
+type XafParseRes = struct{ Head bool; Tail any }
+
+type XafPred[A any] = func(A) bool
+
+type XafCmp[A any] = func(A, A) bool
+
 // Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization.
-func xafWsP(cc any) any {
+func xafWsP(cc int64) bool {
 	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
 }
 
 // Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
-func xafDelimP(cc any) any {
+func xafDelimP(cc int64) bool {
 	return alOr(xafWsP(cc), func() any { return ((cc == 40) || (cc == 41) || (cc == 59) || (cc == 34) || (cc == 39) || (cc == 44) || (cc == 96)) })
 }
 
 // Tail-recursive accumulator measuring list length without stack growth.
-func xafListLenLoop(xs any, n any) any {
+func xafListLenLoop[A any](xs []A, n int64) int64 {
 	if (xs == nil) {
 		return n
 	} else {
@@ -178,12 +239,12 @@ func xafListLenLoop(xs any, n any) any {
 }
 
 // Compute proper list length for AST/CST arity and bounds checks.
-func xafListLen(xs any) any {
+func xafListLen[A any](xs []A) int64 {
 	return xafListLenLoop(xs, 0)
 }
 
 // Prepend reversed elements onto a tail list in linear time.
-func xafRevAppend(rxs any, tail any) any {
+func xafRevAppend[A any](rxs []A, tail []A) []A {
 	if (rxs == nil) {
 		return tail
 	} else {
@@ -192,12 +253,34 @@ func xafRevAppend(rxs any, tail any) any {
 }
 
 // Non-destructively concatenate two lists for trivia and AST item splicing.
-func xafAppend(a any, b any) any {
-	return xafRevAppend(reverse(a), b)
+func xafAppend[A any](xs []A, ys []A) []A {
+	return xafRevAppend(reverse(xs), ys)
+}
+
+// Check whether a pure predicate holds for at least one element of a list.
+func xafAnyP[A any](xs []A, pred XafPred[A]) bool {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(pred(alHead(xs))) {
+		return true
+	} else {
+		return xafAnyP(alTail(xs), pred)
+	}
+}
+
+// Check whether a pure predicate holds for every element of a list.
+func xafAllP[A any](xs []A, pred XafPred[A]) bool {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(pred(alHead(xs))) {
+		return xafAllP(alTail(xs), pred)
+	} else {
+		return nil
+	}
 }
 
 // Build an indentation string using 16-, 4-, and 1-space chunks to cut allocations.
-func xafSpacesLoop(n any, acc any) any {
+func xafSpacesLoop(n int64, acc XafStrList) string {
 	if (n <= 0) {
 		return bytesConcat(acc)
 	} else if (n >= 16) {
@@ -210,7 +293,7 @@ func xafSpacesLoop(n any, acc any) any {
 }
 
 // Produce an indentation prefix of ASCII spaces for emitted lines.
-func xafSpaces(n any) any {
+func xafSpaces(n int64) string {
 	if (n <= 0) {
 		return ""
 	} else {
@@ -219,7 +302,7 @@ func xafSpaces(n any) any {
 }
 
 // Scan backward from a byte offset to the preceding newline to find its column.
-func xafLineColLoop(src any, pos any, i any) any {
+func xafLineColLoop(src string, pos int64, i int64) int64 {
 	if (i < 0) {
 		return pos
 	} else if (alAt(src, i) == 10) {
@@ -230,17 +313,17 @@ func xafLineColLoop(src any, pos any, i any) any {
 }
 
 // Compute the 0-based source column of a token for span-preserving reindentation.
-func xafLineCol(src any, pos any) any {
+func xafLineCol(src string, pos int64) int64 {
 	return xafLineColLoop(src, pos, alWrap((pos - 1)))
 }
 
 // Check whether a rendered fragment spans multiple lines to decide inline vs. block layout.
-func xafHasNl(s any) any {
+func xafHasNl(s string) bool {
 	return (bytesFindByte(s, 0, 10) >= 0)
 }
 
 // Strip trailing horizontal whitespace and CR bytes from the end of a comment slice.
-func xafTrimRightLoop(s any, i any) any {
+func xafTrimRightLoop(s string, i int64) string {
 	if (i <= 0) {
 		return ""
 	} else {
@@ -254,12 +337,12 @@ func xafTrimRightLoop(s any, i any) any {
 }
 
 // Normalize captured comment text by removing trailing spaces, tabs, and CR.
-func xafTrimRight(s any) any {
+func xafTrimRight(s string) string {
 	return xafTrimRightLoop(s, alLen(s))
 }
 
 // Locate the first newline byte in a string, or -1 if single-line.
-func xafFirstNlPos(s any) any {
+func xafFirstNlPos(s string) int64 {
 	return bytesFindByte(s, 0, 10)
 }
 
@@ -546,9 +629,14 @@ func xafSymLow(nd any) any {
 }
 
 // Extract the lowercased head symbol name of a non-empty list node for form dispatch.
-func xafListHeadLow(nd any) any {
-	if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
-		return xafSymLow(xafItemNode(alHead(alAt(nd, 1))))
+func xafListHeadLow(nd []any) any {
+	if alEq(alAt(nd, 0), alSym("list")) {
+		hd := alListHeadOr(alAt(nd, 1), nil)
+		if (hd == nil) {
+			return nil
+		} else {
+			return xafSymLow(xafItemNode(hd))
+		}
 	} else {
 		return nil
 	}
@@ -857,7 +945,7 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 }
 
 // Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-func xafShebangEnd(src any) any {
+func xafShebangEnd(src string) int64 {
 	n := alLen(src)
 	if ((n >= 2) && (alAt(src, 0) == 35) && (alAt(src, 1) == 33)) {
 		nl := bytesFindByte(src, 2, 10)
@@ -893,14 +981,10 @@ func xafIsKwSymP(nd any) any {
 }
 
 // Detect keyword arguments in a call so keyword-macro invocations are never threaded.
-func xafHasKwArgP(items any) any {
-	if (items == nil) {
-		return nil
-	} else if alTruthy(xafIsKwSymP(xafItemNode(alHead(items)))) {
-		return true
-	} else {
-		return xafHasKwArgP(alTail(items))
-	}
+func xafHasKwArgP(items [][]any) bool {
+	return xafAnyP(items, func(it any) any {
+	return xafIsKwSymP(xafItemNode(it))
+})
 }
 
 // Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
@@ -910,7 +994,7 @@ func xafIsUserMacP(hn any, bound any) any {
 
 // Whitelist built-in core functions known not to be macros even when opaque imports are present.
 func xafIsCoreFnP(hn any) any {
-	return (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/") || alEqual(hn, "mod") || alEqual(hn, "=") || alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "<=") || alEqual(hn, ">=") || alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fx/") || alEqual(hn, "fxmod") || alEqual(hn, "fx=") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "cons") || alEqual(hn, "car") || alEqual(hn, "cdr") || alEqual(hn, "cadr") || alEqual(hn, "cddr") || alEqual(hn, "list") || alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "eq") || alEqual(hn, "equal") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "stringp") || alEqual(hn, "numberp") || alEqual(hn, "append") || alEqual(hn, "reverse") || alEqual(hn, "nth") || alEqual(hn, "len") || alEqual(hn, "at") || alEqual(hn, "put") || alEqual(hn, "get") || alEqual(hn, "has") || alEqual(hn, "del") || alEqual(hn, "cat") || alEqual(hn, "sub") || alEqual(hn, "str") || alEqual(hn, "sym") || alEqual(hn, "int") || alEqual(hn, "vec") || alEqual(hn, "print") || alEqual(hn, "error"))
+	return (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/") || alEqual(hn, "mod") || alEqual(hn, "=") || alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "<=") || alEqual(hn, ">=") || alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fx/") || alEqual(hn, "fxmod") || alEqual(hn, "fx=") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "cons") || alEqual(hn, "car") || alEqual(hn, "cdr") || alEqual(hn, "cadr") || alEqual(hn, "cddr") || alEqual(hn, "list") || alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "eq") || alEqual(hn, "equal") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "stringp") || alEqual(hn, "numberp") || alEqual(hn, "append") || alEqual(hn, "reverse") || alEqual(hn, "nth") || alEqual(hn, "len") || alEqual(hn, "at") || alEqual(hn, "put") || alEqual(hn, "get") || alEqual(hn, "has") || alEqual(hn, "del") || alEqual(hn, "cat") || alEqual(hn, "sub") || alEqual(hn, "str") || alEqual(hn, "sym") || alEqual(hn, "int") || alEqual(hn, "vec") || alEqual(hn, "map-get-or") || alEqual(hn, "get-or") || alEqual(hn, "vec-get-or") || alEqual(hn, "pvec-get-or") || alEqual(hn, "list-head-or") || alEqual(hn, "try-parse-lisp") || alEqual(hn, "print") || alEqual(hn, "error"))
 }
 
 // Register macro names (bare or module-prefixed) into the lexical bound/macro tracking map.
@@ -985,8 +1069,8 @@ func xafCollectTopPass1(items any, bmap any, mmods any, mexports any) (any, any,
 			if (alEqual(hn, "defmacro") && pairp(alTail(xs))) {
 				mn := xafSymLow(xafItemNode(alHead(alTail(xs))))
 				return xafCollectTopPass1(alTail(items), func() any { if (mn == nil) { return bmap }; return alPut(bmap, alCat("__xaf_mac__", mn), true) }(), mmods, mexports)
-			} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && pairp(alTail(xs))) {
-				fn := xafSymLow(xafItemNode(alHead(alTail(xs))))
+			} else if (alTruthy(xafDefunHeadP(hn)) && pairp(alTail(xs))) {
+				fn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
 				return xafCollectTopPass1(alTail(items), func() any { if (fn == nil) { return bmap }; return alPut(bmap, alCat("__xaf_ldef__", fn), true) }(), mmods, mexports)
 			} else if (alEqual(hn, "module") && pairp(alTail(xs))) {
 				modn := xafSymLow(xafItemNode(alHead(alTail(xs))))
@@ -1023,9 +1107,10 @@ func xafCollectImportsPass2(items any, mmods any, bmap any) any {
 				} else if (!(alHas(mmods, modn))) {
 					return xafCollectImportsPass2(alTail(items), mmods, alPut(bmap, "__xaf_ext_imp__", true))
 				} else {
-					mmacs := alGet(mmods, modn)
+					mmacs := alMapGetOr(mmods, modn, nil)
 					rest := alTail(alTail(xs))
-					kw := func() any { if pairp(rest) { return xafSymLow(xafItemNode(alHead(rest))) }; return nil }()
+					r0 := alListHeadOr(rest, nil)
+					kw := func() any { if (r0 == nil) { return nil }; return xafSymLow(xafItemNode(r0)) }()
 					b2 := func() any {
 	if (alEqual(kw, ":as") && pairp(alTail(rest))) {
 		al := xafSymLow(xafItemNode(alHead(alTail(rest))))
@@ -1283,14 +1368,10 @@ func xafPureAtomP(nd any) any {
 }
 
 // Verify that all intermediate arguments in a nested call are pure atoms so unwrapping preserves evaluation order.
-func xafAllPureAtomsP(items any) any {
-	if (items == nil) {
-		return true
-	} else if alTruthy(xafPureAtomP(xafItemNode(alHead(items)))) {
-		return xafAllPureAtomsP(alTail(items))
-	} else {
-		return nil
-	}
+func xafAllPureAtomsP(items [][]any) bool {
+	return xafAllP(items, func(it any) any {
+	return xafPureAtomP(xafItemNode(it))
+})
 }
 
 // Recognize pure constant literals (nil, t, numbers, strings, quoted atoms) safe to deduplicate in guards.
@@ -1382,14 +1463,10 @@ func xafBndValidP(bndNd any) any {
 }
 
 // Ensure every binding in a let/let* header is well-formed before attempting flattening.
-func xafAllBndsValidP(bitems any) any {
-	if (bitems == nil) {
-		return true
-	} else if alTruthy(xafBndValidP(xafItemNode(alHead(bitems)))) {
-		return xafAllBndsValidP(alTail(bitems))
-	} else {
-		return nil
-	}
+func xafAllBndsValidP(bitems [][]any) bool {
+	return xafAllP(bitems, func(it any) any {
+	return xafBndValidP(xafItemNode(it))
+})
 }
 
 // Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
@@ -1567,7 +1644,7 @@ func xafMkListNode(items any, trail any) any {
 }
 
 // Split a non-empty list into its leading prefix elements and its final element.
-func xafSplitLastLoop(xs any, acc any) (any, any) {
+func xafSplitLastLoop[A any](xs []A, acc []A) (any, any) {
 	if (alTail(xs) == nil) {
 		return reverse(acc), alHead(xs)
 	} else {
@@ -1576,19 +1653,13 @@ func xafSplitLastLoop(xs any, acc any) (any, any) {
 }
 
 // Check whether a CST item carries any leading or end-of-line comments.
-func xafItemHasCmtsP(it any) any {
+func xafItemHasCmtsP(it []any) bool {
 	return ((!(xafStripBlankTriv(xafItemTriv(it), nil) == nil)) || (alLen(xafItemEol(it)) > 0))
 }
 
 // Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
-func xafItemsHaveCmtsP(items any) any {
-	if (items == nil) {
-		return nil
-	} else if alTruthy(xafItemHasCmtsP(alHead(items))) {
-		return true
-	} else {
-		return xafItemsHaveCmtsP(alTail(items))
-	}
+func xafItemsHaveCmtsP(items [][]any) bool {
+	return xafAnyP(items, xafItemHasCmtsP)
 }
 
 // Match call (fn a1 ... ak target) or nested pure-arg (fn1 a... (fn2 b... target))
@@ -2283,7 +2354,7 @@ func xafPureOpP(hn any) any {
 
 // Identify built-in core symbols and keywords that remain safe even in scopes with opaque imports.
 func xafIsCoreSymP(s any) any {
-	return alOr(alEqual(s, "t"), func() any { return alOr(alEqual(s, "nil"), func() any { return alOr(alEqual(s, "else"), func() any { return alOr(alEqual(s, "otherwise"), func() any { return alOr(alEqual(s, "_"), func() any { return alOr(((alLen(s) > 0) && (alAt(s, 0) == 58)), func() any { return alOr(xafThreadBadHeadP(s), func() any { return alOr(xafIsCoreFnP(s), func() any { return alOr(xafPureOpP(s), func() any { return (alEqual(s, "f64/") || alEqual(s, "bytes-concat") || alEqual(s, "bytes-find-byte") || alEqual(s, "string-find") || alEqual(s, "char-code-at") || alEqual(s, "read-file") || alEqual(s, "write-file") || alEqual(s, "map-keys") || alEqual(s, "map-len") || alEqual(s, "map-get") || alEqual(s, "map-has") || alEqual(s, "map-put") || alEqual(s, "map-del") || alEqual(s, "make-map") || alEqual(s, "vec-len") || alEqual(s, "vec-ref") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "f64-vec")) }) }) }) }) }) }) }) }) })
+	return alOr(alEqual(s, "t"), func() any { return alOr(alEqual(s, "nil"), func() any { return alOr(alEqual(s, "else"), func() any { return alOr(alEqual(s, "otherwise"), func() any { return alOr(alEqual(s, "_"), func() any { return alOr(((alLen(s) > 0) && (alAt(s, 0) == 58)), func() any { return alOr(xafThreadBadHeadP(s), func() any { return alOr(xafIsCoreFnP(s), func() any { return alOr(xafPureOpP(s), func() any { return (alEqual(s, "f64/") || alEqual(s, "bytes-concat") || alEqual(s, "bytes-find-byte") || alEqual(s, "string-find") || alEqual(s, "char-code-at") || alEqual(s, "read-file") || alEqual(s, "write-file") || alEqual(s, "map-keys") || alEqual(s, "map-len") || alEqual(s, "map-get") || alEqual(s, "map-has") || alEqual(s, "map-put") || alEqual(s, "map-del") || alEqual(s, "make-map") || alEqual(s, "vec-len") || alEqual(s, "vec-ref") || alEqual(s, "pvecp") || alEqual(s, "pvec-empty") || alEqual(s, "pvec-len") || alEqual(s, "pvec-ref") || alEqual(s, "pvec-set") || alEqual(s, "pvec-push") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "pvec") || alEqual(s, "f64-vec") || alEqual(s, "i64-vec") || alEqual(s, "f32-vec") || alEqual(s, "i32-vec") || alEqual(s, "u8-vec")) }) }) }) }) }) }) }) }) })
 }
 
 // Reject template symbols that module qualification or opaque imports could rebind at expansion time.
@@ -2477,7 +2548,7 @@ func xafIsBuiltinTypeNodeP(nd any, tparams any) any {
 		return true
 	} else if alTruthy(xafIsSymNode(nd)) {
 		s := alAt(nd, 2)
-		return (alHas(tparams, s) || ((alLen(s) > 1) && (alAt(s, 0) == 33)) || alEqual(s, "int") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "str") || alEqual(s, "string") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "list") || alEqual(s, "vec") || alEqual(s, "map") || alEqual(s, "pair") || alEqual(s, "f64-vec") || alEqual(s, "bytes") || alEqual(s, "chan") || alEqual(s, "pid") || alEqual(s, "symbol") || alEqual(s, "sym") || alEqual(s, "fn"))
+		return (alHas(tparams, s) || ((alLen(s) > 1) && (alAt(s, 0) == 33)) || alEqual(s, "int") || alEqual(s, "i64") || alEqual(s, "f64") || alEqual(s, "str") || alEqual(s, "string") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "list") || alEqual(s, "vec") || alEqual(s, "pvec") || alEqual(s, "map") || alEqual(s, "pair") || alEqual(s, "f64-vec") || alEqual(s, "i64-vec") || alEqual(s, "f32-vec") || alEqual(s, "i32-vec") || alEqual(s, "u8-vec") || alEqual(s, "bytes") || alEqual(s, "chan") || alEqual(s, "pid") || alEqual(s, "symbol") || alEqual(s, "sym") || alEqual(s, "fn"))
 	} else {
 		return nil
 	}
@@ -2574,10 +2645,12 @@ func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
 				if (mn == nil) {
 					return xafCollectScopeDefs(alTail(items), topdefs, mcnts)
 				} else {
-					prev := alGet(mcnts, mn)
-					return xafCollectScopeDefs(alTail(items), topdefs, alPut(mcnts, mn, func() any { if (prev == nil) { return 1 }; return alWrap((prev + 1)) }()))
+					return xafCollectScopeDefs(alTail(items), topdefs, alPut(mcnts, mn, alWrap((alMapGetOr(mcnts, mn, 0) + 1))))
 				}
-			} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defvar")) && pairp(alTail(xs))) {
+			} else if (alTruthy(xafDefunHeadP(hn)) && pairp(alTail(xs))) {
+				fn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
+				return xafCollectScopeDefs(alTail(items), func() any { if (fn == nil) { return topdefs }; return alPut(topdefs, fn, true) }(), mcnts)
+			} else if (alEqual(hn, "defvar") && pairp(alTail(xs))) {
 				fn := xafSymLow(xafItemNode(alHead(alTail(xs))))
 				return xafCollectScopeDefs(alTail(items), func() any { if (fn == nil) { return topdefs }; return alPut(topdefs, fn, true) }(), mcnts)
 			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct")) && pairp(alTail(xs))) {
@@ -2600,7 +2673,7 @@ func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
 }
 
 // Insert a list of string keys into a HAMT map with value `t`.
-func xafPutStrList(ks any, m any) any {
+func xafPutStrList(ks XafStrList, m XafStrSet) XafStrSet {
 	if (ks == nil) {
 		return m
 	} else {
@@ -2609,8 +2682,8 @@ func xafPutStrList(ks any, m any) any {
 }
 
 // Return the canonical list of macro names exported by standard `lib/macros.aln`.
-func xafMacrosExportsList() any {
-	return []any{"when", "unless", "if-let", "when-let", "->", "doto", "let-ok", "cond-let", "some->", "as->", "cond->", "and-let*"}
+func xafMacrosExportsList() XafStrList {
+	return []any{"when", "unless", "if-let", "when-let", "->", "doto", "let-ok", "cond-let", "some->", "as->", "cond->", "and-let*", "let-result", "let-some", "newtype", "do-with"}
 }
 
 // Validate a module alias or `:only` symbol name (non-keyword, non-cap, unqualified).
@@ -2723,7 +2796,7 @@ func xafCollectAliasConflicts(items any, mmods any, amap any) any {
 }
 
 // Activate a Tier 1 macro (`when`/`unless`/`when-let`/`if-let`) in the fold table unless shadowed or filtered.
-func xafT1PutIfAllowed(t1Map any, cname any, pfx any, onlymap any, hasOnly any, impSyms any, alias any) any {
+func xafT1PutIfAllowed(t1Map XafStrMap, cname string, pfx string, onlymap any, hasOnly any, impSyms XafStrSet, alias any) XafStrMap {
 	if (alHas(t1Map, cname) || ((alias == nil) && alHas(impSyms, cname)) || (alTruthy(hasOnly) && (alGet(onlymap, cname) == nil))) {
 		return t1Map
 	} else {
@@ -2792,7 +2865,7 @@ func xafApplyImportToFctx(nd any, fctx any, mmods any, modExports any, aconf any
 }
 
 // Check whether a head symbol matches any currently active Tier 1 macro name (bare or aliased).
-func xafT1UsesNameP(t1Map any, nm any) any {
+func xafT1UsesNameP(t1Map XafStrMap, nm string) bool {
 	return (alEqual(alGet(t1Map, "when"), nm) || alEqual(alGet(t1Map, "unless"), nm) || alEqual(alGet(t1Map, "when-let"), nm) || alEqual(alGet(t1Map, "if-let"), nm))
 }
 
@@ -2820,14 +2893,10 @@ func xafT1Target(cname any, bound any, fctx any) any {
 
 // Tier 2 harvesting: validate pure quasiquote template macros
 // Check string membership in a list (used for gensym scope tracking).
-func xafListMemStr(xs any, s any) any {
-	if (xs == nil) {
-		return nil
-	} else if alEqual(alHead(xs), s) {
-		return true
-	} else {
-		return xafListMemStr(alTail(xs), s)
-	}
+func xafListMemStr(xs XafStrList, s string) bool {
+	return xafAnyP(xs, func(x any) any {
+	return alEqual(x, s)
+})
 }
 
 // Reject special forms, contracts, and proof directives as Tier 2 foldable macro names.
@@ -2859,14 +2928,10 @@ func xafT2ParseParams(pitems any, seen any, acc any) (any, any, any) {
 }
 
 // Check that all items inside a quoted list literal in a template contain no unquotes or `#` symbols.
-func xafT2QuoteLiteralOkItems(items any) any {
-	if (items == nil) {
-		return true
-	} else if alTruthy(xafT2QuoteLiteralOkP(xafItemNode(alHead(items)))) {
-		return xafT2QuoteLiteralOkItems(alTail(items))
-	} else {
-		return nil
-	}
+func xafT2QuoteLiteralOkItems(items [][]any) bool {
+	return xafAllP(items, func(it any) any {
+	return xafT2QuoteLiteralOkP(xafItemNode(it))
+})
 }
 
 // Verify a quoted datum inside a Tier 2 template is a pure constant without unquotes or gensym suffixes.
@@ -3981,6 +4046,23 @@ func xafDefunHeadP(name any) any {
 	return (alEqual(name, "def") || alEqual(name, "defun") || alEqual(name, "def-") || alEqual(name, "defun-local"))
 }
 
+// Transform top-level or direct `(module ...)` declaration items, preserving `(type ...)` aliases untouched.
+func xafXformDeclItems(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+	if (items == nil) {
+		return anyChg, reverse(acc)
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		if alEqual(xafListHeadLow(nd), "type") {
+			return xafXformDeclItems(alTail(items), bound, flags, alCons(it, acc), anyChg)
+		} else {
+			chg, nd2 := xafXformNode(nd, bound, flags)
+			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
+			return xafXformDeclItems(alTail(items), bound, flags, alCons(it2, acc), alOr(anyChg, func() any { return chg }))
+		}
+	}
+}
+
 // Transform top-level or module items in source order, updating the fold context at each `import`.
 func xafXformScopeItems(items any, bound any, flags any, mmods any, mexports any, aconf any, acc any, anyChg any) (any, any) {
 	if (items == nil) {
@@ -3993,6 +4075,8 @@ func xafXformScopeItems(items any, bound any, flags any, mmods any, mexports any
 			fctx2 := xafApplyImportToFctx(nd, alGet(bound, "__xaf_fold_ctx__"), mmods, mexports, aconf)
 			b2 := alPut(bound, "__xaf_fold_ctx__", fctx2)
 			return xafXformScopeItems(alTail(items), b2, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
+		} else if alEqual(name, "type") {
+			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
 		} else if (alTruthy(alAt(flags, 5)) && (!alTruthy(xafDefunHeadP(name)))) {
 			return xafXformScopeItems(alTail(items), bound, flags, mmods, mexports, aconf, alCons(it, acc), anyChg)
 		} else {
@@ -4250,7 +4334,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 					chg, b2 := xafXformScopeItems(alTail(alTail(items)), mb, flags, mmods, mexports, maconf, nil, nil)
 					return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), b2)), alAt(nd, 2), nd)
 				} else {
-					chg, b2 := xafXformItems(alTail(alTail(items)), mb0, flags, nil, nil)
+					chg, b2 := xafXformDeclItems(alTail(alTail(items)), mb0, flags, nil, nil)
 					return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), b2)), alAt(nd, 2), nd)
 				}
 			} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && (xafListLen(items) >= 3)) {
@@ -4555,6 +4639,30 @@ func xafEmitInlineArgs(src any, items any, col any, acc any) any {
 	}
 }
 
+// Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
+func xafEmitDefunHdr(src any, hdr any, col any, hdrCol any) any {
+	if (hdr == nil) {
+		return ""
+	} else {
+		hs := xafEmitInlineArgs(src, hdr, hdrCol, nil)
+		if (!(hs == nil)) {
+			return hs
+		} else {
+			hcol := alWrap((col + 2))
+			aIt := alHead(hdr)
+			if (pairp(alTail(hdr)) && alEqual(xafSymLow(xafItemNode(aIt)), "->") && (alLen(xafItemEol(aIt)) == 0) && (xafItemTriv(alHead(alTail(hdr))) == nil)) {
+				aTr := xafEmitTriv(xafItemTriv(aIt), hcol, nil)
+				rS := xafEmitItemBody(src, alHead(alTail(hdr)), alWrap((hcol + 3)))
+				rest := alTail(alTail(hdr))
+				restS := func() any { if (rest == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, rest, hcol, nil)) }()
+				return alCat("\n", aTr, xafSpaces(hcol), "-> ", rS, restS)
+			} else {
+				return alCat("\n", xafEmitLinesLoop(src, hdr, hcol, nil))
+			}
+		}
+	}
+}
+
 // Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 func xafEmitNode(src any, nd any, col any) any {
 	st := xafNodeStart(nd)
@@ -4644,24 +4752,18 @@ func xafEmitNode(src any, nd any, col any) any {
 					bS := xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)
 					hdr := func() any { if (tTr == nil) { return alCat("(if ", tS, "\n") }; return alCat("(if\n", xafEmitTriv(tTr, alWrap((col + 2)), nil), xafSpaces(alWrap((col + 2))), xafEmitItemBody(src, tIt, alWrap((col + 2))), "\n") }()
 					return xafEmitClose(alCat(hdr, bS), trail, alWrap((col + 2)))
-				} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && (xafListLen(args) >= 3) && (!alTruthy(xafItemHasCmtsP(alHead(args)))) && (!alTruthy(xafItemHasCmtsP(alHead(alTail(args)))))) {
+				} else if (alTruthy(xafDefunHeadP(hn)) && (xafListLen(args) >= 3) && (!alTruthy(xafItemHasCmtsP(alHead(args)))) && (!alTruthy(xafItemHasCmtsP(alHead(alTail(args)))))) {
 					hdr, body := xafSkipDefunHeader(alTail(alTail(args)))
-					nmS := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
-					psS := xafEmitItemBody(src, alHead(alTail(args)), (col + alLen(hn) + 3 + alLen(nmS)))
-					hdrS := func() any {
-	if (hdr == nil) {
-		return ""
-	} else {
-		hs := xafEmitInlineArgs(src, hdr, alWrap((col + 10)), nil)
-		if (hs == nil) {
-			return alCat("\n", xafEmitLinesLoop(src, hdr, alWrap((col + 2)), nil))
-		} else {
-			return hs
-		}
-	}
-}()
+					nmCol := (col + alLen(hn) + 2)
+					nmS := xafEmitItemBody(src, alHead(args), nmCol)
+					nmMl := xafHasNl(nmS)
+					psCol := func() any { if alTruthy(nmMl) { return alWrap((col + 2)) }; return alWrap((alWrap((nmCol + alLen(nmS))) + 1)) }()
+					psSep := func() any { if alTruthy(nmMl) { return alCat("\n", xafSpaces(psCol)) }; return " " }()
+					psS := xafEmitItemBody(src, alHead(alTail(args)), psCol)
+					hdrCol := func() any { if alTruthy(xafHasNl(psS)) { return alWrap((col + 2)) }; return alWrap((alWrap((psCol + alLen(psS))) + 1)) }()
+					hdrS := xafEmitDefunHdr(src, hdr, col, hdrCol)
 					bS := xafEmitLinesLoop(src, body, alWrap((col + 2)), nil)
-					return xafEmitClose(alCat("(", hdS, " ", nmS, " ", psS, hdrS, "\n", bS), trail, alWrap((col + 2)))
+					return xafEmitClose(alCat("(", hdS, " ", nmS, psSep, psS, hdrS, "\n", bS), trail, alWrap((col + 2)))
 				} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && (xafListLen(args) >= 3) && (!alTruthy(xafItemHasCmtsP(alHead(args))))) {
 					vsS := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
 					prIt := alHead(alTail(args))
@@ -4727,14 +4829,11 @@ func xafEmitTopLoop(src any, items any, acc any) any {
 	}
 }
 
-// The compiler's own reader (builtin parse-lisp) is the oracle for what is valid source. A source it rejects is rejected with
-// its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed); and a
-// rewritten file that parse-lisp no longer reads is never returned.
-// !caps: !try
-func xafRefParse(src any) any {
-	r := xaTry(func() any {
-	return parseLisp(src)
-})
+// The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
+// rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
+// and a rewritten file that try-parse-lisp no longer reads is never returned.
+func xafRefParse(src string) XafParseRes {
+	r := tryParseLisp(src)
 	if alEq(alAt(r, 0), alSym("ok")) {
 		return alCons(true, alAt(r, 1))
 	} else {
@@ -4743,7 +4842,7 @@ func xafRefParse(src any) any {
 }
 
 // Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang.
-func xafBarEscapeAtom(s any, i any, n any, acc any) any {
+func xafBarEscapeAtom(s string, i int64, n int64, acc XafStrList) string {
 	if (i >= n) {
 		return bytesConcat(reverse(alCons("|", acc)))
 	} else {
@@ -4759,7 +4858,7 @@ func xafBarEscapeAtom(s any, i any, n any, acc any) any {
 }
 
 // Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang.
-func xafGuardLeadShebang(sbPfx any, items any) any {
+func xafGuardLeadShebang(sbPfx string, items any) any {
 	if ((alLen(sbPfx) > 0) || (items == nil)) {
 		return items
 	} else {
@@ -4780,8 +4879,7 @@ func xafGuardLeadShebang(sbPfx any, items any) any {
 }
 
 // Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
-// !caps: !try
-func xafFormatChecked(src any, flags any) (any, any, any) {
+func xafFormatChecked(src string, flags []any) (any, any, any) {
 	ok, items, trail := xafParseCst(src)
 	if (ok == nil) {
 		return nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", items), nil
@@ -4790,7 +4888,7 @@ func xafFormatChecked(src any, flags any) (any, any, any) {
 		hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
 		initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
 		b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
-		if alTruthy(alAt(flags, 4)) {
+		if alTruthy(alVecGetOr(flags, 4, nil)) {
 			fctx0 := xafBuildFoldCtxInit(items, nil, nil)
 			aconf := xafCollectAliasConflicts(items, mmods, map[any]any{})
 			b1 := alPut(alPut(alPut(alPut(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", alAt(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
@@ -4802,7 +4900,7 @@ func xafFormatChecked(src any, flags any) (any, any, any) {
 				return xafCheckedOut(sbPfx, alCat(sbPfx, xafEmitTopLoop(src, gitems, nil), xafEmitTriv(trail, 0, nil)))
 			}
 		} else {
-			chg, items2 := xafXformItems(items, b0, flags, nil, nil)
+			chg, items2 := xafXformDeclItems(items, b0, flags, nil, nil)
 			if (!alTruthy(chg)) {
 				return true, nil, src
 			} else {
@@ -4814,8 +4912,7 @@ func xafFormatChecked(src any, flags any) (any, any, any) {
 }
 
 // Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
-// !caps: !try
-func xafCheckedOut(sbPfx any, out any) any {
+func xafCheckedOut(sbPfx string, out string) any {
 	chk := xafRefParse(out)
 	outSb := alSub(out, 0, xafShebangEnd(out))
 	if (alHead(chk) == nil) {
@@ -4827,9 +4924,8 @@ func xafCheckedOut(sbPfx any, out any) any {
 	}
 }
 
-// Public formatting pipeline: validate input via `parse-lisp`, transform, and fail closed on any parse error.
-// !caps: !try
-func xafFormatSource(src any, flags any) (any, any, any) {
+// Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error.
+func xafFormatSource(src string, flags []any) (any, any, any) {
 	ref := xafRefParse(src)
 	if alTruthy(alHead(ref)) {
 		return xafFormatChecked(src, flags)
@@ -4839,7 +4935,7 @@ func xafFormatSource(src any, flags any) (any, any, any) {
 }
 
 // Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
-func xafDiscStrCmpLoop(a any, b any, i any, na any, nb any) any {
+func xafDiscStrCmpLoop(a string, b string, i int64, na int64, nb int64) int64 {
 	if ((i >= na) && (i >= nb)) {
 		return 0
 	} else if (i >= na) {
@@ -4860,12 +4956,12 @@ func xafDiscStrCmpLoop(a any, b any, i any, na any, nb any) any {
 }
 
 // Compare two canonical template strings to guarantee deterministic MDL ranking order.
-func xafDiscStrCmp(a any, b any) any {
+func xafDiscStrCmp(a string, b string) int64 {
 	return xafDiscStrCmpLoop(a, b, 0, alLen(a), alLen(b))
 }
 
 // Check that a CLI argument consists solely of ASCII decimal digits.
-func xafDiscAllDigitsP(s any, i any, n any) any {
+func xafDiscAllDigitsP(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else {
@@ -5791,17 +5887,9 @@ func xafDiscIndexSites(sites any, scopedP any, siteIdx any, bmap any, bkeys any)
 		sz := xafDiscNodeCountCapped(nd, 81)
 		s2 := func() any { if (sz <= 80) { return []any{alAt(s, 0), alAt(s, 1), alAt(s, 2), nd, bound, fctx, alAt(s, 6), alAt(s, 7), sz} }; return s }()
 		hak := xafDiscHeadArityKey(nd)
-		prevS := alGet(siteIdx, hak)
-		siteIdx1 := alPut(siteIdx, hak, alCons(s2, func() any { if (prevS == nil) { return nil }; return prevS }()))
+		siteIdx1 := alPut(siteIdx, hak, alCons(s2, alMapGetOr(siteIdx, hak, nil)))
 		subk := xafDiscSiteSubkey(hak, nd)
-		siteIdx2 := func() any {
-	if (subk == nil) {
-		return siteIdx1
-	} else {
-		ps2 := alGet(siteIdx1, subk)
-		return alPut(siteIdx1, subk, alCons(s2, func() any { if (ps2 == nil) { return nil }; return ps2 }()))
-	}
-}()
+		siteIdx2 := func() any { if (subk == nil) { return siteIdx1 }; return alPut(siteIdx1, subk, alCons(s2, alMapGetOr(siteIdx1, subk, nil))) }()
 		if ((sz < 5) || (sz > 80)) {
 			return xafDiscIndexSites(alTail(sites), scopedP, siteIdx2, bmap, bkeys)
 		} else {
@@ -6347,7 +6435,8 @@ func xafDiscUpdatePurity(i any, hcnt any, hmap any, fctx any, pmap any) any {
 }
 
 // Initialize all hole purity flags to `t` before intersecting across bucket instances.
-func xafDiscInitPureMap(i any, hcnt any, pmap any) any {
+// !unique: pmap: (!map i64 bool), -> (!map i64 bool)
+func xafDiscInitPureMap(i int64, hcnt int64, pmap map[int64]bool) map[int64]bool {
 	if (i >= hcnt) {
 		return pmap
 	} else {
@@ -6919,7 +7008,7 @@ func xafDiscEvalBuckets(bkeys any, bmap any, siteIdx any, minGain any, scopedP a
 }
 
 // Total order comparator ranking candidates by MDL gain DESC, match count DESC, then canonical string ASC.
-func xafDiscCandBetterP(a any, b any) any {
+func xafDiscCandBetterP(a []any, b []any) bool {
 	ga := alAt(a, 0)
 	gb := alAt(b, 0)
 	if (ga > gb) {
@@ -6939,8 +7028,8 @@ func xafDiscCandBetterP(a any, b any) any {
 	}
 }
 
-// Split a candidate list into two alternating halves for deterministic merge sort.
-func xafDiscSplitLoop(xs any, left any, right any, toggle any) any {
+// Split a list into two alternating halves for deterministic merge sort.
+func xafDiscSplitLoop[A any](xs []A, left []A, right []A, toggle bool) any {
 	if (xs == nil) {
 		return alValues(left, right)
 	} else if alTruthy(toggle) {
@@ -6950,31 +7039,36 @@ func xafDiscSplitLoop(xs any, left any, right any, toggle any) any {
 	}
 }
 
-// Merge two sorted candidate lists under `xaf-disc-cand-better-p`.
-func xafDiscMergeLoop(xs any, ys any, acc any) any {
+// Merge two sorted lists under a checked binary comparator.
+func xafDiscMergeLoop[A any](xs []A, ys []A, cmp XafCmp[A], acc []A) []A {
 	if (xs == nil) {
 		return xafRevAppend(acc, ys)
 	} else if (ys == nil) {
 		return xafRevAppend(acc, xs)
-	} else if alTruthy(xafDiscCandBetterP(alHead(xs), alHead(ys))) {
-		return xafDiscMergeLoop(alTail(xs), ys, alCons(alHead(xs), acc))
+	} else if alTruthy(cmp(alHead(xs), alHead(ys))) {
+		return xafDiscMergeLoop(alTail(xs), ys, cmp, alCons(alHead(xs), acc))
 	} else {
-		return xafDiscMergeLoop(xs, alTail(ys), alCons(alHead(ys), acc))
+		return xafDiscMergeLoop(xs, alTail(ys), cmp, alCons(alHead(ys), acc))
 	}
 }
 
-// Deterministically merge-sort discovered macro candidates.
-func xafDiscSortCands(xs any) any {
+// Generic deterministic merge sort parameterized by a checked binary comparator.
+func xafDiscMergeSort[A any](xs []A, cmp XafCmp[A]) []A {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return xs
 	} else {
 		l, r := xafDiscSplitLoop(xs, nil, nil, true)
-		return xafDiscMergeLoop(xafDiscSortCands(l), xafDiscSortCands(r), nil)
+		return xafDiscMergeLoop(xafDiscMergeSort(l, cmp), xafDiscMergeSort(r, cmp), cmp, nil)
 	}
 }
 
-// Take the top-N highest-ranked macro candidates.
-func xafDiscTakeLoop(xs any, n any, acc any) any {
+// Deterministically merge-sort discovered macro candidates.
+func xafDiscSortCands(xs [][]any) [][]any {
+	return xafDiscMergeSort(xs, xafDiscCandBetterP)
+}
+
+// Take the top-N highest-ranked items from a list.
+func xafDiscTakeLoop[A any](xs []A, n int64, acc []A) []A {
 	if ((xs == nil) || (n <= 0)) {
 		return reverse(acc)
 	} else {
@@ -6983,7 +7077,7 @@ func xafDiscTakeLoop(xs any, n any, acc any) any {
 }
 
 // Format a macro parameter list as space-separated names.
-func xafDiscJoinParams(params any, acc any) any {
+func xafDiscJoinParams(params XafStrList, acc XafStrList) string {
 	if (params == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -6993,7 +7087,7 @@ func xafDiscJoinParams(params any, acc any) any {
 }
 
 // Allocate the next `<prefix><idx>` macro name unused anywhere in the input files.
-func xafDiscNextFreeName(prefix any, idx any, used any) (any, any, any) {
+func xafDiscNextFreeName(prefix string, idx int64, used XafStrSet) (any, any, any) {
 	cand := alCat(prefix, alStr(idx))
 	low := stringDowncase(cand)
 	if alHas(used, low) {
@@ -7025,10 +7119,11 @@ func xafDiscFormatCands(cands any, prefix any, rank any, nameIdx any, used any, 
 }
 
 // End-to-end macro discovery pipeline over `(path . src)` pairs returning formatted `defmacro` suggestions.
-func xafDiscoverSources(srcPairs any, dcfg any) (any, any, any) {
-	prefix := alAt(dcfg, 1)
-	minGain := alAt(dcfg, 2)
-	maxCnt := alAt(dcfg, 3)
+func xafDiscoverSources(srcPairs []struct{ Head string; Tail string }, dcfg []any) (any, any, any) {
+	prefix := alVecGetOr(dcfg, 1, "auto-mac-")
+	minGain := alVecGetOr(dcfg, 2, 25)
+	maxCnt := alVecGetOr(dcfg, 3, 15)
+	scopedP := alVecGetOr(dcfg, 4, nil)
 	if (!alTruthy(xafDiscValidPrefixP(prefix))) {
 		return nil, alCat("alien-fmt: invalid --discover-prefix: ", prefix), nil
 	} else {
@@ -7036,11 +7131,11 @@ func xafDiscoverSources(srcPairs any, dcfg any) (any, any, any) {
 		if (ok == nil) {
 			return nil, sites, nil
 		} else {
-			siteIdx, bmap, bkeys := xafDiscIndexSites(sites, alAt(dcfg, 4), map[any]any{}, map[any]any{}, nil)
-			rawCands := xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, alAt(dcfg, 4), map[any]any{}, nil)
+			siteIdx, bmap, bkeys := xafDiscIndexSites(sites, scopedP, map[any]any{}, map[any]any{}, nil)
+			rawCands := xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, scopedP, map[any]any{}, nil)
 			sorted := xafDiscSortCands(rawCands)
 			top := xafDiscTakeLoop(sorted, maxCnt, nil)
-			mode := func() any { if alTruthy(alAt(dcfg, 4)) { return "--discover-higher-order" }; return "--discover-macros" }()
+			mode := func() any { if alTruthy(scopedP) { return "--discover-higher-order" }; return "--discover-macros" }()
 			hdr := alCat(";; alien-fmt ", mode, ": ", alStr(xafListLen(top)), " candidate(s) (files=", alStr(xafListLen(srcPairs)), " min_gain=", alStr(minGain), " max=", alStr(maxCnt), ")")
 			out := alCat(hdr, xafDiscFormatCands(top, prefix, 1, 1, used, nil))
 			return true, out, top
@@ -7050,7 +7145,7 @@ func xafDiscoverSources(srcPairs any, dcfg any) (any, any, any) {
 
 // Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
 // !caps: !fs
-func xafDiscReadFiles(files any, acc any) any {
+func xafDiscReadFiles(files XafStrList, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
 	if (files == nil) {
 		return reverse(acc)
 	} else {
@@ -7062,7 +7157,7 @@ func xafDiscReadFiles(files any, acc any) any {
 
 // CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
 // !caps: (!io !fs)
-func xafDiscoverFiles(files any, dcfg any) any {
+func xafDiscoverFiles(files XafStrList, dcfg []any) int64 {
 	srcPairs := xafDiscReadFiles(files, nil)
 	ok, out, top := xafDiscoverSources(srcPairs, dcfg)
 	if (ok == nil) {
@@ -7074,7 +7169,7 @@ func xafDiscoverFiles(files any, dcfg any) any {
 }
 
 // Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
-func xafCollectCmtsLoop(s any, i any, n any, m any, esc any, acc any) any {
+func xafCollectCmtsLoop(s string, i int64, n int64, m any, esc any, acc XafStrList) XafStrList {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -7104,15 +7199,15 @@ func xafCollectCmtsLoop(s any, i any, n any, m any, esc any, acc any) any {
 }
 
 // Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
-func xafCheckCommentsPreserved(before any, after any) any {
+func xafCheckCommentsPreserved(before string, after string) bool {
 	sbB := xafShebangEnd(before)
 	sbA := xafShebangEnd(after)
 	return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) && alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil, nil, nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil, nil, nil)))
 }
 
 // Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
-// !caps: (!io !try)
-func xafStCase(name any, src any, expected any, flags any) any {
+// !caps: !io
+func xafStCase(name string, src string, expected string, flags []any) bool {
 	ok, chg, out := xafFormatSource(src, flags)
 	if (ok == nil) {
 		print(alCat("[FAIL] ", name, ": parse error: ", chg))
@@ -7136,8 +7231,8 @@ func xafStCase(name any, src any, expected any, flags any) any {
 }
 
 // Self-test assertion verifying parse success, comment preservation, and idempotency without pinning exact layout.
-// !caps: (!io !try)
-func xafStCmtOk(name any, src any, flags any) any {
+// !caps: !io
+func xafStCmtOk(name string, src string, flags []any) bool {
 	ok, chg, out := xafFormatSource(src, flags)
 	if (ok == nil) {
 		print(alCat("[FAIL] ", name, ": parse error: ", chg))
@@ -7158,8 +7253,8 @@ func xafStCmtOk(name any, src any, flags any) any {
 }
 
 // Self-test assertion verifying that malformed source is cleanly rejected by the parser.
-// !caps: (!io !try)
-func xafStParseErr(name any, src any, flags any) any {
+// !caps: !io
+func xafStParseErr(name string, src string, flags []any) bool {
 	ok, chg, out := xafFormatSource(src, flags)
 	if (ok == nil) {
 		print(alCat("  [PASS] ", name))
@@ -7171,7 +7266,7 @@ func xafStParseErr(name any, src any, flags any) any {
 }
 
 // Self-test suite covering Tier 1 (`when`/`unless`/`when-let`/`if-let`) and Tier 2 template macro folding.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xafRunFoldSelfTests() any {
 	all := []any{true, true, true, true, nil, nil}
 	allFold := []any{true, true, true, true, true, nil}
@@ -7189,7 +7284,7 @@ func xafStCountSubstr(hay any, needle any, pos any, acc any) any {
 }
 
 // Self-test helper verifying macro discovery, expected match/arity stats, round-trip folding, and idempotency.
-// !caps: (!io !try)
+// !caps: !io
 func xafStDiscRoundtrip(name any, src any, dcfg any, expMatches any, expArity any, reqSubstr any) any {
 	ok, out, top := xafDiscoverSources([]any{alCons("test.aln", src)}, dcfg)
 	if (ok == nil) {
@@ -7245,7 +7340,7 @@ func xafStDiscRoundtrip(name any, src any, dcfg any, expMatches any, expArity an
 }
 
 // Self-test suite covering LGG discovery, purity-safe collapsing, scoped holes, tie-breaking, and guards.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xafRunDiscoverSelfTests() any {
 	dcfg1 := []any{true, "auto-mac-", 10, 1, nil}
 	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
@@ -7298,7 +7393,7 @@ func xafRunDiscoverSelfTests() any {
 }
 
 // Regression suite locking in adversarial-audit fixes for module scoping, capture, gensym bijection, and `->>` safety.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xafRunAuditRegressionTests() any {
 	allFold := []any{true, true, true, true, true, nil}
 	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
@@ -7407,8 +7502,27 @@ func xafStAtomicGuards() any {
 	}
 }
 
+// Self-test suite verifying Wave 2 Haskell-style typing parity: type aliases, explicit fn type params, and checked `(fn ...)` types.
+// !caps: (!io !fs !exec)
+func xafRunWave2TypingSelfTests() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	return xafAllPass(xafStUnchanged("wave2-type-aliases-top-level", ";; Map variable names to integers.\n(type Env (map str i64))\n\n;; Parameterized table alias.\n(type (Table v) (map str v))\n", all), xafStUnchanged("wave2-type-aliases-skip-fold", "(defmacro mk-map (k v) `(map ,k ,v))\n(type Env (map str i64))\n(type (Table v) (map str v))\n(type Pred (fn (i64 str) bool))\n", allFold), func() any {
+	sDisc := "(type T1 (map str (list i64)))\n(type T2 (map str (list i64)))\n(type T3 (map str (list i64)))\n(type T4 (map str (list i64)))\n"
+	ok, out, top := xafDiscoverSources([]any{alCons("w2.aln", sDisc)}, dcfgLow)
+	if (alTruthy(ok) && (top == nil)) {
+		print("  [PASS] wave2-type-aliases-skip-discover")
+		return true
+	} else {
+		print(alCat("[FAIL] wave2-type-aliases-skip-discover:\n", out))
+		return nil
+	}
+}(), xafStUnchanged("wave2-def-tparams-swap-unchanged", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n", all), xafStCase("wave2-def-tparams-swap-letstar", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n", all), xafStUnchanged("wave2-def-local-tparams-id-unchanged", "(def- (id a) ((x a)) -> a x)\n", all), xafStCase("wave2-def-local-tparams-thread", "(def- (pipe-id a) ((x a)) -> a\n  (let* ((y (f1 x))\n         (z (f2 y)))\n    (f3 z)))\n", "(def- (pipe-id a) ((x a)) -> a\n  (->> x\n    f1\n    f2\n    f3))\n", all), xafStCase("wave2-defun-and-defun-local-tparams", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let ((r x))\n    (let ((out r))\n      out)))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (if (null x)\n    (funcall f x)\n    (if (pairp x)\n      (funcall f x)\n      (funcall f x))))\n", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let* ((r x)\n         (out r))\n    out))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (cond\n    ((null x) (funcall f x))\n    ((pairp x) (funcall f x))\n    (t (funcall f x))))\n", all), xafStCase("wave2-checked-fn-types-all-positions", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let ((v (funcall f)))\n    (let ((w (+ v 1)))\n      w)))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0))))\n      (let ((ys (map-impl xs f)))\n        ys))))\n", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let* ((v (funcall f))\n         (w (+ v 1)))\n    w))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let* (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0)))\n           (ys (map-impl xs f)))\n      ys)))\n", all), xafStCase("wave2-module-types-and-generic-defs", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x))))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x)))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", all), xafStUnchanged("wave2-generic-def-shadows-tier1-macro", "(import macros)\n(def (when a) ((x a)) -> a x)\n(def f (c)\n  (if c 1 nil))\n", allFold), xafStCase("wave2-generic-def-registers-local-def", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (let* ((b (step acc))\n         (c (step b)))\n    (step c)))\n", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (->> acc\n    step\n    step\n    step))\n", all), xafStUnchanged("wave2-ext-import-type-blocks-letstar", "(import ext)\n(def f (a)\n  (let ((x 1) (y (type a)))\n    (let ((z 3))\n      (list x y z))))\n", all), xafStUnchanged("wave2-ext-import-type-blocks-if-let", "(import macros)\n(import ext)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) (type))))\n", allFold), xafStCase("wave2-expr-type-call-formatted-and-folded", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type (let ((a x)) (let ((b (+ a 1))) b)))\n    (type (+ x 1))))\n", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type\n      (let* ((a x)\n             (b (+ a 1)))\n        b))\n    (inc-type x)))\n", allFold), xafStDiscRoundtrip("wave2-expr-type-call-discovered", "(def type (x) (+ x 1))\n(def f (a b c d)\n  (list\n    (type (+ a 1))\n    (type (+ b 1))\n    (type (+ c 1))\n    (type (+ d 1))))\n", []any{true, "auto-mac-", 1, 15, nil}, 4, 1, "(defmacro auto-mac-1 (p0)"), xafStCase("wave2-multiline-generic-hdr-and-params", "(def (swap a\n           b) ((p (pair a b))\n               (q (pair b a))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x)))))\n", "(def (swap a\n           b)\n  ((p (pair a b))\n   (q (pair b a))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x))))\n", all))
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xafRunSelfTest() any {
 	all := []any{true, true, true, true, nil, nil}
 	ok := xafAllPass(xafStCase("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xafStCase("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xafStCase("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xafStCase("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xafStCase("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xafStCase("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xafStUnchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xafStUnchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xafStCase("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xafStUnchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xafStCase("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xafStCase("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xafStCase("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xafStUnchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xafStUnchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xafStCmtOk("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xafStCmtOk("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xafStCmtOk("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xafStCmtOk("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xafStCmtOk("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xafAllPass(xafStCmtOk("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xafStParseErr("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xafStCmtOk("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xafStUnchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xafStCase("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xafStCase("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xafStCase("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xafStCase("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xafStUnchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xafStUnchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xafStCase("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xafStUnchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xafStUnchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xafStCase("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xafStCase("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xafStCase("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xafStCase("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), alAnd(xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all), func() any { return alAnd(xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all), func() any { return xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) }) }), alAnd(xafStCase("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all), func() any { return xafStCmtOk("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) }), func() any {
@@ -7419,9 +7533,9 @@ func xafRunSelfTest() any {
 	ok := (alEqual(xafBarLow("|X|"), "x") && alEqual(xafBarLow("|nil|"), "|nil") && alEqual(xafBarLow("|T|"), "t") && alEqual(xafBarLow("|12|"), "|12") && alEqual(xafBarLow("||"), "|") && alEqual(xafBarLow("|.|"), "|.") && alEqual(xafBarLow("|\\|12|"), "||12") && alEqual(xafBarLow("|\\|nil|"), "||nil") && alEqual(xafBarLow("|\\|.|"), "||.") && alEqual(xafBarLow("|\\||"), "||") && alEqual(xafBarLow("|a\\|b|"), "a|b") && alEqual(xafBarLow("|a\\nb|"), "a\nb"))
 	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "bar-symbol-keys"))
 	return ok
-}(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), alAnd(xafStCase("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all), func() any { return alAnd(xafStCase("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return xafStParseErr("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) }) }) }) }) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests())
+}(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), xafStCase("param-uniq-containers-no-thread", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", all), xafStCase("stdlib-helpers-and-macros-exports", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", all), alAnd(xafStCase("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all), func() any { return alAnd(xafStCase("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return xafStParseErr("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) }) }) }) }) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests())
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 120/120 cases passed")
+		print("[PASS] alien-fmt self-test: 151/151 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")
@@ -7431,7 +7545,7 @@ func xafRunSelfTest() any {
 
 // Print formatted source to stdout without introducing an extra trailing blank line.
 // !caps: !io
-func xafWriteStdout(s any) any {
+func xafWriteStdout(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -7444,19 +7558,19 @@ func xafWriteStdout(s any) any {
 
 // Check via shell test whether a path is a symlink or non-regular file so `-i` refuses to clobber it.
 // !caps: !exec
-func xafNotRegularP(path any) any {
+func xafNotRegularP(path string) bool {
 	ex := sysExec([]any{"/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path}, "")
 	return (nth(0, ex) == 0)
 }
 
 // Return the POSIX shell script that safely writes via temp-file + chmod + atomic rename with symlink/hardlink/RO guards.
-func xafAtomicScript() any {
+func xafAtomicScript() string {
 	return "PATH=/usr/bin:/bin; if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then echo \"alien-fmt: refusing to overwrite symlink or non-regular file: $1\" >&2; exit 1; fi; if [ \"$(stat -c %h -- \"$1\")\" != 1 ]; then echo \"alien-fmt: refusing to rewrite a file with multiple hard links (rename would break the link): $1\" >&2; exit 1; fi; case \"$(stat -c %A -- \"$1\")\" in ??w*) ;; *) echo \"alien-fmt: refusing to overwrite a read-only file: $1\" >&2; exit 1;; esac; d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); t=$(mktemp -- \"$d/.${b}.fmt.XXXXXX\") || exit 1; cat > \"$t\" && chmod --reference=\"$1\" -- \"$t\" && mv -fT -- \"$t\" \"$1\" || { rm -f -- \"$t\"; exit 1; }"
 }
 
 // Atomically replace a regular file in place with formatted output via `xaf-atomic-script`.
 // !caps: (!fs !exec)
-func xafWriteAtomic(path any, out any) any {
+func xafWriteAtomic(path string, out string) bool {
 	ex := sysExec([]any{"/bin/sh", "-c", xafAtomicScript(), "_", path}, out)
 	rc := nth(0, ex)
 	if (rc == 0) {
@@ -7467,8 +7581,8 @@ func xafWriteAtomic(path any, out any) any {
 }
 
 // Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-// !caps: (!io !fs !exec !try)
-func xafProcessFiles(files any, inPlace any, checkOnly any, flags any, changedCnt any) any {
+// !caps: (!io !fs !exec)
+func xafProcessFiles(files XafStrList, inPlace any, checkOnly any, flags []any, changedCnt int64) int64 {
 	if (files == nil) {
 		if (alTruthy(checkOnly) && (changedCnt > 0)) {
 			panic(alCat("alien-fmt --check: ", alStr(changedCnt), " file(s) need formatting"))
@@ -7510,7 +7624,7 @@ func xafProcessFiles(files any, inPlace any, checkOnly any, flags any, changedCn
 }
 
 // Collect all remaining arguments after `--` as literal file paths.
-func xafParseCliFiles(args any, files any) any {
+func xafParseCliFiles(args XafStrList, files XafStrList) XafStrList {
 	if (args == nil) {
 		return reverse(files)
 	} else {
@@ -7592,13 +7706,13 @@ func xafParseCli(args any, inPlace any, checkOnly any, selfTest any, flags any, 
 }
 
 // Return the one-line CLI usage summary for `alien-fmt`.
-func xafUsageLine() any {
+func xafUsageLine() string {
 	return "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
 }
 
 // Print full CLI help text describing formatting, folding, and discovery options.
 // !caps: !io
-func xafPrintHelp() any {
+func xafPrintHelp() int64 {
 	print(xafUsageLine())
 	print("  -i, --in-place   Rewrite files in place (atomic rename; refuses symlinks, non-regular files,")
 	print("                   read-only files and files with more than one hard link)")
@@ -7613,8 +7727,8 @@ func xafPrintHelp() any {
 }
 
 // Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
-// !caps: (!io !fs !exec !try)
-func xaCliMain() any {
+// !caps: (!io !fs !exec)
+func xaCliMain() int64 {
 	argv := sysArgv()
 	args := func() any { if (argv == nil) { return nil }; return alTail(argv) }()
 	cfg := xafParseCli(args, nil, nil, nil, []any{true, true, true, true, nil, nil}, []any{nil, "auto-mac-", 25, 15, nil}, nil)

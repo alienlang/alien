@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 8 fns, 3 structs | 0 effectful]
+// [Alien pure view (ts) | 11 fns, 3 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,6 +29,16 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
 }
 
 export namespace adt.core {
@@ -88,6 +98,22 @@ export namespace adt.core {
 
 import adt = adt.core;
 
+export type EntryVec = readonly bigint[];
+
+export type ScoreMap = ReadonlyMap<string, bigint>;
+
+export type EntryIndex = ReadonlyMap<string, EntryVec>;
+
+/** Generic polymorphic pair swap demonstrating explicit function-level type parameters. */
+export function swap<A, B>(p: [A, B]): [B, A] {
+  return cons(tail(p), head(p));
+}
+
+/** Applies a statically checked unary endomorphism twice to a polymorphic value. */
+export function applyTwice<A>(f: ((a0: A) => A), x: A): A {
+  return f(f(x));
+}
+
 /** Caps a refined positive integer at 100 while preserving the >= 0 postcondition. */
 // local
 /** @requires (x > 0n) @ensures (result >= 0n) */
@@ -99,17 +125,17 @@ function clampPos(x: bigint): bigint {
   }
 }
 
-/** Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates. */
+/** Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates. */
 // local
-/** @unique m: !map, -> !map */
-function buildUniqueIndex(i: bigint, n: bigint, m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+/** @unique m: (!map str entryvec), -> (!map str entryvec) */
+function buildUniqueIndex(i: bigint, n: bigint, m: ReadonlyMap<string, EntryVec>): ReadonlyMap<string, EntryVec> {
   if ((i >= n)) {
     return m;
   } else {
     const k = ("agent-" + String(i));
-    const v0: readonly unknown[] = [0n, 0n]; // !unique
-    const v1: readonly unknown[] = mapPut(v0, 0n, i); // !unique
-    const v2: readonly unknown[] = mapPut(v1, 1n, (i * i)); // !unique
+    const v0: readonly bigint[] = [0n, 0n]; // !unique
+    const v1: readonly bigint[] = mapPut(v0, 0n, i); // !unique
+    const v2: readonly bigint[] = mapPut(v1, 1n, (i * i)); // !unique
     return buildUniqueIndex((i + 1n), n, mapPut(m, k, v2));
   }
 }
@@ -127,7 +153,7 @@ function bumpI32(iv: Int32Array, i: bigint, n: bigint): Int32Array {
 
 /** Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results. */
 // local
-function simdSummary(): unknown {
+function simdSummary(): readonly bigint[] {
   const fv = new Float32Array([f64(1n), f64(2n), f64(3n), f64(4n)]);
   const fv2 = f32VecScale(fv, f64(2n));
   const fdot = f64ToInt(f32VecDot(fv, fv2));
@@ -142,23 +168,38 @@ function simdSummary(): unknown {
 
 /** Returns map length along with the indexed id and square for key as multiple return values. */
 // local
-function stats(m: ReadonlyMap<unknown, unknown>, key: string): unknown {
-  const v: readonly unknown[] = m.get(key);
-  return [al_len(m), al_at(v, 0n), al_at(v, 1n)];
+function stats(m: EntryIndex, key: string): unknown {
+  const v: EntryVec = al_map_get_or(m, key, [0n, 0n]);
+  return [al_len(m), al_vec_get_or(v, 0n, 0n), al_vec_get_or(v, 1n, 0n)];
 }
 
-/** End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*. */
+/** Looks up a default score from a typed ScoreMap with a non-negative fallback. */
+// local
+function defaultScore(m: ScoreMap, key: string): bigint {
+  return al_map_get_or(m, key, 0n);
+}
+
+/**
+ * End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+ * checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
+ */
 export function demo(): unknown {
-  const boxed = adt.makeBox(clampPos(21n));
+  const seedPair = swap(cons(0n, 19n));
+  const seedVal = applyTwice(((n) => {
+  return (n + 1n);
+}), head(seedPair));
+  const boxed = adt.makeBox(clampPos(seedVal));
   const optHit = adt.Some(adt.Ok(adt.boxVal(boxed)));
   const optMiss = adt.None();
+  const defaults: ScoreMap = new Map([["fallback", 7n]]);
+  const fallback = defaultScore(defaults, "fallback");
   const arenaRes = (() => {
-  const m0: ReadonlyMap<unknown, unknown> = new Map(); // !unique
-  const m1: ReadonlyMap<unknown, unknown> = buildUniqueIndex(0n, 100n, m0); // !unique
+  const m0: ReadonlyMap<string, EntryVec> = new Map(); // !unique
+  const m1: ReadonlyMap<string, EntryVec> = buildUniqueIndex(0n, 100n, m0); // !unique
   const origCnt = al_len(m1);
-  const m2: ReadonlyMap<unknown, unknown> = mapDel(m1, "agent-0"); // !unique
+  const m2: ReadonlyMap<string, EntryVec> = mapDel(m1, "agent-0"); // !unique
   const sScore = adt.scoreResult(optHit);
-  const sNone = adt.unwrapOr(optMiss, 7n);
+  const sNone = adt.unwrapOr(optMiss, fallback);
   const [cnt, id, sq] = stats(m2, "agent-42");
   return [origCnt, cnt, id, sq, sScore, sNone];
 })();

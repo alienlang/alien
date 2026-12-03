@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 544 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 544 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,6 +66,21 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** Backend AArch64 type aliases (Wave 1+2 parameterized containers). */
+export type XaBeA64StrList = readonly string[];
+
+export type XaBeA64I64List = readonly bigint[];
+
+export type XaBeA64I64Pair = [bigint, bigint];
+
+export type XaBeA64SlotMap = ReadonlyMap<bigint, bigint>;
+
+export type XaBeA64RegOffList = readonly [string, bigint][];
+
+export type XaBeA64RegPairList = readonly [bigint, bigint][];
+
+export type XaBeA64Alist<K, V> = readonly [K, V][];
+
 /**
  * Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
  * ([-2^60, 2^60 - 1]) so immediate constants avoid heap bigint boxing.
@@ -83,7 +98,7 @@ export function xaBeA64I32Fits(n: unknown): unknown {
  * Round a non-negative integer up to the next multiple of `align` (used for
  * 16B stack frames, 64KiB ELF segments, and static data object alignment).
  */
-export function xaBeA64AlignUp(n: unknown, align: unknown): unknown {
+export function xaBeA64AlignUp(n: bigint, align: bigint): bigint {
   if (((align <= 1n) || (n <= 0n))) {
     if ((n < 0n)) {
       return 0n;
@@ -101,7 +116,7 @@ export function xaBeA64AlignUp(n: unknown, align: unknown): unknown {
 }
 
 /** Return the larger of two fixnums; used to compute peak frame staging slots. */
-export function xaBeA64Max2(a: unknown, b: unknown): unknown {
+export function xaBeA64Max2(a: bigint, b: bigint): bigint {
   if ((a >= b)) {
     return a;
   } else {
@@ -110,7 +125,7 @@ export function xaBeA64Max2(a: unknown, b: unknown): unknown {
 }
 
 /** Structural list membership predicate used for forbidden-register filtering and selftests. */
-export function xaBeA64InListP(x: unknown, xs: unknown): unknown {
+export function xaBeA64InListP<A>(x: A, xs: readonly A[]): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(x, head(xs))) {
@@ -142,7 +157,7 @@ export function xaBeA64JoinErrs(errs: unknown): unknown {
 }
 
 /** Decode an ASCII hex character ('0'-'9', 'a'-'f', 'A'-'F') to 0..15, or -1. */
-export function xaBeA64HexDigit(cc: unknown): unknown {
+export function xaBeA64HexDigit(cc: bigint): bigint {
   if (((cc >= 48n) && (cc <= 57n))) {
     return al_wrap((cc - 48n));
   } else if (((cc >= 97n) && (cc <= 102n))) {
@@ -206,7 +221,7 @@ export function xaBeA64NormQvalPushVec(v: unknown, i: unknown, n: unknown, stk: 
 }
 
 /** Convert a compile-time map literal into an association list for quote initialization. */
-export function xaBeA64NormQvalMapAlist(ks: unknown, m: unknown, acc: unknown): unknown {
+export function xaBeA64NormQvalMapAlist<Tk, Tv>(ks: readonly Tk[], m: ReadonlyMap<Tk, Tv>, acc: XaBeA64Alist<Tk, Tv>): XaBeA64Alist<Tk, Tv> {
   if ((ks === null)) {
     return reverse(acc);
   } else {
@@ -319,7 +334,7 @@ export function xaBeA64FnArity(fname: unknown, fnLblMap: unknown): unknown {
 }
 
 /** Tail-recursively copy elements of a vector into a list. */
-export function xaBeA64VecToListLoop(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaBeA64VecToListLoop<A>(v: readonly A[], i: bigint, n: bigint, acc: readonly A[]): readonly A[] {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -1414,7 +1429,7 @@ export function xaBeA64U64Chunks(n: unknown): unknown {
 }
 
 /** Count how many 16-bit chunks equal 0 or 0xffff to choose the shorter MOVZ vs MOVN immediate sequence. */
-export function xaBeA64CountEq(xs: unknown, v: unknown, acc: unknown): unknown {
+export function xaBeA64CountEq(xs: XaBeA64I64List, v: bigint, acc: bigint): bigint {
   if ((xs === null)) {
     return acc;
   } else {
@@ -2334,7 +2349,8 @@ export function xaBeA64PeepAlGet(k: unknown, al: unknown): unknown {
   }
 }
 
-export function xaBeA64PeepAlDelCopy(r: unknown, al: unknown, acc: unknown): unknown {
+/** Remove all register-copy entries mentioning `r` as either destination or source. */
+export function xaBeA64PeepAlDelCopy(r: bigint, al: XaBeA64RegPairList, acc: XaBeA64RegPairList): XaBeA64RegPairList {
   if ((al === null)) {
     return acc;
   } else {
@@ -2347,7 +2363,8 @@ export function xaBeA64PeepAlDelCopy(r: unknown, al: unknown, acc: unknown): unk
   }
 }
 
-export function xaBeA64PeepAlDelAnd(r: unknown, al: unknown, acc: unknown): unknown {
+/** Remove all bitmask-AND cache entries whose target or source register equals `r`. */
+export function xaBeA64PeepAlDelAnd(r: bigint, al: unknown, acc: unknown): unknown {
   if ((al === null)) {
     return acc;
   } else {
@@ -2360,7 +2377,8 @@ export function xaBeA64PeepAlDelAnd(r: unknown, al: unknown, acc: unknown): unkn
   }
 }
 
-export function xaBeA64PeepAlDelSlotReg(r: unknown, al: unknown, acc: unknown): unknown {
+/** Invalidate cached stack-slot entries holding register `r`. */
+export function xaBeA64PeepAlDelSlotReg(r: bigint, al: XaBeA64RegPairList, acc: XaBeA64RegPairList): XaBeA64RegPairList {
   if ((al === null)) {
     return acc;
   } else {
@@ -2373,7 +2391,8 @@ export function xaBeA64PeepAlDelSlotReg(r: unknown, al: unknown, acc: unknown): 
   }
 }
 
-export function xaBeA64PeepAlDelSlotOff(off: unknown, al: unknown, acc: unknown): unknown {
+/** Invalidate cached stack-slot entries for frame offset `off`. */
+export function xaBeA64PeepAlDelSlotOff<V>(off: bigint, al: XaBeA64Alist<bigint, V>, acc: XaBeA64Alist<bigint, V>): XaBeA64Alist<bigint, V> {
   if ((al === null)) {
     return acc;
   } else {
@@ -3574,17 +3593,17 @@ export function xaBeA64EmitRawElf(forms: unknown): unknown {
 }
 
 /** Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls. */
-export function xaBeA64CClobbers(): unknown {
+export function xaBeA64CClobbers(): XaBeA64StrList {
   return ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29"];
 }
 
 /** Identify runtime functions using the variadic `(x0=argc, x1=argv_ptr)` ABI rather than fixed arg regs. */
-export function xaBeA64RtVariadicP(rtName: unknown): unknown {
+export function xaBeA64RtVariadicP(rtName: string): boolean {
   return (al_equal(rtName, "rt_b_vec") || (al_equal(rtName, "rt_b_list") || (al_equal(rtName, "rt_b_append") || (al_equal(rtName, "rt_b_string_append") || (al_equal(rtName, "rt_b_print") || (al_equal(rtName, "rt_b_print_err") || (al_equal(rtName, "rt_b_funcall") || (al_equal(rtName, "rt_b_apply") || (al_equal(rtName, "rt_b_error") || (al_equal(rtName, "rt_b_add") || (al_equal(rtName, "rt_b_sub") || (al_equal(rtName, "rt_b_mul") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_xa_jit_sandbox") || (al_equal(rtName, "rt_b_xa_jit_sandbox_stats") || al_equal(rtName, "rt_b_xa_jit_sandbox_isolated"))))))))))))))));
 }
 
 /** Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint. */
-export function xaBeA64RtNogcP(rtName: unknown): unknown {
+export function xaBeA64RtNogcP(rtName: string): boolean {
   return (al_equal(rtName, "rt_b_fx_add") || (al_equal(rtName, "rt_b_fx_sub") || (al_equal(rtName, "rt_b_fx_mul") || (al_equal(rtName, "rt_b_fx_div") || (al_equal(rtName, "rt_b_fx_mod") || (al_equal(rtName, "rt_b_fx_lt") || (al_equal(rtName, "rt_b_fx_gt") || (al_equal(rtName, "rt_b_fx_le") || (al_equal(rtName, "rt_b_fx_ge") || (al_equal(rtName, "rt_b_fx_eq") || (al_equal(rtName, "rt_b_fxand") || (al_equal(rtName, "rt_b_fxor") || (al_equal(rtName, "rt_b_fxxor") || (al_equal(rtName, "rt_b_fxshl") || (al_equal(rtName, "rt_b_fxshr") || (al_equal(rtName, "rt_b_fx_sub_v") || (al_equal(rtName, "rt_b_null") || (al_equal(rtName, "rt_b_not") || (al_equal(rtName, "rt_b_pairp") || (al_equal(rtName, "rt_b_symbolp") || (al_equal(rtName, "rt_b_stringp") || (al_equal(rtName, "rt_b_numberp") || (al_equal(rtName, "rt_b_functionp") || (al_equal(rtName, "rt_b_vecp") || (al_equal(rtName, "rt_b_mapp") || (al_equal(rtName, "rt_b_pidp") || (al_equal(rtName, "rt_b_slicep") || (al_equal(rtName, "rt_b_futurep") || (al_equal(rtName, "rt_b_f64p") || (al_equal(rtName, "rt_b_f64_vecp") || (al_equal(rtName, "rt_b_i64_vecp") || (al_equal(rtName, "rt_b_f32_vecp") || (al_equal(rtName, "rt_b_i32_vecp") || (al_equal(rtName, "rt_b_u8_vecp") || (al_equal(rtName, "rt_b_eq") || (al_equal(rtName, "rt_b_equal") || (al_equal(rtName, "rt_equal_bool") || (al_equal(rtName, "rt_cmp") || (al_equal(rtName, "rt_cmp_i") || (al_equal(rtName, "rt_b_len") || (al_equal(rtName, "rt_b_length") || (al_equal(rtName, "rt_b_vec_len") || (al_equal(rtName, "rt_b_string_length") || (al_equal(rtName, "rt_b_slice_len") || (al_equal(rtName, "rt_b_map_len") || (al_equal(rtName, "rt_b_f64_vec_len") || (al_equal(rtName, "rt_b_i64_vec_len") || (al_equal(rtName, "rt_b_f32_vec_len") || (al_equal(rtName, "rt_b_i32_vec_len") || (al_equal(rtName, "rt_b_u8_vec_len") || (al_equal(rtName, "rt_b_char_code") || (al_equal(rtName, "rt_b_char_code_at") || (al_equal(rtName, "rt_b_string_eq_at") || (al_equal(rtName, "rt_b_string_find") || (al_equal(rtName, "rt_b_f64_lt") || (al_equal(rtName, "rt_b_f64_gt") || (al_equal(rtName, "rt_b_f64_eq") || (al_equal(rtName, "rt_b_i32_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_ref") || (al_equal(rtName, "rt_b_u8_vec_find") || (al_equal(rtName, "rt_b_u8_vec_sum") || (al_equal(rtName, "rt_b_slice_ref") || (al_equal(rtName, "rt_b_slice_eq") || (al_equal(rtName, "rt_slice_chk") || (al_equal(rtName, "rt_map_get_str_range") || (al_equal(rtName, "rt_str_range_eq") || (al_equal(rtName, "rt_b_map_has") || (al_equal(rtName, "rt_b_map_get") || (al_equal(rtName, "rt_b_map_get_raw") || (al_equal(rtName, "rt_b_map_has_raw") || (al_equal(rtName, "rt_b_map_get_sym_raw") || (al_equal(rtName, "rt_b_map_has_sym_raw") || (al_equal(rtName, "rt_b_bytes_byte") || (al_equal(rtName, "rt_b_bytes_u32_at") || (al_equal(rtName, "rt_b_bytes_find_byte") || (al_equal(rtName, "rt_b_bytes_skip_ws") || (al_equal(rtName, "rt_b_unix_close") || (al_equal(rtName, "rt_rem_slot") || (al_equal(rtName, "rt_arena_enter") || (al_equal(rtName, "rt_arena_exit_mv") || (al_equal(rtName, "rt_arena_unwind_to") || (al_equal(rtName, "rt_arena_unwind_to_depth") || (al_equal(rtName, "rt_f64_unbox") || (al_equal(rtName, "rt_val_to_i64") || (al_equal(rtName, "rt_b_recv_stash_take") || (al_equal(rtName, "rt_b_recv_stash_put") || (al_equal(rtName, "rt_b_recv_deadline") || (al_equal(rtName, "rt_b_lt") || (al_equal(rtName, "rt_b_gt") || (al_equal(rtName, "rt_b_le") || (al_equal(rtName, "rt_b_ge") || (al_equal(rtName, "rt_b_num_eq") || (al_equal(rtName, "rt_b_nth") || (al_equal(rtName, "rt_f64_both") || (al_equal(rtName, "rt_big_cmp_abs") || (al_equal(rtName, "rt_el_core") || (al_equal(rtName, "rt_ryu_ent_mv") || (al_equal(rtName, "rt_ryu_format") || al_equal(rtName, "rt_sha256_blocks_shani")))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
@@ -3906,7 +3925,7 @@ export function xaBeA64VregsHasSimdP(vregs: unknown, i: unknown, n: unknown): un
 }
 
 /** Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots. */
-export function xaBeA64SplitRawSlots(i: unknown, maxIdx: unknown, simdM: unknown, s16Acc: unknown, s8Acc: unknown): unknown {
+export function xaBeA64SplitRawSlots(i: bigint, maxIdx: bigint, simdM: unknown, s16Acc: XaBeA64I64List, s8Acc: XaBeA64I64List): [XaBeA64I64List, XaBeA64I64List] {
   if ((i > maxIdx)) {
     return cons(reverse(s16Acc), reverse(s8Acc));
   } else if (al_truthy(xaSbHasP(i, simdM))) {
@@ -3917,7 +3936,7 @@ export function xaBeA64SplitRawSlots(i: unknown, maxIdx: unknown, simdM: unknown
 }
 
 /** Assign 16-byte-aligned negative `x29` offsets to SIMD spill slots. */
-export function xaBeA64Map16bSlots(slots: unknown, basePos: unknown, m: unknown): unknown {
+export function xaBeA64Map16bSlots(slots: XaBeA64I64List, basePos: bigint, m: XaBeA64SlotMap): XaBeA64SlotMap {
   if ((slots === null)) {
     return m;
   } else {
@@ -3927,7 +3946,7 @@ export function xaBeA64Map16bSlots(slots: unknown, basePos: unknown, m: unknown)
 }
 
 /** Assign 8-byte negative `x29` offsets to scalar raw spill slots. */
-export function xaBeA64Map8bSlots(slots: unknown, basePos: unknown, m: unknown): unknown {
+export function xaBeA64Map8bSlots(slots: XaBeA64I64List, basePos: bigint, m: XaBeA64SlotMap): XaBeA64SlotMap {
   if ((slots === null)) {
     return m;
   } else {
@@ -3937,7 +3956,7 @@ export function xaBeA64Map8bSlots(slots: unknown, basePos: unknown, m: unknown):
 }
 
 /** Extract callee-saved GC-root register names from RA's `saved-roots` descriptor list. */
-export function xaBeA64ExtractRootRegs(savedRoots: unknown, acc: unknown): unknown {
+export function xaBeA64ExtractRootRegs(savedRoots: unknown, acc: XaBeA64StrList): XaBeA64StrList {
   if ((savedRoots === null)) {
     return reverse(acc);
   } else {
@@ -3948,7 +3967,7 @@ export function xaBeA64ExtractRootRegs(savedRoots: unknown, acc: unknown): unkno
 }
 
 /** Assign 8-byte negative `x29` save offsets to a list of callee-saved register names. */
-export function xaBeA64MapSavedRegs(regs: unknown, basePos: unknown, acc: unknown): unknown {
+export function xaBeA64MapSavedRegs(regs: XaBeA64StrList, basePos: bigint, acc: XaBeA64RegOffList): XaBeA64RegOffList {
   if ((regs === null)) {
     return reverse(acc);
   } else {
@@ -3958,7 +3977,7 @@ export function xaBeA64MapSavedRegs(regs: unknown, basePos: unknown, acc: unknow
 }
 
 /** Count GPR versus FP/SIMD function parameters. */
-export function xaBeA64CountParamsKinds(params: unknown, gcnt: unknown, fcnt: unknown): unknown {
+export function xaBeA64CountParamsKinds(params: unknown, gcnt: bigint, fcnt: bigint): XaBeA64I64Pair {
   if ((params === null)) {
     return cons(gcnt, fcnt);
   } else {
@@ -3973,7 +3992,7 @@ export function xaBeA64CountParamsKinds(params: unknown, gcnt: unknown, fcnt: un
 }
 
 /** Count GPR versus FP/SIMD arguments to detect register-ABI overflow (>8 GPR or >8 FPR). */
-export function xaBeA64CountArgsKinds(args: unknown, gcnt: unknown, fcnt: unknown, valtbl: unknown): unknown {
+export function xaBeA64CountArgsKinds(args: unknown, gcnt: bigint, fcnt: bigint, valtbl: unknown): XaBeA64I64Pair {
   if ((args === null)) {
     return cons(gcnt, fcnt);
   } else {
@@ -4473,7 +4492,7 @@ export function xaBeA64OpFprId(xloc: unknown): unknown {
 }
 
 /** Return the first candidate register id not in the forbidden list (defaulting to x8). */
-export function xaBeA64PickTempLoop(cands: unknown, forbid: unknown): unknown {
+export function xaBeA64PickTempLoop(cands: XaBeA64I64List, forbid: XaBeA64I64List): bigint {
   if ((cands === null)) {
     return 8n;
   } else if (al_truthy(xaBeA64InListP(head(cands), forbid))) {
@@ -4484,12 +4503,12 @@ export function xaBeA64PickTempLoop(cands: unknown, forbid: unknown): unknown {
 }
 
 /** Scratch temps from caller-saved x8..x15, x0..x7 (never x16/x17/x18/x26..x31) */
-export function xaBeA64PickGprTemp(forbid: unknown): unknown {
+export function xaBeA64PickGprTemp(forbid: XaBeA64I64List): bigint {
   return xaBeA64PickTempLoop([11n, 12n, 13n, 14n, 15n, 8n, 9n, 10n, 0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n], forbid);
 }
 
 /** Pick a temporary caller-saved FPR outside the forbidden list (preferring d29..d22, never d30/d31). */
-export function xaBeA64PickFprTemp(forbid: unknown): unknown {
+export function xaBeA64PickFprTemp(forbid: XaBeA64I64List): bigint {
   return xaBeA64PickTempLoop([29n, 28n, 27n, 26n, 25n, 24n, 23n, 22n, 0n, 1n, 2n, 3n, 4n, 5n], forbid);
 }
 
@@ -10594,34 +10613,32 @@ export function xaBeA64BoolJoinInfo(blk: unknown, bid: unknown, useCntM: unknown
             const a0s = xaAirInstArgs(ins0);
             if ((!(pairp(d0s) && (tail(d0s) === null) && al_equal(xaAirVDstName(head(d0s)), cname) && al_equal(xaSbGetVal(cname, useCntM), 1n)))) {
               return null;
-            } else {
-              if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
+            } else if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 0n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 0n)))));
 })()))) {
-                if (al_equal(op0, "l.eq")) {
-                  return [fbref, tbref];
-                } else {
-                  return [tbref, fbref];
-                }
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
+              if (al_equal(op0, "l.eq")) {
+                return [fbref, tbref];
+              } else {
+                return [tbref, fbref];
+              }
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 1n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 1n)))));
 })()))) {
+              return [tbref, fbref];
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
+              const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
+              const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
+              if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
                 return [tbref, fbref];
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
-                const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
-                const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
-                if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
-                  return [tbref, fbref];
-                } else {
-                  return null;
-                }
               } else {
                 return null;
               }
+            } else {
+              return null;
             }
           } else {
             return null;
@@ -11959,7 +11976,7 @@ export function xaBeA64RtBcloDataLoop(refs: unknown, bcloTbl: unknown, seen: unk
 
 /** Emit static runtime error messages, CLI flag strings, and benchmark/GC-stats formatting labels. */
 export function xaBeA64RtDataStrs(): unknown {
-  return reverse(xaBeA64FlattenIrs([xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"), xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try"), xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"), xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"), xaBeA64RtCstrData("a64_fl_gcsize", "--gc-size"), xaBeA64RtCstrData("a64_fl_gcthresh", "--gc-thresh"), xaBeA64RtCstrData("a64_fl_call", "--call"), xaBeA64RtCstrData("a64_fl_arg", "--arg"), xaBeA64RtCstrData("a64_fl_intarg", "--int-arg"), xaBeA64RtCstrData("a64_fl_args", "--args"), xaBeA64RtCstrData("a64_fl_filearg", "--file-arg"), xaBeA64RtCstrData("a64_fl_alnfilearg", "--aln-file-arg"), xaBeA64RtCstrData("a64_fl_out", "--out"), xaBeA64RtCstrData("a64_fl_outelf", "--out-elf"), xaBeA64RtCstrData("a64_fl_outelfhex", "--out-elf-hex"), xaBeA64RtCstrData("a64_fl_jitaln", "--jit-aln"), xaBeA64RtCstrData("a64_fl_bench", "--bench"), xaBeA64RtCstrData("a64_fl_gcstats", "--gc-stats"), xaBeA64RtCstrData("a64_fl_raw", "--raw"), xaBeA64RtCstrData("a64_fl_dashdash", "--"), xaBeA64RtCstrData("a64_cstr_xa_cli_main", "xa-cli-main"), xaBeA64RtCstrData("a64_msg_bench_pfx", "BENCH_MS="), xaBeA64RtCstrData("a64_msg_gccoll_pfx", "GC_COLLECTIONS="), xaBeA64RtCstrData("a64_msg_gc_minor", " MINOR="), xaBeA64RtCstrData("a64_msg_gc_major", " MAJOR="), xaBeA64RtCstrData("a64_msg_gc_alloc", " ALLOC_BYTES="), xaBeA64RtCstrData("a64_msg_gc_live", " LIVE_BYTES="), xaBeA64RtCstrData("a64_msg_dot", "."), xaBeA64RtCstrData("a64_msg_nl", "\n"), xaBeA64RtCstrData("a64_msg_bad_call", "Unknown --call function\n"), xaBeA64RtCstrData("a64_msg_bad_cli", "Invalid CLI option\n")], null));
+  return reverse(xaBeA64FlattenIrs([xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"), xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"), xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"), xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"), xaBeA64RtCstrData("a64_fl_gcsize", "--gc-size"), xaBeA64RtCstrData("a64_fl_gcthresh", "--gc-thresh"), xaBeA64RtCstrData("a64_fl_call", "--call"), xaBeA64RtCstrData("a64_fl_arg", "--arg"), xaBeA64RtCstrData("a64_fl_intarg", "--int-arg"), xaBeA64RtCstrData("a64_fl_args", "--args"), xaBeA64RtCstrData("a64_fl_filearg", "--file-arg"), xaBeA64RtCstrData("a64_fl_alnfilearg", "--aln-file-arg"), xaBeA64RtCstrData("a64_fl_out", "--out"), xaBeA64RtCstrData("a64_fl_outelf", "--out-elf"), xaBeA64RtCstrData("a64_fl_outelfhex", "--out-elf-hex"), xaBeA64RtCstrData("a64_fl_jitaln", "--jit-aln"), xaBeA64RtCstrData("a64_fl_bench", "--bench"), xaBeA64RtCstrData("a64_fl_gcstats", "--gc-stats"), xaBeA64RtCstrData("a64_fl_raw", "--raw"), xaBeA64RtCstrData("a64_fl_dashdash", "--"), xaBeA64RtCstrData("a64_cstr_xa_cli_main", "xa-cli-main"), xaBeA64RtCstrData("a64_msg_bench_pfx", "BENCH_MS="), xaBeA64RtCstrData("a64_msg_gccoll_pfx", "GC_COLLECTIONS="), xaBeA64RtCstrData("a64_msg_gc_minor", " MINOR="), xaBeA64RtCstrData("a64_msg_gc_major", " MAJOR="), xaBeA64RtCstrData("a64_msg_gc_alloc", " ALLOC_BYTES="), xaBeA64RtCstrData("a64_msg_gc_live", " LIVE_BYTES="), xaBeA64RtCstrData("a64_msg_dot", "."), xaBeA64RtCstrData("a64_msg_nl", "\n"), xaBeA64RtCstrData("a64_msg_bad_call", "Unknown --call function\n"), xaBeA64RtCstrData("a64_msg_bad_cli", "Invalid CLI option\n")], null));
 }
 
 /**
@@ -12042,7 +12059,7 @@ export function xaBeA64TrampCoreIr(): unknown {
  * `rt_bad_ret`, and `rt_unwind_return` (saving/restoring callee regs, catch barrier, and arena depth).
  */
 export function xaBeA64TrampTryIr(): unknown {
-  return [[sym("lbl"), "rt_b_xa_try"], [sym("ldr-x"), 16n, 28n, 320n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "ne", ".La_try_nested_err"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", ".La_try_notfn"], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-sp"), 31n, 16n], [sym("bcond"), "ls", "rt_sb_stack_err"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-i"), 31n, 31n, 240n], [sym("movz"), 16n, 6n, 0n], [sym("stur-x"), 16n, 29n, -8n], [sym("stur-x"), 19n, 29n, -16n], [sym("stur-x"), 20n, 29n, -24n], [sym("stur-x"), 21n, 29n, -32n], [sym("stur-x"), 22n, 29n, -40n], [sym("stur-x"), 0n, 29n, -48n], [sym("movz"), 16n, 7n, 0n], [sym("stur-x"), 16n, 29n, -56n], [sym("stur-x"), 23n, 29n, -64n], [sym("stur-x"), 24n, 29n, -72n], [sym("stur-x"), 25n, 29n, -80n], [sym("stur-d"), 8n, 29n, -88n], [sym("stur-d"), 9n, 29n, -96n], [sym("stur-d"), 10n, 29n, -104n], [sym("stur-d"), 11n, 29n, -112n], [sym("stur-d"), 12n, 29n, -120n], [sym("stur-d"), 13n, 29n, -128n], [sym("stur-d"), 14n, 29n, -136n], [sym("stur-d"), 15n, 29n, -144n], [sym("ldr-x"), 16n, 28n, 320n], [sym("stur-x"), 16n, 29n, -152n], [sym("ldr-x"), 16n, 28n, 344n], [sym("stur-x"), 16n, 29n, -160n], [sym("ldr-x"), 16n, 28n, 352n], [sym("stur-x"), 16n, 29n, -168n], [sym("ldr-x"), 16n, 28n, 360n], [sym("stur-x"), 16n, 29n, -176n], [sym("ldr-x"), 16n, 28n, 376n], [sym("stur-x"), 16n, 29n, -184n], [sym("ldr-x"), 16n, 28n, 384n], [sym("stur-x"), 16n, 29n, -192n], [sym("ldr-x"), 16n, 28n, 392n], [sym("stur-x"), 16n, 29n, -200n], [sym("ldr-x"), 16n, 28n, 208n], [sym("stur-x"), 16n, 29n, -208n], [sym("ldr-x"), 16n, 28n, 224n], [sym("stur-x"), 16n, 29n, -216n], [sym("ldr-x"), 16n, 28n, 504n], [sym("stur-x"), 16n, 29n, -224n], [sym("add-i12"), 16n, 28n, 15n], [sym("ldr-x"), 16n, 16n, 4056n], [sym("stur-x"), 16n, 29n, -232n], [sym("ldr-x"), 9n, 28n, 208n], [sym("cmp-i"), 9n, 0n], [sym("bcond"), "eq", ".La_try_cb_zero"], [sym("add-i"), 10n, 9n, 32n], [sym("add-i12"), 11n, 28n, 15n], [sym("add-i"), 11n, 11n, 1952n], [sym("cmp-r"), 10n, 11n], [sym("bcond"), "ne", ".La_try_cb_nj"], [sym("add-i12"), 10n, 28n, 16n], [sym("add-i"), 10n, 10n, 1088n], [sym("b"), ".La_try_cb_push"], [sym("lbl"), ".La_try_cb_nj"], [sym("add-i12"), 11n, 28n, 17n], [sym("cmp-r"), 10n, 11n], [sym("bcond"), "cs", "rt_err_catch_depth"], [sym("b"), ".La_try_cb_push"], [sym("lbl"), ".La_try_cb_zero"], [sym("add-i12"), 10n, 28n, 2n], [sym("add-i"), 10n, 10n, 512n], [sym("lbl"), ".La_try_cb_push"], [sym("str-x"), 9n, 10n, 0n], [sym("str-x"), 29n, 10n, 8n], [sym("mov-rr"), 16n, 31n], [sym("str-x"), 16n, 10n, 16n], [sym("adr-lbl"), 16n, "rt_bad_ret"], [sym("str-x"), 16n, 10n, 24n], [sym("str-x"), 10n, 28n, 208n], [sym("str-x"), 29n, 28n, 344n], [sym("mov-rr"), 16n, 31n], [sym("str-x"), 16n, 28n, 352n], [sym("adr-lbl"), 16n, "rt_try_catch"], [sym("str-x"), 16n, 28n, 360n], [sym("str-x"), 23n, 28n, 376n], [sym("str-x"), 24n, 28n, 384n], [sym("str-x"), 25n, 28n, 392n], [sym("sub-i12"), 16n, 31n, 256n], [sym("mov-rr"), 17n, 31n], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "cc", ".La_try_nw"], [sym("movz"), 16n, 0n, 0n], [sym("lbl"), ".La_try_nw"], [sym("ldr-x"), 17n, 28n, 504n], [sym("cmp-i"), 17n, 0n], [sym("bcond"), "eq", ".La_try_fok"], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "cs", ".La_try_fok"], [sym("mov-rr"), 16n, 17n], [sym("lbl"), ".La_try_fok"], [sym("str-x"), 16n, 28n, 504n], [sym("movz"), 16n, 3n, 0n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 0n, 29n, -48n], [sym("movz"), 1n, 0n, 0n], [sym("mov-rr"), 2n, 31n], [sym("bl"), "rt_call_clo"], [sym("stur-x"), 0n, 29n, -48n], [sym("ldur-x"), 16n, 29n, -152n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 16n, 29n, -160n], [sym("str-x"), 16n, 28n, 344n], [sym("ldur-x"), 16n, 29n, -168n], [sym("str-x"), 16n, 28n, 352n], [sym("ldur-x"), 16n, 29n, -176n], [sym("str-x"), 16n, 28n, 360n], [sym("ldur-x"), 16n, 29n, -184n], [sym("str-x"), 16n, 28n, 376n], [sym("ldur-x"), 16n, 29n, -192n], [sym("str-x"), 16n, 28n, 384n], [sym("ldur-x"), 16n, 29n, -200n], [sym("str-x"), 16n, 28n, 392n], [sym("ldur-x"), 16n, 29n, -208n], [sym("str-x"), 16n, 28n, 208n], [sym("ldur-x"), 16n, 29n, -216n], [sym("str-x"), 16n, 28n, 224n], [sym("ldur-x"), 16n, 29n, -224n], [sym("str-x"), 16n, 28n, 504n], [sym("str-x"), 31n, 28n, 200n], [sym("adr-lbl"), 0n, "a64_str_ok_raw"], [sym("movz"), 1n, 2n, 0n], [sym("bl"), "rt_intern_buf"], [sym("stur-x"), 0n, 29n, -56n], [sym("b"), ".La_try_mkvec"], [sym("lbl"), "rt_try_catch"], [sym("ldr-x"), 29n, 28n, 344n], [sym("ldr-x"), 16n, 28n, 352n], [sym("mov-rr"), 31n, 16n], [sym("stur-x"), 0n, 29n, -48n], [sym("ldur-x"), 16n, 29n, -152n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 16n, 29n, -160n], [sym("str-x"), 16n, 28n, 344n], [sym("ldur-x"), 16n, 29n, -168n], [sym("str-x"), 16n, 28n, 352n], [sym("ldur-x"), 16n, 29n, -176n], [sym("str-x"), 16n, 28n, 360n], [sym("ldur-x"), 16n, 29n, -184n], [sym("str-x"), 16n, 28n, 376n], [sym("ldur-x"), 16n, 29n, -192n], [sym("str-x"), 16n, 28n, 384n], [sym("ldur-x"), 16n, 29n, -200n], [sym("str-x"), 16n, 28n, 392n], [sym("ldur-x"), 16n, 29n, -208n], [sym("str-x"), 16n, 28n, 208n], [sym("ldur-x"), 16n, 29n, -216n], [sym("str-x"), 16n, 28n, 224n], [sym("ldur-x"), 16n, 29n, -224n], [sym("str-x"), 16n, 28n, 504n], [sym("str-x"), 31n, 28n, 200n], [sym("add-i12"), 16n, 28n, 15n], [sym("ldr-x"), 16n, 16n, 4056n], [sym("ldur-x"), 17n, 29n, -232n], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "ls", ".La_try_noar"], [sym("mov-rr"), 0n, 29n], [sym("movz"), 1n, 0n, 0n], [sym("bl"), "rt_arena_unwind_to"], [sym("lbl"), ".La_try_noar"], [sym("adr-lbl"), 0n, "a64_str_err_raw"], [sym("movz"), 1n, 3n, 0n], [sym("bl"), "rt_intern_buf"], [sym("stur-x"), 0n, 29n, -56n], [sym("lbl"), ".La_try_mkvec"], [sym("movz"), 0n, 2n, 0n], [sym("sub-i"), 1n, 29n, 56n], [sym("bl"), "rt_b_vec"], [sym("ldur-x"), 19n, 29n, -16n], [sym("ldur-x"), 20n, 29n, -24n], [sym("ldur-x"), 21n, 29n, -32n], [sym("ldur-x"), 22n, 29n, -40n], [sym("ldur-x"), 23n, 29n, -64n], [sym("ldur-x"), 24n, 29n, -72n], [sym("ldur-x"), 25n, 29n, -80n], [sym("ldur-d"), 8n, 29n, -88n], [sym("ldur-d"), 9n, 29n, -96n], [sym("ldur-d"), 10n, 29n, -104n], [sym("ldur-d"), 11n, 29n, -112n], [sym("ldur-d"), 12n, 29n, -120n], [sym("ldur-d"), 13n, 29n, -128n], [sym("ldur-d"), 14n, 29n, -136n], [sym("ldur-d"), 15n, 29n, -144n], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), ".La_try_notfn"], [sym("adr-lbl"), 0n, "a64_d_msg_bad_try"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), ".La_try_nested_err"], [sym("adr-lbl"), 0n, "a64_d_msg_sb_try"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), "rt_bad_ret"], [sym("adr-lbl"), 0n, "a64_d_msg_bad_ret"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), "rt_unwind_return"], [sym("ldr-x"), 9n, 28n, 208n], [sym("cmp-i"), 9n, 0n], [sym("bcond"), "eq", "rt_bad_ret"], [sym("add-i12"), 16n, 28n, 15n], [sym("ldr-x"), 16n, 16n, 4056n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "eq", ".La_ur_noarena"], [sym("stp-pre"), 0n, 9n, 31n, -2n], [sym("ldr-x"), 0n, 9n, 8n], [sym("mov-rr"), 1n, 9n], [sym("bl"), "rt_arena_unwind_to"], [sym("ldp-post"), 0n, 9n, 31n, 2n], [sym("lbl"), ".La_ur_noarena"], [sym("ldr-x"), 10n, 9n, 0n], [sym("str-x"), 10n, 28n, 208n], [sym("ldr-x"), 29n, 9n, 8n], [sym("ldr-x"), 16n, 9n, 16n], [sym("mov-rr"), 31n, 16n], [sym("str-x"), 31n, 28n, 224n], [sym("ldr-x"), 16n, 9n, 24n], [sym("br"), 16n]];
+  return [[sym("lbl"), "rt_b_xa_try"], [sym("ldr-x"), 16n, 28n, 320n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "eq", ".La_try_mok"], [sym("cmp-i"), 16n, 3n], [sym("bcond"), "ne", ".La_try_nested_err"], [sym("lbl"), ".La_try_mok"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", ".La_try_notfn"], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-sp"), 31n, 16n], [sym("bcond"), "ls", "rt_sb_stack_err"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-i"), 31n, 31n, 320n], [sym("movz"), 16n, 6n, 0n], [sym("stur-x"), 16n, 29n, -8n], [sym("stur-x"), 19n, 29n, -16n], [sym("stur-x"), 20n, 29n, -24n], [sym("stur-x"), 21n, 29n, -32n], [sym("stur-x"), 22n, 29n, -40n], [sym("stur-x"), 0n, 29n, -48n], [sym("movz"), 16n, 7n, 0n], [sym("stur-x"), 16n, 29n, -56n], [sym("stur-x"), 23n, 29n, -64n], [sym("stur-x"), 24n, 29n, -72n], [sym("stur-x"), 25n, 29n, -80n], [sym("stur-d"), 8n, 29n, -88n], [sym("stur-d"), 9n, 29n, -96n], [sym("stur-d"), 10n, 29n, -104n], [sym("stur-d"), 11n, 29n, -112n], [sym("stur-d"), 12n, 29n, -120n], [sym("stur-d"), 13n, 29n, -128n], [sym("stur-d"), 14n, 29n, -136n], [sym("stur-d"), 15n, 29n, -144n], [sym("ldr-x"), 16n, 28n, 320n], [sym("stur-x"), 16n, 29n, -152n], [sym("ldr-x"), 16n, 28n, 344n], [sym("stur-x"), 16n, 29n, -160n], [sym("ldr-x"), 16n, 28n, 352n], [sym("stur-x"), 16n, 29n, -168n], [sym("ldr-x"), 16n, 28n, 360n], [sym("stur-x"), 16n, 29n, -176n], [sym("ldr-x"), 16n, 28n, 376n], [sym("stur-x"), 16n, 29n, -184n], [sym("ldr-x"), 16n, 28n, 384n], [sym("stur-x"), 16n, 29n, -192n], [sym("ldr-x"), 16n, 28n, 392n], [sym("stur-x"), 16n, 29n, -200n], [sym("ldr-x"), 16n, 28n, 208n], [sym("stur-x"), 16n, 29n, -208n], [sym("ldr-x"), 16n, 28n, 224n], [sym("stur-x"), 16n, 29n, -216n], [sym("ldr-x"), 16n, 28n, 504n], [sym("stur-x"), 16n, 29n, -224n], [sym("ldr-x"), 16n, 28n, 496n], [sym("stur-x"), 16n, 29n, -240n], [sym("add-i12"), 17n, 28n, 15n], [sym("ldr-x"), 16n, 17n, 4056n], [sym("stur-x"), 16n, 29n, -232n], [sym("ldr-x"), 16n, 17n, 1960n], [sym("str-x"), 16n, 31n, 0n], [sym("ldr-x"), 16n, 17n, 4088n], [sym("str-x"), 16n, 31n, 8n], [sym("ldr-x"), 16n, 17n, 1968n], [sym("str-x"), 16n, 31n, 24n], [sym("add-i12"), 17n, 28n, 17n], [sym("ldr-x"), 16n, 17n, 64n], [sym("str-x"), 16n, 31n, 16n], [sym("ldr-x"), 16n, 17n, 24n], [sym("str-x"), 16n, 31n, 32n], [sym("ldr-x"), 16n, 17n, 32n], [sym("str-x"), 16n, 31n, 40n], [sym("ldr-x"), 16n, 17n, 40n], [sym("str-x"), 16n, 31n, 48n], [sym("ldr-x"), 16n, 17n, 48n], [sym("str-x"), 16n, 31n, 56n], [sym("ldr-x"), 16n, 17n, 56n], [sym("str-x"), 16n, 31n, 64n], [sym("ldr-x"), 9n, 28n, 208n], [sym("cmp-i"), 9n, 0n], [sym("bcond"), "eq", ".La_try_cb_zero"], [sym("add-i"), 10n, 9n, 32n], [sym("add-i12"), 11n, 28n, 15n], [sym("add-i"), 11n, 11n, 1952n], [sym("cmp-r"), 10n, 11n], [sym("bcond"), "ne", ".La_try_cb_nj"], [sym("add-i12"), 10n, 28n, 16n], [sym("add-i"), 10n, 10n, 1088n], [sym("b"), ".La_try_cb_push"], [sym("lbl"), ".La_try_cb_nj"], [sym("add-i12"), 11n, 28n, 17n], [sym("cmp-r"), 10n, 11n], [sym("bcond"), "cs", "rt_err_catch_depth"], [sym("b"), ".La_try_cb_push"], [sym("lbl"), ".La_try_cb_zero"], [sym("add-i12"), 10n, 28n, 2n], [sym("add-i"), 10n, 10n, 512n], [sym("lbl"), ".La_try_cb_push"], [sym("str-x"), 9n, 10n, 0n], [sym("str-x"), 29n, 10n, 8n], [sym("mov-rr"), 16n, 31n], [sym("str-x"), 16n, 10n, 16n], [sym("adr-lbl"), 16n, "rt_bad_ret"], [sym("str-x"), 16n, 10n, 24n], [sym("str-x"), 10n, 28n, 208n], [sym("str-x"), 29n, 28n, 344n], [sym("mov-rr"), 16n, 31n], [sym("str-x"), 16n, 28n, 352n], [sym("adr-lbl"), 16n, "rt_try_catch"], [sym("str-x"), 16n, 28n, 360n], [sym("str-x"), 23n, 28n, 376n], [sym("str-x"), 24n, 28n, 384n], [sym("str-x"), 25n, 28n, 392n], [sym("add-i12"), 17n, 28n, 17n], [sym("str-x"), 31n, 17n, 24n], [sym("str-x"), 31n, 17n, 32n], [sym("str-x"), 31n, 17n, 40n], [sym("str-x"), 31n, 17n, 48n], [sym("str-x"), 31n, 17n, 56n], [sym("str-x"), 31n, 17n, 64n], [sym("ldr-x"), 16n, 28n, 400n], [sym("add-i12"), 17n, 28n, 15n], [sym("str-x"), 16n, 17n, 1968n], [sym("sub-i12"), 16n, 31n, 256n], [sym("mov-rr"), 17n, 31n], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "cc", ".La_try_nw"], [sym("movz"), 16n, 0n, 0n], [sym("lbl"), ".La_try_nw"], [sym("ldr-x"), 17n, 28n, 504n], [sym("cmp-i"), 17n, 0n], [sym("bcond"), "eq", ".La_try_fok"], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "cs", ".La_try_fok"], [sym("mov-rr"), 16n, 17n], [sym("lbl"), ".La_try_fok"], [sym("str-x"), 16n, 28n, 504n], [sym("movz"), 16n, 3n, 0n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 0n, 29n, -48n], [sym("movz"), 1n, 0n, 0n], [sym("mov-rr"), 2n, 31n], [sym("bl"), "rt_call_clo"], [sym("stur-x"), 0n, 29n, -48n], [sym("ldur-x"), 16n, 29n, -152n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 16n, 29n, -160n], [sym("str-x"), 16n, 28n, 344n], [sym("ldur-x"), 16n, 29n, -168n], [sym("str-x"), 16n, 28n, 352n], [sym("ldur-x"), 16n, 29n, -176n], [sym("str-x"), 16n, 28n, 360n], [sym("ldur-x"), 16n, 29n, -184n], [sym("str-x"), 16n, 28n, 376n], [sym("ldur-x"), 16n, 29n, -192n], [sym("str-x"), 16n, 28n, 384n], [sym("ldur-x"), 16n, 29n, -200n], [sym("str-x"), 16n, 28n, 392n], [sym("ldur-x"), 16n, 29n, -208n], [sym("str-x"), 16n, 28n, 208n], [sym("ldur-x"), 16n, 29n, -216n], [sym("str-x"), 16n, 28n, 224n], [sym("ldur-x"), 16n, 29n, -224n], [sym("str-x"), 16n, 28n, 504n], [sym("ldur-x"), 16n, 29n, -240n], [sym("str-x"), 16n, 28n, 496n], [sym("add-i12"), 17n, 28n, 15n], [sym("ldr-x"), 16n, 31n, 0n], [sym("str-x"), 16n, 17n, 1960n], [sym("ldr-x"), 16n, 31n, 8n], [sym("str-x"), 16n, 17n, 4088n], [sym("ldr-x"), 16n, 31n, 24n], [sym("str-x"), 16n, 17n, 1968n], [sym("add-i12"), 17n, 28n, 17n], [sym("ldr-x"), 16n, 31n, 16n], [sym("str-x"), 16n, 17n, 64n], [sym("ldr-x"), 16n, 31n, 32n], [sym("str-x"), 16n, 17n, 24n], [sym("ldr-x"), 16n, 31n, 40n], [sym("str-x"), 16n, 17n, 32n], [sym("ldr-x"), 16n, 31n, 48n], [sym("str-x"), 16n, 17n, 40n], [sym("ldr-x"), 16n, 31n, 56n], [sym("str-x"), 16n, 17n, 48n], [sym("ldr-x"), 16n, 31n, 64n], [sym("str-x"), 16n, 17n, 56n], [sym("str-x"), 31n, 28n, 200n], [sym("adr-lbl"), 0n, "a64_str_ok_raw"], [sym("movz"), 1n, 2n, 0n], [sym("bl"), "rt_intern_buf"], [sym("stur-x"), 0n, 29n, -56n], [sym("b"), ".La_try_mkvec"], [sym("lbl"), "rt_try_catch"], [sym("ldr-x"), 29n, 28n, 344n], [sym("ldr-x"), 16n, 28n, 352n], [sym("mov-rr"), 31n, 16n], [sym("ldur-x"), 19n, 29n, -16n], [sym("ldur-x"), 20n, 29n, -24n], [sym("ldur-x"), 21n, 29n, -32n], [sym("ldur-x"), 22n, 29n, -40n], [sym("stur-x"), 0n, 29n, -48n], [sym("ldur-x"), 16n, 29n, -152n], [sym("str-x"), 16n, 28n, 320n], [sym("ldur-x"), 16n, 29n, -160n], [sym("str-x"), 16n, 28n, 344n], [sym("ldur-x"), 16n, 29n, -168n], [sym("str-x"), 16n, 28n, 352n], [sym("ldur-x"), 16n, 29n, -176n], [sym("str-x"), 16n, 28n, 360n], [sym("ldur-x"), 16n, 29n, -184n], [sym("str-x"), 16n, 28n, 376n], [sym("ldur-x"), 16n, 29n, -192n], [sym("str-x"), 16n, 28n, 384n], [sym("ldur-x"), 16n, 29n, -200n], [sym("str-x"), 16n, 28n, 392n], [sym("ldur-x"), 16n, 29n, -208n], [sym("str-x"), 16n, 28n, 208n], [sym("ldur-x"), 16n, 29n, -216n], [sym("str-x"), 16n, 28n, 224n], [sym("ldur-x"), 16n, 29n, -224n], [sym("str-x"), 16n, 28n, 504n], [sym("ldur-x"), 16n, 29n, -240n], [sym("str-x"), 16n, 28n, 496n], [sym("add-i12"), 17n, 28n, 15n], [sym("ldr-x"), 16n, 31n, 0n], [sym("str-x"), 16n, 17n, 1960n], [sym("ldr-x"), 16n, 31n, 8n], [sym("str-x"), 16n, 17n, 4088n], [sym("ldr-x"), 16n, 31n, 24n], [sym("str-x"), 16n, 17n, 1968n], [sym("add-i12"), 17n, 28n, 17n], [sym("ldr-x"), 16n, 31n, 16n], [sym("str-x"), 16n, 17n, 64n], [sym("ldr-x"), 16n, 31n, 32n], [sym("str-x"), 16n, 17n, 24n], [sym("ldr-x"), 16n, 31n, 40n], [sym("str-x"), 16n, 17n, 32n], [sym("ldr-x"), 16n, 31n, 48n], [sym("str-x"), 16n, 17n, 40n], [sym("ldr-x"), 16n, 31n, 56n], [sym("str-x"), 16n, 17n, 48n], [sym("ldr-x"), 16n, 31n, 64n], [sym("str-x"), 16n, 17n, 56n], [sym("str-x"), 31n, 28n, 200n], [sym("add-i12"), 16n, 28n, 15n], [sym("ldr-x"), 16n, 16n, 4056n], [sym("ldur-x"), 17n, 29n, -232n], [sym("cmp-r"), 16n, 17n], [sym("bcond"), "ls", ".La_try_noar"], [sym("mov-rr"), 0n, 29n], [sym("movz"), 1n, 0n, 0n], [sym("bl"), "rt_arena_unwind_to"], [sym("lbl"), ".La_try_noar"], [sym("adr-lbl"), 0n, "a64_str_err_raw"], [sym("movz"), 1n, 3n, 0n], [sym("bl"), "rt_intern_buf"], [sym("stur-x"), 0n, 29n, -56n], [sym("lbl"), ".La_try_mkvec"], [sym("movz"), 0n, 2n, 0n], [sym("sub-i"), 1n, 29n, 56n], [sym("bl"), "rt_b_vec"], [sym("ldur-x"), 19n, 29n, -16n], [sym("ldur-x"), 20n, 29n, -24n], [sym("ldur-x"), 21n, 29n, -32n], [sym("ldur-x"), 22n, 29n, -40n], [sym("ldur-x"), 23n, 29n, -64n], [sym("ldur-x"), 24n, 29n, -72n], [sym("ldur-x"), 25n, 29n, -80n], [sym("ldur-d"), 8n, 29n, -88n], [sym("ldur-d"), 9n, 29n, -96n], [sym("ldur-d"), 10n, 29n, -104n], [sym("ldur-d"), 11n, 29n, -112n], [sym("ldur-d"), 12n, 29n, -120n], [sym("ldur-d"), 13n, 29n, -128n], [sym("ldur-d"), 14n, 29n, -136n], [sym("ldur-d"), 15n, 29n, -144n], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), ".La_try_notfn"], [sym("adr-lbl"), 0n, "a64_d_msg_bad_try"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), ".La_try_nested_err"], [sym("adr-lbl"), 0n, "a64_d_msg_sb_try"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), "rt_bad_ret"], [sym("adr-lbl"), 0n, "a64_d_msg_bad_ret"], [sym("add-i"), 0n, 0n, 2n], [sym("b"), "rt_fatal_str"], [sym("lbl"), "rt_unwind_return"], [sym("ldr-x"), 9n, 28n, 208n], [sym("cmp-i"), 9n, 0n], [sym("bcond"), "eq", "rt_bad_ret"], [sym("add-i12"), 16n, 28n, 15n], [sym("ldr-x"), 16n, 16n, 4056n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "eq", ".La_ur_noarena"], [sym("stp-pre"), 0n, 9n, 31n, -2n], [sym("ldr-x"), 0n, 9n, 8n], [sym("mov-rr"), 1n, 9n], [sym("bl"), "rt_arena_unwind_to"], [sym("ldp-post"), 0n, 9n, 31n, 2n], [sym("lbl"), ".La_ur_noarena"], [sym("ldr-x"), 10n, 9n, 0n], [sym("str-x"), 10n, 28n, 208n], [sym("ldr-x"), 29n, 9n, 8n], [sym("ldr-x"), 16n, 9n, 16n], [sym("mov-rr"), 31n, 16n], [sym("str-x"), 31n, 28n, 224n], [sym("ldr-x"), 16n, 9n, 24n], [sym("br"), 16n]];
 }
 
 /**
@@ -12743,7 +12760,7 @@ export function xaBeA64ShakeRtFor(usesJitP: unknown, lmod: unknown, extraRoots: 
 }
 
 /** End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused 8-worker pipeline for >=160 defs). */
-/** @caps !jit */
+/** @caps (!jit !io !try) */
 export function xaBeA64BuildElfFromAir(forms: unknown, capsStr: unknown, shk: unknown, pure: unknown, o2: unknown): unknown {
   const cmod0 = xaAirM4aPrepCmod(forms, capsStr, shk, pure, o2);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
@@ -12815,13 +12832,13 @@ export function xaBeA64BuildElfFromAir(forms: unknown, capsStr: unknown, shk: un
 }
 
 /** Compile Alien AST forms to a packed Linux AArch64 ELF64 image with default full-caps, shaken, pure settings. */
-/** @caps !jit */
+/** @caps (!jit !io !try) */
 export function xaBeA64CompileElfPacked(forms: unknown): unknown {
   return xaBeA64BuildElfFromAir(forms, "all", true, true, null);
 }
 
 /** Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk. */
-/** @caps (!jit !fs) */
+/** @caps (!jit !fs !io !try) */
 export function xaBeA64CompileToElfFile(alnPath: unknown, outElfPath: unknown): unknown {
   const src = readFile(alnPath);
   const forms = xaStdParseLisp(src);
@@ -12988,11 +13005,13 @@ export function xaBeA64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jit
 }
 
 /** Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image. */
-/** @caps !jit */
+/** @caps (!jit !io !try) */
 export function xaBeA64CompileJit(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
   const uforms = xaExpandUserMacros(forms);
   const mforms = xaPrepFormsWith(uforms, xaFormsUseStdP([uforms]));
-  const mod0 = xaCmodNew();
+  const noTc = xaCliNoTypecheckP();
+  const mod0a = xaCmodNew();
+  const mod0 = (al_truthy(noTc) ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithNoTc(null, true)]) : mod0a);
   const mod1 = xaScanTopLoop(mforms, mod0);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);
@@ -13001,6 +13020,7 @@ export function xaBeA64CompileJit(forms: unknown, symalist: unknown, jitvbase: u
 }
 
 /** Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image. */
+/** @caps !io */
 export function xaBeA64CompileJitSandbox(forms0: unknown, symalist: unknown, jitvbase: unknown, caps: unknown): unknown {
   const forms = xaNormVecLits(forms0);
   const _dchk = xaSbxCheckDepth(forms);
@@ -13015,8 +13035,9 @@ export function xaBeA64CompileJitSandbox(forms0: unknown, symalist: unknown, jit
   const _nstd = xaSbCheckNoStdRedef(expanded);
   const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
   const cspec = xaSandboxCapsSpec(caps);
+  const cf = xaCflagsWithNoTc([null, cspec, true], xaCliNoTypecheckDirectP());
   const mod0a = xaCmodNew();
-  const mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [null, null, null, [null, cspec, true]]);
+  const mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [null, null, null, cf]);
   const mod1 = xaScanTopLoop(pforms, mod0);
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
   const mod1s = xaShakeMod(mod1u, null);

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 96 fns, 0 structs | 28 effectful]
+// [Alien pure view (js) | 100 fns, 0 structs | 28 effectful]
 // effects: sys-exec=7, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,21 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -62,34 +77,98 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of string tokens (argument vectors, generator pools, variable names, lines). */
+/** @typedef {readonly string[]} XafzStrList */
+
+/** In-scope generated variable binding paired with its fix61-safety flag. */
+/** @typedef {[string, boolean]} XafzVarEntry */
+
+/** Lexical environment of generated integer variables. */
+/** @typedef {readonly XafzVarEntry[]} XafzVarList */
+
+/** Map from string case ID to formatted JIT output string. */
+/** @typedef {ReadonlyMap<string, string>} XafzStrMap */
+
+/** Heterogeneous runtime configuration map for fuzz flags and helper binary paths. */
+/** @typedef {ReadonlyMap<string, unknown>} XafzCfg */
+
+/** Sampled JIT-batch case pairing case index with Alien source text. */
+/** @typedef {[bigint, string]} XafzEvalCase */
+
+/** List of sampled JIT-batch cases to cross-check against alien-eval. */
+/** @typedef {readonly XafzEvalCase[]} XafzEvalCaseList */
+
+/** Success/failure status paired with a string payload (path or diagnostic message). */
+/** @typedef {[boolean, string]} XafzOkStr */
+
+/** Success/failure status paired with an optional payload or diagnostic value. */
+/** @typedef {[boolean, unknown]} XafzOkAny */
+
+/** List of actor pool job descriptors or curated regression case tuples. */
+/** @typedef {readonly (readonly unknown[])[]} XafzJobList */
+
+/** List of worker actor process IDs in the bounded parallel pool. */
+/** @typedef {readonly Pid[]} XafzPidList */
+
+/** Map from worker actor PID to active job metadata. */
+/** @typedef {ReadonlyMap<Pid, readonly unknown[]>} XafzActiveMap */
+
+/** Map from deterministic job index to settled worker result tuple. */
+/** @typedef {ReadonlyMap<bigint, readonly unknown[]>} XafzPoolResMap */
+
+/** Predicate over an ASCII byte code for string scanning helpers. */
+/** @typedef {((a0: bigint) => boolean)} XafzBytePred */
+
 /** Check whether a byte code is ASCII whitespace (space, tab, LF, CR). */
+/** @param {bigint} cc @returns {boolean} */
 function xafIsWs(cc) {
   return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
-/** Advance past leading ASCII whitespace to find the first non-blank index. */
-function xafTrimLeft(s, idx, n) {
+/** Check whether a byte code is an ASCII newline byte (LF or CR). */
+/** @param {bigint} cc @returns {boolean} */
+function xafIsNl(cc) {
+  return (al_bool((cc === 10n)) || al_bool((cc === 13n)));
+}
+
+/** Advance from idx up to n while ASCII bytes satisfy the given byte predicate. */
+/** @param {string} s @param {bigint} idx @param {bigint} n @param {XafzBytePred} pred @returns {bigint} */
+function xafScanLeftWhile(s, idx, n, pred) {
   if ((idx >= n)) {
     return n;
-  } else if (al_truthy(xafIsWs(al_at(s, idx)))) {
-    return xafTrimLeft(s, al_wrap((idx + 1n)), n);
+  } else if (al_truthy(pred(al_at(s, idx)))) {
+    return xafScanLeftWhile(s, al_wrap((idx + 1n)), n, pred);
   } else {
     return idx;
   }
 }
 
-/** Retreat past trailing ASCII whitespace to find the trimmed exclusive end index. */
-function xafTrimRight(s, end, lo) {
+/** Retreat from end down to lo while preceding ASCII bytes satisfy the given byte predicate. */
+/** @param {string} s @param {bigint} end @param {bigint} lo @param {XafzBytePred} pred @returns {bigint} */
+function xafScanRightWhile(s, end, lo, pred) {
   if ((end <= lo)) {
     return lo;
-  } else if (al_truthy(xafIsWs(al_at(s, al_wrap((end - 1n)))))) {
-    return xafTrimRight(s, al_wrap((end - 1n)), lo);
+  } else if (al_truthy(pred(al_at(s, al_wrap((end - 1n)))))) {
+    return xafScanRightWhile(s, al_wrap((end - 1n)), lo, pred);
   } else {
     return end;
   }
 }
 
+/** Advance past leading ASCII whitespace to find the first non-blank index. */
+/** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
+function xafTrimLeft(s, idx, n) {
+  return xafScanLeftWhile(s, idx, n, xafIsWs);
+}
+
+/** Retreat past trailing ASCII whitespace to find the trimmed exclusive end index. */
+/** @param {string} s @param {bigint} end @param {bigint} lo @returns {bigint} */
+function xafTrimRight(s, end, lo) {
+  return xafScanRightWhile(s, end, lo, xafIsWs);
+}
+
 /** Strip leading and trailing ASCII whitespace from captured tool output. */
+/** @param {string} s @returns {string} */
 function xafTrim(s) {
   const n = al_len(s);
   const lo = xafTrimLeft(s, 0n, n);
@@ -102,11 +181,13 @@ function xafTrim(s) {
 }
 
 /** Test whether a substring appears anywhere in a string (used for output/axiom checks). */
+/** @param {string} hay @param {string} needle @returns {boolean} */
 function xafContains(hay, needle) {
   return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Truncate diagnostic output to a bounded prefix for compact failure reports. */
+/** @param {string} s @param {bigint} maxn @returns {string} */
 function xafTrunc(s, maxn) {
   if ((al_len(s) <= maxn)) {
     return s;
@@ -116,6 +197,7 @@ function xafTrunc(s, maxn) {
 }
 
 /** Join a directory and relative filename with a single slash separator. */
+/** @param {string} dir @param {string} name @returns {string} */
 function xafPathJoin(dir, name) {
   const n = al_len(dir);
   if ((n === 0n)) {
@@ -128,20 +210,20 @@ function xafPathJoin(dir, name) {
 }
 
 /** Check whether a path exists on disk via sys-stat. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro @returns {boolean} */
 function xafFileExistsP(path) {
   return al_bool((!(sysStat(path) === null)));
 }
 
 /** Check that a path is a non-directory entry with at least one execute mode bit set. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro @returns {boolean} */
 function xafExecutableP(path) {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
 /** Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp. */
-/** @caps !io */
+/** @param {unknown} t0 @caps !io @returns {unknown} */
 function xafMsSince(t0) {
   const dt = (sysTimeNs() - t0);
   if ((dt < 0n)) {
@@ -152,6 +234,7 @@ function xafMsSince(t0) {
 }
 
 /** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {unknown} acc @returns {unknown} */
 function xafParseUintLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -166,6 +249,7 @@ function xafParseUintLoop(s, i, n, acc) {
 }
 
 /** Parse a non-empty unsigned decimal integer string for CLI flags and batch counts. */
+/** @param {string} s @returns {unknown} */
 function xafParseUint(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -175,7 +259,20 @@ function xafParseUint(s) {
   }
 }
 
+/** Return the element at a zero-based index in a list, or default if out of range. */
+/** @template A @param {readonly A[]} xs @param {bigint} idx @param {A} default_ @returns {A} */
+function xafNthListOr(xs, idx, default_) {
+  if ((idx <= 0n)) {
+    return al_list_head_or(xs, default_);
+  } else if ((xs === null)) {
+    return default_;
+  } else {
+    return xafNthListOr(tail(xs), al_wrap((idx - 1n)), default_);
+  }
+}
+
 /** Return the element at a zero-based index in a list, or nil if out of range. */
+/** @template A @param {readonly A[]} xs @param {bigint} idx @returns {unknown} */
 function xafNthList(xs, idx) {
   if ((xs === null)) {
     return null;
@@ -187,6 +284,7 @@ function xafNthList(xs, idx) {
 }
 
 /** Tail-recursive accumulator helper counting elements in a list. */
+/** @template A @param {readonly A[]} xs @param {bigint} acc @returns {bigint} */
 function xafListLenLoop(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -196,11 +294,13 @@ function xafListLenLoop(xs, acc) {
 }
 
 /** Compute the length of a list without deep call-stack growth. */
+/** @template A @param {readonly A[]} xs @returns {bigint} */
 function xafListLen(xs) {
   return xafListLenLoop(xs, 0n);
 }
 
 /** Deduplicate shadowed variables and retain only fix61-safe bindings for Lean-compatible generation. */
+/** @param {XafzVarList} vars @param {XafzStrList} seen @param {XafzVarList} acc @returns {XafzVarList} */
 function xafFilterFixVars(vars, seen, acc) {
   if ((vars === null)) {
     return reverse(acc);
@@ -216,6 +316,7 @@ function xafFilterFixVars(vars, seen, acc) {
 }
 
 /** Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value. */
+/** @param {bigint} seed */
 function xafRngNext(seed) {
   const s0 = (seed & 4294967295n);
   const s1 = ((s0 === 0n) ? 2463534242n : s0);
@@ -226,12 +327,14 @@ function xafRngNext(seed) {
 }
 
 /** Sample a uniform integer in [0, n) from the pure Xorshift32 PRNG stream. */
+/** @param {bigint} seed @param {bigint} n */
 function xafRngRange(seed, n) {
   const [s2, r] = xafRngNext(seed);
   return [s2, ((n <= 0n) ? 0n : al_mod(r, n))];
 }
 
 /** Select a random element from a list using the pure PRNG stream. */
+/** @template A @param {bigint} seed @param {readonly A[]} xs */
 function xafRngPick(seed, xs) {
   const n = xafListLen(xs);
   const [s2, idx] = xafRngRange(seed, n);
@@ -239,36 +342,43 @@ function xafRngPick(seed, xs) {
 }
 
 /** Pool of integer literals emphasizing zero, small values, and signed 61-bit fixnum extremes. */
+/** @returns {XafzStrList} */
 function xafIntBoundaryPool() {
   return ["0", "1", "-1", "2", "-3", "7", "42", "1000", "1152921504606846975", "-1152921504606846976"];
 }
 
 /** Pool of small integer constants used for ADT leaves, struct fields, and stress parameters. */
+/** @returns {XafzStrList} */
 function xafSmallIntPool() {
   return ["0", "1", "-1", "2", "3", "5", "7", "11", "42", "100"];
 }
 
 /** Map an index to a generic arbitrary-precision integer comparison operator. */
+/** @param {bigint} idx @returns {string} */
 function xafIntCmpOp(idx) {
-  return xafNthList(["<", "<=", ">", ">=", "="], idx);
+  return xafNthListOr(["<", "<=", ">", ">=", "="], idx, "<");
 }
 
 /** Map an index to a fixnum-specialized comparison operator. */
+/** @param {bigint} idx @returns {string} */
 function xafFxCmpOp(idx) {
-  return xafNthList(["fx<", "fx<=", "fx>", "fx>=", "fx="], idx);
+  return xafNthListOr(["fx<", "fx<=", "fx>", "fx>=", "fx="], idx, "fx<");
 }
 
 /** Map an index to a generic arbitrary-precision integer binary arithmetic operator. */
+/** @param {bigint} idx @returns {string} */
 function xafIntBinOp(idx) {
-  return xafNthList(["+", "-", "*"], idx);
+  return xafNthListOr(["+", "-", "*"], idx, "+");
 }
 
 /** Map an index to a fixnum-specialized binary arithmetic operator. */
+/** @param {bigint} idx @returns {string} */
 function xafFxBinOp(idx) {
-  return xafNthList(["fx+", "fx-", "fx*"], idx);
+  return xafNthListOr(["fx+", "fx-", "fx*"], idx, "fx+");
 }
 
 /** Generate an integer expression leaf, choosing an in-scope variable or a boundary constant. */
+/** @param {bigint} seed @param {XafzVarList} vars @param {boolean} fixOnly */
 function xafGenIntLeaf(seed, vars, fixOnly) {
   const pool = (al_truthy(fixOnly) ? xafFilterFixVars(vars, null, null) : vars);
   const [s2, k] = xafRngRange(seed, 4n);
@@ -285,6 +395,7 @@ function xafGenIntLeaf(seed, vars, fixOnly) {
  * fx+ / fx- / fx*, and (if ...) of fix61 exprs (never let/let* inside fx args).
  * Recursively synthesize a random integer/fixnum S-expression with branches, let, and shadowing let*.
  */
+/** @param {bigint} seed @param {bigint} depth @param {XafzVarList} vars @param {bigint} vid @param {boolean} fixOnly */
 function xafGenIntExpr(seed, depth, vars, vid, fixOnly) {
   if ((depth <= 0n)) {
     const [s2, leaf] = xafGenIntLeaf(seed, vars, fixOnly);
@@ -349,6 +460,7 @@ function xafGenIntExpr(seed, depth, vars, vid, fixOnly) {
 }
 
 /** Synthesize a full typed integer/fixnum fuzz program (f-help + fuzz-main) compatible with the Lean 4 oracle. */
+/** @param {bigint} seed */
 function xafGenIntProg(seed) {
   const hvars = [cons("a", true), cons("b", true)];
   const [s2, v1, hbody] = xafGenIntExpr(seed, 2n, hvars, 0n, null);
@@ -360,6 +472,7 @@ function xafGenIntProg(seed) {
 }
 
 /** Recursively synthesize a random FTree ADT literal up to the requested nesting depth. */
+/** @param {bigint} seed @param {bigint} depth */
 function xafGenFtree(seed, depth) {
   if ((depth <= 0n)) {
     const [s2, kind] = xafRngRange(seed, 3n);
@@ -385,6 +498,7 @@ function xafGenFtree(seed, depth) {
 }
 
 /** Synthesize an ADT/struct/nested-match fuzz program exercising FTree constructors, FPair updates, and wildcards. */
+/** @param {bigint} seed */
 function xafGenAdtProg(seed) {
   const [s2, w1] = xafRngPick(seed, xafSmallIntPool());
   const [s3, w2] = xafRngPick(s2, xafSmallIntPool());
@@ -404,6 +518,7 @@ function xafGenAdtProg(seed) {
  * Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, and LICM.
  * Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
  */
+/** @param {bigint} seed @param {boolean} forJit */
 function xafGenO2StressProgEx(seed, forJit) {
   const [s2, nRaw] = xafRngRange(seed, 20n);
   const [s3, itRaw] = xafRngRange(s2, 35n);
@@ -420,21 +535,25 @@ function xafGenO2StressProgEx(seed, forJit) {
 }
 
 /** Synthesize the default AOT -O2 stress program (including __xa_licm_0 collision testing). */
+/** @param {bigint} seed */
 function xafGenO2StressProg(seed) {
   return xafGenO2StressProgEx(seed, null);
 }
 
 /** Pool of out-of-bounds and fixnum-extreme indices for adversarial bounds-check fuzzing. */
+/** @returns {XafzStrList} */
 function xafAdvOobPool() {
   return ["1000", "-1000", "99", "-99", "1152921504606846975", "-1152921504606846976"];
 }
 
 /** Pool of ill-typed runtime values used to provoke dynamic type-tag errors under xa-try. */
+/** @returns {XafzStrList} */
 function xafAdvBadPool() {
   return ["0", "nil", "t", "(vec 1 2)", "'(1 2)", "(f64 1)"];
 }
 
 /** Synthesize one adversarial xa-try check probing OOB indexing or wrong-type string/vector operations. */
+/** @param {bigint} seed @param {bigint} idx */
 function xafAdvPickOne(seed, idx) {
   const [s2, oob] = xafRngPick(seed, xafAdvOobPool());
   const [s3, bad] = xafRngPick(s2, xafAdvBadPool());
@@ -503,6 +622,7 @@ function xafAdvPickOne(seed, idx) {
 }
 
 /** Generate a list of k adversarial safety check expressions for a single fuzz program. */
+/** @param {bigint} seed @param {bigint} k @param {XafzStrList} acc */
 function xafAdvGenList(seed, k, acc) {
   if ((k <= 0n)) {
     return [seed, reverse(acc)];
@@ -513,6 +633,7 @@ function xafAdvGenList(seed, k, acc) {
 }
 
 /** Synthesize a !try adversarial safety program pairing mandatory core probes with randomized OOB/type checks. */
+/** @param {bigint} seed */
 function xafGenAdvProg(seed) {
   const [s2, checks] = xafAdvGenList(seed, 7n, null);
   const allChks = cons("(adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))", cons("(adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))", cons("(adv-err-p (xa-try (lambda () (symbol-to-string (adv-dyn 0)))))", cons("(adv-err-p (xa-try (lambda () (string-to-number (adv-dyn 0)))))", checks))));
@@ -521,41 +642,49 @@ function xafGenAdvProg(seed) {
 }
 
 /** Pool of large f64 factors whose product overflows fixnum into BigInt during f64->int conversion. */
+/** @returns {XafzStrList} */
 function xafBigF64MulPool() {
   return ["1500000000", "2000000000", "2500000000", "3000000000", "4000000000", "-2000000000", "-3000000000"];
 }
 
 /** Pool of small prime multipliers for closure and multi-value stress expressions. */
+/** @returns {XafzStrList} */
 function xafSmallCoefPool() {
   return ["2", "3", "5", "7", "11"];
 }
 
 /** First disjoint pool of string keys for HAMT map put/get/del stress. */
+/** @returns {XafzStrList} */
 function xafStrKeyPoolA() {
   return ["\"ka\"", "\"alpha\"", "\"k0\"", "\"red\""];
 }
 
 /** Second disjoint pool of string keys for HAMT map put/get/del stress. */
+/** @returns {XafzStrList} */
 function xafStrKeyPoolB() {
   return ["\"kb\"", "\"beta\"", "\"k1\"", "\"blue\""];
 }
 
 /** Third disjoint pool of string keys for HAMT map put/get/del stress. */
+/** @returns {XafzStrList} */
 function xafStrKeyPoolC() {
   return ["\"kc\"", "\"gamma\"", "\"k2\"", "\"green\""];
 }
 
 /** First disjoint pool of integer keys for HAMT map put/get/del stress. */
+/** @returns {XafzStrList} */
 function xafIntKeyPoolA() {
   return ["-7", "-3", "101", "505"];
 }
 
 /** Second disjoint pool of integer keys for HAMT map put/get/del stress. */
+/** @returns {XafzStrList} */
 function xafIntKeyPoolB() {
   return ["77", "202", "999", "-42"];
 }
 
 /** Synthesize a comprehensive stress program targeting builtin shadowing, closures, multi-values, HAMT maps, f64->int BigInt, and GC64K TCO. */
+/** @param {bigint} seed */
 function xafGenJitStressProg(seed) {
   const [s1, k1] = xafRngPick(seed, xafSmallIntPool());
   const [s2, k2] = xafRngPick(s1, xafSmallIntPool());
@@ -582,12 +711,13 @@ function xafGenJitStressProg(seed) {
 }
 
 /** Return the 5 deterministic curated regression programs run under --self-test across all generator families. */
+/** @returns {XafzJobList} */
 function xafCuratedCases() {
   return [[0n, "curated-int-boundary", stringJoin(["(def f-help ((a i64) (b i64)) -> i64", "  (if (fx< a b) (fx+ a 1) (fx- b 1)))", "(def fuzz-main ()", "  (let* ((x 1152921504606846975)", "         (y (- 0 1152921504606846976))", "         (z (fx+ x 1)))", "    (+ (+ x y) (+ z (f-help x 0)))))"], "\n")], [1n, "curated-adt-struct", stringJoin(["(data FTree (FZero) (FLeaf (v i64)) (FNode (l FTree) (r FTree)))", "(struct FPair (a i64) (b i64))", "(def eval-ft ((tr FTree)) -> i64", "  (match tr", "    ((FZero) 0)", "    ((FLeaf v) v)", "    ((FNode (FLeaf x) (FLeaf y)) (+ x y))", "    ((FNode l r) (+ (eval-ft l) (eval-ft r)))))", "(def fuzz-main () -> i64", "  (let ((p (fpair-with-a (make-fpair 10 20) 30))", "        (tr (FNode (FLeaf 7) (FNode (FLeaf 8) (FZero)))))", "    (match tr", "      ((FNode (FLeaf a) (FNode (FLeaf b) _)) (+ (+ a b) (+ (fpair-a p) (fpair-b p))))", "      (t (eval-ft tr)))))"], "\n")], [2n, "curated-o2-stress", stringJoin(["(def- o2-shad ((x i64) (y i64) (z i64) g)", "  (let ((a (cons x y)) (fx+ g))", "    (fx+ (fx+ x y) (fx+ (car a) z))))", "(def- o2-iv ((i i64) (n i64) (v i64-vec)) -> i64-vec", "  (if (fx>= i n) v (o2-iv (fx+ i 1) n (i64-vec-set v i (fx* i 2)))))", "(def- o2-licm ((a f64) (b f64) (n i64)) -> f64", "  (if (fx<= n 0) a (let ((__xa_licm_0 (f64 777))) (o2-licm (f64+ a (f64+ b b)) b (fx- n 1)))))", "(def fuzz-main ()", "  (let ((v (o2-iv 0 10 (i64-vec-make 10 0))))", "    (list (o2-shad 3 4 5 (lambda (u v) (+ u (* v 2)))) (i64-vec-sum v) (f64->int (o2-licm (f64 0) (f64 3) 4)))))"], "\n")], [3n, "curated-adv-safety", stringJoin(["(def adv-dyn (x) x)", "(def adv-err-p (r) (and (vecp r) (eq (at r 0) 'err)))", "(def fuzz-main () !try", "  (list", "    (adv-err-p (xa-try (lambda () (string-ref \"a\" 1000))))", "    (adv-err-p (xa-try (lambda () (string-ref \"a\" -1000))))", "    (adv-err-p (xa-try (lambda () (string-ref (adv-dyn 0) 0))))", "    (adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))", "    (adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))", "    (adv-err-p (xa-try (lambda () (substring (adv-dyn 0) 0 1))))", "    (adv-err-p (xa-try (lambda () (char-code-at \"abc\" 99))))", "    (adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) 9))))))"], "\n")], [4n, "curated-jit-shadow-hamt-mv", stringJoin(["(def i64-vec-len (x) (cat \"sh:\" (str x)))", "(def error (x) (if (numberp x) (+ x 11) 0))", "(def- f-id (v) v)", "(def f-typed-id ((n int)) -> int n)", "(def f-shad-bi (vec-len x) (vec-len x))", "(def f-shad-fx (fx+ x y) (fx+ x y))", "(def f-shad-fx2 (fx+ x) (progn (fx+ x \"ok\") x))", "(def- f-mv2 ((a i64) (b i64)) (values (+ a b) (- a b)))", "(def- f-mv3 ((n i64) (s i64) (p i64))", "  (if (fx<= n 0) (values s p (+ s p))", "    (f-mv3 (fx- n 1) (+ s n) (+ p (fx* n 3)))))", "(def- f-mk-clo ((base i64) (mult i64))", "  (let ((tag (cons base mult)))", "    (lambda (u v) (+ (* (+ u (car tag)) (cdr tag)) v))))", "(def- f-gc-tco ((i i64) (n i64) (lacc list) (vacc vec) (macc map) (sacc i64))", "  (if (fx>= i n)", "    (list sacc (len lacc) (vec-ref vacc 0) (vec-ref vacc 3) (len macc))", "    (let* ((nv (vec i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5)))", "           (nl (cons (fx+ i (vec-ref nv 2)) lacc))", "           (nm (put macc (fxmod i 16) (vec-ref nv 1))))", "      (f-gc-tco (fx+ i 1) n nl nv nm (fx+ sacc (vec-ref nv 4))))))", "(def fuzz-main ()", "  (bind (mv-a mv-b) (f-mv2 17 5)", "    (bind (mv-s mv-p mv-t) (f-mv3 10 mv-a mv-b)", "      (let* ((sh-top (f-id (i64-vec-len 42)))", "             (sh-err (if nil \"dead\" (error 9)))", "             (sh-bi (f-shad-bi (lambda (v) (cat \"v:\" (str (+ v 5)))) 7))", "             (sh-fx (f-shad-fx (lambda (u v) (+ u (* v 3))) 4 6))", "             (sh-fx2 (f-shad-fx2 (lambda (u s) s) (f-typed-id 7)))", "             (clo (f-mk-clo 10 3))", "             (fc1 (funcall clo 4 5))", "             (fc2 (apply clo (list 6 7)))", "             (m0 (map \"alpha\" 10 -7 20))", "             (m1 (put (put m0 \"beta\" 30) 202 40))", "             (m2 (del m1 \"alpha\"))", "             (m3 (put (del m2 -7) \"gamma\" 50))", "             (m-res (list (get m0 \"alpha\") (has m2 \"alpha\") (has m1 \"alpha\")", "                          (get m3 \"beta\") (get m3 \"gamma\") (has m3 -7)", "                          (get m3 202) (len m3)))", "             (fi-sm (f64->int (f64+ (f64 7) (f64* (f64 11) (f64 3)))))", "             (ii-sm (int (f64- (f64 42) (f64 17))))", "             (fb-big (f64* (f64 1000000000) (f64 2000000000)))", "             (bi1 (f64->int fb-big))", "             (bi2 (int fb-big))", "             (bi-res (list bi1 (+ bi1 1) bi2 (+ bi2 2) (+ bi1 bi2)))", "             (tco-res (f-gc-tco 0 180 nil (vec 0 0 0 0) (map) 0)))", "        (list sh-top sh-err sh-bi sh-fx sh-fx2", "              (list mv-a mv-b mv-s mv-p mv-t)", "              (list fc1 fc2) m-res", "              (list fi-sm ii-sm) bi-res tco-res)))))"], "\n")]];
 }
 
 /** Locate an executable Lean 4 binary from an explicit path, owner-verified ~/.local/~/.elan installs, or PATH. */
-/** @caps (!fs-ro !exec) */
+/** @param {unknown} explicit @caps (!fs-ro !exec) @returns {unknown} */
 function xafResolveLean(explicit) {
   if (((!(explicit === null)) && al_truthy(xafExecutableP(explicit)))) {
     return explicit;
@@ -608,7 +738,7 @@ function xafResolveLean(explicit) {
 }
 
 /** Execute a subprocess and classify exit codes into ok output, normal failure, or signal crash diagnostics. */
-/** @caps !exec */
+/** @param {XafzStrList} argv @param {string} label @caps !exec */
 function xafRunCmd(argv, label) {
   const res = sysExec(argv, "");
   const rc = nth(0n, res);
@@ -624,6 +754,7 @@ function xafRunCmd(argv, label) {
 }
 
 /** Parenthesize negative integer literals so they parse unambiguously in Lean 4 theorem statements. */
+/** @param {string} s @returns {string} */
 function xafFormatLeanInt(s) {
   if (((al_len(s) > 0n) && (al_at(s, 0n) === 45n))) {
     return ("(" + s + ")");
@@ -633,22 +764,21 @@ function xafFormatLeanInt(s) {
 }
 
 /** Scan forward from an offset to the next LF byte or end of string. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xafFindNl(s, i, n) {
-  if ((i >= n)) {
-    return n;
-  } else if ((al_at(s, i) === 10n)) {
-    return i;
-  } else {
-    return xafFindNl(s, al_wrap((i + 1n)), n);
-  }
+  return xafScanLeftWhile(s, i, n, ((c) => {
+  return al_bool((!(c === 10n)));
+}));
 }
 
 /** Whitelist standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound) for oracle proofs. */
+/** @param {string} ax @returns {boolean} */
 function xafAllowedAxiomP(ax) {
   return (al_equal(ax, "propext") || (al_equal(ax, "Classical.choice") || al_equal(ax, "Quot.sound")));
 }
 
 /** Validate every comma-separated axiom name reported by Lean's #print axioms against the whitelist. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {XafzOkAny} */
 function xafCheckAxiomsCsv(s, i, n) {
   if ((i > n)) {
     return cons(true, null);
@@ -668,6 +798,7 @@ function xafCheckAxiomsCsv(s, i, n) {
 }
 
 /** Scan Lean 4 output line by line to reject warnings/forbidden axioms and require an oracle_match axiom report. */
+/** @param {string} text @param {bigint} i @param {bigint} n @param {boolean} foundOk @returns {XafzOkAny} */
 function xafVerifyOracleAxiomsLoop(text, i, n, foundOk) {
   if ((i >= n)) {
     if (al_truthy(foundOk)) {
@@ -708,7 +839,7 @@ function xafVerifyOracleAxiomsLoop(text, i, n, foundOk) {
 }
 
 /** Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match decide theorem, and kernel-check it with zero sorry/warnings. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} nativeOut @caps (!fs !exec) @returns {unknown} */
 function xafVerifyLeanOracle(cfg, td, caseId, lp, nativeOut) {
   const leanTool = cfg.get("lean");
   const leanBin = cfg.get("lean-bin");
@@ -755,7 +886,7 @@ function xafVerifyLeanOracle(cfg, td, caseId, lp, nativeOut) {
 }
 
 /** Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker. */
-/** @caps !exec */
+/** @param {XafzCfg} cfg @param {string} caseId @param {string} lp @caps !exec @returns {unknown} */
 function xafVerifyIrCase(cfg, caseId, lp) {
   if ((!al_truthy(cfg.get("ir-verify")))) {
     return null;
@@ -779,7 +910,7 @@ function xafVerifyIrCase(cfg, caseId, lp) {
 }
 
 /** Compile and execute an adversarial !try case across -O1, -O2, and GC64K, ensuring all guards fire with parity and pass IR verification. */
-/** @caps !exec */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @caps !exec @returns {unknown} */
 function xafVerifyAdvCase(cfg, td, caseId, lp) {
   const comp = cfg.get("compiler");
   const bp1 = xafPathJoin(td, (caseId + "_o1"));
@@ -824,7 +955,7 @@ function xafVerifyAdvCase(cfg, td, caseId, lp) {
 }
 
 /** Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, optional IR verify, and Lean 4 oracle. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {bigint} mode @param {string} lp @caps (!fs !exec) @returns {unknown} */
 function xafVerifyPureCase(cfg, td, caseId, mode, lp) {
   const comp = cfg.get("compiler");
   const evalBin = cfg.get("eval");
@@ -916,7 +1047,7 @@ function xafVerifyPureCase(cfg, td, caseId, mode, lp) {
 }
 
 /** Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {bigint} mode @param {string} src @caps (!fs !exec) @returns {unknown} */
 function xafRunCase(cfg, td, caseId, mode, src) {
   const lp = xafPathJoin(td, (caseId + ".aln"));
   writeFile(lp, src);
@@ -928,7 +1059,7 @@ function xafRunCase(cfg, td, caseId, mode, src) {
 }
 
 /** Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean and IR checks. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {XafzJobList} cases @param {bigint} leanCnt @param {bigint} irCnt @caps (!fs !exec) */
 function xafRunCuratedLoop(cfg, td, cases, leanCnt, irCnt) {
   if ((cases === null)) {
     return [null, leanCnt, irCnt];
@@ -941,14 +1072,15 @@ function xafRunCuratedLoop(cfg, td, cases, leanCnt, irCnt) {
     if ((!(err === null))) {
       return [err, leanCnt, irCnt];
     } else {
-      const nlean = ((al_truthy(cfg.get("lean-oracle")) && ((mode === 0n) || (mode === 1n))) ? al_wrap((leanCnt + 1n)) : leanCnt);
-      const nir = (al_truthy(cfg.get("ir-verify")) ? al_wrap((irCnt + 1n)) : irCnt);
+      const nlean = ((al_truthy(al_map_get_or(cfg, "lean-oracle", null)) && ((mode === 0n) || (mode === 1n))) ? al_wrap((leanCnt + 1n)) : leanCnt);
+      const nir = (al_truthy(al_map_get_or(cfg, "ir-verify", null)) ? al_wrap((irCnt + 1n)) : irCnt);
       return xafRunCuratedLoop(cfg, td, tail(cases), nlean, nir);
     }
   }
 }
 
 /** Dispatch a PRNG seed and generator mode (0..4) to the corresponding fuzz program synthesizer. */
+/** @param {bigint} seed @param {bigint} mode */
 function xafGenByMode(seed, mode) {
   switch (mode) {
     case 0n:
@@ -975,7 +1107,7 @@ function xafGenByMode(seed, mode) {
 }
 
 /** Sequentially synthesize and differentially verify random fuzz cases cycling across all 5 generator modes. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {bigint} i @param {bigint} total @param {bigint} seed @param {bigint} leanCnt @param {bigint} irCnt @caps (!fs !exec) */
 function xafRunFuzzLoop(cfg, td, i, total, seed, leanCnt, irCnt) {
   if ((i >= total)) {
     return [null, leanCnt, irCnt, seed];
@@ -987,14 +1119,15 @@ function xafRunFuzzLoop(cfg, td, i, total, seed, leanCnt, irCnt) {
     if ((!(err === null))) {
       return [err, leanCnt, irCnt, s2];
     } else {
-      const nlean = ((al_truthy(cfg.get("lean-oracle")) && ((mode === 0n) || (mode === 1n))) ? al_wrap((leanCnt + 1n)) : leanCnt);
-      const nir = (al_truthy(cfg.get("ir-verify")) ? al_wrap((irCnt + 1n)) : irCnt);
+      const nlean = ((al_truthy(al_map_get_or(cfg, "lean-oracle", null)) && ((mode === 0n) || (mode === 1n))) ? al_wrap((leanCnt + 1n)) : leanCnt);
+      const nir = (al_truthy(al_map_get_or(cfg, "ir-verify", null)) ? al_wrap((irCnt + 1n)) : irCnt);
       return xafRunFuzzLoop(cfg, td, al_wrap((i + 1n)), total, s2, nlean, nir);
     }
   }
 }
 
 /** Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing. */
+/** @param {bigint} seed @param {bigint} mode */
 function xafGenJitBatchByMode(seed, mode) {
   switch (mode) {
     case 0n:
@@ -1017,11 +1150,12 @@ function xafGenJitBatchByMode(seed, mode) {
 }
 
 /** Synthesize a batch of JIT fuzz cases into one S-expression table while sampling up to 16 cases for alien-eval cross-checking. */
+/** @param {bigint} i @param {bigint} n @param {bigint} seed @param {XafzStrList} accLines @param {XafzEvalCaseList} evalCases @param {bigint} evalCnt */
 function xafGenJitBatchLoop(i, n, seed, accLines, evalCases, evalCnt) {
   if ((i >= n)) {
     return [seed, stringJoin(reverse(accLines), "\n"), reverse(evalCases)];
   } else {
-    const mode = xafNthList([0n, 1n, 2n, 4n], al_mod(i, 4n));
+    const mode = xafNthListOr([0n, 1n, 2n, 4n], al_mod(i, 4n), 0n);
     const [s2, src] = xafGenJitBatchByMode(seed, mode);
     const datum = ("(" + String(i) + " " + formatSexp(src) + " (" + src + "))");
     const takeEv = (al_bool((al_mod(i, 5n) === 0n)) && al_bool((evalCnt < 16n)));
@@ -1032,11 +1166,13 @@ function xafGenJitBatchLoop(i, n, seed, accLines, evalCases, evalCnt) {
 }
 
 /** Return the Alien driver source executed inside --jit-aln to run Tier-1 JIT and sampled Tier-2 seccomp-bpf parity checks. */
+/** @returns {string} */
 function xafJitBatchDriverSrc() {
   return stringJoin(["(def xaf-jb-ok-p (r)", "  (and (vecp r) (and (fx>= (len r) 2) (eq (at r 0) 'ok))))", "(def xaf-jb-loop (cases idx total t2-cnt) (!io !jit)", "  (if (null cases)", "    (progn", "      (print (cat \"BATCH_OK \" (str total) \" \" (str t2-cnt)))", "      0)", "    (let* ((ent (car cases))", "           (cid (nth 0 ent))", "           (src-str (nth 1 ent))", "           (forms (nth 2 ent))", "           (r1 (xa-jit-sandbox forms \"fuzz-main\" nil \"none\" 16777216 500000)))", "      (if (not (xaf-jb-ok-p r1))", "        (progn", "          (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 JIT failed: \" (format-sexp r1)))", "          1)", "        (let ((s1 (format-sexp (at r1 1)))", "              (do-t2 (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4))))", "          (if (not do-t2)", "            (progn", "              (print (cat \"CASE \" (str cid) \" \" s1))", "              (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) t2-cnt))", "            (let ((r2 (xa-jit-sandbox-isolated src-str \"fuzz-main\" nil \"none\" 16777216 500000 5000)))", "              (if (not (xaf-jb-ok-p r2))", "                (progn", "                  (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier2 seccomp JIT failed: \" (format-sexp r2)))", "                  1)", "                (let ((s2 (format-sexp (at r2 1))))", "                  (if (not (equal s1 s2))", "                    (progn", "                      (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 vs Tier2 seccomp mismatch: T1=\" s1 \" T2=\" s2))", "                      1)", "                    (progn", "                      (print (cat \"CASE \" (str cid) \" \" s1))", "                      (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) (fx+ t2-cnt 1)))))))))))))", "(def xaf-jit-batch-run (cases) (!io !jit)", "  (xaf-jb-loop cases 0 0 0))"], "\n");
 }
 
 /** Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts. */
+/** @param {string} text @param {bigint} i @param {bigint} n @param {bigint} expN @param {XafzStrMap} resMap @param {boolean} okP @param {bigint} t2Cnt */
 function xafParseBatchOutLoop(text, i, n, expN, resMap, okP, t2Cnt) {
   if ((i >= n)) {
     if ((al_truthy(okP) && (al_len(resMap) === expN))) {
@@ -1080,6 +1216,7 @@ function xafParseBatchOutLoop(text, i, n, expN, resMap, okP, t2Cnt) {
 }
 
 /** Locate the first differing line between normal and GC64K JIT batch transcripts for failure diagnostics. */
+/** @param {string} s1 @param {string} s2 @param {bigint} i1 @param {bigint} i2 @param {bigint} n1 @param {bigint} n2 @param {bigint} lno @returns {string} */
 function xafFirstLineDiff(s1, s2, i1, i2, n1, n2, lno) {
   if (((i1 >= n1) && (i2 >= n2))) {
     return "outputs differed only in trailing whitespace";
@@ -1099,7 +1236,7 @@ function xafFirstLineDiff(s1, s2, i1, i2, n1, n2, lno) {
 }
 
 /** Cross-check sampled JIT batch outputs against the standalone alien-eval interpreter. */
-/** @caps (!fs !exec) */
+/** @param {string} evalBin @param {string} td @param {XafzEvalCaseList} evalCases @param {XafzStrMap} resMap @param {bigint} checked @caps (!fs !exec) */
 function xafVerifyJitEvalLoop(evalBin, td, evalCases, resMap, checked) {
   if ((evalCases === null)) {
     return [null, checked];
@@ -1109,10 +1246,10 @@ function xafVerifyJitEvalLoop(evalBin, td, evalCases, resMap, checked) {
     const src = tail(ent);
     const cidS = String(cid);
     const lp = xafPathJoin(td, ("jit_ev_" + cidS + ".aln"));
-    const jval = resMap.get(cidS);
-    if ((jval === null)) {
+    if ((!resMap.has(cidS))) {
       return [("jit_batch_" + cidS + " missing JIT result for eval cross-check"), checked];
     } else {
+      const jval = al_map_get_or(resMap, cidS, "");
       writeFile(lp, src);
       const [okev, outev] = xafRunCmd([evalBin, "--eval-file", lp, "--call", "fuzz-main"], ("jit_batch_" + cidS + " alien-eval"));
       if ((okev === null)) {
@@ -1130,7 +1267,7 @@ function xafVerifyJitEvalLoop(evalBin, td, evalCases, resMap, checked) {
 }
 
 /** Execute the fast JIT batch harness under normal and GC64K heaps (Tier-1 + Tier-2 seccomp-bpf) and cross-check sampled cases with alien-eval. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {bigint} jitN @param {bigint} seed @caps (!fs !exec) */
 function xafRunJitBatch(cfg, td, jitN, seed) {
   if ((jitN <= 0n)) {
     return [null, 0n, 0n];
@@ -1173,6 +1310,7 @@ function xafRunJitBatch(cfg, td, jitN, seed) {
 }
 
 /** Return the smaller of two fixnum integers. */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
 function xafMin2(a, b) {
   if ((a < b)) {
     return a;
@@ -1182,6 +1320,7 @@ function xafMin2(a, b) {
 }
 
 /** Pack the read-only worker tool paths and flags into a map for actor pool workers. */
+/** @param {string} comp @param {string} optBin @param {string} evalBin @param {string} irVer @param {boolean} irVerify @param {string} leanTool @param {unknown} leanBin @param {boolean} leanOracle @returns {XafzCfg} */
 function xafWorkerCfg(comp, optBin, evalBin, irVer, irVerify, leanTool, leanBin, leanOracle) {
   const m = new Map();
   const m_2 = mapPut(m, "compiler", comp);
@@ -1196,7 +1335,7 @@ function xafWorkerCfg(comp, optBin, evalBin, irVer, irVerify, leanTool, leanBin,
 }
 
 /** Execute one queued pool job (either a full differential case or the JIT batch) inside a worker actor. */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {readonly unknown[]} job @caps (!fs !exec) @returns {readonly unknown[]} */
 function xafExecPoolJob(cfg, td, job) {
   const kind = nth(0n, job);
   const idx = nth(1n, job);
@@ -1215,6 +1354,7 @@ function xafExecPoolJob(cfg, td, job) {
 }
 
 /** Extract the job index and human-readable case id for active-worker tracking and crash attribution. */
+/** @param {readonly unknown[]} job @returns {readonly unknown[]} */
 function xafJobMeta(job) {
   const idx = nth(1n, job);
   const cid = (al_eq(nth(0n, job), sym("case")) ? nth(2n, job) : "jit-batch");
@@ -1222,7 +1362,7 @@ function xafJobMeta(job) {
 }
 
 /** Receive fuzz jobs from the coordinator, run each under xa-try, and send tagged results back until nil shutdown. */
-/** @caps (!actors !fs !exec !try) */
+/** @param {Pid} parent @param {XafzCfg} cfg @param {string} td @caps (!actors !fs !exec !try) @returns {unknown} */
 function xafPoolWorkerLoop(parent, cfg, td) {
   const cont = (() => {
   const __xar_msg = recv(); // recv-match
@@ -1233,11 +1373,11 @@ function xafPoolWorkerLoop(parent, cfg, td) {
     const tr = xaTry((() => {
   return xafExecPoolJob(cfg, td, job);
 }));
-    const res = ((vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))) ? al_at(tr, 1n) : (() => {
+    const res = ((vecp(tr) && al_eq(al_vec_get_or(tr, 0n, null), sym("ok"))) ? al_vec_get_or(tr, 1n, null) : (() => {
   const meta = xafJobMeta(job);
   const idx = nth(0n, meta);
   const cid = nth(1n, meta);
-  return [idx, cid, ("fuzz worker exception: " + String(al_at(tr, 1n))), 0n, 0n];
+  return [idx, cid, ("fuzz worker exception: " + String(al_vec_get_or(tr, 1n, null))), 0n, 0n];
 })());
     send(parent, cons(self(), res));
     return true;
@@ -1251,14 +1391,14 @@ function xafPoolWorkerLoop(parent, cfg, td) {
 }
 
 /** Actor entrypoint that reconstructs worker config from spawn arguments and enters the job loop. */
-/** @caps (!actors !fs !exec !try) */
+/** @param {Pid} parent @param {string} td @param {string} comp @param {string} optBin @param {string} evalBin @param {string} irVer @param {boolean} irVerify @param {string} leanTool @param {unknown} leanBin @param {boolean} leanOracle @caps (!actors !fs !exec !try) @returns {unknown} */
 function xafPoolWorker(parent, td, comp, optBin, evalBin, irVer, irVerify, leanTool, leanBin, leanOracle) {
   const cfg = xafWorkerCfg(comp, optBin, evalBin, irVer, irVerify, leanTool, leanBin, leanOracle);
   return xafPoolWorkerLoop(parent, cfg, td);
 }
 
 /** Spawn and monitor n worker actors for bounded parallel fuzz execution. */
-/** @caps (!actors !fs !exec !try) */
+/** @param {Pid} parent @param {bigint} n @param {string} td @param {XafzCfg} cfg @param {XafzPidList} acc @caps (!actors !fs !exec !try) @returns {XafzPidList} */
 function xafSpawnPoolWorkers(parent, n, td, cfg, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -1270,7 +1410,7 @@ function xafSpawnPoolWorkers(parent, n, td, cfg, acc) {
 }
 
 /** Prime each spawned worker actor with its first queued job (or nil if fewer jobs than workers). */
-/** @caps !actors */
+/** @param {XafzPidList} pids @param {XafzJobList} jobs @param {bigint} pending @param {XafzActiveMap} active @caps !actors */
 function xafDispatchInit(pids, jobs, pending, active) {
   if ((pids === null)) {
     return [jobs, pending, active];
@@ -1286,6 +1426,7 @@ function xafDispatchInit(pids, jobs, pending, active) {
 }
 
 /** Mark all remaining undispatched jobs as failed when no live workers remain after worker crashes. */
+/** @param {XafzJobList} remJobs @param {unknown} reason @param {XafzPoolResMap} resMap @returns {XafzPoolResMap} */
 function xafFailQueued(remJobs, reason, resMap) {
   if ((remJobs === null)) {
     return resMap;
@@ -1299,7 +1440,7 @@ function xafFailQueued(remJobs, reason, resMap) {
 }
 
 /** Coordinate worker completions, monitor 'down crash notices, and feed queued jobs until all results settle. */
-/** @caps !actors */
+/** @param {XafzJobList} remJobs @param {bigint} pending @param {XafzPoolResMap} resMap @param {XafzActiveMap} active @caps !actors @returns {XafzPoolResMap} */
 function xafPoolLoop(remJobs, pending, resMap, active) {
   if ((pending <= 0n)) {
     return resMap;
@@ -1308,7 +1449,7 @@ function xafPoolLoop(remJobs, pending, resMap, active) {
     if ((pairp(wrap) && al_eq(head(wrap), sym("down")))) {
       const wpid = nth(1n, wrap);
       const reason = nth(2n, wrap);
-      const meta = active.get(wpid);
+      const meta = al_map_get_or(active, wpid, null);
       if ((meta === null)) {
         return xafPoolLoop(remJobs, pending, resMap, active);
       } else {
@@ -1343,6 +1484,7 @@ function xafPoolLoop(remJobs, pending, resMap, active) {
 }
 
 /** Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean/IR checks. */
+/** @param {XafzJobList} cases @param {bigint} idx @param {boolean} wantLean @param {boolean} wantIr @param {bigint} leanCnt @param {bigint} irCnt @param {XafzJobList} acc */
 function xafBuildCuratedJobs(cases, idx, wantLean, wantIr, leanCnt, irCnt, acc) {
   if ((cases === null)) {
     return [reverse(acc), idx, leanCnt, irCnt];
@@ -1359,6 +1501,7 @@ function xafBuildCuratedJobs(cases, idx, wantLean, wantIr, leanCnt, irCnt, acc) 
 }
 
 /** Pre-generate deterministic random fuzz programs into indexed actor pool jobs so parallelism preserves seed order. */
+/** @param {bigint} i @param {bigint} total @param {bigint} idx @param {bigint} seed @param {boolean} wantLean @param {boolean} wantIr @param {bigint} leanCnt @param {bigint} irCnt @param {XafzJobList} acc */
 function xafBuildFuzzJobs(i, total, idx, seed, wantLean, wantIr, leanCnt, irCnt, acc) {
   if ((i >= total)) {
     return [reverse(acc), idx, seed, leanCnt, irCnt];
@@ -1374,11 +1517,12 @@ function xafBuildFuzzJobs(i, total, idx, seed, wantLean, wantIr, leanCnt, irCnt,
 }
 
 /** Scan settled pool results in deterministic index order and return the first missing or failing case error. */
+/** @param {XafzPoolResMap} resMap @param {bigint} i @param {bigint} total @returns {unknown} */
 function xafCheckPoolCases(resMap, i, total) {
   if ((i >= total)) {
     return null;
   } else {
-    const ent = resMap.get(i);
+    const ent = al_map_get_or(resMap, i, null);
     if ((ent === null)) {
       return ("missing pool result for case idx=" + String(i));
     } else if ((!(nth(1n, ent) === null))) {
@@ -1390,13 +1534,13 @@ function xafCheckPoolCases(resMap, i, total) {
 }
 
 /** Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1). */
-/** @caps (!fs !exec) */
+/** @param {XafzCfg} cfg @param {string} td @param {boolean} selfTest @param {bigint} count @param {bigint} jitN @caps (!fs !exec) */
 function xafRunSerial(cfg, td, selfTest, count, jitN) {
   const [eCur, leanC0, irC0] = (al_truthy(selfTest) ? xafRunCuratedLoop(cfg, td, xafCuratedCases(), 0n, 0n) : [null, 0n, 0n]);
   if ((!(eCur === null))) {
     return [eCur, leanC0, irC0, 0n, 0n];
   } else {
-    const [eRnd, leanC1, irC1, seedAfter] = xafRunFuzzLoop(cfg, td, 0n, count, cfg.get("seed"), leanC0, irC0);
+    const [eRnd, leanC1, irC1, seedAfter] = xafRunFuzzLoop(cfg, td, 0n, count, al_map_get_or(cfg, "seed", 1337n), leanC0, irC0);
     if ((!(eRnd === null))) {
       return [eRnd, leanC1, irC1, 0n, 0n];
     } else {
@@ -1411,11 +1555,11 @@ function xafRunSerial(cfg, td, selfTest, count, jitN) {
 }
 
 /** Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting. */
-/** @caps (!actors !fs !exec !try) */
+/** @param {XafzCfg} cfg @param {string} td @param {boolean} selfTest @param {bigint} count @param {bigint} jitN @param {bigint} jobs @caps (!actors !fs !exec !try) */
 function xafRunParallel(cfg, td, selfTest, count, jitN, jobs) {
-  const wantLean = cfg.get("lean-oracle");
-  const wantIr = cfg.get("ir-verify");
-  const seed0 = cfg.get("seed");
+  const wantLean = al_map_get_or(cfg, "lean-oracle", null);
+  const wantIr = al_map_get_or(cfg, "ir-verify", null);
+  const seed0 = al_map_get_or(cfg, "seed", 1337n);
   const [curJobs, idx1, leanC0, irC0] = (al_truthy(selfTest) ? xafBuildCuratedJobs(xafCuratedCases(), 0n, wantLean, wantIr, 0n, 0n, null) : [null, 0n, 0n, 0n]);
   const [rndJobs, idx2, seedAfter, leanC1, irC1] = xafBuildFuzzJobs(0n, count, idx1, seed0, wantLean, wantIr, leanC0, irC0, null);
   const caseJobs = append(curJobs, rndJobs);
@@ -1434,7 +1578,7 @@ function xafRunParallel(cfg, td, selfTest, count, jitN, jobs) {
     } else if ((jitN <= 0n)) {
       return [null, leanC1, irC1, 0n, 0n];
     } else {
-      const jres = resMap.get(idx2);
+      const jres = al_map_get_or(resMap, idx2, null);
       if ((jres === null)) {
         return ["missing pool result for jit-batch", leanC1, irC1, 0n, 0n];
       } else if ((!(nth(1n, jres) === null))) {
@@ -1447,7 +1591,7 @@ function xafRunParallel(cfg, td, selfTest, count, jitN, jobs) {
 }
 
 /** Print CLI usage, flags, and default sibling-binary paths for alien-fuzz. */
-/** @caps !io */
+/** @caps !io @returns {bigint} */
 function xafPrintHelp() {
   print("Alien Pure Differential Fuzzer + IR Verifier + Batch JIT + Lean 4 Oracle");
   print("");
@@ -1476,6 +1620,7 @@ function xafPrintHelp() {
  * execute that checkout's build/ binaries.  Explicit --flag <path> overrides still win.
  * Scan backward to find the last '/' separator in an absolute executable path.
  */
+/** @param {string} s @param {bigint} i @returns {bigint} */
 function xafLastSlash(s, i) {
   if ((i < 0n)) {
     return -1n;
@@ -1487,7 +1632,7 @@ function xafLastSlash(s, i) {
 }
 
 /** Resolve the directory containing the running alien-fuzz binary via /proc/$PPID/exe. */
-/** @caps !exec */
+/** @caps !exec @returns {unknown} */
 function xafSelfDir() {
   const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
   const raw = nth(1n, ex);
@@ -1507,6 +1652,7 @@ function xafSelfDir() {
 }
 
 /** Construct a sibling binary path under the resolved executable directory. */
+/** @param {unknown} dir @param {string} name @returns {string} */
 function xafDefaultPath(dir, name) {
   if ((dir === null)) {
     return "";
@@ -1518,8 +1664,9 @@ function xafDefaultPath(dir, name) {
 }
 
 /** Populate an unset tool-path config key with its default sibling executable path. */
+/** @param {XafzCfg} cfg @param {string} key @param {string} name @param {unknown} dir @returns {XafzCfg} */
 function xafFillDefault(cfg, key, name, dir) {
-  if ((cfg.get(key) === null)) {
+  if ((al_map_get_or(cfg, key, null) === null)) {
     return mapPut(cfg, key, xafDefaultPath(dir, name));
   } else {
     return cfg;
@@ -1527,7 +1674,7 @@ function xafFillDefault(cfg, key, name, dir) {
 }
 
 /** Resolve sibling default paths for compiler, eval, opt, ir-verifier, and lean helper binaries. */
-/** @caps !exec */
+/** @param {XafzCfg} cfg @caps !exec @returns {XafzCfg} */
 function xafFillDefaults(cfg) {
   const dir = xafSelfDir();
   const c1 = xafFillDefault(cfg, "compiler", "alien-compiler", dir);
@@ -1538,6 +1685,7 @@ function xafFillDefaults(cfg) {
 }
 
 /** Build the initial configuration map with default seed, concurrency, and unset tool overrides. */
+/** @returns {XafzCfg} */
 function xafDefaultCfg() {
   const m = new Map();
   const m_2 = mapPut(m, "seed", 1337n);
@@ -1559,6 +1707,7 @@ function xafDefaultCfg() {
 }
 
 /** Parse and validate alien-fuzz CLI flags into the configuration map. */
+/** @param {XafzStrList} args @param {XafzCfg} cfg @returns {XafzOkAny} */
 function xafParseArgsLoop(args, cfg) {
   if ((args === null)) {
     return cons(true, cfg);
@@ -1661,27 +1810,25 @@ function xafParseArgsLoop(args, cfg) {
   }
 }
 
-/** Tail-recursively strip trailing LF/CR bytes from shell command output. */
+/** Strip trailing LF/CR bytes up to end using the shared right-scan helper. */
+/** @param {string} s @param {bigint} end @returns {string} */
 function xafRstripNlLoop(s, end) {
-  if ((end <= 0n)) {
+  const hi = xafScanRightWhile(s, end, 0n, xafIsNl);
+  if ((hi <= 0n)) {
     return "";
   } else {
-    const cc = al_at(s, al_wrap((end - 1n)));
-    if (((cc === 10n) || (cc === 13n))) {
-      return xafRstripNlLoop(s, al_wrap((end - 1n)));
-    } else {
-      return al_sub(s, 0n, end);
-    }
+    return al_sub(s, 0n, hi);
   }
 }
 
 /** Strip trailing newline bytes from a string. */
+/** @param {string} s @returns {string} */
 function xafRstripNl(s) {
   return xafRstripNlLoop(s, al_len(s));
 }
 
 /** Create a private (umask 077) temporary workspace directory for per-run fuzz artifacts. */
-/** @caps !exec */
+/** @caps !exec @returns {XafzOkStr} */
 function xafMktempDir() {
   const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_fuzz.XXXXXXXX\""], "");
   const rc = nth(0n, ex);
@@ -1694,7 +1841,7 @@ function xafMktempDir() {
 }
 
 /** Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status. */
-/** @caps (!io !exec) */
+/** @param {unknown} td @param {unknown} t0 @param {unknown} okP @param {string} msg @caps (!io !exec) @returns {bigint} */
 function xafCleanupAndExit(td, t0, okP, msg) {
   const _rm = (((!(td === null)) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n)) ? sysExec(["/bin/rm", "-rf", "--", td], "") : null);
   const ms = xafMsSince(t0);
@@ -1712,7 +1859,7 @@ function xafCleanupAndExit(td, t0, okP, msg) {
 }
 
 /** Standalone alien-fuzz entrypoint: parse flags, preflight tools, run serial/parallel fuzz suites, and report results. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @caps (!io !fs !exec !actors !try) @returns {bigint} */
 function xaCliMain() {
   const t0 = sysTimeNs();
   const pres = xafParseArgsLoop(tail(sysArgv()), xafDefaultCfg());

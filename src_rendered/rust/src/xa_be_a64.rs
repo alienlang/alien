@@ -1,11 +1,27 @@
-// [Alien pure view (rust) | 544 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 544 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Backend AArch64 type aliases (Wave 1+2 parameterized containers).
+pub type XaBeA64StrList = Vec<String>;
+
+pub type XaBeA64I64List = Vec<i64>;
+
+pub type XaBeA64I64Pair = (i64, i64);
+
+pub type XaBeA64SlotMap = HashMap<i64, i64>;
+
+pub type XaBeA64RegOffList = Vec<(String, i64)>;
+
+pub type XaBeA64RegPairList = Vec<(i64, i64)>;
+
+pub type XaBeA64Alist<K, V> = Vec<(K, V)>;
 
 /// Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 /// ([-2^60, 2^60 - 1]) so immediate constants avoid heap bigint boxing.
@@ -20,7 +36,7 @@ pub fn xa_be_a64_i32_fits(n: Val) -> Val {
 
 /// Round a non-negative integer up to the next multiple of `align` (used for
 /// 16B stack frames, 64KiB ELF segments, and static data object alignment).
-pub fn xa_be_a64_align_up(n: Val, align: Val) -> Val {
+pub fn xa_be_a64_align_up(n: i64, align: i64) -> i64 {
     if ((align <= 1) || (n <= 0)) {
         if (n < 0) {
             0
@@ -38,7 +54,7 @@ pub fn xa_be_a64_align_up(n: Val, align: Val) -> Val {
 }
 
 /// Return the larger of two fixnums; used to compute peak frame staging slots.
-pub fn xa_be_a64_max2(a: Val, b: Val) -> Val {
+pub fn xa_be_a64_max2(a: i64, b: i64) -> i64 {
     if (a >= b) {
         a
     } else {
@@ -47,7 +63,7 @@ pub fn xa_be_a64_max2(a: Val, b: Val) -> Val {
 }
 
 /// Structural list membership predicate used for forbidden-register filtering and selftests.
-pub fn xa_be_a64_in_list_p(x: Val, xs: Val) -> Val {
+pub fn xa_be_a64_in_list_p<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (x == head(xs)) {
@@ -79,7 +95,7 @@ pub fn xa_be_a64_join_errs(errs: Val) -> Val {
 }
 
 /// Decode an ASCII hex character ('0'-'9', 'a'-'f', 'A'-'F') to 0..15, or -1.
-pub fn xa_be_a64_hex_digit(cc: Val) -> Val {
+pub fn xa_be_a64_hex_digit(cc: i64) -> i64 {
     if ((cc >= 48) && (cc <= 57)) {
         al_wrap((cc - 48))
     } else if ((cc >= 97) && (cc <= 102)) {
@@ -143,7 +159,7 @@ pub fn xa_be_a64_norm_qval_push_vec(v: Val, i: Val, n: Val, stk: Val) -> Val {
 }
 
 /// Convert a compile-time map literal into an association list for quote initialization.
-pub fn xa_be_a64_norm_qval_map_alist(ks: Val, m: Val, acc: Val) -> Val {
+pub fn xa_be_a64_norm_qval_map_alist<Tk, Tv>(ks: Vec<Tk>, m: HashMap<Tk, Tv>, acc: XaBeA64Alist<Tk, Tv>) -> XaBeA64Alist<Tk, Tv> {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -252,7 +268,7 @@ pub fn xa_be_a64_fn_arity(fname: Val, fn_lbl_map: Val) -> Val {
 }
 
 /// Tail-recursively copy elements of a vector into a list.
-pub fn xa_be_a64_vec_to_list_loop(v: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xa_be_a64_vec_to_list_loop<A>(v: Vec<A>, i: i64, n: i64, acc: Vec<A>) -> Vec<A> {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -970,7 +986,7 @@ pub fn xa_be_a64_u64_chunks(n: Val) -> Val {
 }
 
 /// Count how many 16-bit chunks equal 0 or 0xffff to choose the shorter MOVZ vs MOVN immediate sequence.
-pub fn xa_be_a64_count_eq(xs: Val, v: Val, acc: Val) -> Val {
+pub fn xa_be_a64_count_eq(xs: XaBeA64I64List, v: i64, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else {
@@ -1708,7 +1724,8 @@ pub fn xa_be_a64_peep_al_get(k: Val, al: Val) -> Val {
     }
 }
 
-pub fn xa_be_a64_peep_al_del_copy(r: Val, al: Val, acc: Val) -> Val {
+/// Remove all register-copy entries mentioning `r` as either destination or source.
+pub fn xa_be_a64_peep_al_del_copy(r: i64, al: XaBeA64RegPairList, acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
     if al.is_none() {
         acc
     } else {
@@ -1721,7 +1738,8 @@ pub fn xa_be_a64_peep_al_del_copy(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xa_be_a64_peep_al_del_and(r: Val, al: Val, acc: Val) -> Val {
+/// Remove all bitmask-AND cache entries whose target or source register equals `r`.
+pub fn xa_be_a64_peep_al_del_and(r: i64, al: Val, acc: Val) -> Val {
     if al.is_none() {
         acc
     } else {
@@ -1734,7 +1752,8 @@ pub fn xa_be_a64_peep_al_del_and(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xa_be_a64_peep_al_del_slot_reg(r: Val, al: Val, acc: Val) -> Val {
+/// Invalidate cached stack-slot entries holding register `r`.
+pub fn xa_be_a64_peep_al_del_slot_reg(r: i64, al: XaBeA64RegPairList, acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
     if al.is_none() {
         acc
     } else {
@@ -1747,7 +1766,8 @@ pub fn xa_be_a64_peep_al_del_slot_reg(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xa_be_a64_peep_al_del_slot_off(off: Val, al: Val, acc: Val) -> Val {
+/// Invalidate cached stack-slot entries for frame offset `off`.
+pub fn xa_be_a64_peep_al_del_slot_off<V>(off: i64, al: XaBeA64Alist<i64, V>, acc: XaBeA64Alist<i64, V>) -> XaBeA64Alist<i64, V> {
     if al.is_none() {
         acc
     } else {
@@ -2546,17 +2566,17 @@ pub fn xa_be_a64_emit_raw_elf(forms: Val) -> Val {
 }
 
 /// Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
-pub fn xa_be_a64_c_clobbers() -> Val {
+pub fn xa_be_a64_c_clobbers() -> XaBeA64StrList {
     vec!["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29"]
 }
 
 /// Identify runtime functions using the variadic `(x0=argc, x1=argv_ptr)` ABI rather than fixed arg regs.
-pub fn xa_be_a64_rt_variadic_p(rt_name: Val) -> Val {
+pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
     ((rt_name == "rt_b_vec") || ((rt_name == "rt_b_list") || ((rt_name == "rt_b_append") || ((rt_name == "rt_b_string_append") || ((rt_name == "rt_b_print") || ((rt_name == "rt_b_print_err") || ((rt_name == "rt_b_funcall") || ((rt_name == "rt_b_apply") || ((rt_name == "rt_b_error") || ((rt_name == "rt_b_add") || ((rt_name == "rt_b_sub") || ((rt_name == "rt_b_mul") || ((rt_name == "rt_b_fx_sub_v") || ((rt_name == "rt_b_xa_jit_sandbox") || ((rt_name == "rt_b_xa_jit_sandbox_stats") || (rt_name == "rt_b_xa_jit_sandbox_isolated"))))))))))))))))
 }
 
 /// Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
-pub fn xa_be_a64_rt_nogc_p(rt_name: Val) -> Val {
+pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
     ((rt_name == "rt_b_fx_add") || ((rt_name == "rt_b_fx_sub") || ((rt_name == "rt_b_fx_mul") || ((rt_name == "rt_b_fx_div") || ((rt_name == "rt_b_fx_mod") || ((rt_name == "rt_b_fx_lt") || ((rt_name == "rt_b_fx_gt") || ((rt_name == "rt_b_fx_le") || ((rt_name == "rt_b_fx_ge") || ((rt_name == "rt_b_fx_eq") || ((rt_name == "rt_b_fxand") || ((rt_name == "rt_b_fxor") || ((rt_name == "rt_b_fxxor") || ((rt_name == "rt_b_fxshl") || ((rt_name == "rt_b_fxshr") || ((rt_name == "rt_b_fx_sub_v") || ((rt_name == "rt_b_null") || ((rt_name == "rt_b_not") || ((rt_name == "rt_b_pairp") || ((rt_name == "rt_b_symbolp") || ((rt_name == "rt_b_stringp") || ((rt_name == "rt_b_numberp") || ((rt_name == "rt_b_functionp") || ((rt_name == "rt_b_vecp") || ((rt_name == "rt_b_mapp") || ((rt_name == "rt_b_pidp") || ((rt_name == "rt_b_slicep") || ((rt_name == "rt_b_futurep") || ((rt_name == "rt_b_f64p") || ((rt_name == "rt_b_f64_vecp") || ((rt_name == "rt_b_i64_vecp") || ((rt_name == "rt_b_f32_vecp") || ((rt_name == "rt_b_i32_vecp") || ((rt_name == "rt_b_u8_vecp") || ((rt_name == "rt_b_eq") || ((rt_name == "rt_b_equal") || ((rt_name == "rt_equal_bool") || ((rt_name == "rt_cmp") || ((rt_name == "rt_cmp_i") || ((rt_name == "rt_b_len") || ((rt_name == "rt_b_length") || ((rt_name == "rt_b_vec_len") || ((rt_name == "rt_b_string_length") || ((rt_name == "rt_b_slice_len") || ((rt_name == "rt_b_map_len") || ((rt_name == "rt_b_f64_vec_len") || ((rt_name == "rt_b_i64_vec_len") || ((rt_name == "rt_b_f32_vec_len") || ((rt_name == "rt_b_i32_vec_len") || ((rt_name == "rt_b_u8_vec_len") || ((rt_name == "rt_b_char_code") || ((rt_name == "rt_b_char_code_at") || ((rt_name == "rt_b_string_eq_at") || ((rt_name == "rt_b_string_find") || ((rt_name == "rt_b_f64_lt") || ((rt_name == "rt_b_f64_gt") || ((rt_name == "rt_b_f64_eq") || ((rt_name == "rt_b_i32_vec_ref") || ((rt_name == "rt_b_u8_vec_ref") || ((rt_name == "rt_b_u8_vec_find") || ((rt_name == "rt_b_u8_vec_sum") || ((rt_name == "rt_b_slice_ref") || ((rt_name == "rt_b_slice_eq") || ((rt_name == "rt_slice_chk") || ((rt_name == "rt_map_get_str_range") || ((rt_name == "rt_str_range_eq") || ((rt_name == "rt_b_map_has") || ((rt_name == "rt_b_map_get") || ((rt_name == "rt_b_map_get_raw") || ((rt_name == "rt_b_map_has_raw") || ((rt_name == "rt_b_map_get_sym_raw") || ((rt_name == "rt_b_map_has_sym_raw") || ((rt_name == "rt_b_bytes_byte") || ((rt_name == "rt_b_bytes_u32_at") || ((rt_name == "rt_b_bytes_find_byte") || ((rt_name == "rt_b_bytes_skip_ws") || ((rt_name == "rt_b_unix_close") || ((rt_name == "rt_rem_slot") || ((rt_name == "rt_arena_enter") || ((rt_name == "rt_arena_exit_mv") || ((rt_name == "rt_arena_unwind_to") || ((rt_name == "rt_arena_unwind_to_depth") || ((rt_name == "rt_f64_unbox") || ((rt_name == "rt_val_to_i64") || ((rt_name == "rt_b_recv_stash_take") || ((rt_name == "rt_b_recv_stash_put") || ((rt_name == "rt_b_recv_deadline") || ((rt_name == "rt_b_lt") || ((rt_name == "rt_b_gt") || ((rt_name == "rt_b_le") || ((rt_name == "rt_b_ge") || ((rt_name == "rt_b_num_eq") || ((rt_name == "rt_b_nth") || ((rt_name == "rt_f64_both") || ((rt_name == "rt_big_cmp_abs") || ((rt_name == "rt_el_core") || ((rt_name == "rt_ryu_ent_mv") || ((rt_name == "rt_ryu_format") || (rt_name == "rt_sha256_blocks_shani")))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 }
 
@@ -2874,7 +2894,7 @@ pub fn xa_be_a64_vregs_has_simd_p(vregs: Val, i: Val, n: Val) -> Val {
 }
 
 /// Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-pub fn xa_be_a64_split_raw_slots(i: Val, max_idx: Val, simd_m: Val, s16_acc: Val, s8_acc: Val) -> Val {
+pub fn xa_be_a64_split_raw_slots(i: i64, max_idx: i64, simd_m: Val, s16_acc: XaBeA64I64List, s8_acc: XaBeA64I64List) -> (XaBeA64I64List, XaBeA64I64List) {
     if (i > max_idx) {
         cons(reverse(s16_acc), reverse(s8_acc))
     } else if al_truthy(xa_sb_has_p(i, simd_m)) {
@@ -2885,7 +2905,7 @@ pub fn xa_be_a64_split_raw_slots(i: Val, max_idx: Val, simd_m: Val, s16_acc: Val
 }
 
 /// Assign 16-byte-aligned negative `x29` offsets to SIMD spill slots.
-pub fn xa_be_a64_map_16b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
+pub fn xa_be_a64_map_16b_slots(slots: XaBeA64I64List, base_pos: i64, m: XaBeA64SlotMap) -> XaBeA64SlotMap {
     if slots.is_none() {
         m
     } else {
@@ -2895,7 +2915,7 @@ pub fn xa_be_a64_map_16b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
 }
 
 /// Assign 8-byte negative `x29` offsets to scalar raw spill slots.
-pub fn xa_be_a64_map_8b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
+pub fn xa_be_a64_map_8b_slots(slots: XaBeA64I64List, base_pos: i64, m: XaBeA64SlotMap) -> XaBeA64SlotMap {
     if slots.is_none() {
         m
     } else {
@@ -2905,7 +2925,7 @@ pub fn xa_be_a64_map_8b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
 }
 
 /// Extract callee-saved GC-root register names from RA's `saved-roots` descriptor list.
-pub fn xa_be_a64_extract_root_regs(saved_roots: Val, acc: Val) -> Val {
+pub fn xa_be_a64_extract_root_regs(saved_roots: Val, acc: XaBeA64StrList) -> XaBeA64StrList {
     if saved_roots.is_none() {
         reverse(acc)
     } else {
@@ -2916,7 +2936,7 @@ pub fn xa_be_a64_extract_root_regs(saved_roots: Val, acc: Val) -> Val {
 }
 
 /// Assign 8-byte negative `x29` save offsets to a list of callee-saved register names.
-pub fn xa_be_a64_map_saved_regs(regs: Val, base_pos: Val, acc: Val) -> Val {
+pub fn xa_be_a64_map_saved_regs(regs: XaBeA64StrList, base_pos: i64, acc: XaBeA64RegOffList) -> XaBeA64RegOffList {
     if regs.is_none() {
         reverse(acc)
     } else {
@@ -2926,7 +2946,7 @@ pub fn xa_be_a64_map_saved_regs(regs: Val, base_pos: Val, acc: Val) -> Val {
 }
 
 /// Count GPR versus FP/SIMD function parameters.
-pub fn xa_be_a64_count_params_kinds(params: Val, gcnt: Val, fcnt: Val) -> Val {
+pub fn xa_be_a64_count_params_kinds(params: Val, gcnt: i64, fcnt: i64) -> XaBeA64I64Pair {
     if params.is_none() {
         cons(gcnt, fcnt)
     } else {
@@ -2941,7 +2961,7 @@ pub fn xa_be_a64_count_params_kinds(params: Val, gcnt: Val, fcnt: Val) -> Val {
 }
 
 /// Count GPR versus FP/SIMD arguments to detect register-ABI overflow (>8 GPR or >8 FPR).
-pub fn xa_be_a64_count_args_kinds(args: Val, gcnt: Val, fcnt: Val, valtbl: Val) -> Val {
+pub fn xa_be_a64_count_args_kinds(args: Val, gcnt: i64, fcnt: i64, valtbl: Val) -> XaBeA64I64Pair {
     if args.is_none() {
         cons(gcnt, fcnt)
     } else {
@@ -3437,7 +3457,7 @@ pub fn xa_be_a64_op_fpr_id(xloc: Val) -> Val {
 }
 
 /// Return the first candidate register id not in the forbidden list (defaulting to x8).
-pub fn xa_be_a64_pick_temp_loop(cands: Val, forbid: Val) -> Val {
+pub fn xa_be_a64_pick_temp_loop(cands: XaBeA64I64List, forbid: XaBeA64I64List) -> i64 {
     if cands.is_none() {
         8
     } else if al_truthy(xa_be_a64_in_list_p(head(cands), forbid)) {
@@ -3448,12 +3468,12 @@ pub fn xa_be_a64_pick_temp_loop(cands: Val, forbid: Val) -> Val {
 }
 
 /// Scratch temps from caller-saved x8..x15, x0..x7 (never x16/x17/x18/x26..x31)
-pub fn xa_be_a64_pick_gpr_temp(forbid: Val) -> Val {
+pub fn xa_be_a64_pick_gpr_temp(forbid: XaBeA64I64List) -> i64 {
     xa_be_a64_pick_temp_loop(vec![11, 12, 13, 14, 15, 8, 9, 10, 0, 1, 2, 3, 4, 5, 6, 7], forbid)
 }
 
 /// Pick a temporary caller-saved FPR outside the forbidden list (preferring d29..d22, never d30/d31).
-pub fn xa_be_a64_pick_fpr_temp(forbid: Val) -> Val {
+pub fn xa_be_a64_pick_fpr_temp(forbid: XaBeA64I64List) -> i64 {
     xa_be_a64_pick_temp_loop(vec![29, 28, 27, 26, 25, 24, 23, 22, 0, 1, 2, 3, 4, 5], forbid)
 }
 
@@ -9463,34 +9483,32 @@ pub fn xa_be_a64_bool_join_info(blk: Val, bid: Val, use_cnt_m: Val) -> Val {
                         let a0s = xa_air_inst_args(ins0);
                         if (!(pairp(d0s) && tail(d0s).is_none() && (xa_air_v_dst_name(head(d0s)) == cname) && (xa_sb_get_val(cname, use_cnt_m) == 1))) {
                             None
-                        } else {
-                            if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
+                        } else if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 0)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 0)))))
 })) {
-                                if (op0 == "l.eq") {
-                                    vec![fbref, tbref]
-                                } else {
-                                    vec![tbref, fbref]
-                                }
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
+                            if (op0 == "l.eq") {
+                                vec![fbref, tbref]
+                            } else {
+                                vec![tbref, fbref]
+                            }
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 1)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 1)))))
 })) {
+                            vec![tbref, fbref]
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
+                            let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
+                            let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
+                            if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
                                 vec![tbref, fbref]
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
-                                let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
-                                let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
-                                if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
-                                    vec![tbref, fbref]
-                                } else {
-                                    None
-                                }
                             } else {
                                 None
                             }
+                        } else {
+                            None
                         }
                     } else {
                         None
@@ -10594,7 +10612,7 @@ pub fn xa_be_a64_rt_bclo_data_loop(refs: Val, bclo_tbl: Val, seen: Val, acc: Val
 
 /// Emit static runtime error messages, CLI flag strings, and benchmark/GC-stats formatting labels.
 pub fn xa_be_a64_rt_data_strs() -> Val {
-    reverse(xa_be_a64_flatten_irs(vec![xa_be_a64_rt_str_data("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"), xa_be_a64_rt_str_data("a64_d_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try"), xa_be_a64_rt_str_data("a64_d_msg_bad_ret", "return-val outside catch-return\n"), xa_be_a64_rt_cstr_data("a64_fl_sbworker", "--sandbox-worker"), xa_be_a64_rt_cstr_data("a64_fl_gcsize", "--gc-size"), xa_be_a64_rt_cstr_data("a64_fl_gcthresh", "--gc-thresh"), xa_be_a64_rt_cstr_data("a64_fl_call", "--call"), xa_be_a64_rt_cstr_data("a64_fl_arg", "--arg"), xa_be_a64_rt_cstr_data("a64_fl_intarg", "--int-arg"), xa_be_a64_rt_cstr_data("a64_fl_args", "--args"), xa_be_a64_rt_cstr_data("a64_fl_filearg", "--file-arg"), xa_be_a64_rt_cstr_data("a64_fl_alnfilearg", "--aln-file-arg"), xa_be_a64_rt_cstr_data("a64_fl_out", "--out"), xa_be_a64_rt_cstr_data("a64_fl_outelf", "--out-elf"), xa_be_a64_rt_cstr_data("a64_fl_outelfhex", "--out-elf-hex"), xa_be_a64_rt_cstr_data("a64_fl_jitaln", "--jit-aln"), xa_be_a64_rt_cstr_data("a64_fl_bench", "--bench"), xa_be_a64_rt_cstr_data("a64_fl_gcstats", "--gc-stats"), xa_be_a64_rt_cstr_data("a64_fl_raw", "--raw"), xa_be_a64_rt_cstr_data("a64_fl_dashdash", "--"), xa_be_a64_rt_cstr_data("a64_cstr_xa_cli_main", "xa-cli-main"), xa_be_a64_rt_cstr_data("a64_msg_bench_pfx", "BENCH_MS="), xa_be_a64_rt_cstr_data("a64_msg_gccoll_pfx", "GC_COLLECTIONS="), xa_be_a64_rt_cstr_data("a64_msg_gc_minor", " MINOR="), xa_be_a64_rt_cstr_data("a64_msg_gc_major", " MAJOR="), xa_be_a64_rt_cstr_data("a64_msg_gc_alloc", " ALLOC_BYTES="), xa_be_a64_rt_cstr_data("a64_msg_gc_live", " LIVE_BYTES="), xa_be_a64_rt_cstr_data("a64_msg_dot", "."), xa_be_a64_rt_cstr_data("a64_msg_nl", "\n"), xa_be_a64_rt_cstr_data("a64_msg_bad_call", "Unknown --call function\n"), xa_be_a64_rt_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")], None))
+    reverse(xa_be_a64_flatten_irs(vec![xa_be_a64_rt_str_data("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"), xa_be_a64_rt_str_data("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"), xa_be_a64_rt_str_data("a64_d_msg_bad_ret", "return-val outside catch-return\n"), xa_be_a64_rt_cstr_data("a64_fl_sbworker", "--sandbox-worker"), xa_be_a64_rt_cstr_data("a64_fl_gcsize", "--gc-size"), xa_be_a64_rt_cstr_data("a64_fl_gcthresh", "--gc-thresh"), xa_be_a64_rt_cstr_data("a64_fl_call", "--call"), xa_be_a64_rt_cstr_data("a64_fl_arg", "--arg"), xa_be_a64_rt_cstr_data("a64_fl_intarg", "--int-arg"), xa_be_a64_rt_cstr_data("a64_fl_args", "--args"), xa_be_a64_rt_cstr_data("a64_fl_filearg", "--file-arg"), xa_be_a64_rt_cstr_data("a64_fl_alnfilearg", "--aln-file-arg"), xa_be_a64_rt_cstr_data("a64_fl_out", "--out"), xa_be_a64_rt_cstr_data("a64_fl_outelf", "--out-elf"), xa_be_a64_rt_cstr_data("a64_fl_outelfhex", "--out-elf-hex"), xa_be_a64_rt_cstr_data("a64_fl_jitaln", "--jit-aln"), xa_be_a64_rt_cstr_data("a64_fl_bench", "--bench"), xa_be_a64_rt_cstr_data("a64_fl_gcstats", "--gc-stats"), xa_be_a64_rt_cstr_data("a64_fl_raw", "--raw"), xa_be_a64_rt_cstr_data("a64_fl_dashdash", "--"), xa_be_a64_rt_cstr_data("a64_cstr_xa_cli_main", "xa-cli-main"), xa_be_a64_rt_cstr_data("a64_msg_bench_pfx", "BENCH_MS="), xa_be_a64_rt_cstr_data("a64_msg_gccoll_pfx", "GC_COLLECTIONS="), xa_be_a64_rt_cstr_data("a64_msg_gc_minor", " MINOR="), xa_be_a64_rt_cstr_data("a64_msg_gc_major", " MAJOR="), xa_be_a64_rt_cstr_data("a64_msg_gc_alloc", " ALLOC_BYTES="), xa_be_a64_rt_cstr_data("a64_msg_gc_live", " LIVE_BYTES="), xa_be_a64_rt_cstr_data("a64_msg_dot", "."), xa_be_a64_rt_cstr_data("a64_msg_nl", "\n"), xa_be_a64_rt_cstr_data("a64_msg_bad_call", "Unknown --call function\n"), xa_be_a64_rt_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")], None))
 }
 
 /// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
@@ -10669,7 +10687,7 @@ pub fn xa_be_a64_tramp_core_ir() -> Val {
 /// Emit AArch64 error-boundary and non-local return trampolines: `rt_b_xa_try`, `rt_try_catch`,
 /// `rt_bad_ret`, and `rt_unwind_return` (saving/restoring callee regs, catch barrier, and arena depth).
 pub fn xa_be_a64_tramp_try_ir() -> Val {
-    vec![vec![sym("lbl"), "rt_b_xa_try"], vec![sym("ldr-x"), 16, 28, 320], vec![sym("cmp-i"), 16, 0], vec![sym("bcond"), "ne", ".La_try_nested_err"], vec![sym("and-bm"), 16, 0, 0, 2], vec![sym("cmp-i"), 16, 4], vec![sym("bcond"), "ne", ".La_try_notfn"], vec![sym("ldr-x"), 16, 28, 504], vec![sym("cmp-sp"), 31, 16], vec![sym("bcond"), "ls", "rt_sb_stack_err"], vec![sym("stp-pre"), 29, 30, 31, -2], vec![sym("mov-rr"), 29, 31], vec![sym("sub-i"), 31, 31, 240], vec![sym("movz"), 16, 6, 0], vec![sym("stur-x"), 16, 29, -8], vec![sym("stur-x"), 19, 29, -16], vec![sym("stur-x"), 20, 29, -24], vec![sym("stur-x"), 21, 29, -32], vec![sym("stur-x"), 22, 29, -40], vec![sym("stur-x"), 0, 29, -48], vec![sym("movz"), 16, 7, 0], vec![sym("stur-x"), 16, 29, -56], vec![sym("stur-x"), 23, 29, -64], vec![sym("stur-x"), 24, 29, -72], vec![sym("stur-x"), 25, 29, -80], vec![sym("stur-d"), 8, 29, -88], vec![sym("stur-d"), 9, 29, -96], vec![sym("stur-d"), 10, 29, -104], vec![sym("stur-d"), 11, 29, -112], vec![sym("stur-d"), 12, 29, -120], vec![sym("stur-d"), 13, 29, -128], vec![sym("stur-d"), 14, 29, -136], vec![sym("stur-d"), 15, 29, -144], vec![sym("ldr-x"), 16, 28, 320], vec![sym("stur-x"), 16, 29, -152], vec![sym("ldr-x"), 16, 28, 344], vec![sym("stur-x"), 16, 29, -160], vec![sym("ldr-x"), 16, 28, 352], vec![sym("stur-x"), 16, 29, -168], vec![sym("ldr-x"), 16, 28, 360], vec![sym("stur-x"), 16, 29, -176], vec![sym("ldr-x"), 16, 28, 376], vec![sym("stur-x"), 16, 29, -184], vec![sym("ldr-x"), 16, 28, 384], vec![sym("stur-x"), 16, 29, -192], vec![sym("ldr-x"), 16, 28, 392], vec![sym("stur-x"), 16, 29, -200], vec![sym("ldr-x"), 16, 28, 208], vec![sym("stur-x"), 16, 29, -208], vec![sym("ldr-x"), 16, 28, 224], vec![sym("stur-x"), 16, 29, -216], vec![sym("ldr-x"), 16, 28, 504], vec![sym("stur-x"), 16, 29, -224], vec![sym("add-i12"), 16, 28, 15], vec![sym("ldr-x"), 16, 16, 4056], vec![sym("stur-x"), 16, 29, -232], vec![sym("ldr-x"), 9, 28, 208], vec![sym("cmp-i"), 9, 0], vec![sym("bcond"), "eq", ".La_try_cb_zero"], vec![sym("add-i"), 10, 9, 32], vec![sym("add-i12"), 11, 28, 15], vec![sym("add-i"), 11, 11, 1952], vec![sym("cmp-r"), 10, 11], vec![sym("bcond"), "ne", ".La_try_cb_nj"], vec![sym("add-i12"), 10, 28, 16], vec![sym("add-i"), 10, 10, 1088], vec![sym("b"), ".La_try_cb_push"], vec![sym("lbl"), ".La_try_cb_nj"], vec![sym("add-i12"), 11, 28, 17], vec![sym("cmp-r"), 10, 11], vec![sym("bcond"), "cs", "rt_err_catch_depth"], vec![sym("b"), ".La_try_cb_push"], vec![sym("lbl"), ".La_try_cb_zero"], vec![sym("add-i12"), 10, 28, 2], vec![sym("add-i"), 10, 10, 512], vec![sym("lbl"), ".La_try_cb_push"], vec![sym("str-x"), 9, 10, 0], vec![sym("str-x"), 29, 10, 8], vec![sym("mov-rr"), 16, 31], vec![sym("str-x"), 16, 10, 16], vec![sym("adr-lbl"), 16, "rt_bad_ret"], vec![sym("str-x"), 16, 10, 24], vec![sym("str-x"), 10, 28, 208], vec![sym("str-x"), 29, 28, 344], vec![sym("mov-rr"), 16, 31], vec![sym("str-x"), 16, 28, 352], vec![sym("adr-lbl"), 16, "rt_try_catch"], vec![sym("str-x"), 16, 28, 360], vec![sym("str-x"), 23, 28, 376], vec![sym("str-x"), 24, 28, 384], vec![sym("str-x"), 25, 28, 392], vec![sym("sub-i12"), 16, 31, 256], vec![sym("mov-rr"), 17, 31], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "cc", ".La_try_nw"], vec![sym("movz"), 16, 0, 0], vec![sym("lbl"), ".La_try_nw"], vec![sym("ldr-x"), 17, 28, 504], vec![sym("cmp-i"), 17, 0], vec![sym("bcond"), "eq", ".La_try_fok"], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "cs", ".La_try_fok"], vec![sym("mov-rr"), 16, 17], vec![sym("lbl"), ".La_try_fok"], vec![sym("str-x"), 16, 28, 504], vec![sym("movz"), 16, 3, 0], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 0, 29, -48], vec![sym("movz"), 1, 0, 0], vec![sym("mov-rr"), 2, 31], vec![sym("bl"), "rt_call_clo"], vec![sym("stur-x"), 0, 29, -48], vec![sym("ldur-x"), 16, 29, -152], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 16, 29, -160], vec![sym("str-x"), 16, 28, 344], vec![sym("ldur-x"), 16, 29, -168], vec![sym("str-x"), 16, 28, 352], vec![sym("ldur-x"), 16, 29, -176], vec![sym("str-x"), 16, 28, 360], vec![sym("ldur-x"), 16, 29, -184], vec![sym("str-x"), 16, 28, 376], vec![sym("ldur-x"), 16, 29, -192], vec![sym("str-x"), 16, 28, 384], vec![sym("ldur-x"), 16, 29, -200], vec![sym("str-x"), 16, 28, 392], vec![sym("ldur-x"), 16, 29, -208], vec![sym("str-x"), 16, 28, 208], vec![sym("ldur-x"), 16, 29, -216], vec![sym("str-x"), 16, 28, 224], vec![sym("ldur-x"), 16, 29, -224], vec![sym("str-x"), 16, 28, 504], vec![sym("str-x"), 31, 28, 200], vec![sym("adr-lbl"), 0, "a64_str_ok_raw"], vec![sym("movz"), 1, 2, 0], vec![sym("bl"), "rt_intern_buf"], vec![sym("stur-x"), 0, 29, -56], vec![sym("b"), ".La_try_mkvec"], vec![sym("lbl"), "rt_try_catch"], vec![sym("ldr-x"), 29, 28, 344], vec![sym("ldr-x"), 16, 28, 352], vec![sym("mov-rr"), 31, 16], vec![sym("stur-x"), 0, 29, -48], vec![sym("ldur-x"), 16, 29, -152], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 16, 29, -160], vec![sym("str-x"), 16, 28, 344], vec![sym("ldur-x"), 16, 29, -168], vec![sym("str-x"), 16, 28, 352], vec![sym("ldur-x"), 16, 29, -176], vec![sym("str-x"), 16, 28, 360], vec![sym("ldur-x"), 16, 29, -184], vec![sym("str-x"), 16, 28, 376], vec![sym("ldur-x"), 16, 29, -192], vec![sym("str-x"), 16, 28, 384], vec![sym("ldur-x"), 16, 29, -200], vec![sym("str-x"), 16, 28, 392], vec![sym("ldur-x"), 16, 29, -208], vec![sym("str-x"), 16, 28, 208], vec![sym("ldur-x"), 16, 29, -216], vec![sym("str-x"), 16, 28, 224], vec![sym("ldur-x"), 16, 29, -224], vec![sym("str-x"), 16, 28, 504], vec![sym("str-x"), 31, 28, 200], vec![sym("add-i12"), 16, 28, 15], vec![sym("ldr-x"), 16, 16, 4056], vec![sym("ldur-x"), 17, 29, -232], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "ls", ".La_try_noar"], vec![sym("mov-rr"), 0, 29], vec![sym("movz"), 1, 0, 0], vec![sym("bl"), "rt_arena_unwind_to"], vec![sym("lbl"), ".La_try_noar"], vec![sym("adr-lbl"), 0, "a64_str_err_raw"], vec![sym("movz"), 1, 3, 0], vec![sym("bl"), "rt_intern_buf"], vec![sym("stur-x"), 0, 29, -56], vec![sym("lbl"), ".La_try_mkvec"], vec![sym("movz"), 0, 2, 0], vec![sym("sub-i"), 1, 29, 56], vec![sym("bl"), "rt_b_vec"], vec![sym("ldur-x"), 19, 29, -16], vec![sym("ldur-x"), 20, 29, -24], vec![sym("ldur-x"), 21, 29, -32], vec![sym("ldur-x"), 22, 29, -40], vec![sym("ldur-x"), 23, 29, -64], vec![sym("ldur-x"), 24, 29, -72], vec![sym("ldur-x"), 25, 29, -80], vec![sym("ldur-d"), 8, 29, -88], vec![sym("ldur-d"), 9, 29, -96], vec![sym("ldur-d"), 10, 29, -104], vec![sym("ldur-d"), 11, 29, -112], vec![sym("ldur-d"), 12, 29, -120], vec![sym("ldur-d"), 13, 29, -128], vec![sym("ldur-d"), 14, 29, -136], vec![sym("ldur-d"), 15, 29, -144], vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("ret")], vec![sym("lbl"), ".La_try_notfn"], vec![sym("adr-lbl"), 0, "a64_d_msg_bad_try"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), ".La_try_nested_err"], vec![sym("adr-lbl"), 0, "a64_d_msg_sb_try"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), "rt_bad_ret"], vec![sym("adr-lbl"), 0, "a64_d_msg_bad_ret"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), "rt_unwind_return"], vec![sym("ldr-x"), 9, 28, 208], vec![sym("cmp-i"), 9, 0], vec![sym("bcond"), "eq", "rt_bad_ret"], vec![sym("add-i12"), 16, 28, 15], vec![sym("ldr-x"), 16, 16, 4056], vec![sym("cmp-i"), 16, 0], vec![sym("bcond"), "eq", ".La_ur_noarena"], vec![sym("stp-pre"), 0, 9, 31, -2], vec![sym("ldr-x"), 0, 9, 8], vec![sym("mov-rr"), 1, 9], vec![sym("bl"), "rt_arena_unwind_to"], vec![sym("ldp-post"), 0, 9, 31, 2], vec![sym("lbl"), ".La_ur_noarena"], vec![sym("ldr-x"), 10, 9, 0], vec![sym("str-x"), 10, 28, 208], vec![sym("ldr-x"), 29, 9, 8], vec![sym("ldr-x"), 16, 9, 16], vec![sym("mov-rr"), 31, 16], vec![sym("str-x"), 31, 28, 224], vec![sym("ldr-x"), 16, 9, 24], vec![sym("br"), 16]]
+    vec![vec![sym("lbl"), "rt_b_xa_try"], vec![sym("ldr-x"), 16, 28, 320], vec![sym("cmp-i"), 16, 0], vec![sym("bcond"), "eq", ".La_try_mok"], vec![sym("cmp-i"), 16, 3], vec![sym("bcond"), "ne", ".La_try_nested_err"], vec![sym("lbl"), ".La_try_mok"], vec![sym("and-bm"), 16, 0, 0, 2], vec![sym("cmp-i"), 16, 4], vec![sym("bcond"), "ne", ".La_try_notfn"], vec![sym("ldr-x"), 16, 28, 504], vec![sym("cmp-sp"), 31, 16], vec![sym("bcond"), "ls", "rt_sb_stack_err"], vec![sym("stp-pre"), 29, 30, 31, -2], vec![sym("mov-rr"), 29, 31], vec![sym("sub-i"), 31, 31, 320], vec![sym("movz"), 16, 6, 0], vec![sym("stur-x"), 16, 29, -8], vec![sym("stur-x"), 19, 29, -16], vec![sym("stur-x"), 20, 29, -24], vec![sym("stur-x"), 21, 29, -32], vec![sym("stur-x"), 22, 29, -40], vec![sym("stur-x"), 0, 29, -48], vec![sym("movz"), 16, 7, 0], vec![sym("stur-x"), 16, 29, -56], vec![sym("stur-x"), 23, 29, -64], vec![sym("stur-x"), 24, 29, -72], vec![sym("stur-x"), 25, 29, -80], vec![sym("stur-d"), 8, 29, -88], vec![sym("stur-d"), 9, 29, -96], vec![sym("stur-d"), 10, 29, -104], vec![sym("stur-d"), 11, 29, -112], vec![sym("stur-d"), 12, 29, -120], vec![sym("stur-d"), 13, 29, -128], vec![sym("stur-d"), 14, 29, -136], vec![sym("stur-d"), 15, 29, -144], vec![sym("ldr-x"), 16, 28, 320], vec![sym("stur-x"), 16, 29, -152], vec![sym("ldr-x"), 16, 28, 344], vec![sym("stur-x"), 16, 29, -160], vec![sym("ldr-x"), 16, 28, 352], vec![sym("stur-x"), 16, 29, -168], vec![sym("ldr-x"), 16, 28, 360], vec![sym("stur-x"), 16, 29, -176], vec![sym("ldr-x"), 16, 28, 376], vec![sym("stur-x"), 16, 29, -184], vec![sym("ldr-x"), 16, 28, 384], vec![sym("stur-x"), 16, 29, -192], vec![sym("ldr-x"), 16, 28, 392], vec![sym("stur-x"), 16, 29, -200], vec![sym("ldr-x"), 16, 28, 208], vec![sym("stur-x"), 16, 29, -208], vec![sym("ldr-x"), 16, 28, 224], vec![sym("stur-x"), 16, 29, -216], vec![sym("ldr-x"), 16, 28, 504], vec![sym("stur-x"), 16, 29, -224], vec![sym("ldr-x"), 16, 28, 496], vec![sym("stur-x"), 16, 29, -240], vec![sym("add-i12"), 17, 28, 15], vec![sym("ldr-x"), 16, 17, 4056], vec![sym("stur-x"), 16, 29, -232], vec![sym("ldr-x"), 16, 17, 1960], vec![sym("str-x"), 16, 31, 0], vec![sym("ldr-x"), 16, 17, 4088], vec![sym("str-x"), 16, 31, 8], vec![sym("ldr-x"), 16, 17, 1968], vec![sym("str-x"), 16, 31, 24], vec![sym("add-i12"), 17, 28, 17], vec![sym("ldr-x"), 16, 17, 64], vec![sym("str-x"), 16, 31, 16], vec![sym("ldr-x"), 16, 17, 24], vec![sym("str-x"), 16, 31, 32], vec![sym("ldr-x"), 16, 17, 32], vec![sym("str-x"), 16, 31, 40], vec![sym("ldr-x"), 16, 17, 40], vec![sym("str-x"), 16, 31, 48], vec![sym("ldr-x"), 16, 17, 48], vec![sym("str-x"), 16, 31, 56], vec![sym("ldr-x"), 16, 17, 56], vec![sym("str-x"), 16, 31, 64], vec![sym("ldr-x"), 9, 28, 208], vec![sym("cmp-i"), 9, 0], vec![sym("bcond"), "eq", ".La_try_cb_zero"], vec![sym("add-i"), 10, 9, 32], vec![sym("add-i12"), 11, 28, 15], vec![sym("add-i"), 11, 11, 1952], vec![sym("cmp-r"), 10, 11], vec![sym("bcond"), "ne", ".La_try_cb_nj"], vec![sym("add-i12"), 10, 28, 16], vec![sym("add-i"), 10, 10, 1088], vec![sym("b"), ".La_try_cb_push"], vec![sym("lbl"), ".La_try_cb_nj"], vec![sym("add-i12"), 11, 28, 17], vec![sym("cmp-r"), 10, 11], vec![sym("bcond"), "cs", "rt_err_catch_depth"], vec![sym("b"), ".La_try_cb_push"], vec![sym("lbl"), ".La_try_cb_zero"], vec![sym("add-i12"), 10, 28, 2], vec![sym("add-i"), 10, 10, 512], vec![sym("lbl"), ".La_try_cb_push"], vec![sym("str-x"), 9, 10, 0], vec![sym("str-x"), 29, 10, 8], vec![sym("mov-rr"), 16, 31], vec![sym("str-x"), 16, 10, 16], vec![sym("adr-lbl"), 16, "rt_bad_ret"], vec![sym("str-x"), 16, 10, 24], vec![sym("str-x"), 10, 28, 208], vec![sym("str-x"), 29, 28, 344], vec![sym("mov-rr"), 16, 31], vec![sym("str-x"), 16, 28, 352], vec![sym("adr-lbl"), 16, "rt_try_catch"], vec![sym("str-x"), 16, 28, 360], vec![sym("str-x"), 23, 28, 376], vec![sym("str-x"), 24, 28, 384], vec![sym("str-x"), 25, 28, 392], vec![sym("add-i12"), 17, 28, 17], vec![sym("str-x"), 31, 17, 24], vec![sym("str-x"), 31, 17, 32], vec![sym("str-x"), 31, 17, 40], vec![sym("str-x"), 31, 17, 48], vec![sym("str-x"), 31, 17, 56], vec![sym("str-x"), 31, 17, 64], vec![sym("ldr-x"), 16, 28, 400], vec![sym("add-i12"), 17, 28, 15], vec![sym("str-x"), 16, 17, 1968], vec![sym("sub-i12"), 16, 31, 256], vec![sym("mov-rr"), 17, 31], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "cc", ".La_try_nw"], vec![sym("movz"), 16, 0, 0], vec![sym("lbl"), ".La_try_nw"], vec![sym("ldr-x"), 17, 28, 504], vec![sym("cmp-i"), 17, 0], vec![sym("bcond"), "eq", ".La_try_fok"], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "cs", ".La_try_fok"], vec![sym("mov-rr"), 16, 17], vec![sym("lbl"), ".La_try_fok"], vec![sym("str-x"), 16, 28, 504], vec![sym("movz"), 16, 3, 0], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 0, 29, -48], vec![sym("movz"), 1, 0, 0], vec![sym("mov-rr"), 2, 31], vec![sym("bl"), "rt_call_clo"], vec![sym("stur-x"), 0, 29, -48], vec![sym("ldur-x"), 16, 29, -152], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 16, 29, -160], vec![sym("str-x"), 16, 28, 344], vec![sym("ldur-x"), 16, 29, -168], vec![sym("str-x"), 16, 28, 352], vec![sym("ldur-x"), 16, 29, -176], vec![sym("str-x"), 16, 28, 360], vec![sym("ldur-x"), 16, 29, -184], vec![sym("str-x"), 16, 28, 376], vec![sym("ldur-x"), 16, 29, -192], vec![sym("str-x"), 16, 28, 384], vec![sym("ldur-x"), 16, 29, -200], vec![sym("str-x"), 16, 28, 392], vec![sym("ldur-x"), 16, 29, -208], vec![sym("str-x"), 16, 28, 208], vec![sym("ldur-x"), 16, 29, -216], vec![sym("str-x"), 16, 28, 224], vec![sym("ldur-x"), 16, 29, -224], vec![sym("str-x"), 16, 28, 504], vec![sym("ldur-x"), 16, 29, -240], vec![sym("str-x"), 16, 28, 496], vec![sym("add-i12"), 17, 28, 15], vec![sym("ldr-x"), 16, 31, 0], vec![sym("str-x"), 16, 17, 1960], vec![sym("ldr-x"), 16, 31, 8], vec![sym("str-x"), 16, 17, 4088], vec![sym("ldr-x"), 16, 31, 24], vec![sym("str-x"), 16, 17, 1968], vec![sym("add-i12"), 17, 28, 17], vec![sym("ldr-x"), 16, 31, 16], vec![sym("str-x"), 16, 17, 64], vec![sym("ldr-x"), 16, 31, 32], vec![sym("str-x"), 16, 17, 24], vec![sym("ldr-x"), 16, 31, 40], vec![sym("str-x"), 16, 17, 32], vec![sym("ldr-x"), 16, 31, 48], vec![sym("str-x"), 16, 17, 40], vec![sym("ldr-x"), 16, 31, 56], vec![sym("str-x"), 16, 17, 48], vec![sym("ldr-x"), 16, 31, 64], vec![sym("str-x"), 16, 17, 56], vec![sym("str-x"), 31, 28, 200], vec![sym("adr-lbl"), 0, "a64_str_ok_raw"], vec![sym("movz"), 1, 2, 0], vec![sym("bl"), "rt_intern_buf"], vec![sym("stur-x"), 0, 29, -56], vec![sym("b"), ".La_try_mkvec"], vec![sym("lbl"), "rt_try_catch"], vec![sym("ldr-x"), 29, 28, 344], vec![sym("ldr-x"), 16, 28, 352], vec![sym("mov-rr"), 31, 16], vec![sym("ldur-x"), 19, 29, -16], vec![sym("ldur-x"), 20, 29, -24], vec![sym("ldur-x"), 21, 29, -32], vec![sym("ldur-x"), 22, 29, -40], vec![sym("stur-x"), 0, 29, -48], vec![sym("ldur-x"), 16, 29, -152], vec![sym("str-x"), 16, 28, 320], vec![sym("ldur-x"), 16, 29, -160], vec![sym("str-x"), 16, 28, 344], vec![sym("ldur-x"), 16, 29, -168], vec![sym("str-x"), 16, 28, 352], vec![sym("ldur-x"), 16, 29, -176], vec![sym("str-x"), 16, 28, 360], vec![sym("ldur-x"), 16, 29, -184], vec![sym("str-x"), 16, 28, 376], vec![sym("ldur-x"), 16, 29, -192], vec![sym("str-x"), 16, 28, 384], vec![sym("ldur-x"), 16, 29, -200], vec![sym("str-x"), 16, 28, 392], vec![sym("ldur-x"), 16, 29, -208], vec![sym("str-x"), 16, 28, 208], vec![sym("ldur-x"), 16, 29, -216], vec![sym("str-x"), 16, 28, 224], vec![sym("ldur-x"), 16, 29, -224], vec![sym("str-x"), 16, 28, 504], vec![sym("ldur-x"), 16, 29, -240], vec![sym("str-x"), 16, 28, 496], vec![sym("add-i12"), 17, 28, 15], vec![sym("ldr-x"), 16, 31, 0], vec![sym("str-x"), 16, 17, 1960], vec![sym("ldr-x"), 16, 31, 8], vec![sym("str-x"), 16, 17, 4088], vec![sym("ldr-x"), 16, 31, 24], vec![sym("str-x"), 16, 17, 1968], vec![sym("add-i12"), 17, 28, 17], vec![sym("ldr-x"), 16, 31, 16], vec![sym("str-x"), 16, 17, 64], vec![sym("ldr-x"), 16, 31, 32], vec![sym("str-x"), 16, 17, 24], vec![sym("ldr-x"), 16, 31, 40], vec![sym("str-x"), 16, 17, 32], vec![sym("ldr-x"), 16, 31, 48], vec![sym("str-x"), 16, 17, 40], vec![sym("ldr-x"), 16, 31, 56], vec![sym("str-x"), 16, 17, 48], vec![sym("ldr-x"), 16, 31, 64], vec![sym("str-x"), 16, 17, 56], vec![sym("str-x"), 31, 28, 200], vec![sym("add-i12"), 16, 28, 15], vec![sym("ldr-x"), 16, 16, 4056], vec![sym("ldur-x"), 17, 29, -232], vec![sym("cmp-r"), 16, 17], vec![sym("bcond"), "ls", ".La_try_noar"], vec![sym("mov-rr"), 0, 29], vec![sym("movz"), 1, 0, 0], vec![sym("bl"), "rt_arena_unwind_to"], vec![sym("lbl"), ".La_try_noar"], vec![sym("adr-lbl"), 0, "a64_str_err_raw"], vec![sym("movz"), 1, 3, 0], vec![sym("bl"), "rt_intern_buf"], vec![sym("stur-x"), 0, 29, -56], vec![sym("lbl"), ".La_try_mkvec"], vec![sym("movz"), 0, 2, 0], vec![sym("sub-i"), 1, 29, 56], vec![sym("bl"), "rt_b_vec"], vec![sym("ldur-x"), 19, 29, -16], vec![sym("ldur-x"), 20, 29, -24], vec![sym("ldur-x"), 21, 29, -32], vec![sym("ldur-x"), 22, 29, -40], vec![sym("ldur-x"), 23, 29, -64], vec![sym("ldur-x"), 24, 29, -72], vec![sym("ldur-x"), 25, 29, -80], vec![sym("ldur-d"), 8, 29, -88], vec![sym("ldur-d"), 9, 29, -96], vec![sym("ldur-d"), 10, 29, -104], vec![sym("ldur-d"), 11, 29, -112], vec![sym("ldur-d"), 12, 29, -120], vec![sym("ldur-d"), 13, 29, -128], vec![sym("ldur-d"), 14, 29, -136], vec![sym("ldur-d"), 15, 29, -144], vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("ret")], vec![sym("lbl"), ".La_try_notfn"], vec![sym("adr-lbl"), 0, "a64_d_msg_bad_try"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), ".La_try_nested_err"], vec![sym("adr-lbl"), 0, "a64_d_msg_sb_try"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), "rt_bad_ret"], vec![sym("adr-lbl"), 0, "a64_d_msg_bad_ret"], vec![sym("add-i"), 0, 0, 2], vec![sym("b"), "rt_fatal_str"], vec![sym("lbl"), "rt_unwind_return"], vec![sym("ldr-x"), 9, 28, 208], vec![sym("cmp-i"), 9, 0], vec![sym("bcond"), "eq", "rt_bad_ret"], vec![sym("add-i12"), 16, 28, 15], vec![sym("ldr-x"), 16, 16, 4056], vec![sym("cmp-i"), 16, 0], vec![sym("bcond"), "eq", ".La_ur_noarena"], vec![sym("stp-pre"), 0, 9, 31, -2], vec![sym("ldr-x"), 0, 9, 8], vec![sym("mov-rr"), 1, 9], vec![sym("bl"), "rt_arena_unwind_to"], vec![sym("ldp-post"), 0, 9, 31, 2], vec![sym("lbl"), ".La_ur_noarena"], vec![sym("ldr-x"), 10, 9, 0], vec![sym("str-x"), 10, 28, 208], vec![sym("ldr-x"), 29, 9, 8], vec![sym("ldr-x"), 16, 9, 16], vec![sym("mov-rr"), 31, 16], vec![sym("str-x"), 31, 28, 224], vec![sym("ldr-x"), 16, 9, 24], vec![sym("br"), 16]]
 }
 
 /// Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
@@ -11362,7 +11380,7 @@ pub fn xa_be_a64_shake_rt_for(uses_jit_p: Val, lmod: Val, extra_roots: Val) -> V
 }
 
 /// End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused 8-worker pipeline for >=160 defs).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_air(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     let cmod0 = xa_air_m4a_prep_cmod(forms, caps_str, shk, pure, o2);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -11434,13 +11452,13 @@ pub fn xa_be_a64_build_elf_from_air(forms: Val, caps_str: Val, shk: Val, pure: V
 }
 
 /// Compile Alien AST forms to a packed Linux AArch64 ELF64 image with default full-caps, shaken, pure settings.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_be_a64_compile_elf_packed(forms: Val) -> Val {
     xa_be_a64_build_elf_from_air(forms, "all", true, true, None)
 }
 
 /// Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.
-// !caps: (!jit !fs)
+// !caps: (!jit !fs !io !try)
 pub fn xa_be_a64_compile_to_elf_file(aln_path: Val, out_elf_path: Val) -> Val {
     let src = read_file(aln_path);
     let forms = xa_std_parse_lisp(src);
@@ -11605,11 +11623,13 @@ pub fn xa_be_a64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
 }
 
 /// Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
-    let mod0 = xa_cmod_new();
+    let no_tc = xa_cli_no_typecheck_p();
+    let mod0a = xa_cmod_new();
+    let mod0 = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
     let mod1 = xa_scan_top_loop(mforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
@@ -11618,6 +11638,7 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 }
 
 /// Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
+// !caps: !io
 pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
     let _dchk = xa_sbx_check_depth(forms);
@@ -11632,8 +11653,9 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let _nstd = xa_sb_check_no_std_redef(expanded);
     let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
     let cspec = xa_sandbox_caps_spec(caps);
+    let cf = xa_cflags_with_no_tc(vec![None, cspec, true], xa_cli_no_typecheck_direct_p());
     let mod0a = xa_cmod_new();
-    let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, vec![None, cspec, true]]);
+    let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, cf]);
     let mod1 = xa_scan_top_loop(pforms, mod0);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
     let mod1s = xa_shake_mod(mod1u, None);

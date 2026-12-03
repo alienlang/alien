@@ -55,11 +55,29 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists). */
+export type XaAirOptIntList = readonly bigint[];
+
+/** List of SSA variable names used across DCE and fact-propagation passes. */
+export type XaAirOptStrList = readonly string[];
+
+/** SSA variable live use-count map (`vname -> refcount`) for backward DCE. */
+export type XaAirOptUseMap = ReadonlyMap<string, bigint>;
+
+/** String/SSA-name membership set used by persistent-LCA join intersections. */
+export type XaAirOptStrSet = ReadonlyMap<string, boolean>;
+
+/** Basic-block ID membership set used by RPO and CFG reachability traversals. */
+export type XaAirOptIntSet = ReadonlyMap<bigint, boolean>;
+
+/** String-to-string lookup map alias for optimizer metadata passes. */
+export type XaAirOptStrMap = ReadonlyMap<string, string>;
+
 /**
  * Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
  * Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
  */
-export function xaAirOptFxWrap(n: unknown): unknown {
+export function xaAirOptFxWrap(n: unknown): bigint {
   if (al_truthy(xaAirLFixnumFits(n))) {
     return n;
   } else {
@@ -74,7 +92,7 @@ export function xaAirOptFxWrap(n: unknown): unknown {
 }
 
 /** Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1. */
-export function xaAirOptPow2ExpLoop(n: unknown, p: unknown, k: unknown): unknown {
+export function xaAirOptPow2ExpLoop(n: unknown, p: unknown, k: bigint): bigint {
   if ((k > 60n)) {
     return -1n;
   } else if ((n === p)) {
@@ -90,7 +108,7 @@ export function xaAirOptPow2ExpLoop(n: unknown, p: unknown, k: unknown): unknown
  * Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
  * Used by AIR-L strength reduction to lower constant l.mul into l.shl.
  */
-export function xaAirOptPow2Exp(n: unknown): unknown {
+export function xaAirOptPow2Exp(n: unknown): bigint {
   if (((!numberp(n)) || (n < 2n))) {
     return -1n;
   } else {
@@ -99,7 +117,7 @@ export function xaAirOptPow2Exp(n: unknown): unknown {
 }
 
 /** Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding. */
-export function xaAirOptPow2Val(k: unknown, acc: unknown): unknown {
+export function xaAirOptPow2Val(k: bigint, acc: unknown): unknown {
   if ((k <= 0n)) {
     return acc;
   } else {
@@ -111,7 +129,7 @@ export function xaAirOptPow2Val(k: unknown, acc: unknown): unknown {
  * Unsigned 64-bit less-than comparison on signed two's-complement integers.
  * Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
  */
-export function xaAirOptU64Lt(a: unknown, b: unknown): unknown {
+export function xaAirOptU64Lt(a: unknown, b: unknown): boolean {
   if (((a >= 0n) && (b < 0n))) {
     return true;
   } else if (((a < 0n) && (b >= 0n))) {
@@ -122,7 +140,7 @@ export function xaAirOptU64Lt(a: unknown, b: unknown): unknown {
 }
 
 /** Structural (equal) membership check over a list for fact deduplication and CFG queries. */
-export function xaAirOptListHasEqP(xs: unknown, item: unknown): unknown {
+export function xaAirOptListHasEqP(xs: readonly unknown[], item: unknown): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(head(xs), item)) {
@@ -133,7 +151,7 @@ export function xaAirOptListHasEqP(xs: unknown, item: unknown): unknown {
 }
 
 /** Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged. */
-export function xaAirOptFactsAdd(facts: unknown, f: unknown): unknown {
+export function xaAirOptFactsAdd(facts: readonly unknown[], f: unknown): readonly unknown[] {
   if ((f === null)) {
     return facts;
   } else if (al_truthy(xaAirOptListHasEqP(facts, f))) {
@@ -144,7 +162,7 @@ export function xaAirOptFactsAdd(facts: unknown, f: unknown): unknown {
 }
 
 /** Unions two fact lists into a single deduplicated fact list. */
-export function xaAirOptFactsMerge(base: unknown, extra: unknown): unknown {
+export function xaAirOptFactsMerge(base: readonly unknown[], extra: readonly unknown[]): readonly unknown[] {
   if ((extra === null)) {
     return base;
   } else {
@@ -153,7 +171,7 @@ export function xaAirOptFactsMerge(base: unknown, extra: unknown): unknown {
 }
 
 /** Tail-recursive filter removing attribute or fact entries matching a key (bare or pair). */
-export function xaAirOptAttrsDelLoop(attrs: unknown, key: unknown, acc: unknown): unknown {
+export function xaAirOptAttrsDelLoop(attrs: readonly unknown[], key: string, acc: readonly unknown[]): readonly unknown[] {
   if ((attrs === null)) {
     return reverse(acc);
   } else {
@@ -167,12 +185,12 @@ export function xaAirOptAttrsDelLoop(attrs: unknown, key: unknown, acc: unknown)
 }
 
 /** Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding. */
-export function xaAirOptAttrsSet(attrs: unknown, key: unknown, val: unknown): unknown {
+export function xaAirOptAttrsSet(attrs: readonly unknown[], key: string, val: unknown): readonly unknown[] {
   return cons([key, val], xaAirOptAttrsDelLoop(attrs, key, null));
 }
 
 /** Deletes all entries matching a key from an instruction or block attribute list. */
-export function xaAirOptAttrsDel(attrs: unknown, key: unknown): unknown {
+export function xaAirOptAttrsDel(attrs: readonly unknown[], key: string): readonly unknown[] {
   return xaAirOptAttrsDelLoop(attrs, key, null);
 }
 
@@ -181,17 +199,17 @@ export function xaAirOptAttrsDel(attrs: unknown, key: unknown): unknown {
  * log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
  * Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
  */
-export function xaAirOptFmapEmpty(): unknown {
+export function xaAirOptFmapEmpty(): readonly unknown[] {
   return [new Map(), null, 0n];
 }
 
 /** Looks up the proven fact list recorded for an SSA value name in a fact-map. */
-export function xaAirOptFmapGet(fm: unknown, vn: unknown): unknown {
+export function xaAirOptFmapGet(fm: readonly unknown[], vn: string): readonly unknown[] {
   return xaSbGetVal(vn, al_vec_ref(fm, 0n));
 }
 
 /** Stores a non-empty fact list in a fact-map while maintaining deterministic key order. */
-export function xaAirOptFmapPut(fm: unknown, vn: unknown, flist: unknown): unknown {
+export function xaAirOptFmapPut(fm: readonly unknown[], vn: string, flist: readonly unknown[]): readonly unknown[] {
   if ((flist === null)) {
     return fm;
   } else {
@@ -202,7 +220,8 @@ export function xaAirOptFmapPut(fm: unknown, vn: unknown, flist: unknown): unkno
   }
 }
 
-export function xaAirOptFmapPutOnce(fm: unknown, vn: unknown, flist: unknown): unknown {
+/** Records a non-empty fact list for an SSA value only if no entry already exists. */
+export function xaAirOptFmapPutOnce(fm: readonly unknown[], vn: string, flist: readonly unknown[]): readonly unknown[] {
   if (((flist === null) || al_truthy(xaSbHasP(vn, al_vec_ref(fm, 0n))))) {
     return fm;
   } else {
@@ -211,7 +230,7 @@ export function xaAirOptFmapPutOnce(fm: unknown, vn: unknown, flist: unknown): u
 }
 
 /** Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates. */
-export function xaAirOptFmapAdd(fm: unknown, vn: unknown, f: unknown): unknown {
+export function xaAirOptFmapAdd(fm: readonly unknown[], vn: unknown, f: unknown): readonly unknown[] {
   if (((vn === null) || (f === null))) {
     return fm;
   } else {
@@ -226,7 +245,7 @@ export function xaAirOptFmapAdd(fm: unknown, vn: unknown, f: unknown): unknown {
 }
 
 /** Merges every fact from a list into an SSA value's entry in a fact-map. */
-export function xaAirOptFmapAddList(fm: unknown, vn: unknown, flist: unknown): unknown {
+export function xaAirOptFmapAddList(fm: readonly unknown[], vn: unknown, flist: readonly unknown[]): readonly unknown[] {
   if ((flist === null)) {
     return fm;
   } else {
@@ -235,7 +254,7 @@ export function xaAirOptFmapAddList(fm: unknown, vn: unknown, flist: unknown): u
 }
 
 /** Computes the set intersection of two fact lists for conservative CFG join-point merging. */
-export function xaAirOptFactsInterLoop(fl1: unknown, fl2: unknown, acc: unknown): unknown {
+export function xaAirOptFactsInterLoop(fl1: readonly unknown[], fl2: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((fl1 === null)) {
     return reverse(acc);
   } else {
@@ -249,7 +268,7 @@ export function xaAirOptFactsInterLoop(fl1: unknown, fl2: unknown, acc: unknown)
 }
 
 /** Walks keys in deterministic order to intersect fact lists common to both predecessor maps. */
-export function xaAirOptFmapInterLoop(keys: unknown, m1: unknown, m2: unknown, acc: unknown): unknown {
+export function xaAirOptFmapInterLoop(keys: XaAirOptStrList, m1: ReadonlyMap<unknown, unknown>, m2: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
   if ((keys === null)) {
     return acc;
   } else {
@@ -266,7 +285,7 @@ export function xaAirOptFmapInterLoop(keys: unknown, m1: unknown, m2: unknown, a
 }
 
 /** Walk two persistent update logs down to their lowest common ancestor (bounded step cap). */
-export function xaAirOptLcaWalk(l1: unknown, d1: unknown, l2: unknown, d2: unknown, k1s: unknown, k2m: unknown, steps: unknown): unknown {
+export function xaAirOptLcaWalk(l1: unknown, d1: bigint, l2: unknown, d2: bigint, k1s: XaAirOptStrList, k2m: XaAirOptStrSet, steps: bigint): readonly unknown[] {
   if (al_eq(l1, l2)) {
     return [true, l1, d1, k1s, k2m];
   } else if ((steps >= 512n)) {
@@ -274,21 +293,22 @@ export function xaAirOptLcaWalk(l1: unknown, d1: unknown, l2: unknown, d2: unkno
   } else if ((d1 > d2)) {
     return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), l2, d2, cons(al_vec_ref(l1, 0n), k1s), k2m, al_wrap((steps + 1n)));
   } else if ((d2 > d1)) {
-    return xaAirOptLcaWalk(l1, d1, al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), k1s, xaSbPut(al_vec_ref(l2, 0n), true, k2m), al_wrap((steps + 1n)));
+    return xaAirOptLcaWalk(l1, d1, al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), k1s, mapPut(k2m, al_vec_ref(l2, 0n), true), al_wrap((steps + 1n)));
   } else {
-    return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), cons(al_vec_ref(l1, 0n), k1s), xaSbPut(al_vec_ref(l2, 0n), true, k2m), al_wrap((steps + 1n)));
+    return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), cons(al_vec_ref(l1, 0n), k1s), mapPut(k2m, al_vec_ref(l2, 0n), true), al_wrap((steps + 1n)));
   }
 }
 
-export function xaAirOptFmapInterDelta(k1s: unknown, k2m: unknown, seen: unknown, m1: unknown, m2: unknown, acc: unknown): unknown {
+/** Intersects only the delta keys modified since the LCA of two persistent fact-maps. */
+export function xaAirOptFmapInterDelta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: ReadonlyMap<unknown, unknown>, m2: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
   if ((k1s === null)) {
     return acc;
   } else {
     const vn = head(k1s);
-    if (((!(al_truthy(xaSbHasP(vn, k2m)))) || al_truthy(xaSbHasP(vn, seen)))) {
+    if (((!k2m.has(vn)) || seen.has(vn))) {
       return xaAirOptFmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
-      const nseen = xaSbPut(vn, true, seen);
+      const nseen = mapPut(seen, vn, true);
       const fl1 = xaSbGetVal(vn, m1);
       const fl2 = xaSbGetVal(vn, m2);
       if (((fl1 === null) || (fl2 === null))) {
@@ -307,12 +327,12 @@ export function xaAirOptFmapInterDelta(k1s: unknown, k2m: unknown, seen: unknown
 }
 
 /** Fallback cap only when two maps share no common ancestor within 512 log steps. */
-export function xaAirOptJoinLimit(): unknown {
+export function xaAirOptJoinLimit(): bigint {
   return 1536n;
 }
 
 /** Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit. */
-export function xaAirOptFmapInter(fm1: unknown, fm2: unknown): unknown {
+export function xaAirOptFmapInter(fm1: readonly unknown[], fm2: readonly unknown[]): readonly unknown[] {
   if (al_eq(fm1, fm2)) {
     return fm1;
   } else {
@@ -355,19 +375,22 @@ export function xaAirOptFmapInter(fm1: unknown, fm2: unknown): unknown {
 }
 
 /** Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata) */
-export function xaAirOptPmapEmpty(): unknown {
+export function xaAirOptPmapEmpty(): readonly unknown[] {
   return [new Map(), null, 0n];
 }
 
-export function xaAirOptPmapGet(pm: unknown, k: unknown): unknown {
+/** Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`. */
+export function xaAirOptPmapGet(pm: readonly unknown[], k: string): unknown {
   return xaSbGet(k, al_vec_ref(pm, 0n));
 }
 
-export function xaAirOptPmapHasP(pm: unknown, k: unknown): unknown {
+/** Tests whether a key is bound in a persistent-LCA scalar map. */
+export function xaAirOptPmapHasP(pm: readonly unknown[], k: string): boolean {
   return xaSbHasP(k, al_vec_ref(pm, 0n));
 }
 
-export function xaAirOptPmapPut(pm: unknown, k: unknown, v: unknown): unknown {
+/** Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node. */
+export function xaAirOptPmapPut(pm: readonly unknown[], k: string, v: unknown): readonly unknown[] {
   const m = al_vec_ref(pm, 0n);
   if (al_truthy(xaSbHasP(k, m))) {
     return pm;
@@ -378,15 +401,16 @@ export function xaAirOptPmapPut(pm: unknown, k: unknown, v: unknown): unknown {
   }
 }
 
-export function xaAirOptPmapInterDelta(k1s: unknown, k2m: unknown, seen: unknown, m1: unknown, m2: unknown, acc: unknown): unknown {
+/** Intersects delta keys modified since the LCA of two persistent scalar maps. */
+export function xaAirOptPmapInterDelta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: ReadonlyMap<unknown, unknown>, m2: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
   if ((k1s === null)) {
     return acc;
   } else {
     const k = head(k1s);
-    if (((!(al_truthy(xaSbHasP(k, k2m)))) || al_truthy(xaSbHasP(k, seen)))) {
+    if (((!k2m.has(k)) || seen.has(k))) {
       return xaAirOptPmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
-      const nseen = xaSbPut(k, true, seen);
+      const nseen = mapPut(seen, k, true);
       const h1 = xaSbGet(k, m1);
       const h2 = xaSbGet(k, m2);
       if (((!(h1 === null)) && (!(h2 === null)) && al_equal(tail(h1), tail(h2)))) {
@@ -398,7 +422,8 @@ export function xaAirOptPmapInterDelta(k1s: unknown, k2m: unknown, seen: unknown
   }
 }
 
-export function xaAirOptPmapInterKeys(keys: unknown, m1: unknown, m2: unknown, acc: unknown): unknown {
+/** Intersects two scalar maps over an explicit key list when LCA fallback triggers. */
+export function xaAirOptPmapInterKeys(keys: XaAirOptStrList, m1: ReadonlyMap<unknown, unknown>, m2: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
   if ((keys === null)) {
     return acc;
   } else {
@@ -413,7 +438,8 @@ export function xaAirOptPmapInterKeys(keys: unknown, m1: unknown, m2: unknown, a
   }
 }
 
-export function xaAirOptPmapInter(pm1: unknown, pm2: unknown): unknown {
+/** Intersects two persistent-LCA scalar maps at a CFG join point. */
+export function xaAirOptPmapInter(pm1: readonly unknown[], pm2: readonly unknown[]): readonly unknown[] {
   if (al_eq(pm1, pm2)) {
     return pm1;
   } else {
@@ -752,7 +778,7 @@ export function xaAirOptPruneUnreachable(fn: unknown): unknown {
  * Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
  * (conservatively returning all effect bits 511 for unrecognized opcodes).
  */
-export function xaAirOptInstEffMask(inst: unknown): unknown {
+export function xaAirOptInstEffMask(inst: readonly unknown[]): bigint {
   const op = xaAirInstOp(inst);
   const info = xaAirOpInfo(op);
   if ((info === null)) {
@@ -765,7 +791,7 @@ export function xaAirOptInstEffMask(inst: unknown): unknown {
 }
 
 /** Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove. */
-export function xaAirOptProtectedOpP(opstr: unknown): unknown {
+export function xaAirOptProtectedOpP(opstr: string): boolean {
   return (al_equal(opstr, "l.tag") || (al_equal(opstr, "h.catch.enter") || (al_equal(opstr, "h.catch.exit") || (al_equal(opstr, "h.arena.enter") || (al_equal(opstr, "h.arena.exit") || al_equal(opstr, "h.fuel"))))));
 }
 
@@ -773,7 +799,7 @@ export function xaAirOptProtectedOpP(opstr: unknown): unknown {
  * Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
  * effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
  */
-export function xaAirOptDceDroppableP(inst: unknown, usesM: unknown): unknown {
+export function xaAirOptDceDroppableP(inst: readonly unknown[], usesM: XaAirOptUseMap): boolean {
   const dsts = xaAirInstDsts(inst);
   if ((dsts === null)) {
     return null;
@@ -792,10 +818,10 @@ export function xaAirOptDceDroppableP(inst: unknown, usesM: unknown): unknown {
 }
 
 /** Verifies that none of an instruction's destination SSA names appear in the live use-count map. */
-export function xaAirOptAllDstsUnusedP(dsts: unknown, usesM: unknown): unknown {
+export function xaAirOptAllDstsUnusedP(dsts: readonly unknown[], usesM: XaAirOptUseMap): boolean {
   if ((dsts === null)) {
     return true;
-  } else if (al_truthy(xaSbHasP(xaAirVDstName(head(dsts)), usesM))) {
+  } else if (usesM.has(xaAirVDstName(head(dsts)))) {
     return null;
   } else {
     return xaAirOptAllDstsUnusedP(tail(dsts), usesM);
@@ -803,14 +829,14 @@ export function xaAirOptAllDstsUnusedP(dsts: unknown, usesM: unknown): unknown {
 }
 
 /** Increments use counts in the live use-count map for each SSA variable referenced by an op. */
-export function xaAirOptIncVarsUses(vars: unknown, usesM: unknown): unknown {
+export function xaAirOptIncVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((vars === null)) {
     return usesM;
   } else {
     const v = head(vars);
-    const c0 = xaSbGetVal(v, usesM);
+    const c0 = usesM.get(v);
     const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
-    return xaAirOptIncVarsUses(tail(vars), xaSbPut(v, c, usesM));
+    return xaAirOptIncVarsUses(tail(vars), mapPut(usesM, v, c));
   }
 }
 
@@ -818,22 +844,22 @@ export function xaAirOptIncVarsUses(vars: unknown, usesM: unknown): unknown {
  * Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
  * so newly dead upstream definitions are exposed within the same backward sweep.
  */
-export function xaAirOptDecVarsUses(vars: unknown, usesM: unknown): unknown {
+export function xaAirOptDecVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((vars === null)) {
     return usesM;
   } else {
     const v = head(vars);
-    const c = xaSbGetVal(v, usesM);
+    const c = usesM.get(v);
     if ((c === null)) {
       return xaAirOptDecVarsUses(tail(vars), usesM);
     } else {
-      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : xaSbPut(v, al_wrap((c - 1n)), usesM)));
+      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : mapPut(usesM, v, al_wrap((c - 1n)))));
     }
   }
 }
 
 /** Accumulates SSA variable use counts across all instructions in a basic block. */
-export function xaAirOptCountUsesInsts(insts: unknown, i: unknown, n: unknown, usesM: unknown): unknown {
+export function xaAirOptCountUsesInsts(insts: readonly unknown[], i: bigint, n: bigint, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((i >= n)) {
     return usesM;
   } else {
@@ -843,7 +869,7 @@ export function xaAirOptCountUsesInsts(insts: unknown, i: unknown, n: unknown, u
 }
 
 /** Computes whole-function SSA variable use counts across all instructions and terminators. */
-export function xaAirOptCountUsesBlks(blocks: unknown, b: unknown, nb: unknown, usesM: unknown): unknown {
+export function xaAirOptCountUsesBlks(blocks: readonly unknown[], b: bigint, nb: bigint, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((b >= nb)) {
     return usesM;
   } else {
@@ -857,7 +883,7 @@ export function xaAirOptCountUsesBlks(blocks: unknown, b: unknown, nb: unknown, 
 }
 
 /** Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts. */
-export function xaAirOptDceFilterRev(insts: unknown, i: unknown, usesM: unknown, acc: unknown, changed: unknown): unknown {
+export function xaAirOptDceFilterRev(insts: readonly unknown[], i: bigint, usesM: XaAirOptUseMap, acc: readonly unknown[], changed: boolean): readonly unknown[] {
   if ((i < 0n)) {
     return [xaAirListToVec(acc), usesM, changed];
   } else {
@@ -871,7 +897,7 @@ export function xaAirOptDceFilterRev(insts: unknown, i: unknown, usesM: unknown,
 }
 
 /** Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass. */
-export function xaAirOptDceRevRpoBlks(revRpo: unknown, blocks: unknown, usesM: unknown, blksM: unknown, changed: unknown): unknown {
+export function xaAirOptDceRevRpoBlks(revRpo: XaAirOptIntList, blocks: readonly unknown[], usesM: XaAirOptUseMap, blksM: ReadonlyMap<unknown, unknown>, changed: boolean): readonly unknown[] {
   if ((revRpo === null)) {
     return [blksM, usesM, changed];
   } else {
@@ -886,14 +912,14 @@ export function xaAirOptDceRevRpoBlks(revRpo: unknown, blocks: unknown, usesM: u
       const ninsts = nth(0n, fr);
       const uses1 = nth(1n, fr);
       const bchg = nth(2n, fr);
-      const nblksM = ((bchg === null) ? blksM : xaSbPut(b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk)), blksM));
+      const nblksM = ((bchg === null) ? blksM : mapPut(blksM, b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk))));
       return xaAirOptDceRevRpoBlks(tail(revRpo), blocks, uses1, nblksM, (al_truthy(changed) ? changed : bchg));
     }
   }
 }
 
 /** Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly. */
-export function xaAirOptDceRevIdxBlks(blocks: unknown, b: unknown, usesM: unknown, acc: unknown, changed: unknown): unknown {
+export function xaAirOptDceRevIdxBlks(blocks: readonly unknown[], b: bigint, usesM: XaAirOptUseMap, acc: readonly unknown[], changed: boolean): [unknown, unknown] {
   if ((b < 0n)) {
     return cons(xaAirListToVec(acc), changed);
   } else {
@@ -914,7 +940,7 @@ export function xaAirOptDceRevIdxBlks(blocks: unknown, b: unknown, usesM: unknow
 }
 
 /** Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point. */
-export function xaAirOptDceLoopSt(blocks: unknown, remIters: unknown, anyChanged: unknown): unknown {
+export function xaAirOptDceLoopSt(blocks: readonly unknown[], remIters: bigint, anyChanged: boolean): [unknown, unknown] {
   if ((remIters <= 0n)) {
     return cons(blocks, anyChanged);
   } else {
@@ -930,7 +956,7 @@ export function xaAirOptDceLoopSt(blocks: unknown, remIters: unknown, anyChanged
 }
 
 /** Runs bounded reverse-index DCE and returns only the resulting block vector. */
-export function xaAirOptDceLoop(blocks: unknown, remIters: unknown): unknown {
+export function xaAirOptDceLoop(blocks: readonly unknown[], remIters: bigint): readonly unknown[] {
   return head(xaAirOptDceLoopSt(blocks, remIters, null));
 }
 

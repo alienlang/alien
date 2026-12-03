@@ -19,6 +19,11 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_list_head_or(xs: any, d: any): any { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -34,8 +39,12 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 
-export type TcpMsg = { _tag: "TcpReq"; n: unknown; values: readonly unknown[] } | { _tag: "TcpOk"; tag: string; doubled: unknown; count: bigint };
-export function TcpReq(n: unknown, values: readonly unknown[]): TcpMsg { return { _tag: "TcpReq", n, values }; }
+export type Port = bigint;
+
+export type PayloadVec = readonly bigint[];
+
+export type TcpMsg = { _tag: "TcpReq"; n: unknown; values: PayloadVec } | { _tag: "TcpOk"; tag: string; doubled: unknown; count: bigint };
+export function TcpReq(n: unknown, values: PayloadVec): TcpMsg { return { _tag: "TcpReq", n, values }; }
 export function TcpOk(tag: string, doubled: unknown, count: bigint): TcpMsg { return { _tag: "TcpOk", tag, doubled, count }; }
 
 /**
@@ -49,7 +58,7 @@ function validTcpReqP(n: unknown, vals: unknown): boolean {
 
 /** Builds the TcpOk reply carrying twice the received integer and the vector's element count. */
 // local
-function buildTcpReply(n: unknown, vals: readonly unknown[]): unknown {
+function buildTcpReply(n: unknown, vals: PayloadVec): TcpMsg {
   return TcpOk(sym("tcp-actors-ok"), (n * 2n), al_len(vals));
 }
 
@@ -58,7 +67,7 @@ function buildTcpReply(n: unknown, vals: readonly unknown[]): unknown {
  * Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
  */
 /** @caps (!actors !net) */
-export function runServer(serverPort: bigint, clientPort: bigint): unknown {
+export function runServer(serverPort: Port, clientPort: Port): unknown {
   nodeListen(1n, serverPort);
   const __xar_msg = recvTimeout(2000n); // recv-match
   if (__xar_msg === null) {
@@ -78,7 +87,7 @@ export function runServer(serverPort: bigint, clientPort: bigint): unknown {
 
 /** Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds. */
 /** @caps (!actors !net) */
-export function runClient(serverPort: bigint): unknown {
+export function runClient(serverPort: Port): readonly unknown[] {
   nodeConnect(1n, "127.0.0.1", serverPort);
   send(makePid(1n, 1n), TcpReq(1000000000000000000000000000000n, [10n, 20n, 30n, 40n]));
   const __xar_msg = recvTimeout(2000n); // recv-match
@@ -99,7 +108,7 @@ export function runClient(serverPort: bigint): unknown {
 
 /** Background actor that re-execs this binary with --call run-server and forwards its exit tuple. */
 /** @caps (!actors !exec) */
-export function spawnServer(parent: Pid, program: string, serverPort: bigint, clientPort: bigint): unknown {
+export function spawnServer(parent: Pid, program: string, serverPort: Port, clientPort: Port): unknown {
   return send(parent, sysExec([program, "--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")], ""));
 }
 
@@ -111,7 +120,7 @@ export function demo(): unknown {
   const clientPort = (serverPort + 1n);
   const _ = nodeListen(2n, clientPort);
   const parent = self();
-  const program = head(sysArgv());
+  const program = al_list_head_or(sysArgv(), "");
   const _worker = spawn(spawnServer, [parent, program, serverPort, clientPort]);
   const earlyExit = (() => {
   const __xar_msg = recvTimeout(200n); // recv-match

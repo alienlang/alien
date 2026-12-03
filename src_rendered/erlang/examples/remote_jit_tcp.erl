@@ -2,12 +2,22 @@
 % effects: sys-exec=4, xa-jit-call=1, spawn=1
 -module(alien_mod).
 -export([srv_loop/0, run_server/1, run_client/2, spawn_srv/4, demo/1]).
+-export_type([astworkitem/0, astworkstack/0, payloadmap/0]).
 
-%% -type jitmsg() :: {jitreq, pid(), integer(), list(), string(), map()} | {jitresp, atom(), pid(), any()} | {jitbye}.
+%% -type port() :: integer().
+
+-type astworkitem() :: {any(), integer()}.
+
+-type astworkstack() :: list(astworkitem()).
+
+-type payloadmap() :: #{atom() => any()}.
+
+%% -type jitmsg() :: {jitreq, pid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), pid(), any()} | {jitbye}.
 
 %% Pure 0-tag helpers
 %% Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
 % local
+% -spec ast_push_vec(list(), integer(), integer(), integer(), astworkstack()) -> astworkstack().
 ast_push_vec(V, I, N, D, Stk) ->
     case (I >= N) of
         true -> Stk;
@@ -16,6 +26,7 @@ ast_push_vec(V, I, N, D, Stk) ->
 
 %% Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 % local
+% -spec ast_bounded_loop(astworkstack(), integer(), integer()) -> boolean().
 ast_bounded_loop(Stk, Rem, MaxDepth) ->
     case (Rem < 0) of
         true -> nil;
@@ -50,6 +61,7 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
 
 %% Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 % local
+% -spec ast_bounded_p(any(), integer(), integer()) -> boolean().
 ast_bounded_p(Form, MaxNodes, MaxDepth) ->
     ast_bounded_loop([[Form | 0]], MaxNodes, MaxDepth).
 
@@ -76,7 +88,7 @@ rstrip_nl_loop(S, End) ->
 
 %% Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 % local
-% -spec parse_port_pair(integer(), integer()) -> integer().
+% -spec parse_port_pair(port(), port()) -> port().
 parse_port_pair(P1, P2Raw) ->
     case (P2Raw =:= P1) of
         true ->
@@ -113,14 +125,14 @@ srv_loop() ->
 
 %% Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
 % !caps: (!actors !net !jit !try)
-% -spec run_server(integer()) -> any().
+% -spec run_server(port()) -> any().
 run_server(Port) ->
     node_listen(1, Port),
     srv_loop().
 
 %% Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 % !caps: (!actors !net)
-% -spec run_client(integer(), integer()) -> any().
+% -spec run_client(port(), port()) -> list(any()).
 run_client(SrvPort, CliPort) ->
     node_connect(1, "127.0.0.1", SrvPort),
     RemoteMain = make_pid(1, 1),
@@ -137,7 +149,7 @@ run_client(SrvPort, CliPort) ->
 
 %% Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 % !caps: (!actors !exec)
-% -spec spawn_srv(pid(), string(), string(), integer()) -> any().
+% -spec spawn_srv(pid(), string(), string(), port()) -> any().
 spawn_srv(Parent, Comp, SrvLp, Port) ->
     (Parent ! sys_exec([Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", ("(" ++ al_str(Port) ++ ")")], "")).
 
@@ -157,7 +169,7 @@ mk_priv_dir() ->
 %% Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
 % local
 % !caps: !exec
-% -spec random_port() -> integer().
+% -spec random_port() -> port().
 random_port() ->
     R = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], ""),
     Out = rstrip_nl_loop(al_nth(1, R), al_len(al_nth(1, R))),

@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 281 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -41,9 +42,27 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
+type XaAirOptIntList = list[int]
+
+# List of SSA variable names used across DCE and fact-propagation passes.
+type XaAirOptStrList = list[str]
+
+# SSA variable live use-count map (`vname -> refcount`) for backward DCE.
+type XaAirOptUseMap = dict[str, int]
+
+# String/SSA-name membership set used by persistent-LCA join intersections.
+type XaAirOptStrSet = dict[str, bool]
+
+# Basic-block ID membership set used by RPO and CFG reachability traversals.
+type XaAirOptIntSet = dict[int, bool]
+
+# String-to-string lookup map alias for optimizer metadata passes.
+type XaAirOptStrMap = dict[str, str]
+
 # Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 # Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
-def xa_air_opt_fx_wrap(n):
+def xa_air_opt_fx_wrap(n) -> int:
     if al_truthy(xa_air_l_fixnum_fits(n)):
         return n
     else:
@@ -55,7 +74,7 @@ def xa_air_opt_fx_wrap(n):
             return r
 
 # Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
-def xa_air_opt_pow2_exp_loop(n, p, k):
+def xa_air_opt_pow2_exp_loop(n, p, k: int) -> int:
     if (k > 60):
         return -1
     elif al_num_eq(n, p):
@@ -67,14 +86,14 @@ def xa_air_opt_pow2_exp_loop(n, p, k):
 
 # Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
 # Used by AIR-L strength reduction to lower constant l.mul into l.shl.
-def xa_air_opt_pow2_exp(n):
+def xa_air_opt_pow2_exp(n) -> int:
     if ((not numberp(n)) or (n < 2)):
         return -1
     else:
         return xa_air_opt_pow2_exp_loop(n, 2, 1)
 
 # Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding.
-def xa_air_opt_pow2_val(k, acc):
+def xa_air_opt_pow2_val(k: int, acc):
     if (k <= 0):
         return acc
     else:
@@ -82,7 +101,7 @@ def xa_air_opt_pow2_val(k, acc):
 
 # Unsigned 64-bit less-than comparison on signed two's-complement integers.
 # Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
-def xa_air_opt_u64_lt(a, b):
+def xa_air_opt_u64_lt(a, b) -> bool:
     if ((a >= 0) and (b < 0)):
         return True
     elif ((a < 0) and (b >= 0)):
@@ -91,7 +110,7 @@ def xa_air_opt_u64_lt(a, b):
         return al_bool((a < b))
 
 # Structural (equal) membership check over a list for fact deduplication and CFG queries.
-def xa_air_opt_list_has_eq_p(xs, item):
+def xa_air_opt_list_has_eq_p(xs: list[Any], item) -> bool:
     if (xs is None):
         return None
     elif al_equal(head(xs), item):
@@ -100,7 +119,7 @@ def xa_air_opt_list_has_eq_p(xs, item):
         return xa_air_opt_list_has_eq_p(tail(xs), item)
 
 # Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged.
-def xa_air_opt_facts_add(facts, f):
+def xa_air_opt_facts_add(facts: list[Any], f) -> list[Any]:
     if (f is None):
         return facts
     elif al_truthy(xa_air_opt_list_has_eq_p(facts, f)):
@@ -109,14 +128,14 @@ def xa_air_opt_facts_add(facts, f):
         return cons(f, facts)
 
 # Unions two fact lists into a single deduplicated fact list.
-def xa_air_opt_facts_merge(base, extra):
+def xa_air_opt_facts_merge(base: list[Any], extra: list[Any]) -> list[Any]:
     if (extra is None):
         return base
     else:
         return xa_air_opt_facts_merge(xa_air_opt_facts_add(base, head(extra)), tail(extra))
 
 # Tail-recursive filter removing attribute or fact entries matching a key (bare or pair).
-def xa_air_opt_attrs_del_loop(attrs, key, acc):
+def xa_air_opt_attrs_del_loop(attrs: list[Any], key: str, acc: list[Any]) -> list[Any]:
     if (attrs is None):
         return reverse(acc)
     else:
@@ -127,25 +146,25 @@ def xa_air_opt_attrs_del_loop(attrs, key, acc):
             return xa_air_opt_attrs_del_loop(tail(attrs), key, cons(it, acc))
 
 # Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding.
-def xa_air_opt_attrs_set(attrs, key, val):
+def xa_air_opt_attrs_set(attrs: list[Any], key: str, val) -> list[Any]:
     return cons([key, val], xa_air_opt_attrs_del_loop(attrs, key, None))
 
 # Deletes all entries matching a key from an instruction or block attribute list.
-def xa_air_opt_attrs_del(attrs, key):
+def xa_air_opt_attrs_del(attrs: list[Any], key: str) -> list[Any]:
     return xa_air_opt_attrs_del_loop(attrs, key, None)
 
 # Persistent-LCA fact-map: (vec hamt log depth)
 # log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
 # Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
-def xa_air_opt_fmap_empty():
+def xa_air_opt_fmap_empty() -> list[Any]:
     return [{}, None, 0]
 
 # Looks up the proven fact list recorded for an SSA value name in a fact-map.
-def xa_air_opt_fmap_get(fm, vn):
+def xa_air_opt_fmap_get(fm: list[Any], vn: str) -> list[Any]:
     return xa_sb_get_val(vn, fm[0])
 
 # Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
-def xa_air_opt_fmap_put(fm, vn, flist):
+def xa_air_opt_fmap_put(fm: list[Any], vn: str, flist: list[Any]) -> list[Any]:
     if (flist is None):
         return fm
     else:
@@ -154,14 +173,15 @@ def xa_air_opt_fmap_put(fm, vn, flist):
         nlog = [vn, nm, fm[1]]
         return [nm, nlog, al_wrap((fm[2] + 1))]
 
-def xa_air_opt_fmap_put_once(fm, vn, flist):
+# Records a non-empty fact list for an SSA value only if no entry already exists.
+def xa_air_opt_fmap_put_once(fm: list[Any], vn: str, flist: list[Any]) -> list[Any]:
     if ((flist is None) or al_truthy(xa_sb_has_p(vn, fm[0]))):
         return fm
     else:
         return xa_air_opt_fmap_put(fm, vn, flist)
 
 # Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates.
-def xa_air_opt_fmap_add(fm, vn, f):
+def xa_air_opt_fmap_add(fm: list[Any], vn, f) -> list[Any]:
     if ((vn is None) or (f is None)):
         return fm
     else:
@@ -173,14 +193,14 @@ def xa_air_opt_fmap_add(fm, vn, f):
             return xa_air_opt_fmap_put(fm, vn, nfl)
 
 # Merges every fact from a list into an SSA value's entry in a fact-map.
-def xa_air_opt_fmap_add_list(fm, vn, flist):
+def xa_air_opt_fmap_add_list(fm: list[Any], vn, flist: list[Any]) -> list[Any]:
     if (flist is None):
         return fm
     else:
         return xa_air_opt_fmap_add_list(xa_air_opt_fmap_add(fm, vn, head(flist)), vn, tail(flist))
 
 # Computes the set intersection of two fact lists for conservative CFG join-point merging.
-def xa_air_opt_facts_inter_loop(fl1, fl2, acc):
+def xa_air_opt_facts_inter_loop(fl1: list[Any], fl2: list[Any], acc: list[Any]) -> list[Any]:
     if (fl1 is None):
         return reverse(acc)
     else:
@@ -191,7 +211,7 @@ def xa_air_opt_facts_inter_loop(fl1, fl2, acc):
             return xa_air_opt_facts_inter_loop(tail(fl1), fl2, acc)
 
 # Walks keys in deterministic order to intersect fact lists common to both predecessor maps.
-def xa_air_opt_fmap_inter_loop(keys, m1, m2, acc):
+def xa_air_opt_fmap_inter_loop(keys: XaAirOptStrList, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (keys is None):
         return acc
     else:
@@ -205,7 +225,7 @@ def xa_air_opt_fmap_inter_loop(keys, m1, m2, acc):
             return xa_air_opt_fmap_inter_loop(tail(keys), m1, m2, (acc if (common is None) else xa_air_opt_fmap_put(acc, vn, common)))
 
 # Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
-def xa_air_opt_lca_walk(l1, d1, l2, d2, k1s, k2m, steps):
+def xa_air_opt_lca_walk(l1, d1: int, l2, d2: int, k1s: XaAirOptStrList, k2m: XaAirOptStrSet, steps: int) -> list[Any]:
     if al_eq(l1, l2):
         return [True, l1, d1, k1s, k2m]
     elif (steps >= 512):
@@ -213,19 +233,20 @@ def xa_air_opt_lca_walk(l1, d1, l2, d2, k1s, k2m, steps):
     elif (d1 > d2):
         return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2, d2, cons(l1[0], k1s), k2m, al_wrap((steps + 1)))
     elif (d2 > d1):
-        return xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, xa_sb_put(l2[0], True, k2m), al_wrap((steps + 1)))
+        return xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, map_put(k2m, l2[0], True), al_wrap((steps + 1)))
     else:
-        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), xa_sb_put(l2[0], True, k2m), al_wrap((steps + 1)))
+        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), map_put(k2m, l2[0], True), al_wrap((steps + 1)))
 
-def xa_air_opt_fmap_inter_delta(k1s, k2m, seen, m1, m2, acc):
+# Intersects only the delta keys modified since the LCA of two persistent fact-maps.
+def xa_air_opt_fmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (k1s is None):
         return acc
     else:
         vn = head(k1s)
-        if ((not al_truthy(xa_sb_has_p(vn, k2m))) or al_truthy(xa_sb_has_p(vn, seen))):
+        if ((not (vn in k2m)) or (vn in seen)):
             return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
         else:
-            nseen = xa_sb_put(vn, True, seen)
+            nseen = map_put(seen, vn, True)
             fl1 = xa_sb_get_val(vn, m1)
             fl2 = xa_sb_get_val(vn, m2)
             if ((fl1 is None) or (fl2 is None)):
@@ -239,11 +260,11 @@ def xa_air_opt_fmap_inter_delta(k1s, k2m, seen, m1, m2, acc):
                     return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, xa_air_opt_fmap_put(acc, vn, common))
 
 # Fallback cap only when two maps share no common ancestor within 512 log steps.
-def xa_air_opt_join_limit():
+def xa_air_opt_join_limit() -> int:
     return 1536
 
 # Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
-def xa_air_opt_fmap_inter(fm1, fm2):
+def xa_air_opt_fmap_inter(fm1: list[Any], fm2: list[Any]) -> list[Any]:
     if al_eq(fm1, fm2):
         return fm1
     else:
@@ -279,16 +300,19 @@ def xa_air_opt_fmap_inter(fm1, fm2):
                         return xa_air_opt_fmap_inter_loop(map_keys(m2), m2, m1, xa_air_opt_fmap_empty())
 
 # Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
-def xa_air_opt_pmap_empty():
+def xa_air_opt_pmap_empty() -> list[Any]:
     return [{}, None, 0]
 
-def xa_air_opt_pmap_get(pm, k):
+# Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`.
+def xa_air_opt_pmap_get(pm: list[Any], k: str):
     return xa_sb_get(k, pm[0])
 
-def xa_air_opt_pmap_has_p(pm, k):
+# Tests whether a key is bound in a persistent-LCA scalar map.
+def xa_air_opt_pmap_has_p(pm: list[Any], k: str) -> bool:
     return xa_sb_has_p(k, pm[0])
 
-def xa_air_opt_pmap_put(pm, k, v):
+# Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
+def xa_air_opt_pmap_put(pm: list[Any], k: str, v) -> list[Any]:
     m = pm[0]
     if al_truthy(xa_sb_has_p(k, m)):
         return pm
@@ -297,15 +321,16 @@ def xa_air_opt_pmap_put(pm, k, v):
         nlog = [k, nm, pm[1]]
         return [nm, nlog, al_wrap((pm[2] + 1))]
 
-def xa_air_opt_pmap_inter_delta(k1s, k2m, seen, m1, m2, acc):
+# Intersects delta keys modified since the LCA of two persistent scalar maps.
+def xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (k1s is None):
         return acc
     else:
         k = head(k1s)
-        if ((not al_truthy(xa_sb_has_p(k, k2m))) or al_truthy(xa_sb_has_p(k, seen))):
+        if ((not (k in k2m)) or (k in seen)):
             return xa_air_opt_pmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
         else:
-            nseen = xa_sb_put(k, True, seen)
+            nseen = map_put(seen, k, True)
             h1 = xa_sb_get(k, m1)
             h2 = xa_sb_get(k, m2)
             if ((not (h1 is None)) and (not (h2 is None)) and al_equal(tail(h1), tail(h2))):
@@ -313,7 +338,8 @@ def xa_air_opt_pmap_inter_delta(k1s, k2m, seen, m1, m2, acc):
             else:
                 return xa_air_opt_pmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, acc)
 
-def xa_air_opt_pmap_inter_keys(keys, m1, m2, acc):
+# Intersects two scalar maps over an explicit key list when LCA fallback triggers.
+def xa_air_opt_pmap_inter_keys(keys: XaAirOptStrList, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (keys is None):
         return acc
     else:
@@ -325,7 +351,8 @@ def xa_air_opt_pmap_inter_keys(keys, m1, m2, acc):
         else:
             return xa_air_opt_pmap_inter_keys(tail(keys), m1, m2, acc)
 
-def xa_air_opt_pmap_inter(pm1, pm2):
+# Intersects two persistent-LCA scalar maps at a CFG join point.
+def xa_air_opt_pmap_inter(pm1: list[Any], pm2: list[Any]) -> list[Any]:
     if al_eq(pm1, pm2):
         return pm1
     else:
@@ -596,7 +623,7 @@ def xa_air_opt_prune_unreachable(fn):
 # Effect-safe DCE (shared between H and L)
 # Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
 # (conservatively returning all effect bits 511 for unrecognized opcodes).
-def xa_air_opt_inst_eff_mask(inst):
+def xa_air_opt_inst_eff_mask(inst: list[Any]) -> int:
     op = xa_air_inst_op(inst)
     info = xa_air_op_info(op)
     if (info is None):
@@ -607,12 +634,12 @@ def xa_air_opt_inst_eff_mask(inst):
         return (op_eff | tail(aeres))
 
 # Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
-def xa_air_opt_protected_op_p(opstr):
+def xa_air_opt_protected_op_p(opstr: str) -> bool:
     return (al_equal(opstr, "l.tag") or (al_equal(opstr, "h.catch.enter") or (al_equal(opstr, "h.catch.exit") or (al_equal(opstr, "h.arena.enter") or (al_equal(opstr, "h.arena.exit") or al_equal(opstr, "h.fuel"))))))
 
 # Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 # effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
-def xa_air_opt_dce_droppable_p(inst, uses_m):
+def xa_air_opt_dce_droppable_p(inst: list[Any], uses_m: XaAirOptUseMap) -> bool:
     dsts = xa_air_inst_dsts(inst)
     if (dsts is None):
         return None
@@ -628,39 +655,39 @@ def xa_air_opt_dce_droppable_p(inst, uses_m):
             return True
 
 # Verifies that none of an instruction's destination SSA names appear in the live use-count map.
-def xa_air_opt_all_dsts_unused_p(dsts, uses_m):
+def xa_air_opt_all_dsts_unused_p(dsts: list[Any], uses_m: XaAirOptUseMap) -> bool:
     if (dsts is None):
         return True
-    elif al_truthy(xa_sb_has_p(xa_air_v_dst_name(head(dsts)), uses_m)):
+    elif (xa_air_v_dst_name(head(dsts)) in uses_m):
         return None
     else:
         return xa_air_opt_all_dsts_unused_p(tail(dsts), uses_m)
 
 # Increments use counts in the live use-count map for each SSA variable referenced by an op.
-def xa_air_opt_inc_vars_uses(vars, uses_m):
+def xa_air_opt_inc_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (vars is None):
         return uses_m
     else:
         v = head(vars)
-        c0 = xa_sb_get_val(v, uses_m)
+        c0 = uses_m.get(v)
         c = (1 if (c0 is None) else al_wrap((c0 + 1)))
-        return xa_air_opt_inc_vars_uses(tail(vars), xa_sb_put(v, c, uses_m))
+        return xa_air_opt_inc_vars_uses(tail(vars), map_put(uses_m, v, c))
 
 # Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 # so newly dead upstream definitions are exposed within the same backward sweep.
-def xa_air_opt_dec_vars_uses(vars, uses_m):
+def xa_air_opt_dec_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (vars is None):
         return uses_m
     else:
         v = head(vars)
-        c = xa_sb_get_val(v, uses_m)
+        c = uses_m.get(v)
         if (c is None):
             return xa_air_opt_dec_vars_uses(tail(vars), uses_m)
         else:
-            return xa_air_opt_dec_vars_uses(tail(vars), (map_del(uses_m, v) if (c <= 1) else xa_sb_put(v, al_wrap((c - 1)), uses_m)))
+            return xa_air_opt_dec_vars_uses(tail(vars), (map_del(uses_m, v) if (c <= 1) else map_put(uses_m, v, al_wrap((c - 1)))))
 
 # Accumulates SSA variable use counts across all instructions in a basic block.
-def xa_air_opt_count_uses_insts(insts, i, n, uses_m):
+def xa_air_opt_count_uses_insts(insts: list[Any], i: int, n: int, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (i >= n):
         return uses_m
     else:
@@ -668,7 +695,7 @@ def xa_air_opt_count_uses_insts(insts, i, n, uses_m):
         return xa_air_opt_count_uses_insts(insts, al_wrap((i + 1)), n, xa_air_opt_inc_vars_uses(vars, uses_m))
 
 # Computes whole-function SSA variable use counts across all instructions and terminators.
-def xa_air_opt_count_uses_blks(blocks, b, nb, uses_m):
+def xa_air_opt_count_uses_blks(blocks: list[Any], b: int, nb: int, uses_m: XaAirOptUseMap) -> XaAirOptUseMap:
     if (b >= nb):
         return uses_m
     else:
@@ -680,7 +707,7 @@ def xa_air_opt_count_uses_blks(blocks, b, nb, uses_m):
         return xa_air_opt_count_uses_blks(blocks, al_wrap((b + 1)), nb, u2)
 
 # Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
-def xa_air_opt_dce_filter_rev(insts, i, uses_m, acc, changed):
+def xa_air_opt_dce_filter_rev(insts: list[Any], i: int, uses_m: XaAirOptUseMap, acc: list[Any], changed: bool) -> list[Any]:
     if (i < 0):
         return [xa_air_list_to_vec(acc), uses_m, changed]
     else:
@@ -691,7 +718,7 @@ def xa_air_opt_dce_filter_rev(insts, i, uses_m, acc, changed):
             return xa_air_opt_dce_filter_rev(insts, al_wrap((i - 1)), uses_m, cons(ins, acc), changed)
 
 # Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
-def xa_air_opt_dce_rev_rpo_blks(rev_rpo, blocks, uses_m, blks_m, changed):
+def xa_air_opt_dce_rev_rpo_blks(rev_rpo: XaAirOptIntList, blocks: list[Any], uses_m: XaAirOptUseMap, blks_m: dict[Any, Any], changed: bool) -> list[Any]:
     if (rev_rpo is None):
         return [blks_m, uses_m, changed]
     else:
@@ -706,11 +733,11 @@ def xa_air_opt_dce_rev_rpo_blks(rev_rpo, blocks, uses_m, blks_m, changed):
             ninsts = nth(0, fr)
             uses1 = nth(1, fr)
             bchg = nth(2, fr)
-            nblks_m = (blks_m if (bchg is None) else xa_sb_put(b, xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, xa_air_blk_term(blk), xa_air_blk_attrs(blk)), blks_m))
+            nblks_m = (blks_m if (bchg is None) else map_put(blks_m, b, xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, xa_air_blk_term(blk), xa_air_blk_attrs(blk))))
             return xa_air_opt_dce_rev_rpo_blks(tail(rev_rpo), blocks, uses1, nblks_m, (changed if al_truthy(changed) else bchg))
 
 # Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly.
-def xa_air_opt_dce_rev_idx_blks(blocks, b, uses_m, acc, changed):
+def xa_air_opt_dce_rev_idx_blks(blocks: list[Any], b: int, uses_m: XaAirOptUseMap, acc: list[Any], changed: bool) -> tuple[Any, Any]:
     if (b < 0):
         return cons(xa_air_list_to_vec(acc), changed)
     else:
@@ -728,7 +755,7 @@ def xa_air_opt_dce_rev_idx_blks(blocks, b, uses_m, acc, changed):
             return xa_air_opt_dce_rev_idx_blks(blocks, al_wrap((b - 1)), uses1, cons(nblk, acc), (changed if al_truthy(changed) else bchg))
 
 # Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point.
-def xa_air_opt_dce_loop_st(blocks, rem_iters, any_changed):
+def xa_air_opt_dce_loop_st(blocks: list[Any], rem_iters: int, any_changed: bool) -> tuple[Any, Any]:
     if (rem_iters <= 0):
         return cons(blocks, any_changed)
     else:
@@ -741,7 +768,7 @@ def xa_air_opt_dce_loop_st(blocks, rem_iters, any_changed):
             return xa_air_opt_dce_loop_st(head(pr), al_wrap((rem_iters - 1)), True)
 
 # Runs bounded reverse-index DCE and returns only the resulting block vector.
-def xa_air_opt_dce_loop(blocks, rem_iters):
+def xa_air_opt_dce_loop(blocks: list[Any], rem_iters: int) -> list[Any]:
     return head(xa_air_opt_dce_loop_st(blocks, rem_iters, None))
 
 # Fact matching & disjointness helpers for H

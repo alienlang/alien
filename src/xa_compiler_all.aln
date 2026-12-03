@@ -115719,7 +115719,11 @@
          (cx (xa-be-a64-op-fpr-reg op-c loc-map vmap fr))
          (r-d (if (fx>= dx 0) dx 30))
          (ra (if (fx>= ax 0) ax 30))
-         (rb (if (fx>= bx 0) bx (if (fx< ax 0) 31 30)))
+         (rb
+           (cond
+             ((fx>= bx 0) bx)
+             ((fx< ax 0) 31)
+             (t 30)))
          (borrow-p (and (fx< cx 0) (fx< ax 0) (fx< bx 0) (fx< dx 0)))
          (rc (cond
                ((fx>= cx 0) cx)

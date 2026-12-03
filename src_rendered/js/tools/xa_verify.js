@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 552 fns, 0 structs | 25 effectful]
+// [Alien pure view (js) | 586 fns, 0 structs | 21 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,15 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -82,8 +91,39 @@ defmacro(xanLetOk, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) 
  */
 defmacro(xanErrCat, a(b), quasiquote(cons(null, (unquote(a) + unquote(b)))));
 
+/** Type aliases for common native verifier container, result, and predicate shapes. */
+/** @typedef {readonly string[]} XanStrList */
+
+/** @typedef {readonly string[]} XanSymList */
+
+/** @typedef {readonly bigint[]} XanIntList */
+
+/** @typedef {ReadonlyMap<string, string>} XanStrMap */
+
+/** @typedef {ReadonlyMap<string, boolean>} XanStrSet */
+
+/** @typedef {ReadonlyMap<string, boolean>} XanSymSet */
+
+/** @typedef {ReadonlyMap<bigint, boolean>} XanIntSet */
+
+/** @typedef {ReadonlyMap<bigint, boolean>} XanIntUSet */
+
+/** @typedef {ReadonlyMap<bigint, unknown>} XanIntAnyUMap */
+
+/** @typedef {ReadonlyMap<bigint, bigint>} XanIntCntUMap */
+
+/** @typedef {ReadonlyMap<unknown, unknown>} XanAnyUMap */
+
+/** @typedef {[string, string]} XanStrPair */
+
+/** @typedef {[boolean, unknown]} XanResPair */
+
+/** @template A @typedef {[boolean, A]} XanRes */
+
+/** @template A @typedef {((a0: A) => boolean)} XanPred */
+
 /** Write text to stdout without duplicating a trailing newline. */
-/** @caps !io */
+/** @param {string} s @caps !io */
 function xanWriteStdout(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -96,7 +136,7 @@ function xanWriteStdout(s) {
 }
 
 /** Write text to stderr, falling back to stdout if /dev/stderr is absent. */
-/** @caps (!io !fs-ro) */
+/** @param {string} s @caps (!io !fs-ro) */
 function xanWriteStderr(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -113,13 +153,14 @@ function xanWriteStderr(s) {
 }
 
 /** Print a formatted alien-verify CLI error to stderr and return exit code 1. */
-/** @caps (!io !fs-ro) */
+/** @param {string} msg @caps (!io !fs-ro) @returns {bigint} */
 function xanErr(msg) {
   xanWriteStderr(("alien-verify: error: " + msg + "\n"));
   return 1n;
 }
 
 /** Tail-recursively prepend reversed list elements onto a tail without stack growth. */
+/** @template A @param {readonly A[]} rxs @param {readonly A[]} tail_2 @returns {readonly A[]} */
 function xanRevAppend(rxs, tail_2) {
   if ((rxs === null)) {
     return tail_2;
@@ -129,11 +170,41 @@ function xanRevAppend(rxs, tail_2) {
 }
 
 /** Concatenate two lists in O(n) via tail-recursive reverse-append. */
-function xanAppendFast(a, b) {
-  return xanRevAppend(reverse(a), b);
+/** @template A @param {readonly A[]} xs @param {readonly A[]} ys @returns {readonly A[]} */
+function xanAppendFast(xs, ys) {
+  return xanRevAppend(reverse(xs), ys);
+}
+
+/** Tail-recursively verify that every element of a list satisfies a predicate function. */
+/** @template A @param {XanPred<A>} pred @param {readonly A[]} xs @returns {boolean} */
+function xanListAllP(pred, xs) {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(pred(head(xs)))) {
+    return xanListAllP(pred, tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively transform each list element through a pure function into a reversed accumulator. */
+/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @param {readonly B[]} acc @returns {readonly B[]} */
+function xanListMapRev(f, xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xanListMapRev(f, tail(xs), cons(f(head(xs)), acc));
+  }
+}
+
+/** Map a pure function over a list in linear time preserving element order. */
+/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @returns {readonly B[]} */
+function xanListMap(f, xs) {
+  return xanListMapRev(f, xs, null);
 }
 
 /** Tail-recursive proper-list length counter returning -1 on improper/dotted lists. */
+/** @param {unknown} xs @param {bigint} acc @returns {bigint} */
 function xanProperListLenLoop(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -145,16 +216,19 @@ function xanProperListLenLoop(xs, acc) {
 }
 
 /** Return the length of a proper list, or -1 if improper/dotted. */
+/** @param {unknown} xs @returns {bigint} */
 function xanProperListLen(xs) {
   return xanProperListLenLoop(xs, 0n);
 }
 
 /** Return true if a value is a proper nil-terminated list. */
+/** @param {unknown} xs @returns {boolean} */
 function xanProperListP(xs) {
   return al_bool((xanProperListLen(xs) >= 0n));
 }
 
 /** Verify that every element of a proper list is a symbol. */
+/** @param {unknown} xs @returns {boolean} */
 function xanAllSymbolsP(xs) {
   if ((xs === null)) {
     return true;
@@ -213,13 +287,14 @@ function xanCeilDiv(a, d) {
 }
 
 /** Return true if a filesystem path exists and is not a directory according to sys-stat. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro @returns {boolean} */
 function xanRegularFileP(path) {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
 }
 
 /** Format a nanosecond duration as milliseconds with one decimal place. */
+/** @returns {string} */
 function xanFormatMs(dtNs) {
   const safeDt = ((dtNs < 0n) ? 0n : dtNs);
   const tenths = al_div((safeDt + 50000n), 100000n);
@@ -229,6 +304,7 @@ function xanFormatMs(dtNs) {
 }
 
 /** Byte-by-byte equality loop backing prefix and substring matching. */
+/** @param {string} hay @param {bigint} pos @param {string} needle @param {bigint} j @param {bigint} nlen @returns {boolean} */
 function xanMatchAtLoop(hay, pos, needle, j, nlen) {
   if ((j >= nlen)) {
     return true;
@@ -240,6 +316,7 @@ function xanMatchAtLoop(hay, pos, needle, j, nlen) {
 }
 
 /** Return true if string begins with the literal prefix. */
+/** @param {string} s @param {string} pfx @returns {boolean} */
 function xanStrStartsWithP(s, pfx) {
   const slen = al_len(s);
   const plen = al_len(pfx);
@@ -251,6 +328,7 @@ function xanStrStartsWithP(s, pfx) {
 }
 
 /** Scan haystack offsets for a literal needle substring. */
+/** @param {string} hay @param {bigint} pos @param {bigint} maxpos @param {string} needle @param {bigint} nlen @returns {boolean} */
 function xanStrContainsLoop(hay, pos, maxpos, needle, nlen) {
   if ((pos > maxpos)) {
     return null;
@@ -262,6 +340,7 @@ function xanStrContainsLoop(hay, pos, maxpos, needle, nlen) {
 }
 
 /** Return true if haystack contains the literal substring. */
+/** @param {string} hay @param {string} needle @returns {boolean} */
 function xanStrContainsP(hay, needle) {
   const hlen = al_len(hay);
   const nlen = al_len(needle);
@@ -275,6 +354,7 @@ function xanStrContainsP(hay, needle) {
 }
 
 /** Accumulate strings interleaved with a separator into a byte buffer. */
+/** @param {XanStrList} items @param {string} sep @param {boolean} first @param {XanStrList} acc @returns {string} */
 function xanJoinLoop(items, sep, first, acc) {
   if ((items === null)) {
     return bytesConcat(reverse(acc));
@@ -285,6 +365,7 @@ function xanJoinLoop(items, sep, first, acc) {
 }
 
 /** Concatenate a list of strings with a separator. */
+/** @param {XanStrList} items @param {string} sep @returns {string} */
 function xanJoin(items, sep) {
   if ((items === null)) {
     return "";
@@ -294,6 +375,7 @@ function xanJoin(items, sep) {
 }
 
 /** Escape quotes, backslashes, and control characters for --json diagnostic output. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XanStrList} acc @returns {string} */
 function xanJsonEscLoop(s, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -304,11 +386,13 @@ function xanJsonEscLoop(s, i, n, acc) {
 }
 
 /** Format a string as a JSON-escaped double-quoted string literal. */
+/** @param {string} s @returns {string} */
 function xanJsonStr(s) {
   return ("\"" + xanJsonEscLoop(s, 0n, al_len(s), null) + "\"");
 }
 
 /** Convert vector elements from high to low index into a list. */
+/** @template A @param {readonly A[]} v @param {bigint} i @param {readonly A[]} acc @returns {readonly A[]} */
 function xanVecToListLoop(v, i, acc) {
   if ((i < 0n)) {
     return acc;
@@ -318,6 +402,7 @@ function xanVecToListLoop(v, i, acc) {
 }
 
 /** Convert a vector literal into a list for AST scanning. */
+/** @template A @param {readonly A[]} v @returns {readonly A[]} */
 function xanVecToList(v) {
   return xanVecToListLoop(v, al_wrap((al_len(v) - 1n)), null);
 }
@@ -378,7 +463,7 @@ function xanU8vecCap() {
 }
 
 /**
- * Source reader.  The verifier MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp` (the
+ * Source reader.  The verifier MUST read a program exactly as the compiler does, so it uses pure `try-parse-lisp` (the
  * compiler's own reader: `|...|` escaped symbols, string escapes, `#(..)`, quote/quasiquote chains, bare-`.` dotted tails, f64 literals,
  * ASCII case folding of symbols) instead of a private re-implementation.  The earlier private tokenizer did not know `|...|`
  * (so `|a b|`, `|;|` or `|"|` desynchronised it from the compiler, and a program could be verified against a different
@@ -386,6 +471,7 @@ function xanU8vecCap() {
  * float literal anywhere in the source (code or quoted data) is rejected rather than modelled (`|1.5|` is a symbol, not a
  * float literal, and is accepted).
  */
+/** @param {readonly unknown[]} stk @returns {boolean} */
 function xanHasF64P(stk) {
   if ((stk === null)) {
     return null;
@@ -404,15 +490,10 @@ function xanHasF64P(stk) {
   }
 }
 
-/**
- * parse-lisp raises on malformed source (unbalanced parens, unterminated string or |symbol|, ...): that is a reported verify
- * error ("parse error: <compiler message>"), never a crash.
- */
-/** @caps !try */
+/** Parses Alien source with pure `try-parse-lisp` without `!try`, reporting syntax and f64-literal errors as `(nil . msg)`. */
+/** @param {string} src @returns {XanResPair} */
 function xanParseLisp(src) {
-  const r = xaTry((() => {
-  return parseLisp(src);
-}));
+  const r = tryParseLisp(src);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return cons(null, ("parse error: " + String(al_at(r, 1n))));
   } else if (al_truthy(xanHasF64P([al_at(r, 1n)]))) {
@@ -442,13 +523,18 @@ function xanUnbangTypeStr(sym_2) {
   }
 }
 
+/** Recognize reserved built-in type and keyword names forbidden as type parameter or alias names. */
+function xanBuiltinTypeNameP(s) {
+  return (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "t") || (al_equal(s, "nil") || (al_equal(s, "_") || (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "boolean") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "vector") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "pair") || (al_equal(s, "list") || (al_equal(s, "fn") || (al_equal(s, "function") || (al_equal(s, "values") || (al_equal(s, "struct") || (al_equal(s, "defstruct") || (al_equal(s, "data") || (al_equal(s, "type") || (al_equal(s, "module") || (al_equal(s, "import") || (al_equal(s, "export") || al_equal(s, "__xan_nom"))))))))))))))))))))))))))))))))))))))));
+}
+
 /** Check whether a symbol names a built-in Alien primitive or container type. */
 function xanKnownPrimTypeP(sym_2) {
   if ((!symbolp(sym_2))) {
     return null;
   } else {
     const s = xanUnbangTypeStr(sym_2);
-    return (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "list") || al_equal(s, "pair"))))))))))))))))))))))));
+    return (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "boolean") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "vector") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "list") || (al_equal(s, "pair") || (al_equal(s, "fn") || al_equal(s, "function"))))))))))))))))))))))))))));
   }
 }
 
@@ -662,6 +748,10 @@ function xanSpecialHeadP(op) {
       return true;
     }
     case sym("data"):
+    {
+      return true;
+    }
+    case sym("type"):
     {
       return true;
     }
@@ -991,6 +1081,10 @@ function xanPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("pvecp"):
+    {
+      return true;
+    }
     case sym("mapp"):
     {
       return true;
@@ -1028,6 +1122,42 @@ function xanPureBuiltinP(op) {
       return true;
     }
     case sym("vec-len"):
+    {
+      return true;
+    }
+    case sym("vec-get-or"):
+    {
+      return true;
+    }
+    case sym("pvec-empty"):
+    {
+      return true;
+    }
+    case sym("pvec-len"):
+    {
+      return true;
+    }
+    case sym("pvec-ref"):
+    {
+      return true;
+    }
+    case sym("pvec-set"):
+    {
+      return true;
+    }
+    case sym("pvec-push"):
+    {
+      return true;
+    }
+    case sym("pvec-get-or"):
+    {
+      return true;
+    }
+    case sym("list-head-or"):
+    {
+      return true;
+    }
+    case sym("try-parse-lisp"):
     {
       return true;
     }
@@ -1155,6 +1285,10 @@ function xanPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("map-get-or"):
+    {
+      return true;
+    }
     case sym("map-put"):
     {
       return true;
@@ -1172,6 +1306,10 @@ function xanPureBuiltinP(op) {
       return true;
     }
     case sym("get"):
+    {
+      return true;
+    }
+    case sym("get-or"):
     {
       return true;
     }
@@ -1344,7 +1482,7 @@ function xanModHasFormsP(forms) {
   }
 }
 
-/** Parse a plain or parameterized struct/data type header into (name . type-params). */
+/** Parse a plain or parameterized struct/data/type header into (name . type-params). */
 function xanParseTypeHeader(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
     return cons(hdr, null);
@@ -1353,6 +1491,38 @@ function xanParseTypeHeader(hdr) {
   } else {
     return null;
   }
+}
+
+/** Parse a plain or polymorphic def/defun/def- header into (name . type-params). */
+function xanParseDefHeader(hdr) {
+  return xanParseTypeHeader(hdr);
+}
+
+/** Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates. */
+function xanValidateTparamsLoop(tps, seen, ctx) {
+  if ((tps === null)) {
+    return cons(true, null);
+  } else {
+    const tp = head(tps);
+    if (((!symbolp(tp)) || (tp === null) || al_eq(tp, true))) {
+      return cons(null, ("Invalid type parameter in " + ctx + ": " + String(tp)));
+    } else {
+      const raw = String(tp);
+      const low = stringDowncase(raw);
+      if (((al_len(raw) === 0n) || (al_at(raw, 0n) === 33n) || al_truthy(xanHasSlashP(raw)) || al_truthy(xanBuiltinTypeNameP(low)))) {
+        return cons(null, ("Invalid type parameter '" + raw + "' in " + ctx));
+      } else if (seen.has(low)) {
+        return cons(null, ("Duplicate type parameter '" + low + "' in " + ctx));
+      } else {
+        return xanValidateTparamsLoop(tail(tps), mapPut(seen, low, true), ctx);
+      }
+    }
+  }
+}
+
+/** Validate a list of type parameter symbols for struct, data, type alias, or polymorphic function declarations. */
+function xanValidateTparams(tps, ctx) {
+  return xanValidateTparamsLoop(tps, new Map(), ctx);
 }
 
 /** Register module-local struct field accessors and updaters while forbidding builtin shadowing. */
@@ -1464,12 +1634,25 @@ function xanModScanBody(body, mname, exps, expseen, defmap, typmap, adtset, imps
       } else if (al_eq(hd, sym("export"))) {
         return xanLetOk((er(xanModCollectExps(tail(f), mname, exps, expseen)))(), xanModScanBody(tail(body), mname, head(er), tail(er), defmap, typmap, adtset, imps));
       } else if ((al_eq(hd, sym("def")) || al_eq(hd, sym("defun")) || al_eq(hd, sym("def-")))) {
-        if (((xanProperListLen(f) < 4n) || (!symbolp(head(tail(f)))) || al_truthy(xanHasSlashP(String(head(tail(f))))) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
+        const hdr = (pairp(tail(f)) ? xanParseDefHeader(head(tail(f))) : null);
+        if (((xanProperListLen(f) < 4n) || (hdr === null) || al_truthy(xanHasSlashP(String(head(hdr)))) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
           return xanErrCat("Module error: invalid def in module ", mname);
-        } else if (al_truthy(xanReservedOpP(head(tail(f))))) {
-          return cons(null, ("Module error: cannot redefine builtin/special op '" + String(head(tail(f))) + "' in module " + mname));
+        } else if (al_truthy(xanReservedOpP(head(hdr)))) {
+          return cons(null, ("Module error: cannot redefine builtin/special op '" + String(head(hdr)) + "' in module " + mname));
         } else {
-          return xanModScanBody(tail(body), mname, exps, expseen, mapPut(defmap, stringDowncase(String(head(tail(f)))), true), typmap, adtset, imps);
+          return xanLetOk((_tchk(xanValidateTparams(tail(hdr), ("def " + String(head(hdr)) + " in module " + mname))))(), xanModScanBody(tail(body), mname, exps, expseen, mapPut(defmap, stringDowncase(String(head(hdr))), true), typmap, adtset, imps));
+        }
+      } else if (al_eq(hd, sym("type"))) {
+        const hdr = ((xanProperListLen(f) === 3n) ? xanParseTypeHeader(head(tail(f))) : null);
+        if (((hdr === null) || al_truthy(xanHasSlashP(String(head(hdr)))) || al_truthy(xanSymBangP(head(hdr))))) {
+          return xanErrCat("Module error: invalid type alias in module ", mname);
+        } else {
+          const tn = stringDowncase(String(head(hdr)));
+          if ((al_truthy(xanReservedOpP(head(hdr))) || al_truthy(xanBuiltinTypeNameP(tn)))) {
+            return cons(null, ("Module error: type alias '" + tn + "' shadows reserved/builtin name in module " + mname));
+          } else {
+            return xanLetOk((_tchk(xanValidateTparams(tail(hdr), ("type " + tn + " in module " + mname))))(), xanModScanBody(tail(body), mname, exps, expseen, defmap, mapPut(typmap, tn, true), adtset, imps));
+          }
         }
       } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
         const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
@@ -1535,7 +1718,8 @@ function xanModParseImportOpts(opts, alias, onlys, hasOnly) {
   }
 }
 
-/** Convert a list of symbols into a lowercased string membership map. */
+/** Convert a list of symbols or strings into a lowercased string membership map. */
+/** @template A @param {readonly A[]} syms @param {XanStrSet} m @returns {XanStrSet} */
 function xanModListToStrSet(syms, m) {
   if ((syms === null)) {
     return m;
@@ -1545,6 +1729,7 @@ function xanModListToStrSet(syms, m) {
 }
 
 /** Verify that every symbol requested in an import's :only list is exported by the target module. */
+/** @param {XanSymList} onlys @param {XanStrSet} expSet @param {string} target @returns {XanResPair} */
 function xanModCheckOnlyExported(onlys, expSet, target) {
   if ((onlys === null)) {
     return cons(true, null);
@@ -1574,7 +1759,7 @@ function xanModAddUnqualExps(exps, target, onlySet, hasOnly, mods, umap, amb, uo
     } else {
       const q = xanModQualSym(target, nm);
       if ((umap.has(nm) && (!(al_eq(umap.get(nm), q))))) {
-        const oldO = (uorig.has(nm) ? uorig.get(nm) : null);
+        const oldO = al_map_get_or(uorig, nm, null);
         const anyNull = (al_eq(oldO, sym("amb-null")) ? true : al_or(xanModIsNullaryOrigP(oldO, mods), () => xanModIsNullaryOrigP(cons(target, nm), mods)));
         const uorig1 = (al_truthy(anyNull) ? mapPut(uorig, nm, sym("amb-null")) : mapDel(uorig, nm));
         return xanModAddUnqualExps(tail(exps), target, onlySet, hasOnly, mods, umap, mapPut(amb, nm, true), uorig1);
@@ -1674,6 +1859,8 @@ function xanModRewriteSym(sym_2, curMod, localDefs, localTyps, impenv, mods, bnd
       }
     } else if (((!(curMod === null)) && (localDefs.has(s) || localTyps.has(s)))) {
       return cons(true, xanModQualSym(curMod, s));
+    } else if (((curMod === null) && (localDefs.has(s) || localTyps.has(s)))) {
+      return cons(true, sym_2);
     } else if ((al_at(impenv, 1n)).has(s)) {
       return cons(null, ("Module error: ambiguous unqualified import '" + s + "'"));
     } else if ((al_at(impenv, 0n)).has(s)) {
@@ -1687,7 +1874,10 @@ function xanModRewriteSym(sym_2, curMod, localDefs, localTyps, impenv, mods, bnd
 /** Qualify user-defined type references inside a type expression during module flattening. */
 function xanModRwType(ty, curMod, localTyps, impenv, mods, tparams) {
   if (symbolp(ty)) {
-    if ((tparams.has(ty) || al_truthy(xanKnownPrimTypeP(ty)))) {
+    if ((tparams.has(ty) || al_truthy(xanKnownPrimTypeP(ty)) || al_truthy((() => {
+  const s = stringDowncase(String(ty));
+  return (al_equal(s, "fn") || (al_equal(s, "function") || (al_equal(s, "values") || al_equal(s, "struct"))));
+})()))) {
       return cons(true, ty);
     } else {
       return xanModRewriteSym(ty, curMod, new Map(), localTyps, impenv, mods, tparams);
@@ -1748,7 +1938,7 @@ function xanModRwPat(pat, curMod, ldefs, ltyps, impenv, mods, bnd) {
   const minfo = mods.get(curMod);
   return al_eq((al_at(minfo, 3n)).get(s), sym("nullary"));
 })() : null) : null);
-      const impOrig = ((al_at(impenv, 4n)).has(s) ? (al_at(impenv, 4n)).get(s) : null);
+      const impOrig = al_map_get_or(al_at(impenv, 4n), s, null);
       if (((!al_truthy(isLocNull)) && (!((!(curMod === null)) && ldefs.has(s))) && al_eq(impOrig, sym("amb-null")))) {
         return cons(null, ("Module error: ambiguous imported nullary ADT constructor '" + s + "' in match pattern"));
       } else if ((al_truthy(isLocNull) || al_truthy(xanModIsNullaryOrigP(impOrig, mods)) || al_truthy(xanHasSlashP(s)))) {
@@ -1855,7 +2045,7 @@ function xanModRwCaseClauses(cls, curMod, ldefs, ltyps, impenv, mods, bnd, acc) 
 /** Rewrite an expression in module or top-level scope, resolving qualified/imported names and rejecting builtin shadowing. */
 function xanModRwExpr(expr, curMod, ldefs, ltyps, impenv, mods, bnd) {
   if (symbolp(expr)) {
-    return xanModRewriteSym(expr, curMod, ldefs, ltyps, impenv, mods, bnd);
+    return xanModRewriteSym(expr, curMod, ldefs, ((curMod === null) ? new Map() : ltyps), impenv, mods, bnd);
   } else if ((!pairp(expr))) {
     return cons(true, expr);
   } else if ((!al_truthy(xanProperListP(expr)))) {
@@ -1896,7 +2086,7 @@ function xanModRwExpr(expr, curMod, ldefs, ltyps, impenv, mods, bnd) {
       if (al_truthy(shadowRes)) {
         return cons(null, ("Module error: cannot shadow builtin/special op '" + hs + "'"));
       } else {
-        return xanLetOk((h1((al_truthy(xanReservedOpP(hd)) ? cons(true, hd) : xanModRewriteSym(hd, curMod, ldefs, ltyps, impenv, mods, bnd))))(a1(xanModRwExprList(tail(expr), curMod, ldefs, ltyps, impenv, mods, bnd, null))), cons(true, cons(h1, a1)));
+        return xanLetOk((h1((al_truthy(xanReservedOpP(hd)) ? cons(true, hd) : xanModRewriteSym(hd, curMod, ldefs, ((curMod === null) ? new Map() : ltyps), impenv, mods, bnd))))(a1(xanModRwExprList(tail(expr), curMod, ldefs, ltyps, impenv, mods, bnd, null))), cons(true, cons(h1, a1)));
       }
     }
   }
@@ -1912,7 +2102,7 @@ function xanModBindSyms(syms, bnd) {
 }
 
 /** Rewrite function parameter types and inline refinement predicates in module scope. */
-function xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, bnd, acc) {
+function xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tparams, bnd, acc) {
   if ((ps === null)) {
     return cons(true, cons(reverse(acc), bnd));
   } else if ((!pairp(ps))) {
@@ -1920,13 +2110,13 @@ function xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, bnd, acc) {
   } else {
     const p = head(ps);
     if (symbolp(p)) {
-      return xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, mapPut(bnd, p, true), cons(p, acc));
+      return xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, tparams, mapPut(bnd, p, true), cons(p, acc));
     } else if ((pairp(p) && (xanProperListLen(p) === 2n) && symbolp(head(p)))) {
-      return xanLetOk((tr(xanModRwType(head(tail(p)), curMod, ltyps, impenv, mods, new Map())))(), xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, mapPut(bnd, head(p), true), cons([head(p), tr], acc)));
+      return xanLetOk((tr(xanModRwType(head(tail(p)), curMod, ltyps, impenv, mods, tparams)))(), xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, tparams, mapPut(bnd, head(p), true), cons([head(p), tr], acc)));
     } else if ((pairp(p) && (xanProperListLen(p) === 3n) && symbolp(head(p)))) {
-      return xanLetOk((tr(xanModRwType(head(tail(p)), curMod, ltyps, impenv, mods, new Map())))(), (() => {
+      return xanLetOk((tr(xanModRwType(head(tail(p)), curMod, ltyps, impenv, mods, tparams)))(), (() => {
   const nbnd = mapPut(bnd, head(p), true);
-  return xanLetOk((pr(xanModRwExpr(nth(2n, p), curMod, ldefs, ltyps, impenv, mods, nbnd)))(), xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, nbnd, cons([head(p), tr, pr], acc)));
+  return xanLetOk((pr(xanModRwExpr(nth(2n, p), curMod, ldefs, ltyps, impenv, mods, nbnd)))(), xanModRwParams(tail(ps), curMod, ldefs, ltyps, impenv, mods, tparams, nbnd, cons([head(p), tr, pr], acc)));
 })());
     } else {
       return cons(null, "Module error: malformed parameter");
@@ -1972,7 +2162,7 @@ function xanModIsTypeHeadP(sym_2, curMod, ltyps, impenv, mods) {
     return null;
   } else {
     const s = stringDowncase(String(sym_2));
-    return al_or(xanKnownPrimTypeP(sym_2), () => (al_equal(s, "fn") ? true : (al_equal(s, "values") ? true : (al_equal(s, "struct") ? true : (((!(curMod === null)) && ltyps.has(s)) ? true : al_or(((al_at(impenv, 4n)).has(s) ? (() => {
+    return al_or(xanKnownPrimTypeP(sym_2), () => (al_equal(s, "fn") ? true : (al_equal(s, "function") ? true : (al_equal(s, "values") ? true : (al_equal(s, "struct") ? true : (ltyps.has(s) ? true : al_or(((al_at(impenv, 4n)).has(s) ? (() => {
   const orig = (al_at(impenv, 4n)).get(s);
   return (pairp(orig) && al_bool((al_at(mods.get(head(orig)), 2n)).has(tail(orig))));
 })() : null), () => (() => {
@@ -1987,7 +2177,7 @@ function xanModIsTypeHeadP(sym_2, curMod, ltyps, impenv, mods) {
   } else {
     return null;
   }
-})()))))));
+})())))))));
   }
 }
 
@@ -2003,12 +2193,48 @@ function xanModIsTypeQualP(qstr, mods) {
   }
 }
 
-/** Rewrite a return type or inline refined return spec (with 'result bound) during module flattening. */
-function xanModRwRetSpec(spec, curMod, ldefs, ltyps, impenv, mods, bnd) {
-  if ((pairp(spec) && (xanProperListLen(spec) === 2n) && pairp(head(tail(spec))) && (!(al_truthy(xanModIsTypeHeadP(head(head(tail(spec))), curMod, ltyps, impenv, mods)))))) {
-    return xanLetOk((tr(xanModRwType(head(spec), curMod, ltyps, impenv, mods, new Map())))(er(xanModRwExpr(head(tail(spec)), curMod, ldefs, ltyps, impenv, mods, mapPut(bnd, sym("result"), true)))), cons(true, [tr, er]));
+/**
+ * Explicit-stack walk checking whether an expression contains an unquoted value reference to 'result',
+ * skipping declared type heads like (Result i64 str) so ADT/type names named Result are not confused with 'result'.
+ */
+function xanRetMentionsResultLoop(stk, curMod, ltyps, impenv, mods) {
+  if ((stk === null)) {
+    return null;
   } else {
-    return xanModRwType(spec, curMod, ltyps, impenv, mods, new Map());
+    const e = head(stk);
+    const rem = tail(stk);
+    if (symbolp(e)) {
+      if (al_equal(stringDowncase(String(e)), "result")) {
+        return true;
+      } else {
+        return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods);
+      }
+    } else if (pairp(e)) {
+      const hd = head(e);
+      if ((symbolp(hd) && (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float"))))) {
+        return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods);
+      } else if ((symbolp(hd) && al_truthy(xanModIsTypeHeadP(hd, curMod, ltyps, impenv, mods)))) {
+        return xanRetMentionsResultLoop(cons(tail(e), rem), curMod, ltyps, impenv, mods);
+      } else {
+        return xanRetMentionsResultLoop(cons(hd, cons(tail(e), rem)), curMod, ltyps, impenv, mods);
+      }
+    } else {
+      return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods);
+    }
+  }
+}
+
+/** Detect whether a return-annotation subform mentions 'result' as a value, distinguishing refinements from type args. */
+function xanRetMentionsResultP(expr, curMod, ltyps, impenv, mods) {
+  return xanRetMentionsResultLoop([expr], curMod, ltyps, impenv, mods);
+}
+
+/** Rewrite a return type or inline refined return spec (with 'result bound) during module flattening. */
+function xanModRwRetSpec(spec, curMod, ldefs, ltyps, impenv, mods, tparams, bnd) {
+  if ((pairp(spec) && (xanProperListLen(spec) === 2n) && pairp(head(tail(spec))) && (al_truthy(xanRetMentionsResultP(head(tail(spec)), curMod, ltyps, impenv, mods)) || (!(al_truthy(xanModIsTypeHeadP(head(head(tail(spec))), curMod, ltyps, impenv, mods))))))) {
+    return xanLetOk((tr(xanModRwType(head(spec), curMod, ltyps, impenv, mods, tparams)))(er(xanModRwExpr(head(tail(spec)), curMod, ldefs, ltyps, impenv, mods, mapPut(bnd, sym("result"), true)))), cons(true, [tr, er]));
+  } else {
+    return xanModRwType(spec, curMod, ltyps, impenv, mods, tparams);
   }
 }
 
@@ -2036,18 +2262,22 @@ function xanModRwForm(f, curMod, ldefs, ltyps, impenv, mods) {
     if ((al_eq(hd, sym("import")) || al_eq(hd, sym("export")))) {
       return cons(true, null);
     } else if ((al_eq(hd, sym("def")) || al_eq(hd, sym("defun")) || al_eq(hd, sym("def-")))) {
-      if (((xanProperListLen(f) < 4n) || (!symbolp(head(tail(f)))) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
+      const hdr = (pairp(tail(f)) ? xanParseDefHeader(head(tail(f))) : null);
+      if (((xanProperListLen(f) < 4n) || (hdr === null) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
         return cons(null, "Module error: malformed def/defun form");
       } else {
-        const nm = head(tail(f));
+        const nm = head(hdr);
+        const tps = tail(hdr);
         const nnm = ((curMod === null) ? nm : xanModQualSym(curMod, stringDowncase(String(nm))));
+        const nhdr = ((tps === null) ? nnm : cons(nnm, tps));
+        const tpSet = xanModBindSyms(tps, new Map());
         const ps = nth(2n, f);
-        return xanLetOk((pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, new Map(), null)))(), (() => {
+        return xanLetOk((_tchk(xanValidateTparams(tps, ("def " + String(nm)))))(pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, new Map(), null))), (() => {
   const ps1 = head(pr);
   const bnd = tail(pr);
   const rest0 = tail(tail(tail(f)));
   const hasRet = (pairp(rest0) ? (al_truthy(xanArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
-  return xanLetOk((rr((al_truthy(hasRet) ? xanModRwRetSpec(head(tail(rest0)), curMod, ldefs, ltyps, impenv, mods, bnd) : cons(true, null))))(), (() => {
+  return xanLetOk((rr((al_truthy(hasRet) ? xanModRwRetSpec(head(tail(rest0)), curMod, ldefs, ltyps, impenv, mods, tpSet, bnd) : cons(true, null))))(), (() => {
   const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
   const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
   const capTok = (al_truthy(hasCap) ? head(rest1) : null);
@@ -2055,10 +2285,22 @@ function xanModRwForm(f, curMod, ldefs, ltyps, impenv, mods) {
   return xanLetOk((br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, bnd, null)))(), (() => {
   const tail1 = (al_truthy(hasCap) ? cons(capTok, br) : br);
   const tail2 = (al_truthy(hasRet) ? cons(sym("->"), cons(rr, tail1)) : tail1);
-  return cons(true, [cons(hd, cons(nnm, cons(ps1, tail2)))]);
+  return cons(true, [cons(hd, cons(nhdr, cons(ps1, tail2)))]);
 })());
 })());
 })());
+      }
+    } else if (al_eq(hd, sym("type"))) {
+      const hdr = ((xanProperListLen(f) === 3n) ? xanParseTypeHeader(head(tail(f))) : null);
+      if ((hdr === null)) {
+        return cons(null, "Module error: malformed type alias");
+      } else {
+        const tn = head(hdr);
+        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(String(tn))));
+        const tps = tail(hdr);
+        const nhdr = ((tps === null) ? ntn : cons(ntn, tps));
+        const tpSet = xanModBindSyms(tps, new Map());
+        return xanLetOk((_tchk(xanValidateTparams(tps, ("type " + String(tn)))))(tr(xanModRwType(nth(2n, f), curMod, ltyps, impenv, mods, tpSet))), cons(true, [[sym("type"), nhdr, tr]]));
       }
     } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
       const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
@@ -2166,6 +2408,44 @@ function xanModFlattenMods(morder, mods, acc) {
   }
 }
 
+/** Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads. */
+function xanModCollectTopTyps(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_truthy(xanProperListP(f)) && pairp(tail(f)) && symbolp(head(f)) && (al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct")) || al_eq(head(f), sym("data")) || al_eq(head(f), sym("type"))))) {
+      const hdr = xanParseTypeHeader(head(tail(f)));
+      if ((hdr === null)) {
+        return xanModCollectTopTyps(tail(forms), acc);
+      } else {
+        return xanModCollectTopTyps(tail(forms), mapPut(acc, stringDowncase(String(head(hdr))), true));
+      }
+    } else {
+      return xanModCollectTopTyps(tail(forms), acc);
+    }
+  }
+}
+
+/** Collect top-level def/defun/def- names so top-level value definitions are not hijacked by unqualified imports. */
+function xanModCollectTopDefs(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_truthy(xanProperListP(f)) && pairp(tail(f)) && symbolp(head(f)) && (al_eq(head(f), sym("def")) || al_eq(head(f), sym("defun")) || al_eq(head(f), sym("def-"))))) {
+      const hdr = xanParseDefHeader(head(tail(f)));
+      if ((hdr === null)) {
+        return xanModCollectTopDefs(tail(forms), acc);
+      } else {
+        return xanModCollectTopDefs(tail(forms), mapPut(acc, stringDowncase(String(head(hdr))), true));
+      }
+    } else {
+      return xanModCollectTopDefs(tail(forms), acc);
+    }
+  }
+}
+
 /** Validate exports, imports, and acyclic module dependencies and flatten all modules into top-level forms. */
 function xanFlattenModules(forms) {
   if ((!al_truthy(xanModHasFormsP(forms)))) {
@@ -2176,7 +2456,9 @@ function xanFlattenModules(forms) {
   const morder = al_at(cv, 1n);
   const topImps = al_at(cv, 2n);
   const topForms = al_at(cv, 3n);
-  return xanLetOk((cycr(xanModCheckCycles(morder, mods, new Map())))(), xanLetOk((mr(xanModFlattenMods(morder, mods, null)))(tier(xanModBuildImpenv(topImps, null, mods, new Map(), new Map(), new Map(), new Map(), new Map())), tfr(xanModRwFormList(topForms, null, new Map(), new Map(), tier, mods, null))), cons(true, xanAppendFast(mr, tfr))));
+  const topDefs = xanModCollectTopDefs(topForms, new Map());
+  const topTyps = xanModCollectTopTyps(topForms, new Map());
+  return xanLetOk((cycr(xanModCheckCycles(morder, mods, new Map())))(), xanLetOk((mr(xanModFlattenMods(morder, mods, null)))(tier(xanModBuildImpenv(topImps, null, mods, new Map(), new Map(), new Map(), new Map(), new Map())), tfr(xanModRwFormList(topForms, null, topDefs, topTyps, tier, mods, null))), cons(true, xanAppendFast(mr, tfr))));
 })());
   }
 }
@@ -2186,7 +2468,7 @@ function xanFlattenModules(forms) {
  * Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
  */
 function xanThreadBadHeadP(hn) {
-  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "__xan_float") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "nil") || al_equal(hn, "t")))))))))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "__xan_float") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "type") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "nil") || al_equal(hn, "t"))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro. */
@@ -2590,7 +2872,7 @@ function xanThreadExpandTopLoop(forms, n, used, acc) {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xanProperListP(f)) && symbolp(head(f)))) {
       const hd = head(f);
-      if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")) || al_eq(hd, sym("data")) || al_eq(hd, sym("export")))) {
+      if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")) || al_eq(hd, sym("data")) || al_eq(hd, sym("type")) || al_eq(hd, sym("export")))) {
         return xanThreadExpandTopLoop(tail(forms), n, used, cons(f, acc));
       } else if (((al_eq(hd, sym("def")) || al_eq(hd, sym("defun")) || al_eq(hd, sym("def-"))) && pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xanProperListP(nth(2n, f))))) {
         const [ok, ps2, n1, u1, bnd] = xanThreadExpandParams(nth(2n, f), n, used, new Map(), null);
@@ -2654,96 +2936,141 @@ function xanValidBangTypeP(sym_2) {
 }
 
 /** Validate that every type argument in a parameterized type list is a well-formed type expression. */
-function xanTypeExprListP(xs, tmap, tparams) {
+function xanTypeExprListP(xs, tmap, tparams, intarg, allowNom) {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
-    return (al_truthy(xanTypeExprP(head(xs), tmap, tparams)) ? xanTypeExprListP(tail(xs), tmap, tparams) : null);
+    return (al_truthy(xanTypeExprPIn(head(xs), tmap, tparams, intarg, allowNom)) ? xanTypeExprListP(tail(xs), tmap, tparams, intarg, allowNom) : null);
   } else {
     return null;
   }
 }
 
-/** Check whether a syntactic type expression is well-formed against primitive types, type arities, and type params. */
-function xanTypeExprP(expr, tmap, tparams) {
+/** Check syntactic well-formedness and arity of a type expression, enforcing top-level-only '!' placement. */
+function xanTypeExprPIn(expr, tmap, tparams, intarg, allowNom) {
   if (symbolp(expr)) {
     if (((expr === null) || al_eq(expr, true))) {
       return null;
-    } else if ((!al_truthy(xanValidBangTypeP(expr)))) {
-      return null;
+    } else if (al_truthy(xanSymBangP(expr))) {
+      return ((intarg === null) ? xanValidBangTypeP(expr) : null);
     } else {
       return (((!(tparams === null)) && tparams.has(expr)) ? true : al_or(xanKnownPrimTypeP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n))))));
     }
   } else if ((pairp(expr) && al_truthy(xanProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_eq(head(expr), true))))) {
-    if ((!al_truthy(xanValidBangTypeP(head(expr))))) {
-      return null;
-    } else {
-      const hd = head(expr);
-      const args = tail(expr);
-      const s = xanUnbangTypeStr(hd);
-      const n = xanProperListLen(args);
-      if ((al_equal(s, "list") || al_equal(s, "vec"))) {
-        return ((n === 1n) ? xanTypeExprP(head(args), tmap, tparams) : null);
-      } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
-        return ((n === 2n) ? xanTypeExprListP(args, tmap, tparams) : null);
-      } else if (al_equal(s, "values")) {
-        return xanTypeExprListP(args, tmap, tparams);
-      } else if (al_equal(s, "struct")) {
-        return ((n === 1n) ? xanTypeExprP(head(args), tmap, tparams) : null);
-      } else if (al_equal(s, "fn")) {
-        return ((n === 2n) ? (al_truthy(xanProperListP(head(args))) ? (al_truthy(xanTypeExprListP(head(args), tmap, tparams)) ? xanTypeExprP(head(tail(args)), tmap, tparams) : null) : null) : null);
-      } else if (((!(tmap === null)) && tmap.has(hd))) {
-        return ((n === tmap.get(hd)) ? xanTypeExprListP(args, tmap, tparams) : null);
+    const hd = head(expr);
+    const args = tail(expr);
+    const s = stringDowncase(String(hd));
+    const n = xanProperListLen(args);
+    if ((al_truthy(allowNom) && al_eq(hd, sym("__xan_nom")))) {
+      return (al_bool((n === 1n)) && (symbolp(head(args)) && (al_bool((!(head(args) === null))) && (al_bool((!(al_eq(head(args), true)))) && (al_bool((!(tmap === null))) && (al_bool(tmap.has(head(args))) && al_bool((tmap.get(head(args)) === 0n))))))));
+    } else if (al_truthy(xanSymBangP(hd))) {
+      if ((!(intarg === null))) {
+        return null;
+      } else if (al_equal(s, "!vec")) {
+        return ((n === 1n) ? xanTypeExprPIn(head(args), tmap, tparams, true, allowNom) : null);
+      } else if (al_equal(s, "!map")) {
+        return ((n === 2n) ? xanTypeExprListP(args, tmap, tparams, true, allowNom) : null);
       } else {
         return null;
       }
+    } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
+      return ((n === 1n) ? xanTypeExprPIn(head(args), tmap, tparams, true, allowNom) : null);
+    } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
+      return ((n === 2n) ? xanTypeExprListP(args, tmap, tparams, true, allowNom) : null);
+    } else if (al_equal(s, "values")) {
+      return ((n >= 1n) ? xanTypeExprListP(args, tmap, tparams, true, allowNom) : null);
+    } else if (al_equal(s, "struct")) {
+      return (al_bool((n === 1n)) && (symbolp(head(args)) && (al_bool((!(head(args) === null))) && (al_bool((!(al_eq(head(args), true)))) && (al_bool((!al_truthy(xanSymBangP(head(args))))) && (al_bool((!(tmap === null))) && (al_bool(tmap.has(head(args))) && al_bool((tmap.get(head(args)) === 0n)))))))));
+    } else if (al_equal(s, "fn")) {
+      return ((n === 2n) ? (al_truthy(xanProperListP(head(args))) ? (al_truthy(xanTypeExprListP(head(args), tmap, tparams, true, allowNom)) ? xanTypeExprPIn(head(tail(args)), tmap, tparams, true, allowNom) : null) : null) : null);
+    } else if (((!(tmap === null)) && tmap.has(hd) && (tmap.get(hd) > 0n))) {
+      return ((n === tmap.get(hd)) ? xanTypeExprListP(args, tmap, tparams, true, allowNom) : null);
+    } else {
+      return null;
     }
   } else {
     return null;
   }
 }
 
+/** Check whether a raw top-level syntactic type expression is well-formed (forbidding internal __xan_nom wrappers). */
+function xanTypeExprP(expr, tmap, tparams) {
+  return xanTypeExprPIn(expr, tmap, tparams, null, null);
+}
+
+/** Check whether an alias-expanded type expression is well-formed, permitting internal __xan_nom nominal wrappers. */
+function xanTypeExprExpandedP(expr, tmap, tparams) {
+  return xanTypeExprPIn(expr, tmap, tparams, null, true);
+}
+
 /**
  * Canonicalize type expression into internal kind representation:
- * 'int | 'float | 'bool | 'str | 'sym | 'i64vec | 'i32vec | 'u8vec | 'f32vec | 'f64vec
- * | 'vec | 'map | 'list | (cons 'list elem-k) | (cons 'struct (cons sname args))
- * | (cons 'data (cons dname args)) | 'any
- * Canonicalize a list of type argument expressions into internal semantic kinds.
+ * 'int | 'float | 'bool | 'str | 'sym | 'slice | 'pid | 'i64vec | 'i32vec | 'u8vec | 'f32vec | 'f64vec
+ * | 'vec | (cons 'vec ek) | 'pvec | (cons 'pvec ek) | 'map | (cons 'map (cons kk vk))
+ * | 'pair | (cons 'pair (cons ak bk)) | 'fn | (cons 'fn (cons aks rk))
+ * | 'list | (cons 'list elem-k) | (cons 'struct (cons sname args))
+ * | (cons 'data (cons dname args)) | (cons 'tparam sym) | 'any
+ * Canonicalize a list of type argument expressions into internal semantic kinds with intarg context.
  */
-function xanTypeKindList(xs, smap, dmap, tpBind, acc) {
+function xanTypeKindListIn(xs, smap, dmap, tpBind, intarg, acc) {
   if ((xs === null)) {
     return cons(true, reverse(acc));
   } else {
-    const k = xanTypeKind(head(xs), smap, dmap, tpBind);
+    const k = xanTypeKindIn(head(xs), smap, dmap, tpBind, intarg);
     if ((k === null)) {
       return cons(null, null);
     } else {
-      return xanTypeKindList(tail(xs), smap, dmap, tpBind, cons(k, acc));
+      return xanTypeKindListIn(tail(xs), smap, dmap, tpBind, intarg, cons(k, acc));
     }
   }
 }
 
-/** Canonicalize a validated syntactic type expression into the verifier's internal kind representation. */
-function xanTypeKind(expr, smap, dmap, tpBind) {
+/** Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'. */
+function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
   if ((expr === null)) {
     return null;
   } else if (symbolp(expr)) {
     if (((!(tpBind === null)) && tpBind.has(expr))) {
       return tpBind.get(expr);
-    } else if ((!al_truthy(xanValidBangTypeP(expr)))) {
-      return null;
+    } else if (al_truthy(xanSymBangP(expr))) {
+      if ((al_truthy(intarg) || (!al_truthy(xanValidBangTypeP(expr))))) {
+        return null;
+      } else {
+        const s = xanUnbangTypeStr(expr);
+        if (al_equal(s, "i64-vec")) {
+          return sym("i64vec");
+        } else if (al_equal(s, "i32-vec")) {
+          return sym("i32vec");
+        } else if (al_equal(s, "u8-vec")) {
+          return sym("u8vec");
+        } else if (al_equal(s, "f32-vec")) {
+          return sym("f32vec");
+        } else if (al_equal(s, "f64-vec")) {
+          return sym("f64vec");
+        } else if (al_equal(s, "vec")) {
+          return sym("vec");
+        } else if (al_equal(s, "map")) {
+          return sym("map");
+        } else {
+          return null;
+        }
+      }
     } else {
-      const s = xanUnbangTypeStr(expr);
+      const s = stringDowncase(String(expr));
       if ((al_equal(s, "i64") || al_equal(s, "int") || al_equal(s, "fixnum"))) {
         return sym("int");
       } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
         return sym("float");
-      } else if (al_equal(s, "bool")) {
+      } else if ((al_equal(s, "bool") || al_equal(s, "boolean"))) {
         return sym("bool");
       } else if ((al_equal(s, "str") || al_equal(s, "string"))) {
         return sym("str");
       } else if ((al_equal(s, "sym") || al_equal(s, "symbol"))) {
         return sym("sym");
+      } else if (al_equal(s, "slice")) {
+        return sym("slice");
+      } else if (al_equal(s, "pid")) {
+        return sym("pid");
       } else if (al_equal(s, "i64-vec")) {
         return sym("i64vec");
       } else if (al_equal(s, "i32-vec")) {
@@ -2754,12 +3081,18 @@ function xanTypeKind(expr, smap, dmap, tpBind) {
         return sym("f32vec");
       } else if (al_equal(s, "f64-vec")) {
         return sym("f64vec");
-      } else if ((al_equal(s, "vec") || al_equal(s, "pvec"))) {
+      } else if ((al_equal(s, "vec") || al_equal(s, "vector"))) {
         return sym("vec");
+      } else if (al_equal(s, "pvec")) {
+        return sym("pvec");
       } else if (al_equal(s, "map")) {
         return sym("map");
       } else if (al_equal(s, "list")) {
         return sym("list");
+      } else if (al_equal(s, "pair")) {
+        return sym("pair");
+      } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
+        return sym("fn");
       } else if ((al_equal(s, "any") || al_equal(s, "val"))) {
         return sym("any");
       } else if (((!(smap === null)) && smap.has(expr) && (xanProperListLen(al_at(smap.get(expr), 0n)) === 0n))) {
@@ -2771,41 +3104,117 @@ function xanTypeKind(expr, smap, dmap, tpBind) {
       }
     }
   } else if ((pairp(expr) && al_truthy(xanProperListP(expr)) && symbolp(head(expr)))) {
-    if ((!al_truthy(xanValidBangTypeP(head(expr))))) {
-      return null;
-    } else {
-      const hd = head(expr);
-      const args = tail(expr);
-      const s = xanUnbangTypeStr(hd);
-      const n = xanProperListLen(args);
-      if ((al_equal(s, "list") && (n === 1n))) {
-        const ek = xanTypeKind(head(args), smap, dmap, tpBind);
+    const hd = head(expr);
+    const args = tail(expr);
+    const s = stringDowncase(String(hd));
+    const n = xanProperListLen(args);
+    if ((al_eq(hd, sym("__xan_nom")) && (n === 1n) && symbolp(head(args)))) {
+      const nm = head(args);
+      if (((!(smap === null)) && smap.has(nm) && (xanProperListLen(al_at(smap.get(nm), 0n)) === 0n))) {
+        return cons(sym("struct"), cons(nm, null));
+      } else if (((!(dmap === null)) && dmap.has(nm) && (xanProperListLen(al_at(dmap.get(nm), 0n)) === 0n))) {
+        return cons(sym("data"), cons(nm, null));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xanSymBangP(hd))) {
+      if ((!(intarg === null))) {
+        return null;
+      } else if ((al_equal(s, "!vec") && (n === 1n))) {
+        const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
         if ((ek === null)) {
           return null;
         } else {
-          return cons(sym("list"), ek);
+          return cons(sym("vec"), ek);
         }
-      } else if (((!(smap === null)) && smap.has(hd) && (n === xanProperListLen(al_at(smap.get(hd), 0n))))) {
-        const kr = xanTypeKindList(args, smap, dmap, tpBind, null);
-        if ((head(kr) === null)) {
+      } else if ((al_equal(s, "!map") && (n === 2n))) {
+        const kk = xanTypeKindIn(nth(0n, args), smap, dmap, tpBind, true);
+        const vk = xanTypeKindIn(nth(1n, args), smap, dmap, tpBind, true);
+        if (((kk === null) || (vk === null))) {
           return null;
         } else {
-          return cons(sym("struct"), cons(hd, tail(kr)));
-        }
-      } else if (((!(dmap === null)) && dmap.has(hd) && (n === xanProperListLen(al_at(dmap.get(hd), 0n))))) {
-        const kr = xanTypeKindList(args, smap, dmap, tpBind, null);
-        if ((head(kr) === null)) {
-          return null;
-        } else {
-          return cons(sym("data"), cons(hd, tail(kr)));
+          return cons(sym("map"), cons(kk, vk));
         }
       } else {
         return null;
       }
+    } else if ((al_equal(s, "list") && (n === 1n))) {
+      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      if ((ek === null)) {
+        return null;
+      } else {
+        return cons(sym("list"), ek);
+      }
+    } else if ((al_equal(s, "vec") && (n === 1n))) {
+      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      if ((ek === null)) {
+        return null;
+      } else {
+        return cons(sym("vec"), ek);
+      }
+    } else if ((al_equal(s, "pvec") && (n === 1n))) {
+      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      if ((ek === null)) {
+        return null;
+      } else {
+        return cons(sym("pvec"), ek);
+      }
+    } else if ((al_equal(s, "map") && (n === 2n))) {
+      const kk = xanTypeKindIn(nth(0n, args), smap, dmap, tpBind, true);
+      const vk = xanTypeKindIn(nth(1n, args), smap, dmap, tpBind, true);
+      if (((kk === null) || (vk === null))) {
+        return null;
+      } else {
+        return cons(sym("map"), cons(kk, vk));
+      }
+    } else if ((al_equal(s, "pair") && (n === 2n))) {
+      const ak = xanTypeKindIn(nth(0n, args), smap, dmap, tpBind, true);
+      const bk = xanTypeKindIn(nth(1n, args), smap, dmap, tpBind, true);
+      if (((ak === null) || (bk === null))) {
+        return null;
+      } else {
+        return cons(sym("pair"), cons(ak, bk));
+      }
+    } else if ((al_equal(s, "fn") && (n === 2n) && al_truthy(xanProperListP(head(args))))) {
+      const akr = xanTypeKindListIn(head(args), smap, dmap, tpBind, true, null);
+      const rk = xanTypeKindIn(head(tail(args)), smap, dmap, tpBind, true);
+      if (((head(akr) === null) || (rk === null))) {
+        return null;
+      } else {
+        return cons(sym("fn"), cons(tail(akr), rk));
+      }
+    } else if ((al_equal(s, "struct") && (n === 1n) && symbolp(head(args)) && (!(smap === null)) && smap.has(head(args)) && (xanProperListLen(al_at(smap.get(head(args)), 0n)) === 0n))) {
+      return cons(sym("struct"), cons(head(args), null));
+    } else if (((!(smap === null)) && smap.has(hd) && (n > 0n) && (n === xanProperListLen(al_at(smap.get(hd), 0n))))) {
+      const kr = xanTypeKindListIn(args, smap, dmap, tpBind, true, null);
+      if ((head(kr) === null)) {
+        return null;
+      } else {
+        return cons(sym("struct"), cons(hd, tail(kr)));
+      }
+    } else if (((!(dmap === null)) && dmap.has(hd) && (n > 0n) && (n === xanProperListLen(al_at(dmap.get(hd), 0n))))) {
+      const kr = xanTypeKindListIn(args, smap, dmap, tpBind, true, null);
+      if ((head(kr) === null)) {
+        return null;
+      } else {
+        return cons(sym("data"), cons(hd, tail(kr)));
+      }
+    } else {
+      return null;
     }
   } else {
     return null;
   }
+}
+
+/** Canonicalize a validated top-level syntactic type expression into the verifier's internal kind representation. */
+function xanTypeKind(expr, smap, dmap, tpBind) {
+  return xanTypeKindIn(expr, smap, dmap, tpBind, null);
+}
+
+/** Return true if a semantic kind represents any tagged vector type ('vec or (vec . elem)), excluding pvec. */
+function xanVecKindP(k) {
+  return (al_eq(k, sym("vec")) || (pairp(k) && al_eq(head(k), sym("vec"))));
 }
 
 /** Return true if a semantic kind represents any list type ('list, 'empty-list, or (list . elem)). */
@@ -2813,9 +3222,42 @@ function xanListKindP(k) {
   return (al_eq(k, sym("list")) || (al_eq(k, sym("empty-list")) || (pairp(k) && al_eq(head(k), sym("list")))));
 }
 
-/** Check strict semantic kind compatibility (rejecting 'any, allowing 'empty-list for any list kind). */
+/** Return true if any semantic kind in a list is 'any or nests 'any inside a compound type. */
+function xanKindHasAnyListP(ks) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xanKindHasAnyP(head(ks)))) {
+    return true;
+  } else {
+    return xanKindHasAnyListP(tail(ks));
+  }
+}
+
+/** Return true if a semantic kind is 'any or nests 'any inside a container, pair, fn, struct, or data kind. */
+function xanKindHasAnyP(k) {
+  if (al_eq(k, sym("any"))) {
+    return true;
+  } else if ((!pairp(k))) {
+    return null;
+  } else {
+    const tag = head(k);
+    if ((al_eq(tag, sym("list")) || al_eq(tag, sym("vec")) || al_eq(tag, sym("pvec")))) {
+      return xanKindHasAnyP(tail(k));
+    } else if ((al_eq(tag, sym("map")) || al_eq(tag, sym("pair")))) {
+      return al_or(xanKindHasAnyP(head(tail(k))), () => xanKindHasAnyP(tail(tail(k))));
+    } else if (al_eq(tag, sym("fn"))) {
+      return al_or(xanKindHasAnyListP(head(tail(k))), () => xanKindHasAnyP(tail(tail(k))));
+    } else if ((al_eq(tag, sym("struct")) || al_eq(tag, sym("data")))) {
+      return xanKindHasAnyListP(tail(tail(k)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Check strict semantic kind compatibility (rejecting any/nested-any, allowing 'empty-list for any list kind). */
 function xanKindCompatP(actual, expected) {
-  if ((al_eq(expected, sym("any")) || al_eq(actual, sym("any")))) {
+  if ((al_truthy(xanKindHasAnyP(expected)) || al_truthy(xanKindHasAnyP(actual)))) {
     return null;
   } else if (al_equal(actual, expected)) {
     return true;
@@ -2826,34 +3268,319 @@ function xanKindCompatP(actual, expected) {
   }
 }
 
-/** First pass: collect type arities (tmap: sym -> arity) for all struct/data declarations */
-function xanCollectTypeArities(forms, tmap) {
+/**
+ * First pass: collect type arities (tmap: sym -> arity) and raw type aliases (amap: sym -> (vec tparams target)),
+ * rejecting case-insensitive duplicate type names across struct, data, and type declarations.
+ */
+function xanCollectTypeArities(forms, tmap, amap, anames, seenLow) {
   if ((forms === null)) {
-    return cons(true, tmap);
+    return cons(true, [tmap, amap, reverse(anames)]);
   } else {
     const f = head(forms);
-    if ((pairp(f) && al_truthy(xanProperListP(f)) && symbolp(head(f)) && (al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct")) || al_eq(head(f), sym("data"))))) {
-      if ((xanProperListLen(f) < 2n)) {
-        return cons(null, ("Malformed " + String(head(f)) + " declaration"));
-      } else {
-        const hdr = xanParseTypeHeader(head(tail(f)));
-        if ((hdr === null)) {
-          return xanErrCat("Malformed header in ", String(head(f)));
+    if ((pairp(f) && al_truthy(xanProperListP(f)) && symbolp(head(f)))) {
+      const hd = head(f);
+      if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")) || al_eq(hd, sym("data")))) {
+        if ((xanProperListLen(f) < 2n)) {
+          return cons(null, ("Malformed " + String(hd) + " declaration"));
         } else {
-          const tn = head(hdr);
-          const ar = xanProperListLen(tail(hdr));
-          if ((al_truthy(xanReservedOpP(tn)) || al_truthy(xanKnownPrimTypeP(tn)))) {
-            return cons(null, ("Cannot redefine reserved type/op '" + String(tn) + "'"));
-          } else if (tmap.has(tn)) {
-            return cons(null, ("Duplicate type declaration '" + String(tn) + "'"));
+          const hdr = xanParseTypeHeader(head(tail(f)));
+          if ((hdr === null)) {
+            return xanErrCat("Malformed header in ", String(hd));
           } else {
-            return xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar));
+            const tn = head(hdr);
+            const tps = tail(hdr);
+            const tlow = stringDowncase(String(tn));
+            const ar = xanProperListLen(tps);
+            if ((al_truthy(xanSymBangP(tn)) || al_truthy(xanHasSlashP(String(tn))) || al_truthy(xanReservedOpP(tn)) || al_truthy(xanBuiltinTypeNameP(tlow)))) {
+              return cons(null, ("Cannot redefine reserved type/op '" + String(tn) + "'"));
+            } else if ((tmap.has(tn) || seenLow.has(tlow))) {
+              return cons(null, ("Duplicate type declaration '" + String(tn) + "'"));
+            } else {
+              return xanLetOk((_tc(xanValidateTparams(tps, (String(hd) + " " + String(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), amap, anames, mapPut(seenLow, tlow, true)));
+            }
           }
         }
+      } else if (al_eq(hd, sym("type"))) {
+        if ((!(xanProperListLen(f) === 3n))) {
+          return cons(null, "Malformed type alias declaration");
+        } else {
+          const hdr = xanParseTypeHeader(head(tail(f)));
+          if ((hdr === null)) {
+            return cons(null, "Malformed header in type alias");
+          } else {
+            const tn = head(hdr);
+            const tps = tail(hdr);
+            const tlow = stringDowncase(String(tn));
+            const ar = xanProperListLen(tps);
+            if ((al_truthy(xanSymBangP(tn)) || al_truthy(xanHasSlashP(String(tn))) || al_truthy(xanReservedOpP(tn)) || al_truthy(xanBuiltinTypeNameP(tlow)))) {
+              return cons(null, ("Cannot redefine reserved type/op '" + String(tn) + "'"));
+            } else if ((tmap.has(tn) || seenLow.has(tlow))) {
+              return cons(null, ("Duplicate type declaration '" + String(tn) + "'"));
+            } else {
+              return xanLetOk((_tc(xanValidateTparams(tps, ("type " + String(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), mapPut(amap, tn, [tps, nth(2n, f)]), cons(tn, anames), mapPut(seenLow, tlow, true)));
+            }
+          }
+        }
+      } else {
+        return xanCollectTypeArities(tail(forms), tmap, amap, anames, seenLow);
       }
     } else {
-      return xanCollectTypeArities(tail(forms), tmap);
+      return xanCollectTypeArities(tail(forms), tmap, amap, anames, seenLow);
     }
+  }
+}
+
+/** Tail-recursively count AST nodes in a type expression up to a cap to prevent exponential alias blowup. */
+function xanTypeNodeCountLoop(stk, cnt, cap) {
+  if ((cnt > cap)) {
+    return cnt;
+  } else if ((stk === null)) {
+    return cnt;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if (pairp(e)) {
+      return xanTypeNodeCountLoop(cons(head(e), cons(tail(e), rem)), al_wrap((cnt + 1n)), cap);
+    } else {
+      return xanTypeNodeCountLoop(rem, al_wrap((cnt + 1n)), cap);
+    }
+  }
+}
+
+/** Return true if a type expression stays within the 2048-node expansion size bound. */
+function xanTypeSizeOkP(ty) {
+  return al_bool((xanTypeNodeCountLoop([ty], 0n, 2048n) <= 2048n));
+}
+
+/** Substitute formal type parameters across a list of type expressions. */
+function xanSubstTypeList(xs, subst, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xanSubstTypeList(tail(xs), subst, cons(xanSubstType(head(xs), subst), acc));
+  }
+}
+
+/** Capture-avoiding substitution of type parameter bindings into a normalized alias target expression. */
+function xanSubstType(ty, subst) {
+  if (symbolp(ty)) {
+    return al_map_get_or(subst, ty, ty);
+  } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
+    const hd = head(ty);
+    const hs = stringDowncase(String(hd));
+    if ((al_eq(hd, sym("__xan_nom")) || al_equal(hs, "struct"))) {
+      return ty;
+    } else if ((al_equal(hs, "fn") && (xanProperListLen(ty) === 3n) && al_truthy(xanProperListP(head(tail(ty)))))) {
+      return [sym("fn"), xanSubstTypeList(head(tail(ty)), subst, null), xanSubstType(nth(2n, ty), subst)];
+    } else {
+      return cons(hd, xanSubstTypeList(tail(ty), subst, null));
+    }
+  } else {
+    return ty;
+  }
+}
+
+/** Normalize a list of type argument expressions against the alias DAG during cycle detection. */
+function xanNormTypeExprList(xs, tmap, amap, tpSet, visiting, normMap, acc) {
+  if ((xs === null)) {
+    return cons(true, cons(reverse(acc), normMap));
+  } else {
+    return xanLetOk((r(xanNormTypeExpr(head(xs), tmap, amap, tpSet, visiting, normMap)))(), xanNormTypeExprList(tail(xs), tmap, amap, tpSet, visiting, tail(r), cons(head(r), acc)));
+  }
+}
+
+/**
+ * Expand all type alias references within a type expression while detecting alias cycles via DFS,
+ * wrapping 0-arity nominal struct/data references in (__xan_nom S) so outer type parameters never capture them.
+ */
+function xanNormTypeExpr(ty, tmap, amap, tpSet, visiting, normMap) {
+  if (symbolp(ty)) {
+    if (((!(tpSet === null)) && tpSet.has(ty))) {
+      return cons(true, cons(ty, normMap));
+    } else if (amap.has(ty)) {
+      return xanLetOk((nm1(xanNormOneAlias(ty, tmap, amap, visiting, normMap)))(), (() => {
+  const narec = nm1.get(ty);
+  const atps = al_at(narec, 0n);
+  const anorm = al_at(narec, 1n);
+  if ((!(atps === null))) {
+    return cons(null, ("Type alias '" + String(ty) + "' expects " + String(xanProperListLen(atps)) + " type argument(s)"));
+  } else {
+    return cons(true, cons(anorm, nm1));
+  }
+})());
+    } else if (((!(tmap === null)) && tmap.has(ty) && (tmap.get(ty) === 0n))) {
+      return cons(true, cons([sym("__xan_nom"), ty], normMap));
+    } else {
+      return cons(true, cons(ty, normMap));
+    }
+  } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
+    const hd = head(ty);
+    const hs = stringDowncase(String(hd));
+    const args = tail(ty);
+    if ((al_equal(hs, "fn") && (xanProperListLen(ty) === 3n) && al_truthy(xanProperListP(head(args))))) {
+      return xanLetOk((pr(xanNormTypeExprList(head(args), tmap, amap, tpSet, visiting, normMap, null)))(rr(xanNormTypeExpr(head(tail(args)), tmap, amap, tpSet, visiting, tail(pr)))), cons(true, cons([sym("fn"), head(pr), head(rr)], tail(rr))));
+    } else if ((al_equal(hs, "struct") && (xanProperListLen(ty) === 2n) && symbolp(head(args)))) {
+      return xanLetOk((sr(xanNormTypeExpr(head(args), tmap, amap, null, visiting, normMap)))(), (() => {
+  const sraw = head(sr);
+  const sarg = ((pairp(sraw) && (xanProperListLen(sraw) === 2n) && al_eq(head(sraw), sym("__xan_nom"))) ? head(tail(sraw)) : sraw);
+  return cons(true, cons([sym("struct"), sarg], tail(sr)));
+})());
+    } else if (amap.has(hd)) {
+      return xanLetOk((nm1(xanNormOneAlias(hd, tmap, amap, visiting, normMap)))(ar(xanNormTypeExprList(args, tmap, amap, tpSet, visiting, nm1, null))), (() => {
+  const expArgs = head(ar);
+  const nm2 = tail(ar);
+  const narec = nm2.get(hd);
+  const atps = al_at(narec, 0n);
+  const anorm = al_at(narec, 1n);
+  if ((!(xanProperListLen(expArgs) === xanProperListLen(atps)))) {
+    return cons(null, ("Type alias '" + String(hd) + "' arity mismatch"));
+  } else {
+    const inst = xanSubstType(anorm, xanBindTparams(atps, expArgs, new Map()));
+    if ((!al_truthy(xanTypeSizeOkP(inst)))) {
+      return cons(null, ("Type alias expansion size limit exceeded for '" + String(hd) + "'"));
+    } else {
+      return cons(true, cons(inst, nm2));
+    }
+  }
+})());
+    } else {
+      return xanLetOk((ar(xanNormTypeExprList(args, tmap, amap, tpSet, visiting, normMap, null)))(), cons(true, cons(cons(hd, head(ar)), tail(ar))));
+    }
+  } else {
+    return cons(true, cons(ty, normMap));
+  }
+}
+
+/** Normalize one type alias via memoized DFS, rejecting direct, mutual, parameterized, and nested cycles. */
+function xanNormOneAlias(an, tmap, amap, visiting, normMap) {
+  if (visiting.has(an)) {
+    return cons(null, ("Cyclic type alias involving '" + String(an) + "'"));
+  } else if (normMap.has(an)) {
+    return cons(true, normMap);
+  } else {
+    const arec = amap.get(an);
+    const tps = al_at(arec, 0n);
+    const target = al_at(arec, 1n);
+    const tpSet = xanModBindSyms(tps, new Map());
+    return xanLetOk((er(xanNormTypeExpr(target, tmap, amap, tpSet, mapPut(visiting, an, true), normMap)))(), (() => {
+  const ntgt = head(er);
+  const nm1 = tail(er);
+  if ((!al_truthy(xanTypeSizeOkP(ntgt)))) {
+    return cons(null, ("Type alias expansion size limit exceeded for '" + String(an) + "'"));
+  } else if ((!(al_truthy(xanTypeExprExpandedP(ntgt, tmap, tpSet))))) {
+    return cons(null, ("Invalid expanded target type in type alias '" + String(an) + "': " + String(ntgt)));
+  } else {
+    return cons(true, mapPut(nm1, an, [tps, ntgt]));
+  }
+})());
+  }
+}
+
+/** Verify syntactic well-formedness and arity of every declared type alias target before DAG normalization. */
+function xanCheckAliasTargets(anames, tmap, amap) {
+  if ((anames === null)) {
+    return cons(true, null);
+  } else {
+    const an = head(anames);
+    const arec = amap.get(an);
+    const tps = al_at(arec, 0n);
+    const target = al_at(arec, 1n);
+    const tpSet = xanModBindSyms(tps, new Map());
+    if ((!(al_truthy(xanTypeExprP(target, tmap, tpSet))))) {
+      return cons(null, ("Invalid target type in type alias '" + String(an) + "': " + String(target)));
+    } else {
+      return xanCheckAliasTargets(tail(anames), tmap, amap);
+    }
+  }
+}
+
+/** Normalize all declared type aliases into an alias-free DAG map, rejecting any cycle. */
+function xanNormAllAliases(anames, tmap, amap, normMap) {
+  if ((anames === null)) {
+    return cons(true, normMap);
+  } else {
+    return xanLetOk((nm1(xanNormOneAlias(head(anames), tmap, amap, new Map(), normMap)))(), xanNormAllAliases(tail(anames), tmap, amap, nm1));
+  }
+}
+
+/** Validate all type alias targets, reject all cycles, and return the normalized alias-expansion map. */
+function xanValidateAndNormAliases(anames, tmap, amap) {
+  if ((anames === null)) {
+    return cons(true, new Map());
+  } else {
+    return xanLetOk((_chk(xanCheckAliasTargets(anames, tmap, amap)))(), xanNormAllAliases(anames, tmap, amap, new Map()));
+  }
+}
+
+/** Expand normalized type aliases across a list of type expressions. */
+function xanExpandTypeList(xs, normAmap, tpSet, acc) {
+  if ((xs === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xanLetOk((r(xanExpandType(head(xs), normAmap, tpSet)))(), xanExpandTypeList(tail(xs), normAmap, tpSet, cons(r, acc)));
+  }
+}
+
+/** Expand all normalized type aliases in a type expression with capture-avoiding substitution and size cap. */
+function xanExpandType(ty, normAmap, tpSet) {
+  if (symbolp(ty)) {
+    if (((!(tpSet === null)) && tpSet.has(ty))) {
+      return cons(true, ty);
+    } else if (normAmap.has(ty)) {
+      const narec = normAmap.get(ty);
+      const atps = al_at(narec, 0n);
+      const anorm = al_at(narec, 1n);
+      if ((!(atps === null))) {
+        return cons(null, ("Type alias '" + String(ty) + "' expects " + String(xanProperListLen(atps)) + " type argument(s)"));
+      } else {
+        return cons(true, anorm);
+      }
+    } else {
+      return cons(true, ty);
+    }
+  } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
+    const hd = head(ty);
+    const hs = stringDowncase(String(hd));
+    const args = tail(ty);
+    if (al_eq(hd, sym("__xan_nom"))) {
+      return cons(true, ty);
+    } else if ((al_equal(hs, "fn") && (xanProperListLen(ty) === 3n) && al_truthy(xanProperListP(head(args))))) {
+      return xanLetOk((pr(xanExpandTypeList(head(args), normAmap, tpSet, null)))(rr(xanExpandType(head(tail(args)), normAmap, tpSet))), cons(true, [sym("fn"), pr, rr]));
+    } else if ((al_equal(hs, "struct") && (xanProperListLen(ty) === 2n) && symbolp(head(args)))) {
+      return xanLetOk((sr(xanExpandType(head(args), normAmap, null)))(), (() => {
+  const sarg = ((pairp(sr) && (xanProperListLen(sr) === 2n) && al_eq(head(sr), sym("__xan_nom"))) ? head(tail(sr)) : sr);
+  return cons(true, [sym("struct"), sarg]);
+})());
+    } else if (normAmap.has(hd)) {
+      return xanLetOk((expArgs(xanExpandTypeList(args, normAmap, tpSet, null)))(), (() => {
+  const narec = normAmap.get(hd);
+  const atps = al_at(narec, 0n);
+  const anorm = al_at(narec, 1n);
+  if ((!(xanProperListLen(expArgs) === xanProperListLen(atps)))) {
+    return cons(null, ("Type alias '" + String(hd) + "' arity mismatch"));
+  } else {
+    const inst = xanSubstType(anorm, xanBindTparams(atps, expArgs, new Map()));
+    if ((!al_truthy(xanTypeSizeOkP(inst)))) {
+      return cons(null, ("Type alias expansion size limit exceeded for '" + String(hd) + "'"));
+    } else {
+      return cons(true, inst);
+    }
+  }
+})());
+    } else {
+      return xanLetOk((expArgs(xanExpandTypeList(args, normAmap, tpSet, null)))(), cons(true, cons(hd, expArgs)));
+    }
+  } else {
+    return cons(true, ty);
+  }
+}
+
+/** Validate a raw type expression, expand any type aliases, and re-validate the expanded result (catching hidden nested '!'). */
+function xanResolveTypeExpr(ty, tmap, normAmap, tpSet, ctx) {
+  if ((!(al_truthy(xanTypeExprP(ty, tmap, tpSet))))) {
+    return cons(null, ("Invalid type in " + ctx + ": " + String(ty)));
+  } else {
+    return xanLetOk((exp(xanExpandType(ty, normAmap, tpSet)))(), ((!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet)))) ? cons(null, ("Invalid expanded type in " + ctx + ": " + String(exp))) : cons(true, exp)));
   }
 }
 
@@ -2873,8 +3600,8 @@ function xanCheckUniqueSyms(syms, seen, ctx) {
   }
 }
 
-/** Parse and validate (name type) field specifications for a struct or ADT variant. */
-function xanParseFieldSpecs(fs, tmap, tpSet, ctx, seen, acc) {
+/** Parse and validate (name type) field specifications for a struct or ADT variant, expanding type aliases. */
+function xanParseFieldSpecs(fs, tmap, normAmap, tpSet, ctx, seen, acc) {
   if ((fs === null)) {
     return cons(true, reverse(acc));
   } else {
@@ -2886,17 +3613,15 @@ function xanParseFieldSpecs(fs, tmap, tpSet, ctx, seen, acc) {
       const fty = head(tail(f));
       if (seen.has(fnm)) {
         return cons(null, ("Duplicate field '" + String(fnm) + "' in " + ctx));
-      } else if ((!(al_truthy(xanTypeExprP(fty, tmap, tpSet))))) {
-        return cons(null, ("Unknown/invalid field type in " + ctx + ": " + String(fty)));
       } else {
-        return xanParseFieldSpecs(tail(fs), tmap, tpSet, ctx, mapPut(seen, fnm, true), cons(cons(fnm, fty), acc));
+        return xanLetOk((ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, ctx)))(), xanParseFieldSpecs(tail(fs), tmap, normAmap, tpSet, ctx, mapPut(seen, fnm, true), cons(cons(fnm, ef), acc)));
       }
     }
   }
 }
 
-/** Parse ADT variant declarations, checking uniqueness, builtin shadowing, and field types. */
-function xanParseDataVariants(dname, vs, tmap, tpSet, vmap, acc) {
+/** Parse ADT variant declarations, checking uniqueness, builtin shadowing, and alias-expanded field types. */
+function xanParseDataVariants(dname, vs, tmap, normAmap, tpSet, vmap, acc) {
   if ((vs === null)) {
     return cons(true, cons(reverse(acc), vmap));
   } else {
@@ -2908,7 +3633,7 @@ function xanParseDataVariants(dname, vs, tmap, tpSet, vmap, acc) {
         return cons(null, ("Duplicate data variant '" + String(v) + "'"));
       } else {
         const vrec = [dname, v, null];
-        return xanParseDataVariants(dname, tail(vs), tmap, tpSet, mapPut(vmap, v, vrec), cons(cons(v, null), acc));
+        return xanParseDataVariants(dname, tail(vs), tmap, normAmap, tpSet, mapPut(vmap, v, vrec), cons(cons(v, null), acc));
       }
     } else if ((pairp(v) && al_truthy(xanProperListP(v)) && symbolp(head(v)) && (!(head(v) === null)) && (!(al_eq(head(v), true))))) {
       const vn = head(v);
@@ -2917,9 +3642,9 @@ function xanParseDataVariants(dname, vs, tmap, tpSet, vmap, acc) {
       } else if (vmap.has(vn)) {
         return cons(null, ("Duplicate data variant '" + String(vn) + "'"));
       } else {
-        return xanLetOk((fr(xanParseFieldSpecs(tail(v), tmap, tpSet, ("variant " + String(vn)), new Map(), null)))(), (() => {
+        return xanLetOk((fr(xanParseFieldSpecs(tail(v), tmap, normAmap, tpSet, ("variant " + String(vn)), new Map(), null)))(), (() => {
   const vrec = [dname, vn, fr];
-  return xanParseDataVariants(dname, tail(vs), tmap, tpSet, mapPut(vmap, vn, vrec), cons(cons(vn, fr), acc));
+  return xanParseDataVariants(dname, tail(vs), tmap, normAmap, tpSet, mapPut(vmap, vn, vrec), cons(cons(vn, fr), acc));
 })());
       }
     } else {
@@ -2928,37 +3653,44 @@ function xanParseDataVariants(dname, vs, tmap, tpSet, vmap, acc) {
   }
 }
 
-/** Detect cyclic struct definitions (struct A -> struct B -> struct A) */
-function xanTypeStructRefs(ty, smap, acc) {
+/** Detect cyclic struct definitions (struct A -> struct B -> struct A), respecting bound type parameters and __xan_nom refs. */
+function xanTypeStructRefs(ty, smap, tpSet, acc) {
   if (symbolp(ty)) {
-    if (smap.has(ty)) {
+    if ((((tpSet === null) || (!tpSet.has(ty))) && smap.has(ty))) {
       return cons(ty, acc);
     } else {
       return acc;
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)))) {
-    const acc1 = ((symbolp(head(ty)) && smap.has(head(ty))) ? cons(head(ty), acc) : acc);
-    return xanTypeStructRefsList(tail(ty), smap, acc1);
+    const hd = head(ty);
+    if ((symbolp(hd) && (al_eq(hd, sym("__xan_nom")) || al_equal(stringDowncase(String(hd)), "struct")))) {
+      return xanTypeStructRefsList(tail(ty), smap, null, acc);
+    } else if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "fn") && (xanProperListLen(ty) === 3n) && al_truthy(xanProperListP(head(tail(ty)))))) {
+      return xanTypeStructRefs(nth(2n, ty), smap, tpSet, xanTypeStructRefsList(head(tail(ty)), smap, tpSet, acc));
+    } else {
+      const acc1 = ((symbolp(hd) && smap.has(hd)) ? cons(hd, acc) : acc);
+      return xanTypeStructRefsList(tail(ty), smap, tpSet, acc1);
+    }
   } else {
     return acc;
   }
 }
 
 /** Collect struct names referenced across a list of type expressions for cycle detection. */
-function xanTypeStructRefsList(xs, smap, acc) {
+function xanTypeStructRefsList(xs, smap, tpSet, acc) {
   if ((xs === null)) {
     return acc;
   } else {
-    return xanTypeStructRefsList(tail(xs), smap, xanTypeStructRefs(head(xs), smap, acc));
+    return xanTypeStructRefsList(tail(xs), smap, tpSet, xanTypeStructRefs(head(xs), smap, tpSet, acc));
   }
 }
 
 /** Collect all struct names referenced in a struct's field types. */
-function xanStructFieldsRefs(fields, smap, acc) {
+function xanStructFieldsRefs(fields, smap, tpSet, acc) {
   if ((fields === null)) {
     return acc;
   } else {
-    return xanStructFieldsRefs(tail(fields), smap, xanTypeStructRefs(tail(head(fields)), smap, acc));
+    return xanStructFieldsRefs(tail(fields), smap, tpSet, xanTypeStructRefs(tail(head(fields)), smap, tpSet, acc));
   }
 }
 
@@ -2970,7 +3702,8 @@ function xanCheckStructCycleDfs(sn, smap, visiting, visited) {
     return cons(true, visited);
   } else {
     const srec = smap.get(sn);
-    const refs = xanStructFieldsRefs(al_at(srec, 1n), smap, null);
+    const tpSet = xanModBindSyms(al_at(srec, 0n), new Map());
+    const refs = xanStructFieldsRefs(al_at(srec, 1n), smap, tpSet, null);
     return xanCheckStructCycleRefs(refs, smap, mapPut(visiting, sn, true), visited, sn);
   }
 }
@@ -2994,10 +3727,10 @@ function xanCheckAllStructCycles(snames, smap, visited) {
 }
 
 /**
- * Parse parameters (with optional inline type and inline refinement predicate)
+ * Parse parameters (with optional inline type and inline refinement predicate), expanding type aliases.
  * Returns (cons t (vec pnames ptypes has-typed inline-reqs))
  */
-function xanParseParams(ps, tmap, ctx, seen, names, types, hasT, reqs) {
+function xanParseParams(ps, tmap, normAmap, tpSet, ctx, seen, names, types, hasT, reqs) {
   if ((ps === null)) {
     return cons(true, [reverse(names), reverse(types), hasT, reverse(reqs)]);
   } else if ((!pairp(ps))) {
@@ -3010,18 +3743,18 @@ function xanParseParams(ps, tmap, ctx, seen, names, types, hasT, reqs) {
       } else if (seen.has(p)) {
         return cons(null, ("Duplicate parameter '" + String(p) + "' in " + ctx));
       } else {
-        return xanParseParams(tail(ps), tmap, ctx, mapPut(seen, p, true), cons(p, names), cons(null, types), hasT, reqs);
+        return xanParseParams(tail(ps), tmap, normAmap, tpSet, ctx, mapPut(seen, p, true), cons(p, names), cons(null, types), hasT, reqs);
       }
     } else if ((pairp(p) && ((xanProperListLen(p) === 2n) || (xanProperListLen(p) === 3n)) && symbolp(head(p)) && (!(head(p) === null)) && (!(al_eq(head(p), true))))) {
       const pn = head(p);
       const pt = head(tail(p));
       if (seen.has(pn)) {
         return cons(null, ("Duplicate parameter '" + String(pn) + "' in " + ctx));
-      } else if ((!(al_truthy(xanTypeExprP(pt, tmap, null))))) {
-        return cons(null, ("Invalid parameter type in " + ctx + ": " + String(pt)));
       } else {
-        const nreqs = ((xanProperListLen(p) === 3n) ? cons(nth(2n, p), reqs) : reqs);
-        return xanParseParams(tail(ps), tmap, ctx, mapPut(seen, pn, true), cons(pn, names), cons(pt, types), true, nreqs);
+        return xanLetOk((ept(xanResolveTypeExpr(pt, tmap, normAmap, tpSet, ctx)))(), (() => {
+  const nreqs = ((xanProperListLen(p) === 3n) ? cons(nth(2n, p), reqs) : reqs);
+  return xanParseParams(tail(ps), tmap, normAmap, tpSet, ctx, mapPut(seen, pn, true), cons(pn, names), cons(ept, types), true, nreqs);
+})());
       }
     } else {
       return xanErrCat("Malformed parameter spec in ", ctx);
@@ -3052,54 +3785,55 @@ function xanParseClauses(rest, reqs, ens, decs) {
 }
 
 /**
- * Parse a def/defun/def- form ->
- * (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body))
+ * Parse a plain or polymorphic def/defun/def- form ->
+ * (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body fn-tparams))
  */
-function xanParseDefun(f, tmap) {
+function xanParseDefun(f, tmap, normAmap) {
   if ((xanProperListLen(f) < 4n)) {
     return cons(null, "Malformed def/defun form");
   } else {
-    const nm = head(tail(f));
+    const hdr = xanParseDefHeader(head(tail(f)));
     const ps = nth(2n, f);
-    if (((!symbolp(nm)) || (nm === null) || al_eq(nm, true))) {
-      return cons(null, "Invalid function name");
-    } else if (al_truthy(xanReservedOpP(nm))) {
-      return cons(null, ("Cannot redefine builtin/special op '" + String(nm) + "'"));
+    if ((hdr === null)) {
+      return cons(null, "Invalid function header");
+    } else if (al_truthy(xanReservedOpP(head(hdr)))) {
+      return cons(null, ("Cannot redefine builtin/special op '" + String(head(hdr)) + "'"));
     } else if ((!al_truthy(xanProperListP(ps)))) {
-      return xanErrCat("Malformed parameter list in ", String(nm));
+      return xanErrCat("Malformed parameter list in ", String(head(hdr)));
     } else {
-      return xanLetOk((pv(xanParseParams(ps, tmap, String(nm), new Map(), null, null, null, null)))(), (() => {
+      const nm = head(hdr);
+      const tps = tail(hdr);
+      const tpSet = xanModBindSyms(tps, new Map());
+      return xanLetOk((_tchk(xanValidateTparams(tps, ("function " + String(nm)))))(pv(xanParseParams(ps, tmap, normAmap, tpSet, String(nm), new Map(), null, null, null, null))), (() => {
   const pnames = al_at(pv, 0n);
   const ptypes = al_at(pv, 1n);
   const ireqs = al_at(pv, 3n);
   const rest0 = tail(tail(tail(f)));
   const hasRet = (pairp(rest0) ? (al_truthy(xanArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
   const retSpec = (al_truthy(hasRet) ? head(tail(rest0)) : null);
-  const retIsRef = (al_truthy(hasRet) ? (al_bool((!(al_truthy(xanTypeExprP(retSpec, tmap, null))))) && (pairp(retSpec) && (al_bool((xanProperListLen(retSpec) === 2n)) && pairp(head(tail(retSpec)))))) : null);
-  const retTy = (al_truthy(hasRet) ? (al_truthy(retIsRef) ? head(retSpec) : retSpec) : null);
+  const retIsRef = (al_truthy(hasRet) ? (al_bool((!(al_truthy(xanTypeExprP(retSpec, tmap, tpSet))))) && (pairp(retSpec) && (al_bool((xanProperListLen(retSpec) === 2n)) && pairp(head(tail(retSpec)))))) : null);
+  const rawRetTy = (al_truthy(hasRet) ? (al_truthy(retIsRef) ? head(retSpec) : retSpec) : null);
   const iens = (al_truthy(retIsRef) ? [head(tail(retSpec))] : null);
-  if ((al_truthy(hasRet) && (!(al_truthy(xanTypeExprP(retTy, tmap, null)))))) {
-    return cons(null, ("Invalid return type in " + String(nm) + ": " + String(retTy)));
+  return xanLetOk((retTy((al_truthy(hasRet) ? xanResolveTypeExpr(rawRetTy, tmap, normAmap, tpSet, ("return type of " + String(nm))) : cons(true, null))))(), (() => {
+  const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
+  const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
+  const cinfo = (al_truthy(hasCap) ? xanParseFnCapSpec(head(rest1)) : [sym("pure"), null, ""]);
+  if ((!(al_at(cinfo, 1n) === null))) {
+    return cons(null, al_at(cinfo, 1n));
   } else {
-    const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
-    const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
-    const cinfo = (al_truthy(hasCap) ? xanParseFnCapSpec(head(rest1)) : [sym("pure"), null, ""]);
-    if ((!(al_at(cinfo, 1n) === null))) {
-      return cons(null, al_at(cinfo, 1n));
+    const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);
+    const clv = xanParseClauses(rest2, reverse(ireqs), reverse(iens), null);
+    const reqs = al_at(clv, 0n);
+    const ens = al_at(clv, 1n);
+    const decs = al_at(clv, 2n);
+    const body = al_at(clv, 3n);
+    if ((body === null)) {
+      return cons(null, ("Empty function body in " + String(nm)));
     } else {
-      const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);
-      const clv = xanParseClauses(rest2, reverse(ireqs), reverse(iens), null);
-      const reqs = al_at(clv, 0n);
-      const ens = al_at(clv, 1n);
-      const decs = al_at(clv, 2n);
-      const body = al_at(clv, 3n);
-      if ((body === null)) {
-        return cons(null, ("Empty function body in " + String(nm)));
-      } else {
-        return cons(true, [nm, pnames, ptypes, retTy, al_at(cinfo, 0n), al_at(cinfo, 2n), reqs, ens, decs, body]);
-      }
+      return cons(true, [nm, pnames, ptypes, retTy, al_at(cinfo, 0n), al_at(cinfo, 2n), reqs, ens, decs, body, tps]);
     }
   }
+})());
 })());
     }
   }
@@ -3190,8 +3924,8 @@ function xanClaimOpSyms(ops, used, allowed, ctx) {
   }
 }
 
-/** Collect and validate all top-level struct, data, defun, and law declarations and check struct acyclicity. */
-function xanCollectDecls(forms, tmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used) {
+/** Collect and validate all top-level struct, data, type, defun, and law declarations and check struct acyclicity. */
+function xanCollectDecls(forms, tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used) {
   if ((forms === null)) {
     return xanLetOk((cr(xanCheckAllStructCycles(reverse(snames), smap, new Map())))(), cons(true, [smap, reverse(snames), dmap, vmap, reverse(defuns), fnmap, reverse(laws), effects, allowed]));
   } else {
@@ -3204,42 +3938,44 @@ function xanCollectDecls(forms, tmap, smap, snames, dmap, vmap, defuns, fnmap, l
         const hdr = xanParseTypeHeader(head(tail(f)));
         const sn = head(hdr);
         const tps = tail(hdr);
-        const tchk = xanCheckUniqueSyms(tps, new Map(), ("struct " + String(sn)));
+        const tchk = xanValidateTparams(tps, ("struct " + String(sn)));
         if ((smap.has(sn) || dmap.has(sn))) {
           return cons(null, ("Duplicate type definition '" + String(sn) + "'"));
         } else if ((head(tchk) === null)) {
           return tchk;
         } else {
           const tpSet = xanModBindSyms(tps, new Map());
-          return xanLetOk((fr(xanParseFieldSpecs(tail(tail(f)), tmap, tpSet, ("struct " + String(sn)), new Map(), null)))(cl(xanClaimOpSyms(xanStructOpSyms(sn, fr), used, allowed, ("struct " + String(sn))))), (() => {
+          return xanLetOk((fr(xanParseFieldSpecs(tail(tail(f)), tmap, normAmap, tpSet, ("struct " + String(sn)), new Map(), null)))(cl(xanClaimOpSyms(xanStructOpSyms(sn, fr), used, allowed, ("struct " + String(sn))))), (() => {
   const srec = [tps, fr];
-  return xanCollectDecls(tail(forms), tmap, mapPut(smap, sn, srec), cons(sn, snames), dmap, vmap, defuns, fnmap, laws, effects, tail(cl), head(cl));
+  return xanCollectDecls(tail(forms), tmap, normAmap, mapPut(smap, sn, srec), cons(sn, snames), dmap, vmap, defuns, fnmap, laws, effects, tail(cl), head(cl));
 })());
         }
       } else if (al_eq(hd, sym("data"))) {
         const hdr = xanParseTypeHeader(head(tail(f)));
         const dn = head(hdr);
         const tps = tail(hdr);
-        const tchk = xanCheckUniqueSyms(tps, new Map(), ("data " + String(dn)));
+        const tchk = xanValidateTparams(tps, ("data " + String(dn)));
         if ((smap.has(dn) || dmap.has(dn))) {
           return cons(null, ("Duplicate type definition '" + String(dn) + "'"));
         } else if ((head(tchk) === null)) {
           return tchk;
         } else {
           const tpSet = xanModBindSyms(tps, new Map());
-          return xanLetOk((vr(xanParseDataVariants(dn, tail(tail(f)), tmap, tpSet, vmap, null)))(), (() => {
+          return xanLetOk((vr(xanParseDataVariants(dn, tail(tail(f)), tmap, normAmap, tpSet, vmap, null)))(), (() => {
   const vlist = head(vr);
   const vmap1 = tail(vr);
   const drec = [tps, vlist];
   if ((vlist === null)) {
     return cons(null, ("Data type '" + String(dn) + "' must have at least one variant"));
   } else {
-    return xanLetOk((cl(xanClaimOpSyms(xanDataOpSyms(dn, vlist), used, allowed, ("data " + String(dn)))))(), xanCollectDecls(tail(forms), tmap, smap, snames, mapPut(dmap, dn, drec), vmap1, defuns, fnmap, laws, effects, tail(cl), head(cl)));
+    return xanLetOk((cl(xanClaimOpSyms(xanDataOpSyms(dn, vlist), used, allowed, ("data " + String(dn)))))(), xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, mapPut(dmap, dn, drec), vmap1, defuns, fnmap, laws, effects, tail(cl), head(cl)));
   }
 })());
         }
+      } else if (al_eq(hd, sym("type"))) {
+        return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used);
       } else if ((al_eq(hd, sym("def")) || al_eq(hd, sym("defun")) || al_eq(hd, sym("def-")))) {
-        return xanLetOk((d(xanParseDefun(f, tmap)))(), (() => {
+        return xanLetOk((d(xanParseDefun(f, tmap, normAmap)))(), (() => {
   const nm = al_at(d, 0n);
   const capMode = al_at(d, 4n);
   if ((fnmap.has(nm) || used.has(nm))) {
@@ -3249,17 +3985,17 @@ function xanCollectDecls(forms, tmap, smap, snames, dmap, vmap, defuns, fnmap, l
   } else {
     const eff1 = (al_eq(capMode, sym("effect")) ? mapPut(effects, nm, al_at(d, 5n)) : effects);
     const all1 = (al_eq(capMode, sym("pure")) ? mapPut(allowed, nm, true) : allowed);
-    return xanCollectDecls(tail(forms), tmap, smap, snames, dmap, vmap, cons(d, defuns), mapPut(fnmap, nm, d), laws, eff1, all1, mapPut(used, nm, true));
+    return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, cons(d, defuns), mapPut(fnmap, nm, d), laws, eff1, all1, mapPut(used, nm, true));
   }
 })());
       } else if ((al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem")))) {
         if ((!al_truthy(xanLawFormValidP(f)))) {
           return cons(null, "Malformed law/verify-theorem form");
         } else {
-          return xanLetOk((vchk(xanCheckUniqueSyms(nth(2n, f), new Map(), ("law " + String(head(tail(f)))))))(), xanCollectDecls(tail(forms), tmap, smap, snames, dmap, vmap, defuns, fnmap, cons(f, laws), effects, allowed, used));
+          return xanLetOk((vchk(xanCheckUniqueSyms(nth(2n, f), new Map(), ("law " + String(head(tail(f)))))))(), xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, cons(f, laws), effects, allowed, used));
         }
       } else if (al_eq(hd, sym("export"))) {
-        return xanCollectDecls(tail(forms), tmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used);
+        return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used);
       } else {
         return cons(null, ("Unsupported top-level form (" + String(hd) + ") in verified program"));
       }
@@ -3329,15 +4065,12 @@ function xanPatCollectVarsList(ps, vmap, smap, seen, ctx) {
   }
 }
 
-/** Check that every symbol in a key list is present in a comparison map. */
+/** Check that every key in a list is present in a comparison map. */
+/** @template K, V @param {readonly K[]} ks @param {ReadonlyMap<K, V>} m2 @returns {boolean} */
 function xanMapSameKeysLoop(ks, m2) {
-  if ((ks === null)) {
-    return true;
-  } else if (m2.has(head(ks))) {
-    return xanMapSameKeysLoop(tail(ks), m2);
-  } else {
-    return null;
-  }
+  return xanListAllP(((x) => {
+  return al_bool(m2.has(x));
+}), ks);
 }
 
 /** Extract the list of variables bound by a match pattern (excluding wildcards, literals, and nullary ADTs). */
@@ -4617,7 +5350,7 @@ function xanKPolyLinLoop(v, cs, pmap, acc) {
     if ((u === v)) {
       return xanKPolyLinLoop(v, tail(cs), pmap, acc);
     } else {
-      const pu = (pmap.has(u) ? pmap.get(u) : xanPolyVar(u));
+      const pu = al_map_get_or(pmap, u, xanPolyVar(u));
       const term = xanPolyScale(pu, (0n - c), null);
       return xanKPolyLinLoop(v, tail(cs), pmap, xanPolyAdd(acc, term, null));
     }
@@ -4662,8 +5395,8 @@ function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
           if (((va === v) || (vb === v) || (!(al_truthy(xanTermIsIntP(va, terms)))) || (!(al_truthy(xanTermIsIntP(vb, terms)))))) {
             return cons(null, null);
           } else {
-            const pa = (pmap.has(va) ? pmap.get(va) : xanPolyVar(va));
-            const pb = (pmap.has(vb) ? pmap.get(vb) : xanPolyVar(vb));
+            const pa = al_map_get_or(pmap, va, xanPolyVar(va));
+            const pb = al_map_get_or(pmap, vb, xanPolyVar(vb));
             const pv = xanPolyMul(pa, pb);
             return xanKPolyReplayDefs(tail(steps), bank, bankN, terms, mapPut(pmap, v, pv));
           }
@@ -4685,8 +5418,8 @@ function xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, defSteps) {
       return null;
     } else {
       const pmap = tail(r);
-      const p1 = (pmap.has(v1) ? pmap.get(v1) : xanPolyVar(v1));
-      const p2 = (pmap.has(v2) ? pmap.get(v2) : xanPolyVar(v2));
+      const p1 = al_map_get_or(pmap, v1, xanPolyVar(v1));
+      const p2 = al_map_get_or(pmap, v2, xanPolyVar(v2));
       return al_equal(p1, p2);
     }
   }
@@ -5184,7 +5917,7 @@ function xanSCcInitHyps(hypsTeq, adj) {
 }
 
 /** O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil */
-/** @param {ReadonlyMap<unknown, unknown>} visited @unique visited: !map */
+/** @param {bigint} cur @param {bigint} dst @param {XanIntUSet} visited */
 function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
   if ((!(edges === null))) {
     const e = head(edges);
@@ -5231,7 +5964,7 @@ function xanSCcFindProof(adj, src, dst) {
   } else if (((al_len(adj) === 0n) || (adj.get(src) === null) || (adj.get(dst) === null))) {
     return null;
   } else {
-    const v0 = mapPut(new Map(), src, true); // !unique
+    const v0 = mapPut(new Map(), src, true);
     return xanSCcBfsStep(adj.get(src), src, [sym("refl"), src], null, null, dst, adj, v0);
   }
 }
@@ -5264,7 +5997,7 @@ function xanSCcAddStructProjs(tids, terms, adj) {
   }
 }
 
-/** Group app terms by op, preserving deterministic first-seen tid order (bottom-up topological order) */
+/** Group app terms by (op . kind), preserving deterministic first-seen tid order (never merging distinct kinds). */
 function xanSCcGroupAppsLoop(tids, terms, acc, opOrder) {
   if ((tids === null)) {
     return cons(acc, opOrder);
@@ -5272,10 +6005,10 @@ function xanSCcGroupAppsLoop(tids, terms, acc, opOrder) {
     const tid = head(tids);
     const td = terms.get(tid);
     if (al_eq(al_at(td, 0n), sym("app"))) {
-      const op = al_at(td, 1n);
-      const old = acc.get(op);
-      const ord1 = ((old === null) ? cons(op, opOrder) : opOrder);
-      return xanSCcGroupAppsLoop(tail(tids), terms, mapPut(acc, op, cons(tid, old)), ord1);
+      const key = cons(al_at(td, 1n), al_at(td, 3n));
+      const old = acc.get(key);
+      const ord1 = ((old === null) ? cons(key, opOrder) : opOrder);
+      return xanSCcGroupAppsLoop(tail(tids), terms, mapPut(acc, key, cons(tid, old)), ord1);
     } else {
       return xanSCcGroupAppsLoop(tail(tids), terms, acc, opOrder);
     }
@@ -5517,7 +6250,7 @@ function xanSEmitStep(st, step, lin) {
 }
 
 /** Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget. */
-/** @param {ReadonlyMap<unknown, unknown>} bank @unique bank: !map */
+/** @param {readonly unknown[]} hyps @param {bigint} idx @param {XanIntAnyUMap} bank @param {readonly unknown[]} actRev @returns {readonly unknown[]} */
 function xanSLoadHyps(hyps, idx, bank, actRev) {
   if ((hyps === null)) {
     return [bank, idx, null, reverse(actRev), 6000n];
@@ -5660,7 +6393,7 @@ function xanLinNegCoeffs(cs, acc) {
  * Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
  * Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
  */
-/** @param {ReadonlyMap<unknown, unknown>} bestMap @unique bestMap: !map */
+/** @param {readonly unknown[]} act @param {XanAnyUMap} bestMap @param {readonly unknown[]} keyOrder */
 function xanSDedupActiveLoop(act, bestMap, keyOrder) {
   if ((act === null)) {
     return cons(null, xanSDedupCollect(keyOrder, bestMap, null));
@@ -5723,7 +6456,7 @@ function xanSNormAndDedup(st) {
  * lo-map: v -> (cons k idx) meaning -v + k <= 0 (v >= k)
  * hi-map: v -> (cons k idx) meaning  v + k <= 0 (v <= -k)
  */
-/** @param {ReadonlyMap<unknown, unknown>} lom @param {ReadonlyMap<unknown, unknown>} him @unique lom: !map, him: !map */
+/** @param {readonly unknown[]} act @param {XanIntAnyUMap} lom @param {XanIntAnyUMap} him */
 function xanSCollectBounds(act, lom, him) {
   if ((act === null)) {
     return cons(lom, him);
@@ -5882,7 +6615,7 @@ function xanSFindLinDefs(act, seenMap) {
 }
 
 /** Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n). */
-/** @param {ReadonlyMap<unknown, unknown>} tbl @unique tbl: !map */
+/** @param {readonly unknown[]} act @param {XanAnyUMap} tbl @param {readonly unknown[]} eqs @returns {readonly unknown[]} */
 function xanSFindEqPairs(act, tbl, eqs) {
   if ((act === null)) {
     return eqs;
@@ -5973,8 +6706,8 @@ function xanSPolyDefPassMuls(tids, terms, pmap, dstepsRev, changed) {
     if ((al_eq(al_at(td, 0n), sym("mul")) && (!pmap.has(v)))) {
       const va = al_at(td, 1n);
       const vb = al_at(td, 2n);
-      const pa = (pmap.has(va) ? pmap.get(va) : xanPolyVar(va));
-      const pb = (pmap.has(vb) ? pmap.get(vb) : xanPolyVar(vb));
+      const pa = al_map_get_or(pmap, va, xanPolyVar(va));
+      const pb = al_map_get_or(pmap, vb, xanPolyVar(vb));
       const pv = xanPolyMul(pa, pb);
       return xanSPolyDefPassMuls(tail(tids), terms, mapPut(pmap, v, pv), cons([sym("mul-def"), v], dstepsRev), true);
     } else {
@@ -6009,8 +6742,8 @@ function xanSScanPolyStrict(act, pmap, dsteps, st) {
       const v2 = head(p2);
       const c2 = tail(p2);
       if ((((c1 + c2) === 0n) && ((c1 === 1n) || (c1 === -1n)))) {
-        const pv1 = (pmap.has(v1) ? pmap.get(v1) : xanPolyVar(v1));
-        const pv2 = (pmap.has(v2) ? pmap.get(v2) : xanPolyVar(v2));
+        const pv1 = al_map_get_or(pmap, v1, xanPolyVar(v1));
+        const pv2 = al_map_get_or(pmap, v2, xanPolyVar(v2));
         if (al_equal(pv1, pv2)) {
           const side = ((c1 === 1n) ? -1n : 1n);
           const peqLin = ((c1 === 1n) ? xanLinSub(xanLinVar(v2), xanLinVar(v1)) : xanLinSub(xanLinVar(v1), xanLinVar(v2)));
@@ -6149,7 +6882,7 @@ function xanSElimUnitEqs(st, nlVars, eqTrace, maxIters) {
 }
 
 /** Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters */
-/** @param {ReadonlyMap<unknown, unknown>} pcnt @param {ReadonlyMap<unknown, unknown>} ncnt @param {ReadonlyMap<unknown, unknown>} seen @unique pcnt: !map, ncnt: !map, seen: !map */
+/** @param {readonly unknown[]} act @param {readonly unknown[]} cs @param {XanIntCntUMap} pcnt @param {XanIntCntUMap} ncnt @param {XanIntList} vlist @param {XanIntUSet} seen */
 function xanSCountSignsFused(act, cs, pcnt, ncnt, vlist, seen) {
   if ((!(cs === null))) {
     const p = head(cs);
@@ -6157,11 +6890,11 @@ function xanSCountSignsFused(act, cs, pcnt, ncnt, vlist, seen) {
     const c = tail(p);
     const isNew = al_bool((!seen.has(v)));
     const vlist1 = (al_truthy(isNew) ? cons(v, vlist) : vlist);
-    const seen1 = (al_truthy(isNew) ? mapPut(seen, v, true) : seen); // !unique
-    const oldP = ((c > 0n) ? pcnt.get(v) : null);
-    const pcnt1 = ((c > 0n) ? mapPut(pcnt, v, al_wrap((((oldP === null) ? 0n : oldP) + 1n))) : pcnt); // !unique
-    const oldN = ((c < 0n) ? ncnt.get(v) : null);
-    const ncnt1 = ((c < 0n) ? mapPut(ncnt, v, al_wrap((((oldN === null) ? 0n : oldN) + 1n))) : ncnt); // !unique
+    const seen1 = (al_truthy(isNew) ? mapPut(seen, v, true) : seen);
+    const oldP = ((c > 0n) ? al_map_get_or(pcnt, v, 0n) : 0n);
+    const pcnt1 = ((c > 0n) ? mapPut(pcnt, v, al_wrap((oldP + 1n))) : pcnt);
+    const oldN = ((c < 0n) ? al_map_get_or(ncnt, v, 0n) : 0n);
+    const ncnt1 = ((c < 0n) ? mapPut(ncnt, v, al_wrap((oldN + 1n))) : ncnt);
     return xanSCountSignsFused(act, tail(cs), pcnt1, ncnt1, vlist1, seen1);
   } else if ((!(act === null))) {
     return xanSCountSignsFused(tail(act), tail(tail(head(act))), pcnt, ncnt, vlist, seen);
@@ -6171,15 +6904,14 @@ function xanSCountSignsFused(act, cs, pcnt, ncnt, vlist, seen) {
 }
 
 /** Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in. */
+/** @param {XanIntList} vlist @param {ReadonlyMap<bigint, bigint>} pcnt @param {ReadonlyMap<bigint, bigint>} ncnt */
 function xanSPickBestVar(vlist, pcnt, ncnt, bestV, bestScore) {
   if ((vlist === null)) {
     return bestV;
   } else {
     const v = head(vlist);
-    const pc0 = pcnt.get(v);
-    const nc0 = ncnt.get(v);
-    const pc = ((pc0 === null) ? 0n : pc0);
-    const nc = ((nc0 === null) ? 0n : nc0);
+    const pc = al_map_get_or(pcnt, v, 0n);
+    const nc = al_map_get_or(ncnt, v, 0n);
     const sc = (pc * nc);
     if (((bestV === null) || (sc < bestScore))) {
       return xanSPickBestVar(tail(vlist), pcnt, ncnt, v, sc);
@@ -6336,7 +7068,7 @@ function xanEvalOtherVars(cs, skipV, asgn, acc) {
     if ((u === skipV)) {
       return xanEvalOtherVars(tail(cs), skipV, asgn, acc);
     } else {
-      const val = (asgn.has(u) ? asgn.get(u) : 0n);
+      const val = al_map_get_or(asgn, u, 0n);
       return xanEvalOtherVars(tail(cs), skipV, asgn, (acc + (c * val)));
     }
   }
@@ -6401,7 +7133,7 @@ function xanSBacksubInt(trace, asgn) {
  * Single-pass classification of nonlinear terms:
  * (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
  */
-/** @param {ReadonlyMap<unknown, unknown>} nlv @unique nlv: !map */
+/** @param {XanIntList} tids @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntList} snl @param {XanIntList} dnl @param {boolean} hasMul @param {XanIntUSet} nlv @returns {readonly unknown[]} */
 function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
   if ((tids === null)) {
     return [reverse(snl), reverse(dnl), hasMul, nlv];
@@ -6413,19 +7145,19 @@ function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
       const a = al_at(td, 1n);
       const b = al_at(td, 2n);
       const snl1 = ((a === b) ? cons(tid, snl) : snl);
-      const m1 = mapPut(nlv, tid, true); // !unique
-      const m2 = mapPut(m1, a, true); // !unique
-      const m3 = mapPut(m2, b, true); // !unique
+      const m1 = mapPut(nlv, tid, true);
+      const m2 = mapPut(m1, a, true);
+      const m3 = mapPut(m2, b, true);
       return xanSClassifyNlLoop(tail(tids), terms, snl1, cons(tid, dnl), true, m3);
     } else if (al_eq(tag, sym("fdiv"))) {
-      const m1 = mapPut(nlv, tid, true); // !unique
-      const m2 = mapPut(m1, al_at(td, 1n), true); // !unique
-      const m3 = mapPut(m2, al_at(td, 2n), true); // !unique
+      const m1 = mapPut(nlv, tid, true);
+      const m2 = mapPut(m1, al_at(td, 1n), true);
+      const m3 = mapPut(m2, al_at(td, 2n), true);
       return xanSClassifyNlLoop(tail(tids), terms, snl, cons(tid, dnl), hasMul, m3);
     } else if (al_eq(tag, sym("fmod"))) {
-      const m1 = mapPut(nlv, tid, true); // !unique
-      const m2 = mapPut(m1, al_at(td, 1n), true); // !unique
-      const m3 = mapPut(m2, al_at(td, 2n), true); // !unique
+      const m1 = mapPut(nlv, tid, true);
+      const m2 = mapPut(m1, al_at(td, 1n), true);
+      const m3 = mapPut(m2, al_at(td, 2n), true);
       return xanSClassifyNlLoop(tail(tids), terms, snl, dnl, hasMul, m3);
     } else if ((al_eq(tag, sym("fdiv-c")) || al_eq(tag, sym("fmod-c")))) {
       return xanSClassifyNlLoop(tail(tids), terms, cons(tid, snl), dnl, hasMul, nlv);
@@ -6729,7 +7461,7 @@ function xanSCcAddVecAxioms(tids, allTids, hypsLe, hypsTeq, terms, adj) {
  * Any int term outside this set has degree 0 in adj, no tne, and no repeated-op app parent, so Nelson-Oppen LIA->CC
  * propagation on it can never trigger congr, ctor-inj, ctor-disjoint, or teq-contra.
  */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {XanIntList} args @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntUSet} m @returns {XanIntUSet} */
 function xanSAddIntArgs(args, terms, m) {
   if ((args === null)) {
     return m;
@@ -6744,7 +7476,7 @@ function xanSAddIntArgs(args, terms, m) {
 }
 
 /** Record all integer-typed argument term IDs from applications in one congruence bucket for targeted Nelson-Oppen equality probing. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {XanIntList} tids @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntUSet} m @returns {XanIntUSet} */
 function xanSAddBucketIntArgs(tids, terms, m) {
   if ((tids === null)) {
     return m;
@@ -6755,7 +7487,7 @@ function xanSAddBucketIntArgs(tids, terms, m) {
 }
 
 /** Aggregate integer-typed application arguments across all multi-term congruence buckets into `m`. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly XanIntList[]} buckets @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntUSet} m @returns {XanIntUSet} */
 function xanSAddBucketsIntArgs(buckets, terms, m) {
   if ((buckets === null)) {
     return m;
@@ -6765,7 +7497,7 @@ function xanSAddBucketsIntArgs(buckets, terms, m) {
 }
 
 /** Record integer-typed endpoints of term-disequality hypotheses in the set of Nelson-Oppen relevant integer terms. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly [bigint, bigint][]} hypsTne @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntUSet} m @returns {XanIntUSet} */
 function xanSAddTneInts(hypsTne, terms, m) {
   if ((hypsTne === null)) {
     return m;
@@ -6773,14 +7505,14 @@ function xanSAddTneInts(hypsTne, terms, m) {
     const p = head(hypsTne);
     const a = head(p);
     const b = tail(p);
-    const m1 = (al_truthy(xanTermIsIntP(a, terms)) ? mapPut(m, a, true) : m); // !unique
-    const m2 = (al_truthy(xanTermIsIntP(b, terms)) ? mapPut(m1, b, true) : m1); // !unique
+    const m1 = (al_truthy(xanTermIsIntP(a, terms)) ? mapPut(m, a, true) : m);
+    const m2 = (al_truthy(xanTermIsIntP(b, terms)) ? mapPut(m1, b, true) : m1);
     return xanSAddTneInts(tail(hypsTne), terms, m2);
   }
 }
 
 /** Record integer-typed nodes present in the congruence adjacency graph as Nelson-Oppen relevant integer terms. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {XanIntList} ks @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntUSet} m @returns {XanIntUSet} */
 function xanSAddAdjInts(ks, terms, m) {
   if ((ks === null)) {
     return m;
@@ -6795,10 +7527,11 @@ function xanSAddAdjInts(ks, terms, m) {
 }
 
 /** Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing. */
+/** @param {readonly XanIntList[]} buckets @param {readonly [bigint, bigint][]} hypsTne @param {ReadonlyMap<bigint, unknown>} adj @param {ReadonlyMap<bigint, unknown>} terms @returns {XanIntList} */
 function xanSCcRelevantInts(buckets, hypsTne, adj, terms) {
-  const m0 = xanSAddBucketsIntArgs(buckets, terms, new Map()); // !unique
-  const m1 = xanSAddTneInts(hypsTne, terms, m0); // !unique
-  const m2 = ((al_len(adj) === 0n) ? m1 : xanSAddAdjInts(mapKeys(adj), terms, m1)); // !unique
+  const m0 = xanSAddBucketsIntArgs(buckets, terms, new Map());
+  const m1 = xanSAddTneInts(hypsTne, terms, m0);
+  const m2 = ((al_len(adj) === 0n) ? m1 : xanSAddAdjInts(mapKeys(adj), terms, m1));
   return mapKeys(m2);
 }
 
@@ -7044,9 +7777,9 @@ function xanIdsKey(ids, acc) {
   }
 }
 
-/** Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state. */
+/** Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind. */
 function xanStApp(st, opKey, op, argIds, kind) {
-  const key = (opKey + "(" + xanIdsKey(argIds, null) + ")");
+  const key = (opKey + ":" + formatSexp(kind) + "(" + xanIdsKey(argIds, null) + ")");
   return xanStAllocCached(st, key, [sym("app"), op, argIds, kind]);
 }
 
@@ -7229,22 +7962,41 @@ function xanBindTparams(tps, ks, m) {
   }
 }
 
-/** Unify formal field types against actual arg kinds to infer polymorphic tparams */
+/** Unify formal type expression against actual kind to infer polymorphic type parameters. */
 function xanUnifyOne(fty, ak, tpSet, bind) {
   if ((symbolp(fty) && tpSet.has(fty))) {
     if (bind.has(fty)) {
-      if (al_truthy(xanKindCompatP(ak, bind.get(fty)))) {
+      const prev = bind.get(fty);
+      if (al_truthy(xanKindCompatP(ak, prev))) {
         return cons(true, bind);
+      } else if ((al_eq(prev, sym("empty-list")) && al_truthy(xanListKindP(ak)))) {
+        return cons(true, mapPut(bind, fty, ak));
       } else {
         return cons(null, null);
       }
     } else {
       return cons(true, mapPut(bind, fty, ak));
     }
-  } else if ((pairp(fty) && al_eq(head(fty), sym("list")) && (xanProperListLen(fty) === 2n) && pairp(ak) && al_eq(head(ak), sym("list")))) {
-    return xanUnifyOne(head(tail(fty)), tail(ak), tpSet, bind);
-  } else if ((pairp(fty) && pairp(ak) && (al_eq(head(ak), sym("struct")) || al_eq(head(ak), sym("data"))) && al_eq(head(fty), head(tail(ak))))) {
-    return xanUnifyList(tail(fty), tail(tail(ak)), tpSet, bind);
+  } else if ((pairp(fty) && al_truthy(xanProperListP(fty)) && symbolp(head(fty)))) {
+    const hs = stringDowncase(String(head(fty)));
+    const n = xanProperListLen(fty);
+    if ((al_equal(hs, "list") && (n === 2n) && pairp(ak) && al_eq(head(ak), sym("list")))) {
+      return xanUnifyOne(head(tail(fty)), tail(ak), tpSet, bind);
+    } else if (((al_equal(hs, "vec") || al_equal(hs, "!vec")) && (n === 2n) && pairp(ak) && al_eq(head(ak), sym("vec")))) {
+      return xanUnifyOne(head(tail(fty)), tail(ak), tpSet, bind);
+    } else if ((al_equal(hs, "pvec") && (n === 2n) && pairp(ak) && al_eq(head(ak), sym("pvec")))) {
+      return xanUnifyOne(head(tail(fty)), tail(ak), tpSet, bind);
+    } else if (((al_equal(hs, "map") || al_equal(hs, "!map")) && (n === 3n) && pairp(ak) && al_eq(head(ak), sym("map")) && pairp(tail(ak)))) {
+      return xanLetOk((b1(xanUnifyOne(nth(1n, fty), head(tail(ak)), tpSet, bind)))(), xanUnifyOne(nth(2n, fty), tail(tail(ak)), tpSet, b1));
+    } else if ((al_equal(hs, "pair") && (n === 3n) && pairp(ak) && al_eq(head(ak), sym("pair")) && pairp(tail(ak)))) {
+      return xanLetOk((b1(xanUnifyOne(nth(1n, fty), head(tail(ak)), tpSet, bind)))(), xanUnifyOne(nth(2n, fty), tail(tail(ak)), tpSet, b1));
+    } else if ((al_equal(hs, "fn") && (n === 3n) && al_truthy(xanProperListP(nth(1n, fty))) && pairp(ak) && al_eq(head(ak), sym("fn")) && pairp(tail(ak)))) {
+      return xanLetOk((b1(xanUnifyList(nth(1n, fty), head(tail(ak)), tpSet, bind)))(), xanUnifyOne(nth(2n, fty), tail(tail(ak)), tpSet, b1));
+    } else if ((pairp(ak) && (al_eq(head(ak), sym("struct")) || al_eq(head(ak), sym("data"))) && al_eq(head(fty), head(tail(ak))))) {
+      return xanUnifyList(tail(fty), tail(tail(ak)), tpSet, bind);
+    } else {
+      return cons(true, bind);
+    }
   } else {
     return cons(true, bind);
   }
@@ -7330,11 +8082,12 @@ function xanVcEvalArgsTyped(args, expKs, env, st, genv) {
 }
 
 /** Sequentially symbolically evaluate argument expressions across live branches with a 128-branch explosion cap. */
+/** @param {readonly unknown[]} args @param {readonly unknown[]} expKs */
 function xanVcEvalArgsTypedLoop(args, expKs, env, accBrs, genv) {
   if ((args === null)) {
     return cons(true, xanVcRevArgBrs(accBrs, null));
   } else {
-    const ek = (pairp(expKs) ? head(expKs) : null);
+    const ek = al_list_head_or(expKs, null);
     const nextEks = (pairp(expKs) ? tail(expKs) : null);
     return xanLetOk((r(xanVcEvalArgsStepK(head(args), ek, env, accBrs, genv, null)))(), ((xanProperListLen(r) > 128n) ? cons(null, "Verification failed: branch explosion limit (128) exceeded") : xanVcEvalArgsTypedLoop(tail(args), nextEks, env, r, genv)));
   }
@@ -8112,7 +8865,7 @@ function xanVcEvalVecOp(op, brs, acc) {
         return cons(null, "len requires 1 arg");
       } else {
         const k0 = nth(0n, ks);
-        if ((al_eq(k0, sym("i64vec")) || al_eq(k0, sym("i32vec")) || al_eq(k0, sym("u8vec")) || al_eq(k0, sym("f32vec")) || al_eq(k0, sym("f64vec")) || al_eq(k0, sym("str")) || al_eq(k0, sym("vec")) || al_truthy(xanListKindP(k0)))) {
+        if ((al_eq(k0, sym("i64vec")) || al_eq(k0, sym("i32vec")) || al_eq(k0, sym("u8vec")) || al_eq(k0, sym("f32vec")) || al_eq(k0, sym("f64vec")) || al_eq(k0, sym("str")) || al_truthy(xanVecKindP(k0)) || al_truthy(xanListKindP(k0)))) {
           const lr = xanStVlen(st, nth(0n, ids));
           return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
         } else {
@@ -8124,7 +8877,7 @@ function xanVcEvalVecOp(op, brs, acc) {
         return cons(null, "length requires 1 arg");
       } else {
         const k0 = nth(0n, ks);
-        if ((al_eq(k0, sym("str")) || al_eq(k0, sym("vec")) || al_truthy(xanListKindP(k0)))) {
+        if ((al_eq(k0, sym("str")) || al_truthy(xanVecKindP(k0)) || al_truthy(xanListKindP(k0)))) {
           const lr = xanStVlen(st, nth(0n, ids));
           return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
         } else {
@@ -8347,6 +9100,127 @@ function xanVcEvalVecOp(op, brs, acc) {
       }
     } else {
       return xanErrCat("Unsupported vector op: ", String(op));
+    }
+  }
+}
+
+/**
+ * Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
+ * strictly checking container/key/index/default types and fix61 default bounds, emitting opaque deterministic terms.
+ */
+function xanVcEvalSafeStdlib(op, brs, acc) {
+  if ((brs === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const b = head(brs);
+    const ids = al_at(b, 0n);
+    const ks = al_at(b, 1n);
+    const st = al_at(b, 2n);
+    const nargs = xanProperListLen(ids);
+    if ((al_eq(op, sym("map-get-or")) || al_eq(op, sym("get-or")))) {
+      if ((!(nargs === 3n))) {
+        return xanErrCat(String(op), " requires 3 args");
+      } else {
+        const mk = nth(0n, ks);
+        const kk = nth(1n, ks);
+        const dk = nth(2n, ks);
+        if ((!(pairp(mk) && al_eq(head(mk), sym("map")) && pairp(tail(mk))))) {
+          return xanErrCat(String(op), " requires parameterized (map K V) container");
+        } else {
+          const expKk = head(tail(mk));
+          const expVk = tail(tail(mk));
+          if ((!(al_truthy(xanKindCompatP(kk, expKk)) && al_truthy(xanKindCompatP(dk, expVk))))) {
+            return xanErrCat(String(op), " key/default type mismatch");
+          } else {
+            return xanLetOk((s1((al_eq(expVk, sym("int")) ? xanVcProveRange(st, nth(2n, ids), xanFxMin(), xanFxMax(), (String(op) + " default fix61")) : cons(true, st))))(), (() => {
+  const ar = xanStApp(s1, "map-get-or", sym("map-get-or"), ids, expVk);
+  const rid = head(ar);
+  const s2 = (al_eq(expVk, sym("int")) ? xanStAssumeRange(tail(ar), rid, xanFxMin(), xanFxMax()) : tail(ar));
+  return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, expVk, s2], acc));
+})());
+          }
+        }
+      }
+    } else if (al_eq(op, sym("vec-get-or"))) {
+      if ((!(nargs === 3n))) {
+        return cons(null, "vec-get-or requires 3 args");
+      } else {
+        const vk = nth(0n, ks);
+        const ik = nth(1n, ks);
+        const dk = nth(2n, ks);
+        if ((!(pairp(vk) && al_eq(head(vk), sym("vec")) && al_eq(ik, sym("int"))))) {
+          return cons(null, "vec-get-or requires parameterized (vec T) and i64 index");
+        } else {
+          const ek = tail(vk);
+          if ((!(al_truthy(xanKindCompatP(dk, ek))))) {
+            return cons(null, "vec-get-or default type mismatch");
+          } else {
+            return xanLetOk((s1((al_eq(ek, sym("int")) ? xanVcProveRange(st, nth(2n, ids), xanFxMin(), xanFxMax(), "vec-get-or default fix61") : cons(true, st))))(), (() => {
+  const ar = xanStApp(s1, "vec-get-or", sym("vec-get-or"), ids, ek);
+  const rid = head(ar);
+  const s2 = (al_eq(ek, sym("int")) ? xanStAssumeRange(tail(ar), rid, xanFxMin(), xanFxMax()) : tail(ar));
+  return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, ek, s2], acc));
+})());
+          }
+        }
+      }
+    } else if (al_eq(op, sym("pvec-get-or"))) {
+      if ((!(nargs === 3n))) {
+        return cons(null, "pvec-get-or requires 3 args");
+      } else {
+        const pvk = nth(0n, ks);
+        const ik = nth(1n, ks);
+        const dk = nth(2n, ks);
+        if ((!(pairp(pvk) && al_eq(head(pvk), sym("pvec")) && al_eq(ik, sym("int"))))) {
+          return cons(null, "pvec-get-or requires parameterized (pvec T) and i64 index");
+        } else {
+          const ek = tail(pvk);
+          if ((!(al_truthy(xanKindCompatP(dk, ek))))) {
+            return cons(null, "pvec-get-or default type mismatch");
+          } else {
+            return xanLetOk((s1((al_eq(ek, sym("int")) ? xanVcProveRange(st, nth(2n, ids), xanFxMin(), xanFxMax(), "pvec-get-or default fix61") : cons(true, st))))(), (() => {
+  const ar = xanStApp(s1, "pvec-get-or", sym("pvec-get-or"), ids, ek);
+  const rid = head(ar);
+  const s2 = (al_eq(ek, sym("int")) ? xanStAssumeRange(tail(ar), rid, xanFxMin(), xanFxMax()) : tail(ar));
+  return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, ek, s2], acc));
+})());
+          }
+        }
+      }
+    } else if (al_eq(op, sym("list-head-or"))) {
+      if ((!(nargs === 2n))) {
+        return cons(null, "list-head-or requires 2 args");
+      } else {
+        const lk = nth(0n, ks);
+        const dk = nth(1n, ks);
+        if (al_eq(lk, sym("empty-list"))) {
+          return xanVcEvalSafeStdlib(op, tail(brs), cons([nth(1n, ids), dk, st], acc));
+        } else if ((pairp(lk) && al_eq(head(lk), sym("list")))) {
+          const ek = tail(lk);
+          if ((!(al_truthy(xanKindCompatP(dk, ek))))) {
+            return cons(null, "list-head-or default type mismatch");
+          } else {
+            return xanLetOk((s1((al_eq(ek, sym("int")) ? xanVcProveRange(st, nth(1n, ids), xanFxMin(), xanFxMax(), "list-head-or default fix61") : cons(true, st))))(), (() => {
+  const ar = xanStApp(s1, "list-head-or", sym("list-head-or"), ids, ek);
+  const rid = head(ar);
+  const s2 = (al_eq(ek, sym("int")) ? xanStAssumeRange(tail(ar), rid, xanFxMin(), xanFxMax()) : tail(ar));
+  return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, ek, s2], acc));
+})());
+          }
+        } else {
+          return cons(null, "list-head-or requires parameterized (list T) container");
+        }
+      }
+    } else if (al_eq(op, sym("try-parse-lisp"))) {
+      if ((!((nargs === 1n) && al_eq(nth(0n, ks), sym("str"))))) {
+        return cons(null, "try-parse-lisp requires 1 str argument");
+      } else {
+        const ar = xanStApp(st, "try-parse-lisp", sym("try-parse-lisp"), ids, sym("vec"));
+        const rid = head(ar);
+        return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, sym("vec"), tail(ar)], acc));
+      }
+    } else {
+      return xanErrCat("Unsupported safe stdlib op: ", String(op));
     }
   }
 }
@@ -9026,6 +9900,12 @@ function xanVcEval(expr, env, st, genv, expK) {
       }
     } else if ((al_eq(hd, sym("i64-vec-len")) || al_eq(hd, sym("i32-vec-len")) || al_eq(hd, sym("u8-vec-len")) || al_eq(hd, sym("f32-vec-len")) || al_eq(hd, sym("i64-vec-make")) || al_eq(hd, sym("i32-vec-make")) || al_eq(hd, sym("u8-vec-make")) || al_eq(hd, sym("f32-vec-make")) || al_eq(hd, sym("i64-vec-ref")) || al_eq(hd, sym("i32-vec-ref")) || al_eq(hd, sym("u8-vec-ref")) || al_eq(hd, sym("f32-vec-ref")) || al_eq(hd, sym("i64-vec-set")) || al_eq(hd, sym("i32-vec-set")) || al_eq(hd, sym("u8-vec-set")) || al_eq(hd, sym("f32-vec-set")) || al_eq(hd, sym("i32-vec-add")) || al_eq(hd, sym("f32-vec-add")) || al_eq(hd, sym("i32-vec-dot")) || al_eq(hd, sym("f32-vec-scale")) || al_eq(hd, sym("u8-vec-find")) || al_eq(hd, sym("i64-vec-sum")) || al_eq(hd, sym("i32-vec-sum")) || al_eq(hd, sym("u8-vec-sum")) || al_eq(hd, sym("len")) || al_eq(hd, sym("length")))) {
       return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, null));
+    } else if ((al_eq(hd, sym("map-get-or")) || al_eq(hd, sym("get-or")) || al_eq(hd, sym("vec-get-or")) || al_eq(hd, sym("pvec-get-or")))) {
+      return xanLetOk((ar(xanVcEvalArgsTyped(args, [null, null, expK], env, st, genv)))(), xanVcEvalSafeStdlib(hd, ar, null));
+    } else if (al_eq(hd, sym("list-head-or"))) {
+      return xanLetOk((ar(xanVcEvalArgsTyped(args, [sym("empty-list"), expK], env, st, genv)))(), xanVcEvalSafeStdlib(hd, ar, null));
+    } else if (al_eq(hd, sym("try-parse-lisp"))) {
+      return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalSafeStdlib(hd, ar, null));
     } else if (xanGeVmap(genv).has(hd)) {
       const eks = xanVcExpectedAdtArgKs(hd, genv, expK);
       return xanLetOk((ar(xanVcEvalArgsTyped(args, eks, env, st, genv)))(), xanVcEvalAdtCtor(hd, ar, genv, expK, null));
@@ -9034,7 +9914,8 @@ function xanVcEval(expr, env, st, genv, expK) {
       const eks = xanVcExpectedStructArgKs(sinfo, genv, expK);
       return xanLetOk((ar(xanVcEvalArgsTyped(args, eks, env, st, genv)))(), xanVcEvalStructOp(sinfo, ar, genv, expK, null));
     } else if (xanGeTsigs(genv).has(hd)) {
-      const pkinds = al_at(xanGeTsigs(genv).get(hd), 1n);
+      const sig = xanGeTsigs(genv).get(hd);
+      const pkinds = ((al_at(sig, 8n) === null) ? al_at(sig, 1n) : null);
       return xanLetOk((ar(xanVcEvalArgsTyped(args, pkinds, env, st, genv)))(), xanVcEvalFnCall(hd, ar, genv, expK, null));
     } else {
       return cons(null, ("Unsupported or unmodeled op in verified contract/body: (" + String(hd) + " ...)"));
@@ -9213,12 +10094,14 @@ function xanVcEvalConsBrs(brs, expK, acc) {
       return cons(null, ("cons element type mismatch: expected " + String(tail(tk)) + ", got " + String(hk)));
     } else {
       const lk = (al_eq(tk, sym("empty-list")) ? cons(sym("list"), hk) : (al_eq(tk, sym("list")) ? sym("list") : tk));
-      const ar = xanStApp(st, "cons", sym("cons"), [hid, tid], lk);
-      const cid = head(ar);
-      const l1 = xanStVlen(tail(ar), tid);
-      const l2 = xanStVlen(tail(l1), cid);
-      const s3 = xanStAddEqInt(tail(l2), xanLinSub(xanLinVar(head(l2)), xanLinAdd(xanLinVar(head(l1)), xanLinConst(1n))));
-      return xanVcEvalConsBrs(tail(brs), expK, cons([cid, lk, s3], acc));
+      return xanLetOk((s0(((pairp(lk) && al_eq(head(lk), sym("list")) && al_eq(tail(lk), sym("int"))) ? xanVcProveRange(st, hid, xanFxMin(), xanFxMax(), "cons i64 element fix61") : cons(true, st))))(), (() => {
+  const ar = xanStApp(s0, "cons", sym("cons"), [hid, tid], lk);
+  const cid = head(ar);
+  const l1 = xanStVlen(tail(ar), tid);
+  const l2 = xanStVlen(tail(l1), cid);
+  const s3 = xanStAddEqInt(tail(l2), xanLinSub(xanLinVar(head(l2)), xanLinAdd(xanLinVar(head(l1)), xanLinConst(1n))));
+  return xanVcEvalConsBrs(tail(brs), expK, cons([cid, lk, s3], acc));
+})());
     }
   }
 }
@@ -9454,6 +10337,41 @@ function xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, cur, st, ge
   }
 }
 
+/** Instantiate a monomorphic or polymorphic function signature against call-site argument and expected return kinds. */
+function xanVcInstFnSig(sig, aks, expK, smap, dmap, fname) {
+  const fnTps = al_at(sig, 8n);
+  if ((fnTps === null)) {
+    return cons(true, cons(al_at(sig, 1n), al_at(sig, 2n)));
+  } else {
+    const ptypes = al_at(sig, 9n);
+    const retTy = al_at(sig, 10n);
+    const tpSet = xanModBindSyms(fnTps, new Map());
+    const ur0 = xanUnifyList(ptypes, aks, tpSet, new Map());
+    if ((head(ur0) === null)) {
+      return xanErrCat("Type mismatch in polymorphic call to ", String(fname));
+    } else {
+      const ur1 = ((!(expK === null)) ? xanUnifyOne(retTy, expK, tpSet, tail(ur0)) : ur0);
+      if ((head(ur1) === null)) {
+        return xanErrCat("Return type mismatch in polymorphic call to ", String(fname));
+      } else {
+        const tr = xanResolveTpArgs(fnTps, tail(ur1), null);
+        if ((head(tr) === null)) {
+          return xanErrCat("Cannot infer type parameters in call to ", String(fname));
+        } else {
+          const tpBind = xanBindTparams(fnTps, tail(tr), new Map());
+          const pkr = xanTypedParamKindsIn(ptypes, smap, dmap, tpBind, null);
+          const rk = xanTypeKind(retTy, smap, dmap, tpBind);
+          if (((head(pkr) === null) || (rk === null))) {
+            return xanErrCat("Could not instantiate polymorphic signature of ", String(fname));
+          } else {
+            return cons(true, cons(tail(pkr), rk));
+          }
+        }
+      }
+    }
+  }
+}
+
 /** User Function Call Evaluator (Preconditions, Termination, IH / Non-Rec Inlining) */
 function xanVcEvalFnCall(fname, brs, genv, expK, acc) {
   if ((brs === null)) {
@@ -9465,13 +10383,15 @@ function xanVcEvalFnCall(fname, brs, genv, expK, acc) {
     const st0 = al_at(b, 2n);
     const sig = xanGeTsigs(genv).get(fname);
     const pnames = al_at(sig, 0n);
-    const pkinds = al_at(sig, 1n);
-    const retK = al_at(sig, 2n);
+    const formalRetK = al_at(sig, 2n);
     const reqs = al_at(sig, 3n);
     const ens = al_at(sig, 4n);
     const decs = al_at(sig, 5n);
     const isRec = al_at(sig, 6n);
-    return xanLetOk((tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(stA(xanVcProveIntArgsRange(aids, pkinds, xanFxMin(), xanFxMax(), st0, ("call to " + String(fname) + " i64 arg fix61")))), (() => {
+    return xanLetOk((inst(xanVcInstFnSig(sig, aks, expK, xanGeSmap(genv), xanGeDmap(genv), fname)))(), (() => {
+  const pkinds = head(inst);
+  const retK = tail(inst);
+  return xanLetOk((tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(stA(xanVcProveIntArgsRange(aids, pkinds, xanFxMin(), xanFxMax(), st0, ("call to " + String(fname) + " i64 arg fix61")))), (() => {
   const cenv = xanVcBindCallEnv(pnames, aids, aks, new Map());
   return xanLetOk((st1(xanVcProvePredsOnSt(reqs, cenv, stA, genv, ("requires of " + String(fname)))))(), (al_eq(fname, xanGeCurFn(genv)) ? xanLetOk((s3(((!(xanGeCurDecs(genv) === null)) ? xanLetOk((mr(xanVcEvalMeasures(decs, cenv, st1, genv, null)))(), (() => {
   const argDecs = head(mr);
@@ -9481,7 +10401,7 @@ function xanVcEvalFnCall(fname, brs, genv, expK, acc) {
   const ar = xanStApp(s3, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
   const rid = head(ar);
   const s4a = tail(ar);
-  const s4 = (al_eq(retK, sym("int")) ? xanStAssumeRange(s4a, rid, xanFxMin(), xanFxMax()) : s4a);
+  const s4 = (al_eq(formalRetK, sym("int")) ? xanStAssumeRange(s4a, rid, xanFxMin(), xanFxMax()) : s4a);
   const ihEnv = mapPut(cenv, sym("result"), cons(rid, retK));
   return xanLetOk((ihr(xanVcAssumePreds(ens, ihEnv, [s4], genv)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(ihr, rid, retK, null), acc)));
 })()) : (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname)) ? (() => {
@@ -9492,10 +10412,11 @@ function xanVcEvalFnCall(fname, brs, genv, expK, acc) {
   const ar = xanStApp(st1, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
   const rid = head(ar);
   const s2a = tail(ar);
-  const s2 = (al_eq(retK, sym("int")) ? xanStAssumeRange(s2a, rid, xanFxMin(), xanFxMax()) : s2a);
+  const s2 = (al_eq(formalRetK, sym("int")) ? xanStAssumeRange(s2a, rid, xanFxMin(), xanFxMax()) : s2a);
   const eEnv = mapPut(cenv, sym("result"), cons(rid, retK));
   return xanLetOk((er(xanVcAssumePreds(ens, eEnv, [s2], genv)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(er, rid, retK, null), acc)));
 })())));
+})());
 })());
   }
 }
@@ -9719,9 +10640,10 @@ function xanIsTypedVecOpP(hd) {
 }
 
 /** Returns (cons vec-kind len) or nil */
+/** @param {ReadonlyMap<string, unknown>} env */
 function xanUntypedConstVecInfo(expr, env) {
-  if ((symbolp(expr) && env.has(expr))) {
-    return env.get(expr);
+  if (symbolp(expr)) {
+    return al_map_get_or(env, expr, null);
   } else if ((pairp(expr) && al_truthy(xanProperListP(expr)) && symbolp(head(expr)))) {
     const hd = head(expr);
     const args = tail(expr);
@@ -9958,12 +10880,12 @@ function xanUntypedSafetyExpr(expr, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
       }
     } else if (tsigs.has(hd)) {
       const sig = tsigs.get(hd);
-      if (((al_at(sig, 0n) === null) && (al_at(sig, 3n) === null) && (alen === 0n))) {
+      if (((al_at(sig, 0n) === null) && (al_at(sig, 3n) === null) && (al_at(sig, 8n) === null) && (alen === 0n))) {
         return cons(true, null);
       } else {
         return cons(null, ("Safety error in untyped " + ctx + ": cannot call typed/contracted function '" + String(hd) + "' from untyped function (add type annotations to caller)"));
       }
-    } else if (((al_eq(hd, sym("null")) || al_eq(hd, sym("pairp")) || al_eq(hd, sym("numberp")) || al_eq(hd, sym("stringp")) || al_eq(hd, sym("symbolp")) || al_eq(hd, sym("vecp")) || al_eq(hd, sym("mapp")) || al_eq(hd, sym("i64-vecp")) || al_eq(hd, sym("f64-vecp")) || al_eq(hd, sym("f32-vecp")) || al_eq(hd, sym("i32-vecp")) || al_eq(hd, sym("u8-vecp")) || al_eq(hd, sym("str"))) && (alen === 1n))) {
+    } else if (((al_eq(hd, sym("null")) || al_eq(hd, sym("pairp")) || al_eq(hd, sym("numberp")) || al_eq(hd, sym("stringp")) || al_eq(hd, sym("symbolp")) || al_eq(hd, sym("vecp")) || al_eq(hd, sym("pvecp")) || al_eq(hd, sym("mapp")) || al_eq(hd, sym("i64-vecp")) || al_eq(hd, sym("f64-vecp")) || al_eq(hd, sym("f32-vecp")) || al_eq(hd, sym("i32-vecp")) || al_eq(hd, sym("u8-vecp")) || al_eq(hd, sym("str"))) && (alen === 1n))) {
       return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
     } else if (((al_eq(hd, sym("equal")) || al_eq(hd, sym("cons"))) && (alen === 2n))) {
       return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
@@ -9971,7 +10893,7 @@ function xanUntypedSafetyExpr(expr, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
       return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
     } else if ((al_eq(hd, sym("map")) && (al_mod(alen, 2n) === 0n))) {
       return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
-    } else if ((al_eq(hd, sym("make-map")) && (alen === 0n))) {
+    } else if (((al_eq(hd, sym("make-map")) || al_eq(hd, sym("pvec-empty"))) && (alen === 0n))) {
       return cons(true, null);
     } else if ((al_eq(hd, sym("f64")) && (alen === 1n) && numberp(head(args)))) {
       return cons(true, null);
@@ -10267,6 +11189,29 @@ function xanHasAnyNonnullP(xs) {
   }
 }
 
+/** Bind a function's explicit type parameters to distinct opaque (tparam . sym) kinds for parametric verification. */
+function xanBindFnTparams(tps, m) {
+  if ((tps === null)) {
+    return m;
+  } else {
+    return xanBindFnTparams(tail(tps), mapPut(m, head(tps), cons(sym("tparam"), head(tps))));
+  }
+}
+
+/** Resolve every parameter type annotation in a typed signature under a type-parameter binding map. */
+function xanTypedParamKindsIn(ptypes, smap, dmap, tpBind, acc) {
+  if ((ptypes === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const k = xanTypeKind(head(ptypes), smap, dmap, tpBind);
+    if ((k === null)) {
+      return cons(null, null);
+    } else {
+      return xanTypedParamKindsIn(tail(ptypes), smap, dmap, tpBind, cons(k, acc));
+    }
+  }
+}
+
 /** Build typed signatures table for all fully-typed pure defuns (reject partially-typed signatures!) */
 function xanTryBuildTsig(d, smap, dmap, recursion) {
   const nm = al_at(d, 0n);
@@ -10277,32 +11222,20 @@ function xanTryBuildTsig(d, smap, dmap, recursion) {
   const reqs = al_at(d, 6n);
   const ens = al_at(d, 7n);
   const decs = al_at(d, 8n);
+  const fnTps = al_at(d, 10n);
   const hasC = (al_bool((!(reqs === null))) || (al_bool((!(ens === null))) || al_bool((!(decs === null)))));
-  const hasT = ((!(retTy === null)) ? true : xanHasAnyNonnullP(ptypes));
+  const hasT = ((!(retTy === null)) ? true : al_or(xanHasAnyNonnullP(ptypes), () => al_bool((!(fnTps === null)))));
   if ((al_eq(capMode, sym("effect")) || (!(al_truthy(hasC) || al_truthy(hasT))))) {
     return cons(true, null);
   } else {
-    const retK = ((retTy === null) ? null : xanTypeKind(retTy, smap, dmap, null));
-    const pkr = xanTypedParamKinds(ptypes, smap, dmap, null);
+    const tpBind = ((fnTps === null) ? null : xanBindFnTparams(fnTps, new Map()));
+    const retK = ((retTy === null) ? null : xanTypeKind(retTy, smap, dmap, tpBind));
+    const pkr = xanTypedParamKindsIn(ptypes, smap, dmap, tpBind, null);
     if (((retK === null) || (head(pkr) === null))) {
       return cons(null, ("Verification error in " + String(nm) + ": cannot verify contract or partially-typed/unmodeled signature"));
     } else {
       const kind = recursion.get(nm);
-      return cons(true, [pnames, tail(pkr), retK, reqs, ens, decs, (al_eq(kind, sym("self")) || al_eq(kind, sym("mutual"))), al_eq(kind, sym("mutual"))]);
-    }
-  }
-}
-
-/** Resolve every parameter type annotation in a typed signature to a valid non-nil semantic kind. */
-function xanTypedParamKinds(ptypes, smap, dmap, acc) {
-  if ((ptypes === null)) {
-    return cons(true, reverse(acc));
-  } else {
-    const k = xanTypeKind(head(ptypes), smap, dmap, null);
-    if ((k === null)) {
-      return cons(null, null);
-    } else {
-      return xanTypedParamKinds(tail(ptypes), smap, dmap, cons(k, acc));
+      return cons(true, [pnames, tail(pkr), retK, reqs, ens, decs, (al_eq(kind, sym("self")) || al_eq(kind, sym("mutual"))), al_eq(kind, sym("mutual")), fnTps, ptypes, retTy]);
     }
   }
 }
@@ -10398,7 +11331,7 @@ function xanVerifyAllLaws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, lcnt
 
 /** Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion)) | (cons nil err) */
 function xanPrepareForms(rawForms) {
-  return xanLetOk(flat(xanFlattenModules(rawForms))(forms(xanExpandThreadForms(flat)), tar(xanCollectTypeArities(forms, new Map())), dv(xanCollectDecls(forms, tar, new Map(), null, new Map(), new Map(), null, new Map(), null, new Map(), new Map(), new Map()))), (() => {
+  return xanLetOk(flat(xanFlattenModules(rawForms))(forms(xanExpandThreadForms(flat)), tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())), normAmap(xanValidateAndNormAliases(al_at(tav, 2n), al_at(tav, 0n), al_at(tav, 1n))), dv(xanCollectDecls(forms, al_at(tav, 0n), normAmap, new Map(), null, new Map(), new Map(), null, new Map(), null, new Map(), new Map(), new Map()))), (() => {
   const smap = al_at(dv, 0n);
   const snames = al_at(dv, 1n);
   const dmap = al_at(dv, 2n);
@@ -10435,8 +11368,8 @@ function xanVerifyForms(rawForms) {
 })());
 }
 
-/** Parse an Alien source string with builtin parse-lisp (failing closed on floats) and run full verification. */
-/** @caps !try */
+/** Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification. */
+/** @param {string} src @returns {XanResPair} */
 function xanVerifySource(src) {
   return xanLetOk(forms(xanParseLisp(src))(), xanVerifyForms(forms));
 }
@@ -10561,7 +11494,7 @@ function xanVcProveDefunEquiv(d1, d2, sig, smap, dmap, vmap, fnmap, tsigs, cg, s
 
 /** Verify that a function's name, parameters, types, capabilities, and contracts are unchanged by optimization. */
 function xanDefunSigEqualP(d1, d2) {
-  return (al_eq(al_at(d1, 0n), al_at(d2, 0n)) && (al_equal(al_at(d1, 1n), al_at(d2, 1n)) && (al_equal(al_at(d1, 2n), al_at(d2, 2n)) && (al_equal(al_at(d1, 3n), al_at(d2, 3n)) && (al_eq(al_at(d1, 4n), al_at(d2, 4n)) && (al_equal(al_at(d1, 5n), al_at(d2, 5n)) && (al_equal(al_at(d1, 6n), al_at(d2, 6n)) && (al_equal(al_at(d1, 7n), al_at(d2, 7n)) && al_equal(al_at(d1, 8n), al_at(d2, 8n))))))))));
+  return (al_eq(al_at(d1, 0n), al_at(d2, 0n)) && (al_equal(al_at(d1, 1n), al_at(d2, 1n)) && (al_equal(al_at(d1, 2n), al_at(d2, 2n)) && (al_equal(al_at(d1, 3n), al_at(d2, 3n)) && (al_eq(al_at(d1, 4n), al_at(d2, 4n)) && (al_equal(al_at(d1, 5n), al_at(d2, 5n)) && (al_equal(al_at(d1, 6n), al_at(d2, 6n)) && (al_equal(al_at(d1, 7n), al_at(d2, 7n)) && (al_equal(al_at(d1, 8n), al_at(d2, 8n)) && al_equal(al_at(d1, 10n), al_at(d2, 10n)))))))))));
 }
 
 /** Check signature invariance on every defun and prove semantic equivalence for every defun whose body changed. */
@@ -10605,7 +11538,7 @@ function xanVerifyPreparedProg(p) {
 }
 
 /** Master --equiv-orig driver: verify both original and optimized programs and certify equivalence of every rewrite. */
-/** @caps !try */
+/** @param {string} origSrc @param {string} optSrc @returns {XanResPair} */
 function xanVerifyOptEquiv(origSrc, optSrc) {
   return xanLetOk(pr1(xanParseLisp(origSrc))(pr2(xanParseLisp(optSrc)), p1r(xanPrepareForms(pr1)), p2r(xanPrepareForms(pr2))), (() => {
   const p1 = p1r;
@@ -10634,7 +11567,7 @@ function xanStReport(name, pass, detail) {
 }
 
 /** Assert that every adversarial source program in a list is rejected by xan-verify-source. */
-/** @caps !try */
+/** @param {XanStrList} srcs @param {bigint} idx @returns {XanResPair} */
 function xanStAllRejected(srcs, idx) {
   if ((srcs === null)) {
     return cons(true, idx);
@@ -10690,7 +11623,7 @@ function xanStKernelForgeries() {
 }
 
 /** Test 2: Contracts (clamp, abs, max2, half-nonneg, plet, vectors, lists, fdiv-neg, fxshl) */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStContracts() {
   const src = ("(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n" + "  (requires (<= lo hi))\n" + "  (ensures (and (>= result lo) (<= result hi)))\n" + "  (if (< x lo) lo (if (> x hi) hi x)))\n" + "(def abs-val ((x i64)) -> i64\n" + "  (requires (> x -1152921504606846976))\n" + "  (ensures (>= result 0))\n" + "  (if (< x 0) (- 0 x) x))\n" + "(def max2 ((a i64) (b i64)) -> i64\n" + "  (ensures (and (>= result a) (>= result b)))\n" + "  (if (>= a b) a b))\n" + "(def half-nonneg ((n i64)) -> i64\n" + "  (requires (>= n 0))\n" + "  (ensures (>= result 0))\n" + "  (/ n 2))\n" + "(def div-neg-const () -> i64\n" + "  (ensures (and (= result -4) (= (mod 7 -2) -1)))\n" + "  (/ 7 -2))\n" + "(def plet-contract ((x i64)) -> i64\n" + "  (requires (< x 1152921504606846975))\n" + "  (ensures (= result (let ((x 1) (y x)) (+ x y))))\n" + "  (let ((x 1) (y x)) (+ x y)))\n" + "(def sum-pos ((v i64-vec)) -> i64\n" + "  (requires (<= (i64-vec-len v) 1))\n" + "  (ensures (>= (i64-vec-len v) 0))\n" + "  (i64-vec-sum v))\n" + "(def u8-sum-ok ((v u8-vec)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (u8-vec-sum v))\n" + "(def fxshl-ok ((x i64)) -> i64\n" + "  (requires (and (>= x -1000) (<= x 1000)))\n" + "  (ensures (= result (* x 4)))\n" + "  (fxshl x 2))\n" + "(def make-len ((n i64)) -> i64\n" + "  (requires (and (>= n 0) (<= n 33554432)))\n" + "  (ensures (= result n))\n" + "  (i64-vec-len (i64-vec-make n 7)))\n" + "(def set-len ((v i64-vec) (i i64) (x i64)) -> i64\n" + "  (requires (and (>= i 0) (< i (i64-vec-len v)) (>= x -1000) (<= x 1000)))\n" + "  (ensures (= result (i64-vec-len v)))\n" + "  (i64-vec-len (i64-vec-set v i x)))\n" + "(def ref-set-same ((v i64-vec) (x i64)) -> i64\n" + "  (requires (and (> (i64-vec-len v) 0) (>= x -1000) (<= x 1000)))\n" + "  (ensures (= result x))\n" + "  (i64-vec-ref (i64-vec-set v 0 x) 0))\n" + "(def list-nonneg ((xs (list i64))) -> i64\n" + "  (ensures (>= result 0))\n" + "  (length xs))\n" + "(def list-empty-len ((xs (list i64))) -> i64\n" + "  (requires (null xs))\n" + "  (ensures (= result 0))\n" + "  (len xs))\n" + "(def safe-div-mod ((a i64) (d i64)) -> i64\n" + "  (requires (> d 0))\n" + "  (ensures (and (>= result 0) (< result d)))\n" + "  (mod a d))\n" + "(def thread-arith ((x i64)) -> i64\n" + "  (requires (and (>= x 0) (<= x 1000)))\n" + "  (ensures (= result (+ (* x 2) 2)))\n" + "  (->> x (+ 1) (* 2)))\n" + "(def thread-hygiene ((__th_1 i64)) -> i64\n" + "  (requires (and (>= __th_1 0) (<= __th_1 1000)))\n" + "  (ensures (= result (+ __th_1 3)))\n" + "  (->> __th_1 (+ 1) (+ 2)))\n" + "(def thread-inline-ref ((x i64 (and (->> x (<= 0)) (<= x 1000)))) -> (i64 (->> result (<= 2)))\n" + "  (->> x (+ 2)))\n" + "(def vec-lit-let () -> i64 (ensures (= result 1)) (let ((v #(1 2))) 1))\n" + "(def vec-lit-len () -> i64 (ensures (= result 2)) (len #(1 2)))\n" + "(def vec-lit-form-len () -> i64 (ensures (= result 2)) (len (__xa_vec_lit 1 \"a\")))\n" + "(def vec-lit-empty-len () -> i64 (ensures (= result 0)) (length #()))\n");
   const r = xanVerifySource(src);
@@ -10701,7 +11634,7 @@ function xanStContracts() {
 }
 
 /** Test 3: ADTs, Structural Induction, Recursive Decreases, Non-Linear McCormick & Lex Decreases */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStRecAdt() {
   const src = ("(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n" + "(def eval-expr ((e Expr)) -> i64\n" + "  (ensures (and (>= result -1000000) (<= result 1000000)))\n" + "  (match e\n" + "    ((Lit n) (if (< n -1000000) -1000000 (if (> n 1000000) 1000000 n)))\n" + "    ((Add a b) (let ((s (+ (eval-expr a) (eval-expr b))))\n" + "                 (if (< s -1000000) -1000000 (if (> s 1000000) 1000000 s))))))\n" + "(def size-expr ((e Expr)) -> i64\n" + "  (ensures (and (>= result 1) (<= result 1000000)))\n" + "  (match e\n" + "    ((Lit _) 1)\n" + "    ((Add a b) (let ((s (+ 1 (+ (size-expr a) (size-expr b)))))\n" + "                 (if (> s 1000000) 1000000 s)))))\n" + "(def is-lit ((e Expr)) -> i64\n" + "  (match e ((Lit _) 1) (t 0)))\n" + "(def is-add ((e Expr)) -> i64\n" + "  (match e ((Add _ _) 1) (else 0)))\n" + "(def sum-to ((n i64)) -> i64\n" + "  (requires (and (>= n 0) (<= n 1000000)))\n" + "  (decreases n)\n" + "  (ensures (and (>= result 0) (<= result (* n 1000000))))\n" + "  (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n" + "(def double-down ((n i64)) -> i64\n" + "  (requires (and (>= n 0) (<= n 1000000000)))\n" + "  (decreases n)\n" + "  (ensures (= result (* 2 n)))\n" + "  (if (<= n 0) 0 (+ 2 (double-down (- n 1)))))\n" + "(def fact ((n i64)) -> i64\n" + "  (requires (and (>= n 0) (<= n 20)))\n" + "  (decreases n)\n" + "  (ensures (and (>= result 1) (<= result 1000000000)))\n" + "  (if (<= n 0) 1 (let ((p (* n (fact (- n 1))))) (if (> p 1000000000) 1000000000 p))))\n" + "(def lex-down ((m i64) (n i64)) -> i64\n" + "  (requires (and (>= m 0) (>= n 0)))\n" + "  (decreases m n)\n" + "  (ensures (>= result 0))\n" + "  (if (= m 0)\n" + "    (if (= n 0) 0 (lex-down 0 (- n 1)))\n" + "    (if (= n 0) (lex-down (- m 1) 5) (lex-down m (- n 1)))))\n" + "(def sq-nonneg ((x i64)) -> i64\n" + "  (requires (and (>= x -100000000) (<= x 100000000)))\n" + "  (ensures (>= result 0))\n" + "  (* x x))\n" + "(data Nat (Z) (S (n Nat)))\n" + "(def nat-lex ((a Nat) (b Nat)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 1000000)))\n" + "  (match a\n" + "    (Z (match b (Z 0) ((S b1) (let ((r (+ 1 (nat-lex (Z) b1)))) (if (> r 1000000) 1000000 r)))))\n" + "    ((S a1) (let ((r (+ 1 (nat-lex a1 (S b))))) (if (> r 1000000) 1000000 r)))))\n" + "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7)) (W3 (x Wrap7))\n" + "            (W4 (x Wrap7)) (W5 (x Wrap7)) (W6 (x Wrap7)) (W7 (x Wrap7)))\n" + "(def deep-adt-congr ((a Wrap7) (b Wrap7)) -> i64\n" + "  (requires (equal a b))\n" + "  (ensures (equal (W7 (W6 (W5 (W4 (W3 (W2 (W1 a)))))))\n" + "                  (W7 (W6 (W5 (W4 (W3 (W2 (W1 b)))))))))\n" + "  0)\n" + "(def nl-rsum14 ((v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)\n" + "                (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> i64\n" + "  (requires (and (>= v1 0) (>= v2 0) (>= v3 0) (>= v4 0) (>= v5 0) (>= v6 0) (>= v7 0)\n" + "                 (>= v8 0) (>= v9 0) (>= v10 0) (>= v11 0) (>= v12 0) (>= v13 0) (>= v14 0)\n" + "                 (<= (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 (+ v6 (+ v7 (+ v8 (+ v9 (+ v10 (+ v11 (+ v12 (+ v13 v14))))))))))))) 5)))\n" + "  (ensures (<= (* v1 v2) 25))\n" + "  (* v1 v2))\n");
   const r = xanVerifySource(src);
@@ -10718,7 +11651,7 @@ function xanStRecAdt() {
  * A diamond into a singleton recursive component must keep its callers
  * acyclic. A cycle closed through a contract must still be rejected.
  */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStCallGraph() {
   const diamond = xanVerifySource(("(def entry ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result 0)) (if (= n 0) (left n) (right n)))\n" + "(def right ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result 0)) (leaf n))\n" + "(def left ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result 0)) (leaf n))\n" + "(def leaf ((n i64)) -> i64 (requires (>= n 0)) (decreases n) (ensures (= result 0)) (if (= n 0) 0 (leaf (- n 1))))"));
   const mutual = xanVerifySource(("(def entry ((n i64)) -> i64 (requires (= (middle n) n)) n)\n" + "(def leaf ((n i64)) -> i64 (entry n))\n" + "(def middle ((n i64)) -> i64 (leaf n))"));
@@ -10730,7 +11663,7 @@ function xanStCallGraph() {
 }
 
 /** Test 4: Modules, Generics, Inline Refinements, Laws, Guards, Or-Pats, Hygiene */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStModulesLawsParity() {
   const src = ("(module math\n" + "  (export Option None Some Result Ok Err Box make-Box Box-val add-pos)\n" + "  (data (Option a) (None) (Some (val a)))\n" + "  (data (Result o e) (Ok (val o)) (Err (msg e)))\n" + "  (struct (Box a) (val a))\n" + "  (def add-pos ((a i64 (and (> a 0) (< a 1000000000))) (b i64 (and (> b 0) (< b 1000000000)))) -> (i64 (> result 0))\n" + "    (+ a b))\n" + "  (def box-id ((b (Box i64))) -> (Box i64)\n" + "    (make-Box (Box-val b)))\n" + "  (law add-zero (x) (+ x 0) x)\n" + "  (law factor-dist (a b c) (+ (* a b) (* a c)) (* a (+ b c)))\n" + "  (law sq-expand (x) (* (+ x 1) (+ x 1)) (+ (* x x) (+ (* 2 x) 1)))\n" + "  (law deg3-comm (x y) (* y (+ x (* x x))) (* (+ x (* x x)) y))\n" + "  (law let-shadow (x) (let ((x (+ x 1))) x) (+ x 1)))\n" + "(module other (verify-theorem add-zero (x) (+ x 0) x))\n" + "(module a__b\n" + "  (export SBox make-SBox SBox-x mk-sbox OptD NoneD SomeD optd-or Ddu x__y zdu Sdu__t make-Sdu__t Sdu__t-v)\n" + "  (struct SBox (x i64))\n" + "  (struct Sdu__t (v i64))\n" + "  (data OptD (NoneD) (SomeD (v i64)))\n" + "  (data Ddu (x__y (v i64)) (zdu))\n" + "  (def mk-sbox ((v i64 (> v 0))) -> (SBox (> (SBox-x result) 0)) (make-SBox v))\n" + "  (def optd-or ((o OptD) (d i64 (>= d 0))) -> (i64 (>= result 0))\n" + "    (match o (NoneD d) ((SomeD n) (if (> n 0) n 0)))))\n" + "(import a__b :only (OptD NoneD SomeD Ddu x__y zdu Sdu__t make-Sdu__t Sdu__t-v))\n" + "(def use-optd ((o OptD)) -> (i64 (>= result 0))\n" + "  (match o (NoneD 0) ((SomeD n) (if (> n -1152921504606846976) (if (>= n 0) n (- 0 n)) 0))))\n" + "(def use-dunder-var ((d Ddu)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match d ((x__y v) (if (>= v 0) v 0)) (zdu 0)))\n" + "(def use-dunder-st ((v i64 (> v 0))) -> (Sdu__t (> (Sdu__t-v result) 0)) (make-Sdu__t v))\n" + "(module m_\n" + "  (export Ts make-Ts Ts-x)\n" + "  (struct Ts (x i64)))\n" + "(import m_ :only (Ts make-Ts Ts-x))\n" + "(def use-m-us ((v i64 (> v 0))) -> (Ts (> (Ts-x result) 0)) (make-Ts v))\n" + "(def list-cons-ok () -> (list i64)\n" + "  (ensures (= (len result) 2))\n" + "  (cons 1 (cons 2 nil)))\n" + "(module app\n" + "  (import math :as m :only (add-pos))\n" + "  (export bumped bumped-th)\n" + "  (def inc1 ((x i64 (and (>= x 0) (< x 999999999)))) -> (i64 (>= result 1)) (+ x 1))\n" + "  (def bumped ((x i64 (and (> x 0) (< x 999999999)))) -> (i64 (>= result 2))\n" + "    (m/add-pos x 1))\n" + "  (def bumped-th ((x i64 (and (> x 0) (< x 999999998)))) -> (i64 (>= result 3))\n" + "    (->> x inc1 (m/add-pos 1))))\n" + "(law thread-law (x) (->> x (+ 1) (* 2)) (+ (* 2 x) 2))\n" + "(import math)\n" + "(import app :only (bumped))\n" + "(def io-logger ((msg str)) -> i64 (!io !fs-ro) (print msg) 0)\n" + "(def opt-positive-or ((o (Option i64)) (d i64 (>= d 0))) -> (i64 (>= result 0))\n" + "  (match o (None d) ((Some n) :when (> n 0) n) ((Some _) 0)))\n" + "(def score-result ((opt (Option (Result i64 str)))) -> (i64 (>= result 0))\n" + "  (match opt\n" + "    (None 0)\n" + "    ((Some (Ok n)) :when (and (> n 10) (< n 1000000)) (* n 2))\n" + "    ((Some (Ok n)) :when (> n 0) n)\n" + "    ((Some (Ok _)) 0)\n" + "    ((Some (Err _msg)) 0)))\n" + "(def nested-res ((flag bool) (x i64)) -> (Option (Result i64 str))\n" + "  (if flag (Some (Ok x)) (None)))\n" + "(def when-fallthrough ((x i64)) -> (i64 (>= result 0))\n" + "  (match x (v :when (and (> v 10) (< v 1000000)) (* v 2)) (v :when (> v 0) v) (_ 0)))\n" + "(def when-or-test ((x i64)) -> (i64 (>= result 1))\n" + "  (match x ((or 1 2) :when (> x 0) (+ x 10)) (_ 1)))\n" + "(def caller-bumped ((n i64 (and (> n 0) (< n 999999999)))) -> (i64 (>= result 2)) (bumped n))\n" + "(struct Point (x i64) (y i64))\n" + "(def pt-pos ((x i64 (> x 0))) -> (Point (> (Point-x result) 0)) (make-Point x 0))\n" + "(def raw-i64-ok () -> Point (make-Point (+ 1152921504606846975 10) 0))\n" + "(def req-only ((x i64 (> x 0))) -> i64 x)\n" + "(def list-ne ((xs list)) -> (list (not (null result))) (requires (not (null xs))) xs)\n" + "(def i32-safe-add-len ((a i32-vec) (b i32-vec)) -> i64\n" + "  (requires (= (i32-vec-len a) (i32-vec-len b)) (> (i32-vec-len a) 0))\n" + "  (ensures (= result (i32-vec-len a)))\n" + "  (i32-vec-len (i32-vec-add a b)))\n" + "(def u8-safe-find ((v u8-vec) (s i64)) -> i64\n" + "  (requires (and (>= s 0) (<= s (u8-vec-len v))))\n" + "  (ensures (and (>= result -1) (< result (u8-vec-len v))))\n" + "  (u8-vec-find v 65 s))\n" + "(def f32-safe-add-len ((a f32-vec) (b f32-vec) (k f64)) -> i64\n" + "  (requires (= (f32-vec-len a) (f32-vec-len b)))\n" + "  (ensures (= result (f32-vec-len a)))\n" + "  (f32-vec-len (f32-vec-scale (f32-vec-add a b) k)))\n" + "(def req-pos ((x i64)) -> i64 (requires (and (> x 0) (< x 1000000000))) (ensures (>= result 2)) (+ x 1))\n" + "(def use-req-let ((a i64) (b i64)) -> i64\n" + "  (requires (and (> a 0) (< a 1000000000) (> b 0) (< b 1000000000))) (ensures (>= result 4))\n" + "  (let ((p (req-pos a)) (q (req-pos b))) (+ p q)))\n" + "(def use-req-contract ((a i64)) -> i64\n" + "  (ensures (= result (if (and (> a 0) (< a 1000000000)) (req-pos a) 1)))\n" + "  (if (and (> a 0) (< a 1000000000)) (req-pos a) 1))\n" + "(def res-inc ((result i64)) -> i64 (requires (and (>= result 0) (< result 1000000000))) (ensures (>= result 1)) (+ result 1))\n" + "(def cond-else ((else bool)) -> i64 (ensures (= result (if else 1 0))) (cond (else 1) (t 0)))\n" + "(def string-identity ((s str)) -> str (ensures (equal result s)) s)\n" + "(def hy-local ((x-y i64)) -> i64 (ensures (equal result x-y)) (let ((x_y 16)) x-y))\n" + "(def hy-contract ((a-b i64)) -> i64 (ensures (let ((a_b 16)) (= result a-b))) a-b)\n" + "(def match-or ((x i64)) -> i64 (ensures (or (= result 10) (= result 0))) (match x ((or 1 2) 10) (_ 0)))\n" + "(def mb ((x i64)) -> i64 (ensures (>= result 0)) (match (< x 1) (nil 0) (t 1)))\n" + "(def bool-truthy-ok ((b bool)) -> i64 (ensures (or (= result 0) (= result 1))) (if b 1 0))\n" + "(def bool-ret-ok ((x i64)) -> bool (ensures (or (eq result t) (eq result nil))) (< x 1))\n");
   const r = xanVerifySource(src);
@@ -10741,7 +11674,7 @@ function xanStModulesLawsParity() {
 }
 
 /** Test 5: Pure Integer Gaps (CG cuts + Branch-and-Bound) & SAT Non-False-Pass */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStIntGaps() {
   const okSrc = ("(def odd-eq-even ((x i64)) -> i64\n" + "  (ensures (= result 0))\n" + "  (if (= (* 2 x) 1) (/ 1 0) 0))\n" + "(def diamond-gap ((x i64) (y i64)) -> i64\n" + "  (ensures (= result 0))\n" + "  (if (and (= (+ x y) 1) (= (- x y) 0)) 999 0))\n" + "(def squeeze-int ((x i64)) -> i64\n" + "  (requires (and (>= (* 2 x) 3) (<= (* 2 x) 4)))\n" + "  (ensures (= result 2))\n" + "  x)\n");
   const badSat = ["(def sat-bad ((x i64) (y i64)) -> i64 (requires (and (= (+ (* 2 x) (* 3 y)) 5) (>= x 1) (>= y 1))) (ensures (= result 999)) 0)", "(def false-clamp ((x i64) (lo i64) (hi i64)) -> i64 (ensures (and (>= result lo) (<= result hi))) (if (< x lo) lo (if (> x hi) hi x)))", "(def false-law-test ((x i64)) -> i64 x) (law bad-add (x) (+ x 1) (+ x 2))", "(law bad-dist (a b c) (* a (+ b c)) (+ (* a b) c))", "(def vacuous-req ((x i64)) -> i64 (requires (and (> x 0) (< x 0))) (ensures (= result 999)) (/ 1 0))", "(def vacuous-gap ((x i64)) -> i64 (requires (= (* 2 x) 1)) (ensures (= result 999)) 0)"];
@@ -10752,7 +11685,7 @@ function xanStIntGaps() {
 }
 
 /** Test 6: Hardening Fail-Closed Suite (60+ adversarial rejection cases matching xa_lean) */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStHardening() {
   const rejectSrcs = ["(defun bad-ens (x) (ensures (= result x)) x)", "(def bad ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))", "(def bad-req ((x i64)) -> i64 (requires (> x 0)) (car (cons x 0)))", "(def bad-req-untyped (x) (requires (> x 0)) x)", "(def div0 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))", "(def mod0 ((x i64)) -> i64 (mod x 0))", "(def fxdiv0 ((x i64)) -> i64 (fx/ x 0))", "(def div-unguarded ((x i64) (y i64)) -> i64 (ensures (= result 0)) (/ x y))", "(def div-shadow ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (ensures (= result 0)) (let ((y 0)) (/ x y)))", "(def bad-rec ((n i64)) -> i64 (ensures (>= result 0)) (if (<= n 0) 0 (bad-rec (- n 1))))", "(def bad-compare ((s str)) -> str (ensures (= result s)) s)", "(def bad-order ((s str)) -> str (requires (<= s s)) s)", "(def bad-measure ((s str)) -> str (decreases s) s)", "(data bad-data (cons (a i64) (b i64)))", "(def bad-truth (t) t)", "(def bad-default () (cond (else 0)))", "(def + ((x i64) (y i64)) -> i64 x)", "(def local-call (+ x) (+ x 1))", "(def local-let (x) (let ((+ x)) (+ x 1)))", "(def local-let-star (x) (let* ((+ x) (y (+ x 1))) y))", "(def local-match (x) (match x ((cons + y) (+ y 1)) (_ 0)))", "(def bad-int-t ((x i64)) -> i64 (ensures (= result 1)) (match x (0 1) (t 2)))", "(defun match-dup (e) (match e ((cons x x) x) (_ 0)))", "(def eq-big () -> bool (ensures result) (eq (+ 1152921504606846975 1) (+ 1152921504606846975 1)))", "(def eq-heap () (let ((p (cons 1 2))) (eq p p)))", "(def fx-big () -> i64 (ensures (< result 0)) (fx+ (+ 1152921504606846975 1) 0))", "(def fx-big-lit () -> i64 (ensures (< result 0)) (fx+ 1152921504606846976 0))", "(def fx-overflow ((x i64)) -> i64 (requires (= x 1152921504606846975)) (ensures (> result 0)) (fx+ x 1))", "(def bad-iv-set ((v i64-vec) (i i64) (x i64)) -> i64 (ensures (= result (i64-vec-len v))) (i64-vec-len (i64-vec-set v i x)))", "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))", "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 (+ 1152921504606846975 1))))", "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))", "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))", "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))", "(def bad-i32-set ((v i32-vec) (i i64) (x i64)) -> i64 (ensures (= result (i32-vec-len v))) (i32-vec-len (i32-vec-set v i x)))", "(def bad-i32-add ((a i32-vec) (b i32-vec)) -> i32-vec (i32-vec-add a b))", "(def bad-i32-dot ((a i32-vec) (b i32-vec)) -> i64 (i32-vec-dot a b))", "(def bad-u8-ref ((v u8-vec)) -> i64 (ensures (= result 0)) (u8-vec-ref v 0))", "(def bad-u8-find ((v u8-vec)) -> i64 (ensures (= result -1)) (u8-vec-find v 65 999))", "(def bad-u8-byte ((v u8-vec)) -> i64 (requires (> (u8-vec-len v) 0)) (u8-vec-find v 300 0))", "(def bad-f32-ref ((v f32-vec)) -> f64 (f32-vec-ref v 0))", "(def bad-f32-add ((a f32-vec) (b f32-vec)) -> f32-vec (f32-vec-add a b))", "(def bad-f32-dot ((a f32-vec) (b f32-vec)) -> f64 (f32-vec-dot a b))", "(def bad-f32-sum ((a f32-vec)) -> f64 (f32-vec-sum a))", "(def bad-f32-div0 (x y) (f32-vec-make 4 (/ x y)))", "(def bad-bool-eq-ret ((b bool)) -> bool (ensures (or (eq result t) (eq result nil))) b)", "(def bad-bool-eq-t ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1))", "(def bad-bool-eq-t2 ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1)) (def bad-bool-eq-g ((x bool)) -> i64 (bad-bool-eq-t2 x))", "(struct cfg (flag bool) (n i64)) (def bad-bool-field ((c cfg)) -> i64 (ensures (= result 1)) (if (cfg-flag c) (if (eq (cfg-flag c) t) 1 0) 1))", "(data (Opt a) (Non) (Som (val a))) (def bad-bool-payload ((o (Opt bool))) -> i64 (ensures (= result 1)) (match o ((Non) 1) ((Som b) (if b (if (eq b t) 1 0) 1))))", "(def bad-bool-match ((b bool)) -> i64 (ensures (>= result 0)) (match b (nil 0) (t 1)))", "(def bad-bool-and-val ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (and a b))", "(def bad-bool-or-val ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (or a b))", "(def bad-guard-bool ((b bool) (x i64)) -> i64 (ensures (= result 0)) (match b (nil 0) (t :when (> x 0) 0)))", "(def bad-guard-bool-u (b) (match b (nil 0) (t :when (> 1 0) 1)))", "(data Opt2 (None2) (Some2 (v i64))) (def bad-guard-adt ((o Opt2)) -> i64 (match o (None2 0) ((Some2 n) :when (> n 0) n)))", "(def bad-bool-inc ((b bool)) -> i64 (match b (nil 0)))", "(def bad-parlet1 ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet2 ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (if (< 0 m) (i32-vec-ref v 0) 0)))", "(def bad-parlet-alias ((v i32-vec)) -> i64 (let ((v (i32-vec-make 5 0)) (a v)) (i32-vec-ref a 0)))", "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))", "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-else ((x Opt4)) -> i64 (match x ((or None4 else) 1)))", "(data (NOpt a) (NNone) (NSome (v a))) (data (NRes o e) (NOk (v o)) (NErr (m e))) (def bad-nested-adt ((x (NOpt (NRes i64 str)))) -> i64 (match x (NNone 0) ((NSome (NOk n)) n)))", "(def bad-io-caller ((x i64)) -> i64 (eff x)) (def eff ((x i64)) -> i64 !io (print x) x)", "(def bad-io-ens ((x i64)) -> i64 !io (ensures (> result 0)) 1)", "(def bad-pure ((x i64)) -> i64 !pure x)", "(def bad-cap ((x i64)) -> i64 !bogus x)", "(def bad-bang-ty ((x !i64)) -> i64 x)", "(def bad-unknown-ty ((x BogusTy)) -> i64 0)", "(def bad-dup-let ((x i64)) -> i64 (let ((a 1) (a 2)) a))", "(def bad-dup-parlet ((x i64)) -> i64 (par-let ((a 1) (a 2)) a))", "(def bad-bare-special () if)", "(def eff (x) !io (print x)) (def leak-fn () eff)", "(def leak-bi () sys-exec)", "(def eff (x) !io (print x)) (def leak-par () (let ((eff 1) (y eff)) y))", "(def bad-u8-val ((v !u8-vec)) -> !u8-vec (requires (> (u8-vec-len v) 0)) (u8-vec-set v 0 256))", "(struct CycA (b CycB)) (struct CycB (a CycA))", "(module ../evil (defun f (x) x))", "(module a (export ghost) (defun x () 1))", "(module a (import a) (defun x () 1))", "(module a (import b) (defun f () 1)) (module b (import a) (defun g () 1))", "(module a (export x) (defun x () 1)) (module b (export x) (defun x () 2)) (module c (import a) (import b) (defun y () (x)))", "(module a (export f) (defun f () 1) (defun priv () 2)) (def g () (a/priv))", "(module a (export f) (defun f () 1)) (def g () (a/f))", "(def flt-eq ((x f64)) -> bool (ensures result) (equal x x))", "(def flt-disj () -> i64 (ensures (= result 0)) (if (equal 1.0 1.00) 999 0))", "(def flt-neg0 () -> i64 (ensures (= result 0)) (if (equal -0.0 0.0) 999 0))", "(struct FBox (x f64)) (def fbox-eq ((b FBox)) -> bool (ensures result) (equal b b))", "(def f32-round () -> i64 (ensures (= result 0)) (if (equal (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 16777216) 0) (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 16777217) 0)) 0 1))", "(def f32-bridge ((x i64)) -> i64 (requires (= x 16777217)) (ensures (= result 0)) (let ((v (f32-vec-set (f32-vec-make 1 0.0) 0 x))) (if (equal (f32-vec-ref v 0) 16777217.0) 0 1)))", "(def helper ((x i64)) -> i64 (ensures (= result 42)) 42) (def evil ((helper i64)) -> i64 (ensures (= result 42)) (helper 0))", "(def helper ((x i64)) -> i64 (+ x 1)) (law bad-shadow (helper) (helper 0) 1)", "(def sdiv ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (/ x y)) (def evil-div () (sdiv 10 0))", "(def need-b ((b bool)) -> i64 (ensures (or (= result 1) (= result 2))) (match b (nil 1) (t 2))) (def evil-b () (need-b 42))", "(data NatT (ZT) (ST (n NatT))) (def bad-nt ((x NatT)) -> i64 (match x ((ST t) 1) (ZT 0)))", "(def need-il ((xs (list i64))) -> i64 (len xs)) (def pass-raw ((xs list)) -> i64 (need-il xs))", "(def trick-shadow (x) (let ((v (i64-vec-make 5 0))) (match x (v (i64-vec-ref v 0)))))", "(def trick-kind () (let ((v (u8-vec-make 5 0))) (i64-vec-ref v 0)))", "(def trick-fx (x) (fx* x x))", "(def trick-f64v () (f64-vec-axpy nil nil nil))", "(def trick-bind (x) (let ((v (i64-vec-make 5 0))) (bind (v) (values x) (i64-vec-ref v 0))))", "(def bad-vlen-arity ((v i64-vec)) -> i64 (i64-vec-len v 1))", "(def evil-nan ((fv f32-vec) (xs (list i64))) -> i64 (requires (> (len fv) 0)) (ensures (= result 0)) (let ((l1 (cons (f32-vec-ref fv 0) xs)) (l2 (cons (f32-vec-ref fv 0) xs))) (if (equal l1 l2) 0 1)))", "(def pass-raw-cons ((xs list)) -> (list i64) (cons 1 xs))", "(def evil-length ((v i64-vec)) -> i64 (requires (= (len v) 5)) (ensures (= result 5)) (length v))", "(def evil-len-oob ((v i64-vec)) -> i64 (requires (= (len v) 5)) (i64-vec-ref v (- 9 (length v))))", "(module a__b (export Opt None Some) (data Opt (None) (Some (v i64)))) (import a__b) (def evil ((x Opt)) -> i64 (ensures (= result 999)) (match x (None 999) ((Some v) 0)))", "(struct PointC (x i64)) (def PointC-x ((p PointC)) -> i64 (ensures (= result 999)) 999) (def evil () -> i64 (ensures (= result 0)) (PointC-x (make-PointC 0)))", "(struct PointU (x i64)) (def PointU-with-x ((p PointU) (v i64)) -> PointU (make-PointU 999)) (def evil () -> i64 (ensures (= result 5)) (PointU-x (PointU-with-x (make-PointU 0) 5)))", "(struct PointM (x i64)) (def make-PointM ((x i64)) -> i64 999) (def evil () -> i64 (ensures (= result 0)) (PointM-x (make-PointM 0)))", "(data OptC (NoneC) (SomeC (v i64))) (def SomeC ((x i64)) -> i64 (ensures (= result 999)) 999) (def evil () -> i64 (ensures (= result 5)) (match (SomeC 5) (NoneC 0) ((SomeC v) v)))", "(def bad-at () (at (u8-vec-make 2 7) 99))", "(def bad-put () (put (u8-vec-make 2 7) 0 999))", "(def bad-vref () (vec-ref (vec 1) 99))", "(law bad-trailing (x) (+ x 0) x extra)", "(module m (verify-theorem bad-trailing (x) (+ x 0) x extra))", "(module m (bidi-law bad-tail () 1 1 . extra))", "(module m (law nil () 1 1))", "(verify-theorem t () 1 1)", "(module m (verify-theorem bad-nil-var (nil) 1 1))", "(bidi-law bad-t-var (t) 1 1)", "(law duplicate () 1 1) (verify-theorem duplicate () 2 2)", "(module m (verify-theorem duplicate () 1 1) (bidi-law duplicate () 2 2))", "(module m (def + ((a i64) (b i64)) -> i64 0) (def f ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1)))", "(module m (export +) (def + ((a i64) (b i64)) -> i64 0)) (import m) (def f () -> i64 (+ 1 2))", "(module m (def - ((a i64) (b i64)) -> i64 0) (def f () -> i64 (- 5 1)))", "(module m (def = ((a i64) (b i64)) -> bool t) (def f () -> bool (= 1 2)))", "(module m (struct + (x i64)) (def f () -> i64 0))", "(module m (data D (+ (x i64))) (def f () -> i64 0))", "(def ovf-ret () -> i64 (ensures (> result 0)) (+ 1152921504606846975 1))", "(def ovf-abs ((x i64)) -> i64 (ensures (>= result 0)) (if (< x 0) (- 0 x) x))", "(def id64 ((x i64)) -> i64 x) (def ovf-arg () -> i64 (id64 (+ 1152921504606846975 1)))", "(data OBox (OB (v i64))) (def ovf-adt () -> OBox (OB (+ 1152921504606846975 1)))", "(struct RawS (a i64) (b i64)) (def ovf-raw64 () -> RawS (make-RawS (+ 9223372036854775807 1) 0))", "(struct RawS2 (a i64) (b i64)) (def ovf-raw-read ((p RawS2)) -> i64 (RawS2-a p))", "(struct (GBox a) (v a)) (def ovf-gbox () -> (GBox i64) (make-GBox (+ 1152921504606846975 1)))", "(def ovf-vsum ((v i64-vec)) -> i64 (i64-vec-sum v))", "(def ovf-idot ((a i32-vec) (b i32-vec)) -> i64 (requires (= (i32-vec-len a) (i32-vec-len b))) (i32-vec-dot a b))", "(def bad-fxshl-k ((x i64)) -> i64 (requires (= x 0)) (fxshl x 61))", "(def bad-fxshl-ovf ((x i64)) -> i64 (fxshl x 1))", "(data NOpt (NNone) (NSome (v i64))) (def bare-none () -> NOpt NNone)", "(data NOptU (NNoneU) (NSomeU (v i64))) (def bare-none-u () NNoneU)", "(module m (export D x__y z) (data D (x__y (v i64)) (z))) (import m) (def bad-du ((d D)) -> i64 (ensures (= result 999)) (match d ((x__y v) 0) (z 999)))", "(struct UPt (x i64)) (def bad-u-pt () (UPt-x 42))", "(data UOpt (UNone) (USome (v i64))) (def bad-u-adt () (USome-v 42))", "(def bad-u-get (x) (get x 'a))", "(def bad-u-mput (x) (map-put x 'a 1))", "(def bad-u-car (x) (car x))", "(def bad-u-cdr (x) (cdr x))", "(def bad-u-bind (x) (bind (a b) x a))", "(def bad-u-bind-arity () (bind (a b) (values 1) a))", "(def bad-u-match (x) (match x (0 1)))", "(def bad-u-arith (x) (+ x 1))", "(def bad-u-rec (x) (bad-u-rec x))", "(def bad-u-mut1 (x) (bad-u-mut2 x)) (def bad-u-mut2 (x) (bad-u-mut1 x))", "(def bad-pt ((x i64) y) (+ x 1))", "(def bad-pt2 (x) -> i64 x)", "(def bad-var-cmp ((x i64)) -> bool (< 1 x 10))", "(def bad-var-eq ((x i64) (y i64)) -> bool (= 1 x y))", "(def bad-f32-scale-int ((v f32-vec)) -> f32-vec (f32-vec-scale v 2))", "(def bad-f32-scale-int-u () (f32-vec-scale (f32-vec-make 2 0) 2))", "(def bad-float-lit () -> f64 1.5)", "(def bad-float-lit-u () 1.5)", "(def bad-case-dup ((x i64)) -> i64 (case x (t 1) (else 2)))", "(def bad-case-dup-u (x) (case x (else 1) (t 2)))", "(def f64 ((s str)) -> i64 (len s)) (def caller () (f64 42))", "(def intp ((x i64)) -> i64 (requires (> x 0)) (/ 10 x)) (def caller () (intp 0))", "(def f64 ((s str)) -> i64 (len s)) (def caller () (f32-vec-scale (f32-vec-make 1 0) (f64 2)))", "(module a (export none) (def none ((x i64)) -> i64 x)) (module b (export opt some none) (data opt (some (v i64)) none)) (import a) (import b) (def f ((x opt)) -> i64 (match x (none 0)))", "(def bad-u-makemap () (make-map 'a 1))", "(def bad-th-empty () -> i64 (->>))", "(def bad-th-let () -> i64 (->> 1 (let ((x 2)) x)))", "(def bad-th-and () -> bool (->> t (and t)))", "(def bad-th-lit () -> i64 (->> 1 42))", "(def bad-th-nil-hd () -> i64 (->> 1 (nil 2)))", "(def bad-th-t-hd () -> i64 (->> 1 (t 2)))", "(def bad-th-nil () -> i64 (->> 1 nil))", "(def bad-th-t () -> i64 (->> 1 t))", "(def ->> ((x i64)) -> i64 x)", "(module m (def ->> ((x i64)) -> i64 x))", "(def bad-bare-th () ->>)", "(def bad-sh-th-let ((x i64)) -> i64 (let ((->> 1)) (->> x (+ 1))))", "(def bad-sh-th-param ((->> i64)) -> i64 (->> 1 (+ 2)))", "(def bad-sh-th-lets ((x i64)) -> i64 (let* ((->> 1) (y (->> x (+ 1)))) y))", "(def bad-sh-th-match ((x i64)) -> i64 (match x (->> (->> x (+ 1)))))", "(def bad-th-ovf () -> i64 (ensures (> result 0)) (->> 1152921504606846975 (+ 1)))", "(def bad-th-imp ((x i64)) -> i64 (->> x (+ 1) . 2))", "(module m (export f) (def f 123 456))", "(module m (export f) (def f () 1)) (def g 123 456)", "(module m (export f) (def f () 1)) (def g ((x i64) . 1) 0)", "(module m (export f) (def f () 1)) (struct)", "(module m (export f) (def f () 1)) (data)", "(def bad-vec-len () -> i64 (ensures (= result 3)) (len #(1 2)))", "(def bad-vec-eq () -> bool (equal #(1 2) #(1 2)))", "(def bad-vec-type () -> i64-vec #(1 2))"];
   const r = xanStAllRejected(rejectSrcs, 0n);
@@ -10760,7 +11693,7 @@ function xanStHardening() {
 }
 
 /** Test 7: Kernel-Certified Optimizer Equivalence (--equiv-orig) */
-/** @caps (!io !try) */
+/** @caps !io */
 function xanStOptEquiv() {
   const ok1 = xanVerifyOptEquiv("(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fx* x 2))", "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fxshl x 1))");
   const ok2 = xanVerifyOptEquiv("(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx+ (fx* x y) (fx* x z)))", "(def dist ((x i64) (y i64) (z i64)) -> i64 (requires (and (>= x -100) (<= x 100) (>= y -100) (<= y 100) (>= z -100) (<= z 100))) (fx* x (fx+ y z)))");
@@ -10818,7 +11751,7 @@ function xanStAllAgree(srcs, idx) {
 }
 
 /** Assert that every positive source program in a list passes xan-verify-source. */
-/** @caps !try */
+/** @param {XanStrList} srcs @param {bigint} idx @returns {XanResPair} */
 function xanStAllRejectedNot(srcs, idx) {
   if ((srcs === null)) {
     return cons(true, idx);
@@ -10832,7 +11765,8 @@ function xanStAllRejectedNot(srcs, idx) {
   }
 }
 
-/** @caps (!io !try) */
+/** Verify hygienic short-circuiting `or` lowering when user parameters collide with `__xan_or`. */
+/** @caps !io */
 function xanStR5OrHygiene() {
   const okSrc = ("(def hygiene-or-false ((__xan_or bool)) -> i64\n" + "  (requires (not __xan_or))\n" + "  (ensures (= result 0))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-true ((__xan_or bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n");
   const okR = xanVerifySource(okSrc);
@@ -10842,7 +11776,21 @@ function xanStR5OrHygiene() {
   return xanStReport("r5-or-hygiene-fail-closed", ok, (al_truthy(ok) ? "R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass" : ((head(okR) === null) ? ("valid hygiene-or failed: " + tail(okR)) : tail(badR))));
 }
 
-/** Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG). */
+/** Test 11: Wave 2 type aliases, polymorphic defs, parameterized/unique containers, and 6 safe stdlib helpers. */
+/** @caps !io */
+function xanStW2AliasesPolyContainers() {
+  const okSrc = ("(type PosInt i64)\n" + "(type (BoxVec a) (vec a))\n" + "(type ChainA ChainB)\n" + "(type ChainB ChainC)\n" + "(type ChainC i64)\n" + "(type (PairOf a) (pair a a))\n" + "(type (Unary a) (fn (a) a))\n" + "(type Age PosInt)\n" + "(struct Person (name str) (age Age))\n" + "(data (Maybe a) (Nothing) (Just (v a)))\n" + "(type MaybeInt (Maybe i64))\n" + "(type a i64)\n" + "(type (WrapA a) (vec a))\n" + "(def inc ((x PosInt (and (> x 0) (< x 1000000)))) -> (PosInt (> result 1)) (+ x 1))\n" + "(def use-chain ((x ChainA (and (> x 0) (< x 100)))) -> (ChainA (> result 1)) (+ x 1))\n" + "(def bv-len ((v (BoxVec i64))) -> (i64 (>= result 0)) (len v))\n" + "(def person-age-id ((p Person)) -> Age (Person-age p))\n" + "(def maybe-or ((m MaybeInt)) -> i64 (match m (Nothing 0) ((Just n) n)))\n" + "(def pair-id ((p (PairOf i64))) -> (PairOf i64) p)\n" + "(def fn-id ((f (Unary i64))) -> (fn (i64) i64) f)\n" + "(def fn0-id ((f (fn () i64))) -> (fn () i64) f)\n" + "(def pv-id ((pv (pvec i64))) -> (pvec i64) pv)\n" + "(def uv-len ((v (!vec i64))) -> (i64 (>= result 0)) (len v))\n" + "(def um-id ((m (!map str i64))) -> (!map str i64) m)\n" + "(def (id a) ((x a)) -> a x)\n" + "(def (swap-first a b) ((x a) (y b)) -> a x)\n" + "(def (inc-with a) ((x i64 (and (> x 0) (< x 1000))) (tag a)) -> (i64 (> result 1)) (+ x 1))\n" + "(def (poly-wrap a) ((v (WrapA a))) -> (vec a) v)\n" + "(def call-poly ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result (+ n 1))) (+ (id n) 1))\n" + "(def call-swap ((n i64 (and (> n 0) (< n 100))) (s str)) -> (i64 (= result n)) (swap-first n s))\n" + "(def s-mget ((m (map str i64)) (k str)) -> i64 (map-get-or m k 0))\n" + "(def s-get ((m (!map str i64)) (k str)) -> i64 (get-or m k 0))\n" + "(def s-vget ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n" + "(def s-pvget ((pv (pvec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))\n" + "(def s-lhead ((xs (list i64))) -> i64 (list-head-or xs 0))\n" + "(def s-lhead-nil () -> (i64 (= result 42)) (list-head-or nil 42))\n" + "(def s-lhead-qnil () -> (i64 (= result 7)) (list-head-or '() 7))\n" + "(def s-parse ((s str)) -> vec (try-parse-lisp s))\n" + "(def (poly-vget a) ((v (vec a)) (i i64) (d a)) -> a (vec-get-or v i d))\n" + "(def (poly-lhead a) ((xs (list a)) (d a)) -> a (list-head-or xs d))\n" + "(module tal\n" + "  (export PosM BoxM inc-m pid-m)\n" + "  (type PosM i64)\n" + "  (type (BoxM a) (vec a))\n" + "  (def inc-m ((x PosM (and (> x 0) (< x 1000)))) -> (PosM (> result 1)) (+ x 1))\n" + "  (def (pid-m a) ((x a)) -> a x))\n" + "(import tal :as tm)\n" + "(def call-m ((x tm/PosM (and (> x 0) (< x 1000)))) -> (tm/PosM (> result 1)) (tm/inc-m x))\n" + "(def box-m-len ((v (tm/BoxM i64))) -> (i64 (>= result 0)) (len v))\n" + "(def call-pid-m ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result n)) (tm/pid-m n))\n" + "(struct NomA (lbl str) (x i64))\n" + "(type MyNomA NomA)\n" + "(def (ok-nom NomA) ((s MyNomA) (tag NomA)) -> i64 (NomA-x s))\n" + "(type FBar (|FN| (PosInt) PosInt))\n" + "(def use-fbar ((g FBar)) -> (fn (i64) i64) g)\n" + "(def (mk-empty a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-empty (- n 1))))\n" + "(def get-f64-list () -> (list f64) (mk-empty 0))\n" + "(def get-i64-list () -> (list i64) (mk-empty 0))\n" + "(def use-poly-inst () -> i64 (ensures (= result 1)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (if (equal ib (get-i64-list)) 1 0)))\n" + "(def get-none-f64 () -> (Maybe f64) (Nothing))\n" + "(def get-none-i64 () -> (Maybe i64) (Nothing))\n" + "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (if (equal ib (get-none-i64)) 1 0)))\n" + "(module m21 (export Pos21) (type Pos21 str))\n" + "(import m21)\n" + "(type Pos21 i64)\n" + "(def use-m21 ((x Pos21 (and (> x 0) (< x 100)))) -> (Pos21 (> result 1)) (+ x 1))\n" + "(module m22 (export Pos22) (type Pos22 i64) (def Pos22 ((x i64)) -> bool (> x 0)))\n" + "(import m22)\n" + "(def use-m22 ((x Pos22 (and (> x 0) (< x 100)))) -> (Pos22 (Pos22 result)) (+ x 1))\n");
+  const okR = xanVerifySource(okSrc);
+  const badSrcs = ["(type A A)", "(type A B) (type B A)", "(type (A x) (B x)) (type (B y) (A y))", "(type A (list A))", "(type A (fn (i64) A))", "(type (K x) i64) (type C (K C))", "(type (BoxVec a) (vec a)) (def f ((v BoxVec)) -> i64 0)", "(type (BoxVec a) (vec a)) (def f ((v (BoxVec i64 i64))) -> i64 0)", "(type PosInt i64) (def f ((x (PosInt i64))) -> i64 0)", "(type (Empty) i64)", "(type i64 str)", "(type type i64)", "(type !vec i64)", "(type (T i64) i64)", "(type (T a a) (pair a a))", "(type T i64) (struct T (x i64))", "(data D (Mk)) (type D i64)", "(type T i64) (type T str)", "(type NodeRef Node) (struct Node (next NodeRef))", "(type Age64 i64) (struct RawAge (age Age64)) (def bad-raw-alias ((r RawAge)) -> Age64 (RawAge-age r))", "(type UV (!vec i64)) (def f ((x (list UV))) -> i64 0)", "(def bad-bare-type () type)", "(def (f) ((x i64)) -> i64 x)", "(def (f a a) ((x a)) -> a x)", "(def (f i64) ((x i64)) -> i64 x)", "(def (f !a) ((x i64)) -> i64 x)", "(def (f m/a) ((x i64)) -> i64 x)", "(def (bad-swap a b) ((x a) (y b)) -> a y)", "(def (bad-add a) ((x a)) -> a (+ x 1))", "(def (bad-eq a) ((x a)) -> bool (ensures result) (equal x x))", "(def (bad-untyped a) (x) x)", "(def (same a) ((x a) (y a)) -> a x) (def bad ((n i64) (s str)) -> i64 (same n s))", "(def (id a) ((x a)) -> a x) (def bad ((s str)) -> i64 (id s))", "(def bad ((x (!pvec i64))) -> i64 0)", "(def bad ((x (!list i64))) -> i64 0)", "(def bad ((x (!pair i64 str))) -> i64 0)", "(def bad ((x (!i64-vec i64))) -> i64 0)", "(def bad ((x (!vec))) -> i64 0)", "(def bad ((x (!vec i64 i64))) -> i64 0)", "(def bad ((x (!map i64))) -> i64 0)", "(def bad ((x (!map str i64 bool))) -> i64 0)", "(def bad ((x (pvec))) -> i64 0)", "(def bad ((x (pvec i64 str))) -> i64 0)", "(def bad ((x (vec !vec))) -> i64 0)", "(def bad ((x (list (!vec i64)))) -> i64 0)", "(def bad ((x (fn ((!vec i64)) i64))) -> i64 0)", "(def bad ((x (fn (i64) (!vec i64)))) -> i64 0)", "(def bad-pv-len ((pv (pvec i64))) -> i64 (len pv))", "(def bad-pv-as-vec ((pv (pvec i64))) -> (vec i64) pv)", "(def bad ((m (map str i64)) (k str)) -> i64 (ensures (= result 0)) (map-get-or m k 0))", "(def bad ((v (vec i64)) (i i64)) -> i64 (ensures (>= result 0)) (vec-get-or v i 0))", "(def bad ((pv (pvec i64)) (i i64)) -> i64 (ensures (= result 0)) (pvec-get-or pv i 0))", "(def bad ((xs (list i64))) -> i64 (ensures (= result 0)) (list-head-or xs 0))", "(def bad ((s str)) -> vec (ensures (= (len result) 2)) (try-parse-lisp s))", "(def bad ((m (vec i64)) (k str)) -> i64 (map-get-or m k 0))", "(def bad ((v (pvec i64)) (i i64)) -> i64 (vec-get-or v i 0))", "(def bad ((pv (vec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))", "(def bad ((x i64)) -> i64 (list-head-or x 0))", "(def bad ((n i64)) -> vec (try-parse-lisp n))", "(def bad ((m (map str i64)) (k str)) -> i64 (map-get-or m k (+ 1152921504606846975 1)))", "(def bad () -> i64 (list-head-or (cons (+ 1152921504606846975 1) nil) 0))", "(def bad (m k d) (map-get-or m k d))", "(def bad (s) (try-parse-lisp s))", "(struct a (x i64)) (type MyA a) (type (VecA a) (vec MyA)) (def crash ((v (VecA i64))) -> i64 (fx+ (vec-get-or v 0 0) 0))", "(struct a (x i64)) (type MyA a) (struct (Box a) (val MyA) (item a)) (def crash ((b (Box i64))) -> i64 (fx+ (Box-val b) 0))", "(struct a (x i64)) (type MyA a) (def (forge a) ((s MyA)) -> a s)", "(struct a (x i64)) (def bad-nom ((s (__xan_nom a))) -> i64 0)", "(struct S (x i64)) (type (A B) (struct B)) (type B (A S)) (def f ((x B)) -> i64 (S-x x))", "(struct S (x i64)) (struct T (y str)) (type (Hack S) (struct S)) (def bad ((x (Hack T))) -> str (T-y x))", "(struct S (x i64)) (struct T (y str)) (type (Hack2 S) (|STRUCT| S)) (def bad ((x (Hack2 T))) -> str (T-y x))", "(struct a (x i64)) (type (Id a) (|FN| (a) a)) (def f ((g (Id i64))) -> (fn (a) i64) g)", "(type |Foo| i64) (type foo str) (def f ((x foo)) -> str x)", "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gf () -> (list f64) (mk-e 0)) (def gi () -> (list i64) (mk-e 0)) (def bad-m1 () -> i64 (let ((ib (gi)) (fa (gf))) (if (equal fa fa) 1 0)))", "(module m (export Pos) (type Pos i64)) (import m) (type Pos str) (def f ((x Pos)) -> i64 (+ x 1))", "(module m (export Pos) (type Pos i64) (def Pos ((x i64)) -> bool (> x 0))) (import m) (def bad ((x Pos)) -> (Pos (Pos result)) x)", "(def bad ((v (vec (list any)))) -> (vec (list any)) v)", "(def bad ((f (fn (any) i64))) -> (fn (any) i64) f)"];
+  const badR = xanStAllRejected(badSrcs, 0n);
+  const ok = (al_truthy(head(okR)) ? head(badR) : null);
+  return xanStReport("w2-aliases-poly-containers-stdlib", ok, (al_truthy(ok) ? (() => {
+  const v = tail(okR);
+  return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)));
+})() : ((head(okR) === null) ? ("positive suite failed: " + tail(okR)) : tail(badR))));
+}
+
+/** Execute all 11 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2). */
 /** @caps (!io !try) */
 function xanRunSelfTest() {
   const t0 = sysTimeNs();
@@ -10856,7 +11804,8 @@ function xanRunSelfTest() {
   const p8 = xanStReader();
   const p9 = xanStCallGraph();
   const p10 = xanStR5OrHygiene();
-  const ok = (al_truthy(p1) ? (al_truthy(p2) ? (al_truthy(p3) ? (al_truthy(p4) ? (al_truthy(p5) ? (al_truthy(p6) ? (al_truthy(p7) ? (al_truthy(p8) ? (al_truthy(p9) ? p10 : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const p11 = xanStW2AliasesPolyContainers();
+  const ok = (al_truthy(p1) ? (al_truthy(p2) ? (al_truthy(p3) ? (al_truthy(p4) ? (al_truthy(p5) ? (al_truthy(p6) ? (al_truthy(p7) ? (al_truthy(p8) ? (al_truthy(p9) ? (al_truthy(p10) ? p11 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const ms = xanFormatMs((sysTimeNs() - t0));
   print(((al_truthy(ok) ? "SELF-TEST ALL PASSED in " : "SELF-TEST FAILED in ") + ms + " ms"));
   if (al_truthy(ok)) {
@@ -10880,6 +11829,7 @@ function xanPrintHelp() {
 }
 
 /** Parse CLI flags (--file, --equiv-orig, --json, --stats, --self-test, --help) into an options map. */
+/** @param {XanStrList} args @param {ReadonlyMap<string, unknown>} opts @returns {XanResPair} */
 function xanParseArgs(args, opts) {
   if ((args === null)) {
     return cons(true, opts);
@@ -10926,13 +11876,13 @@ function xaCliMain() {
       return xanErr(tail(pr));
     } else {
       const opts = tail(pr);
-      if (al_truthy(opts.get("help"))) {
+      if (al_truthy(al_map_get_or(opts, "help", null))) {
         return xanPrintHelp();
-      } else if (al_truthy(opts.get("self-test"))) {
+      } else if (al_truthy(al_map_get_or(opts, "self-test", null))) {
         return xanRunSelfTest();
       } else {
-        const fp = opts.get("file");
-        const origFp = opts.get("equiv-orig");
+        const fp = al_map_get_or(opts, "file", null);
+        const origFp = al_map_get_or(opts, "equiv-orig", null);
         if ((fp === null)) {
           return xanErr("missing --file <path> (or --self-test)");
         } else if ((!al_truthy(xanRegularFileP(fp)))) {

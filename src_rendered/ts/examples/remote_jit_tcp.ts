@@ -42,8 +42,16 @@ function al_int(x: any): any { // int: integers unchanged, f64 truncated toward 
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-export type JitMsg = { _tag: "JitReq"; replyPid: Pid; replyPort: bigint; code: readonly unknown[]; fnName: string; payload: ReadonlyMap<unknown, unknown> } | { _tag: "JitResp"; tag: string; worker: Pid; ans: unknown } | { _tag: "JitBye" };
-export function JitReq(replyPid: Pid, replyPort: bigint, code: readonly unknown[], fnName: string, payload: ReadonlyMap<unknown, unknown>): JitMsg { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
+export type Port = bigint;
+
+export type AstWorkItem = [unknown, bigint];
+
+export type AstWorkStack = readonly AstWorkItem[];
+
+export type PayloadMap = ReadonlyMap<string, unknown>;
+
+export type JitMsg = { _tag: "JitReq"; replyPid: Pid; replyPort: Port; code: readonly unknown[]; fnName: string; payload: PayloadMap } | { _tag: "JitResp"; tag: string; worker: Pid; ans: unknown } | { _tag: "JitBye" };
+export function JitReq(replyPid: Pid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap): JitMsg { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
 export function JitResp(tag: string, worker: Pid, ans: unknown): JitMsg { return { _tag: "JitResp", tag, worker, ans }; }
 export function JitBye(): JitMsg { return { _tag: "JitBye" }; }
 
@@ -52,7 +60,7 @@ export function JitBye(): JitMsg { return { _tag: "JitBye" }; }
  * Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
  */
 // local
-function astPushVec(v: unknown, i: unknown, n: unknown, d: unknown, stk: unknown): unknown {
+function astPushVec(v: readonly unknown[], i: bigint, n: bigint, d: bigint, stk: AstWorkStack): AstWorkStack {
   if ((i >= n)) {
     return stk;
   } else {
@@ -62,7 +70,7 @@ function astPushVec(v: unknown, i: unknown, n: unknown, d: unknown, stk: unknown
 
 /** Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings. */
 // local
-function astBoundedLoop(stk: unknown, rem: unknown, maxDepth: unknown): unknown {
+function astBoundedLoop(stk: AstWorkStack, rem: bigint, maxDepth: bigint): boolean {
   if ((rem < 0n)) {
     return null;
   } else if ((stk === null)) {
@@ -97,7 +105,7 @@ function astBoundedLoop(stk: unknown, rem: unknown, maxDepth: unknown): unknown 
 
 /** Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds. */
 // local
-function astBoundedP(form: unknown, maxNodes: unknown, maxDepth: unknown): unknown {
+function astBoundedP(form: unknown, maxNodes: bigint, maxDepth: bigint): boolean {
   return astBoundedLoop([cons(form, 0n)], maxNodes, maxDepth);
 }
 
@@ -127,7 +135,7 @@ function rstripNlLoop(s: string, end: bigint): string {
 
 /** Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999. */
 // local
-function parsePortPair(p1: bigint, p2Raw: bigint): bigint {
+function parsePortPair(p1: Port, p2Raw: Port): Port {
   if ((p2Raw === p1)) {
     if ((p1 < 31999n)) {
       return al_wrap((p1 + 1n));
@@ -174,18 +182,18 @@ export function srvLoop(): unknown {
 
 /** Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop. */
 /** @caps (!actors !net !jit !try) */
-export function runServer(port: bigint): unknown {
+export function runServer(port: Port): unknown {
   nodeListen(1n, port);
   return srvLoop();
 }
 
 /** Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye. */
 /** @caps (!actors !net) */
-export function runClient(srvPort: bigint, cliPort: bigint): unknown {
+export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
   nodeConnect(1n, "127.0.0.1", srvPort);
   const remoteMain = makePid(1n, 1n);
   const code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2n], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]];
-  const m = new Map([[sym("kind"), sym("shipped-ast")], [sym("n"), 1000000000000000000000000000000n], [sym("v"), [10n, 20n, 30n, 40n]]]);
+  const m: PayloadMap = new Map([[sym("kind"), sym("shipped-ast")], [sym("n"), 1000000000000000000000000000000n], [sym("v"), [10n, 20n, 30n, 40n]]]);
   const _s = send(remoteMain, JitReq(self(), cliPort, code, "agent-task", m));
   const ans = (() => {
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -209,7 +217,7 @@ export function runClient(srvPort: bigint, cliPort: bigint): unknown {
 
 /** Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple. */
 /** @caps (!actors !exec) */
-export function spawnSrv(parent: Pid, comp: string, srvLp: string, port: bigint): unknown {
+export function spawnSrv(parent: Pid, comp: string, srvLp: string, port: Port): unknown {
   return send(parent, sysExec([comp, "--jit-aln", srvLp, "--call", "run-server", "--args", ("(" + String(port) + ")")], ""));
 }
 
@@ -230,7 +238,7 @@ function mkPrivDir(): string {
 /** Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock). */
 // local
 /** @caps !exec */
-function randomPort(): bigint {
+function randomPort(): Port {
   const r = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
   const out = rstripNlLoop(nth(1n, r), al_len(nth(1n, r)));
   if (((nth(0n, r) === 0n) && (al_len(out) > 0n))) {

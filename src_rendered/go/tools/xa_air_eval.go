@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 357 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 354 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -106,8 +106,34 @@ func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
+func alListHeadOr(xs any, d any) any {
+	if xs == nil {
+		return d
+	}
+	switch v := xs.(type) {
+	case AlPair:
+		return v.Head
+	case []any:
+		if len(v) == 0 {
+			return d
+		}
+		return v[0]
+	default:
+		panic("list-head-or: expected list")
+	}
+}
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -126,6 +152,48 @@ func alDel(m map[any]any, k any) map[any]any {
 func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alValues(xs ...any) []any { return xs }
+
+// Homogeneous list of strings (formatted tokens, function order, CLI args).
+type XaaeStrList = []string
+
+// Homogeneous list of fixnum integers (0..255 byte lists, kind metadata, unpacked float parts).
+type XaaeIntList = []int64
+
+// Set of exited/dead arena generation ids (`gen -> bool`).
+type XaaeGenSet = map[int64]bool
+
+// Map from virtual addresses to fixnum metadata (arena generation ids or allocation byte sizes).
+type XaaeIntMap = map[int64]int64
+
+// Sparse word-addressed virtual memory and Thread Context slot map (`addr/offset -> word/val`).
+type XaaeMemMap = map[int64]any
+
+// String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
+type XaaeStrMap = map[string]any
+
+// Runtime SSA environment mapping string var names and symbol MV-count tags to values.
+type XaaeEnvMap = map[any]any
+
+// Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
+type XaaeArenaStack = []struct{ Head int64; Tail int64 }
+
+// Explicit tail-recursive formatter stack of `(0 . literal-str)` and `(1 . runtime-val)` entries.
+type XaaeFmtStk = []struct{ Head int64; Tail any }
+
+// Parser result pair `(t . value)` on success or `(nil . error-msg)` on failure.
+type XaaeParseRes = struct{ Head bool; Tail any }
+
+// Homogeneous list of key-value or element pairs.
+type XaaePairList[A any, B any] = []struct{ Head A; Tail B }
+
+// Unary predicate function type.
+type XaaePred[A any] = func(A) bool
+
+// Homogeneous list of arbitrary runtime or AST values.
+type XaaeAnyList = []any
+
+// Homogeneous flat vector of arbitrary runtime or AST values.
+type XaaeAnyVec = []any
 
 // Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 func xaireFxMin() any {
@@ -173,7 +241,7 @@ func xaireU32Mod() any {
 }
 
 // Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
-func xaireFixnumP(v any) any {
+func xaireFixnumP(v any) bool {
 	return (numberp(v) && (!f64p(v)) && (v >= xaireFxMin()) && (v <= xaireFxMax()))
 }
 
@@ -220,7 +288,7 @@ func xairePow2(k any) any {
 }
 
 // Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
-func xaireTypeBits(ty any) any {
+func xaireTypeBits(ty any) int64 {
 	if alEqual(ty, "i8") {
 		return 8
 	} else if alEqual(ty, "i16") {
@@ -245,7 +313,7 @@ func xaireTypeBits(ty any) any {
 }
 
 // Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
-func xaireTypeBytes(ty any) any {
+func xaireTypeBytes(ty any) int64 {
 	if stringp(ty) {
 		if alEqual(ty, "i8") {
 			return 1
@@ -458,7 +526,7 @@ func xaireTruncRem(a any, b any) any {
 }
 
 // Tail-recursive counter for computing proper-list length without host stack growth.
-func xaireListLenLoop(xs any, n any) any {
+func xaireListLenLoop[A any](xs []A, n int64) int64 {
 	if (xs == nil) {
 		return n
 	} else {
@@ -467,12 +535,12 @@ func xaireListLenLoop(xs any, n any) any {
 }
 
 // Computes the length of a proper list in O(n) tail-recursively.
-func xaireListLen(xs any) any {
+func xaireListLen[A any](xs []A) int64 {
 	return xaireListLenLoop(xs, 0)
 }
 
 // Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs).
-func xaireProperListP(xs any) any {
+func xaireProperListP(xs any) bool {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
@@ -483,7 +551,7 @@ func xaireProperListP(xs any) any {
 }
 
 // Tail-recursively reverses a prefix list onto a tail list.
-func xaireRevAppend(rxs any, tail any) any {
+func xaireRevAppend[A any](rxs []A, tail []A) []A {
 	if (rxs == nil) {
 		return tail
 	} else {
@@ -492,12 +560,12 @@ func xaireRevAppend(rxs any, tail any) any {
 }
 
 // Tail-recursive list concatenation built on reverse and xaire-rev-append.
-func xaireAppend(a any, b any) any {
-	return xaireRevAppend(reverse(a), b)
+func xaireAppend[A any](xs []A, ys []A) []A {
+	return xaireRevAppend(reverse(xs), ys)
 }
 
 // Tail-recursive loop rebuilding a list with one indexed element replaced.
-func xaireListSetLoop(xs any, idx any, v any, i any, acc any) any {
+func xaireListSetLoop[A any](xs []A, idx int64, v A, i int64, acc []A) []A {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -506,12 +574,32 @@ func xaireListSetLoop(xs any, idx any, v any, i any, acc any) any {
 }
 
 // Functional indexed update for struct field lists without mutating host state.
-func xaireListSet(xs any, idx any, v any) any {
+func xaireListSet[A any](xs []A, idx int64, v A) []A {
 	return xaireListSetLoop(xs, idx, v, 0, nil)
 }
 
+// Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
+func xaireListEvery[A any](pred XaaePred[A], xs []A) bool {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(pred(alHead(xs))) {
+		return xaireListEvery(pred, alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursively maps a checked unary function over a list, preserving element order.
+func xaireListMapLoop[A any, B any](f func(A) B, xs []A, acc []B) []B {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaireListMapLoop(f, alTail(xs), alCons(f(alHead(xs)), acc))
+	}
+}
+
 // Tail-recursive loop interspersing single spaces between string fragments.
-func xaireJoinSpLoop(xs any, acc any) any {
+func xaireJoinSpLoop(xs XaaeStrList, acc XaaeStrList) string {
 	if (xs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -525,7 +613,7 @@ func xaireJoinSpLoop(xs any, acc any) any {
 }
 
 // Joins a list of formatted strings with spaces for multi-value and trap output.
-func xaireJoinSp(xs any) any {
+func xaireJoinSp(xs XaaeStrList) string {
 	if (xs == nil) {
 		return ""
 	} else {
@@ -534,7 +622,7 @@ func xaireJoinSp(xs any) any {
 }
 
 // Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters.
-func xaireHexVal(cc any) any {
+func xaireHexVal(cc int64) int64 {
 	if ((cc >= 48) && (cc <= 57)) {
 		return alWrap((cc - 48))
 	} else if ((cc >= 97) && (cc <= 102)) {
@@ -547,7 +635,7 @@ func xaireHexVal(cc any) any {
 }
 
 // Tail-recursive hex accumulator returning nil if any character is non-hexadecimal.
-func xaireParseHexLoop(s any, i any, n any, acc any) any {
+func xaireParseHexLoop(s string, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
@@ -561,7 +649,7 @@ func xaireParseHexLoop(s any, i any, n any, acc any) any {
 }
 
 // Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
-func xaireParseHex(s any) any {
+func xaireParseHex(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -571,7 +659,7 @@ func xaireParseHex(s any) any {
 }
 
 // Checks that every character in a string slice is an ASCII decimal digit.
-func xaireAllDigitsP(s any, i any, n any) any {
+func xaireAllDigitsP(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else {
@@ -585,7 +673,7 @@ func xaireAllDigitsP(s any, i any, n any) any {
 }
 
 // Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
-func xaireParseIntStr(s any) any {
+func xaireParseIntStr(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -599,7 +687,7 @@ func xaireParseIntStr(s any) any {
 }
 
 // Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string.
-func xaireHexDigitCh(d any) any {
+func xaireHexDigitCh(d int64) string {
 	if (d < 10) {
 		return bytesByte(alWrap((48 + d)))
 	} else {
@@ -608,7 +696,7 @@ func xaireHexDigitCh(d any) any {
 }
 
 // Tail-recursive unsigned integer to lowercase hex digit accumulator.
-func xaireToHexLoop(u any, acc any) any {
+func xaireToHexLoop(u any, acc XaaeStrList) string {
 	if (u == 0) {
 		if (acc == nil) {
 			return "0"
@@ -621,7 +709,7 @@ func xaireToHexLoop(u any, acc any) any {
 }
 
 // Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
-func xaireToHex(u any) any {
+func xaireToHex(u any) string {
 	return xaireToHexLoop(xaireUwrap(u, 64), nil)
 }
 
@@ -656,7 +744,7 @@ func xaireValIdentStr(x any) any {
 }
 
 // Converts a host list to a host vector, handling the empty-list case cleanly.
-func xaireListToVec(xs any) any {
+func xaireListToVec[A any](xs []A) []A {
 	if (xs == nil) {
 		return []any{}
 	} else {
@@ -665,7 +753,7 @@ func xaireListToVec(xs any) any {
 }
 
 // Tail-recursive reverse-index traversal converting a host vector into a list.
-func xaireVecToListLoop(v any, i any, acc any) any {
+func xaireVecToListLoop[A any](v []A, i int64, acc []A) []A {
 	if (i < 0) {
 		return acc
 	} else {
@@ -674,47 +762,47 @@ func xaireVecToListLoop(v any, i any, acc any) any {
 }
 
 // Materializes a host vector's elements as a list for uniform traversal and formatting.
-func xaireVecToList(v any) any {
+func xaireVecToList[A any](v []A) []A {
 	return xaireVecToListLoop(v, alWrap((alLen(v) - 1)), nil)
 }
 
 // Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
-func xaireF64Two64() any {
+func xaireF64Two64() float64 {
 	return (f64(4294967296) * f64(4294967296))
 }
 
 // Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules.
-func xaireF64NegZero() any {
+func xaireF64NegZero() float64 {
 	return (f64(0) * f64(-1))
 }
 
 // Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
-func xaireF64Nan() any {
+func xaireF64Nan() float64 {
 	return (f64(0) / f64(0))
 }
 
 // Constructs IEEE-754 positive infinity (+inf).
-func xaireF64Inf() any {
+func xaireF64Inf() float64 {
 	return f64("inf")
 }
 
 // Constructs IEEE-754 negative infinity (-inf).
-func xaireF64Ninf() any {
+func xaireF64Ninf() float64 {
 	return f64("-inf")
 }
 
 // Tests IEEE-754 NaN via reflexivity failure (x != x).
-func xaireF64NanP(x any) any {
+func xaireF64NanP(x float64) bool {
 	return (!(x == x))
 }
 
 // Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
-func xaireF64NegZeroP(x any) any {
+func xaireF64NegZeroP(x float64) bool {
 	return ((x == f64(0)) && ((f64(1) / x) < f64(0)))
 }
 
 // Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
-func xaireF64Ldexp(x any, k any) any {
+func xaireF64Ldexp(x float64, k int64) float64 {
 	if (k == 0) {
 		return x
 	} else if (k >= 64) {
@@ -729,7 +817,7 @@ func xaireF64Ldexp(x any, k any) any {
 }
 
 // Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
-func xaireBitsToF64(u64 any) any {
+func xaireBitsToF64(u64 any) float64 {
 	u := xaireUwrap(u64, 64)
 	sign := alDiv(u, xaireI64Half())
 	rem1 := alMod(u, xaireI64Half())
@@ -763,7 +851,7 @@ func xaireBitsToF64(u64 any) any {
 }
 
 // Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-func xaireF64ScaleStep(ax any, e any, lo any, hi any) any {
+func xaireF64ScaleStep(ax float64, e int64, lo float64, hi float64) struct{ Head float64; Tail int64 } {
 	if (ax < lo) {
 		return xaireF64ScaleStep((ax * f64(2)), (e - 1), lo, hi)
 	} else if (!(ax < hi)) {
@@ -774,7 +862,7 @@ func xaireF64ScaleStep(ax any, e any, lo any, hi any) any {
 }
 
 // Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
-func xaireF64ToBits(x any) any {
+func xaireF64ToBits(x float64) any {
 	if alTruthy(xaireF64NanP(x)) {
 		return 9221120237041090560
 	} else if (x == xaireF64Inf()) {
@@ -809,7 +897,7 @@ func xaireF64ToBits(x any) any {
 }
 
 // Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
-func xaireBits32ToF64(u32 any) any {
+func xaireBits32ToF64(u32 any) float64 {
 	u := xaireUwrap(u32, 32)
 	p31 := 2147483648
 	p23 := 8388608
@@ -844,7 +932,7 @@ func xaireBits32ToF64(u32 any) any {
 }
 
 // Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
-func xaireF64ToBits32(x any) any {
+func xaireF64ToBits32(x float64) int64 {
 	if alTruthy(xaireF64NanP(x)) {
 		return 2143289344
 	} else if (x == xaireF64Inf()) {
@@ -898,12 +986,12 @@ func xaireF64ToBits32(x any) any {
 }
 
 // Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
-func xaireRoundF32(x any) any {
+func xaireRoundF32(x float64) float64 {
 	return xaireBits32ToF64(xaireF64ToBits32(x))
 }
 
 // Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
-func xaireCvtF64ToI64(x any) any {
+func xaireCvtF64ToI64(x float64) any {
 	u := xaireF64ToBits(x)
 	p52 := 4503599627370496
 	sign := alDiv(u, xaireI64Half())
@@ -931,7 +1019,7 @@ func xaireCvtF64ToI64(x any) any {
 }
 
 // Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
-func xaireRoundDyadicF64(mag any, exp any, sign any) any {
+func xaireRoundDyadicF64(mag any, exp int64, sign int64) float64 {
 	if (mag == 0) {
 		if (sign == 1) {
 			return xaireF64NegZero()
@@ -995,7 +1083,7 @@ func xaireRoundDyadicF64(mag any, exp any, sign any) any {
 }
 
 // Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
-func xaireRoundDyadicF32(mag any, exp any, sign any) any {
+func xaireRoundDyadicF32(mag any, exp int64, sign int64) float64 {
 	if (mag == 0) {
 		if (sign == 1) {
 			return xaireF64NegZero()
@@ -1059,7 +1147,7 @@ func xaireRoundDyadicF32(mag any, exp any, sign any) any {
 }
 
 // Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA.
-func xaireF64UnpackFin(x any) any {
+func xaireF64UnpackFin(x float64) XaaeIntList {
 	u := xaireF64ToBits(x)
 	p52 := 4503599627370496
 	sign := alDiv(u, xaireI64Half())
@@ -1076,7 +1164,7 @@ func xaireF64UnpackFin(x any) any {
 }
 
 // Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
-func xaireFmaCore(a any, b any, c any, isF32 any) any {
+func xaireFmaCore(a float64, b float64, c float64, isF32 bool) float64 {
 	if (alTruthy(xaireF64NanP(a)) || alTruthy(xaireF64NanP(b)) || alTruthy(xaireF64NanP(c))) {
 		return xaireF64Nan()
 	} else if ((a == xaireF64Inf()) || (a == xaireF64Ninf()) || (b == xaireF64Inf()) || (b == xaireF64Ninf())) {
@@ -1203,17 +1291,17 @@ func xaireFmaCore(a any, b any, c any, isF32 any) any {
 }
 
 // Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma.
-func xaireF64Fma(a any, b any, c any) any {
+func xaireF64Fma(a float64, b float64, c float64) float64 {
 	return xaireFmaCore(a, b, c, nil)
 }
 
 // Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
-func xaireF32Fma(a any, b any, c any) any {
+func xaireF32Fma(a float64, b float64, c float64) float64 {
 	return xaireFmaCore(a, b, c, true)
 }
 
 // Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
-func xaireFcmp(pred any, a any, b any) any {
+func xaireFcmp(pred string, a float64, b float64) bool {
 	ord := ((a == a) && (b == b))
 	if (alEqual(pred, "eq") || alEqual(pred, "oeq") || alEqual(pred, "==")) {
 		return alAnd(ord, func() any { return (a == b) })
@@ -1299,17 +1387,17 @@ func xaireMkAobj(gen any, payload any) any {
 }
 
 // Checks whether a runtime value is an internal tagged record with a specific symbol head.
-func xaireTagHeadP(v any, tag any) any {
+func xaireTagHeadP(v any, tag AlSym) bool {
 	return (pairp(v) && alEq(alHead(v), tag))
 }
 
 // Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects.
-func xaireRawP(v any) any {
+func xaireRawP(v any) bool {
 	return (pairp(v) && (alEq(alHead(v), alSym("xaire-i64")) || alEq(alHead(v), alSym("xaire-f64")) || alEq(alHead(v), alSym("xaire-ptr")) || alEq(alHead(v), alSym("xaire-b1")) || alEq(alHead(v), alSym("xaire-vec"))))
 }
 
 // Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
-func xaireSpecialValP(v any) any {
+func xaireSpecialValP(v any) bool {
 	return (pairp(v) && (alEq(alHead(v), alSym("xaire-href")) || alEq(alHead(v), alSym("xaire-clo")) || alEq(alHead(v), alSym("xaire-struct")) || alEq(alHead(v), alSym("xaire-aobj")) || alEq(alHead(v), alSym("xaire-hamt-fallback"))))
 }
 
@@ -1355,7 +1443,7 @@ func xaireUnwrapF64(v any) any {
 }
 
 // Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
-func xaireB1TrueP(v any) any {
+func xaireB1TrueP(v any) bool {
 	if alTruthy(xaireTagHeadP(v, alSym("xaire-b1"))) {
 		return (!(nth(1, v) == nil))
 	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-i64"))) {
@@ -1366,7 +1454,7 @@ func xaireB1TrueP(v any) any {
 }
 
 // Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-func xaireDeref(v any, deadGens any) (any, any) {
+func xaireDeref(v any, deadGens XaaeGenSet) (any, any) {
 	if alTruthy(xaireTagHeadP(v, alSym("xaire-aobj"))) {
 		gen := nth(1, v)
 		payload := nth(2, v)
@@ -1381,7 +1469,7 @@ func xaireDeref(v any, deadGens any) (any, any) {
 }
 
 // Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas.
-func xaireWrapArena(v any, arenaStack any) any {
+func xaireWrapArena(v any, arenaStack XaaeArenaStack) any {
 	if (arenaStack == nil) {
 		return v
 	} else {
@@ -1391,7 +1479,7 @@ func xaireWrapArena(v any, arenaStack any) any {
 
 // Tail-recursive deep check ensuring no nested dead arena objects exist
 // Prepends a list of values onto the dead-arena traversal worklist.
-func xairePushAllWl(xs any, wl any) any {
+func xairePushAllWl[A any](xs []A, wl []A) []A {
 	if (xs == nil) {
 		return wl
 	} else {
@@ -1400,7 +1488,7 @@ func xairePushAllWl(xs any, wl any) any {
 }
 
 // Pushes all keys and values of a map onto the dead-arena traversal worklist.
-func xairePushMapWl(ks any, m any, wl any) any {
+func xairePushMapWl[Kt any, Vt any](ks []Kt, m map[Kt]Vt, wl XaaeAnyList) XaaeAnyList {
 	if (ks == nil) {
 		return wl
 	} else {
@@ -1410,7 +1498,7 @@ func xairePushMapWl(ks any, m any, wl any) any {
 }
 
 // Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-func xaireCheckNoDeadWl(wl any, deadGens any, agen any) (any, any) {
+func xaireCheckNoDeadWl(wl XaaeAnyList, deadGens XaaeGenSet, agen XaaeIntMap) (any, any) {
 	if (wl == nil) {
 		return true, nil
 	} else {
@@ -1447,7 +1535,7 @@ func xaireCheckNoDeadWl(wl any, deadGens any, agen any) (any, any) {
 
 // Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
 // Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
-func xairePushZipWl(xs any, ys any, wl any) any {
+func xairePushZipWl[A any, B any](xs []A, ys []B, wl XaaePairList[A, B]) XaaePairList[A, B] {
 	if ((xs == nil) || (ys == nil)) {
 		return wl
 	} else {
@@ -1456,7 +1544,7 @@ func xairePushZipWl(xs any, ys any, wl any) any {
 }
 
 // Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-func xairePushMapCmpWl(ks any, m1 any, m2 any, wl any) (any, any) {
+func xairePushMapCmpWl[Kt any, Vt any](ks []Kt, m1 map[Kt]Vt, m2 map[Kt]Vt, wl XaaePairList[Vt, Vt]) (any, any) {
 	if (ks == nil) {
 		return true, wl
 	} else {
@@ -1470,7 +1558,7 @@ func xairePushMapCmpWl(ks any, m1 any, m2 any, wl any) (any, any) {
 }
 
 // Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory.
-func xaireDerefMem(v any, deadGens any, mem any) any {
+func xaireDerefMem(v any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	ok, dv := xaireDeref(v, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -1498,7 +1586,7 @@ func xaireDerefMem(v any, deadGens any, mem any) any {
 }
 
 // Recursively materializes href-backed keys and values inside a map when returning top-level results.
-func xaireReifyMapKvs(ks any, m any, mem any, dgen any, depth any, acc any) any {
+func xaireReifyMapKvs(ks XaaeAnyList, m XaaeEnvMap, mem XaaeMemMap, dgen XaaeGenSet, depth int64, acc XaaePairList[any, any]) XaaeEnvMap {
 	if (ks == nil) {
 		return mapFromPairs(reverse(acc))
 	} else {
@@ -1510,7 +1598,7 @@ func xaireReifyMapKvs(ks any, m any, mem any, dgen any, depth any, acc any) any 
 }
 
 // Materializes each element of a list through xaire-reify-mem-val for final result formatting.
-func xaireReifyListItems(xs any, mem any, dgen any, depth any, acc any) any {
+func xaireReifyListItems(xs XaaeAnyList, mem XaaeMemMap, dgen XaaeGenSet, depth int64, acc XaaeAnyList) XaaeAnyList {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -1519,7 +1607,7 @@ func xaireReifyListItems(xs any, mem any, dgen any, depth any, acc any) any {
 }
 
 // Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128).
-func xaireReifyMemVal(v any, mem any, dgen any, depth any) any {
+func xaireReifyMemVal(v any, mem XaaeMemMap, dgen XaaeGenSet, depth int64) any {
 	if (depth > 128) {
 		return v
 	} else if alTruthy(xaireTagHeadP(v, alSym("xaire-aobj"))) {
@@ -1554,7 +1642,7 @@ func xaireReifyMemVal(v any, mem any, dgen any, depth any) any {
 }
 
 // Reifies a list of return values from virtual memory before finalizing interpreter output.
-func xaireReifyMemList(vals any, mem any, dgen any, acc any) any {
+func xaireReifyMemList(vals XaaeAnyList, mem XaaeMemMap, dgen XaaeGenSet, acc XaaeAnyList) XaaeAnyList {
 	if (vals == nil) {
 		return reverse(acc)
 	} else {
@@ -1563,7 +1651,7 @@ func xaireReifyMemList(vals any, mem any, dgen any, acc any) any {
 }
 
 // Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
-func xaireHrefRawPayloadEq(a1 any, a2 any, off any, totb any, isF64 any, mem any) any {
+func xaireHrefRawPayloadEq(a1 any, a2 any, off int64, totb int64, isF64 bool, mem XaaeMemMap) bool {
 	if (off >= totb) {
 		return true
 	} else if alTruthy(isF64) {
@@ -1586,7 +1674,7 @@ func xaireHrefRawPayloadEq(a1 any, a2 any, off any, totb any, isF64 any, mem any
 }
 
 // Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist.
-func xaireHrefVecPushWl(a1 any, a2 any, i any, n any, wl any, mem any) any {
+func xaireHrefVecPushWl(a1 any, a2 any, i int64, n int64, wl XaaePairList[any, any], mem XaaeMemMap) XaaePairList[any, any] {
 	if (i >= n) {
 		return wl
 	} else {
@@ -1597,7 +1685,7 @@ func xaireHrefVecPushWl(a1 any, a2 any, i any, n any, wl any, mem any) any {
 }
 
 // Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements.
-func xaireHrefRawVsVecEq(a1 any, v2 any, i any, k any, isF64 any, deadGens any, mem any) (any, any) {
+func xaireHrefRawVsVecEq(a1 any, v2 XaaeAnyVec, i int64, k int64, isF64 bool, deadGens XaaeGenSet, mem XaaeMemMap) (any, any) {
 	if (i > k) {
 		return true, true
 	} else {
@@ -1625,7 +1713,7 @@ func xaireHrefRawVsVecEq(a1 any, v2 any, i any, k any, isF64 any, deadGens any, 
 }
 
 // Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq.
-func xaireDeepEqualWl(wl any, deadGens any, mem any) (any, any) {
+func xaireDeepEqualWl(wl XaaePairList[any, any], deadGens XaaeGenSet, mem XaaeMemMap) (any, any) {
 	if (wl == nil) {
 		return true, true
 	} else {
@@ -1735,7 +1823,7 @@ func xaireDeepEqualWl(wl any, deadGens any, mem any) (any, any) {
 }
 
 // Computes proper-list length while dereferencing each cons link against dead-arena generations.
-func xaireListLenDeref(xs any, deadGens any, n any) any {
+func xaireListLenDeref(xs any, deadGens XaaeGenSet, n int64) any {
 	ok, dv := xaireDeref(xs, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -1749,7 +1837,7 @@ func xaireListLenDeref(xs any, deadGens any, n any) any {
 }
 
 // Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length.
-func xaireRtListLength(xs any, deadGens any, mem any, n any) any {
+func xaireRtListLength(xs any, deadGens XaaeGenSet, mem XaaeMemMap, n int64) any {
 	ok, dv := xaireDeref(xs, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -1763,7 +1851,7 @@ func xaireRtListLength(xs any, deadGens any, mem any, n any) any {
 }
 
 // Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists.
-func xaireRevAppendDeref(xs any, tail any, deadGens any) any {
+func xaireRevAppendDeref(xs any, tail XaaeAnyList, deadGens XaaeGenSet) any {
 	ok, dv := xaireDeref(xs, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -1777,7 +1865,7 @@ func xaireRevAppendDeref(xs any, tail any, deadGens any) any {
 }
 
 // Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
-func xaireRecordAllocGen(agen any, base any, off any, limit any, gen any) any {
+func xaireRecordAllocGen(agen XaaeIntMap, base any, off int64, limit int64, gen int64) XaaeIntMap {
 	if (off >= limit) {
 		return agen
 	} else {
@@ -1787,7 +1875,7 @@ func xaireRecordAllocGen(agen any, base any, off any, limit any, gen any) any {
 
 // Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
 // evst = (list mem hp agen asize)
-func xaireEvacHrefStep(srcAddr any, dstBase any, off any, limit any, tag any, stk any, deadGens any, outerGen any, evst any) any {
+func xaireEvacHrefStep(srcAddr any, dstBase any, off int64, limit int64, tag int64, stk XaaeAnyList, deadGens XaaeGenSet, outerGen int64, evst XaaeAnyList) any {
 	if (off >= limit) {
 		return xaireEvacFinish(xaireMkHref(dstBase, tag), stk, deadGens, outerGen, evst)
 	} else {
@@ -1805,7 +1893,7 @@ func xaireEvacHrefStep(srcAddr any, dstBase any, off any, limit any, tag any, st
 }
 
 // Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation.
-func xaireEvacFinish(val any, stk any, deadGens any, outerGen any, evst any) (any, any) {
+func xaireEvacFinish(val any, stk XaaeAnyList, deadGens XaaeGenSet, outerGen int64, evst XaaeAnyList) (any, any) {
 	if (stk == nil) {
 		return true, alCons(val, evst)
 	} else {
@@ -1871,7 +1959,7 @@ func xaireEvacFinish(val any, stk any, deadGens any, outerGen any, evst any) (an
 }
 
 // Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting.
-func xaireEvacMapPairs(ks any, m any, acc any) any {
+func xaireEvacMapPairs[Kt any, Vt any](ks []Kt, m map[Kt]Vt, acc XaaePairList[Kt, Vt]) XaaePairList[Kt, Vt] {
 	if (ks == nil) {
 		return reverse(acc)
 	} else {
@@ -1881,7 +1969,7 @@ func xaireEvacMapPairs(ks any, m any, acc any) any {
 }
 
 // Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
-func xaireEvacPush(v any, stk any, deadGens any, outerGen any, evst any) any {
+func xaireEvacPush(v any, stk XaaeAnyList, deadGens XaaeGenSet, outerGen int64, evst XaaeAnyList) any {
 	if alTruthy(xaireTagHeadP(v, alSym("xaire-aobj"))) {
 		gen := nth(1, v)
 		pl := nth(2, v)
@@ -1903,8 +1991,7 @@ func xaireEvacPush(v any, stk any, deadGens any, outerGen any, evst any) any {
 			return alValues(nil, []any{alSym("trap"), "arena-use-after-free", alCat("evacuate dead arena href 0x", xaireToHex(addr))})
 		} else if (numberp(g) && (g > outerGen)) {
 			asize := nth(3, evst)
-			asz0 := alGet(asize, addr)
-			asz := func() any { if numberp(asz0) { return asz0 }; return 8 }()
+			asz := alMapGetOr(asize, addr, 8)
 			hp := nth(1, evst)
 			nhp := (hp + asz)
 			agen1 := func() any { if (outerGen > 0) { return xaireRecordAllocGen(agen, hp, 0, asz, outerGen) }; return agen }()
@@ -1952,7 +2039,7 @@ func xaireEvacPush(v any, stk any, deadGens any, outerGen any, evst any) any {
 }
 
 // Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations.
-func xaireEvacuateList(vals any, deadGens any, outerGen any, evst any, acc any) (any, any) {
+func xaireEvacuateList(vals XaaeAnyList, deadGens XaaeGenSet, outerGen int64, evst XaaeAnyList, acc XaaeAnyList) (any, any) {
 	if (vals == nil) {
 		return true, alCons(reverse(acc), evst)
 	} else {
@@ -1967,7 +2054,7 @@ func xaireEvacuateList(vals any, deadGens any, outerGen any, evst any, acc any) 
 
 // Canonical formatter (tail-recursive explicit stack)
 // Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
-func xaireFmtF64(x any) any {
+func xaireFmtF64(x float64) string {
 	if alTruthy(xaireF64NanP(x)) {
 		return "nan"
 	} else if (x == xaireF64Inf()) {
@@ -1980,7 +2067,7 @@ func xaireFmtF64(x any) any {
 }
 
 // Joins a list of strings with a separator string using tail-recursive accumulation.
-func xaireFmtListJoin(xs any, sep any, acc any) any {
+func xaireFmtListJoin(xs XaaeStrList, sep string, acc XaaeStrList) string {
 	if (xs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -1994,7 +2081,7 @@ func xaireFmtListJoin(xs any, sep any, acc any) any {
 }
 
 // Schedules reversed map key:value entries onto the explicit formatter stack.
-func xairePushMapFmtRev(rkvs any, stk any) any {
+func xairePushMapFmtRev(rkvs XaaePairList[any, any], stk XaaeFmtStk) XaaeFmtStk {
 	if (rkvs == nil) {
 		return stk
 	} else {
@@ -2010,7 +2097,7 @@ func xairePushMapFmtRev(rkvs any, stk any) any {
 }
 
 // Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting.
-func xaireFmtVecElems(ety any, elems any, acc any) any {
+func xaireFmtVecElems(ety string, elems XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if (elems == nil) {
 		return reverse(acc)
 	} else {
@@ -2028,7 +2115,7 @@ func xaireFmtVecElems(ety any, elems any, acc any) any {
 }
 
 // Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
-func xaireFmtLoop(stk any, out any) any {
+func xaireFmtLoop(stk XaaeFmtStk, out XaaeStrList) string {
 	if (stk == nil) {
 		return bytesConcat(reverse(out))
 	} else {
@@ -2083,7 +2170,7 @@ func xaireFmtLoop(stk any, out any) any {
 }
 
 // Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
-func xaireCollectPair(p any, acc any) any {
+func xaireCollectPair(p any, acc XaaeAnyList) struct{ Head XaaeAnyList; Tail any } {
 	if alTruthy(xaireTagHeadP(p, alSym("xaire-aobj"))) {
 		return xaireCollectPair(nth(2, p), acc)
 	} else if (pairp(p) && (!alTruthy(xaireRawP(p))) && (!alTruthy(xaireSpecialValP(p)))) {
@@ -2094,7 +2181,7 @@ func xaireCollectPair(p any, acc any) any {
 }
 
 // Pushes reversed items separated by space tokens onto the explicit formatter stack.
-func xairePushSepItemsRev(ritems any, stk any) any {
+func xairePushSepItemsRev(ritems XaaeAnyList, stk XaaeFmtStk) XaaeFmtStk {
 	if (ritems == nil) {
 		return stk
 	} else {
@@ -2110,17 +2197,17 @@ func xairePushSepItemsRev(ritems any, stk any) any {
 }
 
 // Schedules a sequence of values onto the formatter stack in forward order with space separators.
-func xairePushSepItems(items any, stk any) any {
+func xairePushSepItems(items XaaeAnyList, stk XaaeFmtStk) XaaeFmtStk {
 	return xairePushSepItemsRev(reverse(items), stk)
 }
 
 // Formats any interpreter runtime value into its canonical printable string representation.
-func xaireFormatVal(v any) any {
+func xaireFormatVal(v any) string {
 	return xaireFmtLoop([]any{alCons(1, v)}, nil)
 }
 
 // Kind info: (list kind-num tag)
-func xaireKindInfo(name any) any {
+func xaireKindInfo(name string) XaaeIntList {
 	if alEqual(name, "pair") {
 		return []any{8, 1}
 	} else if alEqual(name, "string") {
@@ -2167,7 +2254,7 @@ func xaireKindInfo(name any) any {
 }
 
 // Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
-func xaireTcSlotInfo(name any) any {
+func xaireTcSlotInfo(name string) XaaeAnyList {
 	if alEqual(name, "base") {
 		return []any{0, nil}
 	} else if alEqual(name, "thread-kind") {
@@ -2260,7 +2347,7 @@ func xaireTcSlotInfo(name any) any {
 }
 
 // Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
-func xaireTcSlotQwords(name any) any {
+func xaireTcSlotQwords(name string) int64 {
 	if alEqual(name, "mv-roots") {
 		return 4
 	} else if alEqual(name, "extra-args") {
@@ -2285,7 +2372,7 @@ func xaireTcSlotQwords(name any) any {
 }
 
 // Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks.
-func xaireValTag(v any, deadGens any, mem any) (any, any) {
+func xaireValTag(v any, deadGens XaaeGenSet, mem XaaeMemMap) (any, any) {
 	ok, dv := xaireDeref(v, deadGens)
 	if (ok == nil) {
 		return nil, dv
@@ -2323,7 +2410,7 @@ func xaireValTag(v any, deadGens any, mem any) (any, any) {
 }
 
 // Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address.
-func xaireHrefHdrKind(addr any, mem any) any {
+func xaireHrefHdrKind(addr any, mem XaaeMemMap) any {
 	w := alGet(mem, addr)
 	if (w == nil) {
 		return nil
@@ -2337,7 +2424,7 @@ func xaireHrefHdrKind(addr any, mem any) any {
 }
 
 // Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.).
-func xaireValIsKindP(v any, kname any, deadGens any, mem any) any {
+func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	ok, dv := xaireDeref(v, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -2419,7 +2506,7 @@ func xaireValIsKindP(v any, kname any, deadGens any, mem any) any {
 }
 
 // Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
-func xaireValLen(v any, deadGens any) any {
+func xaireValLen(v any, deadGens XaaeGenSet) any {
 	ok, dv := xaireDeref(v, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -2453,7 +2540,7 @@ func xaireValLen(v any, deadGens any) any {
 }
 
 // Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
-func xaireCheckFact(v any, fact any, env any, deadGens any, mem any, ctx any) any {
+func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	ok0, dv := xaireDeref(v, deadGens)
 	if (ok0 == nil) {
 		return alValues(nil, dv)
@@ -2541,7 +2628,7 @@ func xaireCheckFact(v any, fact any, env any, deadGens any, mem any, ctx any) an
 }
 
 // Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
-func xaireCheckFactsList(v any, facts any, env any, deadGens any, mem any, ctx any) (any, any) {
+func xaireCheckFactsList(v any, facts XaaeAnyList, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
 	if (facts == nil) {
 		return true, nil
 	} else {
@@ -2555,12 +2642,12 @@ func xaireCheckFactsList(v any, facts any, env any, deadGens any, mem any, ctx a
 }
 
 // Initial virtual heap bump pointer (0x10000000) above the raw data segment.
-func xaireHpInit() any {
+func xaireHpInit() int64 {
 	return 268435456
 }
 
 // Initializes the simulated Thread Context map with nursery bounds, caps-mask, and virtual stack pointer.
-func xaireTcInit() any {
+func xaireTcInit() XaaeMemMap {
 	tc := map[any]any{}
 	tc_2 := alPut(tc, 0, 0)
 	tc_3 := alPut(tc_2, 16, 268435456)
@@ -2650,7 +2737,7 @@ func xaireWordAsVal(w any) any {
 }
 
 // Reads a single byte from an arbitrary byte address inside the 8-byte-aligned word memory map.
-func xaireReadByte(mem any, addr any) any {
+func xaireReadByte(mem XaaeMemMap, addr any) int64 {
 	off := alMod(addr, 8)
 	waddr := (addr - off)
 	u := xaireWordAsU64(alGet(mem, waddr))
@@ -2658,7 +2745,7 @@ func xaireReadByte(mem any, addr any) any {
 }
 
 // Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits.
-func xaireWriteByte(mem any, addr any, b any) any {
+func xaireWriteByte(mem XaaeMemMap, addr any, b any) XaaeMemMap {
 	off := alMod(addr, 8)
 	waddr := (addr - off)
 	u := xaireWordAsU64(alGet(mem, waddr))
@@ -2669,7 +2756,7 @@ func xaireWriteByte(mem any, addr any, b any) any {
 }
 
 // Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer.
-func xaireReadBytesLeLoop(mem any, addr any, i any, n any, acc any) any {
+func xaireReadBytesLeLoop(mem XaaeMemMap, addr any, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
@@ -2679,7 +2766,7 @@ func xaireReadBytesLeLoop(mem any, addr any, i any, n any, acc any) any {
 }
 
 // Tail-recursively writes the low n little-endian bytes of an unsigned integer into virtual memory.
-func xaireWriteBytesLeLoop(mem any, addr any, u any, i any, n any) any {
+func xaireWriteBytesLeLoop(mem XaaeMemMap, addr any, u any, i int64, n int64) XaaeMemMap {
 	if (i >= n) {
 		return mem
 	} else {
@@ -2688,7 +2775,7 @@ func xaireWriteBytesLeLoop(mem any, addr any, u any, i any, n any) any {
 }
 
 // Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads.
-func xaireMemLoad(mem any, addr any, ty any) any {
+func xaireMemLoad(mem XaaeMemMap, addr any, ty any) any {
 	if (alEqual(ty, "val") && (alMod(addr, 8) == 0)) {
 		return xaireWordAsVal(alGet(mem, addr))
 	} else if alEqual(ty, "val") {
@@ -2719,7 +2806,7 @@ func xaireMemLoad(mem any, addr any, ty any) any {
 }
 
 // Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
-func xaireMemStore(mem any, addr any, ty any, v any) any {
+func xaireMemStore(mem XaaeMemMap, addr any, ty any, v any) XaaeMemMap {
 	if (alEqual(ty, "val") && (alMod(addr, 8) == 0)) {
 		return alPut(mem, addr, []any{alSym("wval"), v})
 	} else if alEqual(ty, "val") {
@@ -2761,7 +2848,7 @@ func xaireMemStore(mem any, addr any, ty any, v any) any {
 }
 
 // Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store.
-func xaireMemStoreSafe(mem any, addr any, ty any, v any, op any) any {
+func xaireMemStoreSafe(mem XaaeMemMap, addr any, ty any, v any, op string) any {
 	if (alEqual(ty, "f64") || alEqual(ty, "f32")) {
 		fv := xaireUnwrapF64(v)
 		if f64p(fv) {
@@ -2782,7 +2869,7 @@ func xaireMemStoreSafe(mem any, addr any, ty any, v any, op any) any {
 }
 
 // Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF.
-func xaireCheckAddrLive(addr any, deadGens any, allocGens any) (any, any) {
+func xaireCheckAddrLive(addr any, deadGens XaaeGenSet, allocGens XaaeIntMap) (any, any) {
 	aligned := (addr - alMod(addr, 8))
 	agen := alGet(allocGens, aligned)
 	if (numberp(agen) && alHas(deadGens, agen)) {
@@ -2793,7 +2880,7 @@ func xaireCheckAddrLive(addr any, deadGens any, allocGens any) (any, any) {
 }
 
 // Extracts an effective base address from a ptr, tag-folded href (base + tag), or int and verifies arena liveness.
-func xaireBaseAddr(base any, deadGens any, allocGens any) (any, any) {
+func xaireBaseAddr(base any, deadGens XaaeGenSet, allocGens XaaeIntMap) (any, any) {
 	ok, dv := xaireDeref(base, deadGens)
 	if (ok == nil) {
 		return nil, dv
@@ -2818,7 +2905,7 @@ func xaireBaseAddr(base any, deadGens any, allocGens any) (any, any) {
 }
 
 // Forward word-granularity copy loop preserving wval boxed entries when src, dst, and length are 8-byte aligned.
-func xaireMemcpyWordsLoop(mem any, dst any, src any, i any, n any) any {
+func xaireMemcpyWordsLoop(mem XaaeMemMap, dst any, src any, i any, n any) XaaeMemMap {
 	if (i >= n) {
 		return mem
 	} else {
@@ -2829,7 +2916,7 @@ func xaireMemcpyWordsLoop(mem any, dst any, src any, i any, n any) any {
 }
 
 // Zero-initializes 8-byte words across an allocated stack buffer for l.alloca.
-func xaireZeroMemLoop(mem any, base any, off any, limit any) any {
+func xaireZeroMemLoop(mem XaaeMemMap, base any, off int64, limit int64) XaaeMemMap {
 	if (off >= limit) {
 		return mem
 	} else {
@@ -2838,7 +2925,7 @@ func xaireZeroMemLoop(mem any, base any, off any, limit any) any {
 }
 
 // Backward word-granularity copy loop preserving wval entries for overlapping aligned regions.
-func xaireMemcpyWordsRevLoop(mem any, dst any, src any, i any) any {
+func xaireMemcpyWordsRevLoop(mem XaaeMemMap, dst any, src any, i any) XaaeMemMap {
 	if (i < 0) {
 		return mem
 	} else {
@@ -2849,7 +2936,7 @@ func xaireMemcpyWordsRevLoop(mem any, dst any, src any, i any) any {
 }
 
 // Forward byte-by-byte memory copy loop for unaligned transfers.
-func xaireMemcpyLoop(mem any, dst any, src any, i any, n any) any {
+func xaireMemcpyLoop(mem XaaeMemMap, dst any, src any, i any, n any) XaaeMemMap {
 	if (i >= n) {
 		return mem
 	} else {
@@ -2859,7 +2946,7 @@ func xaireMemcpyLoop(mem any, dst any, src any, i any, n any) any {
 }
 
 // Backward byte-by-byte memory copy loop handling overlapping unaligned transfers safely.
-func xaireMemcpyRevLoop(mem any, dst any, src any, i any) any {
+func xaireMemcpyRevLoop(mem XaaeMemMap, dst any, src any, i any) XaaeMemMap {
 	if (i < 0) {
 		return mem
 	} else {
@@ -2869,7 +2956,7 @@ func xaireMemcpyRevLoop(mem any, dst any, src any, i any) any {
 }
 
 // Copies n bytes in virtual memory, preserving wval objects on aligned copies and handling overlap safely.
-func xaireMemcpy(mem any, dst any, src any, n any) any {
+func xaireMemcpy(mem XaaeMemMap, dst any, src any, n any) XaaeMemMap {
 	if (n <= 0) {
 		return mem
 	} else if ((alMod(dst, 8) == 0) && (alMod(src, 8) == 0) && (alMod(n, 8) == 0)) {
@@ -2886,7 +2973,7 @@ func xaireMemcpy(mem any, dst any, src any, n any) any {
 }
 
 // Tail-recursive byte fill loop implementing AIR-L l.memset.
-func xaireMemsetLoop(mem any, dst any, bytev any, i any, n any) any {
+func xaireMemsetLoop(mem XaaeMemMap, dst any, bytev any, i any, n any) XaaeMemMap {
 	if (i >= n) {
 		return mem
 	} else {
@@ -2895,159 +2982,57 @@ func xaireMemsetLoop(mem any, dst any, bytev any, i any, n any) any {
 }
 
 // Wraps a successful parser result as (t . value).
-func xaireOk(v any) any {
+func xaireOk(v any) XaaeParseRes {
 	return alCons(true, v)
 }
 
 // Wraps a parser failure diagnostic as (nil . message).
-func xaireErr(msg any) any {
+func xaireErr(msg string) XaaeParseRes {
 	return alCons(nil, msg)
 }
 
 // Tests whether a parser result pair represents an error.
-func xaireErrP(r any) any {
+func xaireErrP(r XaaeParseRes) bool {
 	return (alHead(r) == nil)
 }
 
-// Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
-// Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
-func xaireScanStrBal(s any, i any, n any) any {
-	if (i >= n) {
-		return nil
+// Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+func xaireParseMapLoop[A any](parseFn func(A) XaaeParseRes, xs []A, acc XaaeAnyList) XaaeParseRes {
+	if (xs == nil) {
+		return xaireOk(reverse(acc))
 	} else {
-		cc := alAt(s, i)
-		if (cc == 34) {
-			return alWrap((i + 1))
-		} else if (cc == 92) {
-			if (alWrap((i + 1)) < n) {
-				return xaireScanStrBal(s, alWrap((i + 2)), n)
-			} else {
-				return nil
-			}
+		r := parseFn(alHead(xs))
+		if alTruthy(xaireErrP(r)) {
+			return r
 		} else {
-			return xaireScanStrBal(s, alWrap((i + 1)), n)
+			return xaireParseMapLoop(parseFn, alTail(xs), alCons(alTail(r), acc))
 		}
 	}
 }
 
-// Scans past a pipe-delimited |symbol| literal (respecting backslash escapes), returning nil if unterminated.
-func xaireScanBarBal(s any, i any, n any) any {
-	if (i >= n) {
-		return nil
+// Parses S-expressions non-trappingly via `try-parse-lisp` (skipping an optional `#!` shebang),
+// returning `(t . forms)` on success or `(nil . msg)` on syntax error.
+func xaireSafeParseLisp(src string) XaaeParseRes {
+	r := tryParseLisp(src)
+	if alEq(alVecRef(r, 0), alSym("ok")) {
+		return xaireOk(alVecRef(r, 1))
 	} else {
-		cc := alAt(s, i)
-		if (cc == 124) {
-			return alWrap((i + 1))
-		} else if (cc == 92) {
-			if (alWrap((i + 1)) < n) {
-				return xaireScanBarBal(s, alWrap((i + 2)), n)
-			} else {
-				return nil
-			}
-		} else {
-			return xaireScanBarBal(s, alWrap((i + 1)), n)
-		}
-	}
-}
-
-// Advances past a `;` line comment to the next newline during delimiter pre-checking.
-func xaireSkipCmtBal(s any, i any, n any) any {
-	if (i >= n) {
-		return n
-	} else if (alAt(s, i) == 10) {
-		return alWrap((i + 1))
-	} else {
-		return xaireSkipCmtBal(s, alWrap((i + 1)), n)
-	}
-}
-
-// Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR).
-func xaireWsP(cc any) any {
-	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
-}
-
-// Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
-// fails with a clean parse trap instead of crashing host parse-lisp.
-func xaireCheckBalLoop(s any, i any, n any, depth any, qpend any) any {
-	if (i >= n) {
-		if (!(depth == 0)) {
-			return xaireErr("unclosed '(' in input")
-		} else if alTruthy(qpend) {
-			return xaireErr("dangling quote at end of input")
-		} else {
-			return xaireOk(true)
-		}
-	} else {
-		cc := alAt(s, i)
-		if alTruthy(xaireWsP(cc)) {
-			return xaireCheckBalLoop(s, alWrap((i + 1)), n, depth, qpend)
-		} else if (cc == 59) {
-			return xaireCheckBalLoop(s, xaireSkipCmtBal(s, alWrap((i + 1)), n), n, depth, qpend)
-		} else if (cc == 34) {
-			ni := xaireScanStrBal(s, alWrap((i + 1)), n)
-			if (ni == nil) {
-				return xaireErr("unterminated string literal")
-			} else {
-				return xaireCheckBalLoop(s, ni, n, depth, nil)
-			}
-		} else if (cc == 124) {
-			ni := xaireScanBarBal(s, alWrap((i + 1)), n)
-			if (ni == nil) {
-				return xaireErr("unterminated |symbol|")
-			} else {
-				return xaireCheckBalLoop(s, ni, n, depth, nil)
-			}
-		} else if ((cc == 39) || (cc == 96) || (cc == 44)) {
-			ni := func() any { if ((cc == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) { return alWrap((i + 2)) }; return alWrap((i + 1)) }()
-			return xaireCheckBalLoop(s, ni, n, depth, true)
-		} else if (cc == 40) {
-			return xaireCheckBalLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil)
-		} else if (cc == 41) {
-			if alTruthy(qpend) {
-				return xaireErr("dangling quote before ')'")
-			} else if (depth <= 0) {
-				return xaireErr("unexpected ')' in input")
-			} else {
-				return xaireCheckBalLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), nil)
-			}
-		} else {
-			return xaireCheckBalLoop(s, alWrap((i + 1)), n, depth, nil)
-		}
-	}
-}
-
-// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-func xaireSkipShebang(s any, n any) any {
-	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
-		return xaireSkipCmtBal(s, 2, n)
-	} else {
-		return 0
-	}
-}
-
-// Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair.
-func xaireSafeParseLisp(src any) any {
-	n := alLen(src)
-	chk := xaireCheckBalLoop(src, xaireSkipShebang(src, n), n, 0, nil)
-	if alTruthy(xaireErrP(chk)) {
-		return chk
-	} else {
-		return xaireOk(parseLisp(src))
+		return xaireErr(alVecRef(r, 1))
 	}
 }
 
 // Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).
-func xaireScalarTypeP(ty any) any {
+func xaireScalarTypeP(ty any) bool {
 	return (alEqual(ty, "val") || alEqual(ty, "i64") || alEqual(ty, "i32") || alEqual(ty, "i16") || alEqual(ty, "i8") || alEqual(ty, "f64") || alEqual(ty, "f32") || alEqual(ty, "ptr") || alEqual(ty, "b1"))
 }
 
 // Recognizes valid SIMD vector lane element types (i64..i8, f64, f32).
-func xaireVecElemP(ty any) any {
+func xaireVecElemP(ty any) bool {
 	return (alEqual(ty, "i64") || alEqual(ty, "i32") || alEqual(ty, "i16") || alEqual(ty, "i8") || alEqual(ty, "f64") || alEqual(ty, "f32"))
 }
 
 // Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
-func xaireParseType(form any) any {
+func xaireParseType(form any) XaaeParseRes {
 	if symbolp(form) {
 		s := symbolToString(form)
 		if alTruthy(xaireScalarTypeP(s)) {
@@ -3076,12 +3061,12 @@ func xaireParseType(form any) any {
 }
 
 // Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape).
-func xaireFactValidStrP(s any) any {
+func xaireFactValidStrP(s any) bool {
 	return (alEqual(s, "fix") || alEqual(s, "nonzero") || alEqual(s, "immutable") || alEqual(s, "unique") || alEqual(s, "young") || alEqual(s, "noescape"))
 }
 
 // Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
-func xaireParseFact(form any) any {
+func xaireParseFact(form any) XaaeParseRes {
 	if symbolp(form) {
 		s := symbolToString(form)
 		if alTruthy(xaireFactValidStrP(s)) {
@@ -3136,21 +3121,12 @@ func xaireParseFact(form any) any {
 }
 
 // Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
-func xaireParseFactsLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		fr := xaireParseFact(alHead(xs))
-		if alTruthy(xaireErrP(fr)) {
-			return fr
-		} else {
-			return xaireParseFactsLoop(alTail(xs), alCons(alTail(fr), acc))
-		}
-	}
+func xaireParseFactsLoop(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseFact, xs, acc)
 }
 
 // Parses a function or block parameter as bare `name` (default val) or `(name type [facts...])`.
-func xaireParseParam(form any) any {
+func xaireParseParam(form any) XaaeParseRes {
 	if symbolp(form) {
 		nm := xaireValIdentStr(form)
 		if (nm == nil) {
@@ -3205,35 +3181,17 @@ func xaireParseParam(form any) any {
 }
 
 // Parses a parameter list into `(name type facts)` triples.
-func xaireParseParamsLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		pr := xaireParseParam(alHead(xs))
-		if alTruthy(xaireErrP(pr)) {
-			return pr
-		} else {
-			return xaireParseParamsLoop(alTail(xs), alCons(alTail(pr), acc))
-		}
-	}
+func xaireParseParamsLoop(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseParam, xs, acc)
 }
 
 // Parses the return type list following `->` in a function signature.
-func xaireParseRetsLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		tr := xaireParseType(alHead(xs))
-		if alTruthy(xaireErrP(tr)) {
-			return tr
-		} else {
-			return xaireParseRetsLoop(alTail(xs), alCons(alTail(tr), acc))
-		}
-	}
+func xaireParseRetsLoop(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseType, xs, acc)
 }
 
 // Checks whether a string uses the `#x...` / `#X...` 64-bit IEEE-754 hex float literal prefix.
-func xaireHexImmP(s any) any {
+func xaireHexImmP(s string) bool {
 	n := alLen(s)
 	if ((n < 3) || (n > 18)) {
 		return nil
@@ -3243,7 +3201,7 @@ func xaireHexImmP(s any) any {
 }
 
 // Advances an index past contiguous ASCII decimal digits for float literal validation.
-func xaireScanDigits(s any, i any, n any) any {
+func xaireScanDigits(s string, i int64, n int64) int64 {
 	if ((i >= n) || (alAt(s, i) < 48) || (alAt(s, i) > 57)) {
 		return i
 	} else {
@@ -3252,7 +3210,7 @@ func xaireScanDigits(s any, i any, n any) any {
 }
 
 // Validates decimal/scientific float literal syntax so invalid text traps cleanly before calling host `f64`.
-func xaireFlLitValidP(s any) any {
+func xaireFlLitValidP(s string) bool {
 	n := alLen(s)
 	c0 := func() any { if (n > 0) { return alAt(s, 0) }; return 0 }()
 	i1 := func() any { if ((c0 == 45) || (c0 == 43)) { return 1 }; return 0 }()
@@ -3284,7 +3242,7 @@ func xaireFlLitValidP(s any) any {
 }
 
 // Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals.
-func xaireParseF64Str(s any) any {
+func xaireParseF64Str(s string) any {
 	low := stringDowncase(s)
 	if alTruthy(xaireHexImmP(s)) {
 		u := xaireParseHex(alSub(s, 2, alLen(s)))
@@ -3307,7 +3265,7 @@ func xaireParseF64Str(s any) any {
 }
 
 // Parses the argument of an `(f ...)` immediate float operand into an `imm-f` AST node.
-func xaireParseFOperand(v any) any {
+func xaireParseFOperand(v any) XaaeParseRes {
 	if f64p(v) {
 		return xaireOk([]any{alSym("imm-f"), v})
 	} else if numberp(v) {
@@ -3326,7 +3284,7 @@ func xaireParseFOperand(v any) any {
 }
 
 // Parses a non-block AIR operand: variable, literal, or tagged form (quote, i, f, sym, str, data, type, kind, fact, vec).
-func xaireParseSimpleOp(form any) any {
+func xaireParseSimpleOp(form any) XaaeParseRes {
 	if (form == nil) {
 		return xaireOk([]any{alSym("imm-nil")})
 	} else if alEqual(form, true) {
@@ -3406,21 +3364,12 @@ func xaireParseSimpleOp(form any) any {
 }
 
 // Parses the edge-argument operand list of a block target reference.
-func xaireParseBlkRefArgs(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		or1 := xaireParseSimpleOp(alHead(xs))
-		if alTruthy(xaireErrP(or1)) {
-			return or1
-		} else {
-			return xaireParseBlkRefArgs(alTail(xs), alCons(alTail(or1), acc))
-		}
-	}
+func xaireParseBlkRefArgs(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseSimpleOp, xs, acc)
 }
 
 // Parses a block target reference `bname` or `(bname arg...)` into a `blk-ref` AST node.
-func xaireParseBlkRef(form any) any {
+func xaireParseBlkRef(form any) XaaeParseRes {
 	if (symbolp(form) || stringp(form)) {
 		bn := xaireIdentStr(form)
 		if (bn == nil) {
@@ -3446,7 +3395,7 @@ func xaireParseBlkRef(form any) any {
 }
 
 // Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
-func xaireParseOperand(form any) any {
+func xaireParseOperand(form any) XaaeParseRes {
 	if (pairp(form) && alTruthy(xaireProperListP(form)) && (xaireListLen(form) >= 2) && alEqual(xaireIdentStr(alHead(form)), "blk")) {
 		return xaireParseBlkRef(alTail(form))
 	} else {
@@ -3455,36 +3404,27 @@ func xaireParseOperand(form any) any {
 }
 
 // Tail-recursively parses a sequence of general AIR operands.
-func xaireParseOpList(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		or1 := xaireParseOperand(alHead(xs))
-		if alTruthy(xaireErrP(or1)) {
-			return or1
-		} else {
-			return xaireParseOpList(alTail(xs), alCons(alTail(or1), acc))
-		}
-	}
+func xaireParseOpList(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseOperand, xs, acc)
 }
 
 // Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
-func xaireOpTakesType0P(op any) any {
+func xaireOpTakesType0P(op string) bool {
 	return (alEqual(op, "l.load") || alEqual(op, "l.load.imm") || alEqual(op, "l.load.vol") || alEqual(op, "l.store") || alEqual(op, "l.loadx") || alEqual(op, "l.storex") || alEqual(op, "l.load.acq") || alEqual(op, "l.load.sc") || alEqual(op, "l.store.rel") || alEqual(op, "l.store.sc") || alEqual(op, "l.cas") || alEqual(op, "l.xchg") || alEqual(op, "l.xadd") || alEqual(op, "v.load") || alEqual(op, "v.store"))
 }
 
 // Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
-func xaireOpTakesSym0P(op any) any {
+func xaireOpTakesSym0P(op string) bool {
 	return (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt") || alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt") || alEqual(op, "h.clo.new") || alEqual(op, "l.cpu.has") || alEqual(op, "l.sys") || alEqual(op, "l.sym.addr") || alEqual(op, "trap"))
 }
 
 // Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
-func xaireTypeFormP(x any) any {
+func xaireTypeFormP(x any) bool {
 	return alOr(alAnd(pairp(x), func() any { return alAnd(xaireProperListP(x), func() any { return alEqual(xaireIdentStr(alHead(x)), "type") }) }), func() any { return (!alTruthy(xaireErrP(xaireParseType(x)))) })
 }
 
 // Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
-func xaireParseTypeArg0(a0 any) any {
+func xaireParseTypeArg0(a0 any) XaaeParseRes {
 	if (pairp(a0) && alTruthy(xaireProperListP(a0)) && alEqual(xaireIdentStr(alHead(a0)), "type")) {
 		return xaireParseSimpleOp(a0)
 	} else {
@@ -3498,7 +3438,7 @@ func xaireParseTypeArg0(a0 any) any {
 }
 
 // Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
-func xaireParseSymArg0(a0 any) any {
+func xaireParseSymArg0(a0 any) XaaeParseRes {
 	if (symbolp(a0) && (!(alEqual(a0, true)))) {
 		s := symbolToString(a0)
 		if (alLen(s) > 0) {
@@ -3518,7 +3458,7 @@ func xaireParseSymArg0(a0 any) any {
 }
 
 // Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
-func xaireParseKindArg0(a0 any) any {
+func xaireParseKindArg0(a0 any) XaaeParseRes {
 	if (pairp(a0) && alTruthy(xaireProperListP(a0)) && alEqual(xaireIdentStr(alHead(a0)), "kind")) {
 		return xaireParseSimpleOp(a0)
 	} else {
@@ -3532,7 +3472,7 @@ func xaireParseKindArg0(a0 any) any {
 }
 
 // Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node.
-func xaireParseFactArg(a1 any) any {
+func xaireParseFactArg(a1 any) XaaeParseRes {
 	if (pairp(a1) && alTruthy(xaireProperListP(a1)) && alEqual(xaireIdentStr(alHead(a1)), "fact")) {
 		return xaireParseSimpleOp(a1)
 	} else {
@@ -3546,7 +3486,7 @@ func xaireParseFactArg(a1 any) any {
 }
 
 // Parses a `switch` / `h.case` dispatch key (nil, t, int, symbol, string, or tagged `(i|sym|str ...)`).
-func xaireParseSwKey(k any) any {
+func xaireParseSwKey(k any) XaaeParseRes {
 	if (k == nil) {
 		return xaireOk([]any{alSym("k-nil")})
 	} else if alEq(k, true) {
@@ -3579,7 +3519,7 @@ func xaireParseSwKey(k any) any {
 }
 
 // Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
-func xaireSwKeyTagListP(k any) any {
+func xaireSwKeyTagListP(k any) bool {
 	return alAnd(pairp(k), func() any { return alAnd(xaireProperListP(k), func() any { return alAnd((xaireListLen(k) == 2), func() any { return func() any {
 	hd := xaireIdentStr(alHead(k))
 	return (alEqual(hd, "i") || alEqual(hd, "sym") || alEqual(hd, "str"))
@@ -3587,7 +3527,7 @@ func xaireSwKeyTagListP(k any) any {
 }
 
 // Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
-func xaireParseSwKeyGroup(ks any, bref any, acc any) any {
+func xaireParseSwKeyGroup(ks XaaeAnyList, bref any, acc XaaeAnyList) XaaeParseRes {
 	if (ks == nil) {
 		return xaireOk(reverse(acc))
 	} else {
@@ -3601,7 +3541,7 @@ func xaireParseSwKeyGroup(ks any, bref any, acc any) any {
 }
 
 // Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch.
-func xaireParseSwArm(arm any) any {
+func xaireParseSwArm(arm any) XaaeParseRes {
 	if (!(pairp(arm) && alTruthy(xaireProperListP(arm)) && (xaireListLen(arm) == 2))) {
 		return xaireErr("malformed switch arm")
 	} else {
@@ -3623,7 +3563,7 @@ func xaireParseSwArm(arm any) any {
 }
 
 // Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
-func xaireParseSwArms(xs any, acc any) any {
+func xaireParseSwArms(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
 		return xaireOk(acc)
 	} else {
@@ -3637,18 +3577,14 @@ func xaireParseSwArms(xs any, acc any) any {
 }
 
 // Checks whether every element of a list has the 2-element shape of a switch arm.
-func xaireAllSwArmsP(xs any) any {
-	if (xs == nil) {
-		return true
-	} else if (pairp(alHead(xs)) && alTruthy(xaireProperListP(alHead(xs))) && (xaireListLen(alHead(xs)) == 2)) {
-		return xaireAllSwArmsP(alTail(xs))
-	} else {
-		return nil
-	}
+func xaireAllSwArmsP(xs XaaeAnyList) bool {
+	return xaireListEvery(func(x any) any {
+	return alAnd(pairp(x), func() any { return alAnd(xaireProperListP(x), func() any { return (xaireListLen(x) == 2) }) })
+}, xs)
 }
 
 // Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand.
-func xaireGroupedSwArmsP(r1 any) any {
+func xaireGroupedSwArmsP(r1 any) bool {
 	if (r1 == nil) {
 		return true
 	} else if (pairp(r1) && alTruthy(xaireProperListP(r1)) && alTruthy(xaireAllSwArmsP(r1))) {
@@ -3661,17 +3597,17 @@ func xaireGroupedSwArmsP(r1 any) any {
 }
 
 // Recognizes a `(default target)` clause in `switch` and `h.case`.
-func xaireDefaultClauseP(x any) any {
+func xaireDefaultClauseP(x any) bool {
 	return alAnd(pairp(x), func() any { return alAnd(xaireProperListP(x), func() any { return ((xaireListLen(x) == 2) && alEqual(xaireIdentStr(alHead(x)), "default")) }) })
 }
 
 // Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
-func xaireOpTagHdP(hd any) any {
+func xaireOpTagHdP(hd any) bool {
 	return (alEqual(hd, "i") || alEqual(hd, "f") || alEqual(hd, "sym") || alEqual(hd, "str") || alEqual(hd, "data") || alEqual(hd, "type") || alEqual(hd, "kind") || alEqual(hd, "fact") || alEqual(hd, "blk"))
 }
 
 // Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets.
-func xaireParseHcaseFlat(xs any, acc any) any {
+func xaireParseHcaseFlat(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
 		return xaireOk(acc)
 	} else {
@@ -3721,7 +3657,7 @@ func xaireParseHcaseFlat(xs any, acc any) any {
 }
 
 // Parses the arm list and optional `(default ...)` clause of an `h.case` instruction or terminator.
-func xaireParseHcaseTail(rest any) any {
+func xaireParseHcaseTail(rest XaaeAnyList) XaaeParseRes {
 	if (rest == nil) {
 		return xaireOk(nil)
 	} else {
@@ -3751,7 +3687,7 @@ func xaireParseHcaseTail(rest any) any {
 }
 
 // Parses a leading type operand followed by ordinary operands for typed AIR-L instructions.
-func xaireParseTyped0Rest(a0 any, rest any) any {
+func xaireParseTyped0Rest(a0 any, rest XaaeAnyList) XaaeParseRes {
 	r0 := xaireParseTypeArg0(a0)
 	if alTruthy(xaireErrP(r0)) {
 		return r0
@@ -3766,7 +3702,7 @@ func xaireParseTyped0Rest(a0 any, rest any) any {
 }
 
 // Parses a leading symbol operand followed by ordinary operands for named-target instructions.
-func xaireParseSym0Rest(a0 any, rest any) any {
+func xaireParseSym0Rest(a0 any, rest XaaeAnyList) XaaeParseRes {
 	r0 := xaireParseSymArg0(a0)
 	if alTruthy(xaireErrP(r0)) {
 		return r0
@@ -3781,7 +3717,7 @@ func xaireParseSym0Rest(a0 any, rest any) any {
 }
 
 // Dispatches op-specific argument parsing rules (types, symbols, kinds, facts, TC slots, predicates, and `h.case`).
-func xaireParseOpArgs(op any, rawArgs any) any {
+func xaireParseOpArgs(op string, rawArgs XaaeAnyList) XaaeParseRes {
 	if (rawArgs == nil) {
 		return xaireOk(nil)
 	} else {
@@ -3879,7 +3815,7 @@ func xaireParseOpArgs(op any, rawArgs any) any {
 }
 
 // Identifies trailing instruction metadata clauses: `facts`, `src`, `ord`, `reuse`, `cap`, `eff`, `attr`.
-func xaireClauseHeadP(x any) any {
+func xaireClauseHeadP(x any) bool {
 	if (pairp(x) && alTruthy(xaireProperListP(x))) {
 		hd := xaireIdentStr(alHead(x))
 		return (alEqual(hd, "facts") || alEqual(hd, "src") || alEqual(hd, "ord") || alEqual(hd, "reuse") || alEqual(hd, "cap") || alEqual(hd, "eff") || alEqual(hd, "attr"))
@@ -3889,7 +3825,7 @@ func xaireClauseHeadP(x any) any {
 }
 
 // Peels recognized trailing metadata clauses off a reversed argument list, preserving operand order.
-func xaireSplitTailClauses(revXs any, clauses any) any {
+func xaireSplitTailClauses(revXs XaaeAnyList, clauses XaaeAnyList) struct{ Head XaaeAnyList; Tail XaaeAnyList } {
 	if (pairp(revXs) && alTruthy(xaireClauseHeadP(alHead(revXs)))) {
 		return xaireSplitTailClauses(alTail(revXs), alCons(alHead(revXs), clauses))
 	} else {
@@ -3898,7 +3834,7 @@ func xaireSplitTailClauses(revXs any, clauses any) any {
 }
 
 // Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators.
-func xaireParseClauses(xs any, facts any, src any, attrs any) any {
+func xaireParseClauses(xs XaaeAnyList, facts XaaeAnyList, src any, attrs XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
 		return xaireOk([]any{facts, src, reverse(attrs)})
 	} else {
@@ -3931,7 +3867,7 @@ func xaireParseClauses(xs any, facts any, src any, attrs any) any {
 }
 
 // Parses one SSA destination binding as `name` (default val) or `(name type)`.
-func xaireParseDstSpec(spec any) any {
+func xaireParseDstSpec(spec any) XaaeParseRes {
 	if (symbolp(spec) || stringp(spec)) {
 		nm := xaireValIdentStr(spec)
 		if (nm == nil) {
@@ -3955,26 +3891,17 @@ func xaireParseDstSpec(spec any) any {
 }
 
 // Parses a list of SSA destination specifications for multi-result instructions.
-func xaireParseDstsLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return xaireOk(reverse(acc))
-	} else {
-		dr := xaireParseDstSpec(alHead(xs))
-		if alTruthy(xaireErrP(dr)) {
-			return dr
-		} else {
-			return xaireParseDstsLoop(alTail(xs), alCons(alTail(dr), acc))
-		}
-	}
+func xaireParseDstsLoop(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+	return xaireParseMapLoop(xaireParseDstSpec, xs, acc)
 }
 
 // Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
-func xaireSingleTypedDstP(dstForm any) any {
+func xaireSingleTypedDstP(dstForm any) bool {
 	return alAnd(pairp(dstForm), func() any { return alAnd(xaireProperListP(dstForm), func() any { return ((xaireListLen(dstForm) == 2) && (!(xaireValIdentStr(alHead(dstForm)) == nil)) && (!(alTruthy(xaireErrP(xaireParseType(nth(1, dstForm))))))) }) })
 }
 
 // Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).
-func xaireParseDsts(dstForm any) any {
+func xaireParseDsts(dstForm any) XaaeParseRes {
 	if (dstForm == nil) {
 		return xaireOk(nil)
 	} else if symbolp(dstForm) {
@@ -3995,7 +3922,7 @@ func xaireParseDsts(dstForm any) any {
 }
 
 // Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
-func xaireParseInst(form any) any {
+func xaireParseInst(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)))) {
 		return xaireErr("malformed instruction")
 	} else {
@@ -4044,7 +3971,7 @@ func xaireParseInst(form any) any {
 }
 
 // Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
-func xaireSplitSwitchFlat(xs any, acc any) any {
+func xaireSplitSwitchFlat(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
 		return xaireErr("switch missing (default ...)")
 	} else if alTruthy(xaireDefaultClauseP(alHead(xs))) {
@@ -4055,7 +3982,7 @@ func xaireSplitSwitchFlat(xs any, acc any) any {
 }
 
 // Parses a block terminator (`br`, `jump`, `switch`, `ret`, `tailcall*`, `h.catch-ret`, `trap`, `h.case`, `unreachable`).
-func xaireParseTerm(form any) any {
+func xaireParseTerm(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)))) {
 		return xaireErr("malformed terminator")
 	} else {
@@ -4170,7 +4097,7 @@ func xaireParseTerm(form any) any {
 }
 
 // Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator.
-func xaireParseBlkBody(xs any, acc any) any {
+func xaireParseBlkBody(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
 		return xaireErr("block missing terminator")
 	} else if (alTail(xs) == nil) {
@@ -4191,7 +4118,7 @@ func xaireParseBlkBody(xs any, acc any) any {
 }
 
 // Parses `(block name (params...) [(attrs ...)] insts... term)` into a `blk` record with a vector of instructions.
-func xaireParseBlock(form any) any {
+func xaireParseBlock(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)) && (xaireListLen(form) >= 4))) {
 		return xaireErr("malformed block")
 	} else {
@@ -4224,7 +4151,7 @@ func xaireParseBlock(form any) any {
 }
 
 // Records declared parameter types into a function's `valtypes` map for width-sensitive AIR-L ops.
-func xaireRegParamsTypes(params any, valtypes any) any {
+func xaireRegParamsTypes(params XaaeAnyList, valtypes XaaeStrMap) XaaeStrMap {
 	if (params == nil) {
 		return valtypes
 	} else {
@@ -4234,7 +4161,7 @@ func xaireRegParamsTypes(params any, valtypes any) any {
 }
 
 // Records declared SSA destination types into a function's `valtypes` map.
-func xaireRegDstsTypes(dsts any, op any, args any, valtypes any) any {
+func xaireRegDstsTypes(dsts XaaeAnyList, op string, args XaaeAnyList, valtypes XaaeStrMap) XaaeStrMap {
 	if (dsts == nil) {
 		return valtypes
 	} else {
@@ -4248,7 +4175,7 @@ func xaireRegDstsTypes(dsts any, op any, args any, valtypes any) any {
 }
 
 // Walks a block's instruction vector to register all SSA destination types in `valtypes`.
-func xaireRegInstsTypes(insts any, i any, n any, valtypes any) any {
+func xaireRegInstsTypes(insts XaaeAnyVec, i int64, n int64, valtypes XaaeStrMap) XaaeStrMap {
 	if (i >= n) {
 		return valtypes
 	} else {
@@ -4258,7 +4185,7 @@ func xaireRegInstsTypes(insts any, i any, n any, valtypes any) any {
 }
 
 // Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-func xaireParseBlocksLoop(bforms any, blkMap any, firstBlk any, valtypes any) any {
+func xaireParseBlocksLoop(bforms XaaeAnyList, blkMap XaaeStrMap, firstBlk any, valtypes XaaeStrMap) XaaeParseRes {
 	if (bforms == nil) {
 		return xaireOk([]any{blkMap, firstBlk, valtypes})
 	} else {
@@ -4278,7 +4205,7 @@ func xaireParseBlocksLoop(bforms any, blkMap any, firstBlk any, valtypes any) an
 }
 
 // Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
-func xaireParseFunc(form any) any {
+func xaireParseFunc(form any) XaaeParseRes {
 	if (!(pairp(form) && alTruthy(xaireProperListP(form)) && (xaireListLen(form) >= 4))) {
 		return xaireErr("malformed func")
 	} else {
@@ -4323,12 +4250,12 @@ func xaireParseFunc(form any) any {
 }
 
 // Checks that a data payload element is an integer byte in 0..255.
-func xaireByteIntP(x any) any {
+func xaireByteIntP(x any) bool {
 	return (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= 255))
 }
 
 // Validates that a list contains only integer byte values 0..255.
-func xaireByteListOkP(xs any) any {
+func xaireByteListOkP(xs any) bool {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
@@ -4343,7 +4270,7 @@ func xaireByteListOkP(xs any) any {
 }
 
 // Validates and extracts byte elements 0..255 from a vector data payload.
-func xaireByteVecToList(v any, i any, n any, acc any) (any, any) {
+func xaireByteVecToList(v XaaeAnyVec, i int64, n int64, acc XaaeIntList) (any, any) {
 	if (i >= n) {
 		return true, reverse(acc)
 	} else {
@@ -4368,7 +4295,7 @@ func xaireExtractByteList(payload any) any {
 }
 
 // Converts a list of byte integers into a host byte-string.
-func xaireByteListToStrLoop(bs any, acc any) any {
+func xaireByteListToStrLoop(bs XaaeIntList, acc XaaeStrList) string {
 	if (bs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -4377,7 +4304,7 @@ func xaireByteListToStrLoop(bs any, acc any) any {
 }
 
 // Encodes a host string as a NUL-terminated list of byte integers for `raw` data materialization.
-func xaireStrToCbytesLoop(s any, i any, n any, acc any) any {
+func xaireStrToCbytesLoop(s string, i int64, n int64, acc XaaeIntList) XaaeIntList {
 	if (i >= n) {
 		return reverse(alCons(0, acc))
 	} else {
@@ -4386,7 +4313,7 @@ func xaireStrToCbytesLoop(s any, i any, n any, acc any) any {
 }
 
 // Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
-func xaireResolveDataVal(kind any, payload any) any {
+func xaireResolveDataVal(kind string, payload any) any {
 	if alEqual(kind, "string") {
 		return alValues(true, func() any { if stringp(payload) { return payload }; return alStr(payload) }())
 	} else if alEqual(kind, "bytes") {
@@ -4462,7 +4389,7 @@ func xaireResolveDataVal(kind any, payload any) any {
 }
 
 // Parses top-level `(air-module ...)` items (`attrs`, `data`, `func`) into data/function maps and declaration order.
-func xaireParseModItems(items any, dataMap any, fnMap any, fnOrder any) any {
+func xaireParseModItems(items XaaeAnyList, dataMap XaaeStrMap, fnMap XaaeStrMap, fnOrder XaaeStrList) XaaeParseRes {
 	if (items == nil) {
 		return xaireOk([]any{dataMap, fnMap, reverse(fnOrder)})
 	} else {
@@ -4507,7 +4434,7 @@ func xaireParseModItems(items any, dataMap any, fnMap any, fnOrder any) any {
 }
 
 // Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing.
-func xaireParseModule(src any) any {
+func xaireParseModule(src any) XaaeParseRes {
 	if (!stringp(src)) {
 		return xaireErr("expected string AIR source")
 	} else {
@@ -4539,127 +4466,127 @@ func xaireParseModule(src any) any {
 }
 
 // Reads slot 0 of engine state: the currently executing function record.
-func xaireStFn(st any) any {
+func xaireStFn(st XaaeAnyList) XaaeAnyList {
 	return nth(0, st)
 }
 
 // Reads slot 1 of engine state: the currently executing basic block record.
-func xaireStBlk(st any) any {
+func xaireStBlk(st XaaeAnyList) XaaeAnyList {
 	return nth(1, st)
 }
 
 // Reads slot 2 of engine state: the instruction index within the current block.
-func xaireStPc(st any) any {
+func xaireStPc(st XaaeAnyList) int64 {
 	return nth(2, st)
 }
 
 // Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-func xaireStEnv(st any) any {
+func xaireStEnv(st XaaeAnyList) XaaeEnvMap {
 	return nth(3, st)
 }
 
 // Reads slot 4 of engine state: the explicit call-return frame stack.
-func xaireStCstk(st any) any {
+func xaireStCstk(st XaaeAnyList) XaaeAnyList {
 	return nth(4, st)
 }
 
 // Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-func xaireStKstk(st any) any {
+func xaireStKstk(st XaaeAnyList) XaaeAnyList {
 	return nth(5, st)
 }
 
 // Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-func xaireStAstk(st any) any {
+func xaireStAstk(st XaaeAnyList) XaaeArenaStack {
 	return nth(6, st)
 }
 
 // Reads slot 7 of engine state: the next monotonic arena generation counter.
-func xaireStNgen(st any) any {
+func xaireStNgen(st XaaeAnyList) int64 {
 	return nth(7, st)
 }
 
 // Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-func xaireStDgen(st any) any {
+func xaireStDgen(st XaaeAnyList) XaaeGenSet {
 	return nth(8, st)
 }
 
 // Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-func xaireStAgen(st any) any {
+func xaireStAgen(st XaaeAnyList) XaaeIntMap {
 	return nth(9, st)
 }
 
 // Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-func xaireStMem(st any) any {
+func xaireStMem(st XaaeAnyList) XaaeMemMap {
 	return nth(10, st)
 }
 
 // Reads slot 11 of engine state: the virtual heap bump pointer.
-func xaireStHp(st any) any {
+func xaireStHp(st XaaeAnyList) any {
 	return nth(11, st)
 }
 
 // Reads slot 12 of engine state: the simulated Thread Context slot map.
-func xaireStTc(st any) any {
+func xaireStTc(st XaaeAnyList) XaaeMemMap {
 	return nth(12, st)
 }
 
 // Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-func xaireStFuel(st any) any {
+func xaireStFuel(st XaaeAnyList) any {
 	return nth(13, st)
 }
 
 // Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-func xaireStCyc(st any) any {
+func xaireStCyc(st XaaeAnyList) any {
 	return nth(14, st)
 }
 
 // Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-func xaireStData(st any) any {
+func xaireStData(st XaaeAnyList) XaaeStrMap {
 	return nth(15, st)
 }
 
 // Reads slot 16 of engine state: the module function-name-to-record map.
-func xaireStFmap(st any) any {
+func xaireStFmap(st XaaeAnyList) XaaeStrMap {
 	return nth(16, st)
 }
 
 // Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-func xaireStChkf(st any) any {
+func xaireStChkf(st XaaeAnyList) bool {
 	return nth(17, st)
 }
 
 // Reads slot 18 of engine state: the next monotonic call frame id counter.
-func xaireStNfid(st any) any {
+func xaireStNfid(st XaaeAnyList) int64 {
 	return nth(18, st)
 }
 
 // Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-func xaireStCfid(st any) any {
+func xaireStCfid(st XaaeAnyList) int64 {
 	return nth(19, st)
 }
 
 // Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-func xaireStAsize(st any) any {
+func xaireStAsize(st XaaeAnyList) XaaeIntMap {
 	return nth(20, st)
 }
 
 // Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-func xaireStCurClo(st any) any {
+func xaireStCurClo(st XaaeAnyList) any {
 	return nth(21, st)
 }
 
 // Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-func xaireStWithPc(st any, fn any, blk any, pc any, env any) any {
+func xaireStWithPc(st XaaeAnyList, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap) XaaeAnyList {
 	return []any{fn, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
 }
 
 // Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-func xaireStWithMem(st any, pc any, env any, agen any, mem any, hp any, tc any, fuelCost any, asize any) any {
+func xaireStWithMem(st XaaeAnyList, pc int64, env XaaeEnvMap, agen XaaeIntMap, mem XaaeMemMap, hp any, tc XaaeMemMap, fuelCost any, asize XaaeIntMap) XaaeAnyList {
 	return []any{nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuelCost), (nth(14, st) + fuelCost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)}
 }
 
 // Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
-func xaireReqInt(v any, op any) (any, any) {
+func xaireReqInt(v any, op string) (any, any) {
 	n := xaireUnwrapInt(v)
 	if numberp(n) {
 		return true, n
@@ -4669,7 +4596,7 @@ func xaireReqInt(v any, op any) (any, any) {
 }
 
 // Unwraps an f64 operand or returns a `type` trap naming the instruction.
-func xaireReqF64(v any, op any) (any, any) {
+func xaireReqF64(v any, op string) (any, any) {
 	x := xaireUnwrapF64(v)
 	if f64p(x) {
 		return true, x
@@ -4679,7 +4606,7 @@ func xaireReqF64(v any, op any) (any, any) {
 }
 
 // Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
-func xaireEvalOp(op any, env any, modData any, valtypes any) any {
+func xaireEvalOp(op XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap) any {
 	tag := alHead(op)
 	if alEq(tag, alSym("var")) {
 		nm := nth(1, op)
@@ -4715,7 +4642,7 @@ func xaireEvalOp(op any, env any, modData any, valtypes any) any {
 }
 
 // Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
-func xaireEvalOpsLoop(ops any, env any, modData any, valtypes any, acc any) (any, any) {
+func xaireEvalOpsLoop(ops XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes XaaeStrMap, acc XaaeAnyList) (any, any) {
 	if (ops == nil) {
 		return true, reverse(acc)
 	} else {
@@ -4729,15 +4656,10 @@ func xaireEvalOpsLoop(ops any, env any, modData any, valtypes any, acc any) (any
 }
 
 // Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`.
-func xaireOpValType(op any, valtypes any) any {
+func xaireOpValType(op XaaeAnyList, valtypes XaaeStrMap) any {
 	tag := alHead(op)
 	if alEq(tag, alSym("var")) {
-		t1 := alGet(valtypes, nth(1, op))
-		if (t1 == nil) {
-			return "val"
-		} else {
-			return t1
-		}
+		return alMapGetOr(valtypes, nth(1, op), "val")
 	} else if alEq(tag, alSym("imm-i")) {
 		return "i64"
 	} else if alEq(tag, alSym("imm-f")) {
@@ -4748,7 +4670,7 @@ func xaireOpValType(op any, valtypes any) any {
 }
 
 // Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
-func xaireBindParamsEnv(params any, vals any, env any, ctx any) any {
+func xaireBindParamsEnv(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, ctx string) any {
 	if ((params == nil) && (vals == nil)) {
 		return alValues(true, env)
 	} else if ((params == nil) || (vals == nil)) {
@@ -4759,7 +4681,7 @@ func xaireBindParamsEnv(params any, vals any, env any, ctx any) any {
 }
 
 // Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
-func xaireCheckParamsFacts(params any, env any, deadGens any, mem any, ctx any) (any, any) {
+func xaireCheckParamsFacts(params XaaeAnyList, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
 	if (params == nil) {
 		return true, nil
 	} else {
@@ -4780,7 +4702,7 @@ func xaireCheckParamsFacts(params any, env any, deadGens any, mem any, ctx any) 
 }
 
 // Binds function or block parameters with arity checking and optional `--check-facts` verification.
-func xaireBindParamsLoop(params any, vals any, env any, chkFacts any, deadGens any, mem any, ctx any) any {
+func xaireBindParamsLoop(params XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, chkFacts bool, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	ok, nenv := xaireBindParamsEnv(params, vals, env, ctx)
 	if (ok == nil) {
 		return alValues(nil, nenv)
@@ -4797,7 +4719,7 @@ func xaireBindParamsLoop(params any, vals any, env any, chkFacts any, deadGens a
 }
 
 // Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
-func xaireBindDstsLoop(dsts any, vals any, env any, facts any, chkFacts any, deadGens any, mem any, ctx any) any {
+func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts XaaeAnyList, chkFacts bool, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	if (dsts == nil) {
 		return alValues(true, env)
 	} else if (vals == nil) {
@@ -4821,7 +4743,7 @@ func xaireBindDstsLoop(dsts any, vals any, env any, facts any, chkFacts any, dea
 }
 
 // Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-func xaireJumpToBlk(st any, fn any, bname any, edgeArgOps any) (any, any) {
+func xaireJumpToBlk(st XaaeAnyList, fn XaaeAnyList, bname string, edgeArgOps XaaeAnyList) (any, any) {
 	blkMap := nth(4, fn)
 	tblk := alGet(blkMap, bname)
 	if (tblk == nil) {
@@ -4845,7 +4767,7 @@ func xaireJumpToBlk(st any, fn any, bname any, edgeArgOps any) (any, any) {
 }
 
 // Pops any stale `h.catch.enter` entries owned by frames deeper than the returning frame id.
-func xaireDropCatchesForFrame(kstk any, rfid any) any {
+func xaireDropCatchesForFrame(kstk XaaeAnyList, rfid int64) XaaeAnyList {
 	if (kstk == nil) {
 		return nil
 	} else if (nth(0, alHead(kstk)) > rfid) {
@@ -4856,7 +4778,7 @@ func xaireDropCatchesForFrame(kstk any, rfid any) any {
 }
 
 // Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
-func xaireUnwindArenasTo(astk any, targetDepth any, dgen any) any {
+func xaireUnwindArenasTo(astk XaaeArenaStack, targetDepth int64, dgen XaaeGenSet) struct{ Head XaaeArenaStack; Tail XaaeGenSet } {
 	if (xaireListLen(astk) <= targetDepth) {
 		return alCons(astk, dgen)
 	} else {
@@ -4865,7 +4787,7 @@ func xaireUnwindArenasTo(astk any, targetDepth any, dgen any) any {
 }
 
 // Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses.
-func xaireStrHash56Loop(s any, i any, n any, h any) any {
+func xaireStrHash56Loop(s string, i int64, n int64, h int64) int64 {
 	if (i >= n) {
 		return (1 + alMod(h, 72057594037927935))
 	} else {
@@ -4874,12 +4796,12 @@ func xaireStrHash56Loop(s any, i any, n any, h any) any {
 }
 
 // Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers.
-func xaireStrHash56(s any) any {
+func xaireStrHash56(s string) int64 {
 	return xaireStrHash56Loop(s, 0, alLen(s), 2166136261)
 }
 
 // Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
-func xaireRtNumBinop(rname any, vals any, dgen any, astk any) (any, any) {
+func xaireRtNumBinop(rname string, vals XaaeAnyList, dgen XaaeGenSet, astk XaaeArenaStack) (any, any) {
 	if (!(xaireListLen(vals) == 2)) {
 		return nil, []any{alSym("trap"), "arity", alCat(rname, " expects 2 args")}
 	} else {
@@ -4930,7 +4852,7 @@ func xaireRtNumBinop(rname any, vals any, dgen any, astk any) (any, any) {
 }
 
 // Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
-func xaireRtNumCmp(rname any, vals any, dgen any) (any, any) {
+func xaireRtNumCmp(rname string, vals XaaeAnyList, dgen XaaeGenSet) (any, any) {
 	if (!(xaireListLen(vals) == 2)) {
 		return nil, []any{alSym("trap"), "arity", alCat(rname, " expects 2 args")}
 	} else {
@@ -4979,7 +4901,7 @@ func xaireRtNumCmp(rname any, vals any, dgen any) (any, any) {
 }
 
 // Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines.
-func xaireCheckStrRange(sOp any, iOp any, jOp any, dgen any, opname any) any {
+func xaireCheckStrRange(sOp any, iOp any, jOp any, dgen XaaeGenSet, opname string) any {
 	ok1, ds := xaireDeref(sOp, dgen)
 	if (ok1 == nil) {
 		return alValues(nil, ds)
@@ -5005,7 +4927,7 @@ func xaireCheckStrRange(sOp any, iOp any, jOp any, dgen any, opname any) any {
 }
 
 // Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word.
-func xaireHrefTotb(addr any, mem any) any {
+func xaireHrefTotb(addr any, mem XaaeMemMap) any {
 	w := alGet(mem, addr)
 	if alTruthy(xaireTagHeadP(w, alSym("wraw"))) {
 		return alDiv(nth(1, w), 256)
@@ -5017,7 +4939,7 @@ func xaireHrefTotb(addr any, mem any) any {
 }
 
 // Reads all boxed `val` elements of a tag-5 heap vector href (header kind 104) into a host list.
-func xaireHrefVecToList(mem any, addr any, i any, n any, acc any) any {
+func xaireHrefVecToList(mem XaaeMemMap, addr any, i int64, n int64, acc XaaeAnyList) XaaeAnyList {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -5026,7 +4948,7 @@ func xaireHrefVecToList(mem any, addr any, i any, n any, acc any) any {
 }
 
 // Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`.
-func xaireRtUnboxF64(v any, dgen any, mem any) any {
+func xaireRtUnboxF64(v any, dgen XaaeGenSet, mem XaaeMemMap) any {
 	okd, dv := xaireDeref(v, dgen)
 	if (okd == nil) {
 		return alValues(nil, dv)
@@ -5047,7 +4969,7 @@ func xaireRtUnboxF64(v any, dgen any, mem any) any {
 }
 
 // Runtime routine fallback for call.rt / tailcall.rt
-func xaireCallRt(rname any, vals any, st any) any {
+func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 	astk := xaireStAstk(st)
 	dgen := xaireStDgen(st)
 	agen := xaireStAgen(st)
@@ -5534,29 +5456,21 @@ func xaireCallRt(rname any, vals any, st any) any {
 }
 
 // Checks that every element in a list is a host number.
-func xaireAllNumsP(xs any) any {
-	if (xs == nil) {
-		return true
-	} else if numberp(alHead(xs)) {
-		return xaireAllNumsP(alTail(xs))
-	} else {
-		return nil
-	}
+func xaireAllNumsP(xs XaaeAnyList) bool {
+	return xaireListEvery(func(x any) any {
+	return numberp(x)
+}, xs)
 }
 
 // Checks that every element in a list is a host string for string concatenation routines.
-func xaireAllStrsP(xs any) any {
-	if (xs == nil) {
-		return true
-	} else if stringp(alHead(xs)) {
-		return xaireAllStrsP(alTail(xs))
-	} else {
-		return nil
-	}
+func xaireAllStrsP(xs XaaeAnyList) bool {
+	return xaireListEvery(func(x any) any {
+	return stringp(x)
+}, xs)
 }
 
 // Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-func xaireDerefList(xs any, deadGens any, acc any) (any, any) {
+func xaireDerefList(xs XaaeAnyList, deadGens XaaeGenSet, acc XaaeAnyList) (any, any) {
 	if (xs == nil) {
 		return true, reverse(acc)
 	} else {
@@ -5570,7 +5484,7 @@ func xaireDerefList(xs any, deadGens any, acc any) (any, any) {
 }
 
 // Check integer index (raw i64 or val int) and support negative indexing
-func xaireResolveIdx(iv any, lenN any, opname any) any {
+func xaireResolveIdx(iv any, lenN int64, opname string) any {
 	idx := xaireUnwrapStrictInt(iv)
 	if (idx == nil) {
 		return alValues(nil, []any{alSym("trap"), "type", alCat(opname, ": index must be integer")})
@@ -5585,7 +5499,7 @@ func xaireResolveIdx(iv any, lenN any, opname any) any {
 }
 
 // Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
-func xaireEvalHNumOp(op any, a any, b any, astk any) any {
+func xaireEvalHNumOp(op string, a any, b any, astk XaaeArenaStack) any {
 	if ((!numberp(a)) || (!numberp(b))) {
 		return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected integer operands")})
 	} else if alEqual(op, "h.add") {
@@ -5617,7 +5531,7 @@ func xaireEvalHNumOp(op any, a any, b any, astk any) any {
 }
 
 // Evaluates 61-bit wrapping fixnum arithmetic and bitwise/shift-mod-64 ops (`h.fx.*`), trapping on non-fixnums or div0.
-func xaireEvalHFxOp(op any, a any, b any) any {
+func xaireEvalHFxOp(op string, a any, b any) any {
 	if ((!alTruthy(xaireFixnumP(a))) || (!alTruthy(xaireFixnumP(b)))) {
 		return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected fixnum operands")})
 	} else if alEqual(op, "h.fx.add") {
@@ -5654,7 +5568,7 @@ func xaireEvalHFxOp(op any, a any, b any) any {
 }
 
 // Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
-func xaireEvalHCmp(op any, a any, b any, deadGens any, mem any) any {
+func xaireEvalHCmp(op string, a any, b any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	if alEqual(op, "h.eq") {
 		res := func() any {
 	if (alTruthy(xaireTagHeadP(a, alSym("xaire-href"))) && alTruthy(xaireTagHeadP(b, alSym("xaire-href")))) {
@@ -5725,7 +5639,7 @@ func xaireEvalHCmp(op any, a any, b any, deadGens any, mem any) any {
 
 // Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
 // edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
-func xaireEvalLInt2(op any, a any, b any, w any) any {
+func xaireEvalLInt2(op string, a any, b any, w int64) any {
 	if alEqual(op, "l.add") {
 		return alValues(true, xaireMkIntTyped((a + b), func() any { if (w == 64) { return "i64" }; return alCat("i", alStr(w)) }()))
 	} else if alEqual(op, "l.sub") {
@@ -5838,7 +5752,7 @@ func xaireHostTag5Subtag(dv any) any {
 }
 
 // Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
-func xaireHostLoadShortcut(op any, mty any, base any, off any, dgen any) (any, any) {
+func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSet) (any, any) {
 	if (!(alEqual(op, "l.load") || alEqual(op, "l.load.imm") || alEqual(op, "l.load.vol"))) {
 		return nil, nil
 	} else {
@@ -5924,7 +5838,7 @@ func xaireHostLoadShortcut(op any, mty any, base any, off any, dgen any) (any, a
 }
 
 // Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
-func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dgen any) any {
+func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dgen XaaeGenSet) any {
 	okd, dv := xaireDeref(base, dgen)
 	if (okd == nil) {
 		return alValues(alSym("err"), dv)
@@ -5938,7 +5852,7 @@ func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dge
 }
 
 // Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
-func xaireEvalLOvf(op any, a any, b any) any {
+func xaireEvalLOvf(op string, a any, b any) any {
 	sa := xaireI64Wrap(a)
 	sb := xaireI64Wrap(b)
 	if alEqual(op, "l.add.ovf") {
@@ -5970,7 +5884,7 @@ func xaireEvalLOvf(op any, a any, b any) any {
 }
 
 // Evaluates signed and unsigned 64-bit AIR-L integer comparisons (`l.eq`..`l.uge`) returning a `b1`.
-func xaireEvalLCmp(op any, a any, b any) any {
+func xaireEvalLCmp(op string, a any, b any) any {
 	sa := xaireI64Wrap(a)
 	sb := xaireI64Wrap(b)
 	ua := xaireUwrap(a, 64)
@@ -6003,7 +5917,7 @@ func xaireEvalLCmp(op any, a any, b any) any {
 }
 
 // Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel.
-func xaireEvalLFloat(op any, args any, d0ty any) any {
+func xaireEvalLFloat(op string, args XaaeAnyList, d0ty any) any {
 	isF32 := alEqual(d0ty, "f32")
 	if alEqual(op, "l.fadd") {
 		if (xaireListLen(args) < 2) {
@@ -6158,7 +6072,7 @@ func xaireEvalLFloat(op any, args any, d0ty any) any {
 
 // SIMD helpers (float lanes stored as raw bits u64/u32)
 // Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
-func xaireSimdLaneToF64(ety any, bits any) any {
+func xaireSimdLaneToF64(ety string, bits any) float64 {
 	if alEqual(ety, "f32") {
 		return xaireBits32ToF64(bits)
 	} else {
@@ -6167,7 +6081,7 @@ func xaireSimdLaneToF64(ety any, bits any) any {
 }
 
 // Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern.
-func xaireSimdF64ToLane(ety any, fv any) any {
+func xaireSimdF64ToLane(ety string, fv float64) any {
 	if alEqual(ety, "f32") {
 		return xaireF64ToBits32(fv)
 	} else {
@@ -6176,7 +6090,7 @@ func xaireSimdF64ToLane(ety any, fv any) any {
 }
 
 // Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap.
-func xaireSimdLaneAdd(ety any, a any, b any) any {
+func xaireSimdLaneAdd(ety string, a any, b any) any {
 	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		fa := xaireSimdLaneToF64(ety, a)
 		fb := xaireSimdLaneToF64(ety, b)
@@ -6194,7 +6108,7 @@ func xaireSimdLaneAdd(ety any, a any, b any) any {
 }
 
 // Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
-func xaireSimdLaneMul(ety any, a any, b any) any {
+func xaireSimdLaneMul(ety string, a any, b any) any {
 	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		fa := xaireSimdLaneToF64(ety, a)
 		fb := xaireSimdLaneToF64(ety, b)
@@ -6212,7 +6126,7 @@ func xaireSimdLaneMul(ety any, a any, b any) any {
 }
 
 // Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math.
-func xaireSimdLaneFma(ety any, a any, b any, c any) any {
+func xaireSimdLaneFma(ety string, a any, b any, c any) any {
 	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		fa := xaireSimdLaneToF64(ety, a)
 		fb := xaireSimdLaneToF64(ety, b)
@@ -6224,7 +6138,7 @@ func xaireSimdLaneFma(ety any, a any, b any, c any) any {
 }
 
 // Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise).
-func xaireSimdLaneCmpeq(ety any, a any, b any) any {
+func xaireSimdLaneCmpeq(ety string, a any, b any) any {
 	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		fa := xaireSimdLaneToF64(ety, a)
 		fb := xaireSimdLaneToF64(ety, b)
@@ -6246,7 +6160,7 @@ func xaireSimdLaneCmpeq(ety any, a any, b any) any {
 }
 
 // Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
-func xaireSimdMap2(op any, ety any, xs any, ys any, acc any) any {
+func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if ((xs == nil) || (ys == nil)) {
 		return reverse(acc)
 	} else {
@@ -6266,7 +6180,7 @@ func xaireSimdMap2(op any, ety any, xs any, ys any, acc any) any {
 }
 
 // Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
-func xaireSimdMap3(ety any, xs any, ys any, zs any, acc any) any {
+func xaireSimdMap3(ety string, xs XaaeAnyList, ys XaaeAnyList, zs XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if ((xs == nil) || (ys == nil) || (zs == nil)) {
 		return reverse(acc)
 	} else {
@@ -6275,7 +6189,7 @@ func xaireSimdMap3(ety any, xs any, ys any, zs any, acc any) any {
 }
 
 // Builds a lane list of length n filled with a single broadcast scalar value.
-func xaireSimdBcastLoop(n any, v any, acc any) any {
+func xaireSimdBcastLoop[A any](n int64, v A, acc []A) []A {
 	if (n <= 0) {
 		return acc
 	} else {
@@ -6284,7 +6198,7 @@ func xaireSimdBcastLoop(n any, v any, acc any) any {
 }
 
 // Loads n contiguous little-endian SIMD lanes from virtual memory (keeping float lanes as raw bits).
-func xaireSimdLoadLoop(mem any, addr any, ety any, eb any, i any, n any, acc any) any {
+func xaireSimdLoadLoop(mem XaaeMemMap, addr any, ety string, eb int64, i int64, n int64, acc XaaeAnyList) XaaeAnyList {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -6302,7 +6216,7 @@ func xaireSimdLoadLoop(mem any, addr any, ety any, eb any, i any, n any, acc any
 }
 
 // Stores SIMD lane values contiguously into virtual memory in little-endian element order.
-func xaireSimdStoreLoop(mem any, addr any, ety any, eb any, elems any, i any) any {
+func xaireSimdStoreLoop(mem XaaeMemMap, addr any, ety string, eb int64, elems XaaeAnyList, i int64) XaaeMemMap {
 	if (elems == nil) {
 		return mem
 	} else {
@@ -6320,7 +6234,7 @@ func xaireSimdStoreLoop(mem any, addr any, ety any, eb any, elems any, i any) an
 }
 
 // Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
-func xaireSimdMovemaskLoop(ety any, elems any, bit any, acc any) any {
+func xaireSimdMovemaskLoop(ety string, elems XaaeAnyList, bit any, acc any) any {
 	if (elems == nil) {
 		return acc
 	} else {
@@ -6338,11 +6252,13 @@ func xaireSimdMovemaskLoop(ety any, elems any, bit any, acc any) any {
 	}
 }
 
-func xaireSimdVecMatchesMtyP(v0 any, mty any) any {
+// Verifies that a SIMD vector value matches an optional explicit `(vec ETY LANES)` type operand.
+func xaireSimdVecMatchesMtyP(v0 XaaeAnyList, mty any) bool {
 	return ((mty == nil) || (pairp(mty) && alEq(alHead(mty), alSym("vec")) && alEqual(nth(1, mty), nth(1, v0)) && (nth(2, mty) == xaireListLen(nth(2, v0)))))
 }
 
-func xaireSimdReduceOpOkP(rop any, isFl any) any {
+// Checks whether a horizontal `v.reduce` reduction operator is valid for integer or float lanes.
+func xaireSimdReduceOpOkP(rop string, isFl bool) bool {
 	if (alEqual(rop, "add") || alEqual(rop, "mul") || alEqual(rop, "min") || alEqual(rop, "max")) {
 		return true
 	} else if (alEqual(rop, "and") || alEqual(rop, "or") || alEqual(rop, "xor")) {
@@ -6353,7 +6269,7 @@ func xaireSimdReduceOpOkP(rop any, isFl any) any {
 }
 
 // Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
-func xaireSimdReduceLoop(rop any, ety any, elems any, acc any) any {
+func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any {
 	if (elems == nil) {
 		return acc
 	} else {
@@ -6420,13 +6336,13 @@ func xaireSimdReduceLoop(rop any, ety any, elems any, acc any) any {
 }
 
 // Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
-func xaireCpuHasP(feat any) any {
+func xaireCpuHasP(feat string) bool {
 	f := stringDowncase(feat)
 	return (alEqual(f, "avx2") || alEqual(f, "fma") || alEqual(f, "sse2") || alEqual(f, "sse4.2") || alEqual(f, "lzcnt") || alEqual(f, "tzcnt") || alEqual(f, "popcnt") || alEqual(f, "bmi1") || alEqual(f, "bmi2"))
 }
 
 // Separates an optional leading `imm-type` operand from the remaining instruction operands.
-func xaireExtractMtyAndRest(args any, defaultTy any) any {
+func xaireExtractMtyAndRest(args XaaeAnyList, defaultTy any) struct{ Head any; Tail XaaeAnyList } {
 	if (pairp(args) && alEq(alHead(alHead(args)), alSym("imm-type"))) {
 		return alCons(nth(1, alHead(args)), alTail(args))
 	} else {
@@ -6435,7 +6351,7 @@ func xaireExtractMtyAndRest(args any, defaultTy any) any {
 }
 
 // Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
-func xaireCasEqP(mty any, cur any, expv any) any {
+func xaireCasEqP(mty any, cur any, expv any) bool {
 	if alEqual(mty, "val") {
 		if (alTruthy(xaireTagHeadP(cur, alSym("xaire-href"))) && alTruthy(xaireTagHeadP(expv, alSym("xaire-href")))) {
 			return ((nth(1, cur) == nth(1, expv)) && (nth(2, cur) == nth(2, expv)))
@@ -6461,7 +6377,7 @@ func xaireCasEqP(mty any, cur any, expv any) any {
 }
 
 // Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-func xaireEvalLMem(inst any, st any) any {
+func xaireEvalLMem(inst XaaeAnyList, st XaaeAnyList) any {
 	op := nth(2, inst)
 	args := nth(3, inst)
 	dsts := nth(1, inst)
@@ -7041,7 +6957,7 @@ func xaireEvalLMem(inst any, st any) any {
 }
 
 // Initializes payload slots (from offset 8 to limit) of an `l.alloc.fill` allocation with a repeated fill value.
-func xaireAllocFillLoop(mem any, base any, off any, limit any, v any) any {
+func xaireAllocFillLoop(mem XaaeMemMap, base any, off any, limit any, v any) XaaeMemMap {
 	if (off >= limit) {
 		return mem
 	} else {
@@ -7051,7 +6967,7 @@ func xaireAllocFillLoop(mem any, base any, off any, limit any, v any) any {
 
 // Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
 // `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
-func xaireEvalSimd(inst any, st any) any {
+func xaireEvalSimd(inst XaaeAnyList, st XaaeAnyList) any {
 	op := nth(2, inst)
 	args := nth(3, inst)
 	dsts := nth(1, inst)
@@ -7305,7 +7221,7 @@ func xaireEvalSimd(inst any, st any) any {
 }
 
 // Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
-func xaireMatchSwKeyP(v any, kdesc any) any {
+func xaireMatchSwKeyP(v any, kdesc XaaeAnyList) bool {
 	ktag := alHead(kdesc)
 	if alEq(ktag, alSym("k-int")) {
 		nv := xaireUnwrapStrictInt(v)
@@ -7324,7 +7240,7 @@ func xaireMatchSwKeyP(v any, kdesc any) any {
 }
 
 // Scans `switch` / `h.case` arms in order, returning the first matching target block or trailing default `blk-ref`.
-func xaireMatchCaseArms(v any, arms any, deadGens any) any {
+func xaireMatchCaseArms(v any, arms XaaeAnyList, deadGens XaaeGenSet) any {
 	if (arms == nil) {
 		return nil
 	} else {
@@ -7344,7 +7260,7 @@ func xaireMatchCaseArms(v any, arms any, deadGens any) any {
 }
 
 // Checks a function's attribute list for `var-results`, indicating variable-arity multi-value return padding.
-func xaireVarResultsP(attrs any) any {
+func xaireVarResultsP(attrs XaaeAnyList) bool {
 	if (attrs == nil) {
 		return nil
 	} else if alEqual(xaireIdentStr(alHead(attrs)), "var-results") {
@@ -7355,7 +7271,7 @@ func xaireVarResultsP(attrs any) any {
 }
 
 // Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-func xaireCallFillsResultsP(calleeFn any, st any) any {
+func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeAnyList) bool {
 	ins := alVecRef(nth(3, xaireStBlk(st)), xaireStPc(st))
 	op := nth(2, ins)
 	args := nth(3, ins)
@@ -7365,7 +7281,7 @@ func xaireCallFillsResultsP(calleeFn any, st any) any {
 
 // Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 // on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-func xaireExecCallClo(calleeFn any, argVals any, cloV any, dsts any, isTail any, st any) (any, any) {
+func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
 	cfid := xaireStCfid(st)
 	kstk := xaireStKstk(st)
 	astk := xaireStAstk(st)
@@ -7395,12 +7311,12 @@ func xaireExecCallClo(calleeFn any, argVals any, cloV any, dsts any, isTail any,
 }
 
 // Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-func xaireExecCall(calleeFn any, argVals any, dsts any, isTail any, st any) any {
+func xaireExecCall(calleeFn XaaeAnyList, argVals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
 	return xaireExecCallClo(calleeFn, argVals, nil, dsts, isTail, st)
 }
 
 // Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
-func xaireFoldRtBinop(rname any, acc any, rest any, st any) (any, any) {
+func xaireFoldRtBinop(rname string, acc any, rest XaaeAnyList, st XaaeAnyList) (any, any) {
 	if (rest == nil) {
 		return true, []any{acc}
 	} else {
@@ -7414,7 +7330,7 @@ func xaireFoldRtBinop(rname any, acc any, rest any, st any) (any, any) {
 }
 
 // Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
-func xaireCallBuiltinVals(bname any, vals any, st any) any {
+func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 	dgen := xaireStDgen(st)
 	astk := xaireStAstk(st)
 	mem := xaireStMem(st)
@@ -7581,13 +7497,13 @@ func xaireCallBuiltinVals(bname any, vals any, st any) any {
 
 // AIR SSA identifiers are strings. Symbol keys keep the result-count
 // tables separate from every identifier the parser can introduce.
-func xaireSaveResultCount(env any, kind any, name any, count any) any {
-	counts := alGet(env, kind)
-	return alPut(env, kind, alPut(func() any { if (counts == nil) { return map[any]any{} }; return counts }(), name, count))
+func xaireSaveResultCount(env XaaeEnvMap, kind AlSym, name string, count any) XaaeEnvMap {
+	counts := alMapGetOr(env, kind, map[any]any{})
+	return alPut(env, kind, alPut(counts, name, count))
 }
 
 // Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
-func xaireReadResultCount(env any, kind any, name any) any {
+func xaireReadResultCount(env XaaeEnvMap, kind AlSym, name string) any {
 	counts := alGet(env, kind)
 	if (counts == nil) {
 		return nil
@@ -7597,7 +7513,7 @@ func xaireReadResultCount(env any, kind any, name any) any {
 }
 
 // Records the actual returned MV count for multi-destination calls so downstream `catch-result-count` attrs preserve arity.
-func xaireSaveCallResultCount(dsts any, rvals any, env any) any {
+func xaireSaveCallResultCount(dsts XaaeAnyList, rvals XaaeAnyList, env XaaeEnvMap) XaaeEnvMap {
 	if ((dsts == nil) || (alTail(dsts) == nil)) {
 		return env
 	} else {
@@ -7607,7 +7523,7 @@ func xaireSaveCallResultCount(dsts any, rvals any, env any) any {
 
 // Delivers runtime/builtin return values to the current call's destinations, or directly
 // to the caller frame (popping stale catches) on tail calls.
-func xaireReturnRvals(rvals any, dsts any, isTail any, st any) (any, any) {
+func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
 	fn := xaireStFn(st)
 	blk := xaireStBlk(st)
 	pc := xaireStPc(st)
@@ -7652,7 +7568,7 @@ func xaireReturnRvals(rvals any, dsts any, isTail any, st any) (any, any) {
 
 // Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 // arity) or to `__xa_b_*` builtin routines.
-func xaireExecCloCall(cloV any, callArgs any, dsts any, isTail any, st any) any {
+func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
 	ok, dc := xaireDeref(cloV, xaireStDgen(st))
 	if (ok == nil) {
 		return alValues(nil, dc)
@@ -7690,7 +7606,7 @@ func xaireExecCloCall(cloV any, callArgs any, dsts any, isTail any, st any) any 
 }
 
 // Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
-func xaireFlattenApplyTail(xs any, dgen any, mem any, acc any) any {
+func xaireFlattenApplyTail(xs any, dgen XaaeGenSet, mem XaaeMemMap, acc XaaeAnyList) any {
 	ok, dv := xaireDerefMem(xs, dgen, mem)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -7709,7 +7625,7 @@ func xaireFlattenApplyTail(xs any, dgen any, mem any, acc any) any {
 }
 
 // Collects leading positional arguments and appends the flattened final list argument for `rt_b_apply`.
-func xaireFlattenApplyArgs(args any, dgen any, mem any, acc any) any {
+func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc XaaeAnyList) any {
 	if (args == nil) {
 		return alValues(nil, []any{alSym("trap"), "arity", "rt_b_apply expects closure and list"})
 	} else if (alTail(args) == nil) {
@@ -7720,7 +7636,7 @@ func xaireFlattenApplyArgs(args any, dgen any, mem any, acc any) any {
 }
 
 // Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-func xaireExecInst(inst any, st any) any {
+func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 	dsts := nth(1, inst)
 	op := nth(2, inst)
 	args := nth(3, inst)
@@ -9314,8 +9230,7 @@ func xaireExecInst(inst any, st any) any {
 				} else {
 					asz := (alDiv((sz + 15), 16) * 16)
 					tc := xaireStTc(st)
-					sp0 := alGet(tc, -2)
-					base := func() any { if numberp(sp0) { return sp0 }; return 536870912 }()
+					base := alMapGetOr(tc, -2, 536870912)
 					nsp := (base + asz)
 					m1 := xaireZeroMemLoop(mem, base, 0, asz)
 					ntc := alPut(tc, -2, nsp)
@@ -9365,7 +9280,7 @@ func xaireExecInst(inst any, st any) any {
 }
 
 // Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.
-func xaireFitMvVals(xs any, n any, acc any) any {
+func xaireFitMvVals(xs XaaeAnyList, n int64, acc XaaeAnyList) XaaeAnyList {
 	if (n <= 0) {
 		return reverse(acc)
 	} else if (xs == nil) {
@@ -9376,7 +9291,7 @@ func xaireFitMvVals(xs any, n any, acc any) any {
 }
 
 // Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`.
-func xaireDropArenasForFrame(astk any, dgen any, cfid any) any {
+func xaireDropArenasForFrame(astk XaaeArenaStack, dgen XaaeGenSet, cfid int64) struct{ Head XaaeArenaStack; Tail XaaeGenSet } {
 	if (pairp(astk) && (alTail(alHead(astk)) == cfid)) {
 		return xaireDropArenasForFrame(alTail(astk), alPut(dgen, alHead(alHead(astk)), true), cfid)
 	} else {
@@ -9385,7 +9300,7 @@ func xaireDropArenasForFrame(astk any, dgen any, cfid any) any {
 }
 
 // Resolves a `catch-result-count` attribute (literal count, prior `call`, `handler`, or `join`) for exact MV propagation.
-func xaireResultCountAttr(attrs any, args any, env any) any {
+func xaireResultCountAttr(attrs XaaeAnyList, args XaaeAnyList, env XaaeEnvMap) any {
 	if (attrs == nil) {
 		return nil
 	} else {
@@ -9414,7 +9329,7 @@ func xaireResultCountAttr(attrs any, args any, env any) any {
 }
 
 // Slices a returned value list down to the dynamic result count when fewer values were produced than static slots.
-func xaireTakeResultCount(vals any, count any) any {
+func xaireTakeResultCount(vals XaaeAnyList, count any) XaaeAnyList {
 	n := xaireListLen(vals)
 	if ((count == nil) || (count >= n)) {
 		return vals
@@ -9424,7 +9339,7 @@ func xaireTakeResultCount(vals any, count any) any {
 }
 
 // Reads a `catch-result-handler` attribute on `ret` to forward the dynamic MV count delivered to that catch handler.
-func xaireRetResultCount(attrs any, env any) any {
+func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 	if (attrs == nil) {
 		return nil
 	} else {
@@ -9444,7 +9359,7 @@ func xaireRetResultCount(attrs any, env any) any {
 
 // Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 // `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-func xaireExecTerm(term any, st any) any {
+func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 	op := nth(1, term)
 	args := nth(2, term)
 	fn := xaireStFn(st)
@@ -9709,7 +9624,7 @@ func xaireExecTerm(term any, st any) any {
 }
 
 // Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
-func xaireUnwindCstkTo(cstk any, targetFid any) any {
+func xaireUnwindCstkTo(cstk XaaeAnyList, targetFid int64) XaaeAnyList {
 	if (cstk == nil) {
 		return nil
 	} else {
@@ -9723,16 +9638,12 @@ func xaireUnwindCstkTo(cstk any, targetFid any) any {
 }
 
 // Formats a list of runtime values via `xaire-format-val` for multi-value output and trap messages.
-func xaireFmtValsList(vals any, acc any) any {
-	if (vals == nil) {
-		return reverse(acc)
-	} else {
-		return xaireFmtValsList(alTail(vals), alCons(xaireFormatVal(alHead(vals)), acc))
-	}
+func xaireFmtValsList(vals XaaeAnyList, acc XaaeStrList) XaaeStrList {
+	return xaireListMapLoop(xaireFormatVal, vals, acc)
 }
 
 // Main trampoline step loop (100% tail-recursive)
-func xaireStepLoop(st any) any {
+func xaireStepLoop(st XaaeAnyList) XaaeAnyList {
 	if (xaireStFuel(st) <= 0) {
 		return []any{alSym("trap"), "fuel", "fuel limit exhausted"}
 	} else {
@@ -9798,7 +9709,7 @@ func xaireCoerceCliArg(arg any, pty any) any {
 }
 
 // Coerces CLI arguments pairwise against the entry function's parameter list.
-func xaireCoerceCliArgs(args any, params any, acc any) any {
+func xaireCoerceCliArgs(args XaaeAnyList, params XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if (args == nil) {
 		return reverse(acc)
 	} else if (params == nil) {
@@ -9809,7 +9720,7 @@ func xaireCoerceCliArgs(args any, params any, acc any) any {
 }
 
 // Writes a `raw` data section's byte sequence into virtual memory and yields the updated memory and byte length.
-func xaireWriteRawBytesLoop(mem any, addr any, bs any, i any) (any, any) {
+func xaireWriteRawBytesLoop(mem XaaeMemMap, addr any, bs XaaeIntList, i int64) (any, any) {
 	if (bs == nil) {
 		return mem, i
 	} else {
@@ -9819,7 +9730,7 @@ func xaireWriteRawBytesLoop(mem any, addr any, bs any, i any) (any, any) {
 
 // Allocates all `xaire-raw-bytes` module data buffers into virtual memory (8-byte aligned from
 // 0x08000000) and rebinds their data labels to raw pointers.
-func xaireMaterializeRawDataLoop(keys any, mdata any, mem any, dptr any) (any, any) {
+func xaireMaterializeRawDataLoop(keys XaaeStrList, mdata XaaeStrMap, mem XaaeMemMap, dptr any) (any, any) {
 	if (keys == nil) {
 		return mdata, mem
 	} else {
@@ -9838,7 +9749,7 @@ func xaireMaterializeRawDataLoop(keys any, mdata any, mem any, dptr any) (any, a
 
 // Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 // binds coerced CLI args, and starts the trampoline step loop.
-func xaireEvalModule(mod any, fnNameOpt any, cliArgs any, fuel any, checkFacts any) any {
+func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
 	mdata0 := nth(2, mod)
 	fmap := nth(3, mod)
 	forder := nth(4, mod)
@@ -9849,10 +9760,8 @@ func xaireEvalModule(mod any, fnNameOpt any, cliArgs any, fuel any, checkFacts a
 		return "xa_main"
 	} else if alHas(fmap, "main") {
 		return "main"
-	} else if pairp(forder) {
-		return alHead(forder)
 	} else {
-		return "xa_main"
+		return alListHeadOr(forder, "xa_main")
 	}
 }()
 	entryFn := alGet(fmap, fname)
@@ -9880,7 +9789,7 @@ func xaireEvalModule(mod any, fnNameOpt any, cliArgs any, fuel any, checkFacts a
 }
 
 // Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-func xaireRunSrc(src any, fnName any, args any, fuel any, checkFacts any) any {
+func xaireRunSrc(src any, fnName any, args XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
 	mr := xaireParseModule(src)
 	if alTruthy(xaireErrP(mr)) {
 		return []any{alSym("trap"), "parse", alTail(mr)}
@@ -9890,7 +9799,7 @@ func xaireRunSrc(src any, fnName any, args any, fuel any, checkFacts any) any {
 }
 
 // Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
-func xaireResOkStr(res any) any {
+func xaireResOkStr(res XaaeAnyList) string {
 	if alEq(alHead(res), alSym("done")) {
 		vs := alTail(res)
 		if (vs == nil) {
@@ -9908,7 +9817,7 @@ func xaireResOkStr(res any) any {
 }
 
 // Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-func xaireStCheck(name any, src any, fn any, args any, fuel any, chk any, expTag any, expVal any, acc any) any {
+func xaireStCheck(name string, src string, fn any, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, acc XaaeAnyList) XaaeAnyList {
 	res := xaireRunSrc(src, fn, args, fuel, chk)
 	tag := alHead(res)
 	pass := func() any {
@@ -9929,7 +9838,7 @@ func xaireStCheck(name any, src any, fn any, args any, fuel any, chk any, expTag
 
 // Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 // fact-check, and privileged-op regression suite.
-func xaireRunAllSelfTests() any {
+func xaireRunAllSelfTests() XaaeAnyList {
 	acc := nil
 	m1 := "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
 	acc_2 := xaireStCheck("1.airh_sum_list", m1, "xa_main", nil, 100000, true, alSym("done"), "100", acc)
@@ -10074,7 +9983,7 @@ func xaireRunAllSelfTests() any {
 
 // Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 // !caps: !io
-func xaireReportSelfTests(results any, passCnt any, failCnt any) any {
+func xaireReportSelfTests(results XaaeAnyList, passCnt int64, failCnt int64) int64 {
 	if (results == nil) {
 		print(alCat("AIR-EVAL SELF-TEST: ", alCat(alStr(passCnt), alCat("/", alCat(alStr((passCnt + failCnt)), " passed")))))
 		if (failCnt == 0) {
@@ -10099,7 +10008,7 @@ func xaireReportSelfTests(results any, passCnt any, failCnt any) any {
 
 // Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
 // !caps: !io
-func xairePrintHelp() any {
+func xairePrintHelp() int64 {
 	print("Usage: xa_air_eval [OPTIONS]")
 	print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite")
 	print("  --file <path>         Load AIR module from file")
@@ -10114,7 +10023,7 @@ func xairePrintHelp() any {
 }
 
 // Constructs the default CLI option map (including the default 10,000,000 fuel limit).
-func xaireDefaultCfg() any {
+func xaireDefaultCfg() XaaeStrMap {
 	m := map[any]any{}
 	m_2 := alPut(m, "self-test", nil)
 	m_3 := alPut(m_2, "file", nil)
@@ -10130,7 +10039,7 @@ func xaireDefaultCfg() any {
 
 // Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
 // `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
-func xaireParseCli(args any, cfg any) any {
+func xaireParseCli(args XaaeStrList, cfg XaaeStrMap) XaaeParseRes {
 	if (args == nil) {
 		return alCons(true, cfg)
 	} else {
@@ -10190,7 +10099,7 @@ func xaireParseCli(args any, cfg any) any {
 }
 
 // Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-func xaireParseCliArgsStr(s any) any {
+func xaireParseCliArgsStr(s any) XaaeParseRes {
 	if (s == nil) {
 		return xaireOk(nil)
 	} else {
@@ -10218,7 +10127,7 @@ func xaireParseCliArgsStr(s any) any {
 
 // Prints a CLI usage error to stderr and returns exit code 2.
 // !caps: !io
-func xaireUsageErr(msg any) any {
+func xaireUsageErr(msg string) int64 {
 	printErr(alCat("xa_air_eval: error: ", msg))
 	return 2
 }
@@ -10226,7 +10135,7 @@ func xaireUsageErr(msg any) any {
 // Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
 // execution with `--expect-trap` exit-code matching.
 // !caps: (!io !fs-ro)
-func xaCliMain() any {
+func xaCliMain() int64 {
 	pres := xaireParseCli(alTail(sysArgv()), xaireDefaultCfg())
 	if (alHead(pres) == nil) {
 		return xaireUsageErr(alTail(pres))

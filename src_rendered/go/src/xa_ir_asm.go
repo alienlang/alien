@@ -109,58 +109,76 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
+// List of string chunks, label names, or mnemonics used across IR and assembler passes.
+type XaIrStrList = []string
+
+// List of fixnum integers used for register indices, opcodes, and packed byte chunks.
+type XaIrIntList = []int64
+
+// Pair of strings for two-part assembler and label records.
+type XaIrStrPair = struct{ Head string; Tail string }
+
+// Pair of fixnum integers for offset/size and code/data records.
+type XaIrIntPair = struct{ Head int64; Tail int64 }
+
+// String-to-integer map alias for assembler label and symbol tables.
+type XaIrIdMap = map[string]int64
+
+// String membership set alias for assembler label and routine tables.
+type XaIrStrSet = map[string]bool
+
 // Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
-func makeXaElfres(xaerhex any, xaerbytes any, xaercode any, xaerdata any, xaerlabels any) any {
+func makeXaElfres(xaerhex string, xaerbytes int64, xaercode int64, xaerdata int64, xaerlabels any) []any {
 	return []any{xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels}
 }
 
 // Extract the hex-encoded ELF image string from an ELF emission result.
-func xaElfresXaerhex(item any) any {
+func xaElfresXaerhex(item []any) string {
 	return nth(0, item)
 }
 
 // Extract the total ELF file byte length from an ELF emission result.
-func xaElfresXaerbytes(item any) any {
+func xaElfresXaerbytes(item []any) int64 {
 	return nth(1, item)
 }
 
 // Extract the .text machine-code byte length from an ELF emission result.
-func xaElfresXaercode(item any) any {
+func xaElfresXaercode(item []any) int64 {
 	return nth(2, item)
 }
 
 // Extract the .data section byte length from an ELF emission result.
-func xaElfresXaerdata(item any) any {
+func xaElfresXaerdata(item []any) int64 {
 	return nth(3, item)
 }
 
 // Extract the final label-to-vaddr map from an ELF emission result.
-func xaElfresXaerlabels(item any) any {
+func xaElfresXaerlabels(item []any) any {
 	return nth(4, item)
 }
 
 // Concatenate two strings using Stage-0-safe fixed-arity cat.
-func xaCat2(s1 any, s2 any) any {
+func xaCat2(s1 string, s2 string) string {
 	return alCat(s1, s2)
 }
 
 // Concatenate three strings using Stage-0-safe fixed-arity cat.
-func xaCat3(s1 any, s2 any, s3 any) any {
+func xaCat3(s1 string, s2 string, s3 string) string {
 	return alCat(s1, s2, s3)
 }
 
 // Concatenate four strings without variadic cat overhead in Stage-0.
-func xaCat4(s1 any, s2 any, s3 any, s4 any) any {
+func xaCat4(s1 string, s2 string, s3 string, s4 string) string {
 	return alCat(s1, alCat(s2, s3, s4))
 }
 
 // Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
-func xaCat5(s1 any, s2 any, s3 any, s4 any, s5 any) any {
+func xaCat5(s1 string, s2 string, s3 string, s4 string, s5 string) string {
 	return alCat(s1, xaCat4(s2, s3, s4, s5))
 }
 
 // Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
-func xaJoinPass(xs any, acc any) any {
+func xaJoinPass(xs XaIrStrList, acc XaIrStrList) XaIrStrList {
 	if (xs == nil) {
 		return reverse(acc)
 	} else if (alTail(xs) == nil) {
@@ -172,7 +190,7 @@ func xaJoinPass(xs any, acc any) any {
 }
 
 // Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
-func xaJoinChunks(xs any) any {
+func xaJoinChunks(xs XaIrStrList) string {
 	if (xs == nil) {
 		return ""
 	} else if (alTail(xs) == nil) {
@@ -183,12 +201,12 @@ func xaJoinChunks(xs any) any {
 }
 
 // Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
-func xaJoinRev(revxs any) any {
+func xaJoinRev(revxs XaIrStrList) string {
 	return xaJoinChunks(reverse(revxs))
 }
 
 // Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-func xaRevPrepend(xs any, acc any) any {
+func xaRevPrepend(xs []any, acc []any) []any {
 	if (xs == nil) {
 		return acc
 	} else {
@@ -197,12 +215,12 @@ func xaRevPrepend(xs any, acc any) any {
 }
 
 // Append two lists tail-recursively without non-tail recursion under Stage-0.
-func xaAppendFast(xs any, ys any) any {
+func xaAppendFast(xs []any, ys []any) []any {
 	return xaRevPrepend(reverse(xs), ys)
 }
 
 // Tail-recursive list-length counter used by IR and Alien-S validation.
-func xaListLenLoop(xs any, acc any) any {
+func xaListLenLoop(xs []any, acc int64) int64 {
 	if (xs == nil) {
 		return acc
 	} else {
@@ -211,17 +229,17 @@ func xaListLenLoop(xs any, acc any) any {
 }
 
 // Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
-func xaListLen(xs any) any {
+func xaListLen(xs []any) int64 {
 	return xaListLenLoop(xs, 0)
 }
 
 // Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
-func xaOpIdBad(op any) any {
+func xaOpIdBad(op string) int64 {
 	panic(alCat("Unknown IR opcode: ", op))
 }
 
 // Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-func xaOpIdA(op any) any {
+func xaOpIdA(op string) int64 {
 	if alEqual(op, "add-ri") {
 		return 11
 	} else if alEqual(op, "add-rr") {
@@ -250,7 +268,7 @@ func xaOpIdA(op any) any {
 }
 
 // Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
-func xaOpIdC(op any) any {
+func xaOpIdC(op string) int64 {
 	if alEqual(op, "cmp-ri") {
 		return 10
 	} else if alEqual(op, "cmp-rr") {
@@ -279,7 +297,7 @@ func xaOpIdC(op any) any {
 }
 
 // Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
-func xaOpIdM(op any) any {
+func xaOpIdM(op string) int64 {
 	if alEqual(op, "mov-rr") {
 		return 1
 	} else if alEqual(op, "mov-rm") {
@@ -308,7 +326,7 @@ func xaOpIdM(op any) any {
 }
 
 // Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
-func xaOpIdM2(op any) any {
+func xaOpIdM2(op string) int64 {
 	if alEqual(op, "mov-xr32") {
 		return 43
 	} else if alEqual(op, "mov-rx64") {
@@ -377,7 +395,7 @@ func xaOpIdM2(op any) any {
 }
 
 // Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
-func xaOpIdP(op any) any {
+func xaOpIdP(op string) int64 {
 	if alEqual(op, "push") {
 		return 18
 	} else if alEqual(op, "pop") {
@@ -412,7 +430,7 @@ func xaOpIdP(op any) any {
 }
 
 // Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
-func xaOpIdS(op any) any {
+func xaOpIdS(op string) int64 {
 	if alEqual(op, "sub-ri") {
 		return 12
 	} else if alEqual(op, "sub-rr") {
@@ -451,7 +469,7 @@ func xaOpIdS(op any) any {
 }
 
 // Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
-func xaOpIdV(op any) any {
+func xaOpIdV(op string) int64 {
 	if alEqual(op, "vzeroupper") {
 		return 105
 	} else if alEqual(op, "vmovupd-ym") {
@@ -476,7 +494,7 @@ func xaOpIdV(op any) any {
 }
 
 // Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
-func xaOpIdV2(op any) any {
+func xaOpIdV2(op string) int64 {
 	if alEqual(op, "vmovups-ym") {
 		return 121
 	} else if alEqual(op, "vmovups-my") {
@@ -511,7 +529,7 @@ func xaOpIdV2(op any) any {
 }
 
 // Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
-func xaOpId(op any) any {
+func xaOpId(op any) int64 {
 	if numberp(op) {
 		return op
 	} else if (alLen(op) == 0) {
@@ -997,12 +1015,12 @@ func xaSysI64P(v any) any {
 }
 
 // Test whether a string begins with a given prefix without allocating slices when too short.
-func xaSysPrefixP(str1 any, pfx any) any {
+func xaSysPrefixP(str1 string, pfx string) bool {
 	return ((alLen(str1) >= alLen(pfx)) && alEqual(alSub(str1, 0, alLen(pfx)), pfx))
 }
 
 // Linear substring search used to classify Alien-S label names and allocator patterns.
-func xaSysContainsLoop(str1 any, pat any, i any) any {
+func xaSysContainsLoop(str1 string, pat string, i int64) bool {
 	if ((i + alLen(pat)) > alLen(str1)) {
 		return nil
 	} else if alEqual(alSub(str1, i, (i + alLen(pat))), pat) {
@@ -1013,7 +1031,7 @@ func xaSysContainsLoop(str1 any, pat any, i any) any {
 }
 
 // Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
-func xaSysDigitsP(str1 any, i any) any {
+func xaSysDigitsP(str1 string, i int64) bool {
 	if (i >= alLen(str1)) {
 		return true
 	} else if ((alAt(str1, i) >= 48) && (alAt(str1, i) <= 57)) {
@@ -1024,12 +1042,12 @@ func xaSysDigitsP(str1 any, i any) any {
 }
 
 // Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
-func xaSysGenNameP(nm any, pfx any) any {
+func xaSysGenNameP(nm string, pfx string) bool {
 	return alAnd(xaSysPrefixP(nm, alCat(pfx, ".L")), func() any { return alAnd((alLen(nm) > (alLen(pfx) + 2)), func() any { return xaSysDigitsP(nm, (alLen(pfx) + 2)) }) })
 }
 
 // Look up a local register alias in the Alien-S parameter/reg association list.
-func xaSysEnvFind(env any, nm any) any {
+func xaSysEnvFind(env []any, nm string) any {
 	if (env == nil) {
 		return nil
 	} else if alEqual(alHead(alHead(env)), nm) {
@@ -1040,7 +1058,7 @@ func xaSysEnvFind(env any, nm any) any {
 }
 
 // Resolve an Alien-S register symbol through local aliases first, then hardware register names.
-func xaSysRegOf(x any, env any) any {
+func xaSysRegOf(x any, env []any) any {
 	nm := xaSysSymName(x)
 	if (nm == nil) {
 		return nil
@@ -1055,7 +1073,7 @@ func xaSysRegOf(x any, env any) any {
 }
 
 // Linear membership test over Alien-S keyword, ABI, register, and label lists.
-func xaSysMemq(x any, xs any) any {
+func xaSysMemq[A any](x A, xs []A) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(alHead(xs), x) {
@@ -1066,7 +1084,7 @@ func xaSysMemq(x any, xs any) any {
 }
 
 // Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
-func xaSysRevapp(acc any, tail any) any {
+func xaSysRevapp[A any](acc []A, tail []A) []A {
 	if (acc == nil) {
 		return tail
 	} else {
@@ -2982,7 +3000,7 @@ func xaRtEpiOnto(acc any) any {
 }
 
 // Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
-func xaStrCmpRev(s1 any, s2 any, idx any) any {
+func xaStrCmpRev(s1 string, s2 string, idx int64) int64 {
 	if (idx < 0) {
 		return 0
 	} else {
@@ -2999,7 +3017,7 @@ func xaStrCmpRev(s1 any, s2 any, idx any) any {
 }
 
 // Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
-func xaStrCmp(s1 any, s2 any) any {
+func xaStrCmp(s1 string, s2 string) int64 {
 	if alEqual(s1, s2) {
 		return 0
 	} else {
@@ -3113,7 +3131,7 @@ func xaLblPut(lbl any, v any, ltbl any) any {
 }
 
 // Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
-func xaRegName(r any) any {
+func xaRegName(r int64) string {
 	__xar_case_k := r
 	switch __xar_case_k {
 	case 0:
@@ -3152,7 +3170,7 @@ func xaRegName(r any) any {
 }
 
 // Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
-func xaReg8Name(r any) any {
+func xaReg8Name(r int64) string {
 	__xar_case_k := r
 	switch __xar_case_k {
 	case 0:
@@ -3191,7 +3209,7 @@ func xaReg8Name(r any) any {
 }
 
 // Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
-func xaReg32Name(r any) any {
+func xaReg32Name(r int64) string {
 	__xar_case_k := r
 	switch __xar_case_k {
 	case 0:
@@ -3230,7 +3248,7 @@ func xaReg32Name(r any) any {
 }
 
 // Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
-func xaReg16Name(r any) any {
+func xaReg16Name(r int64) string {
 	__xar_case_k := r
 	switch __xar_case_k {
 	case 0:
@@ -3269,17 +3287,17 @@ func xaReg16Name(r any) any {
 }
 
 // Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
-func xaXmmName(r any) any {
+func xaXmmName(r int64) string {
 	return alCat("xmm", alStr(r))
 }
 
 // Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
-func xaYmmName(r any) any {
+func xaYmmName(r int64) string {
 	return alCat("ymm", alStr(r))
 }
 
 // Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
-func xaCcCode(cc any) any {
+func xaCcCode(cc string) int64 {
 	if alEqual(cc, "o") {
 		return 0
 	} else if alEqual(cc, "no") {
@@ -3312,14 +3330,14 @@ func xaCcCode(cc any) any {
 }
 
 // Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
-func xaHexByte(b any) any {
+func xaHexByte(b int64) string {
 	u := (b & 255)
 	off := alWrap((u << 1))
 	return alSub("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", off, alWrap((off + 2)))
 }
 
 // Format a 16-bit integer as four little-endian lowercase hex characters.
-func xaHexU16(n any) any {
+func xaHexU16(n int64) string {
 	u := (n & 65535)
 	b0 := (u & 255)
 	b1 := (u >> 8)
@@ -3327,7 +3345,7 @@ func xaHexU16(n any) any {
 }
 
 // Format a 32-bit integer as eight little-endian lowercase hex characters.
-func xaHexU32(n any) any {
+func xaHexU32(n int64) string {
 	u := (n & 4294967295)
 	lo := (u & 65535)
 	hi := (u >> 16)
@@ -3335,7 +3353,7 @@ func xaHexU32(n any) any {
 }
 
 // Format a 64-bit integer as sixteen little-endian lowercase hex characters.
-func xaHexU64(n any) any {
+func xaHexU64(n any) string {
 	lo := alMod(n, 4294967296)
 	diff := (n - lo)
 	q := alDiv(diff, 4294967296)
@@ -3344,7 +3362,7 @@ func xaHexU64(n any) any {
 }
 
 // Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
-func xaHexZerosLoop(cnt any, acc any) any {
+func xaHexZerosLoop(cnt int64, acc XaIrStrList) string {
 	if (cnt <= 0) {
 		return xaJoinRev(acc)
 	} else if (cnt >= 8) {
@@ -3355,7 +3373,7 @@ func xaHexZerosLoop(cnt any, acc any) any {
 }
 
 // Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
-func xaHexStrLoop(s any, idx any, lim any, acc any) any {
+func xaHexStrLoop(s string, idx int64, lim int64, acc XaIrStrList) string {
 	if (idx >= lim) {
 		return xaJoinRev(acc)
 	} else {
@@ -3365,57 +3383,57 @@ func xaHexStrLoop(s any, idx any, lim any, acc any) any {
 }
 
 // Encode a raw byte string into lowercase hex for ELF hex output.
-func xaHexAscii(s any) any {
+func xaHexAscii(s string) string {
 	return xaHexStrLoop(s, 0, alLen(s), nil)
 }
 
 // Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
-func xaPk1(b0 any) any {
+func xaPk1(b0 int64) int64 {
 	return (72057594037927936 | (b0 & 255))
 }
 
 // Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
-func xaPk2(b0 any, b1 any) any {
+func xaPk2(b0 int64, b1 int64) int64 {
 	return (144115188075855872 | ((b0 & 255) | alWrap(((b1 & 255) << 8))))
 }
 
 // Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
-func xaPk3(b0 any, b1 any, b2 any) any {
+func xaPk3(b0 int64, b1 int64, b2 int64) int64 {
 	return (216172782113783808 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | alWrap(((b2 & 255) << 16)))))
 }
 
 // Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
-func xaPk4(b0 any, b1 any, b2 any, b3 any) any {
+func xaPk4(b0 int64, b1 int64, b2 int64, b3 int64) int64 {
 	return (288230376151711744 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | (alWrap(((b2 & 255) << 16)) | alWrap(((b3 & 255) << 24))))))
 }
 
 // Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
-func xaPk5(b0 any, b1 any, b2 any, b3 any, b4 any) any {
+func xaPk5(b0 int64, b1 int64, b2 int64, b3 int64, b4 int64) int64 {
 	return (360287970189639680 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | (alWrap(((b2 & 255) << 16)) | (alWrap(((b3 & 255) << 24)) | alWrap(((b4 & 255) << 32)))))))
 }
 
 // Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
-func xaPk6(b0 any, b1 any, b2 any, b3 any, b4 any, b5 any) any {
+func xaPk6(b0 int64, b1 int64, b2 int64, b3 int64, b4 int64, b5 int64) int64 {
 	return (432345564227567616 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | (alWrap(((b2 & 255) << 16)) | (alWrap(((b3 & 255) << 24)) | (alWrap(((b4 & 255) << 32)) | alWrap(((b5 & 255) << 40))))))))
 }
 
 // Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
-func xaPkU32(n any) any {
+func xaPkU32(n int64) int64 {
 	return (288230376151711744 | (n & 4294967295))
 }
 
 // Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
-func xaPk1U32(b0 any, n any) any {
+func xaPk1U32(b0 int64, n int64) int64 {
 	return (360287970189639680 | ((b0 & 255) | alWrap(((n & 4294967295) << 8))))
 }
 
 // Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
-func xaPk2U32(b0 any, b1 any, n any) any {
+func xaPk2U32(b0 int64, b1 int64, n int64) int64 {
 	return (432345564227567616 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | alWrap(((n & 4294967295) << 16)))))
 }
 
 // Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
-func xaPk3U32(b0 any, b1 any, b2 any, n any) any {
+func xaPk3U32(b0 int64, b1 int64, b2 int64, n int64) int64 {
 	return (504403158265495552 | ((b0 & 255) | (alWrap(((b1 & 255) << 8)) | (alWrap(((b2 & 255) << 16)) | alWrap(((n & 4294967295) << 24))))))
 }
 
@@ -3490,12 +3508,12 @@ func xaChkI32Lbl(n any, lbl any) any {
 }
 
 // Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
-func xaI8Fits(n any) any {
+func xaI8Fits(n int64) bool {
 	return ((n >= -128) && (n <= 127))
 }
 
 // Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
-func xaRegHi(r any) any {
+func xaRegHi(r int64) int64 {
 	if (r >= 8) {
 		return 1
 	} else {
@@ -3504,32 +3522,32 @@ func xaRegHi(r any) any {
 }
 
 // Extract the low 3-bit hardware register encoding field (0..7).
-func xaRegLo(r any) any {
+func xaRegLo(r int64) int64 {
 	return (r & 7)
 }
 
 // Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
-func xaRex(w any, r any, x any, b any) any {
+func xaRex(w int64, r int64, x int64, b int64) int64 {
 	return (64 | (alWrap((w << 3)) | (alWrap((r << 2)) | (alWrap((x << 1)) | b))))
 }
 
 // Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
-func xaRexW1(rhi any, bhi any) any {
+func xaRexW1(rhi int64, bhi int64) int64 {
 	return (72 | (alWrap((rhi << 2)) | bhi))
 }
 
 // Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
-func xaRexRb(w any, rhi any, bhi any) any {
+func xaRexRb(w int64, rhi int64, bhi int64) int64 {
 	return ((64 | alWrap((w << 3))) | (alWrap((rhi << 2)) | bhi))
 }
 
 // Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
-func xaRexB(bhi any) any {
+func xaRexB(bhi int64) int64 {
 	return (72 | bhi)
 }
 
 // Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
-func xaModrm(m any, reg any, rm any) any {
+func xaModrm(m int64, reg int64, rm int64) int64 {
 	return (alWrap((m << 6)) | (alWrap((reg << 3)) | rm))
 }
 
@@ -4354,7 +4372,7 @@ func xaPeepholeO2(insts any) any {
 }
 
 // Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
-func xaGasMem(base any, disp any) any {
+func xaGasMem(base int64, disp int64) string {
 	bn := xaRegName(base)
 	if alEqual(disp, 0) {
 		return xaCat3("[", bn, "]")
@@ -4367,7 +4385,7 @@ func xaGasMem(base any, disp any) any {
 }
 
 // Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
-func xaGasIdxmemDisp(base any, idx any, scale any, disp any) any {
+func xaGasIdxmemDisp(base int64, idx int64, scale int64, disp int64) string {
 	bn := xaRegName(base)
 	iname := xaRegName(idx)
 	idxpart := func() any { if alEqual(scale, 1) { return iname }; return alCat(iname, alCat("*", alStr(scale))) }()
@@ -4384,12 +4402,12 @@ func xaGasIdxmemDisp(base any, idx any, scale any, disp any) any {
 }
 
 // Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
-func xaGasIdxmem(base any, idx any, scale any) any {
+func xaGasIdxmem(base int64, idx int64, scale int64) string {
 	return xaGasIdxmemDisp(base, idx, scale, 0)
 }
 
 // Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
-func xaGasBytesLoop(s any, idx any, lim any, acc any) any {
+func xaGasBytesLoop(s string, idx int64, lim int64, acc XaIrStrList) string {
 	if (idx >= lim) {
 		return xaJoinRev(acc)
 	} else {
@@ -4404,7 +4422,7 @@ func xaGasBytesLoop(s any, idx any, lim any, acc any) any {
 }
 
 // Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
-func xaGasAluOp(op any) any {
+func xaGasAluOp(op int64) string {
 	__xar_case_k := op
 	switch __xar_case_k {
 	case 23, 11:
@@ -4437,7 +4455,7 @@ func xaGasAluOp(op any) any {
 }
 
 // Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
-func xaGasAscii(s any) any {
+func xaGasAscii(s string) string {
 	if (alLen(s) == 0) {
 		return ""
 	} else {
@@ -4832,14 +4850,14 @@ func xaGasYyy(pfx any, ydst any, ysrc1 any, ysrc2 any) any {
 }
 
 // Format a generic two-operand Intel-syntax GAS ALU instruction line.
-func xaGasAluLine(pfx any, lhs any, rhs any) any {
+func xaGasAluLine(pfx string, lhs string, rhs string) string {
 	head := alCat(pfx, " ")
 	tail := alCat(", ", rhs)
 	return xaCat4(head, lhs, tail, "\n")
 }
 
 // Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
-func xaEmitGasLoop(insts any, acc any) any {
+func xaEmitGasLoop(insts []any, acc XaIrStrList) string {
 	if (insts == nil) {
 		return xaJoinRev(acc)
 	} else {
@@ -4848,7 +4866,7 @@ func xaEmitGasLoop(insts any, acc any) any {
 }
 
 // Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
-func xaEmitGas(codeinsts any, datainsts any, bsssize any) any {
+func xaEmitGas(codeinsts []any, datainsts []any, bsssize int64) string {
 	hdr := ".intel_syntax noprefix\n.text\n.global _start\n"
 	ctxt := xaEmitGasLoop(xaNormInsts(codeinsts), nil)
 	dhdr := "\n.data\n.p2align 3\n"
@@ -4858,7 +4876,7 @@ func xaEmitGas(codeinsts any, datainsts any, bsssize any) any {
 }
 
 // Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-func xaMemTailLen(base any, disp any) any {
+func xaMemTailLen(base int64, disp int64) int64 {
 	bl := (base & 7)
 	sib := func() any { if (bl == 4) { return 1 }; return 0 }()
 	if ((disp == 0) && (!(bl == 5))) {
@@ -4871,7 +4889,7 @@ func xaMemTailLen(base any, disp any) any {
 }
 
 // Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
-func xaIdxDisp(ins any) any {
+func xaIdxDisp(ins []any) int64 {
 	t4 := alTail(alTail(alTail(alTail(ins))))
 	if pairp(t4) {
 		return alHead(t4)
@@ -4881,7 +4899,7 @@ func xaIdxDisp(ins any) any {
 }
 
 // Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-func xaIdxDispTailLen(base any, disp any) any {
+func xaIdxDispTailLen(base int64, disp int64) int64 {
 	bl := (base & 7)
 	if ((disp == 0) && (!(bl == 5))) {
 		return 2
@@ -4893,12 +4911,12 @@ func xaIdxDispTailLen(base any, disp any) any {
 }
 
 // Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
-func xaIdxTailLen(base any) any {
+func xaIdxTailLen(base int64) int64 {
 	return xaIdxDispTailLen(base, 0)
 }
 
 // Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
-func xaAlign8Pad(n any) any {
+func xaAlign8Pad(n int64) int64 {
 	rem := (n & 7)
 	if (rem == 0) {
 		return 0
@@ -4908,7 +4926,7 @@ func xaAlign8Pad(n any) any {
 }
 
 // Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
-func xaAlign16Pad(n any) any {
+func xaAlign16Pad(n int64) int64 {
 	rem := (n & 15)
 	if (rem == 0) {
 		return 0
@@ -7445,7 +7463,7 @@ func xaStreamFinishJit(sst any, udata any, jitvbase any) any {
 }
 
 // Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-func xaPkHexLoop(val any, cnt any, acc any) any {
+func xaPkHexLoop(val int64, cnt int64, acc XaIrStrList) string {
 	if (cnt <= 0) {
 		return xaJoinRev(acc)
 	} else {
@@ -7456,7 +7474,7 @@ func xaPkHexLoop(val any, cnt any, acc any) any {
 }
 
 // Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-func xaPvecChunkHexLoop(pvec any, plen any, rvec any, rlen any, pi any, ri any, acc any) any {
+func xaPvecChunkHexLoop(pvec []int64, plen int64, rvec []int64, rlen int64, pi int64, ri int64, acc XaIrStrList) string {
 	if (pi >= plen) {
 		return xaJoinRev(acc)
 	} else {
@@ -7469,7 +7487,7 @@ func xaPvecChunkHexLoop(pvec any, plen any, rvec any, rlen any, pi any, ri any, 
 }
 
 // Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-func xaChunkToHex(ch any) any {
+func xaChunkToHex(ch any) string {
 	if stringp(ch) {
 		return xaHexAscii(ch)
 	} else if vecp(ch) {
@@ -7485,7 +7503,7 @@ func xaChunkToHex(ch any) any {
 }
 
 // Tail-recursively convert an entire packed ELF chunk list into one hex string.
-func xaChunksToHexLoop(xs any, acc any) any {
+func xaChunksToHexLoop(xs []any, acc XaIrStrList) string {
 	if (xs == nil) {
 		return xaJoinRev(acc)
 	} else {
