@@ -311,7 +311,7 @@ typedef struct {
 
 typedef struct {
     uint8_t is_local;
-    uint16_t index;
+    uint32_t index; /* local slot (< 65536) or enclosing upvalue index (can exceed 65535) */
 } UpvalDesc;
 
 typedef struct {
@@ -323,6 +323,7 @@ typedef struct {
 
 struct Proto {
     char *name;
+    size_t name_len; /* byte length of name (symbol names may contain NUL bytes) */
     uint16_t arity;
     uint16_t max_stack;
     uint32_t *code;
@@ -368,6 +369,9 @@ typedef struct {
 #define JMP_RETURN 2
 #define S0_MAX_DEPTH 1024u
 #define S0_MAX_C_DEPTH 256u
+/* Max nesting of C-recursive structural helpers (map keys that are maps in equal / map-keys ordering).
+   Matches the native 512-level equal depth; deeper inputs raise "Maximum recursion depth exceeded". */
+#define S0_MAX_REC_DEPTH 512u
 /* Max live (non-tail) call frames in plain evaluation; native raises "Stack overflow". */
 #define S0_MAX_EVAL_DEPTH 100000u
 
@@ -387,6 +391,7 @@ typedef struct TrapFrame {
     size_t expand_lex_top;
     size_t compile_depth;
     size_t expand_depth;
+    size_t rec_depth;
     CompCleanup *cleanup_head;
 } TrapFrame;
 
@@ -460,6 +465,7 @@ typedef struct VM {
     Val empty_str;
     Val empty_vec;
     Val empty_i64vec;
+    Val byte_strs[256]; /* lazily built 1-byte strings shared by bytes-byte (native returns one object per byte) */
 
     /* Execution stacks */
     Val *vstack;
@@ -485,6 +491,7 @@ typedef struct VM {
     CompCleanup *cleanup_head;
     size_t compile_depth;
     size_t expand_depth;
+    size_t rec_depth; /* nesting of C-recursive structural helpers (S0_MAX_REC_DEPTH) */
     char err_msg[2048];
     Val return_signal_val;
     bool in_xa_try;
@@ -560,6 +567,7 @@ static void vm_errorf(VM *vm, const char *fmt, ...) {
         vm_cleanup_unwind(vm, vm->trap_head->cleanup_head);
         vm->compile_depth = vm->trap_head->compile_depth;
         vm->expand_depth = vm->trap_head->expand_depth;
+        vm->rec_depth = vm->trap_head->rec_depth;
         longjmp(vm->trap_head->env, JMP_ERROR);
     }
     fprintf(stderr, "LispError: %s\n", vm->err_msg);
@@ -576,6 +584,7 @@ static inline void vm_trap_push(VM *vm, TrapFrame *tf) {
     tf->expand_lex_top = vm->expand_lex_top;
     tf->compile_depth = vm->compile_depth;
     tf->expand_depth = vm->expand_depth;
+    tf->rec_depth = vm->rec_depth;
     tf->cleanup_head = vm->cleanup_head;
     vm->trap_head = tf;
 }
@@ -794,6 +803,7 @@ static void gc_collect(VM *vm) {
     mark_push(vm, vm->empty_str);
     mark_push(vm, vm->empty_vec);
     mark_push(vm, vm->empty_i64vec);
+    for (size_t i = 0; i < 256u; i++) mark_push(vm, vm->byte_strs[i]);
     mark_push(vm, vm->return_signal_val);
     mark_push(vm, vm->macro_mid);
     for (size_t i = 0; i < vm->nmacros; i++) {
@@ -1436,20 +1446,255 @@ static bool lisp_equal(VM *vm, Val a, Val b);
 static uint64_t lisp_hash(VM *vm, Val v);
 static bool hamt_get(VM *vm, Val root, uint64_t h, Val key, Val *out_val);
 
-static uint64_t map_get_hash(VM *vm, ObjMap *m) {
-    if (m->has_hash) return m->hash;
+/* Growable Val work stack with an inline first block (always used in place; release with vstk_free).
+   An optional CompCleanup tracks the heap block so an error raised mid-walk frees it. */
+typedef struct {
+    Val *v;
+    size_t n, cap;
+    CompCleanup *cc;
+    Val inl[64];
+} VStk;
+
+static void vstk_init(VStk *s) {
+    s->v = s->inl;
+    s->n = 0;
+    s->cap = 64;
+    s->cc = NULL;
+}
+
+static void vstk_push(VStk *s, Val x) {
+    if (s->n == s->cap) {
+        size_t nc = s->cap * 2u;
+        Val *nv = xmalloc(nc * sizeof(Val));
+        memcpy(nv, s->v, s->n * sizeof(Val));
+        if (s->v != s->inl) free(s->v);
+        s->v = nv;
+        s->cap = nc;
+        if (s->cc) s->cc->ptr = nv;
+    }
+    s->v[s->n++] = x;
+}
+
+static void vstk_free(VStk *s) {
+    if (s->cc) s->cc->ptr = NULL;
+    if (s->v != s->inl) free(s->v);
+    s->v = s->inl;
+    s->n = 0;
+    s->cap = 64;
+}
+
+/* Size cap for code handed to the sandbox compiler or produced by a macro: a shared (DAG) form would
+   otherwise make the compile-time walkers (defmacro scan, quasiquote analysis, the macro expander,
+   compile itself) do exponential work. 4M nodes is about the native 64 MiB macro / sandbox budget at
+   16 bytes per pair. */
+#define S0_MAX_CODE_NODES (1u << 22)
+
+/* True when v, counted as a tree (a shared subform once per path), has at most cap pair and vector
+   nodes. Stops as soon as the count passes cap, so the walk is O(min(tree size, cap)). */
+static bool s0_tree_within(Val v, size_t cap) {
+    VStk wl;
+    vstk_init(&wl);
+    size_t n = 0;
+    bool ok = true;
+    vstk_push(&wl, v);
+    while (ok && wl.n > 0) {
+        Val x = wl.v[--wl.n];
+        while (is_pair(x)) {
+            if (++n > cap) { ok = false; break; }
+            Val a = as_pair(x)->car;
+            if (is_pair(a) || is_obj_kind(a, OBJ_VEC)) vstk_push(&wl, a);
+            x = as_pair(x)->cdr;
+        }
+        if (ok && is_obj_kind(x, OBJ_VEC)) {
+            ObjVec *ov = (ObjVec *)as_obj(x);
+            if (ov->len >= cap || (n += 1u + ov->len) > cap) { ok = false; break; }
+            for (size_t i = 0; i < ov->len; i++) {
+                Val e = ov->elems[i];
+                if (is_pair(e) || is_obj_kind(e, OBJ_VEC)) vstk_push(&wl, e);
+            }
+        }
+    }
+    vstk_free(&wl);
+    return ok;
+}
+
+/* Sandbox fuel for C-level structure walks (equal, hash, map-keys ordering): one unit per node, as
+   native charges, so a shared (DAG) value cannot make a walk loop exponentially without consuming
+   fuel. Only active while the sandbox's trap is installed (never during argument cloning). */
+static inline void s0_walk_tick(VM *vm) {
+    if (vm->has_fuel && vm->trap_head) {
+        if (vm->fuel_left == 0) vm_errorf(vm, "Sandbox fuel limit exceeded");
+        vm->fuel_left--;
+    }
+}
+
+/* Open-addressing set of heap Vals (a heap Val is never 0, which marks an empty slot). */
+typedef struct {
+    Val *slots;
+    size_t cap, n;
+    CompCleanup *cc;
+    Val inl[64];
+} ValSet;
+
+/* The inline table is cleared on first insert, so an unused set costs nothing. An optional
+   CompCleanup tracks the heap table so an error raised mid-walk frees it. */
+static void vset_init(ValSet *s) {
+    s->slots = NULL;
+    s->cap = 0;
+    s->n = 0;
+    s->cc = NULL;
+}
+
+/* Insert x; returns true when x was not already present. */
+static bool vset_add(ValSet *s, Val x) {
+    if (s->cap == 0) {
+        memset(s->inl, 0, sizeof(s->inl));
+        s->slots = s->inl;
+        s->cap = 64;
+    }
+    if ((s->n + 1u) * 2u > s->cap) {
+        size_t nc = s->cap * 2u;
+        Val *ns = xcalloc(nc, sizeof(Val));
+        for (size_t i = 0; i < s->cap; i++) {
+            Val k = s->slots[i];
+            if (k == 0) continue;
+            size_t j = (size_t)mix64(k) & (nc - 1u);
+            while (ns[j] != 0) j = (j + 1u) & (nc - 1u);
+            ns[j] = k;
+        }
+        if (s->slots != s->inl) free(s->slots);
+        s->slots = ns;
+        s->cap = nc;
+        if (s->cc) s->cc->ptr = ns;
+    }
+    size_t mask = s->cap - 1u;
+    size_t i = (size_t)mix64(x) & mask;
+    while (s->slots[i] != 0) {
+        if (s->slots[i] == x) return false;
+        i = (i + 1u) & mask;
+    }
+    s->slots[i] = x;
+    s->n++;
+    return true;
+}
+
+static void vset_free(ValSet *s) {
+    if (s->cc) s->cc->ptr = NULL;
+    if (s->cap != 0 && s->slots != s->inl) free(s->slots);
+    vset_init(s);
+}
+
+/* True when v holds an f64 NaN anywhere (pairs, vectors, map keys and values). Native equal treats
+   such a value as unequal even to itself. After the first 64 container visits a visited set dedupes
+   nodes, so shared (DAG) structure stays linear while small values never touch the set. Inside the
+   sandbox each visited node costs one fuel unit (native rt_w1d_has_nan charges per node too). */
+static bool s0_has_nan(VM *vm, Val v) {
+    VStk wl;
+    vstk_init(&wl);
+    ValSet seen;
+    vset_init(&seen);
+    CompCleanup cc_wl, cc_seen;
+    vm_cleanup_push(vm, &cc_wl, NULL);
+    vm_cleanup_push(vm, &cc_seen, NULL);
+    wl.cc = &cc_wl;
+    seen.cc = &cc_seen;
+    size_t visits = 0;
+    bool found = false;
+    #define NAN_REVISIT(node) (++visits > 64u && !vset_add(&seen, (node)))
+    vstk_push(&wl, v);
+    while (wl.n > 0 && !found) {
+        Val x = wl.v[--wl.n];
+        while (is_pair(x)) {
+            s0_walk_tick(vm);
+            if (NAN_REVISIT(x)) { x = VAL_NIL; break; }
+            Val car = as_pair(x)->car;
+            if (is_pair(car) || is_obj(car)) vstk_push(&wl, car);
+            x = as_pair(x)->cdr;
+        }
+        if (!is_obj(x)) continue;
+        ObjHdr *o = as_obj(x);
+        s0_walk_tick(vm);
+        switch ((ObjKind)o->kind) {
+        case OBJ_F64:
+            if (isnan(((ObjF64 *)o)->d)) found = true;
+            break;
+        case OBJ_VEC: {
+            ObjVec *vec = (ObjVec *)o;
+            if (NAN_REVISIT(x)) break;
+            for (size_t i = 0; i < vec->len; i++) {
+                if (is_pair(vec->elems[i]) || is_obj(vec->elems[i])) vstk_push(&wl, vec->elems[i]);
+            }
+            break;
+        }
+        case OBJ_MAP:
+            if (!is_nil(((ObjMap *)o)->root)) vstk_push(&wl, ((ObjMap *)o)->root);
+            break;
+        case OBJ_HLEAF: {
+            ObjHLeaf *lf = (ObjHLeaf *)o;
+            if (NAN_REVISIT(x)) break;
+            for (uint32_t i = 0; i < lf->count * 2u; i++) {
+                if (is_pair(lf->kv[i]) || is_obj(lf->kv[i])) vstk_push(&wl, lf->kv[i]);
+            }
+            break;
+        }
+        case OBJ_HBRANCH: {
+            ObjHBranch *br = (ObjHBranch *)o;
+            if (NAN_REVISIT(x)) break;
+            int n = __builtin_popcount(br->bitmap);
+            for (int i = 0; i < n; i++) vstk_push(&wl, br->children[i]);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    #undef NAN_REVISIT
+    vstk_free(&wl);
+    vset_free(&seen);
+    vm_cleanup_pop(vm, &cc_seen);
+    vm_cleanup_pop(vm, &cc_wl);
+    return found;
+}
+
+/* Whether an operand equals itself under native IEEE-aware equal: false only for NaN content. */
+static inline bool s0_self_equal(VM *vm, Val v) {
+    if (is_pair(v)) return !s0_has_nan(vm, v);
+    if (!is_obj(v)) return true;
+    switch ((ObjKind)as_obj(v)->kind) {
+    case OBJ_F64:
+        return !isnan(((ObjF64 *)as_obj(v))->d);
+    case OBJ_VEC:
+    case OBJ_MAP:
+        return !s0_has_nan(vm, v);
+    default:
+        return true;
+    }
+}
+
+/* Map / case / equal key comparison: NaN-free identity matches without a call, else lisp_equal. */
+static inline bool key_equal(VM *vm, Val a, Val b) {
+    if (a == b) return s0_self_equal(vm, a);
+    return lisp_equal(vm, a, b);
+}
+
+/* Hash one map from its entries. Every map nested in a key or value must already carry a cached hash,
+   so the lisp_hash calls below never recurse back into map hashing. */
+static uint64_t map_hash_entries(VM *vm, ObjMap *m) {
     uint64_t acc = 0;
     if (!is_nil(m->root)) {
-        Val sbuf[64];
-        Val *stk = sbuf;
-        size_t top = 0, cap = 64;
-        stk[top++] = m->root;
-        while (top > 0) {
-            Val node = stk[--top];
+        VStk nodes;
+        vstk_init(&nodes);
+        CompCleanup cc_nodes;
+        vm_cleanup_push(vm, &cc_nodes, NULL);
+        nodes.cc = &cc_nodes;
+        vstk_push(&nodes, m->root);
+        while (nodes.n > 0) {
+            Val node = nodes.v[--nodes.n];
             ObjHdr *o = as_obj(node);
             if (o->kind == OBJ_HLEAF) {
                 ObjHLeaf *lf = (ObjHLeaf *)o;
                 for (uint32_t i = 0; i < lf->count; i++) {
+                    s0_walk_tick(vm);
                     uint64_t kh = lisp_hash(vm, lf->kv[i * 2u]);
                     uint64_t vh = lisp_hash(vm, lf->kv[i * 2u + 1u]);
                     acc ^= mix64(kh ^ mix64(vh + 0x9e3779b97f4a7c15ULL));
@@ -1457,22 +1702,88 @@ static uint64_t map_get_hash(VM *vm, ObjMap *m) {
             } else {
                 ObjHBranch *br = (ObjHBranch *)o;
                 int n = __builtin_popcount(br->bitmap);
-                if (top + (size_t)n > cap) {
-                    size_t nc = cap * 2u;
-                    while (nc < top + (size_t)n) nc *= 2u;
-                    Val *ns = xmalloc(nc * sizeof(Val));
-                    memcpy(ns, stk, top * sizeof(Val));
-                    if (stk != sbuf) free(stk);
-                    stk = ns;
-                    cap = nc;
-                }
-                for (int i = n - 1; i >= 0; i--) stk[top++] = br->children[i];
+                for (int i = n - 1; i >= 0; i--) vstk_push(&nodes, br->children[i]);
             }
         }
-        if (stk != sbuf) free(stk);
+        vstk_free(&nodes);
+        vm_cleanup_pop(vm, &cc_nodes);
     }
     m->hash = mix64(0x7777777777777777ULL ^ ((uint64_t)m->len * 0x9e3779b97f4a7c15ULL) ^ acc);
     m->has_hash = 1;
+    return m->hash;
+}
+
+/* Structural (cached) map hash. Maps nested in keys or values, through pairs and vectors, are hashed
+   bottom-up with an explicit stack, so arbitrarily deep map nesting never recurses on the C stack. */
+static uint64_t map_get_hash(VM *vm, ObjMap *m) {
+    if (m->has_hash) return m->hash;
+    typedef struct { ObjMap *m; uint8_t scanned; } MFrame;
+    MFrame mbuf[32];
+    MFrame *ms = mbuf;
+    size_t mtop = 0, mcap = 32;
+    VStk nodes, vals;
+    vstk_init(&nodes);
+    vstk_init(&vals);
+    CompCleanup cc_ms, cc_nodes, cc_vals;
+    vm_cleanup_push(vm, &cc_ms, NULL);
+    vm_cleanup_push(vm, &cc_nodes, NULL);
+    vm_cleanup_push(vm, &cc_vals, NULL);
+    nodes.cc = &cc_nodes;
+    vals.cc = &cc_vals;
+    ms[mtop++] = (MFrame){ m, 0 };
+    while (mtop > 0) {
+        ObjMap *cm = ms[mtop - 1].m;
+        if (cm->has_hash) { mtop--; continue; }
+        if (ms[mtop - 1].scanned) {
+            map_hash_entries(vm, cm);
+            mtop--;
+            continue;
+        }
+        ms[mtop - 1].scanned = 1;
+        /* Queue every key and value, then find the not-yet-hashed maps they contain (not inside them). */
+        if (!is_nil(cm->root)) vstk_push(&nodes, cm->root);
+        while (nodes.n > 0) {
+            ObjHdr *o = as_obj(nodes.v[--nodes.n]);
+            if (o->kind == OBJ_HLEAF) {
+                ObjHLeaf *lf = (ObjHLeaf *)o;
+                for (uint32_t i = 0; i < lf->count * 2u; i++) vstk_push(&vals, lf->kv[i]);
+            } else {
+                ObjHBranch *br = (ObjHBranch *)o;
+                int n = __builtin_popcount(br->bitmap);
+                for (int i = 0; i < n; i++) vstk_push(&nodes, br->children[i]);
+            }
+        }
+        while (vals.n > 0) {
+            Val x = vals.v[--vals.n];
+            s0_walk_tick(vm);
+            while (is_pair(x)) {
+                s0_walk_tick(vm);
+                vstk_push(&vals, as_pair(x)->car);
+                x = as_pair(x)->cdr;
+            }
+            if (is_obj_kind(x, OBJ_VEC)) {
+                ObjVec *vec = (ObjVec *)as_obj(x);
+                for (size_t i = 0; i < vec->len; i++) vstk_push(&vals, vec->elems[i]);
+            } else if (is_obj_kind(x, OBJ_MAP) && !((ObjMap *)as_obj(x))->has_hash) {
+                if (mtop == mcap) {
+                    size_t nc = mcap * 2u;
+                    MFrame *nm = xmalloc(nc * sizeof(MFrame));
+                    memcpy(nm, ms, mtop * sizeof(MFrame));
+                    if (ms != mbuf) free(ms);
+                    ms = nm;
+                    mcap = nc;
+                    cc_ms.ptr = ms;
+                }
+                ms[mtop++] = (MFrame){ (ObjMap *)as_obj(x), 0 };
+            }
+        }
+    }
+    vstk_free(&vals);
+    vstk_free(&nodes);
+    vm_cleanup_pop(vm, &cc_vals);
+    vm_cleanup_pop(vm, &cc_nodes);
+    vm_cleanup_pop(vm, &cc_ms);
+    if (ms != mbuf) free(ms);
     return m->hash;
 }
 
@@ -1520,11 +1831,13 @@ static uint64_t lisp_hash(VM *vm, Val v) {
             return mix64(0xaaaaaaaa00000000ULL ^ (uint64_t)obj_stable_id(vm, o));
         }
     }
-    /* Iterative worklist for potentially deep Pair / Vec */
+    /* Iterative worklist for potentially deep Pair / Vec (heap block tracked for errors raised by fuel) */
     typedef struct { Val item; uint8_t op; } HFrame; /* op=0: hash item, 1: mix marker */
     HFrame sbuf[64];
     HFrame *stk = sbuf;
     size_t top = 0, cap = 64;
+    CompCleanup cc_stk;
+    vm_cleanup_push(vm, &cc_stk, NULL);
     uint64_t acc = 0xcbf29ce484222325ULL;
     stk[top++] = (HFrame){ v, 0 };
     while (top > 0) {
@@ -1533,17 +1846,20 @@ static uint64_t lisp_hash(VM *vm, Val v) {
             acc = (acc * 1000003ULL) ^ f.item;
             continue;
         }
+        s0_walk_tick(vm);
         Val cur = f.item;
         if (is_pair(cur)) {
             uint64_t n = 0;
             while (is_pair(cur)) {
                 Pair *p = as_pair(cur);
+                s0_walk_tick(vm);
                 if (top + 2 > cap) {
                     size_t nc = cap * 2u;
                     HFrame *ns = xmalloc(nc * sizeof(HFrame));
                     memcpy(ns, stk, top * sizeof(HFrame));
                     if (stk != sbuf) free(stk);
                     stk = ns; cap = nc;
+                    cc_stk.ptr = stk;
                 }
                 stk[top++] = (HFrame){ p->car, 0 };
                 cur = p->cdr;
@@ -1557,6 +1873,7 @@ static uint64_t lisp_hash(VM *vm, Val v) {
                     memcpy(ns, stk, top * sizeof(HFrame));
                     if (stk != sbuf) free(stk);
                     stk = ns; cap = nc;
+                    cc_stk.ptr = stk;
                 }
                 stk[top++] = (HFrame){ 0x9e3779b97f4a7c15ULL, 1 };
                 stk[top++] = (HFrame){ cur, 0 };
@@ -1571,6 +1888,7 @@ static uint64_t lisp_hash(VM *vm, Val v) {
                 memcpy(ns, stk, top * sizeof(HFrame));
                 if (stk != sbuf) free(stk);
                 stk = ns; cap = nc;
+                cc_stk.ptr = stk;
             }
             for (size_t i = vec->len; i > 0; i--) {
                 stk[top++] = (HFrame){ vec->elems[i - 1], 0 };
@@ -1579,6 +1897,7 @@ static uint64_t lisp_hash(VM *vm, Val v) {
             acc = (acc * 1000003ULL) ^ lisp_hash(vm, cur);
         }
     }
+    vm_cleanup_pop(vm, &cc_stk);
     if (stk != sbuf) free(stk);
     return mix64(acc);
 }
@@ -1593,7 +1912,7 @@ static bool hamt_get(VM *vm, Val root, uint64_t h, Val key, Val *out_val) {
             if (lf->hash != h) return false;
             for (uint32_t i = 0; i < lf->count; i++) {
                 Val ek = lf->kv[i * 2u];
-                if (ek == key || lisp_equal(vm, ek, key)) {
+                if (key_equal(vm, ek, key)) {
                     if (out_val) *out_val = lf->kv[i * 2u + 1u];
                     return true;
                 }
@@ -1610,8 +1929,11 @@ static bool hamt_get(VM *vm, Val root, uint64_t h, Val key, Val *out_val) {
     return false;
 }
 
+/* Structural equality with native IEEE semantics: NaN never equals anything, not even itself (so an
+   identical operand is equal only when NaN-free). Nested map-key lookups recurse through hamt_get and
+   are capped at S0_MAX_REC_DEPTH ("Maximum recursion depth exceeded", as native). */
 static bool lisp_equal(VM *vm, Val a, Val b) {
-    if (a == b) return true;
+    if (a == b) return s0_self_equal(vm, a);
     /* Fast path for atoms */
     if ((a & TAG_MASK) != (b & TAG_MASK)) return false;
     if (!is_pair(a) && !is_obj(a)) return false;
@@ -1639,13 +1961,24 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
     EqPair sbuf[64];
     EqPair *stk = sbuf;
     size_t top = 0, cap = 64;
+    Val msbuf[64];
+    Val *mstk = msbuf;
+    size_t mcap = 64;
+    /* Heap stacks are registered so a depth error raised by a nested comparison frees them. */
+    CompCleanup cc_stk, cc_mstk;
+    vm_cleanup_push(vm, &cc_stk, NULL);
+    vm_cleanup_push(vm, &cc_mstk, NULL);
     stk[top++] = (EqPair){ a, b };
     bool eq = true;
 
     while (top > 0) {
         EqPair ep = stk[--top];
         Val x = ep.x, y = ep.y;
-        if (x == y) continue;
+        s0_walk_tick(vm);
+        if (x == y) {
+            if (!s0_self_equal(vm, x)) { eq = false; break; }
+            continue;
+        }
         if ((x & TAG_MASK) != (y & TAG_MASK)) { eq = false; break; }
         if (is_pair(x)) {
             Pair *px = as_pair(x), *py = as_pair(y);
@@ -1655,6 +1988,7 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                 memcpy(ns, stk, top * sizeof(EqPair));
                 if (stk != sbuf) free(stk);
                 stk = ns; cap = nc;
+                cc_stk.ptr = stk;
             }
             stk[top++] = (EqPair){ px->cdr, py->cdr };
             stk[top++] = (EqPair){ px->car, py->car };
@@ -1690,6 +2024,7 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                 memcpy(ns, stk, top * sizeof(EqPair));
                 if (stk != sbuf) free(stk);
                 stk = ns; cap = nc;
+                cc_stk.ptr = stk;
             }
             for (size_t i = vx->len; i > 0; i--) {
                 stk[top++] = (EqPair){ vx->elems[i - 1], vy->elems[i - 1] };
@@ -1712,9 +2047,7 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
             if (mx->len == 0) break;
             if (map_get_hash(vm, mx) != map_get_hash(vm, my)) { eq = false; goto done; }
             /* Iterate mx entries and lookup in my */
-            Val msbuf[64];
-            Val *mstk = msbuf;
-            size_t mtop = 0, mcap = 64;
+            size_t mtop = 0;
             mstk[mtop++] = mx->root;
             while (mtop > 0) {
                 Val node = mstk[--mtop];
@@ -1723,8 +2056,12 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                     ObjHLeaf *lf = (ObjHLeaf *)no;
                     for (uint32_t i = 0; i < lf->count; i++) {
                         Val k = lf->kv[i * 2u], v1 = lf->kv[i * 2u + 1u], v2 = VAL_NIL;
-                        if (!hamt_get(vm, my->root, lf->hash, k, &v2)) {
-                            if (mstk != msbuf) free(mstk);
+                        if (++vm->rec_depth > S0_MAX_REC_DEPTH) {
+                            vm_errorf(vm, "Maximum recursion depth exceeded");
+                        }
+                        bool found = hamt_get(vm, my->root, lf->hash, k, &v2);
+                        vm->rec_depth--;
+                        if (!found) {
                             eq = false;
                             goto done;
                         }
@@ -1734,6 +2071,7 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                             memcpy(ns, stk, top * sizeof(EqPair));
                             if (stk != sbuf) free(stk);
                             stk = ns; cap = nc;
+                            cc_stk.ptr = stk;
                         }
                         stk[top++] = (EqPair){ v1, v2 };
                     }
@@ -1747,11 +2085,11 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                         memcpy(ns, mstk, mtop * sizeof(Val));
                         if (mstk != msbuf) free(mstk);
                         mstk = ns; mcap = nc;
+                        cc_mstk.ptr = mstk;
                     }
                     for (int i = n - 1; i >= 0; i--) mstk[mtop++] = br->children[i];
                 }
             }
-            if (mstk != msbuf) free(mstk);
             break;
         }
         default:
@@ -1760,6 +2098,9 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
         }
     }
 done:
+    vm_cleanup_pop(vm, &cc_mstk);
+    vm_cleanup_pop(vm, &cc_stk);
+    if (mstk != msbuf) free(mstk);
     if (stk != sbuf) free(stk);
     return eq;
 }
@@ -1806,7 +2147,7 @@ static Val hamt_put_rec(VM *vm, Val node, uint64_t h, Val key, Val val, uint32_t
         if (lf->hash == h) {
             for (uint32_t i = 0; i < lf->count; i++) {
                 Val ek = lf->kv[i * 2u];
-                if (ek == key || lisp_equal(vm, ek, key)) {
+                if (key_equal(vm, ek, key)) {
                     *added = 0;
                     ObjHLeaf *nlf = alloc_obj(vm, OBJ_HLEAF,
                                               sizeof(ObjHLeaf) + (size_t)lf->count * 2u * sizeof(Val));
@@ -1859,7 +2200,7 @@ static Val hamt_del_rec(VM *vm, Val node, uint64_t h, Val key, uint32_t shift, i
         if (lf->hash != h) { *removed = 0; return node; }
         for (uint32_t i = 0; i < lf->count; i++) {
             Val ek = lf->kv[i * 2u];
-            if (ek == key || lisp_equal(vm, ek, key)) {
+            if (key_equal(vm, ek, key)) {
                 *removed = 1;
                 if (lf->count == 1) return VAL_NIL;
                 uint32_t nc = lf->count - 1u;
@@ -2113,6 +2454,13 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
     FItem *stk = sbuf;
     size_t top = 0, cap = 64;
     stk[top++] = (FItem){ 0, NULL, val };
+    /* Inside a memory-limited sandbox the uncharged C output buffer may not outgrow the remaining
+       budget, so printing shared (DAG) structure cannot expand exponentially past mem_limit. On
+       overflow the buffer is freed here (callers register its cleanup only after this returns). */
+    size_t budget = SIZE_MAX;
+    if (vm->mem_limit > 0) {
+        budget = (vm->total_alloc_bytes < vm->mem_limit) ? vm->mem_limit - vm->total_alloc_bytes : 0u;
+    }
 
     #define FPUSH(item) do { \
         if (top == cap) { \
@@ -2126,6 +2474,14 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
     } while (0)
 
     while (top > 0) {
+        if (out->len > budget) {
+            if (stk != sbuf) free(stk);
+            free(out->data);
+            out->data = NULL;
+            out->len = 0;
+            out->cap = 0;
+            vm_errorf(vm, "Sandbox memory limit exceeded");
+        }
         FItem it = stk[--top];
         if (it.kind == 1) {
             sb_append(out, it.lit);
@@ -2233,7 +2589,8 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
             case OBJ_CLO: {
                 ObjClo *c = (ObjClo *)o;
                 sb_append(out, "#<function ");
-                sb_append(out, c->proto->name ? c->proto->name : "<lambda>");
+                if (c->proto->name) sb_append_n(out, c->proto->name, c->proto->name_len);
+                else sb_append(out, "<lambda>");
                 sb_putc(out, '>');
                 break;
             }
@@ -2245,6 +2602,13 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
     }
     #undef FPUSH
     if (stk != sbuf) free(stk);
+    if (out->len > budget) {
+        free(out->data);
+        out->data = NULL;
+        out->len = 0;
+        out->cap = 0;
+        vm_errorf(vm, "Sandbox memory limit exceeded");
+    }
 }
 
 static Val format_sexp_val(VM *vm, Val v) {
@@ -2340,6 +2704,7 @@ static int key_cmp(VM *vm, Val a, Val b) {
     while (top > 0) {
         KPair kp = stk[--top];
         Val x = kp.x, y = kp.y;
+        s0_walk_tick(vm);
         if (x == y) continue;
         int rx = key_rank(x);
         int ry = key_rank(y);
@@ -2383,10 +2748,13 @@ static int key_cmp(VM *vm, Val a, Val b) {
                 break;
             }
             if (mx->len == 0) continue;
+            /* map_keys_list sorts with key_cmp again: cap the nesting of map-valued keys */
+            if (++vm->rec_depth > S0_MAX_REC_DEPTH) vm_errorf(vm, "Maximum recursion depth exceeded");
             Val kx = map_keys_list(vm, mx);
             Val ky = map_keys_list(vm, my);
             Val vx_vals = map_vals_for_keys(vm, mx, kx);
             Val vy_vals = map_vals_for_keys(vm, my, ky);
+            vm->rec_depth--;
             KPUSH(vx_vals, vy_vals);
             KPUSH(kx, ky);
         } else if (rx == 9) {
@@ -2404,17 +2772,17 @@ static int key_cmp(VM *vm, Val a, Val b) {
             }
             if (cmp_res != 0) break;
         } else {
+            /* format_sexp_into frees its own buffer if it raises, so each cleanup is registered only
+               after its buffer is complete (a stale pointer would otherwise be freed twice). */
             StrBuf sbx, sby;
             sb_init(&sbx);
+            format_sexp_into(vm, x, &sbx);
             CompCleanup cc_sx;
             vm_cleanup_push(vm, &cc_sx, sbx.data);
-            format_sexp_into(vm, x, &sbx);
-            cc_sx.ptr = sbx.data;
             sb_init(&sby);
+            format_sexp_into(vm, y, &sby);
             CompCleanup cc_sy;
             vm_cleanup_push(vm, &cc_sy, sby.data);
-            format_sexp_into(vm, y, &sby);
-            cc_sy.ptr = sby.data;
             cmp_res = cmp_bytes_lex(sbx.data, sbx.len, sby.data, sby.len);
             vm_cleanup_pop(vm, &cc_sy);
             free(sby.data);
@@ -2731,8 +3099,15 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
             size_t cnt = nitems - fr.start;
             Val *base = items + fr.start;
             Val res;
-            bool has_dot = (cnt >= 3 && ndots > 0 && dots[ndots - 1] == fr.start + cnt - 2 &&
-                            is_sym(base[cnt - 2]) && sym_id(base[cnt - 2]) == vm->sp_syms.sym_dot);
+            /* Dotted pair iff the penultimate item is a bare, unprefixed '.' that is not the first item
+               (native parse-lisp rule). It is one of this frame's last two recorded dots: the last item
+               may itself be a bare dot, as in (a . .) -> (a . |.|). Any other bare '.' stays |.|. */
+            bool has_dot = false;
+            if (cnt >= 3 && is_sym(base[cnt - 2]) && sym_id(base[cnt - 2]) == vm->sp_syms.sym_dot) {
+                size_t pen = fr.start + cnt - 2;
+                has_dot = (ndots > 0 && dots[ndots - 1] == pen) ||
+                          (ndots > 1 && dots[ndots - 1] == pen + 1u && dots[ndots - 2] == pen);
+            }
             while (ndots > 0 && dots[ndots - 1] >= fr.start) ndots--;
             if (fr.is_vec) {
                 if (has_dot) {
@@ -2869,7 +3244,8 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
                     av = parse_f64_literal_val(vm, atom, alen);
                 } else {
                     av = make_sym(intern_sym_n(vm, atom, alen));
-                    if (alen == 1 && atom[0] == '.') {
+                    /* only an unprefixed '.' can be the dotted-pair marker ('. ,. `. are quoted symbols) */
+                    if (alen == 1 && atom[0] == '.' && npfxs == fstack[ftop - 1].pfx_start) {
                         if (ndots == dots_cap) {
                             dots_cap *= 2u;
                             dots = xrealloc(dots, dots_cap * sizeof(size_t));
@@ -2983,7 +3359,8 @@ typedef enum {
     OP_FAST_FXSHL,
     OP_FAST_ADD2,
     OP_FAST_SUB2,
-    OP_FAST_AT
+    OP_FAST_AT,
+    OP_SHIFT_BIGLIT    /* uarg24 sym_id: (fxshl|fxshr x <bigint literal>); masks the literal while the global is the builtin */
 } OpCode;
 
 static inline uint32_t enc_u(OpCode op, uint32_t arg) {
@@ -3004,10 +3381,15 @@ static inline int32_t dec_s(uint32_t ins)   {
     return (int32_t)(u >> 8);
 }
 
-static Proto *new_proto(VM *vm, const char *name, uint16_t arity) {
+/* name/name_len may contain NUL bytes (|a\x00b| symbols): the bytes are copied by length. */
+static Proto *new_proto(VM *vm, const char *name, size_t name_len, uint16_t arity) {
     Proto *pr = xcalloc(1, sizeof(Proto));
-    pr->name = name ? xmalloc(strlen(name) + 1) : NULL;
-    if (pr->name) strcpy(pr->name, name);
+    if (name) {
+        pr->name = xmalloc(name_len + 1u);
+        memcpy(pr->name, name, name_len);
+        pr->name[name_len] = '\0';
+        pr->name_len = name_len;
+    }
     pr->arity = arity;
     if (vm->nprotos == vm->proto_cap) {
         vm->proto_cap = vm->proto_cap ? vm->proto_cap * 2u : 256u;
@@ -3114,10 +3496,12 @@ static int comp_resolve_local(Compiler *c, uint32_t sym) {
     return -1;
 }
 
-static uint32_t proto_add_upval(Proto *pr, uint8_t is_local, uint16_t index) {
+static uint32_t proto_add_upval(VM *vm, Proto *pr, uint8_t is_local, uint32_t index) {
     for (uint32_t i = 0; i < pr->nupvals; i++) {
         if (pr->upvals[i].is_local == is_local && pr->upvals[i].index == index) return i;
     }
+    /* OP_GET_UPVAL carries a 24-bit operand */
+    if (pr->nupvals >= 0xFFFFFFu) vm_errorf(vm, "Too many captured variables in one function");
     if (pr->nupvals == pr->upval_cap) {
         pr->upval_cap = pr->upval_cap ? pr->upval_cap * 2u : 8u;
         pr->upvals = xrealloc(pr->upvals, pr->upval_cap * sizeof(UpvalDesc));
@@ -3130,9 +3514,9 @@ static uint32_t proto_add_upval(Proto *pr, uint8_t is_local, uint16_t index) {
 static int comp_resolve_upval(Compiler *c, uint32_t sym) {
     if (!c->parent) return -1;
     int loc = comp_resolve_local(c->parent, sym);
-    if (loc >= 0) return (int)proto_add_upval(c->proto, 1, (uint16_t)loc);
+    if (loc >= 0) return (int)proto_add_upval(c->vm, c->proto, 1, (uint32_t)loc);
     int up = comp_resolve_upval(c->parent, sym);
-    if (up >= 0) return (int)proto_add_upval(c->proto, 0, (uint16_t)up);
+    if (up >= 0) return (int)proto_add_upval(c->vm, c->proto, 0, (uint32_t)up);
     return -1;
 }
 
@@ -3223,7 +3607,9 @@ static void s0_validate_type_decl(VM *vm, Val args) {
     s0_validate_tparams(vm, as_pair(thdr)->cdr, "type");
 }
 
-static bool is_thread_bad_head(const char *name) {
+/* Special-form heads that cannot be ->> steps. Compared by length + bytes so a symbol with an embedded
+   NUL such as |if\x00x| is not mistaken for if. */
+static bool is_thread_bad_head(const SymEntry *se) {
     static const char *const bad[] = {
         "quote", "__xa_vec_lit", "if", "cond", "case", "match", "recv-match",
         "let", "let*", "par-let", "mv-let", "bind", "lambda", "progn", "and", "or",
@@ -3232,14 +3618,14 @@ static bool is_thread_bad_head(const char *name) {
         "catch-return", "return-val", "values", "future", "map", "->>"
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        if (strcmp(name, bad[i]) == 0) return true;
+        if (se->len == strlen(bad[i]) && memcmp(se->name, bad[i], se->len) == 0) return true;
     }
     return false;
 }
 
 static void validate_thread_step(VM *vm, Val step) {
     if (is_sym(step)) {
-        if (is_thread_bad_head(vm->syms[sym_id(step)].name)) {
+        if (is_thread_bad_head(&vm->syms[sym_id(step)])) {
             Val s = format_sexp_val(vm, step);
             vm_errorf(vm, "Invalid ->> step: %s", ((ObjStr *)as_obj(s))->data);
         }
@@ -3250,7 +3636,7 @@ static void validate_thread_step(VM *vm, Val step) {
         while (is_pair(cur)) cur = as_pair(cur)->cdr;
         if (is_nil(cur)) {
             Val shd = as_pair(step)->car;
-            if (is_pair(shd) || (is_sym(shd) && !is_thread_bad_head(vm->syms[sym_id(shd)].name))) {
+            if (is_pair(shd) || (is_sym(shd) && !is_thread_bad_head(&vm->syms[sym_id(shd)]))) {
                 return;
             }
         }
@@ -3259,37 +3645,72 @@ static void validate_thread_step(VM *vm, Val step) {
     vm_errorf(vm, "Invalid ->> step: %s", ((ObjStr *)as_obj(s))->data);
 }
 
+/* Copies a literal with every (__xa_vec_lit ...) form turned into a vector (vectors are copied too).
+   An explicit work list of (source, destination slot) replaces C recursion, so long or deeply nested
+   literal data (e.g. a 250k-element list built for xa-jit-sandbox) cannot exhaust the C stack. No GC
+   runs while it allocates, so the slot pointers into fresh pairs and vectors stay valid. */
 static Val materialize_vec_lit(VM *vm, Val v) {
-    if (is_pair(v)) {
-        Pair *p = as_pair(v);
-        if (is_sym(p->car) && sym_id(p->car) == vm->sp_syms.sym_xa_vec_lit) {
-            size_t cnt = 0;
-            Val cur = p->cdr;
-            while (is_pair(cur)) { cnt++; cur = as_pair(cur)->cdr; }
-            if (!is_nil(cur)) vm_errorf(vm, "Malformed __xa_vec_lit");
-            Val vec = make_vec_raw(vm, cnt);
-            ObjVec *ov = (ObjVec *)as_obj(vec);
-            cur = p->cdr;
-            for (size_t i = 0; i < cnt; i++) {
-                ov->elems[i] = materialize_vec_lit(vm, as_pair(cur)->car);
-                cur = as_pair(cur)->cdr;
+    typedef struct { Val src; Val *dst; } MWork;
+    MWork wbuf[64];
+    MWork *ws = wbuf;
+    size_t wtop = 0, wcap = 64;
+    CompCleanup cc_ws;
+    vm_cleanup_push(vm, &cc_ws, NULL);
+    Val result = VAL_NIL;
+
+    #define MW_PUSH(src_in, dst_in) do { \
+        if (wtop == wcap) { \
+            size_t nc = wcap * 2u; \
+            MWork *nw = xmalloc(nc * sizeof(MWork)); \
+            memcpy(nw, ws, wtop * sizeof(MWork)); \
+            if (ws != wbuf) free(ws); \
+            ws = nw; wcap = nc; \
+            cc_ws.ptr = ws; \
+        } \
+        ws[wtop++] = (MWork){ (src_in), (dst_in) }; \
+    } while (0)
+
+    MW_PUSH(v, &result);
+    while (wtop > 0) {
+        MWork w = ws[--wtop];
+        Val x = w.src;
+        if (is_pair(x)) {
+            Pair *p = as_pair(x);
+            if (is_sym(p->car) && sym_id(p->car) == vm->sp_syms.sym_xa_vec_lit) {
+                size_t cnt = 0;
+                Val cur = p->cdr;
+                while (is_pair(cur)) { cnt++; cur = as_pair(cur)->cdr; }
+                if (!is_nil(cur)) vm_errorf(vm, "Malformed __xa_vec_lit");
+                Val vec = make_vec_raw(vm, cnt);
+                *w.dst = vec;
+                ObjVec *ov = (ObjVec *)as_obj(vec);
+                cur = p->cdr;
+                for (size_t i = 0; i < cnt; i++, cur = as_pair(cur)->cdr) {
+                    MW_PUSH(as_pair(cur)->car, &ov->elems[i]);
+                }
+                continue;
             }
-            return vec;
+            Val np = alloc_pair(vm, VAL_NIL, VAL_NIL);
+            *w.dst = np;
+            Pair *q = as_pair(np);
+            MW_PUSH(p->cdr, &q->cdr);
+            MW_PUSH(p->car, &q->car);
+            continue;
         }
-        Val a = materialize_vec_lit(vm, p->car);
-        Val d = materialize_vec_lit(vm, p->cdr);
-        return alloc_pair(vm, a, d);
-    }
-    if (is_obj_kind(v, OBJ_VEC)) {
-        ObjVec *ov = (ObjVec *)as_obj(v);
-        Val nv = make_vec_raw(vm, ov->len);
-        ObjVec *nov = (ObjVec *)as_obj(nv);
-        for (size_t i = 0; i < ov->len; i++) {
-            nov->elems[i] = materialize_vec_lit(vm, ov->elems[i]);
+        if (is_obj_kind(x, OBJ_VEC)) {
+            ObjVec *ov = (ObjVec *)as_obj(x);
+            Val nv = make_vec_raw(vm, ov->len);
+            *w.dst = nv;
+            ObjVec *nov = (ObjVec *)as_obj(nv);
+            for (size_t i = 0; i < ov->len; i++) MW_PUSH(ov->elems[i], &nov->elems[i]);
+            continue;
         }
-        return nv;
+        *w.dst = x;
     }
-    return v;
+    #undef MW_PUSH
+    vm_cleanup_pop(vm, &cc_ws);
+    if (ws != wbuf) free(ws);
+    return result;
 }
 
 static void compile_expr(Compiler *c, Val expr, bool tail);
@@ -3316,6 +3737,13 @@ static inline void compile_expr_val(Compiler *c, Val expr) {
     if (expr_may_return_mv(c->vm, expr)) {
         proto_emit(c->proto, enc_u(OP_UNWRAP_MV, 0));
     }
+}
+
+/* Length of a proper list, or -1 when the spine ends in a non-nil atom (special-form shape checks). */
+static int64_t s0_list_len(Val v) {
+    int64_t n = 0;
+    while (is_pair(v)) { n++; v = as_pair(v)->cdr; }
+    return is_nil(v) ? n : -1;
 }
 
 static void compile_body(Compiler *c, Val body, bool tail) {
@@ -3358,9 +3786,9 @@ static void compile_const(Compiler *c, Val v) {
     comp_bump_depth(c, c->stack_depth + 1);
 }
 
-static Proto *compile_top_fn_proto(VM *vm, const char *name,
+static Proto *compile_top_fn_proto(VM *vm, const char *name, size_t name_len,
                                    const uint32_t *params, uint16_t arity, Val body) {
-    Proto *sub = new_proto(vm, name, arity);
+    Proto *sub = new_proto(vm, name, name_len, arity);
     Compiler sc;
     comp_init(&sc, vm, NULL, sub);
     for (uint16_t i = 0; i < arity; i++) {
@@ -3372,9 +3800,9 @@ static Proto *compile_top_fn_proto(VM *vm, const char *name,
     return sub;
 }
 
-static Proto *compile_fn_proto(Compiler *parent, const char *name,
+static Proto *compile_fn_proto(Compiler *parent, const char *name, size_t name_len,
                                const uint32_t *params, uint16_t arity, Val body) {
-    Proto *sub = new_proto(parent->vm, name, arity);
+    Proto *sub = new_proto(parent->vm, name, name_len, arity);
     Compiler sc;
     comp_init(&sc, parent->vm, parent, sub);
     for (uint16_t i = 0; i < arity; i++) {
@@ -3605,6 +4033,20 @@ static void compile_quasiquote_inner(Compiler *c, Val form, int depth) {
 
 static void compile_expr_inner(Compiler *c, Val expr, bool tail);
 
+/* Compiles the bodies of the case clauses after the default arm as unreachable code (jumped over), so
+   their errors still surface at compile time as natively, e.g. (case 1 (else 2) (1 (if))). */
+static void compile_case_dead_clauses(Compiler *c, Val rest, uint32_t base_depth) {
+    if (!is_pair(rest)) return;
+    uint32_t saved = c->stack_depth;
+    uint32_t j_over = proto_emit(c->proto, enc_u(OP_JMP, 0));
+    for (Val r = rest; is_pair(r); r = as_pair(r)->cdr) {
+        c->stack_depth = base_depth;
+        compile_body(c, as_pair(as_pair(r)->car)->cdr, false);
+    }
+    c->stack_depth = saved;
+    c->proto->code[j_over] = enc_u(OP_JMP, c->proto->code_len);
+}
+
 static void compile_expr(Compiler *c, Val expr, bool tail) {
     VM *vm = c->vm;
     if (++vm->compile_depth > S0_MAX_DEPTH) {
@@ -3706,7 +4148,9 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
         /* (if cond then [else]) */
         if (hid == ss->sym_if) {
-            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) vm_errorf(vm, "Malformed if");
+            int64_t nargs = s0_list_len(args);
+            if (nargs < 0) vm_errorf(vm, "Malformed if: improper argument list");
+            if (nargs < 2 || nargs > 3) vm_errorf(vm, "Malformed if");
             Val cond_e = as_pair(args)->car;
             Val rest1 = as_pair(args)->cdr;
             Val then_e = as_pair(rest1)->car;
@@ -3734,6 +4178,8 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
         /* (and ...) */
         if (hid == ss->sym_and) {
+            /* An improper tail such as (and . 1) must never reach as_pair() below */
+            if (s0_list_len(args) < 0) vm_errorf(vm, "Malformed and: improper argument list");
             if (is_nil(args)) {
                 proto_emit(c->proto, enc_u(OP_T, 0));
                 comp_bump_depth(c, c->stack_depth + 1);
@@ -3779,6 +4225,8 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
         /* (or ...) */
         if (hid == ss->sym_or) {
+            /* An improper tail such as (or . 1) must never reach as_pair() below */
+            if (s0_list_len(args) < 0) vm_errorf(vm, "Malformed or: improper argument list");
             if (is_nil(args)) {
                 proto_emit(c->proto, enc_u(OP_NIL, 0));
                 comp_bump_depth(c, c->stack_depth + 1);
@@ -3836,33 +4284,32 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             vm_cleanup_push(vm, &cc_sym, NULL);
             vm_cleanup_push(vm, &cc_slot, NULL);
 
+            /* Pass 1: validate every binding (shape, binder, duplicates) before any RHS is compiled, so a
+               malformed later binding raises before earlier RHS side effects or return-val escapes run.
+               A bad or duplicate binder stays a deferred (catchable) raise, but the rest of the list, its
+               tail and the body are still checked at compile time. */
             Val bcur = as_pair(args)->car;
+            int defer = 0; /* 1: invalid binder, 2: duplicate binder */
+            uint32_t defer_sym = 0;
             while (is_pair(bcur)) {
                 Val b = as_pair(bcur)->car;
                 if (!is_pair(b) || !is_pair(as_pair(b)->cdr) || !is_nil(as_pair(as_pair(b)->cdr)->cdr)) {
                     vm_errorf(vm, "Invalid %s binding", fname);
                 }
                 uint32_t bsym = 0;
-                if (!extract_bind_sym_opt(as_pair(b)->car, &bsym)) {
-                    vm_cleanup_pop(vm, &cc_slot); vm_cleanup_pop(vm, &cc_sym);
-                    free(bsym_buf); free(bslot_buf);
-                    c->nlocals = saved_nloc;
-                    c->stack_depth = saved_d;
-                    compile_emit_errf(c, tail, "Invalid %s binding", fname);
-                    return;
+                bool bad = !extract_bind_sym_opt(as_pair(b)->car, &bsym);
+                bool dup = false;
+                for (uint32_t i = 0; !bad && i < nb; i++) {
+                    if (bsym_buf[i] == bsym) dup = true;
                 }
-                for (uint32_t i = 0; i < nb; i++) {
-                    if (bsym_buf[i] == bsym) {
-                        vm_cleanup_pop(vm, &cc_slot); vm_cleanup_pop(vm, &cc_sym);
-                        free(bsym_buf); free(bslot_buf);
-                        c->nlocals = saved_nloc;
-                        c->stack_depth = saved_d;
-                        compile_emit_errf(c, tail, "Duplicate binding %s in %s", vm->syms[bsym].name, fname);
-                        return;
-                    }
+                if ((bad || dup) && defer == 0) {
+                    defer = bad ? 1 : 2;
+                    defer_sym = bsym;
                 }
-                uint16_t slot = (uint16_t)c->stack_depth;
-                compile_expr_val(c, as_pair(as_pair(b)->cdr)->car);
+                if (bad) {
+                    bcur = as_pair(bcur)->cdr;
+                    continue;
+                }
                 if (nb == bcap) {
                     bcap = bcap ? bcap * 2u : 8u;
                     bsym_buf = xrealloc(bsym_buf, bcap * sizeof(uint32_t));
@@ -3871,12 +4318,32 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                     cc_slot.ptr = bslot_buf;
                 }
                 bsym_buf[nb] = bsym;
-                bslot_buf[nb] = slot;
                 nb++;
                 bcur = as_pair(bcur)->cdr;
             }
             if (!is_nil(bcur)) {
                 vm_errorf(vm, "Malformed %s bindings list", fname);
+            }
+            if (defer != 0) {
+                c->stack_depth = saved_d;
+                if (defer == 1) compile_emit_errf(c, tail, "Invalid %s binding", fname);
+                else compile_emit_errf(c, tail, "Duplicate binding %s in %s", vm->syms[defer_sym].name, fname);
+                /* unreachable after the raise: compiled only so body errors surface at compile time */
+                comp_bump_depth(c, saved_d + nb);
+                for (uint32_t i = 0; i < nb; i++) comp_push_local(c, bsym_buf[i], (uint16_t)(saved_d + i));
+                compile_body(c, as_pair(args)->cdr, tail);
+                vm_cleanup_pop(vm, &cc_slot); vm_cleanup_pop(vm, &cc_sym);
+                free(bsym_buf); free(bslot_buf);
+                c->nlocals = saved_nloc;
+                c->stack_depth = saved_d;
+                if (!tail) comp_bump_depth(c, saved_d + 1);
+                return;
+            }
+            /* Pass 2: compile the RHS values left to right into consecutive slots */
+            bcur = as_pair(args)->car;
+            for (uint32_t i = 0; i < nb; i++, bcur = as_pair(bcur)->cdr) {
+                bslot_buf[i] = (uint16_t)c->stack_depth;
+                compile_expr_val(c, as_pair(as_pair(as_pair(bcur)->car)->cdr)->car);
             }
             for (uint32_t i = 0; i < nb; i++) comp_push_local(c, bsym_buf[i], bslot_buf[i]);
             vm_cleanup_pop(vm, &cc_slot); vm_cleanup_pop(vm, &cc_sym);
@@ -4122,7 +4589,22 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
         /* (case key (datum body...) ...) with O(1) dense integer jump table! */
         if (hid == ss->sym_case) {
-            if (!is_pair(args)) vm_errorf(vm, "case requires a key expression");
+            int64_t nargs = s0_list_len(args);
+            if (nargs < 0) vm_errorf(vm, "Malformed case: improper argument list");
+            if (nargs < 1) vm_errorf(vm, "case requires a key expression");
+            /* Validate every clause up front, including those after the default arm (native shape
+               rules): each is a non-empty proper list with a proper datum list, and one default at most. */
+            bool seen_def = false;
+            for (Val vc = as_pair(args)->cdr; is_pair(vc); vc = as_pair(vc)->cdr) {
+                Val vcl = as_pair(vc)->car;
+                if (!is_pair(vcl) || s0_list_len(vcl) < 1) vm_errorf(vm, "Malformed case clauses");
+                Val vhd = as_pair(vcl)->car;
+                if (is_pair(vhd) && s0_list_len(vhd) < 0) vm_errorf(vm, "Malformed case datum list");
+                if (is_sym(vhd) && (sym_id(vhd) == ss->sym_else || sym_id(vhd) == ss->t)) {
+                    if (seen_def) vm_errorf(vm, "Duplicate else clause in case");
+                    seen_def = true;
+                }
+            }
             uint32_t saved_d = c->stack_depth;
             Val key_e = as_pair(args)->car;
             Val cl_list = as_pair(args)->cdr;
@@ -4213,6 +4695,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                     compile_body(c, body, tail);
                     if (!tail) end_jumps[nej++] = proto_emit(c->proto, enc_u(OP_JMP, 0));
                 }
+                if (set_def) compile_case_dead_clauses(c, clcur, saved_d);
                 if (!set_def) {
                     def_pc = c->proto->code_len;
                     proto_emit(c->proto, enc_u(OP_NIL, 0));
@@ -4251,6 +4734,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                     proto_emit(c->proto, enc_u(OP_POP, 0));
                     c->stack_depth = saved_d;
                     compile_body(c, body, tail);
+                    compile_case_dead_clauses(c, as_pair(clcur)->cdr, saved_d);
                     closed = true;
                     break;
                 }
@@ -4380,6 +4864,9 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
         /* (return-val [expr]) */
         if (hid == ss->sym_return_val) {
+            int64_t nargs = s0_list_len(args);
+            if (nargs < 0) vm_errorf(vm, "Malformed return-val: improper argument list");
+            if (nargs > 1) vm_errorf(vm, "return-val expects at most 1 arg");
             if (is_pair(args)) compile_expr(c, as_pair(args)->car, false);
             else {
                 proto_emit(c->proto, enc_u(OP_NIL, 0));
@@ -4395,7 +4882,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 vm_errorf(vm, "future expects 1 arg");
             }
             Val body = alloc_pair(vm, as_pair(args)->car, VAL_NIL);
-            Proto *sub = compile_fn_proto(c, "<future>", NULL, 0, body);
+            Proto *sub = compile_fn_proto(c, "<future>", 8u, NULL, 0, body);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
             proto_emit(c->proto, enc_u(OP_FUTURE, sidx));
             comp_bump_depth(c, c->stack_depth + 1);
@@ -4444,7 +4931,9 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 is_pair(as_pair(body)->cdr) && is_pair(as_pair(as_pair(body)->cdr)->cdr)) {
                 vm_errorf(vm, "Malformed lambda form: typed parameters are not supported in lambda/bind");
             }
-            Proto *sub = compile_fn_proto(c, "<lambda>", np ? params : NULL, (uint16_t)np, body);
+            /* Proto.arity is 16-bit: 65536 parameters would silently wrap to 0 */
+            if (np > 65535u) vm_errorf(vm, "Too many parameters in lambda (>65535)");
+            Proto *sub = compile_fn_proto(c, "<lambda>", 8u, np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
             if (params != pbuf) free(params);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
@@ -4520,7 +5009,10 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 } else break;
             }
 
-            Proto *sub = compile_fn_proto(c, vm->syms[fn_sym].name, np ? params : NULL, (uint16_t)np, body);
+            /* Proto.arity is 16-bit: 65536 parameters would silently wrap to 0 */
+            if (np > 65535u) vm_errorf(vm, "Too many parameters in %s (>65535)", vm->syms[hid].name);
+            Proto *sub = compile_fn_proto(c, vm->syms[fn_sym].name, vm->syms[fn_sym].len,
+                                          np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
             if (params != pbuf) free(params);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
@@ -4538,28 +5030,28 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
     while (is_pair(ac)) { argc++; ac = as_pair(ac)->cdr; }
     if (!is_nil(ac)) vm_errorf(vm, "Malformed call argument list");
 
+    /* Native masks a bigint LITERAL shift count to its low 6 bits (two's complement); a dynamic bigint count raises.
+       The literal stays in the code and OP_SHIFT_BIGLIT masks it only while the global is still the builtin, so a later
+       (def fxshl ...) receives the original bigint. Not gated on builtins_pristine: redefining an unrelated builtin must
+       not turn (fxshl x <bigint literal>) into an "Expected integer" call. */
+    if (is_sym(head) && argc == 2 && is_obj_kind(as_pair(as_pair(args)->cdr)->car, OBJ_BIGINT)) {
+        uint32_t hid = sym_id(head);
+        if (comp_resolve_local(c, hid) < 0 && comp_resolve_upval(c, hid) < 0 && is_builtin(vm->globals[hid]) &&
+            (builtin_id(vm->globals[hid]) == B_FXSHL || builtin_id(vm->globals[hid]) == B_FXSHR)) {
+            compile_expr_val(c, as_pair(args)->car);
+            compile_const(c, as_pair(as_pair(args)->cdr)->car);
+            proto_emit(c->proto, enc_u(OP_SHIFT_BIGLIT, hid));
+            c->stack_depth--;
+            if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
+            return;
+        }
+    }
+
     if (is_sym(head) && vm->builtins_pristine) {
         uint32_t hid = sym_id(head);
         if (comp_resolve_local(c, hid) < 0 && comp_resolve_upval(c, hid) < 0 &&
             is_builtin(vm->globals[hid])) {
             BuiltinId bid = (BuiltinId)builtin_id(vm->globals[hid]);
-            /* Native masks a bigint LITERAL shift count to its low 6 bits (two's complement); a dynamic bigint count raises. */
-            if ((bid == B_FXSHL || bid == B_FXSHR) && argc == 2 &&
-                is_obj_kind(as_pair(as_pair(args)->cdr)->car, OBJ_BIGINT)) {
-                ObjBigInt *bc = (ObjBigInt *)as_obj(as_pair(as_pair(args)->cdr)->car);
-                int64_t lo = (bc->nlimbs > 0) ? (int64_t)(bc->limbs[0] & 63u) : 0;
-                if (bc->sign < 0) lo = (64 - lo) & 63;
-                compile_expr_val(c, head);
-                compile_expr_val(c, as_pair(args)->car);
-                compile_const(c, make_fix(lo));
-                if (tail) {
-                    proto_emit(c->proto, enc_u(OP_TAILCALL, 2));
-                } else {
-                    proto_emit(c->proto, enc_u(OP_CALL, 2));
-                    c->stack_depth -= 2;
-                }
-                return;
-            }
             OpCode fast_op = OP_NIL;
             if (argc == 1) {
                 if (bid == B_CAR) fast_op = OP_FAST_CAR;
@@ -4627,6 +5119,56 @@ static inline Val unwrap_mv(Val v) {
     return v;
 }
 
+/* src heap Val -> clone map for vm_clone_val (open addressing; a heap Val is never 0, the empty marker). */
+typedef struct {
+    Val *keys;
+    Val *vals;
+    size_t cap, n;
+} ValMemo;
+
+static bool vmemo_get(const ValMemo *m, Val k, Val *out) {
+    if (m->cap == 0) return false;
+    size_t mask = m->cap - 1u;
+    size_t i = (size_t)mix64(k) & mask;
+    while (m->keys[i] != 0) {
+        if (m->keys[i] == k) { *out = m->vals[i]; return true; }
+        i = (i + 1u) & mask;
+    }
+    return false;
+}
+
+static void vmemo_put(ValMemo *m, Val k, Val v) {
+    if ((m->n + 1u) * 2u > m->cap) {
+        size_t nc = m->cap ? m->cap * 2u : 256u;
+        Val *nk = xcalloc(nc, sizeof(Val));
+        Val *nv = xmalloc(nc * sizeof(Val));
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->keys[i] == 0) continue;
+            size_t j = (size_t)mix64(m->keys[i]) & (nc - 1u);
+            while (nk[j] != 0) j = (j + 1u) & (nc - 1u);
+            nk[j] = m->keys[i];
+            nv[j] = m->vals[i];
+        }
+        free(m->keys);
+        free(m->vals);
+        m->keys = nk;
+        m->vals = nv;
+        m->cap = nc;
+    }
+    size_t mask = m->cap - 1u;
+    size_t i = (size_t)mix64(k) & mask;
+    while (m->keys[i] != 0) {
+        if (m->keys[i] == k) { m->vals[i] = v; return; }
+        i = (i + 1u) & mask;
+    }
+    m->keys[i] = k;
+    m->vals[i] = v;
+    m->n++;
+}
+
+/* Deep-copies a data value between VMs (sandbox arguments in, results out). Each distinct src object is
+   cloned once and shared (memoized), preserving eq-identity like native and keeping a small DAG (e.g.
+   2^26 paths over 26 pairs) linear instead of exploding into the unbounded destination VM. */
 static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size_t err_cap) {
     enum { CF_EVAL = 0, CF_CONS = 1, CF_VEC = 2, CF_MAP = 3 };
     typedef struct { uint8_t kind; size_t aux; Val v; } CFrame;
@@ -4638,6 +5180,8 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
     Val v_sbuf[64];
     Val *vs = v_sbuf;
     size_t vtop = 0, vcap = 64;
+
+    ValMemo memo = { NULL, NULL, 0, 0 };
 
     #define CF_PUSH(k_in, aux_in, val_in) do { \
         if (ctop == ccap) { \
@@ -4668,7 +5212,9 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
         if (fr.kind == CF_CONS) {
             Val d = vs[--vtop];
             Val a = vs[--vtop];
-            VS_PUSH(alloc_pair(dst, a, d));
+            Val np = alloc_pair(dst, a, d);
+            vmemo_put(&memo, fr.v, np);
+            VS_PUSH(np);
             continue;
         }
         if (fr.kind == CF_VEC) {
@@ -4676,6 +5222,7 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
             vtop -= n;
             Val vec = make_vec_raw(dst, n);
             if (n > 0) memcpy(((ObjVec *)as_obj(vec))->elems, vs + vtop, n * sizeof(Val));
+            vmemo_put(&memo, fr.v, vec);
             VS_PUSH(vec);
             continue;
         }
@@ -4687,11 +5234,18 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                 m = map_put_val(dst, (ObjMap *)as_obj(m), vs[base + i * 2u], vs[base + i * 2u + 1u]);
             }
             vtop = base;
+            vmemo_put(&memo, fr.v, m);
             VS_PUSH(m);
             continue;
         }
 
         Val v = fr.v;
+        Val hit = VAL_NIL;
+        if ((is_pair(v) || is_obj(v)) && vmemo_get(&memo, v, &hit)) {
+            /* DFS order finishes a shared node before its next visit (data is acyclic) */
+            VS_PUSH(hit);
+            continue;
+        }
         if (is_nil(v) || is_fix(v)) {
             VS_PUSH(v);
         } else if (is_sym(v)) {
@@ -4699,24 +5253,25 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
             VS_PUSH(make_sym(intern_sym_n(dst, se->name, se->len)));
         } else if (is_pair(v)) {
             Pair *p = as_pair(v);
-            CF_PUSH(CF_CONS, 0, VAL_NIL);
+            CF_PUSH(CF_CONS, 0, v);
             CF_PUSH(CF_EVAL, 0, p->cdr);
             CF_PUSH(CF_EVAL, 0, p->car);
         } else if (is_obj(v)) {
             ObjHdr *o = as_obj(v);
+            Val leaf = VAL_UNDEF;
             switch ((ObjKind)o->kind) {
             case OBJ_STR: {
                 ObjStr *s = (ObjStr *)o;
-                VS_PUSH(make_str_n(dst, s->data, s->len));
+                leaf = make_str_n(dst, s->data, s->len);
                 break;
             }
             case OBJ_BIGINT: {
                 ObjBigInt *bi = (ObjBigInt *)o;
-                VS_PUSH(bigint_normalize(dst, bi->sign, bi->limbs, bi->nlimbs));
+                leaf = bigint_normalize(dst, bi->sign, bi->limbs, bi->nlimbs);
                 break;
             }
             case OBJ_F64:
-                VS_PUSH(make_f64(dst, ((ObjF64 *)o)->d));
+                leaf = make_f64(dst, ((ObjF64 *)o)->d);
                 break;
             case OBJ_I64VEC: {
                 ObjI64Vec *iv = (ObjI64Vec *)o;
@@ -4730,15 +5285,15 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                         niv->elems[i] = bigint_normalize(dst, bi->sign, bi->limbs, bi->nlimbs);
                     }
                 }
-                VS_PUSH(nv);
+                leaf = nv;
                 break;
             }
             case OBJ_VEC: {
                 ObjVec *ov = (ObjVec *)o;
                 if (ov->len == 0) {
-                    VS_PUSH(dst->empty_vec);
+                    leaf = dst->empty_vec;
                 } else {
-                    CF_PUSH(CF_VEC, ov->len, VAL_NIL);
+                    CF_PUSH(CF_VEC, ov->len, v);
                     for (size_t i = ov->len; i > 0; i--) {
                         CF_PUSH(CF_EVAL, 0, ov->elems[i - 1]);
                     }
@@ -4748,10 +5303,10 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
             case OBJ_MAP: {
                 ObjMap *m = (ObjMap *)o;
                 if (is_nil(m->root) || m->len == 0) {
-                    VS_PUSH(dst->empty_map);
+                    leaf = dst->empty_map;
                 } else {
                     size_t map_slot = ctop;
-                    CF_PUSH(CF_MAP, 0, VAL_NIL);
+                    CF_PUSH(CF_MAP, 0, v);
                     Val hbuf[64];
                     Val *hstk = hbuf;
                     size_t htop = 0, hcap = 64;
@@ -4793,6 +5348,10 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                 break;
             }
             if (!ok) break;
+            if (leaf != VAL_UNDEF) {
+                vmemo_put(&memo, v, leaf);
+                VS_PUSH(leaf);
+            }
         } else {
             snprintf(err, err_cap, "Unsupported non-data value across xa-jit-sandbox boundary");
             ok = false;
@@ -4805,6 +5364,8 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
     if (ok) *out = (vtop > 0) ? vs[vtop - 1] : VAL_NIL;
     if (cf != cf_sbuf) free(cf);
     if (vs != v_sbuf) free(vs);
+    free(memo.keys);
+    free(memo.vals);
     return ok;
 }
 
@@ -5097,6 +5658,8 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
     if (code == 0) {
         sb->mem_limit = sb_mem_limit;
         sb->total_alloc_bytes = 0;
+        /* memoized cloning keeps shared forms shared: bound the code as a tree before any walker sees it */
+        if (!s0_tree_within(sb_forms, S0_MAX_CODE_NODES)) vm_errorf(sb, "Sandbox memory limit exceeded");
         if (s0_has_defmacro_p(sb, sb_forms)) {
             vm_errorf(sb, "defmacro is not allowed inside xa-jit-sandbox");
         }
@@ -5471,6 +6034,44 @@ static char *read_whole_file(VM *vm, const char *path, size_t *out_len) {
     return buf;
 }
 
+/* Native rt_w1d_val_to_u64 for bytes-byte / bytes-u32 / bytes-u64: a fixnum keeps its two's-complement
+   bits, a BigInt must lie in [0, 2^64) or raises "Index out of bounds", anything else is "Expected integer". */
+/* One shared 1-byte string per byte value, as natively: bytes-byte, string-ref, elt and 1-byte substring
+   results are eq for the same byte. */
+static Val s0_byte_str(VM *vm, unsigned b) {
+    if (!is_obj_kind(vm->byte_strs[b], OBJ_STR)) {
+        char buf[1] = { (char)b };
+        vm->byte_strs[b] = make_str_n(vm, buf, 1);
+    }
+    return vm->byte_strs[b];
+}
+
+static uint64_t s0_bytes_u64_arg(VM *vm, Val v) {
+    if (is_fix(v)) return (uint64_t)unbox_fix(v);
+    if (is_obj_kind(v, OBJ_BIGINT)) {
+        ObjBigInt *b = (ObjBigInt *)as_obj(v);
+        if (b->sign < 0 || b->nlimbs > 2u) vm_errorf(vm, "Index out of bounds");
+        return (b->nlimbs >= 1u ? (uint64_t)b->limbs[0] : 0ULL) |
+               (b->nlimbs >= 2u ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
+    }
+    vm_errorf(vm, "Expected integer");
+}
+
+/* Copies bytes for an error message, spelling NUL as \0 so an embedded NUL cannot truncate it. */
+static void s0_msg_bytes(char *dst, size_t cap, const char *src, size_t n) {
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1u < cap; i++) {
+        if (src[i] == '\0') {
+            if (o + 3u > cap) break;
+            dst[o++] = '\\';
+            dst[o++] = '0';
+        } else {
+            dst[o++] = src[i];
+        }
+    }
+    dst[o] = '\0';
+}
+
 static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     Val T = make_sym(vm->sp_syms.t);
     switch (bid) {
@@ -5607,7 +6208,7 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (is_obj_kind(seq, OBJ_STR)) {
             ObjStr *s = (ObjStr *)as_obj(seq);
             size_t r = resolve_index(vm, idx, s->len, "elt string");
-            return make_str_n(vm, s->data + r, 1);
+            return s0_byte_str(vm, (unsigned char)s->data[r]);
         }
         if (idx < 0) return VAL_NIL;
         Val cur = seq;
@@ -5804,7 +6405,7 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (argc != 2) vm_errorf(vm, "string-ref expects 2 args");
         ObjStr *s = expect_str(vm, a[0], "string-ref");
         size_t idx = resolve_index(vm, expect_i64(vm, a[1], "string-ref"), s->len, "string-ref");
-        return make_str_n(vm, s->data + idx, 1);
+        return s0_byte_str(vm, (unsigned char)s->data[idx]);
     }
     case B_SUBSTRING: {
         if (argc != 3) vm_errorf(vm, "substring expects 3 args");
@@ -5817,16 +6418,23 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (en < 0) { en += n; if (en < 0) en = 0; }
         if (en > n) en = n;
         if (en <= st) return vm->empty_str;
+        /* native identity: the whole string is returned itself and a 1-byte slice is the shared byte string */
+        if (st == 0 && en == n) return a[0];
+        if (en - st == 1) return s0_byte_str(vm, (unsigned char)s->data[st]);
         return make_str_n(vm, s->data + st, (size_t)(en - st));
     }
     case B_STR_APPEND: {
         size_t tot = 0;
+        uint32_t nonempty = 0, last_ne = 0;
         for (uint32_t i = 0; i < argc; i++) {
             size_t sl = expect_str(vm, a[i], "string-append")->len;
             if (sl > SIZE_MAX - sizeof(ObjStr) - 1u - tot) vm_errorf(vm, "string-append length overflow");
             tot += sl;
+            if (sl > 0) { nonempty++; last_ne = i; }
         }
         if (tot == 0) return vm->empty_str;
+        /* native identity: a sole non-empty argument is returned itself */
+        if (nonempty == 1) return a[last_ne];
         ObjStr *out = alloc_obj(vm, OBJ_STR, sizeof(ObjStr) + tot + 1);
         out->len = tot;
         out->hash = 0;
@@ -5897,33 +6505,11 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     }
     case B_BYTES_BYTE: {
         if (argc != 1) vm_errorf(vm, "bytes-byte expects 1 arg");
-        uint64_t u;
-        if (is_fix(a[0])) {
-            u = (uint64_t)unbox_fix(a[0]);
-        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
-            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
-            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
-                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
-            u = (b->sign < 0) ? (0ULL - mag) : mag;
-        } else {
-            vm_errorf(vm, "Expected integer");
-        }
-        char buf[1] = { (char)(u & 0xFFu) };
-        return make_str_n(vm, buf, 1);
+        return s0_byte_str(vm, (unsigned)(s0_bytes_u64_arg(vm, a[0]) & 0xFFu));
     }
     case B_BYTES_U32: {
         if (argc != 1) vm_errorf(vm, "bytes-u32 expects 1 arg");
-        uint64_t u;
-        if (is_fix(a[0])) {
-            u = (uint64_t)unbox_fix(a[0]);
-        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
-            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
-            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
-                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
-            u = (b->sign < 0) ? (0ULL - mag) : mag;
-        } else {
-            vm_errorf(vm, "Expected integer");
-        }
+        uint64_t u = s0_bytes_u64_arg(vm, a[0]);
         char buf[4] = {
             (char)(u & 0xFFu), (char)((u >> 8) & 0xFFu),
             (char)((u >> 16) & 0xFFu), (char)((u >> 24) & 0xFFu)
@@ -5932,17 +6518,7 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     }
     case B_BYTES_U64: {
         if (argc != 1) vm_errorf(vm, "bytes-u64 expects 1 arg");
-        uint64_t u;
-        if (is_fix(a[0])) {
-            u = (uint64_t)unbox_fix(a[0]);
-        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
-            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
-            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
-                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
-            u = (b->sign < 0) ? (0ULL - mag) : mag;
-        } else {
-            vm_errorf(vm, "Expected integer");
-        }
+        uint64_t u = s0_bytes_u64_arg(vm, a[0]);
         char buf[8] = {
             (char)(u & 0xFFu), (char)((u >> 8) & 0xFFu),
             (char)((u >> 16) & 0xFFu), (char)((u >> 24) & 0xFFu),
@@ -5953,15 +6529,19 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     }
     case B_BYTES_CONCAT: {
         if (argc != 1) vm_errorf(vm, "bytes-concat expects 1 arg");
-        size_t tot = 0;
+        size_t tot = 0, count = 0;
         Val cur = a[0];
         while (is_pair(cur)) {
             ObjStr *it = expect_str(vm, as_pair(cur)->car, "bytes-concat");
             if (it->len > SIZE_MAX - sizeof(ObjStr) - 1u - tot) vm_errorf(vm, "bytes-concat length overflow");
             tot += it->len;
+            count++;
             cur = as_pair(cur)->cdr;
         }
         if (!is_nil(cur)) vm_errorf(vm, "bytes-concat expects proper list");
+        if (count == 0) return vm->empty_str;
+        /* native string-join returns a sole element itself (eq-identical) */
+        if (count == 1) return as_pair(a[0])->car;
         if (tot == 0) return vm->empty_str;
         ObjStr *out = alloc_obj(vm, OBJ_STR, sizeof(ObjStr) + tot + 1);
         out->len = tot;
@@ -5994,10 +6574,13 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         }
         if (!is_nil(cur)) vm_errorf(vm, "string-join expects proper list");
         if (count == 0) return vm->empty_str;
+        /* native returns a sole element itself (eq-identical) and the shared empty string for "" results */
+        if (count == 1) return as_pair(a[0])->car;
         if (sep->len > 0 && (count - 1u) > (SIZE_MAX - sizeof(ObjStr) - 1u - tot) / sep->len) {
             vm_errorf(vm, "string-join length overflow");
         }
         tot += (count - 1u) * sep->len;
+        if (tot == 0) return vm->empty_str;
         ObjStr *out = alloc_obj(vm, OBJ_STR, sizeof(ObjStr) + tot + 1);
         out->len = tot;
         out->hash = 0;
@@ -6029,12 +6612,17 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
             SymEntry *se = &vm->syms[sym_id(a[0])];
             return make_str_n(vm, se->name, se->len);
         }
-        return make_str_n(vm, "nil", 3);
+        if (is_nil(a[0])) return make_str_n(vm, "nil", 3);
+        vm_errorf(vm, "symbol-to-string expects symbol");
     case B_STR_TO_NUM: {
         if (argc != 1) vm_errorf(vm, "string-to-number expects 1 arg");
         ObjStr *s = expect_str(vm, a[0], "string-to-number");
         Val v = parse_int_str(vm, s->data, s->len, true);
-        if (v == VAL_UNDEF) vm_errorf(vm, "Invalid integer literal: %s", s->data);
+        if (v == VAL_UNDEF) {
+            char shown[1024];
+            s0_msg_bytes(shown, sizeof(shown), s->data, s->len);
+            vm_errorf(vm, "Invalid integer literal: %s", shown);
+        }
         return v;
     }
     case B_NUM_TO_STR:
@@ -6705,18 +7293,23 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_XA_JIT_SANDBOX:
         return builtin_xa_jit_sandbox(vm, a, argc);
     case B_ERROR: {
+        /* Only the first sizeof(msg) - 1 bytes reach the message, so stop building there: long or
+           repeated string arguments (e.g. (apply error <16k copies of a 32 KiB string>)) must not grow
+           an uncharged C buffer far past the sandbox mem_limit. */
+        char msg[2048];
+        const size_t cap = sizeof(msg) - 1u;
         StrBuf sb;
         sb_init(&sb);
-        for (uint32_t i = 0; i < argc; i++) {
+        for (uint32_t i = 0; i < argc && sb.len < cap; i++) {
             if (i > 0) sb_putc(&sb, ' ');
             if (is_obj_kind(a[i], OBJ_STR)) {
                 ObjStr *s = (ObjStr *)as_obj(a[i]);
-                sb_append_n(&sb, s->data, s->len);
+                size_t room = sb.len < cap ? cap - sb.len : 0u;
+                sb_append_n(&sb, s->data, s->len < room ? s->len : room);
             } else {
                 format_sexp_into(vm, a[i], &sb);
             }
         }
-        char msg[2048];
         snprintf(msg, sizeof(msg), "%s", sb.data);
         free(sb.data);
         vm_errorf(vm, "%s", msg);
@@ -6784,6 +7377,7 @@ static Val vm_run(VM *vm, size_t target_frame_top) {
             vm_cleanup_unwind(vm, vm->trap_head->cleanup_head);
             vm->compile_depth = vm->trap_head->compile_depth;
             vm->expand_depth = vm->trap_head->expand_depth;
+            vm->rec_depth = vm->trap_head->rec_depth;
             longjmp(vm->trap_head->env, jcode);
         }
         if (jcode == JMP_RETURN) {
@@ -6853,6 +7447,7 @@ start_dispatch:;
         [OP_FAST_ADD2]      = &&L_OP_FAST_ADD2,
         [OP_FAST_SUB2]      = &&L_OP_FAST_SUB2,
         [OP_FAST_AT]        = &&L_OP_FAST_AT,
+        [OP_SHIFT_BIGLIT]   = &&L_OP_SHIFT_BIGLIT,
     };
     uint32_t ins;
     #define DISPATCH() do { ins = code[pc++]; goto *dispatch_tbl[dec_op(ins)]; } while (0)
@@ -7012,14 +7607,14 @@ start_dispatch:;
             if (is_pair(datum)) {
                 Val dc = datum;
                 while (is_pair(dc)) {
-                    if (key == as_pair(dc)->car || lisp_equal(vm, key, as_pair(dc)->car)) {
+                    if (key_equal(vm, key, as_pair(dc)->car)) {
                         hit = true;
                         break;
                     }
                     dc = as_pair(dc)->cdr;
                 }
             } else {
-                hit = (key == datum || lisp_equal(vm, key, datum));
+                hit = key_equal(vm, key, datum);
             }
             vstack[sp++] = hit ? T : VAL_NIL;
             DISPATCH();
@@ -7114,7 +7709,7 @@ start_dispatch:;
             if (!vm->builtins_pristine) FAST_FALLBACK(2);
             Val b = vstack[--sp];
             Val a = vstack[sp - 1];
-            vstack[sp - 1] = (a == b || lisp_equal(vm, a, b)) ? T : VAL_NIL;
+            vstack[sp - 1] = key_equal(vm, a, b) ? T : VAL_NIL;
             DISPATCH();
         }
         CASE_OP(OP_FAST_NTH) {
@@ -7257,6 +7852,23 @@ start_dispatch:;
             vstack[sp - 1] = call_builtin(vm, B_AT, tmp, 2);
             DISPATCH();
         }
+        CASE_OP(OP_SHIFT_BIGLIT) {
+            /* Stack: x, bigint literal. Native masks a literal count to its low 6 bits (two's complement) only
+               when the call reaches the fxshl/fxshr builtin; any other callee receives the literal unchanged. */
+            Val g = vm->globals[dec_u(ins)];
+            if (is_builtin(g) && (builtin_id(g) == B_FXSHL || builtin_id(g) == B_FXSHR)) {
+                ObjBigInt *bc = (ObjBigInt *)as_obj(vstack[sp - 1]);
+                int64_t lo = (bc->nlimbs > 0) ? (int64_t)(bc->limbs[0] & 63u) : 0;
+                if (bc->sign < 0) lo = (64 - lo) & 63;
+                Val tmp[2] = { vstack[sp - 2], make_fix(lo) };
+                SYNC_ALL();
+                Val r = call_builtin(vm, (BuiltinId)builtin_id(g), tmp, 2);
+                sp--;
+                vstack[sp - 1] = r;
+                DISPATCH();
+            }
+            FAST_FALLBACK(2);
+        }
         #undef FAST_FALLBACK
 
         CASE_OP(OP_CALL)
@@ -7274,16 +7886,29 @@ start_dispatch:;
             while (is_builtin(fn)) {
                 BuiltinId bid = (BuiltinId)builtin_id(fn);
                 if (bid == B_FUNCALL) {
-                    if (argc < 1) { SYNC_ALL(); vm_errorf(vm, "funcall requires at least 1 argument"); }
-                    fn = args[0];
-                    memmove(vstack + fn_pos, args, argc * sizeof(Val));
-                    argc--;
+                    /* Collapse a run of funcall heads into one shift, so a data-built chain of N funcalls
+                       costs O(N) instead of O(N^2) memmoves; each unwrap is one sandbox fuel unit. */
+                    uint32_t k = 0;
+                    do {
+                        if (argc - k < 1u) { SYNC_ALL(); vm_errorf(vm, "funcall requires at least 1 argument"); }
+                        if (vm->has_fuel) {
+                            if (vm->fuel_left == 0) { SYNC_ALL(); vm_errorf(vm, "Sandbox fuel limit exceeded"); }
+                            vm->fuel_left--;
+                        }
+                        fn = args[k++];
+                    } while (is_builtin(fn) && builtin_id(fn) == B_FUNCALL);
+                    memmove(vstack + fn_pos, args + k - 1u, (argc - k + 1u) * sizeof(Val));
+                    argc -= k;
                     sp = fn_pos + 1 + argc;
                     args = vstack + fn_pos + 1;
                     continue;
                 }
                 if (bid == B_APPLY) {
                     if (argc < 2) { SYNC_ALL(); vm_errorf(vm, "apply requires at least 2 arguments"); }
+                    if (vm->has_fuel) {
+                        if (vm->fuel_left == 0) { SYNC_ALL(); vm_errorf(vm, "Sandbox fuel limit exceeded"); }
+                        vm->fuel_left--;
+                    }
                     Val nfn = args[0];
                     Val tail = args[argc - 1];
                     size_t tlen = 0;
@@ -7382,7 +8007,7 @@ start_dispatch:;
                     break;
                 case B_EQUAL:
                     if (argc != 2) { SYNC_ALL(); vm_errorf(vm, "equal expects 2 args"); }
-                    res = (args[0] == args[1] || lisp_equal(vm, args[0], args[1])) ? T : VAL_NIL;
+                    res = key_equal(vm, args[0], args[1]) ? T : VAL_NIL;
                     break;
                 case B_MAP_GET:
                     if (argc == 2 && is_obj_kind(args[0], OBJ_MAP)) {
@@ -7659,13 +8284,60 @@ start_dispatch:;
     #undef LOAD_ALL
 }
 
+/* Calls a Lisp function from C. funcall/apply wrappers are unwrapped in a loop (a C call per wrapper
+   let data-built chains such as (apply funcall (list funcall funcall ... f)) exhaust the C stack), and
+   other builtins run under the S0_MAX_C_DEPTH nesting cap, which also bounds builtin-only recursion
+   such as pfold -> apply -> pfold that never enters vm_run. */
 static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
-    if (is_builtin(fn)) {
+    size_t rsave = vm->root_top;
+    size_t fn_root = SIZE_MAX;
+    while (is_builtin(fn)) {
         BuiltinId bid = (BuiltinId)builtin_id(fn);
-        if (bid != B_FUNCALL && bid != B_APPLY) {
-            return call_builtin(vm, bid, args, argc);
+        if (bid == B_FUNCALL) {
+            if (argc < 1) vm_errorf(vm, "funcall requires at least 1 argument");
+            s0_walk_tick(vm);
+            fn = args[0];
+            args++;
+            argc--;
+            continue;
         }
-        return call_builtin(vm, bid, args, argc);
+        if (bid == B_APPLY) {
+            if (argc < 2) vm_errorf(vm, "apply requires at least 2 arguments");
+            s0_walk_tick(vm);
+            Val nfn = args[0];
+            Val tail = args[argc - 1];
+            size_t tlen = 0;
+            Val cur = tail;
+            while (is_pair(cur)) { tlen++; cur = as_pair(cur)->cdr; }
+            if (!is_nil(cur)) vm_errorf(vm, "apply last arg must be proper list");
+            if (tlen > UINT32_MAX - (argc - 2u)) vm_errorf(vm, "apply argument list too long");
+            size_t total = (size_t)(argc - 2u) + tlen;
+            /* GC-managed ObjVec (rooted below) so a longjmp never leaks C heap memory */
+            Val argvec = make_vec_raw(vm, total);
+            ObjVec *ov = (ObjVec *)as_obj(argvec);
+            for (uint32_t i = 0; i < argc - 2u; i++) ov->elems[i] = args[i + 1];
+            cur = tail;
+            for (size_t i = 0; i < tlen; i++, cur = as_pair(cur)->cdr) ov->elems[argc - 2u + i] = as_pair(cur)->car;
+            /* args may point into vm->roots: it is fully consumed before root_push can move that array */
+            if (fn_root == SIZE_MAX) {
+                fn_root = vm->root_top;
+                root_push(vm, nfn);
+                root_push(vm, argvec);
+            } else {
+                vm->roots[fn_root] = nfn;
+                vm->roots[fn_root + 1u] = argvec;
+            }
+            fn = nfn;
+            args = total ? ov->elems : NULL;
+            argc = (uint32_t)total;
+            continue;
+        }
+        if (vm->c_depth >= S0_MAX_C_DEPTH) vm_errorf(vm, "Call nesting depth limit exceeded");
+        vm->c_depth++;
+        Val res = call_builtin(vm, bid, args, argc);
+        vm->c_depth--;
+        vm->root_top = rsave;
+        return res;
     }
     if (!is_obj_kind(fn, OBJ_CLO)) {
         Val fs = format_sexp_val(vm, fn);
@@ -7686,6 +8358,8 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
     size_t fn_slot = vm->sp;
     vm->vstack[vm->sp++] = fn;
     for (uint32_t i = 0; i < argc; i++) vm->vstack[vm->sp++] = args[i];
+    /* fn and its arguments now live on the (rooted) value stack */
+    vm->root_top = rsave;
     size_t target = vm->frame_top + 1;
     Frame *nf = &vm->frames[vm->frame_top++];
     nf->clo = clo;
@@ -7706,7 +8380,7 @@ static Val vm_eval_top(VM *vm, Val form) {
     }
     size_t rsave = vm->root_top;
     root_push(vm, form);
-    Proto *pr = new_proto(vm, "<top>", 0);
+    Proto *pr = new_proto(vm, "<top>", 5u, 0);
     Compiler c;
     comp_init(&c, vm, NULL, pr);
     compile_expr(&c, form, true);
@@ -8231,6 +8905,11 @@ static Val s0_apply_macro(VM *vm, MacroEntry *m, Val args, Val mid) {
 
     Val res = unwrap_mv(vm_call(vm, clo, vm->roots + arg_base, arity));
     vm->root_top = rsave;
+    /* An expansion is code: a shared (DAG) result would blow up every later walker exponentially.
+       Native expands macros in a 64 MiB sandbox, which rejects such results the same way. */
+    if ((is_pair(res) || is_obj_kind(res, OBJ_VEC)) && !s0_tree_within(res, S0_MAX_CODE_NODES)) {
+        vm_errorf(vm, "Macro expansion error: Sandbox memory limit exceeded");
+    }
     return res;
 }
 
@@ -8862,7 +9541,7 @@ static Val s0_register_defmacro(VM *vm, Val form) {
 
     Val body_list = alloc_pair(vm, body1, VAL_NIL);
     root_push(vm, body_list);
-    Proto *sub = compile_top_fn_proto(vm, vm->syms[m_sym].name, params, arity, body_list);
+    Proto *sub = compile_top_fn_proto(vm, vm->syms[m_sym].name, vm->syms[m_sym].len, params, arity, body_list);
     ObjClo *clo = alloc_obj(vm, OBJ_CLO, sizeof(ObjClo));
     clo->proto = sub;
     clo->nupvals = 0;
@@ -9400,6 +10079,31 @@ cleanup:
  * 16. Built-in Self-Test Suite (--self-test)
  * ========================================================================= */
 
+/* Self-test helper: a lambda (or def) with 65536 parameters must fail to compile with "Too many
+   parameters" instead of wrapping the 16-bit arity to 0. */
+static bool s0_selftest_wide_params_rejected(bool as_def) {
+    const int np = 65536;
+    size_t cap = (size_t)np * 8u + 128u;
+    char *src = xmalloc(cap);
+    size_t o = (size_t)snprintf(src, cap, as_def ? "(def wide-f (" : "((lambda (");
+    for (int i = 0; i < np; i++) o += (size_t)snprintf(src + o, cap - o, "p%d ", i);
+    snprintf(src + o, cap - o, as_def ? ") 42)" : ") 42))");
+    VM avm;
+    vm_init(&avm, false);
+    TrapFrame atf;
+    volatile bool ran = false;
+    vm_trap_push(&avm, &atf);
+    if (setjmp(atf.env) == 0) {
+        vm_run_source(&avm, src, strlen(src), NULL);
+        ran = true;
+    }
+    vm_trap_pop(&avm, &atf);
+    bool ok = !ran && strstr(avm.err_msg, "Too many parameters") != NULL;
+    vm_destroy(&avm);
+    free(src);
+    return ok;
+}
+
 static int run_self_test(bool gc_stress) {
     static const char *test_prog =
         "(def assert-eq (label got exp)\n"
@@ -9761,7 +10465,29 @@ static int run_self_test(bool gc_stress) {
         "((lambda ((x i64 (> x 0) extra)) x) 1)",
         "((lambda ((x i64)) x) 1)",
         "((lambda (x) -> i64 x) 1)",
-        "((lambda ((x i64)) -> i64 x) 1)"
+        "((lambda ((x i64)) -> i64 x) 1)",
+        /* bc965f5 audit: improper and/or/if/case are clean compile errors (no as_pair type confusion) */
+        "(and . 1)",
+        "(or . 1)",
+        "(and . \"hello\")",
+        "(and 1 . 2)",
+        "(if nil 1 . 2)",
+        "(if nil 1 2 3 4)",
+        "(case 1 (else 2) . 3)",
+        "(case 1 (else 2) 999)",
+        "(catch-return (return-val . 42))",
+        /* a bare '.' before a prefixed '.' still marks a dotted pair, which a vector rejects */
+        "'#(a . '.)",
+        /* review round: clauses after the default arm are still compiled (native compile errors) */
+        "(case 1 (else 2) (1 (if)))",
+        "(case 1 (1 'a) (2 'b) (else 'c) (3 (if)))",
+        "(case 'x (else 2) (y (return-val 1 2)))",
+        /* a deferred bad/duplicate let binder no longer hides later shape, tail or body errors */
+        "(if nil (let ((x 1) (x 2) . 999) 1) 42)",
+        "(if nil (let ((x 1) (x 2)) (and . 1)) 42)",
+        "(if nil (let ((1 2) (y . 3)) 1) 42)",
+        /* a macro returning shared (DAG) code is rejected instead of walked exponentially */
+        "(def mk (n d) (if (<= n 0) d (mk (- n 1) (cons d d)))) (defmacro mkdag () (list 'quasiquote (mk 30 1))) (mkdag)"
     };
     for (size_t bi = 0; bi < sizeof(bad_macros) / sizeof(bad_macros[0]); bi++) {
         VM bvm;
@@ -9881,6 +10607,224 @@ static int run_self_test(bool gc_stress) {
         }
         if (!ok4) {
             fprintf(stderr, "[stage0_vm --self-test] depth/reader/literal/fx block FAILED\n");
+            ok3 = false;
+        }
+    }
+
+    /* bc965f5 audit regressions: Neon S0-1..S0-13 and Opus F1 (sizes shrink under --gc-stress, where every
+       safepoint collects; the deep cases still exceed what the old C recursion survived) */
+    {
+        const int chain_n = gc_stress ? 3000 : 200000;
+        const int veclit_pow = gc_stress ? 12 : 18;
+        const int nest_n = gc_stress ? 600 : 20000;
+        static const char prog5_fmt[] =
+            "(def eq-ok (label got exp)\n"
+            "  (if (equal got exp) t (error \"FAIL5:\" label \"got=\" (format-sexp got) \"exp=\" (format-sexp exp))))\n"
+            ";; S0-1/S0-10: improper special forms are compile errors (sandbox reports them as #(err ...))\n"
+            "(def sbe (prog) (xa-jit-sandbox (list (list 'def 'f '() prog)) \"f\" '() \"none\" 65536 1000))\n"
+            "(eq-ok \"and-dot\" (sbe '(and . 1)) #(err \"Malformed and: improper argument list\"))\n"
+            "(eq-ok \"or-dot\" (sbe '(or . 1)) #(err \"Malformed or: improper argument list\"))\n"
+            "(eq-ok \"and-str\" (sbe '(and . \"hello\")) #(err \"Malformed and: improper argument list\"))\n"
+            "(eq-ok \"or-tail\" (sbe '(or nil . 2)) #(err \"Malformed or: improper argument list\"))\n"
+            "(eq-ok \"if-dot\" (sbe '(if nil 1 . 2)) #(err \"Malformed if: improper argument list\"))\n"
+            "(eq-ok \"if-arity\" (sbe '(if nil 1 2 3 4)) #(err \"Malformed if\"))\n"
+            "(eq-ok \"ret-dot\" (sbe '(catch-return (return-val . 42))) #(err \"Malformed return-val: improper argument list\"))\n"
+            "(eq-ok \"ret-arity\" (sbe '(catch-return (return-val 1 2))) #(err \"return-val expects at most 1 arg\"))\n"
+            "(eq-ok \"case-dot\" (sbe '(case 1 (else 2) . 3)) #(err \"Malformed case: improper argument list\"))\n"
+            "(eq-ok \"case-post-else\" (sbe '(case 1 (else 2) 999)) #(err \"Malformed case clauses\"))\n"
+            "(eq-ok \"case-dup-else\" (sbe '(case 1 (else 2) (t 3))) #(err \"Duplicate else clause in case\"))\n"
+            "(eq-ok \"case-after-else\" (list (case 1 (else 2) (1 3)) (catch-return (return-val)) (and 1 2) (or nil 3)) '(2 nil 2 3))\n"
+            ";; S0-7: a malformed later let binding raises before any RHS runs\n"
+            "(eq-ok \"let-dup-first\" (xa-try (lambda () (catch-return (let ((x (return-val 99)) (x 2)) x)))) #(err \"Duplicate binding x in let\"))\n"
+            "(eq-ok \"let-bad-first\" (xa-try (lambda () (catch-return (let ((x (return-val 88)) (123 2)) x)))) #(err \"Invalid let binding\"))\n"
+            "(eq-ok \"par-let-dup\" (xa-try (lambda () (catch-return (par-let ((x (return-val 77)) (x 2)) x)))) #(err \"Duplicate binding x in par-let\"))\n"
+            "(eq-ok \"let-ok\" (let ((x 1) (y 2)) (+ x y)) 3)\n"
+            ";; S0-6/S0-11: dotted pairs follow the native reader exactly\n"
+            "(eq-ok \"dot-quoted\" (list '(a . '.) '(a . ,.) '(a . .) '(a '. b) (equal '(a . '.) '(a quote |.|)))\n"
+            "       (list (list 'a 'quote '|.|) (list 'a 'unquote '|.|) (cons 'a '|.|) (list 'a (list 'quote '|.|) 'b) t))\n"
+            "(eq-ok \"dot-malformed\" (list '(. a) '(a .) '(a . b c) '(a . b . c) '#(a . b c) '(.))\n"
+            "       (list (list '|.| 'a) (list 'a '|.|) (list 'a '|.| 'b 'c) (cons 'a (cons '|.| (cons 'b 'c))) (vec 'a '|.| 'b 'c) (list '|.|)))\n"
+            ";; S0-12: symbol-to-string rejects non-symbols (nil stays \"nil\")\n"
+            "(eq-ok \"sym2str\" (list (symbol-to-string nil) (symbol-to-string 'ab) (xa-try (lambda () (symbol-to-string 123))) (at (xa-try (lambda () (symbol-to-string \"s\"))) 0))\n"
+            "       (list \"nil\" \"ab\" #(err \"symbol-to-string expects symbol\") 'err))\n"
+            ";; S0-13: native IEEE NaN semantics: a NaN never equals anything, not even itself (maps keep NaN keys apart)\n"
+            "(eq-ok \"nan-ieee\" (let* ((n (f64 \"nan\")) (m (put (map) n 1)))\n"
+            "         (list (equal n n) (eq n n) (get m n) (has m n) (len (put m n 2)) (len (del m n)) (len (map-keys (put m n 2)))\n"
+            "               (equal (list n) (list n)) (equal m m) (equal (vec n) (vec n)) (get (put (map) (list n) 5) (list n))\n"
+            "               (equal (list 1.5) (list 1.5)) (equal (vec -0.0) (vec 0.0)) (get (put (map) 1.5 'x) 1.5)))\n"
+            "       '(nil t nil nil 2 1 2 nil nil nil nil t t x))\n"
+            ";; F1: bytes-* raise on BigInts outside [0, 2^64) (fixnums wrap); bytes-byte / sole-element joins share like native\n"
+            "(def s5-try (f) (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (list 'ok (len (at r 1)) (char-code-at (at r 1) 0)) (list 'err (at r 1)))))\n"
+            "(eq-ok \"f1-range\" (list (s5-try (lambda () (bytes-byte 18446744073709551681))) (s5-try (lambda () (bytes-u64 -9223372036854775808)))\n"
+            "                        (s5-try (lambda () (bytes-u32 -1152921504606846977))) (s5-try (lambda () (bytes-u64 18446744073709551615)))\n"
+            "                        (s5-try (lambda () (bytes-byte -1))) (s5-try (lambda () (bytes-u32 1152921504606846976))) (s5-try (lambda () (bytes-byte \"a\"))))\n"
+            "       '((err \"Index out of bounds\") (err \"Index out of bounds\") (err \"Index out of bounds\") (ok 8 255) (ok 1 255) (ok 4 0) (err \"Expected integer\")))\n"
+            "(eq-ok \"f1-ident\" (let ((x (cat \"ab\" \"cd\"))) (list (eq (bytes-byte 65) (bytes-byte 65)) (eq (bytes-byte 321) (bytes-byte 65))\n"
+            "         (eq x (bytes-concat (list x))) (eq x (string-join (list x) \"-\")) (eq (bytes-concat (list x \"\")) x) (string-join (list \"a\" \"b\") \"\")))\n"
+            "       '(t t t t nil \"ab\"))\n"
+            ";; S0-4: deep funcall/apply chains, builtin-only recursion, vec literals and nested map keys/values\n"
+            "(eq-ok \"funcall-chain\" (xa-jit-sandbox '((def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons funcall acc))))\n"
+            "                                          (def f (k) (pfold (lambda (x) (mk k (list + 1 2))) apply funcall '(1))))\n"
+            "                                        \"f\" '(%d) \"none\" 67108864 100000000) #(ok 3))\n"
+            "(eq-ok \"funcall-chain-host\" (apply funcall (list funcall funcall + 1 2)) 3)\n"
+            "(eq-ok \"builtin-recursion\" (xa-jit-sandbox '((def g (x) (list g apply pfold '(1))) (def f () (pfold g apply pfold '(1))))\n"
+            "                                            \"f\" '() \"none\" 67108864 1000000) #(err \"Call nesting depth limit exceeded\"))\n"
+            "(def dbl (n l) (if (= n 0) l (dbl (- n 1) (append l l))))\n"
+            "(eq-ok \"veclit-long\" (let ((r (xa-jit-sandbox (list (list 'def 'f '() (list '__xa_vec_lit (dbl %d '(1))))) \"f\" '() \"none\" 67108864 1000)))\n"
+            "                       (list (at r 0) (len (at (at r 1) 0)))) (list 'ok %d))\n"
+            "(eq-ok \"veclit-nested\" `(__xa_vec_lit 1 (2 (__xa_vec_lit 3))) #(1 (2 #(3))))\n"
+            "(def nest-key (n m) (if (<= n 0) m (nest-key (- n 1) (map-put (make-map) m 1))))\n"
+            "(def nest-val (n m) (if (<= n 0) m (nest-val (- n 1) (map-put (make-map) 0 m))))\n"
+            "(def nest2 (n a b) (if (<= n 0) (map-put (map-put (make-map) a 1) b 2)\n"
+            "  (nest2 (- n 1) (map-put (map-put (make-map) a 1) b 2) (map-put (map-put (make-map) b 1) a 2))))\n"
+            "(eq-ok \"equal-map-keys-deep\" (xa-try (lambda () (equal (nest-key %d (make-map)) (nest-key %d (make-map))))) #(err \"Maximum recursion depth exceeded\"))\n"
+            "(eq-ok \"equal-map-keys-ok\" (equal (nest-key 100 (make-map)) (nest-key 100 (make-map))) t)\n"
+            "(eq-ok \"hash-map-vals-deep\" (len (map-put (make-map) (nest-val %d (make-map)) 1)) 1)\n"
+            "(eq-ok \"hash-map-vals-eq\" (get (put (map) (nest-val 50 (map)) 'hit) (nest-val 50 (map))) 'hit)\n"
+            "(eq-ok \"map-keys-deep\" (xa-try (lambda () (map-keys (nest2 %d 0 1)))) #(err \"Maximum recursion depth exceeded\"))\n"
+            "(eq-ok \"map-keys-ok\" (len (map-keys (nest2 3 0 1))) 2)\n"
+            "(eq-ok \"after-depth-errors\" (equal (list (map-put (make-map) 'a 1)) (list (map-put (make-map) 'a 1))) t)\n"
+            ";; S0-5: sandbox results keep sharing (no exponential clone); formatting a DAG is charged to mem_limit\n"
+            "(def dag-prog () '((def dag (n x) (if (<= n 0) x (dag (- n 1) (cons x x))))))\n"
+            "(eq-ok \"dag-result-shared\" (let ((r (xa-jit-sandbox (append (dag-prog) '((def f () (dag 26 1)))) \"f\" '() \"none\" 4096 100)))\n"
+            "                             (list (at r 0) (eq (car (at r 1)) (cdr (at r 1))))) '(ok t))\n"
+            "(eq-ok \"dag-format-charged\" (xa-jit-sandbox (append (dag-prog) '((def f () (format-sexp (dag 26 1))))) \"f\" '() \"none\" 4096 100)\n"
+            "       #(err \"Sandbox memory limit exceeded\"))\n"
+            "(eq-ok \"dag-error-charged\" (xa-jit-sandbox (append (dag-prog) '((def f () (error (dag 26 1))))) \"f\" '() \"none\" 4096 100)\n"
+            "       #(err \"Sandbox memory limit exceeded\"))\n"
+            "(eq-ok \"format-ok\" (xa-jit-sandbox '((def f () (format-sexp (list 1 \"a\" 'b)))) \"f\" '() \"none\" 65536 100) #(ok \"(1 \\\"a\\\" b)\"))\n"
+            "(eq-ok \"dag-arg-shared\" (xa-jit-sandbox '((def f (p) (eq (car p) (cdr p)))) \"f\" (list (let ((x (list 1 2))) (cons x x))) \"none\" 65536 100) #(ok t))\n"
+            ";; equal / hash / map-keys walks of a shared (DAG) value inside the sandbox consume fuel per node\n"
+            "(def sb-walk (body) (at (xa-jit-sandbox (append (dag-prog) (list (list 'def 'f '() body))) \"f\" '() \"none\" 67108864 100000) 1))\n"
+            "(eq-ok \"dag-walks-fuel\" (list (sb-walk '(equal (dag 60 1) (dag 60 1))) (sb-walk '(map-put (make-map) (dag 60 1) 1))\n"
+            "                               (sb-walk '(map-keys (put (put (map) (dag 60 1) 1) (dag 60 2) 2))) (sb-walk '(member (dag 60 1) (list (dag 60 1)))))\n"
+            "       '(\"Sandbox fuel limit exceeded\" \"Sandbox fuel limit exceeded\" \"Sandbox fuel limit exceeded\" \"Sandbox fuel limit exceeded\"))\n"
+            "(eq-ok \"walks-small-ok\" (xa-jit-sandbox '((def f () (list (equal (list 1 (vec 2 \"x\")) (list 1 (vec 2 \"x\"))) (get (put (map) (list 1 2) 'v) (list 1 2)))))\n"
+            "                                         \"f\" '() \"none\" 67108864 1000) #(ok (t v)))\n"
+            ";; map-keys ordering of two same-prefix DAG keys (built by the host) is fuel-charged, not just hashing\n"
+            "(def hdag (n x) (if (<= n 0) x (hdag (- n 1) (cons x x))))\n"
+            "(eq-ok \"keycmp-fuel\" (xa-jit-sandbox '((def f (m) (len (map-keys m)))) \"f\" (list (put (put (map) (cons (hdag 14 1) 1) 'a) (cons (hdag 14 1) 2) 'b))\n"
+            "                                      \"none\" 67108864 100) #(err \"Sandbox fuel limit exceeded\"))\n"
+            ";; the NaN scan of an identical operand uses its visited set past 64 nodes (DAGs stay linear) and charges fuel\n"
+            "(eq-ok \"nan-scan-large\" (let* ((b (dbl 8 '(1))) (bn (append b (list (f64 \"nan\")))) (d (hdag 40 1)) (dn (hdag 40 (f64 \"nan\"))))\n"
+            "                          (list (equal b b) (equal bn bn) (equal d d) (equal dn dn) (equal (vec b) (vec b)) (equal (vec dn) (vec dn))))\n"
+            "       '(t nil t nil t nil))\n"
+            "(eq-ok \"nan-scan-fuel\" (xa-jit-sandbox '((def dbl (n l) (if (<= n 0) l (dbl (- n 1) (append l l))))\n"
+            "                                         (def loop (n x) (if (<= n 0) 'done (progn (equal x x) (loop (- n 1) x))))\n"
+            "                                         (def f () (loop 40 (dbl 12 '(1)))))\n"
+            "                                       \"f\" '() \"none\" 67108864 1000) #(err \"Sandbox fuel limit exceeded\"))\n"
+            ";; funcall / apply unwraps cost fuel (vm_run and vm_call), so data-built chains cannot spin for free\n"
+            "(def chain-prog () '((def dbl (n l) (if (<= n 0) l (dbl (- n 1) (append l l))))))\n"
+            "(eq-ok \"funcall-chain-fuel\" (list (at (xa-jit-sandbox (append (chain-prog) '((def f () (apply funcall (append (dbl 12 (list funcall)) (list + 1 2))))))\n"
+            "                                                    \"f\" '() \"none\" 67108864 100) 1)\n"
+            "                                 (at (xa-jit-sandbox (append (chain-prog) '((def f () (pfold (lambda (x) (append (dbl 12 (list funcall)) (list + 1 2))) apply funcall '(1)))))\n"
+            "                                                    \"f\" '() \"none\" 67108864 100) 1))\n"
+            "       '(\"Sandbox fuel limit exceeded\" \"Sandbox fuel limit exceeded\"))\n"
+            ";; shared (DAG) sandbox code is bounded as a tree before any compile-time walker sees it\n"
+            "(eq-ok \"forms-dag-capped\" (at (xa-jit-sandbox (list (list 'def 'f '() (list 'list (hdag 30 1)))) \"f\" '() \"none\" 4096 100) 1)\n"
+            "       \"Sandbox memory limit exceeded\")\n"
+            ";; error stops building its message at the 2047 bytes it keeps (later arguments are not even formatted)\n"
+            "(def err-prog () (append (chain-prog) (dag-prog) '((def dblstr (n s) (if (<= n 0) s (dblstr (- n 1) (cat s s)))))))\n"
+            "(eq-ok \"error-capped\" (let ((r1 (xa-jit-sandbox (append (err-prog) '((def f () (apply error (dbl 9 (list (dblstr 12 \"a\")))))))\n"
+            "                                          \"f\" '() \"none\" 1048576 100))\n"
+            "                              (r2 (xa-jit-sandbox (append (err-prog) '((def f () (error (dblstr 11 \"a\") (dag 26 1)))))\n"
+            "                                          \"f\" '() \"none\" 1048576 100)))\n"
+            "                          (list (at r1 0) (len (at r1 1)) (at r2 0) (len (at r2 1)))) '(err 2047 err 2047))\n"
+            ";; clauses after the default arm are compiled (dead) but never match\n"
+            "(eq-ok \"case-dead-clauses\" (list (case 3 (1 'a) (2 'b) (else 'c) (3 'd)) (case 'y (x 'a) (else 'd) (y 'e))\n"
+            "                                 (let ((r (case 2 (1 'a) (2 'b) (3 'c) (else 'd) (4 'e)))) (list r r))) '(c d (b b)))\n"
+            ";; native string identity: shared 1-byte strings, sole non-empty string-append argument, whole substring\n"
+            "(eq-ok \"byte-str-ident\" (let ((s (cat \"A\" \"B\"))) (list (eq (bytes-byte 65) (string-ref \"ABC\" 0)) (eq (bytes-byte 65) (elt \"ABC\" 0))\n"
+            "                          (eq (bytes-byte 65) (substring \"ABC\" 0 1)) (eq (string-append s) s) (eq (string-append \"\" s \"\") s)\n"
+            "                          (eq (substring s 0 2) s) (substring s 0 1) (string-append \"x\" s)))\n"
+            "       '(t t t t t t \"A\" \"xAB\"))\n"
+            ";; S0-8: a bigint-literal shift count is masked only while fxshl/fxshr is still the builtin\n"
+            "(def s5-shl (x) (fxshl x 18446744073709551617))\n"
+            "(def s5-shl-nt (x) (+ 0 (fxshl x 18446744073709551617)))\n"
+            "(def s5-shr (x) (fxshr x 18446744073709551617))\n"
+            "(def s5-neg (x) (list (fxshl x -18446744073709551615) (fxshr (* x 1024) -18446744073709551615)))\n"
+            "(eq-ok \"shift-lit-builtin\" (list (s5-shl 1) (s5-shl-nt 1) (s5-shr 1024) (s5-neg 1)) '(2 2 512 (2 512)))\n"
+            "(def fxshl (a b) b)\n"
+            "(eq-ok \"shift-lit-redef\" (list (s5-shl 1) (s5-shl-nt 1) (s5-shr 1024)) '(18446744073709551617 18446744073709551617 512))\n"
+            ";; compiled after a builtin was redefined (builtins no longer pristine): fxshr still masks its literal\n"
+            "(def s5-shr2 (x) (list (fxshr x 18446744073709551617) (fxshr x -18446744073709551615)))\n"
+            "(eq-ok \"shift-lit-unpristine\" (s5-shr2 1024) '(512 512))\n"
+            "'ok5\n";
+        char prog5[sizeof(prog5_fmt) + 128];
+        snprintf(prog5, sizeof(prog5), prog5_fmt, chain_n, veclit_pow, 1 << veclit_pow, nest_n, nest_n, nest_n, nest_n);
+        VM vm5;
+        vm_init(&vm5, gc_stress);
+        Val r5 = vm_run_source(&vm5, prog5, strlen(prog5), NULL);
+        volatile bool ok5 = is_sym(r5) && strcmp(vm5.syms[sym_id(r5)].name, "ok5") == 0;
+        vm_destroy(&vm5);
+
+        /* S0-9: symbols / strings with embedded NUL bytes (explicit source length) */
+        {
+            static const char nul_src[] =
+                "(def |if\0x| (x) (+ x 1)) (def |a\0b| (x) x) (def |a\0c| (x) x)\n"
+                "(equal (list (->> 5 |if\0x|) (equal (format-sexp |a\0b|) (format-sexp |a\0c|)) (len (format-sexp |a\0b|))\n"
+                "             (at (xa-try (lambda () (string-to-number \"1\0002\"))) 1))\n"
+                "       (list 6 nil 15 \"Invalid integer literal: 1\\\\02\"))\n";
+            VM nvm;
+            vm_init(&nvm, gc_stress);
+            Val nr = vm_run_source(&nvm, nul_src, sizeof(nul_src) - 1u, NULL);
+            if (!(is_sym(nr) && sym_id(nr) == nvm.sp_syms.t)) {
+                fprintf(stderr, "[stage0_vm --self-test] S0-9 NUL symbol block FAILED\n");
+                ok5 = false;
+            }
+            vm_destroy(&nvm);
+        }
+        /* S0-2: upvalue descriptors keep indices >= 65536 (no uint16_t wrap to 0) */
+        {
+            VM uvm;
+            vm_init(&uvm, false);
+            Proto *upr = new_proto(&uvm, "uv", 2u, 0);
+            uint32_t u0 = proto_add_upval(&uvm, upr, 0, 0u);
+            uint32_t u1 = proto_add_upval(&uvm, upr, 0, 65536u);
+            uint32_t u2 = proto_add_upval(&uvm, upr, 0, 65536u);
+            if (u0 == u1 || u1 != u2 || upr->upvals[u1].index != 65536u || upr->nupvals != 2u) {
+                fprintf(stderr, "[stage0_vm --self-test] S0-2 upvalue index block FAILED\n");
+                ok5 = false;
+            }
+            vm_destroy(&uvm);
+        }
+        /* S0-2 through comp_resolve_upval: a parent already holding 65536 upvalues captures one more enclosing
+           local, so the child's descriptor must keep enclosing upvalue index 65536 */
+        {
+            VM uvm;
+            vm_init(&uvm, false);
+            Proto *gp = new_proto(&uvm, "g", 1u, 0);
+            Proto *pp = new_proto(&uvm, "p", 1u, 0);
+            Proto *cp = new_proto(&uvm, "c", 1u, 0);
+            pp->upval_cap = 65537u;
+            pp->upvals = xrealloc(pp->upvals, pp->upval_cap * sizeof(UpvalDesc));
+            for (uint32_t i = 0; i < 65536u; i++) pp->upvals[i] = (UpvalDesc){ 0, i };
+            pp->nupvals = 65536u;
+            Compiler gcomp, pcomp, ccomp;
+            comp_init(&gcomp, &uvm, NULL, gp);
+            comp_init(&pcomp, &uvm, &gcomp, pp);
+            comp_init(&ccomp, &uvm, &pcomp, cp);
+            uint32_t tsym = intern_sym(&uvm, "s0-uv-target");
+            comp_push_local(&gcomp, tsym, 0);
+            int ui = comp_resolve_upval(&ccomp, tsym);
+            bool uok = ui == 0 && cp->nupvals == 1u && cp->upvals[0].is_local == 0 && cp->upvals[0].index == 65536u &&
+                       pp->nupvals == 65537u && pp->upvals[65536].is_local == 1 && pp->upvals[65536].index == 0u;
+            comp_free(&ccomp);
+            comp_free(&pcomp);
+            comp_free(&gcomp);
+            if (!uok) {
+                fprintf(stderr, "[stage0_vm --self-test] S0-2 comp_resolve_upval block FAILED\n");
+                ok5 = false;
+            }
+            vm_destroy(&uvm);
+        }
+        /* S0-3: 65536 parameters are a clean compile error (no uint16_t arity wrap to 0) */
+        if (!s0_selftest_wide_params_rejected(false) || !s0_selftest_wide_params_rejected(true)) {
+            fprintf(stderr, "[stage0_vm --self-test] S0-3 arity block FAILED\n");
+            ok5 = false;
+        }
+        if (!ok5) {
+            fprintf(stderr, "[stage0_vm --self-test] bc965f5 audit regression block FAILED\n");
             ok3 = false;
         }
     }

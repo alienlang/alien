@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 829 fns, 0 structs | 58 effectful]
+// [Alien pure view (js) | 827 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -311,7 +311,19 @@ function xalAllSymbolsP(xs) {
 
 /** Checks the 5-element syntactic shape of law/bidi-law/verify-theorem forms before purity checking. */
 function xalLawFormValidP(f) {
-  return ((xalProperListLen(f) === 5n) ? (symbolp(head(tail(f))) ? ((!(head(tail(f)) === null)) ? ((!(al_eq(head(tail(f)), true))) ? xalAllSymbolsP(nth(2n, f)) : null) : null) : null) : null);
+  return (
+    (xalProperListLen(f) === 5n)
+      ? (
+        symbolp(head(tail(f)))
+          ? (
+            (!(head(tail(f)) === null))
+              ? ((!(al_eq(head(tail(f)), true))) ? xalAllSymbolsP(nth(2n, f)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Builds a uniform error result for syntactically invalid law or verify-theorem declarations. */
@@ -350,7 +362,10 @@ function xalRegularFileP(path) {
 /** @param {string} path @caps !fs-ro @returns {boolean} */
 function xalExecutableP(path) {
   const st = sysStat(path);
-  return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
+  return (
+    al_bool((!(st === null))) &&
+    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+  );
 }
 
 /** Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string. */
@@ -401,80 +416,22 @@ function xalCountLines(s) {
   }
 }
 
-/** Verifies byte-for-byte equality of a needle against a haystack starting at a given offset. */
-/** @param {string} hay @param {bigint} pos @param {string} needle @param {bigint} j @param {bigint} nlen @returns {boolean} */
-function xalMatchAtLoop(hay, pos, needle, j, nlen) {
-  if ((j >= nlen)) {
-    return true;
-  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
-    return xalMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
-  } else {
-    return null;
-  }
-}
-
-/** Scans haystack positions up to maxpos looking for a literal substring match. */
-/** @param {string} hay @param {bigint} pos @param {bigint} maxpos @param {string} needle @param {bigint} nlen @param {bigint} b0 @returns {boolean} */
-function xalStrContainsLoop(hay, pos, maxpos, needle, nlen, b0) {
-  if ((pos > maxpos)) {
-    return null;
-  } else {
-    const hit = bytesFindByte(hay, pos, b0);
-    if (((hit < 0n) || (hit > maxpos))) {
-      return null;
-    } else if (al_truthy(xalMatchAtLoop(hay, hit, needle, 1n, nlen))) {
-      return true;
-    } else {
-      return xalStrContainsLoop(hay, al_wrap((hit + 1n)), maxpos, needle, nlen, b0);
-    }
-  }
-}
-
-/** Reports whether a string contains a literal substring without regex overhead. */
+/** Reports whether a string contains a literal byte substring. */
 /** @param {string} hay @param {string} needle @returns {boolean} */
 function xalStrContainsP(hay, needle) {
-  const hlen = al_len(hay);
-  const nlen = al_len(needle);
-  if ((nlen === 0n)) {
-    return true;
-  } else if ((hlen < nlen)) {
-    return null;
-  } else {
-    return xalStrContainsLoop(hay, 0n, al_wrap((hlen - nlen)), needle, nlen, al_at(needle, 0n));
-  }
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Reports whether a string starts with a given literal byte prefix. */
 /** @param {string} s @param {string} pfx @returns {boolean} */
 function xalStrStartsWithP(s, pfx) {
-  const slen = al_len(s);
-  const plen = al_len(pfx);
-  if ((slen < plen)) {
-    return null;
-  } else {
-    return xalMatchAtLoop(s, 0n, pfx, 0n, plen);
-  }
+  return stringEqAt(s, 0n, pfx);
 }
 
-/** Tail-recursively interleaves separator strings into an accumulator for linear-time joining. */
-/** @param {XalStrList} items @param {string} sep @param {boolean} first @param {XalStrList} acc @returns {string} */
-function xalJoinLoop(items, sep, first, acc) {
-  if ((items === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const acc1 = (al_truthy(first) ? acc : cons(sep, acc));
-    return xalJoinLoop(tail(items), sep, null, cons(head(items), acc1));
-  }
-}
-
-/** Joins a list of strings with a separator string using a single final bytes-concat. */
+/** Joins Lean source fragments in one allocation without building an interleaved list. */
 /** @param {XalStrList} items @param {string} sep @returns {string} */
 function xalJoin(items, sep) {
-  if ((items === null)) {
-    return "";
-  } else {
-    return xalJoinLoop(items, sep, true, null);
-  }
+  return stringJoin(items, sep);
 }
 
 /** Walks a vector backwards to construct its element list in original order. */
@@ -558,7 +515,10 @@ function xalHasF64P(stk) {
 function xalParseLisp(src) {
   const forms = parseLisp(src);
   if (al_truthy(xalHasF64P([forms]))) {
-    return cons(null, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+    return cons(
+      null,
+      "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
+    );
   } else {
     return cons(true, forms);
   }
@@ -571,7 +531,10 @@ function xalParseLispGuarded(src) {
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return cons(null, ("parse error: " + String(al_at(r, 1n))));
   } else if (al_truthy(xalHasF64P([al_at(r, 1n)]))) {
-    return cons(null, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+    return cons(
+      null,
+      "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
+    );
   } else {
     return cons(true, al_at(r, 1n));
   }
@@ -668,7 +631,174 @@ function xalImpureOpP(sym_2) {
     return null;
   } else {
     const s = stringDowncase(String(sym_2));
-    return (al_equal(s, "defvar") ? true : (al_equal(s, "setq") ? true : (al_equal(s, "while") ? true : (al_equal(s, "print") ? true : (al_equal(s, "print-err") ? true : (al_equal(s, "write-stdout") ? true : (al_equal(s, "read-file") ? true : (al_equal(s, "write-file") ? true : (al_equal(s, "append-file") ? true : (al_equal(s, "bytes-write-file") ? true : (al_equal(s, "bytes-patch-u32") ? true : (al_equal(s, "read-line") ? true : (al_equal(s, "mmap-file") ? true : (al_equal(s, "cli-args") ? true : (al_equal(s, "spawn") ? true : (al_equal(s, "pmap") ? true : (al_equal(s, "pmap-vec") ? true : (al_equal(s, "pfold") ? true : (al_equal(s, "future") ? true : (al_equal(s, "force") ? true : (al_equal(s, "futurep") ? true : (al_equal(s, "self") ? true : (al_equal(s, "send") ? true : (al_equal(s, "recv") ? true : (al_equal(s, "recv-timeout") ? true : (al_equal(s, "monitor") ? true : (al_equal(s, "make-pid") ? true : (al_equal(s, "xa-write-elf-raw") ? true : (al_equal(s, "xa-try") ? true : (al_equal(s, "error") ? true : (al_equal(s, "return-val") ? true : (al_equal(s, "catch-return") ? true : (al_equal(s, "apply") ? true : (al_equal(s, "funcall") ? true : al_or(xalStrStartsWithP(s, "sys-"), () => (al_equal(s, "proc-spawn") ? true : (al_equal(s, "proc-write") ? true : (al_equal(s, "proc-read-line") ? true : (al_equal(s, "proc-wait") ? true : al_or(xalStrStartsWithP(s, "unix-"), () => al_or(xalStrStartsWithP(s, "node-"), () => al_or(xalStrStartsWithP(s, "xa-jit-"), () => al_or(xalStrStartsWithP(s, "f64-vec-"), () => (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum")))))))))))))))))))))))))))))))))))))))))))));
+    return (
+      al_equal(s, "defvar")
+        ? true
+        : (
+          al_equal(s, "setq")
+            ? true
+            : (
+              al_equal(s, "while")
+                ? true
+                : (
+                  al_equal(s, "print")
+                    ? true
+                    : (
+                      al_equal(s, "print-err")
+                        ? true
+                        : (
+                          al_equal(s, "write-stdout")
+                            ? true
+                            : (
+                              al_equal(s, "read-file")
+                                ? true
+                                : (
+                                  al_equal(s, "write-file")
+                                    ? true
+                                    : (
+                                      al_equal(s, "append-file")
+                                        ? true
+                                        : (
+                                          al_equal(s, "bytes-write-file")
+                                            ? true
+                                            : (
+                                              al_equal(s, "bytes-patch-u32")
+                                                ? true
+                                                : (
+                                                  al_equal(s, "read-line")
+                                                    ? true
+                                                    : (
+                                                      al_equal(s, "mmap-file")
+                                                        ? true
+                                                        : (
+                                                          al_equal(s, "cli-args")
+                                                            ? true
+                                                            : (
+                                                              al_equal(s, "spawn")
+                                                                ? true
+                                                                : (
+                                                                  al_equal(s, "pmap")
+                                                                    ? true
+                                                                    : (
+                                                                      al_equal(s, "pmap-vec")
+                                                                        ? true
+                                                                        : (
+                                                                          al_equal(s, "pfold")
+                                                                            ? true
+                                                                            : (
+                                                                              al_equal(s, "future")
+                                                                                ? true
+                                                                                : (
+                                                                                  al_equal(s, "force")
+                                                                                    ? true
+                                                                                    : (
+                                                                                      al_equal(s, "futurep")
+                                                                                        ? true
+                                                                                        : (
+                                                                                          al_equal(s, "self")
+                                                                                            ? true
+                                                                                            : (
+                                                                                              al_equal(s, "send")
+                                                                                                ? true
+                                                                                                : (
+                                                                                                  al_equal(s, "recv")
+                                                                                                    ? true
+                                                                                                    : (
+                                                                                                      al_equal(s, "recv-timeout")
+                                                                                                        ? true
+                                                                                                        : (
+                                                                                                          al_equal(s, "monitor")
+                                                                                                            ? true
+                                                                                                            : (
+                                                                                                              al_equal(s, "make-pid")
+                                                                                                                ? true
+                                                                                                                : (
+                                                                                                                  al_equal(s, "xa-write-elf-raw")
+                                                                                                                    ? true
+                                                                                                                    : (
+                                                                                                                      al_equal(s, "xa-try")
+                                                                                                                        ? true
+                                                                                                                        : (
+                                                                                                                          al_equal(s, "error")
+                                                                                                                            ? true
+                                                                                                                            : (
+                                                                                                                              al_equal(s, "return-val")
+                                                                                                                                ? true
+                                                                                                                                : (
+                                                                                                                                  al_equal(s, "catch-return")
+                                                                                                                                    ? true
+                                                                                                                                    : (
+                                                                                                                                      al_equal(s, "apply")
+                                                                                                                                        ? true
+                                                                                                                                        : (
+                                                                                                                                          al_equal(s, "funcall")
+                                                                                                                                            ? true
+                                                                                                                                            : al_or(
+                                                                                                                                              xalStrStartsWithP(s, "sys-"),
+                                                                                                                                              () => (
+                                                                                                                                                al_equal(s, "proc-spawn")
+                                                                                                                                                  ? true
+                                                                                                                                                  : (
+                                                                                                                                                    al_equal(s, "proc-write")
+                                                                                                                                                      ? true
+                                                                                                                                                      : (
+                                                                                                                                                        al_equal(s, "proc-read-line")
+                                                                                                                                                          ? true
+                                                                                                                                                          : (
+                                                                                                                                                            al_equal(s, "proc-wait")
+                                                                                                                                                              ? true
+                                                                                                                                                              : al_or(
+                                                                                                                                                                xalStrStartsWithP(s, "unix-"),
+                                                                                                                                                                () => al_or(
+                                                                                                                                                                  xalStrStartsWithP(s, "node-"),
+                                                                                                                                                                  () => al_or(
+                                                                                                                                                                    xalStrStartsWithP(s, "xa-jit-"),
+                                                                                                                                                                    () => al_or(
+                                                                                                                                                                      xalStrStartsWithP(s, "f64-vec-"),
+                                                                                                                                                                      () => (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum"))
+                                                                                                                                                                    )
+                                                                                                                                                                  )
+                                                                                                                                                                )
+                                                                                                                                                              )
+                                                                                                                                                          )
+                                                                                                                                                      )
+                                                                                                                                                  )
+                                                                                                                                              )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
   }
 }
 
@@ -1386,7 +1516,11 @@ function xalPureBuiltinP(op) {
 function xalLetLhsParts(lhs) {
   if ((symbolp(lhs) && (!(lhs === null)) && (!(al_eq(lhs, true))))) {
     return cons(lhs, null);
-  } else if ((pairp(lhs) && (xalProperListLen(lhs) === 2n) && symbolp(head(lhs)) && (!(head(lhs) === null)) && (!(al_truthy(xalnTagP(lhs, true)))))) {
+  } else if ((pairp(lhs) &&
+    (xalProperListLen(lhs) === 2n) &&
+    symbolp(head(lhs)) &&
+    (!(head(lhs) === null)) &&
+    (!(al_truthy(xalnTagP(lhs, true)))))) {
     return cons(head(lhs), head(tail(lhs)));
   } else {
     return null;
@@ -1497,7 +1631,8 @@ function xalPureAddPatVars(pat, bnd, vmap) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return bnd;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) ||
+      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return bnd;
     } else {
       return mapPut(bnd, pat, true);
@@ -1569,9 +1704,12 @@ function xalKeySize(expr, bnd, budget) {
     }
   } else if ((!pairp(expr))) {
     return null;
-  } else if ((al_truthy(xalnTagP(expr, sym("quote"))) && (xalProperListLen(expr) === 2n) && (symbolp(head(tail(expr))) || stringp(head(tail(expr))) || (head(tail(expr)) === null)))) {
+  } else if ((al_truthy(xalnTagP(expr, sym("quote"))) &&
+    (xalProperListLen(expr) === 2n) &&
+    (symbolp(head(tail(expr))) || stringp(head(tail(expr))) || (head(tail(expr)) === null)))) {
     return 1n;
-  } else if (((!bnd.has(head(expr))) && al_truthy(member(head(expr), [sym("map"), sym("vec"), sym("list"), sym("cons")])))) {
+  } else if (((!bnd.has(head(expr))) &&
+    al_truthy(member(head(expr), [sym("map"), sym("vec"), sym("list"), sym("cons")])))) {
     const n = xalKeyPartsSize(tail(expr), bnd, al_wrap((budget - 1n)));
     if ((n === null)) {
       return null;
@@ -1588,7 +1726,19 @@ function xalMapLiteralKeysOk(args, bnd) {
   if ((args === null)) {
     return true;
   } else {
-    return (pairp(args) ? (pairp(tail(args)) ? (al_truthy(xalKeySize(head(args), bnd, 64n)) ? xalMapLiteralKeysOk(tail(tail(args)), bnd) : null) : null) : null);
+    return (
+      pairp(args)
+        ? (
+          pairp(tail(args))
+            ? (
+              al_truthy(xalKeySize(head(args), bnd, 64n))
+                ? xalMapLiteralKeysOk(tail(tail(args)), bnd)
+                : null
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -1597,7 +1747,21 @@ function xalVerifiedKeysP(expr, bnd) {
   const hd = head(expr);
   if (al_eq(hd, sym("map"))) {
     return xalMapLiteralKeysOk(tail(expr), bnd);
-  } else if (al_truthy(member(hd, [sym("get"), sym("map-get"), sym("get-or"), sym("map-get-or"), sym("put"), sym("map-put"), sym("has"), sym("map-has"), sym("del"), sym("map-del")]))) {
+  } else if (al_truthy(member(
+    hd,
+    [
+      sym("get"),
+      sym("map-get"),
+      sym("get-or"),
+      sym("map-get-or"),
+      sym("put"),
+      sym("map-put"),
+      sym("has"),
+      sym("map-has"),
+      sym("del"),
+      sym("map-del")
+    ]
+  ))) {
     return (pairp(tail(tail(expr))) ? xalKeySize(nth(2n, expr), bnd, 64n) : null);
   } else if (al_truthy(member(hd, [sym("member"), sym("assoc")]))) {
     return (pairp(tail(expr)) ? xalKeySize(head(tail(expr)), bnd, 64n) : null);
@@ -1608,7 +1772,12 @@ function xalVerifiedKeysP(expr, bnd) {
 
 /** Refines a lexical variable's key size to 1 in the then-branch of (symbolp x) or (stringp x) guards. */
 function xalKeyRefineThen(test, bnd) {
-  if ((pairp(test) && (xalProperListLen(test) === 2n) && al_truthy(member(head(test), [sym("symbolp"), sym("stringp")])) && (!bnd.has(head(test))) && symbolp(head(tail(test))) && bnd.has(head(tail(test))))) {
+  if ((pairp(test) &&
+    (xalProperListLen(test) === 2n) &&
+    al_truthy(member(head(test), [sym("symbolp"), sym("stringp")])) &&
+    (!bnd.has(head(test))) &&
+    symbolp(head(tail(test))) &&
+    bnd.has(head(tail(test))))) {
     return mapPut(bnd, head(tail(test)), 1n);
   } else {
     return bnd;
@@ -1624,7 +1793,11 @@ function xalPurePushLetLoop(binds, evalBnd, bodyBnd, seqP, rvals) {
     const vsym = xalLetLhsSym(head(b));
     const rvals1 = cons(cons(head(tail(b)), evalBnd), rvals);
     const size = xalKeySize(head(tail(b)), evalBnd, 64n);
-    const bodyBnd1 = ((symbolp(vsym) && (!(vsym === null)) && (!(al_eq(vsym, true)))) ? mapPut(bodyBnd, vsym, (al_truthy(size) ? size : true)) : bodyBnd);
+    const bodyBnd1 = (
+      (symbolp(vsym) && (!(vsym === null)) && (!(al_eq(vsym, true))))
+        ? mapPut(bodyBnd, vsym, (al_truthy(size) ? size : true))
+        : bodyBnd
+    );
     return xalPurePushLetLoop(tail(binds), (al_truthy(seqP) ? bodyBnd1 : evalBnd), bodyBnd1, seqP, rvals1);
   }
 }
@@ -1690,15 +1863,22 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
       if (((!symbolp(expr)) || (expr === null) || al_eq(expr, true) || bnd.has(expr))) {
         return xalCheckExprPureLoop(rem, ctx, allowed, effects, vmap, tmap);
       } else if (((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))) {
-        return cons(null, ("Lean verify error: bare nullary constructor " + String(expr) + " is a function value at runtime (write (" + String(expr) + ") to construct it)"));
+        return cons(
+          null,
+          ("Lean verify error: bare nullary constructor " + String(expr) + " is a function value at runtime (write (" + String(expr) + ") to construct it)")
+        );
       } else if ((al_truthy(xalImpureOpP(expr)) || ((!(effects === null)) && effects.has(expr)))) {
         return cons(null, ("Lean verify error: effectful op/function cannot be used as value: " + String(expr)));
       } else if (al_truthy(xalPureSpecialP(expr))) {
         return cons(null, ("Lean verify error: special form cannot be used as value: " + String(expr)));
-      } else if (((((!(allowed === null)) && allowed.has(expr)) || al_truthy(xalPureBuiltinP(expr))) && (!((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))))) {
+      } else if (((((!(allowed === null)) && allowed.has(expr)) || al_truthy(xalPureBuiltinP(expr))) &&
+        (!((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))))) {
         return cons(null, ("Lean verify error: first-class function value is unsupported: " + String(expr)));
       } else if (al_truthy(xalKnownTypeSymP(expr))) {
-        return cons(null, ("Lean verify error: unbound variable " + String(expr) + " in " + ctx + " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)"));
+        return cons(
+          null,
+          ("Lean verify error: unbound variable " + String(expr) + " in " + ctx + " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)")
+        );
       } else {
         return xalCheckExprPureLoop(rem, ctx, allowed, effects, vmap, tmap);
       }
@@ -1712,29 +1892,54 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
         return cons(null, ("purity violation in " + ctx + ": forbidden impure form (" + String(hd) + " ...)"));
       } else if ((al_eq(hd, sym("if")) && (xalProperListLen(expr) === 4n))) {
         const test = head(tail(expr));
-        return xalCheckExprPureLoop(cons(cons(test, bnd), cons(cons(nth(2n, expr), xalKeyRefineThen(test, bnd)), cons(cons(nth(3n, expr), bnd), rem))), ctx, allowed, effects, vmap, tmap);
-      } else if ((al_eq(hd, sym("map")) && (bnd.has(sym("make-map")) || bnd.has(sym("map-put")) || ((!(effects === null)) && effects.has(sym("make-map"))) || ((!(effects === null)) && effects.has(sym("map-put")))))) {
+        return xalCheckExprPureLoop(cons(
+          cons(test, bnd),
+          cons(cons(nth(2n, expr), xalKeyRefineThen(test, bnd)), cons(cons(nth(3n, expr), bnd), rem))
+        ), ctx, allowed, effects, vmap, tmap);
+      } else if ((al_eq(hd, sym("map")) &&
+        (bnd.has(sym("make-map")) ||
+          bnd.has(sym("map-put")) ||
+          ((!(effects === null)) && effects.has(sym("make-map"))) ||
+          ((!(effects === null)) && effects.has(sym("map-put")))))) {
         return cons(null, ("Lean verify error: shadowed map constructor in " + ctx));
       } else if ((!(al_truthy(xalVerifiedKeysP(expr, bnd))))) {
-        return cons(null, ("Lean verify error: unbounded or identity-sensitive key in " + ctx + " (" + String(hd) + ")"));
+        return cons(
+          null,
+          ("Lean verify error: unbounded or identity-sensitive key in " + ctx + " (" + String(hd) + ")")
+        );
       } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
-        if ((al_truthy(xalProperListP(expr)) && (xalProperListLen(expr) >= 3n) && al_truthy(xalValidLetBindsP(head(tail(expr)), tmap)) && (al_eq(hd, sym("let*")) || al_truthy(xalLetBindsNoDupP(head(tail(expr)), new Map()))))) {
+        if ((al_truthy(xalProperListP(expr)) &&
+          (xalProperListLen(expr) >= 3n) &&
+          al_truthy(xalValidLetBindsP(head(tail(expr)), tmap)) &&
+          (al_eq(hd, sym("let*")) || al_truthy(xalLetBindsNoDupP(head(tail(expr)), new Map()))))) {
           return xalCheckExprPureLoop(xalPurePushLet(head(tail(expr)), tail(tail(expr)), bnd, al_eq(hd, sym("let*")), rem), ctx, allowed, effects, vmap, tmap);
         } else {
           return cons(null, ("purity violation in " + ctx + ": malformed or duplicate " + String(hd) + " bindings"));
         }
       } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind")))) {
-        if ((al_truthy(xalProperListP(expr)) && (xalProperListLen(expr) >= 4n) && al_truthy(xalProperListP(head(tail(expr)))) && al_truthy(xalAllSymbolsP(head(tail(expr)))) && (!(al_truthy(member(null, head(tail(expr)))))) && (!(al_truthy(member(true, head(tail(expr)))))))) {
+        if ((al_truthy(xalProperListP(expr)) &&
+          (xalProperListLen(expr) >= 4n) &&
+          al_truthy(xalProperListP(head(tail(expr)))) &&
+          al_truthy(xalAllSymbolsP(head(tail(expr)))) &&
+          (!(al_truthy(member(null, head(tail(expr)))))) &&
+          (!(al_truthy(member(true, head(tail(expr)))))))) {
           const prod = nth(2n, expr);
           const bodyBnd = xalPureAddSyms(head(tail(expr)), bnd);
           const stk1 = xalPurePush(reverse(tail(tail(tail(expr)))), bodyBnd, rem);
-          const stk2 = ((pairp(prod) && al_truthy(xalnTagP(prod, sym("values"))) && al_truthy(xalProperListP(prod))) ? xalPurePush(reverse(tail(prod)), bnd, stk1) : cons(cons(prod, bnd), stk1));
+          const stk2 = (
+            (pairp(prod) && al_truthy(xalnTagP(prod, sym("values"))) && al_truthy(xalProperListP(prod)))
+              ? xalPurePush(reverse(tail(prod)), bnd, stk1)
+              : cons(cons(prod, bnd), stk1)
+          );
           return xalCheckExprPureLoop(stk2, ctx, allowed, effects, vmap, tmap);
         } else {
           return cons(null, ("purity violation in " + ctx + ": malformed " + String(hd) + " form"));
         }
       } else if ((al_eq(hd, sym("values")) && (!(xalProperListLen(tail(expr)) === 1n)))) {
-        return cons(null, ("unsupported in verified model in " + ctx + ": (values ...) with " + String(xalProperListLen(tail(expr))) + " value(s) is only modelled as the direct producer of bind/mv-let (the runtime returns only the first value in every other context)"));
+        return cons(
+          null,
+          ("unsupported in verified model in " + ctx + ": (values ...) with " + String(xalProperListLen(tail(expr))) + " value(s) is only modelled as the direct producer of bind/mv-let (the runtime returns only the first value in every other context)")
+        );
       } else if (al_eq(hd, sym("cond"))) {
         if ((al_truthy(xalProperListP(expr)) && al_truthy(xalValidClausesP(tail(expr))))) {
           return xalCheckExprPureLoop(xalPurePushCondClausesRev(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap);
@@ -1742,7 +1947,9 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
           return cons(null, ("purity violation in " + ctx + ": malformed cond clauses"));
         }
       } else if (al_eq(hd, sym("case"))) {
-        if ((al_truthy(xalProperListP(expr)) && (xalProperListLen(expr) >= 2n) && al_truthy(xalValidCaseClausesP(tail(tail(expr)), null)))) {
+        if ((al_truthy(xalProperListP(expr)) &&
+          (xalProperListLen(expr) >= 2n) &&
+          al_truthy(xalValidCaseClausesP(tail(tail(expr)), null)))) {
           const scrut = head(tail(expr));
           const stk1 = xalPurePushCaseClausesRev(reverse(tail(tail(expr))), bnd, rem);
           return xalCheckExprPureLoop(cons(cons(scrut, bnd), stk1), ctx, allowed, effects, vmap, tmap);
@@ -1750,7 +1957,9 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
           return cons(null, ("purity violation in " + ctx + ": malformed case form"));
         }
       } else if (al_eq(hd, sym("match"))) {
-        if ((al_truthy(xalProperListP(expr)) && (xalProperListLen(expr) >= 2n) && al_truthy(xalProperListP(tail(tail(expr)))))) {
+        if ((al_truthy(xalProperListP(expr)) &&
+          (xalProperListLen(expr) >= 2n) &&
+          al_truthy(xalProperListP(tail(tail(expr)))))) {
           const scrut = head(tail(expr));
           const mr = xalPurePushMatchClausesRev(reverse(tail(tail(expr))), bnd, vmap, rem);
           if ((head(mr) === null)) {
@@ -1762,10 +1971,19 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
           return cons(null, ("purity violation in " + ctx + ": malformed match form"));
         }
       } else if (((!(effects === null)) && effects.has(hd))) {
-        return cons(null, ("purity violation in " + ctx + ": pure code cannot call effectful function " + String(hd) + " (" + effects.get(hd) + ")"));
-      } else if ((al_truthy(xalProperListP(tail(expr))) && al_truthy(xalPureBuiltinP(hd)) && (!bnd.has(hd)) && (!((!(allowed === null)) && allowed.has(hd))) && al_truthy(xalBuiltinArityProblem(hd, tail(expr))))) {
+        return cons(
+          null,
+          ("purity violation in " + ctx + ": pure code cannot call effectful function " + String(hd) + " (" + effects.get(hd) + ")")
+        );
+      } else if ((al_truthy(xalProperListP(tail(expr))) &&
+        al_truthy(xalPureBuiltinP(hd)) &&
+        (!bnd.has(hd)) &&
+        (!((!(allowed === null)) && allowed.has(hd))) &&
+        al_truthy(xalBuiltinArityProblem(hd, tail(expr))))) {
         return cons(null, xalBuiltinArityProblem(hd, tail(expr)));
-      } else if ((al_truthy(xalPureSpecialP(hd)) || al_truthy(xalPureBuiltinP(hd)) || ((!(allowed === null)) && allowed.has(hd)))) {
+      } else if ((al_truthy(xalPureSpecialP(hd)) ||
+        al_truthy(xalPureBuiltinP(hd)) ||
+        ((!(allowed === null)) && allowed.has(hd)))) {
         if (al_truthy(xalProperListP(tail(expr)))) {
           return xalCheckExprPureLoop(xalPurePush(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap);
         } else {
@@ -1780,7 +1998,19 @@ function xalCheckExprPureLoop(stk, ctx, allowed, effects, vmap, tmap) {
 
 /** Lists collection type names that permit Alien's linear-ownership '!' prefix (e.g. !map, !vec). */
 function xalBangBaseP(s) {
-  return (al_equal(s, "vec") || (al_equal(s, "map") || (al_equal(s, "i64-vec") || (al_equal(s, "f64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))))));
+  return (
+    al_equal(s, "vec") ||
+    (
+      al_equal(s, "map") ||
+      (
+        al_equal(s, "i64-vec") ||
+        (
+          al_equal(s, "f64-vec") ||
+          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+        )
+      )
+    )
+  );
 }
 
 /** Lowercases a type name and strips a valid leading linear-ownership '!' sigil. */
@@ -1804,7 +2034,79 @@ function xalKnownTypeSymP(sym_2) {
     return null;
   } else {
     const s = xalUnbangTypeStr(sym_2);
-    return (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "boolean") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "vector") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "list") || (al_equal(s, "pair") || (al_equal(s, "fn") || al_equal(s, "function"))))))))))))))))))))))))))));
+    return (
+      al_equal(s, "i64") ||
+      (
+        al_equal(s, "int") ||
+        (
+          al_equal(s, "fixnum") ||
+          (
+            al_equal(s, "f64") ||
+            (
+              al_equal(s, "float") ||
+              (
+                al_equal(s, "bool") ||
+                (
+                  al_equal(s, "boolean") ||
+                  (
+                    al_equal(s, "str") ||
+                    (
+                      al_equal(s, "string") ||
+                      (
+                        al_equal(s, "sym") ||
+                        (
+                          al_equal(s, "symbol") ||
+                          (
+                            al_equal(s, "slice") ||
+                            (
+                              al_equal(s, "f64-vec") ||
+                              (
+                                al_equal(s, "i64-vec") ||
+                                (
+                                  al_equal(s, "f32-vec") ||
+                                  (
+                                    al_equal(s, "i32-vec") ||
+                                    (
+                                      al_equal(s, "u8-vec") ||
+                                      (
+                                        al_equal(s, "vec") ||
+                                        (
+                                          al_equal(s, "vector") ||
+                                          (
+                                            al_equal(s, "pvec") ||
+                                            (
+                                              al_equal(s, "map") ||
+                                              (
+                                                al_equal(s, "pid") ||
+                                                (
+                                                  al_equal(s, "any") ||
+                                                  (
+                                                    al_equal(s, "val") ||
+                                                    (al_equal(s, "list") || (al_equal(s, "pair") || (al_equal(s, "fn") || al_equal(s, "function"))))
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
   }
 }
 
@@ -1849,8 +2151,8 @@ function xalFnI64Guard(d, bstr) {
 /** @param {readonly unknown[]} ftypes @returns {boolean} */
 function xalAllI64TypesP(ftypes) {
   return xalListAllP(((ty) => {
-  return xalI64TypeP(ty);
-}), ftypes);
+    return xalI64TypeP(ty);
+  }), ftypes);
 }
 
 /** Builds `aIn61` or `aIn64` guard predicates for all i64-typed fields of a struct or data constructor. */
@@ -1926,15 +2228,40 @@ function xalArrowSymP(x) {
 
 /** Checks whether a form is a symbol starting with `!`, identifying capability annotations. */
 function xalSymBangP(x) {
-  return (symbolp(x) ? (() => {
-  const s = String(x);
-  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
-})() : null);
+  return (
+    symbolp(x)
+      ? (() => {
+        const s = String(x);
+        return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
+      })()
+      : null
+  );
 }
 
 /** Validates a normalized capability name against Alien's supported effect capabilities. */
 function xalCapNameValidP(low) {
-  return (al_equal(low, "io") || (al_equal(low, "fs-ro") || (al_equal(low, "fs-rw") || (al_equal(low, "fs") || (al_equal(low, "net") || (al_equal(low, "exec") || (al_equal(low, "actors") || (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn"))))))))));
+  return (
+    al_equal(low, "io") ||
+    (
+      al_equal(low, "fs-ro") ||
+      (
+        al_equal(low, "fs-rw") ||
+        (
+          al_equal(low, "fs") ||
+          (
+            al_equal(low, "net") ||
+            (
+              al_equal(low, "exec") ||
+              (
+                al_equal(low, "actors") ||
+                (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Tests whether a header token is a single `!cap` symbol or a `(!cap1 !cap2 ...)` capability list. */
@@ -1975,10 +2302,10 @@ function xalParseCapListLoop(xs, hasother, acc) {
     return cons(null, "Unknown capability annotation: invalid capability list");
   } else {
     return xalLetOk(pr(xalParseOneCap(head(xs)))(), (() => {
-  const sep = ((tail(acc) === null) ? "" : " ");
-  const nacc = cons(String(head(xs)), cons(sep, acc));
-  return xalParseCapListLoop(tail(xs), true, nacc);
-})());
+      const sep = ((tail(acc) === null) ? "" : " ");
+      const nacc = cons(String(head(xs)), cons(sep, acc));
+      return xalParseCapListLoop(tail(xs), true, nacc);
+    })());
   }
 }
 
@@ -2024,16 +2351,27 @@ function xalTypeExprPWith(expr, tmap, allowBang, inArg) {
     } else if (al_truthy(xalSymBangP(expr))) {
       return (al_truthy(allowBang) ? xalKnownTypeSymP(expr) : null);
     } else {
-      return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n)))));
+      return al_or(
+        xalKnownTypeSymP(expr),
+        () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n))))
+      );
     }
-  } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
+  } else if ((pairp(expr) &&
+    al_truthy(xalProperListP(expr)) &&
+    symbolp(head(expr)) &&
+    (!(head(expr) === null)) &&
+    (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
     const hasBang = xalSymBangP(hd);
     const s = xalUnbangTypeStr(hd);
     const n = xalProperListLen(args);
     if (al_truthy(hasBang)) {
-      return (al_truthy(allowBang) ? (al_equal(s, "vec") ? ((n === 1n) ? xalTypeExprPWith(head(args), tmap, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalTypeExprListP(args, tmap, null) : null) : null)) : null);
+      return (
+        al_truthy(allowBang)
+          ? (al_equal(s, "vec") ? ((n === 1n) ? xalTypeExprPWith(head(args), tmap, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalTypeExprListP(args, tmap, null) : null) : null))
+          : null
+      );
     } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
       return ((n === 1n) ? xalTypeExprPWith(head(args), tmap, null, true) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
@@ -2041,9 +2379,33 @@ function xalTypeExprPWith(expr, tmap, allowBang, inArg) {
     } else if (al_equal(s, "values")) {
       return ((n >= 1n) ? xalTypeExprListP(args, tmap, null) : null);
     } else if (al_equal(s, "struct")) {
-      return ((n === 1n) ? (symbolp(head(args)) ? ((!(head(args) === null)) ? ((!(al_eq(head(args), true))) ? xalTypeExprPWith(head(args), tmap, null, true) : null) : null) : null) : null);
+      return (
+        (n === 1n)
+          ? (
+            symbolp(head(args))
+              ? (
+                (!(head(args) === null))
+                  ? ((!(al_eq(head(args), true))) ? xalTypeExprPWith(head(args), tmap, null, true) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
     } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
-      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalTypeExprListP(head(args), tmap, null)) ? xalTypeExprPWith(head(tail(args)), tmap, null, true) : null) : null) : null);
+      return (
+        (n === 2n)
+          ? (
+            al_truthy(xalProperListP(head(args)))
+              ? (
+                al_truthy(xalTypeExprListP(head(args), tmap, null))
+                  ? xalTypeExprPWith(head(tail(args)), tmap, null, true)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
     } else {
       const nt = ((tmap === null) ? 0n : al_map_get_or(tmap, hd, 0n));
       return ((nt > 0n) ? ((n === nt) ? xalTypeExprListP(args, tmap, null) : null) : null);
@@ -2081,7 +2443,8 @@ function xalRetMentionsResultLoop(stk) {
       }
     } else if (pairp(expr)) {
       const hd = head(expr);
-      if ((symbolp(hd) && (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+      if ((symbolp(hd) &&
+        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
         return xalRetMentionsResultLoop(rem);
       } else {
         return xalRetMentionsResultLoop(cons(hd, cons(tail(expr), rem)));
@@ -2099,10 +2462,93 @@ function xalRetMentionsResultP(expr) {
 
 /** Checks whether a 2-element return spec's second item starts with a known refinement predicate head. */
 function xalRetPredHeadP(p0) {
-  return (pairp(p0) ? (symbolp(head(p0)) ? (() => {
-  const s = stringDowncase(String(head(p0)));
-  return (al_equal(s, "=") || (al_equal(s, "<") || (al_equal(s, ">") || (al_equal(s, "<=") || (al_equal(s, ">=") || (al_equal(s, "fx=") || (al_equal(s, "fx<") || (al_equal(s, "fx>") || (al_equal(s, "fx<=") || (al_equal(s, "fx>=") || (al_equal(s, "f64=") || (al_equal(s, "f64<") || (al_equal(s, "f64>") || (al_equal(s, "f64<=") || (al_equal(s, "f64>=") || (al_equal(s, "and") || (al_equal(s, "or") || (al_equal(s, "not") || (al_equal(s, "eq") || (al_equal(s, "equal") || (al_equal(s, "null") || (al_equal(s, "pairp") || (al_equal(s, "vecp") || (al_equal(s, "pvecp") || (al_equal(s, "mapp") || (al_equal(s, "numberp") || (al_equal(s, "stringp") || al_equal(s, "symbolp"))))))))))))))))))))))))))));
-})() : null) : null);
+  return (
+    pairp(p0)
+      ? (
+        symbolp(head(p0))
+          ? (() => {
+            const s = stringDowncase(String(head(p0)));
+            return (
+              al_equal(s, "=") ||
+              (
+                al_equal(s, "<") ||
+                (
+                  al_equal(s, ">") ||
+                  (
+                    al_equal(s, "<=") ||
+                    (
+                      al_equal(s, ">=") ||
+                      (
+                        al_equal(s, "fx=") ||
+                        (
+                          al_equal(s, "fx<") ||
+                          (
+                            al_equal(s, "fx>") ||
+                            (
+                              al_equal(s, "fx<=") ||
+                              (
+                                al_equal(s, "fx>=") ||
+                                (
+                                  al_equal(s, "f64=") ||
+                                  (
+                                    al_equal(s, "f64<") ||
+                                    (
+                                      al_equal(s, "f64>") ||
+                                      (
+                                        al_equal(s, "f64<=") ||
+                                        (
+                                          al_equal(s, "f64>=") ||
+                                          (
+                                            al_equal(s, "and") ||
+                                            (
+                                              al_equal(s, "or") ||
+                                              (
+                                                al_equal(s, "not") ||
+                                                (
+                                                  al_equal(s, "eq") ||
+                                                  (
+                                                    al_equal(s, "equal") ||
+                                                    (
+                                                      al_equal(s, "null") ||
+                                                      (
+                                                        al_equal(s, "pairp") ||
+                                                        (
+                                                          al_equal(s, "vecp") ||
+                                                          (
+                                                            al_equal(s, "pvecp") ||
+                                                            (
+                                                              al_equal(s, "mapp") ||
+                                                              (al_equal(s, "numberp") || (al_equal(s, "stringp") || al_equal(s, "symbolp")))
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            );
+          })()
+          : null
+      )
+      : null
+  );
 }
 
 /** Checks whether a list of type-parameter symbols contains a given lowercased name (e.g. `"result"`). */
@@ -2186,16 +2632,53 @@ function xalReservedTypeNameP(sym_2) {
     return null;
   } else {
     const s = xalUnbangTypeStr(sym_2);
-    return al_or(xalKnownTypeSymP(sym_2), () => (al_equal(s, "values") || (al_equal(s, "struct") || (al_equal(s, "data") || (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))))));
+    return al_or(
+      xalKnownTypeSymP(sym_2),
+      () => (
+        al_equal(s, "values") ||
+        (
+          al_equal(s, "struct") ||
+          (
+            al_equal(s, "data") ||
+            (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+          )
+        )
+      )
+    );
   }
 }
 
 /** Validates a generic type parameter symbol, rejecting constants, wildcards, capabilities, slashes, and builtin types. */
 function xalTparamSymValidP(tp) {
-  return (symbolp(tp) ? ((!(tp === null)) ? ((!(al_eq(tp, true))) ? ((!(al_eq(tp, sym("_")))) ? (() => {
-  const s = stringDowncase(String(tp));
-  return (al_bool((al_len(s) > 0n)) && (al_bool((!(al_at(s, 0n) === 33n))) && (al_bool((xalLastSlashLoop(s, 0n, -1n) < 0n)) && al_bool((!al_truthy(xalReservedTypeNameP(tp)))))));
-})() : null) : null) : null) : null);
+  return (
+    symbolp(tp)
+      ? (
+        (!(tp === null))
+          ? (
+            (!(al_eq(tp, true)))
+              ? (
+                (!(al_eq(tp, sym("_"))))
+                  ? (() => {
+                    const s = stringDowncase(String(tp));
+                    return (
+                      al_bool((al_len(s) > 0n)) &&
+                      (
+                        al_bool((!(al_at(s, 0n) === 33n))) &&
+                        (
+                          al_bool((xalLastSlashLoop(s, 0n, -1n) < 0n)) &&
+                          al_bool((!al_truthy(xalReservedTypeNameP(tp))))
+                        )
+                      )
+                    );
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Validates a list of generic type parameters, returning `(t . tps)` or `(nil . "Type error: ...")`. */
@@ -2255,10 +2738,14 @@ function xalParseTypeAliasHeaderChecked(hdr) {
       return cons(null, ("Type error: malformed type alias header " + formatSexp(hdr)));
     } else {
       const nm = head(hdr);
-      if (((!symbolp(nm)) || (nm === null) || al_eq(nm, true) || al_eq(nm, sym("_")) || al_truthy((() => {
-  const s = stringDowncase(String(nm));
-  return ((al_len(s) === 0n) ? true : ((al_at(s, 0n) === 33n) ? true : xalReservedTypeNameP(nm)));
-})()))) {
+      if (((!symbolp(nm)) ||
+        (nm === null) ||
+        al_eq(nm, true) ||
+        al_eq(nm, sym("_")) ||
+        al_truthy((() => {
+          const s = stringDowncase(String(nm));
+          return ((al_len(s) === 0n) ? true : ((al_at(s, 0n) === 33n) ? true : xalReservedTypeNameP(nm)));
+        })()))) {
         return cons(null, ("Type error: invalid type alias name " + formatSexp(nm)));
       } else if ((tail(hdr) === null)) {
         return cons(null, ("Type error: generic type alias " + String(nm) + " expects at least 1 type parameter"));
@@ -2273,49 +2760,82 @@ function xalParseTypeAliasHeaderChecked(hdr) {
 
 /** Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec tparams) */
 function xalParseDefunFormWith(f, tmap) {
-  if ((pairp(f) && (al_truthy(xalnTagP(f, sym("defun"))) || al_truthy(xalnTagP(f, sym("defun-local"))) || al_truthy(xalnTagP(f, sym("def"))) || al_truthy(xalnTagP(f, sym("def-")))) && (xalProperListLen(f) >= 4n))) {
+  if ((pairp(f) &&
+    (al_truthy(xalnTagP(f, sym("defun"))) ||
+      al_truthy(xalnTagP(f, sym("defun-local"))) ||
+      al_truthy(xalnTagP(f, sym("def"))) ||
+      al_truthy(xalnTagP(f, sym("def-")))) &&
+    (xalProperListLen(f) >= 4n))) {
     return xalLetOkNil(hdr(xalParseDefunHeaderChecked(head(tail(f))))(info(xalParseParamList(nth(2n, f)))), (() => {
-  const fnm = head(hdr);
-  const tparams = tail(hdr);
-  const tmap2 = ((tparams === null) ? tmap : xalTmapWithTparams(((tmap === null) ? new Map() : tmap), tparams));
-  const params = al_at(info, 0n);
-  const ptypes = al_at(info, 1n);
-  const hasPt = al_at(info, 2n);
-  const preqs = al_at(info, 3n);
-  const after = tail(tail(tail(f)));
-  if ((pairp(after) && al_truthy(xalArrowSymP(head(after))))) {
-    if ((xalProperListLen(after) >= 3n)) {
-      const rr = xalSplitRetRefinementIn(head(tail(after)), tmap2, xalTparamsHasNameP(tparams, "result"));
-      const retTy = head(rr);
-      const retPred = tail(rr);
-      const rest1 = tail(tail(after));
-      const hascap = (pairp(rest1) ? xalCapFormP(head(rest1)) : null);
-      if ((al_truthy(hascap) && (tail(rest1) === null))) {
-        return null;
+      const fnm = head(hdr);
+      const tparams = tail(hdr);
+      const tmap2 = ((tparams === null) ? tmap : xalTmapWithTparams(((tmap === null) ? new Map() : tmap), tparams));
+      const params = al_at(info, 0n);
+      const ptypes = al_at(info, 1n);
+      const hasPt = al_at(info, 2n);
+      const preqs = al_at(info, 3n);
+      const after = tail(tail(tail(f)));
+      if ((pairp(after) && al_truthy(xalArrowSymP(head(after))))) {
+        if ((xalProperListLen(after) >= 3n)) {
+          const rr = xalSplitRetRefinementIn(head(tail(after)), tmap2, xalTparamsHasNameP(tparams, "result"));
+          const retTy = head(rr);
+          const retPred = tail(rr);
+          const rest1 = tail(tail(after));
+          const hascap = (pairp(rest1) ? xalCapFormP(head(rest1)) : null);
+          if ((al_truthy(hascap) && (tail(rest1) === null))) {
+            return null;
+          } else {
+            const cvec = (al_truthy(hascap) ? xalParseFnCapSpec(head(rest1)) : [sym("pure"), null, ""]);
+            const bforms = (al_truthy(hascap) ? tail(rest1) : rest1);
+            const cinfo = xalSplitContractsLoop(bforms, null, null, null);
+            const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
+            const ens = ((retPred === null) ? al_at(cinfo, 1n) : cons(retPred, al_at(cinfo, 1n)));
+            return [
+              fnm,
+              params,
+              al_at(cinfo, 3n),
+              ptypes,
+              retTy,
+              true,
+              reqs,
+              ens,
+              al_at(cinfo, 2n),
+              al_at(cvec, 0n),
+              al_at(cvec, 1n),
+              al_at(cvec, 2n),
+              tparams
+            ];
+          }
+        } else {
+          return null;
+        }
       } else {
-        const cvec = (al_truthy(hascap) ? xalParseFnCapSpec(head(rest1)) : [sym("pure"), null, ""]);
-        const bforms = (al_truthy(hascap) ? tail(rest1) : rest1);
-        const cinfo = xalSplitContractsLoop(bforms, null, null, null);
-        const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
-        const ens = ((retPred === null) ? al_at(cinfo, 1n) : cons(retPred, al_at(cinfo, 1n)));
-        return [fnm, params, al_at(cinfo, 3n), ptypes, retTy, true, reqs, ens, al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n), tparams];
+        const hascap = (pairp(after) ? xalCapFormP(head(after)) : null);
+        if ((al_truthy(hascap) && (tail(after) === null))) {
+          return null;
+        } else {
+          const cvec = (al_truthy(hascap) ? xalParseFnCapSpec(head(after)) : [sym("pure"), null, ""]);
+          const bforms = (al_truthy(hascap) ? tail(after) : after);
+          const cinfo = xalSplitContractsLoop(bforms, null, null, null);
+          const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
+          return [
+            fnm,
+            params,
+            al_at(cinfo, 3n),
+            ptypes,
+            null,
+            hasPt,
+            reqs,
+            al_at(cinfo, 1n),
+            al_at(cinfo, 2n),
+            al_at(cvec, 0n),
+            al_at(cvec, 1n),
+            al_at(cvec, 2n),
+            tparams
+          ];
+        }
       }
-    } else {
-      return null;
-    }
-  } else {
-    const hascap = (pairp(after) ? xalCapFormP(head(after)) : null);
-    if ((al_truthy(hascap) && (tail(after) === null))) {
-      return null;
-    } else {
-      const cvec = (al_truthy(hascap) ? xalParseFnCapSpec(head(after)) : [sym("pure"), null, ""]);
-      const bforms = (al_truthy(hascap) ? tail(after) : after);
-      const cinfo = xalSplitContractsLoop(bforms, null, null, null);
-      const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
-      return [fnm, params, al_at(cinfo, 3n), ptypes, null, hasPt, reqs, al_at(cinfo, 1n), al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n), tparams];
-    }
-  }
-})());
+    })());
   } else {
     return null;
   }
@@ -2349,7 +2869,13 @@ function xalCheckTparamsLoop(tps, seen) {
 function xalParseTypeHeader(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
     return cons(hdr, null);
-  } else if ((pairp(hdr) && al_truthy(xalProperListP(hdr)) && (xalProperListLen(hdr) >= 2n) && symbolp(head(hdr)) && (!(head(hdr) === null)) && (!(al_truthy(xalnTagP(hdr, true)))) && al_truthy(xalCheckTparamsLoop(tail(hdr), new Map())))) {
+  } else if ((pairp(hdr) &&
+    al_truthy(xalProperListP(hdr)) &&
+    (xalProperListLen(hdr) >= 2n) &&
+    symbolp(head(hdr)) &&
+    (!(head(hdr) === null)) &&
+    (!(al_truthy(xalnTagP(hdr, true)))) &&
+    al_truthy(xalCheckTparamsLoop(tail(hdr), new Map())))) {
     return cons(head(hdr), tail(hdr));
   } else {
     return null;
@@ -2363,7 +2889,11 @@ function xalCollectTypeNamesLoop(forms, tmap) {
     return tmap;
   } else {
     const f = head(forms);
-    if ((pairp(f) && (al_truthy(xalnTagP(f, sym("defstruct"))) || al_truthy(xalnTagP(f, sym("struct"))) || al_truthy(xalnTagP(f, sym("data")))) && (xalProperListLen(f) >= 2n))) {
+    if ((pairp(f) &&
+      (al_truthy(xalnTagP(f, sym("defstruct"))) ||
+        al_truthy(xalnTagP(f, sym("struct"))) ||
+        al_truthy(xalnTagP(f, sym("data")))) &&
+      (xalProperListLen(f) >= 2n))) {
       const hdr = xalParseTypeHeader(head(tail(f)));
       if ((!(hdr === null))) {
         return xalCollectTypeNamesLoop(tail(forms), mapPut(tmap, head(hdr), xalProperListLen(tail(hdr))));
@@ -2384,7 +2914,14 @@ function xalDefstructRawFieldsWith(r2, tmap, tparams) {
     const f0 = head(r2);
     if ((f0 === null)) {
       return null;
-    } else if ((symbolp(head(f0)) && pairp(tail(f0)) && (tail(tail(f0)) === null) && (al_truthy(xalKnownTypeSymP(head(tail(f0)))) || pairp(head(tail(f0))) || (symbolp(head(tail(f0))) && (xalLastSlashLoop(String(head(tail(f0))), 0n, -1n) >= 0n)) || ((!(tparams === null)) && (!(member(head(tail(f0)), tparams) === null))) || ((!(tmap === null)) && tmap.has(head(tail(f0))))))) {
+    } else if ((symbolp(head(f0)) &&
+      pairp(tail(f0)) &&
+      (tail(tail(f0)) === null) &&
+      (al_truthy(xalKnownTypeSymP(head(tail(f0)))) ||
+        pairp(head(tail(f0))) ||
+        (symbolp(head(tail(f0))) && (xalLastSlashLoop(String(head(tail(f0))), 0n, -1n) >= 0n)) ||
+        ((!(tparams === null)) && (!(member(head(tail(f0)), tparams) === null))) ||
+        ((!(tmap === null)) && tmap.has(head(tail(f0))))))) {
       return [f0];
     } else {
       return f0;
@@ -2396,7 +2933,9 @@ function xalDefstructRawFieldsWith(r2, tmap, tparams) {
 
 /** Returns nil or (vec sname fields ftypes has-t tparams) */
 function xalParseDefstructFormWith(f, tmap) {
-  if ((pairp(f) && (al_truthy(xalnTagP(f, sym("defstruct"))) || al_truthy(xalnTagP(f, sym("struct")))) && (xalProperListLen(f) >= 2n))) {
+  if ((pairp(f) &&
+    (al_truthy(xalnTagP(f, sym("defstruct"))) || al_truthy(xalnTagP(f, sym("struct")))) &&
+    (xalProperListLen(f) >= 2n))) {
     const hdr = xalParseTypeHeader(head(tail(f)));
     if ((hdr === null)) {
       return null;
@@ -2708,7 +3247,10 @@ function xalTaExpandTypeBudget(ty, amap, subst, active, depth, budget) {
       const atps = al_at(arec, 1n);
       const atarget = al_at(arec, 2n);
       if ((!(atps === null))) {
-        return cons(null, ("Type error: type alias " + String(ty) + " expects " + String(xalProperListLen(atps)) + " type arguments, got 0"));
+        return cons(
+          null,
+          ("Type error: type alias " + String(ty) + " expects " + String(xalProperListLen(atps)) + " type arguments, got 0")
+        );
       } else if (active.has(ty)) {
         return cons(null, ("Type error: cyclic type alias involving " + String(ty)));
       } else {
@@ -2717,7 +3259,11 @@ function xalTaExpandTypeBudget(ty, amap, subst, active, depth, budget) {
     } else {
       return cons(true, cons(ty, b1));
     }
-  } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)) && (!(al_truthy(xalnTagP(ty, true)))))) {
+  } else if ((pairp(ty) &&
+    al_truthy(xalProperListP(ty)) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    (!(al_truthy(xalnTagP(ty, true)))))) {
     const hd = head(ty);
     const args = tail(ty);
     const n = xalProperListLen(args);
@@ -2739,14 +3285,17 @@ function xalTaExpandTypeBudget(ty, amap, subst, active, depth, budget) {
       if ((expected === 0n)) {
         return cons(null, ("Type error: type alias " + String(hd) + " takes no type arguments"));
       } else if ((!(n === expected))) {
-        return cons(null, ("Type error: type alias " + String(hd) + " expects " + String(expected) + " type arguments, got " + String(n)));
+        return cons(
+          null,
+          ("Type error: type alias " + String(hd) + " expects " + String(expected) + " type arguments, got " + String(n))
+        );
       } else if (active.has(hd)) {
         return cons(null, ("Type error: cyclic type alias involving " + String(hd)));
       } else {
         return xalLetOk((eargs(xalTaExpandTypeListBudget(args, amap, subst, active, al_wrap((depth - 1n)), b1, null)))(), (() => {
-  const subst2 = xalTaBindSubst(atps, head(eargs), new Map());
-  return xalTaExpandTypeBudget(atarget, amap, subst2, mapPut(active, hd, true), al_wrap((depth - 1n)), tail(eargs));
-})());
+          const subst2 = xalTaBindSubst(atps, head(eargs), new Map());
+          return xalTaExpandTypeBudget(atarget, amap, subst2, mapPut(active, hd, true), al_wrap((depth - 1n)), tail(eargs));
+        })());
       }
     } else {
       return xalLetOk((eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, null)))(), cons(true, cons(cons(hd, head(eargs)), tail(eargs))));
@@ -2788,7 +3337,16 @@ function xalTaExpandLetBinds(bnds, amap, subst, depth, acc) {
     if ((pairp(b) && al_truthy(xalProperListP(b)) && (xalProperListLen(b) === 2n))) {
       const lhs = head(b);
       const rhs = head(tail(b));
-      return xalLetOk((elhs(((pairp(lhs) && al_truthy(xalProperListP(lhs)) && (xalProperListLen(lhs) === 2n) && symbolp(head(lhs))) ? xalLetOk((et(xalTaExpandType(head(tail(lhs)), amap, subst, new Map(), depth)))(), cons(true, [head(lhs), et])) : cons(true, lhs))))(erhs(xalTaExpandExpr(rhs, amap, subst, depth))), xalTaExpandLetBinds(tail(bnds), amap, subst, depth, cons([elhs, erhs], acc)));
+      return xalLetOk((elhs(
+        (
+          (pairp(lhs) &&
+            al_truthy(xalProperListP(lhs)) &&
+            (xalProperListLen(lhs) === 2n) &&
+            symbolp(head(lhs)))
+            ? xalLetOk((et(xalTaExpandType(head(tail(lhs)), amap, subst, new Map(), depth)))(), cons(true, [head(lhs), et]))
+            : cons(true, lhs)
+        )
+      ))(erhs(xalTaExpandExpr(rhs, amap, subst, depth))), xalTaExpandLetBinds(tail(bnds), amap, subst, depth, cons([elhs, erhs], acc)));
     } else {
       return xalTaExpandLetBinds(tail(bnds), amap, subst, depth, cons(b, acc));
     }
@@ -2838,9 +3396,9 @@ function xalTaExpandMatchCls(cls, amap, subst, depth, acc) {
       const guard = al_at(sr, 3n);
       const body = al_at(sr, 4n);
       return xalLetOk((eg((al_truthy(hasg) ? xalTaExpandExpr(guard, amap, subst, depth) : cons(true, null))))(eb(xalTaExpandExprList(body, amap, subst, depth, null))), (() => {
-  const ncl = (al_truthy(hasg) ? cons(pat, cons(sym(":when"), cons(eg, eb))) : cons(pat, eb));
-  return xalTaExpandMatchCls(tail(cls), amap, subst, depth, cons(ncl, acc));
-})());
+        const ncl = (al_truthy(hasg) ? cons(pat, cons(sym(":when"), cons(eg, eb))) : cons(pat, eb));
+        return xalTaExpandMatchCls(tail(cls), amap, subst, depth, cons(ncl, acc));
+      })());
     }
   }
 }
@@ -2865,7 +3423,9 @@ function xalTaExpandExpr(expr, amap, subst, depth) {
     const args = tail(expr);
     if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
       return cons(true, expr);
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) && pairp(args) && al_truthy(xalProperListP(head(args))))) {
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
+      pairp(args) &&
+      al_truthy(xalProperListP(head(args))))) {
       return xalLetOk((eb(xalTaExpandLetBinds(head(args), amap, subst, depth, null)))(ebd(xalTaExpandExprList(tail(args), amap, subst, depth, null))), cons(true, cons(hd, cons(eb, ebd))));
     } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(args) && pairp(tail(args)))) {
       return xalLetOk((ep(xalTaExpandExpr(head(tail(args)), amap, subst, depth)))(ebd(xalTaExpandExprList(tail(tail(args)), amap, subst, depth, null))), cons(true, cons(hd, cons(head(args), cons(ep, ebd)))));
@@ -2889,7 +3449,10 @@ function xalTaExpandStructFields(fields, amap, subst, depth, acc) {
     return cons(true, reverse(acc));
   } else {
     const fld = head(fields);
-    if ((pairp(fld) && al_truthy(xalProperListP(fld)) && (xalProperListLen(fld) === 2n) && symbolp(head(fld)))) {
+    if ((pairp(fld) &&
+      al_truthy(xalProperListP(fld)) &&
+      (xalProperListLen(fld) === 2n) &&
+      symbolp(head(fld)))) {
       return xalLetOk((et(xalTaExpandType(head(tail(fld)), amap, subst, new Map(), depth)))(), xalTaExpandStructFields(tail(fields), amap, subst, depth, cons([head(fld), et], acc)));
     } else {
       return xalTaExpandStructFields(tail(fields), amap, subst, depth, cons(fld, acc));
@@ -2921,20 +3484,23 @@ function xalTaCollectLoop(forms, amap, aorder, baseTmap, allTmap, sdTparams) {
       const hn = stringDowncase(String(head(f)));
       if (al_equal(hn, "type")) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) === 3n)))) {
-          return cons(null, "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))");
+          return cons(
+            null,
+            "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))"
+          );
         } else {
           return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(), (() => {
-  const aname = head(hr);
-  const atps = tail(hr);
-  const ar = xalProperListLen(atps);
-  if (amap.has(aname)) {
-    return cons(null, ("Type error: duplicate type alias " + String(aname)));
-  } else if (baseTmap.has(aname)) {
-    return cons(null, ("Type error: type alias " + String(aname) + " conflicts with type declaration"));
-  } else {
-    return xalTaCollectLoop(tail(forms), mapPut(amap, aname, [aname, atps, nth(2n, f)]), cons(aname, aorder), baseTmap, mapPut(allTmap, aname, ar), sdTparams);
-  }
-})());
+            const aname = head(hr);
+            const atps = tail(hr);
+            const ar = xalProperListLen(atps);
+            if (amap.has(aname)) {
+              return cons(null, ("Type error: duplicate type alias " + String(aname)));
+            } else if (baseTmap.has(aname)) {
+              return cons(null, ("Type error: type alias " + String(aname) + " conflicts with type declaration"));
+            } else {
+              return xalTaCollectLoop(tail(forms), mapPut(amap, aname, [aname, atps, nth(2n, f)]), cons(aname, aorder), baseTmap, mapPut(allTmap, aname, ar), sdTparams);
+            }
+          })());
         }
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
         if ((al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n))) {
@@ -2954,7 +3520,10 @@ function xalTaCollectLoop(forms, amap, aorder, baseTmap, allTmap, sdTparams) {
         } else {
           return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
         if ((al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n))) {
           return xalLetOk(_hr(xalParseDefunHeaderChecked(head(tail(f))))(), xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams));
         } else {
@@ -2979,7 +3548,14 @@ function xalTaValidateAll(aorder, amap, baseTmap) {
     const atps = al_at(arec, 1n);
     const atarget = al_at(arec, 2n);
     const idSubst = xalTaIdSubst(atps, new Map());
-    return xalLetOk((et(xalTaExpandType(atarget, amap, idSubst, mapPut(new Map(), aname, true), 64n)))(), (((!(et === null)) && (!(al_eq(et, true))) && (!(al_eq(et, sym("_")))) && al_truthy(xalTypeExprP(et, xalTmapWithTparams(baseTmap, atps)))) ? xalTaValidateAll(tail(aorder), amap, baseTmap) : cons(null, ("Type error: invalid target type in type alias " + String(aname)))));
+    return xalLetOk((et(xalTaExpandType(atarget, amap, idSubst, mapPut(new Map(), aname, true), 64n)))(), (
+      ((!(et === null)) &&
+        (!(al_eq(et, true))) &&
+        (!(al_eq(et, sym("_")))) &&
+        al_truthy(xalTypeExprP(et, xalTmapWithTparams(baseTmap, atps))))
+        ? xalTaValidateAll(tail(aorder), amap, baseTmap)
+        : cons(null, ("Type error: invalid target type in type alias " + String(aname)))
+    ));
   }
 }
 
@@ -3004,9 +3580,13 @@ function xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, acc) {
           const subst = xalTaIdSubst(tparams, new Map());
           const fields = xalDefstructRawFieldsWith(tail(tail(f)), allTmap, tparams);
           return xalLetOk((ef(xalTaExpandStructFields(fields, amap, subst, 64n, null)))(), (() => {
-  const nf = ((pairp(ef) && (tail(ef) === null) && pairp(head(ef))) ? [head(f), head(tail(f)), ef] : cons(head(f), cons(head(tail(f)), ef)));
-  return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
-})());
+            const nf = (
+              (pairp(ef) && (tail(ef) === null) && pairp(head(ef)))
+                ? [head(f), head(tail(f)), ef]
+                : cons(head(f), cons(head(tail(f)), ef))
+            );
+            return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
+          })());
         }
       } else if (al_equal(hn, "data")) {
         const hdr = (pairp(tail(f)) ? xalParseTypeHeader(head(tail(f))) : null);
@@ -3016,33 +3596,46 @@ function xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, acc) {
           const subst = xalTaIdSubst(tail(hdr), new Map());
           return xalLetOk((ev(xalTaExpandDataVars(tail(tail(f)), amap, subst, 64n, null)))(), xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(cons(sym("data"), cons(head(tail(f)), ev)), acc)));
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
         if (((xalProperListLen(f) < 4n) || (!(al_truthy(xalProperListP(nth(2n, f))))))) {
           return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
         } else {
           return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(), (() => {
-  const tparams = tail(hr);
-  const subst = xalTaIdSubst(tparams, new Map());
-  const tmapFn = ((tparams === null) ? wave1Tmap : xalTmapWithTparams(allTmap, tparams));
-  const resIsTp = xalTparamsHasNameP(tparams, "result");
-  return xalLetOk((ep(xalTaExpandParams(nth(2n, f), amap, subst, 64n, null)))(), (() => {
-  const sig = xalModSplitDefunSig(tail(tail(tail(f))));
-  const hasret = al_at(sig, 0n);
-  const hascap = al_at(sig, 2n);
-  const rawcap = al_at(sig, 3n);
-  return xalLetOk((er((al_truthy(hasret) ? (() => {
-  const rr = xalSplitRetRefinementIn(al_at(sig, 1n), tmapFn, resIsTp);
-  const rt0 = head(rr);
-  const rp0 = tail(rr);
-  return xalLetOk((ert(xalTaExpandType(rt0, amap, subst, new Map(), 64n)))(), ((rp0 === null) ? cons(true, ert) : xalLetOk((erp(xalTaExpandExpr(rp0, amap, subst, 64n)))(), cons(true, [ert, erp]))));
-})() : cons(true, null))))(eb(xalTaExpandExprList(al_at(sig, 4n), amap, subst, 64n, null))), (() => {
-  const withcap = (al_truthy(hascap) ? cons(rawcap, eb) : eb);
-  const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(er, withcap)) : withcap);
-  const nf = cons(head(f), cons(head(tail(f)), cons(ep, nrest)));
-  return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
-})());
-})());
-})());
+            const tparams = tail(hr);
+            const subst = xalTaIdSubst(tparams, new Map());
+            const tmapFn = ((tparams === null) ? wave1Tmap : xalTmapWithTparams(allTmap, tparams));
+            const resIsTp = xalTparamsHasNameP(tparams, "result");
+            return xalLetOk((ep(xalTaExpandParams(nth(2n, f), amap, subst, 64n, null)))(), (() => {
+              const sig = xalModSplitDefunSig(tail(tail(tail(f))));
+              const hasret = al_at(sig, 0n);
+              const hascap = al_at(sig, 2n);
+              const rawcap = al_at(sig, 3n);
+              return xalLetOk((er(
+                (
+                  al_truthy(hasret)
+                    ? (() => {
+                      const rr = xalSplitRetRefinementIn(al_at(sig, 1n), tmapFn, resIsTp);
+                      const rt0 = head(rr);
+                      const rp0 = tail(rr);
+                      return xalLetOk((ert(xalTaExpandType(rt0, amap, subst, new Map(), 64n)))(), (
+                        (rp0 === null)
+                          ? cons(true, ert)
+                          : xalLetOk((erp(xalTaExpandExpr(rp0, amap, subst, 64n)))(), cons(true, [ert, erp]))
+                      ));
+                    })()
+                    : cons(true, null)
+                )
+              ))(eb(xalTaExpandExprList(al_at(sig, 4n), amap, subst, 64n, null))), (() => {
+                const withcap = (al_truthy(hascap) ? cons(rawcap, eb) : eb);
+                const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(er, withcap)) : withcap);
+                const nf = cons(head(f), cons(head(tail(f)), cons(ep, nrest)));
+                return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
+              })());
+            })());
+          })());
         }
       } else if ((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem"))) {
         if (al_truthy(xalLawFormValidP(f))) {
@@ -3062,17 +3655,17 @@ function xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, acc) {
 /** Validates function type-parameter headers and expands all `(type ...)` aliases across a program before purity/type checks. */
 function xalExpandTypeAliases(forms) {
   return xalLetOk((col(xalTaCollectLoop(forms, new Map(), null, new Map(), new Map(), null)))(), (() => {
-  const amap = al_at(col, 0n);
-  const aorder = al_at(col, 1n);
-  const baseTmap = al_at(col, 2n);
-  const allTmap = al_at(col, 3n);
-  const wave1Tmap = al_at(col, 4n);
-  if ((aorder === null)) {
-    return cons(true, forms);
-  } else {
-    return xalLetOk((_ok(xalTaValidateAll(aorder, amap, baseTmap)))(), xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, null));
-  }
-})());
+    const amap = al_at(col, 0n);
+    const aorder = al_at(col, 1n);
+    const baseTmap = al_at(col, 2n);
+    const allTmap = al_at(col, 3n);
+    const wave1Tmap = al_at(col, 4n);
+    if ((aorder === null)) {
+      return cons(true, forms);
+    } else {
+      return xalLetOk((_ok(xalTaValidateAll(aorder, amap, baseTmap)))(), xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, null));
+    }
+  })());
 }
 
 /** Enforce Lean-extraction purity and type-annotation validity across pre-parsed `defun`, `struct`, `data`, laws, and top-level forms. */
@@ -3089,7 +3682,8 @@ function xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap)
       const localFnTmap = ((ftps === null) ? fnTmap : xalTmapWithTparams(tmap, ftps));
       if ((!(al_at(drec, 10n) === null))) {
         return cons(null, al_at(drec, 10n));
-      } else if ((!(al_truthy(xalCheckOptTypesValidP(al_at(drec, 3n), localFnTmap)) && ((al_at(drec, 4n) === null) || al_truthy(xalTypeExprP(al_at(drec, 4n), localFnTmap)))))) {
+      } else if ((!(al_truthy(xalCheckOptTypesValidP(al_at(drec, 3n), localFnTmap)) &&
+        ((al_at(drec, 4n) === null) || al_truthy(xalTypeExprP(al_at(drec, 4n), localFnTmap)))))) {
         return cons(null, ("invalid type annotation in defun " + String(al_at(drec, 0n))));
       } else if (al_eq(al_at(drec, 9n), sym("effect"))) {
         return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
@@ -3164,25 +3758,25 @@ function xalModeledNameConflict(names) {
 /** Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records. */
 function xalVerifyPurityAndParse(forms0) {
   return xalLetOk(forms(xalExpandTypeAliases(forms0))(), (() => {
-  const tmap = xalCollectTypeNamesLoop(forms, new Map());
-  const ae = xalCollectAllowedOpsLoop(forms, tmap, new Map(), new Map(), null);
-  const allowed = al_at(ae, 0n);
-  const effects = al_at(ae, 1n);
-  const parsed = al_at(ae, 2n);
-  const vmap = xalCollectVmapFromParsed(parsed, new Map());
-  const fnTmap = xalCollectAllTparamsTmap(parsed, tmap);
-  const conflict = al_or(xalModeledNameConflict(mapKeys(allowed)), () => xalModeledNameConflict(mapKeys(effects)));
-  if ((conflict === null)) {
-    const okR = xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap);
-    if ((head(okR) === null)) {
-      return okR;
+    const tmap = xalCollectTypeNamesLoop(forms, new Map());
+    const ae = xalCollectAllowedOpsLoop(forms, tmap, new Map(), new Map(), null);
+    const allowed = al_at(ae, 0n);
+    const effects = al_at(ae, 1n);
+    const parsed = al_at(ae, 2n);
+    const vmap = xalCollectVmapFromParsed(parsed, new Map());
+    const fnTmap = xalCollectAllTparamsTmap(parsed, tmap);
+    const conflict = al_or(xalModeledNameConflict(mapKeys(allowed)), () => xalModeledNameConflict(mapKeys(effects)));
+    if ((conflict === null)) {
+      const okR = xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap);
+      if ((head(okR) === null)) {
+        return okR;
+      } else {
+        return cons(true, cons(tmap, parsed));
+      }
     } else {
-      return cons(true, cons(tmap, parsed));
+      return cons(null, ("Lean verify error: declaration shadows modeled operator " + String(conflict)));
     }
-  } else {
-    return cons(null, ("Lean verify error: declaration shadows modeled operator " + String(conflict)));
-  }
-})());
+  })());
 }
 
 /** Top-level purity-verification pass: collects type/op tables, rejects builtin shadowing, and checks all forms. */
@@ -3268,7 +3862,12 @@ function xalCollectParsedLoop(parsed, defuns, tdecls, laws, topOther, defMap, st
       const vs = al_at(darec, 1n);
       const tps = al_at(darec, 2n);
       return xalCollectParsedLoop(tail(parsed), defuns, cons(cons(sym("data"), darec), tdecls), laws, topOther, defMap, structMap, mapPut(dataMap, tn, darec), xalRegVariantsLoop(tn, vs, tps, variantMap), sopMap);
-    } else if ((pairp(f) && (al_truthy(xalnTagP(f, sym("law"))) || al_truthy(xalnTagP(f, sym("bidi-law"))) || al_truthy(xalnTagP(f, sym("verify-theorem")))) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))))) {
+    } else if ((pairp(f) &&
+      (al_truthy(xalnTagP(f, sym("law"))) ||
+        al_truthy(xalnTagP(f, sym("bidi-law"))) ||
+        al_truthy(xalnTagP(f, sym("verify-theorem")))) &&
+      (xalProperListLen(f) >= 5n) &&
+      symbolp(head(tail(f))))) {
       return xalCollectParsedLoop(tail(parsed), defuns, tdecls, cons(f, laws), topOther, defMap, structMap, dataMap, variantMap, sopMap);
     } else if ((pairp(f) && al_truthy(xalnTagP(f, sym("export"))))) {
       return xalCollectParsedLoop(tail(parsed), defuns, tdecls, laws, topOther, defMap, structMap, dataMap, variantMap, sopMap);
@@ -3303,13 +3902,16 @@ function xalCollectCallsLoop(stk, defMap, acc) {
         return xalCollectCallsLoop(xalRevAppend(expr, rem), defMap, acc);
       } else if (al_eq(hd, sym("quote"))) {
         return xalCollectCallsLoop(rem, defMap, acc);
-      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && pairp(tail(expr)))) {
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+        pairp(tail(expr)))) {
         const binds = head(tail(expr));
         const body = tail(tail(expr));
         const stk1 = xalRevAppend(body, rem);
         const stk2 = (al_truthy(xalProperListP(binds)) ? xalPushBindVals(binds, stk1) : stk1);
         return xalCollectCallsLoop(stk2, defMap, acc);
-      } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tail(expr)) && pairp(tail(tail(expr))))) {
+      } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
+        pairp(tail(expr)) &&
+        pairp(tail(tail(expr))))) {
         return xalCollectCallsLoop(xalRevAppend(tail(tail(expr)), rem), defMap, acc);
       } else if (al_eq(hd, sym("cond"))) {
         return xalCollectCallsLoop(xalPushCondClauses(tail(expr), rem), defMap, acc);
@@ -3425,7 +4027,11 @@ function xalSccScan(stack, cg, seen, active, candidates, preorder, cyclic) {
 
 /** A root whose callees are all leaves cannot be in a component with a cycle. */
 function xalSccNonterminalEdgeP(edges, cg) {
-  return ((!(edges === null)) ? (cg.has(head(edges)) ? true : xalSccNonterminalEdgeP(tail(edges), cg)) : null);
+  return (
+    (!(edges === null))
+      ? (cg.has(head(edges)) ? true : xalSccNonterminalEdgeP(tail(edges), cg))
+      : null
+  );
 }
 
 /** Launches Gabow SCC scans from each unvisited function that has at least one non-leaf callee. */
@@ -3621,7 +4227,10 @@ function xalCheckDupVariantsInVs(tname, vs, seen) {
   } else {
     const vn = al_at(head(vs), 0n);
     if (seen.has(vn)) {
-      return cons(null, ("duplicate data variant '" + String(vn) + "' in data " + String(tname) + " (already declared in " + String(seen.get(vn)) + ")"));
+      return cons(
+        null,
+        ("duplicate data variant '" + String(vn) + "' in data " + String(tname) + " (already declared in " + String(seen.get(vn)) + ")")
+      );
     } else {
       return xalCheckDupVariantsInVs(tname, tail(vs), mapPut(seen, vn, tname));
     }
@@ -3708,7 +4317,11 @@ function xalBuildTdeclDeps(tdecls, tmap, depmap) {
     const kind = head(td);
     const rec = tail(td);
     const tn = al_at(rec, 0n);
-    const deps = (al_eq(kind, sym("data")) ? xalCollectVariantsDeps(al_at(rec, 1n), tn, tmap, null) : xalCollectTylistDeps(al_at(rec, 2n), tn, tmap, null));
+    const deps = (
+      al_eq(kind, sym("data"))
+        ? xalCollectVariantsDeps(al_at(rec, 1n), tn, tmap, null)
+        : xalCollectTylistDeps(al_at(rec, 2n), tn, tmap, null)
+    );
     return xalBuildTdeclDeps(tail(tdecls), tmap, mapPut(depmap, tn, deps));
   }
 }
@@ -3810,7 +4423,11 @@ function xalFxDivOpP(op) {
 
 /** Tests whether a literal divisor evaluates to zero (including multiples of 2^61 for fixnum ops). */
 function xalZeroLitP(expr, isFx) {
-  return (numberp(expr) ? (al_truthy(isFx) ? al_bool((al_mod(expr, xalFxModConst()) === 0n)) : al_bool((expr === 0n))) : null);
+  return (
+    numberp(expr)
+      ? (al_truthy(isFx) ? al_bool((al_mod(expr, xalFxModConst()) === 0n)) : al_bool((expr === 0n)))
+      : null
+  );
 }
 
 /** Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero. */
@@ -3986,7 +4603,23 @@ function xalIntCmpOpP(op) {
 
 /** Checks whether an `if` test is a binary integer comparison over pure-Int subexpressions. */
 function xalPureIntCondP(expr, vars) {
-  return (pairp(expr) ? (symbolp(head(expr)) ? (al_truthy(xalIntCmpOpP(head(expr))) ? ((xalProperListLen(expr) === 3n) ? (al_truthy(xalPureIntExprP(nth(1n, expr), vars)) ? xalPureIntExprP(nth(2n, expr), vars) : null) : null) : null) : null) : null);
+  return (
+    pairp(expr)
+      ? (
+        symbolp(head(expr))
+          ? (
+            al_truthy(xalIntCmpOpP(head(expr)))
+              ? (
+                (xalProperListLen(expr) === 3n)
+                  ? (al_truthy(xalPureIntExprP(nth(1n, expr), vars)) ? xalPureIntExprP(nth(2n, expr), vars) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Verifies that every argument expression in an integer operator call is pure-Int. */
@@ -4007,7 +4640,9 @@ function xalPureIntBindsP(binds, vars, seqP) {
   } else {
     const b = head(binds);
     const lp = ((pairp(b) && (xalProperListLen(b) === 2n)) ? xalLetLhsParts(head(b)) : null);
-    if (((!(lp === null)) && ((tail(lp) === null) || al_eq(xalScalarKind(tail(lp)), sym("int"))) && al_truthy(xalPureIntExprP(head(tail(b)), vars)))) {
+    if (((!(lp === null)) &&
+      ((tail(lp) === null) || al_eq(xalScalarKind(tail(lp)), sym("int"))) &&
+      al_truthy(xalPureIntExprP(head(tail(b)), vars)))) {
       return xalPureIntBindsP(tail(binds), (al_truthy(seqP) ? cons(head(lp), vars) : vars), seqP);
     } else {
       return cons(null, null);
@@ -4042,18 +4677,40 @@ function xalPureIntExprP(expr, vars) {
     const hd = head(expr);
     const len_2 = xalProperListLen(expr);
     if (al_truthy(xalDivOpP(hd))) {
-      return ((len_2 === 3n) ? (al_truthy(xalNonzeroLitP(nth(2n, expr), xalFxDivOpP(hd))) ? xalPureIntExprP(nth(1n, expr), vars) : null) : null);
+      return (
+        (len_2 === 3n)
+          ? (
+            al_truthy(xalNonzeroLitP(nth(2n, expr), xalFxDivOpP(hd)))
+              ? xalPureIntExprP(nth(1n, expr), vars)
+              : null
+          )
+          : null
+      );
     } else if (al_truthy(xalIntBinOnlyOpP(hd))) {
       return ((len_2 === 3n) ? xalPureIntArgsP(tail(expr), vars) : null);
     } else if (al_truthy(xalIntArithOpP(hd))) {
       return ((len_2 >= 2n) ? xalPureIntArgsP(tail(expr), vars) : null);
     } else if ((al_eq(hd, sym("if")) && (len_2 === 4n))) {
-      return (al_truthy(xalPureIntCondP(nth(1n, expr), vars)) ? (al_truthy(xalPureIntExprP(nth(2n, expr), vars)) ? xalPureIntExprP(nth(3n, expr), vars) : null) : null);
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) && (len_2 === 3n) && al_truthy(xalProperListP(head(tail(expr)))))) {
-      return (al_truthy(xalLetBindsNoDupP(head(tail(expr)), new Map())) ? (() => {
-  const rb = xalPureIntBindsP(head(tail(expr)), vars, null);
-  return (al_truthy(head(rb)) ? xalPureIntExprP(nth(2n, expr), xalBindNames(head(tail(expr)), vars)) : null);
-})() : null);
+      return (
+        al_truthy(xalPureIntCondP(nth(1n, expr), vars))
+          ? (al_truthy(xalPureIntExprP(nth(2n, expr), vars)) ? xalPureIntExprP(nth(3n, expr), vars) : null)
+          : null
+      );
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
+      (len_2 === 3n) &&
+      al_truthy(xalProperListP(head(tail(expr)))))) {
+      return (
+        al_truthy(xalLetBindsNoDupP(head(tail(expr)), new Map()))
+          ? (() => {
+            const rb = xalPureIntBindsP(head(tail(expr)), vars, null);
+            return (
+              al_truthy(head(rb))
+                ? xalPureIntExprP(nth(2n, expr), xalBindNames(head(tail(expr)), vars))
+                : null
+            );
+          })()
+          : null
+      );
     } else if ((al_eq(hd, sym("let*")) && (len_2 === 3n) && al_truthy(xalProperListP(head(tail(expr)))))) {
       const rb = xalPureIntBindsP(head(tail(expr)), vars, true);
       return (al_truthy(head(rb)) ? xalPureIntExprP(nth(2n, expr), tail(rb)) : null);
@@ -4079,7 +4736,10 @@ function xalLeanKeywordP(s) {
     switch (al_at(s, 0n)) {
       case 97n:
       {
-        return (al_equal(s, "abbrev") || (al_equal(s, "axiom") || (al_equal(s, "at") || (al_equal(s, "as") || al_equal(s, "admit")))));
+        return (
+          al_equal(s, "abbrev") ||
+          (al_equal(s, "axiom") || (al_equal(s, "at") || (al_equal(s, "as") || al_equal(s, "admit"))))
+        );
       }
       case 98n:
       {
@@ -4095,11 +4755,29 @@ function xalLeanKeywordP(s) {
       }
       case 101n:
       {
-        return (al_equal(s, "end") || (al_equal(s, "else") || (al_equal(s, "example") || (al_equal(s, "extends") || (al_equal(s, "exists") || al_equal(s, "export"))))));
+        return (
+          al_equal(s, "end") ||
+          (
+            al_equal(s, "else") ||
+            (
+              al_equal(s, "example") ||
+              (al_equal(s, "extends") || (al_equal(s, "exists") || al_equal(s, "export")))
+            )
+          )
+        );
       }
       case 102n:
       {
-        return (al_equal(s, "fun") || (al_equal(s, "for") || (al_equal(s, "from") || (al_equal(s, "fuel") || (al_equal(s, "false") || al_equal(s, "forall"))))));
+        return (
+          al_equal(s, "fun") ||
+          (
+            al_equal(s, "for") ||
+            (
+              al_equal(s, "from") ||
+              (al_equal(s, "fuel") || (al_equal(s, "false") || al_equal(s, "forall")))
+            )
+          )
+        );
       }
       case 104n:
       {
@@ -4107,7 +4785,16 @@ function xalLeanKeywordP(s) {
       }
       case 105n:
       {
-        return (al_equal(s, "if") || (al_equal(s, "in") || (al_equal(s, "import") || (al_equal(s, "inductive") || (al_equal(s, "instance") || al_equal(s, "is"))))));
+        return (
+          al_equal(s, "if") ||
+          (
+            al_equal(s, "in") ||
+            (
+              al_equal(s, "import") ||
+              (al_equal(s, "inductive") || (al_equal(s, "instance") || al_equal(s, "is")))
+            )
+          )
+        );
       }
       case 108n:
       {
@@ -4127,7 +4814,10 @@ function xalLeanKeywordP(s) {
       }
       case 112n:
       {
-        return (al_equal(s, "partial") || (al_equal(s, "private") || (al_equal(s, "protected") || al_equal(s, "prop"))));
+        return (
+          al_equal(s, "partial") ||
+          (al_equal(s, "private") || (al_equal(s, "protected") || al_equal(s, "prop")))
+        );
       }
       case 114n:
       {
@@ -4135,11 +4825,29 @@ function xalLeanKeywordP(s) {
       }
       case 115n:
       {
-        return (al_equal(s, "structure") || (al_equal(s, "section") || (al_equal(s, "show") || (al_equal(s, "syntax") || (al_equal(s, "set_option") || (al_equal(s, "sorry") || al_equal(s, "sorryAx")))))));
+        return (
+          al_equal(s, "structure") ||
+          (
+            al_equal(s, "section") ||
+            (
+              al_equal(s, "show") ||
+              (
+                al_equal(s, "syntax") ||
+                (al_equal(s, "set_option") || (al_equal(s, "sorry") || al_equal(s, "sorryAx")))
+              )
+            )
+          )
+        );
       }
       case 116n:
       {
-        return (al_equal(s, "then") || (al_equal(s, "theorem") || (al_equal(s, "try") || (al_equal(s, "true") || (al_equal(s, "type") || al_equal(s, "to"))))));
+        return (
+          al_equal(s, "then") ||
+          (
+            al_equal(s, "theorem") ||
+            (al_equal(s, "try") || (al_equal(s, "true") || (al_equal(s, "type") || al_equal(s, "to"))))
+          )
+        );
       }
       case 117n:
       {
@@ -4163,7 +4871,13 @@ function xalLeanKeywordP(s) {
 
 /** Checks whether a byte is an ASCII alphanumeric or underscore allowed directly in Lean identifiers. */
 function xalIsIdentChar(c) {
-  return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 95n)))));
+  return (
+    (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
+    (
+      (al_bool((c >= 65n)) && al_bool((c <= 90n))) ||
+      ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 95n)))
+    )
+  );
 }
 
 /** Translates Alien punctuation characters (`-`, `?`, `!`, `+`, etc.) into readable Lean identifier fragments. */
@@ -4220,7 +4934,19 @@ function xalLeanIdent(sym_2) {
   const san1 = ((al_len(san) === 0n) ? "v_empty" : san);
   const c0 = al_at(san1, 0n);
   const san2 = (((c0 >= 48n) && (c0 <= 57n)) ? ("v_" + san1) : san1);
-  const san3 = ((al_at(san2, 0n) === 95n) ? ((al_truthy(xalStrStartsWithP(san2, "__xal_")) || al_truthy(xalStrStartsWithP(san2, "_xa_result")) || al_truthy(xalStrStartsWithP(san2, "_h_req")) || al_equal(san2, "_h") || al_equal(san2, "_")) ? ("u" + san2) : san2) : san2);
+  const san3 = (
+    (al_at(san2, 0n) === 95n)
+      ? (
+        (al_truthy(xalStrStartsWithP(san2, "__xal_")) ||
+          al_truthy(xalStrStartsWithP(san2, "_xa_result")) ||
+          al_truthy(xalStrStartsWithP(san2, "_h_req")) ||
+          al_equal(san2, "_h") ||
+          al_equal(san2, "_"))
+          ? ("u" + san2)
+          : san2
+      )
+      : san2
+  );
   if (al_truthy(xalLeanKeywordP(san3))) {
     return (san3 + "_v");
   } else {
@@ -4269,33 +4995,33 @@ function xalEscLoop(s, i, n, start, acc) {
   } else {
     const c = al_at(s, i);
     const esc = (() => {
-  switch (c) {
-    case 34n:
-    {
-      return "\\\"";
-    }
-    case 92n:
-    {
-      return "\\\\";
-    }
-    case 10n:
-    {
-      return "\\n";
-    }
-    case 13n:
-    {
-      return "\\r";
-    }
-    case 9n:
-    {
-      return "\\t";
-    }
-    default:
-    {
-      return null;
-    }
-  }
-})();
+      switch (c) {
+        case 34n:
+        {
+          return "\\\"";
+        }
+        case 92n:
+        {
+          return "\\\\";
+        }
+        case 10n:
+        {
+          return "\\n";
+        }
+        case 13n:
+        {
+          return "\\r";
+        }
+        case 9n:
+        {
+          return "\\t";
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
     if ((esc === null)) {
       return xalEscLoop(s, al_wrap((i + 1n)), n, start, acc);
     } else {
@@ -4330,24 +5056,45 @@ function xalLeanInt(n) {
 
 /** Lists wildcard patterns for every `AVal` constructor to auto-generate off-diagonal `decAVal` branches. */
 function xalAvalCtorPats() {
-  return [".nil", ".int _", ".float _", ".str _", ".sym _", ".pair _ _", ".vec _", ".i64vec _", ".f64vec _", ".f32vec _", ".i32vec _", ".u8vec _", ".map _", ".err _"];
+  return [
+    ".nil",
+    ".int _",
+    ".float _",
+    ".str _",
+    ".sym _",
+    ".pair _ _",
+    ".vec _",
+    ".i64vec _",
+    ".f64vec _",
+    ".f32vec _",
+    ".i32vec _",
+    ".u8vec _",
+    ".map _",
+    ".err _"
+  ];
 }
 
-/** Emits `isFalse` disequality cases pairing one `AVal` constructor against every distinct constructor. */
+/** Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix. */
+function xalDecavalFragments(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xalDecavalFragments(tail(ps), cons(cons(("  | " + p + ", "), (p + " => isFalse (by intro h; cases h)\n")), acc));
+  }
+}
+
+/** Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry. */
 function xalDecavalOffdiagInner(p1, all, acc) {
   if ((all === null)) {
     return acc;
   } else {
     const p2 = head(all);
-    if (al_equal(p1, p2)) {
-      return xalDecavalOffdiagInner(p1, tail(all), acc);
-    } else {
-      return xalDecavalOffdiagInner(p1, tail(all), cons(("  | " + p1 + ", " + p2 + " => isFalse (by intro h; cases h)\n"), acc));
-    }
+    return xalDecavalOffdiagInner(p1, tail(all), (al_eq(p1, p2) ? acc : cons(tail(p2), cons(head(p1), acc))));
   }
 }
 
-/** Iterates over all `AVal` constructors to build the complete off-diagonal matrix for `DecidableEq AVal`. */
+/** Assemble the complete matrix in one final join to keep Lean branch order stable. */
 function xalDecavalOffdiagLoop(ps, all, acc) {
   if ((ps === null)) {
     return bytesConcat(reverse(acc));
@@ -4356,30 +5103,851 @@ function xalDecavalOffdiagLoop(ps, all, acc) {
   }
 }
 
-/** Generates all pairwise distinct constructor cases of `decAVal` so `DecidableEq AVal` has zero catch-all overlap. */
+/** Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all. */
 function xalEmitDecavalOffdiag() {
-  const ps = xalAvalCtorPats();
+  const ps = xalDecavalFragments(xalAvalCtorPats(), null);
   return xalDecavalOffdiagLoop(ps, ps, null);
 }
 
 /** Emits the shared Lean 4 core prelude body (AVal, decidable equality, runtime helpers, and map lemmas) with zero sorry. */
 function xalEmitPreludeBody() {
-  return bytesConcat(["set_option linter.unusedVariables false\n\n", "inductive AVal where\n", "  | nil : AVal\n", "  | int : Int -> AVal\n", "  | float : UInt64 -> AVal\n", "  | str : String -> AVal\n", "  | sym : String -> AVal\n", "  | pair : AVal -> AVal -> AVal\n", "  | vec : List AVal -> AVal\n", "  | i64vec : List Int -> AVal\n", "  | f64vec : List UInt64 -> AVal\n", "  | f32vec : List UInt32 -> AVal\n", "  | i32vec : List Int -> AVal\n", "  | u8vec : List Int -> AVal\n", "  | map : List (AVal × AVal) -> AVal\n", "  | err : String -> AVal\n", "  deriving Repr, BEq\n\n", "mutual\n", "def decAVal : (a b : AVal) -> Decidable (a = b)\n", "  | .nil, .nil => isTrue rfl\n", "  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .pair a1 a2, .pair b1 b2 =>\n", "    match decAVal a1 b1, decAVal a2 b2 with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | .vec xs, .vec ys =>\n", "    match decAValList xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .map xs, .map ys =>\n", "    match decAValPairs xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", xalEmitDecavalOffdiag(), "def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | x :: xs, y :: ys =>\n", "    match decAVal x y, decAValList xs ys with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | (k1, v1) :: xs, (k2, v2) :: ys =>\n", "    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with\n", "    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)\n", "    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)\n", "    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)\n", "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "end\n\n", "instance : DecidableEq AVal := decAVal\n\n", "instance : Inhabited AVal := ⟨AVal.nil⟩\n", "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n", "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n", "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n", "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n", "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n", "-- Typed-model result of + - * / mod over two UNVALIDATED ints (ADT payloads, container elements, generic\n", "-- fields): float op float does not trap at runtime (1.5 - 1.5 = 0.0, which no literal 0 matches), so no integer\n", "-- identity may hold. Built on the kernel-opaque aUnmodelled, the kernel cannot evaluate it.\n", "def aUtdInt (op : String) (a b : Int) : Int :=\n", "  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with\n", "  | AVal.int n => n\n", "  | _ => 0\n\n", "abbrev aTrue : AVal := AVal.sym \"t\"\n", "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n", "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n", "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n", "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n", "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fmod a b) | _, _ => AVal.err \"type\"\n", "abbrev aFxModVal : Int := 2305843009213693952\n", "abbrev aFxHalf   : Int := 1152921504606846976\n", "@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)\n", "@[simp] def aFxWrap (n : Int) : Int :=\n", "  let m := Int.emod n aFxModVal\n", "  if m >= aFxHalf then m - aFxModVal else m\n", "@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n", "@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n", "@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n", "@[simp] def aFxDivInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n", "@[simp] def aFxModInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')\n", "@[simp] def aFxAndInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxOrInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxXorInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxShlInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))\n", "@[simp] def aFxShrInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))\n", "@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShlLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShlInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShrLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShrInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err \"type\"\n", "@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aEq : AVal -> AVal -> AVal\n", "  | AVal.nil, AVal.nil => aTrue\n", "  | AVal.sym a, AVal.sym b => aBool (decide (a = b))\n", "  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n", "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, _ => AVal.err \"eq-heap\"\n", "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | hd :: tl => p hd || aPairListAny p tl\n", "@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => true\n", "  | hd :: tl => p hd && aPairListAll p tl\n", "@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys\n", "  | _, _ => false\n", "mutual\n", "@[simp] def aValEq : AVal -> AVal -> Bool\n", "  | .nil, .nil => true\n", "  | .int a, .int b => decide (a = b)\n", "  | .float a, .float b => Float.ofBits a == Float.ofBits b\n", "  | .str a, .str b => decide (a = b)\n", "  | .sym a, .sym b => decide (a = b)\n", "  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2\n", "  | .vec xs, .vec ys => aValListEq xs ys\n", "  | .i64vec xs, .i64vec ys => decide (xs = ys)\n", "  | .f64vec xs, .f64vec ys => aF64ListEq xs ys\n", "  | .f32vec xs, .f32vec ys => aF32ListEq xs ys\n", "  | .i32vec xs, .i32vec ys => decide (xs = ys)\n", "  | .u8vec xs, .u8vec ys => decide (xs = ys)\n", "  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys\n", "  | .err a, .err b => decide (a = b)\n", "  | _, _ => false\n", "@[simp] def aValListEq : List AVal -> List AVal -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n", "  | [], _ => true\n", "  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys\n", "@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool\n", "  | [], _, _ => false\n", "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n", "end\n", "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n", "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n", "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n", "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n", "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n", "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n", "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n", "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n", "mutual\n", "@[simp] def aHasNaN : AVal -> Bool\n", "  | .float b => aF64IsNaN b\n", "  | .f64vec xs => aF64ListHasNaN xs\n", "  | .f32vec xs => aF32ListHasNaN xs\n", "  | .pair a b => aHasNaN a || aHasNaN b\n", "  | .vec xs => aHasNaNList xs\n", "  | .map xs => aHasNaNPairs xs\n", "  | _ => false\n", "@[simp] def aHasNaNList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasNaN x || aHasNaNList xs\n", "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n", "end\n", "@[simp] def aEqual (a b : AVal) : AVal :=\n", "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n", "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n", "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n", "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n", "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n", "@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil\n", "@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)\n", "@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)\n", "@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)\n", "@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)\n", "@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)\n", "@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil\n", "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n", "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n", "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n", "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n", "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n", "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil\n\n", "-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n", "@[simp] def aKeyEq : AVal -> AVal -> Bool\n", "  | .sym x, .sym y | .str x, .str y => decide (x = y)\n", "  | .int x, .int y => decide (x = y)\n", "  | .nil, .nil => true\n", "  | x, y => aValEq x y\n", "@[simp] def aMapEmpty : AVal := AVal.map []\n", "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n", "  | [] => AVal.nil\n", "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n", "@[simp] def aMapGet : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n", "  | [] => d\n", "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n", "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n", "  | _, _, _ => AVal.err \"map-get-or\"\n", "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n", "  | [] => []\n", "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n", "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n", "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n", "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n", "@[simp] def aMapHas : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapDel : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n", "  | _, _ => AVal.map []\n", "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n", "-- Distinct key classes share no matching stored key.\n", "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n", "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n", "@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]\n", "@[simp] theorem aMapGetOrList_remove_ne (k1 k2 d : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapGetOrList k2 d (aMapRemoveList k1 kvs) = aMapGetOrList k2 d kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, h.2 k hk, ih]\n", "@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n", "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n", "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n", "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n", "@[simp] def aVecRaw : AVal -> AVal -> AVal\n", "  | AVal.err e, _ => AVal.err e\n", "  | AVal.vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n", "  | _, _ => AVal.nil\n", "@[simp] def aVecRef (v i : AVal) : AVal :=\n", "  match aVecRaw v i with\n", "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n", "  | x => x\n", "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n", "  match v, i with\n", "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n", "  | AVal.vec xs, AVal.int idx =>\n", "    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx\n", "    if ridx < 0 then d\n", "    else match xs[ridx.toNat]? with\n", "      | none => d\n", "      | some (AVal.err _) => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n", "      | some x => x\n", "  | AVal.vec _, _ => AVal.err \"vec-get-or-index\"\n", "  | _, _ => AVal.err \"vec-get-or-vec\"\n", "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil\n", "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n", "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n", "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err.\n", "@[simp] def aIn61 : AVal -> Bool\n", "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n", "  | _ => false\n", "@[simp] def aIn64 : AVal -> Bool\n", "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n", "  | _ => false\n", "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n", "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n", "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToInts : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => h :: aPairListToInts t\n", "  | AVal.pair _ t => 0 :: aPairListToInts t\n", "  | _ => []\n", "@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)\n", "@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI64VecRef : AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int v\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aSumInts : List Int -> Int\n", "  | [] => 0\n", "  | n :: rest => n + aSumInts rest\n", "@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.err \"type\"\n", "@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v\n", "@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat v\n", "@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by\n", "  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aValToFloat : AVal -> Float\n", "  | AVal.float bits => Float.ofBits bits\n", "  | AVal.int n => Int.toFloat n\n", "  | _ => 0.0\n", "@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits\n", "@[simp] def aF64VecRef : AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float b\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n", "  | x, _, _ => x\n", "-- Round an integer's magnitude directly to f32, using the significand's low bit for ties.\n", "@[simp] def aIntToF32Bits (n : Int) : UInt32 :=\n", "  let mag := n.natAbs\n", "  let e := mag.log2\n", "  let sign : Nat := if n < 0 then 2147483648 else 0\n", "  if mag = 0 then 0\n", "  else if e > 127 then UInt32.ofNat (sign + 2139095040)\n", "  else\n", "    let step := 2 ^ (e - 23)\n", "    let q := mag / step\n", "    let r := mag % step\n", "    let mant := if e < 23 then q * 2 ^ (23 - e)\n", "                else if 2 * r > step ∨ (2 * r = step ∧ q % 2 = 1) then q + 1 else q\n", "    UInt32.ofNat (sign + (e + 126) * 8388608 + mant)\n", "@[simp] def aIntToF32Float (n : Int) : Float := (Float32.ofBits (aIntToF32Bits n)).toFloat\n", "@[simp] def aValToF32Bits : AVal -> UInt32\n", "  | AVal.int n => aIntToF32Bits n\n", "  | v => (aValToFloat v).toFloat32.toBits\n", "@[simp] def aI32Wrap (n : Int) : Int :=\n", "  let m := Int.emod n 4294967296\n", "  if m >= 2147483648 then m - 4294967296 else m\n", "@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256\n", "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToF32Bits : AVal -> List UInt32\n", "  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t\n", "  | _ => []\n", "@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)\n", "@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aF32VecRef : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float (Float32.ofBits b).toFloat.toBits\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))\n", "  | x, _, _ => x\n", "@[simp] def aF32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecScale : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, s =>\n", "    let sb := aValToF32Bits s\n", "    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecDot : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSum : AVal -> AVal\n", "  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aI32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToI32s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t\n", "  | AVal.pair _ t => 0 :: aPairListToI32s t\n", "  | _ => []\n", "@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)\n", "@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI32VecRef : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aI32Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aI32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecDot : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aU8VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToU8s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t\n", "  | AVal.pair _ t => 0 :: aPairListToU8s t\n", "  | _ => []\n", "@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)\n", "@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aU8VecRef : AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aU8Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int\n", "  | [] => -1\n", "  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs\n", "@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int ch, AVal.int start =>\n", "    if start < 0 || start > Int.ofNat xs.length then AVal.err \"oob\"\n", "    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))\n", "  | _, _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)\n", "@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)\n", "@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys\n", "@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=\n", "  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)\n", "@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)\n", "@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by\n", "  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)\n", "@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)\n", "@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n", "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n", "  if start < 0 || start > Int.ofNat xs.length then -1\n", "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n", "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n", "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n", "@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)\n", "@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)\n", "@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)\n", "@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :\n", "    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by\n", "  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=\n", "  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys\n", "@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=\n", "  let s32 := s.toFloat32\n", "  xs.map (fun a => (a.toFloat32 * s32).toFloat)\n", "@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :\n", "    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by\n", "  simp [aF32VecLenTyped, aF32VecScaleTyped]\n", "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n", "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n", "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n", "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n", "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n", "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n", "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n", "@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n", "-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n", "@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)\n", "@[simp] def aNthNat : Nat -> AVal -> AVal\n", "  | 0, AVal.pair h _ => h\n", "  | n + 1, AVal.pair _ t => aNthNat n t\n", "  | _, _ => AVal.nil\n", "@[simp] def aNth : AVal -> AVal -> AVal\n", "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n", "  | _, _ => AVal.nil\n", "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n", "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n", "  | AVal.pair _ rest => aAssocList k rest\n", "  | _ => AVal.nil\n", "@[simp] def aAssoc (k xs : AVal) : AVal :=\n", "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n", "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n", "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n", "  | _ => AVal.nil\n", "@[simp] def aMember (x xs : AVal) : AVal :=\n", "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n", "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n", "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n", "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n", "@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n", "@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str \"nil\" | _ => AVal.err \"not-sym\"\n", "@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err \"not-str\"\n", "@[simp] def aNumToStr : AVal -> AVal\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i, AVal.int j =>\n", "    let bs := s.toUTF8\n", "    let n := Int.ofNat bs.size\n", "    let s0 := if i < 0 then i + n else i\n", "    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n", "    let e0 := if j < 0 then j + n else j\n", "    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n", "    if e1 <= s1 then AVal.str \"\"\n", "    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with\n", "      | some r => AVal.str r\n", "      | none => aUnmodelled \"non-utf8-sub\" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))\n", "  | _, _, _ => AVal.nil\n", "@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i =>\n", "    let bs := s.toUTF8\n", "    let ridx := if i < 0 then i + Int.ofNat bs.size else i\n", "    if ridx < 0 then AVal.nil\n", "    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n", "    else AVal.nil\n", "  | _, _ => AVal.nil\n", "@[simp] def aLen : AVal -> AVal\n", "  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n", "  | AVal.vec xs => AVal.int xs.length\n", "  | AVal.i64vec xs => AVal.int xs.length\n", "  | AVal.f64vec xs => AVal.int xs.length\n", "  | AVal.f32vec xs => AVal.int xs.length\n", "  | AVal.i32vec xs => AVal.int xs.length\n", "  | AVal.u8vec xs => AVal.int xs.length\n", "  | AVal.map kvs => AVal.int kvs.length\n", "  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)\n", "  | AVal.nil => AVal.int 0\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aAt : AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)\n", "  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)\n", "  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)\n", "  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)\n", "  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)\n", "  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)\n", "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n", "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n", "  | AVal.nil, AVal.int _ => AVal.nil\n", "-- Map indexing differs across runtimes. Preserve both operands in the opaque result.\n", "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v\n", "  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v\n", "  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v\n", "  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v\n", "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n", "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n", "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n", "  | _, k, v => AVal.map [(k, v)]\n", "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n", "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n", "@[simp] def aEscList : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n", "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n", "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n", "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\'\n", "@[simp] def aAllDigits : List Char -> Bool\n", "  | [] => true\n", "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n", "@[simp] def aIntLike : List Char -> Bool\n", "  | [] => false\n", "  | c :: t => if c = '-' then (!t.isEmpty && aAllDigits t) else aAllDigits (c :: t)\n", "-- f64-literal-like names ([+-]? D+ (. D+)? ([eE] [+-]? D+)? with a fraction or exponent) also print as |name|: the readers turn them into floats.\n", "@[simp] def aSpanDig : List Char -> Nat × List Char\n", "  | [] => (0, [])\n", "  | c :: t => if decide ('0' ≤ c) && decide (c ≤ '9') then ((aSpanDig t).1 + 1, (aSpanDig t).2) else (0, c :: t)\n", "@[simp] def aSkipSign : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => if c = '-' || c = '+' then t else c :: t\n", "@[simp] def aFloatTail (hasFrac : Bool) : List Char -> Bool\n", "  | [] => hasFrac\n", "  | c :: t => if c = 'e' || c = 'E' then (decide (0 < (aSpanDig (aSkipSign t)).1) && (aSpanDig (aSkipSign t)).2.isEmpty) else false\n", "@[simp] def aFloatFrac : List Char -> Bool\n", "  | '.' :: t => decide (0 < (aSpanDig t).1) && aFloatTail true (aSpanDig t).2\n", "  | l => aFloatTail false l\n", "@[simp] def aFloatLike (l : List Char) : Bool := decide (0 < (aSpanDig (aSkipSign l)).1) && aFloatFrac (aSpanDig (aSkipSign l)).2\n", "@[simp] def aSymNeedsBar (s : String) : Bool := s.isEmpty || decide (s = \"nil\") || decide (s = \".\") || decide (s.toList.head? = some '#') || aIntLike s.toList || aFloatLike s.toList || s.toList.any aSymBadChar\n", "@[simp] def aBarEsc : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '|' then ['\\\\', '|'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aBarEsc t\n", "@[simp] def aSymRepr (s : String) : String := if aSymNeedsBar s then \"|\" ++ String.ofList (aBarEsc s.toList) ++ \"|\" else s\n", "mutual\n", "@[simp] def aHasUnprintable : AVal -> Bool\n", "  | .float _ => true\n", "  | .err _ => true\n", "  | .pair a b => aHasUnprintable a || aHasUnprintable b\n", "  | .vec xs => aHasUnprintableList xs\n", "  | _ => false\n", "@[simp] def aHasUnprintableList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n", "end\n", "mutual\n", "@[simp] def aPrint : AVal -> Nat -> String\n", "  | .nil, _ => \"nil\"\n", "  | .int n, _ => toString n\n", "  | .float _, _ => \"#<float>\"\n", "  | .str s, _ => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n", "  | .sym s, _ => aSymRepr s\n", "  | .pair (.sym \"quote\") (.pair x .nil), d => \"'\" ++ aPrint x d\n", "  | .pair h t, d => \"(\" ++ aPrint h d ++ aPrintTail t d ++ \")\"\n", "  | .vec xs, d => if d >= 256 then \"...\" else \"#(\" ++ aPrintItems xs (d + 1) ++ \")\"\n", "  | .i64vec xs, _ => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f64vec xs, _ => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f32vec xs, _ => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .i32vec xs, _ => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .u8vec xs, _ => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n", "  | .map kvs, _ => \"#<map:\" ++ toString kvs.length ++ \">\"\n", "  | .err _, _ => \"#<err>\"\n", "@[simp] def aPrintTail : AVal -> Nat -> String\n", "  | .nil, _ => \"\"\n", "  | .pair h t, d => \" \" ++ aPrint h d ++ aPrintTail t d\n", "  | x, d => \" . \" ++ aPrint x d\n", "@[simp] def aPrintItems : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d\n", "@[simp] def aPrintItemsTail : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => \" \" ++ aPrint x d ++ aPrintItemsTail xs d\n", "end\n", "@[simp] def aStr : AVal -> AVal\n", "  | AVal.str s => AVal.str s\n", "  | AVal.sym s => AVal.str s\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.nil => AVal.str \"nil\"\n", "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v 0)\n", "@[simp] def aSym : AVal -> AVal\n", "  | AVal.sym s => AVal.sym s\n", "  | AVal.str s => AVal.sym (aFoldSym s)\n", "  | _ => AVal.err \"type\"\n", "-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n", "-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n", "@[simp] def aSkipWs : List Char -> List Char\n", "  | c :: t => if c = ' ' || c = '\\n' || c = '\\r' || c = '\\t' then aSkipWs t else c :: t\n", "  | [] => []\n", "@[simp] def aDigitsAcc : List Char -> Int -> Int\n", "  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n", "  | [], acc => acc\n", "@[simp] def aParseIntChars : List Char -> Int\n", "  | '-' :: t => - aDigitsAcc t 0\n", "  | '+' :: t => aDigitsAcc t 0\n", "  | t => aDigitsAcc t 0\n", "@[simp] def aInt : AVal -> AVal\n", "  | AVal.int n => AVal.int n\n", "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n", "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "\n"]);
+  return bytesConcat(
+    [
+      "set_option linter.unusedVariables false\n\n",
+      "inductive AVal where\n",
+      "  | nil : AVal\n",
+      "  | int : Int -> AVal\n",
+      "  | float : UInt64 -> AVal\n",
+      "  | str : String -> AVal\n",
+      "  | sym : String -> AVal\n",
+      "  | pair : AVal -> AVal -> AVal\n",
+      "  | vec : List AVal -> AVal\n",
+      "  | i64vec : List Int -> AVal\n",
+      "  | f64vec : List UInt64 -> AVal\n",
+      "  | f32vec : List UInt32 -> AVal\n",
+      "  | i32vec : List Int -> AVal\n",
+      "  | u8vec : List Int -> AVal\n",
+      "  | map : List (AVal × AVal) -> AVal\n",
+      "  | err : String -> AVal\n",
+      "  deriving Repr, BEq\n\n",
+      "mutual\n",
+      "def decAVal : (a b : AVal) -> Decidable (a = b)\n",
+      "  | .nil, .nil => isTrue rfl\n",
+      "  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .pair a1 a2, .pair b1 b2 =>\n",
+      "    match decAVal a1 b1, decAVal a2 b2 with\n",
+      "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n",
+      "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n",
+      "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n",
+      "  | .vec xs, .vec ys =>\n",
+      "    match decAValList xs ys with\n",
+      "    | isTrue h => isTrue (by subst h; rfl)\n",
+      "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .map xs, .map ys =>\n",
+      "    match decAValPairs xs ys with\n",
+      "    | isTrue h => isTrue (by subst h; rfl)\n",
+      "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n",
+      "  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n",
+      xalEmitDecavalOffdiag(),
+      "def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n",
+      "  | [], [] => isTrue rfl\n",
+      "  | x :: xs, y :: ys =>\n",
+      "    match decAVal x y, decAValList xs ys with\n",
+      "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n",
+      "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n",
+      "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n",
+      "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n",
+      "def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)\n",
+      "  | [], [] => isTrue rfl\n",
+      "  | (k1, v1) :: xs, (k2, v2) :: ys =>\n",
+      "    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with\n",
+      "    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)\n",
+      "    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)\n",
+      "    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)\n",
+      "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n",
+      "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n",
+      "end\n\n",
+      "instance : DecidableEq AVal := decAVal\n\n",
+      "instance : Inhabited AVal := ⟨AVal.nil⟩\n",
+      "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n",
+      "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n",
+      "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n",
+      "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n",
+      "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n",
+      "-- Typed-model result of + - * / mod over two UNVALIDATED ints (ADT payloads, container elements, generic\n",
+      "-- fields): float op float does not trap at runtime (1.5 - 1.5 = 0.0, which no literal 0 matches), so no integer\n",
+      "-- identity may hold. Built on the kernel-opaque aUnmodelled, the kernel cannot evaluate it.\n",
+      "def aUtdInt (op : String) (a b : Int) : Int :=\n",
+      "  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with\n",
+      "  | AVal.int n => n\n",
+      "  | _ => 0\n\n",
+      "abbrev aTrue : AVal := AVal.sym \"t\"\n",
+      "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n",
+      "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n",
+      "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n",
+      "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n",
+      "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fmod a b) | _, _ => AVal.err \"type\"\n",
+      "abbrev aFxModVal : Int := 2305843009213693952\n",
+      "abbrev aFxHalf   : Int := 1152921504606846976\n",
+      "@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)\n",
+      "@[simp] def aFxWrap (n : Int) : Int :=\n",
+      "  let m := Int.emod n aFxModVal\n",
+      "  if m >= aFxHalf then m - aFxModVal else m\n",
+      "@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n",
+      "@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n",
+      "@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n",
+      "@[simp] def aFxDivInt (a b : Int) : Int :=\n",
+      "  let b' := aFxWrap b\n",
+      "  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n",
+      "@[simp] def aFxModInt (a b : Int) : Int :=\n",
+      "  let b' := aFxWrap b\n",
+      "  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')\n",
+      "@[simp] def aFxAndInt (a b : Int) : Int :=\n",
+      "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))\n",
+      "@[simp] def aFxOrInt (a b : Int) : Int :=\n",
+      "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))\n",
+      "@[simp] def aFxXorInt (a b : Int) : Int :=\n",
+      "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))\n",
+      "@[simp] def aFxShlInt (a b : Int) : Int :=\n",
+      "  let s := (Int.emod (aFxWrap b) 64).toNat\n",
+      "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))\n",
+      "@[simp] def aFxShrInt (a b : Int) : Int :=\n",
+      "  let s := (Int.emod (aFxWrap b) 64).toNat\n",
+      "  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))\n",
+      "@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxShlLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShlInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxShrLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShrInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n",
+      "@[simp] def aEq : AVal -> AVal -> AVal\n",
+      "  | AVal.nil, AVal.nil => aTrue\n",
+      "  | AVal.sym a, AVal.sym b => aBool (decide (a = b))\n",
+      "  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n",
+      "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n",
+      "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n",
+      "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n",
+      "  | _, _ => AVal.err \"eq-heap\"\n",
+      "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n",
+      "  | [] => false\n",
+      "  | hd :: tl => p hd || aPairListAny p tl\n",
+      "@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n",
+      "  | [] => true\n",
+      "  | hd :: tl => p hd && aPairListAll p tl\n",
+      "@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool\n",
+      "  | [], [] => true\n",
+      "  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys\n",
+      "  | _, _ => false\n",
+      "@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool\n",
+      "  | [], [] => true\n",
+      "  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys\n",
+      "  | _, _ => false\n",
+      "mutual\n",
+      "@[simp] def aValEq : AVal -> AVal -> Bool\n",
+      "  | .nil, .nil => true\n",
+      "  | .int a, .int b => decide (a = b)\n",
+      "  | .float a, .float b => Float.ofBits a == Float.ofBits b\n",
+      "  | .str a, .str b => decide (a = b)\n",
+      "  | .sym a, .sym b => decide (a = b)\n",
+      "  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2\n",
+      "  | .vec xs, .vec ys => aValListEq xs ys\n",
+      "  | .i64vec xs, .i64vec ys => decide (xs = ys)\n",
+      "  | .f64vec xs, .f64vec ys => aF64ListEq xs ys\n",
+      "  | .f32vec xs, .f32vec ys => aF32ListEq xs ys\n",
+      "  | .i32vec xs, .i32vec ys => decide (xs = ys)\n",
+      "  | .u8vec xs, .u8vec ys => decide (xs = ys)\n",
+      "  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys\n",
+      "  | .err a, .err b => decide (a = b)\n",
+      "  | _, _ => false\n",
+      "@[simp] def aValListEq : List AVal -> List AVal -> Bool\n",
+      "  | [], [] => true\n",
+      "  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys\n",
+      "  | _, _ => false\n",
+      "@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n",
+      "  | [], _ => true\n",
+      "  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys\n",
+      "@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool\n",
+      "  | [], _, _ => false\n",
+      "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n",
+      "end\n",
+      "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n",
+      "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n",
+      "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n",
+      "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n",
+      "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n",
+      "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n",
+      "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n",
+      "  | [] => false\n",
+      "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n",
+      "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n",
+      "  | [] => false\n",
+      "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n",
+      "mutual\n",
+      "@[simp] def aHasNaN : AVal -> Bool\n",
+      "  | .float b => aF64IsNaN b\n",
+      "  | .f64vec xs => aF64ListHasNaN xs\n",
+      "  | .f32vec xs => aF32ListHasNaN xs\n",
+      "  | .pair a b => aHasNaN a || aHasNaN b\n",
+      "  | .vec xs => aHasNaNList xs\n",
+      "  | .map xs => aHasNaNPairs xs\n",
+      "  | _ => false\n",
+      "@[simp] def aHasNaNList : List AVal -> Bool\n",
+      "  | [] => false\n",
+      "  | x :: xs => aHasNaN x || aHasNaNList xs\n",
+      "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n",
+      "  | [] => false\n",
+      "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n",
+      "end\n",
+      "@[simp] def aEqual (a b : AVal) : AVal :=\n",
+      "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n",
+      "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n",
+      "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n",
+      "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n",
+      "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n",
+      "@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil\n",
+      "@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)\n",
+      "@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)\n",
+      "@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)\n",
+      "@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)\n",
+      "@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)\n",
+      "@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil\n",
+      "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n",
+      "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil\n",
+      "@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil\n\n",
+      "-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n",
+      "@[simp] def aKeyEq : AVal -> AVal -> Bool\n",
+      "  | .sym x, .sym y | .str x, .str y => decide (x = y)\n",
+      "  | .int x, .int y => decide (x = y)\n",
+      "  | .nil, .nil => true\n",
+      "  | x, y => aValEq x y\n",
+      "@[simp] def aMapEmpty : AVal := AVal.map []\n",
+      "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n",
+      "  | [] => AVal.nil\n",
+      "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n",
+      "@[simp] def aMapGet : AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n",
+      "  | [] => d\n",
+      "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n",
+      "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n",
+      "  | _, _, _ => AVal.err \"map-get-or\"\n",
+      "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n",
+      "  | [] => []\n",
+      "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n",
+      "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n",
+      "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n",
+      "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n",
+      "  | [] => false\n",
+      "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n",
+      "@[simp] def aMapHas : AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aMapDel : AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n",
+      "  | _, _ => AVal.map []\n",
+      "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n",
+      "-- Distinct key classes share no matching stored key.\n",
+      "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n",
+      "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n",
+      "@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n",
+      "    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by\n",
+      "  induction kvs with\n",
+      "  | nil => rfl\n",
+      "  | cons hd tl ih =>\n",
+      "    obtain ⟨k, v⟩ := hd\n",
+      "    cases hk : aKeyEq k1 k with\n",
+      "    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]\n",
+      "    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]\n",
+      "@[simp] theorem aMapGetOrList_remove_ne (k1 k2 d : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n",
+      "    aMapGetOrList k2 d (aMapRemoveList k1 kvs) = aMapGetOrList k2 d kvs := by\n",
+      "  induction kvs with\n",
+      "  | nil => rfl\n",
+      "  | cons hd tl ih =>\n",
+      "    obtain ⟨k, v⟩ := hd\n",
+      "    cases hk : aKeyEq k1 k with\n",
+      "    | false => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, ih]\n",
+      "    | true => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, h.2 k hk, ih]\n",
+      "@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n",
+      "    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by\n",
+      "  induction kvs with\n",
+      "  | nil => rfl\n",
+      "  | cons hd tl ih =>\n",
+      "    obtain ⟨k, v⟩ := hd\n",
+      "    cases hk : aKeyEq k1 k with\n",
+      "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n",
+      "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n",
+      "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n",
+      "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n",
+      "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n",
+      "@[simp] def aVecRaw : AVal -> AVal -> AVal\n",
+      "  | AVal.err e, _ => AVal.err e\n",
+      "  | AVal.vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aVecRef (v i : AVal) : AVal :=\n",
+      "  match aVecRaw v i with\n",
+      "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n",
+      "  | x => x\n",
+      "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n",
+      "  match v, i with\n",
+      "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n",
+      "  | AVal.vec xs, AVal.int idx =>\n",
+      "    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx\n",
+      "    if ridx < 0 then d\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | none => d\n",
+      "      | some (AVal.err _) => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n",
+      "      | some x => x\n",
+      "  | AVal.vec _, _ => AVal.err \"vec-get-or-index\"\n",
+      "  | _, _ => AVal.err \"vec-get-or-vec\"\n",
+      "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.vec xs, AVal.int i, v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)\n",
+      "  | x, _, _ => x\n",
+      "@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil\n",
+      "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n",
+      "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n",
+      "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err.\n",
+      "@[simp] def aIn61 : AVal -> Bool\n",
+      "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n",
+      "  | _ => false\n",
+      "@[simp] def aIn64 : AVal -> Bool\n",
+      "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n",
+      "  | _ => false\n",
+      "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n",
+      "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n",
+      "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n",
+      "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aPairListToInts : AVal -> List Int\n",
+      "  | AVal.pair (AVal.int h) t => h :: aPairListToInts t\n",
+      "  | AVal.pair _ t => 0 :: aPairListToInts t\n",
+      "  | _ => []\n",
+      "@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)\n",
+      "@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n",
+      "@[simp] def aI64VecRef : AVal -> AVal -> AVal\n",
+      "  | AVal.i64vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | some v => AVal.int v\n",
+      "      | none => AVal.nil\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.i64vec xs, AVal.int i, AVal.int v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)\n",
+      "  | x, _, _ => x\n",
+      "@[simp] def aSumInts : List Int -> Int\n",
+      "  | [] => 0\n",
+      "  | n :: rest => n + aSumInts rest\n",
+      "@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.err \"type\"\n",
+      "@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n",
+      "@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v\n",
+      "@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)\n",
+      "@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then xs else xs.set ridx.toNat v\n",
+      "@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :\n",
+      "    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by\n",
+      "  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n",
+      "@[simp] def aValToFloat : AVal -> Float\n",
+      "  | AVal.float bits => Float.ofBits bits\n",
+      "  | AVal.int n => Int.toFloat n\n",
+      "  | _ => 0.0\n",
+      "@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits\n",
+      "@[simp] def aF64VecRef : AVal -> AVal -> AVal\n",
+      "  | AVal.f64vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | some b => AVal.float b\n",
+      "      | none => AVal.nil\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.f64vec xs, AVal.int i, v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n",
+      "  | x, _, _ => x\n",
+      "-- Round an integer's magnitude directly to f32, using the significand's low bit for ties.\n",
+      "@[simp] def aIntToF32Bits (n : Int) : UInt32 :=\n",
+      "  let mag := n.natAbs\n",
+      "  let e := mag.log2\n",
+      "  let sign : Nat := if n < 0 then 2147483648 else 0\n",
+      "  if mag = 0 then 0\n",
+      "  else if e > 127 then UInt32.ofNat (sign + 2139095040)\n",
+      "  else\n",
+      "    let step := 2 ^ (e - 23)\n",
+      "    let q := mag / step\n",
+      "    let r := mag % step\n",
+      "    let mant := if e < 23 then q * 2 ^ (23 - e)\n",
+      "                else if 2 * r > step ∨ (2 * r = step ∧ q % 2 = 1) then q + 1 else q\n",
+      "    UInt32.ofNat (sign + (e + 126) * 8388608 + mant)\n",
+      "@[simp] def aIntToF32Float (n : Int) : Float := (Float32.ofBits (aIntToF32Bits n)).toFloat\n",
+      "@[simp] def aValToF32Bits : AVal -> UInt32\n",
+      "  | AVal.int n => aIntToF32Bits n\n",
+      "  | v => (aValToFloat v).toFloat32.toBits\n",
+      "@[simp] def aI32Wrap (n : Int) : Int :=\n",
+      "  let m := Int.emod n 4294967296\n",
+      "  if m >= 2147483648 then m - 4294967296 else m\n",
+      "@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256\n",
+      "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n",
+      "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aPairListToF32Bits : AVal -> List UInt32\n",
+      "  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t\n",
+      "  | _ => []\n",
+      "@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)\n",
+      "@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n",
+      "@[simp] def aF32VecRef : AVal -> AVal -> AVal\n",
+      "  | AVal.f32vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | some b => AVal.float (Float32.ofBits b).toFloat.toBits\n",
+      "      | none => AVal.nil\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.f32vec xs, AVal.int i, v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))\n",
+      "  | x, _, _ => x\n",
+      "@[simp] def aF32VecAdd : AVal -> AVal -> AVal\n",
+      "  | AVal.f32vec xs, AVal.f32vec ys =>\n",
+      "    if xs.length != ys.length then AVal.err \"pvec-len\"\n",
+      "    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aF32VecScale : AVal -> AVal -> AVal\n",
+      "  | AVal.f32vec xs, s =>\n",
+      "    let sb := aValToF32Bits s\n",
+      "    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aF32VecDot : AVal -> AVal -> AVal\n",
+      "  | AVal.f32vec xs, AVal.f32vec ys =>\n",
+      "    if xs.length != ys.length then AVal.err \"pvec-len\"\n",
+      "    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aF32VecSum : AVal -> AVal\n",
+      "  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits\n",
+      "  | _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecMake : AVal -> AVal -> AVal\n",
+      "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aPairListToI32s : AVal -> List Int\n",
+      "  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t\n",
+      "  | AVal.pair _ t => 0 :: aPairListToI32s t\n",
+      "  | _ => []\n",
+      "@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)\n",
+      "@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecRef : AVal -> AVal -> AVal\n",
+      "  | AVal.i32vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | some v => AVal.int (aI32Wrap v)\n",
+      "      | none => AVal.nil\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.i32vec xs, AVal.int i, AVal.int v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))\n",
+      "  | x, _, _ => x\n",
+      "@[simp] def aI32VecAdd : AVal -> AVal -> AVal\n",
+      "  | AVal.i32vec xs, AVal.i32vec ys =>\n",
+      "    if xs.length != ys.length then AVal.err \"pvec-len\"\n",
+      "    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecDot : AVal -> AVal -> AVal\n",
+      "  | AVal.i32vec xs, AVal.i32vec ys =>\n",
+      "    if xs.length != ys.length then AVal.err \"pvec-len\"\n",
+      "    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.err \"type\"\n",
+      "@[simp] def aU8VecMake : AVal -> AVal -> AVal\n",
+      "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aPairListToU8s : AVal -> List Int\n",
+      "  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t\n",
+      "  | AVal.pair _ t => 0 :: aPairListToU8s t\n",
+      "  | _ => []\n",
+      "@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)\n",
+      "@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n",
+      "@[simp] def aU8VecRef : AVal -> AVal -> AVal\n",
+      "  | AVal.u8vec xs, AVal.int i =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else match xs[ridx.toNat]? with\n",
+      "      | some v => AVal.int (aU8Wrap v)\n",
+      "      | none => AVal.nil\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.u8vec xs, AVal.int i, AVal.int v =>\n",
+      "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))\n",
+      "  | x, _, _ => x\n",
+      "@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int\n",
+      "  | [] => -1\n",
+      "  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs\n",
+      "@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.u8vec xs, AVal.int ch, AVal.int start =>\n",
+      "    if start < 0 || start > Int.ofNat xs.length then AVal.err \"oob\"\n",
+      "    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))\n",
+      "  | _, _, _ => AVal.err \"type\"\n",
+      "@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.err \"type\"\n",
+      "@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n",
+      "@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)\n",
+      "@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)\n",
+      "@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)\n",
+      "@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys\n",
+      "@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=\n",
+      "  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)\n",
+      "@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)\n",
+      "@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :\n",
+      "    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by\n",
+      "  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n",
+      "@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n",
+      "@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)\n",
+      "@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)\n",
+      "@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)\n",
+      "@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :\n",
+      "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n",
+      "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n",
+      "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n",
+      "  if start < 0 || start > Int.ofNat xs.length then -1\n",
+      "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n",
+      "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n",
+      "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n",
+      "@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)\n",
+      "@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)\n",
+      "@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=\n",
+      "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n",
+      "  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)\n",
+      "@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :\n",
+      "    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by\n",
+      "  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n",
+      "@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=\n",
+      "  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys\n",
+      "@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=\n",
+      "  let s32 := s.toFloat32\n",
+      "  xs.map (fun a => (a.toFloat32 * s32).toFloat)\n",
+      "@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :\n",
+      "    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by\n",
+      "  simp [aF32VecLenTyped, aF32VecScaleTyped]\n",
+      "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n",
+      "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n",
+      "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n",
+      "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n",
+      "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n",
+      "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n",
+      "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n",
+      "@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n",
+      "-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n",
+      "@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)\n",
+      "@[simp] def aNthNat : Nat -> AVal -> AVal\n",
+      "  | 0, AVal.pair h _ => h\n",
+      "  | n + 1, AVal.pair _ t => aNthNat n t\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aNth : AVal -> AVal -> AVal\n",
+      "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n",
+      "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n",
+      "  | AVal.pair _ rest => aAssocList k rest\n",
+      "  | _ => AVal.nil\n",
+      "@[simp] def aAssoc (k xs : AVal) : AVal :=\n",
+      "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n",
+      "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n",
+      "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n",
+      "  | _ => AVal.nil\n",
+      "@[simp] def aMember (x xs : AVal) : AVal :=\n",
+      "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n",
+      "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n",
+      "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n",
+      "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n",
+      "@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n",
+      "@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str \"nil\" | _ => AVal.err \"not-sym\"\n",
+      "@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err \"not-str\"\n",
+      "@[simp] def aNumToStr : AVal -> AVal\n",
+      "  | AVal.int n => AVal.str (toString n)\n",
+      "  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n",
+      "  | _ => AVal.err \"not-num\"\n",
+      "@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.str s, AVal.int i, AVal.int j =>\n",
+      "    let bs := s.toUTF8\n",
+      "    let n := Int.ofNat bs.size\n",
+      "    let s0 := if i < 0 then i + n else i\n",
+      "    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n",
+      "    let e0 := if j < 0 then j + n else j\n",
+      "    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n",
+      "    if e1 <= s1 then AVal.str \"\"\n",
+      "    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with\n",
+      "      | some r => AVal.str r\n",
+      "      | none => aUnmodelled \"non-utf8-sub\" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))\n",
+      "  | _, _, _ => AVal.nil\n",
+      "@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n",
+      "  | AVal.str s, AVal.int i =>\n",
+      "    let bs := s.toUTF8\n",
+      "    let ridx := if i < 0 then i + Int.ofNat bs.size else i\n",
+      "    if ridx < 0 then AVal.nil\n",
+      "    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n",
+      "    else AVal.nil\n",
+      "  | _, _ => AVal.nil\n",
+      "@[simp] def aLen : AVal -> AVal\n",
+      "  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n",
+      "  | AVal.vec xs => AVal.int xs.length\n",
+      "  | AVal.i64vec xs => AVal.int xs.length\n",
+      "  | AVal.f64vec xs => AVal.int xs.length\n",
+      "  | AVal.f32vec xs => AVal.int xs.length\n",
+      "  | AVal.i32vec xs => AVal.int xs.length\n",
+      "  | AVal.u8vec xs => AVal.int xs.length\n",
+      "  | AVal.map kvs => AVal.int kvs.length\n",
+      "  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)\n",
+      "  | AVal.nil => AVal.int 0\n",
+      "  | _ => AVal.err \"type\"\n",
+      "@[simp] def aAt : AVal -> AVal -> AVal\n",
+      "  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)\n",
+      "  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)\n",
+      "  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)\n",
+      "  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)\n",
+      "  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)\n",
+      "  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)\n",
+      "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n",
+      "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n",
+      "  | AVal.nil, AVal.int _ => AVal.nil\n",
+      "-- Map indexing differs across runtimes. Preserve both operands in the opaque result.\n",
+      "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n",
+      "  | _, _ => AVal.err \"type\"\n",
+      "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v\n",
+      "  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v\n",
+      "  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v\n",
+      "  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v\n",
+      "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n",
+      "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n",
+      "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n",
+      "  | _, k, v => AVal.map [(k, v)]\n",
+      "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n",
+      "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n",
+      "@[simp] def aEscList : List Char -> List Char\n",
+      "  | [] => []\n",
+      "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n",
+      "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n",
+      "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n",
+      "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\'\n",
+      "@[simp] def aAllDigits : List Char -> Bool\n",
+      "  | [] => true\n",
+      "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n",
+      "@[simp] def aIntLike : List Char -> Bool\n",
+      "  | [] => false\n",
+      "  | c :: t => if c = '-' then (!t.isEmpty && aAllDigits t) else aAllDigits (c :: t)\n",
+      "-- f64-literal-like names ([+-]? D+ (. D+)? ([eE] [+-]? D+)? with a fraction or exponent) also print as |name|: the readers turn them into floats.\n",
+      "@[simp] def aSpanDig : List Char -> Nat × List Char\n",
+      "  | [] => (0, [])\n",
+      "  | c :: t => if decide ('0' ≤ c) && decide (c ≤ '9') then ((aSpanDig t).1 + 1, (aSpanDig t).2) else (0, c :: t)\n",
+      "@[simp] def aSkipSign : List Char -> List Char\n",
+      "  | [] => []\n",
+      "  | c :: t => if c = '-' || c = '+' then t else c :: t\n",
+      "@[simp] def aFloatTail (hasFrac : Bool) : List Char -> Bool\n",
+      "  | [] => hasFrac\n",
+      "  | c :: t => if c = 'e' || c = 'E' then (decide (0 < (aSpanDig (aSkipSign t)).1) && (aSpanDig (aSkipSign t)).2.isEmpty) else false\n",
+      "@[simp] def aFloatFrac : List Char -> Bool\n",
+      "  | '.' :: t => decide (0 < (aSpanDig t).1) && aFloatTail true (aSpanDig t).2\n",
+      "  | l => aFloatTail false l\n",
+      "@[simp] def aFloatLike (l : List Char) : Bool := decide (0 < (aSpanDig (aSkipSign l)).1) && aFloatFrac (aSpanDig (aSkipSign l)).2\n",
+      "@[simp] def aSymNeedsBar (s : String) : Bool := s.isEmpty || decide (s = \"nil\") || decide (s = \".\") || decide (s.toList.head? = some '#') || aIntLike s.toList || aFloatLike s.toList || s.toList.any aSymBadChar\n",
+      "@[simp] def aBarEsc : List Char -> List Char\n",
+      "  | [] => []\n",
+      "  | c :: t => (if c = '|' then ['\\\\', '|'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aBarEsc t\n",
+      "@[simp] def aSymRepr (s : String) : String := if aSymNeedsBar s then \"|\" ++ String.ofList (aBarEsc s.toList) ++ \"|\" else s\n",
+      "mutual\n",
+      "@[simp] def aHasUnprintable : AVal -> Bool\n",
+      "  | .float _ => true\n",
+      "  | .err _ => true\n",
+      "  | .pair a b => aHasUnprintable a || aHasUnprintable b\n",
+      "  | .vec xs => aHasUnprintableList xs\n",
+      "  | _ => false\n",
+      "@[simp] def aHasUnprintableList : List AVal -> Bool\n",
+      "  | [] => false\n",
+      "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n",
+      "end\n",
+      "mutual\n",
+      "@[simp] def aPrint : AVal -> Nat -> String\n",
+      "  | .nil, _ => \"nil\"\n",
+      "  | .int n, _ => toString n\n",
+      "  | .float _, _ => \"#<float>\"\n",
+      "  | .str s, _ => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n",
+      "  | .sym s, _ => aSymRepr s\n",
+      "  | .pair (.sym \"quote\") (.pair x .nil), d => \"'\" ++ aPrint x d\n",
+      "  | .pair h t, d => \"(\" ++ aPrint h d ++ aPrintTail t d ++ \")\"\n",
+      "  | .vec xs, d => if d >= 256 then \"...\" else \"#(\" ++ aPrintItems xs (d + 1) ++ \")\"\n",
+      "  | .i64vec xs, _ => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n",
+      "  | .f64vec xs, _ => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n",
+      "  | .f32vec xs, _ => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n",
+      "  | .i32vec xs, _ => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n",
+      "  | .u8vec xs, _ => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n",
+      "  | .map kvs, _ => \"#<map:\" ++ toString kvs.length ++ \">\"\n",
+      "  | .err _, _ => \"#<err>\"\n",
+      "@[simp] def aPrintTail : AVal -> Nat -> String\n",
+      "  | .nil, _ => \"\"\n",
+      "  | .pair h t, d => \" \" ++ aPrint h d ++ aPrintTail t d\n",
+      "  | x, d => \" . \" ++ aPrint x d\n",
+      "@[simp] def aPrintItems : List AVal -> Nat -> String\n",
+      "  | [], _ => \"\"\n",
+      "  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d\n",
+      "@[simp] def aPrintItemsTail : List AVal -> Nat -> String\n",
+      "  | [], _ => \"\"\n",
+      "  | x :: xs, d => \" \" ++ aPrint x d ++ aPrintItemsTail xs d\n",
+      "end\n",
+      "@[simp] def aStr : AVal -> AVal\n",
+      "  | AVal.str s => AVal.str s\n",
+      "  | AVal.sym s => AVal.str s\n",
+      "  | AVal.int n => AVal.str (toString n)\n",
+      "  | AVal.nil => AVal.str \"nil\"\n",
+      "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v 0)\n",
+      "@[simp] def aSym : AVal -> AVal\n",
+      "  | AVal.sym s => AVal.sym s\n",
+      "  | AVal.str s => AVal.sym (aFoldSym s)\n",
+      "  | _ => AVal.err \"type\"\n",
+      "-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n",
+      "-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n",
+      "@[simp] def aSkipWs : List Char -> List Char\n",
+      "  | c :: t => if c = ' ' || c = '\\n' || c = '\\r' || c = '\\t' then aSkipWs t else c :: t\n",
+      "  | [] => []\n",
+      "@[simp] def aDigitsAcc : List Char -> Int -> Int\n",
+      "  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n",
+      "  | [], acc => acc\n",
+      "@[simp] def aParseIntChars : List Char -> Int\n",
+      "  | '-' :: t => - aDigitsAcc t 0\n",
+      "  | '+' :: t => aDigitsAcc t 0\n",
+      "  | t => aDigitsAcc t 0\n",
+      "@[simp] def aInt : AVal -> AVal\n",
+      "  | AVal.int n => AVal.int n\n",
+      "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n",
+      "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n",
+      "  | _ => AVal.err \"not-num\"\n",
+      "\n"
+    ]
+  );
 }
 
 /** Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq) */
 function xalEmitPrelude(modName) {
-  return bytesConcat(["-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n", "namespace ", modName, "\n\n", xalEmitPreludeBody()]);
+  return bytesConcat(
+    [
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+      "namespace ",
+      modName,
+      "\n\n",
+      xalEmitPreludeBody()
+    ]
+  );
 }
 
 /** Returns the space-separated export list of all 239 AlienPrelude declarations re-exported into each self-test namespace. */
 function xalEmitPreludeExports() {
-  return bytesConcat(["AVal decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool ", "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt ", "aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd ", "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ", "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe ", "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ", "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons ", "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ", "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ", "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ", "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ", "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ", "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ", "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ", "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s ", "aI32VecFromList aI32VecLen aI32VecRef aI32VecSet aI32VecAdd aI32VecDot aI32VecSum aU8VecMake aPairListToU8s aU8VecFromList ", "aU8VecLen aU8VecRef aU8VecSet aU8FindList aU8VecFind aU8VecSum aI32VecLenTyped aI32VecMakeTyped aI32VecRefTyped aI32VecSetTyped ", "aI32VecAddTyped aI32VecDotTyped aI32VecSumTyped aI32VecLenTyped_set aU8VecLenTyped aU8VecMakeTyped aU8VecRefTyped aU8VecSetTyped aU8VecLenTyped_set aU8VecFindTyped ", "aF32Cast aF32VecLenTyped aF32VecMakeTyped aF32VecRefTyped aF32VecSetTyped aF32VecLenTyped_set aF32VecAddTyped aF32VecScaleTyped aF32VecLenTyped_scale aF32VecDotTyped ", "aF32VecSumTyped aAppend aRevAcc aReverse aLenAcc aLength aNthNat aNth aAssocList aAssoc ", "aMemberList aMember aStrLen aStrAppend aFoldSym aSymToStr aStrToSym aNumToStr aSubstring aCharCodeAt ", "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ", "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ", "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt"]);
+  return bytesConcat(
+    [
+      "AVal decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool ",
+      "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt ",
+      "aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd ",
+      "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
+      "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe ",
+      "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ",
+      "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons ",
+      "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
+      "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
+      "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
+      "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
+      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
+      "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
+      "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ",
+      "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s ",
+      "aI32VecFromList aI32VecLen aI32VecRef aI32VecSet aI32VecAdd aI32VecDot aI32VecSum aU8VecMake aPairListToU8s aU8VecFromList ",
+      "aU8VecLen aU8VecRef aU8VecSet aU8FindList aU8VecFind aU8VecSum aI32VecLenTyped aI32VecMakeTyped aI32VecRefTyped aI32VecSetTyped ",
+      "aI32VecAddTyped aI32VecDotTyped aI32VecSumTyped aI32VecLenTyped_set aU8VecLenTyped aU8VecMakeTyped aU8VecRefTyped aU8VecSetTyped aU8VecLenTyped_set aU8VecFindTyped ",
+      "aF32Cast aF32VecLenTyped aF32VecMakeTyped aF32VecRefTyped aF32VecSetTyped aF32VecLenTyped_set aF32VecAddTyped aF32VecScaleTyped aF32VecLenTyped_scale aF32VecDotTyped ",
+      "aF32VecSumTyped aAppend aRevAcc aReverse aLenAcc aLength aNthNat aNth aAssocList aAssoc ",
+      "aMemberList aMember aStrLen aStrAppend aFoldSym aSymToStr aStrToSym aNumToStr aSubstring aCharCodeAt ",
+      "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
+      "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
+      "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt"
+    ]
+  );
 }
 
 /** Emits a self-test header importing the precompiled AlienPrelude .olean and re-exporting all prelude names into mod-name. */
 function xalEmitPreludeImport(modName) {
-  return bytesConcat(["-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n", "import AlienPrelude\n\n", "namespace ", modName, "\n\n", "set_option linter.unusedVariables false\n\n", "open AlienPrelude\n", "export AlienPrelude (", xalEmitPreludeExports(), ")\n", "namespace AVal\n", "export AlienPrelude.AVal (nil int float str sym pair vec i64vec f64vec f32vec i32vec u8vec map err)\n", "end AVal\n\n"]);
+  return bytesConcat(
+    [
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+      "import AlienPrelude\n\n",
+      "namespace ",
+      modName,
+      "\n\n",
+      "set_option linter.unusedVariables false\n\n",
+      "open AlienPrelude\n",
+      "export AlienPrelude (",
+      xalEmitPreludeExports(),
+      ")\n",
+      "namespace AVal\n",
+      "export AlienPrelude.AVal (nil int float str sym pair vec i64vec f64vec f32vec i32vec u8vec map err)\n",
+      "end AVal\n\n"
+    ]
+  );
 }
 
 /** Extracts the struct-declaration map from the translator's 4-slot type environment vector. */
@@ -4512,7 +6080,10 @@ function xalEmitOr(args, nf, intVars, tenv, bvars) {
 
 /** Recognizes an unshadowed `t` cond clause as an unconditional fallback branch. */
 function xalEmitCondDefaultP(test, intVars, tenv, bvars) {
-  return (al_eq(test, true) && (al_bool((!(al_truthy(member(test, bvars))))) && al_bool((!(al_truthy(member(test, intVars)))))));
+  return (
+    al_eq(test, true) &&
+    (al_bool((!(al_truthy(member(test, bvars))))) && al_bool((!(al_truthy(member(test, intVars))))))
+  );
 }
 
 /** Translates `cond` clauses into nested Lean `if aTruth ... then ... else ...` expressions. */
@@ -4675,7 +6246,10 @@ function xalAvalPatConds(pat, sv, vmap, smap, acc) {
       return xalAvalPatConds(nth(1n, args), ("(aCdr " + sv + ")"), vmap, smap, __th_3);
     } else if (al_eq(hd, sym("vec"))) {
       const k = xalProperListLen(args);
-      const acc1 = cons(("decide (aVecLen " + sv + " = AVal.int " + String(k) + ")"), cons(("aTruth (aVecP " + sv + ")"), acc));
+      const acc1 = cons(
+        ("decide (aVecLen " + sv + " = AVal.int " + String(k) + ")"),
+        cons(("aTruth (aVecP " + sv + ")"), acc)
+      );
       return xalAvalPatVecConds(args, sv, 0n, vmap, smap, acc1);
     } else if (((!(vmap === null)) && vmap.has(hd))) {
       const vi = vmap.get(hd);
@@ -4727,7 +6301,8 @@ function xalAvalPatBinds(pat, sv, vmap, smap, bnds, bvs) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(bnds, bvs);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) ||
+      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return cons(bnds, bvs);
     } else {
       return cons(cons(cons(xalLeanVar(pat), sv), bnds), cons(pat, bvs));
@@ -4777,9 +6352,16 @@ function xalPatListHasAdtP(pats, vmap) {
 
 /** Checks whether a single pattern references a `data` variant constructor (including inside `or`). */
 function xalPatHasAdtP(pat, vmap) {
-  if ((symbolp(pat) && (!(al_eq(pat, true))) && (!(al_eq(pat, sym("else")))) && (!(al_eq(pat, sym("_")))) && vmap.has(pat))) {
+  if ((symbolp(pat) &&
+    (!(al_eq(pat, true))) &&
+    (!(al_eq(pat, sym("else")))) &&
+    (!(al_eq(pat, sym("_")))) &&
+    vmap.has(pat))) {
     return true;
-  } else if ((pairp(pat) && symbolp(head(pat)) && al_truthy(xalnTagP(pat, sym("or"))) && al_truthy(xalProperListP(pat)))) {
+  } else if ((pairp(pat) &&
+    symbolp(head(pat)) &&
+    al_truthy(xalnTagP(pat, sym("or"))) &&
+    al_truthy(xalProperListP(pat)))) {
     return xalPatListHasAdtP(tail(pat), vmap);
   } else if ((pairp(pat) && symbolp(head(pat)) && vmap.has(head(pat)))) {
     return true;
@@ -4864,7 +6446,9 @@ function xalMatchItemGrp(item) {
 function xalOrPatFlatAlts(pats, acc) {
   if ((pats === null)) {
     return reverse(acc);
-  } else if ((pairp(head(pats)) && al_truthy(xalProperListP(head(pats))) && al_truthy(xalnTagP(head(pats), sym("or"))))) {
+  } else if ((pairp(head(pats)) &&
+    al_truthy(xalProperListP(head(pats))) &&
+    al_truthy(xalnTagP(head(pats), sym("or"))))) {
     return xalOrPatFlatAlts(tail(pats), xalRevAppend(xalOrPatFlatAlts(cdar(pats), null), acc));
   } else {
     return xalOrPatFlatAlts(tail(pats), cons(head(pats), acc));
@@ -4924,7 +6508,11 @@ function xalEmitMatchClauses(clauses, nf, intVars, tenv, bvars, isAdt) {
       } else {
         const vmap = xalTenvVmap(tenv);
         const smap = xalTenvSmap(tenv);
-        const isWild = (al_eq(pat, sym("_")) ? true : ((!al_truthy(fromOr)) ? (al_eq(pat, true) ? isAdt : null) : null));
+        const isWild = (
+          al_eq(pat, sym("_"))
+            ? true
+            : ((!al_truthy(fromOr)) ? (al_eq(pat, true) ? isAdt : null) : null)
+        );
         const conds = (al_truthy(isWild) ? null : reverse(xalAvalPatConds(pat, "__xal_m", vmap, smap, null)));
         const bres = (al_truthy(isWild) ? cons(null, null) : xalAvalPatBinds(pat, "__xal_m", vmap, smap, null, null));
         const rbnds = head(bres);
@@ -5050,7 +6638,11 @@ function xalEmitMvVars(vars, idx, nvals, bstr) {
 /** Translates `mv-let`/`bind`, binding multiple values from a direct `(values ...)` producer or padding with `AVal.nil`. */
 function xalEmitMvLet(vars, prod, body, nf, intVars, tenv, bvars) {
   const litVals = (pairp(prod) ? (al_truthy(xalnTagP(prod, sym("values"))) ? xalProperListP(prod) : null) : null);
-  const pes = (al_truthy(litVals) ? xalEmitExprList(tail(prod), nf, intVars, tenv, bvars, null) : [xalEmitExpr(prod, nf, intVars, tenv, bvars)]);
+  const pes = (
+    al_truthy(litVals)
+      ? xalEmitExprList(tail(prod), nf, intVars, tenv, bvars, null)
+      : [xalEmitExpr(prod, nf, intVars, tenv, bvars)]
+  );
   const bvars2 = xalAppendFast(vars, bvars);
   const iv2 = xalRemoveSyms(vars, intVars);
   const bstr = xalEmitProgn(body, nf, iv2, tenv, bvars2);
@@ -5536,7 +7128,11 @@ function xalEmitExpr(expr, nf, intVars, tenv, bvars) {
     } else if (al_eq(hd, sym("if"))) {
       const c = xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars);
       const tbr = xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars);
-      const fbr = ((xalProperListLen(args) >= 3n) ? xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) : "AVal.nil");
+      const fbr = (
+        (xalProperListLen(args) >= 3n)
+          ? xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars)
+          : "AVal.nil"
+      );
       return ("(if aTruth " + c + " then " + tbr + " else " + fbr + ")");
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")))) {
       return xalEmitLet(head(args), tail(args), nf, intVars, tenv, bvars);
@@ -5664,16 +7260,25 @@ function xalEmitExpr(expr, nf, intVars, tenv, bvars) {
       return ("(aI64VecSet " + xalJoin(es, " ") + ")");
     } else if (((!(xalBuiltinUnary(hd) === null)) && (xalProperListLen(args) === 1n))) {
       return ("(" + xalBuiltinUnary(hd) + " " + xalEmitExpr(head(args), nf, intVars, tenv, bvars) + ")");
-    } else if (((al_eq(hd, sym("fxshl")) || al_eq(hd, sym("fxshr"))) && (xalProperListLen(args) === 2n) && numberp(nth(1n, args)) && (!(al_truthy(xalSafeConstForCmp(nth(1n, args), true)))))) {
+    } else if (((al_eq(hd, sym("fxshl")) || al_eq(hd, sym("fxshr"))) &&
+      (xalProperListLen(args) === 2n) &&
+      numberp(nth(1n, args)) &&
+      (!(al_truthy(xalSafeConstForCmp(nth(1n, args), true)))))) {
       return ("(" + (al_eq(hd, sym("fxshl")) ? "aFxShlLit" : "aFxShrLit") + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalLeanInt(nth(1n, args)) + ")");
     } else if (((!(xalBuiltinBinary(hd) === null)) && (xalProperListLen(args) === 2n))) {
       return ("(" + xalBuiltinBinary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + ")");
     } else if (((!(xalBuiltinTernary(hd) === null)) && (xalProperListLen(args) === 3n))) {
       return ("(" + xalBuiltinTernary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + ")");
     } else if (al_truthy((() => {
-  const vmap = xalTenvVmap(tenv);
-  return (al_bool((!(vmap === null))) && (al_bool(vmap.has(hd)) && al_bool((xalProperListLen(args) === xalProperListLen(al_at(vmap.get(hd), 2n))))));
-})())) {
+      const vmap = xalTenvVmap(tenv);
+      return (
+        al_bool((!(vmap === null))) &&
+        (
+          al_bool(vmap.has(hd)) &&
+          al_bool((xalProperListLen(args) === xalProperListLen(al_at(vmap.get(hd), 2n))))
+        )
+      );
+    })())) {
       const vi = xalTenvVmap(tenv).get(hd);
       const tag = xalDataTag(al_at(vi, 0n), al_at(vi, 1n));
       const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
@@ -5988,7 +7593,19 @@ function xalLeanPascalIdent(sym_2) {
 /** Maps an Alien struct or data type name to a PascalCase Lean type name, avoiding Lean builtin type collisions. */
 function xalLeanTypeIdent(sym_2) {
   const p = xalLeanPascalIdent(sym_2);
-  if ((al_equal(p, "Type") || al_equal(p, "Prop") || al_equal(p, "Sort") || al_equal(p, "Int") || al_equal(p, "Bool") || al_equal(p, "String") || al_equal(p, "Float") || al_equal(p, "Nat") || al_equal(p, "List") || al_equal(p, "Option") || al_equal(p, "AVal") || al_equal(p, "Unit") || al_equal(p, "Char"))) {
+  if ((al_equal(p, "Type") ||
+    al_equal(p, "Prop") ||
+    al_equal(p, "Sort") ||
+    al_equal(p, "Int") ||
+    al_equal(p, "Bool") ||
+    al_equal(p, "String") ||
+    al_equal(p, "Float") ||
+    al_equal(p, "Nat") ||
+    al_equal(p, "List") ||
+    al_equal(p, "Option") ||
+    al_equal(p, "AVal") ||
+    al_equal(p, "Unit") ||
+    al_equal(p, "Char"))) {
     return (p + "Val");
   } else {
     return p;
@@ -6027,7 +7644,10 @@ function xalListKindP(k) {
 
 /** Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind. */
 function xalKindTargs(k) {
-  if ((pairp(k) && (al_truthy(xalnTagP(k, sym("data"))) || al_truthy(xalnTagP(k, sym("struct")))) && pairp(tail(k)) && pairp(tail(tail(k))))) {
+  if ((pairp(k) &&
+    (al_truthy(xalnTagP(k, sym("data"))) || al_truthy(xalnTagP(k, sym("struct")))) &&
+    pairp(tail(k)) &&
+    pairp(tail(tail(k))))) {
     return nth(2n, k);
   } else {
     return null;
@@ -6079,7 +7699,10 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
           return [sym("list"), sym("aval")];
         } else if (((!(dmap === null)) && dmap.has(ty) && (al_at(dmap.get(ty), 2n) === null))) {
           return [sym("data"), ty, null];
-        } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at(smap.get(ty), 3n)) && (al_at(smap.get(ty), 4n) === null))) {
+        } else if (((!(smap === null)) &&
+          smap.has(ty) &&
+          al_truthy(al_at(smap.get(ty), 3n)) &&
+          (al_at(smap.get(ty), 4n) === null))) {
           return [sym("struct"), ty, null];
         } else {
           if (al_truthy(allowAval)) {
@@ -6098,7 +7721,8 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       const ik = xalTypeKindIn(head(targs), tpEnv, smap, dmap, true);
       return [sym("list"), ((ik === null) ? sym("aval") : ik)];
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) ||
+      ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
       if (al_truthy(allowAval)) {
         return sym("aval");
       } else {
@@ -6287,9 +7911,14 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
       } else {
         return ("(" + inner + ")");
       }
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) ||
+      ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
       return "AVal";
-    } else if ((((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n)))) || ((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n)))))) {
+    } else if ((((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n)))) ||
+      ((!(smap === null)) &&
+        smap.has(hd) &&
+        al_truthy(al_at(smap.get(hd), 3n)) &&
+        (tlen === xalProperListLen(al_at(smap.get(hd), 4n)))))) {
       const base = xalLeanTypeIdent(hd);
       const astrs = xalTypeToLeanArgs(targs, tpset, smap, dmap, null);
       const inner = (base + " " + xalJoin(astrs, " "));
@@ -6316,25 +7945,28 @@ function xalTypeToLeanTop(ty, smap, dmap) {
   return xalTypeToLeanInner(ty, null, smap, dmap, true);
 }
 
-/** Recursively checks whether a Lean type derived from an Alien type expression supports `DecidableEq` (no floats). */
-function xalTypeDecidableEqPWith(ty, tpset, smap, dmap, depth) {
+/** Check Lean `DecidableEq` eligibility, threading the memo through recursive declarations. */
+function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
   if ((depth <= 0n)) {
-    return true;
+    return [true, memo];
   } else if ((ty === null)) {
-    return true;
+    return [true, memo];
   } else if (symbolp(ty)) {
     if (((!(tpset === null)) && (!(member(ty, tpset) === null)))) {
-      return true;
+      return [true, memo];
     } else {
       const s = xalUnbangTypeStr(ty);
       if ((al_equal(s, "f64") || al_equal(s, "float") || al_equal(s, "f32-vec") || al_equal(s, "f64-vec"))) {
-        return null;
-      } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at(smap.get(ty), 3n)) && (al_at(smap.get(ty), 4n) === null))) {
-        return xalAllDecidableEqPWith(al_at(smap.get(ty), 2n), null, smap, dmap, al_wrap((depth - 1n)));
+        return [null, memo];
+      } else if (((!(smap === null)) &&
+        smap.has(ty) &&
+        al_truthy(al_at(smap.get(ty), 3n)) &&
+        (al_at(smap.get(ty), 4n) === null))) {
+        return xalDeclDecidableEqMemo(sym("struct"), smap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
       } else if (((!(dmap === null)) && dmap.has(ty) && (al_at(dmap.get(ty), 2n) === null))) {
-        return xalDataDecidableEqPWith(al_at(dmap.get(ty), 1n), null, smap, dmap, al_wrap((depth - 1n)));
+        return xalDeclDecidableEqMemo(sym("data"), dmap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
       } else {
-        return true;
+        return [true, memo];
       }
     }
   } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)))) {
@@ -6343,40 +7975,72 @@ function xalTypeDecidableEqPWith(ty, tpset, smap, dmap, depth) {
     const tlen = xalProperListLen(tail(ty));
     const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
-      return xalTypeDecidableEqPWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
-      return true;
-    } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
-      return (al_truthy(xalAllDecidableEqPWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllDecidableEqPWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+      return xalTypeDecidableEqMemo(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)), memo);
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) ||
+      ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+      return [true, memo];
+    } else if (((!(smap === null)) &&
+      smap.has(hd) &&
+      al_truthy(al_at(smap.get(hd), 3n)) &&
+      (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
+      const [ok, next] = xalDeclDecidableEqMemo(sym("struct"), smap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      if (al_truthy(ok)) {
+        return xalAllDecidableEqMemo(targs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
+      } else {
+        return [null, next];
+      }
     } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
-      return (al_truthy(xalDataDecidableEqPWith(al_at(dmap.get(hd), 1n), al_at(dmap.get(hd), 2n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllDecidableEqPWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+      const [ok, next] = xalDeclDecidableEqMemo(sym("data"), dmap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      if (al_truthy(ok)) {
+        return xalAllDecidableEqMemo(targs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
+      } else {
+        return [null, next];
+      }
     } else {
-      return true;
+      return [true, memo];
     }
   } else {
-    return true;
+    return [true, memo];
   }
 }
 
-/** Checks whether a monomorphic Alien type expression can safely derive Lean's `DecidableEq`. */
-function xalTypeDecidableEqP(ty, smap, dmap, depth) {
-  return xalTypeDecidableEqPWith(ty, null, smap, dmap, depth);
-}
-
-/** Verifies `DecidableEq` eligibility across every field type of a struct or variant. */
-function xalAllDecidableEqPWith(ftypes, tpset, smap, dmap, depth) {
-  if ((ftypes === null)) {
-    return true;
-  } else if (al_truthy(xalTypeDecidableEqPWith(head(ftypes), tpset, smap, dmap, depth))) {
-    return xalAllDecidableEqPWith(tail(ftypes), tpset, smap, dmap, depth);
+/**
+ * Cache completed declaration checks only. Remaining depth preserves the original cycle cutoff.
+ * Fields use the declaration's own type parameters; caller type arguments are checked separately.
+ */
+function xalDeclDecidableEqMemo(tag, rec, smap, dmap, depth, memo) {
+  const key = [tag, al_at(rec, 0n), depth];
+  const hit = memo.get(key);
+  if ((hit === null)) {
+    const [ok, next] = (
+  al_eq(tag, sym("struct"))
+    ? xalAllDecidableEqMemo(al_at(rec, 2n), al_at(rec, 4n), smap, dmap, depth, memo)
+    : xalDataDecidableEqMemo(al_at(rec, 1n), al_at(rec, 2n), smap, dmap, depth, memo)
+);
+    return [ok, mapPut(next, key, (al_truthy(ok) ? sym("yes") : sym("no")))];
   } else {
-    return null;
+    return [al_eq(hit, sym("yes")), memo];
   }
 }
 
-/** Monomorphic wrapper checking `DecidableEq` eligibility across a list of field types. */
-function xalAllDecidableEqP(ftypes, smap, dmap, depth) {
-  return xalAllDecidableEqPWith(ftypes, null, smap, dmap, depth);
+/** Check every field in order, keeping memo entries from earlier siblings. */
+function xalAllDecidableEqMemo(ftypes, tpset, smap, dmap, depth, memo) {
+  if ((ftypes === null)) {
+    return [true, memo];
+  } else {
+    const [ok, next] = xalTypeDecidableEqMemo(head(ftypes), tpset, smap, dmap, depth, memo);
+    if (al_truthy(ok)) {
+      return xalAllDecidableEqMemo(tail(ftypes), tpset, smap, dmap, depth, next);
+    } else {
+      return [null, next];
+    }
+  }
+}
+
+/** Check equality eligibility for the fields of a struct using a fresh memo. */
+function xalAllDecidableEqPWith(ftypes, tpset, smap, dmap, depth) {
+  const [ok, _memo] = xalAllDecidableEqMemo(ftypes, tpset, smap, dmap, depth, new Map());
+  return ok;
 }
 
 /** Checks whether all instantiated type-argument kinds support faithful structural `DecidableEq` (excluding bool/float). */
@@ -6413,7 +8077,10 @@ function xalTyexprHasBoolP(ty, smap, dmap, depth) {
       return null;
     }
   } else if (pairp(ty)) {
-    return al_or(xalTyexprHasBoolP(head(ty), smap, dmap, depth), () => xalTyexprHasBoolP(tail(ty), smap, dmap, depth));
+    return al_or(
+      xalTyexprHasBoolP(head(ty), smap, dmap, depth),
+      () => xalTyexprHasBoolP(tail(ty), smap, dmap, depth)
+    );
   } else {
     return null;
   }
@@ -6443,15 +8110,34 @@ function xalVariantsHaveBoolP(vs, smap, dmap, depth) {
 
 /** Determines whether an internal type kind has sound Lean structural equality matching runtime `equal`. */
 function xalKindDecidableEqP(k, smap, dmap) {
-  if ((al_eq(k, sym("float")) || al_eq(k, sym("f32vec")) || al_eq(k, sym("f64vec")) || al_eq(k, sym("tbool")))) {
+  if ((al_eq(k, sym("float")) ||
+    al_eq(k, sym("f32vec")) ||
+    al_eq(k, sym("f64vec")) ||
+    al_eq(k, sym("tbool")))) {
     return null;
   } else if (al_truthy(xalListKindP(k))) {
-    return ((!(al_eq(head(tail(k)), sym("bool")))) ? ((!(al_eq(head(tail(k)), sym("tbool")))) ? xalKindDecidableEqP(head(tail(k)), smap, dmap) : null) : null);
+    return (
+      (!(al_eq(head(tail(k)), sym("bool"))))
+        ? (
+          (!(al_eq(head(tail(k)), sym("tbool"))))
+            ? xalKindDecidableEqP(head(tail(k)), smap, dmap)
+            : null
+        )
+        : null
+    );
   } else if ((pairp(k) && al_truthy(xalnTagP(k, sym("struct"))))) {
     const sn = head(tail(k));
     const targs = xalKindTargs(k);
     if (((!(smap === null)) && smap.has(sn))) {
-      return ((!(al_truthy(xalTyexprListHasBoolP(al_at(smap.get(sn), 2n), smap, dmap, 16n)))) ? (al_truthy(xalAllDecidableEqPWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n)) ? xalKindListDecidableEqP(targs, smap, dmap) : null) : null);
+      return (
+        (!(al_truthy(xalTyexprListHasBoolP(al_at(smap.get(sn), 2n), smap, dmap, 16n))))
+          ? (
+            al_truthy(xalAllDecidableEqPWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n))
+              ? xalKindListDecidableEqP(targs, smap, dmap)
+              : null
+          )
+          : null
+      );
     } else {
       return null;
     }
@@ -6459,7 +8145,15 @@ function xalKindDecidableEqP(k, smap, dmap) {
     const tn = head(tail(k));
     const targs = xalKindTargs(k);
     if (((!(dmap === null)) && dmap.has(tn))) {
-      return ((!(al_truthy(xalVariantsHaveBoolP(al_at(dmap.get(tn), 1n), smap, dmap, 16n)))) ? (al_truthy(xalDataDecidableEqPWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n)) ? xalKindListDecidableEqP(targs, smap, dmap) : null) : null);
+      return (
+        (!(al_truthy(xalVariantsHaveBoolP(al_at(dmap.get(tn), 1n), smap, dmap, 16n))))
+          ? (
+            al_truthy(xalDataDecidableEqPWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n))
+              ? xalKindListDecidableEqP(targs, smap, dmap)
+              : null
+          )
+          : null
+      );
     } else {
       return null;
     }
@@ -6536,8 +8230,8 @@ function xalStructFieldLines(fields, ftypes, tpset, smap, dmap, acc) {
 /** @param {XalSymList} fields @param {XalStrList} acc @returns {XalStrList} */
 function xalStructMkElems(fields, acc) {
   return xalRevAppend(acc, xalListMap(((f) => {
-  return xalLeanVar(f);
-}), fields));
+    return xalLeanVar(f);
+  }), fields));
 }
 
 /** Emits `AVal` struct getter (`aVecRef`) and i64-range-guarded functional updater (`aVecSet`) definitions. */
@@ -6577,10 +8271,18 @@ function xalEmitStruct(srec, smap, dmap) {
   const tpBind = xalFmtTparamBindersLoop(tparams, null);
   const tag = ("__struct_" + String(sn));
   const nf = xalProperListLen(fields);
-  const sdef = (al_truthy(hasT) ? (() => {
-  const der = (al_truthy(xalAllDecidableEqPWith(ftypes, tparams, smap, dmap, 16n)) ? "deriving Repr, DecidableEq\n\n" : "deriving Repr\n\n");
-  return ("structure " + pname + tpBind + " where\n" + xalStructFieldLines(fields, ftypes, tparams, smap, dmap, null) + "  " + der);
-})() : "");
+  const sdef = (
+    al_truthy(hasT)
+      ? (() => {
+        const der = (
+          al_truthy(xalAllDecidableEqPWith(ftypes, tparams, smap, dmap, 16n))
+            ? "deriving Repr, DecidableEq\n\n"
+            : "deriving Repr\n\n"
+        );
+        return ("structure " + pname + tpBind + " where\n" + xalStructFieldLines(fields, ftypes, tparams, smap, dmap, null) + "  " + der);
+      })()
+      : ""
+  );
   const mkLname = xalLeanIdent(xalStructOpSymMake(sn));
   const pLname = xalLeanIdent(xalStructOpSymPred(sn));
   const mkPstr = xalFmtParamsLoop(fields, "AVal", null);
@@ -6589,7 +8291,11 @@ function xalEmitStruct(srec, smap, dmap) {
   const fconds = xalFieldConds(ftypes, tail(mkElems), gfn, null);
   const mkVal = ("AVal.vec [" + xalJoin(mkElems, ", ") + "]");
   const mkBody = ((fconds === null) ? mkVal : ("aGuard (" + xalJoin(fconds, " && ") + ") (" + mkVal + ")"));
-  const mkDef = ((al_len(mkPstr) === 0n) ? ("@[simp] def " + mkLname + " : AVal := " + mkBody + "\n") : ("@[simp] def " + mkLname + " " + mkPstr + " : AVal := " + mkBody + "\n"));
+  const mkDef = (
+    (al_len(mkPstr) === 0n)
+      ? ("@[simp] def " + mkLname + " : AVal := " + mkBody + "\n")
+      : ("@[simp] def " + mkLname + " " + mkPstr + " : AVal := " + mkBody + "\n")
+  );
   const patElems = cons(("AVal.sym " + xalLeanStr(tag)), xalStructWilds(nf, null));
   const pDef = ("@[simp] def " + pLname + " : AVal -> AVal\n" + "  | AVal.vec [" + xalJoin(patElems, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n");
   const fdefs = xalStructAccFns(sn, tag, fields, ftypes, gfn, 1n, null);
@@ -6635,25 +8341,33 @@ function xalDataVariantLines(tretStr, vs, tpset, smap, dmap, acc) {
     const fields = al_at(v, 1n);
     const ftypes = al_at(v, 2n);
     const pstrs = xalDataCtorParams(fields, ftypes, tpset, smap, dmap, null);
-    const line = ((pstrs === null) ? ("  | " + vn + " : " + tretStr + "\n") : ("  | " + vn + " " + xalJoin(pstrs, " ") + " : " + tretStr + "\n"));
+    const line = (
+      (pstrs === null)
+        ? ("  | " + vn + " : " + tretStr + "\n")
+        : ("  | " + vn + " " + xalJoin(pstrs, " ") + " : " + tretStr + "\n")
+    );
     return xalDataVariantLines(tretStr, tail(vs), tpset, smap, dmap, cons(line, acc));
   }
 }
 
-/** Checks whether all variants of a `data` declaration are free of floats so `DecidableEq` can be derived. */
-function xalDataDecidableEqPWith(vs, tpset, smap, dmap, depth) {
+/** Check all variants, sharing completed type checks across their fields. */
+function xalDataDecidableEqMemo(vs, tpset, smap, dmap, depth, memo) {
   if ((vs === null)) {
-    return true;
-  } else if (al_truthy(xalAllDecidableEqPWith(al_at(head(vs), 2n), tpset, smap, dmap, depth))) {
-    return xalDataDecidableEqPWith(tail(vs), tpset, smap, dmap, depth);
+    return [true, memo];
   } else {
-    return null;
+    const [ok, next] = xalAllDecidableEqMemo(al_at(head(vs), 2n), tpset, smap, dmap, depth, memo);
+    if (al_truthy(ok)) {
+      return xalDataDecidableEqMemo(tail(vs), tpset, smap, dmap, depth, next);
+    } else {
+      return [null, next];
+    }
   }
 }
 
-/** Monomorphic wrapper checking whether a `data` declaration can derive `DecidableEq`. */
-function xalDataDecidableEqP(vs, smap, dmap, depth) {
-  return xalDataDecidableEqPWith(vs, null, smap, dmap, depth);
+/** Check equality eligibility for an inductive type using a fresh memo. */
+function xalDataDecidableEqPWith(vs, tpset, smap, dmap, depth) {
+  const [ok, _memo] = xalDataDecidableEqMemo(vs, tpset, smap, dmap, depth, new Map());
+  return ok;
 }
 
 /** Emits a Lean `inductive` declaration (with `Repr` and optional `DecidableEq`) for an Alien `data` type. */
@@ -6664,7 +8378,11 @@ function xalEmitData(darec, smap, dmap) {
   const tparams = al_at(darec, 2n);
   const tpBind = xalFmtTparamBindersLoop(tparams, null);
   const tretStr = (tnameStr + xalFmtTparamAppLoop(tparams, null));
-  const der = (al_truthy(xalDataDecidableEqPWith(vs, tparams, smap, dmap, 16n)) ? "  deriving Repr, DecidableEq\n\n" : "  deriving Repr\n\n");
+  const der = (
+    al_truthy(xalDataDecidableEqPWith(vs, tparams, smap, dmap, 16n))
+      ? "  deriving Repr, DecidableEq\n\n"
+      : "  deriving Repr\n\n"
+  );
   return ("inductive " + tnameStr + tpBind + " where\n" + xalDataVariantLines(tretStr, vs, tparams, smap, dmap, null) + der);
 }
 
@@ -6674,7 +8392,11 @@ function xalEmitTypeDeclsLoop(tdecls, smap, dmap, acc) {
     return bytesConcat(reverse(acc));
   } else {
     const td = head(tdecls);
-    const s = (al_truthy(xalnTagP(td, sym("data"))) ? xalEmitData(tail(td), smap, dmap) : xalEmitStruct(tail(td), smap, dmap));
+    const s = (
+      al_truthy(xalnTagP(td, sym("data")))
+        ? xalEmitData(tail(td), smap, dmap)
+        : xalEmitStruct(tail(td), smap, dmap)
+    );
     return xalEmitTypeDeclsLoop(tail(tdecls), smap, dmap, cons(s, acc));
   }
 }
@@ -6847,7 +8569,11 @@ function xalVtMarkLtVlen(vt, isym, vsym) {
 
 /** Queries whether `isym` is statically known to be strictly less than `vsym`'s length. */
 function xalVtIsLtVlenP(vt, isym, vsym) {
-  return (symbolp(isym) ? (symbolp(vsym) ? xalAlistHasPairP(xalVtGetListK(vt, 5n), isym, vsym) : null) : null);
+  return (
+    symbolp(isym)
+      ? (symbolp(vsym) ? xalAlistHasPairP(xalVtGetListK(vt, 5n), isym, vsym) : null)
+      : null
+  );
 }
 
 /** Records the non-strict inequality `isym <= len(vsym)` (or `isym <= sym`) in `vt`. */
@@ -6862,7 +8588,18 @@ function xalVtMarkLeVlen(vt, isym, vsym) {
 
 /** Queries whether `isym` is known to be `<=` (or `<`) `vsym`'s length. */
 function xalVtIsLeVlenP(vt, isym, vsym) {
-  return (symbolp(isym) ? (symbolp(vsym) ? al_or(xalAlistHasPairP(xalVtGetListK(vt, 10n), isym, vsym), () => xalAlistHasPairP(xalVtGetListK(vt, 5n), isym, vsym)) : null) : null);
+  return (
+    symbolp(isym)
+      ? (
+        symbolp(vsym)
+          ? al_or(
+            xalAlistHasPairP(xalVtGetListK(vt, 10n), isym, vsym),
+            () => xalAlistHasPairP(xalVtGetListK(vt, 5n), isym, vsym)
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Returns the statically known minimum length of a vector symbol, defaulting to 0. */
@@ -6914,7 +8651,11 @@ function xalVtMarkEqVlen(vt, a, b) {
     return vt;
   } else {
     const xs = xalVtGetListK(vt, 12n);
-    const vt1 = ((al_truthy(xalAlistHasPairP(xs, a, b)) || al_truthy(xalAlistHasPairP(xs, b, a))) ? vt : mapPut(vt, 12n, cons(cons(a, b), xs)));
+    const vt1 = (
+      (al_truthy(xalAlistHasPairP(xs, a, b)) || al_truthy(xalAlistHasPairP(xs, b, a)))
+        ? vt
+        : mapPut(vt, 12n, cons(cons(a, b), xs))
+    );
     const ea = xalVtGetVlenExact(vt1, a);
     const eb = xalVtGetVlenExact(vt1, b);
     if ((!(ea === null))) {
@@ -7035,7 +8776,11 @@ function xalVtClearNz(vt, sym_2) {
   const vt10 = ((l10 === null) ? vt9 : mapPut(vt9, 10n, xalAlistDropSym(l10, sym_2, null)));
   const vt11 = (m11.has(sym_2) ? mapPut(vt10, 11n, mapDel(m11, sym_2)) : vt10);
   const vt12 = ((l12 === null) ? vt11 : mapPut(vt11, 12n, xalAlistDropSym(l12, sym_2, null)));
-  const vt13 = ((mapKeys(m13) === null) ? vt12 : mapPut(vt12, 13n, xalMapDropVlenSymVal(mapKeys(m13), m13, sym_2, new Map())));
+  const vt13 = (
+    (mapKeys(m13) === null)
+      ? vt12
+      : mapPut(vt12, 13n, xalMapDropVlenSymVal(mapKeys(m13), m13, sym_2, new Map()))
+  );
   if (vt13.has(sym_2)) {
     return mapDel(vt13, sym_2);
   } else {
@@ -7082,7 +8827,15 @@ function xalVecBaseSym(vexpr, vt) {
   } else if ((pairp(vexpr) && al_truthy(xalProperListP(vexpr)))) {
     const hd = head(vexpr);
     const alen = xalProperListLen(vexpr);
-    if ((((al_eq(hd, sym("i64-vec-set")) || al_eq(hd, sym("i32-vec-set")) || al_eq(hd, sym("u8-vec-set")) || al_eq(hd, sym("f32-vec-set"))) && (alen === 4n)) || ((al_eq(hd, sym("i32-vec-add")) || al_eq(hd, sym("f32-vec-add")) || al_eq(hd, sym("f32-vec-scale"))) && (alen === 3n)))) {
+    if ((((al_eq(hd, sym("i64-vec-set")) ||
+          al_eq(hd, sym("i32-vec-set")) ||
+          al_eq(hd, sym("u8-vec-set")) ||
+          al_eq(hd, sym("f32-vec-set"))) &&
+        (alen === 4n)) ||
+      ((al_eq(hd, sym("i32-vec-add")) ||
+          al_eq(hd, sym("f32-vec-add")) ||
+          al_eq(hd, sym("f32-vec-scale"))) &&
+        (alen === 3n)))) {
       return xalVecBaseSym(nth(1n, vexpr), vt);
     } else {
       return null;
@@ -7099,7 +8852,14 @@ function xalI64vecBaseSym(vexpr, vt) {
 
 /** Extracts the underlying vector symbol from a `(len v)` or `(*-vec-len v)` expression. */
 function xalVecLenExprSym(expr, vt) {
-  if ((pairp(expr) && al_truthy(xalProperListP(expr)) && (xalProperListLen(expr) === 2n) && (al_truthy(xalnTagP(expr, sym("i64-vec-len"))) || al_truthy(xalnTagP(expr, sym("i32-vec-len"))) || al_truthy(xalnTagP(expr, sym("u8-vec-len"))) || al_truthy(xalnTagP(expr, sym("f32-vec-len"))) || al_truthy(xalnTagP(expr, sym("len")))))) {
+  if ((pairp(expr) &&
+    al_truthy(xalProperListP(expr)) &&
+    (xalProperListLen(expr) === 2n) &&
+    (al_truthy(xalnTagP(expr, sym("i64-vec-len"))) ||
+      al_truthy(xalnTagP(expr, sym("i32-vec-len"))) ||
+      al_truthy(xalnTagP(expr, sym("u8-vec-len"))) ||
+      al_truthy(xalnTagP(expr, sym("f32-vec-len"))) ||
+      al_truthy(xalnTagP(expr, sym("len")))))) {
     return xalVecBaseSym(nth(1n, expr), vt);
   } else {
     return null;
@@ -7115,7 +8875,11 @@ function xalI64vecLenExprSym(expr, vt) {
 function xalConstIntVal(e) {
   if (numberp(e)) {
     return e;
-  } else if ((pairp(e) && al_truthy(xalnTagP(e, sym("-"))) && pairp(tail(e)) && (tail(tail(e)) === null) && numberp(head(tail(e))))) {
+  } else if ((pairp(e) &&
+    al_truthy(xalnTagP(e, sym("-"))) &&
+    pairp(tail(e)) &&
+    (tail(tail(e)) === null) &&
+    numberp(head(tail(e))))) {
     return (0n - head(tail(e)));
   } else {
     return null;
@@ -7124,10 +8888,18 @@ function xalConstIntVal(e) {
 
 /** Ensures a constant used in fixnum comparison refinement lies within the 61-bit signed fixnum range. */
 function xalSafeConstForCmp(c, isFx) {
-  return (numberp(c) ? (al_truthy(isFx) ? (() => {
-  const half = xalFxHalfConst();
-  return (al_bool((c >= (0n - half))) && al_bool((c < half)));
-})() : true) : null);
+  return (
+    numberp(c)
+      ? (
+        al_truthy(isFx)
+          ? (() => {
+            const half = xalFxHalfConst();
+            return (al_bool((c >= (0n - half))) && al_bool((c < half)));
+          })()
+          : true
+      )
+      : null
+  );
 }
 
 /** Checks whether a non-nil interval endpoint can soundly refine a fixnum or unbounded integer comparison. */
@@ -7156,11 +8928,17 @@ function xalExprIbound(expr, vt) {
     } else if ((al_eq(hd, sym("+")) && (alen === 3n))) {
       const ba = xalExprIbound(nth(1n, expr), vt);
       const bb = xalExprIbound(nth(2n, expr), vt);
-      return cons((((head(ba) === null) || (head(bb) === null)) ? null : (head(ba) + head(bb))), (((tail(ba) === null) || (tail(bb) === null)) ? null : (tail(ba) + tail(bb))));
+      return cons(
+        (((head(ba) === null) || (head(bb) === null)) ? null : (head(ba) + head(bb))),
+        (((tail(ba) === null) || (tail(bb) === null)) ? null : (tail(ba) + tail(bb)))
+      );
     } else if ((al_eq(hd, sym("-")) && (alen === 3n))) {
       const ba = xalExprIbound(nth(1n, expr), vt);
       const bb = xalExprIbound(nth(2n, expr), vt);
-      return cons((((head(ba) === null) || (tail(bb) === null)) ? null : (head(ba) - tail(bb))), (((tail(ba) === null) || (head(bb) === null)) ? null : (tail(ba) - head(bb))));
+      return cons(
+        (((head(ba) === null) || (tail(bb) === null)) ? null : (head(ba) - tail(bb))),
+        (((tail(ba) === null) || (head(bb) === null)) ? null : (tail(ba) - head(bb)))
+      );
     } else if ((al_eq(hd, sym("u8-vec-ref")) && (alen === 3n))) {
       return cons(0n, 255n);
     } else if ((al_eq(hd, sym("i64-vec-ref")) && (alen === 3n))) {
@@ -7176,7 +8954,8 @@ function xalExprIbound(expr, vt) {
         } else {
           return cons(head(r), lmax);
         }
-      } else if (((al_eq(hd, sym("len")) || al_eq(hd, sym("length")) || al_eq(hd, sym("string-length"))) && (alen === 2n))) {
+      } else if (((al_eq(hd, sym("len")) || al_eq(hd, sym("length")) || al_eq(hd, sym("string-length"))) &&
+        (alen === 2n))) {
         return cons(0n, null);
       } else if ((al_eq(hd, sym("if")) && (alen === 4n))) {
         const bt = xalExprIbound(nth(2n, expr), xalVtAddNzFromPred(nth(1n, expr), vt));
@@ -7282,7 +9061,12 @@ function xalVecKnownLenRange(vexpr, vt) {
         } else {
           return cons(0n, null);
         }
-      } else if ((((al_eq(hd, sym("i64-vec-set")) || al_eq(hd, sym("i32-vec-set")) || al_eq(hd, sym("u8-vec-set")) || al_eq(hd, sym("f32-vec-set"))) && (alen === 4n)) || (al_eq(hd, sym("f32-vec-scale")) && (alen === 3n)))) {
+      } else if ((((al_eq(hd, sym("i64-vec-set")) ||
+            al_eq(hd, sym("i32-vec-set")) ||
+            al_eq(hd, sym("u8-vec-set")) ||
+            al_eq(hd, sym("f32-vec-set"))) &&
+          (alen === 4n)) ||
+        (al_eq(hd, sym("f32-vec-scale")) && (alen === 3n)))) {
         return xalVecKnownLenRange(nth(1n, vexpr), vt);
       } else if (((al_eq(hd, sym("i32-vec-add")) || al_eq(hd, sym("f32-vec-add"))) && (alen === 3n))) {
         const ra = xalVecKnownLenRange(nth(1n, vexpr), vt);
@@ -7319,7 +9103,15 @@ function xalVecExprLenSym(vexpr, vt) {
       const alen = xalProperListLen(vexpr);
       if (((alen === 3n) && (!(xalVecMakeMax(hd) === null)) && symbolp(nth(1n, vexpr)))) {
         return nth(1n, vexpr);
-      } else if ((((al_eq(hd, sym("i64-vec-set")) || al_eq(hd, sym("i32-vec-set")) || al_eq(hd, sym("u8-vec-set")) || al_eq(hd, sym("f32-vec-set"))) && (alen === 4n)) || ((al_eq(hd, sym("i32-vec-add")) || al_eq(hd, sym("f32-vec-add")) || al_eq(hd, sym("f32-vec-scale"))) && (alen === 3n)))) {
+      } else if ((((al_eq(hd, sym("i64-vec-set")) ||
+            al_eq(hd, sym("i32-vec-set")) ||
+            al_eq(hd, sym("u8-vec-set")) ||
+            al_eq(hd, sym("f32-vec-set"))) &&
+          (alen === 4n)) ||
+        ((al_eq(hd, sym("i32-vec-add")) ||
+            al_eq(hd, sym("f32-vec-add")) ||
+            al_eq(hd, sym("f32-vec-scale"))) &&
+          (alen === 3n)))) {
         return xalVecExprLenSym(nth(1n, vexpr), vt);
       } else {
         return null;
@@ -7370,7 +9162,9 @@ function xalVecSameLenP(va, vb, vt) {
   } else {
     const ba = xalVecBaseSym(va, vt);
     const bb = xalVecBaseSym(vb, vt);
-    if (((!(ba === null)) && (!(bb === null)) && (al_eq(ba, bb) || al_truthy(xalEqVlenReachLoop([ba], new Map(), bb, xalVtGetListK(vt, 12n)))))) {
+    if (((!(ba === null)) &&
+      (!(bb === null)) &&
+      (al_eq(ba, bb) || al_truthy(xalEqVlenReachLoop([ba], new Map(), bb, xalVtGetListK(vt, 12n)))))) {
       return true;
     } else {
       const sa = xalVecExprLenSym(va, vt);
@@ -7389,17 +9183,36 @@ function xalVtBindI64vecInfoIn(vt, sym_2, valExpr, evVt, boundSet) {
   const lsym = xalVecExprLenSym(valExpr, evVt);
   const vt1 = ((ml > 0n) ? xalVtMarkVlenMin(vt, sym_2, ml) : vt);
   const vt2 = ((!(ex === null)) ? xalVtMarkVlenExact(vt1, sym_2, ex) : vt1);
-  const vt3 = (((!(bs === null)) && (!(al_eq(bs, sym_2))) && ((boundSet === null) || (!boundSet.has(bs)))) ? xalVtMarkVlenAlias(vt2, sym_2, bs) : vt2);
-  const vt4 = (((!(lsym === null)) && (!(al_eq(lsym, sym_2))) && ((boundSet === null) || (!boundSet.has(lsym)))) ? xalVtMarkVlenSym(vt3, sym_2, lsym) : vt3);
-  const vt5 = ((pairp(valExpr) && al_truthy(xalProperListP(valExpr)) && (xalProperListLen(valExpr) === 2n) && (!(xalVecLenOpMax(head(valExpr)) === null))) ? (() => {
-  const arg1 = nth(1n, valExpr);
-  const varg = xalVecBaseSym(arg1, evVt);
-  if (((!(varg === null)) && (!(al_eq(varg, sym_2))) && ((boundSet === null) || ((!boundSet.has(varg)) && (!(symbolp(arg1) && boundSet.has(arg1))))))) {
-    return xalVtMarkVlenSym(vt4, varg, sym_2);
-  } else {
-    return vt4;
-  }
-})() : vt4);
+  const vt3 = (
+    ((!(bs === null)) && (!(al_eq(bs, sym_2))) && ((boundSet === null) || (!boundSet.has(bs))))
+      ? xalVtMarkVlenAlias(vt2, sym_2, bs)
+      : vt2
+  );
+  const vt4 = (
+    ((!(lsym === null)) &&
+      (!(al_eq(lsym, sym_2))) &&
+      ((boundSet === null) || (!boundSet.has(lsym))))
+      ? xalVtMarkVlenSym(vt3, sym_2, lsym)
+      : vt3
+  );
+  const vt5 = (
+    (pairp(valExpr) &&
+      al_truthy(xalProperListP(valExpr)) &&
+      (xalProperListLen(valExpr) === 2n) &&
+      (!(xalVecLenOpMax(head(valExpr)) === null)))
+      ? (() => {
+        const arg1 = nth(1n, valExpr);
+        const varg = xalVecBaseSym(arg1, evVt);
+        if (((!(varg === null)) &&
+          (!(al_eq(varg, sym_2))) &&
+          ((boundSet === null) || ((!boundSet.has(varg)) && (!(symbolp(arg1) && boundSet.has(arg1))))))) {
+          return xalVtMarkVlenSym(vt4, varg, sym_2);
+        } else {
+          return vt4;
+        }
+      })()
+      : vt4
+  );
   const ib = xalExprIbound(valExpr, evVt);
   if (((bs === null) && ((!(head(ib) === null)) || (!(tail(ib) === null))))) {
     return xalVtRefineIbound(vt5, sym_2, head(ib), tail(ib));
@@ -7453,7 +9266,11 @@ function xalVtAddCmpBounds(hd, a, b, isFx, vt) {
     const vt3 = (((!(al === null)) && (!(bl === null))) ? xalVtMarkEqVlen(vt2, al, bl) : vt2);
     const vt4 = (((!(al === null)) && symbolp(b)) ? xalVtMarkVlenSym(vt3, al, b) : vt3);
     const vt5 = (((!(bl === null)) && symbolp(a)) ? xalVtMarkVlenSym(vt4, bl, a) : vt4);
-    const vt6 = (((!(al === null)) && (!(blo === null)) && (!(bhi === null)) && (blo === bhi) && (blo >= 0n)) ? xalVtMarkVlenExact(vt5, al, blo) : vt5);
+    const vt6 = (
+      ((!(al === null)) && (!(blo === null)) && (!(bhi === null)) && (blo === bhi) && (blo >= 0n))
+        ? xalVtMarkVlenExact(vt5, al, blo)
+        : vt5
+    );
     if (((!(bl === null)) && (!(alo === null)) && (!(ahi === null)) && (alo === ahi) && (alo >= 0n))) {
       return xalVtMarkVlenExact(vt6, bl, alo);
     } else {
@@ -7593,27 +9410,48 @@ function xalDivDivisorSafeP(dexpr, vt, isFx) {
 /** Checks that a `*-vec-make` length argument is statically proven to lie in `[0, maxcap]`. */
 function xalVecLenArgSafeP(nexpr, maxcap, vt) {
   const b = xalExprIbound(nexpr, vt);
-  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= maxcap)))));
+  return (
+    al_bool((!(head(b) === null))) &&
+    (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= maxcap))))
+  );
 }
 
 /** Proves a packed lane is either a fixnum or an integer within the full signed 64-bit range. */
 function xalI64ValSafeP(vexpr, vt) {
-  return al_or(xalFix61ExprP(vexpr, vt), () => (() => {
-  const b = xalExprIbound(vexpr, vt);
-  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= xalI64MinVal())) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= xalI64MaxVal())))));
-})());
+  return al_or(
+    xalFix61ExprP(vexpr, vt),
+    () => (() => {
+      const b = xalExprIbound(vexpr, vt);
+      return (
+        al_bool((!(head(b) === null))) &&
+        (
+          al_bool((head(b) >= xalI64MinVal())) &&
+          (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= xalI64MaxVal())))
+        )
+      );
+    })()
+  );
 }
 
 /** Verifies that an integer expression's interval fits inside signed 32-bit `[-2^31, 2^31-1]` without wrapping mismatch. */
 function xalI32ValSafeP(vexpr, vt) {
   const b = xalExprIbound(vexpr, vt);
-  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= xalI32MinVal())) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= xalI32MaxVal())))));
+  return (
+    al_bool((!(head(b) === null))) &&
+    (
+      al_bool((head(b) >= xalI32MinVal())) &&
+      (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= xalI32MaxVal())))
+    )
+  );
 }
 
 /** Verifies that an integer expression's interval fits inside unsigned byte range `[0, 255]`. */
 function xalU8ValSafeP(vexpr, vt) {
   const b = xalExprIbound(vexpr, vt);
-  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= 255n)))));
+  return (
+    al_bool((!(head(b) === null))) &&
+    (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= 255n))))
+  );
 }
 
 /** Verifies that every operand of an arithmetic expression can safely convert to a runtime float value. */
@@ -7633,7 +9471,21 @@ function xalF32ValSafeP(vexpr, vt) {
     return true;
   } else if (symbolp(vexpr)) {
     const k = vt.get(vexpr);
-    return (al_eq(k, sym("float")) ? true : (al_eq(k, sym("int")) ? true : al_or(xalVtIsFixP(vt, vexpr), () => (al_bool((!(head(xalVtGetIbound(vt, vexpr)) === null))) || al_bool((!(tail(xalVtGetIbound(vt, vexpr)) === null)))))));
+    return (
+      al_eq(k, sym("float"))
+        ? true
+        : (
+          al_eq(k, sym("int"))
+            ? true
+            : al_or(
+              xalVtIsFixP(vt, vexpr),
+              () => (
+                al_bool((!(head(xalVtGetIbound(vt, vexpr)) === null))) ||
+                al_bool((!(tail(xalVtGetIbound(vt, vexpr)) === null)))
+              )
+            )
+        )
+    );
   } else if ((pairp(vexpr) && al_truthy(xalProperListP(vexpr)) && symbolp(head(vexpr)))) {
     const hd = head(vexpr);
     const args = tail(vexpr);
@@ -7643,8 +9495,24 @@ function xalF32ValSafeP(vexpr, vt) {
     } else if (al_eq(hd, sym("-"))) {
       return ((alen >= 1n) ? xalF32ArgsSafeP(args, vt) : null);
     } else if ((al_eq(hd, sym("/")) || al_eq(hd, sym("mod")))) {
-      return ((alen === 2n) ? (al_truthy(xalF32ValSafeP(nth(0n, args), vt)) ? (al_truthy(xalF32ValSafeP(nth(1n, args), vt)) ? xalDivDivisorSafeP(nth(1n, args), vt, null) : null) : null) : null);
-    } else if ((al_eq(hd, sym("f32-vec-ref")) || al_eq(hd, sym("i32-vec-ref")) || al_eq(hd, sym("u8-vec-ref")) || al_eq(hd, sym("i64-vec-ref")) || al_eq(hd, sym("i32-vec-dot")))) {
+      return (
+        (alen === 2n)
+          ? (
+            al_truthy(xalF32ValSafeP(nth(0n, args), vt))
+              ? (
+                al_truthy(xalF32ValSafeP(nth(1n, args), vt))
+                  ? xalDivDivisorSafeP(nth(1n, args), vt, null)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    } else if ((al_eq(hd, sym("f32-vec-ref")) ||
+      al_eq(hd, sym("i32-vec-ref")) ||
+      al_eq(hd, sym("u8-vec-ref")) ||
+      al_eq(hd, sym("i64-vec-ref")) ||
+      al_eq(hd, sym("i32-vec-dot")))) {
       return xalVecSafeP(hd, args, vt);
     } else if (((al_eq(hd, sym("i32-vec-sum")) || al_eq(hd, sym("i32-vec-len"))) && (alen === 1n))) {
       return (symbolp(head(args)) && al_eq(vt.get(head(args)), sym("i32vec")));
@@ -7674,7 +9542,11 @@ function xalVecElemsSafeP(kind, xs, vt, quoted) {
   } else {
     const x = head(xs);
     const litOk = (al_bool((quoted === null)) || (numberp(x) || (al_eq(kind, sym("f32")) && f64p(x))));
-    const ok = (al_truthy(litOk) ? (al_eq(kind, sym("i64")) ? xalI64ValSafeP(x, vt) : (al_eq(kind, sym("i32")) ? xalI32ValSafeP(x, vt) : (al_eq(kind, sym("u8")) ? xalU8ValSafeP(x, vt) : xalF32ValSafeP(x, vt)))) : null);
+    const ok = (
+      al_truthy(litOk)
+        ? (al_eq(kind, sym("i64")) ? xalI64ValSafeP(x, vt) : (al_eq(kind, sym("i32")) ? xalI32ValSafeP(x, vt) : (al_eq(kind, sym("u8")) ? xalU8ValSafeP(x, vt) : xalF32ValSafeP(x, vt))))
+        : null
+    );
     if (al_truthy(ok)) {
       return xalVecElemsSafeP(kind, tail(xs), vt, quoted);
     } else {
@@ -7686,9 +9558,13 @@ function xalVecElemsSafeP(kind, xs, vt, quoted) {
 /** Proves a `*-vec-from-list` call uses a compile-time list within capacity whose elements cannot trap. */
 function xalVecFromListSafeP(kind, lexpr, maxcap, vt) {
   return xalLetOkNil(elems(xalLiteralListElems(lexpr))(), (() => {
-  const k = xalProperListLen(elems);
-  return ((k >= 0n) ? ((k <= maxcap) ? xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, sym("quote"))) : null) : null);
-})());
+    const k = xalProperListLen(elems);
+    return (
+      (k >= 0n)
+        ? ((k <= maxcap) ? xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, sym("quote"))) : null)
+        : null
+    );
+  })());
 }
 
 /** Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts. */
@@ -7701,7 +9577,18 @@ function xalVecIdxSafeP(vexpr, iexpr, vt) {
   } else if (symbolp(iexpr)) {
     const vsym = xalVecBaseSym(vexpr, vt);
     const lsym = xalVecExprLenSym(vexpr, vt);
-    return ((!(head(ib) === null)) ? ((head(ib) >= 0n) ? al_or(((!(vsym === null)) ? xalVtIsLtVlenP(vt, iexpr, vsym) : null), () => ((!(lsym === null)) ? xalVtIsLtVlenP(vt, iexpr, lsym) : null)) : null) : null);
+    return (
+      (!(head(ib) === null))
+        ? (
+          (head(ib) >= 0n)
+            ? al_or(
+              ((!(vsym === null)) ? xalVtIsLtVlenP(vt, iexpr, vsym) : null),
+              () => ((!(lsym === null)) ? xalVtIsLtVlenP(vt, iexpr, lsym) : null)
+            )
+            : null
+        )
+        : null
+    );
   } else {
     return null;
   }
@@ -7722,7 +9609,18 @@ function xalVecStartSafeP(vexpr, sexpr, vt) {
   } else if (symbolp(sexpr)) {
     const vsym = xalVecBaseSym(vexpr, vt);
     const lsym = xalVecExprLenSym(vexpr, vt);
-    return ((!(head(sb) === null)) ? ((head(sb) >= 0n) ? al_or(((!(vsym === null)) ? xalVtIsLeVlenP(vt, sexpr, vsym) : null), () => ((!(lsym === null)) ? xalVtIsLeVlenP(vt, sexpr, lsym) : null)) : null) : null);
+    return (
+      (!(head(sb) === null))
+        ? (
+          (head(sb) >= 0n)
+            ? al_or(
+              ((!(vsym === null)) ? xalVtIsLeVlenP(vt, sexpr, vsym) : null),
+              () => ((!(lsym === null)) ? xalVtIsLeVlenP(vt, sexpr, lsym) : null)
+            )
+            : null
+        )
+        : null
+    );
   } else {
     return null;
   }
@@ -7730,48 +9628,144 @@ function xalVecStartSafeP(vexpr, sexpr, vt) {
 
 /** Lists typed-vector primitives that require static bounds, domain, or equal-length proofs before typed lowering. */
 function xalVecSafeOpP(hd) {
-  return (al_eq(hd, sym("i64-vec-make")) || (al_eq(hd, sym("i64-vec-from-list")) || (al_eq(hd, sym("i64-vec-ref")) || (al_eq(hd, sym("i64-vec-set")) || (al_eq(hd, sym("i32-vec-make")) || (al_eq(hd, sym("i32-vec-from-list")) || (al_eq(hd, sym("i32-vec-ref")) || (al_eq(hd, sym("i32-vec-set")) || (al_eq(hd, sym("i32-vec-add")) || (al_eq(hd, sym("i32-vec-dot")) || (al_eq(hd, sym("u8-vec-make")) || (al_eq(hd, sym("u8-vec-from-list")) || (al_eq(hd, sym("u8-vec-ref")) || (al_eq(hd, sym("u8-vec-set")) || (al_eq(hd, sym("u8-vec-find")) || (al_eq(hd, sym("f32-vec-make")) || (al_eq(hd, sym("f32-vec-from-list")) || (al_eq(hd, sym("f32-vec-ref")) || (al_eq(hd, sym("f32-vec-set")) || (al_eq(hd, sym("f32-vec-add")) || (al_eq(hd, sym("f32-vec-dot")) || al_eq(hd, sym("f32-vec-scale")))))))))))))))))))))));
+  return (
+    al_eq(hd, sym("i64-vec-make")) ||
+    (
+      al_eq(hd, sym("i64-vec-from-list")) ||
+      (
+        al_eq(hd, sym("i64-vec-ref")) ||
+        (
+          al_eq(hd, sym("i64-vec-set")) ||
+          (
+            al_eq(hd, sym("i32-vec-make")) ||
+            (
+              al_eq(hd, sym("i32-vec-from-list")) ||
+              (
+                al_eq(hd, sym("i32-vec-ref")) ||
+                (
+                  al_eq(hd, sym("i32-vec-set")) ||
+                  (
+                    al_eq(hd, sym("i32-vec-add")) ||
+                    (
+                      al_eq(hd, sym("i32-vec-dot")) ||
+                      (
+                        al_eq(hd, sym("u8-vec-make")) ||
+                        (
+                          al_eq(hd, sym("u8-vec-from-list")) ||
+                          (
+                            al_eq(hd, sym("u8-vec-ref")) ||
+                            (
+                              al_eq(hd, sym("u8-vec-set")) ||
+                              (
+                                al_eq(hd, sym("u8-vec-find")) ||
+                                (
+                                  al_eq(hd, sym("f32-vec-make")) ||
+                                  (
+                                    al_eq(hd, sym("f32-vec-from-list")) ||
+                                    (
+                                      al_eq(hd, sym("f32-vec-ref")) ||
+                                      (
+                                        al_eq(hd, sym("f32-vec-set")) ||
+                                        (
+                                          al_eq(hd, sym("f32-vec-add")) ||
+                                          (al_eq(hd, sym("f32-vec-dot")) || al_eq(hd, sym("f32-vec-scale")))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Dispatches static trap-freedom proofs (capacity, bounds, element domain, equal length) for typed-vector ops. */
 function xalVecSafeP(op, args, vt) {
   const alen = xalProperListLen(args);
   if ((al_eq(op, sym("i64-vec-make")) && (alen === 2n))) {
-    return (al_truthy(xalVecLenArgSafeP(nth(0n, args), xalI64vecMaxLen(), vt)) ? xalI64ValSafeP(nth(1n, args), vt) : null);
+    return (
+      al_truthy(xalVecLenArgSafeP(nth(0n, args), xalI64vecMaxLen(), vt))
+        ? xalI64ValSafeP(nth(1n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("i64-vec-from-list")) && (alen === 1n))) {
     return xalVecFromListSafeP(sym("i64"), nth(0n, args), xalI64vecMaxLen(), vt);
   } else if ((al_eq(op, sym("i64-vec-ref")) && (alen === 2n))) {
     return xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("i64-vec-set")) && (alen === 3n))) {
-    return (al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt)) ? xalI64ValSafeP(nth(2n, args), vt) : null);
+    return (
+      al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt))
+        ? xalI64ValSafeP(nth(2n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("i32-vec-make")) && (alen === 2n))) {
-    return (al_truthy(xalVecLenArgSafeP(nth(0n, args), xalI32vecMaxLen(), vt)) ? xalI32ValSafeP(nth(1n, args), vt) : null);
+    return (
+      al_truthy(xalVecLenArgSafeP(nth(0n, args), xalI32vecMaxLen(), vt))
+        ? xalI32ValSafeP(nth(1n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("i32-vec-from-list")) && (alen === 1n))) {
     return xalVecFromListSafeP(sym("i32"), nth(0n, args), xalI32vecMaxLen(), vt);
   } else if ((al_eq(op, sym("i32-vec-ref")) && (alen === 2n))) {
     return xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("i32-vec-set")) && (alen === 3n))) {
-    return (al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt)) ? xalI32ValSafeP(nth(2n, args), vt) : null);
+    return (
+      al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt))
+        ? xalI32ValSafeP(nth(2n, args), vt)
+        : null
+    );
   } else if (((al_eq(op, sym("i32-vec-add")) || al_eq(op, sym("i32-vec-dot"))) && (alen === 2n))) {
     return xalVecSameLenP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("u8-vec-make")) && (alen === 2n))) {
-    return (al_truthy(xalVecLenArgSafeP(nth(0n, args), xalU8vecMaxLen(), vt)) ? xalU8ValSafeP(nth(1n, args), vt) : null);
+    return (
+      al_truthy(xalVecLenArgSafeP(nth(0n, args), xalU8vecMaxLen(), vt))
+        ? xalU8ValSafeP(nth(1n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("u8-vec-from-list")) && (alen === 1n))) {
     return xalVecFromListSafeP(sym("u8"), nth(0n, args), xalU8vecMaxLen(), vt);
   } else if ((al_eq(op, sym("u8-vec-ref")) && (alen === 2n))) {
     return xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("u8-vec-set")) && (alen === 3n))) {
-    return (al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt)) ? xalU8ValSafeP(nth(2n, args), vt) : null);
+    return (
+      al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt))
+        ? xalU8ValSafeP(nth(2n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("u8-vec-find")) && (alen === 3n))) {
-    return (al_truthy(xalU8ValSafeP(nth(1n, args), vt)) ? xalVecStartSafeP(nth(0n, args), nth(2n, args), vt) : null);
+    return (
+      al_truthy(xalU8ValSafeP(nth(1n, args), vt))
+        ? xalVecStartSafeP(nth(0n, args), nth(2n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("f32-vec-make")) && (alen === 2n))) {
-    return (al_truthy(xalVecLenArgSafeP(nth(0n, args), xalF32vecMaxLen(), vt)) ? xalF32ValSafeP(nth(1n, args), vt) : null);
+    return (
+      al_truthy(xalVecLenArgSafeP(nth(0n, args), xalF32vecMaxLen(), vt))
+        ? xalF32ValSafeP(nth(1n, args), vt)
+        : null
+    );
   } else if ((al_eq(op, sym("f32-vec-from-list")) && (alen === 1n))) {
     return xalVecFromListSafeP(sym("f32"), nth(0n, args), xalF32vecMaxLen(), vt);
   } else if ((al_eq(op, sym("f32-vec-ref")) && (alen === 2n))) {
     return xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("f32-vec-set")) && (alen === 3n))) {
-    return (al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt)) ? xalF32ValSafeP(nth(2n, args), vt) : null);
+    return (
+      al_truthy(xalVecIdxSafeP(nth(0n, args), nth(1n, args), vt))
+        ? xalF32ValSafeP(nth(2n, args), vt)
+        : null
+    );
   } else if (((al_eq(op, sym("f32-vec-add")) || al_eq(op, sym("f32-vec-dot"))) && (alen === 2n))) {
     return xalVecSameLenP(nth(0n, args), nth(1n, args), vt);
   } else if ((al_eq(op, sym("f32-vec-scale")) && (alen === 2n))) {
@@ -7854,7 +9848,10 @@ function xalUnifyTypeTerm(ft, argK, tps, tpEnv, smap, dmap) {
     const fargs = tail(ft);
     if ((al_equal(hs, "list") && (xalProperListLen(fargs) === 1n) && al_truthy(xalListKindP(argK)))) {
       return xalUnifyTypeTerm(head(fargs), head(tail(argK)), tps, tpEnv, smap, dmap);
-    } else if ((pairp(argK) && (al_truthy(xalnTagP(argK, sym("data"))) || al_truthy(xalnTagP(argK, sym("struct")))) && al_truthy(xalnTagP(ft, head(tail(argK)))) && (xalProperListLen(fargs) === xalProperListLen(xalKindTargs(argK))))) {
+    } else if ((pairp(argK) &&
+      (al_truthy(xalnTagP(argK, sym("data"))) || al_truthy(xalnTagP(argK, sym("struct")))) &&
+      al_truthy(xalnTagP(ft, head(tail(argK)))) &&
+      (xalProperListLen(fargs) === xalProperListLen(xalKindTargs(argK))))) {
       return xalUnifyTypelist(fargs, xalKindTargs(argK), tps, tpEnv, smap, dmap);
     } else {
       return cons(null, null);
@@ -7970,7 +9967,18 @@ function xalUtdIntP(k) {
  * unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
  */
 function xalKindBoundaryOkP(actual, expected, allowTbool) {
-  return (al_equal(actual, expected) ? true : al_or((al_truthy(xalUtdP(actual)) ? (al_equal(tail(actual), expected) && al_bool((!(al_eq(expected, sym("bool")))))) : null), () => (al_truthy(allowTbool) ? (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool"))) : null)));
+  return (
+    al_equal(actual, expected)
+      ? true
+      : al_or(
+        (
+          al_truthy(xalUtdP(actual))
+            ? (al_equal(tail(actual), expected) && al_bool((!(al_eq(expected, sym("bool"))))))
+            : null
+        ),
+        () => (al_truthy(allowTbool) ? (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool"))) : null)
+      )
+  );
 }
 
 /** Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise. */
@@ -7991,7 +9999,18 @@ function xalKindJoin(a, b) {
  * unvalidated (non-fx only): the runtime raises "Expected integer" on a mixed int/float or non-number operand.
  */
 function xalIntOperandPairOkP(ka, kb, isFx) {
-  return ((al_eq(ka, sym("int")) && al_eq(kb, sym("int"))) ? true : ((!al_truthy(isFx)) ? al_or((al_eq(ka, sym("int")) ? xalUtdIntP(kb) : null), () => (al_truthy(xalUtdIntP(ka)) ? al_eq(kb, sym("int")) : null)) : null));
+  return (
+    (al_eq(ka, sym("int")) && al_eq(kb, sym("int")))
+      ? true
+      : (
+        (!al_truthy(isFx))
+          ? al_or(
+            (al_eq(ka, sym("int")) ? xalUtdIntP(kb) : null),
+            () => (al_truthy(xalUtdIntP(ka)) ? al_eq(kb, sym("int")) : null)
+          )
+          : null
+      )
+  );
 }
 
 /**
@@ -8048,7 +10067,41 @@ function xalBoolishP(r) {
 
 /** Lists operators and typed user functions guaranteed to return canonical runtime booleans (`t`/`nil`). */
 function xalRealBoolHeadP(hd, tsigs) {
-  return ((al_bool((!(tsigs === null))) && al_bool(tsigs.has(hd))) || al_bool((!(member(hd, [sym("eq"), sym("equal"), sym("not"), sym("null"), sym("pairp"), sym("and"), sym("or"), sym("if"), sym("cond"), sym("case"), sym("match"), sym("progn"), sym("with-arena"), sym("let"), sym("par-let"), sym("let*"), sym("->>"), sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("fx<"), sym("fx<="), sym("fx>"), sym("fx>="), sym("fx=")]) === null))));
+  return (
+    (al_bool((!(tsigs === null))) && al_bool(tsigs.has(hd))) ||
+    al_bool((!(member(
+      hd,
+      [
+        sym("eq"),
+        sym("equal"),
+        sym("not"),
+        sym("null"),
+        sym("pairp"),
+        sym("and"),
+        sym("or"),
+        sym("if"),
+        sym("cond"),
+        sym("case"),
+        sym("match"),
+        sym("progn"),
+        sym("with-arena"),
+        sym("let"),
+        sym("par-let"),
+        sym("let*"),
+        sym("->>"),
+        sym("<"),
+        sym("<="),
+        sym(">"),
+        sym(">="),
+        sym("="),
+        sym("fx<"),
+        sym("fx<="),
+        sym("fx>"),
+        sym("fx>="),
+        sym("fx=")
+      ]
+    ) === null)))
+  );
 }
 
 /**
@@ -8056,7 +10109,11 @@ function xalRealBoolHeadP(hd, tsigs) {
  * calls to typed user functions; any other producer (accessor, list/vec getter, ...) is arbitrary.
  */
 function xalTaintResult(expr, tsigs, r) {
-  if (((!(r === null)) && al_eq(head(r), sym("bool")) && pairp(expr) && symbolp(head(expr)) && (!(al_truthy(xalRealBoolHeadP(head(expr), tsigs)))))) {
+  if (((!(r === null)) &&
+    al_eq(head(r), sym("bool")) &&
+    pairp(expr) &&
+    symbolp(head(expr)) &&
+    (!(al_truthy(xalRealBoolHeadP(head(expr), tsigs)))))) {
     return cons(sym("tbool"), tail(r));
   } else {
     return r;
@@ -8312,7 +10369,11 @@ function xalTypedLetBindsIn(binds, vt, tsigs, tenv, seqP, boundSet, pnames, vstr
           return cons(null, null);
         } else {
           const vt1 = xalVtPutVar(vtCur, vsym, head(r));
-          const vt2a = ((al_truthy(xalnTagP(r, sym("int"))) && al_truthy(xalFix61ExprP(head(tail(b)), evVt))) ? xalVtMarkFix(vt1, vsym) : vt1);
+          const vt2a = (
+            (al_truthy(xalnTagP(r, sym("int"))) && al_truthy(xalFix61ExprP(head(tail(b)), evVt)))
+              ? xalVtMarkFix(vt1, vsym)
+              : vt1
+          );
           const vt2 = xalVtBindI64vecInfoIn(vt2a, vsym, head(tail(b)), evVt, boundSet);
           return xalTypedLetBindsIn(tail(binds), vt, tsigs, tenv, seqP, boundSet, cons(xalLeanVar(vsym), pnames), cons(tail(r), vstrs), vt2);
         }
@@ -8381,9 +10442,24 @@ function xalTypedCond(clauses, vt, tsigs, tenv, expectedK) {
         const vtElse = xalVtAddNzFromPred([sym("not"), test], vt);
         const expRest = ((!(expectedK === null)) ? expectedK : ((rb0 === null) ? null : head(rb0)));
         const rr = xalTypedCond(tail(clauses), vtElse, tsigs, tenv, expRest);
-        const rb = (((rb0 === null) && (!(rr === null)) && (expectedK === null)) ? ((body === null) ? xalTypedExpr(test, vt, tsigs, tenv, null, head(rr)) : xalTypedProgn(body, vtThen, tsigs, tenv, head(rr))) : rb0);
-        if (((!(rc === null)) && al_truthy(xalBoolishP(rc)) && (!(rb === null)) && (!(rr === null)) && (!(xalKindJoin(head(rb), head(rr)) === null)))) {
-          return cons(xalKindJoin(head(rb), head(rr)), ("(if _h : " + tail(rc) + " then " + tail(rb) + " else " + tail(rr) + ")"));
+        const rb = (
+          ((rb0 === null) && (!(rr === null)) && (expectedK === null))
+            ? (
+              (body === null)
+                ? xalTypedExpr(test, vt, tsigs, tenv, null, head(rr))
+                : xalTypedProgn(body, vtThen, tsigs, tenv, head(rr))
+            )
+            : rb0
+        );
+        if (((!(rc === null)) &&
+          al_truthy(xalBoolishP(rc)) &&
+          (!(rb === null)) &&
+          (!(rr === null)) &&
+          (!(xalKindJoin(head(rb), head(rr)) === null)))) {
+          return cons(
+            xalKindJoin(head(rb), head(rr)),
+            ("(if _h : " + tail(rc) + " then " + tail(rb) + " else " + tail(rr) + ")")
+          );
         } else {
           return null;
         }
@@ -8448,7 +10524,12 @@ function xalPatTopCtorCovered(pat, tenv) {
   const vmap = xalTenvVmap(tenv);
   if ((symbolp(pat) && (!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
     return al_at(vmap.get(pat), 1n);
-  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)) && (!(vmap === null)) && vmap.has(head(pat)) && al_truthy(xalPatListIrrefutableP(tail(pat), tenv)))) {
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    symbolp(head(pat)) &&
+    (!(vmap === null)) &&
+    vmap.has(head(pat)) &&
+    al_truthy(xalPatListIrrefutableP(tail(pat), tenv)))) {
     return al_at(vmap.get(head(pat)), 1n);
   } else {
     return null;
@@ -8477,7 +10558,8 @@ function xalClausesHaveFallbackP(clauses, tenv) {
     const sr = xalSplitMatchClause(cl);
     if (((!(al_at(sr, 0n) === null)) && (al_at(sr, 2n) === null))) {
       const p = al_at(sr, 1n);
-      if (((!(al_truthy(fromOr) && al_truthy(xalPatOrLitTP(p)))) && (al_truthy(xalPatIrrefutableP(p, tenv)) || (al_eq(p, true) && pairp(clauses))))) {
+      if (((!(al_truthy(fromOr) && al_truthy(xalPatOrLitTP(p)))) &&
+        (al_truthy(xalPatIrrefutableP(p, tenv)) || (al_eq(p, true) && pairp(clauses))))) {
         return true;
       } else {
         return xalClausesHaveFallbackP(tail(clauses), tenv);
@@ -8531,11 +10613,11 @@ function xalTypedMatchSubpats(pats, ftypes, tpEnv, vt, tenv, acc) {
     const dmap = xalTenvDmap(tenv);
     const fk = xalUtdKind(xalFieldTypeKindIn(head(ftypes), tpEnv, smap, dmap));
     return xalLetOkOr(xalFailCons, (pinfo(xalTypedMatchPat(head(pats), fk, vt, tenv, null, null)))(), (() => {
-  const pstr = al_at(pinfo, 0n);
-  const vt1 = al_at(pinfo, 1n);
-  const seg = (al_truthy(xalStrContainsP(pstr, " ")) ? ("(" + pstr + ")") : pstr);
-  return xalTypedMatchSubpats(tail(pats), tail(ftypes), tpEnv, vt1, tenv, cons(seg, acc));
-})());
+      const pstr = al_at(pinfo, 0n);
+      const vt1 = al_at(pinfo, 1n);
+      const seg = (al_truthy(xalStrContainsP(pstr, " ")) ? ("(" + pstr + ")") : pstr);
+      return xalTypedMatchSubpats(tail(pats), tail(ftypes), tpEnv, vt1, tenv, cons(seg, acc));
+    })());
   }
 }
 
@@ -8549,7 +10631,19 @@ function xalTypedMatchPat(pat, expectedK, vt, tenv, topP, isLast) {
 
 /** Is `pat` a literal match pattern (number, string, t/nil or a quoted datum)? */
 function xalLiteralPatP(pat) {
-  return ((pat === null) ? true : (al_eq(pat, true) ? true : (numberp(pat) ? true : (stringp(pat) ? true : (pairp(pat) ? xalnTagP(pat, sym("quote")) : null)))));
+  return (
+    (pat === null)
+      ? true
+      : (
+        al_eq(pat, true)
+          ? true
+          : (
+            numberp(pat)
+              ? true
+              : (stringp(pat) ? true : (pairp(pat) ? xalnTagP(pat, sym("quote")) : null))
+          )
+      )
+  );
 }
 
 /**
@@ -8557,7 +10651,9 @@ function xalLiteralPatP(pat) {
  * variable pattern binds (the possibly-unvalidated scrutinee kind).
  */
 function xalTypedMatchPatCore(pat, expectedK, bindK, vt, tenv, topP, isLast) {
-  if ((al_truthy(topP) && (al_eq(pat, sym("_")) || (al_eq(pat, true) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))))))) {
+  if ((al_truthy(topP) &&
+    (al_eq(pat, sym("_")) ||
+      (al_eq(pat, true) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))))))) {
     return cons(true, ["_", vt]);
   } else if ((al_truthy(xalUtdP(bindK)) && al_truthy(xalLiteralPatP(pat)))) {
     return cons(null, null);
@@ -8589,7 +10685,12 @@ function xalTypedMatchPatCore(pat, expectedK, bindK, vt, tenv, topP, isLast) {
     const vmap = xalTenvVmap(tenv);
     if (al_eq(pat, sym("_"))) {
       return cons(true, ["_", vt]);
-    } else if (((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), al_at(vmap.get(pat), 0n)))) {
+    } else if (((!(vmap === null)) &&
+      vmap.has(pat) &&
+      (al_at(vmap.get(pat), 2n) === null) &&
+      pairp(expectedK) &&
+      al_truthy(xalnTagP(expectedK, sym("data"))) &&
+      al_eq(head(tail(expectedK)), al_at(vmap.get(pat), 0n)))) {
       const vi = vmap.get(pat);
       return cons(true, [("." + xalLeanVariantIdent(al_at(vi, 1n))), vt]);
     } else {
@@ -8620,17 +10721,20 @@ function xalTypedMatchPatCore(pat, expectedK, bindK, vt, tenv, topP, isLast) {
       const fields = al_at(vi, 2n);
       const ftypes = al_at(vi, 3n);
       const tps = al_at(vi, 4n);
-      if ((!(pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), tname) && (xalProperListLen(args) === xalProperListLen(fields))))) {
+      if ((!(pairp(expectedK) &&
+        al_truthy(xalnTagP(expectedK, sym("data"))) &&
+        al_eq(head(tail(expectedK)), tname) &&
+        (xalProperListLen(args) === xalProperListLen(fields))))) {
         return cons(null, null);
       } else {
         const tpEnv = xalMakeTpEnv(tps, xalKindTargs(expectedK), new Map());
         return xalLetOkOr(xalFailCons, (sinfo(xalTypedMatchSubpats(args, ftypes, tpEnv, vt, tenv, null)))(), (() => {
-  const pstrs = al_at(sinfo, 0n);
-  const vt1 = al_at(sinfo, 1n);
-  const vn = xalLeanVariantIdent(vname);
-  const pstr = ((pstrs === null) ? ("." + vn) : ("." + vn + " " + xalJoin(pstrs, " ")));
-  return cons(true, [pstr, vt1]);
-})());
+          const pstrs = al_at(sinfo, 0n);
+          const vt1 = al_at(sinfo, 1n);
+          const vn = xalLeanVariantIdent(vname);
+          const pstr = ((pstrs === null) ? ("." + vn) : ("." + vn + " " + xalJoin(pstrs, " ")));
+          return cons(true, [pstr, vt1]);
+        })());
       }
     } else if ((al_truthy(xalUtdP(bindK)) && (!(smap === null)) && smap.has(hd))) {
       return cons(null, null);
@@ -8639,15 +10743,18 @@ function xalTypedMatchPatCore(pat, expectedK, bindK, vt, tenv, topP, isLast) {
       const fields = al_at(srec, 1n);
       const ftypes = al_at(srec, 2n);
       const tps = al_at(srec, 4n);
-      if ((!(pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("struct"))) && al_eq(head(tail(expectedK)), hd) && (xalProperListLen(args) === xalProperListLen(fields))))) {
+      if ((!(pairp(expectedK) &&
+        al_truthy(xalnTagP(expectedK, sym("struct"))) &&
+        al_eq(head(tail(expectedK)), hd) &&
+        (xalProperListLen(args) === xalProperListLen(fields))))) {
         return cons(null, null);
       } else {
         const tpEnv = xalMakeTpEnv(tps, xalKindTargs(expectedK), new Map());
         return xalLetOkOr(xalFailCons, (sinfo(xalTypedMatchSubpats(args, ftypes, tpEnv, vt, tenv, null)))(), (() => {
-  const pstrs = al_at(sinfo, 0n);
-  const vt1 = al_at(sinfo, 1n);
-  return cons(true, [("⟨" + xalJoin(pstrs, ", ") + "⟩"), vt1]);
-})());
+          const pstrs = al_at(sinfo, 0n);
+          const vt1 = al_at(sinfo, 1n);
+          return cons(true, [("⟨" + xalJoin(pstrs, ", ") + "⟩"), vt1]);
+        })());
       }
     } else {
       return cons(null, null);
@@ -8663,7 +10770,10 @@ function xalPatBoolLit(pat) {
     return sym("bool_false");
   } else if (al_eq(pat, true)) {
     return sym("bool_true");
-  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("quote"))) && (xalProperListLen(pat) === 2n))) {
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    al_truthy(xalnTagP(pat, sym("quote"))) &&
+    (xalProperListLen(pat) === 2n))) {
     const q = head(tail(pat));
     if ((q === null)) {
       return sym("bool_false");
@@ -8717,11 +10827,18 @@ function xalPatsAnyWildOrP(ps, tenv) {
 function xalPatCtorRefutP(p, tenv) {
   const vmap = xalTenvVmap(tenv);
   const smap = xalTenvSmap(tenv);
-  if ((symbolp(p) && (!(p === null)) && (!(vmap === null)) && vmap.has(p) && (al_at(vmap.get(p), 2n) === null))) {
+  if ((symbolp(p) &&
+    (!(p === null)) &&
+    (!(vmap === null)) &&
+    vmap.has(p) &&
+    (al_at(vmap.get(p), 2n) === null))) {
     return true;
   } else if ((pairp(p) && al_truthy(xalProperListP(p)) && al_truthy(xalnTagP(p, sym("or"))))) {
     return xalPatsAnyCtorRefutP(tail(p), tenv);
-  } else if ((pairp(p) && al_truthy(xalProperListP(p)) && symbolp(head(p)) && (((!(vmap === null)) && vmap.has(head(p))) || ((!(smap === null)) && smap.has(head(p)))))) {
+  } else if ((pairp(p) &&
+    al_truthy(xalProperListP(p)) &&
+    symbolp(head(p)) &&
+    (((!(vmap === null)) && vmap.has(head(p))) || ((!(smap === null)) && smap.has(head(p)))))) {
     return true;
   } else {
     return null;
@@ -8745,7 +10862,10 @@ function xalPatMarkNestedCtors(pat, tenv, marks) {
   const smap = xalTenvSmap(tenv);
   if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
     return xalPatMarkNestedOr(tail(pat), tenv, marks);
-  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)) && (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    symbolp(head(pat)) &&
+    (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
     return xalPatMarkNestedArgs(String(head(pat)), tail(pat), 0n, tenv, marks);
   } else {
     return marks;
@@ -8767,7 +10887,11 @@ function xalPatMarkNestedArgs(cname, args, idx, tenv, marks) {
     return marks;
   } else {
     const a = head(args);
-    const __th_1 = (al_truthy(xalPatCtorRefutP(a, tenv)) ? mapPut(marks, (cname + (":" + String(idx))), true) : marks);
+    const __th_1 = (
+      al_truthy(xalPatCtorRefutP(a, tenv))
+        ? mapPut(marks, (cname + (":" + String(idx))), true)
+        : marks
+    );
     const __th_2 = xalPatMarkNestedCtors(a, tenv, __th_1);
     return xalPatMarkNestedArgs(cname, tail(args), al_wrap((idx + 1n)), tenv, __th_2);
   }
@@ -8779,7 +10903,10 @@ function xalPatHitsMarkedWildP(pat, tenv, marks) {
   const smap = xalTenvSmap(tenv);
   if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
     return xalPatsAnyMarkedWildP(tail(pat), tenv, marks);
-  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)) && (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    symbolp(head(pat)) &&
+    (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
     return xalPatArgsMarkedWildP(String(head(pat)), tail(pat), 0n, tenv, marks);
   } else {
     return null;
@@ -8866,7 +10993,10 @@ function xalEtaFlatBinders(args, idx, vmap, acc) {
     const a = head(args);
     if (al_eq(a, sym("_"))) {
       return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(("__xal_rc" + String(idx)), acc));
-    } else if ((symbolp(a) && (!(a === null)) && (!(al_eq(a, true))) && (!((!(vmap === null)) && vmap.has(a) && (al_at(vmap.get(a), 2n) === null))))) {
+    } else if ((symbolp(a) &&
+      (!(a === null)) &&
+      (!(al_eq(a, true))) &&
+      (!((!(vmap === null)) && vmap.has(a) && (al_at(vmap.get(a), 2n) === null))))) {
       return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(xalLeanVar(a), acc));
     } else {
       return cons(null, null);
@@ -8880,7 +11010,16 @@ function xalEtaFlatBinders(args, idx, vmap, acc) {
  * constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
  */
 function xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv) {
-  if ((!(pairp(bk) && al_truthy(xalnTagP(bk, sym("data"))) && pairp(retK) && al_truthy(xalnTagP(retK, sym("data"))) && al_eq(head(tail(bk)), head(tail(retK))) && (!(al_equal(bk, retK))) && pairp(body) && (tail(body) === null) && symbolp(head(body)) && al_equal(xalLeanVar(head(body)), scrutStr)))) {
+  if ((!(pairp(bk) &&
+    al_truthy(xalnTagP(bk, sym("data"))) &&
+    pairp(retK) &&
+    al_truthy(xalnTagP(retK, sym("data"))) &&
+    al_eq(head(tail(bk)), head(tail(retK))) &&
+    (!(al_equal(bk, retK))) &&
+    pairp(body) &&
+    (tail(body) === null) &&
+    symbolp(head(body)) &&
+    al_equal(xalLeanVar(head(body)), scrutStr)))) {
     return null;
   } else {
     const vmap = xalTenvVmap(tenv);
@@ -8903,7 +11042,10 @@ function xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv) {
         const fkb = xalEtaFieldKinds(ftypes, tpB, tenv, null);
         const fkr = xalEtaFieldKinds(ftypes, tpR, tenv, null);
         const bnds = xalEtaFlatBinders(args, 0n, vmap, null);
-        if ((!(al_truthy(head(fkb)) && al_truthy(head(fkr)) && al_equal(tail(fkb), tail(fkr)) && al_truthy(head(bnds))))) {
+        if ((!(al_truthy(head(fkb)) &&
+          al_truthy(head(fkr)) &&
+          al_equal(tail(fkb), tail(fkr)) &&
+          al_truthy(head(bnds))))) {
           return null;
         } else {
           const vn = xalLeanVariantIdent(vname);
@@ -8926,10 +11068,16 @@ function xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv) {
  * runtime, they keep the nested match exhaustive). -> (cons kind arms) | (cons nil nil)
  */
 function xalTypedMatchRemArms(rem0, bk, seenUng, scrutStr, sk, vt, tsigs, tenv, rk) {
-  const remCls = ((pairp(bk) && al_eq(head(bk), sym("data")) && (!(al_truthy(xalClausesHaveFallbackP(rem0, tenv))))) ? (() => {
-  const rct = xalClausesCollectTopCtors(rem0, tenv, new Map());
-  return xalAppendFast(xalFilterMissingUnguarded(reverse(seenUng), rct, null), rem0);
-})() : rem0);
+  const remCls = (
+    (pairp(bk) &&
+      al_eq(head(bk), sym("data")) &&
+      (!(al_truthy(xalClausesHaveFallbackP(rem0, tenv)))))
+      ? (() => {
+        const rct = xalClausesCollectTopCtors(rem0, tenv, new Map());
+        return xalAppendFast(xalFilterMissingUnguarded(reverse(seenUng), rct, null), rem0);
+      })()
+      : rem0
+  );
   return xalTypedMatchClausesWith(remCls, scrutStr, sk, vt, tsigs, tenv, rk, null, new Map(), null, null, new Map(), null);
 }
 
@@ -8959,82 +11107,108 @@ function xalTypedMatchClausesWith(clauses, scrutStr, sk, vt, tsigs, tenv, retK, 
         if ((tail(pat) === null)) {
           return cons(null, null);
         } else {
-          return xalTypedMatchClausesWith((al_truthy(hasg) ? xalMatchExpandOrGroupRev(reverse(tail(pat)), tail(cl), (() => {
-  const g0 = xalMatchItemGrp(item);
-  if ((g0 === null)) {
-    return cons(sym("grp"), tail(clauses));
-  } else {
-    return g0;
-  }
-})(), tail(clauses)) : xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(clauses))), scrutStr, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild);
+          return xalTypedMatchClausesWith((
+            al_truthy(hasg)
+              ? xalMatchExpandOrGroupRev(reverse(tail(pat)), tail(cl), (() => {
+                const g0 = xalMatchItemGrp(item);
+                if ((g0 === null)) {
+                  return cons(sym("grp"), tail(clauses));
+                } else {
+                  return g0;
+                }
+              })(), tail(clauses))
+              : xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(clauses))
+          ), scrutStr, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild);
         }
       } else {
         const isOrTElse = (al_truthy(fromOr) ? xalPatOrLitTP(pat) : null);
-        if (((al_truthy(isOrTElse) && pairp(bk) && al_truthy(xalnTagP(bk, sym("data")))) || (al_truthy(xalUtdP(sk)) && pairp(bk) && (al_truthy(xalnTagP(bk, sym("data"))) || al_truthy(xalnTagP(bk, sym("struct")))) && al_truthy(xalPatCatchAllLikeP(pat, tenv))))) {
+        if (((al_truthy(isOrTElse) && pairp(bk) && al_truthy(xalnTagP(bk, sym("data")))) ||
+          (al_truthy(xalUtdP(sk)) &&
+            pairp(bk) &&
+            (al_truthy(xalnTagP(bk, sym("data"))) || al_truthy(xalnTagP(bk, sym("struct")))) &&
+            al_truthy(xalPatCatchAllLikeP(pat, tenv))))) {
           return cons(null, null);
         } else {
           return xalLetOkOr(xalFailCons, (pinfo(xalTypedMatchPat(pat, sk, vt, tenv, al_bool((!al_truthy(fromOr))), isLast)))(), (() => {
-  const pstr = al_at(pinfo, 0n);
-  const vt1 = al_at(pinfo, 1n);
-  const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
-  if ((hasg === null)) {
-    const eta = xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv);
-    const pstrUse = ((eta === null) ? pstr : head(eta));
-    const br = ((eta === null) ? xalTypedProgn(body, vt1, tsigs, tenv, retK) : cons(retK, tail(eta)));
-    const jk = ((br === null) ? null : ((retK === null) ? head(br) : xalKindJoin(retK, head(br))));
-    if ((jk === null)) {
-      return cons(null, null);
-    } else {
-      const rk = jk;
-      const arm = ("| " + pstrUse + " => " + tail(br));
-      const isWildCov = (al_truthy(irref) ? irref : (al_bool((!al_truthy(fromOr))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))));
-      const cv = (al_eq(bk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
-      const sc2 = ((cv === null) ? seenCtors : mapPut(seenCtors, cv, true));
-      const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
-      const su2 = ((cv === null) ? seenUng : cons(cons(cv, item), seenUng));
-      return xalTypedMatchClausesWith(tail(clauses), scrutStr, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (al_truthy(covWild) ? covWild : isWildCov), syc2, (al_truthy(synWild) ? synWild : isWildCov));
-    }
-  } else {
-    const gr = xalTypedExpr(guard, vt1, tsigs, tenv, true, sym("bool"));
-    const vtBody = xalVtAddNzFromPred(guard, vt1);
-    const br = xalTypedProgn(body, vtBody, tsigs, tenv, retK);
-    const jk = ((br === null) ? null : ((retK === null) ? head(br) : xalKindJoin(retK, head(br))));
-    if (((!al_truthy(xalBoolishP(gr))) || (jk === null))) {
-      return cons(null, null);
-    } else {
-      const rk = jk;
-      const grp = xalMatchItemGrp(item);
-      const rem0 = ((grp === null) ? tail(clauses) : tail(grp));
-      if ((rem0 === null)) {
-        return cons(null, null);
-      } else {
-        const vtRem = (al_truthy(irref) ? xalVtAddNzFromPred([sym("not"), guard], vt) : vt);
-        const rcr0 = xalTypedMatchRemArms(rem0, bk, seenUng, scrutStr, sk, vtRem, tsigs, tenv, rk);
-        if ((head(rcr0) === null)) {
-          return cons(null, null);
-        } else {
-          const rcr = tail(rcr0);
-          const remStr = ("(match " + scrutStr + " with " + xalJoin(rcr, " ") + ")");
-          const garm = ("| " + pstr + " => (if _h_wg : " + tail(gr) + " then " + tail(br) + " else " + remStr + ")");
-          const cv = (al_eq(bk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
-          const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
-          const isWildSyn = (al_truthy(irref) ? irref : (al_bool((!al_truthy(fromOr))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))));
-          const allSyn = xalMatchCovCompleteP(bk, syc2, (al_truthy(synWild) ? synWild : isWildSyn), tenv);
-          const pcr0 = ((al_truthy(allSyn) || (grp === null)) ? rcr0 : xalTypedMatchRemArms(tail(clauses), bk, seenUng, scrutStr, sk, vt, tsigs, tenv, head(rcr0)));
-          const kres = ((head(pcr0) === null) ? null : xalKindJoin(head(rcr0), head(pcr0)));
-          if ((kres === null)) {
-            return cons(null, null);
-          } else if (al_truthy(allSyn)) {
-            return cons(kres, reverse(cons(garm, acc)));
-          } else {
-            const patStr = ((grp === null) ? remStr : ("(match " + scrutStr + " with " + xalJoin(tail(pcr0), " ") + ")"));
-            return cons(kres, reverse(cons(("| _ => " + patStr), cons(garm, acc))));
-          }
-        }
-      }
-    }
-  }
-})());
+            const pstr = al_at(pinfo, 0n);
+            const vt1 = al_at(pinfo, 1n);
+            const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
+            if ((hasg === null)) {
+              const eta = xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv);
+              const pstrUse = ((eta === null) ? pstr : head(eta));
+              const br = ((eta === null) ? xalTypedProgn(body, vt1, tsigs, tenv, retK) : cons(retK, tail(eta)));
+              const jk = ((br === null) ? null : ((retK === null) ? head(br) : xalKindJoin(retK, head(br))));
+              if ((jk === null)) {
+                return cons(null, null);
+              } else {
+                const rk = jk;
+                const arm = ("| " + pstrUse + " => " + tail(br));
+                const isWildCov = (
+                  al_truthy(irref)
+                    ? irref
+                    : (
+                      al_bool((!al_truthy(fromOr))) &&
+                      (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))
+                    )
+                );
+                const cv = (al_eq(bk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
+                const sc2 = ((cv === null) ? seenCtors : mapPut(seenCtors, cv, true));
+                const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
+                const su2 = ((cv === null) ? seenUng : cons(cons(cv, item), seenUng));
+                return xalTypedMatchClausesWith(tail(clauses), scrutStr, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (al_truthy(covWild) ? covWild : isWildCov), syc2, (al_truthy(synWild) ? synWild : isWildCov));
+              }
+            } else {
+              const gr = xalTypedExpr(guard, vt1, tsigs, tenv, true, sym("bool"));
+              const vtBody = xalVtAddNzFromPred(guard, vt1);
+              const br = xalTypedProgn(body, vtBody, tsigs, tenv, retK);
+              const jk = ((br === null) ? null : ((retK === null) ? head(br) : xalKindJoin(retK, head(br))));
+              if (((!al_truthy(xalBoolishP(gr))) || (jk === null))) {
+                return cons(null, null);
+              } else {
+                const rk = jk;
+                const grp = xalMatchItemGrp(item);
+                const rem0 = ((grp === null) ? tail(clauses) : tail(grp));
+                if ((rem0 === null)) {
+                  return cons(null, null);
+                } else {
+                  const vtRem = (al_truthy(irref) ? xalVtAddNzFromPred([sym("not"), guard], vt) : vt);
+                  const rcr0 = xalTypedMatchRemArms(rem0, bk, seenUng, scrutStr, sk, vtRem, tsigs, tenv, rk);
+                  if ((head(rcr0) === null)) {
+                    return cons(null, null);
+                  } else {
+                    const rcr = tail(rcr0);
+                    const remStr = ("(match " + scrutStr + " with " + xalJoin(rcr, " ") + ")");
+                    const garm = ("| " + pstr + " => (if _h_wg : " + tail(gr) + " then " + tail(br) + " else " + remStr + ")");
+                    const cv = (al_eq(bk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
+                    const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
+                    const isWildSyn = (
+                      al_truthy(irref)
+                        ? irref
+                        : (
+                          al_bool((!al_truthy(fromOr))) &&
+                          (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))
+                        )
+                    );
+                    const allSyn = xalMatchCovCompleteP(bk, syc2, (al_truthy(synWild) ? synWild : isWildSyn), tenv);
+                    const pcr0 = (
+                      (al_truthy(allSyn) || (grp === null))
+                        ? rcr0
+                        : xalTypedMatchRemArms(tail(clauses), bk, seenUng, scrutStr, sk, vt, tsigs, tenv, head(rcr0))
+                    );
+                    const kres = ((head(pcr0) === null) ? null : xalKindJoin(head(rcr0), head(pcr0)));
+                    if ((kres === null)) {
+                      return cons(null, null);
+                    } else if (al_truthy(allSyn)) {
+                      return cons(kres, reverse(cons(garm, acc)));
+                    } else {
+                      const patStr = ((grp === null) ? remStr : ("(match " + scrutStr + " with " + xalJoin(tail(pcr0), " ") + ")"));
+                      return cons(kres, reverse(cons(("| _ => " + patStr), cons(garm, acc))));
+                    }
+                  }
+                }
+              }
+            }
+          })());
         }
       }
     }
@@ -9054,11 +11228,18 @@ function xalTypedMatch(scrut, clauses, vt, tsigs, tenv, expectedK) {
       const useLet = al_bool((!symbolp(scrut)));
       const scId = (al_truthy(useLet) ? "__xal_tm" : sstr);
       const tcls = xalTagMatchClauses(clauses, null, null);
-      const cr = (al_truthy(xalMatchHasUnsafeNestedCatchallP(tcls, tenv, new Map())) ? cons(null, null) : xalTypedMatchClausesWith(tcls, scId, head(rs), vt, tsigs, tenv, expectedK, null, new Map(), null, null, new Map(), null));
+      const cr = (
+        al_truthy(xalMatchHasUnsafeNestedCatchallP(tcls, tenv, new Map()))
+          ? cons(null, null)
+          : xalTypedMatchClausesWith(tcls, scId, head(rs), vt, tsigs, tenv, expectedK, null, new Map(), null, null, new Map(), null)
+      );
       if ((head(cr) === null)) {
         return null;
       } else if (al_truthy(useLet)) {
-        return cons(head(cr), ("(let __xal_tm := " + sstr + "; (match __xal_tm with " + xalJoin(tail(cr), " ") + "))"));
+        return cons(
+          head(cr),
+          ("(let __xal_tm := " + sstr + "; (match __xal_tm with " + xalJoin(tail(cr), " ") + "))")
+        );
       } else {
         return cons(head(cr), ("(match " + sstr + " with " + xalJoin(tail(cr), " ") + ")"));
       }
@@ -9068,7 +11249,13 @@ function xalTypedMatch(scrut, clauses, vt, tsigs, tenv, expectedK) {
 
 /** Identifies typed packed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`. */
 function xalTypedVecLenKindP(k) {
-  return (al_eq(k, sym("i64vec")) || (al_eq(k, sym("f64vec")) || (al_eq(k, sym("f32vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))));
+  return (
+    al_eq(k, sym("i64vec")) ||
+    (
+      al_eq(k, sym("f64vec")) ||
+      (al_eq(k, sym("f32vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
+    )
+  );
 }
 
 /** Translates an f32 operation's input, rounding integers to f32 before widening for the typed model. */
@@ -9186,7 +11373,10 @@ function xalTypedOrDep(args, vt, tsigs, tenv) {
       if ((r2 === null)) {
         return null;
       } else {
-        return cons(xalAndorKind(sym("or"), [head(r1), head(r2)]), ("(if _h : " + tail(r1) + " then true else " + tail(r2) + ")"));
+        return cons(
+          xalAndorKind(sym("or"), [head(r1), head(r2)]),
+          ("(if _h : " + tail(r1) + " then true else " + tail(r2) + ")")
+        );
       }
     }
   }
@@ -9240,7 +11430,9 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const cname = (xalLeanTypeIdent(tname) + "." + xalLeanVariantIdent(vname));
         if ((tps === null)) {
           return cons([sym("data"), tname, null], cname);
-        } else if ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), tname))) {
+        } else if ((pairp(expectedK) &&
+          al_truthy(xalnTagP(expectedK, sym("data"))) &&
+          al_eq(head(tail(expectedK)), tname))) {
           return cons(expectedK, ("(" + cname + " : " + xalKindLeanType(expectedK) + ")"));
         } else {
           return null;
@@ -9322,12 +11514,15 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         return null;
       }
     } else if ((!(cop === null))) {
-      if (((!(len_2 === 2n)) || (al_truthy(xalFxCmpOpP(hd)) && (!(al_truthy(xalFix61ExprListP(args, vt))))))) {
+      if (((!(len_2 === 2n)) ||
+        (al_truthy(xalFxCmpOpP(hd)) && (!(al_truthy(xalFix61ExprListP(args, vt))))))) {
         return null;
       } else {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, null);
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, null);
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy(xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))))) {
           const isFx = xalFxCmpOpP(hd);
           const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : tail(r0));
           const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : tail(r1));
@@ -9342,9 +11537,20 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         return null;
       } else {
         const r0a = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, null);
-        const r1 = ((!(r0a === null)) ? xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, head(r0a)) : xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, null));
-        const r0 = (((r0a === null) && (!(r1 === null))) ? xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, head(r1)) : r0a);
-        if (((!(r0 === null)) && (!(r1 === null)) && al_equal(head(r0), head(r1)) && al_truthy(xalComparisonKindP(hd, head(r0), tenv)))) {
+        const r1 = (
+          (!(r0a === null))
+            ? xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, head(r0a))
+            : xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, null)
+        );
+        const r0 = (
+          ((r0a === null) && (!(r1 === null)))
+            ? xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, head(r1))
+            : r0a
+        );
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_equal(head(r0), head(r1)) &&
+          al_truthy(xalComparisonKindP(hd, head(r0), tenv)))) {
           const cmp = (tail(r0) + " = " + tail(r1));
           return cons(sym("bool"), (al_truthy(propCtx) ? cmp : ("(decide (" + cmp + "))")));
         } else {
@@ -9375,7 +11581,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       } else {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("int"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(xalnTagP(r0, sym("int"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy(xalnTagP(r0, sym("int"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("i64vec"), ("(aI64VecMakeTyped " + tail(r0) + " " + tail(r1) + ")"));
         } else {
           return null;
@@ -9387,7 +11596,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       } else {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("i64vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(xalnTagP(r0, sym("i64vec"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i64vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("int"), ("(aI64VecRefTyped " + tail(r0) + " " + tail(r1) + ")"));
         } else {
           return null;
@@ -9400,7 +11612,12 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("i64vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
         const r2 = xalTypedExpr(nth(2n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("i64vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i64vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("i64vec"), ("(aI64VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -9451,7 +11668,11 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("f32vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
         const s2 = xalTypedAsFloat(nth(2n, args), vt, tsigs, tenv);
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(s2 === null)) && al_truthy(xalnTagP(r0, sym("f32vec"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(s2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("f32vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("f32vec"), ("(aF32VecSetTyped " + tail(r0) + " " + tail(r1) + " " + s2 + ")"));
         } else {
           return null;
@@ -9520,7 +11741,12 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("i32vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
         const r2 = xalTypedExpr(nth(2n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("i32vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i32vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("i32vec"), ("(aI32VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -9577,7 +11803,12 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("u8vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
         const r2 = xalTypedExpr(nth(2n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("u8vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("u8vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("u8vec"), ("(aU8VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -9590,7 +11821,12 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, sym("u8vec"));
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, sym("int"));
         const r2 = xalTypedExpr(nth(2n, args), vt, tsigs, tenv, null, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("u8vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("u8vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("int"), ("(aU8VecFindTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -9611,13 +11847,16 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       } else {
         return null;
       }
-    } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) && (len_2 === 1n))) {
+    } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) &&
+      (len_2 === 1n))) {
       const r = xalTypedExpr(head(args), vt, tsigs, tenv, null, null);
       if ((r === null)) {
         return null;
-      } else if ((al_truthy(xalnTagP(r, sym("str"))) && (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
+      } else if ((al_truthy(xalnTagP(r, sym("str"))) &&
+        (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
         return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"));
-      } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) || (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
+      } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
+        (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
         return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
       } else {
         return null;
@@ -9639,7 +11878,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         if ((head(ro) === null)) {
           return null;
         } else {
-          return cons(xalAndorKind(sym("and"), al_at(tail(ro), 0n)), xalFoldInfix("&&", tail(al_at(tail(ro), 1n)), head(al_at(tail(ro), 1n))));
+          return cons(
+            xalAndorKind(sym("and"), al_at(tail(ro), 0n)),
+            xalFoldInfix("&&", tail(al_at(tail(ro), 1n)), head(al_at(tail(ro), 1n)))
+          );
         }
       }
     } else if (al_eq(hd, sym("or"))) {
@@ -9659,7 +11901,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         if ((head(ro) === null)) {
           return null;
         } else {
-          return cons(xalAndorKind(sym("or"), al_at(tail(ro), 0n)), xalFoldInfix("||", tail(al_at(tail(ro), 1n)), head(al_at(tail(ro), 1n))));
+          return cons(
+            xalAndorKind(sym("or"), al_at(tail(ro), 0n)),
+            xalFoldInfix("||", tail(al_at(tail(ro), 1n)), head(al_at(tail(ro), 1n)))
+          );
         }
       }
     } else if ((al_eq(hd, sym("if")) && (len_2 === 3n))) {
@@ -9670,9 +11915,20 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       const rt0 = xalTypedExpr(nth(1n, args), vtT, tsigs, tenv, null, expectedK);
       const expB = ((!(expectedK === null)) ? expectedK : ((rt0 === null) ? null : head(rt0)));
       const rf = xalTypedExpr(nth(2n, args), vtF, tsigs, tenv, null, expB);
-      const rt = (((rt0 === null) && (!(rf === null)) && (expectedK === null)) ? xalTypedExpr(nth(1n, args), vtT, tsigs, tenv, null, head(rf)) : rt0);
-      if (((!(rc === null)) && (!(rt === null)) && (!(rf === null)) && al_truthy(xalBoolishP(rc)) && (!(xalKindJoin(head(rt), head(rf)) === null)))) {
-        return cons(xalKindJoin(head(rt), head(rf)), ("(if _h : " + tail(rc) + " then " + tail(rt) + " else " + tail(rf) + ")"));
+      const rt = (
+        ((rt0 === null) && (!(rf === null)) && (expectedK === null))
+          ? xalTypedExpr(nth(1n, args), vtT, tsigs, tenv, null, head(rf))
+          : rt0
+      );
+      if (((!(rc === null)) &&
+        (!(rt === null)) &&
+        (!(rf === null)) &&
+        al_truthy(xalBoolishP(rc)) &&
+        (!(xalKindJoin(head(rt), head(rf)) === null)))) {
+        return cons(
+          xalKindJoin(head(rt), head(rf)),
+          ("(if _h : " + tail(rc) + " then " + tail(rt) + " else " + tail(rf) + ")")
+        );
       } else {
         return null;
       }
@@ -9682,21 +11938,23 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       return xalTypedCond(args, vt, tsigs, tenv, expectedK);
     } else if ((al_eq(hd, sym("match")) && (len_2 >= 2n))) {
       return xalTypedMatch(head(args), tail(args), vt, tsigs, tenv, expectedK);
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && (len_2 >= 2n) && al_truthy(xalProperListP(head(args))))) {
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+      (len_2 >= 2n) &&
+      al_truthy(xalProperListP(head(args))))) {
       const seqP = al_eq(hd, sym("let*"));
       return xalLetOkNil((info(xalTypedLetBinds(head(args), vt, tsigs, tenv, seqP, null, null, vt)))(), (() => {
-  const pnames = al_at(info, 0n);
-  const vstrs = al_at(info, 1n);
-  const vt2 = al_at(info, 2n);
-  const rbody = xalTypedProgn(tail(args), vt2, tsigs, tenv, expectedK);
-  if ((rbody === null)) {
-    return null;
-  } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
-    return cons(head(rbody), xalTypedLetStarEmit(pnames, vstrs, tail(rbody)));
-  } else {
-    return cons(head(rbody), xalEmitParLetTemps(pnames, vstrs, tail(rbody), 0n, null));
-  }
-})());
+        const pnames = al_at(info, 0n);
+        const vstrs = al_at(info, 1n);
+        const vt2 = al_at(info, 2n);
+        const rbody = xalTypedProgn(tail(args), vt2, tsigs, tenv, expectedK);
+        if ((rbody === null)) {
+          return null;
+        } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
+          return cons(head(rbody), xalTypedLetStarEmit(pnames, vstrs, tail(rbody)));
+        } else {
+          return cons(head(rbody), xalEmitParLetTemps(pnames, vstrs, tail(rbody), 0n, null));
+        }
+      })());
     } else if (((!(vmap === null)) && vmap.has(hd))) {
       const vi = vmap.get(hd);
       const tname = al_at(vi, 0n);
@@ -9708,16 +11966,25 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         return null;
       } else if ((tps === null)) {
         const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-        return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons([sym("data"), tname, null], ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))));
+        return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+          [sym("data"), tname, null],
+          ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
+        ));
       } else {
-        const expTargs = ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), tname)) ? xalKindTargs(expectedK) : null);
+        const expTargs = (
+          (pairp(expectedK) &&
+            al_truthy(xalnTagP(expectedK, sym("data"))) &&
+            al_eq(head(tail(expectedK)), tname))
+            ? xalKindTargs(expectedK)
+            : null
+        );
         if ((!(expTargs === null))) {
           const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
           const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
           return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-  const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-  return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-})());
+            const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+            return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+          })());
         } else {
           const ir = xalTypedInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
           if ((head(ir) === null)) {
@@ -9726,10 +11993,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
             const tpEnv = head(tail(ir));
             const astrs = tail(tail(ir));
             return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-  const rk = [sym("data"), tname, tr];
-  const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-})());
+              const rk = [sym("data"), tname, tr];
+              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+              return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+            })());
           }
         }
       }
@@ -9745,16 +12012,25 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
           return null;
         } else if ((tps === null)) {
           const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-          return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons([sym("struct"), sn, null], ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))));
+          return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+            [sym("struct"), sn, null],
+            ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
+          ));
         } else {
-          const expTargs = ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("struct"))) && al_eq(head(tail(expectedK)), sn)) ? xalKindTargs(expectedK) : null);
+          const expTargs = (
+            (pairp(expectedK) &&
+              al_truthy(xalnTagP(expectedK, sym("struct"))) &&
+              al_eq(head(tail(expectedK)), sn))
+              ? xalKindTargs(expectedK)
+              : null
+          );
           if ((!(expTargs === null))) {
             const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
             const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
             return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-  return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-})());
+              const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+            })());
           } else {
             const ir = xalTypedInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
             if ((head(ir) === null)) {
@@ -9763,16 +12039,19 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
               const tpEnv = head(tail(ir));
               const astrs = tail(tail(ir));
               return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-  const rk = [sym("struct"), sn, tr];
-  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-})());
+                const rk = [sym("struct"), sn, tr];
+                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+              })());
             }
           }
         }
       } else if ((al_eq(okind, sym("get")) && (len_2 === 1n))) {
         const r0 = xalTypedExpr(head(args), vt, tsigs, tenv, null, null);
-        if (((r0 === null) || (!pairp(xalStripUtd(head(r0)))) || (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) || (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
+        if (((r0 === null) ||
+          (!pairp(xalStripUtd(head(r0)))) ||
+          (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) ||
+          (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
@@ -9782,14 +12061,20 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         }
       } else if ((al_eq(okind, sym("set")) && (len_2 === 2n))) {
         const r0 = xalTypedExpr(nth(0n, args), vt, tsigs, tenv, null, null);
-        if (((r0 === null) || (!pairp(xalStripUtd(head(r0)))) || (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) || (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
+        if (((r0 === null) ||
+          (!pairp(xalStripUtd(head(r0)))) ||
+          (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) ||
+          (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
           const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
           const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, fk);
           if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
-            return cons(xalStripUtd(head(r0)), ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }"));
+            return cons(
+              xalStripUtd(head(r0)),
+              ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
+            );
           } else {
             return null;
           }
@@ -9802,10 +12087,10 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       const rk = head(sig);
       const pks = tail(sig);
       return xalLetOkNil((ra(xalTypedCallArgs(args, pks, vt, tsigs, tenv, null)))(), (() => {
-  const cname = (xalLeanIdent(hd) + "_typed");
-  const astrs = ra;
-  return cons(rk, ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")")));
-})());
+        const cname = (xalLeanIdent(hd) + "_typed");
+        const astrs = ra;
+        return cons(rk, ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")")));
+      })());
     } else {
       return null;
     }
@@ -9861,9 +12146,20 @@ function xalTypeAvalfreePWith(ty, tpset, smap, dmap, depth) {
       return null;
     } else {
       const s = xalUnbangTypeStr(ty);
-      if ((al_equal(s, "i64") || al_equal(s, "int") || al_equal(s, "fixnum") || al_equal(s, "bool") || al_equal(s, "str") || al_equal(s, "string") || al_equal(s, "i64-vec") || al_equal(s, "i32-vec") || al_equal(s, "u8-vec"))) {
+      if ((al_equal(s, "i64") ||
+        al_equal(s, "int") ||
+        al_equal(s, "fixnum") ||
+        al_equal(s, "bool") ||
+        al_equal(s, "str") ||
+        al_equal(s, "string") ||
+        al_equal(s, "i64-vec") ||
+        al_equal(s, "i32-vec") ||
+        al_equal(s, "u8-vec"))) {
         return true;
-      } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at(smap.get(ty), 3n)) && (al_at(smap.get(ty), 4n) === null))) {
+      } else if (((!(smap === null)) &&
+        smap.has(ty) &&
+        al_truthy(al_at(smap.get(ty), 3n)) &&
+        (al_at(smap.get(ty), 4n) === null))) {
         return xalAllAvalfreePWith(al_at(smap.get(ty), 2n), null, smap, dmap, al_wrap((depth - 1n)));
       } else if (((!(dmap === null)) && dmap.has(ty) && (al_at(dmap.get(ty), 2n) === null))) {
         return xalDataAvalfreePWith(al_at(dmap.get(ty), 1n), null, smap, dmap, al_wrap((depth - 1n)));
@@ -9878,12 +12174,24 @@ function xalTypeAvalfreePWith(ty, tpset, smap, dmap, depth) {
     const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       return xalTypeAvalfreePWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) ||
+      ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
       return null;
-    } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
-      return (al_truthy(xalAllAvalfreePWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+    } else if (((!(smap === null)) &&
+      smap.has(hd) &&
+      al_truthy(al_at(smap.get(hd), 3n)) &&
+      (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
+      return (
+        al_truthy(xalAllAvalfreePWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n))))
+          ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n)))
+          : null
+      );
     } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
-      return (al_truthy(xalDataAvalfreePWith(al_at(dmap.get(hd), 1n), al_at(dmap.get(hd), 2n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+      return (
+        al_truthy(xalDataAvalfreePWith(al_at(dmap.get(hd), 1n), al_at(dmap.get(hd), 2n), smap, dmap, al_wrap((depth - 1n))))
+          ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n)))
+          : null
+      );
     } else {
       return null;
     }
@@ -9927,7 +12235,12 @@ function xalKindListAvalfreeP(ks, smap, dmap) {
 
 /** Determines whether an internal type kind is free of `AVal`/float payloads for sound Lean `=` lowering. */
 function xalKindAvalfreeP(k, smap, dmap) {
-  if ((al_eq(k, sym("int")) || al_eq(k, sym("bool")) || al_eq(k, sym("str")) || al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec")))) {
+  if ((al_eq(k, sym("int")) ||
+    al_eq(k, sym("bool")) ||
+    al_eq(k, sym("str")) ||
+    al_eq(k, sym("i64vec")) ||
+    al_eq(k, sym("i32vec")) ||
+    al_eq(k, sym("u8vec")))) {
     return true;
   } else if (al_truthy(xalListKindP(k))) {
     return xalKindAvalfreeP(head(tail(k)), smap, dmap);
@@ -9935,7 +12248,11 @@ function xalKindAvalfreeP(k, smap, dmap) {
     const sn = head(tail(k));
     const targs = xalKindTargs(k);
     if (((!(smap === null)) && smap.has(sn))) {
-      return (al_truthy(xalAllAvalfreePWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n)) ? xalKindListAvalfreeP(targs, smap, dmap) : null);
+      return (
+        al_truthy(xalAllAvalfreePWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n))
+          ? xalKindListAvalfreeP(targs, smap, dmap)
+          : null
+      );
     } else {
       return null;
     }
@@ -9943,7 +12260,11 @@ function xalKindAvalfreeP(k, smap, dmap) {
     const tn = head(tail(k));
     const targs = xalKindTargs(k);
     if (((!(dmap === null)) && dmap.has(tn))) {
-      return (al_truthy(xalDataAvalfreePWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n)) ? xalKindListAvalfreeP(targs, smap, dmap) : null);
+      return (
+        al_truthy(xalDataAvalfreePWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n))
+          ? xalKindListAvalfreeP(targs, smap, dmap)
+          : null
+      );
     } else {
       return null;
     }
@@ -9964,7 +12285,20 @@ function xalComparisonKindP(op, kind, tenv) {
     }
     case sym("equal"):
     {
-      return ((al_eq(kind, sym("int")) || al_eq(kind, sym("str")) || al_eq(kind, sym("bool")) || al_eq(kind, sym("i64vec")) || al_eq(kind, sym("i32vec")) || al_eq(kind, sym("u8vec"))) ? (al_truthy(xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))) ? xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)) : null) : null);
+      return (
+        (al_eq(kind, sym("int")) ||
+          al_eq(kind, sym("str")) ||
+          al_eq(kind, sym("bool")) ||
+          al_eq(kind, sym("i64vec")) ||
+          al_eq(kind, sym("i32vec")) ||
+          al_eq(kind, sym("u8vec")))
+          ? (
+            al_truthy(xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)))
+              ? xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))
+              : null
+          )
+          : null
+      );
     }
     default:
     {
@@ -10095,7 +12429,11 @@ function xalContractLetBindsIn(binds, vt, tsigs, tenv, seqP, boundSet, pnames, v
           return cons(null, null);
         } else {
           const vt1 = xalVtPutVar(vtCur, vsym, head(r));
-          const vt1f = ((al_truthy(xalnTagP(r, sym("int"))) && al_truthy(xalFix61ExprP(head(tail(b)), evVt))) ? xalVtMarkFix(vt1, vsym) : vt1);
+          const vt1f = (
+            (al_truthy(xalnTagP(r, sym("int"))) && al_truthy(xalFix61ExprP(head(tail(b)), evVt)))
+              ? xalVtMarkFix(vt1, vsym)
+              : vt1
+          );
           const vt1v = xalVtBindI64vecInfoIn(vt1f, vsym, head(tail(b)), evVt, boundSet);
           const vt2 = (al_eq(vsym, sym("result")) ? mapPut(vt1v, 8n, xalLeanVar(vsym)) : vt1v);
           return xalContractLetBindsIn(tail(binds), vt, tsigs, tenv, seqP, boundSet, cons(xalLeanVar(vsym), pnames), cons(tail(r), vstrs), vt2);
@@ -10194,7 +12532,9 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const cname = (xalLeanTypeIdent(tname) + "." + xalLeanVariantIdent(vname));
         if ((tps === null)) {
           return cons([sym("data"), tname, null], cname);
-        } else if ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), tname))) {
+        } else if ((pairp(expectedK) &&
+          al_truthy(xalnTagP(expectedK, sym("data"))) &&
+          al_eq(head(tail(expectedK)), tname))) {
           return cons(expectedK, ("(" + cname + " : " + xalKindLeanType(expectedK) + ")"));
         } else {
           return null;
@@ -10284,7 +12624,11 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       }
     } else if ((al_eq(hd, sym("and")) || al_eq(hd, sym("or")) || al_eq(hd, sym("not")))) {
       const p = xalContractProp(expr, vt, tsigs, tenv);
-      const ko = (al_eq(hd, sym("not")) ? cons(true, [sym("bool")]) : xalContractBoolOperands(args, vt, tsigs, tenv, null));
+      const ko = (
+        al_eq(hd, sym("not"))
+          ? cons(true, [sym("bool")])
+          : xalContractBoolOperands(args, vt, tsigs, tenv, null)
+      );
       if (((p === null) || (head(ko) === null))) {
         return null;
       } else {
@@ -10303,7 +12647,10 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       } else {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("int"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(xalnTagP(r0, sym("int"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy(xalnTagP(r0, sym("int"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("i64vec"), ("(aI64VecMakeTyped " + tail(r0) + " " + tail(r1) + ")"));
         } else {
           return null;
@@ -10315,7 +12662,10 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       } else {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("i64vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(xalnTagP(r0, sym("i64vec"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i64vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("int"), ("(aI64VecRefTyped " + tail(r0) + " " + tail(r1) + ")"));
         } else {
           return null;
@@ -10328,7 +12678,12 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("i64vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
         const r2 = xalContractTerm(nth(2n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("i64vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i64vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("i64vec"), ("(aI64VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -10379,7 +12734,11 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("f32vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
         const s2 = xalContractAsFloat(nth(2n, args), vt, tsigs, tenv);
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(s2 === null)) && al_truthy(xalnTagP(r0, sym("f32vec"))) && al_truthy(xalnTagP(r1, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(s2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("f32vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))))) {
           return cons(sym("f32vec"), ("(aF32VecSetTyped " + tail(r0) + " " + tail(r1) + " " + s2 + ")"));
         } else {
           return null;
@@ -10448,7 +12807,12 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("i32vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
         const r2 = xalContractTerm(nth(2n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("i32vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("i32vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("i32vec"), ("(aI32VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -10505,7 +12869,12 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("u8vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
         const r2 = xalContractTerm(nth(2n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("u8vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("u8vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("u8vec"), ("(aU8VecSetTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -10518,7 +12887,12 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, sym("u8vec"));
         const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, sym("int"));
         const r2 = xalContractTerm(nth(2n, args), vt, tsigs, tenv, sym("int"));
-        if (((!(r0 === null)) && (!(r1 === null)) && (!(r2 === null)) && al_truthy(xalnTagP(r0, sym("u8vec"))) && al_truthy(xalnTagP(r1, sym("int"))) && al_truthy(xalnTagP(r2, sym("int"))))) {
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          (!(r2 === null)) &&
+          al_truthy(xalnTagP(r0, sym("u8vec"))) &&
+          al_truthy(xalnTagP(r1, sym("int"))) &&
+          al_truthy(xalnTagP(r2, sym("int"))))) {
           return cons(sym("int"), ("(aU8VecFindTyped " + tail(r0) + " " + tail(r1) + " " + tail(r2) + ")"));
         } else {
           return null;
@@ -10538,13 +12912,16 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       } else {
         return null;
       }
-    } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) && (len_2 === 1n))) {
+    } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) &&
+      (len_2 === 1n))) {
       const r = xalContractTerm(head(args), vt, tsigs, tenv, null);
       if ((r === null)) {
         return null;
-      } else if ((al_truthy(xalnTagP(r, sym("str"))) && (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
+      } else if ((al_truthy(xalnTagP(r, sym("str"))) &&
+        (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
         return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"));
-      } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) || (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
+      } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
+        (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
         return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
       } else {
         return null;
@@ -10557,27 +12934,39 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       const rt0 = xalContractTerm(nth(1n, args), vtT, tsigs, tenv, expectedK);
       const expB = ((!(expectedK === null)) ? expectedK : ((rt0 === null) ? null : head(rt0)));
       const rf = xalContractTerm(nth(2n, args), vtF, tsigs, tenv, expB);
-      const rt = (((rt0 === null) && (!(rf === null)) && (expectedK === null)) ? xalContractTerm(nth(1n, args), vtT, tsigs, tenv, head(rf)) : rt0);
-      if (((!(pc === null)) && (!(rt === null)) && (!(rf === null)) && (!(xalKindJoin(head(rt), head(rf)) === null)))) {
-        return cons(xalKindJoin(head(rt), head(rf)), ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")"));
+      const rt = (
+        ((rt0 === null) && (!(rf === null)) && (expectedK === null))
+          ? xalContractTerm(nth(1n, args), vtT, tsigs, tenv, head(rf))
+          : rt0
+      );
+      if (((!(pc === null)) &&
+        (!(rt === null)) &&
+        (!(rf === null)) &&
+        (!(xalKindJoin(head(rt), head(rf)) === null)))) {
+        return cons(
+          xalKindJoin(head(rt), head(rf)),
+          ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")")
+        );
       } else {
         return null;
       }
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && (len_2 === 2n) && al_truthy(xalProperListP(head(args))))) {
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+      (len_2 === 2n) &&
+      al_truthy(xalProperListP(head(args))))) {
       const seqP = al_eq(hd, sym("let*"));
       return xalLetOkNil((info(xalContractLetBinds(head(args), vt, tsigs, tenv, seqP, null, null, vt)))(), (() => {
-  const pnames = al_at(info, 0n);
-  const vstrs = al_at(info, 1n);
-  const vt2 = al_at(info, 2n);
-  const rbody = xalContractTerm(head(tail(args)), vt2, tsigs, tenv, expectedK);
-  if ((rbody === null)) {
-    return null;
-  } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
-    return cons(head(rbody), xalTypedLetStarEmit(pnames, vstrs, tail(rbody)));
-  } else {
-    return cons(head(rbody), xalEmitParLetTemps(pnames, vstrs, tail(rbody), 0n, null));
-  }
-})());
+        const pnames = al_at(info, 0n);
+        const vstrs = al_at(info, 1n);
+        const vt2 = al_at(info, 2n);
+        const rbody = xalContractTerm(head(tail(args)), vt2, tsigs, tenv, expectedK);
+        if ((rbody === null)) {
+          return null;
+        } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
+          return cons(head(rbody), xalTypedLetStarEmit(pnames, vstrs, tail(rbody)));
+        } else {
+          return cons(head(rbody), xalEmitParLetTemps(pnames, vstrs, tail(rbody), 0n, null));
+        }
+      })());
     } else if (((!(vmap === null)) && vmap.has(hd))) {
       const vi = vmap.get(hd);
       const tname = al_at(vi, 0n);
@@ -10589,16 +12978,25 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         return null;
       } else if ((tps === null)) {
         const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-        return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons([sym("data"), tname, null], ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))));
+        return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+          [sym("data"), tname, null],
+          ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
+        ));
       } else {
-        const expTargs = ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), tname)) ? xalKindTargs(expectedK) : null);
+        const expTargs = (
+          (pairp(expectedK) &&
+            al_truthy(xalnTagP(expectedK, sym("data"))) &&
+            al_eq(head(tail(expectedK)), tname))
+            ? xalKindTargs(expectedK)
+            : null
+        );
         if ((!(expTargs === null))) {
           const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
           const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
           return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-  const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-  return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-})());
+            const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+            return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+          })());
         } else {
           const ir = xalContractInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
           if ((head(ir) === null)) {
@@ -10607,10 +13005,10 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
             const tpEnv = head(tail(ir));
             const astrs = tail(tail(ir));
             return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-  const rk = [sym("data"), tname, tr];
-  const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-})());
+              const rk = [sym("data"), tname, tr];
+              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+              return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+            })());
           }
         }
       }
@@ -10626,16 +13024,25 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
           return null;
         } else if ((tps === null)) {
           const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-          return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons([sym("struct"), sn, null], ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))));
+          return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+            [sym("struct"), sn, null],
+            ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
+          ));
         } else {
-          const expTargs = ((pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("struct"))) && al_eq(head(tail(expectedK)), sn)) ? xalKindTargs(expectedK) : null);
+          const expTargs = (
+            (pairp(expectedK) &&
+              al_truthy(xalnTagP(expectedK, sym("struct"))) &&
+              al_eq(head(tail(expectedK)), sn))
+              ? xalKindTargs(expectedK)
+              : null
+          );
           if ((!(expTargs === null))) {
             const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
             const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
             return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-  return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-})());
+              const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+            })());
           } else {
             const ir = xalContractInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
             if ((head(ir) === null)) {
@@ -10644,16 +13051,19 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
               const tpEnv = head(tail(ir));
               const astrs = tail(tail(ir));
               return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-  const rk = [sym("struct"), sn, tr];
-  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-})());
+                const rk = [sym("struct"), sn, tr];
+                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+              })());
             }
           }
         }
       } else if ((al_eq(okind, sym("get")) && (len_2 === 1n))) {
         const r0 = xalContractTerm(head(args), vt, tsigs, tenv, null);
-        if (((r0 === null) || (!pairp(xalStripUtd(head(r0)))) || (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) || (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
+        if (((r0 === null) ||
+          (!pairp(xalStripUtd(head(r0)))) ||
+          (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) ||
+          (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
@@ -10663,14 +13073,20 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         }
       } else if ((al_eq(okind, sym("set")) && (len_2 === 2n))) {
         const r0 = xalContractTerm(nth(0n, args), vt, tsigs, tenv, null);
-        if (((r0 === null) || (!pairp(xalStripUtd(head(r0)))) || (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) || (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
+        if (((r0 === null) ||
+          (!pairp(xalStripUtd(head(r0)))) ||
+          (!(al_truthy(xalnTagP(xalStripUtd(head(r0)), sym("struct"))))) ||
+          (!(al_eq(head(tail(xalStripUtd(head(r0)))), sn))))) {
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
           const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
           const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, fk);
           if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
-            return cons(xalStripUtd(head(r0)), ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }"));
+            return cons(
+              xalStripUtd(head(r0)),
+              ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
+            );
           } else {
             return null;
           }
@@ -10683,10 +13099,10 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
       const rk = head(sig);
       const pks = tail(sig);
       return xalLetOkNil((ra(xalContractCallArgs(args, pks, vt, tsigs, tenv, null)))(), (() => {
-  const cname = (xalLeanIdent(hd) + "_typed");
-  const astrs = ra;
-  return cons(rk, ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")")));
-})());
+        const cname = (xalLeanIdent(hd) + "_typed");
+        const astrs = ra;
+        return cons(rk, ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")")));
+      })());
     } else {
       return null;
     }
@@ -10790,13 +13206,28 @@ function xalContractProp(expr, vt, tsigs, tenv) {
     const len_2 = xalProperListLen(args);
     const cop = xalContractCmpPropOp(hd);
     if ((!(cop === null))) {
-      if (((!(len_2 === 2n)) || (al_truthy(xalFxCmpOpP(hd)) && (!(al_truthy(xalFix61ExprListP(args, vt))))))) {
+      if (((!(len_2 === 2n)) ||
+        (al_truthy(xalFxCmpOpP(hd)) && (!(al_truthy(xalFix61ExprListP(args, vt))))))) {
         return null;
       } else {
         const r0a = xalContractTerm(nth(0n, args), vt, tsigs, tenv, null);
-        const r1 = ((!(r0a === null)) ? xalContractTerm(nth(1n, args), vt, tsigs, tenv, head(r0a)) : xalContractTerm(nth(1n, args), vt, tsigs, tenv, null));
-        const r0 = (((r0a === null) && (!(r1 === null))) ? xalContractTerm(nth(0n, args), vt, tsigs, tenv, head(r1)) : r0a);
-        if (((!(r0 === null)) && (!(r1 === null)) && al_truthy(((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) ? (al_equal(head(r0), head(r1)) ? xalComparisonKindP(hd, head(r0), tenv) : null) : xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd)))))) {
+        const r1 = (
+          (!(r0a === null))
+            ? xalContractTerm(nth(1n, args), vt, tsigs, tenv, head(r0a))
+            : xalContractTerm(nth(1n, args), vt, tsigs, tenv, null)
+        );
+        const r0 = (
+          ((r0a === null) && (!(r1 === null)))
+            ? xalContractTerm(nth(0n, args), vt, tsigs, tenv, head(r1))
+            : r0a
+        );
+        if (((!(r0 === null)) &&
+          (!(r1 === null)) &&
+          al_truthy((
+            (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal")))
+              ? (al_equal(head(r0), head(r1)) ? xalComparisonKindP(hd, head(r0), tenv) : null)
+              : xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))
+          )))) {
           const isFx = xalFxCmpOpP(hd);
           const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : tail(r0));
           const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : tail(r1));
@@ -10805,21 +13236,23 @@ function xalContractProp(expr, vt, tsigs, tenv) {
           return null;
         }
       }
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && (len_2 === 2n) && al_truthy(xalProperListP(head(args))))) {
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+      (len_2 === 2n) &&
+      al_truthy(xalProperListP(head(args))))) {
       const seqP = al_eq(hd, sym("let*"));
       return xalLetOkNil((info(xalContractLetBinds(head(args), vt, tsigs, tenv, seqP, null, null, vt)))(), (() => {
-  const pnames = al_at(info, 0n);
-  const vstrs = al_at(info, 1n);
-  const vt2 = al_at(info, 2n);
-  const pbody = xalContractProp(head(tail(args)), vt2, tsigs, tenv);
-  if ((pbody === null)) {
-    return null;
-  } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
-    return xalTypedLetStarEmit(pnames, vstrs, pbody);
-  } else {
-    return xalEmitParLetTemps(pnames, vstrs, pbody, 0n, null);
-  }
-})());
+        const pnames = al_at(info, 0n);
+        const vstrs = al_at(info, 1n);
+        const vt2 = al_at(info, 2n);
+        const pbody = xalContractProp(head(tail(args)), vt2, tsigs, tenv);
+        if ((pbody === null)) {
+          return null;
+        } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
+          return xalTypedLetStarEmit(pnames, vstrs, pbody);
+        } else {
+          return xalEmitParLetTemps(pnames, vstrs, pbody, 0n, null);
+        }
+      })());
     } else if (al_eq(hd, sym("and"))) {
       if ((len_2 === 0n)) {
         return "True";
@@ -10897,7 +13330,10 @@ function xalRecReqBinders(reqs, idx, vt, tsigs, tenv, acc) {
     if ((p === null)) {
       return cons(null, null);
     } else {
-      return xalRecReqBinders(tail(reqs), al_wrap((idx + 1n)), xalVtAddNzFromPred(head(reqs), vt), tsigs, tenv, cons(("(_h_req" + String(idx) + " : " + p + " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"), acc));
+      return xalRecReqBinders(tail(reqs), al_wrap((idx + 1n)), xalVtAddNzFromPred(head(reqs), vt), tsigs, tenv, cons(
+        ("(_h_req" + String(idx) + " : " + p + " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"),
+        acc
+      ));
     }
   }
 }
@@ -10987,11 +13423,19 @@ function xalTryEmitSpecTheorem(lname, nm, params, pkinds, reqs, ens, retK, vt0, 
         const callArgs = (((al_len(pnames) === 0n) && (al_len(rnames) === 0n)) ? "" : ((al_len(pnames) === 0n) ? rnames : ((al_len(rnames) === 0n) ? pnames : (pnames + " " + rnames))));
         const callRhs = ((al_len(callArgs) === 0n) ? (lname + "_typed") : (lname + "_typed " + callArgs));
         const sigBinders = ((al_len(allBinders) === 0n) ? "" : (" " + allBinders));
-        const unfoldCallees = ((al_truthy(isRec) || (cg === null)) ? [(lname + "_typed")] : (() => {
-  const cExtra = xalCollectCallsLoop(xalAppendFast(reqs, ens), tsigs, null);
-  return xalCollectTypedCalleesLoop(xalAppendFast(cg.get(nm), cExtra), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")]);
-})());
-        const proofTac = (al_truthy(isRec) ? ("  fun_induction " + callRhs + " <;> (try simp_all) <;>\n" + "    repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") : ("  dsimp only [" + xalJoin(unfoldCallees, ", ") + "]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n"));
+        const unfoldCallees = (
+          (al_truthy(isRec) || (cg === null))
+            ? [(lname + "_typed")]
+            : (() => {
+              const cExtra = xalCollectCallsLoop(xalAppendFast(reqs, ens), tsigs, null);
+              return xalCollectTypedCalleesLoop(xalAppendFast(cg.get(nm), cExtra), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")]);
+            })()
+        );
+        const proofTac = (
+          al_truthy(isRec)
+            ? ("  fun_induction " + callRhs + " <;> (try simp_all) <;>\n" + "    repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+            : ("  dsimp only [" + xalJoin(unfoldCallees, ", ") + "]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+        );
         return ("set_option linter.unusedSimpArgs false in\n" + "theorem " + lname + "_spec" + sigBinders + " :\n" + "    let " + letBinder + " := " + callRhs + "\n" + "    " + ensProp + " := by\n" + proofTac + "#print axioms " + lname + "_spec\n\n");
       }
     }
@@ -11012,7 +13456,13 @@ function xalDecAtom(expr, vt, tsigs, tenv) {
       } else {
         return (s + ".toNat");
       }
-    } else if ((al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec")) || al_eq(k, sym("f32vec")) || al_eq(k, sym("f64vec")) || al_truthy(xalListKindP(k)) || (pairp(k) && al_truthy(xalnTagP(k, sym("data")))))) {
+    } else if ((al_eq(k, sym("i64vec")) ||
+      al_eq(k, sym("i32vec")) ||
+      al_eq(k, sym("u8vec")) ||
+      al_eq(k, sym("f32vec")) ||
+      al_eq(k, sym("f64vec")) ||
+      al_truthy(xalListKindP(k)) ||
+      (pairp(k) && al_truthy(xalnTagP(k, sym("data")))))) {
       return ("sizeOf " + s);
     } else {
       return null;
@@ -11046,10 +13496,14 @@ function xalDecList(decs, vt, tsigs, tenv, acc) {
 
 /** Emits Lean `termination_by` and `decreasing_by` clauses from a function's `decreases` measure expressions. */
 function xalEmitTerminationBy(decs, vt, tsigs, tenv) {
-  return xalLetOkNil((ms(xalDecList(decs, vt, tsigs, tenv, null)))(), ((ms === null) ? null : (() => {
-  const meas = ((tail(ms) === null) ? head(ms) : ("(" + xalJoin(ms, ", ") + ")"));
-  return ("\ntermination_by " + meas + "\ndecreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)");
-})()));
+  return xalLetOkNil((ms(xalDecList(decs, vt, tsigs, tenv, null)))(), (
+    (ms === null)
+      ? null
+      : (() => {
+        const meas = ((tail(ms) === null) ? head(ms) : ("(" + xalJoin(ms, ", ") + ")"));
+        return ("\ntermination_by " + meas + "\ndecreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)");
+      })()
+  ));
 }
 
 /** Checks whether any parameter has an inductive `data` type, enabling structural recursion without `decreases`. */
@@ -11153,7 +13607,11 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
               const allPstr = ((rrstrs === null) ? tpstr : ((al_len(tpstr) === 0n) ? xalJoin(rrstrs, " ") : (tpstr + " " + xalJoin(rrstrs, " "))));
               const rstr = xalKindLeanType(retK);
               const emitBody = tail(bres);
-              const tdef = ((al_len(allPstr) === 0n) ? ("def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n") : ("def " + lname + "_typed " + allPstr + " : " + rstr + " :=\n  " + emitBody + termStr + "\n\n"));
+              const tdef = (
+                (al_len(allPstr) === 0n)
+                  ? ("def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
+                  : ("def " + lname + "_typed " + allPstr + " : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
+              );
               const mens = xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, null);
               const specEns = xalAppendFast(ens, mens);
               const specThm = xalTryEmitSpecTheorem(lname, nm, params, pkinds, reqs, specEns, retK, vt0, tsigsBody, tenv1, cg, nf, isRec, hasReqs);
@@ -11185,16 +13643,24 @@ function xalEmitNonfuelDefun(d, nf, tsigs, tenv, cg) {
     const doc = xalEmitDefunDoc(d, smap, dmap);
     const pstr = xalFmtParamsLoop(params, "AVal", null);
     const bstr = xalFnI64Guard(d, xalEmitProgn(body, nf, null, tenv, params));
-    const head_2 = (doc + ((al_len(pstr) === 0n) ? ("def " + lname + " : AVal :=\n  " + bstr + "\n\n") : ("def " + lname + " " + pstr + " : AVal :=\n  " + bstr + "\n\n")));
-    const ihead = (al_truthy(xalDefunPureIntP(d)) ? (() => {
-  const ipstr = xalFmtParamsLoop(params, "Int", null);
-  const ibstr = xalEmitIntExpr(head(body));
-  if ((al_len(ipstr) === 0n)) {
-    return ("def " + lname + "_int : Int :=\n  " + ibstr + "\n\n");
-  } else {
-    return ("def " + lname + "_int " + ipstr + " : Int :=\n  " + ibstr + "\n\n");
-  }
-})() : "");
+    const head_2 = (doc + (
+      (al_len(pstr) === 0n)
+        ? ("def " + lname + " : AVal :=\n  " + bstr + "\n\n")
+        : ("def " + lname + " " + pstr + " : AVal :=\n  " + bstr + "\n\n")
+    ));
+    const ihead = (
+      al_truthy(xalDefunPureIntP(d))
+        ? (() => {
+          const ipstr = xalFmtParamsLoop(params, "Int", null);
+          const ibstr = xalEmitIntExpr(head(body));
+          if ((al_len(ipstr) === 0n)) {
+            return ("def " + lname + "_int : Int :=\n  " + ibstr + "\n\n");
+          } else {
+            return ("def " + lname + "_int " + ipstr + " : Int :=\n  " + ibstr + "\n\n");
+          }
+        })()
+        : ""
+    );
     return [true, (head_2 + ihead + al_at(tres, 1n)), al_at(tres, 2n)];
   }
 }
@@ -11267,17 +13733,17 @@ function xalEmitDefunsLoop(defuns, kind, nf, tenv, acc) {
     return bytesConcat(reverse(acc));
   } else {
     const s = (() => {
-  switch (kind) {
-    case 2n:
-    {
-      return xalEmitMutualDefun(head(defuns), nf, tenv);
-    }
-    default:
-    {
-      return xalEmitWrapperDefun(head(defuns), nf, tenv);
-    }
-  }
-})();
+      switch (kind) {
+        case 2n:
+        {
+          return xalEmitMutualDefun(head(defuns), nf, tenv);
+        }
+        default:
+        {
+          return xalEmitWrapperDefun(head(defuns), nf, tenv);
+        }
+      }
+    })();
     return xalEmitDefunsLoop(tail(defuns), kind, nf, tenv, cons(s, acc));
   }
 }
@@ -11346,7 +13812,11 @@ function xalEmitLaw(form, nf, defMap, cg, tenv) {
   const vars = nth(2n, form);
   const lhs = nth(3n, form);
   const rhs = nth(4n, form);
-  const isInt = (al_truthy(xalProperListP(vars)) ? (al_truthy(xalAllSymbolsP(vars)) ? xalLawIsIntP(vars, lhs, rhs) : null) : null);
+  const isInt = (
+    al_truthy(xalProperListP(vars))
+      ? (al_truthy(xalAllSymbolsP(vars)) ? xalLawIsIntP(vars, lhs, rhs) : null)
+      : null
+  );
   if (al_truthy(isInt)) {
     const pstr = xalFmtParamsLoop(vars, "Int", null);
     const lstr = xalEmitExpr(lhs, nf, vars, tenv, vars);
@@ -11412,7 +13882,8 @@ function xalOrAltVars(pat, vmap, acc) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return acc;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) ||
+      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return acc;
     } else {
       return mapPut(acc, pat, true);
@@ -11495,12 +13966,16 @@ function xalCheckDupPvarsPat(pat, seen, vmap, smap) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(true, seen);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) ||
+      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return cons(true, seen);
     } else {
       const lid = xalLeanIdent(pat);
       if (seen.has(lid)) {
-        return cons(null, ("Match error: duplicate pattern variable '" + String(pat) + "' (Lean ident '" + lid + "')"));
+        return cons(
+          null,
+          ("Match error: duplicate pattern variable '" + String(pat) + "' (Lean ident '" + lid + "')")
+        );
       } else {
         return cons(true, mapPut(seen, lid, String(pat)));
       }
@@ -11554,14 +14029,41 @@ function xalExpandMatchClausesChk(clauses, acc) {
 
 /** Tests whether a pattern matches a literal boolean (`t`, `nil`, `'t`, or `'nil`). */
 function xalPatBoolLitP(pat) {
-  return ((pat === null) ? true : (al_eq(pat, true) ? true : (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? (al_truthy(xalnTagP(pat, sym("quote"))) ? (al_bool((xalProperListLen(pat) === 2n)) && (al_bool((head(tail(pat)) === null)) || al_eq(head(tail(pat)), true))) : null) : null) : null)));
+  return (
+    (pat === null)
+      ? true
+      : (
+        al_eq(pat, true)
+          ? true
+          : (
+            pairp(pat)
+              ? (
+                al_truthy(xalProperListP(pat))
+                  ? (
+                    al_truthy(xalnTagP(pat, sym("quote")))
+                      ? (
+                        al_bool((xalProperListLen(pat) === 2n)) &&
+                        (al_bool((head(tail(pat)) === null)) || al_eq(head(tail(pat)), true))
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+      )
+  );
 }
 
 /** Identifies the parent `data` type name if a pattern matches a declared ADT constructor. */
 function xalPatAdtType(pat, vmap) {
   if ((symbolp(pat) && (!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
     return al_at(vmap.get(pat), 0n);
-  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)) && (!(vmap === null)) && vmap.has(head(pat)))) {
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    symbolp(head(pat)) &&
+    (!(vmap === null)) &&
+    vmap.has(head(pat)))) {
     return al_at(vmap.get(head(pat)), 0n);
   } else {
     return null;
@@ -11573,7 +14075,19 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
   if ((cls === null)) {
     const vmap = xalTenvVmap(tenv);
     const dmap = xalTenvDmap(tenv);
-    const adtCov = ((!(adtType === null)) ? ((!al_truthy(mixedAdt)) ? ((!(dmap === null)) ? (dmap.has(adtType) ? xalAllVariantsCoveredP(al_at(dmap.get(adtType), 1n), ungAdts) : null) : null) : null) : null);
+    const adtCov = (
+      (!(adtType === null))
+        ? (
+          (!al_truthy(mixedAdt))
+            ? (
+              (!(dmap === null))
+                ? (dmap.has(adtType) ? xalAllVariantsCoveredP(al_at(dmap.get(adtType), 1n), ungAdts) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
     const boolCov = (al_truthy(onlyBool) ? (al_truthy(ungBt) ? ungBf : null) : null);
     if (al_truthy(sawGuard)) {
       if ((al_truthy(covWild) || al_truthy(adtCov) || al_truthy(boolCov))) {
@@ -11583,7 +14097,10 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
       }
     } else if ((al_truthy(hasAdt) && (!al_truthy(covWild)) && (!al_truthy(adtCov)))) {
       return cons(null, "Lean verify error: non-exhaustive ADT match");
-    } else if ((al_truthy(onlyBool) && (al_truthy(ungBt) || al_truthy(ungBf)) && (!al_truthy(covWild)) && (!al_truthy(boolCov)))) {
+    } else if ((al_truthy(onlyBool) &&
+      (al_truthy(ungBt) || al_truthy(ungBf)) &&
+      (!al_truthy(covWild)) &&
+      (!al_truthy(boolCov)))) {
       return cons(null, "Lean verify error: non-exhaustive Bool match");
     } else {
       return cons(true, null);
@@ -11603,9 +14120,40 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
       const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
       const atp = xalPatAdtType(pat, vmap);
       const nadt = ((adtType === null) ? atp : adtType);
-      const nmixed = (al_truthy(mixedAdt) ? mixedAdt : (al_bool((!(adtType === null))) && (al_bool((!(atp === null))) && al_bool((!(al_eq(adtType, atp)))))));
-      const adtDone = ((!(nadt === null)) ? ((!al_truthy(nmixed)) ? ((!(dmap === null)) ? (dmap.has(nadt) ? xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts) : null) : null) : null) : null);
-      const nowPrev = (al_truthy(prevCov) ? prevCov : (al_truthy(covWild) ? covWild : (al_truthy(adtDone) ? adtDone : (al_truthy(onlyBool) ? (al_truthy(ungBt) ? ungBf : null) : null))));
+      const nmixed = (
+        al_truthy(mixedAdt)
+          ? mixedAdt
+          : (
+            al_bool((!(adtType === null))) &&
+            (al_bool((!(atp === null))) && al_bool((!(al_eq(adtType, atp)))))
+          )
+      );
+      const adtDone = (
+        (!(nadt === null))
+          ? (
+            (!al_truthy(nmixed))
+              ? (
+                (!(dmap === null))
+                  ? (dmap.has(nadt) ? xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const nowPrev = (
+        al_truthy(prevCov)
+          ? prevCov
+          : (
+            al_truthy(covWild)
+              ? covWild
+              : (
+                al_truthy(adtDone)
+                  ? adtDone
+                  : (al_truthy(onlyBool) ? (al_truthy(ungBt) ? ungBf : null) : null)
+              )
+          )
+      );
       if (al_truthy(hasg)) {
         if ((al_truthy(isLast) && (!al_truthy(nowPrev)))) {
           return cons(null, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)");
@@ -11614,7 +14162,11 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
           return xalMatchExhaustStep(tail(cls), hasAdt, covWild, ungBt, ungBf, true, nowPrev, nadt, nmixed, ungAdts, nb, tenv);
         }
       } else {
-        const isWc = (al_truthy(irref) ? irref : (al_truthy(hasAdt) ? (al_bool((!al_truthy(fromOr))) && al_eq(pat, true)) : null));
+        const isWc = (
+          al_truthy(irref)
+            ? irref
+            : (al_truthy(hasAdt) ? (al_bool((!al_truthy(fromOr))) && al_eq(pat, true)) : null)
+        );
         const bl = xalPatBoolLit(pat);
         const nbt = (al_truthy(ungBt) ? ungBt : al_eq(bl, sym("bool_true")));
         const nbf = (al_truthy(ungBf) ? ungBf : al_eq(bl, sym("bool_false")));
@@ -11646,21 +14198,37 @@ function xalPatsDisjointP(p1, p2, vmap) {
     return al_bool((!(al_equal(p1, p2))));
   } else if ((((p1 === null) && al_eq(p2, true)) || (al_eq(p1, true) && (p2 === null)))) {
     return true;
-  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("cons")) && al_eq(head(p2), sym("cons")) && (xalProperListLen(p1) === 3n) && (xalProperListLen(p2) === 3n))) {
+  } else if ((pairp(p1) &&
+    pairp(p2) &&
+    al_eq(head(p1), sym("cons")) &&
+    al_eq(head(p2), sym("cons")) &&
+    (xalProperListLen(p1) === 3n) &&
+    (xalProperListLen(p2) === 3n))) {
     return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
-  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("vec")) && al_eq(head(p2), sym("vec")) && al_truthy(xalProperListP(p1)) && al_truthy(xalProperListP(p2)))) {
+  } else if ((pairp(p1) &&
+    pairp(p2) &&
+    al_eq(head(p1), sym("vec")) &&
+    al_eq(head(p2), sym("vec")) &&
+    al_truthy(xalProperListP(p1)) &&
+    al_truthy(xalProperListP(p2)))) {
     if ((xalProperListLen(p1) === xalProperListLen(p2))) {
       return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
     } else {
       return true;
     }
-  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("list")) && al_eq(head(p2), sym("list")) && al_truthy(xalProperListP(p1)) && al_truthy(xalProperListP(p2)))) {
+  } else if ((pairp(p1) &&
+    pairp(p2) &&
+    al_eq(head(p1), sym("list")) &&
+    al_eq(head(p2), sym("list")) &&
+    al_truthy(xalProperListP(p1)) &&
+    al_truthy(xalProperListP(p2)))) {
     if ((xalProperListLen(p1) === xalProperListLen(p2))) {
       return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
     } else {
       return true;
     }
-  } else if (((al_truthy(xalPatSeqKindP(p1, sym("list"))) && al_truthy(xalPatSeqKindP(p2, sym("vec")))) || (al_truthy(xalPatSeqKindP(p1, sym("vec"))) && al_truthy(xalPatSeqKindP(p2, sym("list")))))) {
+  } else if (((al_truthy(xalPatSeqKindP(p1, sym("list"))) && al_truthy(xalPatSeqKindP(p2, sym("vec")))) ||
+    (al_truthy(xalPatSeqKindP(p1, sym("vec"))) && al_truthy(xalPatSeqKindP(p2, sym("list")))))) {
     return true;
   } else {
     return null;
@@ -11669,7 +14237,19 @@ function xalPatsDisjointP(p1, p2, vmap) {
 
 /** Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap. */
 function xalPatSeqKindP(p, kind) {
-  return (pairp(p) ? (symbolp(head(p)) ? (al_eq(kind, sym("vec")) ? al_eq(head(p), sym("vec")) : (al_eq(head(p), sym("cons")) || al_eq(head(p), sym("list")))) : null) : null);
+  return (
+    pairp(p)
+      ? (
+        symbolp(head(p))
+          ? (
+            al_eq(kind, sym("vec"))
+              ? al_eq(head(p), sym("vec"))
+              : (al_eq(head(p), sym("cons")) || al_eq(head(p), sym("list")))
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Tests whether some pair of corresponding sub-patterns is disjoint. */
@@ -11723,8 +14303,16 @@ function xalOrAltsDisjointP(alts, vmap) {
  * retry later ones), so a variable-binding guarded `or` must have pairwise disjoint alternatives or fail closed.
  */
 function xalCheckGuardedOr(pat, hasg, vmap) {
-  if ((al_truthy(hasg) && pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))) && (al_len(xalOrAltVars(pat, vmap, new Map())) > 0n) && (!(al_truthy(xalOrAltsDisjointP(tail(pat), vmap)))))) {
-    return cons(null, "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint");
+  if ((al_truthy(hasg) &&
+    pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    al_truthy(xalnTagP(pat, sym("or"))) &&
+    (al_len(xalOrAltVars(pat, vmap, new Map())) > 0n) &&
+    (!(al_truthy(xalOrAltsDisjointP(tail(pat), vmap)))))) {
+    return cons(
+      null,
+      "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint"
+    );
   } else {
     return cons(true, null);
   }
@@ -11745,10 +14333,10 @@ function xalCheckMatchDupsClauses(clauses, vmap, smap, stk, tenv) {
       const guard = al_at(sr, 3n);
       const body = (al_truthy(al_at(sr, 0n)) ? al_at(sr, 4n) : tail(cl));
       return xalLetOk((pr(xalCheckDupPvarsPat(pat, new Map(), vmap, smap)))(), (() => {
-  const stk0 = (al_truthy(hasg) ? cons(guard, stk) : stk);
-  const stk1 = (al_truthy(xalProperListP(body)) ? xalRevAppend(body, stk0) : stk0);
-  return xalCheckMatchDupsClauses(tail(clauses), vmap, smap, stk1, tenv);
-})());
+        const stk0 = (al_truthy(hasg) ? cons(guard, stk) : stk);
+        const stk1 = (al_truthy(xalProperListP(body)) ? xalRevAppend(body, stk0) : stk0);
+        return xalCheckMatchDupsClauses(tail(clauses), vmap, smap, stk1, tenv);
+      })());
     }
   }
 }
@@ -11778,9 +14366,9 @@ function xalCheckMatchDupsLoop(stk, tenv) {
           return cons(null, "Lean verify error: malformed match clause");
         } else {
           return xalLetOk((exr(xalMatchExhaustStep(tail(er), xalMatchHasAdtP(cls, vmap), null, null, null, null, null, null, null, new Map(), true, tenv)))(), (() => {
-  const stk1 = cons(head(tail(expr)), rem);
-  return xalLetOk((cr(xalCheckMatchDupsClauses(cls, vmap, smap, stk1, tenv)))(), xalCheckMatchDupsLoop(cr, tenv));
-})());
+            const stk1 = cons(head(tail(expr)), rem);
+            return xalLetOk((cr(xalCheckMatchDupsClauses(cls, vmap, smap, stk1, tenv)))(), xalCheckMatchDupsLoop(cr, tenv));
+          })());
         }
       } else {
         const stk1 = (al_truthy(xalProperListP(tail(expr))) ? xalRevAppend(tail(expr), rem) : rem);
@@ -11804,9 +14392,16 @@ function xalCollectMatchStkLoop(forms, tmap, acc) {
         const acc1 = xalRevAppend(al_at(drec, 6n), xalRevAppend(al_at(drec, 7n), xalRevAppend(al_at(drec, 8n), xalRevAppend(al_at(drec, 2n), acc))));
         return xalCollectMatchStkLoop(tail(forms), tmap, acc1);
       }
-    } else if (((!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
+    } else if (((!(xalParseDefstructFormWith(f, tmap) === null)) ||
+      (!(xalParseDataForm(f) === null)) ||
+      (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
       return xalCollectMatchStkLoop(tail(forms), tmap, acc);
-    } else if ((pairp(f) && (al_truthy(xalnTagP(f, sym("law"))) || al_truthy(xalnTagP(f, sym("bidi-law"))) || al_truthy(xalnTagP(f, sym("verify-theorem")))) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))))) {
+    } else if ((pairp(f) &&
+      (al_truthy(xalnTagP(f, sym("law"))) ||
+        al_truthy(xalnTagP(f, sym("bidi-law"))) ||
+        al_truthy(xalnTagP(f, sym("verify-theorem")))) &&
+      (xalProperListLen(f) >= 5n) &&
+      symbolp(head(tail(f))))) {
       return xalCollectMatchStkLoop(tail(forms), tmap, cons(nth(3n, f), cons(nth(4n, f), acc)));
     } else {
       return xalCollectMatchStkLoop(tail(forms), tmap, cons(f, acc));
@@ -11827,7 +14422,10 @@ function xalCheckUniqueSanitizedSyms(syms, seen, ctx) {
     const s = head(syms);
     const lid = xalLeanIdent(s);
     if (seen.has(lid)) {
-      return cons(null, ("Lean identifier collision in " + ctx + ": '" + String(s) + "' -> '" + lid + "' (conflicts with '" + String(seen.get(lid)) + "')"));
+      return cons(
+        null,
+        ("Lean identifier collision in " + ctx + ": '" + String(s) + "' -> '" + lid + "' (conflicts with '" + String(seen.get(lid)) + "')")
+      );
     } else {
       return xalCheckUniqueSanitizedSyms(tail(syms), mapPut(seen, lid, s), ctx);
     }
@@ -11837,9 +14435,15 @@ function xalCheckUniqueSanitizedSyms(syms, seen, ctx) {
 /** Registers a sanitized top-level Lean name and rejects collisions with earlier top-level or generated sibling names. */
 function xalRegTopName(lid, desc, seenTop, seenSibs) {
   if (seenTop.has(lid)) {
-    return cons(null, ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with " + seenTop.get(lid) + ")"));
+    return cons(
+      null,
+      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with " + seenTop.get(lid) + ")")
+    );
   } else if (((!(seenSibs === null)) && seenSibs.has(lid))) {
-    return cons(null, ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with generated " + seenSibs.get(lid) + ")"));
+    return cons(
+      null,
+      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with generated " + seenSibs.get(lid) + ")")
+    );
   } else {
     return cons(true, mapPut(seenTop, lid, desc));
   }
@@ -11869,7 +14473,10 @@ function xalCheckVariantsSanitized(tname, vs, seenVars) {
     const lv = xalLeanVariantIdent(vn);
     if (seenVars.has(lv)) {
       const prev = seenVars.get(lv);
-      return cons(null, ("Lean identifier collision for data variant '" + String(vn) + "' -> '" + lv + "' (conflicts with '" + String(tail(prev)) + "' in " + String(head(prev)) + ")"));
+      return cons(
+        null,
+        ("Lean identifier collision for data variant '" + String(vn) + "' -> '" + lv + "' (conflicts with '" + String(tail(prev)) + "' in " + String(head(prev)) + ")")
+      );
     } else {
       return xalLetOk((fr(xalCheckUniqueSanitizedSyms(al_at(v, 1n), new Map(), ("variant " + String(vn) + " field"))))(), xalCheckVariantsSanitized(tname, tail(vs), mapPut(seenVars, lv, cons(tname, vn))));
     }
@@ -11896,10 +14503,13 @@ function xalCheckTdeclsCollisions(tdecls, seenTypes, seenVars, seenTop) {
       } else {
         const fields = al_at(rec, 1n);
         return xalLetOkOr(xalFailVec3, (fr(xalCheckUniqueSanitizedSyms(fields, new Map(), ("struct " + String(tn) + " field"))))(), (() => {
-  const mkLn = xalLeanIdent(xalStructOpSymMake(tn));
-  const pLn = xalLeanIdent(xalStructOpSymPred(tn));
-  return xalLetOkOr(xalFailVec3, (r1(xalRegTopName(mkLn, ("struct " + mkLn), top1, null)))(r2(xalRegTopName(pLn, ("struct " + pLn), r1, null)), r3(xalCheckStructOpNames(tn, fields, r2))), xalCheckTdeclsCollisions(tail(tdecls), st1, seenVars, r3));
-})());
+          const mkLn = xalLeanIdent(xalStructOpSymMake(tn));
+          const pLn = xalLeanIdent(xalStructOpSymPred(tn));
+          return xalLetOkOr(xalFailVec3, (r1(xalRegTopName(mkLn, ("struct " + mkLn), top1, null)))(
+            r2(xalRegTopName(pLn, ("struct " + pLn), r1, null)),
+            r3(xalCheckStructOpNames(tn, fields, r2))
+          ), xalCheckTdeclsCollisions(tail(tdecls), st1, seenVars, r3));
+        })());
       }
     }
   }
@@ -11908,9 +14518,15 @@ function xalCheckTdeclsCollisions(tdecls, seenTypes, seenVars, seenTop) {
 /** Reserves a generated `_int`, `_typed`, or `_spec` sibling identifier and rejects clashes with any declaration. */
 function xalRegSiblingName(sib, desc, seenTop, seenSibs) {
   if (seenTop.has(sib)) {
-    return cons(null, ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenTop.get(sib)));
+    return cons(
+      null,
+      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenTop.get(sib))
+    );
   } else if (seenSibs.has(sib)) {
-    return cons(null, ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenSibs.get(sib)));
+    return cons(
+      null,
+      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenSibs.get(sib))
+    );
   } else {
     return cons(true, mapPut(seenSibs, sib, desc));
   }
@@ -11925,7 +14541,43 @@ function xalCheckDefunsCollisions(defuns, seenTop, seenSibs) {
     const nm = al_at(d, 0n);
     const lname = xalLeanIdent(nm);
     const params = al_at(d, 1n);
-    return xalLetOkOr(xalFailVec3, (pr((al_truthy(member(true, params)) ? cons(null, ("Lean verify error: parameter shadows t in " + String(nm))) : xalCheckUniqueSanitizedSyms(params, new Map(), ("defun " + String(nm) + " parameter")))))(top1(xalRegTopName(lname, ("defun " + String(nm)), seenTop, seenSibs)), sib1((al_truthy(xalDefunPureIntP(d)) ? xalRegSiblingName((lname + "_int"), ("unboxed " + String(nm) + "_int"), top1, seenSibs) : cons(true, seenSibs))), sib2(((((al_at(d, 12n) === null) || (!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null))) && ((!(al_at(d, 4n) === null)) || (!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null)))) ? xalRegSiblingName((lname + "_typed"), ("typed " + String(nm) + "_typed"), top1, sib1) : cons(true, sib1))), r3(((!(al_at(d, 7n) === null)) ? xalRegSiblingName((lname + "_spec"), ("spec theorem " + String(nm) + "_spec"), top1, sib2) : cons(true, sib2)))), xalCheckDefunsCollisions(tail(defuns), top1, r3));
+    return xalLetOkOr(xalFailVec3, (pr(
+      (
+        al_truthy(member(true, params))
+          ? cons(null, ("Lean verify error: parameter shadows t in " + String(nm)))
+          : xalCheckUniqueSanitizedSyms(params, new Map(), ("defun " + String(nm) + " parameter"))
+      )
+    ))(
+      top1(xalRegTopName(lname, ("defun " + String(nm)), seenTop, seenSibs)),
+      sib1(
+        (
+          al_truthy(xalDefunPureIntP(d))
+            ? xalRegSiblingName((lname + "_int"), ("unboxed " + String(nm) + "_int"), top1, seenSibs)
+            : cons(true, seenSibs)
+        )
+      ),
+      sib2(
+        (
+          (((al_at(d, 12n) === null) ||
+              (!(al_at(d, 6n) === null)) ||
+              (!(al_at(d, 7n) === null)) ||
+              (!(al_at(d, 8n) === null))) &&
+            ((!(al_at(d, 4n) === null)) ||
+              (!(al_at(d, 6n) === null)) ||
+              (!(al_at(d, 7n) === null)) ||
+              (!(al_at(d, 8n) === null))))
+            ? xalRegSiblingName((lname + "_typed"), ("typed " + String(nm) + "_typed"), top1, sib1)
+            : cons(true, sib1)
+        )
+      ),
+      r3(
+        (
+          (!(al_at(d, 7n) === null))
+            ? xalRegSiblingName((lname + "_spec"), ("spec theorem " + String(nm) + "_spec"), top1, sib2)
+            : cons(true, sib2)
+        )
+      )
+    ), xalCheckDefunsCollisions(tail(defuns), top1, r3));
   }
 }
 
@@ -11976,7 +14628,11 @@ function xalScopeLet(binds, vars, sequential, work) {
 
 /** Adds non-wildcard, non-nullary-ctor variables bound by a `match` pattern to the lexical variable list. */
 function xalScopePatternVars(pat, vars, vmap) {
-  if ((symbolp(pat) && (!(pat === null)) && (!(al_eq(pat, true))) && (!(al_eq(pat, sym("_")))) && (!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))))) {
+  if ((symbolp(pat) &&
+    (!(pat === null)) &&
+    (!(al_eq(pat, true))) &&
+    (!(al_eq(pat, sym("_")))) &&
+    (!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))))) {
     return cons(pat, vars);
   } else if ((pairp(pat) && (!(al_truthy(xalnTagP(pat, sym("quote"))))) && al_truthy(xalProperListP(pat)))) {
     return xalScopePatternList(tail(pat), vars, vmap);
@@ -12093,7 +14749,13 @@ function xalCheckLawScopes(laws, vmap) {
   } else {
     const f = head(laws);
     const vars = nth(2n, f);
-    return xalLetOk((res(((al_truthy(xalProperListP(vars)) && (!(al_truthy(member(true, vars))))) ? xalCheckCallScopeLoop(xalScopePush([nth(3n, f), nth(4n, f)], vars, null), vmap) : cons(null, "Lean verify error: invalid law variables"))))(), xalCheckLawScopes(tail(laws), vmap));
+    return xalLetOk((res(
+      (
+        (al_truthy(xalProperListP(vars)) && (!(al_truthy(member(true, vars)))))
+          ? xalCheckCallScopeLoop(xalScopePush([nth(3n, f), nth(4n, f)], vars, null), vmap)
+          : cons(null, "Lean verify error: invalid law variables")
+      )
+    ))(), xalCheckLawScopes(tail(laws), vmap));
   }
 }
 
@@ -12117,10 +14779,37 @@ function xalCheckLeanCollisions(tdecls, defuns, laws, tenv) {
 
 /** Checks whether an `eq` operand is a runtime immediate literal (nil, t, symbol, or 61-bit fixnum) with portable pointer identity. */
 function xalSafeEqImmP(e) {
-  return ((e === null) ? true : (al_eq(e, true) ? true : al_or(xalSafeConstForCmp(e, true), () => (pairp(e) ? (al_truthy(xalnTagP(e, sym("quote"))) ? (pairp(tail(e)) ? ((tail(tail(e)) === null) ? (() => {
-  const q = head(tail(e));
-  return ((q === null) ? true : (symbolp(q) ? true : xalSafeConstForCmp(q, true)));
-})() : null) : null) : null) : null))));
+  return (
+    (e === null)
+      ? true
+      : (
+        al_eq(e, true)
+          ? true
+          : al_or(
+            xalSafeConstForCmp(e, true),
+            () => (
+              pairp(e)
+                ? (
+                  al_truthy(xalnTagP(e, sym("quote")))
+                    ? (
+                      pairp(tail(e))
+                        ? (
+                          (tail(tail(e)) === null)
+                            ? (() => {
+                              const q = head(tail(e));
+                              return ((q === null) ? true : (symbolp(q) ? true : xalSafeConstForCmp(q, true)));
+                            })()
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+          )
+      )
+  );
 }
 
 /** Static literal division/mod by zero & non-immediate eq check across all expressions and contracts */
@@ -12141,13 +14830,16 @@ function xalCheckDiv0Loop(stk) {
         return xalCheckDiv0Loop(stk1);
       } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
         return xalCheckDiv0Loop(rem);
-      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && pairp(tail(expr)))) {
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+        pairp(tail(expr)))) {
         const binds = head(tail(expr));
         const body = tail(tail(expr));
         const stk1 = (al_truthy(xalProperListP(body)) ? xalRevAppend(body, rem) : rem);
         const stk2 = (al_truthy(xalProperListP(binds)) ? xalPushBindVals(binds, stk1) : stk1);
         return xalCheckDiv0Loop(stk2);
-      } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tail(expr)) && pairp(tail(tail(expr))))) {
+      } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
+        pairp(tail(expr)) &&
+        pairp(tail(tail(expr))))) {
         const stk1 = (al_truthy(xalProperListP(tail(tail(expr)))) ? xalRevAppend(tail(tail(expr)), rem) : rem);
         return xalCheckDiv0Loop(stk1);
       } else if (al_eq(hd, sym("cond"))) {
@@ -12161,10 +14853,17 @@ function xalCheckDiv0Loop(stk) {
         const mr = xalPushMatchClauses(tail(tail(expr)), rem);
         const stk1 = (al_truthy(head(mr)) ? tail(mr) : xalPushCaseClauses(tail(tail(expr)), rem));
         return xalCheckDiv0Loop(cons(scrut, stk1));
-      } else if ((al_truthy(xalDivOpP(hd)) && (xalProperListLen(expr) === 3n) && al_truthy(xalZeroLitP(nth(2n, expr), xalFxDivOpP(hd))))) {
+      } else if ((al_truthy(xalDivOpP(hd)) &&
+        (xalProperListLen(expr) === 3n) &&
+        al_truthy(xalZeroLitP(nth(2n, expr), xalFxDivOpP(hd))))) {
         return cons(null, "Lean verify error: division/mod by zero");
-      } else if ((al_eq(hd, sym("eq")) && (xalProperListLen(expr) === 3n) && (!(al_truthy(xalSafeEqImmP(nth(1n, expr))) || al_truthy(xalSafeEqImmP(nth(2n, expr))))))) {
-        return cons(null, "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal");
+      } else if ((al_eq(hd, sym("eq")) &&
+        (xalProperListLen(expr) === 3n) &&
+        (!(al_truthy(xalSafeEqImmP(nth(1n, expr))) || al_truthy(xalSafeEqImmP(nth(2n, expr))))))) {
+        return cons(
+          null,
+          "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal"
+        );
       } else {
         const stk1 = (al_truthy(xalProperListP(tail(expr))) ? xalRevAppend(tail(expr), rem) : rem);
         return xalCheckDiv0Loop(stk1);
@@ -12210,7 +14909,8 @@ function xalCollectPatVars(pat, vmap, acc) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return acc;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) ||
+      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return acc;
     } else {
       return cons(pat, acc);
@@ -12257,9 +14957,27 @@ function xalAuditInferValKind(rhs, vt) {
     return vt.get(rhs);
   } else if ((pairp(rhs) && al_truthy(xalProperListP(rhs)) && symbolp(head(rhs)))) {
     const hd = head(rhs);
-    if ((al_eq(hd, sym("f32-vec-ref")) || al_eq(hd, sym("f32-vec-dot")) || al_eq(hd, sym("f32-vec-sum")))) {
+    if ((al_eq(hd, sym("f32-vec-ref")) ||
+      al_eq(hd, sym("f32-vec-dot")) ||
+      al_eq(hd, sym("f32-vec-sum")))) {
       return sym("float");
-    } else if ((al_eq(hd, sym("i32-vec-ref")) || al_eq(hd, sym("i32-vec-dot")) || al_eq(hd, sym("i32-vec-sum")) || al_eq(hd, sym("u8-vec-ref")) || al_eq(hd, sym("u8-vec-find")) || al_eq(hd, sym("u8-vec-sum")) || al_eq(hd, sym("i64-vec-ref")) || al_eq(hd, sym("i64-vec-sum")) || al_eq(hd, sym("i32-vec-len")) || al_eq(hd, sym("u8-vec-len")) || al_eq(hd, sym("f32-vec-len")) || al_eq(hd, sym("i64-vec-len")) || al_eq(hd, sym("+")) || al_eq(hd, sym("-")) || al_eq(hd, sym("*")) || al_eq(hd, sym("/")) || al_eq(hd, sym("mod")))) {
+    } else if ((al_eq(hd, sym("i32-vec-ref")) ||
+      al_eq(hd, sym("i32-vec-dot")) ||
+      al_eq(hd, sym("i32-vec-sum")) ||
+      al_eq(hd, sym("u8-vec-ref")) ||
+      al_eq(hd, sym("u8-vec-find")) ||
+      al_eq(hd, sym("u8-vec-sum")) ||
+      al_eq(hd, sym("i64-vec-ref")) ||
+      al_eq(hd, sym("i64-vec-sum")) ||
+      al_eq(hd, sym("i32-vec-len")) ||
+      al_eq(hd, sym("u8-vec-len")) ||
+      al_eq(hd, sym("f32-vec-len")) ||
+      al_eq(hd, sym("i64-vec-len")) ||
+      al_eq(hd, sym("+")) ||
+      al_eq(hd, sym("-")) ||
+      al_eq(hd, sym("*")) ||
+      al_eq(hd, sym("/")) ||
+      al_eq(hd, sym("mod")))) {
       return sym("int");
     } else {
       return null;
@@ -12280,13 +14998,13 @@ function xalCheckI64vecLetBindsIn(binds, vt, vtCur, seqP, boundSet, fnName, vmap
       const vs = (symbolp(head(b)) ? head(b) : ((pairp(head(b)) && symbolp(head(head(b)))) ? head(head(b)) : null));
       const rhs = head(tail(b));
       return xalLetOk((r(xalCheckI64vecExpr(rhs, evVt, fnName, vmap)))(), (() => {
-  const vt1 = ((vs === null) ? vtCur : xalVtClearNz(vtCur, vs));
-  const rk = ((vs === null) ? null : xalAuditInferValKind(rhs, evVt));
-  const vt1b = ((rk === null) ? vt1 : mapPut(vt1, vs, rk));
-  const vt2 = (((!(vs === null)) && al_truthy(xalFix61ExprP(rhs, evVt))) ? xalVtMarkFix(vt1b, vs) : vt1b);
-  const vt3 = ((vs === null) ? vt2 : xalVtBindI64vecInfoIn(vt2, vs, rhs, evVt, boundSet));
-  return xalCheckI64vecLetBindsIn(tail(binds), vt, vt3, seqP, boundSet, fnName, vmap);
-})());
+        const vt1 = ((vs === null) ? vtCur : xalVtClearNz(vtCur, vs));
+        const rk = ((vs === null) ? null : xalAuditInferValKind(rhs, evVt));
+        const vt1b = ((rk === null) ? vt1 : mapPut(vt1, vs, rk));
+        const vt2 = (((!(vs === null)) && al_truthy(xalFix61ExprP(rhs, evVt))) ? xalVtMarkFix(vt1b, vs) : vt1b);
+        const vt3 = ((vs === null) ? vt2 : xalVtBindI64vecInfoIn(vt2, vs, rhs, evVt, boundSet));
+        return xalCheckI64vecLetBindsIn(tail(binds), vt, vt3, seqP, boundSet, fnName, vmap);
+      })());
     } else {
       return xalCheckI64vecLetBindsIn(tail(binds), vt, vtCur, seqP, boundSet, fnName, vmap);
     }
@@ -12312,16 +15030,16 @@ function xalCheckI64vecCond(clauses, vt, fnName, vmap) {
       const body = tail(cl);
       const isElse = al_eq(test, true);
       return xalLetOk((rt((al_truthy(isElse) ? cons(true, null) : xalCheckI64vecExpr(test, vt, fnName, vmap))))(), (() => {
-  const vtThen = (al_truthy(isElse) ? vt : xalVtAddNzFromPred(test, vt));
-  const rb = xalCheckI64vecList(body, vtThen, fnName, vmap);
-  if ((head(rb) === null)) {
-    return rb;
-  } else if (al_truthy(isElse)) {
-    return cons(true, null);
-  } else {
-    return xalCheckI64vecCond(tail(clauses), xalVtAddNzFromPred([sym("not"), test], vt), fnName, vmap);
-  }
-})());
+        const vtThen = (al_truthy(isElse) ? vt : xalVtAddNzFromPred(test, vt));
+        const rb = xalCheckI64vecList(body, vtThen, fnName, vmap);
+        if ((head(rb) === null)) {
+          return rb;
+        } else if (al_truthy(isElse)) {
+          return cons(true, null);
+        } else {
+          return xalCheckI64vecCond(tail(clauses), xalVtAddNzFromPred([sym("not"), test], vt), fnName, vmap);
+        }
+      })());
     }
   }
 }
@@ -12345,9 +15063,9 @@ function xalCheckI64vecMatchClauses(clauses, vt, isMatch, fnName, vmap) {
         const body = al_at(sr, 4n);
         const vtArm = xalVtClearSyms(vt, xalCollectPatVars(pat, vmap, null));
         return xalLetOk((rg((al_truthy(hasg) ? xalCheckI64vecExpr(guard, vtArm, fnName, vmap) : cons(true, null))))(), (() => {
-  const vtBody = (al_truthy(hasg) ? xalVtAddNzFromPred(guard, vtArm) : vtArm);
-  return xalLetOk((rb(xalCheckI64vecList(body, vtBody, fnName, vmap)))(), xalCheckI64vecMatchClauses(tail(clauses), vt, isMatch, fnName, vmap));
-})());
+          const vtBody = (al_truthy(hasg) ? xalVtAddNzFromPred(guard, vtArm) : vtArm);
+          return xalLetOk((rb(xalCheckI64vecList(body, vtBody, fnName, vmap)))(), xalCheckI64vecMatchClauses(tail(clauses), vt, isMatch, fnName, vmap));
+        })());
       }
     } else {
       return xalLetOk((rb(xalCheckI64vecList(tail(cl), vt, fnName, vmap)))(), xalCheckI64vecMatchClauses(tail(clauses), vt, isMatch, fnName, vmap));
@@ -12371,41 +15089,62 @@ function xalCheckI64vecExpr(expr, vt, fnName, vmap) {
       }
     } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
       return cons(true, null);
-    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) && pairp(tail(expr)) && al_truthy(xalProperListP(head(tail(expr)))))) {
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
+      pairp(tail(expr)) &&
+      al_truthy(xalProperListP(head(tail(expr)))))) {
       return xalLetOk((rb(xalCheckI64vecLetBinds(head(tail(expr)), vt, vt, al_eq(hd, sym("let*")), fnName, vmap)))(), xalCheckI64vecList(tail(tail(expr)), rb, fnName, vmap));
-    } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tail(expr)) && pairp(tail(tail(expr))))) {
+    } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
+      pairp(tail(expr)) &&
+      pairp(tail(tail(expr))))) {
       return xalLetOk((rv(xalCheckI64vecExpr(nth(2n, expr), vt, fnName, vmap)))(), (() => {
-  const vt1 = (al_truthy(xalProperListP(head(tail(expr)))) ? xalVtClearSyms(vt, xalExtractBindSyms(head(tail(expr)), null)) : vt);
-  return xalCheckI64vecList(tail(tail(tail(expr))), vt1, fnName, vmap);
-})());
+        const vt1 = (
+          al_truthy(xalProperListP(head(tail(expr))))
+            ? xalVtClearSyms(vt, xalExtractBindSyms(head(tail(expr)), null))
+            : vt
+        );
+        return xalCheckI64vecList(tail(tail(tail(expr))), vt1, fnName, vmap);
+      })());
     } else if ((al_eq(hd, sym("lambda")) && pairp(tail(expr)))) {
-      const vt1 = (al_truthy(xalProperListP(head(tail(expr)))) ? xalVtClearSyms(vt, xalExtractBindSyms(head(tail(expr)), null)) : vt);
+      const vt1 = (
+        al_truthy(xalProperListP(head(tail(expr))))
+          ? xalVtClearSyms(vt, xalExtractBindSyms(head(tail(expr)), null))
+          : vt
+      );
       return xalCheckI64vecList(tail(tail(expr)), vt1, fnName, vmap);
-    } else if ((al_eq(hd, sym("if")) && al_truthy(xalProperListP(expr)) && ((xalProperListLen(expr) === 3n) || (xalProperListLen(expr) === 4n)))) {
+    } else if ((al_eq(hd, sym("if")) &&
+      al_truthy(xalProperListP(expr)) &&
+      ((xalProperListLen(expr) === 3n) || (xalProperListLen(expr) === 4n)))) {
       const condE = nth(1n, expr);
       return xalLetOk((rc(xalCheckI64vecExpr(condE, vt, fnName, vmap)))(), (() => {
-  const rt = xalCheckI64vecExpr(nth(2n, expr), xalVtAddNzFromPred(condE, vt), fnName, vmap);
-  if ((head(rt) === null)) {
-    return rt;
-  } else if ((xalProperListLen(expr) === 4n)) {
-    return xalCheckI64vecExpr(nth(3n, expr), xalVtAddNzFromPred([sym("not"), condE], vt), fnName, vmap);
-  } else {
-    return cons(true, null);
-  }
-})());
+        const rt = xalCheckI64vecExpr(nth(2n, expr), xalVtAddNzFromPred(condE, vt), fnName, vmap);
+        if ((head(rt) === null)) {
+          return rt;
+        } else if ((xalProperListLen(expr) === 4n)) {
+          return xalCheckI64vecExpr(nth(3n, expr), xalVtAddNzFromPred([sym("not"), condE], vt), fnName, vmap);
+        } else {
+          return cons(true, null);
+        }
+      })());
     } else if (al_eq(hd, sym("cond"))) {
       return xalCheckI64vecCond(tail(expr), vt, fnName, vmap);
     } else if (((al_eq(hd, sym("match")) || al_eq(hd, sym("case"))) && pairp(tail(expr)))) {
       return xalLetOk((rs(xalCheckI64vecExpr(head(tail(expr)), vt, fnName, vmap)))(), xalCheckI64vecMatchClauses(tail(tail(expr)), vt, al_eq(hd, sym("match")), fnName, vmap));
     } else if (al_truthy(xalVecSafeOpP(hd))) {
       const args = tail(expr);
-      const ra = (al_truthy(xalProperListP(args)) ? xalCheckI64vecList(args, vt, fnName, vmap) : cons(true, null));
+      const ra = (
+        al_truthy(xalProperListP(args))
+          ? xalCheckI64vecList(args, vt, fnName, vmap)
+          : cons(true, null)
+      );
       if ((head(ra) === null)) {
         return ra;
       } else if ((al_truthy(xalProperListP(args)) && al_truthy(xalVecSafeP(hd, args, vt)))) {
         return cons(true, null);
       } else {
-        return cons(null, ("Lean verify error: unsafe " + String(hd) + " in " + fnName + " (missing provable bounds, range, or matching length guard)"));
+        return cons(
+          null,
+          ("Lean verify error: unsafe " + String(hd) + " in " + fnName + " (missing provable bounds, range, or matching length guard)")
+        );
       }
     } else {
       if (al_truthy(xalProperListP(tail(expr)))) {
@@ -12479,7 +15218,11 @@ function xalCheckI64vecDefuns(defuns, smap, dmap, vmap) {
       const retK = xalTypeKind(retTy, smap1, dmap1);
       const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
       const vt0 = xalBindI64ParamsOnly(params, ptypes, new Map(), smap1, dmap1, allowBig);
-      return xalLetOk((vt(xalCheckI64vecReqs(reqs, vt0, nm, vmap)))(rb(xalCheckI64vecList(body, vt, nm, vmap)), re(xalCheckI64vecList(ens, vt, nm, vmap)), rd(xalCheckI64vecList(decs, vt, nm, vmap))), xalCheckI64vecDefuns(tail(defuns), smap, dmap, vmap));
+      return xalLetOk((vt(xalCheckI64vecReqs(reqs, vt0, nm, vmap)))(
+        rb(xalCheckI64vecList(body, vt, nm, vmap)),
+        re(xalCheckI64vecList(ens, vt, nm, vmap)),
+        rd(xalCheckI64vecList(decs, vt, nm, vmap))
+      ), xalCheckI64vecDefuns(tail(defuns), smap, dmap, vmap));
     }
   }
 }
@@ -12508,7 +15251,11 @@ function xalCheckI64vecParsed(defuns, laws, topOther, tenv) {
   const smap = xalTenvSmap(tenv);
   const dmap = xalTenvDmap(tenv);
   const vmap = xalTenvVmap(tenv);
-  return xalLetOk((rd(xalCheckI64vecDefuns(defuns, smap, dmap, vmap)))(rl(((laws === null) ? cons(true, null) : xalCheckI64vecLaws(laws, vmap)))), (((topOther === null) || (!al_truthy(xalHasVecSafeOpLoop(topOther)))) ? cons(true, null) : xalCheckI64vecTopOther(topOther, vmap)));
+  return xalLetOk((rd(xalCheckI64vecDefuns(defuns, smap, dmap, vmap)))(rl(((laws === null) ? cons(true, null) : xalCheckI64vecLaws(laws, vmap)))), (
+    ((topOther === null) || (!al_truthy(xalHasVecSafeOpLoop(topOther))))
+      ? cons(true, null)
+      : xalCheckI64vecTopOther(topOther, vmap)
+  ));
 }
 
 /** Runs the typed-vector soundness audit across law sides and top-level pure expressions. */
@@ -12517,9 +15264,17 @@ function xalCheckI64vecTopNondefuns(forms, tmap, vmap) {
     return cons(true, null);
   } else {
     const f = head(forms);
-    if (((!(xalParseDefunFormWith(f, tmap) === null)) || (!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
+    if (((!(xalParseDefunFormWith(f, tmap) === null)) ||
+      (!(xalParseDefstructFormWith(f, tmap) === null)) ||
+      (!(xalParseDataForm(f) === null)) ||
+      (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
       return xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap);
-    } else if ((pairp(f) && (al_truthy(xalnTagP(f, sym("law"))) || al_truthy(xalnTagP(f, sym("bidi-law"))) || al_truthy(xalnTagP(f, sym("verify-theorem")))) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))))) {
+    } else if ((pairp(f) &&
+      (al_truthy(xalnTagP(f, sym("law"))) ||
+        al_truthy(xalnTagP(f, sym("bidi-law"))) ||
+        al_truthy(xalnTagP(f, sym("verify-theorem")))) &&
+      (xalProperListLen(f) >= 5n) &&
+      symbolp(head(tail(f))))) {
       return xalLetOk((r(xalCheckI64vecList([nth(3n, f), nth(4n, f)], new Map(), ("law " + String(head(tail(f)))), vmap)))(), xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap));
     } else {
       return xalLetOk((r(xalCheckI64vecExpr(f, new Map(), "top-level", vmap)))(), xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap));
@@ -12537,12 +15292,18 @@ function xalCheckI64vecForms(defuns, forms, tmap, tenv) {
 
 /** Checks whether a byte is an ASCII letter or underscore allowed to start a module path segment. */
 function xalModSegStartP(c) {
-  return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || al_bool((c === 95n))));
+  return (
+    (al_bool((c >= 65n)) && al_bool((c <= 90n))) ||
+    ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || al_bool((c === 95n)))
+  );
 }
 
 /** Checks whether a byte is allowed inside a module path segment (alphanumeric, `_`, or `-`). */
 function xalModSegCharP(c) {
-  return al_or(xalModSegStartP(c), () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n))));
+  return al_or(
+    xalModSegStartP(c),
+    () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n)))
+  );
 }
 
 /** Verifies that every trailing character of a module segment satisfies `xal-mod-seg-char-p`. */
@@ -12558,7 +15319,19 @@ function xalModValidSegLoop(s, i, n) {
 
 /** Validates a single module alias or segment name (1–64 chars, valid start and body characters). */
 function xalModValidSegP(s) {
-  return (stringp(s) ? ((al_len(s) >= 1n) ? ((al_len(s) <= 64n) ? (al_truthy(xalModSegStartP(al_at(s, 0n))) ? xalModValidSegLoop(s, 1n, al_len(s)) : null) : null) : null) : null);
+  return (
+    stringp(s)
+      ? (
+        (al_len(s) >= 1n)
+          ? (
+            (al_len(s) <= 64n)
+              ? (al_truthy(xalModSegStartP(al_at(s, 0n))) ? xalModValidSegLoop(s, 1n, al_len(s)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Validates a dot-separated module path, enforcing non-empty segments and at most 8 segments. */
@@ -12589,7 +15362,15 @@ function xalModValidNameLoop(s, i, n, segLen, segCnt) {
 
 /** Validates a full dotted module name (1–64 chars, <= 8 segments) matching the compiler's module grammar. */
 function xalModValidNameP(s) {
-  return (stringp(s) ? ((al_len(s) >= 1n) ? ((al_len(s) <= 64n) ? xalModValidNameLoop(s, 0n, al_len(s), 0n, 1n) : null) : null) : null);
+  return (
+    stringp(s)
+      ? (
+        (al_len(s) >= 1n)
+          ? ((al_len(s) <= 64n) ? xalModValidNameLoop(s, 0n, al_len(s), 0n, 1n) : null)
+          : null
+      )
+      : null
+  );
 }
 
 /** Fast pre-check detecting whether a file contains any top-level `(module ...)` or `(import ...)` forms. */
@@ -12661,7 +15442,10 @@ function xalModCollectBodyTnames(body, tmap) {
     const f = head(body);
     if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && (xalProperListLen(f) >= 2n))) {
       const hn = stringDowncase(String(head(f)));
-      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "type"))) {
+      if ((al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data") ||
+        al_equal(hn, "type"))) {
         const hdr = xalParseTypeHeader(head(tail(f)));
         if ((!(hdr === null))) {
           return xalModCollectBodyTnames(tail(body), mapPut(tmap, head(hdr), xalProperListLen(tail(hdr))));
@@ -12692,10 +15476,10 @@ function xalModAddStructDefs(nstr, fields, defmap) {
     return cons(true, defmap);
   } else {
     return xalLetOk((fnm(xalModCheckNoSlashSym(xalModFieldNameSym(head(fields)), ("field of struct " + nstr))))(), (() => {
-  const d1 = mapPut(defmap, (nstr + "-" + fnm), true);
-  const d2 = mapPut(d1, (nstr + "-with-" + fnm), true);
-  return xalModAddStructDefs(nstr, tail(fields), d2);
-})());
+      const d1 = mapPut(defmap, (nstr + "-" + fnm), true);
+      const d2 = mapPut(d1, (nstr + "-with-" + fnm), true);
+      return xalModAddStructDefs(nstr, tail(fields), d2);
+    })());
   }
 }
 
@@ -12716,13 +15500,13 @@ function xalModAddDataVars(tname, vars, defmap, adtset, mname) {
     const v = head(vars);
     const vsym = (symbolp(v) ? v : (pairp(v) ? head(v) : null));
     return xalLetOk((vn(xalModCheckNoSlashSym(vsym, ("variant of " + tname))))(), (() => {
-  const fspecs = (symbolp(v) ? null : (al_truthy(xalProperListP(tail(v))) ? tail(v) : null));
-  const d1 = mapPut(mapPut(defmap, (vn + "-p"), true), vn, true);
-  return xalLetOk((dr(xalModAddDataVarDefs(vn, fspecs, d1)))(), (() => {
-  const a1 = mapPut(adtset, vn, ((fspecs === null) ? sym("nullary") : sym("ctor")));
-  return xalModAddDataVars(tname, tail(vars), dr, a1, mname);
-})());
-})());
+      const fspecs = (symbolp(v) ? null : (al_truthy(xalProperListP(tail(v))) ? tail(v) : null));
+      const d1 = mapPut(mapPut(defmap, (vn + "-p"), true), vn, true);
+      return xalLetOk((dr(xalModAddDataVarDefs(vn, fspecs, d1)))(), (() => {
+        const a1 = mapPut(adtset, vn, ((fspecs === null) ? sym("nullary") : sym("ctor")));
+        return xalModAddDataVars(tname, tail(vars), dr, a1, mname);
+      })());
+    })());
   }
 }
 
@@ -12746,7 +15530,15 @@ function xalModScanBody(body, mname, bodyTmap, exps, defmap, typmap, adtset, imp
       if (al_equal(hn, "module")) {
         return cons(null, "Module error: nested modules are not allowed");
       } else if (al_equal(hn, "import")) {
-        const imps1 = ((al_truthy(xalProperListP(f)) && pairp(tail(f)) && symbolp(head(tail(f))) && (!(head(tail(f)) === null)) && (!(al_eq(head(tail(f)), true)))) ? cons(stringDowncase(String(head(tail(f)))), imps) : imps);
+        const imps1 = (
+          (al_truthy(xalProperListP(f)) &&
+            pairp(tail(f)) &&
+            symbolp(head(tail(f))) &&
+            (!(head(tail(f)) === null)) &&
+            (!(al_eq(head(tail(f)), true))))
+            ? cons(stringDowncase(String(head(tail(f)))), imps)
+            : imps
+        );
         return xalModScanBody(tail(body), mname, bodyTmap, exps, defmap, typmap, adtset, imps1);
       } else if (al_equal(hn, "export")) {
         if ((!al_truthy(xalProperListP(f)))) {
@@ -12754,7 +15546,10 @@ function xalModScanBody(body, mname, bodyTmap, exps, defmap, typmap, adtset, imp
         } else {
           return xalLetOk((er(xalModAddExportsLoop(tail(f), mname, exps)))(), xalModScanBody(tail(body), mname, bodyTmap, er, defmap, typmap, adtset, imps));
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
           return cons(null, ("Module error: malformed " + hn + " in module " + mname));
         } else {
@@ -12787,16 +15582,16 @@ function xalModScanBody(body, mname, bodyTmap, exps, defmap, typmap, adtset, imp
             return cons(null, ("Module error: invalid struct header in module " + mname));
           } else {
             return xalLetOk((sname(xalModCheckNoSlashSym(head(hdr), ("struct in module " + mname))))(), (() => {
-  const tparams = tail(hdr);
-  const fields = xalDefstructRawFieldsWith(tail(tail(f)), bodyTmap, tparams);
-  const pres = xalParseParamList(fields);
-  if (((head(pres) === null) || (!(al_at(tail(pres), 3n) === null)))) {
-    return cons(null, ("Module error: invalid struct fields in " + sname));
-  } else {
-    const d0 = mapPut(mapPut(mapPut(defmap, (sname + "-p"), true), ("make-" + sname), true), sname, true);
-    return xalLetOk((dr(xalModAddStructDefs(sname, fields, d0)))(), xalModScanBody(tail(body), mname, bodyTmap, exps, dr, mapPut(typmap, sname, xalProperListLen(tparams)), adtset, imps));
-  }
-})());
+              const tparams = tail(hdr);
+              const fields = xalDefstructRawFieldsWith(tail(tail(f)), bodyTmap, tparams);
+              const pres = xalParseParamList(fields);
+              if (((head(pres) === null) || (!(al_at(tail(pres), 3n) === null)))) {
+                return cons(null, ("Module error: invalid struct fields in " + sname));
+              } else {
+                const d0 = mapPut(mapPut(mapPut(defmap, (sname + "-p"), true), ("make-" + sname), true), sname, true);
+                return xalLetOk((dr(xalModAddStructDefs(sname, fields, d0)))(), xalModScanBody(tail(body), mname, bodyTmap, exps, dr, mapPut(typmap, sname, xalProperListLen(tparams)), adtset, imps));
+              }
+            })());
           }
         }
       } else if (al_equal(hn, "data")) {
@@ -12808,10 +15603,10 @@ function xalModScanBody(body, mname, bodyTmap, exps, defmap, typmap, adtset, imp
             return cons(null, ("Module error: invalid data header in module " + mname));
           } else {
             return xalLetOk((tname(xalModCheckNoSlashSym(head(hdr), ("data type in module " + mname))))(), (() => {
-  const tparams = tail(hdr);
-  const d0 = mapPut(mapPut(defmap, (tname + "-p"), true), tname, true);
-  return xalLetOk((vr(xalModAddDataVars(tname, tail(tail(f)), d0, adtset, mname)))(), xalModScanBody(tail(body), mname, bodyTmap, exps, head(vr), mapPut(typmap, tname, xalProperListLen(tparams)), tail(vr), imps));
-})());
+              const tparams = tail(hdr);
+              const d0 = mapPut(mapPut(defmap, (tname + "-p"), true), tname, true);
+              return xalLetOk((vr(xalModAddDataVars(tname, tail(tail(f)), d0, adtset, mname)))(), xalModScanBody(tail(body), mname, bodyTmap, exps, head(vr), mapPut(typmap, tname, xalProperListLen(tparams)), tail(vr), imps));
+            })());
           }
         }
       } else {
@@ -12846,7 +15641,11 @@ function xalModCollectLoop(forms, topSymTmap, modmap, modOrder, topdefs, toptype
     if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
       const hn = stringDowncase(String(head(f)));
       if (al_equal(hn, "module")) {
-        if (((!al_truthy(xalProperListP(f))) || (!pairp(tail(f))) || (!symbolp(head(tail(f)))) || (head(tail(f)) === null) || al_eq(head(tail(f)), true))) {
+        if (((!al_truthy(xalProperListP(f))) ||
+          (!pairp(tail(f))) ||
+          (!symbolp(head(tail(f)))) ||
+          (head(tail(f)) === null) ||
+          al_eq(head(tail(f)), true))) {
           return cons(null, "Module error: expected (module name ...)");
         } else {
           const mname = stringDowncase(String(head(tail(f))));
@@ -12858,19 +15657,22 @@ function xalModCollectLoop(forms, topSymTmap, modmap, modOrder, topdefs, toptype
             const body = tail(tail(f));
             const bodyTmap = xalModCollectBodyTnames(body, topSymTmap);
             return xalLetOk((sc(xalModScanBody(body, mname, bodyTmap, null, new Map(), new Map(), new Map(), null)))(), (() => {
-  const exps = al_at(sc, 0n);
-  const defmap = al_at(sc, 1n);
-  const typmap = al_at(sc, 2n);
-  const adtset = al_at(sc, 3n);
-  const imps = al_at(sc, 4n);
-  return xalLetOk((vr(xalModVerifyExports(exps, defmap, mname, new Map())))(), (() => {
-  const mrec = [vr, defmap, typmap, adtset, imps];
-  return xalModCollectLoop(tail(forms), topSymTmap, mapPut(modmap, mname, mrec), cons(mname, modOrder), topdefs, toptypes, topadt);
-})());
-})());
+              const exps = al_at(sc, 0n);
+              const defmap = al_at(sc, 1n);
+              const typmap = al_at(sc, 2n);
+              const adtset = al_at(sc, 3n);
+              const imps = al_at(sc, 4n);
+              return xalLetOk((vr(xalModVerifyExports(exps, defmap, mname, new Map())))(), (() => {
+                const mrec = [vr, defmap, typmap, adtset, imps];
+                return xalModCollectLoop(tail(forms), topSymTmap, mapPut(modmap, mname, mrec), cons(mname, modOrder), topdefs, toptypes, topadt);
+              })());
+            })());
           }
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
           return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
         } else {
@@ -12961,7 +15763,10 @@ function xalModCycleDfsLoop(stk, visiting, active, visited, modmap) {
     } else if (visited.has(mname)) {
       return xalModCycleDfsLoop(rem, visiting, active, visited, modmap);
     } else if (visiting.has(mname)) {
-      return cons(null, ("Module error: circular import detected: " + xalModFmtCycleLoop(active, mname, [mname])));
+      return cons(
+        null,
+        ("Module error: circular import detected: " + xalModFmtCycleLoop(active, mname, [mname]))
+      );
     } else {
       const imps = al_at(modmap.get(mname), 4n);
       const st1 = cons(cons(sym("finish"), mname), rem);
@@ -12990,7 +15795,11 @@ function xalModParseOnlyList(syms, tname, expmap, onlyset) {
   if ((syms === null)) {
     return cons(true, onlyset);
   } else {
-    return xalLetOk((s(xalModCheckNoSlashSym(head(syms), (":only import of " + tname))))(), ((!expmap.has(s)) ? cons(null, ("Module error: symbol " + s + " is not exported by module " + tname)) : xalModParseOnlyList(tail(syms), tname, expmap, mapPut(onlyset, s, true))));
+    return xalLetOk((s(xalModCheckNoSlashSym(head(syms), (":only import of " + tname))))(), (
+      (!expmap.has(s))
+        ? cons(null, ("Module error: symbol " + s + " is not exported by module " + tname))
+        : xalModParseOnlyList(tail(syms), tname, expmap, mapPut(onlyset, s, true))
+    ));
   }
 }
 
@@ -13007,7 +15816,10 @@ function xalModParseImpOpts(opts, tname, expmap, alias, onlyset, hasonly) {
       if (al_equal(ks, ":as")) {
         if ((!(alias === null))) {
           return cons(null, ("Module error: duplicate :as option in import of " + tname));
-        } else if (((!pairp(tail(opts))) || (!symbolp(head(tail(opts)))) || (head(tail(opts)) === null) || al_eq(head(tail(opts)), true))) {
+        } else if (((!pairp(tail(opts))) ||
+          (!symbolp(head(tail(opts)))) ||
+          (head(tail(opts)) === null) ||
+          al_eq(head(tail(opts)), true))) {
           return cons(null, ("Module error: invalid :as option in import of " + tname));
         } else {
           const al = stringDowncase(String(head(tail(opts))));
@@ -13037,12 +15849,18 @@ function xalModBindUnqualKeys(keys, tname, curmod, localdefs, unqual) {
   } else {
     const k = head(keys);
     if (((!(curmod === null)) && localdefs.has(k))) {
-      return cons(null, ("Module error: ambiguous import of " + k + " conflicts with local definition in " + curmod));
+      return cons(
+        null,
+        ("Module error: ambiguous import of " + k + " conflicts with local definition in " + curmod)
+      );
     } else {
       const prev = unqual.get(k);
       const nq = (tname + "/" + k);
       if (((!(prev === null)) && (!(al_equal(tail(prev), nq))))) {
-        return cons(null, ("Module error: ambiguous unqualified import of " + k + " from " + head(prev) + " and " + tname));
+        return cons(
+          null,
+          ("Module error: ambiguous unqualified import of " + k + " from " + head(prev) + " and " + tname)
+        );
       } else {
         return xalModBindUnqualKeys(tail(keys), tname, curmod, localdefs, mapPut(unqual, k, cons(tname, nq)));
       }
@@ -13052,7 +15870,11 @@ function xalModBindUnqualKeys(keys, tname, curmod, localdefs, unqual) {
 
 /** Validates an `(import ...)` form (self-import, unknown module, alias clash) and updates unqualified/alias maps. */
 function xalModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap) {
-  if (((!al_truthy(xalProperListP(impform))) || (!pairp(tail(impform))) || (!symbolp(head(tail(impform)))) || (head(tail(impform)) === null) || al_eq(head(tail(impform)), true))) {
+  if (((!al_truthy(xalProperListP(impform))) ||
+    (!pairp(tail(impform))) ||
+    (!symbolp(head(tail(impform)))) ||
+    (head(tail(impform)) === null) ||
+    al_eq(head(tail(impform)), true))) {
     return cons(null, "Module error: invalid import declaration");
   } else {
     const tname = stringDowncase(String(head(tail(impform))));
@@ -13066,24 +15888,24 @@ function xalModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap
       const mrec = modmap.get(tname);
       const expmap = al_at(mrec, 0n);
       return xalLetOk((op(xalModParseImpOpts(tail(tail(impform)), tname, expmap, null, new Map(), null)))(), (() => {
-  const alias = al_at(op, 0n);
-  const onlyset = al_at(op, 1n);
-  const hasonly = al_at(op, 2n);
-  const allowed = (al_truthy(hasonly) ? onlyset : expmap);
-  const qallowed = ((alias === null) ? expmap : allowed);
-  const apfx = ((alias === null) ? tname : alias);
-  const aprev = aliases.get(apfx);
-  if (((!(aprev === null)) && (!(al_equal(al_at(aprev, 0n), tname))))) {
-    return cons(null, ("Module error: duplicate import alias " + apfx));
-  } else {
-    const naliases = mapPut(aliases, apfx, [tname, qallowed, expmap]);
-    if ((alias === null)) {
-      return xalLetOk((ur(xalModBindUnqualKeys(mapKeys(allowed), tname, curmod, localdefs, unqual)))(), cons(true, cons(ur, naliases)));
-    } else {
-      return cons(true, cons(unqual, naliases));
-    }
-  }
-})());
+        const alias = al_at(op, 0n);
+        const onlyset = al_at(op, 1n);
+        const hasonly = al_at(op, 2n);
+        const allowed = (al_truthy(hasonly) ? onlyset : expmap);
+        const qallowed = ((alias === null) ? expmap : allowed);
+        const apfx = ((alias === null) ? tname : alias);
+        const aprev = aliases.get(apfx);
+        if (((!(aprev === null)) && (!(al_equal(al_at(aprev, 0n), tname))))) {
+          return cons(null, ("Module error: duplicate import alias " + apfx));
+        } else {
+          const naliases = mapPut(aliases, apfx, [tname, qallowed, expmap]);
+          if ((alias === null)) {
+            return xalLetOk((ur(xalModBindUnqualKeys(mapKeys(allowed), tname, curmod, localdefs, unqual)))(), cons(true, cons(ur, naliases)));
+          } else {
+            return cons(true, cons(unqual, naliases));
+          }
+        }
+      })());
     }
   }
 }
@@ -13114,7 +15936,10 @@ function xalModIsExportedTypeP(tmod, nm, modmap) {
 
 /** Tests whether a symbol name is recorded as a nullary ADT constructor in an `adtset` map. */
 function xalModIsNullaryAdtP(nm, adtset) {
-  return (al_bool((!(adtset === null))) && (al_bool(adtset.has(nm)) && al_eq(adtset.get(nm), sym("nullary"))));
+  return (
+    al_bool((!(adtset === null))) &&
+    (al_bool(adtset.has(nm)) && al_eq(adtset.get(nm), sym("nullary")))
+  );
 }
 
 /** Checks whether an unqualified match-pattern symbol resolves to a local or imported nullary ADT constructor. */
@@ -13308,14 +16133,22 @@ function xalModTypeExprPWith(expr, env, allowBang, inArg) {
       const ar = xalModTypeAritySym(expr, env);
       return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(ar === null))) && al_bool((ar === 0n))));
     }
-  } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
+  } else if ((pairp(expr) &&
+    al_truthy(xalProperListP(expr)) &&
+    symbolp(head(expr)) &&
+    (!(head(expr) === null)) &&
+    (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
     const hasBang = xalSymBangP(hd);
     const s = xalUnbangTypeStr(hd);
     const n = xalProperListLen(args);
     if (al_truthy(hasBang)) {
-      return (al_truthy(allowBang) ? (al_equal(s, "vec") ? ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalModTypeExprListP(args, env, null) : null) : null)) : null);
+      return (
+        al_truthy(allowBang)
+          ? (al_equal(s, "vec") ? ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalModTypeExprListP(args, env, null) : null) : null))
+          : null
+      );
     } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
       return ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
@@ -13323,12 +16156,40 @@ function xalModTypeExprPWith(expr, env, allowBang, inArg) {
     } else if (al_equal(s, "values")) {
       return ((n >= 1n) ? xalModTypeExprListP(args, env, null) : null);
     } else if (al_equal(s, "struct")) {
-      return ((n === 1n) ? (symbolp(head(args)) ? ((!(head(args) === null)) ? ((!(al_eq(head(args), true))) ? xalModTypeExprPWith(head(args), env, null, true) : null) : null) : null) : null);
+      return (
+        (n === 1n)
+          ? (
+            symbolp(head(args))
+              ? (
+                (!(head(args) === null))
+                  ? ((!(al_eq(head(args), true))) ? xalModTypeExprPWith(head(args), env, null, true) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
     } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
-      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalModTypeExprListP(head(args), env, null)) ? xalModTypeExprPWith(head(tail(args)), env, null, true) : null) : null) : null);
+      return (
+        (n === 2n)
+          ? (
+            al_truthy(xalProperListP(head(args)))
+              ? (
+                al_truthy(xalModTypeExprListP(head(args), env, null))
+                  ? xalModTypeExprPWith(head(tail(args)), env, null, true)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
     } else {
       const ar = xalModTypeAritySym(hd, env);
-      return ((!(ar === null)) ? ((ar > 0n) ? ((n === ar) ? xalModTypeExprListP(args, env, null) : null) : null) : null);
+      return (
+        (!(ar === null))
+          ? ((ar > 0n) ? ((n === ar) ? xalModTypeExprListP(args, env, null) : null) : null)
+          : null
+      );
     }
   } else {
     return null;
@@ -13428,7 +16289,13 @@ function xalModPatEval(pat, headp, env, pvars, kstk) {
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xalModPatCont(cons(true, pat), pvars, env, kstk);
       } else {
-        return xalLetOk((hdr(((al_equal(hn, "cons") || al_equal(hn, "vec") || al_equal(hn, "list") || al_equal(hn, "or")) ? cons(true, hd) : xalModRwSym(hd, null, null, env))))(), xalModPatList(tail(pat), env, pvars, cons([0n, hdr, null], kstk)));
+        return xalLetOk((hdr(
+          (
+            (al_equal(hn, "cons") || al_equal(hn, "vec") || al_equal(hn, "list") || al_equal(hn, "or"))
+              ? cons(true, hd)
+              : xalModRwSym(hd, null, null, env)
+          )
+        ))(), xalModPatList(tail(pat), env, pvars, cons([0n, hdr, null], kstk)));
       }
     }
   }
@@ -13583,14 +16450,14 @@ function xalModRwMatchStep(cls, ndone, lex, env, kstk) {
       const guard = al_at(sr, 3n);
       const body = al_at(sr, 4n);
       return xalLetOk((pr(xalModPatEval(pat, null, env, ((lex === null) ? new Map() : lex), null)))(), (() => {
-  const npat = head(pr);
-  const clex = tail(pr);
-  if (al_truthy(hasg)) {
-    return xalModRwExprEval(guard, clex, env, cons([9n, ndone, tail(cls), npat, body, clex, lex], kstk));
-  } else {
-    return xalModRwExprList(body, clex, env, cons([8n, ndone, tail(cls), npat, null, null, lex], kstk));
-  }
-})());
+        const npat = head(pr);
+        const clex = tail(pr);
+        if (al_truthy(hasg)) {
+          return xalModRwExprEval(guard, clex, env, cons([9n, ndone, tail(cls), npat, body, clex, lex], kstk));
+        } else {
+          return xalModRwExprList(body, clex, env, cons([8n, ndone, tail(cls), npat, null, null, lex], kstk));
+        }
+      })());
     }
   }
 }
@@ -13647,10 +16514,10 @@ function xalModRwExprEval(expr, lex, env, kstk) {
           return xalModRwExprCont(cons(true, expr), lex, env, kstk);
         } else {
           return xalLetOk((pr(xalModRwParams(head(args), lex, env)))(), (() => {
-  const nparams = head(pr);
-  const nlex = tail(pr);
-  return xalModRwExprList(tail(args), nlex, env, cons([1n, [hd, nparams]], kstk));
-})());
+            const nparams = head(pr);
+            const nlex = tail(pr);
+            return xalModRwExprList(tail(args), nlex, env, cons([1n, [hd, nparams]], kstk));
+          })());
         }
       } else if (al_equal(hn, "case")) {
         if ((!pairp(args))) {
@@ -13666,7 +16533,15 @@ function xalModRwExprEval(expr, lex, env, kstk) {
         } else {
           return xalModRwExprEval(head(args), lex, env, cons([6n, hd, tail(args), lex], kstk));
         }
-      } else if ((al_equal(hn, "if") || al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn") || al_equal(hn, "while") || al_equal(hn, "with-arena") || al_equal(hn, "values") || al_equal(hn, "future") || al_equal(hn, "->>"))) {
+      } else if ((al_equal(hn, "if") ||
+        al_equal(hn, "and") ||
+        al_equal(hn, "or") ||
+        al_equal(hn, "progn") ||
+        al_equal(hn, "while") ||
+        al_equal(hn, "with-arena") ||
+        al_equal(hn, "values") ||
+        al_equal(hn, "future") ||
+        al_equal(hn, "->>"))) {
         return xalModRwExprList(args, lex, env, cons([1n, [hd]], kstk));
       } else if ((al_equal(hn, "setq") || al_equal(hn, "defvar"))) {
         if ((!pairp(args))) {
@@ -13718,10 +16593,18 @@ function xalModRwExprCont(res, lex, env, kstk) {
         const isstar = al_at(fr, 7n);
         const baselex = al_at(fr, 8n);
         const vn = xalModBndVarName(al_at(fr, 5n));
-        const nextlex = ((al_truthy(isstar) && (!(vn === null))) ? mapPut(((curlex === null) ? new Map() : curlex), vn, true) : curlex);
+        const nextlex = (
+          (al_truthy(isstar) && (!(vn === null)))
+            ? mapPut(((curlex === null) ? new Map() : curlex), vn, true)
+            : curlex
+        );
         if ((btodo === null)) {
           const rbnds = reverse(ndone);
-          const flex = (al_truthy(isstar) ? nextlex : xalModAddBndsLex(rbnds, ((baselex === null) ? new Map() : baselex)));
+          const flex = (
+            al_truthy(isstar)
+              ? nextlex
+              : xalModAddBndsLex(rbnds, ((baselex === null) ? new Map() : baselex))
+          );
           return xalModRwExprList(body, flex, env, cons([1n, [hd, rbnds]], rem));
         } else {
           const bn = head(btodo);
@@ -13793,16 +16676,27 @@ function xalModRetIsRefinementP(rawret, env) {
   const p0 = head(tail(rawret));
   const tpset = al_at(env, 7n);
   const resIsTp = (al_bool((!(tpset === null))) && al_bool(tpset.has("result")));
-  if ((al_eq(p0, sym("result")) && (!al_truthy(resIsTp)) && (!(al_truthy(xalModTypeExprPWith(p0, env, null, true)))))) {
+  if ((al_eq(p0, sym("result")) &&
+    (!al_truthy(resIsTp)) &&
+    (!(al_truthy(xalModTypeExprPWith(p0, env, null, true)))))) {
     return true;
   } else if ((!pairp(p0))) {
     return null;
   } else if (symbolp(t0)) {
     const ts = stringDowncase(String(t0));
     const mres = ((!al_truthy(resIsTp)) ? xalRetMentionsResultP(p0) : null);
-    if ((al_equal(ts, "values") || al_equal(ts, "fn") || al_equal(ts, "function") || al_equal(ts, "struct"))) {
+    if ((al_equal(ts, "values") ||
+      al_equal(ts, "fn") ||
+      al_equal(ts, "function") ||
+      al_equal(ts, "struct"))) {
       return null;
-    } else if ((al_equal(ts, "list") || al_equal(ts, "vec") || al_equal(ts, "pvec") || al_equal(ts, "!vec") || al_equal(ts, "map") || al_equal(ts, "!map") || al_equal(ts, "pair"))) {
+    } else if ((al_equal(ts, "list") ||
+      al_equal(ts, "vec") ||
+      al_equal(ts, "pvec") ||
+      al_equal(ts, "!vec") ||
+      al_equal(ts, "map") ||
+      al_equal(ts, "!map") ||
+      al_equal(ts, "pair"))) {
       return (al_truthy(mres) ? mres : xalRetPredHeadP(p0));
     } else {
       const ar = xalModTypeAritySym(t0, env);
@@ -13825,13 +16719,16 @@ function xalModRetIsRefinementP(rawret, env) {
 
 /** Rewrites a function's return type and optional `(ty pred)` refinement predicate (with `result` in lexical scope). */
 function xalModRwRetSig(rawret, lex, env) {
-  if ((pairp(rawret) && al_truthy(xalProperListP(rawret)) && (xalProperListLen(rawret) === 2n) && al_truthy(xalModRetIsRefinementP(rawret, env)))) {
+  if ((pairp(rawret) &&
+    al_truthy(xalProperListP(rawret)) &&
+    (xalProperListLen(rawret) === 2n) &&
+    al_truthy(xalModRetIsRefinementP(rawret, env)))) {
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
     return xalLetOk((tr(xalModRwType(t0, null, env)))(), (() => {
-  const elex = mapPut(((lex === null) ? new Map() : lex), "result", true);
-  return xalLetOk((pr(xalModRwExpr(p0, elex, env)))(), cons(true, [tr, pr]));
-})());
+      const elex = mapPut(((lex === null) ? new Map() : lex), "result", true);
+      return xalLetOk((pr(xalModRwExpr(p0, elex, env)))(), cons(true, [tr, pr]));
+    })());
   } else {
     return xalModRwType(rawret, null, env);
   }
@@ -13839,7 +16736,11 @@ function xalModRwRetSig(rawret, lex, env) {
 
 /** Splits the tail of a `def`/`defun` after parameters into optional `-> ret`, optional `!cap`, and body forms. */
 function xalModSplitDefunSig(rest) {
-  const hasret = (pairp(rest) ? (al_truthy(xalArrowSymP(head(rest))) ? (pairp(tail(rest)) && pairp(tail(tail(rest)))) : null) : null);
+  const hasret = (
+    pairp(rest)
+      ? (al_truthy(xalArrowSymP(head(rest))) ? (pairp(tail(rest)) && pairp(tail(tail(rest)))) : null)
+      : null
+  );
   const rawret = (al_truthy(hasret) ? head(tail(rest)) : null);
   const afterret = (al_truthy(hasret) ? tail(tail(rest)) : rest);
   const hascap = (pairp(afterret) ? (pairp(tail(afterret)) ? xalCapFormP(head(afterret)) : null) : null);
@@ -13920,29 +16821,43 @@ function xalModRwDefForm(f, env) {
     return cons(true, f);
   } else {
     return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(), (() => {
-  const curmod = al_at(env, 0n);
-  const fnm = head(hr);
-  const tparams = tail(hr);
-  const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
-  const nhdr = ((tparams === null) ? nfnm : cons(nfnm, tparams));
-  const tpset = ((tparams === null) ? null : xalModStrListToMap(tparams, new Map()));
-  const env2 = ((tpset === null) ? env : [al_at(env, 0n), al_at(env, 1n), al_at(env, 2n), al_at(env, 3n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n), tpset, al_at(env, 8n)]);
-  return xalLetOk((pr(xalModRwParams(nth(2n, f), null, env2)))(), (() => {
-  const nparams = head(pr);
-  const lex0 = tail(pr);
-  const sig = xalModSplitDefunSig(tail(tail(tail(f))));
-  const hasret = al_at(sig, 0n);
-  return xalLetOk((rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env2) : cons(true, null))))(), (() => {
-  const hascap = al_at(sig, 2n);
-  const rawcap = al_at(sig, 3n);
-  return xalLetOk((br(xalModRwContractsBody(al_at(sig, 4n), lex0, env2, null)))(), (() => {
-  const withcap = (al_truthy(hascap) ? cons(rawcap, br) : br);
-  const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(rr, withcap)) : withcap);
-  return cons(true, cons(head(f), cons(nhdr, cons(nparams, nrest))));
-})());
-})());
-})());
-})());
+      const curmod = al_at(env, 0n);
+      const fnm = head(hr);
+      const tparams = tail(hr);
+      const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
+      const nhdr = ((tparams === null) ? nfnm : cons(nfnm, tparams));
+      const tpset = ((tparams === null) ? null : xalModStrListToMap(tparams, new Map()));
+      const env2 = (
+        (tpset === null)
+          ? env
+          : [
+            al_at(env, 0n),
+            al_at(env, 1n),
+            al_at(env, 2n),
+            al_at(env, 3n),
+            al_at(env, 4n),
+            al_at(env, 5n),
+            al_at(env, 6n),
+            tpset,
+            al_at(env, 8n)
+          ]
+      );
+      return xalLetOk((pr(xalModRwParams(nth(2n, f), null, env2)))(), (() => {
+        const nparams = head(pr);
+        const lex0 = tail(pr);
+        const sig = xalModSplitDefunSig(tail(tail(tail(f))));
+        const hasret = al_at(sig, 0n);
+        return xalLetOk((rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env2) : cons(true, null))))(), (() => {
+          const hascap = al_at(sig, 2n);
+          const rawcap = al_at(sig, 3n);
+          return xalLetOk((br(xalModRwContractsBody(al_at(sig, 4n), lex0, env2, null)))(), (() => {
+            const withcap = (al_truthy(hascap) ? cons(rawcap, br) : br);
+            const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(rr, withcap)) : withcap);
+            return cons(true, cons(head(f), cons(nhdr, cons(nparams, nrest))));
+          })());
+        })());
+      })());
+    })());
   }
 }
 
@@ -13977,13 +16892,33 @@ function xalModRwTopList(forms, env, stk, acc) {
       if (al_equal(hn, "module")) {
         const mname = stringDowncase(String(head(tail(f))));
         const mrec = (al_at(env, 6n)).get(mname);
-        const menv = [mname, al_at(mrec, 1n), al_at(mrec, 2n), al_at(mrec, 3n), new Map(), new Map(), al_at(env, 6n), null, al_at(env, 8n)];
+        const menv = [
+          mname,
+          al_at(mrec, 1n),
+          al_at(mrec, 2n),
+          al_at(mrec, 3n),
+          new Map(),
+          new Map(),
+          al_at(env, 6n),
+          null,
+          al_at(env, 8n)
+        ];
         return xalModRwTopList(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
         return xalLetOk((ir(xalModProcessImport(f, curmod, al_at(env, 1n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n))))(), (() => {
-  const nenv = [curmod, al_at(env, 1n), al_at(env, 2n), al_at(env, 3n), head(ir), tail(ir), al_at(env, 6n), null, al_at(env, 8n)];
-  return xalModRwTopList(tail(forms), nenv, stk, acc);
-})());
+          const nenv = [
+            curmod,
+            al_at(env, 1n),
+            al_at(env, 2n),
+            al_at(env, 3n),
+            head(ir),
+            tail(ir),
+            al_at(env, 6n),
+            null,
+            al_at(env, 8n)
+          ];
+          return xalModRwTopList(tail(forms), nenv, stk, acc);
+        })());
       } else if (al_equal(hn, "export")) {
         if ((curmod === null)) {
           return xalModRwTopList(tail(forms), env, stk, cons(f, acc));
@@ -13995,12 +16930,15 @@ function xalModRwTopList(forms, env, stk, acc) {
           return cons(null, "Type error: malformed type alias");
         } else {
           return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(), (() => {
-  const tpset = xalModStrListToMap(tail(hr), new Map());
-  const nhdr = xalModRwTopHdr(head(tail(f)), curmod);
-  return xalLetOk((tr(xalModRwType(nth(2n, f), tpset, env)))(), xalModRwTopList(tail(forms), env, stk, cons([sym("type"), nhdr, tr], acc)));
-})());
+            const tpset = xalModStrListToMap(tail(hr), new Map());
+            const nhdr = xalModRwTopHdr(head(tail(f)), curmod);
+            return xalLetOk((tr(xalModRwType(nth(2n, f), tpset, env)))(), xalModRwTopList(tail(forms), env, stk, cons([sym("type"), nhdr, tr], acc)));
+          })());
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
         return xalLetOk((dr(xalModRwDefForm(f, env)))(), xalModRwTopList(tail(forms), env, stk, cons(dr, acc)));
       } else if ((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem"))) {
         return xalLetOk((lr(xalModRwLawForm(f, env)))(), xalModRwTopList(tail(forms), env, stk, cons(lr, acc)));
@@ -14029,7 +16967,11 @@ function xalModRwTopList(forms, env, stk, acc) {
         if ((!(xalProperListLen(f) === 3n))) {
           return xalModRwTopList(tail(forms), env, stk, cons(f, acc));
         } else {
-          const nv = ((curmod === null) ? head(tail(f)) : stringToSymbol((curmod + "/" + stringDowncase(String(head(tail(f)))))));
+          const nv = (
+            (curmod === null)
+              ? head(tail(f))
+              : stringToSymbol((curmod + "/" + stringDowncase(String(head(tail(f))))))
+          );
           return xalLetOk((rr(xalModRwExpr(nth(2n, f), null, env)))(), xalModRwTopList(tail(forms), env, stk, cons([head(f), nv, rr], acc)));
         }
       } else {
@@ -14048,15 +16990,145 @@ function xalExpandModules(forms) {
   } else {
     const topSymTmap = xalModCollectBodyTnames(forms, new Map());
     return xalLetOk((col(xalModCollectLoop(forms, topSymTmap, new Map(), null, new Map(), new Map(), new Map())))(_cyc(xalModCheckCycles(al_at(col, 1n), al_at(col, 0n)))), (() => {
-  const env0 = [null, al_at(col, 2n), al_at(col, 3n), al_at(col, 4n), new Map(), new Map(), al_at(col, 0n), null, al_at(col, 3n)];
-  return xalModRwTopList(forms, env0, null, null);
-})());
+      const env0 = [
+        null,
+        al_at(col, 2n),
+        al_at(col, 3n),
+        al_at(col, 4n),
+        new Map(),
+        new Map(),
+        al_at(col, 0n),
+        null,
+        al_at(col, 3n)
+      ];
+      return xalModRwTopList(forms, env0, null, null);
+    })());
   }
 }
 
 /** Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps. */
 function xalThreadBadHeadP(hn) {
-  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "type") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))))))))))))))))))))))))))))))))))))))))));
+  return (
+    al_equal(hn, "quote") ||
+    (
+      al_equal(hn, "__xa_vec_lit") ||
+      (
+        al_equal(hn, "if") ||
+        (
+          al_equal(hn, "cond") ||
+          (
+            al_equal(hn, "case") ||
+            (
+              al_equal(hn, "match") ||
+              (
+                al_equal(hn, "recv-match") ||
+                (
+                  al_equal(hn, "let") ||
+                  (
+                    al_equal(hn, "let*") ||
+                    (
+                      al_equal(hn, "par-let") ||
+                      (
+                        al_equal(hn, "mv-let") ||
+                        (
+                          al_equal(hn, "bind") ||
+                          (
+                            al_equal(hn, "lambda") ||
+                            (
+                              al_equal(hn, "progn") ||
+                              (
+                                al_equal(hn, "and") ||
+                                (
+                                  al_equal(hn, "or") ||
+                                  (
+                                    al_equal(hn, "def") ||
+                                    (
+                                      al_equal(hn, "defun") ||
+                                      (
+                                        al_equal(hn, "def-") ||
+                                        (
+                                          al_equal(hn, "defun-local") ||
+                                          (
+                                            al_equal(hn, "struct") ||
+                                            (
+                                              al_equal(hn, "defstruct") ||
+                                              (
+                                                al_equal(hn, "data") ||
+                                                (
+                                                  al_equal(hn, "type") ||
+                                                  (
+                                                    al_equal(hn, "module") ||
+                                                    (
+                                                      al_equal(hn, "import") ||
+                                                      (
+                                                        al_equal(hn, "export") ||
+                                                        (
+                                                          al_equal(hn, "setq") ||
+                                                          (
+                                                            al_equal(hn, "defvar") ||
+                                                            (
+                                                              al_equal(hn, "while") ||
+                                                              (
+                                                                al_equal(hn, "with-arena") ||
+                                                                (
+                                                                  al_equal(hn, "catch-return") ||
+                                                                  (
+                                                                    al_equal(hn, "return-val") ||
+                                                                    (
+                                                                      al_equal(hn, "values") ||
+                                                                      (
+                                                                        al_equal(hn, "future") ||
+                                                                        (
+                                                                          al_equal(hn, "map") ||
+                                                                          (
+                                                                            al_equal(hn, "->>") ||
+                                                                            (
+                                                                              al_equal(hn, "quasiquote") ||
+                                                                              (
+                                                                                al_equal(hn, "unquote") ||
+                                                                                (
+                                                                                  al_equal(hn, "unquote-splicing") ||
+                                                                                  (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Fast scan checking whether any form in the program mentions the `->>` threading macro. */
@@ -14113,7 +17185,11 @@ function xalThreadApplyStep(st, tsym) {
     }
   } else if ((pairp(st) && al_truthy(xalProperListP(st)))) {
     const shd = head(st);
-    if ((pairp(shd) || (symbolp(shd) && (!(shd === null)) && (!(al_eq(shd, true))) && (!al_truthy(xalThreadBadHeadP(stringDowncase(String(shd)))))))) {
+    if ((pairp(shd) ||
+      (symbolp(shd) &&
+        (!(shd === null)) &&
+        (!(al_eq(shd, true))) &&
+        (!al_truthy(xalThreadBadHeadP(stringDowncase(String(shd)))))))) {
       return cons(true, append(st, [tsym]));
     } else {
       return cons(null, ("Invalid ->> step: " + formatSexp(st)));
@@ -14216,7 +17292,10 @@ function xalThreadExpandMatch(cls, n, used, acc) {
     if ((pairp(cl) && al_truthy(xalProperListP(cl)) && pairp(tail(cl)))) {
       const pat = head(cl);
       const rest = tail(cl);
-      if ((symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), ":when") && pairp(tail(rest)) && pairp(tail(tail(rest))))) {
+      if ((symbolp(head(rest)) &&
+        al_equal(stringDowncase(String(head(rest))), ":when") &&
+        pairp(tail(rest)) &&
+        pairp(tail(tail(rest))))) {
         const [ok, g2, n1, u1] = xalThreadExpandExpr(head(tail(rest)), n, used);
         if ((ok === null)) {
           return [null, g2, n1, u1];
@@ -14275,7 +17354,9 @@ function xalThreadExpandExpr(expr, n, used) {
             return xalThreadExpandExpr(built, n2, u2);
           }
         }
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(args) && al_truthy(xalProperListP(head(args))))) {
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
+        pairp(args) &&
+        al_truthy(xalProperListP(head(args))))) {
         const [ok, b2, n1, u1] = xalThreadExpandBnds(head(args), n, used, null);
         if ((ok === null)) {
           return [null, b2, n1, u1];
@@ -14370,17 +17451,28 @@ function xalThreadExpandParams(ps, n, used, acc) {
 
 /** Expands `->>` forms across a function's return refinement, contracts, and body after its parameter list. */
 function xalThreadExpandRest(rest, n, used) {
-  if ((pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), "->") && pairp(tail(rest)) && pairp(tail(tail(rest))))) {
+  if ((pairp(rest) &&
+    symbolp(head(rest)) &&
+    al_equal(stringDowncase(String(head(rest))), "->") &&
+    pairp(tail(rest)) &&
+    pairp(tail(tail(rest))))) {
     const rt = head(tail(rest));
     const after = tail(tail(rest));
-    const [ok, rt2, n1, u1] = ((pairp(rt) && al_truthy(xalProperListP(rt)) && (xalProperListLen(rt) === 2n) && pairp(head(tail(rt)))) ? (() => {
-  const [okp, pr2, np, up] = xalThreadExpandExpr(head(tail(rt)), n, used);
-  if ((okp === null)) {
-    return [null, pr2, np, up];
-  } else {
-    return [true, [head(rt), pr2], np, up];
-  }
-})() : [true, rt, n, used]);
+    const [ok, rt2, n1, u1] = (
+  (pairp(rt) &&
+    al_truthy(xalProperListP(rt)) &&
+    (xalProperListLen(rt) === 2n) &&
+    pairp(head(tail(rt))))
+    ? (() => {
+      const [okp, pr2, np, up] = xalThreadExpandExpr(head(tail(rt)), n, used);
+      if ((okp === null)) {
+        return [null, pr2, np, up];
+      } else {
+        return [true, [head(rt), pr2], np, up];
+      }
+    })()
+    : [true, rt, n, used]
+);
     if ((ok === null)) {
       return [null, rt2, n1, u1];
     } else if ((pairp(after) && al_truthy(xalCapFormP(head(after))) && pairp(tail(after)))) {
@@ -14418,9 +17510,19 @@ function xalThreadExpandTopLoop(forms, n, used, acc) {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xalProperListP(f)) && symbolp(head(f)))) {
       const hn = stringDowncase(String(head(f)));
-      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "type") || al_equal(hn, "export"))) {
+      if ((al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data") ||
+        al_equal(hn, "type") ||
+        al_equal(hn, "export"))) {
         return xalThreadExpandTopLoop(tail(forms), n, used, cons(f, acc));
-      } else if (((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local")) && pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xalProperListP(nth(2n, f))))) {
+      } else if (((al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")) &&
+        pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        al_truthy(xalProperListP(nth(2n, f))))) {
         const [ok, ps2, n1, u1] = xalThreadExpandParams(nth(2n, f), n, used, null);
         if ((ok === null)) {
           return cons(null, ps2);
@@ -14432,7 +17534,10 @@ function xalThreadExpandTopLoop(forms, n, used, acc) {
             return xalThreadExpandTopLoop(tail(forms), n2, u2, cons(cons(head(f), cons(head(tail(f)), cons(ps2, r2))), acc));
           }
         }
-      } else if (((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem")) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))) && al_truthy(xalProperListP(nth(2n, f))))) {
+      } else if (((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem")) &&
+        (xalProperListLen(f) >= 5n) &&
+        symbolp(head(tail(f))) &&
+        al_truthy(xalProperListP(nth(2n, f))))) {
         const [ok1, l2, n1, u1] = xalThreadExpandExpr(nth(3n, f), n, used);
         if ((ok1 === null)) {
           return cons(null, l2);
@@ -14441,7 +17546,13 @@ function xalThreadExpandTopLoop(forms, n, used, acc) {
           if ((ok2 === null)) {
             return cons(null, r2);
           } else {
-            return xalThreadExpandTopLoop(tail(forms), n2, u2, cons(cons(head(f), cons(head(tail(f)), cons(nth(2n, f), cons(l2, cons(r2, tail(tail(tail(tail(tail(f)))))))))), acc));
+            return xalThreadExpandTopLoop(tail(forms), n2, u2, cons(
+              cons(
+                head(f),
+                cons(head(tail(f)), cons(nth(2n, f), cons(l2, cons(r2, tail(tail(tail(tail(tail(f)))))))))
+              ),
+              acc
+            ));
           }
         }
       } else {
@@ -14503,7 +17614,10 @@ function xalPatsHaveOrP(pats) {
 
 /** Counts the or-free disjuncts of a pattern, saturating at 129 so huge products are never built. */
 function xalPatDisjCount(pat) {
-  if (((!pairp(pat)) || (!al_truthy(xalProperListP(pat))) || al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+  if (((!pairp(pat)) ||
+    (!al_truthy(xalProperListP(pat))) ||
+    al_eq(head(pat), sym("quote")) ||
+    al_eq(head(pat), sym("__xa_vec_lit")))) {
     return 1n;
   } else if (al_eq(head(pat), sym("or"))) {
     return xalPatDisjCountSum(tail(pat), 0n);
@@ -14538,7 +17652,10 @@ function xalPatDisjCountProd(args, acc) {
 
 /** Lists a pattern's or-free disjuncts, leftmost `or` varying slowest (the compiler's distribution order). */
 function xalPatDisjuncts(pat) {
-  if (((!pairp(pat)) || (!al_truthy(xalProperListP(pat))) || al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+  if (((!pairp(pat)) ||
+    (!al_truthy(xalProperListP(pat))) ||
+    al_eq(head(pat), sym("quote")) ||
+    al_eq(head(pat), sym("__xa_vec_lit")))) {
     return [pat];
   } else if (al_eq(head(pat), sym("or"))) {
     return xalPatDisjunctsAlts(tail(pat), null);
@@ -14614,7 +17731,9 @@ function xalMnormClauses(cls, racc) {
     return cons(true, xalRevAppend(racc, cls));
   } else if ((!pairp(head(cls)))) {
     return xalMnormClauses(tail(cls), cons(head(cls), racc));
-  } else if ((pairp(head(head(cls))) && symbolp(head(head(head(cls)))) && al_equal(stringDowncase(String(head(head(head(cls))))), ":after"))) {
+  } else if ((pairp(head(head(cls))) &&
+    symbolp(head(head(head(cls)))) &&
+    al_equal(stringDowncase(String(head(head(head(cls))))), ":after"))) {
     return xalMnormClauses(tail(cls), cons(head(cls), racc));
   } else {
     return xalLetOk(np(xalMnormPat(head(head(cls))))(), xalMnormClauses(tail(cls), cons(cons(np, tail(head(cls))), racc)));
@@ -14637,10 +17756,18 @@ function xalMnormMatchForm(e) {
  * quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
  */
 function xalMnormEval(e, kstk) {
-  if (((!pairp(e)) || (!al_truthy(xalProperListP(e))) || al_eq(head(e), sym("quote")) || al_eq(head(e), sym("__xa_vec_lit")) || al_eq(head(e), sym("quasiquote")))) {
+  if (((!pairp(e)) ||
+    (!al_truthy(xalProperListP(e))) ||
+    al_eq(head(e), sym("quote")) ||
+    al_eq(head(e), sym("__xa_vec_lit")) ||
+    al_eq(head(e), sym("quasiquote")))) {
     return xalMnormCont(cons(true, e), kstk);
   } else {
-    const r = ((al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) ? xalMnormMatchForm(e) : cons(true, e));
+    const r = (
+      (al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match")))
+        ? xalMnormMatchForm(e)
+        : cons(true, e)
+    );
     if ((head(r) === null)) {
       return r;
     } else {
@@ -14697,7 +17824,12 @@ function xalTranslateValidate(tdecls, defuns, laws, topOther, tenv) {
   const stk0 = xalRevAppend(topOther, null);
   const stk1 = xalCollectStkFromLaws(laws, stk0);
   const stk2 = xalCollectStkFromDefuns(defuns, stk1);
-  return xalLetOk((_dup(xalCheckDupTdeclsLoop(tdecls, new Map(), new Map())))(_col(xalCheckLeanCollisions(tdecls, defuns, laws, tenv)), _mat(xalCheckMatchDupsLoop(stk2, tenv)), _dz(xalCheckDiv0Loop(stk2)), _iv(xalCheckI64vecParsed(defuns, laws, topOther, tenv))), xalTopoSortTdecls(tdecls));
+  return xalLetOk((_dup(xalCheckDupTdeclsLoop(tdecls, new Map(), new Map())))(
+    _col(xalCheckLeanCollisions(tdecls, defuns, laws, tenv)),
+    _mat(xalCheckMatchDupsLoop(stk2, tenv)),
+    _dz(xalCheckDiv0Loop(stk2)),
+    _iv(xalCheckI64vecParsed(defuns, laws, topOther, tenv))
+  ), xalTopoSortTdecls(tdecls));
 }
 
 /**
@@ -14752,7 +17884,10 @@ function xalCheckUntypedReqCalls(defuns, tsigs, reqs) {
     if ((hit === null)) {
       return xalCheckUntypedReqCalls(tail(defuns), tsigs, reqs);
     } else {
-      return cons(null, ("Lean verify error: untyped function '" + String(al_at(head(defuns), 0n)) + "' calls or references '" + String(hit) + "' which has requires; add type annotations to the caller so the precondition is checked"));
+      return cons(
+        null,
+        ("Lean verify error: untyped function '" + String(al_at(head(defuns), 0n)) + "' calls or references '" + String(hit) + "' which has requires; add type annotations to the caller so the precondition is checked")
+      );
     }
   }
 }
@@ -14811,17 +17946,21 @@ function xalTranslateEmit(modName, defuns, tdeclsOrd, laws, defMap, tenv) {
 
 /** End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test). */
 function xalTranslateProgramOpts(forms0, modName, usePre) {
-  return xalLetOkOr(xalFailMv4, (nforms(xalMnormEval(forms0, null)))(mforms(xalExpandModules(nforms)), forms(xalExpandThreadForms(mforms)), pinfo(xalVerifyPurityAndParse(forms))), (() => {
-  const parsed = tail(pinfo);
-  const [defuns, tdecls, laws, defMap, tenv, topOther] = xalCollectParsedLoop(parsed, null, null, null, null, new Map(), new Map(), new Map(), new Map(), new Map());
-  const vres = xalTranslateValidate(tdecls, defuns, laws, topOther, tenv);
-  if ((head(vres) === null)) {
-    return [null, tail(vres), 0n, 0n];
-  } else {
-    const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre);
-    return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
-  }
-})());
+  return xalLetOkOr(xalFailMv4, (nforms(xalMnormEval(forms0, null)))(
+    mforms(xalExpandModules(nforms)),
+    forms(xalExpandThreadForms(mforms)),
+    pinfo(xalVerifyPurityAndParse(forms))
+  ), (() => {
+    const parsed = tail(pinfo);
+    const [defuns, tdecls, laws, defMap, tenv, topOther] = xalCollectParsedLoop(parsed, null, null, null, null, new Map(), new Map(), new Map(), new Map(), new Map());
+    const vres = xalTranslateValidate(tdecls, defuns, laws, topOther, tenv);
+    if ((head(vres) === null)) {
+      return [null, tail(vres), 0n, 0n];
+    } else {
+      const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre);
+      return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
+    }
+  })());
 }
 
 /** End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission. */
@@ -14855,7 +17994,20 @@ function xalResolveLean(explicit) {
 function xalStRunLeanOpts(leanBin, tmpDir, path, threads, usePre) {
   const tstr = String(threads);
   if (al_truthy(usePre)) {
-    return sysExec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec -- \"$2\" -j \"$3\" \"--root=$4\" \"$5\"", "_", tmpDir, leanBin, tstr, tmpDir, path], "");
+    return sysExec(
+      [
+        "/bin/sh",
+        "-c",
+        "LEAN_PATH=\"$1\" exec -- \"$2\" -j \"$3\" \"--root=$4\" \"$5\"",
+        "_",
+        tmpDir,
+        leanBin,
+        tstr,
+        tmpDir,
+        path
+      ],
+      ""
+    );
   } else {
     return sysExec([leanBin, "-j", tstr, ("--root=" + tmpDir), path], "");
   }
@@ -14872,14 +18024,42 @@ function xalStRunLean(leanBin, tmpDir, path) {
 function xalStBuildPrelude(leanBin, tmpDir, threads) {
   const preLean = (tmpDir + "/AlienPrelude.lean");
   const preOlean = (tmpDir + "/AlienPrelude.olean");
-  const src = bytesConcat(["-- Precompiled Alien Lean 4 Core Prelude (for --self-test)\n", "namespace AlienPrelude\n\n", xalEmitPreludeBody(), "end AlienPrelude\n"]);
+  const src = bytesConcat(
+    [
+      "-- Precompiled Alien Lean 4 Core Prelude (for --self-test)\n",
+      "namespace AlienPrelude\n\n",
+      xalEmitPreludeBody(),
+      "end AlienPrelude\n"
+    ]
+  );
   const _w = writeFile(preLean, src);
   const ex = sysExec([leanBin, "-j", String(threads), ("--root=" + tmpDir), "-o", preOlean, preLean], "");
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
   const err = nth(2n, ex);
-  const noSorry = (al_bool((!(al_truthy(xalStrContainsP(src, "sorry"))))) && (al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) && (al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx"))))) && (al_bool((!(al_truthy(xalStrContainsP(out, "uses 'sorry'"))))) && (al_bool((!(al_truthy(xalStrContainsP(err, "uses 'sorry'"))))) && (al_bool((!(al_truthy(xalStrContainsP(out, "uses `sorry`"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "uses `sorry`")))))))))));
-  const noWarn = (al_bool((!(al_truthy(xalStrContainsP(out, "warning:"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "warning:"))))));
+  const noSorry = (
+    al_bool((!(al_truthy(xalStrContainsP(src, "sorry"))))) &&
+    (
+      al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) &&
+      (
+        al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx"))))) &&
+        (
+          al_bool((!(al_truthy(xalStrContainsP(out, "uses 'sorry'"))))) &&
+          (
+            al_bool((!(al_truthy(xalStrContainsP(err, "uses 'sorry'"))))) &&
+            (
+              al_bool((!(al_truthy(xalStrContainsP(out, "uses `sorry`"))))) &&
+              al_bool((!(al_truthy(xalStrContainsP(err, "uses `sorry`")))))
+            )
+          )
+        )
+      )
+    )
+  );
+  const noWarn = (
+    al_bool((!(al_truthy(xalStrContainsP(out, "warning:"))))) &&
+    al_bool((!(al_truthy(xalStrContainsP(err, "warning:")))))
+  );
   const hasOlean = xalRegularFileP(preOlean);
   const ok = ((rc === 0n) ? (al_truthy(noSorry) ? (al_truthy(noWarn) ? hasOlean : null) : null) : null);
   if (al_truthy(ok)) {
@@ -14913,13 +18093,13 @@ function xalStAllRejectedP(srcs) {
     return true;
   } else {
     return xalLetOkNil(p(xalParseLisp(head(srcs)))(), (() => {
-  const [ok, _msg, _dc, _lc] = xalTranslateProgram(p, "RejectTest");
-  if ((ok === null)) {
-    return xalStAllRejectedP(tail(srcs));
-  } else {
-    return null;
-  }
-})());
+      const [ok, _msg, _dc, _lc] = xalTranslateProgram(p, "RejectTest");
+      if ((ok === null)) {
+        return xalStAllRejectedP(tail(srcs));
+      } else {
+        return null;
+      }
+    })());
   }
 }
 
@@ -14927,36 +18107,153 @@ function xalStAllRejectedP(srcs) {
 /** @param {XalStrList} srcs @returns {boolean} */
 function xalStAllParseFailP(srcs) {
   return xalListAllP(((s) => {
-  return al_bool((head(xalParseLisp(s)) === null));
-}), srcs);
+    return al_bool((head(xalParseLisp(s)) === null));
+  }), srcs);
 }
 
 /** Self-test verifying rejection of impure ops, malformed bindings, builtin shadowing, arity errors, and f64 literals. */
 /** @caps !io */
 function xalStPurityReject() {
-  const badSrcs = ["(def bad-map (make-map) (map))", "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))", "(def bad-key (m k) (get m k))", "(def bad-nested-key (v) (let ((k (map 'slot v))) (member k (list k))))", "(def bad-shadow (m k other) (if (symbolp k) (let ((k other)) (has m k)) nil))", "(def empty () nil) (def bad-ref () (if empty 1 2))", "(defvar g 42) (defun f (x) (+ x g))", "(defun bad (x) (progn (setq x 1) x))", "(defun bad-w (x) (while (> x 0) x))", "(defun bad-io (x) (print x))", "(defun bad-err (x) (print-err x))", "(defun bad-rf (p) (read-file p))", "(defun bad-wf (p s) (write-file p s))", "(defun bad-bwf (p s n) (bytes-write-file p s n))", "(defun bad-rl () (read-line))", "(defun bad-mm (p) (mmap-file p))", "(defun bad-sys () (sys-time-ns))", "(defun bad-exec () (sys-exec '(\"/bin/true\") \"\"))", "(defun bad-ux (p) (unix-listen p))", "(defun bad-sp (f a) (spawn f a))", "(defun bad-pm (f xs) (pmap f xs))", "(defun bad-snd (p m) (send p m))", "(defun bad-rcv () (recv))", "(defun bad-rt () (recv-timeout 10))", "(defun bad-mon (p) (monitor p))", "(defun bad-nd () (node-listen \"127.0.0.1\" 9000))", "(defun bad-jit () (xa-jit-sandbox-stats))", "(defun bad-elf (p b) (xa-write-elf-raw p b))", "(defun bad-try (f) (xa-try f))", "(defun bad-e () (error \"boom\"))", "(defun bad-rv () (return-val 1))", "(defun bad-cr () (catch-return 1))", "(defun bad-f64v () (f64-vec-axpy nil nil nil))", "(data A (Dup)) (data B (Dup (x i64)))", "(defstruct CycA (b CycB)) (defstruct CycB (a CycA))", "(defun bad-let1 () (let ((x 1 2)) x))", "(defun bad-let2 () (let (x . 1) 0))", "(defun bad-let3 () (let ((x 1 (setq y 2))) x))", "(defun bad-let4 () (let* ((1 2)) 0))", "(defun bad-fut () (future 1))", "(defun bad-frc (x) (force x))", "(defun bad-futp (x) (futurep x))", "(defun bad-pmv (f v) (pmap-vec f v))", "(defun bad-pfold (f c i v) (pfold f c i v))", "(def bad-bare-let () let)", "(def bad-bare-parlet () par-let)", "(def f ((x i64)) i64 (+ x 1))", "(def g ((x f64)) f64 x)", "(def if (a b c) !io a)", "(def bad-ar1 ((x int)) -> int (fx+ x 2 3))", "(def bad-ar2 () (/ 100 5 2))", "(def bad-ar3 () (< 1 2 3))", "(def bad-ar4 (x) (car x x))", "(def bad-ar5 () (-))", "(def bad-ar6 (x) (fx- x 1 2))", "(def bad-ar7 (x) (put x 1))", "(def bad-ar8 () (make-map 1))", "(def bad-case-vec ((v i64-vec) (k symbol)) -> i64 (case k (quote (i64-vec-ref v 999)) (else 0)))", "(def bad-let-veclit ((v i64-vec)) -> i64 (let ((__xa_vec_lit (i64-vec-ref v 999))) __xa_vec_lit))", "(def bad-match-vec ((v i64-vec) (k symbol)) -> i64 (match k (quote (i64-vec-ref v 999))))", "(def bad-cond-vec ((v i64-vec) (quote bool)) -> i64 (cond (quote (i64-vec-ref v 999)) (t 0)))", "(let ((__xa_vec_lit (i64-vec-ref (i64-vec-make 1 0) 999))) __xa_vec_lit)", "(def bad-mgo-key (m k d) (map-get-or m k d))", "(def bad-go-key (m k d) (get-or m k d))", "(def bad-mgo-ar (m) (map-get-or m 'a))", "(def bad-vgo-ar (v) (vec-get-or v 0))", "(def bad-lho-ar (xs) (list-head-or xs))", "(def bad-pgo (p) (pvec-get-or p 0 -1))", "(def bad-tpl (s) (try-parse-lisp s))", "(def bad-ty-vec ((v (vec i64 str))) v)", "(def bad-ty-map ((m (map i64))) m)", "(def bad-ty-pvec ((p (pvec i64 str))) p)", "(def bad-ty-uvec ((v (!vec i64 str))) v)", "(def bad-ty-umap ((m (!map i64))) m)", "(def bad-ty-ulist ((xs (!list i64))) xs)", "(struct BadS (v (vec i64 str)))", "(data BadD (C (m (map i64))))"];
+  const badSrcs = [
+    "(def bad-map (make-map) (map))",
+    "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))",
+    "(def bad-key (m k) (get m k))",
+    "(def bad-nested-key (v) (let ((k (map 'slot v))) (member k (list k))))",
+    "(def bad-shadow (m k other) (if (symbolp k) (let ((k other)) (has m k)) nil))",
+    "(def empty () nil) (def bad-ref () (if empty 1 2))",
+    "(defvar g 42) (defun f (x) (+ x g))",
+    "(defun bad (x) (progn (setq x 1) x))",
+    "(defun bad-w (x) (while (> x 0) x))",
+    "(defun bad-io (x) (print x))",
+    "(defun bad-err (x) (print-err x))",
+    "(defun bad-rf (p) (read-file p))",
+    "(defun bad-wf (p s) (write-file p s))",
+    "(defun bad-bwf (p s n) (bytes-write-file p s n))",
+    "(defun bad-rl () (read-line))",
+    "(defun bad-mm (p) (mmap-file p))",
+    "(defun bad-sys () (sys-time-ns))",
+    "(defun bad-exec () (sys-exec '(\"/bin/true\") \"\"))",
+    "(defun bad-ux (p) (unix-listen p))",
+    "(defun bad-sp (f a) (spawn f a))",
+    "(defun bad-pm (f xs) (pmap f xs))",
+    "(defun bad-snd (p m) (send p m))",
+    "(defun bad-rcv () (recv))",
+    "(defun bad-rt () (recv-timeout 10))",
+    "(defun bad-mon (p) (monitor p))",
+    "(defun bad-nd () (node-listen \"127.0.0.1\" 9000))",
+    "(defun bad-jit () (xa-jit-sandbox-stats))",
+    "(defun bad-elf (p b) (xa-write-elf-raw p b))",
+    "(defun bad-try (f) (xa-try f))",
+    "(defun bad-e () (error \"boom\"))",
+    "(defun bad-rv () (return-val 1))",
+    "(defun bad-cr () (catch-return 1))",
+    "(defun bad-f64v () (f64-vec-axpy nil nil nil))",
+    "(data A (Dup)) (data B (Dup (x i64)))",
+    "(defstruct CycA (b CycB)) (defstruct CycB (a CycA))",
+    "(defun bad-let1 () (let ((x 1 2)) x))",
+    "(defun bad-let2 () (let (x . 1) 0))",
+    "(defun bad-let3 () (let ((x 1 (setq y 2))) x))",
+    "(defun bad-let4 () (let* ((1 2)) 0))",
+    "(defun bad-fut () (future 1))",
+    "(defun bad-frc (x) (force x))",
+    "(defun bad-futp (x) (futurep x))",
+    "(defun bad-pmv (f v) (pmap-vec f v))",
+    "(defun bad-pfold (f c i v) (pfold f c i v))",
+    "(def bad-bare-let () let)",
+    "(def bad-bare-parlet () par-let)",
+    "(def f ((x i64)) i64 (+ x 1))",
+    "(def g ((x f64)) f64 x)",
+    "(def if (a b c) !io a)",
+    "(def bad-ar1 ((x int)) -> int (fx+ x 2 3))",
+    "(def bad-ar2 () (/ 100 5 2))",
+    "(def bad-ar3 () (< 1 2 3))",
+    "(def bad-ar4 (x) (car x x))",
+    "(def bad-ar5 () (-))",
+    "(def bad-ar6 (x) (fx- x 1 2))",
+    "(def bad-ar7 (x) (put x 1))",
+    "(def bad-ar8 () (make-map 1))",
+    "(def bad-case-vec ((v i64-vec) (k symbol)) -> i64 (case k (quote (i64-vec-ref v 999)) (else 0)))",
+    "(def bad-let-veclit ((v i64-vec)) -> i64 (let ((__xa_vec_lit (i64-vec-ref v 999))) __xa_vec_lit))",
+    "(def bad-match-vec ((v i64-vec) (k symbol)) -> i64 (match k (quote (i64-vec-ref v 999))))",
+    "(def bad-cond-vec ((v i64-vec) (quote bool)) -> i64 (cond (quote (i64-vec-ref v 999)) (t 0)))",
+    "(let ((__xa_vec_lit (i64-vec-ref (i64-vec-make 1 0) 999))) __xa_vec_lit)",
+    "(def bad-mgo-key (m k d) (map-get-or m k d))",
+    "(def bad-go-key (m k d) (get-or m k d))",
+    "(def bad-mgo-ar (m) (map-get-or m 'a))",
+    "(def bad-vgo-ar (v) (vec-get-or v 0))",
+    "(def bad-lho-ar (xs) (list-head-or xs))",
+    "(def bad-pgo (p) (pvec-get-or p 0 -1))",
+    "(def bad-tpl (s) (try-parse-lisp s))",
+    "(def bad-ty-vec ((v (vec i64 str))) v)",
+    "(def bad-ty-map ((m (map i64))) m)",
+    "(def bad-ty-pvec ((p (pvec i64 str))) p)",
+    "(def bad-ty-uvec ((v (!vec i64 str))) v)",
+    "(def bad-ty-umap ((m (!map i64))) m)",
+    "(def bad-ty-ulist ((xs (!list i64))) xs)",
+    "(struct BadS (v (vec i64 str)))",
+    "(data BadD (C (m (map i64))))"
+  ];
   const allBadRej = xalStAllRejectedP(badSrcs);
   const p3 = xalParseLisp("(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq))) (data (Opt a) (OEmpty) (OSome (v a))) (def unwrap-opt ((o (Opt a)) (d a)) -> a (match o ((OEmpty) d) ((OSome x) x))) (def ok-any ((x any) (v (vec any))) -> any x) (def ok-uniq ((v (!vec i64)) (m (!map str i64))) -> (!vec i64) v) (struct CBox (v (vec i64)) (m (map str i64)) (pv (pvec i64)) (pr (pair str i64)) (xs (list i64))) (def ok-ct ((v (!vec i64)) (m (!map str i64)) (pv (pvec i64)) (xs (list i64))) -> (pair str i64) (cons \"k\" (+ (map-get-or m \"a\" 0) (get-or m \"b\" 1) (vec-get-or v 0 2) (list-head-or xs 3))))");
   const r3 = (al_truthy(head(p3)) ? xalVerifyPurityLoop(tail(p3)) : cons(null, "parse"));
-  const t3 = ((al_truthy(head(p3)) && al_truthy(head(r3))) ? (() => {
-  const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p3), "ContainerParity");
-  return (al_truthy(ok) ? (al_truthy(xalStrContainsP(lc, "aMapGetOr")) ? (al_truthy(xalStrContainsP(lc, "aMapGetOrList_remove_ne")) ? (al_truthy(xalStrContainsP(lc, "aVecGetOr")) ? xalStrContainsP(lc, "aListHeadOr") : null) : null) : null) : null);
-})() : null);
-  const flBad = ["(def bad-fl () 1.5)", "(def bad-fl () -0.0)", "(def bad-fl () '(a 1e5))", "(def bad-fl () (list 2E-3 +1.25 1.0e+22))"];
+  const t3 = (
+    (al_truthy(head(p3)) && al_truthy(head(r3)))
+      ? (() => {
+        const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p3), "ContainerParity");
+        return (
+          al_truthy(ok)
+            ? (
+              al_truthy(xalStrContainsP(lc, "aMapGetOr"))
+                ? (
+                  al_truthy(xalStrContainsP(lc, "aMapGetOrList_remove_ne"))
+                    ? (al_truthy(xalStrContainsP(lc, "aVecGetOr")) ? xalStrContainsP(lc, "aListHeadOr") : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
+  const flBad = [
+    "(def bad-fl () 1.5)",
+    "(def bad-fl () -0.0)",
+    "(def bad-fl () '(a 1e5))",
+    "(def bad-fl () (list 2E-3 +1.25 1.0e+22))"
+  ];
   const flOk = xalParseLisp("(def ok-fl () (list 'a.b 'e5 '1e '1. '.5 '1.2.3 '1/2 '0x1f 12 -7))");
   const flRej = xalStAllParseFailP(flBad);
-  const pass = (al_truthy(allBadRej) ? ((!(head(r3) === null)) ? ((!(t3 === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null) : null) : null);
-  return xalStReport("purity-refuses-defvar-setq", pass, (al_truthy(pass) ? ("rejected " + String(al_len(badSrcs)) + " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols") : "FAILED strict purity/validation check"));
+  const pass = (
+    al_truthy(allBadRej)
+      ? (
+        (!(head(r3) === null))
+          ? ((!(t3 === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null)
+          : null
+      )
+      : null
+  );
+  return xalStReport("purity-refuses-defvar-setq", pass, (
+    al_truthy(pass)
+      ? ("rejected " + String(al_len(badSrcs)) + " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols")
+      : "FAILED strict purity/validation check"
+  ));
 }
 
 /** Confirms Lean's `#print axioms` output contains no `sorryAx` dependency. */
 function xalStNoSorryAxP(out, err) {
-  return (al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx"))))));
+  return (
+    al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) &&
+    al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx")))))
+  );
 }
 
 /** Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr. */
 function xalStNoWarnP(out, err) {
-  return (al_bool((!(al_truthy(xalStrContainsP(out, "warning:"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "warning:"))))));
+  return (
+    al_bool((!(al_truthy(xalStrContainsP(out, "warning:"))))) &&
+    al_bool((!(al_truthy(xalStrContainsP(err, "warning:")))))
+  );
 }
 
 /** Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially with optional precompiled prelude. */
@@ -14973,21 +18270,26 @@ function xalStGetLeanRes(leanBin, tmpDir, resMap, key, path, usePre) {
 /** @caps (!actors !exec !try) */
 function xalStLeanWorker(parent, leanBin, tmpDir, threads, usePre) {
   const cont = (() => {
-  const __xar_msg = recv(); // recv-match
-  if ((__xar_msg === null)) {
-    return null;
-  } else {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg === null)) {
+      return null;
+    }
     const job = __xar_msg;
     const key = head(job);
     const path = head(tail(job));
-    const tr = xaTry((() => {
-  return xalStRunLeanOpts(leanBin, tmpDir, path, threads, usePre);
-}));
-    const ex = ((vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))) ? al_at(tr, 1n) : [-1n, "", ("lean worker exception: " + String(al_at(tr, 1n)))]);
+    const tr = xaTry(
+      (() => {
+        return xalStRunLeanOpts(leanBin, tmpDir, path, threads, usePre);
+      })
+    );
+    const ex = (
+      (vecp(tr) && al_eq(al_at(tr, 0n), sym("ok")))
+        ? al_at(tr, 1n)
+        : [-1n, "", ("lean worker exception: " + String(al_at(tr, 1n)))]
+    );
     send(parent, [self(), key, ex]);
     return true;
-  }
-})();
+  })();
   if (al_truthy(cont)) {
     return xalStLeanWorker(parent, leanBin, tmpDir, threads, usePre);
   } else {
@@ -15167,7 +18469,11 @@ function xalStFinishLive(leanBin, tmpDir, prep, resMap, usePre) {
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
     const pass = ((rc === 0n) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null);
-    return xalStReport("live-lean4-kernel", pass, (al_truthy(pass) ? ("exit=0 sorry=0 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) + " bin=" + leanBin) : ("rc=" + String(rc) + " err=" + err + " out=" + out)));
+    return xalStReport("live-lean4-kernel", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) + " bin=" + leanBin)
+        : ("rc=" + String(rc) + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15195,7 +18501,11 @@ function xalStPrepTyped(leanBin, tmpDir, usePre) {
         const fullLean = (leanCode + extraChecks);
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
-        return [sym("run"), [["typed", lpath]], [lpath, dcnt, lcnt, hasDoc, hasStruct, hasBox, hasPair, noSorrySrc]];
+        return [
+          sym("run"),
+          [["typed", lpath]],
+          [lpath, dcnt, lcnt, hasDoc, hasStruct, hasBox, hasPair, noSorrySrc]
+        ];
       }
     }
   }
@@ -15224,8 +18534,28 @@ function xalStFinishTyped(leanBin, tmpDir, prep, resMap, usePre) {
     const out = nth(1n, ex);
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
-    const pass = ((rc === 0n) ? (al_truthy(hasDoc) ? (al_truthy(hasStruct) ? (al_truthy(hasBox) ? (al_truthy(hasPair) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null) : null) : null) : null) : null);
-    return xalStReport("typed-lean4-kernel", pass, (al_truthy(pass) ? ("exit=0 sorry=0 typed_defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " has_doc=" + (al_truthy(hasDoc) ? "t" : "nil") + " has_struct=" + (al_truthy(hasStruct) ? "t" : "nil") + " has_box=" + (al_truthy(hasBox) ? "t" : "nil") + " has_pair=" + (al_truthy(hasPair) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(hasDoc)
+            ? (
+              al_truthy(hasStruct)
+                ? (
+                  al_truthy(hasBox)
+                    ? (al_truthy(hasPair) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("typed-lean4-kernel", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 typed_defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " has_doc=" + (al_truthy(hasDoc) ? "t" : "nil") + " has_struct=" + (al_truthy(hasStruct) ? "t" : "nil") + " has_box=" + (al_truthy(hasBox) ? "t" : "nil") + " has_pair=" + (al_truthy(hasPair) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15261,7 +18591,28 @@ function xalStPrepContracts(leanBin, tmpDir, usePre) {
         const fullLean = (leanCode + extraChecks);
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
-        return [sym("run"), [["contracts", lpath]], [lpath, dcnt, lcnt, hasClamp, hasAbs, hasMax2, hasHalf, hasPlet, hasSumpos, hasMakelen, hasSetlen, hasRefset, hasListnn, hasListemp, hasAxioms, noSorrySrc]];
+        return [
+          sym("run"),
+          [["contracts", lpath]],
+          [
+            lpath,
+            dcnt,
+            lcnt,
+            hasClamp,
+            hasAbs,
+            hasMax2,
+            hasHalf,
+            hasPlet,
+            hasSumpos,
+            hasMakelen,
+            hasSetlen,
+            hasRefset,
+            hasListnn,
+            hasListemp,
+            hasAxioms,
+            noSorrySrc
+          ]
+        ];
       }
     }
   }
@@ -15299,8 +18650,64 @@ function xalStFinishContracts(leanBin, tmpDir, prep, resMap, usePre) {
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
     const noWarn = xalStNoWarnP(out, err);
-    const pass = ((rc === 0n) ? (al_truthy(hasClamp) ? (al_truthy(hasAbs) ? (al_truthy(hasMax2) ? (al_truthy(hasHalf) ? (al_truthy(hasPlet) ? (al_truthy(hasSumpos) ? (al_truthy(hasMakelen) ? (al_truthy(hasSetlen) ? (al_truthy(hasRefset) ? (al_truthy(hasListnn) ? (al_truthy(hasListemp) ? (al_truthy(hasAxioms) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-    return xalStReport("contracts-lean4-auto-proof", pass, (al_truthy(pass) ? ("exit=0 sorry=0 theorems=11 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " clamp=" + (al_truthy(hasClamp) ? "t" : "nil") + " abs=" + (al_truthy(hasAbs) ? "t" : "nil") + " max2=" + (al_truthy(hasMax2) ? "t" : "nil") + " half=" + (al_truthy(hasHalf) ? "t" : "nil") + " plet=" + (al_truthy(hasPlet) ? "t" : "nil") + " sumpos=" + (al_truthy(hasSumpos) ? "t" : "nil") + " makelen=" + (al_truthy(hasMakelen) ? "t" : "nil") + " setlen=" + (al_truthy(hasSetlen) ? "t" : "nil") + " refset=" + (al_truthy(hasRefset) ? "t" : "nil") + " listnn=" + (al_truthy(hasListnn) ? "t" : "nil") + " listemp=" + (al_truthy(hasListemp) ? "t" : "nil") + " axioms=" + (al_truthy(hasAxioms) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " no_warn=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(hasClamp)
+            ? (
+              al_truthy(hasAbs)
+                ? (
+                  al_truthy(hasMax2)
+                    ? (
+                      al_truthy(hasHalf)
+                        ? (
+                          al_truthy(hasPlet)
+                            ? (
+                              al_truthy(hasSumpos)
+                                ? (
+                                  al_truthy(hasMakelen)
+                                    ? (
+                                      al_truthy(hasSetlen)
+                                        ? (
+                                          al_truthy(hasRefset)
+                                            ? (
+                                              al_truthy(hasListnn)
+                                                ? (
+                                                  al_truthy(hasListemp)
+                                                    ? (
+                                                      al_truthy(hasAxioms)
+                                                        ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null)
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("contracts-lean4-auto-proof", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 theorems=11 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " clamp=" + (al_truthy(hasClamp) ? "t" : "nil") + " abs=" + (al_truthy(hasAbs) ? "t" : "nil") + " max2=" + (al_truthy(hasMax2) ? "t" : "nil") + " half=" + (al_truthy(hasHalf) ? "t" : "nil") + " plet=" + (al_truthy(hasPlet) ? "t" : "nil") + " sumpos=" + (al_truthy(hasSumpos) ? "t" : "nil") + " makelen=" + (al_truthy(hasMakelen) ? "t" : "nil") + " setlen=" + (al_truthy(hasSetlen) ? "t" : "nil") + " refset=" + (al_truthy(hasRefset) ? "t" : "nil") + " listnn=" + (al_truthy(hasListnn) ? "t" : "nil") + " listemp=" + (al_truthy(hasListemp) ? "t" : "nil") + " axioms=" + (al_truthy(hasAxioms) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " no_warn=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15355,8 +18762,24 @@ function xalStFinishAdt(leanBin, tmpDir, prep, resMap, usePre) {
     const out = nth(1n, ex);
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
-    const pass = ((rc === 0n) ? (al_truthy(hasInd) ? (al_truthy(hasEval) ? (al_truthy(hasSpec) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null) : null) : null) : null);
-    return xalStReport("adt-inductive-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 inductive=Expr defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " ind=" + (al_truthy(hasInd) ? "t" : "nil") + " eval=" + (al_truthy(hasEval) ? "t" : "nil") + " spec=" + (al_truthy(hasSpec) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(hasInd)
+            ? (
+              al_truthy(hasEval)
+                ? (al_truthy(hasSpec) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("adt-inductive-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 inductive=Expr defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " ind=" + (al_truthy(hasInd) ? "t" : "nil") + " eval=" + (al_truthy(hasEval) ? "t" : "nil") + " spec=" + (al_truthy(hasSpec) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15392,7 +18815,11 @@ function xalStPrepDecreases(leanBin, tmpDir, usePre) {
           const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
           writeFile(lpath, fullLean);
           writeFile(bpath, bleanCode);
-          return [sym("run"), [["decreases", lpath], ["decreases_invalid", bpath]], [lpath, bpath, dcnt, lcnt, hasTerm, hasSum, hasDbl, hasFact, noSorrySrc]];
+          return [
+            sym("run"),
+            [["decreases", lpath], ["decreases_invalid", bpath]],
+            [lpath, bpath, dcnt, lcnt, hasTerm, hasSum, hasDbl, hasFact, noSorrySrc]
+          ];
         }
       }
     }
@@ -15426,8 +18853,32 @@ function xalStFinishDecreases(leanBin, tmpDir, prep, resMap, usePre) {
     const brc = nth(0n, bex);
     const buggyRejected = al_bool((!(brc === 0n)));
     const noSorryAx = xalStNoSorryAxP(out, err);
-    const pass = ((rc === 0n) ? (al_truthy(hasTerm) ? (al_truthy(hasSum) ? (al_truthy(hasDbl) ? (al_truthy(hasFact) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? buggyRejected : null) : null) : null) : null) : null) : null) : null);
-    return xalStReport("recursive-decreases-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " brc=" + String(brc) + " term=" + (al_truthy(hasTerm) ? "t" : "nil") + " sum=" + (al_truthy(hasSum) ? "t" : "nil") + " dbl=" + (al_truthy(hasDbl) ? "t" : "nil") + " fact=" + (al_truthy(hasFact) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(hasTerm)
+            ? (
+              al_truthy(hasSum)
+                ? (
+                  al_truthy(hasDbl)
+                    ? (
+                      al_truthy(hasFact)
+                        ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? buggyRejected : null) : null)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("recursive-decreases-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " brc=" + String(brc) + " term=" + (al_truthy(hasTerm) ? "t" : "nil") + " sum=" + (al_truthy(hasSum) ? "t" : "nil") + " dbl=" + (al_truthy(hasDbl) ? "t" : "nil") + " fact=" + (al_truthy(hasFact) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15437,7 +18888,104 @@ function xalStPrepHardening(leanBin, tmpDir, usePre) {
   if ((leanBin === null)) {
     return [sym("skip")];
   } else {
-    const rejectSrcs = ["(defun bad-ens (x) (ensures (= result x)) x)", "(def bad ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))", "(def bad-req ((x i64)) -> i64 (requires (> x 0)) (car (cons x 0)))", "(def bad-req-untyped (x) (requires (> x 0)) x)", "(def bad-bool-ret ((b bool)) -> bool (ensures (or (eq result t) (eq result nil))) b)", "(def bad-bool-eqt ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1))", "(def bad-bool-eqt2 ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1)) (def bad-bool-g ((x bool)) -> i64 (bad-bool-eqt2 x))", "(struct cfg (flag bool) (n i64)) (def bad-bool-field ((c cfg)) -> i64 (ensures (= result 1)) (if (cfg-flag c) (if (eq (cfg-flag c) t) 1 0) 1))", "(data (Opt a) (Non) (Som (val a))) (def bad-bool-payload ((o (Opt bool))) -> i64 (ensures (= result 1)) (match o ((Non) 1) ((Som b) (if b (if (eq b t) 1 0) 1))))", "(def bad-bool-match ((b bool)) -> i64 (ensures (>= result 0)) (match b (nil 0) (t 1)))", "(def bad-bool-and ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (and a b))", "(def bad-bool-or ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (or a b))", "(struct bcfg (flag bool)) (def bad-bool-structeq ((a bcfg) (b bcfg)) -> bool (ensures (not result)) (equal a b))", "(def need-pos ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) (ensures (>= result 1)) (+ x 1)) (def bad-untyped-caller () (need-pos -5))", "(def div0 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))", "(def mod0 ((x i64)) -> i64 (mod x 0))", "(def fxdiv0 ((x i64)) -> i64 (fx/ x 0))", "(def div-unguarded ((x i64) (y i64)) -> i64 (ensures (= result 0)) (/ x y))", "(def div-shadow ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (ensures (= result 0)) (let ((y 0)) (/ x y)))", "(def bad-rec ((n i64)) -> i64 (ensures (>= result 0)) (if (<= n 0) 0 (bad-rec (- n 1))))", "(def bad-compare ((s str)) -> str (ensures (= result s)) s)", "(def bad-order ((s str)) -> str (requires (<= s s)) s)", "(def bad-measure ((s str)) -> str (decreases s) s)", "(data bad-data (cons (a i64) (b i64)))", "(def bad-truth (t) t)", "(def bad-default () (cond (else 0)))", "(def + ((x i64) (y i64)) -> i64 x)", "(def local-call (+ x) (+ x 1))", "(def local-let (x) (let ((+ x)) (+ x 1)))", "(def local-let-star (x) (let* ((+ x) (y (+ x 1))) y))", "(def local-match (x) (match x ((cons + y) (+ y 1)) (_ 0)))", "(def bad-int-t ((x i64)) -> i64 (ensures (= result 1)) (match x (0 1) (t 2)))", "(defstruct My-Pt (x i64)) (defstruct My_Pt (y i64))", "(data Option (NoneV) (SomeV (x i64))) (data Option-Val (Ov))", "(data Foo (Var-A)) (data Bar (Var_A))", "(defun my-fn (x) x) (defun my_fn (y) y)", "(defun dup-p (a-b a_b) (+ a-b a_b))", "(defun match-dup (e) (match e ((cons x x) x) (_ 0)))", "(defun match-san-dup (e) (match e ((cons a-b a_b) a-b) (_ 0)))", "(def eq-big () -> bool (ensures result) (eq (+ 1152921504606846975 1) (+ 1152921504606846975 1)))", "(def eq-heap () (let ((p (cons 1 2))) (eq p p)))", "(def fx-big () -> i64 (ensures (< result 0)) (fx+ (+ 1152921504606846975 1) 0))", "(def fx-big-lit () -> i64 (ensures (< result 0)) (fx+ 1152921504606846976 0))", "(def bad-iv-set ((v i64-vec) (i i64) (x i64)) -> i64 (ensures (= result (i64-vec-len v))) (i64-vec-len (i64-vec-set v i x)))", "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))", "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))", "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))", "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))", "(def bad-i32-quoted () -> i64 (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '((+ 1 2)))))", "(def bad-u8-quoted () -> i64 (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '((+ 1 2)))))", "(def bad-f32-quoted () -> i64 (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '((+ 1 2)))))", "(def bad-i32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '(x))))", "(def bad-u8-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '(x))))", "(def bad-f32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '(x))))", "(def proc-wait ((x i64)) -> i64 x) (def use-pw () -> i64 (proc-wait 1))", "(def use-pr ((h i64)) (proc-read-line h))", "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))", "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))", "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))", "(def bad-i32-set ((v i32-vec) (i i64) (x i64)) -> i64 (ensures (= result (i32-vec-len v))) (i32-vec-len (i32-vec-set v i x)))", "(def bad-i32-add ((a i32-vec) (b i32-vec)) -> i32-vec (i32-vec-add a b))", "(def bad-i32-dot ((a i32-vec) (b i32-vec)) -> i64 (i32-vec-dot a b))", "(def bad-u8-ref ((v u8-vec)) -> i64 (ensures (= result 0)) (u8-vec-ref v 0))", "(def bad-u8-find ((v u8-vec)) -> i64 (ensures (= result -1)) (u8-vec-find v 65 999))", "(def bad-u8-byte ((v u8-vec)) -> i64 (requires (> (u8-vec-len v) 0)) (u8-vec-find v 300 0))", "(def bad-f32-ref ((v f32-vec)) -> f64 (f32-vec-ref v 0))", "(def bad-f32-add ((a f32-vec) (b f32-vec)) -> f32-vec (f32-vec-add a b))", "(def bad-f32-dot ((a f32-vec) (b f32-vec)) -> f64 (f32-vec-dot a b))", "(def bad-f32-sum ((a f32-vec)) -> f64 (f32-vec-sum a))", "(def bad-f32-div0 (x y) (f32-vec-make 4 (/ x y)))", "(def bad-guard-bool ((b bool) (x i64)) -> i64 (ensures (= result 0)) (match b (nil 0) (t :when (> x 0) 0)))", "(def bad-guard-bool-u (b) (match b (nil 0) (t :when (> 1 0) 1)))", "(data Opt2 (None2) (Some2 (v i64))) (def bad-guard-adt ((o Opt2)) -> i64 (match o (None2 0) ((Some2 n) :when (> n 0) n)))", "(def bad-bool-inc ((b bool)) -> i64 (match b (nil 0)))", "(def bad-parlet1 ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet1b ((v i32-vec) (w i32-vec)) -> i64 (let ((v w) (m (i32-vec-len v))) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet2 ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (if (< 0 m) (i32-vec-ref v 0) 0)))", "(def bad-parlet2b ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet-alias ((v i32-vec)) -> i64 (let ((v (i32-vec-make 5 0)) (a v)) (i32-vec-ref a 0)))", "(def bad-parlet1-par ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (par-let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet-typed ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x str) n)) 0))", "(def bad-parlet-unknown ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x BogusTy) n)) 0))", "(def bad-parlet-dup ((n i64)) -> i64 (par-let ((x 1) (x 2)) x))", "(def bad-let-dup ((n i64)) -> i64 (let ((x 1) (x 2)) x))", "(def bad-parlet-bogus-untyped () (par-let (((x BogusTy) 123)) (+ x 1)))", "(def bad-parlet-bang-i64 ((n i64)) -> i64 (par-let (((x !i64) n)) x))", "(def bad-parlet-bang-i64-c ((n i64)) -> i64 (ensures (= result 1)) (par-let (((y !i64) 1)) y))", "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))", "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-t2 ((x Opt4)) -> i64 (match x ((or None4 t) 1) ((Some4 v) v)))", "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))", "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))", "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))", "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((x 1)) (match v ((Wr8c (or (A8 x) (B8 y))) x) (_ 1))))", "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))"];
+    const rejectSrcs = [
+      "(defun bad-ens (x) (ensures (= result x)) x)",
+      "(def bad ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))",
+      "(def bad-req ((x i64)) -> i64 (requires (> x 0)) (car (cons x 0)))",
+      "(def bad-req-untyped (x) (requires (> x 0)) x)",
+      "(def bad-bool-ret ((b bool)) -> bool (ensures (or (eq result t) (eq result nil))) b)",
+      "(def bad-bool-eqt ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1))",
+      "(def bad-bool-eqt2 ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1)) (def bad-bool-g ((x bool)) -> i64 (bad-bool-eqt2 x))",
+      "(struct cfg (flag bool) (n i64)) (def bad-bool-field ((c cfg)) -> i64 (ensures (= result 1)) (if (cfg-flag c) (if (eq (cfg-flag c) t) 1 0) 1))",
+      "(data (Opt a) (Non) (Som (val a))) (def bad-bool-payload ((o (Opt bool))) -> i64 (ensures (= result 1)) (match o ((Non) 1) ((Som b) (if b (if (eq b t) 1 0) 1))))",
+      "(def bad-bool-match ((b bool)) -> i64 (ensures (>= result 0)) (match b (nil 0) (t 1)))",
+      "(def bad-bool-and ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (and a b))",
+      "(def bad-bool-or ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (or a b))",
+      "(struct bcfg (flag bool)) (def bad-bool-structeq ((a bcfg) (b bcfg)) -> bool (ensures (not result)) (equal a b))",
+      "(def need-pos ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) (ensures (>= result 1)) (+ x 1)) (def bad-untyped-caller () (need-pos -5))",
+      "(def div0 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))",
+      "(def mod0 ((x i64)) -> i64 (mod x 0))",
+      "(def fxdiv0 ((x i64)) -> i64 (fx/ x 0))",
+      "(def div-unguarded ((x i64) (y i64)) -> i64 (ensures (= result 0)) (/ x y))",
+      "(def div-shadow ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (ensures (= result 0)) (let ((y 0)) (/ x y)))",
+      "(def bad-rec ((n i64)) -> i64 (ensures (>= result 0)) (if (<= n 0) 0 (bad-rec (- n 1))))",
+      "(def bad-compare ((s str)) -> str (ensures (= result s)) s)",
+      "(def bad-order ((s str)) -> str (requires (<= s s)) s)",
+      "(def bad-measure ((s str)) -> str (decreases s) s)",
+      "(data bad-data (cons (a i64) (b i64)))",
+      "(def bad-truth (t) t)",
+      "(def bad-default () (cond (else 0)))",
+      "(def + ((x i64) (y i64)) -> i64 x)",
+      "(def local-call (+ x) (+ x 1))",
+      "(def local-let (x) (let ((+ x)) (+ x 1)))",
+      "(def local-let-star (x) (let* ((+ x) (y (+ x 1))) y))",
+      "(def local-match (x) (match x ((cons + y) (+ y 1)) (_ 0)))",
+      "(def bad-int-t ((x i64)) -> i64 (ensures (= result 1)) (match x (0 1) (t 2)))",
+      "(defstruct My-Pt (x i64)) (defstruct My_Pt (y i64))",
+      "(data Option (NoneV) (SomeV (x i64))) (data Option-Val (Ov))",
+      "(data Foo (Var-A)) (data Bar (Var_A))",
+      "(defun my-fn (x) x) (defun my_fn (y) y)",
+      "(defun dup-p (a-b a_b) (+ a-b a_b))",
+      "(defun match-dup (e) (match e ((cons x x) x) (_ 0)))",
+      "(defun match-san-dup (e) (match e ((cons a-b a_b) a-b) (_ 0)))",
+      "(def eq-big () -> bool (ensures result) (eq (+ 1152921504606846975 1) (+ 1152921504606846975 1)))",
+      "(def eq-heap () (let ((p (cons 1 2))) (eq p p)))",
+      "(def fx-big () -> i64 (ensures (< result 0)) (fx+ (+ 1152921504606846975 1) 0))",
+      "(def fx-big-lit () -> i64 (ensures (< result 0)) (fx+ 1152921504606846976 0))",
+      "(def bad-iv-set ((v i64-vec) (i i64) (x i64)) -> i64 (ensures (= result (i64-vec-len v))) (i64-vec-len (i64-vec-set v i x)))",
+      "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))",
+      "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))",
+      "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))",
+      "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))",
+      "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))",
+      "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))",
+      "(def bad-i32-quoted () -> i64 (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '((+ 1 2)))))",
+      "(def bad-u8-quoted () -> i64 (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '((+ 1 2)))))",
+      "(def bad-f32-quoted () -> i64 (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '((+ 1 2)))))",
+      "(def bad-i32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '(x))))",
+      "(def bad-u8-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '(x))))",
+      "(def bad-f32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '(x))))",
+      "(def proc-wait ((x i64)) -> i64 x) (def use-pw () -> i64 (proc-wait 1))",
+      "(def use-pr ((h i64)) (proc-read-line h))",
+      "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))",
+      "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))",
+      "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))",
+      "(def bad-i32-set ((v i32-vec) (i i64) (x i64)) -> i64 (ensures (= result (i32-vec-len v))) (i32-vec-len (i32-vec-set v i x)))",
+      "(def bad-i32-add ((a i32-vec) (b i32-vec)) -> i32-vec (i32-vec-add a b))",
+      "(def bad-i32-dot ((a i32-vec) (b i32-vec)) -> i64 (i32-vec-dot a b))",
+      "(def bad-u8-ref ((v u8-vec)) -> i64 (ensures (= result 0)) (u8-vec-ref v 0))",
+      "(def bad-u8-find ((v u8-vec)) -> i64 (ensures (= result -1)) (u8-vec-find v 65 999))",
+      "(def bad-u8-byte ((v u8-vec)) -> i64 (requires (> (u8-vec-len v) 0)) (u8-vec-find v 300 0))",
+      "(def bad-f32-ref ((v f32-vec)) -> f64 (f32-vec-ref v 0))",
+      "(def bad-f32-add ((a f32-vec) (b f32-vec)) -> f32-vec (f32-vec-add a b))",
+      "(def bad-f32-dot ((a f32-vec) (b f32-vec)) -> f64 (f32-vec-dot a b))",
+      "(def bad-f32-sum ((a f32-vec)) -> f64 (f32-vec-sum a))",
+      "(def bad-f32-div0 (x y) (f32-vec-make 4 (/ x y)))",
+      "(def bad-guard-bool ((b bool) (x i64)) -> i64 (ensures (= result 0)) (match b (nil 0) (t :when (> x 0) 0)))",
+      "(def bad-guard-bool-u (b) (match b (nil 0) (t :when (> 1 0) 1)))",
+      "(data Opt2 (None2) (Some2 (v i64))) (def bad-guard-adt ((o Opt2)) -> i64 (match o (None2 0) ((Some2 n) :when (> n 0) n)))",
+      "(def bad-bool-inc ((b bool)) -> i64 (match b (nil 0)))",
+      "(def bad-parlet1 ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))",
+      "(def bad-parlet1b ((v i32-vec) (w i32-vec)) -> i64 (let ((v w) (m (i32-vec-len v))) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))",
+      "(def bad-parlet2 ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (if (< 0 m) (i32-vec-ref v 0) 0)))",
+      "(def bad-parlet2b ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))",
+      "(def bad-parlet-alias ((v i32-vec)) -> i64 (let ((v (i32-vec-make 5 0)) (a v)) (i32-vec-ref a 0)))",
+      "(def bad-parlet1-par ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (par-let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))",
+      "(def bad-parlet-typed ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x str) n)) 0))",
+      "(def bad-parlet-unknown ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x BogusTy) n)) 0))",
+      "(def bad-parlet-dup ((n i64)) -> i64 (par-let ((x 1) (x 2)) x))",
+      "(def bad-let-dup ((n i64)) -> i64 (let ((x 1) (x 2)) x))",
+      "(def bad-parlet-bogus-untyped () (par-let (((x BogusTy) 123)) (+ x 1)))",
+      "(def bad-parlet-bang-i64 ((n i64)) -> i64 (par-let (((x !i64) n)) x))",
+      "(def bad-parlet-bang-i64-c ((n i64)) -> i64 (ensures (= result 1)) (par-let (((y !i64) 1)) y))",
+      "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))",
+      "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-t2 ((x Opt4)) -> i64 (match x ((or None4 t) 1) ((Some4 v) v)))",
+      "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))",
+      "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))",
+      "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))",
+      "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((x 1)) (match v ((Wr8c (or (A8 x) (B8 y))) x) (_ 1))))",
+      "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))"
+    ];
     const allRej = xalStAllRejectedP(rejectSrcs);
     const rejCnt = xalProperListLen(rejectSrcs);
     const goodSrc = ("(data Option (NoneV) (SomeV (x i64)))\n" + "(def unwrap-or ((o Option) (d i64)) -> i64\n" + "  (match o (NoneV d) ((SomeV v) v)))\n" + "(def nonrec-inc ((n i64)) -> i64\n" + "  (requires (>= n 0))\n" + "  (ensures (>= result 1))\n" + "  (+ n 1))\n" + "(def call-nonrec ((x i64)) -> i64\n" + "  (if (>= x 0) (nonrec-inc x) 0))\n" + "(def mb ((x i64)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match (< x 1) (nil 0) (t 1)))\n" + "(def mb-aval (b)\n" + "  (match b (t 1) (_ 0)))\n" + "(def match-or ((x i64)) -> i64\n" + "  (ensures (or (= result 10) (= result 0)))\n" + "  (match x ((or 1 2) 10) (_ 0)))\n" + "(def match-or-nested (p)\n" + "  (match p ((cons (or 1 2) y) y) (_ 0)))\n" + "(def hy-temp ((__xal_m i64)) -> i64\n" + "  (match __xal_m (1 (+ __xal_m 10)) (_ __xal_m)))\n" + "(def string-identity ((s str)) -> str (ensures (equal result s)) s)\n" + "(def cond-else ((else bool)) -> i64\n" + "  (ensures (= result (if else 1 0))) (cond (else 1) (t 0)))\n" + "(data WrapE (WrapElse (item i64)))\n" + "(def else-pat ((w WrapE)) -> i64\n" + "  (let ((else 1)) (match w ((WrapElse else) else))))\n" + "(def else-pat-id ((n i64)) -> i64\n" + "  (ensures (= result n)) (let ((else 1)) (match (WrapElse n) ((WrapElse else) else))))\n" + "(def else-top ((n i64)) -> i64\n" + "  (ensures (= result 7)) (let ((else 7)) (match n (else else))))\n" + "(data W10 (A10 (x i64)) (B10 (x i64)) (C10))\n" + "(data Wr10 (Wr10c (w W10)))\n" + "(def or-nested-bind ((v Wr10)) -> i64\n" + "  (let ((x 1)) (match v ((Wr10c (or (A10 x) (B10 x))) x) (_ 0))))\n" + "(def or-direct-bind ((w W10)) -> i64\n" + "  (let ((x 1)) (match w ((or (A10 x) (B10 x)) x) (C10 0))))\n" + "(def guarded-or-disjoint ((e W10)) -> i64\n" + "  (match e ((or (A10 x) (B10 x)) :when (> x 0) x) (_ 0)))\n" + "(def hy-local ((x-y i64)) -> i64\n" + "  (ensures (equal result x-y)) (let ((x_y 16)) x-y))\n" + "(def hy-contract ((a-b i64)) -> i64\n" + "  (ensures (let ((a_b 16)) (= result a-b))) a-b)\n" + "(def f-kw ((noncomputable i64) (exists i64) (forall i64)) -> i64\n" + "  (ensures (= result (+ noncomputable (+ exists forall))))\n" + "  (+ noncomputable (+ exists forall)))\n" + "(def res-inc ((result i64)) -> i64\n" + "  (requires (>= result 0))\n" + "  (ensures (>= result 1))\n" + "  (+ result 1))\n" + "(def proc-item ((x i64)) -> i64\n" + "  (requires (>= x 0))\n" + "  (ensures (>= result 1))\n" + "  (+ x 1))\n" + "(def call-proc-item ((x i64)) -> i64\n" + "  (if (>= x 0) (proc-item x) 1))\n" + "(def ok-i32-quoted () -> i64\n" + "  (ensures (= result 3)) (i32-vec-len (i32-vec-from-list '(1 2 3))))\n" + "(def ok-u8-quoted () -> i64\n" + "  (ensures (= result 2)) (u8-vec-len (u8-vec-from-list '(7 255))))\n");
@@ -15457,7 +19005,11 @@ function xalStPrepHardening(leanBin, tmpDir, usePre) {
         const fullLean = (leanCode + extraChecks);
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
-        return [sym("run"), [["hardening", lpath]], [lpath, dcnt, allRej, rejCnt, hasOpt, hasBoolTrue, hasResBinder, noSorrySrc]];
+        return [
+          sym("run"),
+          [["hardening", lpath]],
+          [lpath, dcnt, allRej, rejCnt, hasOpt, hasBoolTrue, hasResBinder, noSorrySrc]
+        ];
       }
     }
   }
@@ -15486,8 +19038,28 @@ function xalStFinishHardening(leanBin, tmpDir, prep, resMap, usePre) {
     const out = nth(1n, ex);
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
-    const pass = (al_truthy(allRej) ? ((rc === 0n) ? (al_truthy(hasOpt) ? (al_truthy(hasBoolTrue) ? (al_truthy(hasResBinder) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null) : null) : null) : null) : null);
-    return xalStReport("hardening-f1-f7-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt)) : ("rc=" + String(rc) + " rej=" + (al_truthy(allRej) ? "t" : "nil") + " opt=" + (al_truthy(hasOpt) ? "t" : "nil") + " btrue=" + (al_truthy(hasBoolTrue) ? "t" : "nil") + " resb=" + (al_truthy(hasResBinder) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      al_truthy(allRej)
+        ? (
+          (rc === 0n)
+            ? (
+              al_truthy(hasOpt)
+                ? (
+                  al_truthy(hasBoolTrue)
+                    ? (al_truthy(hasResBinder) ? (al_truthy(noSorrySrc) ? noSorryAx : null) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("hardening-f1-f7-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt))
+        : ("rc=" + String(rc) + " rej=" + (al_truthy(allRej) ? "t" : "nil") + " opt=" + (al_truthy(hasOpt) ? "t" : "nil") + " btrue=" + (al_truthy(hasBoolTrue) ? "t" : "nil") + " resb=" + (al_truthy(hasResBinder) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15497,29 +19069,109 @@ function xalStPrepSprint234(leanBin, tmpDir, usePre) {
   if ((leanBin === null)) {
     return [sym("skip")];
   } else {
-    const rejectSrcs = ["(def bad-io-caller ((x i64)) -> i64 (eff x)) (def eff ((x i64)) -> i64 !io (print x) x)", "(def bad-dyn-caller ((x i64)) -> i64 (dyn-eff x)) (def dyn-eff ((x i64)) -> i64 !dyn (print x) x)", "(def bad-pure ((x i64)) -> i64 !pure x)", "(def bad-cap ((x i64)) -> i64 !bogus x)", "(def bad-mix ((x i64)) -> i64 (!pure !io) x)", "(def bad-when ((x i64)) -> i64 (match x (_ :when (> x 0)) (_ 0)))", "(def bad-dup-when ((p)) (match p ((cons x x) :when (> x 0) x) (_ 0)))", "(module ../evil (defun f (x) x))", "(module a (export ghost) (defun x () 1))", "(module a (import a) (defun x () 1))", "(module a (import b) (defun f () 1)) (module b (import a) (defun g () 1))", "(module a (export x) (defun x () 1)) (module b (export x) (defun x () 2)) (module c (import a) (import b) (defun y () (x)))", "(module a (export f) (defun f () 1) (defun priv () 2)) (def g () (a/priv))", "(module a (export f) (defun f () 1)) (def g () (a/f))", "(def bad-i32-oob ((v !i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 99))", "(def bad-u8-oob ((v !u8-vec)) -> i64 (u8-vec-ref v 0))", "(def bad-i32-add ((a !i32-vec) (b !i32-vec)) -> !i32-vec (i32-vec-add a b))", "(def bad-u8-val ((v !u8-vec)) -> !u8-vec (requires (> (u8-vec-len v) 0)) (u8-vec-set v 0 256))", "(def bad-u8-find ((v !u8-vec)) -> i64 (u8-vec-find v 65 -1))", "(def eff (x) !io (print x)) (def leak-fn () eff)", "(def leak-bi () sys-exec)", "(def eff (x) !io (print x)) (def leak-let () (let ((eff 1)) eff) eff)", "(def eff (x) !io (print x)) (def leak-par () (let ((eff 1) (y eff)) y))", "(def eff (x) !io (print x)) (def leak-par2 () (par-let ((eff 1) (y eff)) y))", "(def bad-fut () (future 1))", "(def bad-frc (h) (force h))", "(def bad-futp (x) (futurep x))", "(def bad-pmv (f v) (pmap-vec f v))", "(def bad-pfold (f c i xs) (pfold f c i xs))", "(def leak-frc () force)", "(def leak-pmv () pmap-vec)"];
+    const rejectSrcs = [
+      "(def bad-io-caller ((x i64)) -> i64 (eff x)) (def eff ((x i64)) -> i64 !io (print x) x)",
+      "(def bad-dyn-caller ((x i64)) -> i64 (dyn-eff x)) (def dyn-eff ((x i64)) -> i64 !dyn (print x) x)",
+      "(def bad-pure ((x i64)) -> i64 !pure x)",
+      "(def bad-cap ((x i64)) -> i64 !bogus x)",
+      "(def bad-mix ((x i64)) -> i64 (!pure !io) x)",
+      "(def bad-when ((x i64)) -> i64 (match x (_ :when (> x 0)) (_ 0)))",
+      "(def bad-dup-when ((p)) (match p ((cons x x) :when (> x 0) x) (_ 0)))",
+      "(module ../evil (defun f (x) x))",
+      "(module a (export ghost) (defun x () 1))",
+      "(module a (import a) (defun x () 1))",
+      "(module a (import b) (defun f () 1)) (module b (import a) (defun g () 1))",
+      "(module a (export x) (defun x () 1)) (module b (export x) (defun x () 2)) (module c (import a) (import b) (defun y () (x)))",
+      "(module a (export f) (defun f () 1) (defun priv () 2)) (def g () (a/priv))",
+      "(module a (export f) (defun f () 1)) (def g () (a/f))",
+      "(def bad-i32-oob ((v !i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 99))",
+      "(def bad-u8-oob ((v !u8-vec)) -> i64 (u8-vec-ref v 0))",
+      "(def bad-i32-add ((a !i32-vec) (b !i32-vec)) -> !i32-vec (i32-vec-add a b))",
+      "(def bad-u8-val ((v !u8-vec)) -> !u8-vec (requires (> (u8-vec-len v) 0)) (u8-vec-set v 0 256))",
+      "(def bad-u8-find ((v !u8-vec)) -> i64 (u8-vec-find v 65 -1))",
+      "(def eff (x) !io (print x)) (def leak-fn () eff)",
+      "(def leak-bi () sys-exec)",
+      "(def eff (x) !io (print x)) (def leak-let () (let ((eff 1)) eff) eff)",
+      "(def eff (x) !io (print x)) (def leak-par () (let ((eff 1) (y eff)) y))",
+      "(def eff (x) !io (print x)) (def leak-par2 () (par-let ((eff 1) (y eff)) y))",
+      "(def bad-fut () (future 1))",
+      "(def bad-frc (h) (force h))",
+      "(def bad-futp (x) (futurep x))",
+      "(def bad-pmv (f v) (pmap-vec f v))",
+      "(def bad-pfold (f c i xs) (pfold f c i xs))",
+      "(def leak-frc () force)",
+      "(def leak-pmv () pmap-vec)"
+    ];
     const allRej = xalStAllRejectedP(rejectSrcs);
     const rejCnt = xalProperListLen(rejectSrcs);
     const pureErrOk = (() => {
-  const p1 = xalParseLisp("(def bad-pure ((x i64)) -> i64 !pure x)");
-  const p2 = xalParseLisp("(def bad-mix ((x i64)) -> i64 (!pure !io) x)");
-  return (al_truthy(head(p1)) ? (al_truthy(head(p2)) ? (() => {
-  const [ok1, msg1, _dc1, _lc1] = xalTranslateProgram(tail(p1), "RejPure");
-  const [ok2, msg2, _dc2, _lc2] = xalTranslateProgram(tail(p2), "RejMix");
-  return ((ok1 === null) ? ((ok2 === null) ? (al_truthy(xalStrContainsP(msg1, "!pure is removed")) ? xalStrContainsP(msg2, "!pure is removed") : null) : null) : null);
-})() : null) : null);
-})();
+      const p1 = xalParseLisp("(def bad-pure ((x i64)) -> i64 !pure x)");
+      const p2 = xalParseLisp("(def bad-mix ((x i64)) -> i64 (!pure !io) x)");
+      return (
+        al_truthy(head(p1))
+          ? (
+            al_truthy(head(p2))
+              ? (() => {
+                const [ok1, msg1, _dc1, _lc1] = xalTranslateProgram(tail(p1), "RejPure");
+                const [ok2, msg2, _dc2, _lc2] = xalTranslateProgram(tail(p2), "RejMix");
+                return (
+                  (ok1 === null)
+                    ? (
+                      (ok2 === null)
+                        ? (
+                          al_truthy(xalStrContainsP(msg1, "!pure is removed"))
+                            ? xalStrContainsP(msg2, "!pure is removed")
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      );
+    })();
     const valLeakOk = (() => {
-  const p1 = xalParseLisp("(def eff (x) !io (print x)) (def leak-fn () eff)");
-  const p2 = xalParseLisp("(def leak-bi () sys-exec)");
-  const p3 = xalParseLisp(("(def eff (x) !io (print x))" + " (def ok-q () 'eff)" + " (def ok-vl () (__xa_vec_lit eff sys-exec))" + " (def ok-c (k) (case k (eff 1) (sys-exec 2) (else 0)))" + " (def ok-p (sys-exec) sys-exec)" + " (def ok-l () (let ((eff 1)) eff))" + " (def ok-ls () (let* ((eff 1) (y eff)) y))" + " (def ok-b () (bind (eff) (values 1) eff))" + " (def ok-m (v) (match v ((cons eff _) eff) (_ 0)))"));
-  return (al_truthy(head(p1)) ? (al_truthy(head(p2)) ? (al_truthy(head(p3)) ? (() => {
-  const r1 = xalVerifyPurityLoop(tail(p1));
-  const r2 = xalVerifyPurityLoop(tail(p2));
-  const r3 = xalVerifyPurityLoop(tail(p3));
-  return ((head(r1) === null) ? ((head(r2) === null) ? ((!(head(r3) === null)) ? (al_truthy(xalStrContainsP(tail(r1), "effectful op/function cannot be used as value")) ? xalStrContainsP(tail(r2), "effectful op/function cannot be used as value") : null) : null) : null) : null);
-})() : null) : null) : null);
-})();
+      const p1 = xalParseLisp("(def eff (x) !io (print x)) (def leak-fn () eff)");
+      const p2 = xalParseLisp("(def leak-bi () sys-exec)");
+      const p3 = xalParseLisp(("(def eff (x) !io (print x))" + " (def ok-q () 'eff)" + " (def ok-vl () (__xa_vec_lit eff sys-exec))" + " (def ok-c (k) (case k (eff 1) (sys-exec 2) (else 0)))" + " (def ok-p (sys-exec) sys-exec)" + " (def ok-l () (let ((eff 1)) eff))" + " (def ok-ls () (let* ((eff 1) (y eff)) y))" + " (def ok-b () (bind (eff) (values 1) eff))" + " (def ok-m (v) (match v ((cons eff _) eff) (_ 0)))"));
+      return (
+        al_truthy(head(p1))
+          ? (
+            al_truthy(head(p2))
+              ? (
+                al_truthy(head(p3))
+                  ? (() => {
+                    const r1 = xalVerifyPurityLoop(tail(p1));
+                    const r2 = xalVerifyPurityLoop(tail(p2));
+                    const r3 = xalVerifyPurityLoop(tail(p3));
+                    return (
+                      (head(r1) === null)
+                        ? (
+                          (head(r2) === null)
+                            ? (
+                              (!(head(r3) === null))
+                                ? (
+                                  al_truthy(xalStrContainsP(tail(r1), "effectful op/function cannot be used as value"))
+                                    ? xalStrContainsP(tail(r2), "effectful op/function cannot be used as value")
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    );
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    })();
     const goodSrc = ("(module math\n" + "  (export Option None Some Result Ok Err Box make-Box Box-val add-pos)\n" + "  (data (Option a) (None) (Some (val a)))\n" + "  (data (Result o e) (Ok (val o)) (Err (msg e)))\n" + "  (struct (Box a) (val a))\n" + "  (def add-pos ((a i64 (> a 0)) (b i64 (> b 0))) -> (i64 (> result 0))\n" + "    (+ a b))\n" + "  (def box-id ((b (Box i64))) -> (Box i64)\n" + "    (make-Box (Box-val b)))\n" + "  (law add-zero (x) (+ x 0) x)\n" + "  (law let-shadow (x) (let ((x (+ x 1))) x) (+ x 1)))\n" + "(module app\n" + "  (import math :as m :only (add-pos))\n" + "  (export bumped)\n" + "  (def bumped ((x i64 (> x 0))) -> (i64 (>= result 2))\n" + "    (m/add-pos x 1)))\n" + "(import math)\n" + "(import app :only (bumped))\n" + "(def io-logger ((msg str)) -> i64 (!io !fs-ro)\n" + "  (print msg)\n" + "  0)\n" + "(def dyn-wrapper ((f (fn (i64) i64)) (x i64)) -> i64 !dyn\n" + "  (funcall f x))\n" + "(def opt-positive-or ((o (Option i64)) (d i64 (>= d 0))) -> (i64 (>= result 0))\n" + "  (match o\n" + "    (None d)\n" + "    ((Some n) :when (> n 0) n)\n" + "    ((Some _) 0)))\n" + "(def nested-res ((flag bool) (x i64)) -> (Option (Box i64))\n" + "  (if flag (Some (make-Box x)) (None)))\n" + "(def when-fallthrough ((x i64)) -> (i64 (>= result 0))\n" + "  (match x\n" + "    (v :when (> v 10) (* v 2))\n" + "    (v :when (> v 0) v)\n" + "    (_ 0)))\n" + "(def when-or-test ((x i64)) -> (i64 (>= result 1))\n" + "  (match x\n" + "    ((or 1 2) :when (> x 0) (+ x 10))\n" + "    (_ 1)))\n" + "(def arena-uniq-demo ((xs !i64-vec) (ys !i32-vec) (zs !u8-vec)) -> (i64 (>= result 0))\n" + "  (requires (= (i64-vec-len xs) 2) (> (i64-vec-ref xs 0) 0) (> (i64-vec-ref xs 1) 0))\n" + "  (with-arena\n" + "    (let* ((a (i64-vec-ref xs 0))\n" + "           (b (i64-vec-ref xs 1))\n" + "           (d (+ (i32-vec-len ys) (u8-vec-len zs))))\n" + "      (+ (+ a b) d))))\n" + "(def str-len-ok ((s str)) -> (i64 (>= result 0)) (len s))\n" + "(def box-str-len ((b (Box str))) -> (i64 (>= result 0))\n" + "  (str-len-ok (Box-val b)))\n" + "(def packed-aval-smoke (dummy)\n" + "  (let* ((fv0 (f32-vec-make 2 3))\n" + "         (fv1 (f32-vec-set fv0 1 4))\n" + "         (iv0 (i32-vec-make 2 10))\n" + "         (iv1 (i32-vec-add iv0 (i32-vec-from-list (list 5 7))))\n" + "         (uv0 (u8-vec-from-list (list 10 65 20 65))))\n" + "    (list (f32-vec-len fv1) (i32-vec-sum iv1) (u8-vec-find uv0 65 0) (u8-vec-sum uv0))))\n" + "(def uniq-aval-smoke ((xs !vec) (m !map) (f !f32-vec) (i !i32-vec) (u !u8-vec) (iv !i64-vec) (fv !f64-vec))\n" + "  (with-arena\n" + "    (list (vecp xs) (mapp m) (f32-vecp f) (i32-vecp i) (u8-vecp u) (i64-vecp iv) (f64-vecp fv) (len fv))))\n" + "(def f64v-len-nn ((fv f64-vec)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (len fv))\n" + "(def caller-bumped ((n i64 (> n 0))) -> (i64 (>= result 2))\n" + "  (bumped n))\n" + "(struct Point (x i64) (y i64))\n" + "(def pt-pos ((x i64 (> x 0))) -> (Point (> (Point-x result) 0))\n" + "  (make-Point x 0))\n" + "(def list-ne ((xs list)) -> (list (not (null result)))\n" + "  (requires (not (null xs)))\n" + "  xs)\n" + "(def i32-safe-add-len ((a i32-vec) (b i32-vec)) -> i64\n" + "  (requires (= (i32-vec-len a) (i32-vec-len b)) (> (i32-vec-len a) 0))\n" + "  (ensures (= result (i32-vec-len a)))\n" + "  (i32-vec-len (i32-vec-add a b)))\n" + "(def u8-safe-find ((v u8-vec) (s i64)) -> i64\n" + "  (requires (and (>= s 0) (<= s (u8-vec-len v))))\n" + "  (u8-vec-find v 65 s))\n" + "(def f32-safe-add-len ((a f32-vec) (b f32-vec) (k f64)) -> i64\n" + "  (requires (= (f32-vec-len a) (f32-vec-len b)))\n" + "  (ensures (= result (f32-vec-len a)))\n" + "  (f32-vec-len (f32-vec-scale (f32-vec-add a b) k)))\n" + "(def req-pos ((x i64)) -> i64\n" + "  (requires (> x 0))\n" + "  (ensures (>= result 2))\n" + "  (+ x 1))\n" + "(def use-req-let ((a i64) (b i64)) -> i64\n" + "  (requires (and (> a 0) (> b 0)))\n" + "  (ensures (>= result 4))\n" + "  (let ((p (req-pos a)) (q (req-pos b)))\n" + "    (+ p q)))\n" + "(def use-req-contract ((a i64)) -> i64\n" + "  (ensures (= result (if (> a 0) (req-pos a) 1)))\n" + "  (if (> a 0) (req-pos a) 1))\n" + "(def par-let-shadow ((x i64) (y i64)) -> i64\n" + "  (ensures (= result (+ (+ x 10) (+ x y))))\n" + "  (par-let (((x i64) (+ x 10))\n" + "            (y (+ x y)))\n" + "    (+ x y)))\n" + "(def par-let-aval (x)\n" + "  (par-let ((x 10) (y x))\n" + "    (list x y)))\n");
     const pres = xalParseLisp(goodSrc);
     if ((head(pres) === null)) {
@@ -15544,7 +19196,30 @@ function xalStPrepSprint234(leanBin, tmpDir, usePre) {
         const fullLean = (leanCode + extraChecks);
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
-        return [sym("run"), [["sprint234", lpath]], [lpath, dcnt, lcnt, rejCnt, allRej, pureErrOk, valLeakOk, skippedIo, skippedDyn, hasGenOpt, hasGenRes, hasGenBox, hasAddSpec, hasBumpSpec, hasOptSpec, hasWhenSpec, hasArenaSpec, noSorrySrc]];
+        return [
+          sym("run"),
+          [["sprint234", lpath]],
+          [
+            lpath,
+            dcnt,
+            lcnt,
+            rejCnt,
+            allRej,
+            pureErrOk,
+            valLeakOk,
+            skippedIo,
+            skippedDyn,
+            hasGenOpt,
+            hasGenRes,
+            hasGenBox,
+            hasAddSpec,
+            hasBumpSpec,
+            hasOptSpec,
+            hasWhenSpec,
+            hasArenaSpec,
+            noSorrySrc
+          ]
+        ];
       }
     }
   }
@@ -15584,8 +19259,68 @@ function xalStFinishSprint234(leanBin, tmpDir, prep, resMap, usePre) {
     const err = nth(2n, ex);
     const noSorryAx = xalStNoSorryAxP(out, err);
     const noWarn = xalStNoWarnP(out, err);
-    const pass = (al_truthy(allRej) ? (al_truthy(pureErrOk) ? (al_truthy(valLeakOk) ? ((rc === 0n) ? (al_truthy(skippedIo) ? (al_truthy(skippedDyn) ? (al_truthy(hasGenOpt) ? (al_truthy(hasGenRes) ? (al_truthy(hasGenBox) ? (al_truthy(hasAddSpec) ? (al_truthy(hasBumpSpec) ? (al_truthy(hasOptSpec) ? (al_truthy(hasWhenSpec) ? (al_truthy(hasArenaSpec) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-    return xalStReport("sprint234-parity-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 warns=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " rej=" + (al_truthy(allRej) ? "t" : "nil") + " pure_err=" + (al_truthy(pureErrOk) ? "t" : "nil") + " val_leak=" + (al_truthy(valLeakOk) ? "t" : "nil") + " skip_io=" + (al_truthy(skippedIo) ? "t" : "nil") + " skip_dyn=" + (al_truthy(skippedDyn) ? "t" : "nil") + " gen_opt=" + (al_truthy(hasGenOpt) ? "t" : "nil") + " gen_res=" + (al_truthy(hasGenRes) ? "t" : "nil") + " gen_box=" + (al_truthy(hasGenBox) ? "t" : "nil") + " add_spec=" + (al_truthy(hasAddSpec) ? "t" : "nil") + " bump_spec=" + (al_truthy(hasBumpSpec) ? "t" : "nil") + " opt_spec=" + (al_truthy(hasOptSpec) ? "t" : "nil") + " when_spec=" + (al_truthy(hasWhenSpec) ? "t" : "nil") + " arena_spec=" + (al_truthy(hasArenaSpec) ? "t" : "nil") + " no_warn=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      al_truthy(allRej)
+        ? (
+          al_truthy(pureErrOk)
+            ? (
+              al_truthy(valLeakOk)
+                ? (
+                  (rc === 0n)
+                    ? (
+                      al_truthy(skippedIo)
+                        ? (
+                          al_truthy(skippedDyn)
+                            ? (
+                              al_truthy(hasGenOpt)
+                                ? (
+                                  al_truthy(hasGenRes)
+                                    ? (
+                                      al_truthy(hasGenBox)
+                                        ? (
+                                          al_truthy(hasAddSpec)
+                                            ? (
+                                              al_truthy(hasBumpSpec)
+                                                ? (
+                                                  al_truthy(hasOptSpec)
+                                                    ? (
+                                                      al_truthy(hasWhenSpec)
+                                                        ? (
+                                                          al_truthy(hasArenaSpec)
+                                                            ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null)
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("sprint234-parity-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 warns=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) + " lean_lines=" + String(lcnt))
+        : ("rc=" + String(rc) + " rej=" + (al_truthy(allRej) ? "t" : "nil") + " pure_err=" + (al_truthy(pureErrOk) ? "t" : "nil") + " val_leak=" + (al_truthy(valLeakOk) ? "t" : "nil") + " skip_io=" + (al_truthy(skippedIo) ? "t" : "nil") + " skip_dyn=" + (al_truthy(skippedDyn) ? "t" : "nil") + " gen_opt=" + (al_truthy(hasGenOpt) ? "t" : "nil") + " gen_res=" + (al_truthy(hasGenRes) ? "t" : "nil") + " gen_box=" + (al_truthy(hasGenBox) ? "t" : "nil") + " add_spec=" + (al_truthy(hasAddSpec) ? "t" : "nil") + " bump_spec=" + (al_truthy(hasBumpSpec) ? "t" : "nil") + " opt_spec=" + (al_truthy(hasOptSpec) ? "t" : "nil") + " when_spec=" + (al_truthy(hasWhenSpec) ? "t" : "nil") + " arena_spec=" + (al_truthy(hasArenaSpec) ? "t" : "nil") + " no_warn=" + (al_truthy(noWarn) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -15634,7 +19369,23 @@ function xalStFidTable() {
   const subOk = "FidTest.aUnmodelled \"non-utf8-sub\" (.pair (.str \"h\\u00e9llo\") (.pair (.int 0) (.int 2)))";
   const subLhs = "FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 0) (.int 2)";
   const mp = "(.map [(.int 3, .int 4), (.int 1, .int 2)])";
-  return [xalStFidEntry("sym_nofold", "FidTest.aSym (.str \"ABC\")", ".sym \"ABC\"", ".sym \"abc\"", td), xalStFidEntry("int_nil", "FidTest.aInt (.str \"abc\")", ".nil", ".int 0", td), xalStFidEntry("int_lenient", "FidTest.aInt (.str \"12abc\")", ".nil", ".int 12", td), xalStFidEntry("sym_bar_raw", "FidTest.aStr (FidTest.aList [.sym \"a b\"])", ".str \"(a b)\"", ".str \"(|a b|)\"", td), xalStFidEntry("str_empty", "FidTest.aStr (FidTest.aList [.int 1, .int 2])", ".str \"\"", ".str \"(1 2)\"", td), xalStFidEntry("sub_err", subLhs, ".err \"non-utf8-sub\"", subOk, td), xalStFidEntry("sub_str", subLhs, ".str \"h\"", subOk, td), xalStFidEntry("symstr_nil", "FidTest.aSymToStr .nil", ".nil", ".str \"nil\"", td), xalStFidEntryShape("f32_add_nil", "FidTest.aAdd (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 1)) (.int 0)) (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 2)) (.int 0))", ".nil", "∃ b, FidTest.aAdd (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 1)) (.int 0)) (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 2)) (.int 0)) = FidTest.AVal.float b := ⟨_, rfl⟩", td), xalStFidEntry("map_key_get", "FidTest.mkey", ".nil", ".sym \"found\"", "simp [FidTest.mkey]"), xalStFidEntry("map_key_len", "FidTest.mlen", ".int 2", ".int 1", "simp [FidTest.mlen]"), xalStFidEntry("map_key_assoc", "FidTest.masc", ".nil", (".pair " + mp + " (.sym \"v\")"), "simp [FidTest.masc]"), xalStFidEntry("map_key_has", "FidTest.mhas", ".sym \"no\"", ".sym \"yes\"", "simp [FidTest.mhas]"), xalStFidEntry("map_key_member", "FidTest.mmem", ".nil", (".pair " + mp + " (.pair (.int 9) .nil)"), "simp [FidTest.mmem]"), xalStFidEntry("map_key_del", "FidTest.mdel", ".int 1", ".int 0", "simp [FidTest.mdel]")];
+  return [
+    xalStFidEntry("sym_nofold", "FidTest.aSym (.str \"ABC\")", ".sym \"ABC\"", ".sym \"abc\"", td),
+    xalStFidEntry("int_nil", "FidTest.aInt (.str \"abc\")", ".nil", ".int 0", td),
+    xalStFidEntry("int_lenient", "FidTest.aInt (.str \"12abc\")", ".nil", ".int 12", td),
+    xalStFidEntry("sym_bar_raw", "FidTest.aStr (FidTest.aList [.sym \"a b\"])", ".str \"(a b)\"", ".str \"(|a b|)\"", td),
+    xalStFidEntry("str_empty", "FidTest.aStr (FidTest.aList [.int 1, .int 2])", ".str \"\"", ".str \"(1 2)\"", td),
+    xalStFidEntry("sub_err", subLhs, ".err \"non-utf8-sub\"", subOk, td),
+    xalStFidEntry("sub_str", subLhs, ".str \"h\"", subOk, td),
+    xalStFidEntry("symstr_nil", "FidTest.aSymToStr .nil", ".nil", ".str \"nil\"", td),
+    xalStFidEntryShape("f32_add_nil", "FidTest.aAdd (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 1)) (.int 0)) (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 2)) (.int 0))", ".nil", "∃ b, FidTest.aAdd (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 1)) (.int 0)) (FidTest.aF32VecRef (FidTest.aF32VecMake (.int 1) (.int 2)) (.int 0)) = FidTest.AVal.float b := ⟨_, rfl⟩", td),
+    xalStFidEntry("map_key_get", "FidTest.mkey", ".nil", ".sym \"found\"", "simp [FidTest.mkey]"),
+    xalStFidEntry("map_key_len", "FidTest.mlen", ".int 2", ".int 1", "simp [FidTest.mlen]"),
+    xalStFidEntry("map_key_assoc", "FidTest.masc", ".nil", (".pair " + mp + " (.sym \"v\")"), "simp [FidTest.masc]"),
+    xalStFidEntry("map_key_has", "FidTest.mhas", ".sym \"no\"", ".sym \"yes\"", "simp [FidTest.mhas]"),
+    xalStFidEntry("map_key_member", "FidTest.mmem", ".nil", (".pair " + mp + " (.pair (.int 9) .nil)"), "simp [FidTest.mmem]"),
+    xalStFidEntry("map_key_del", "FidTest.mdel", ".int 1", ".int 0", "simp [FidTest.mdel]")
+  ];
 }
 
 /** Renders positive `theorem pos_<name>` lines from a fidelity table to confirm tactics prove the true values. */
@@ -15643,7 +19394,14 @@ function xalStFidPosLines(tab) {
     return null;
   } else {
     const e = head(tab);
-    return cons(((al_at(e, 5n) === null) ? ("theorem pos_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 3n) + " := by " + al_at(e, 4n)) : ("theorem pos_" + al_at(e, 0n) + " : " + al_at(e, 5n))), xalStFidPosLines(tail(tab)));
+    return cons(
+      (
+        (al_at(e, 5n) === null)
+          ? ("theorem pos_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 3n) + " := by " + al_at(e, 4n))
+          : ("theorem pos_" + al_at(e, 0n) + " : " + al_at(e, 5n))
+      ),
+      xalStFidPosLines(tail(tab))
+    );
   }
 }
 
@@ -15653,7 +19411,10 @@ function xalStFidNegLines(tab) {
     return null;
   } else {
     const e = head(tab);
-    return cons(("theorem neg_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 2n) + " := by " + al_at(e, 4n)), xalStFidNegLines(tail(tab)));
+    return cons(
+      ("theorem neg_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 2n) + " := by " + al_at(e, 4n)),
+      xalStFidNegLines(tail(tab))
+    );
   }
 }
 
@@ -15693,7 +19454,16 @@ function xalStErrLinesLoop(out, i, n, acc) {
     const cstart = xalStDigitsBack(out, cend);
     const lend = al_wrap((cstart - 1n));
     const lstart = xalStDigitsBack(out, lend);
-    const ok = (al_bool((cstart < cend)) && (al_bool((cstart >= 0n)) && (al_bool((al_at(out, cstart) === 58n)) && (al_bool((lstart < lend)) && (al_bool((lstart >= 0n)) && al_bool((al_at(out, lstart) === 58n)))))));
+    const ok = (
+      al_bool((cstart < cend)) &&
+      (
+        al_bool((cstart >= 0n)) &&
+        (
+          al_bool((al_at(out, cstart) === 58n)) &&
+          (al_bool((lstart < lend)) && (al_bool((lstart >= 0n)) && al_bool((al_at(out, lstart) === 58n))))
+        )
+      )
+    );
     return xalStErrLinesLoop(out, al_wrap((i + 7n)), n, cons((al_truthy(ok) ? al_int(al_sub(out, al_wrap((lstart + 1n)), al_wrap((lend + 1n)))) : -1n), acc));
   } else {
     return xalStErrLinesLoop(out, al_wrap((i + 1n)), n, acc);
@@ -15754,7 +19524,31 @@ function xalStAnyContainsP(hay, needles) {
 
 /** Ensures a Lean error is a genuine proof refutation rather than a vacuous parse, name, or type-elaboration failure. */
 function xalStRefutationKindP(chunk) {
-  return ((!(al_truthy(xalStAnyContainsP(chunk, ["nknown identifier", "nknown constant", "nknown constructor", "nknown namespace", "lean.unknown", "lean.invalid", "nexpected token", "failed to synthesize", "Invalid dotted", "Type mismatch", "application type mismatch"])))) ? xalStAnyContainsP(chunk, ["proved that the proposition", "made no progress", "unsolved goals", "`rfl` failed", "rfl' failed", "decide` failed", "failed to reduce"]) : null);
+  return (
+    (!(al_truthy(xalStAnyContainsP(chunk, [
+      "nknown identifier",
+      "nknown constant",
+      "nknown constructor",
+      "nknown namespace",
+      "lean.unknown",
+      "lean.invalid",
+      "nexpected token",
+      "failed to synthesize",
+      "Invalid dotted",
+      "Type mismatch",
+      "application type mismatch"
+    ]))))
+      ? xalStAnyContainsP(chunk, [
+        "proved that the proposition",
+        "made no progress",
+        "unsolved goals",
+        "`rfl` failed",
+        "rfl' failed",
+        "decide` failed",
+        "failed to reduce"
+      ])
+      : null
+  );
 }
 
 /** Validates that every `: error` diagnostic chunk in Lean output satisfies `xal-st-refutation-kind-p`. */
@@ -15764,7 +19558,11 @@ function xalStKindsLoop(out, i, n) {
     return true;
   } else {
     const k = xalStNextErr(out, al_wrap((j + 7n)), n);
-    return (al_truthy(xalStRefutationKindP(al_sub(out, j, k))) ? xalStKindsLoop(out, al_wrap((j + 7n)), n) : null);
+    return (
+      al_truthy(xalStRefutationKindP(al_sub(out, j, k)))
+        ? xalStKindsLoop(out, al_wrap((j + 7n)), n)
+        : null
+    );
   }
 }
 
@@ -15795,8 +19593,23 @@ function xalStFidPrepNeg(tmpDir, name, leanCode, negLines) {
 function xalStFidEvalNeg(nx, want) {
   const nout = (nth(1n, nx) + nth(2n, nx));
   const got = xalStErrLines(nout);
-  const ok = ((!(head(nx) === 0n)) ? (al_truthy(xalStSublistP(want, got)) ? (al_truthy(xalStSublistP(got, want)) ? xalStErrKindsOk(nout) : null) : null) : null);
-  return [ok, (al_truthy(ok) ? ("refused=" + String(xalProperListLen(want))) : ("neg_rc=" + String(head(nx)) + " expected_error_lines=" + String(want) + " got=" + String(got) + " neg_out=" + nout))];
+  const ok = (
+    (!(head(nx) === 0n))
+      ? (
+        al_truthy(xalStSublistP(want, got))
+          ? (al_truthy(xalStSublistP(got, want)) ? xalStErrKindsOk(nout) : null)
+          : null
+      )
+      : null
+  );
+  return [
+    ok,
+    (
+      al_truthy(ok)
+        ? ("refused=" + String(xalProperListLen(want)))
+        : ("neg_rc=" + String(head(nx)) + " expected_error_lines=" + String(want) + " got=" + String(got) + " neg_out=" + nout)
+    )
+  ];
 }
 
 /** Prepares the positive and paired-negative Lean files testing runtime-observed `sym`, `int`, `str`, `sub`, and map-key fidelity. */
@@ -15850,8 +19663,20 @@ function xalStFinishModelFidelity(leanBin, tmpDir, prep, resMap, usePre) {
     const perr = nth(2n, px);
     const noSorryAx = xalStNoSorryAxP(pout, perr);
     const noWarn = xalStNoWarnP(pout, perr);
-    const pass = ((prc === 0n) ? (al_truthy(al_at(nr, 0n)) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null) : null) : null);
-    return xalStReport("model-fidelity-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 old_wrong_values_each_refused (true counterparts proved) " + al_at(nr, 1n)) : ("pos_rc=" + String(prc) + " pos_err=" + perr + " pos_out=" + pout + " " + al_at(nr, 1n))));
+    const pass = (
+      (prc === 0n)
+        ? (
+          al_truthy(al_at(nr, 0n))
+            ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null)
+            : null
+        )
+        : null
+    );
+    return xalStReport("model-fidelity-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 old_wrong_values_each_refused (true counterparts proved) " + al_at(nr, 1n))
+        : ("pos_rc=" + String(prc) + " pos_err=" + perr + " pos_out=" + pout + " " + al_at(nr, 1n))
+    ));
   }
 }
 
@@ -15870,7 +19695,18 @@ function xalStTranslatesWithP(forms, mod, needle) {
  * Corpus of tricky Alien syntax (bar-escaped symbols, strings, dotted pairs, vectors, comments) for reader parity checks.
  */
 function xalStReaderCorpus() {
-  return ["(eq (quote |\"|) (quote |\"|))", "'|a b| '|a\\|b| |Mixed Case|", "\"x\\qy\\n\" \"tab\\there\" \"\"", "(a . b) (a b . c) (a |.| b)", "#(1 2 #(3)) '#(a)", "; comment with |bar and \"quote\n (x) ; trailing", "ABC aBc 'XyZ", "'''x ''(a)", "-5 +5 007 - -x 1/2 1e 1. .5 0x1f a.b e5", "'|1.5| '|-0.0| '|nil| '|| (quote |t|)"];
+  return [
+    "(eq (quote |\"|) (quote |\"|))",
+    "'|a b| '|a\\|b| |Mixed Case|",
+    "\"x\\qy\\n\" \"tab\\there\" \"\"",
+    "(a . b) (a b . c) (a |.| b)",
+    "#(1 2 #(3)) '#(a)",
+    "; comment with |bar and \"quote\n (x) ; trailing",
+    "ABC aBc 'XyZ",
+    "'''x ''(a)",
+    "-5 +5 007 - -x 1/2 1e 1. .5 0x1f a.b e5",
+    "'|1.5| '|-0.0| '|nil| '|| (quote |t|)"
+  ];
 }
 
 /** Corpus of float literals (bare, quoted, nested in vectors/pairs) that `xal-parse-lisp` must reject. */
@@ -15882,9 +19718,9 @@ function xalStReaderFloatBad() {
 /** @param {XalStrList} srcs @returns {boolean} */
 function xalStReaderAllAgreeP(srcs) {
   return xalListAllP(((s) => {
-  const r = xalParseLisp(s);
-  return (al_truthy(head(r)) ? al_equal(tail(r), parseLisp(s)) : null);
-}), srcs);
+    const r = xalParseLisp(s);
+    return (al_truthy(head(r)) ? al_equal(tail(r), parseLisp(s)) : null);
+  }), srcs);
 }
 
 /** Offline self-test verifying reader parity with `parse-lisp`, bar-escaped symbol extraction, and f64 literal rejection. */
@@ -15900,20 +19736,45 @@ function xalStReaderParity() {
   const r2 = xalParseLisp("'|a\\|b|");
   const escOk = al_equal(String(head(tail(head(tail(r2))))), "a|b");
   const r3 = xalParseLisp("(def f (x) (if (eq (quote |\"|) (quote |\"|)) 111 222))");
-  const leanOk = (al_truthy(head(r3)) ? xalStTranslatesWithP(tail(r3), "RdrTest", "(aEq (AVal.sym \"\\\"\") (AVal.sym \"\\\"\"))") : null);
-  const pass = (al_truthy(agree) ? (al_truthy(badRej) ? (al_truthy(twoArgs) ? (al_truthy(symOk) ? (al_truthy(escOk) ? leanOk : null) : null) : null) : null) : null);
-  return xalStReport("reader-parity-parse-lisp", pass, (al_truthy(pass) ? ("corpus=" + String(xalProperListLen(xalStReaderCorpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected") : ("agree=" + (al_truthy(agree) ? "t" : "nil") + " bad_rej=" + (al_truthy(badRej) ? "t" : "nil") + " two_args=" + (al_truthy(twoArgs) ? "t" : "nil") + " sym=" + (al_truthy(symOk) ? "t" : "nil") + " esc=" + (al_truthy(escOk) ? "t" : "nil") + " lean=" + (al_truthy(leanOk) ? "t" : "nil"))));
+  const leanOk = (
+    al_truthy(head(r3))
+      ? xalStTranslatesWithP(tail(r3), "RdrTest", "(aEq (AVal.sym \"\\\"\") (AVal.sym \"\\\"\"))")
+      : null
+  );
+  const pass = (
+    al_truthy(agree)
+      ? (
+        al_truthy(badRej)
+          ? (al_truthy(twoArgs) ? (al_truthy(symOk) ? (al_truthy(escOk) ? leanOk : null) : null) : null)
+          : null
+      )
+      : null
+  );
+  return xalStReport("reader-parity-parse-lisp", pass, (
+    al_truthy(pass)
+      ? ("corpus=" + String(xalProperListLen(xalStReaderCorpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
+      : ("agree=" + (al_truthy(agree) ? "t" : "nil") + " bad_rej=" + (al_truthy(badRej) ? "t" : "nil") + " two_args=" + (al_truthy(twoArgs) ? "t" : "nil") + " sym=" + (al_truthy(symOk) ? "t" : "nil") + " esc=" + (al_truthy(escOk) ? "t" : "nil") + " lean=" + (al_truthy(leanOk) ? "t" : "nil"))
+  ));
 }
 
 /** Offline self-test confirming bare nullary ADT constructors fail closed in expression position while `(None)` works. */
 /** @caps !io */
 function xalStBareCtorReject() {
-  const bad = ["(data Opt (Some (v i64)) None) (def m () (str None))", "(data Opt (Some (v i64)) None) (def m () (match None ((Some z) z) (None 0)))", "(data Opt (Some (v i64)) None) (def m () (equal None None))", "(data Opt (Some (v i64)) None) (def m () (list None (Some 1)))"];
+  const bad = [
+    "(data Opt (Some (v i64)) None) (def m () (str None))",
+    "(data Opt (Some (v i64)) None) (def m () (match None ((Some z) z) (None 0)))",
+    "(data Opt (Some (v i64)) None) (def m () (equal None None))",
+    "(data Opt (Some (v i64)) None) (def m () (list None (Some 1)))"
+  ];
   const good = xalParseLisp("(data Opt (Some (v i64)) None) (def m () (str (None))) (def n () (match (None) ((Some z) z) (None 0)))");
   const goodOk = (al_truthy(head(good)) ? xalStTranslatesWithP(tail(good), "BareTest", "") : null);
   const rej = xalStAllRejectedP(bad);
   const pass = (al_truthy(rej) ? goodOk : null);
-  return xalStReport("bare-nullary-ctor-fail-closed", pass, (al_truthy(pass) ? "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted" : ("rejected=" + (al_truthy(rej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil"))));
+  return xalStReport("bare-nullary-ctor-fail-closed", pass, (
+    al_truthy(pass)
+      ? "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted"
+      : ("rejected=" + (al_truthy(rej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil"))
+  ));
 }
 
 /**
@@ -15926,13 +19787,53 @@ function xalStSound2Entries() {
   const td = xalStFidTacDecide();
   const tagv = "Fid2.AVal.vec [.err \"__data_3:opt:some\", .int 5]";
   const ovf = "Fid2.aUnmodelled \"vec-ref-err\" (.pair (.err \"i64-range\") (.int 1))";
-  return [xalStFidEntry("data_str", "Fid2.dstr", ".str \"(#(__data_3:opt:some 5) #(__data_3:opt:none) #(__struct_pt 1 2))\"", ("Fid2.aUnmodelled \"str\" (Fid2.aList [" + tagv + ", .vec [.err \"__data_3:opt:none\"], .vec [.sym \"__struct_pt\", .int 1, .int 2]])"), td), xalStFidEntry("data_tag", "Fid2.dtag", ".sym \"__data_3:opt:some\"", ("Fid2.aUnmodelled \"vec-ref-err\" (.pair (" + tagv + ") (.int 0))"), td), xalStFidEntry("i64_ret_ovf", "Fid2.fovf", ".int 1152921504606846976", ".err \"i64-range\"", td), xalStFidEntry("i64_param_ovf", "Fid2.fnegovf", ".int (-1152921504606846977)", ".err \"i64-range\"", td), xalStFidEntry("raw_struct_ovf", "Fid2.prawovf", ".int 9223372036854775808", ovf, td), xalStFidEntry("mixed_struct_ovf", "Fid2.mixovf", ".int 1152921504606846976", ovf, td), xalStFidEntry("struct_with_ovf", "Fid2.mixwith", ".int 1152921504606846976", ovf, td), xalStFidEntry("data_ctor_ovf", "Fid2.optovf", ".int 0", ".err \"i64-range\"", td), xalStFidEntry("tag_collision_equal", "Fid2.tce", "Fid2.aTrue", ".nil", td), xalStFidEntry("tag_collision_match", "Fid2.tcm", ".int 1", ".int 0", td), xalStFidEntry("fxshl_big_equal", "Fid2.fsl", ".nil", "Fid2.aTrue", td), xalStFidEntry("fxshl_big_val", "Fid2.fsl2", ".err \"not-fixnum\"", ".int 2", td), xalStFidEntry("fxshr_big_val", "Fid2.fsr", ".err \"not-fixnum\"", ".int 4", td), xalStFidEntry("fxshl_negbig_val", "Fid2.fsn", ".err \"not-fixnum\"", ".int 0", td), xalStFidEntry("fxshl_big_if", "Fid2.fsb", ".int 8", ".int 7", td), xalStFidEntry("fxshl_big_null", "Fid2.fsnull", "Fid2.aTrue", ".nil", td), xalStFidEntry("match_fall_if", "(Fid2.mfall (.int 42))", ".int 100", ".int 200", td), xalStFidEntry("match_fall_null", "(Fid2.mfallnull (.int 42))", ".nil", "Fid2.aTrue", td), xalStFidEntry("equal_f64_nan", "(Fid2.aEqual (.float 0x7FF8000000000000) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"equal-nan\" (.pair (.float 0x7FF8000000000000) (.float 0x7FF8000000000000)))", td), xalStFidEntry("equal_f32v_nan", "(Fid2.aEqual (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000]))", ".nil", "(Fid2.aUnmodelled \"equal-nan\" (.pair (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000])))", td), xalStFidEntry("map_get_nan", "(Fid2.aMapGet (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"map-get-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))", td), xalStFidEntry("map_has_nan", "(Fid2.aMapHas (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"map-has-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))", td), xalStFidEntry("assoc_nan", "(Fid2.aAssoc (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)]))", ".nil", "(Fid2.aUnmodelled \"assoc-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)])))", td), xalStFidEntry("member_nan", "(Fid2.aMember (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000]))", ".nil", "(Fid2.aUnmodelled \"member-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000])))", td), xalStFidEntry("vec_lit_quoted", "(Fid2.veclit (.int 5))", ".vec [.int 6, .int 2]", ".vec [Fid2.aList [.sym \"+\", .sym \"x\", .int 1], .int 2]", td)];
+  return [
+    xalStFidEntry("data_str", "Fid2.dstr", ".str \"(#(__data_3:opt:some 5) #(__data_3:opt:none) #(__struct_pt 1 2))\"", ("Fid2.aUnmodelled \"str\" (Fid2.aList [" + tagv + ", .vec [.err \"__data_3:opt:none\"], .vec [.sym \"__struct_pt\", .int 1, .int 2]])"), td),
+    xalStFidEntry("data_tag", "Fid2.dtag", ".sym \"__data_3:opt:some\"", ("Fid2.aUnmodelled \"vec-ref-err\" (.pair (" + tagv + ") (.int 0))"), td),
+    xalStFidEntry("i64_ret_ovf", "Fid2.fovf", ".int 1152921504606846976", ".err \"i64-range\"", td),
+    xalStFidEntry("i64_param_ovf", "Fid2.fnegovf", ".int (-1152921504606846977)", ".err \"i64-range\"", td),
+    xalStFidEntry("raw_struct_ovf", "Fid2.prawovf", ".int 9223372036854775808", ovf, td),
+    xalStFidEntry("mixed_struct_ovf", "Fid2.mixovf", ".int 1152921504606846976", ovf, td),
+    xalStFidEntry("struct_with_ovf", "Fid2.mixwith", ".int 1152921504606846976", ovf, td),
+    xalStFidEntry("data_ctor_ovf", "Fid2.optovf", ".int 0", ".err \"i64-range\"", td),
+    xalStFidEntry("tag_collision_equal", "Fid2.tce", "Fid2.aTrue", ".nil", td),
+    xalStFidEntry("tag_collision_match", "Fid2.tcm", ".int 1", ".int 0", td),
+    xalStFidEntry("fxshl_big_equal", "Fid2.fsl", ".nil", "Fid2.aTrue", td),
+    xalStFidEntry("fxshl_big_val", "Fid2.fsl2", ".err \"not-fixnum\"", ".int 2", td),
+    xalStFidEntry("fxshr_big_val", "Fid2.fsr", ".err \"not-fixnum\"", ".int 4", td),
+    xalStFidEntry("fxshl_negbig_val", "Fid2.fsn", ".err \"not-fixnum\"", ".int 0", td),
+    xalStFidEntry("fxshl_big_if", "Fid2.fsb", ".int 8", ".int 7", td),
+    xalStFidEntry("fxshl_big_null", "Fid2.fsnull", "Fid2.aTrue", ".nil", td),
+    xalStFidEntry("match_fall_if", "(Fid2.mfall (.int 42))", ".int 100", ".int 200", td),
+    xalStFidEntry("match_fall_null", "(Fid2.mfallnull (.int 42))", ".nil", "Fid2.aTrue", td),
+    xalStFidEntry("equal_f64_nan", "(Fid2.aEqual (.float 0x7FF8000000000000) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"equal-nan\" (.pair (.float 0x7FF8000000000000) (.float 0x7FF8000000000000)))", td),
+    xalStFidEntry("equal_f32v_nan", "(Fid2.aEqual (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000]))", ".nil", "(Fid2.aUnmodelled \"equal-nan\" (.pair (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000])))", td),
+    xalStFidEntry("map_get_nan", "(Fid2.aMapGet (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"map-get-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))", td),
+    xalStFidEntry("map_has_nan", "(Fid2.aMapHas (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"map-has-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))", td),
+    xalStFidEntry("assoc_nan", "(Fid2.aAssoc (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)]))", ".nil", "(Fid2.aUnmodelled \"assoc-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)])))", td),
+    xalStFidEntry("member_nan", "(Fid2.aMember (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000]))", ".nil", "(Fid2.aUnmodelled \"member-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000])))", td),
+    xalStFidEntry("vec_lit_quoted", "(Fid2.veclit (.int 5))", ".vec [.int 6, .int 2]", ".vec [Fid2.aList [.sym \"+\", .sym \"x\", .int 1], .int 2]", td)
+  ];
 }
 
 /** Positive-only theorems confirming valid ADT equality/matching, in-range i64 values, raw structs, and `_` identifiers. */
 function xalStSound2Plain() {
   const td = xalStFidTacDecide();
-  return [["data_eq", "Fid2.deq", "Fid2.aTrue", td], ["data_ne", "Fid2.dne", ".nil", td], ["data_len", "Fid2.dlen", "Fid2.aList [.int 2, .int 1, Fid2.aTrue]", td], ["data_match", "Fid2.dmatch", ".int 5", td], ["data_match_none", "Fid2.dmatch2", ".int 0", td], ["i64_ok", "Fid2.fok", ".int 6", td], ["tag_collision_match2", "Fid2.tcm2", ".int 1", td], ["underscore_ident", "Fid2.usc", ".int 7", td], ["i64_min_ok", "Fid2.fmin", ".int (-1152921504606846975)", td], ["no_ret_annot_no_ret_check", "Fid2.gnr", ".int 1152921504606846976", td], ["raw_struct_2p60_ok", "Fid2.praw", ".int 1152921504606846976", td], ["raw_struct_with_i64max_ok", "Fid2.ptwith", ".int 9223372036854775807", td], ["reader_bar_quote", "Fid2.rdr", "Fid2.aTrue", td]];
+  return [
+    ["data_eq", "Fid2.deq", "Fid2.aTrue", td],
+    ["data_ne", "Fid2.dne", ".nil", td],
+    ["data_len", "Fid2.dlen", "Fid2.aList [.int 2, .int 1, Fid2.aTrue]", td],
+    ["data_match", "Fid2.dmatch", ".int 5", td],
+    ["data_match_none", "Fid2.dmatch2", ".int 0", td],
+    ["i64_ok", "Fid2.fok", ".int 6", td],
+    ["tag_collision_match2", "Fid2.tcm2", ".int 1", td],
+    ["underscore_ident", "Fid2.usc", ".int 7", td],
+    ["i64_min_ok", "Fid2.fmin", ".int (-1152921504606846975)", td],
+    ["no_ret_annot_no_ret_check", "Fid2.gnr", ".int 1152921504606846976", td],
+    ["raw_struct_2p60_ok", "Fid2.praw", ".int 1152921504606846976", td],
+    ["raw_struct_with_i64max_ok", "Fid2.ptwith", ".int 9223372036854775807", td],
+    ["reader_bar_quote", "Fid2.rdr", "Fid2.aTrue", td]
+  ];
 }
 
 /** Renders `theorem pos2_<name>` lines from the plain soundness2 positive theorem table. */
@@ -15941,7 +19842,10 @@ function xalStSound2PlainLines(items) {
     return null;
   } else {
     const e = head(items);
-    return cons(("theorem pos2_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 2n) + " := by " + al_at(e, 3n)), xalStSound2PlainLines(tail(items)));
+    return cons(
+      ("theorem pos2_" + al_at(e, 0n) + " : " + al_at(e, 1n) + " = " + al_at(e, 2n) + " := by " + al_at(e, 3n)),
+      xalStSound2PlainLines(tail(items))
+    );
   }
 }
 
@@ -15968,7 +19872,11 @@ function xalStPrepSoundness2(leanBin, tmpDir, usePre) {
         const negPath = al_at(negPrep, 0n);
         const want = al_at(negPrep, 1n);
         writeFile(posPath, posLean);
-        return [sym("run"), [["sound2_pos", posPath], ["sound2_neg", negPath]], [posPath, negPath, want, noSorrySrc]];
+        return [
+          sym("run"),
+          [["sound2_pos", posPath], ["sound2_neg", negPath]],
+          [posPath, negPath, want, noSorrySrc]
+        ];
       }
     }
   }
@@ -15996,37 +19904,64 @@ function xalStFinishSoundness2(leanBin, tmpDir, prep, resMap, usePre) {
     const perr = nth(2n, px);
     const noSorryAx = xalStNoSorryAxP(pout, perr);
     const noWarn = xalStNoWarnP(pout, perr);
-    const pass = ((prc === 0n) ? (al_truthy(al_at(nr, 0n)) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null) : null) : null);
-    return xalStReport("soundness-data-i64-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 true runtime values proved; old false statements each refused: " + al_at(nr, 1n)) : ("pos_rc=" + String(prc) + " pos_err=" + perr + " pos_out=" + pout + " " + al_at(nr, 1n))));
+    const pass = (
+      (prc === 0n)
+        ? (
+          al_truthy(al_at(nr, 0n))
+            ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null)
+            : null
+        )
+        : null
+    );
+    return xalStReport("soundness-data-i64-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 true runtime values proved; old false statements each refused: " + al_at(nr, 1n))
+        : ("pos_rc=" + String(prc) + " pos_err=" + perr + " pos_out=" + pout + " " + al_at(nr, 1n))
+    ));
   }
 }
 
 /** Prepares offline `->>` rejection checks and a live Lean kernel test verifying `->>` expansion and `cond` semantics. */
 /** @caps !fs */
 function xalStPrepThread(leanBin, tmpDir, usePre) {
-  const badOk = xalStAllRejectedP(["(def b1 () (->>))", "(def b2 () (->> 1 42))", "(def b3 () (->> 1 quote))", "(def b4 () (->> 1 (let ((x 2)) x)))", "(def b5 () (->> 1 (->> 2)))", "(def b6 () (->> 1 (nil 2)))", "(def b7 () (->> 1 (42 2)))", "(def b8 () (->> 1 (+ 2) . 3))", "(def b9 () (->> 1 t))", "(def b10 (x) (case x ((1 . 2) 1) (else 0)))"]);
+  const badOk = xalStAllRejectedP([
+    "(def b1 () (->>))",
+    "(def b2 () (->> 1 42))",
+    "(def b3 () (->> 1 quote))",
+    "(def b4 () (->> 1 (let ((x 2)) x)))",
+    "(def b5 () (->> 1 (->> 2)))",
+    "(def b6 () (->> 1 (nil 2)))",
+    "(def b7 () (->> 1 (42 2)))",
+    "(def b8 () (->> 1 (+ 2) . 3))",
+    "(def b9 () (->> 1 t))",
+    "(def b10 (x) (case x ((1 . 2) 1) (else 0)))"
+  ]);
   const impRes = (() => {
-  const pr = xalParseLisp("(def b8 () (->> 1 (+ 2) . 3))");
-  if (al_truthy(head(pr))) {
-    const [ok, msg, _d, _l] = xalTranslateProgram(tail(pr), "ImpTest");
-    return ((ok === null) ? xalStrContainsP(msg, "Malformed ->>") : null);
-  } else {
-    return null;
-  }
-})();
+    const pr = xalParseLisp("(def b8 () (->> 1 (+ 2) . 3))");
+    if (al_truthy(head(pr))) {
+      const [ok, msg, _d, _l] = xalTranslateProgram(tail(pr), "ImpTest");
+      return ((ok === null) ? xalStrContainsP(msg, "Malformed ->>") : null);
+    } else {
+      return null;
+    }
+  })();
   const cqOk = (() => {
-  const pr = xalParseLisp("(def cq (x) (case x (quote (->> 1 (+ 2))) (else 0)))");
-  if (al_truthy(head(pr))) {
-    const [ok, _lc, _d, _l] = xalTranslateProgram(tail(pr), "CaseQuoteThread");
-    return al_bool((!(ok === null)));
-  } else {
-    return null;
-  }
-})();
+    const pr = xalParseLisp("(def cq (x) (case x (quote (->> 1 (+ 2))) (else 0)))");
+    if (al_truthy(head(pr))) {
+      const [ok, _lc, _d, _l] = xalTranslateProgram(tail(pr), "CaseQuoteThread");
+      return al_bool((!(ok === null)));
+    } else {
+      return null;
+    }
+  })();
   const src = ("(module mt (export run)\n" + "  (def add1 ((n i64)) -> i64 (+ n 1))\n" + "  (def run ((n i64)) -> i64 (->> n add1 (* 2))))\n" + "(import mt)\n" + "(def sub-from ((a i64) (b i64)) -> i64 (- a b))\n" + "(def pipe-test ((x i64)) -> i64\n" + "  (->> (->> x (+ 2)) (sub-from 20) mt/run))\n" + "(def pipe-id ((x i64)) -> i64 (->> x))\n" + "(def cond-t ((x i64)) -> i64 (cond ((= x 1) 10) (t 20)))\n" + "(def cond-shadow-else () (let ((else nil)) (cond (else 1) (t 2))))\n");
   const pres = xalParseLisp(src);
   if (((badOk === null) || (impRes === null) || (cqOk === null) || (head(pres) === null))) {
-    return [sym("done"), null, ((badOk === null) ? "malformed ->> accepted" : ((impRes === null) ? "improper ->> wrong error" : ((cqOk === null) ? "case-quote ->> expansion skipped" : tail(pres))))];
+    return [
+      sym("done"),
+      null,
+      ((badOk === null) ? "malformed ->> accepted" : ((impRes === null) ? "improper ->> wrong error" : ((cqOk === null) ? "case-quote ->> expansion skipped" : tail(pres))))
+    ];
   } else if ((leanBin === null)) {
     return [sym("skip")];
   } else {
@@ -16063,7 +19998,11 @@ function xalStFinishThread(leanBin, tmpDir, prep, resMap, usePre) {
     const noSorryAx = xalStNoSorryAxP(out, err);
     const noWarn = xalStNoWarnP(out, err);
     const pass = ((rc === 0n) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? noWarn : null) : null) : null);
-    return xalStReport("thread-last-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 bad_rejected=8 defuns=" + String(dcnt)) : ("rc=" + String(rc) + " err=" + err + " out=" + out)));
+    return xalStReport("thread-last-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 bad_rejected=8 defuns=" + String(dcnt))
+        : ("rc=" + String(rc) + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -16076,8 +20015,51 @@ function xalStCallgraphCycles() {
   const mixedCg = mapPut(mapPut(mapPut(mapPut(cg, sym("wrapper"), [sym("first"), sym("leaf")]), sym("first"), [sym("second")]), sym("second"), [sym("first")]), sym("self"), [sym("self")]);
   const forward = xalFindCycles(mixed, mixedCg);
   const backward = xalFindCycles(reverse(mixed), mixedCg);
-  const pass = (al_bool((al_len(xalFindCycles(diamond, cg)) === 0n)) && (al_bool((al_len(xalFindCycles(reverse(diamond), cg)) === 0n)) && (al_bool((al_len(forward) === 3n)) && (al_eq(forward.get(sym("first")), sym("mutual")) && (al_eq(forward.get(sym("second")), sym("mutual")) && (al_eq(forward.get(sym("self")), sym("self")) && (al_bool((forward.get(sym("wrapper")) === null)) && (al_bool((forward.get(sym("leaf")) === null)) && (al_bool((al_len(backward) === 3n)) && (al_eq(backward.get(sym("first")), sym("mutual")) && (al_eq(backward.get(sym("second")), sym("mutual")) && (al_eq(backward.get(sym("self")), sym("self")) && (al_bool((backward.get(sym("wrapper")) === null)) && al_bool((backward.get(sym("leaf")) === null)))))))))))))));
-  return xalStReport("callgraph-cycles", pass, (al_truthy(pass) ? "diamond, mutual and self recursion in both declaration orders" : "incorrect cycle membership"));
+  const pass = (
+    al_bool((al_len(xalFindCycles(diamond, cg)) === 0n)) &&
+    (
+      al_bool((al_len(xalFindCycles(reverse(diamond), cg)) === 0n)) &&
+      (
+        al_bool((al_len(forward) === 3n)) &&
+        (
+          al_eq(forward.get(sym("first")), sym("mutual")) &&
+          (
+            al_eq(forward.get(sym("second")), sym("mutual")) &&
+            (
+              al_eq(forward.get(sym("self")), sym("self")) &&
+              (
+                al_bool((forward.get(sym("wrapper")) === null)) &&
+                (
+                  al_bool((forward.get(sym("leaf")) === null)) &&
+                  (
+                    al_bool((al_len(backward) === 3n)) &&
+                    (
+                      al_eq(backward.get(sym("first")), sym("mutual")) &&
+                      (
+                        al_eq(backward.get(sym("second")), sym("mutual")) &&
+                        (
+                          al_eq(backward.get(sym("self")), sym("self")) &&
+                          (
+                            al_bool((backward.get(sym("wrapper")) === null)) &&
+                            al_bool((backward.get(sym("leaf")) === null))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+  return xalStReport("callgraph-cycles", pass, (
+    al_truthy(pass)
+      ? "diamond, mutual and self recursion in both declaration orders"
+      : "incorrect cycle membership"
+  ));
 }
 
 /** Regression suite covering R5 soundness fixes (match nil fallthrough, NaN equal/map guards, quoted #(...) vecs, and ->> parity). */
@@ -16085,25 +20067,97 @@ function xalStCallgraphCycles() {
 function xalStR5Soundness() {
   const src1 = "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))";
   const p1 = xalParseLisp(src1);
-  const r1 = (al_truthy(head(p1)) ? (() => {
-  const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p1), "R5M");
-  return (al_truthy(ok) ? ((!(al_truthy(xalStrContainsP(lc, "AVal.err \"match-failure\"")))) ? xalStrContainsP(lc, "then (AVal.int 10) else AVal.nil") : null) : null);
-})() : null);
+  const r1 = (
+    al_truthy(head(p1))
+      ? (() => {
+        const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p1), "R5M");
+        return (
+          al_truthy(ok)
+            ? (
+              (!(al_truthy(xalStrContainsP(lc, "AVal.err \"match-failure\""))))
+                ? xalStrContainsP(lc, "then (AVal.int 10) else AVal.nil")
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
   const src2 = ("(def nan-eq-self () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z))) (equal nan nan)))\n" + "(def nan-f32v-eq () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z)) (v (f32-vec-from-list (list nan)))) (equal v v)))\n");
   const p2 = xalParseLisp(src2);
-  const r2 = (al_truthy(head(p2)) ? (() => {
-  const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p2), "R5N");
-  return (al_truthy(ok) ? (al_truthy(xalStrContainsP(lc, "aF64IsNaN")) ? (al_truthy(xalStrContainsP(lc, "aF32IsNaN")) ? (al_truthy(xalStrContainsP(lc, "aHasNaN")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"equal-nan\"")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-get-nan\"")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-put-nan\"")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-has-nan\"")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-del-nan\"")) ? (al_truthy(xalStrContainsP(lc, "aUnmodelled \"assoc-nan\"")) ? xalStrContainsP(lc, "aUnmodelled \"member-nan\"") : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-})() : null);
+  const r2 = (
+    al_truthy(head(p2))
+      ? (() => {
+        const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p2), "R5N");
+        return (
+          al_truthy(ok)
+            ? (
+              al_truthy(xalStrContainsP(lc, "aF64IsNaN"))
+                ? (
+                  al_truthy(xalStrContainsP(lc, "aF32IsNaN"))
+                    ? (
+                      al_truthy(xalStrContainsP(lc, "aHasNaN"))
+                        ? (
+                          al_truthy(xalStrContainsP(lc, "aUnmodelled \"equal-nan\""))
+                            ? (
+                              al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-get-nan\""))
+                                ? (
+                                  al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-put-nan\""))
+                                    ? (
+                                      al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-has-nan\""))
+                                        ? (
+                                          al_truthy(xalStrContainsP(lc, "aUnmodelled \"map-del-nan\""))
+                                            ? (
+                                              al_truthy(xalStrContainsP(lc, "aUnmodelled \"assoc-nan\""))
+                                                ? xalStrContainsP(lc, "aUnmodelled \"member-nan\"")
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
   const src3 = "(def vec-eval-test (x) #((+ x 1) 2)) (def vec-div0 () #((/ 1 0))) (def vec-impure () #((print 1)))";
   const p3 = xalParseLisp(src3);
-  const r3 = (al_truthy(head(p3)) ? (() => {
-  const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p3), "R5V");
-  return (al_truthy(ok) ? ((!(al_truthy(xalStrContainsP(lc, "aAdd __xal_var_x")))) ? xalStrContainsP(lc, "(AVal.vec [(AVal.pair (AVal.sym \"+\") (AVal.pair (AVal.sym \"x\") (AVal.pair (AVal.int 1) AVal.nil))), (AVal.int 2)])") : null) : null);
-})() : null);
+  const r3 = (
+    al_truthy(head(p3))
+      ? (() => {
+        const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p3), "R5V");
+        return (
+          al_truthy(ok)
+            ? (
+              (!(al_truthy(xalStrContainsP(lc, "aAdd __xal_var_x"))))
+                ? xalStrContainsP(lc, "(AVal.vec [(AVal.pair (AVal.sym \"+\") (AVal.pair (AVal.sym \"x\") (AVal.pair (AVal.int 1) AVal.nil))), (AVal.int 2)])")
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
   const r4 = xalStAllRejectedP(["(def f (x) (->> x t))", "(def f (x) (->> x (defmacro a)))", "(def f (x) (->> x (quasiquote a)))"]);
   const pass = (al_truthy(r1) ? (al_truthy(r2) ? (al_truthy(r3) ? r4 : null) : null) : null);
-  return xalStReport("r5-soundness-regression", pass, (al_truthy(pass) ? "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity" : ("r1=" + (al_truthy(r1) ? "t" : "nil") + " r2=" + (al_truthy(r2) ? "t" : "nil") + " r3=" + (al_truthy(r3) ? "t" : "nil") + " r4=" + (al_truthy(r4) ? "t" : "nil"))));
+  return xalStReport("r5-soundness-regression", pass, (
+    al_truthy(pass)
+      ? "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity"
+      : ("r1=" + (al_truthy(r1) ? "t" : "nil") + " r2=" + (al_truthy(r2) ? "t" : "nil") + " r3=" + (al_truthy(r3) ? "t" : "nil") + " r4=" + (al_truthy(r4) ? "t" : "nil"))
+  ));
 }
 
 /** Verifies that every negative test snippet parses and fails translation with an error containing `needle`. */
@@ -16112,27 +20166,105 @@ function xalStAllRejectedWithP(srcs, needle) {
     return true;
   } else {
     return xalLetOkNil(p(xalParseLisp(head(srcs)))(), (() => {
-  const [ok, msg, _dc, _lc] = xalTranslateProgram(p, "RejectTest");
-  if (((ok === null) && al_truthy(xalStrContainsP(msg, needle)))) {
-    return xalStAllRejectedWithP(tail(srcs), needle);
-  } else {
-    return null;
-  }
-})());
+      const [ok, msg, _dc, _lc] = xalTranslateProgram(p, "RejectTest");
+      if (((ok === null) && al_truthy(xalStrContainsP(msg, needle)))) {
+        return xalStAllRejectedWithP(tail(srcs), needle);
+      } else {
+        return null;
+      }
+    })());
   }
 }
 
 /** Prepares offline Wave 2 negative checks and a live Lean 4.36.0 kernel suite for polymorphic defs, type aliases, and fn types. */
 /** @caps !fs */
 function xalStPrepWave2(leanBin, tmpDir, usePre) {
-  const cycOk = xalStAllRejectedWithP(["(type A A) (def f ((x i64)) -> i64 x)", "(type A (list A)) (def f ((x i64)) -> i64 x)", "(type A B) (type B A) (def f ((x i64)) -> i64 x)", "(type (F a) (list (F a))) (def f ((x i64)) -> i64 x)", "(type (A x) (B x)) (type (B y) (list (A y))) (def f ((x i64)) -> i64 x)", "(type A (fn (A) i64)) (def f ((x i64)) -> i64 x)", "(module M (type A B) (type B A) (def f ((x i64)) -> i64 x))"], "Type error: cyclic type alias");
+  const cycOk = xalStAllRejectedWithP([
+    "(type A A) (def f ((x i64)) -> i64 x)",
+    "(type A (list A)) (def f ((x i64)) -> i64 x)",
+    "(type A B) (type B A) (def f ((x i64)) -> i64 x)",
+    "(type (F a) (list (F a))) (def f ((x i64)) -> i64 x)",
+    "(type (A x) (B x)) (type (B y) (list (A y))) (def f ((x i64)) -> i64 x)",
+    "(type A (fn (A) i64)) (def f ((x i64)) -> i64 x)",
+    "(module M (type A B) (type B A) (def f ((x i64)) -> i64 x))"
+  ], "Type error: cyclic type alias");
   const dosOk = xalStAllRejectedWithP(["(type (D0 x) (pair x x)) (type (D1 x) (D0 (D0 x))) (type (D2 x) (D1 (D1 x))) (type (D3 x) (D2 (D2 x))) (type (D4 x) (D3 (D3 x))) (type (D5 x) (D4 (D4 x))) (def f ((x (D5 i64))) -> i64 0)"], "Type error: type alias expansion limit exceeded");
-  const terrOk = xalStAllRejectedWithP(["(type (Table v) (map str v)) (def f ((x Table)) -> i64 0)", "(type (Table v) (map str v)) (def f ((x (Table i64 str))) -> i64 0)", "(type (Table v) (map str v)) (def f ((x (Table))) -> i64 0)", "(type Score i64) (def f ((x (Score i64))) -> i64 0)", "(type Score i64) (def f ((x (Score))) -> i64 0)", "(type Score) (def f ((x i64)) -> i64 x)", "(type Score i64 str) (def f ((x i64)) -> i64 x)", "(type (Bad) i64) (def f ((x i64)) -> i64 x)", "(type (Bad a a) (pair a a)) (def f ((x i64)) -> i64 x)", "(type i64 str) (def f ((x i64)) -> i64 x)", "(type Foo i64) (type Foo str) (def f ((x i64)) -> i64 x)", "(type Foo i64) (struct Foo (x i64))", "(type Bad UnknownType) (def f ((x i64)) -> i64 x)", "(type BadNil nil) (def f ((x i64)) -> i64 x)", "(type BadT t) (def f ((x i64)) -> i64 x)", "(type BadWc _) (def f ((x i64)) -> i64 x)", "(def (bad) ((x i64)) -> i64 x)", "(def (bad a a) ((x a)) -> a x)", "(def (bad i64) ((x i64)) -> i64 x)", "(def (bad !a) ((x i64)) -> i64 x)", "(def (bad a/b) ((x i64)) -> i64 x)", "(def (bad 123) ((x i64)) -> i64 x)", "(def (bad a . b) ((x a)) -> a x)", "(module M (def (bad) ((x i64)) -> i64 x))"], "Type error:");
-  const leakOk = xalStAllRejectedP(["(def (id q) ((x q)) -> q x) (def leaked ((x q)) -> q x)", "(def (id q) ((x q)) -> q x) (def leaked-let ((x i64)) -> i64 (let (((y q) x)) y))", "(type (Table v) (map str v)) (def leaked-tp ((x v)) -> v x)", "(def bad-fn1 ((f (fn i64 i64))) -> i64 0)", "(def bad-fn2 ((f (fn (i64)))) -> i64 0)", "(module M (export f) (type Secret i64) (def f ((x Secret)) -> Secret x)) (import M :as m) (def leak ((x m/Secret)) -> i64 x)", "(def bad-nb1 ((v (!vec (!map str i64)))) -> i64 0)", "(def bad-nb2 ((v (vec (!vec i64)))) -> i64 0)", "(def bad-nb3 ((v (vec !vec))) -> i64 0)", "(def bad-nb4 ((v (map str !map))) -> i64 0)", "(def bad-nb5 ((v (!list i64))) -> i64 0)", "(def bad-arg-nil ((v (vec nil))) -> i64 0)", "(def bad-arg-t ((v (list t))) -> i64 0)", "(def bad-arg-wc ((v (pair i64 _))) -> i64 0)", "(def bad-fn-nil ((f (fn (nil) i64))) -> i64 0)", "(struct BadBang1 (v (!vec i64)))", "(struct BadBang2 (m (!map str i64)))", "(struct BadBang3 (v !vec))", "(type UV (!vec i64)) (struct BadBangAlias (v UV))", "(struct Foo (a i64)) (def (id Foo) ((x Foo)) -> Foo (ensures (= (Foo-a result) (Foo-a x))) x)", "(data Foo (MkFoo (a i64))) (def (id Foo) ((x Foo)) -> Foo (ensures (equal result x)) x)", "(data BadDataBang1 (Mk (v (!vec i64))))", "(data BadDataBang2 (Mk (v !vec)))", "(type UV (!vec i64)) (data BadDataBangAlias (Mk (v UV)))", "(def bad-ret1 () -> (list (Bogus)) nil)", "(def bad-ret2 () -> (vec (Bogus)) (vec))", "(def bad-ret3 () -> (vec (!vec i64)) (vec))", "(def bad-ret4 () -> (map (Bogus)) (map))", "(type UV (!vec i64)) (def bad-ret5 () -> (vec UV) (vec))", "(module M (def bad-ret-mod () -> (vec (Bogus)) (vec)))", "(struct (Box a) (v a)) (def bad-ret6 () -> (Box (Bogus)) (make-Box 1))", "(def bad-val0 () -> (values) 0)", "(def bad-st1 ((x (struct (list i64)))) -> i64 0)", "(module M (def bad-val0-m () -> (values) 0))", "(module M (def bad-st1-m ((x (struct (list i64)))) -> i64 0))", "(data (Opt a) (OEmpty) (OSome (v a))) (def (f b) ((x a)) -> b x)"]);
+  const terrOk = xalStAllRejectedWithP([
+    "(type (Table v) (map str v)) (def f ((x Table)) -> i64 0)",
+    "(type (Table v) (map str v)) (def f ((x (Table i64 str))) -> i64 0)",
+    "(type (Table v) (map str v)) (def f ((x (Table))) -> i64 0)",
+    "(type Score i64) (def f ((x (Score i64))) -> i64 0)",
+    "(type Score i64) (def f ((x (Score))) -> i64 0)",
+    "(type Score) (def f ((x i64)) -> i64 x)",
+    "(type Score i64 str) (def f ((x i64)) -> i64 x)",
+    "(type (Bad) i64) (def f ((x i64)) -> i64 x)",
+    "(type (Bad a a) (pair a a)) (def f ((x i64)) -> i64 x)",
+    "(type i64 str) (def f ((x i64)) -> i64 x)",
+    "(type Foo i64) (type Foo str) (def f ((x i64)) -> i64 x)",
+    "(type Foo i64) (struct Foo (x i64))",
+    "(type Bad UnknownType) (def f ((x i64)) -> i64 x)",
+    "(type BadNil nil) (def f ((x i64)) -> i64 x)",
+    "(type BadT t) (def f ((x i64)) -> i64 x)",
+    "(type BadWc _) (def f ((x i64)) -> i64 x)",
+    "(def (bad) ((x i64)) -> i64 x)",
+    "(def (bad a a) ((x a)) -> a x)",
+    "(def (bad i64) ((x i64)) -> i64 x)",
+    "(def (bad !a) ((x i64)) -> i64 x)",
+    "(def (bad a/b) ((x i64)) -> i64 x)",
+    "(def (bad 123) ((x i64)) -> i64 x)",
+    "(def (bad a . b) ((x a)) -> a x)",
+    "(module M (def (bad) ((x i64)) -> i64 x))"
+  ], "Type error:");
+  const leakOk = xalStAllRejectedP([
+    "(def (id q) ((x q)) -> q x) (def leaked ((x q)) -> q x)",
+    "(def (id q) ((x q)) -> q x) (def leaked-let ((x i64)) -> i64 (let (((y q) x)) y))",
+    "(type (Table v) (map str v)) (def leaked-tp ((x v)) -> v x)",
+    "(def bad-fn1 ((f (fn i64 i64))) -> i64 0)",
+    "(def bad-fn2 ((f (fn (i64)))) -> i64 0)",
+    "(module M (export f) (type Secret i64) (def f ((x Secret)) -> Secret x)) (import M :as m) (def leak ((x m/Secret)) -> i64 x)",
+    "(def bad-nb1 ((v (!vec (!map str i64)))) -> i64 0)",
+    "(def bad-nb2 ((v (vec (!vec i64)))) -> i64 0)",
+    "(def bad-nb3 ((v (vec !vec))) -> i64 0)",
+    "(def bad-nb4 ((v (map str !map))) -> i64 0)",
+    "(def bad-nb5 ((v (!list i64))) -> i64 0)",
+    "(def bad-arg-nil ((v (vec nil))) -> i64 0)",
+    "(def bad-arg-t ((v (list t))) -> i64 0)",
+    "(def bad-arg-wc ((v (pair i64 _))) -> i64 0)",
+    "(def bad-fn-nil ((f (fn (nil) i64))) -> i64 0)",
+    "(struct BadBang1 (v (!vec i64)))",
+    "(struct BadBang2 (m (!map str i64)))",
+    "(struct BadBang3 (v !vec))",
+    "(type UV (!vec i64)) (struct BadBangAlias (v UV))",
+    "(struct Foo (a i64)) (def (id Foo) ((x Foo)) -> Foo (ensures (= (Foo-a result) (Foo-a x))) x)",
+    "(data Foo (MkFoo (a i64))) (def (id Foo) ((x Foo)) -> Foo (ensures (equal result x)) x)",
+    "(data BadDataBang1 (Mk (v (!vec i64))))",
+    "(data BadDataBang2 (Mk (v !vec)))",
+    "(type UV (!vec i64)) (data BadDataBangAlias (Mk (v UV)))",
+    "(def bad-ret1 () -> (list (Bogus)) nil)",
+    "(def bad-ret2 () -> (vec (Bogus)) (vec))",
+    "(def bad-ret3 () -> (vec (!vec i64)) (vec))",
+    "(def bad-ret4 () -> (map (Bogus)) (map))",
+    "(type UV (!vec i64)) (def bad-ret5 () -> (vec UV) (vec))",
+    "(module M (def bad-ret-mod () -> (vec (Bogus)) (vec)))",
+    "(struct (Box a) (v a)) (def bad-ret6 () -> (Box (Bogus)) (make-Box 1))",
+    "(def bad-val0 () -> (values) 0)",
+    "(def bad-st1 ((x (struct (list i64)))) -> i64 0)",
+    "(module M (def bad-val0-m () -> (values) 0))",
+    "(module M (def bad-st1-m ((x (struct (list i64)))) -> i64 0))",
+    "(data (Opt a) (OEmpty) (OSome (v a))) (def (f b) ((x a)) -> b x)"
+  ]);
   const src = ("(type TopScore i64)\n" + "(module TopRefMod\n" + "  (export WrapTop make-WrapTop WrapTop-v get-top)\n" + "  (struct WrapTop (v TopScore))\n" + "  (def get-top ((w WrapTop)) -> TopScore (WrapTop-v w)))\n" + "(module ResMod\n" + "  (export mod-res-tp)\n" + "  (def (mod-res-tp result) ((xs (list result))) -> (list result) xs))\n" + "(module M\n" + "  (export MScore MTable mswap mbump)\n" + "  (type MScore i64)\n" + "  (type (MTable v) (map str v))\n" + "  (def (mswap a b) ((p (pair a b))) -> (pair b a)\n" + "    (cons (cdr p) (car p)))\n" + "  (def mbump ((s MScore (> s 0))) -> (MScore (> result 1))\n" + "    (+ s 1)))\n" + "(module N\n" + "  (import M :as mm)\n" + "  (export use-m MBox make-MBox MBox-v)\n" + "  (struct MBox (v mm/MScore))\n" + "  (def use-m ((s mm/MScore (> s 0))) -> (mm/MScore (> result 1))\n" + "    (mm/mbump s)))\n" + "(import M)\n" + "(import N :only (use-m))\n" + "(import TopRefMod :as tr)\n" + "(import ResMod :as rm)\n" + "(type Score i64)\n" + "(type Env (map str i64))\n" + "(type (Table v) (map str v))\n" + "(type ScoreTable (Table Score))\n" + "(type (Pair2 x) (pair x x))\n" + "(type (Quad x) (Pair2 (Pair2 x)))\n" + "(type Thunk (fn () Score))\n" + "(type BinOp (fn (Score Score) Score))\n" + "(struct Player (name str) (score Score) (bag (Table Score)))\n" + "(struct SingleScore (val Score))\n" + "(struct Hook (run (fn () i64)) (prio Score))\n" + "(struct ShadowT (a i64))\n" + "(data Outcome (Win (pts Score)) (Lose (env Env)))\n" + "(data (WOpt a) (WNone) (WSome (v a)))\n" + "(type (WWrap x) (WOpt x))\n" + "(def (id a) ((x a)) -> a x)\n" + "(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n" + "(def (id-let a) ((x a)) -> a (let (((tmp a) x)) tmp))\n" + "(def- (local-second a b) ((x a) (y b)) -> b y)\n" + "(defun (dup a) ((x a)) -> (pair a a) (cons x x))\n" + "(defun-local (snd-pair a b) ((p (pair a b))) -> b (cdr p))\n" + "(def (quad-id a) ((q (Quad a))) -> (Quad a) q)\n" + "(def (id-res-tp result) ((xs (list result))) -> (list result) xs)\n" + "(def (len-shadow ShadowT) ((xs (list ShadowT))) -> (i64 (>= result 0)) (length xs))\n" + "(def wrap-wopt ((w (WWrap a))) -> (WWrap (WOpt a)) (WSome w))\n" + "(def is-nonempty ((xs list)) -> bool (not (null xs)))\n" + "(def list-ref-pred ((xs list)) -> (list (is-nonempty result))\n" + "  (requires (not (null xs)))\n" + "  xs)\n" + "(def add-scores ((a Score (> a 0)) (b Score (> b 0))) -> (Score (> result 0))\n" + "  (let (((s Score) (+ a b))) s))\n" + "(def outcome-pts ((o Outcome)) -> Score\n" + "  (match o ((Win p) p) ((Lose _) 0)))\n" + "(def env-get ((e Env)) -> Score (get-or e \"hp\" 0))\n" + "(def tbl-get ((tb ScoreTable)) -> Score (get-or tb \"k\" 0))\n" + "(def use-unqual ((s MScore) (tb (MTable MScore))) -> MScore (+ s (get-or tb \"x\" 0)))\n" + "(def keep-thunk ((f (fn () i64))) -> (fn () i64) f)\n" + "(def keep-binop ((f (fn (i64 i64) i64)) (x i64)) -> i64 (+ x 1))\n" + "(def keep-alias-fn ((f Thunk) (g BinOp)) -> (pair Thunk BinOp) (cons f g))\n" + "(def (keep-poly-fn a b) ((f (fn (a b) a))) -> (fn (a b) a) f)\n" + "(def dyn-binop ((f (fn (i64 i64) i64)) (a i64) (b i64)) -> i64 !dyn (funcall f a b))\n" + "(law id-self (x) (id x) x)\n" + "(law swap-involutive (x y) (swap (swap (cons x y))) (cons x y))\n" + "(law id-let-self (x) (id-let x) x)\n" + "(law dup-swap (x) (swap (dup x)) (dup x))\n" + "(law mod-swap-invol (x y) (mswap (mswap (cons x y))) (cons x y))\n");
   const pres = xalParseLisp(src);
-  if (((cycOk === null) || (dosOk === null) || (terrOk === null) || (leakOk === null) || (head(pres) === null))) {
-    return [sym("done"), null, ((cycOk === null) ? "cyclic type alias not rejected with expected error" : ((dosOk === null) ? "exponential type alias bomb not rejected with limit error" : ((terrOk === null) ? "arity mismatch or malformed header not rejected with Type error" : ((leakOk === null) ? "leaked type param, nested !, bad data !, bad ret, or malformed fn type not rejected" : tail(pres)))))];
+  if (((cycOk === null) ||
+    (dosOk === null) ||
+    (terrOk === null) ||
+    (leakOk === null) ||
+    (head(pres) === null))) {
+    return [
+      sym("done"),
+      null,
+      ((cycOk === null) ? "cyclic type alias not rejected with expected error" : ((dosOk === null) ? "exponential type alias bomb not rejected with limit error" : ((terrOk === null) ? "arity mismatch or malformed header not rejected with Type error" : ((leakOk === null) ? "leaked type param, nested !, bad data !, bad ret, or malformed fn type not rejected" : tail(pres)))))
+    ];
   } else if ((leanBin === null)) {
     return [sym("skip")];
   } else {
@@ -16143,7 +20275,31 @@ function xalStPrepWave2(leanBin, tmpDir, usePre) {
       const p = (tmpDir + "/wave2_test.lean");
       const full = (leanCode + "\ntheorem st_wave2_eval :\n" + "    Wave2Test.id (.int 7) = .int 7 ∧\n" + "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n" + "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n" + "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n" + "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n" + "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n" + "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) ∧\n" + "    Wave2Test.keep_thunk (.int 5) = .int 5 ∧\n" + "    Wave2Test.keep_binop (.int 0) (.int 9) = .int 10 := by decide\n" + "#print axioms st_wave2_eval\n");
       const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(full, "sorry")))));
-      const hasSpecs = (al_truthy(xalStrContainsP(leanCode, "theorem add_scores_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem m_mbump_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem n_use_m_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem len_shadow_spec")) ? (al_truthy(xalStrContainsP(leanCode, "def len_shadow_typed (__xal_var_xs : List AVal) : Int")) ? (al_truthy(xalStrContainsP(leanCode, "theorem law_swap_involutive")) ? xalStrContainsP(leanCode, "theorem law_mod_swap_invol") : null) : null) : null) : null) : null) : null);
+      const hasSpecs = (
+        al_truthy(xalStrContainsP(leanCode, "theorem add_scores_spec"))
+          ? (
+            al_truthy(xalStrContainsP(leanCode, "theorem m_mbump_spec"))
+              ? (
+                al_truthy(xalStrContainsP(leanCode, "theorem n_use_m_spec"))
+                  ? (
+                    al_truthy(xalStrContainsP(leanCode, "theorem len_shadow_spec"))
+                      ? (
+                        al_truthy(xalStrContainsP(leanCode, "def len_shadow_typed (__xal_var_xs : List AVal) : Int"))
+                          ? (
+                            al_truthy(xalStrContainsP(leanCode, "theorem law_swap_involutive"))
+                              ? xalStrContainsP(leanCode, "theorem law_mod_swap_invol")
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
       writeFile(p, full);
       return [sym("run"), [["wave2_test", p]], [p, dcnt, noSorrySrc, hasSpecs]];
     }
@@ -16170,8 +20326,20 @@ function xalStFinishWave2(leanBin, tmpDir, prep, resMap, usePre) {
     const err = nth(2n, rx);
     const noSorryAx = xalStNoSorryAxP(out, err);
     const noWarn = xalStNoWarnP(out, err);
-    const pass = ((rc === 0n) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? (al_truthy(noWarn) ? hasSpecs : null) : null) : null) : null);
-    return xalStReport("wave2-typing-parity-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" + String(dcnt)) : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(noSorrySrc)
+            ? (al_truthy(noSorryAx) ? (al_truthy(noWarn) ? hasSpecs : null) : null)
+            : null
+        )
+        : null
+    );
+    return xalStReport("wave2-typing-parity-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" + String(dcnt))
+        : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -16189,7 +20357,39 @@ function xalStTaPosSrc() {
  * patterns (F1) and struct patterns (F3) on unvalidated values.
  */
 function xalStTaExtractNegs() {
-  return ["(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) (0 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match (- v v) (0 1) (_ 2)))))", "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) ((or 0 1) 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((x (Box i64))) -> (i64 (= result 1)) (match x ((Bx v) (match (Bx (- v v)) ((Bx 0) 1) ((Bx _) 2)))))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0))) (match (- a a) (0 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (if (match (- v v) (0 t)) 1 2))))", "(data Tk (TNum (n i64)) (TStr (s str))) (def f ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match v (0 1) (_ 1)))))", "(struct Ps (a i64) (s str)) (struct (Cell a) (c a)) (def f ((x (Cell Ps))) -> (i64 (= result 1)) (if (match (cell-c x) ((Ps a s) t)) 1 2))", "(struct Ps (a i64) (s str)) (data (Box a) (Bx (v a))) (def f ((b (Box Ps))) -> (i64 (= result 1)) (match b ((Bx p) (if (match p ((Ps x y) t)) 1 2))))", "(struct Ps (a i64) (s str)) (struct Wrapper (inner Ps) (n i64)) (def f ((o Wrapper)) -> (i64 (= result 1)) (if (match o ((Wrapper (Ps a s) n) t)) 1 2))", "(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))", "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))", "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 1)) (if (equal (Bx-val b) (Bx-val b)) 1 0))", "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome n) (if (= n n) 1 0))))", "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64)) (p (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome a) (match p ((ONone) 1) ((OSome b) (if (= (+ a b) (+ b a)) 1 0))))))", "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))", "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))", "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))", "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))", "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))", "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))", "(struct (Bx a) (val a)) (def f ((b (Bx str))) -> (i64 (>= result 0)) (len (Bx-val b)))", "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)", "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)", "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))"];
+  return [
+    "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) (0 1) (_ 2))))",
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match (- v v) (0 1) (_ 2)))))",
+    "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) ((or 0 1) 1) (_ 2))))",
+    "(data (Box a) (Bx (v a))) (def f ((x (Box i64))) -> (i64 (= result 1)) (match x ((Bx v) (match (Bx (- v v)) ((Bx 0) 1) ((Bx _) 2)))))",
+    "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0))) (match (- a a) (0 1) (_ 2))))",
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (if (match (- v v) (0 t)) 1 2))))",
+    "(data Tk (TNum (n i64)) (TStr (s str))) (def f ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))",
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match v (0 1) (_ 1)))))",
+    "(struct Ps (a i64) (s str)) (struct (Cell a) (c a)) (def f ((x (Cell Ps))) -> (i64 (= result 1)) (if (match (cell-c x) ((Ps a s) t)) 1 2))",
+    "(struct Ps (a i64) (s str)) (data (Box a) (Bx (v a))) (def f ((b (Box Ps))) -> (i64 (= result 1)) (match b ((Bx p) (if (match p ((Ps x y) t)) 1 2))))",
+    "(struct Ps (a i64) (s str)) (struct Wrapper (inner Ps) (n i64)) (def f ((o Wrapper)) -> (i64 (= result 1)) (if (match o ((Wrapper (Ps a s) n) t)) 1 2))",
+    "(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))",
+    "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))",
+    "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))",
+    "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))",
+    "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 1)) (if (equal (Bx-val b) (Bx-val b)) 1 0))",
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome n) (if (= n n) 1 0))))",
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64)) (p (Opt i64))) -> (i64 (= result 1)) (match o ((ONone) 1) ((OSome a) (match p ((ONone) 1) ((OSome b) (if (= (+ a b) (+ b a)) 1 0))))))",
+    "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))",
+    "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))",
+    "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))",
+    "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))",
+    "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))",
+    "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))",
+    "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))",
+    "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))",
+    "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))",
+    "(struct (Bx a) (val a)) (def f ((b (Bx str))) -> (i64 (>= result 0)) (len (Bx-val b)))",
+    "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)",
+    "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)",
+    "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))"
+  ];
 }
 
 /**
@@ -16198,7 +20398,18 @@ function xalStTaExtractNegs() {
  * retried per alternative (F2, typed and AVal/law models), and no integer identity on two unvalidated ints (F1).
  */
 function xalStTaKernelNegs() {
-  return ["(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))", "(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))", "(def g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0))) (law g-59 () (g (list 5 9)) 9)", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))", "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))", "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))", "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)", "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))", "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"];
+  return [
+    "(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))",
+    "(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))",
+    "(def g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0))) (law g-59 () (g (list 5 9)) 9)",
+    "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))",
+    "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))",
+    "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))",
+    "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))",
+    "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)",
+    "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))",
+    "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"
+  ];
 }
 
 /**
@@ -16238,7 +20449,19 @@ function xalStTaNegsRefutedP(leanBin, tmpDir, resMap, keys, usePre) {
     const kp = head(keys);
     const rx = xalStGetLeanRes(leanBin, tmpDir, resMap, head(kp), tail(kp), usePre);
     const all = (nth(1n, rx) + "\n" + nth(2n, rx));
-    return ((!(nth(0n, rx) === 0n)) ? (al_truthy(xalStrContainsP(all, "error")) ? (al_truthy(xalStErrKindsOk(all)) ? xalStTaNegsRefutedP(leanBin, tmpDir, resMap, tail(keys), usePre) : null) : null) : null);
+    return (
+      (!(nth(0n, rx) === 0n))
+        ? (
+          al_truthy(xalStrContainsP(all, "error"))
+            ? (
+              al_truthy(xalStErrKindsOk(all))
+                ? xalStTaNegsRefutedP(leanBin, tmpDir, resMap, tail(keys), usePre)
+                : null
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -16261,13 +20484,49 @@ function xalStPrepTypesAudit(leanBin, tmpDir, usePre) {
         return [sym("done"), null, ("positive suite failed to extract: " + leanCode)];
       } else {
         const ppath = (tmpDir + "/types_audit.lean");
-        const hasSpecs = (al_truthy(xalStrContainsP(leanCode, "theorem opt_clamp_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem nr_dec_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem down_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem res_or_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem pt2_x0_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem or_guard_twin_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem or_guard_multi_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem law_or_guard_g_59")) ? xalStrContainsP(leanCode, "theorem opt_diff_spec") : null) : null) : null) : null) : null) : null) : null) : null);
+        const hasSpecs = (
+          al_truthy(xalStrContainsP(leanCode, "theorem opt_clamp_spec"))
+            ? (
+              al_truthy(xalStrContainsP(leanCode, "theorem nr_dec_spec"))
+                ? (
+                  al_truthy(xalStrContainsP(leanCode, "theorem down_spec"))
+                    ? (
+                      al_truthy(xalStrContainsP(leanCode, "theorem res_or_spec"))
+                        ? (
+                          al_truthy(xalStrContainsP(leanCode, "theorem pt2_x0_spec"))
+                            ? (
+                              al_truthy(xalStrContainsP(leanCode, "theorem or_guard_twin_spec"))
+                                ? (
+                                  al_truthy(xalStrContainsP(leanCode, "theorem or_guard_multi_spec"))
+                                    ? (
+                                      al_truthy(xalStrContainsP(leanCode, "theorem law_or_guard_g_59"))
+                                        ? xalStrContainsP(leanCode, "theorem opt_diff_spec")
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(leanCode, "sorry")))));
         const nr = (() => {
-  writeFile(ppath, leanCode);
-  return xalStTaPrepNegs(xalStTaKernelNegs(), tmpDir, 0n, usePre, null, null);
-})();
-        return [sym("run"), cons(["types_audit", ppath], head(nr)), [ppath, dcnt, noSorrySrc, hasSpecs, exRej, tail(nr)]];
+          writeFile(ppath, leanCode);
+          return xalStTaPrepNegs(xalStTaKernelNegs(), tmpDir, 0n, usePre, null, null);
+        })();
+        return [
+          sym("run"),
+          cons(["types_audit", ppath], head(nr)),
+          [ppath, dcnt, noSorrySrc, hasSpecs, exRej, tail(nr)]
+        ];
       }
     }
   }
@@ -16298,8 +20557,24 @@ function xalStFinishTypesAudit(leanBin, tmpDir, prep, resMap, usePre) {
     const err = nth(2n, rx);
     const noSorryAx = xalStNoSorryAxP(out, err);
     const kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, nkeys, usePre);
-    const pass = ((rc === 0n) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? (al_truthy(hasSpecs) ? (al_truthy(exRej) ? kernOk : null) : null) : null) : null) : null);
-    return xalStReport("types-audit-v01-v10-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStTaExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(nkeys))) : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " extract_rejected=" + (al_truthy(exRej) ? "t" : "nil") + " kernel_refuted=" + (al_truthy(kernOk) ? "t" : "nil") + " err=" + err + " out=" + out)));
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(noSorrySrc)
+            ? (
+              al_truthy(noSorryAx)
+                ? (al_truthy(hasSpecs) ? (al_truthy(exRej) ? kernOk : null) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("types-audit-v01-v10-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStTaExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(nkeys)))
+        : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " extract_rejected=" + (al_truthy(exRej) ? "t" : "nil") + " kernel_refuted=" + (al_truthy(kernOk) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
   }
 }
 
@@ -16327,7 +20602,59 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
     const k14 = xalStR5Soundness();
     const k15 = xalStFinishWave2(leanBin, tmpDir, xalStPrepWave2(leanBin, tmpDir, usePre), null, usePre);
     const k16 = xalStFinishTypesAudit(leanBin, tmpDir, xalStPrepTypesAudit(leanBin, tmpDir, usePre), null, usePre);
-    return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+    return (
+      al_truthy(xalStCallgraphCycles())
+        ? (
+          al_truthy(k1)
+            ? (
+              al_truthy(k2)
+                ? (
+                  al_truthy(k3)
+                    ? (
+                      al_truthy(k4)
+                        ? (
+                          al_truthy(k5)
+                            ? (
+                              al_truthy(k6)
+                                ? (
+                                  al_truthy(k7)
+                                    ? (
+                                      al_truthy(k8)
+                                        ? (
+                                          al_truthy(k9)
+                                            ? (
+                                              al_truthy(k10)
+                                                ? (
+                                                  al_truthy(k11)
+                                                    ? (
+                                                      al_truthy(k12)
+                                                        ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null)
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -16369,7 +20696,59 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
     const k14 = xalStR5Soundness();
     const k15 = xalStFinishWave2(leanBin, tmpDir, p15, resMap, true);
     const k16 = xalStFinishTypesAudit(leanBin, tmpDir, p16, resMap, true);
-    return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+    return (
+      al_truthy(xalStCallgraphCycles())
+        ? (
+          al_truthy(k1)
+            ? (
+              al_truthy(k2)
+                ? (
+                  al_truthy(k3)
+                    ? (
+                      al_truthy(k4)
+                        ? (
+                          al_truthy(k5)
+                            ? (
+                              al_truthy(k6)
+                                ? (
+                                  al_truthy(k7)
+                                    ? (
+                                      al_truthy(k8)
+                                        ? (
+                                          al_truthy(k9)
+                                            ? (
+                                              al_truthy(k10)
+                                                ? (
+                                                  al_truthy(k11)
+                                                    ? (
+                                                      al_truthy(k12)
+                                                        ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null)
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -16379,9 +20758,23 @@ function xalRunSelfTestIn(opts, tmpDir) {
   const t0 = sysTimeNs();
   const leanBin = xalResolveLean(al_map_get_or(opts, "lean", null));
   const njobs = al_map_get_or(opts, "jobs", 6n);
-  const allOk = (((leanBin === null) || (njobs <= 1n)) ? xalRunSelfTestSerial(leanBin, tmpDir) : xalRunSelfTestParallel(leanBin, tmpDir, njobs));
+  const allOk = (
+    ((leanBin === null) || (njobs <= 1n))
+      ? xalRunSelfTestSerial(leanBin, tmpDir)
+      : xalRunSelfTestParallel(leanBin, tmpDir, njobs)
+  );
   const ms = xalFormatMs((sysTimeNs() - t0));
-  print(("SELF-TEST " + (al_truthy(allOk) ? ((leanBin === null) ? "PASSED WITH 12 SKIPPED CHECKS (lean not found)" : "ALL PASSED") : "FAILED") + " in " + ms + " ms" + ((leanBin === null) ? " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" : "")));
+  print(
+    ("SELF-TEST " + (
+      al_truthy(allOk)
+        ? ((leanBin === null) ? "PASSED WITH 12 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        : "FAILED"
+    ) + " in " + ms + " ms" + (
+      (leanBin === null)
+        ? " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        : ""
+    ))
+  );
   if (al_truthy(allOk)) {
     return 0n;
   } else {
@@ -16392,14 +20785,25 @@ function xalRunSelfTestIn(opts, tmpDir) {
 /** Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally. */
 /** @caps (!io !fs !exec !actors !try) */
 function xalRunSelfTest(opts) {
-  const ex = sysExec(["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d \"$1\"", "_", "/tmp/alien-lean-test.XXXXXXXX"], "");
+  const ex = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "umask 077 && exec /usr/bin/mktemp -d \"$1\"",
+      "_",
+      "/tmp/alien-lean-test.XXXXXXXX"
+    ],
+    ""
+  );
   const tmpDir = xalTrimRight(nth(1n, ex));
   if (((!(head(ex) === 0n)) || (al_len(tmpDir) === 0n))) {
     return xalErr("could not create private Lean self-test directory");
   } else {
-    const result = xaTry((() => {
-  return xalRunSelfTestIn(opts, tmpDir);
-}));
+    const result = xaTry(
+      (() => {
+        return xalRunSelfTestIn(opts, tmpDir);
+      })
+    );
     const cleanup = sysExec(["/usr/bin/rm", "-rf", "--", tmpDir], "");
     if ((!(head(cleanup) === 0n))) {
       return xalErr("could not remove private Lean self-test directory");

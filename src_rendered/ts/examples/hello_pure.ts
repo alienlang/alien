@@ -62,14 +62,17 @@ export namespace adt.core {
     const __xar_m = opt;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return fallback;
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && ((v) => (v > 0n))(__xar_m.val)) {
-      const v = __xar_m.val;
-      return v;
-    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
-      return fallback;
-    } else {
-      return null;
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      const v = __xar_m.val;
+      if ((v > 0n)) {
+        return v;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      return fallback;
+    }
+    return null;
   }
 
   /** Demonstrates nested Option/Result pattern matching with :when guards and a non-negative refinement. */
@@ -78,20 +81,27 @@ export namespace adt.core {
     const __xar_m = opt;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
       return 0n;
-    } else if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok")) && ((n) => (n > 10n))(__xar_m.val.val)) {
+    }
+    if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok"))) {
       const n = __xar_m.val.val;
-      return (n * 2n);
-    } else if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok")) && ((n) => (n > 0n))(__xar_m.val.val)) {
+      if ((n > 10n)) {
+        return (n * 2n);
+      }
+    }
+    if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok"))) {
       const n = __xar_m.val.val;
-      return n;
-    } else if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok"))) {
+      if ((n > 0n)) {
+        return n;
+      }
+    }
+    if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Ok"))) {
       return 0n;
-    } else if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Err"))) {
+    }
+    if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "Err"))) {
       const _msg = __xar_m.val.msg;
       return 0n;
-    } else {
-      return null;
     }
+    return null;
   }
 
 }
@@ -186,25 +196,58 @@ function defaultScore(m: ScoreMap, key: string): bigint {
 export function demo(): unknown {
   const seedPair = swap(cons(0n, 19n));
   const seedVal = applyTwice(((n) => {
-  return (n + 1n);
-}), head(seedPair));
+    return (n + 1n);
+  }), head(seedPair));
   const boxed = adt.makeBox(clampPos(seedVal));
   const optHit = adt.Some(adt.Ok(adt.boxVal(boxed)));
   const optMiss = adt.None();
   const defaults: ScoreMap = new Map([["fallback", 7n]]);
   const fallback = defaultScore(defaults, "fallback");
   const arenaRes = (() => {
-  const m0: ReadonlyMap<string, EntryVec> = new Map(); // !unique
-  const m1: ReadonlyMap<string, EntryVec> = buildUniqueIndex(0n, 100n, m0); // !unique
-  const origCnt = al_len(m1);
-  const m2: ReadonlyMap<string, EntryVec> = mapDel(m1, "agent-0"); // !unique
-  const sScore = adt.scoreResult(optHit);
-  const sNone = adt.unwrapOr(optMiss, fallback);
-  const [cnt, id, sq] = stats(m2, "agent-42");
-  return [origCnt, cnt, id, sq, sScore, sNone];
-})();
+    const m0: ReadonlyMap<string, EntryVec> = new Map(); // !unique
+    const m1: ReadonlyMap<string, EntryVec> = buildUniqueIndex(0n, 100n, m0); // !unique
+    const origCnt = al_len(m1);
+    const m2: ReadonlyMap<string, EntryVec> = mapDel(m1, "agent-0"); // !unique
+    const sScore = adt.scoreResult(optHit);
+    const sNone = adt.unwrapOr(optMiss, fallback);
+    const [cnt, id, sq] = stats(m2, "agent-42");
+    return [origCnt, cnt, id, sq, sScore, sNone];
+  })();
   const hdr = bytesConcat(["ALIN", bytesU32(1n), bytesU64(42n)]);
   const simd = simdSummary();
-  return [sym("pure-ok"), [sym("orig-len"), nth(0n, arenaRes), sym("after-del"), nth(1n, arenaRes), sym("id"), nth(2n, arenaRes), sym("sq"), nth(3n, arenaRes)], [sym("adt-score"), nth(4n, arenaRes), sym("adt-none"), nth(5n, arenaRes)], [sym("simd-f32-dot"), nth(0n, simd), sym("i32-sum"), nth(1n, simd), sym("u8-find"), nth(2n, simd), sym("u8-sum"), nth(3n, simd)], [sym("bytes-len"), al_len(hdr), sym("magic"), al_sub(hdr, 0n, 4n), sym("ver"), bytesU32At(hdr, 4n), sym("val"), bytesU64At(hdr, 8n)]];
+  return [
+    sym("pure-ok"),
+    [
+      sym("orig-len"),
+      nth(0n, arenaRes),
+      sym("after-del"),
+      nth(1n, arenaRes),
+      sym("id"),
+      nth(2n, arenaRes),
+      sym("sq"),
+      nth(3n, arenaRes)
+    ],
+    [sym("adt-score"), nth(4n, arenaRes), sym("adt-none"), nth(5n, arenaRes)],
+    [
+      sym("simd-f32-dot"),
+      nth(0n, simd),
+      sym("i32-sum"),
+      nth(1n, simd),
+      sym("u8-find"),
+      nth(2n, simd),
+      sym("u8-sum"),
+      nth(3n, simd)
+    ],
+    [
+      sym("bytes-len"),
+      al_len(hdr),
+      sym("magic"),
+      al_sub(hdr, 0n, 4n),
+      sym("ver"),
+      bytesU32At(hdr, 4n),
+      sym("val"),
+      bytesU64At(hdr, 8n)
+    ]
+  ];
 }
 

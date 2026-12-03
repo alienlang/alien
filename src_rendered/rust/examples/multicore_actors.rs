@@ -143,6 +143,21 @@ pub fn demo() -> Val {
     let b2 = nth(2, r2);
     let fv1 = nth(3, r1);
     let uv1 = nth(4, r1);
-    vec![sym("actors-ok"), vec![sym("workers"), 4, sym("fib30x4"), total], vec![sym("zerocopy-bytes"), nth(0, r1), sym("ptr-eq-1"), al_eq(sb, b1), sym("ptr-eq-2"), al_eq(b1, b2), sym("f32-sum"), f64_to_int(fv1.iter().sum()), sym("u8-sum"), uv1.iter().sum()]]
+    vec![
+        sym("actors-ok"),
+        vec![sym("workers"), 4, sym("fib30x4"), total],
+        vec![
+            sym("zerocopy-bytes"),
+            nth(0, r1),
+            sym("ptr-eq-1"),
+            al_eq(sb, b1),
+            sym("ptr-eq-2"),
+            al_eq(b1, b2),
+            sym("f32-sum"),
+            f64_to_int(fv1.iter().sum()),
+            sym("u8-sum"),
+            uv1.iter().sum()
+        ]
+    ]
 }
 

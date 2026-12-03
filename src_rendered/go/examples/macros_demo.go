@@ -108,7 +108,11 @@ func demo() any {
 	e := to(3, 4, dbl)
 	f := doto([]any{1, 2}, car(), cdr())
 	g := letOk(x(parsePositive(7))(y(parsePositive((x + 3)))), alCons(alSym("ok"), (y * 2)))
-	h := condLet(v(lookupPos(scores, "beta"), (v + 100)), v(lookupPos(scores, "alpha"), (v + 5)), else_(0))
+	h := condLet(
+		v(lookupPos(scores, "beta"), (v + 100)),
+		v(lookupPos(scores, "alpha"), (v + 5)),
+		else_(0),
+	)
 	i := someTo(scores, lookupPos("alpha"), safeHalf, inc)
 	j := someTo(scores, lookupPos("beta"), safeHalf, inc)
 	k := asTo(3, n, (n + 7), (n * 2), (100 - n))
@@ -117,7 +121,37 @@ func demo() any {
 	nt := scoreVal(makeScore(42))
 	lr := letResult(x(checkPosRes(7))(y(checkPosRes((x + 3)))), result.ok((y * 2)))
 	ls := letSome((x(lookupPosOpt(scores, "alpha")))(y(result.some(5))), result.some((x + y)))
-	dw := doWith(result.optionAndThen, (x(lookupPosOpt(scores, "alpha")))(_(result.some(0)), y(result.some(2))), result.some((x * y)))
-	return []any{alSym("macros-ok"), []any{alSym("when"), a, alSym("unless"), b, alSym("if-let"), c, alSym("when-let"), d}, []any{alSym("thread"), e, alSym("doto"), f, alSym("let-ok"), g, alSym("cond-let"), h}, []any{alSym("some-ok"), i, alSym("some-nil"), j, alSym("as"), k, alSym("cond"), l, alSym("and-let"), m}, []any{alSym("newtype"), nt, alSym("let-result"), result.resultUnwrapOr(lr, 0), alSym("let-some"), result.optionUnwrapOr(ls, 0), alSym("do-with"), result.optionUnwrapOr(dw, 0)}}
+	dw := doWith(
+		result.optionAndThen,
+		(x(lookupPosOpt(scores, "alpha")))(_(result.some(0)), y(result.some(2))),
+		result.some((x * y)),
+	)
+	return []any{
+		alSym("macros-ok"),
+		[]any{alSym("when"), a, alSym("unless"), b, alSym("if-let"), c, alSym("when-let"), d},
+		[]any{alSym("thread"), e, alSym("doto"), f, alSym("let-ok"), g, alSym("cond-let"), h},
+		[]any{
+			alSym("some-ok"),
+			i,
+			alSym("some-nil"),
+			j,
+			alSym("as"),
+			k,
+			alSym("cond"),
+			l,
+			alSym("and-let"),
+			m,
+		},
+		[]any{
+			alSym("newtype"),
+			nt,
+			alSym("let-result"),
+			result.resultUnwrapOr(lr, 0),
+			alSym("let-some"),
+			result.optionUnwrapOr(ls, 0),
+			alSym("do-with"),
+			result.optionUnwrapOr(dw, 0),
+		},
+	}
 }
 

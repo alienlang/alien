@@ -46,7 +46,13 @@ worker(Parent, Id, N) ->
 spawn_fib_workers(Parent, Ids, N, Acc) ->
     case (Ids =:= nil orelse Ids =:= []) of
         true -> lists:reverse(Acc);
-        false -> spawn_fib_workers(Parent, al_cdr(Ids), N, [spawn(fun() -> worker(Parent, al_car(Ids), N) end) | Acc])
+        false ->
+            spawn_fib_workers(
+                Parent,
+                al_cdr(Ids),
+                N,
+                [spawn(fun() -> worker(Parent, al_car(Ids), N) end) | Acc]
+            )
     end.
 
 %% Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
@@ -107,7 +113,22 @@ demo() ->
     B2 = al_nth(2, R2),
     Fv1 = al_nth(3, R1),
     Uv1 = al_nth(4, R1),
-    ['actors-ok', [workers, 4, fib30x4, Total], ['zerocopy-bytes', al_nth(0, R1), 'ptr-eq-1', (Sb =:= B1), 'ptr-eq-2', (B1 =:= B2), 'f32-sum', trunc(al_vec_sum(Fv1)), 'u8-sum', al_vec_sum(Uv1)]].
+    [
+        'actors-ok',
+        [workers, 4, fib30x4, Total],
+        [
+            'zerocopy-bytes',
+            al_nth(0, R1),
+            'ptr-eq-1',
+            (Sb =:= B1),
+            'ptr-eq-2',
+            (B1 =:= B2),
+            'f32-sum',
+            trunc(al_vec_sum(Fv1)),
+            'u8-sum',
+            al_vec_sum(Uv1)
+        ]
+    ].
 
 %% Alien semantics helpers
 

@@ -112,7 +112,11 @@ function demo() {
   const e = to(3n, 4n, dbl);
   const f = doto([1n, 2n], car(), cdr());
   const g = letOk(x(parsePositive(7n))(y(parsePositive((x + 3n)))), cons(sym("ok"), (y * 2n)));
-  const h = condLet(v(lookupPos(scores, "beta"), (v + 100n)), v(lookupPos(scores, "alpha"), (v + 5n)), else_(0n));
+  const h = condLet(
+    v(lookupPos(scores, "beta"), (v + 100n)),
+    v(lookupPos(scores, "alpha"), (v + 5n)),
+    else_(0n)
+  );
   const i = someTo(scores, lookupPos("alpha"), safeHalf, inc);
   const j = someTo(scores, lookupPos("beta"), safeHalf, inc);
   const k = asTo(3n, n, (n + 7n), (n * 2n), (100n - n));
@@ -121,7 +125,26 @@ function demo() {
   const nt = scoreVal(makeScore(42n));
   const lr = letResult(x(checkPosRes(7n))(y(checkPosRes((x + 3n)))), result.ok((y * 2n)));
   const ls = letSome((x(lookupPosOpt(scores, "alpha")))(y(result.some(5n))), result.some((x + y)));
-  const dw = doWith(result.optionAndThen, (x(lookupPosOpt(scores, "alpha")))(_(result.some(0n)), y(result.some(2n))), result.some((x * y)));
-  return [sym("macros-ok"), [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d], [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h], [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m], [sym("newtype"), nt, sym("let-result"), result.resultUnwrapOr(lr, 0n), sym("let-some"), result.optionUnwrapOr(ls, 0n), sym("do-with"), result.optionUnwrapOr(dw, 0n)]];
+  const dw = doWith(
+    result.optionAndThen,
+    (x(lookupPosOpt(scores, "alpha")))(_(result.some(0n)), y(result.some(2n))),
+    result.some((x * y))
+  );
+  return [
+    sym("macros-ok"),
+    [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
+    [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h],
+    [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m],
+    [
+      sym("newtype"),
+      nt,
+      sym("let-result"),
+      result.resultUnwrapOr(lr, 0n),
+      sym("let-some"),
+      result.optionUnwrapOr(ls, 0n),
+      sym("do-with"),
+      result.optionUnwrapOr(dw, 0n)
+    ]
+  ];
 }
 

@@ -39,7 +39,11 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
             case (D > MaxDepth) of
                 true -> nil;
                 false -> case (is_list(Node) andalso Node =/= []) of
-                    true -> ast_bounded_loop([[al_car(Node) | al_wrap((D + 1))] | [[al_cdr(Node) | D] | Rest]], al_wrap((Rem - 1)), MaxDepth);
+                    true -> ast_bounded_loop(
+                        [[al_car(Node) | al_wrap((D + 1))] | [[al_cdr(Node) | D] | Rest]],
+                        al_wrap((Rem - 1)),
+                        MaxDepth
+                    );
                     false -> case (is_tuple(Node) andalso element(1, Node) =:= al_vec) of
                         true -> N = al_len(Node),
                         case (N > Rem) of
@@ -70,7 +74,31 @@ ast_bounded_p(Form, MaxNodes, MaxDepth) ->
 % local
 % -spec valid_req_fields_p(any(), any(), any(), any()) -> boolean().
 valid_req_fields_p(ReplyPid, ReplyPort, Code, FnName) ->
-    case is_pid(ReplyPid) of true -> case is_number(ReplyPort) of true -> case (ReplyPort >= 1024) of true -> case (ReplyPort =< 65535) of true -> case (is_list(Code) andalso Code =/= []) of true -> case al_truthy(ast_bounded_p(Code, 4096, 64)) of true -> (is_list(FnName) andalso (al_len(FnName) > 0) andalso (al_len(FnName) =< 128)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case is_pid(ReplyPid) of
+        true ->
+            case is_number(ReplyPort) of
+                true ->
+                    case (ReplyPort >= 1024) of
+                        true ->
+                            case (ReplyPort =< 65535) of
+                                true ->
+                                    case (is_list(Code) andalso Code =/= []) of
+                                        true ->
+                                            case al_truthy(ast_bounded_p(Code, 4096, 64)) of
+                                                true ->
+                                                    (is_list(FnName) andalso (al_len(FnName) > 0) andalso (al_len(FnName) =< 128));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
 % local
@@ -136,7 +164,14 @@ run_server(Port) ->
 run_client(SrvPort, CliPort) ->
     node_connect(1, "127.0.0.1", SrvPort),
     RemoteMain = make_pid(1, 1),
-    Code = [[def, 'agent-task', [m], [list, [get, m, [quote, kind]], ['*', [get, m, [quote, n]], 2], [len, [get, m, [quote, v]]]]]],
+    Code = [
+        [
+            def,
+            'agent-task',
+            [m],
+            [list, [get, m, [quote, kind]], ['*', [get, m, [quote, n]], 2], [len, [get, m, [quote, v]]]]
+        ]
+    ],
     M = #{kind => 'shipped-ast', n => 1000000000000000000000000000000, v => al_vec([10, 20, 30, 40])},
     _S = (RemoteMain ! {jitreq, self(), CliPort, Code, "agent-task", M}),
     Ans = receive
@@ -151,14 +186,24 @@ run_client(SrvPort, CliPort) ->
 % !caps: (!actors !exec)
 % -spec spawn_srv(pid(), string(), string(), port()) -> any().
 spawn_srv(Parent, Comp, SrvLp, Port) ->
-    (Parent ! sys_exec([Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", ("(" ++ al_str(Port) ++ ")")], "")).
+    (Parent ! sys_exec(
+    [Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", ("(" ++ al_str(Port) ++ ")")],
+    ""
+)).
 
 %% Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 % local
 % !caps: !exec
 % -spec mk_priv_dir() -> string().
 mk_priv_dir() ->
-    Ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], ""),
+    Ex = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""
+        ],
+        ""
+    ),
     Rc = al_nth(0, Ex),
     Td = rstrip_nl_loop(al_nth(1, Ex), al_len(al_nth(1, Ex))),
     case ((Rc =:= 0) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
@@ -171,7 +216,14 @@ mk_priv_dir() ->
 % !caps: !exec
 % -spec random_port() -> port().
 random_port() ->
-    R = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], ""),
+    R = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"
+        ],
+        ""
+    ),
     Out = rstrip_nl_loop(al_nth(1, R), al_len(al_nth(1, R))),
     case ((al_nth(0, R) =:= 0) andalso (al_len(Out) > 0)) of
         true -> al_int(Out);

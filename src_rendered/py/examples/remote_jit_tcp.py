@@ -115,7 +115,31 @@ def ast_bounded_p(form, max_nodes: int, max_depth: int) -> bool:
 # so malformed requests are dropped before reaching the JIT sandbox.
 # local
 def valid_req_fields_p(reply_pid, reply_port, code, fn_name) -> bool:
-    return (((((((stringp(fn_name) and (al_bool((al_len(fn_name) > 0)) and al_bool((al_len(fn_name) <= 128)))) if al_truthy(ast_bounded_p(code, 4096, 64)) else None) if pairp(code) else None) if (reply_port <= 65535) else None) if (reply_port >= 1024) else None) if numberp(reply_port) else None) if al_truthy(pidp(reply_pid)) else None)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (stringp(fn_name) and (al_bool((al_len(fn_name) > 0)) and al_bool((al_len(fn_name) <= 128))))
+                            if al_truthy(ast_bounded_p(code, 4096, 64))
+                            else None
+                        )
+                        if pairp(code)
+                        else None
+                    )
+                    if (reply_port <= 65535)
+                    else None
+                )
+                if (reply_port >= 1024)
+                else None
+            )
+            if numberp(reply_port)
+            else None
+        )
+        if al_truthy(pidp(reply_pid))
+        else None
+    )
 
 # Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
 # local
@@ -155,7 +179,11 @@ def srv_loop():
                 return sym("bye")
             case JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(valid_req_fields_p(reply_pid, reply_port, code, fn_name)):
                 sb_res = xa_jit_sandbox(code, fn_name, [payload], "none", 1048576, 100000)
-                jit_ans = (al_at(sb_res, 1) if (vecp(sb_res) and al_eq(al_at(sb_res, 0), sym("ok"))) else [sym("sandbox-err"), sb_res])
+                jit_ans = (
+                    al_at(sb_res, 1)
+                    if (vecp(sb_res) and al_eq(al_at(sb_res, 0), sym("ok")))
+                    else [sym("sandbox-err"), sb_res]
+                )
                 xa_try((lambda : (node_connect(2, "127.0.0.1", reply_port), send(reply_pid, JitResp(sym("remote-jit-ok"), self(), jit_ans)))[-1]))
                 return srv_loop()
             case _:
@@ -172,23 +200,63 @@ def run_server(port: Port):
 def run_client(srv_port: Port, cli_port: Port) -> list[Any]:
     node_connect(1, "127.0.0.1", srv_port)
     remote_main = make_pid(1, 1)
-    code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]]
-    m: PayloadMap = {sym("kind"): sym("shipped-ast"), sym("n"): 1000000000000000000000000000000, sym("v"): [10, 20, 30, 40]}
+    code = [
+        [
+            sym("def"),
+            sym("agent-task"),
+            [sym("m")],
+            [
+                sym("list"),
+                [sym("get"), sym("m"), [sym("quote"), sym("kind")]],
+                [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2],
+                [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]
+            ]
+        ]
+    ]
+    m: PayloadMap = {
+        sym("kind"): sym("shipped-ast"),
+        sym("n"): 1000000000000000000000000000000,
+        sym("v"): [10, 20, 30, 40]
+    }
     _s = send(remote_main, JitReq(self(), cli_port, code, "agent-task", m))
-    ans = (lambda __xar_msg: (raise_err("Remote JIT client timed out") if (__xar_msg is None) else (lambda __xar_m: ((lambda tag, worker, res: [tag, worker, res])(__xar_m.tag, __xar_m.worker, __xar_m.ans) if isinstance(__xar_m, JitResp) else None))(__xar_msg[1])))(recv_timeout(5000))
+    ans = (
+        lambda __xar_msg:
+            (
+                raise_err("Remote JIT client timed out")
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda tag, worker, res: [tag, worker, res])(__xar_m.tag, __xar_m.worker, __xar_m.ans)
+                            if isinstance(__xar_m, JitResp)
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(5000))
     send(remote_main, JitBye())
     return ans
 
 # Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 # !caps: (!actors !exec)
 def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: Port):
-    return send(parent, sys_exec([comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", ("(" + str(port) + ")")], ""))
+    return send(
+        parent,
+        sys_exec([comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", ("(" + str(port) + ")")], "")
+    )
 
 # Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 # local
 # !caps: !exec
 def mk_priv_dir() -> str:
-    ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "")
+    ex = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""
+        ],
+        ""
+    )
     rc = nth(0, ex)
     td = rstrip_nl_loop(nth(1, ex), al_len(nth(1, ex)))
     if (al_num_eq(rc, 0) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
@@ -200,7 +268,14 @@ def mk_priv_dir() -> str:
 # local
 # !caps: !exec
 def random_port() -> Port:
-    r = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "")
+    r = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"
+        ],
+        ""
+    )
     out = rstrip_nl_loop(nth(1, r), al_len(nth(1, r)))
     if (al_num_eq(nth(0, r), 0) and (al_len(out) > 0)):
         return al_int(out)
@@ -220,7 +295,21 @@ def demo(compiler_bin: str):
     _bg = spawn(spawn_srv, [me, compiler_bin, srv_lp, p1])
     _wait = recv_timeout(400)
     res = run_client(p1, p2)
-    _srv_done = (lambda __xar_msg: (None if (__xar_msg is None) else (lambda __xar_m: ((lambda _rc, _out, _err: True)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(2000))
+    _srv_done = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda _rc, _out, _err: True)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                            if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(2000))
     _rm = sys_exec(["/bin/rm", "-rf", "--", td], "")
     return res
 
