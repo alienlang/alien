@@ -7,18 +7,19 @@ Head-to-head benchmark charts and auto-updated tables comparing **Alien (`-O1` /
 ## Table of Contents
 
 1. [Overview & Methodology](#1-overview--methodology)
-2. [Edit-Compile-Run Latency](#2-edit-compile-run-latency)
-3. [Steady-State Execution](#3-steady-state-execution)
-4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
-5. [Code & Compiled Binary Footprint](#5-code--compiled-binary-footprint)
-6. [Additional Measured Performance (Linux x86-64)](#6-additional-measured-performance-linux-x86-64)
-7. [Reproducing & Auto-Updating](#7-reproducing--auto-updating)
+2. [Pure Compile Time (Cold Build Only)](#2-pure-compile-time-cold-build-only)
+3. [Pure Runtime — Steady-State Execution Only](#3-pure-runtime--steady-state-execution-only)
+4. [End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](#4-end-to-end-agent-loop-cold-compile--single-run-small-programs)
+5. [Workload 5: Lean 4 Formal Verifiability](#5-workload-5-lean-4-formal-verifiability)
+6. [Code & Compiled Binary Footprint](#6-code--compiled-binary-footprint)
+7. [Additional Measured Performance (Linux x86-64)](#7-additional-measured-performance-linux-x86-64)
+8. [Reproducing & Auto-Updating](#8-reproducing--auto-updating)
 
 ---
 
 ## 1. Overview & Methodology
 
-All charts and tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
+All charts and tables in Sections 2–6 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, `pmap`, scoped `with-arena`, and static zero-libc ELF64 emission.
@@ -26,37 +27,19 @@ All charts and tables in Sections 2–5 are generated automatically from [`bench
 
 ---
 
-## 2. Edit-Compile-Run Latency
+## 2. Pure Compile Time (Cold Build Only)
 
-For AI agents iterating in tight edit -> compile -> run -> verify loops, wall-clock latency is the sum of cold compile time and execution time (`compile_med + run_med`). Alien `-O1` and `-O2` lead every workload by combining fast native compilation with competitive steady-state execution.
+Cold build latency for the full Mini-Alien core (`1,313–2,835 LOC`), excluding execution time. Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
-![Alien vs C, Rust, and Python Edit-Compile-Run Latency](assets/bench-edit-compile-run.svg)
-
-<!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython 3.12) |
-|---|---:|---:|---:|---:|
-| Cold Compile | **152.8 / 241.6 ms** | 603.3 / 2,328.7 ms | 1,011.2 / 3,887.0 ms | n/a |
-| `parse-audit` (`5.40 MB`, `576k` nodes) | **366.8 / 351.6 ms** | 814.3 / 2,429.6 ms | 1,937.2 / 4,088.0 ms | 2,009.5 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **255.6 / 316.0 ms** | 694.7 / 2,385.7 ms | 1,262.8 / 3,942.8 ms | 1,296.0 ms |
-| `parallel-batch` (`56` files, `2.80M` nodes) | **385.4 / 389.3 ms** | 948.0 / 2,456.5 ms | 1,975.1 / 4,226.9 ms | 2,454.9 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **107.4 ms** *(30.7 s/s)* | 2,254.0 / 3,958.0 ms | 3,836.7 / 6,860.5 ms | 452.9 ms |
-| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 106 |
-| Code Size / Binary | **1,313 LOC / 326–351 KB** | 2,835 LOC / 72 KB | 2,452 LOC / 4.82 MB | 1,637 LOC |
-<!-- BENCH:HEADLINE_TABLE:END -->
-
-<!-- BENCH:STEADY_SUMMARY:START -->
-In steady-state execution on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
-<!-- BENCH:STEADY_SUMMARY:END -->
-
-<sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), whereas the C and Rust arms fork `cc`/`rustc` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Python has no separate compile step (`n/a`).*
+![Pure Compile Time — Cold Build Only](assets/bench-compile-time.svg)
 
 ---
 
-## 3. Steady-State Execution
+## 3. Pure Runtime — Steady-State Execution Only
 
-Excluding compilation, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`) via zero-copy `slice`/`sym` scanning, `with-arena` bump allocation, and borrowed fork-join `pmap`, while compiling an order of magnitude faster than `gcc -O2` and `rustc -O`.
+Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`) via zero-copy `slice`/`sym` scanning, `with-arena` bump allocation, and borrowed fork-join `pmap`, while trailing `gcc -O2` by ~9–30% on the Mini-Alien suite (Python steady-state times are listed in the chart footer and full table so native bars remain uncompressed).
 
-![Alien vs C, Rust, and Python Steady-State Execution Time](assets/bench-steady-state.svg)
+![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
 
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | C `-O0` | Rust `-O` | Rust `-O0` | Python (CPython 3.12) | Alien vs Rust `-O` |
@@ -75,7 +58,33 @@ Verified bit-for-bit identical stdout across all arms:
 
 ---
 
-## 4. Workload 5: Lean 4 Formal Verifiability
+## 4. End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)
+
+For AI agents iterating in tight edit -> compile -> run -> verify loops on small programs, wall-clock latency is the sum of cold compile time and a single run (`compile_med + run_med`). Because these workloads run in ~60–340 ms, **compile time dominates** the C `-O2` and Rust `-O` bars — use Sections 2 and 3 above to compare pure compile speed and pure execution speed independently.
+
+![End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](assets/bench-edit-compile-run.svg)
+
+<!-- BENCH:HEADLINE_TABLE:START -->
+| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython 3.12) |
+|---|---:|---:|---:|---:|
+| Cold Compile | **152.8 / 241.6 ms** | 603.3 / 2,328.7 ms | 1,011.2 / 3,887.0 ms | n/a |
+| `parse-audit` (`5.40 MB`, `576k` nodes) | **366.8 / 351.6 ms** | 814.3 / 2,429.6 ms | 1,937.2 / 4,088.0 ms | 2,009.5 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **255.6 / 316.0 ms** | 694.7 / 2,385.7 ms | 1,262.8 / 3,942.8 ms | 1,296.0 ms |
+| `parallel-batch` (`56` files, `2.80M` nodes) | **385.4 / 389.3 ms** | 948.0 / 2,456.5 ms | 1,975.1 / 4,226.9 ms | 2,454.9 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **107.4 ms** *(30.7 s/s)* | 2,254.0 / 3,958.0 ms | 3,836.7 / 6,860.5 ms | 452.9 ms |
+| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 106 |
+| Code Size / Binary | **1,313 LOC / 326–351 KB** | 2,835 LOC / 72 KB | 2,452 LOC / 4.82 MB | 1,637 LOC |
+<!-- BENCH:HEADLINE_TABLE:END -->
+
+<!-- BENCH:STEADY_SUMMARY:START -->
+In pure steady-state runtime (compile time excluded) on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), and trails `gcc -O2` by 9–16% (`100.9` / `127.8 ms`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
+<!-- BENCH:STEADY_SUMMARY:END -->
+
+<sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), whereas the C and Rust arms fork `cc`/`rustc` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Python has no separate compile step (`n/a`).*
+
+---
+
+## 5. Workload 5: Lean 4 Formal Verifiability
 
 Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB) let `build/alien-lean` mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`), eliminating the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11 code.
 
@@ -114,7 +123,7 @@ In addition to the 7 benchmark theorems, `make verify` kernel-checks **504 forma
 
 ---
 
-## 5. Code & Compiled Binary Footprint
+## 6. Code & Compiled Binary Footprint
 
 Alien's 1-token polymorphic defaults and pure S-expression ASTs produce the most compact source implementation (minimizing agent context/token cost) while emitting standalone, fully static zero-libc ELF64 executables that need only the Linux kernel.
 
@@ -134,7 +143,7 @@ Alien's 1-token polymorphic defaults and pure S-expression ASTs produce the most
 
 ---
 
-## 6. Additional Measured Performance (Linux x86-64)
+## 7. Additional Measured Performance (Linux x86-64)
 
 Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals — Additional Measured Performance](internals.md#additional-measured-performance)):
 
@@ -163,7 +172,7 @@ Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, per
 
 ---
 
-## 7. Reproducing & Auto-Updating
+## 8. Reproducing & Auto-Updating
 
 Running `make bench` or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
 
