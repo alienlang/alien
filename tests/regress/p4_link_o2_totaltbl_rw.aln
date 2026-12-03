@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; P4-link: verifies -O2 two-pass self-excluding monotonic totaltbl pre-filter (leaf & multi-hop
+;; total functions vs self-recursive/mutually-recursive/trapping functions), stub-funs ctor/acc/pred
+;; inlining + multi-value noalloc CSE, unified FBIP caller pre-filtering, and BCE zero-fact skip.
+(struct pt (x i64) (y i64))
+(struct vec2f (fx f64) (fy f64))
+(data shape (Circle (r i64)) (Rect (w i64) (h i64)) (Empty))
+
+(def pure-leaf ((a i64) (b i64)) -> i64 (fx+ a b))
+(def pure-hop1 ((a i64) (b i64)) -> i64 (fx* (pure-leaf a b) 2))
+(def pure-hop2 ((a i64) (b i64)) -> i64 (fx+ (pure-hop1 a b) 7))
+
+(def self-rec-sum ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (self-rec-sum (fx- n 1) (fx+ acc n))))
+
+(def mut-even ((n i64)) -> i64
+  (if (fx= n 0) 1 (mut-odd (fx- n 1))))
+
+(def mut-odd ((n i64)) -> i64
+  (if (fx= n 0) 0 (mut-even (fx- n 1))))
+
+(def mv-noalloc ((a i64) (b i64))
+  (values (fx+ a b) (fx- a b)))
+
+(def- zero-fact-bce ((v i64-vec) (i i64)) -> i64
+  (i64-vec-ref v i))
+
+(def- fbip-all-v ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fbip-all-v (i64-vec-set v i (fx+ i 10)) (fx+ i 1) n)))
+
+(def- fbip-all-m ((m map) (i i64) (n i64)) -> map
+  (if (fx>= i n) m (fbip-all-m (map-put m i (fx* i 2)) (fx+ i 1) n)))
+
+(def- fbip-all-r (xs acc)
+  (if (null xs) (reverse acc) (fbip-all-r (cdr xs) (cons (fx+ (car xs) 5) acc))))
+
+(def shape-area ((s shape)) -> i64
+  (match s
+    ((Circle r) (fx* r r))
+    ((Rect w h) (fx* w h))
+    ((Empty) 0)))
+
+(def main ()
+  (let* ((p (make-pt 3 4))
+         (vf (make-vec2f 1.5 2.5))
+         (h2 (pure-hop2 (pt-x p) (pt-y p)))
+         (sr (self-rec-sum 10 0))
+         (me (mut-even 8))
+         (mo (mut-odd 7))
+         (iv (fbip-all-v (i64-vec-make 4 0) 0 4))
+         (mp (fbip-all-m (map) 0 4))
+         (rl (fbip-all-r (list 1 2 3) nil))
+         (z0 (zero-fact-bce iv 0))
+         (z2 (zero-fact-bce iv 2))
+         (ar (fx+ (shape-area (Circle 5)) (fx+ (shape-area (Rect 3 7)) (shape-area (Empty))))))
+    (mv-let (s d) (mv-noalloc 10 3)
+      (list h2 sr me mo z0 z2 (map-get mp 3) rl ar s d (int (f64+ (vec2f-fx vf) (vec2f-fy vf)))))))
