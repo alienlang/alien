@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
 ;; xa-try exposes runtime error text as a value: the AIR backends must report exactly the legacy (elf) messages.
+;; The 0-arg call of a 1-arg lambda goes through id: literal-lambda arity inside xa-try is checked statically (N-15/N-19).
 (struct pt (a i64) (b i64))
 (def id (x) x)
 (def two (a b) (+ a b))
@@ -24,7 +25,7 @@
     (try-s (lambda () (funcall (id two) 1 2 3)))
     (try-s (lambda () (apply (id two) (list 1))))
     (try-s (lambda () (funcall (mk2) 1)))
-    (try-s (lambda () (funcall (lambda (a) a))))
+    (try-s (lambda () (funcall (id (lambda (a) a)))))
     (try-s (lambda () (bytes-concat (id 0))))
     (try-s (lambda () (bytes-concat (id "abc"))))
     (try-s (lambda () (string-join (id 5) ",")))

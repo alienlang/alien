@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 4 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 0 fns, 0 structs | 0 effectful]
 // effects: sys-exec=1, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -19,36 +19,34 @@ export namespace result_io {
     return [sym("from-try"), [sym("xa-try"), thunk]];
   }
 
-  /** Reads a file into Ok string content or Err message without aborting on I/O failure. */
-  /** @caps (!fs-ro !try) */
-  export function tryReadFile(path: string): Result<string, string> {
-    return fromTry(xaTry((() => {
-    return readFile(path);
-  })));
+  /**
+   * Reads a file into Ok string content or Err message without aborting on I/O failure (caller needs !fs-ro !try);
+   * the typed bindings keep the old function's `(str) -> (Result str str)` static checks.
+   */
+  // macro
+  export function tryReadFile(path: unknown): unknown {
+    return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("read-file"), sym("rio-path")]]]]]], sym("rio-res")]];
   }
 
-  /** Memory-maps a file read-only into Ok string content or Err message on failure. */
-  /** @caps (!fs-ro !try) */
-  export function tryMmapFile(path: string): Result<string, string> {
-    return fromTry(xaTry((() => {
-    return mmapFile(path);
-  })));
+  /** Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try). */
+  // macro
+  export function tryMmapFile(path: unknown): unknown {
+    return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("mmap-file"), sym("rio-path")]]]]]], sym("rio-res")]];
   }
 
-  /** Writes string data to a file, returning Ok t on success or Err message on I/O failure. */
-  /** @caps (!fs-rw !try) */
-  export function tryWriteFile(path: string, data: string): Result<boolean, string> {
-    return fromTry(xaTry((() => {
-    return writeFile(path, data);
-  })));
+  /** Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try). */
+  // macro
+  export function tryWriteFile(path: unknown, data: unknown): unknown {
+    return [sym("let"), [[[sym("rio-path"), sym("str")], path], [[sym("rio-data"), sym("str")], data]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("bool"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("write-file"), sym("rio-path"), sym("rio-data")]]]]]], sym("rio-res")]];
   }
 
-  /** Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure. */
-  /** @caps (!exec !try) */
-  export function trySysExec(argv: readonly string[], stdinStr: string): Result<readonly unknown[], string> {
-    return fromTry(xaTry((() => {
-    return sysExec(argv, stdinStr);
-  })));
+  /**
+   * Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
+   * (caller needs !exec !try).
+   */
+  // macro
+  export function trySysExec(argv: unknown, stdinStr: unknown): unknown {
+    return [sym("let"), [[[sym("rio-argv"), [sym("list"), sym("str")]], argv], [[sym("rio-stdin"), sym("str")], stdinStr]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("list"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("sys-exec"), sym("rio-argv"), sym("rio-stdin")]]]]]], sym("rio-res")]];
   }
 
 }

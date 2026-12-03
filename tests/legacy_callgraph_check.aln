@@ -51,7 +51,7 @@
     "xa-compile-stdlib-xao-air-x64" "xa-compile-stdlib-xao7-air-x64"
     "xa-compile-xao-a64" "xa-compile-xao7-a64" "xa-compile-rt-xao-a64" "xa-compile-rt-xao7-a64"
     "xa-compile-stdlib-xao-a64" "xa-compile-stdlib-xao7-a64"
-    "xa-xao-expand-unit" "xa-xao-iface" "xa-xao-macro-prelude-srcs"
+    "xa-xao-expand-unit" "xa-xao-iface" "xa-xao-iface-with" "xa-xao-macro-prelude-srcs"
     "xa-emit-air-text" "xa-emit-air-l-text" "xa-dump-air-m4b-mir-to" "xa-dump-air-mir-to" "xa-dump-air-mir-o2-to"
     "xa-expand-program-source" "xa-expand-program" "xa-check-enc-sizes"
     "xa-daemon-prefix" "xa-daemon-compile" "xa-unix-daemon-serve-air" "xa-uxd-eval-worker"))

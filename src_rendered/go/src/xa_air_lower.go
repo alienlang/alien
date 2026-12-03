@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 493 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 494 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2628,9 +2628,106 @@ func xaAirLEmitOneRetguard(v any, gk any, st any) any {
 		__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
 		__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
 		return alCons(v, __th_4)
+	} else if (pairp(gk) && alEq(alHead(gk), alSym("pvec"))) {
+		return xaAirLEmitPvecRetguard(v, st)
 	} else {
 		return alCons(v, st)
 	}
+}
+
+// Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
+// 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
+// 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
+func xaAirLEmitPvecRetguard(v any, st any) any {
+	kr := xaAirLEmit1("pvk", "b1", "h.is", []any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), v}}, st)
+	bl := xaAirLFreshBlk("pvl_", alTail(kr))
+	bt := xaAirLFreshBlk("pvt_", alTail(bl))
+	bc := xaAirLFreshBlk("pvc_", alTail(bt))
+	bcg := xaAirLFreshBlk("pvcg_", alTail(bc))
+	bs := xaAirLFreshBlk("pvs_", alTail(bcg))
+	bsg := xaAirLFreshBlk("pvsg_", alTail(bs))
+	bsl := xaAirLFreshBlk("pvsl_", alTail(bsg))
+	bsm := xaAirLFreshBlk("pvsm_", alTail(bsl))
+	btl := xaAirLFreshBlk("pvtl_", alTail(bsm))
+	btll := xaAirLFreshBlk("pvtll_", alTail(btl))
+	br := xaAirLFreshBlk("pvr_", alTail(btll))
+	brv := xaAirLFreshBlk("pvrv_", alTail(br))
+	brvl := xaAirLFreshBlk("pvrvl_", alTail(brv))
+	bok := xaAirLFreshBlk("pvok_", alTail(brvl))
+	btr := xaAirLFreshBlk("pvtr_", alTail(bok))
+	st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), alHead(bl), alHead(btr)), alTail(btr))
+	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
+	lnr := xaAirLEmit1("pvln", "val", "h.vec.len", []any{[]any{alSym("var"), v}}, st2)
+	c5 := xaAirLEmitInt(5, alTail(lnr))
+	lck := xaAirLEmit1("pvlk", "b1", "h.fx.eq", []any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("var"), alHead(c5)}}, alTail(c5))
+	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), alHead(btr)), alTail(lck))
+	st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
+	c0 := xaAirLEmitInt(0, st4)
+	t0r := xaAirLEmit1("pvt0", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c0)}}, alTail(c0))
+	tgr := xaAirLQuoteEval(alSym("__pvec"), alTail(t0r))
+	tck := xaAirLEmit1("pvtk", "b1", "h.eq", []any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("var"), alHead(tgr)}}, alTail(tgr))
+	st5 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tck), alHead(bc), alHead(btr)), alTail(tck))
+	st6 := xaAirLOpenBlk(alHead(bc), nil, nil, st5)
+	c1 := xaAirLEmitInt(1, st6)
+	cntr := xaAirLEmit1("pvcnt", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c1)}}, alTail(c1))
+	cfix := xaAirLEmit1("pvcf", "b1", "h.is", []any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(cntr)}}, alTail(cntr))
+	st7 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cfix), alHead(bcg), alHead(btr)), alTail(cfix))
+	st8 := xaAirLOpenBlk(alHead(bcg), nil, nil, st7)
+	z0 := xaAirLEmitInt(0, st8)
+	cge := xaAirLEmit1("pvcg", "b1", "h.fx.ge", []any{[]any{alSym("var"), alHead(cntr)}, []any{alSym("var"), alHead(z0)}}, alTail(z0))
+	st9 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cge), alHead(bs), alHead(btr)), alTail(cge))
+	st10 := xaAirLOpenBlk(alHead(bs), nil, nil, st9)
+	c2 := xaAirLEmitInt(2, st10)
+	shfr := xaAirLEmit1("pvshf", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c2)}}, alTail(c2))
+	sfix := xaAirLEmit1("pvsf", "b1", "h.is", []any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(shfr)}}, alTail(shfr))
+	st11 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sfix), alHead(bsg), alHead(btr)), alTail(sfix))
+	st12 := xaAirLOpenBlk(alHead(bsg), nil, nil, st11)
+	k5 := xaAirLEmitInt(5, st12)
+	sge5 := xaAirLEmit1("pvsg5", "b1", "h.fx.ge", []any{[]any{alSym("var"), alHead(shfr)}, []any{alSym("var"), alHead(k5)}}, alTail(k5))
+	st13 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sge5), alHead(bsl), alHead(btr)), alTail(sge5))
+	st14 := xaAirLOpenBlk(alHead(bsl), nil, nil, st13)
+	k60 := xaAirLEmitInt(60, st14)
+	sle60 := xaAirLEmit1("pvsl60", "b1", "h.fx.le", []any{[]any{alSym("var"), alHead(shfr)}, []any{alSym("var"), alHead(k60)}}, alTail(k60))
+	st15 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sle60), alHead(bsm), alHead(btr)), alTail(sle60))
+	st16 := xaAirLOpenBlk(alHead(bsm), nil, nil, st15)
+	k60b := xaAirLEmitInt(60, st16)
+	seq60 := xaAirLEmit1("pvse60", "b1", "h.fx.eq", []any{[]any{alSym("var"), alHead(shfr)}, []any{alSym("var"), alHead(k60b)}}, alTail(k60b))
+	bmask := xaAirLFreshBlk("pvmk_", alTail(seq60))
+	st17 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(seq60), alHead(btl), alHead(bmask)), alTail(bmask))
+	st18 := xaAirLOpenBlk(alHead(bmask), nil, nil, st17)
+	km := xaAirLEmitInt(37191016277640224, st18)
+	k1 := xaAirLEmitInt(1, alTail(km))
+	shr1 := xaAirLEmit1("pvshr", "val", "h.fx.shr", []any{[]any{alSym("var"), alHead(km)}, []any{alSym("var"), alHead(shfr)}}, alTail(k1))
+	and1 := xaAirLEmit1("pvand", "val", "h.fx.and", []any{[]any{alSym("var"), alHead(shr1)}, []any{alSym("var"), alHead(k1)}}, alTail(shr1))
+	meq1 := xaAirLEmit1("pvmeq", "b1", "h.fx.eq", []any{[]any{alSym("var"), alHead(and1)}, []any{alSym("var"), alHead(k1)}}, alTail(and1))
+	st19 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(meq1), alHead(btl), alHead(btr)), alTail(meq1))
+	st20 := xaAirLOpenBlk(alHead(btl), nil, nil, st19)
+	c4 := xaAirLEmitInt(4, st20)
+	tlr := xaAirLEmit1("pvtl", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c4)}}, alTail(c4))
+	tlvec := xaAirLEmit1("pvtlv", "b1", "h.is", []any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), alHead(tlr)}}, alTail(tlr))
+	st21 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tlvec), alHead(btll), alHead(btr)), alTail(tlvec))
+	st22 := xaAirLOpenBlk(alHead(btll), nil, nil, st21)
+	tlln := xaAirLEmit1("pvtll", "val", "h.vec.len", []any{[]any{alSym("var"), alHead(tlr)}}, st22)
+	k32a := xaAirLEmitInt(32, alTail(tlln))
+	tllck := xaAirLEmit1("pvtlk", "b1", "h.fx.eq", []any{[]any{alSym("var"), alHead(tlln)}, []any{alSym("var"), alHead(k32a)}}, alTail(k32a))
+	st23 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tllck), alHead(br), alHead(btr)), alTail(tllck))
+	st24 := xaAirLOpenBlk(alHead(br), nil, nil, st23)
+	c3 := xaAirLEmitInt(3, st24)
+	rtr := xaAirLEmit1("pvrt", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c3)}}, alTail(c3))
+	rtnil := xaAirLEmit1("pvrn", "b1", "h.is", []any{[]any{alSym("imm-kind"), "nil"}, []any{alSym("var"), alHead(rtr)}}, alTail(rtr))
+	st25 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtnil), alHead(bok), alHead(brv)), alTail(rtnil))
+	st26 := xaAirLOpenBlk(alHead(brv), nil, nil, st25)
+	rtvec := xaAirLEmit1("pvrv", "b1", "h.is", []any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), alHead(rtr)}}, st26)
+	st27 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtvec), alHead(brvl), alHead(btr)), alTail(rtvec))
+	st28 := xaAirLOpenBlk(alHead(brvl), nil, nil, st27)
+	rtln := xaAirLEmit1("pvrl", "val", "h.vec.len", []any{[]any{alSym("var"), alHead(rtr)}}, st28)
+	k32b := xaAirLEmitInt(32, alTail(rtln))
+	rtlck := xaAirLEmit1("pvrlk", "b1", "h.fx.eq", []any{[]any{alSym("var"), alHead(rtln)}, []any{alSym("var"), alHead(k32b)}}, alTail(k32b))
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtlck), alHead(bok), alHead(btr)), alTail(rtlck))
+	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
+	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
+	__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
+	return alCons(v, __th_4)
 }
 
 // Emit return type guards for each non-nil guard slot before a function returns.
@@ -6305,7 +6402,7 @@ func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
 	} else if alEqual(pt, "pvec") {
-		return []any{alSym("and"), []any{alSym("__xa_b_vecp"), varSym}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, 5}, []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), varSym, 0}, []any{alSym("quote"), alSym("__pvec")}}}
+		return []any{alSym("and"), []any{alSym("__xa_b_vecp"), varSym}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, 5}, []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), varSym, 0}, []any{alSym("quote"), alSym("__pvec")}}, []any{alSym("let"), []any{[]any{alSym("__air_pcnt"), []any{alSym("__xa_b_vec-ref"), varSym, 1}}, []any{alSym("__air_pshf"), []any{alSym("__xa_b_vec-ref"), varSym, 2}}, []any{alSym("__air_proot"), []any{alSym("__xa_b_vec-ref"), varSym, 3}}, []any{alSym("__air_ptail"), []any{alSym("__xa_b_vec-ref"), varSym, 4}}}, []any{alSym("and"), []any{alSym("__xa_b_numberp"), alSym("__air_pcnt")}, []any{alSym("__xa_b_>="), alSym("__air_pcnt"), 0}, []any{alSym("__xa_b_<="), alSym("__air_pcnt"), 1152921504606846975}, []any{alSym("__xa_b_numberp"), alSym("__air_pshf")}, []any{alSym("__xa_b_>="), alSym("__air_pshf"), 5}, []any{alSym("__xa_b_<="), alSym("__air_pshf"), 60}, []any{alSym("if"), []any{alSym("__xa_b_fx="), alSym("__air_pshf"), 60}, true, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_fxand"), []any{alSym("__xa_b_fxshr"), 37191016277640224, alSym("__air_pshf")}, 1}, 1}}, []any{alSym("__xa_b_vecp"), alSym("__air_ptail")}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), alSym("__air_ptail")}, 32}, []any{alSym("or"), []any{alSym("__xa_b_null"), alSym("__air_proot")}, []any{alSym("and"), []any{alSym("__xa_b_vecp"), alSym("__air_proot")}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), alSym("__air_proot")}, 32}}}}}}
 	} else {
 		nf := xaTypStructNf(pt, cmod)
 		if numberp(nf) {
@@ -6386,7 +6483,7 @@ func xaAirLCmodWrapParamGuardsRev(rparams []any, rptypes []any, body []any, cmod
 // `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 // are alpha-renamed first.
 func xaAirLCmodGuardReservedNames() XaAirLStrList {
-	return []any{"__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"}
+	return []any{"__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_<=", "__xa_b_fxand", "__xa_b_fxshr", "__xa_b_null", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__air_pcnt", "__air_pshf", "__air_proot", "__air_ptail", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"}
 }
 
 // Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
@@ -6524,7 +6621,7 @@ func xaAirLCmodStructRetGuard(pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
 	} else if alEqual(pt, "pvec") {
-		return []any{alSym("struct"), 4, "__pvec"}
+		return []any{alSym("pvec")}
 	} else {
 		nf := xaTypStructNf(pt, cmod)
 		if numberp(nf) {

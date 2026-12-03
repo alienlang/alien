@@ -81,36 +81,92 @@
           (cmp-rr scr scr2)
           (jcc "ne" "rt_err_type"))))))
 
-;; Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
-(def xa-emit-tg-pvec (reg scr scr2 mod acc)
+;; Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
+;; enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
+(def xa-emit-tg-pvec (reg scr scr2 lok mod acc)
   (let* ((hit (if (null mod) nil (xa-sb-get "__pvec" (xa-cmod-xcmsyms mod))))
          (b1 (xa-asm acc
                (xa-emit-tg-box-sub reg scr 104)
                (mov-rm scr reg 3)
                (cmp-ri scr 5)
-               (jcc "ne" "rt_err_type"))))
-    (if (not (null hit))
-      (let ((slbl (xa-obj-sym "xsym_" (cdr hit) mod)))
-        (xa-asm b1
-          (mov-rm scr reg 11)
-          (mov-rrip scr2 slbl)
-          (cmp-rr scr scr2)
-          (jcc "ne" "rt_err_type")))
-      (xa-asm b1
-        (mov-rm scr reg 11)
-        (lea-rm scr2 scr -3)
-        (test-ri scr2 7)
-        (jcc "ne" "rt_err_type")
-        (mov-rm scr scr 5)
-        (mov-rm scr2 scr 6)
-        (cmp-ri scr2 6)
-        (jcc "ne" "rt_err_type")
-        (mov-rm scr2 scr 14)
-        (shl-ri scr2 16)
-        (shr-ri scr2 16)
-        (mov-ri scr 109287429922655)
-        (cmp-rr scr2 scr)
-        (jcc "ne" "rt_err_type")))))
+               (jcc "ne" "rt_err_type")))
+         (b2 (if (not (null hit))
+               (let ((slbl (xa-obj-sym "xsym_" (cdr hit) mod)))
+                 (xa-asm b1
+                   (mov-rm scr reg 11)
+                   (mov-rrip scr2 slbl)
+                   (cmp-rr scr scr2)
+                   (jcc "ne" "rt_err_type")))
+               (xa-asm b1
+                 (mov-rm scr reg 11)
+                 (lea-rm scr2 scr -3)
+                 (test-ri scr2 7)
+                 (jcc "ne" "rt_err_type")
+                 (mov-rm scr scr 5)
+                 (mov-rm scr2 scr 6)
+                 (cmp-ri scr2 6)
+                 (jcc "ne" "rt_err_type")
+                 (mov-rm scr2 scr 14)
+                 (shl-ri scr2 16)
+                 (shr-ri scr2 16)
+                 (mov-ri scr 109287429922655)
+                 (cmp-rr scr2 scr)
+                 (jcc "ne" "rt_err_type")))))
+    (xa-emit-tg-pvec-fields reg scr scr2 lok b2)))
+
+;; Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
+(def xa-emit-tg-anyvec (reg scr lok acc)
+  (xa-asm acc
+    (xa-emit-tg-tag reg scr 5)
+    (mov-rm scr reg -5)
+    (and-ri scr 248)
+    (cmp-ri scr 104)
+    (jcc "e" lok)
+    (cmp-ri scr 120)
+    (jcc "e" lok)
+    (cmp-ri scr 152)
+    (jcc "ne" "rt_err_type")
+    (label lok)))
+
+;; Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
+;; 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
+;; the guard's unique label `lok` (a string or a numeric label id).
+(def xa-emit-tg-pvec-fields (reg scr scr2 lok acc)
+  (let* ((base (cat ".Lpv" (str lok)))
+         (ls (cat base "s"))
+         (lt (cat base "t"))
+         (lr (cat base "r"))
+         (lr1 (cat base "q"))
+         (b1 (xa-asm acc
+               (mov-rm scr reg 19)
+               (test-ri scr 7)
+               (jcc "ne" "rt_err_type")
+               (test-rr scr scr)
+               (jcc "s" "rt_err_type")
+               (mov-rm scr reg 27)))
+         (b2 (xa-emit-tg-pvec-shift-loop scr 40 ls b1)))
+    (xa-asm b2
+      (jmp "rt_err_type")
+      (label ls)
+      (mov-rm scr reg 43)
+      (xa-emit-tg-anyvec scr scr2 lt)
+      (mov-rm scr2 scr 3)
+      (cmp-ri scr2 32)
+      (jcc "ne" "rt_err_type")
+      (mov-rm scr reg 35)
+      (cmp-ri scr 7)
+      (jcc "e" lr)
+      (xa-emit-tg-anyvec scr scr2 lr1)
+      (mov-rm scr2 scr 3)
+      (cmp-ri scr2 32)
+      (jcc "ne" "rt_err_type")
+      (label lr))))
+
+;; Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
+(def xa-emit-tg-pvec-shift-loop (scr v ls acc)
+  (if (> v 480)
+    acc
+    (xa-emit-tg-pvec-shift-loop scr (+ v 40) ls (xa-asm acc (cmp-ri scr v) (jcc "e" ls)))))
 
 ;; Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
 (def xa-emit-tg-struct (reg scr scr2 pt mod acc)
@@ -228,7 +284,7 @@
        (cmp-ri scr 152)
        (jcc "ne" "rt_err_type")
        (label lok)))
-    ((equal pt "pvec") (xa-emit-tg-pvec reg scr scr2 mod acc))
+    ((equal pt "pvec") (xa-emit-tg-pvec reg scr scr2 lok mod acc))
     ((stringp pt) (xa-emit-tg-struct reg scr scr2 pt mod acc))
     (t acc)))
 
@@ -4472,6 +4528,7 @@
 ;; Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 (def xa-compile-xao-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
   (let* ((mforms (xa-expand-program forms0))
+         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
@@ -4479,8 +4536,8 @@
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-apply-sigs ifitems (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-scan-top-loop-if mforms mod0m ifm))
+         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
+         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -4521,6 +4578,31 @@
     (if xao7-p
       (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
       (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+
+;; XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
+;; never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
+;; twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+(def xa-xao-chk-reserved-defs (forms)
+  (if (null (xa-xao-has-xa-def-p forms))
+    t
+    (let ((pdef (xa-prep-first-private-def forms (xa-prep-std-private-names (xa-std-embedded-forms) nil))))
+      (if (null pdef)
+        t
+        (error (cat "Reserved internal name: "
+                    (cat pdef " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))))))
+
+;; Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
+(def xa-xao-has-xa-def-p (forms)
+  (if (null forms)
+    nil
+    (let* ((f (car forms))
+           (nm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (xa-prep-def-head-p (string-downcase (str (car f)))))
+                 (xa-def-hdr-name (nth 1 f))
+                 nil))
+           (ns (if (null nm) "" (string-downcase (str nm)))))
+      (if (and (fx>= (len ns) 3) (equal (sub ns 0 3) "xa-"))
+        t
+        (xa-xao-has-xa-def-p (cdr forms))))))
 
 ;; Compile one x86-64 module into text-format `XAO1` object representation.
 (def xa-compile-xao-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -4761,6 +4843,7 @@
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
   (let* ((mforms (xa-expand-program forms0))
+         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
@@ -4768,8 +4851,8 @@
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-apply-sigs ifitems (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-scan-top-loop-if mforms mod0m ifm))
+         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
+         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -5050,13 +5133,14 @@
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
   (let* ((mforms (xa-expand-program forms0))
+         (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs mforms)))
          (_pchk (xa-check-pure-syntax mforms))
          (mod0a (xa-cmod-new))
          (mod0 (xa-cmod-upd mod0a :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (ifm (xa-xif-pick-item-metas ifitems nil))
-         (mod0m (xa-xif-apply-sigs ifitems (xa-scan-pre-metas ifm mod0e)))
-         (mod1a (xa-scan-top-loop-if mforms mod0m ifm))
+         (mod0m (xa-xif-pre-mark-gen ifitems ifm (xa-scan-pre-metas ifm mod0e)))
+         (mod1a (xa-xif-apply-sigs-with ifitems (xa-ta-own-metas mforms ifm) (xa-scan-top-loop-if mforms mod0m ifm)))
          (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
                  mod1a
                  (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
@@ -5418,18 +5502,34 @@
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 (def xa-xao-iface (forms0) !jit
+  (xa-xao-iface-core forms0 nil))
+
+;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+;; unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+(def xa-xao-iface-with (forms0 extforms) !jit
+  (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
+         (items (if (pairp extforms) (car extforms) nil))
+         (_ok (xa-xao-chk-ifitems items)))
+    (xa-xao-iface-core forms0 (xa-xif-pick-item-metas items nil))))
+
+;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+(def xa-xao-iface-core (forms0 ifm) !jit
   (let* ((has-mac (xa-umac-has-defmacro-p forms0))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
          (mforms0 (cond
                     (has-mac (xa-expand-program forms0))
                     (has-mod (xa-expand-modules (xa-xif-strip-forms forms0 nil)))
                     (t forms0)))
-         (tares (xa-ta-xif-expand mforms0))
+         (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
          (sd0 (xa-xif-pick mforms (list "struct" "defstruct" "data") nil))
          (sd (if has-mac sd0 (xa-norm-vec-lits sd0)))
-         (stbl (xa-mac-collect-structs sd nil))
+         (seed (if (null ifm) nil (xa-mac-seed-metas ifm nil nil)))
+         (stbl (if (null ifm)
+                 (xa-mac-collect-structs sd nil)
+                 (let ((ah (xa-avl-get "__all_tparams" seed)))
+                   (xa-mac-collect-bodies sd (xa-mac-collect-hdrs sd seed (if (null ah) nil (cdr ah)))))))
          (exp (xa-mac-expand-top-loop sd stbl (cons 1 nil) nil))
          (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
          (metas (xa-append-fast tmetas sdmetas))
@@ -5515,18 +5615,33 @@
              (st3 (if (null fntps) st2 (xa-sb-put (cat " ?gfntp:" fname) fntps st2))))
         (xa-cmod-set-typtbl mod (list ft st3))))))
 
-;; Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+;; Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+;; (strictly: an unknown bare name is not assumed to be a struct).
 (def xa-xif-type-known-p (rawt stypes fntpset)
-  (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t nil))
+  (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t))
 
-;; Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
-(def xa-xif-sanitize-params (ps stypes fntpset acc)
+;; Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+;; struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+;; an alias name as a struct.
+(def xa-xif-chk-known-type (rawt stypes fntpset name)
+  (if (xa-xif-type-known-p rawt stypes fntpset)
+    t
+    (error (cat "Link error: interface of " (cat name (cat " references unknown type " (xa-std-format-sexp rawt)))))))
+
+;; Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+;; (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+(def xa-xif-sanitize-params (ps stypes fntpset name acc)
   (if (null ps)
     (reverse acc)
     (let ((p (car ps)))
-      (if (and (pairp p) (pairp (cdr p)) (null (xa-xif-type-known-p (nth 1 p) stypes fntpset)))
-        (xa-xif-sanitize-params (cdr ps) stypes fntpset (cons (car p) acc))
-        (xa-xif-sanitize-params (cdr ps) stypes fntpset (cons p acc))))))
+      (cond
+        ((null (and (pairp p) (pairp (cdr p))))
+         (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons p acc)))
+        ((stringp (nth 1 p))
+         (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons (car p) acc)))
+        (t
+         (let ((_ok (xa-xif-chk-known-type (nth 1 p) stypes fntpset name)))
+           (xa-xif-sanitize-params (cdr ps) stypes fntpset name (cons p acc))))))))
 
 ;; Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
 (def xa-xif-apply-sig-if (name stub0 ifm mod)
@@ -5540,11 +5655,11 @@
          (fntpset (if isgenfn (xa-str-list-to-avl fntps nil) nil))
          (rawparams (nth 2 stub))
          (pu (xa-parse-param-uniques rawparams nil nil))
-         (params (xa-xif-sanitize-params rawparams stypes fntpset nil))
+         (params (xa-xif-sanitize-params rawparams stypes fntpset name nil))
          (pr (xa-parse-typed-params-tp params stypes fntpset nil nil nil nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr stub)))))
-         (rawret0 (if (car sig) (nth 1 sig) nil))
-         (ret-ok (and (car sig) (xa-xif-type-known-p rawret0 stypes fntpset)))
+         (rawret0 (if (car sig) (car (xa-split-ret-refinement-tp (nth 1 sig) stypes t fntpset)) nil))
+         (ret-ok (and (car sig) (not (stringp rawret0)) (xa-xif-chk-known-type rawret0 stypes fntpset name)))
          (rawret (if ret-ok rawret0 nil))
          (rtype (if ret-ok (xa-norm-type-val-in rawret stypes t fntpset t) 0))
          (runiq (if (and (car sig) (xa-type-is-unique-p rawret0)) (xa-type-unique-base rawret0) nil))
@@ -5587,9 +5702,54 @@
          (xa-xif-apply-sigs-loop (cdr items) ifm (xa-scan-pre-mark-user-std (nth 1 it) mod)))
         (t (xa-xif-apply-sigs-loop (cdr items) ifm mod))))))
 
+;; Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+(def xa-xif-stub-raw-types (stub)
+  (let* ((ps (if (pairp (cdr (cdr stub))) (nth 2 stub) nil))
+         (sig (xa-split-defun-sig (if (pairp (cdr (cdr stub))) (cdr (cdr (cdr stub))) nil)))
+         (pts (xa-xif-param-raw-types ps nil)))
+    (if (and (car sig) (not (stringp (nth 1 sig)))) (cons (nth 1 sig) pts) pts)))
+
+;; Collects the declared raw types of a stub parameter list (non-string annotations only).
+(def xa-xif-param-raw-types (ps acc)
+  (cond
+    ((null (pairp ps)) acc)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (not (stringp (nth 1 (car ps)))))
+     (xa-xif-param-raw-types (cdr ps) (cons (nth 1 (car ps)) acc)))
+    (t (xa-xif-param-raw-types (cdr ps) acc))))
+
+;; Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+;; whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+(def xa-xif-sigs-need-gen-p (items ifm stypes)
+  (if (null items)
+    nil
+    (let ((it (car items)))
+      (if (xa-xif-item-kind-p it "xif-sig")
+        (let* ((stub0 (nth 3 it))
+               (stub (if (null ifm) stub0 (let ((ex (xa-expand-type-aliases-if (list stub0) ifm))) (if (pairp ex) (car ex) stub0))))
+               (hdr (if (pairp (cdr stub)) (nth 1 stub) nil)))
+          (if (or (pairp hdr) (xa-xif-raw-has-param-p (xa-xif-stub-raw-types stub) stypes))
+            t
+            (xa-xif-sigs-need-gen-p (cdr items) ifm stypes)))
+        (xa-xif-sigs-need-gen-p (cdr items) ifm stypes)))))
+
+;; Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+;; BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+(def xa-xif-pre-mark-gen (items ifm mod)
+  (let* ((tt (xa-cmod-typtbl mod))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (cond
+      ((and (not (null st)) (xa-sb-has-p " ?has_gen" st)) mod)
+      ((xa-xif-sigs-need-gen-p items ifm st) (xa-scan-pre-mark-gen mod))
+      (t mod))))
+
 ;; Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
 (def xa-xif-apply-sigs (items mod)
   (xa-xif-apply-sigs-loop items (xa-xif-pick-item-metas items nil) mod))
+
+;; Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
+;; expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
+(def xa-xif-apply-sigs-with (items own mod)
+  (xa-xif-apply-sigs-loop items (xa-append-fast (xa-xif-pick-item-metas items nil) own) mod))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 (def xa-uxd-ws-p ((ch i64)) -> bool
@@ -9244,11 +9404,13 @@
       (equal nm "list-head-or")
       (equal nm "try-parse-lisp")))
 
-;; Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
+;; Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+;; functions vs user-defined roots.
 (def xa-air-embedded-std-fn-p (nm locals)
   (let ((n (len nm)))
     (or (and (fx>= n 7) (equal (sub nm 0 7) "xa-std-"))
         (and (fx>= n 8) (equal (sub nm 0 8) "xa-pvec-") (xa-sb-get-val nm locals))
+        (xa-std-twin-name-p nm)
         (xa-pub-std-name-p nm)
         (xa-air-extra-pub-std-p nm))))
 
@@ -9268,8 +9430,9 @@
     ((equal sn "map-keys") (fxor mask 4))
     ((or (equal sn "eval") (and (fx>= (len sn) 7) (equal (sub sn 0 7) "xa-jit-")))
      (fxor mask 16))
-    ((equal sn "try-parse-lisp")
+    ((or (equal sn "try-parse-lisp") (equal sn "xa-std-parse-lisp-try"))
      (fxor mask 33))
+    ((xa-std-twin-name-p sn) (fxor mask 32))
     ((or (xa-pub-std-name-p sn) (xa-air-extra-pub-std-p sn) (equal sn "unquote-splicing"))
      (fxor mask 32))
     (t mask)))

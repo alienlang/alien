@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1801 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1839 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3307,6 +3307,18 @@ function xaMacDataPutVars(vmeta, tname, base, allv, stbl) {
 }
 
 /**
+ * Rejects a user `struct`/`data` name that is empty, starts with `!`, or is a builtin type name, which annotations
+ * would never resolve to (`i64` stays the builtin) yet generated constructors and guards would silently use.
+ */
+function xaChkUserTypeName(nm, pfx) {
+  if ((al_equal(al_len(nm), 0n) || al_equal(al_at(nm, 0n), 33n) || al_truthy(xaBuiltinTypeNameP(nm)))) {
+    throw new Error((pfx + (": cannot redefine builtin type " + nm)));
+  } else {
+    return true;
+  }
+}
+
+/**
  * Pass 1 of type collection: registers struct/data headers, cross-module metas, and generic type params for
  * mutual recursion.
  */
@@ -3323,6 +3335,7 @@ function xaMacCollectHdrs(forms, stbl, alltp) {
         } else {
           const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
           const nstr = nth(0n, hinfo);
+          const _bchk = xaChkUserTypeName(nstr, "Struct error");
           const ntparams = nth(1n, hinfo);
           const tparams = nth(2n, hinfo);
           const st1 = xaAvlPut(("__typ_decl:" + nstr), [null, ntparams, tparams], stbl);
@@ -3334,6 +3347,7 @@ function xaMacCollectHdrs(forms, stbl, alltp) {
         } else {
           const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
           const tname = nth(0n, hinfo);
+          const _bchk = xaChkUserTypeName(tname, "Data error");
           const ntparams = nth(1n, hinfo);
           const tparams = nth(2n, hinfo);
           if ((!(xaSbHasP(("__data_type:" + tname), stbl) === null))) {
@@ -8724,6 +8738,18 @@ function xaModPrescanTypes(body, acc) {
 }
 
 /**
+ * Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
+ * (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+ */
+function xaModChkTypeName(tname, mname) {
+  if ((al_equal(al_len(tname), 0n) || al_equal(al_at(tname, 0n), 33n) || al_truthy(xaBuiltinTypeNameP(tname)))) {
+    throw new Error(("Module error: cannot define builtin type name " + (tname + (" in module " + mname))));
+  } else {
+    return true;
+  }
+}
+
+/**
  * Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
  * nested modules.
  */
@@ -8759,6 +8785,7 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
           const sname = nth(0n, hinfo);
           const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? (() => { throw new Error(("Module error: struct name cannot contain '/': " + sname)); })() : true);
+          const _bchk = xaModChkTypeName(sname, mname);
           const mp = xaSplitModPrefix(sname);
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const stbl = xaModPutTdecls(xaAvlKeysStk([typmap], null), typmap, null);
@@ -8774,6 +8801,7 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
           const tname = nth(0n, hinfo);
           const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? (() => { throw new Error(("Module error: data name cannot contain '/': " + tname)); })() : true);
+          const _bchk = xaModChkTypeName(tname, mname);
           const d0 = xaAvlPut(tname, true, xaAvlPut((tname + "-p"), true, defmap));
           const res = xaModAddDataVars(tname, tail(tail(f)), d0, adtset, mname);
           return xaModScanBody(tail(body), mname, exps, head(res), xaAvlPut(tname, nth(1n, hinfo), typmap), tail(res));
@@ -8785,6 +8813,7 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const hinfo = xaParseTypeHdr(nth(1n, f), "Type error");
           const tname = nth(0n, hinfo);
           const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? (() => { throw new Error(("Module error: type alias name cannot contain '/': " + tname)); })() : true);
+          const _bchk = xaModChkTypeName(tname, mname);
           return xaModScanBody(tail(body), mname, exps, xaAvlPut(tname, true, defmap), xaAvlPut(tname, nth(1n, hinfo), typmap), adtset);
         }
       } else {
@@ -9781,13 +9810,13 @@ function xaMtpRevOnto(acc, tail_2) {
   }
 }
 
-/** Thin dispatch helper invoking `xa-mtp-expr` on a template subform. */
-function xaMtpSub(f, sc, mlex, env) {
-  return xaMtpExpr(f, sc, mlex, env);
+/** Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set. */
+function xaMtpSub(f, sc, mlex, env, tpset) {
+  return xaMtpExprTp(f, sc, mlex, env, tpset);
 }
 
 /** Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes. */
-function xaMtpListLoop(xs, sc, mlex, env, acc) {
+function xaMtpListLoop(xs, sc, mlex, env, tpset, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else if ((pairp(xs) === null)) {
@@ -9795,13 +9824,13 @@ function xaMtpListLoop(xs, sc, mlex, env, acc) {
   } else if (al_truthy(xaMtpHoleP(xs))) {
     return xaMtpRevOnto(acc, xaMtpHole(xs, mlex, env));
   } else {
-    return xaMtpListLoop(tail(xs), sc, mlex, env, cons(xaMtpSub(head(xs), sc, mlex, env), acc));
+    return xaMtpListLoop(tail(xs), sc, mlex, env, tpset, cons(xaMtpSub(head(xs), sc, mlex, env, tpset), acc));
   }
 }
 
 /** Entry point rewriting all elements of a code list inside a macro quasiquote template. */
-function xaMtpList(xs, sc, mlex, env) {
-  return xaMtpListLoop(xs, sc, mlex, env, null);
+function xaMtpList(xs, sc, mlex, env, tpset) {
+  return xaMtpListLoop(xs, sc, mlex, env, tpset, null);
 }
 
 /**
@@ -9826,10 +9855,74 @@ function xaMtpParamsOk(ps) {
 }
 
 /**
+ * Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
+ * parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+ */
+function xaMtpTypeSym(s, tpset, env) {
+  const raw = String(s);
+  if (((al_len(raw) > 0n) && al_equal(al_at(raw, 0n), 33n))) {
+    return s;
+  } else {
+    const nm = stringDowncase(raw);
+    const sl = xaModLastSlash(nm, 0n, -1n);
+    if (((sl >= 0n) && ((sl <= 0n) || (xaSbHasP(al_sub(nm, 0n, sl), nth(5n, env)) === null)))) {
+      return s;
+    } else {
+      return xaModRwSym(s, tpset, true, env);
+    }
+  }
+}
+
+/**
+ * Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
+ * through `xa-mtp-hole` in the macro's lexical environment.
+ */
+function xaMtpTypeEval(texpr, tpset, mlex, env, kstk) {
+  if (al_truthy(xaMtpHoleP(texpr))) {
+    return xaMtpTypeCont(xaMtpHole(texpr, mlex, env), tpset, mlex, env, kstk);
+  } else if ((symbolp(texpr) && (!(texpr === null)))) {
+    return xaMtpTypeCont(xaMtpTypeSym(texpr, tpset, env), tpset, mlex, env, kstk);
+  } else if (pairp(texpr)) {
+    return xaMtpTypeEval(head(texpr), tpset, mlex, env, cons([0n, null, tail(texpr)], kstk));
+  } else {
+    return xaMtpTypeCont(texpr, tpset, mlex, env, kstk);
+  }
+}
+
+/** Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails. */
+function xaMtpTypeCont(val, tpset, mlex, env, kstk) {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const ndone = cons(val, nth(1n, fr));
+    const todo = nth(2n, fr);
+    if ((todo === null)) {
+      return xaMtpTypeCont(reverse(ndone), tpset, mlex, env, rem);
+    } else if (al_truthy(xaMtpHoleP(todo))) {
+      return xaMtpTypeCont(xaMtpRevOnto(ndone, xaMtpHole(todo, mlex, env)), tpset, mlex, env, rem);
+    } else if ((pairp(todo) === null)) {
+      return xaMtpTypeCont(xaMtpRevOnto(ndone, todo), tpset, mlex, env, rem);
+    } else {
+      return xaMtpTypeEval(head(todo), tpset, mlex, env, cons([0n, ndone, tail(todo)], rem));
+    }
+  }
+}
+
+/**
+ * Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
+ * environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+ */
+function xaMtpType(texpr, tpset, mlex, env) {
+  return xaMtpTypeEval(texpr, tpset, mlex, env, null);
+}
+
+/**
  * Rewrites parameter type annotations/defaults inside a template binder list and returns `(rewritten-params
  * . extended-scope)`.
  */
-function xaMtpParamsLoop(ps, sc, nsc, mlex, env, acc) {
+function xaMtpParamsLoop(ps, sc, nsc, mlex, env, tpset, acc) {
   if ((ps === null)) {
     return cons(reverse(acc), nsc);
   } else if ((pairp(ps) === null)) {
@@ -9838,7 +9931,7 @@ function xaMtpParamsLoop(ps, sc, nsc, mlex, env, acc) {
     return cons(xaMtpRevOnto(acc, xaMtpHole(ps, mlex, env)), nsc);
   } else {
     const p = head(ps);
-    return xaMtpParamsLoop(tail(ps), sc, xaMtpBind(p, nsc), mlex, env, cons((al_truthy(xaMtpHoleP(p)) ? xaMtpHole(p, mlex, env) : (pairp(p) ? (pairp(tail(tail(p))) ? [head(p), xaModRwType(nth(1n, p), null, env), xaMtpSub(nth(2n, p), sc, mlex, env)] : [head(p), xaModRwType(nth(1n, p), null, env)]) : p)), acc));
+    return xaMtpParamsLoop(tail(ps), sc, xaMtpBind(p, nsc), mlex, env, tpset, cons((al_truthy(xaMtpHoleP(p)) ? xaMtpHole(p, mlex, env) : (pairp(p) ? (pairp(tail(tail(p))) ? [head(p), xaMtpType(nth(1n, p), tpset, mlex, env), xaMtpSub(nth(2n, p), sc, mlex, env, tpset)] : [head(p), xaMtpType(nth(1n, p), tpset, mlex, env)]) : p)), acc));
   }
 }
 
@@ -9846,23 +9939,177 @@ function xaMtpParamsLoop(ps, sc, nsc, mlex, env, acc) {
  * Rewrites a `(lambda params body...)` form inside a macro template with parameter scoping, falling back to
  * opaque on exotic shapes.
  */
-function xaMtpLambda(f, sc, mlex, env) {
+function xaMtpLambda(f, sc, mlex, env, tpset) {
   if ((pairp(tail(f)) && al_truthy(xaMtpParamsOk(nth(1n, f))))) {
-    const pr = xaMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, null);
-    return cons(head(f), cons(head(pr), xaMtpList(tail(tail(f)), tail(pr), mlex, env)));
+    const pr = xaMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, tpset, null);
+    return cons(head(f), cons(head(pr), xaMtpList(tail(tail(f)), tail(pr), mlex, env, tpset)));
   } else {
     return xaMtpOpaque(f, mlex, env);
   }
 }
 
-/** (def name params body...) emitted by a template: the name belongs to the use site; params scope the body */
-function xaMtpDef(f, sc, mlex, env) {
-  if ((pairp(tail(f)) && pairp(tail(tail(f))) && (symbolp(nth(1n, f)) || al_truthy(xaMtpHoleP(nth(1n, f)))) && al_truthy(xaMtpParamsOk(nth(2n, f))) && ((pairp(tail(tail(tail(f)))) && (symbolp(nth(3n, f)) && al_equal(String(nth(3n, f)), "->"))) === null))) {
-    const pr = xaMtpParamsLoop(nth(2n, f), sc, xaAvlPut("result", true, sc), mlex, env, null);
-    const nm = nth(1n, f);
-    return cons(head(f), cons((al_truthy(xaMtpHoleP(nm)) ? xaMtpHole(nm, mlex, env) : nm), cons(head(pr), xaMtpList(tail(tail(tail(f))), tail(pr), mlex, env))));
+/**
+ * Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
+ * and whose type parameters are plain symbols.
+ */
+function xaMtpDefHdrOk(hdr) {
+  if (symbolp(hdr)) {
+    return al_bool((!(hdr === null)));
+  } else if (al_truthy(xaMtpHoleP(hdr))) {
+    return true;
+  } else if ((pairp(hdr) && al_truthy(xaProperListP(hdr)) && pairp(tail(hdr)) && ((symbolp(head(hdr)) && (!(head(hdr) === null))) || al_truthy(xaMtpHoleP(head(hdr)))))) {
+    return xaMtpSymsP(tail(hdr));
+  } else {
+    return null;
+  }
+}
+
+/** Tests that every element of a proper list is a non-nil symbol (template generic type parameters). */
+function xaMtpSymsP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xaMtpSymsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
+ * quoted data and unquote holes.
+ */
+function xaMtpMentionsResultP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const expr = head(stk);
+    const rem = tail(stk);
+    if (al_truthy(xaMtpHoleP(expr))) {
+      return xaMtpMentionsResultP(rem);
+    } else if (symbolp(expr)) {
+      if (al_equal(stringDowncase(String(expr)), "result")) {
+        return true;
+      } else {
+        return xaMtpMentionsResultP(rem);
+      }
+    } else if (pairp(expr)) {
+      const hd = head(expr);
+      if ((symbolp(hd) && (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        return xaMtpMentionsResultP(rem);
+      } else {
+        return xaMtpMentionsResultP(cons(head(expr), cons(tail(expr), rem)));
+      }
+    } else {
+      return xaMtpMentionsResultP(rem);
+    }
+  }
+}
+
+/**
+ * Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
+ * `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly.
+ */
+function xaMtpRetRefinedP(rawret, env, tpset) {
+  const t0 = head(rawret);
+  const p0 = nth(1n, rawret);
+  const resIsTp = (al_bool((!(tpset === null))) && al_bool((!(xaSbHasP("result", tpset) === null))));
+  const mentRes = ((resIsTp === null) ? xaMtpMentionsResultP([p0]) : null);
+  if (((pairp(p0) === null) || al_truthy(xaMtpHoleP(p0)))) {
+    return null;
+  } else if (al_truthy(xaMtpHoleP(t0))) {
+    return (al_truthy(mentRes) ? mentRes : xaRetPredHeadP(p0));
+  } else if (symbolp(t0)) {
+    const ts = stringDowncase(String(t0));
+    if ((al_equal(ts, "values") || al_equal(ts, "fn") || al_equal(ts, "struct"))) {
+      return null;
+    } else if ((al_equal(xaModTypeArity(t0, env), 1n) && (mentRes === null))) {
+      return null;
+    } else if (((al_equal(ts, "list") || al_equal(ts, "vec") || al_equal(ts, "pvec") || al_equal(ts, "!vec")) && (mentRes === null) && (xaRetPredHeadP(p0) === null))) {
+      return null;
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
+ * rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type.
+ */
+function xaMtpRet(rawret, sc, mlex, env, tpset) {
+  if (al_truthy(xaMtpHoleP(rawret))) {
+    return xaMtpHole(rawret, mlex, env);
+  } else if ((pairp(rawret) && al_truthy(xaProperListP(rawret)) && pairp(tail(rawret)) && (tail(tail(rawret)) === null) && al_truthy(xaMtpRetRefinedP(rawret, env, tpset)))) {
+    return [xaMtpType(head(rawret), tpset, mlex, env), xaMtpExprTp(nth(1n, rawret), xaAvlPut("result", true, sc), mlex, env, tpset)];
+  } else {
+    return xaMtpType(rawret, tpset, mlex, env);
+  }
+}
+
+/**
+ * Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
+ * only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+ */
+function xaMtpContractsBody(xs, sc, mlex, env, tpset, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaMtpRevOnto(acc, xs);
+  } else if (al_truthy(xaMtpHoleP(xs))) {
+    return xaMtpRevOnto(acc, xaMtpHole(xs, mlex, env));
+  } else {
+    const f = head(xs);
+    if (al_truthy(xaMtpHoleP(f))) {
+      return xaMtpContractsBody(tail(xs), sc, mlex, env, tpset, cons(xaMtpHole(f, mlex, env), acc));
+    } else if (((!(tail(xs) === null)) && pairp(f) && symbolp(head(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if (al_equal(hn, "ensures")) {
+        return xaMtpContractsBody(tail(xs), sc, mlex, env, tpset, cons(cons(head(f), xaMtpList(tail(f), xaAvlPut("result", true, sc), mlex, env, tpset)), acc));
+      } else if ((al_equal(hn, "requires") || al_equal(hn, "decreases"))) {
+        return xaMtpContractsBody(tail(xs), sc, mlex, env, tpset, cons(cons(head(f), xaMtpList(tail(f), sc, mlex, env, tpset)), acc));
+      } else {
+        return xaMtpListLoop(xs, sc, mlex, env, tpset, acc);
+      }
+    } else {
+      return xaMtpListLoop(xs, sc, mlex, env, tpset, acc);
+    }
+  }
+}
+
+/**
+ * (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
+ * header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
+ * body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+ */
+function xaMtpDef(f, sc, mlex, env, tpset) {
+  const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
+  const shapeOk = (pairp(tail(f)) ? (pairp(tail(tail(f))) ? (al_truthy(xaMtpDefHdrOk(hdr)) ? (al_truthy((symbolp(hdr) ? true : al_or(xaMtpHoleP(hdr), () => al_bool((al_equal(stringDowncase(String(head(f))), "defmacro") === null))))) ? xaMtpParamsOk(nth(2n, f)) : null) : null) : null) : null);
+  const isdm = al_equal(stringDowncase(String(head(f))), "defmacro");
+  const sig = ((shapeOk === null) ? null : (al_truthy(isdm) ? [null, null, null, null, tail(tail(tail(f)))] : xaSplitDefunSig(tail(tail(tail(f))))));
+  if (al_truthy(shapeOk)) {
+    const genp = (pairp(hdr) && al_bool((xaMtpHoleP(hdr) === null)));
+    const tpset1 = (al_truthy(genp) ? xaStrListToAvl(xaMtpTparamNames(tail(hdr), null), tpset) : tpset);
+    const pr = xaMtpParamsLoop(nth(2n, f), sc, sc, mlex, env, tpset1, null);
+    const bsc = tail(pr);
+    const nhdr = (al_truthy(xaMtpHoleP(hdr)) ? xaMtpHole(hdr, mlex, env) : ((al_truthy(genp) && al_truthy(xaMtpHoleP(head(hdr)))) ? cons(xaMtpHole(head(hdr), mlex, env), tail(hdr)) : hdr));
+    const nret = (al_truthy(nth(0n, sig)) ? xaMtpRet(nth(1n, sig), bsc, mlex, env, tpset1) : null);
+    const nbody = (al_truthy(isdm) ? xaMtpList(nth(4n, sig), bsc, mlex, env, tpset1) : xaMtpContractsBody(nth(4n, sig), bsc, mlex, env, tpset1, null));
+    const withcap = (al_truthy(nth(2n, sig)) ? cons(xaMtpOpaque(nth(3n, sig), mlex, env), nbody) : nbody);
+    return cons(head(f), cons(nhdr, cons(head(pr), (al_truthy(nth(0n, sig)) ? cons(sym("->"), cons(nret, withcap)) : withcap))));
   } else {
     return xaMtpOpaque(f, mlex, env);
+  }
+}
+
+/** Lowercase names of a template def's generic type parameter symbols. */
+function xaMtpTparamNames(tps, acc) {
+  if ((tps === null)) {
+    return reverse(acc);
+  } else {
+    return xaMtpTparamNames(tail(tps), cons(stringDowncase(String(head(tps))), acc));
   }
 }
 
@@ -9886,20 +10133,20 @@ function xaMtpBndsOk(bnds) {
 }
 
 /** rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body) */
-function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, acc) {
+function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, tpset, acc) {
   if ((pairp(bnds) === null)) {
     return cons(reverse(acc), nsc);
   } else {
     const b = head(bnds);
     if (al_truthy(xaMtpHoleP(b))) {
-      return xaMtpBndsLoop(tail(bnds), sc, isstar, nsc, mlex, env, cons(xaMtpHole(b, mlex, env), acc));
+      return xaMtpBndsLoop(tail(bnds), sc, isstar, nsc, mlex, env, tpset, cons(xaMtpHole(b, mlex, env), acc));
     } else if (pairp(b)) {
       const lhs = head(b);
-      const init = xaMtpSub(nth(1n, b), (al_truthy(isstar) ? nsc : sc), mlex, env);
-      const nlhs = (al_truthy(xaMtpHoleP(lhs)) ? xaMtpHole(lhs, mlex, env) : (pairp(lhs) ? [head(lhs), xaModRwType(nth(1n, lhs), null, env)] : lhs));
-      return xaMtpBndsLoop(tail(bnds), sc, isstar, xaMtpBind(lhs, nsc), mlex, env, cons([nlhs, init], acc));
+      const init = xaMtpSub(nth(1n, b), (al_truthy(isstar) ? nsc : sc), mlex, env, tpset);
+      const nlhs = (al_truthy(xaMtpHoleP(lhs)) ? xaMtpHole(lhs, mlex, env) : (pairp(lhs) ? [head(lhs), xaMtpType(nth(1n, lhs), tpset, mlex, env)] : lhs));
+      return xaMtpBndsLoop(tail(bnds), sc, isstar, xaMtpBind(lhs, nsc), mlex, env, tpset, cons([nlhs, init], acc));
     } else {
-      return xaMtpBndsLoop(tail(bnds), sc, isstar, xaMtpBind(b, nsc), mlex, env, cons(b, acc));
+      return xaMtpBndsLoop(tail(bnds), sc, isstar, xaMtpBind(b, nsc), mlex, env, tpset, cons(b, acc));
     }
   }
 }
@@ -9908,33 +10155,33 @@ function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, acc) {
  * Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
  * opaque on exotic shapes.
  */
-function xaMtpLet(f, sc, mlex, env) {
+function xaMtpLet(f, sc, mlex, env, tpset) {
   const bnds = nth(1n, f);
   if ((pairp(tail(f)) === null)) {
     return xaMtpOpaque(f, mlex, env);
   } else if (al_truthy(xaMtpHoleP(bnds))) {
-    return cons(head(f), cons(xaMtpHole(bnds, mlex, env), xaMtpList(tail(tail(f)), sc, mlex, env)));
+    return cons(head(f), cons(xaMtpHole(bnds, mlex, env), xaMtpList(tail(tail(f)), sc, mlex, env, tpset)));
   } else if (al_truthy(xaMtpBndsOk(bnds))) {
     const isstar = al_equal(stringDowncase(String(head(f))), "let*");
-    const br = xaMtpBndsLoop(bnds, sc, isstar, sc, mlex, env, null);
-    return cons(head(f), cons(head(br), xaMtpList(tail(tail(f)), tail(br), mlex, env)));
+    const br = xaMtpBndsLoop(bnds, sc, isstar, sc, mlex, env, tpset, null);
+    return cons(head(f), cons(head(br), xaMtpList(tail(tail(f)), tail(br), mlex, env, tpset)));
   } else {
     return xaMtpOpaque(f, mlex, env);
   }
 }
 
 /** Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope. */
-function xaMtpBindForm(f, sc, mlex, env) {
+function xaMtpBindForm(f, sc, mlex, env, tpset) {
   if ((pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xaMtpParamsOk(nth(1n, f))))) {
-    const pr = xaMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, null);
-    return cons(head(f), cons(head(pr), cons(xaMtpSub(nth(2n, f), sc, mlex, env), xaMtpList(tail(tail(tail(f))), tail(pr), mlex, env))));
+    const pr = xaMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, tpset, null);
+    return cons(head(f), cons(head(pr), cons(xaMtpSub(nth(2n, f), sc, mlex, env, tpset), xaMtpList(tail(tail(tail(f))), tail(pr), mlex, env, tpset))));
   } else {
     return xaMtpOpaque(f, mlex, env);
   }
 }
 
 /** Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails. */
-function xaMtpCondCls(cls, sc, mlex, env, acc) {
+function xaMtpCondCls(cls, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
   } else if ((pairp(cls) === null)) {
@@ -9943,12 +10190,12 @@ function xaMtpCondCls(cls, sc, mlex, env, acc) {
     return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env));
   } else {
     const cl = head(cls);
-    return xaMtpCondCls(tail(cls), sc, mlex, env, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : xaMtpList(cl, sc, mlex, env)), acc));
+    return xaMtpCondCls(tail(cls), sc, mlex, env, tpset, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : xaMtpList(cl, sc, mlex, env, tpset)), acc));
   }
 }
 
 /** Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes). */
-function xaMtpCaseCls(cls, sc, mlex, env, acc) {
+function xaMtpCaseCls(cls, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
   } else if ((pairp(cls) === null)) {
@@ -9957,7 +10204,7 @@ function xaMtpCaseCls(cls, sc, mlex, env, acc) {
     return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env));
   } else {
     const cl = head(cls);
-    return xaMtpCaseCls(tail(cls), sc, mlex, env, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : (pairp(cl) ? cons(xaMtpOpaque(head(cl), mlex, env), xaMtpList(tail(cl), sc, mlex, env)) : cl)), acc));
+    return xaMtpCaseCls(tail(cls), sc, mlex, env, tpset, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : (pairp(cl) ? cons(xaMtpOpaque(head(cl), mlex, env), xaMtpList(tail(cl), sc, mlex, env, tpset)) : cl)), acc));
   }
 }
 
@@ -9998,7 +10245,7 @@ function xaMtpPatSyms(stk, sc) {
 }
 
 /** Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings. */
-function xaMtpMatchCls(cls, isrecv, sc, mlex, env, acc) {
+function xaMtpMatchCls(cls, isrecv, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
   } else if ((pairp(cls) === null)) {
@@ -10007,9 +10254,9 @@ function xaMtpMatchCls(cls, isrecv, sc, mlex, env, acc) {
     return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env));
   } else {
     const cl = head(cls);
-    return xaMtpMatchCls(tail(cls), isrecv, sc, mlex, env, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : ((pairp(cl) === null) ? cl : ((al_truthy(isrecv) && pairp(head(cl)) && symbolp(head(head(cl))) && al_equal(stringDowncase(String(head(head(cl)))), ":after") && pairp(tail(head(cl)))) ? cons([head(head(cl)), xaMtpSub(nth(1n, head(cl)), sc, mlex, env)], xaMtpList(tail(cl), sc, mlex, env)) : (al_truthy(xaMtpPatHasHole([head(cl)])) ? cons(xaMtpOpaque(head(cl), mlex, env), xaMtpList(tail(cl), xaMtpPatSyms([head(cl)], sc), mlex, env)) : (() => {
+    return xaMtpMatchCls(tail(cls), isrecv, sc, mlex, env, tpset, cons((al_truthy(xaMtpHoleP(cl)) ? xaMtpHole(cl, mlex, env) : ((pairp(cl) === null) ? cl : ((al_truthy(isrecv) && pairp(head(cl)) && symbolp(head(head(cl))) && al_equal(stringDowncase(String(head(head(cl)))), ":after") && pairp(tail(head(cl)))) ? cons([head(head(cl)), xaMtpSub(nth(1n, head(cl)), sc, mlex, env, tpset)], xaMtpList(tail(cl), sc, mlex, env, tpset)) : (al_truthy(xaMtpPatHasHole([head(cl)])) ? cons(xaMtpOpaque(head(cl), mlex, env), xaMtpList(tail(cl), xaMtpPatSyms([head(cl)], sc), mlex, env, tpset)) : (() => {
   const pr = xaModPatEval(head(cl), null, env, sc, null);
-  return cons(head(pr), xaMtpList(tail(cl), tail(pr), mlex, env));
+  return cons(head(pr), xaMtpList(tail(cl), tail(pr), mlex, env, tpset));
 })())))), acc));
   }
 }
@@ -10030,10 +10277,10 @@ function xaMtpCallHead(s, sc, env) {
 }
 
 /**
- * Core scope-aware macro-template walker qualifying free module symbols while leaving binders, quotes, and
- * decls intact.
+ * Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
+ * type annotations and leaving binders, quotes, and decls intact.
  */
-function xaMtpExpr(f, sc, mlex, env) {
+function xaMtpExprTp(f, sc, mlex, env, tpset) {
   if ((pairp(f) === null)) {
     if ((symbolp(f) && (!(f === null)))) {
       return xaMtpSym(f, sc, env);
@@ -10045,41 +10292,46 @@ function xaMtpExpr(f, sc, mlex, env) {
   } else if ((xaProperListP(f) === null)) {
     return xaMtpOpaque(f, mlex, env);
   } else if ((symbolp(head(f)) === null)) {
-    return xaMtpList(f, sc, mlex, env);
+    return xaMtpList(f, sc, mlex, env, tpset);
   } else {
     const hn = stringDowncase(String(head(f)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "quasiquote") || al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing") || al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "type") || al_equal(hn, "module") || al_equal(hn, "import") || al_equal(hn, "export"))) {
       return xaMtpOpaque(f, mlex, env);
     } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
-      return xaMtpLet(f, sc, mlex, env);
+      return xaMtpLet(f, sc, mlex, env, tpset);
     } else if (al_equal(hn, "lambda")) {
-      return xaMtpLambda(f, sc, mlex, env);
+      return xaMtpLambda(f, sc, mlex, env, tpset);
     } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
-      return xaMtpBindForm(f, sc, mlex, env);
+      return xaMtpBindForm(f, sc, mlex, env, tpset);
     } else if ((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local") || al_equal(hn, "defmacro"))) {
-      return xaMtpDef(f, sc, mlex, env);
+      return xaMtpDef(f, sc, mlex, env, tpset);
     } else if (al_equal(hn, "cond")) {
-      return cons(head(f), xaMtpCondCls(tail(f), sc, mlex, env, null));
+      return cons(head(f), xaMtpCondCls(tail(f), sc, mlex, env, tpset, null));
     } else if (al_equal(hn, "case")) {
       if (pairp(tail(f))) {
-        return cons(head(f), cons(xaMtpSub(nth(1n, f), sc, mlex, env), xaMtpCaseCls(tail(tail(f)), sc, mlex, env, null)));
+        return cons(head(f), cons(xaMtpSub(nth(1n, f), sc, mlex, env, tpset), xaMtpCaseCls(tail(tail(f)), sc, mlex, env, tpset, null)));
       } else {
         return f;
       }
     } else if (al_equal(hn, "match")) {
       if (pairp(tail(f))) {
-        return cons(head(f), cons(xaMtpSub(nth(1n, f), sc, mlex, env), xaMtpMatchCls(tail(tail(f)), null, sc, mlex, env, null)));
+        return cons(head(f), cons(xaMtpSub(nth(1n, f), sc, mlex, env, tpset), xaMtpMatchCls(tail(tail(f)), null, sc, mlex, env, tpset, null)));
       } else {
         return f;
       }
     } else if (al_equal(hn, "recv-match")) {
-      return cons(head(f), xaMtpMatchCls(tail(f), true, sc, mlex, env, null));
+      return cons(head(f), xaMtpMatchCls(tail(f), true, sc, mlex, env, tpset, null));
     } else if ((al_equal(hn, "if") || al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn") || al_equal(hn, "__xa_while") || al_equal(hn, "catch-return") || al_equal(hn, "return-val") || al_equal(hn, "values") || al_equal(hn, "with-arena") || al_equal(hn, "future") || al_equal(hn, "->>"))) {
-      return cons(head(f), xaMtpList(tail(f), sc, mlex, env));
+      return cons(head(f), xaMtpList(tail(f), sc, mlex, env, tpset));
     } else {
-      return cons(xaMtpCallHead(head(f), sc, env), xaMtpList(tail(f), sc, mlex, env));
+      return cons(xaMtpCallHead(head(f), sc, env), xaMtpList(tail(f), sc, mlex, env, tpset));
     }
   }
+}
+
+/** Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set. */
+function xaMtpExpr(f, sc, mlex, env) {
+  return xaMtpExprTp(f, sc, mlex, env, null);
 }
 
 /** names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site */
@@ -12227,11 +12479,35 @@ function xaExpandTypeAliasesLim(forms, ifm, nodelim) {
 
 /** Collects, expands, and extracts `__xa_type_meta` records for XIF1 without rejecting cross-unit external types. */
 function xaTaXifExpand(forms) {
+  return xaTaXifExpandIf(forms, null);
+}
+
+/**
+ * The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
+ * or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
+ */
+function xaTaOwnMetas(forms, ifm) {
   if ((xaTaHasAliasP(forms, null) === null)) {
+    return null;
+  } else {
+    const sdmap = xaTaCollectSdLoop(ifm, xaTaCollectSdLoop(forms, null));
+    const col = xaTaCollectAliases(forms, sdmap, xaTaSeedMetas(ifm, sdmap, null), null);
+    const tamap = head(col);
+    const dst0 = xaTaPutDecls(xaAvlKeysStk([sdmap], null), sdmap, null, null);
+    return xaTaValidateAll(tail(col), sdmap, dst0, tamap, null, xaTaTypeLim(0n), xaTaTotalLim(0n), null);
+  }
+}
+
+/**
+ * `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+ * take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
+ */
+function xaTaXifExpandIf(forms, ifm) {
+  if ((xaTaHasAliasP(forms, ifm) === null)) {
     return cons(forms, null);
   } else {
-    const sdmap = xaTaCollectSdLoop(forms, null);
-    const col = xaTaCollectAliases(forms, sdmap, null, null);
+    const sdmap = xaTaCollectSdLoop(ifm, xaTaCollectSdLoop(forms, null));
+    const col = xaTaCollectAliases(forms, sdmap, xaTaSeedMetas(ifm, sdmap, null), null);
     const tamap = head(col);
     const order = tail(col);
     const tlim = xaTaTypeLim(0n);
@@ -12359,6 +12635,49 @@ function xaExpandMacrosSeeded(forms0, ifm) {
 function xaPrepStdNameP(s) {
   const low = stringDowncase(s);
   return (al_bool((al_len(low) >= 7n)) && al_equal(al_sub(low, 0n, 7n), "xa-std-"));
+}
+
+/**
+ * Private embedded-stdlib entry points that library code (`lib/result.aln`) calls directly so a user override of the
+ * public name (`pvec-len`, `pvec-ref`, `try-parse-lisp`) cannot hijack it; any reference embeds the stdlib.
+ */
+function xaStdTwinNameP(nm) {
+  return (al_equal(nm, "xa-pvec-ok-p") || (al_equal(nm, "xa-pvec-len") || (al_equal(nm, "xa-pvec-ref") || al_equal(nm, "xa-std-parse-lisp-try"))));
+}
+
+/**
+ * Collects (as an AVL set) the lowercase names the embedded stdlib defines that are neither public API (users may
+ * override `pvec-len`, `get-or`, ...) nor `xa-std-*` (guarded by the complete-stdlib rule): every private `xa-pvec-*`.
+ */
+function xaPrepStdPrivateNames(std, acc) {
+  if ((std === null)) {
+    return acc;
+  } else {
+    const f = head(std);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1n, f)) && al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))))) {
+      const nm = stringDowncase(String(nth(1n, f)));
+      return xaPrepStdPrivateNames(tail(std), ((al_truthy(xaPubStdNameP(nm)) || al_truthy(xaPrepStdNameP(nm))) ? acc : xaAvlPut(nm, true, acc)));
+    } else {
+      return xaPrepStdPrivateNames(tail(std), acc);
+    }
+  }
+}
+
+/**
+ * Returns the first user top-level definition whose name is a private embedded-stdlib helper (which would replace
+ * it for every stdlib caller, e.g. `xa-pvec-empty-node` hijacking `pvec-empty`), or nil.
+ */
+function xaPrepFirstPrivateDef(forms, priv) {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) && (!(xaDefHdrName(nth(1n, f)) === null)) && (!(xaSbHasP(stringDowncase(String(xaDefHdrName(nth(1n, f)))), priv) === null)))) {
+      return String(xaDefHdrName(nth(1n, f)));
+    } else {
+      return xaPrepFirstPrivateDef(tail(forms), priv);
+    }
+  }
 }
 
 /** Recognizes top-level value/function definition heads (`defun`, `defun-local`, `def`, `def-`, `defvar`). */
@@ -12514,14 +12833,19 @@ function xaPrepStdForms(expanded) {
 }
 
 /**
- * Prepends the embedded stdlib to expanded user forms, or validates a complete self-hosted stdlib when user
- * defines `xa-std-*`.
+ * Prepends the embedded stdlib to expanded user forms (rejecting user redefinitions of its private helpers), or
+ * validates a complete self-hosted stdlib when user defines `xa-std-*`.
  */
 function xaPrepEmbedStd(expanded) {
   const defs = xaPrepUserStdDefs(expanded, null);
   const std = xaPrepStdForms(expanded);
   if ((defs === null)) {
-    return xaAppendFast(std, expanded);
+    const pdef = xaPrepFirstPrivateDef(expanded, xaPrepStdPrivateNames(std, null));
+    if ((pdef === null)) {
+      return xaAppendFast(std, expanded);
+    } else {
+      throw new Error(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+    }
   } else {
     const miss = xaPrepStdMissing(std, defs);
     if ((miss === null)) {
@@ -12739,8 +13063,8 @@ function xaPubStdNameP(nm) {
 }
 
 /**
- * Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`) or `unquote-splicing`,
- * avoiding unneeded stdlib embedding.
+ * Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
+ * (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding.
  */
 function xaFormsUseStdP(stk) {
   if ((stk === null)) {
@@ -12750,6 +13074,8 @@ function xaFormsUseStdP(stk) {
     if (pairp(x)) {
       return xaFormsUseStdP(cons(head(x), cons(tail(x), tail(stk))));
     } else if ((symbolp(x) && al_truthy(xaPubStdNameP(stringDowncase(String(x)))))) {
+      return true;
+    } else if ((symbolp(x) && al_truthy(xaStdTwinNameP(stringDowncase(String(x)))))) {
       return true;
     } else if ((symbolp(x) && al_equal(stringDowncase(String(x)), "unquote-splicing"))) {
       return true;
@@ -14151,7 +14477,7 @@ function xaScanDefun(f, isloc, rem, mod) {
   const low = stringDowncase(fname);
   if (((al_len(low) >= 5n) && al_equal(al_sub(low, 0n, 5n), "__xa_"))) {
     throw new Error("Sandbox forbids redefining stdlib/internal functions");
-  } else if (((al_len(low) >= 7n) && al_equal(al_sub(low, 0n, 7n), "xa-std-") && (!(xaSbGet(fname, xaCmodXcmfuns(mod)) === null)))) {
+  } else if (((al_len(low) >= 7n) && (al_equal(al_sub(low, 0n, 7n), "xa-std-") || ((al_len(low) >= 8n) && al_equal(al_sub(low, 0n, 8n), "xa-pvec-"))) && (!(xaSbGet(fname, xaCmodXcmfuns(mod)) === null)))) {
     throw new Error("Sandbox forbids redefining stdlib/internal functions");
   } else {
     return true;
@@ -16616,18 +16942,14 @@ function xaTypStypesRec(sname, stypes) {
 
 /**
  * Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
- * slot's value matches.
+ * slot's value matches; an ADT target always widens to `"vec"` (its variant, hence field types, is unknown).
  */
 function xaTypVecsetStruct(val, args, env, rem, state) {
   const rec = xaTypStypesRec(val, nth(2n, state));
   if ((rec === null)) {
     return xaTypCont(val, rem, state);
   } else if ((head(rec) < 0n)) {
-    if ((al_equal(xaListLen(args), 3n) && numberp(nth(1n, args)) && (nth(1n, args) >= 1n))) {
-      return xaTypCont(val, rem, state);
-    } else {
-      return xaTypCont("vec", rem, state);
-    }
+    return xaTypCont("vec", rem, state);
   } else {
     const nf = head(rec);
     const ftypes = tail(rec);
@@ -18261,7 +18583,10 @@ function xaGtypUnifyLoop(stk, subst) {
   return xaGtypUnifyLoopN(stk, subst, 0n);
 }
 
-/** Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`). */
+/**
+ * Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`); a uv
+ * unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type.
+ */
 function xaGtypUnifyLoopN(stk, subst, n0) {
   if ((stk === null)) {
     return cons(true, subst);
@@ -18277,13 +18602,17 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     } else if ((pairp(t1) && al_equal(head(t1), "uv"))) {
       if ((pairp(t2) && al_equal(head(t2), "uv") && al_equal(nth(1n, t1), nth(1n, t2)))) {
         return xaGtypUnifyLoopN(rem, subst, n);
+      } else if (al_equal(t2, "__het__")) {
+        return xaGtypUnifyLoopN(rem, xaAvlPut(String(nth(1n, t1)), null, subst), n);
       } else if (al_truthy(xaGtypOccursP(nth(1n, t1), [t2], subst))) {
         return cons(null, subst);
       } else {
         return xaGtypUnifyLoopN(rem, xaAvlPut(String(nth(1n, t1)), t2, subst), n);
       }
     } else if ((pairp(t2) && al_equal(head(t2), "uv"))) {
-      if (al_truthy(xaGtypOccursP(nth(1n, t2), [t1], subst))) {
+      if (al_equal(t1, "__het__")) {
+        return xaGtypUnifyLoopN(rem, xaAvlPut(String(nth(1n, t2)), null, subst), n);
+      } else if (al_truthy(xaGtypOccursP(nth(1n, t2), [t1], subst))) {
         return cons(null, subst);
       } else {
         return xaGtypUnifyLoopN(rem, xaAvlPut(String(nth(1n, t2)), t1, subst), n);
@@ -18625,7 +18954,39 @@ function xaGtypRefinePairpVar(vnm, env, dyn) {
   }
 }
 
-/** Refines ADT variant field types and `(pairp v)` guards in `env` for the then-branch of an `if` or later `and` operands. */
+/** Tests whether a type is a function type with at least one parameter (never a valid `xa-try` thunk). */
+function xaGtypFnArityPosP(tp, dyn) {
+  const d = xaGtypDeref(tp, head(dyn));
+  return (pairp(d) && (al_equal(head(d), "fn") && (pairp(tail(d)) && pairp(nth(1n, d)))));
+}
+
+/**
+ * A call head still names the builtin (no local binding or module function shadows it), so a type test through it
+ * may narrow its argument.
+ */
+function xaGtypBuiltinHeadP(hs, env, state) {
+  return (al_bool((xaSbHasP(hs, head(env)) === null)) && al_bool((xaSbHasP(hs, nth(1n, state)) === null)));
+}
+
+/**
+ * Refines a variable proven a vector by `(vecp v)` (the guard of every `match` vec/struct/variant pattern) whose
+ * static type can never be a vector (pair/list, scalar, map, fn) to plain `"vec"`: that arm is dead, so its
+ * `vec-ref` projections must typecheck (`let-ok`, `(match pair ((vec ..) ..) ((cons ..) ..))`).
+ */
+function xaGtypRefineVecpVar(vnm, env, dyn) {
+  const hit = xaAvlGet(vnm, head(env));
+  const cur = ((hit === null) ? null : xaGtypDeref(tail(hit), head(dyn)));
+  if ((al_equal(cur, "pair") || al_equal(cur, "list") || al_equal(cur, "map") || al_truthy(xaGtypScalarStrP(cur)) || (pairp(cur) && (al_equal(head(cur), "g") || al_equal(head(cur), "h") || al_equal(head(cur), "m")) && (al_equal(nth(1n, cur), "pair") || al_equal(nth(1n, cur), "list") || al_equal(nth(1n, cur), "map"))) || (pairp(cur) && al_equal(head(cur), "fn")))) {
+    return xaGtypEnvPut(vnm, "vec", env);
+  } else {
+    return env;
+  }
+}
+
+/**
+ * Refines ADT variant field types and `(pairp v)` / `(vecp v)` guards in `env` for the then-branch of an `if` or
+ * later `and` operands.
+ */
 function xaGtypIfThenEnvLoop(stk, env, state, dyn) {
   if ((stk === null)) {
     return env;
@@ -18636,6 +18997,8 @@ function xaGtypIfThenEnvLoop(stk, env, state, dyn) {
       return xaGtypIfThenEnvLoop(xaRevPrepend(tail(c), rem), env, state, dyn);
     } else if ((pairp(c) && symbolp(head(c)) && al_equal(xaBiName(String(head(c))), "pairp") && al_truthy(xaGtypUnshadowedBiP(String(head(c)), env, state)) && pairp(tail(c)) && (tail(tail(c)) === null) && symbolp(nth(1n, c)))) {
       return xaGtypIfThenEnvLoop(rem, xaGtypRefinePairpVar(String(nth(1n, c)), env, dyn), state, dyn);
+    } else if ((pairp(c) && symbolp(head(c)) && al_equal(xaBiName(String(head(c))), "vecp") && al_truthy(xaGtypUnshadowedBiP(String(head(c)), env, state)) && pairp(tail(c)) && (tail(tail(c)) === null) && symbolp(nth(1n, c)))) {
+      return xaGtypIfThenEnvLoop(rem, xaGtypRefineVecpVar(String(nth(1n, c)), env, dyn), state, dyn);
     } else {
       const pr = xaGtypTagEqPair(c, env, state);
       if ((pr === null)) {
@@ -19106,7 +19469,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
 
 /**
  * Checks and preserves generic or concrete struct types across `vec-set`/`put` updates by unifying the
- * stored value with the slot's field type.
+ * stored value with the slot's field type; an ADT target widens to `"vec"` (its variant, hence field types, is unknown).
  */
 function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
   const st0 = nth(3n, state);
@@ -19152,7 +19515,9 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
     }
   } else if ((pairp(t0) && al_equal(head(t0), "g"))) {
     const tm = xaSbGetVal((" ?typmeta:" + nth(1n, t0)), st0);
-    if (((!(tm === null)) && (nth(3n, tm) === null) && numberp(idx) && (idx >= 1n))) {
+    if (((!(tm === null)) && (!(nth(3n, tm) === null)))) {
+      return cons("vec", dyn);
+    } else if (((!(tm === null)) && numberp(idx) && (idx >= 1n))) {
       const rawfields = nth(2n, tm);
       if ((idx <= xaListLen(rawfields))) {
         const tmap = xaGtypBindTmap(nth(1n, tm), nth(2n, t0), null);
@@ -19165,6 +19530,11 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
     } else {
       return cons(xaGtypResolveEval(t0, head(dyn), null), dyn);
     }
+  } else if ((stringp(t0) && al_truthy(xaTypIsStructP(t0)) && al_truthy((() => {
+  const tm0 = xaSbGetVal((" ?typmeta:" + al_sub(t0, 7n, al_len(t0))), st0);
+  return (al_bool((!(tm0 === null))) && al_bool((!(nth(3n, tm0) === null))));
+})()))) {
+    return cons("vec", dyn);
   } else if ((stringp(t0) && al_truthy(xaTypIsStructP(t0)))) {
     const tm = xaSbGetVal((" ?typmeta:" + al_sub(t0, 7n, al_len(t0))), st0);
     const fexp = (((!(tm === null)) && (nth(3n, tm) === null) && numberp(idx) && (idx >= 1n) && (idx <= xaListLen(nth(2n, tm)))) ? xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null) : xaGtypNormBase(xaTypStField(t0, (numberp(idx) ? idx : 0n), st0)));
@@ -19736,7 +20106,7 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
     const dyn1 = cons(head(dyn), (gid + 2n));
     const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [mexp], state, dyn1);
     const rk = xaGtypResolveEval(uk, head(dyn2), null);
-    if ((xaGtypOwnUvOrNil(rk, gid) === null)) {
+    if (((xaGtypOwnUvOrNil(rk, gid) === null) || al_equal(rk, "__het__"))) {
       return cons("list", dyn2);
     } else {
       return cons(["g", "list", [rk]], dyn2);
@@ -20046,7 +20416,9 @@ function xaGtypFnRefType(nm, state, dyn) {
   const frec = xaSbGetVal(nm, funs);
   const ghit = xaSbGetVal((" ?gfn:" + nm), st0);
   const fhit = xaSbGetVal(nm, ft2);
-  const grhit = xaSbGetVal(nm, grtbl);
+  const grhit0 = xaSbGetVal(nm, grtbl);
+  const grw = xaGtypWidenedP(grhit0);
+  const grhit = (al_truthy(grw) ? null : grhit0);
   if (((!(ghit === null)) && (!al_truthy(xaGtypRawsigUntypedP(ghit))))) {
     const rawps = head(ghit);
     const rawret = tail(ghit);
@@ -20063,6 +20435,8 @@ function xaGtypFnRefType(nm, state, dyn) {
     } else if ((!(grhit === null))) {
       const ufr = xaGtypFreshUvsEval(grhit, tmap1, null, null, gid1);
       return cons(["fn", iptypes, nth(0n, ufr)], cons(head(dyn), nth(2n, ufr)));
+    } else if (al_truthy(grw)) {
+      return cons(["fn", iptypes, null], cons(head(dyn), gid1));
     } else {
       const rbase = ((fhit === null) ? null : xaGtypNormBase(tail(fhit)));
       const iret = (al_truthy(xaTypStypesGenericP(rbase, st0)) ? null : rbase);
@@ -20073,6 +20447,8 @@ function xaGtypFnRefType(nm, state, dyn) {
     if ((!(grhit === null))) {
       const ufr = xaGtypFreshUvsEval(grhit, null, null, null, tail(dyn));
       return cons(["fn", ptypes, nth(0n, ufr)], cons(head(dyn), nth(2n, ufr)));
+    } else if (al_truthy(grw)) {
+      return cons(["fn", ptypes, null], dyn);
     } else {
       const rbase = xaGtypNormBase(tail(fhit));
       const iret = (al_truthy(xaTypStypesGenericP(rbase, st0)) ? null : rbase);
@@ -20084,7 +20460,7 @@ function xaGtypFnRefType(nm, state, dyn) {
       const ufr = xaGtypFreshUvsEval(grhit, null, null, null, tail(dyn));
       return cons(["fn", ptypes, nth(0n, ufr)], cons(head(dyn), nth(2n, ufr)));
     } else {
-      return cons("fn", dyn);
+      return cons(["fn", xaGtypMkNils(nth(1n, frec), null), null], dyn);
     }
   } else {
     const bi = xaBiName(nm);
@@ -20102,8 +20478,11 @@ function xaGtypFnRefType(nm, state, dyn) {
   }
 }
 
-/** Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type. */
-function xaGtypCallFnType(callee, ftype, arg_vals, state, dyn) {
+/**
+ * Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
+ * arity for every `("fn" ...)` term, argument types, and bidirectional checking of literal lambda arguments.
+ */
+function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
   const ft = xaGtypDeref(ftype, head(dyn));
   if (((ft === null) || al_equal(ft, "fn") || al_equal(ft, "__err__"))) {
     return cons(null, dyn);
@@ -20113,14 +20492,11 @@ function xaGtypCallFnType(callee, ftype, arg_vals, state, dyn) {
     const want = xaListLen(fps);
     const got = xaListLen(arg_vals);
     if ((!(al_equal(want, got)))) {
-      if ((al_equal(callee, "funcall") && (xaGtypFnHasConcreteP(ft, head(dyn)) === null))) {
-        return cons(null, dyn);
-      } else {
-        throw new Error(("Type error in " + (nth(0n, state) + (": call to " + (callee + (" expects " + (String(want) + ((al_equal(want, 1n) ? " argument, got " : " arguments, got ") + String(got)))))))));
-      }
+      throw new Error(("Type error in " + (nth(0n, state) + (": call to " + (callee + (" expects " + (String(want) + ((al_equal(want, 1n) ? " argument, got " : " arguments, got ") + String(got)))))))));
     } else {
       const dyn1 = xaGtypChkArgPairs(callee, arg_vals, fps, state, dyn);
-      return cons(xaGtypResolveEval(fret, head(dyn1), null), dyn1);
+      const dyn2 = xaGtypRefineLambdaArgs(callee, args_orig, arg_vals, fps, env, state, dyn1);
+      return cons(xaGtypResolveEval(fret, head(dyn2), null), dyn2);
     }
   } else if ((pairp(ft) && al_equal(head(ft), "uv"))) {
     const gid = tail(dyn);
@@ -20181,7 +20557,10 @@ function xaGtypCleanOrphanUvs(puvs, rparams, allterms, subst, acc) {
   }
 }
 
-/** Unconditionally re-checks literal `(lambda ...)` call arguments against resolved expected parameter and return types. */
+/**
+ * Unconditionally re-checks literal `(lambda ...)` call arguments against resolved expected parameter and return types;
+ * an if/cond/let/or-wrapped lambda argument is checked against a concrete expected `fn` type the same way.
+ */
 function xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn) {
   if (((args_orig === null) || (arg_vals === null) || (exps === null))) {
     return dyn;
@@ -20210,6 +20589,9 @@ function xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn) 
           }
         }
       }
+    } else if ((pairp(et) && al_equal(head(et), "fn") && pairp(ao) && al_truthy(xaGtypTailLambdaP([ao])) && al_truthy(xaGtypFnHasConcreteP(et, head(dyn))))) {
+      const dyn1 = xaGtypChkLoop([[ao, env, xaGtypResolveEval(et, head(dyn), null)]], state, dyn);
+      return xaGtypRefineLambdaArgs(hn, tail(args_orig), tail(arg_vals), tail(exps), env, state, dyn1);
     } else {
       return xaGtypRefineLambdaArgs(hn, tail(args_orig), tail(arg_vals), tail(exps), env, state, dyn);
     }
@@ -20219,7 +20601,7 @@ function xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn) 
 /** Polymorphic higher-order builtin checker for `funcall`, `pmap-vec`, `pmap`, and `pfold`; returns `nil` if unhandled. */
 function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
   if ((al_equal(hn, "funcall") && pairp(arg_vals))) {
-    return xaGtypCallFnType("funcall", head(arg_vals), tail(arg_vals), state, dyn);
+    return xaGtypCallFnType("funcall", head(arg_vals), tail(arg_vals), (pairp(args_orig) ? tail(args_orig) : null), env, state, dyn);
   } else if (((al_equal(hn, "pmap-vec") || al_equal(hn, "pmap")) && al_equal(argc, 2n))) {
     const ctor = (al_equal(hn, "pmap-vec") ? "vec" : "list");
     const gid = tail(dyn);
@@ -20648,19 +21030,21 @@ function xaGtypEraseCallUvs(r0, terms) {
  * generic structs/ADTs, and builtins.
  */
 function xaGtypApplyCallVal(hn, args_orig, arg_vals, env, state, dyn) {
-  if ((al_equal(hn, "__xa_par_vec") || al_equal(hn, "__xa_par_run"))) {
+  if ((al_equal(xaBiName(hn), "xa-try") && pairp(arg_vals) && (tail(arg_vals) === null) && al_truthy(xaGtypBuiltinHeadP(hn, env, state)) && al_truthy(xaGtypFnArityPosP(head(arg_vals), dyn)))) {
+    throw new Error(("Type error in " + (nth(0n, state) + (": xa-try expects a 0-argument thunk, got " + (String(xaListLen(nth(1n, xaGtypDeref(head(arg_vals), head(dyn))))) + "-arg function")))));
+  } else if ((al_equal(hn, "__xa_par_vec") || al_equal(hn, "__xa_par_run"))) {
     return cons("vec", dyn);
   } else if ((al_equal(hn, "__xa_par_ref") || al_equal(hn, "__xa_future"))) {
     return cons(null, dyn);
   } else if (al_equal(hn, "")) {
     if (pairp(arg_vals)) {
-      return xaGtypCallFnType("<expr>", head(arg_vals), tail(arg_vals), state, dyn);
+      return xaGtypCallFnType("<expr>", head(arg_vals), tail(arg_vals), (pairp(args_orig) ? tail(args_orig) : null), env, state, dyn);
     } else {
       return cons(null, dyn);
     }
   } else if ((!(xaSbHasP(hn, head(env)) === null))) {
     const ir = xaGtypEnvLookupInst(tail(xaAvlGet(hn, head(env))), dyn);
-    return xaGtypCallFnType(hn, head(ir), arg_vals, state, tail(ir));
+    return xaGtypCallFnType(hn, head(ir), arg_vals, args_orig, env, state, tail(ir));
   } else {
     const argc = xaListLen(arg_vals);
     const curfn = nth(0n, state);
@@ -20678,7 +21062,9 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals, env, state, dyn) {
       if ((ghit === null)) {
         const ptypes = ((fhit === null) ? null : xaGtypNormList(head(fhit), null));
         const dyn1 = (((!(fhit === null)) && al_equal(argc, xaListLen(ptypes))) ? xaGtypChkArgPairs(hn, arg_vals, ptypes, state, dyn) : dyn);
-        if ((!(grhit === null))) {
+        if (al_truthy(xaGtypWidenedP(grhit))) {
+          return cons(null, dyn1);
+        } else if ((!(grhit === null))) {
           const fr = xaGtypFreshUvsEval(grhit, null, null, null, tail(dyn1));
           const rt = xaGtypResolveEval(nth(0n, fr), head(dyn1), null);
           return cons(rt, cons(head(dyn1), nth(2n, fr)));
@@ -20710,6 +21096,8 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals, env, state, dyn) {
             const iret = xaGtypRawEval(rawret, rtmap, st0, null);
             const r0 = xaGtypResolveEval(iret, head(dyn2), null);
             return cons(xaGtypEraseCallUvs(r0, cons(iret, iptypes)), dyn2);
+          } else if (al_truthy(xaGtypWidenedP(grhit))) {
+            return cons(null, dyn2);
           } else if ((!(grhit === null))) {
             const rtmap = xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, head(dyn2), grtbl);
             const ufr = xaGtypFreshUvsEval(grhit, rtmap, null, null, tail(dyn2));
@@ -20855,6 +21243,61 @@ function xaGtypShortCircuitItems(args, truth, env, state, dyn, acc) {
 }
 
 /**
+ * Explicit-stack scan of tail positions (`if`/`cond`/`case` arms, `let`/`let*`/`progn` bodies) for a literal
+ * `lambda`, so a typed `fn` let binding checks such branch lambdas bidirectionally instead of only by unification.
+ */
+function xaGtypTailLambdaP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((pairp(e) && symbolp(head(e)) && al_truthy(xaProperListP(e)))) {
+      const hn = String(head(e));
+      const args = tail(e);
+      if (al_equal(hn, "lambda")) {
+        return true;
+      } else if (al_equal(hn, "if")) {
+        return xaGtypTailLambdaP((pairp(args) ? xaRevPrepend(tail(args), rem) : rem));
+      } else if ((al_equal(hn, "progn") || al_equal(hn, "let") || al_equal(hn, "let*"))) {
+        const body = (al_equal(hn, "progn") ? args : (pairp(args) ? tail(args) : null));
+        return xaGtypTailLambdaP((pairp(body) ? cons(xaGtypLastElt(body), rem) : rem));
+      } else if ((al_equal(hn, "cond") || al_equal(hn, "case"))) {
+        return xaGtypTailLambdaP(xaGtypPushClauseTails((al_equal(hn, "case") ? (pairp(args) ? tail(args) : null) : args), rem));
+      } else if (al_equal(hn, "or")) {
+        return xaGtypTailLambdaP(xaRevPrepend(args, rem));
+      } else if (al_equal(hn, "and")) {
+        return xaGtypTailLambdaP((pairp(args) ? cons(xaGtypLastElt(args), rem) : rem));
+      } else {
+        return xaGtypTailLambdaP(rem);
+      }
+    } else {
+      return xaGtypTailLambdaP(rem);
+    }
+  }
+}
+
+/** Returns the last element of a non-empty proper list. */
+function xaGtypLastElt(xs) {
+  if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaGtypLastElt(tail(xs));
+  }
+}
+
+/** Pushes the final body expression of every well-formed `cond`/`case` clause onto worklist `rem`. */
+function xaGtypPushClauseTails(cls, rem) {
+  if ((pairp(cls) === null)) {
+    return rem;
+  } else if ((pairp(head(cls)) && al_truthy(xaProperListP(head(cls))) && pairp(tail(head(cls))))) {
+    return xaGtypPushClauseTails(tail(cls), cons(xaGtypLastElt(tail(head(cls))), rem));
+  } else {
+    return xaGtypPushClauseTails(tail(cls), rem);
+  }
+}
+
+/**
  * Explicit-stack generic type inferencer/checker evaluating literals, `let*`, `case` ADT refinements,
  * `cond`, `if`, `lambda`, and calls.
  */
@@ -20918,6 +21361,9 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
               const dyn1 = xaGtypChkLoop(xaGtypChkPushSeq(tail(tail(rhs)), nenv, fret, null), state, dyn);
               return xaGtypCont(xaGtypResolveEval(declt, head(dyn1), null), env, kstk, state, dyn1);
             }
+          } else if ((pairp(declt) && al_equal(head(declt), "fn") && al_truthy(xaGtypTailLambdaP([rhs])))) {
+            const dyn1 = xaGtypChkLoop([[rhs, env, declt]], state, dyn);
+            return xaGtypCont(xaGtypResolveEval(declt, head(dyn1), null), env, kstk, state, dyn1);
           } else {
             return xaGtypEval(rhs, env, cons([11n, declt, env], kstk), state, dyn);
           }
@@ -21009,7 +21455,12 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
           return xaGtypEval(head(args), env, cons([4n, xaGtypPushPairsEnv(tail(args), env), null], kstk), state, dyn);
         }
       } else if ((al_equal(xaBiName(hn), "xa-try") && (xaSbHasP(hn, head(env)) === null) && (xaSbHasP(hn, nth(1n, state)) === null) && pairp(args) && (tail(args) === null) && pairp(head(args)) && symbolp(head(head(args))) && al_equal(String(head(head(args))), "lambda"))) {
-        return xaGtypCont("vec", env, kstk, state, dyn);
+        const lps = (pairp(tail(head(args))) ? nth(1n, head(args)) : null);
+        if (pairp(lps)) {
+          throw new Error(("Type error in " + (nth(0n, state) + (": xa-try expects a 0-argument thunk, got " + (String(xaListLen(lps)) + "-arg lambda")))));
+        } else {
+          return xaGtypEval(head(args), env, cons([12n, "vec", env], kstk), state, dyn);
+        }
       } else if ((args === null)) {
         return xaGtypApplyCall(hn, null, null, env, kstk, state, dyn);
       } else {
@@ -21199,6 +21650,8 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
           throw new Error(("Type error in " + (nth(0n, state) + (": let binding expected " + (xaGtypFmtEval(declt, head(dyn), null) + (", got " + xaGtypFmtEval(val, head(dyn), null)))))));
         }
       }
+    } else if (al_equal(kind, 12n)) {
+      return xaGtypCont(nth(1n, fr), nth(2n, fr), rem, state, dyn);
     } else {
       return xaGtypCont((al_equal(val, "bool") ? "bool" : null), nth(1n, fr), rem, state, dyn);
     }
@@ -21360,6 +21813,12 @@ function xaGtypChkLoop(stk, state, dyn) {
           const dyn1 = (pairp(args) ? tail(xaGtypEval(head(args), env, null, state, dyn)) : dyn);
           const s1 = (pairp(tail(args)) ? xaGtypChkCaseCls(head(args), tail(args), env, exp, state, dyn1, rem) : rem);
           return xaGtypChkLoop(s1, state, dyn1);
+        } else if (((al_equal(hn, "or") || al_equal(hn, "and")) && pairp(args) && al_truthy(xaGtypFnExpP(exp, dyn)))) {
+          if (al_equal(hn, "or")) {
+            return xaGtypChkLoop(xaGtypChkPushAll(args, env, exp, rem), state, dyn);
+          } else {
+            return xaGtypChkLoop(xaGtypChkPushSeq(args, env, exp, rem), state, dyn);
+          }
         } else {
           return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn));
         }
@@ -21386,43 +21845,264 @@ function xaGtypBuildMsets(names, funs, acc) {
 }
 
 /**
- * Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
- * With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
+ * Tests whether a checking expectation is a function type (so `or`/`and` operands that may be the result, such as
+ * branch lambdas, are checked against it bidirectionally).
  */
-function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w) {
+function xaGtypFnExpP(exp, dyn) {
+  const d = xaGtypDeref(exp, head(dyn));
+  return (pairp(d) && al_equal(head(d), "fn"));
+}
+
+/** Pushes every expression of `xs` (each a possible `or` result) onto the check stack with expectation `exp`. */
+function xaGtypChkPushAll(xs, env, exp, rem) {
+  if ((pairp(xs) === null)) {
+    return rem;
+  } else {
+    return xaGtypChkPushAll(tail(xs), env, exp, cons([head(xs), env, exp], rem));
+  }
+}
+
+/**
+ * Sentinel `grtbl` entry for a function whose inferred return type a later round contradicted: it reads as `any`
+ * everywhere and is sticky, so polymorphic recursion can neither keep the stale round-1 type nor oscillate back to it.
+ */
+function xaGtypWidenedP(gr) {
+  return al_equal(gr, "__any__");
+}
+
+/**
+ * Explicit-stack structural equality of two inferred types up to a consistent bijective renaming of `"uv"` variables
+ * (fresh ids differ between inference rounds), used to detect the fixed point of `xa-gtyp-infer-fix`.
+ */
+function xaGtypAlphaEqLoop(stk, m1, m2) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const pr = head(stk);
+    const a = head(pr);
+    const b = tail(pr);
+    const rem = tail(stk);
+    if ((pairp(a) && pairp(b) && al_equal(head(a), "uv") && al_equal(head(b), "uv") && pairp(tail(a)) && pairp(tail(b)))) {
+      const ka = String(nth(1n, a));
+      const kb = String(nth(1n, b));
+      const ha = xaAvlGet(ka, m1);
+      const hb = xaAvlGet(kb, m2);
+      if (((ha === null) && (hb === null))) {
+        return xaGtypAlphaEqLoop(rem, xaAvlPut(ka, kb, m1), xaAvlPut(kb, ka, m2));
+      } else if (((!(ha === null)) && (!(hb === null)) && al_equal(tail(ha), kb) && al_equal(tail(hb), ka))) {
+        return xaGtypAlphaEqLoop(rem, m1, m2);
+      } else {
+        return null;
+      }
+    } else if ((pairp(a) && pairp(b))) {
+      return xaGtypAlphaEqLoop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)), m1, m2);
+    } else if ((pairp(a) || pairp(b))) {
+      return null;
+    } else if (al_equal(a, b)) {
+      return xaGtypAlphaEqLoop(rem, m1, m2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations,
+ * returning `(grtbl w changed)`: an entry contradicted by this round (now `any`/bottom), or a self-recursive
+ * function whose new type is not a fixed point of its own body (polymorphic recursion), is widened to the sticky
+ * `"__any__"` sentinel; `changed` lists the names whose entry was added, altered (modulo uv renaming), or widened.
+ * With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions.
+ */
+function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w, chg) {
   if ((names === null)) {
-    return cons(grtbl, w);
+    return [grtbl, w, chg];
   } else {
     const fn = head(names);
     const frec = funs.get(fn);
     const params = nth(2n, frec);
     const body = nth(3n, frec);
-    if ((body === null)) {
-      return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w);
+    const old = xaSbGetVal(fn, grtbl);
+    if (((body === null) || al_truthy(xaGtypWidenedP(old)))) {
+      return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w, chg);
     } else {
       const ghit = (al_truthy(hasGen) ? xaSbGetVal((" ?gfn:" + fn), st0) : null);
       const rawps = ((ghit === null) ? null : head(ghit));
       const rawret = ((ghit === null) ? null : tail(ghit));
       if ((!(rawret === null))) {
-        return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w);
+        return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w, chg);
       } else {
         const fntps = (al_truthy(hasGen) ? xaSbGetVal((" ?gfntp:" + fn), st0) : null);
         const sktmap = ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null));
         const fhit = xaSbGetVal(fn, ft2);
         const ptypes = ((ghit === null) ? ((fhit === null) ? null : xaGtypNormList(head(fhit), null)) : xaGtypRawList(rawps, sktmap, st0, null));
         const mset = msets.get(fn);
-        const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
-        const state = [fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim];
-        const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
-        const w1 = ((wlim === null) ? w : tail(tail(er)));
-        const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
-        const inf = ((pairp(inf0) && al_equal(head(inf0), "fn") && (xaGtypFnHasConcreteP(inf0, head(tail(er))) === null)) ? "fn" : inf0);
-        if (((inf === null) || al_equal(inf, "__err__"))) {
-          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w1);
+        const r1 = xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w);
+        const inf1 = head(r1);
+        const good = (al_bool((!(inf1 === null))) && al_bool((!(al_equal(inf1, "__err__")))));
+        const fresh = (al_truthy(good) ? (al_bool((old === null)) || al_bool((xaGtypAlphaEqLoop([cons(old, inf1)], null, null) === null))) : null);
+        const selfr = (al_truthy(fresh) ? xaGtypMentionsSymP([body], stringDowncase(String(fn))) : null);
+        const r2 = (al_truthy(selfr) ? xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, xaSbPut(fn, inf1, grtbl), wlim, tail(r1)) : r1);
+        const w1 = tail(r2);
+        const inf = ((al_truthy(selfr) && (xaGtypAlphaEqLoop([cons(inf1, head(r2))], null, null) === null)) ? "__any__" : inf1);
+        if ((good === null)) {
+          if ((old === null)) {
+            return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w1, chg);
+          } else {
+            return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, xaSbPut(fn, "__any__", grtbl), wlim, w1, cons(fn, chg));
+          }
+        } else if ((fresh === null)) {
+          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w1, chg);
         } else {
-          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, xaSbPut(fn, inf, grtbl), wlim, w1);
+          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, xaSbPut(fn, inf, grtbl), wlim, w1, cons(fn, chg));
         }
       }
+    }
+  }
+}
+
+/**
+ * Evaluates one function body for return-type inference against `grtbl`, returning `(inferred-type . w)`
+ * (an inferred `fn` type with no concrete part collapses to bare `"fn"`).
+ */
+function xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w) {
+  const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
+  const state = [fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim];
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
+  const w1 = ((wlim === null) ? w : tail(tail(er)));
+  const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
+  const inf = ((pairp(inf0) && al_equal(head(inf0), "fn") && (xaGtypFnHasConcreteP(inf0, head(tail(er))) === null)) ? "fn" : inf0);
+  return cons(inf, w1);
+}
+
+/**
+ * Explicit-stack scan testing whether any symbol in the forms on `stk` names lowercase `fn` (case-insensitively), i.e.
+ * whether a body may call itself so its newly inferred return type needs a self-consistency re-check.
+ */
+function xaGtypMentionsSymP(stk, fn) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    if (pairp(x)) {
+      return xaGtypMentionsSymP(cons(head(x), cons(tail(x), tail(stk))), fn);
+    } else if ((symbolp(x) && (!(x === null)) && al_equal(stringDowncase(String(x)), fn))) {
+      return true;
+    } else {
+      return xaGtypMentionsSymP(tail(stk), fn);
+    }
+  }
+}
+
+/** Lower-cased name -> original name table of the module's functions (the inference call-graph vertices). */
+function xaGtypNameSet(names, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xaGtypNameSet(tail(names), xaSbPut(stringDowncase(String(head(names))), head(names), acc));
+  }
+}
+
+/**
+ * Explicit-stack scan collecting, once each, the module functions other than lower-cased `self` that the forms on
+ * `stk` mention (an over-approximation of its callees; quoted data included).
+ */
+function xaGtypBodyCallees(stk, nset, self, seen, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    if (pairp(x)) {
+      return xaGtypBodyCallees(cons(head(x), cons(tail(x), tail(stk))), nset, self, seen, acc);
+    } else if ((symbolp(x) && (!(x === null)))) {
+      const k = stringDowncase(String(x));
+      const orig = xaSbGetVal(k, nset);
+      if (((orig === null) || al_equal(k, self) || al_truthy(xaSbHasP(k, seen)))) {
+        return xaGtypBodyCallees(tail(stk), nset, self, seen, acc);
+      } else {
+        return xaGtypBodyCallees(tail(stk), nset, self, xaSbPut(k, true, seen), cons(orig, acc));
+      }
+    } else {
+      return xaGtypBodyCallees(tail(stk), nset, self, seen, acc);
+    }
+  }
+}
+
+/** Builds `(deps . rdeps)`: each function's mentioned module callees, and the reverse map callee -> callers. */
+function xaGtypCallGraph(ns, nset, funs, deps, rdeps) {
+  if ((ns === null)) {
+    return cons(deps, rdeps);
+  } else {
+    const fn = head(ns);
+    const frec = xaSbGetVal(fn, funs);
+    const cs = ((nth(3n, frec) === null) ? null : xaGtypBodyCallees([nth(3n, frec)], nset, stringDowncase(String(fn)), null, null));
+    return xaGtypCallGraph(tail(ns), nset, funs, xaSbPut(fn, cs, deps), xaGtypAddCallers(cs, fn, rdeps));
+  }
+}
+
+/** Records `fn` as a caller of every callee in `cs` in the reverse call map. */
+function xaGtypAddCallers(cs, fn, rdeps) {
+  if ((cs === null)) {
+    return rdeps;
+  } else {
+    return xaGtypAddCallers(tail(cs), fn, xaSbPut(head(cs), cons(fn, xaSbGetVal(head(cs), rdeps)), rdeps));
+  }
+}
+
+/**
+ * Explicit-stack depth-first postorder of the call graph (callees before callers), so one inference round already
+ * converges on acyclic call chains of any depth instead of needing one round per level.
+ */
+function xaGtypTopoLoop(todo, stk, deps, seen, acc) {
+  if (pairp(stk)) {
+    const fr = head(stk);
+    const rem = tail(fr);
+    if ((rem === null)) {
+      return xaGtypTopoLoop(todo, tail(stk), deps, seen, cons(head(fr), acc));
+    } else if (al_truthy(xaSbHasP(head(rem), seen))) {
+      return xaGtypTopoLoop(todo, cons(cons(head(fr), tail(rem)), tail(stk)), deps, seen, acc);
+    } else {
+      const c = head(rem);
+      return xaGtypTopoLoop(todo, cons(cons(c, xaSbGetVal(c, deps)), cons(cons(head(fr), tail(rem)), tail(stk))), deps, xaSbPut(c, true, seen), acc);
+    }
+  } else if ((todo === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaSbHasP(head(todo), seen))) {
+    return xaGtypTopoLoop(tail(todo), stk, deps, seen, acc);
+  } else {
+    return xaGtypTopoLoop(tail(todo), [cons(head(todo), xaSbGetVal(head(todo), deps))], deps, xaSbPut(head(todo), true, seen), acc);
+  }
+}
+
+/**
+ * Widens the entries changed in a non-converged last round and every inferred entry that transitively depends on
+ * them (it may have been computed from their stale values) to `"__any__"`; unrelated entries keep their types.
+ */
+function xaGtypWidenDeps(work, rdeps, grtbl, seen) {
+  if ((work === null)) {
+    return grtbl;
+  } else if (al_truthy(xaSbHasP(head(work), seen))) {
+    return xaGtypWidenDeps(tail(work), rdeps, grtbl, seen);
+  } else {
+    const fn = head(work);
+    const g2 = ((xaSbGetVal(fn, grtbl) === null) ? grtbl : xaSbPut(fn, "__any__", grtbl));
+    return xaGtypWidenDeps(xaRevPrepend(xaSbGetVal(fn, rdeps), tail(work)), rdeps, g2, xaSbPut(fn, true, seen));
+  }
+}
+
+/**
+ * Re-runs inference rounds (in call-graph postorder) from `grtbl` until a round changes nothing (a consistent fixed
+ * point, so no stale round-1 type survives a later widening); after `left` more rounds without convergence the last
+ * round's changes and their transitive dependents are widened. Returns `(grtbl . w)`.
+ */
+function xaGtypInferFix(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w, left, rdeps, chg) {
+  if ((left <= 0n)) {
+    return cons(xaGtypWidenDeps(chg, rdeps, grtbl, null), w);
+  } else {
+    const r = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w, null);
+    if ((nth(2n, r) === null)) {
+      return cons(nth(0n, r), nth(1n, r));
+    } else {
+      return xaGtypInferFix(names, funs, ft2, st0, hasGen, msets, nth(0n, r), wlim, nth(1n, r), (left - 1n), rdeps, nth(2n, r));
     }
   }
 }
@@ -21467,24 +22147,31 @@ function xaGtypCheckMod(names, funs, tops, ft2, st0) {
 }
 
 /**
- * Flags annotated polymorphic functions, runs two return-inference rounds (caching mutable sets once), flags
- * unannotated polymorphic functions (plus one more round for their callers), then checks everything. Under a
- * module-wide work budget `wlim` (Tier-1 sandbox compiles) every sub-expression type, bottom-flag probes included,
- * charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type fails fast.
+ * Flags annotated polymorphic functions, runs call-graph postorder return-inference rounds to a fixed point
+ * (`xa-gtyp-infer-fix`, caching mutable sets once), flags unannotated polymorphic functions (plus a fixpoint
+ * re-inference for their callers), then checks everything. Under a module-wide work budget `wlim` (Tier-1
+ * sandbox compiles) every sub-expression type, bottom-flag probes included, charges its size to one clock.
  */
 function xaGtypCheckModLim(names, funs, tops, ft2, st0, wlim) {
   const hasGen = xaSbHasP(" ?has_gen", st0);
   const msets = xaGtypBuildMsets(names, funs, new Map());
   const c1 = xaGtypFlagCands(names, funs, st0, null, true, null);
   const f1 = ((c1 === null) ? cons(null, 1n) : xaGtypFlagsFix(c1, funs, ft2, st0, xaGtypFlagsSeed(c1, null), 0n, wlim, 1n));
-  const r1 = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, head(f1), wlim, tail(f1));
-  const gr1 = head(r1);
-  const r2 = ((gr1 === null) ? r1 : xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, gr1, wlim, tail(r1)));
+  const cg = xaGtypCallGraph(names, xaGtypNameSet(names, null), funs, null, null);
+  const inames = xaGtypTopoLoop(names, null, head(cg), null, null);
+  const r1 = xaGtypInferRound(inames, funs, ft2, st0, hasGen, msets, head(f1), wlim, tail(f1), null);
+  const gr1 = nth(0n, r1);
+  const r2 = ((gr1 === null) ? cons(gr1, nth(1n, r1)) : xaGtypInferFix(inames, funs, ft2, st0, hasGen, msets, gr1, wlim, nth(1n, r1), 4n, tail(cg), nth(2n, r1)));
   const gr2 = head(r2);
   const c2 = xaGtypFlagCands(names, funs, st0, gr2, null, null);
   const r3 = ((c2 === null) ? r2 : (() => {
   const f2 = xaGtypFlagsFix(c2, funs, ft2, st0, xaGtypFlagsSeed(c2, gr2), 0n, wlim, tail(r2));
-  return xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, head(f2), wlim, tail(f2));
+  const r3a = xaGtypInferRound(inames, funs, ft2, st0, hasGen, msets, head(f2), wlim, tail(f2), null);
+  if ((nth(2n, r3a) === null)) {
+    return cons(nth(0n, r3a), nth(1n, r3a));
+  } else {
+    return xaGtypInferFix(inames, funs, ft2, st0, hasGen, msets, nth(0n, r3a), wlim, nth(1n, r3a), 4n, tail(cg), nth(2n, r3a));
+  }
 })());
   const gr3 = head(r3);
   const w3 = xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr3, wlim, tail(r3));
@@ -34169,11 +34856,13 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st) {
 
 /**
  * Dispatches capability scanning for direct user calls, local closure calls (`ind`), higher-order ops, and
- * plain builtins.
+ * plain builtins; also rejects a literal `xa-try` thunk with parameters in every module (it is called with none).
  */
 function xaFncapScanCall(hn, args, bnd, rem, funs, st) {
   const s1 = xaPushExprsWith(bnd, rem, args);
-  if ((al_equal(hn, "__xa_par_run") || al_equal(hn, "__xa_future"))) {
+  if ((al_equal(hn, "xa-try") && (xaSbHasP(hn, bnd) === null) && (xaSbGetVal(hn, funs) === null) && pairp(args) && (tail(args) === null) && al_truthy(xaFncapIsInlineLamP(head(args))) && pairp(head(tail(head(args)))))) {
+    throw new Error(("Type error: xa-try expects a 0-argument thunk, got " + (String(xaListLen(head(tail(head(args))))) + "-arg lambda")));
+  } else if ((al_equal(hn, "__xa_par_run") || al_equal(hn, "__xa_future"))) {
     return xaFncapScanHo(xaFncapHoKind(hn), args, bnd, rem, funs, st);
   } else if ((al_equal(hn, "__xa_par_vec") || al_equal(hn, "__xa_par_ref"))) {
     return xaFncapScanLoop(s1, funs, st);

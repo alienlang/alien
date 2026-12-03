@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 875 fns, 0 structs | 133 effectful]
+// [Alien pure view (rust) | 888 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -103,15 +103,43 @@ pub fn xa_emit_tg_struct_tag(reg: Val, scr: Val, scr2: Val, off: Val, pt: Val, m
     }
 }
 
-/// Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
-pub fn xa_emit_tg_pvec(reg: Val, scr: Val, scr2: Val, mod_: Val, acc: Val) -> Val {
+/// Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
+/// enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
+pub fn xa_emit_tg_pvec(reg: Val, scr: Val, scr2: Val, lok: Val, mod_: Val, acc: Val) -> Val {
     let hit = (if mod_.is_none() { None } else { xa_sb_get("__pvec", xa_cmod_xcmsyms(mod_)) });
     let b1 = xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, 5), jcc("ne", "rt_err_type"));
-    if (!hit.is_none()) {
-        let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
-        xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+    let b2 = (if (!hit.is_none()) { {
+    let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
+    xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+} } else { xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type")) });
+    xa_emit_tg_pvec_fields(reg, scr, scr2, lok, b2)
+}
+
+/// Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
+pub fn xa_emit_tg_anyvec(reg: Val, scr: Val, lok: Val, acc: Val) -> Val {
+    xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+}
+
+/// Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
+/// 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
+/// the guard's unique label `lok` (a string or a numeric label id).
+pub fn xa_emit_tg_pvec_fields(reg: Val, scr: Val, scr2: Val, lok: Val, acc: Val) -> Val {
+    let base = concat(".Lpv", lok.to_string());
+    let ls = concat(base, "s");
+    let lt = concat(base, "t");
+    let lr = concat(base, "r");
+    let lr1 = concat(base, "q");
+    let b1 = xa_asm(acc, mov_rm(scr, reg, 19), test_ri(scr, 7), jcc("ne", "rt_err_type"), test_rr(scr, scr), jcc("s", "rt_err_type"), mov_rm(scr, reg, 27));
+    let b2 = xa_emit_tg_pvec_shift_loop(scr, 40, ls, b1);
+    xa_asm(b2, jmp("rt_err_type"), label(ls), mov_rm(scr, reg, 43), xa_emit_tg_anyvec(scr, scr2, lt), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), mov_rm(scr, reg, 35), cmp_ri(scr, 7), jcc("e", lr), xa_emit_tg_anyvec(scr, scr2, lr1), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), label(lr))
+}
+
+/// Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
+pub fn xa_emit_tg_pvec_shift_loop(scr: Val, v: Val, ls: Val, acc: Val) -> Val {
+    if (v > 480) {
+        acc
     } else {
-        xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type"))
+        xa_emit_tg_pvec_shift_loop(scr, (v + 40), ls, xa_asm(acc, cmp_ri(scr, v), jcc("e", ls)))
     }
 }
 
@@ -191,7 +219,7 @@ pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val,
     } else if (pt == "vec") {
         xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
     } else if (pt == "pvec") {
-        xa_emit_tg_pvec(reg, scr, scr2, mod_, acc)
+        xa_emit_tg_pvec(reg, scr, scr2, lok, mod_, acc)
     } else if stringp(pt) {
         xa_emit_tg_struct(reg, scr, scr2, pt, mod_, acc)
     } else {
@@ -5259,6 +5287,7 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
+    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
@@ -5266,8 +5295,8 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm);
+    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
+    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
     let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
@@ -5305,6 +5334,38 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
         xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     } else {
         xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+    }
+}
+
+/// XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
+/// never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
+/// twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+pub fn xa_xao_chk_reserved_defs(forms: Val) -> Val {
+    if xa_xao_has_xa_def_p(forms).is_none() {
+        true
+    } else {
+        let pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(xa_std_embedded_forms(), None));
+        if pdef.is_none() {
+            true
+        } else {
+            panic!("{}", concat("Reserved internal name: ", concat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+        }
+    }
+}
+
+/// Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
+pub fn xa_xao_has_xa_def_p(forms: Val) -> Val {
+    if forms.is_none() {
+        None
+    } else {
+        let f = head(forms);
+        let nm = (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(xa_prep_def_head_p(string_downcase(head(f).to_string())))) { xa_def_hdr_name(nth(1, f)) } else { None });
+        let ns = (if nm.is_none() { "" } else { string_downcase(nm.to_string()) });
+        if ((ns.len() >= 3) && ((&ns[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-")) {
+            true
+        } else {
+            xa_xao_has_xa_def_p(tail(forms))
+        }
     }
 }
 
@@ -5593,6 +5654,7 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
+    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
@@ -5600,8 +5662,8 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm);
+    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
+    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
     let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
@@ -5868,13 +5930,14 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
+    let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(mforms) });
     let _pchk = xa_check_pure_syntax(mforms);
     let mod0a = xa_cmod_new();
     let mod0 = xa_cmod_upd(mod0a, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e));
-    let mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm);
+    let mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e));
+    let mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm));
     let mod1 = (if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) { mod1a } else { xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a) });
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
@@ -6294,15 +6357,35 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
 /// Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 pub fn xa_xao_iface(forms0: Val) -> Val {
+    xa_xao_iface_core(forms0, None)
+}
+
+/// Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+/// unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+// !caps: !jit
+pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
+    let _shape = (if (extforms.is_none() || (pairp(extforms) && tail(extforms).is_none())) { true } else { panic!("{}", "Malformed XAO extforms") });
+    let items = (if pairp(extforms) { head(extforms) } else { None });
+    let _ok = xa_xao_chk_ifitems(items);
+    xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None))
+}
+
+/// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+// !caps: !jit
+pub fn xa_xao_iface_core(forms0: Val, ifm: Val) -> Val {
     let has_mac = xa_umac_has_defmacro_p(forms0);
     let has_mod = (if al_truthy(has_mac) { None } else { xa_mod_has_forms_p(forms0) });
     let mforms0 = (if al_truthy(has_mac) { xa_expand_program(forms0) } else { (if al_truthy(has_mod) { xa_expand_modules(xa_xif_strip_forms(forms0, None)) } else { forms0 }) });
-    let tares = xa_ta_xif_expand(mforms0);
+    let tares = xa_ta_xif_expand_if(mforms0, ifm);
     let mforms = head(tares);
     let tmetas = tail(tares);
     let sd0 = xa_xif_pick(mforms, vec!["struct", "defstruct", "data"], None);
     let sd = (if al_truthy(has_mac) { sd0 } else { xa_norm_vec_lits(sd0) });
-    let stbl = xa_mac_collect_structs(sd, None);
+    let seed = (if ifm.is_none() { None } else { xa_mac_seed_metas(ifm, None, None) });
+    let stbl = (if ifm.is_none() { xa_mac_collect_structs(sd, None) } else { {
+    let ah = xa_avl_get("__all_tparams", seed);
+    xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, (if ah.is_none() { None } else { tail(ah) })))
+} });
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
     let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
     let metas = xa_append_fast(tmetas, sdmetas);
@@ -6395,21 +6478,37 @@ pub fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, f
     }
 }
 
-/// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+/// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+/// (strictly: an unknown bare name is not assumed to be a struct).
 pub fn xa_xif_type_known_p(rawt: Val, stypes: Val, fntpset: Val) -> Val {
-    xa_is_type_expr_loop(vec![cons(rawt, None)], stypes, true, fntpset, true, None)
+    xa_is_type_expr_loop(vec![cons(rawt, None)], stypes, true, fntpset, true, true)
 }
 
-/// Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
-pub fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, acc: Val) -> Val {
+/// Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+/// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+/// an alias name as a struct.
+pub fn xa_xif_chk_known_type(rawt: Val, stypes: Val, fntpset: Val, name: Val) -> Val {
+    if al_truthy(xa_xif_type_known_p(rawt, stypes, fntpset)) {
+        true
+    } else {
+        panic!("{}", concat("Link error: interface of ", concat(name, concat(" references unknown type ", xa_std_format_sexp(rawt)))));
+    }
+}
+
+/// Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+/// (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+pub fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, name: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
         let p = head(ps);
-        if (pairp(p) && pairp(tail(p)) && (xa_xif_type_known_p(nth(1, p), stypes, fntpset)).is_none()) {
-            xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(head(p), acc))
+        if (pairp(p) && pairp(tail(p))).is_none() {
+            xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(p, acc))
+        } else if stringp(nth(1, p)) {
+            xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(head(p), acc))
         } else {
-            xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(p, acc))
+            let _ok = xa_xif_chk_known_type(nth(1, p), stypes, fntpset, name);
+            xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(p, acc))
         }
     }
 }
@@ -6433,11 +6532,11 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     let fntpset = (if al_truthy(isgenfn) { xa_str_list_to_avl(fntps, None) } else { None });
     let rawparams = nth(2, stub);
     let pu = xa_parse_param_uniques(rawparams, None, None);
-    let params = xa_xif_sanitize_params(rawparams, stypes, fntpset, None);
+    let params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None);
     let pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None);
     let sig = xa_split_defun_sig(tail(tail(tail(stub))));
-    let rawret0 = (if al_truthy(head(sig)) { nth(1, sig) } else { None });
-    let ret_ok = (if al_truthy(head(sig)) { xa_xif_type_known_p(rawret0, stypes, fntpset) } else { None });
+    let rawret0 = (if al_truthy(head(sig)) { head(xa_split_ret_refinement_tp(nth(1, sig), stypes, true, fntpset)) } else { None });
+    let ret_ok = (if al_truthy(head(sig)) { (if (!stringp(rawret0)) { xa_xif_chk_known_type(rawret0, stypes, fntpset, name) } else { None }) } else { None });
     let rawret = (if al_truthy(ret_ok) { rawret0 } else { None });
     let rtype = (if al_truthy(ret_ok) { xa_norm_type_val_in(rawret, stypes, true, fntpset, true) } else { 0 });
     let runiq = (if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret0))) { xa_type_unique_base(rawret0) } else { None });
@@ -6497,9 +6596,81 @@ pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
     }
 }
 
+/// Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+pub fn xa_xif_stub_raw_types(stub: Val) -> Val {
+    let ps = (if pairp(tail(tail(stub))) { nth(2, stub) } else { None });
+    let sig = xa_split_defun_sig((if pairp(tail(tail(stub))) { tail(tail(tail(stub))) } else { None }));
+    let pts = xa_xif_param_raw_types(ps, None);
+    if (al_truthy(head(sig)) && (!(stringp(nth(1, sig))))) {
+        cons(nth(1, sig), pts)
+    } else {
+        pts
+    }
+}
+
+/// Collects the declared raw types of a stub parameter list (non-string annotations only).
+pub fn xa_xif_param_raw_types(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        acc
+    } else if (pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1, head(ps)))))) {
+        xa_xif_param_raw_types(tail(ps), cons(nth(1, head(ps)), acc))
+    } else {
+        xa_xif_param_raw_types(tail(ps), acc)
+    }
+}
+
+/// Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+/// whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+pub fn xa_xif_sigs_need_gen_p(items: Val, ifm: Val, stypes: Val) -> Val {
+    if items.is_none() {
+        None
+    } else {
+        let it = head(items);
+        if al_truthy(xa_xif_item_kind_p(it, "xif-sig")) {
+            let stub0 = nth(3, it);
+            let stub = (if ifm.is_none() { stub0 } else { {
+    let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
+    if pairp(ex) {
+        head(ex)
+    } else {
+        stub0
+    }
+} });
+            let hdr = (if pairp(tail(stub)) { nth(1, stub) } else { None });
+            if (pairp(hdr) || al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(stub), stypes))) {
+                true
+            } else {
+                xa_xif_sigs_need_gen_p(tail(items), ifm, stypes)
+            }
+        } else {
+            xa_xif_sigs_need_gen_p(tail(items), ifm, stypes)
+        }
+    }
+}
+
+/// Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+/// BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+pub fn xa_xif_pre_mark_gen(items: Val, ifm: Val, mod_: Val) -> Val {
+    let tt = xa_cmod_typtbl(mod_);
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    if ((!st.is_none()) && al_truthy(xa_sb_has_p(" ?has_gen", st))) {
+        mod_
+    } else if al_truthy(xa_xif_sigs_need_gen_p(items, ifm, st)) {
+        xa_scan_pre_mark_gen(mod_)
+    } else {
+        mod_
+    }
+}
+
 /// Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
 pub fn xa_xif_apply_sigs(items: Val, mod_: Val) -> Val {
     xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod_)
+}
+
+/// Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
+/// expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
+pub fn xa_xif_apply_sigs_with(items: Val, own: Val, mod_: Val) -> Val {
+    xa_xif_apply_sigs_loop(items, xa_append_fast(xa_xif_pick_item_metas(items, None), own), mod_)
 }
 
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
@@ -11290,10 +11461,11 @@ pub fn xa_air_extra_pub_std_p(nm: Val) -> Val {
     ((nm == "map-get-or") || ((nm == "get-or") || ((nm == "vec-get-or") || ((nm == "pvec-get-or") || ((nm == "list-head-or") || (nm == "try-parse-lisp"))))))
 }
 
-/// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
+/// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+/// functions vs user-defined roots.
 pub fn xa_air_embedded_std_fn_p(nm: Val, locals: Val) -> Val {
     let n = nm.len();
-    (if ((n >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) { true } else { al_or((if (n >= 8) { (if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") { xa_sb_get_val(nm, locals) } else { None }) } else { None }), || al_or(xa_pub_std_name_p(nm), || xa_air_extra_pub_std_p(nm))) })
+    (if ((n >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) { true } else { al_or((if (n >= 8) { (if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") { xa_sb_get_val(nm, locals) } else { None }) } else { None }), || al_or(xa_std_twin_name_p(nm), || al_or(xa_pub_std_name_p(nm), || xa_air_extra_pub_std_p(nm)))) })
 }
 
 /// Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
@@ -11316,8 +11488,10 @@ pub fn xa_air_hook_mask_sym(sn: Val, mask: Val) -> Val {
         (mask | 4)
     } else if ((sn == "eval") || ((sn.len() >= 7) && ((&sn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-jit-"))) {
         (mask | 16)
-    } else if (sn == "try-parse-lisp") {
+    } else if ((sn == "try-parse-lisp") || (sn == "xa-std-parse-lisp-try")) {
         (mask | 33)
+    } else if al_truthy(xa_std_twin_name_p(sn)) {
+        (mask | 32)
     } else if (al_truthy(xa_pub_std_name_p(sn)) || al_truthy(xa_air_extra_pub_std_p(sn)) || (sn == "unquote-splicing")) {
         (mask | 32)
     } else {

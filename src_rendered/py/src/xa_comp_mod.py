@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 875 fns, 0 structs | 133 effectful]
+# [Alien pure view (python) | 888 fns, 0 structs | 135 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -129,15 +129,37 @@ def xa_emit_tg_struct_tag(reg, scr, scr2, off, pt, mod, acc):
         slbl = xa_obj_sym("xsym_", tail(hit), mod)
         return xa_asm(acc, mov_rm(scr, reg, off), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
 
-# Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
-def xa_emit_tg_pvec(reg, scr, scr2, mod, acc):
+# Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
+# enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
+def xa_emit_tg_pvec(reg, scr, scr2, lok, mod, acc):
     hit = (None if (mod is None) else xa_sb_get("__pvec", xa_cmod_xcmsyms(mod)))
     b1 = xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, 5), jcc("ne", "rt_err_type"))
-    if (not (hit is None)):
-        slbl = xa_obj_sym("xsym_", tail(hit), mod)
-        return xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+    b2 = ((lambda slbl: xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type")))(xa_obj_sym("xsym_", tail(hit), mod)) if (not (hit is None)) else xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type")))
+    return xa_emit_tg_pvec_fields(reg, scr, scr2, lok, b2)
+
+# Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
+def xa_emit_tg_anyvec(reg, scr, lok, acc):
+    return xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+
+# Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
+# 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
+# the guard's unique label `lok` (a string or a numeric label id).
+def xa_emit_tg_pvec_fields(reg, scr, scr2, lok, acc):
+    base = (".Lpv" + str(lok))
+    ls = (base + "s")
+    lt = (base + "t")
+    lr = (base + "r")
+    lr1 = (base + "q")
+    b1 = xa_asm(acc, mov_rm(scr, reg, 19), test_ri(scr, 7), jcc("ne", "rt_err_type"), test_rr(scr, scr), jcc("s", "rt_err_type"), mov_rm(scr, reg, 27))
+    b2 = xa_emit_tg_pvec_shift_loop(scr, 40, ls, b1)
+    return xa_asm(b2, jmp("rt_err_type"), label(ls), mov_rm(scr, reg, 43), xa_emit_tg_anyvec(scr, scr2, lt), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), mov_rm(scr, reg, 35), cmp_ri(scr, 7), jcc("e", lr), xa_emit_tg_anyvec(scr, scr2, lr1), mov_rm(scr2, scr, 3), cmp_ri(scr2, 32), jcc("ne", "rt_err_type"), label(lr))
+
+# Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
+def xa_emit_tg_pvec_shift_loop(scr, v, ls, acc):
+    if (v > 480):
+        return acc
     else:
-        return xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type"))
+        return xa_emit_tg_pvec_shift_loop(scr, (v + 40), ls, xa_asm(acc, cmp_ri(scr, v), jcc("e", ls)))
 
 # Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
 def xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc):
@@ -210,7 +232,7 @@ def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
     elif al_equal(pt, "vec"):
         return xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
     elif al_equal(pt, "pvec"):
-        return xa_emit_tg_pvec(reg, scr, scr2, mod, acc)
+        return xa_emit_tg_pvec(reg, scr, scr2, lok, mod, acc)
     elif stringp(pt):
         return xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc)
     else:
@@ -4513,6 +4535,7 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
 # !caps: (!jit !io !try)
 def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
+    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
@@ -4520,8 +4543,8 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm)
+    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
+    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
     mod1 = (mod1a if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None)) else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(mod1u, None)
@@ -4559,6 +4582,32 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p
         return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
     else:
         return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+
+# XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
+# never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
+# twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+def xa_xao_chk_reserved_defs(forms):
+    if (xa_xao_has_xa_def_p(forms) is None):
+        return True
+    else:
+        pdef = xa_prep_first_private_def(forms, xa_prep_std_private_names(xa_std_embedded_forms(), None))
+        if (pdef is None):
+            return True
+        else:
+            raise RuntimeError(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+
+# Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
+def xa_xao_has_xa_def_p(forms):
+    if (forms is None):
+        return None
+    else:
+        f = head(forms)
+        nm = (xa_def_hdr_name(nth(1, f)) if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and al_truthy(xa_prep_def_head_p(string_downcase(str(head(f)))))) else None)
+        ns = ("" if (nm is None) else string_downcase(str(nm)))
+        if ((al_len(ns) >= 3) and al_equal(al_sub(ns, 0, 3), "xa-")):
+            return True
+        else:
+            return xa_xao_has_xa_def_p(tail(forms))
 
 # Compile one x86-64 module into text-format `XAO1` object representation.
 # !caps: (!jit !io !try)
@@ -4791,6 +4840,7 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
+    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
@@ -4798,8 +4848,8 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm)
+    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
+    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
     mod1 = (mod1a if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None)) else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(mod1u, None)
@@ -5037,13 +5087,14 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     mforms = xa_expand_program(forms0)
+    _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(mforms))
     _pchk = xa_check_pure_syntax(mforms)
     mod0a = xa_cmod_new()
     mod0 = xa_cmod_upd(mod0a, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e))
-    mod1a = xa_scan_top_loop_if(mforms, mod0m, ifm)
+    mod0m = xa_xif_pre_mark_gen(ifitems, ifm, xa_scan_pre_metas(ifm, mod0e))
+    mod1a = xa_xif_apply_sigs_with(ifitems, xa_ta_own_metas(mforms, ifm), xa_scan_top_loop_if(mforms, mod0m, ifm))
     mod1 = (mod1a if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None)) else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(mod1u, None)
@@ -5401,15 +5452,30 @@ def xa_xif_strip_def(f):
 # Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 # !caps: !jit
 def xa_xao_iface(forms0):
+    return xa_xao_iface_core(forms0, None)
+
+# Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+# unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+# !caps: !jit
+def xa_xao_iface_with(forms0, extforms):
+    _shape = (True if ((extforms is None) or (pairp(extforms) and (tail(extforms) is None))) else raise_err("Malformed XAO extforms"))
+    items = (head(extforms) if pairp(extforms) else None)
+    _ok = xa_xao_chk_ifitems(items)
+    return xa_xao_iface_core(forms0, xa_xif_pick_item_metas(items, None))
+
+# Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+# !caps: !jit
+def xa_xao_iface_core(forms0, ifm):
     has_mac = xa_umac_has_defmacro_p(forms0)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
     mforms0 = (xa_expand_program(forms0) if al_truthy(has_mac) else (xa_expand_modules(xa_xif_strip_forms(forms0, None)) if al_truthy(has_mod) else forms0))
-    tares = xa_ta_xif_expand(mforms0)
+    tares = xa_ta_xif_expand_if(mforms0, ifm)
     mforms = head(tares)
     tmetas = tail(tares)
     sd0 = xa_xif_pick(mforms, ["struct", "defstruct", "data"], None)
     sd = (sd0 if al_truthy(has_mac) else xa_norm_vec_lits(sd0))
-    stbl = xa_mac_collect_structs(sd, None)
+    seed = (None if (ifm is None) else xa_mac_seed_metas(ifm, None, None))
+    stbl = (xa_mac_collect_structs(sd, None) if (ifm is None) else (lambda ah: xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, (None if (ah is None) else tail(ah)))))(xa_avl_get("__all_tparams", seed)))
     exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None)
     sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
     metas = xa_append_fast(tmetas, sdmetas)
@@ -5489,20 +5555,34 @@ def xa_xif_record_gfn(fname, rawptypes, rawret, hasret, fntps, need_gen, mod):
         st3 = (st2 if (fntps is None) else xa_sb_put((" ?gfntp:" + fname), fntps, st2))
         return xa_cmod_set_typtbl(mod, [ft, st3])
 
-# Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+# Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+# (strictly: an unknown bare name is not assumed to be a struct).
 def xa_xif_type_known_p(rawt, stypes, fntpset):
-    return xa_is_type_expr_loop([cons(rawt, None)], stypes, True, fntpset, True, None)
+    return xa_is_type_expr_loop([cons(rawt, None)], stypes, True, fntpset, True, True)
 
-# Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
-def xa_xif_sanitize_params(ps, stypes, fntpset, acc):
+# Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+# struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+# an alias name as a struct.
+def xa_xif_chk_known_type(rawt, stypes, fntpset, name):
+    if al_truthy(xa_xif_type_known_p(rawt, stypes, fntpset)):
+        return True
+    else:
+        raise RuntimeError(("Link error: interface of " + (name + (" references unknown type " + xa_std_format_sexp(rawt)))))
+
+# Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+# (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+def xa_xif_sanitize_params(ps, stypes, fntpset, name, acc):
     if (ps is None):
         return reverse(acc)
     else:
         p = head(ps)
-        if (pairp(p) and pairp(tail(p)) and (xa_xif_type_known_p(nth(1, p), stypes, fntpset) is None)):
-            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(head(p), acc))
+        if ((pairp(p) and pairp(tail(p))) is None):
+            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(p, acc))
+        elif stringp(nth(1, p)):
+            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(head(p), acc))
         else:
-            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(p, acc))
+            _ok = xa_xif_chk_known_type(nth(1, p), stypes, fntpset, name)
+            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, name, cons(p, acc))
 
 # Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
 def xa_xif_apply_sig_if(name, stub0, ifm, mod):
@@ -5516,11 +5596,11 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     fntpset = (xa_str_list_to_avl(fntps, None) if al_truthy(isgenfn) else None)
     rawparams = nth(2, stub)
     pu = xa_parse_param_uniques(rawparams, None, None)
-    params = xa_xif_sanitize_params(rawparams, stypes, fntpset, None)
+    params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None)
     pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None)
     sig = xa_split_defun_sig(tail(tail(tail(stub))))
-    rawret0 = (nth(1, sig) if al_truthy(head(sig)) else None)
-    ret_ok = (xa_xif_type_known_p(rawret0, stypes, fntpset) if al_truthy(head(sig)) else None)
+    rawret0 = (head(xa_split_ret_refinement_tp(nth(1, sig), stypes, True, fntpset)) if al_truthy(head(sig)) else None)
+    ret_ok = ((xa_xif_chk_known_type(rawret0, stypes, fntpset, name) if (not stringp(rawret0)) else None) if al_truthy(head(sig)) else None)
     rawret = (rawret0 if al_truthy(ret_ok) else None)
     rtype = (xa_norm_type_val_in(rawret, stypes, True, fntpset, True) if al_truthy(ret_ok) else 0)
     runiq = (xa_type_unique_base(rawret0) if (al_truthy(head(sig)) and al_truthy(xa_type_is_unique_p(rawret0))) else None)
@@ -5565,9 +5645,63 @@ def xa_xif_apply_sigs_loop(items, ifm, mod):
         else:
             return xa_xif_apply_sigs_loop(tail(items), ifm, mod)
 
+# Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+def xa_xif_stub_raw_types(stub):
+    ps = (nth(2, stub) if pairp(tail(tail(stub))) else None)
+    sig = xa_split_defun_sig((tail(tail(tail(stub))) if pairp(tail(tail(stub))) else None))
+    pts = xa_xif_param_raw_types(ps, None)
+    if (al_truthy(head(sig)) and (not stringp(nth(1, sig)))):
+        return cons(nth(1, sig), pts)
+    else:
+        return pts
+
+# Collects the declared raw types of a stub parameter list (non-string annotations only).
+def xa_xif_param_raw_types(ps, acc):
+    if (pairp(ps) is None):
+        return acc
+    elif (pairp(head(ps)) and pairp(tail(head(ps))) and (not stringp(nth(1, head(ps))))):
+        return xa_xif_param_raw_types(tail(ps), cons(nth(1, head(ps)), acc))
+    else:
+        return xa_xif_param_raw_types(tail(ps), acc)
+
+# Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+# whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+def xa_xif_sigs_need_gen_p(items, ifm, stypes):
+    if (items is None):
+        return None
+    else:
+        it = head(items)
+        if al_truthy(xa_xif_item_kind_p(it, "xif-sig")):
+            stub0 = nth(3, it)
+            stub = (stub0 if (ifm is None) else (lambda ex: (head(ex) if pairp(ex) else stub0))(xa_expand_type_aliases_if([stub0], ifm)))
+            hdr = (nth(1, stub) if pairp(tail(stub)) else None)
+            if (pairp(hdr) or al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(stub), stypes))):
+                return True
+            else:
+                return xa_xif_sigs_need_gen_p(tail(items), ifm, stypes)
+        else:
+            return xa_xif_sigs_need_gen_p(tail(items), ifm, stypes)
+
+# Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+# BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+def xa_xif_pre_mark_gen(items, ifm, mod):
+    tt = xa_cmod_typtbl(mod)
+    st = (None if (tt is None) else head(tail(tt)))
+    if ((not (st is None)) and al_truthy(xa_sb_has_p(" ?has_gen", st))):
+        return mod
+    elif al_truthy(xa_xif_sigs_need_gen_p(items, ifm, st)):
+        return xa_scan_pre_mark_gen(mod)
+    else:
+        return mod
+
 # Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
 def xa_xif_apply_sigs(items, mod):
     return xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod)
+
+# Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
+# expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
+def xa_xif_apply_sigs_with(items, own, mod):
+    return xa_xif_apply_sigs_loop(items, xa_append_fast(xa_xif_pick_item_metas(items, None), own), mod)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 def xa_uxd_ws_p(ch: int) -> bool:
@@ -9492,10 +9626,11 @@ def xa_air_build_data_map_loop(items, acc):
 def xa_air_extra_pub_std_p(nm):
     return (al_equal(nm, "map-get-or") or (al_equal(nm, "get-or") or (al_equal(nm, "vec-get-or") or (al_equal(nm, "pvec-get-or") or (al_equal(nm, "list-head-or") or al_equal(nm, "try-parse-lisp"))))))
 
-# Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
+# Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+# functions vs user-defined roots.
 def xa_air_embedded_std_fn_p(nm, locals):
     n = al_len(nm)
-    return (True if ((n >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")) else al_or(((xa_sb_get_val(nm, locals) if al_equal(al_sub(nm, 0, 8), "xa-pvec-") else None) if (n >= 8) else None), lambda: al_or(xa_pub_std_name_p(nm), lambda: xa_air_extra_pub_std_p(nm))))
+    return (True if ((n >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")) else al_or(((xa_sb_get_val(nm, locals) if al_equal(al_sub(nm, 0, 8), "xa-pvec-") else None) if (n >= 8) else None), lambda: al_or(xa_std_twin_name_p(nm), lambda: al_or(xa_pub_std_name_p(nm), lambda: xa_air_extra_pub_std_p(nm)))))
 
 # Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
 def xa_air_collect_user_roots(names, locals, acc):
@@ -9515,8 +9650,10 @@ def xa_air_hook_mask_sym(sn, mask):
         return (mask | 4)
     elif (al_equal(sn, "eval") or ((al_len(sn) >= 7) and al_equal(al_sub(sn, 0, 7), "xa-jit-"))):
         return (mask | 16)
-    elif al_equal(sn, "try-parse-lisp"):
+    elif (al_equal(sn, "try-parse-lisp") or al_equal(sn, "xa-std-parse-lisp-try")):
         return (mask | 33)
+    elif al_truthy(xa_std_twin_name_p(sn)):
+        return (mask | 32)
     elif (al_truthy(xa_pub_std_name_p(sn)) or al_truthy(xa_air_extra_pub_std_p(sn)) or al_equal(sn, "unquote-splicing")):
         return (mask | 32)
     else:

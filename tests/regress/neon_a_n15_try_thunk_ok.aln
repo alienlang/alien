@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-15 control: well-typed thunks (including ones that fail at run time) still run under xa-try.
+(def want ((x i64)) -> i64 (+ x 1))
+(def any-id (x) x)
+(def main () !try
+  (list (xa-try (lambda () (want 41)))
+        (xa-try (lambda () (want (any-id "s"))))))

@@ -2147,7 +2147,7 @@
     (values (at r 0) (at r 1))))
 
 ;;; ============================================================================
-;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v6.bin)
+;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v8.bin)
 ;;; ============================================================================
 
 ;; Check whether a byte is Lisp whitespace recognized by the signature scanner.
@@ -2625,6 +2625,17 @@
         (xal-pack-ext-cands-loop (cdr keys) defuns ldefuns mod-raw top-refs acc)
         (xal-pack-ext-cands-loop (cdr keys) defuns ldefuns mod-raw top-refs (cons k (cons (bytes-u32 (len k)) acc)))))))
 
+;; Pack referenced symbols pruned by local defuns/module-locals so XIF meta lookup still sees sibling type names.
+(def xal-pack-pruned-refs-loop ((keys xal-StrList) (defuns xal-IntMap) (ldefuns xal-IntMap) (mod-raw xal-StrSet) (top-refs xal-StrSet) (acc xal-StrList)) -> str
+  (if (null keys)
+    (if (null acc) "" (bytes-concat (reverse acc)))
+    (let ((k (car keys)))
+      (if (or (has defuns k)
+            (has ldefuns k)
+            (and (has mod-raw k) (not (has top-refs k))))
+        (xal-pack-pruned-refs-loop (cdr keys) defuns ldefuns mod-raw top-refs (cons k (cons (bytes-u32 (len k)) acc)))
+        (xal-pack-pruned-refs-loop (cdr keys) defuns ldefuns mod-raw top-refs acc)))))
+
 ;; Pack external module import names (excluding inline-defined modules) into binary records.
 (def xal-pack-imports-loop ((keys xal-StrList) (self-mods xal-StrSet) (acc xal-StrList)) -> str
   (if (null keys)
@@ -2634,9 +2645,9 @@
         (xal-pack-imports-loop (cdr keys) self-mods acc)
         (xal-pack-imports-loop (cdr keys) self-mods (cons k (cons (bytes-u32 (len k)) acc)))))))
 
-;;; Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
-;;; 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
-;; Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
+;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+;;; 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+;; Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
 (def xal-scan-summary ((src str) (sz any) (mt any) (hash16 str)) -> vec
   (with-arena
     (let* ((sig (xal-scan-sigs src))
@@ -2652,12 +2663,14 @@
            (cbin-caps (xal-pack-u64-map (at sig 9)))
            (has-std (or (has defuns "xa-std-parse-lisp") (has ldefuns "xa-std-parse-lisp")))
            (tbin (xal-pack-top-ord-loop top-ord nil))
-           (cbin (xal-pack-ext-cands-loop (xal-sort-str-list (map-keys refs)) defuns ldefuns mod-raw (at sig 10) nil))
+           (ref-keys (xal-sort-str-list (map-keys refs)))
+           (cbin (xal-pack-ext-cands-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
+           (pbin (xal-pack-pruned-refs-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
            (ibin (xal-pack-imports-loop (xal-sort-str-list (map-keys imports)) self-mods nil)))
-      (vec sz mt hash16 has-std tbin cbin ibin dbin ubin cbin-caps))))
+      (vec sz mt hash16 has-std tbin cbin ibin dbin ubin cbin-caps pbin))))
 
-;;; Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
-;; Serialize sorted signature cache map entries into the XSG7 binary blob.
+;;; Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
+;; Serialize sorted signature cache map entries into the XSG8 binary blob.
 (def xal-enc-sig-entries ((keys xal-StrList) (cmap xal-VecMap) (acc xal-StrList)) -> str
   (if (null keys)
     (bytes-concat (reverse acc))
@@ -2673,6 +2686,7 @@
            (dbin (at ent 7))
            (ubin (at ent 8))
            (cpbin (at ent 9))
+           (pbin (at ent 10))
            (a1 (cons p (cons (bytes-u32 (len p)) acc))))
       (->> (cons (bytes-u32 hstd) (cons h16 (cons (bytes-u64 mt) (cons (bytes-u64 sz) a1))))
         (cons (bytes-u32 (len tbin)))
@@ -2687,69 +2701,75 @@
         (cons ubin)
         (cons (bytes-u32 (len cpbin)))
         (cons cpbin)
+        (cons (bytes-u32 (len pbin)))
+        (cons pbin)
         (xal-enc-sig-entries (cdr keys) cmap)))))
 
-;; Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file.
+;; Atomically write and HMAC-sign the _sigs_v8.bin (XSG8) signature cache file.
 (def xal-save-sig-cache ((key str) (cache-path str) (cmap xal-VecMap)) -> bool (!io !fs)
   (let* ((keys (xal-sort-str-list (map-keys cmap)))
-         (hdr (list (bytes-u32 (xal-list-len keys)) "XSG7"))
+         (hdr (list (bytes-u32 (xal-list-len keys)) "XSG8"))
          (blob (xal-enc-sig-entries keys cmap hdr)))
     (xal-atomic-write-auth key blob cache-path 420 "sigs")))
 
-;; Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking.
+;; Decode XSG8 binary signature cache entries into a path->summary-vector map with strict bounds checking.
 (def xal-dec-sig-entries ((buf str) (pos i64) (n i64) (rem i64) (cmap xal-UniqVecMap)) -> xal-UniqVecMap
   (cond
     ((fx<= rem 0)
      (if (fx= pos n)
        cmap
-       (error "Trailing bytes in XSG7 sig cache")))
-    ((fx>= pos n) (error "Truncated XSG7 sig cache"))
+       (error "Trailing bytes in XSG8 sig cache")))
+    ((fx>= pos n) (error "Truncated XSG8 sig cache"))
     (t
      (bind (p p1) (xal-read-str-at buf pos)
        (let* ((sz (xal-read-u64-at buf p1))
               (mt (xal-read-u64-at buf (fx+ p1 8)))
-              (h16 (xal-read-slice-at buf (fx+ p1 16) 64 "XSG7 hash16"))
+              (h16 (xal-read-slice-at buf (fx+ p1 16) 64 "XSG8 hash16"))
               (hstd (not (fx= (xal-read-u32-at buf (fx+ p1 80)) 0)))
               (tl (xal-read-u32-at buf (fx+ p1 84)))
               (t0 (fx+ p1 88))
-              (tbin (xal-read-slice-at buf t0 tl "XSG7 top-ord"))
+              (tbin (xal-read-slice-at buf t0 tl "XSG8 top-ord"))
               (t1 (fx+ t0 tl))
               (cl (xal-read-u32-at buf t1))
               (c0 (fx+ t1 4))
-              (cbin (xal-read-slice-at buf c0 cl "XSG7 ext-cands"))
+              (cbin (xal-read-slice-at buf c0 cl "XSG8 ext-cands"))
               (c1 (fx+ c0 cl))
               (il (xal-read-u32-at buf c1))
               (i0 (fx+ c1 4))
-              (ibin (xal-read-slice-at buf i0 il "XSG7 imports"))
+              (ibin (xal-read-slice-at buf i0 il "XSG8 imports"))
               (i1 (fx+ i0 il))
               (dl (xal-read-u32-at buf i1))
               (d0 (fx+ i1 4))
-              (dbin (xal-read-slice-at buf d0 dl "XSG7 decls"))
+              (dbin (xal-read-slice-at buf d0 dl "XSG8 decls"))
               (d1 (fx+ d0 dl))
               (ul (xal-read-u32-at buf d1))
               (u0 (fx+ d1 4))
-              (ubin (xal-read-slice-at buf u0 ul "XSG7 uniqs"))
+              (ubin (xal-read-slice-at buf u0 ul "XSG8 uniqs"))
               (u1 (fx+ u0 ul))
               (cpl (xal-read-u32-at buf u1))
               (cp0 (fx+ u1 4))
-              (cpbin (xal-read-slice-at buf cp0 cpl "XSG7 caps"))
-              (cp1 (fx+ cp0 cpl)))
+              (cpbin (xal-read-slice-at buf cp0 cpl "XSG8 caps"))
+              (cp1 (fx+ cp0 cpl))
+              (pl (xal-read-u32-at buf cp1))
+              (p0 (fx+ cp1 4))
+              (pbin (xal-read-slice-at buf p0 pl "XSG8 pruned-refs"))
+              (p2 (fx+ p0 pl)))
          (xal-dec-sig-entries
-           buf cp1 n (fx- rem 1)
-           (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin))))))))
+           buf p2 n (fx- rem 1)
+           (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin pbin))))))))
 
-;; Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss.
+;; Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
 (def xal-load-sig-cache ((key str) (cache-path str)) -> xal-VecMap (!fs-ro !try)
   (let ((buf (xal-read-authentic key cache-path)))
     (cond
       ((null buf) (map))
-      ((fx< (len buf) 8) (error "Truncated XSG7 sig cache header"))
-      ((not (string-eq-at buf 0 "XSG7"))
-       (error "Invalid XSG7 sig cache header"))
+      ((fx< (len buf) 8) (error "Truncated XSG8 sig cache header"))
+      ((not (string-eq-at buf 0 "XSG8"))
+       (error "Invalid XSG8 sig cache header"))
       (t
        (let ((cnt (xal-read-u32-at buf 4)))
          (if (or (fx< cnt 0) (fx> cnt 1000000))
-           (error "Invalid XSG7 sig cache entry count")
+           (error "Invalid XSG8 sig cache entry count")
            (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))))
 
 ;;; Format externs alist
@@ -4851,7 +4871,7 @@
          (source (if cached cached (xal-read-matching-source (at job 1) (at job 4)))))
     (if (null source) nil (xal-scan-summary source (at job 2) (at job 3) (at job 4)))))
 
-;; Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary.
+;; Verify a job's source file has not changed and run the signature scanner to build its XSG8 summary.
 (def xal-scan-matching-source ((job vec)) (!fs-ro !try)
   (xal-scan-matching-source-with job nil))
 
@@ -5009,10 +5029,12 @@
   (xal-compile-one-xao-nt cmd out-xao2 label cache-dir tag key (str (sys-time-ns))))
 
 ;;; Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
-;; Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
+;; Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface (or, when slot 3 carries phase-2 sibling
+;; `(xif-meta ...)` items, xa-xao-iface-with), and atomically write an HMAC-signed .xif file.
 (def xal-exec-iface-job-nt ((job vec) (ts str)) (!io !fs !exec)
   (let* ((comp (at job 1))
          (src-path (at job 2))
+         (items (at job 3))
          (meta (at job 4))
          (out (at job 5))
          (cdir (at meta 0))
@@ -5021,14 +5043,21 @@
          (source (xal-read-matching-source-notry src-path (at meta 2)))
          (suffix (cat "i" (str idx) "_" ts ".aln"))
          (src-tmp (xal-path-join cdir (cat ".tmp_isrc_" suffix)))
+         (itm-tmp (xal-path-join cdir (cat ".tmp_iitm_" suffix)))
          (out-tmp (xal-path-join cdir (cat ".tmp_xif_" suffix))))
     (if (null source)
       (cat "Source changed during XAO build: " orig-path)
       (progn
         (bytes-write-file source src-tmp 420)
-        (let* ((res (sys-exec (list comp "--call" "xa-xao-iface" "--aln-file-arg" src-tmp "--raw" "--out" out-tmp) ""))
+        (if items (bytes-write-file items itm-tmp 420) nil)
+        (let* ((argv (if items
+                       (list comp "--call" "xa-xao-iface-with" "--aln-file-arg" src-tmp "--aln-file-arg" itm-tmp
+                             "--raw" "--out" out-tmp)
+                       (list comp "--call" "xa-xao-iface" "--aln-file-arg" src-tmp "--raw" "--out" out-tmp)))
+               (res (sys-exec argv ""))
                (rc (car res)))
           (sys-unlink src-tmp)
+          (if items (sys-unlink itm-tmp) nil)
           (if (not (fx= rc 0))
             (progn
               (sys-unlink out-tmp)
@@ -5163,6 +5192,7 @@
               (idx (at meta 1))
               (suffix (cat "i" (str idx) "_" ts ".aln")))
          (sys-unlink (xal-path-join cdir (cat ".tmp_isrc_" suffix)))
+         (sys-unlink (xal-path-join cdir (cat ".tmp_iitm_" suffix)))
          (sys-unlink (xal-path-join cdir (cat ".tmp_xif_" suffix)))
          (xal-cleanup-atomic-tmps out (cat "xif" (str idx)) ts)))
       ((eq kind 'mexp)
@@ -5296,8 +5326,8 @@
 ;;; Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
 ;; Return the default x86-64 binary plan cache filename (_plan_v2.bin).
 (def xal-plan-file-name () -> str "_plan_v2.bin")
-;; Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
-(def xal-sig-file-name () -> str "_sigs_v7.bin")
+;; Return the default x86-64 binary signature cache filename (_sigs_v8.bin).
+(def xal-sig-file-name () -> str "_sigs_v8.bin")
 
 ;; Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 (def xal-plan-file-name-for (target) -> str
@@ -5308,8 +5338,8 @@
 ;; Return the target-qualified binary signature cache filename for the active target architecture.
 (def xal-sig-file-name-for (target) -> str
   (if (or (null target) (equal target "x86_64-linux"))
-    "_sigs_v7.bin"
-    (cat "_sigs_v7_" target ".bin")))
+    "_sigs_v8.bin"
+    (cat "_sigs_v8_" target ".bin")))
 
 ;; Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 (def xal-compiler-cache-key ((target str) (comp-bytes str)) -> str
@@ -6093,6 +6123,168 @@
                  (values nil (cat perr ": " path))
                  (xal-xif-load-all (cdr xps) secret (fx+ idx 1) (put acc idx rec)))))))))))
 
+;; Test whether `s` occurs in a list of strings (used to skip a generic struct/data's own type parameters).
+(def xal-xif-str-in-list ((s str) xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (stringp (car xs)) (equal s (car xs))) t)
+    (t (xal-xif-str-in-list s (cdr xs)))))
+
+;; Test whether trigger owner list `idxs` includes any sibling unit index other than `self`.
+(def xal-xif-has-sib-idx ((idxs xal-IntList) (self i64)) -> bool
+  (cond
+    ((null idxs) nil)
+    ((not (fx= (car idxs) self)) t)
+    (t (xal-xif-has-sib-idx (cdr idxs) self))))
+
+;; Test whether any non-type-parameter symbol in `syms` triggers a sibling unit's metas in `tmap`.
+(def xal-xif-syms-hit-sib ((syms xal-StrList) tparams (self i64) (tmap (map str xal-IntList))) -> bool
+  (if (null syms)
+    nil
+    (let ((tok (car syms)))
+      (if (and (not (xal-xif-str-in-list tok tparams))
+               (xal-xif-has-sib-idx (xal-xif-trig-idxs tok tmap) self))
+        t
+        (xal-xif-syms-hit-sib (cdr syms) tparams self tmap)))))
+
+;; Find the byte index of the last `/` in `s` (or -1 when absent) to derive generated constructor names.
+(def xal-xif-last-slash ((s str) (i i64) (n i64) (last i64)) -> i64
+  (if (fx>= i n)
+    last
+    (xal-xif-last-slash s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
+
+;; Derive the generated constructor name (`make-<s>` or `<mod>/make-<s>`) for struct name `nstr`.
+(def xal-xif-struct-ctor-name ((nstr str)) -> str
+  (let ((sl (xal-xif-last-slash nstr 0 (len nstr) -1)))
+    (if (fx< sl 0)
+      (cat "make-" nstr)
+      (cat (sub nstr 0 (fx+ sl 1)) "make-" (sub nstr (fx+ sl 1) (len nstr))))))
+
+;; Find the 2-arity constructor stub text for `ctor` in a unit's parsed XIF1 `S` records, or nil.
+(def xal-xif-find-ctor2-stub ((sigs xal-VecList) (ctor str))
+  (if (null sigs)
+    nil
+    (let ((sg (car sigs)))
+      (if (and (equal (at sg 0) ctor) (fx= (at sg 1) 2))
+        (at sg 2)
+        (xal-xif-find-ctor2-stub (cdr sigs) ctor)))))
+
+;; Detect a 1-field struct `(struct S (x T))` that phase 1 misparsed as 2 untyped fields because `T` is a sibling type:
+;; its generated 2-arg constructor stub `(def make-s (x t) ...)` carries the candidate type name `t` as its 2nd param.
+(def xal-xif-one-field-hit-sib ((nstr str) (sigs xal-VecList) tparams (self i64) (tmap (map str xal-IntList))) -> bool
+  (let ((stub (xal-xif-find-ctor2-stub sigs (xal-xif-struct-ctor-name nstr))))
+    (if (null stub)
+      nil
+      (let ((r (try-parse-lisp stub)))
+        (if (not (eq (at r 0) 'ok))
+          nil
+          (let* ((fs (at r 1))
+                 (f (if (pairp fs) (car fs) nil))
+                 (ps (if (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))) (nth 2 f) nil))
+                 (p2 (if (and (pairp ps) (pairp (cdr ps))) (car (cdr ps)) nil)))
+            (if (and (symbolp p2) (not (null p2)))
+              (let ((tok (string-downcase (str p2))))
+                (and (not (xal-xif-str-in-list tok tparams))
+                     (xal-xif-has-sib-idx (xal-xif-trig-idxs tok tmap) self)))
+              nil)))))))
+
+;; Test whether one `__xa_struct_meta` or `__xa_data_meta` string references any sibling meta trigger in `tmap`.
+(def xal-xif-sd-meta-needs-p ((m str) (sigs xal-VecList) (self i64) (tmap (map str xal-IntList))) -> bool
+  (cond
+    ((string-eq-at m 0 "(__xa_struct_meta")
+     (let ((r (try-parse-lisp m)))
+       (if (not (eq (at r 0) 'ok))
+         t
+         (let* ((fs (at r 1))
+                (f (if (pairp fs) (car fs) nil))
+                (nstr (if (and (pairp f) (pairp (cdr f)) (stringp (nth 1 f))) (nth 1 f) ""))
+                (nf (if (and (pairp f) (pairp (cdr (cdr f))) (numberp (nth 2 f))) (nth 2 f) 0))
+                (ftypes (if (and (pairp f) (pairp (cdr (cdr (cdr f))))) (nth 3 f) nil))
+                (rawftypes (if (and (pairp f) (pairp (cdr (cdr (cdr (cdr (cdr f))))))) (nth 5 f) nil))
+                (tparams (if (and (pairp f) (pairp (cdr (cdr (cdr (cdr (cdr (cdr f)))))))) (nth 6 f) nil)))
+           (if (xal-xif-syms-hit-sib (xal-xif-syms-loop (list rawftypes) nil) tparams self tmap)
+             t
+             (and (fx= nf 2)
+                  (equal ftypes '(0 0))
+                  (equal rawftypes '(0 0))
+                  (xal-xif-one-field-hit-sib nstr sigs tparams self tmap)))))))
+    ((string-eq-at m 0 "(__xa_data_meta")
+     (let ((r (try-parse-lisp m)))
+       (if (not (eq (at r 0) 'ok))
+         t
+         (let* ((fs (at r 1))
+                (f (if (pairp fs) (car fs) nil))
+                (tparams (if (and (pairp f) (pairp (cdr (cdr (cdr (cdr (cdr f))))))) (nth 5 f) nil))
+                (rawvars (if (and (pairp f) (pairp (cdr (cdr (cdr (cdr (cdr (cdr f)))))))) (nth 6 f) nil)))
+           (xal-xif-syms-hit-sib (xal-xif-syms-loop (list rawvars) nil) tparams self tmap)))))
+    (t nil)))
+
+;; Scan a unit's phase-1 metas to decide whether any own struct/data meta depends on a sibling meta trigger.
+(def xal-xif-sd-needs-refine-loop ((metas xal-StrList) (sigs xal-VecList) (self i64) (tmap (map str xal-IntList))) -> bool
+  (cond
+    ((null metas) nil)
+    ((xal-xif-sd-meta-needs-p (car metas) sigs self tmap) t)
+    (t (xal-xif-sd-needs-refine-loop (cdr metas) sigs self tmap))))
+
+;; Gate interface phase 2: true only when unit `self` defines a struct/data whose field types mention a sibling trigger.
+(def xal-xif-sd-needs-refine-p ((self i64) (rec vec) (ictx vec)) -> bool
+  (xal-xif-sd-needs-refine-loop (at rec 1) (at rec 2) self (at ictx 1)))
+
+;; Plan interface phase 2: for each unit whose own struct/data metas reference a sibling trigger, reuse the cached
+;; refined interface keyed by its header key + sibling meta items, or queue an 'iface job carrying the items.
+;; Returns (values jobs plan) where plan is a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+(def xal-xif-refine-plan (idx imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map jobs plan) (!fs-ro !try)
+  (if (null paths)
+    (values (reverse jobs) (reverse plan))
+    (let* ((rec (get imap idx))
+           (sum (car sums))
+           (items (if (and rec (xal-xif-sd-needs-refine-p idx rec ictx))
+                    (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
+                    "")))
+      (if (fx= (len items) 0)
+        (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+          comp-key cache-dir compiler-bin secret src-map jobs plan)
+        (let* ((p (car paths))
+               (h16 (car hashes))
+               (cached-src (if src-map (get src-map idx) nil))
+               (src (if cached-src cached-src (xal-read-matching-source p h16))))
+          (bind (hkey _may) (xal-iface-header-key src h16)
+            (let* ((xp (xal-xif-path cache-dir comp-key (xal-hash16-multi (list "xifr1" hkey items))))
+                   (txt (xal-read-authentic secret xp)))
+              (if txt
+                (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+                  comp-key cache-dir compiler-bin secret src-map jobs (cons (cons idx (cons 'hit txt)) plan))
+                (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+                  comp-key cache-dir compiler-bin secret src-map
+                  (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs)
+                  (cons (cons idx (cons 'miss xp)) plan))))))))))
+
+;; Parse every planned refined interface (authenticating misses just written) into the index->interface map.
+(def xal-xif-refine-load (plan imap secret) (!fs-ro !try)
+  (if (null plan)
+    (values imap nil)
+    (let* ((idx (car (car plan)))
+           (ent (cdr (car plan)))
+           (txt (if (eq (car ent) 'hit) (cdr ent) (xal-read-authentic secret (cdr ent)))))
+      (if (null txt)
+        (values nil (cat "Cannot read refined module interface: " (cdr ent)))
+        (bind (rec perr) (xal-xif-parse txt)
+          (if perr
+            (values nil (cat perr ": refined interface"))
+            (xal-xif-refine-load (cdr plan) (put imap idx rec) secret)))))))
+
+;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
+;; aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
+;; the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
+(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
+  (bind (jobs plan) (xal-xif-refine-plan 0 imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nil nil)
+    (if (null plan)
+      (values imap nil)
+      (let ((jerr (xal-run-compile-jobs jobs nw)))
+        (if jerr
+          (values nil jerr)
+          (xal-xif-refine-load plan imap secret))))))
+
 ;;; Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 (def xal-ensure-ifaces ((orig-paths xal-StrList) (paths xal-StrList) (hashes xal-StrList) (sizes xal-IntList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (workers i64)) (!io !fs !exec !actors !try)
   (bind (jobs xps) (xal-xif-collect-loop orig-paths paths hashes sizes 0 comp-key cache-dir compiler-bin secret nil nil)
@@ -6232,6 +6424,13 @@
     sigs
     (xal-xif-add-sig-names (cdr names) self smap (xal-xif-add-sig (car names) self smap sigs))))
 
+;; Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+(def xal-xif-trig-idxs ((tok str) (tmap (map str xal-IntList))) -> xal-IntList
+  (let ((hit (map-get-or tmap tok nil)))
+    (if (and (null hit) (fx> (len tok) 1) (fx= (at tok 0) 33))
+      (map-get-or tmap (sub tok 1 (len tok)) nil)
+      hit)))
+
 ;; Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on.
 (def xal-xif-scan-cands ((cbin str) (pos i64) (n i64) (self i64) (ictx vec) (mods xal-IdxSet) (sigs xal-StrSet)) -> vec
   (if (fx>= pos n)
@@ -6239,8 +6438,15 @@
     (bind (tok np) (xal-read-str-at cbin pos)
       (xal-xif-scan-cands
         cbin np n self ictx
-        (xal-xif-add-idxs (map-get-or (at ictx 1) tok nil) self mods)
+        (xal-xif-add-idxs (xal-xif-trig-idxs tok (at ictx 1)) self mods)
         (xal-xif-add-sig tok self (at ictx 2) sigs)))))
+
+;; Scan locally-defined symbol tokens against the XIF1 trigger map only so sibling type/struct/data metas stay visible.
+(def xal-xif-scan-meta-trigs ((pbin str) (pos i64) (n i64) (self i64) (tmap (map str xal-IntList)) (mods xal-IdxSet)) -> xal-IdxSet
+  (if (fx>= pos n)
+    mods
+    (bind (tok np) (xal-read-str-at pbin pos)
+      (xal-xif-scan-meta-trigs pbin np n self tmap (xal-xif-add-idxs (xal-xif-trig-idxs tok tmap) self mods)))))
 
 ;; Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures.
 (def xal-xif-scan-imports ((ibin str) (pos i64) (n i64) (self i64) (ictx vec) (mods xal-IdxSet) (sigs xal-StrSet)) -> vec
@@ -6323,7 +6529,7 @@
 (def xal-xif-closure-add ((toks xal-StrList) (self i64) (ictx vec) (mods xal-IdxSet) (texts xal-StrList))
   (if (null toks)
     (cons mods texts)
-    (let ((r (xal-xif-closure-idxs (map-get-or (at ictx 1) (car toks) nil) self (at ictx 0) mods texts)))
+    (let ((r (xal-xif-closure-idxs (xal-xif-trig-idxs (car toks) (at ictx 1)) self (at ictx 0) mods texts)))
       (xal-xif-closure-add (cdr toks) self ictx (car r) (cdr r)))))
 
 ;; Worklist closure: a type alias, struct, or data name mentioned by a pulled stub or meta pulls its defining
@@ -6347,13 +6553,29 @@
     acc
     (xal-xif-ustd-items (cdr names) (cons (bytes-concat (list "(xif-ustd " (format-sexp (car names)) ")\n")) acc))))
 
-;;; Interface item text for module `self` (or "" when it references no sibling interface names)
-(def xal-xif-text-for ((self i64) (cbin str) (ibin str) (ictx vec)) -> str
+;; Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
+;; the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+(def xal-xif-mods-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> vec
   (let* ((r1 (xal-xif-scan-cands cbin 0 (len cbin) self ictx (map) (map)))
-         (r2 (if (fx= (len ibin) 0) r1 (xal-xif-scan-imports ibin 0 (len ibin) self ictx (at r1 0) (at r1 1))))
+         (m1 (if (fx= (len pbin) 0) (at r1 0) (xal-xif-scan-meta-trigs pbin 0 (len pbin) self (at ictx 1) (at r1 0))))
+         (r2 (if (fx= (len ibin) 0) (vec m1 (at r1 1)) (xal-xif-scan-imports ibin 0 (len ibin) self ictx m1 (at r1 1))))
          (snames (xal-sort-str-list (map-keys (at r2 1))))
-         (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil))
-         (mods (xal-xif-meta-closure seed self ictx (at r2 0)))
+         (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil)))
+    (vec (xal-xif-meta-closure seed self ictx (at r2 0)) snames)))
+
+;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+(def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
+  (let ((mods (at (xal-xif-mods-for self cbin pbin ibin ictx) 0)))
+    (if (fx= (xal-list-len (map-keys mods)) 0)
+      ""
+      (bytes-concat
+        (cons "(" (append (reverse (xal-xif-meta-items (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)) (list ")\n")))))))
+
+;;; Interface item text for module `self` (or "" when it references no sibling interface names)
+(def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
+  (let* ((ms (xal-xif-mods-for self cbin pbin ibin ictx))
+         (mods (at ms 0))
+         (snames (at ms 1))
          (ustd (xal-xif-ustd-scan cbin 0 (len cbin) (at ictx 4) (map))))
     (if (and (fx= (xal-list-len (map-keys mods)) 0) (null snames) (fx= (xal-list-len (map-keys ustd)) 0))
       ""
@@ -6706,6 +6928,7 @@
            (obj-id (if (has used-ids base-id) (cat base-id (str idx) "_") base-id))
            (nused (put used-ids obj-id t))
            (cbin (at sum 5))
+           (pbin (at sum 10))
            (ibin (at sum 6))
            (exts-raw (if (fx= (len ibin) 0)
                        (xal-collect-externs-bin cbin 0 (len cbin) gmap umap cmap nil)
@@ -6715,7 +6938,7 @@
                          (xal-map-to-alist (map-keys em1) em1 nil))))
            (selfrec (get (at ictx 0) idx))
            (exts (xal-sort-by-car-str (xal-xif-drop-self exts-raw (xal-xif-self-names (at selfrec 2) (map)) nil)))
-           (ext-bytes (cat (xal-format-externs exts) (xal-xif-text-for idx cbin ibin ictx)))
+           (ext-bytes (cat (xal-format-externs exts) (xal-xif-text-for idx cbin pbin ibin ictx)))
            (key-parts (if (fx= (len global-decls-h16) 0)
                         (list compiler-key "xif3" obj-id src-h16 ext-bytes)
                         (list compiler-key "xif3" obj-id src-h16 ext-bytes global-decls-h16)))
@@ -7641,12 +7864,12 @@
     (recv-match
       ((vec 'rt-done pid err) :when (equal pid rt-pid) err))))
 
-;; Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
+;; Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
 (def xal-incr-pipeline (user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                         manifest-path out-elf compiler-bin comp-key compiler-label
                         secret target is-a64 cache-dir nw bss-size t-scan0) (!io !fs !exec !actors !try)
   (let ((n-user (xal-list-len user-paths)))
-    ;; Full incremental path: cross-file macro expansion + _sigs_v7.bin + parallel scan + parallel compile
+    ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
     (bind (eff-paths eff-fstats eff-src-map mac-err)
           (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw)
       (if mac-err
@@ -7702,12 +7925,17 @@
                                                 (xal-unpack-u64-map (at std-obj 18))
                                                 (map))))
                                   (bind (gmap1 umap cmap) (xal-merge-all-sigs sums gmap0 umap0 cmap0)
-                                    (bind (imap lerr) (xal-xif-load-all xif-xps secret 0 (map))
+                                    (bind (imap0 lerr) (xal-xif-load-all xif-xps secret 0 (map))
                                       (if lerr
                                         (vec nil nil 0 0 lerr nil)
-                                        (let ((derr (xal-xif-dup-check 0 (length xif-xps) imap user-paths (map))))
+                                        (let ((derr (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))))
                                           (if derr
                                             (vec nil nil 0 0 derr nil)
+                                            (bind (imap rerr) (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
+                                                                sums user-paths eff-paths hashes sizes comp-key cache-dir
+                                                                compiler-bin secret eff-src-map nw)
+                                             (if rerr
+                                              (vec nil nil 0 0 rerr nil)
                                             (let* ((ictx (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map))))
                                                    (gmap (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1))
                                                    (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
@@ -7729,7 +7957,7 @@
                                                            (meta (vec out-elf manifest-path compiler-label cache-dir
                                                                       n-user include-stdlib hits misses-tot uhits umisses
                                                                       rt-hit std-hit nw bss-size secret)))
-                                                      (vec all-x2s meta scan-ns t-comp0 nil raws-map))))))))))))))))))))))))))))
+                                                      (vec all-x2s meta scan-ns t-comp0 nil raws-map))))))))))))))))))))))))))))))
 
 ;; Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
 (def xal-run-miss-build (user-paths fstats src-map mkey plan-path manifest-path out-elf
@@ -7947,7 +8175,7 @@
                                                   (cons 64 "xa_mut_globals_end") (cons 72 "xa_user_globals_end"))
                                             (list (vec "mock-fn" "obj2_clo_ptr" "obj2_name_cstr" 0))))))))))))))))))))))))
 
-;; Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
+;; Self-test suite validating signature scanning, module exports, XSG8 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
 (def xal-run-self-test-sigs ()
   (let* ((sample
            (bytes-concat
@@ -8048,7 +8276,7 @@
                                    (s-d3 (at (xal-scan-sigs "(module foo (export a) (import b :only (x) :as d) (def a () 1))\n") 7))
                                    (s-d4 (at (xal-scan-sigs "(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n") 7))
                                    (cmap0 (put (map) "u.aln" (xal-scan-summary "(struct pt (x i64))\n(def f () 1)\n" 30 7 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
-                                   (blob (xal-enc-sig-entries (list "u.aln") cmap0 (list (bytes-u32 1) "XSG7")))
+                                   (blob (xal-enc-sig-entries (list "u.aln") cmap0 (list (bytes-u32 1) "XSG8")))
                                    (cmap1 (xal-dec-sig-entries blob 8 (len blob) 1 (map)))
                                    (sum-u (xal-scan-summary "(def mut ((v !vec)) -> !vec v)\n" 31 1 "1111111111111111111111111111111111111111111111111111111111111111"))
                                    (sum-s (xal-scan-summary "(def mut ((v vec)) -> vec v)\n" 30 1 "2222222222222222222222222222222222222222222222222222222222222222"))
@@ -8071,19 +8299,22 @@
                                    (cpm-c3 (xal-unpack-u64-map (at sum-c3 9)))
                                    (cpm-cm (xal-unpack-u64-map (at sum-cm 9)))
                                    (ccache0 (put (map) "c.aln" sum-c1))
-                                   (cblob (xal-enc-sig-entries (list "c.aln") ccache0 (list (bytes-u32 1) "XSG7")))
+                                   (cblob (xal-enc-sig-entries (list "c.aln") ccache0 (list (bytes-u32 1) "XSG8")))
                                    (ccache1 (xal-dec-sig-entries cblob 8 (len cblob) 1 (map)))
                                    (sum-mm (xal-scan-summary "(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n" 72 1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
                                    (sum-mm-loc (xal-scan-summary "(module m (def helper () 99) (def f () (helper)))\n" 50 1 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
-                                   (hlp-tok (cat (bytes-u32 6) "helper")))
+                                   (hlp-tok (cat (bytes-u32 6) "helper"))
+                                   (f-tok (cat (bytes-u32 1) "f")))
                               (cond
                                 ((or (fx< (string-find (at sum-mm 5) hlp-tok 0) 0)
-                                     (fx>= (string-find (at sum-mm-loc 5) hlp-tok 0) 0))
+                                     (fx>= (string-find (at sum-mm-loc 5) hlp-tok 0) 0)
+                                     (fx< (string-find (at sum-mm-loc 10) hlp-tok 0) 0))
                                  "Self-test failed: cross-module top-level extern hidden by sibling module def")
                                 ((or (equal s-a1 s-a2) (equal s-b1 s-b2) (equal s-c1 s-c2)
                                      (equal s-d1 s-d2) (equal s-d1 s-d3) (equal s-d1 s-d4)
-                                     (not (equal (at (get cmap1 "u.aln") 7) s-a1)))
-                                 "Self-test failed: XSG7 decl signature mismatch")
+                                     (not (equal (at (get cmap1 "u.aln") 7) s-a1))
+                                     (fx< (string-find (at (get cmap1 "u.aln") 10) f-tok 0) 0))
+                                 "Self-test failed: XSG8 decl signature or pruned-refs round-trip mismatch")
                                 ((or (not (equal (get umap-u "mut") 1))
                                      (has umap-s "mut")
                                      (equal (at sum-u 7) (at sum-s 7))
@@ -8102,7 +8333,7 @@
                                      (not (equal (get cpm-cm "cm/cpub") 16))
                                      (has cpm-cm "cm/chid")
                                      (not (equal (at (get ccache1 "c.aln") 9) (at sum-c1 9))))
-                                 "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip")
+                                 "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip")
                                 (t nil))))))))))))))))))
 
 ;;; Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
@@ -8159,8 +8390,9 @@
                                           "Self-test failed: xal-iface-header-key did not fail closed on |...|")
                                          (t nil))))))))))))))))))))))
 
-;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7), and a
-;; referenced stdlib override yields an `(xif-ustd ...)` item while plain builtin references do not (U4).
+;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
+;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips
+;; primitive/local structs while catching alias, 1-field, generic, and data fields (B-R05), and stdlib overrides work (U4).
 (def xal-run-self-test-xif-closure ()
   (let* ((imap (put (put (put (map)
                               0 (vec (list "u") (list "(__xa_type_meta \"u\" 0 nil (!vec i64))") nil))
@@ -8168,8 +8400,18 @@
                     2 (vec nil nil nil)))
          (ictx (xal-xif-context imap 3 (put (map) "vec-get-or" t)))
          (cbin (bytes-concat (list (bytes-u32 5) "mut-u" (bytes-u32 10) "vec-get-or" (bytes-u32 10) "map-get-or")))
-         (txt (xal-xif-text-for 2 cbin "" ictx))
-         (none (xal-xif-text-for 2 (bytes-concat (list (bytes-u32 10) "map-get-or")) "" ictx)))
+         (txt (xal-xif-text-for 2 cbin "" "" ictx))
+         (none (xal-xif-text-for 2 (bytes-concat (list (bytes-u32 10) "map-get-or")) "" "" ictx))
+         (pbin (bytes-concat (list (bytes-u32 1) "u" (bytes-u32 5) "mut-u" (bytes-u32 10) "vec-get-or")))
+         (ptxt (xal-xif-text-for 2 "" pbin "" ictx))
+         (r-prim (vec (list "loc") (list "(__xa_struct_meta \"loc\" 2 (2 2) 0 (i64 i64) nil)") nil))
+         (r-self (vec (list "loc") (list "(__xa_struct_meta \"loc\" 2 (\"struct:loc\" 2) 0 (loc i64) nil)") nil))
+         (r-alias (vec (list "pt") (list "(__xa_struct_meta \"pt\" 2 (\"struct:u\" \"struct:u\") 0 (u u) nil)") nil))
+         (r-1f (vec (list "wrap") (list "(__xa_struct_meta \"wrap\" 2 (0 0) 0 (0 0) nil)")
+                    (list (vec "make-wrap" 2 "(def make-wrap (x u) -> wrap nil)"))))
+         (r-gen (vec (list "box") (list "(__xa_struct_meta \"box\" 2 (0 \"struct:u\") 1 (a u) (\"a\"))") nil))
+         (r-data (vec (list "opt") (list "(__xa_data_meta \"opt\" 1000 ((\"some\" 1000 (x) (\"struct:u\"))) 0 nil ((\"some\" u)))") nil))
+         (r-tparam (vec (list "box") (list "(__xa_struct_meta \"box\" 1 (0) 1 (u) (\"u\"))") nil)))
     (cond
       ((fx< (string-find txt "(xif-meta (__xa_type_meta \"u\" 0 nil (!vec i64)))" 0) 0)
        "Self-test failed: XIF closure did not pull the transitive alias meta")
@@ -8179,6 +8421,19 @@
        "Self-test failed: XIF stdlib-override items wrong")
       ((not (equal none ""))
        "Self-test failed: XIF text for a plain builtin reference is not empty")
+      ((or (fx< (string-find ptxt "(xif-meta (__xa_type_meta \"u\" 0 nil (!vec i64)))" 0) 0)
+           (fx>= (string-find ptxt "(xif-sig " 0) 0)
+           (fx>= (string-find ptxt "(xif-ustd " 0) 0))
+       "Self-test failed: B-R04 pruned-ref meta scan leaked sig/ustd or missed sibling meta")
+      ((or (xal-xif-sd-needs-refine-p 2 r-prim ictx)
+           (xal-xif-sd-needs-refine-p 2 r-self ictx)
+           (xal-xif-sd-needs-refine-p 2 r-tparam ictx))
+       "Self-test failed: B-R05 refine gate false positive on primitive/self/tparam struct")
+      ((not (and (xal-xif-sd-needs-refine-p 2 r-alias ictx)
+                 (xal-xif-sd-needs-refine-p 2 r-1f ictx)
+                 (xal-xif-sd-needs-refine-p 2 r-gen ictx)
+                 (xal-xif-sd-needs-refine-p 2 r-data ictx)))
+       "Self-test failed: B-R05 refine gate missed alias/1-field/generic/data sibling trigger")
       (t nil))))
 
 ;; Self-test suite verifying cross-unit !unique contract enforcement, closure-escape rejection, and defmacro prescan edge cases.

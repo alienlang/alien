@@ -244,16 +244,17 @@ func vecGetOpt[A any](v []A, i any) Option[A] {
 }
 
 // Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+// Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
 func pvecGetOpt[A any](pv []A, i any) Option[A] {
 	if (numberp(i) == nil) {
 		panic("pvec-get-opt: expected integer index")
 	} else {
-		n := pvecLen(pv)
+		n := xaPvecLen(pv)
 		idx := func() any { if (i < 0) { return (i + n) }; return i }()
 		if ((idx < 0) || (idx >= n)) {
 			return None{}
 		} else {
-			return Some{Val: pvecRef(pv, idx)}
+			return Some{Val: xaPvecRef(pv, idx)}
 		}
 	}
 }
@@ -284,8 +285,9 @@ func fromTry(r any) Result[any, string] {
 	}
 }
 
-// Pure S-expression parser returning Ok forms or Err message without requiring !try.
+// Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+// private reader core so a user try-parse-lisp override cannot hijack it.
 func parseLispResult(src string) Result[any, string] {
-	return fromTry(tryParseLisp(src))
+	return fromTry(xaStdParseLispTry(src))
 }
 
