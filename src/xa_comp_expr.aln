@@ -7959,7 +7959,7 @@
                  (ctx1 (xa-ctx-restore-car saved r1)))
             (xa-cg-raw-checked-ref 120 ci intail ctx1 (cdr r1))))))))
 
-;; Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+;; Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 (def xa-cg-raw-i64-unbox-rax (isfix off mod)
   (if isfix
     (let ((m1 (xa-emit mod (sar-ri 0 3))))
@@ -7977,7 +7977,7 @@
         (xa-cmod-emit-cold (list 1 7 0))
         (xa-cmod-emit-cold (list 18 10))
         (xa-cmod-emit-cold (list 18 10))
-        (xa-cmod-emit-cold (list 9 "rt_val_to_i64"))
+        (xa-cmod-emit-cold (list 9 "rt_val_to_raw_i64"))
         (xa-cmod-emit-cold (list 19 10))
         (xa-cmod-emit-cold (list 19 10))
         (xa-cmod-emit-cold (list 7 lstore))))))
@@ -10665,7 +10665,7 @@
   (cond
     ((xa-licm-inv-param-p a invset shad ctx) t)
     ((and (numberp a) (xa-fixnum-fits a)) t)
-    ((or (null a) (eq a t) (stringp a)) t)
+    ((or (null a) (stringp a)) t)
     ((symbolp a)
      (let ((nm (str a)))
        (and (or (equal nm "nil") (equal nm "t"))
@@ -10763,8 +10763,8 @@
         (xa-licm-call-args-match-ptypes-p (cdr args) rpt shad ctx mod)
         nil))))
 
-;; Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-(def xa-licm-pure-call-type (hn args invset shad ctx mod has-cfext has-xmm uncondok)
+;; Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+(def xa-licm-pure-call-type (hn args invset shad ctx mod has-cfext has-xmm)
   (cond
     ((or has-cfext
        has-xmm
@@ -10789,9 +10789,9 @@
             (cond
               ((and (not (null uhit)) (not (null (cdr uhit)))) nil)
               ((null (xa-licm-args-inv-or-lit-p args invset shad ctx)) nil)
-              ((null (or uncondok
-                         (and (xa-o2-fn-total-p hn mod)
-                              (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod))))
+              ((or (null (xa-o2-fn-total-p hn mod))
+                   (null (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod))
+                   (null (xa-o2-callee-single-ret-p hn mod)))
                nil)
               ((xa-fn-returns-raw-i64-p hn mod) nil)
               (t
@@ -10801,48 +10801,8 @@
                    ((null rt) 0)
                    (t rt))))))))))))
 
-;; Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-(def xa-licm-pure-read-type (expr hn args invset shad ctx mod has-cfext has-xmm uncondok)
-  (if (or (null uncondok)
-        has-cfext
-        has-xmm
-        (not (null (xa-avl-get hn shad)))
-        (null (xa-unshadowed-builtin-p hn ctx mod))
-        (not (equal (xa-list-len args) 2)))
-    nil
-    (let* ((a0 (car args))
-           (a1 (nth 1 args)))
-      (if (null (xa-licm-inv-param-p a0 invset shad ctx))
-        nil
-        (let* ((pt (xa-expr-type a0 ctx mod))
-               (ok
-                 (cond
-                   ((or (equal hn "map-get") (equal hn "get"))
-                    (and (equal pt "map") (xa-licm-arg-inv-or-lit-p a1 invset shad ctx)))
-                   ((or (and (numberp a1) (xa-fixnum-fits a1))
-                        (xa-licm-inv-param-p a1 invset shad ctx))
-                    (cond
-                      ((or (equal hn "i32-vec-ref") (equal hn "u8-vec-ref"))
-                       t)
-                      ((equal hn "vec-ref")
-                       (or (xa-boxed-vec-type-p pt mod)
-                           (and (null (xa-o2-mod-has-raw-struct-p mod))
-                                (or (equal pt "vec")
-                                    (equal pt 0)))))
-                      ((equal hn "at")
-                       (or (xa-boxed-vec-type-p pt mod)
-                         (and (equal pt "vec")
-                              (null (xa-o2-mod-has-raw-struct-p mod)))
-                         (equal pt "i32-vec")
-                         (equal pt "u8-vec")))
-                      (t nil)))
-                   (t nil))))
-          (if ok
-            (let ((et (xa-expr-type expr ctx mod))) (if (null et) 0 et))
-            nil))))))
-
-;; Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-(def xa-licm-gpr-cand-type (expr invset shad ctx mod has-cfext has-xmm uncondok)
+;; Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+(def xa-licm-gpr-cand-type (expr invset shad ctx mod has-cfext has-xmm)
   (if (or (null (pairp expr)) (null (symbolp (car expr))))
     nil
     (let* ((hn (str (car expr)))
@@ -10852,21 +10812,17 @@
         ((xa-licm-gpr-fix-loop (list (cons expr 0)) invset shad ctx mod) 1)
         ((xa-licm-gpr-struct-ref-ok-p hn args invset shad ctx mod)
          (xa-expr-type expr ctx mod))
-        (t
-         (let ((pct (xa-licm-pure-call-type hn args invset shad ctx mod has-cfext has-xmm uncondok)))
-           (if (not (null pct))
-             pct
-             (xa-licm-pure-read-type expr hn args invset shad ctx mod has-cfext has-xmm uncondok))))))))
+        (t (xa-licm-pure-call-type hn args invset shad ctx mod has-cfext has-xmm))))))
 
 ;; Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-(def xa-licm-push-seq-rev (rxs shad uncond stk)
+(def xa-licm-push-seq-rev (rxs shad stk)
   (if (null rxs)
     stk
-    (xa-licm-push-seq-rev (cdr rxs) shad uncond (cons (list (car rxs) shad uncond) stk))))
+    (xa-licm-push-seq-rev (cdr rxs) shad (cons (cons (car rxs) shad) stk))))
 
-;; Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-(def xa-licm-push-seq (xs shad uncond stk)
-  (xa-licm-push-seq-rev (reverse xs) shad uncond stk))
+;; Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+(def xa-licm-push-seq (xs shad stk)
+  (xa-licm-push-seq-rev (reverse xs) shad stk))
 
 ;; Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
 (def xa-licm-let-rhss-rev (bnds acc)
@@ -10888,203 +10844,87 @@
           (xa-licm-letstar-rev (cdr bnds) nshad nacc))
         (xa-licm-letstar-rev (cdr bnds) shad acc)))))
 
-;; Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-(def xa-licm-push-pairs (ps uncond stk)
+;; Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+(def xa-licm-push-pairs (ps stk)
   (if (null ps)
     stk
     (let ((p (car ps)))
-      (xa-licm-push-pairs (cdr ps) uncond (cons (list (car p) (cdr p) uncond) stk)))))
+      (xa-licm-push-pairs (cdr ps) (cons p stk)))))
 
-;; Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+;; Push `case` clause bodies onto the LICM worklist.
 (def xa-licm-push-case-rev (rcls shad stk)
   (if (null rcls)
     stk
     (let* ((cl (car rcls))
-           (ns (if (pairp cl) (xa-licm-push-seq (cdr cl) shad nil stk) stk)))
+           (ns (if (pairp cl) (xa-licm-push-seq (cdr cl) shad stk) stk)))
       (xa-licm-push-case-rev (cdr rcls) shad ns))))
 
-;; Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+;; Push `cond` clause expressions onto the LICM worklist.
 (def xa-licm-push-cond-rev (rcls shad stk)
   (if (null rcls)
     stk
     (let* ((cl (car rcls))
-           (ns (if (pairp cl) (xa-licm-push-seq cl shad nil stk) stk)))
+           (ns (if (pairp cl) (xa-licm-push-seq cl shad stk) stk)))
       (xa-licm-push-cond-rev (cdr rcls) shad ns))))
 
-;; Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-(def xa-licm-all-fixnum-args-p (args shad ctx mod)
+;; Descend through expression positions while preserving lexical scopes and excluding syntax data.
+(def xa-licm-push-form (hn args shad rem)
   (cond
-    ((null args) t)
-    ((xa-licm-verified-fixnum-arg-p (car args) shad ctx)
-     (xa-licm-all-fixnum-args-p (cdr args) shad ctx mod))
-    (t nil)))
+    ((or (equal hn "quote") (equal hn "__xa_vec_lit")) rem)
+    ((equal hn "let")
+     (let* ((bnds (car args))
+            (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad))
+            (s1 (xa-licm-push-seq (cdr args) nshad rem)))
+       (xa-licm-push-seq-rev (xa-licm-let-rhss-rev bnds nil) shad s1)))
+    ((equal hn "let*")
+     (let ((res (xa-licm-letstar-rev (car args) shad nil)))
+       (xa-licm-push-pairs (cdr res) (xa-licm-push-seq (cdr args) (car res) rem))))
+    ((equal hn "mv-let")
+     (let* ((nshad (xa-sym-set-add-list (car args) shad))
+            (s1 (xa-licm-push-seq (cdr (cdr args)) nshad rem)))
+       (cons (cons (nth 1 args) shad) s1)))
+    ((equal hn "lambda")
+     (let ((nshad (xa-sym-set-add-list (xa-param-names-list (car args) nil) shad)))
+       (xa-licm-push-seq (cdr args) nshad rem)))
+    ((equal hn "case")
+     (cons (cons (car args) shad) (xa-licm-push-case-rev (reverse (cdr args)) shad rem)))
+    ((equal hn "cond") (xa-licm-push-cond-rev (reverse args) shad rem))
+    ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
+     (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem))
+    (t (xa-licm-push-seq args shad rem))))
 
-;; Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-(def xa-licm-trapfree-fxbi-p (hn argc)
-  (if (and (equal argc 1) (equal hn "fx-"))
-    t
-    (and (equal argc 2)
-      (or (equal hn "fx+")
-        (equal hn "fx-")
-        (equal hn "fx*")
-        (equal hn "fx<")
-        (equal hn "fx>")
-        (equal hn "fx<=")
-        (equal hn "fx>=")
-        (equal hn "fx=")
-        (equal hn "fxand")
-        (equal hn "fxor")
-        (equal hn "fxxor")))))
-
-;; Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-(def xa-licm-trapfree-call-p (hn args shad ctx mod)
-  (cond
-    ((not (null (xa-avl-get hn shad))) nil)
-    ((not (null (xa-lex-lookup hn (xa-fnctx-xfcenv ctx)))) nil)
-    (t
-     (let ((argc (xa-list-len args)))
-       (if (xa-unshadowed-builtin-p hn ctx mod)
-         (if (or
-               (and (equal argc 2) (or (equal hn "eq") (equal hn "equal")))
-               (and (equal argc 1)
-                 (or (equal hn "null")
-                   (equal hn "not")
-                   (equal hn "pairp")
-                   (equal hn "symbolp")
-                   (equal hn "stringp")
-                   (equal hn "numberp")
-                   (equal hn "vecp")
-                   (equal hn "mapp")
-                   (equal hn "slicep")
-                   (equal hn "f64p")
-                   (equal hn "functionp")
-                   (equal hn "futurep"))))
-           t
-           (and (xa-licm-trapfree-fxbi-p hn argc)
-                (xa-licm-all-fixnum-args-p args shad ctx mod)))
-         (let ((frec (xa-sb-get-val hn (xa-cmod-xcmfuns mod))))
-           (if (null frec)
-             nil
-             (and (equal argc (nth 1 frec))
-               (xa-o2-fn-total-p hn mod)
-               (xa-licm-call-args-match-ptypes-p args (xa-typ-fn-params hn mod) shad ctx mod)))))))))
-
-;; Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-(def xa-licm-push-barrier (uncondok rem)
-  (if uncondok (cons 'barrier rem) rem))
-
-;; Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-(def xa-licm-collect-loop (stk invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
+;; Collect trap-free, single-value expressions for the self-TCO preheader.
+(def xa-licm-collect-loop (stk invset ctx mod has-xmm has-cfext nf64 ngpr cands)
   (if (or (null stk) (and (or (null has-xmm) (>= nf64 4)) (>= ngpr 6)))
     (reverse cands)
-    (let* ((top (car stk))
+    (let* ((expr (car (car stk)))
+           (shad (cdr (car stk)))
            (rem (cdr stk)))
-      (if (eq top 'barrier)
-        (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr nil cands)
-        (let* ((expr (nth 0 top))
-               (shad (nth 1 top))
-               (uncond (nth 2 top))
-               (effun (and uncond uncondok)))
-          (if (null (pairp expr))
-            (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-            (let* ((hd (car expr))
-                   (args (cdr expr)))
-              (if (null (symbolp hd))
-                (xa-licm-collect-loop (xa-licm-push-seq expr shad effun (xa-licm-push-barrier uncondok rem)) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                (let ((hn (str hd)))
-                  (cond
-                    ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                     (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "let")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (let* ((bnds (car args))
-                              (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad))
-                              (s1 (xa-licm-push-seq (cdr args) nshad effun rem))
-                              (s2 (xa-licm-push-seq-rev (xa-licm-let-rhss-rev bnds nil) shad effun s1)))
-                         (xa-licm-collect-loop s2 invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "let*")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (let* ((res (xa-licm-letstar-rev (car args) shad nil))
-                              (s1 (xa-licm-push-seq (cdr args) (car res) effun rem)))
-                         (xa-licm-collect-loop (xa-licm-push-pairs (cdr res) effun s1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "mv-let")
-                     (if (and (pairp args)
-                           (pairp (cdr args))
-                           (pairp (cdr (cdr args))))
-                       (let* ((nshad (xa-sym-set-add-list (car args) shad))
-                              (s1 (xa-licm-push-seq (cdr (cdr args)) nshad effun rem)))
-                         (xa-licm-collect-loop (cons (list (nth 1 args) shad effun) s1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "lambda")
-                     (if (pairp args)
-                       (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                         (xa-licm-collect-loop (xa-licm-push-seq (cdr args) nshad nil rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "if")
-                     (let ((argc (xa-list-len args)))
-                       (if (or (< argc 2) (> argc 3))
-                         (xa-licm-collect-loop (xa-licm-push-barrier uncondok rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                         (let* ((s0 (xa-licm-push-barrier uncondok rem))
-                                (s1 (if (equal argc 3) (cons (list (nth 2 args) shad nil) s0) s0))
-                                (s2 (cons (list (nth 1 args) shad nil) s1)))
-                           (xa-licm-collect-loop (cons (list (car args) shad effun) s2) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))))
-                    ((equal hn "case")
-                     (if (pairp args)
-                       (let ((s0 (xa-licm-push-case-rev (reverse (cdr args)) shad (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((equal hn "cond")
-                     (if (null args)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let* ((cl0 (car args))
-                              (s0 (xa-licm-push-cond-rev (reverse (cdr args)) shad (xa-licm-push-barrier uncondok rem)))
-                              (s1 (if (pairp cl0)
-                                    (cons (list (car cl0) shad effun) (xa-licm-push-seq (cdr cl0) shad nil s0))
-                                    s0)))
-                         (xa-licm-collect-loop s1 invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((or (equal hn "and") (equal hn "or"))
-                     (if (null args)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let ((s0 (xa-licm-push-seq (cdr args) shad nil (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((equal hn "progn")
-                     (xa-licm-collect-loop (xa-licm-push-seq args shad effun rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "with-arena")
-                     (xa-licm-collect-loop (xa-licm-push-seq args shad nil (xa-licm-push-barrier uncondok rem)) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "__xa_uniq")
-                     (xa-licm-collect-loop (if (pairp (cdr args)) (cons (list (nth 1 args) shad effun) rem) rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))
-                    ((equal hn "__xa_setq")
-                     (if (and (pairp args) (pairp (cdr args)))
-                       (xa-licm-collect-loop (cons (list (nth 1 args) shad effun) rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))
-                    ((or (equal hn "catch-return") (equal hn "__xa_while"))
-                     (if (null args)
-                       (xa-licm-collect-loop (xa-licm-push-barrier uncondok rem) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (let ((s0 (xa-licm-push-seq (cdr args) shad nil (xa-licm-push-barrier uncondok rem))))
-                         (xa-licm-collect-loop (cons (list (car args) shad effun) s0) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands))))
-                    ((and has-xmm
-                       (< nf64 4)
-                       (xa-licm-hoistable-p expr invset shad ctx mod))
-                     (if (xa-licm-cand-has-p expr cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                       (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext (+ nf64 1) ngpr uncondok (cons (list expr 3 0 "f64") cands))))
-                    (t
-                     (let ((gty (if (< ngpr 6) (xa-licm-gpr-cand-type expr invset shad ctx mod has-cfext has-xmm effun) nil)))
-                       (if (null (null gty))
-                         (if (xa-licm-cand-has-p expr cands)
-                           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)
-                           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 (+ ngpr 1) uncondok (cons (list expr 1 0 gty) cands)))
-                           (let ((rem1 (if (xa-licm-trapfree-call-p hn args shad ctx mod) rem (xa-licm-push-barrier uncondok rem))))
-                             (xa-licm-collect-loop (xa-licm-push-seq args shad effun rem1) invset ctx mod has-xmm has-cfext nf64 ngpr uncondok cands)))))))))))))))
+      (cond
+        ((null (pairp expr))
+         (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+        ((null (symbolp (car expr)))
+         (xa-licm-collect-loop (xa-licm-push-seq expr shad rem) invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+        ((and has-xmm (< nf64 4) (xa-licm-hoistable-p expr invset shad ctx mod))
+         (if (xa-licm-cand-has-p expr cands)
+           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands)
+           (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext (+ nf64 1) ngpr (cons (list expr 3 0 "f64") cands))))
+        (t
+         (let ((gty (if (< ngpr 6) (xa-licm-gpr-cand-type expr invset shad ctx mod has-cfext has-xmm) nil)))
+           (cond
+             ((null gty)
+              (xa-licm-collect-loop (xa-licm-push-form (str (car expr)) (cdr expr) shad rem) invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+             ((xa-licm-cand-has-p expr cands)
+              (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 ngpr cands))
+             (t
+              (xa-licm-collect-loop rem invset ctx mod has-xmm has-cfext nf64 (+ ngpr 1) (cons (list expr 1 0 gty) cands))))))))))
 
 ;; Entry point collecting hoistable `f64` (XMM) and GPR loop-invariant expressions for a self-TCO function.
 (def xa-licm-collect-cands (body invset ctx mod)
   (let* ((parlocs (xa-fnctx-xfcparlocs ctx))
          (has-xmm (xa-parlocs-has-kind3-p parlocs))
          (has-cfext (xa-parlocs-has-ext-nonleaf-p parlocs nil nil)))
-    (xa-licm-collect-loop (xa-licm-push-seq body nil t nil) invset ctx mod has-xmm has-cfext 0 0 t nil)))
+    (xa-licm-collect-loop (xa-licm-push-seq body nil nil) invset ctx mod has-xmm has-cfext 0 0 nil)))
 
 ;; Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.
 (def xa-licm-all-syms-unshad-loop (wl shad)

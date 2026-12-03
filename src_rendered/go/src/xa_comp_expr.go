@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 788 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 784 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8899,7 +8899,7 @@ func xaCgRawF64Ref(args any, intail any, ctx any, mod any) any {
 	}
 }
 
-// Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+// Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 func xaCgRawI64UnboxRax(isfix any, off any, mod any) any {
 	if alTruthy(isfix) {
 		m1 := xaEmit(mod, sarRi(0, 3))
@@ -8909,7 +8909,7 @@ func xaCgRawI64UnboxRax(isfix any, off any, mod any) any {
 		lslow := alHead(lp1)
 		lp2 := xaCmodLabel(".Li64s", alTail(lp1))
 		lstore := alHead(lp2)
-		return xaEmit(xaEmit(alTail(lp2), testRi(0, 7)), jcc("ne", lslow), sarRi(0, 3), label(lstore), movMr(10, off, 0), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{18, 10}), xaCmodEmitCold([]any{18, 10}), xaCmodEmitCold([]any{9, "rt_val_to_i64"}), xaCmodEmitCold([]any{19, 10}), xaCmodEmitCold([]any{19, 10}), xaCmodEmitCold([]any{7, lstore}))
+		return xaEmit(xaEmit(alTail(lp2), testRi(0, 7)), jcc("ne", lslow), sarRi(0, 3), label(lstore), movMr(10, off, 0), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{18, 10}), xaCmodEmitCold([]any{18, 10}), xaCmodEmitCold([]any{9, "rt_val_to_raw_i64"}), xaCmodEmitCold([]any{19, 10}), xaCmodEmitCold([]any{19, 10}), xaCmodEmitCold([]any{7, lstore}))
 	}
 }
 
@@ -11801,7 +11801,7 @@ func xaLicmArgInvOrLitP(a any, invset any, shad any, ctx any) any {
 		return true
 	} else if (numberp(a) && alTruthy(xaFixnumFits(a))) {
 		return true
-	} else if ((a == nil) || alEq(a, true) || stringp(a)) {
+	} else if ((a == nil) || stringp(a)) {
 		return true
 	} else if symbolp(a) {
 		nm := alStr(a)
@@ -11919,8 +11919,8 @@ func xaLicmCallArgsMatchPtypesP(args any, ptypes any, shad any, ctx any, mod any
 	}
 }
 
-// Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-func xaLicmPureCallType(hn any, args any, invset any, shad any, ctx any, mod any, hasCfext any, hasXmm any, uncondok any) any {
+// Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+func xaLicmPureCallType(hn any, args any, invset any, shad any, ctx any, mod any, hasCfext any, hasXmm any) any {
 	if (alTruthy(hasCfext) || alTruthy(hasXmm) || alTruthy(xaCmodSandboxP(mod)) || (!(xaCmodXcmprof(mod) == nil)) || alTruthy(xaTraceActiveP(mod))) {
 		return nil
 	} else if (alEqual(hn, xaFnctxXfcfn(ctx)) || (!(xaAvlGet(hn, shad) == nil)) || (!(xaLexLookup(hn, xaFnctxXfcenv(ctx)) == nil))) {
@@ -11937,7 +11937,7 @@ func xaLicmPureCallType(hn any, args any, invset any, shad any, ctx any, mod any
 				return nil
 			} else if (xaLicmArgsInvOrLitP(args, invset, shad, ctx) == nil) {
 				return nil
-			} else if (alOr(uncondok, func() any { return alAnd(xaO2FnTotalP(hn, mod), func() any { return xaLicmCallArgsMatchPtypesP(args, xaTypFnParams(hn, mod), shad, ctx, mod) }) }) == nil) {
+			} else if ((xaO2FnTotalP(hn, mod) == nil) || (xaLicmCallArgsMatchPtypesP(args, xaTypFnParams(hn, mod), shad, ctx, mod) == nil) || (xaO2CalleeSingleRetP(hn, mod) == nil)) {
 				return nil
 			} else if alTruthy(xaFnReturnsRawI64P(hn, mod)) {
 				return nil
@@ -11955,50 +11955,8 @@ func xaLicmPureCallType(hn any, args any, invset any, shad any, ctx any, mod any
 	}
 }
 
-// Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-func xaLicmPureReadType(expr any, hn any, args any, invset any, shad any, ctx any, mod any, hasCfext any, hasXmm any, uncondok any) any {
-	if ((uncondok == nil) || alTruthy(hasCfext) || alTruthy(hasXmm) || (!(xaAvlGet(hn, shad) == nil)) || (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) || (!(alEqual(xaListLen(args), 2)))) {
-		return nil
-	} else {
-		a0 := alHead(args)
-		a1 := nth(1, args)
-		if (xaLicmInvParamP(a0, invset, shad, ctx) == nil) {
-			return nil
-		} else {
-			pt := xaExprType(a0, ctx, mod)
-			ok := func() any {
-	if (alEqual(hn, "map-get") || alEqual(hn, "get")) {
-		return alAnd(alEqual(pt, "map"), func() any { return xaLicmArgInvOrLitP(a1, invset, shad, ctx) })
-	} else if ((numberp(a1) && alTruthy(xaFixnumFits(a1))) || alTruthy(xaLicmInvParamP(a1, invset, shad, ctx))) {
-		if (alEqual(hn, "i32-vec-ref") || alEqual(hn, "u8-vec-ref")) {
-			return true
-		} else if alEqual(hn, "vec-ref") {
-			return alOr(xaBoxedVecTypeP(pt, mod), func() any { return ((xaO2ModHasRawStructP(mod) == nil) && (alEqual(pt, "vec") || alEqual(pt, 0))) })
-		} else if alEqual(hn, "at") {
-			return alOr(xaBoxedVecTypeP(pt, mod), func() any { return ((alEqual(pt, "vec") && (xaO2ModHasRawStructP(mod) == nil)) || alEqual(pt, "i32-vec") || alEqual(pt, "u8-vec")) })
-		} else {
-			return nil
-		}
-	} else {
-		return nil
-	}
-}()
-			if alTruthy(ok) {
-				et := xaExprType(expr, ctx, mod)
-				if (et == nil) {
-					return 0
-				} else {
-					return et
-				}
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-func xaLicmGprCandType(expr any, invset any, shad any, ctx any, mod any, hasCfext any, hasXmm any, uncondok any) any {
+// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+func xaLicmGprCandType(expr any, invset any, shad any, ctx any, mod any, hasCfext any, hasXmm any) any {
 	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
 		return nil
 	} else {
@@ -12011,28 +11969,23 @@ func xaLicmGprCandType(expr any, invset any, shad any, ctx any, mod any, hasCfex
 		} else if alTruthy(xaLicmGprStructRefOkP(hn, args, invset, shad, ctx, mod)) {
 			return xaExprType(expr, ctx, mod)
 		} else {
-			pct := xaLicmPureCallType(hn, args, invset, shad, ctx, mod, hasCfext, hasXmm, uncondok)
-			if (!(pct == nil)) {
-				return pct
-			} else {
-				return xaLicmPureReadType(expr, hn, args, invset, shad, ctx, mod, hasCfext, hasXmm, uncondok)
-			}
+			return xaLicmPureCallType(hn, args, invset, shad, ctx, mod, hasCfext, hasXmm)
 		}
 	}
 }
 
 // Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-func xaLicmPushSeqRev(rxs any, shad any, uncond any, stk any) any {
+func xaLicmPushSeqRev(rxs any, shad any, stk any) any {
 	if (rxs == nil) {
 		return stk
 	} else {
-		return xaLicmPushSeqRev(alTail(rxs), shad, uncond, alCons([]any{alHead(rxs), shad, uncond}, stk))
+		return xaLicmPushSeqRev(alTail(rxs), shad, alCons(alCons(alHead(rxs), shad), stk))
 	}
 }
 
-// Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-func xaLicmPushSeq(xs any, shad any, uncond any, stk any) any {
-	return xaLicmPushSeqRev(reverse(xs), shad, uncond, stk)
+// Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+func xaLicmPushSeq(xs any, shad any, stk any) any {
+	return xaLicmPushSeqRev(reverse(xs), shad, stk)
 }
 
 // Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
@@ -12065,222 +12018,98 @@ func xaLicmLetstarRev(bnds any, shad any, acc any) any {
 	}
 }
 
-// Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-func xaLicmPushPairs(ps any, uncond any, stk any) any {
+// Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+func xaLicmPushPairs(ps any, stk any) any {
 	if (ps == nil) {
 		return stk
 	} else {
 		p := alHead(ps)
-		return xaLicmPushPairs(alTail(ps), uncond, alCons([]any{alHead(p), alTail(p), uncond}, stk))
+		return xaLicmPushPairs(alTail(ps), alCons(p, stk))
 	}
 }
 
-// Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+// Push `case` clause bodies onto the LICM worklist.
 func xaLicmPushCaseRev(rcls any, shad any, stk any) any {
 	if (rcls == nil) {
 		return stk
 	} else {
 		cl := alHead(rcls)
-		ns := func() any { if pairp(cl) { return xaLicmPushSeq(alTail(cl), shad, nil, stk) }; return stk }()
+		ns := func() any { if pairp(cl) { return xaLicmPushSeq(alTail(cl), shad, stk) }; return stk }()
 		return xaLicmPushCaseRev(alTail(rcls), shad, ns)
 	}
 }
 
-// Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+// Push `cond` clause expressions onto the LICM worklist.
 func xaLicmPushCondRev(rcls any, shad any, stk any) any {
 	if (rcls == nil) {
 		return stk
 	} else {
 		cl := alHead(rcls)
-		ns := func() any { if pairp(cl) { return xaLicmPushSeq(cl, shad, nil, stk) }; return stk }()
+		ns := func() any { if pairp(cl) { return xaLicmPushSeq(cl, shad, stk) }; return stk }()
 		return xaLicmPushCondRev(alTail(rcls), shad, ns)
 	}
 }
 
-// Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-func xaLicmAllFixnumArgsP(args any, shad any, ctx any, mod any) any {
-	if (args == nil) {
-		return true
-	} else if alTruthy(xaLicmVerifiedFixnumArgP(alHead(args), shad, ctx)) {
-		return xaLicmAllFixnumArgsP(alTail(args), shad, ctx, mod)
-	} else {
-		return nil
-	}
-}
-
-// Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-func xaLicmTrapfreeFxbiP(hn any, argc any) any {
-	if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
-		return true
-	} else {
-		return (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fx<") || alEqual(hn, "fx>") || alEqual(hn, "fx<=") || alEqual(hn, "fx>=") || alEqual(hn, "fx=") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor")))
-	}
-}
-
-// Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-func xaLicmTrapfreeCallP(hn any, args any, shad any, ctx any, mod any) any {
-	if (!(xaAvlGet(hn, shad) == nil)) {
-		return nil
-	} else if (!(xaLexLookup(hn, xaFnctxXfcenv(ctx)) == nil)) {
-		return nil
-	} else {
-		argc := xaListLen(args)
-		if alTruthy(xaUnshadowedBuiltinP(hn, ctx, mod)) {
-			if ((alEqual(argc, 2) && (alEqual(hn, "eq") || alEqual(hn, "equal"))) || (alEqual(argc, 1) && (alEqual(hn, "null") || alEqual(hn, "not") || alEqual(hn, "pairp") || alEqual(hn, "symbolp") || alEqual(hn, "stringp") || alEqual(hn, "numberp") || alEqual(hn, "vecp") || alEqual(hn, "mapp") || alEqual(hn, "slicep") || alEqual(hn, "f64p") || alEqual(hn, "functionp") || alEqual(hn, "futurep")))) {
-				return true
-			} else {
-				return alAnd(xaLicmTrapfreeFxbiP(hn, argc), func() any { return xaLicmAllFixnumArgsP(args, shad, ctx, mod) })
-			}
-		} else {
-			frec := xaSbGetVal(hn, xaCmodXcmfuns(mod))
-			if (frec == nil) {
-				return nil
-			} else {
-				return alAnd(alEqual(argc, nth(1, frec)), func() any { return alAnd(xaO2FnTotalP(hn, mod), func() any { return xaLicmCallArgsMatchPtypesP(args, xaTypFnParams(hn, mod), shad, ctx, mod) }) })
-			}
-		}
-	}
-}
-
-// Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-func xaLicmPushBarrier(uncondok any, rem any) any {
-	if alTruthy(uncondok) {
-		return alCons(alSym("barrier"), rem)
-	} else {
+// Descend through expression positions while preserving lexical scopes and excluding syntax data.
+func xaLicmPushForm(hn any, args any, shad any, rem any) any {
+	if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 		return rem
+	} else if alEqual(hn, "let") {
+		bnds := alHead(args)
+		nshad := xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
+		s1 := xaLicmPushSeq(alTail(args), nshad, rem)
+		return xaLicmPushSeqRev(xaLicmLetRhssRev(bnds, nil), shad, s1)
+	} else if alEqual(hn, "let*") {
+		res := xaLicmLetstarRev(alHead(args), shad, nil)
+		return xaLicmPushPairs(alTail(res), xaLicmPushSeq(alTail(args), alHead(res), rem))
+	} else if alEqual(hn, "mv-let") {
+		nshad := xaSymSetAddList(alHead(args), shad)
+		s1 := xaLicmPushSeq(alTail(alTail(args)), nshad, rem)
+		return alCons(alCons(nth(1, args), shad), s1)
+	} else if alEqual(hn, "lambda") {
+		nshad := xaSymSetAddList(xaParamNamesList(alHead(args), nil), shad)
+		return xaLicmPushSeq(alTail(args), nshad, rem)
+	} else if alEqual(hn, "case") {
+		return alCons(alCons(alHead(args), shad), xaLicmPushCaseRev(reverse(alTail(args)), shad, rem))
+	} else if alEqual(hn, "cond") {
+		return xaLicmPushCondRev(reverse(args), shad, rem)
+	} else if (alEqual(hn, "__xa_uniq") || alEqual(hn, "__xa_setq")) {
+		if pairp(alTail(args)) {
+			return alCons(alCons(nth(1, args), shad), rem)
+		} else {
+			return rem
+		}
+	} else {
+		return xaLicmPushSeq(args, shad, rem)
 	}
 }
 
-// Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-func xaLicmCollectLoop(stk any, invset any, ctx any, mod any, hasXmm any, hasCfext any, nf64 any, ngpr any, uncondok any, cands any) any {
+// Collect trap-free, single-value expressions for the self-TCO preheader.
+func xaLicmCollectLoop(stk any, invset any, ctx any, mod any, hasXmm any, hasCfext any, nf64 any, ngpr any, cands any) any {
 	if ((stk == nil) || (((hasXmm == nil) || (nf64 >= 4)) && (ngpr >= 6))) {
 		return reverse(cands)
 	} else {
-		top := alHead(stk)
+		expr := alHead(alHead(stk))
+		shad := alTail(alHead(stk))
 		rem := alTail(stk)
-		if alEq(top, alSym("barrier")) {
-			return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, nil, cands)
-		} else {
-			expr := nth(0, top)
-			shad := nth(1, top)
-			uncond := nth(2, top)
-			effun := alAnd(uncond, func() any { return uncondok })
-			if (pairp(expr) == nil) {
-				return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
+		if (pairp(expr) == nil) {
+			return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, cands)
+		} else if (symbolp(alHead(expr)) == nil) {
+			return xaLicmCollectLoop(xaLicmPushSeq(expr, shad, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, cands)
+		} else if (alTruthy(hasXmm) && (nf64 < 4) && alTruthy(xaLicmHoistableP(expr, invset, shad, ctx, mod))) {
+			if alTruthy(xaLicmCandHasP(expr, cands)) {
+				return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, cands)
 			} else {
-				hd := alHead(expr)
-				args := alTail(expr)
-				if (symbolp(hd) == nil) {
-					return xaLicmCollectLoop(xaLicmPushSeq(expr, shad, effun, xaLicmPushBarrier(uncondok, rem)), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-				} else {
-					hn := alStr(hd)
-					if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
-						return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-					} else if alEqual(hn, "let") {
-						if (pairp(args) && pairp(alTail(args))) {
-							bnds := alHead(args)
-							nshad := xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
-							s1 := xaLicmPushSeq(alTail(args), nshad, effun, rem)
-							s2 := xaLicmPushSeqRev(xaLicmLetRhssRev(bnds, nil), shad, effun, s1)
-							return xaLicmCollectLoop(s2, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "let*") {
-						if (pairp(args) && pairp(alTail(args))) {
-							res := xaLicmLetstarRev(alHead(args), shad, nil)
-							s1 := xaLicmPushSeq(alTail(args), alHead(res), effun, rem)
-							return xaLicmCollectLoop(xaLicmPushPairs(alTail(res), effun, s1), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "mv-let") {
-						if (pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
-							nshad := xaSymSetAddList(alHead(args), shad)
-							s1 := xaLicmPushSeq(alTail(alTail(args)), nshad, effun, rem)
-							return xaLicmCollectLoop(alCons([]any{nth(1, args), shad, effun}, s1), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "lambda") {
-						if pairp(args) {
-							nshad := xaSymSetAddList(alHead(args), shad)
-							return xaLicmCollectLoop(xaLicmPushSeq(alTail(args), nshad, nil, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "if") {
-						argc := xaListLen(args)
-						if ((argc < 2) || (argc > 3)) {
-							return xaLicmCollectLoop(xaLicmPushBarrier(uncondok, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							s0 := xaLicmPushBarrier(uncondok, rem)
-							s1 := func() any { if alEqual(argc, 3) { return alCons([]any{nth(2, args), shad, nil}, s0) }; return s0 }()
-							s2 := alCons([]any{nth(1, args), shad, nil}, s1)
-							return xaLicmCollectLoop(alCons([]any{alHead(args), shad, effun}, s2), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "case") {
-						if pairp(args) {
-							s0 := xaLicmPushCaseRev(reverse(alTail(args)), shad, xaLicmPushBarrier(uncondok, rem))
-							return xaLicmCollectLoop(alCons([]any{alHead(args), shad, effun}, s0), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "cond") {
-						if (args == nil) {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							cl0 := alHead(args)
-							s0 := xaLicmPushCondRev(reverse(alTail(args)), shad, xaLicmPushBarrier(uncondok, rem))
-							s1 := func() any { if pairp(cl0) { return alCons([]any{alHead(cl0), shad, effun}, xaLicmPushSeq(alTail(cl0), shad, nil, s0)) }; return s0 }()
-							return xaLicmCollectLoop(s1, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
-						if (args == nil) {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							s0 := xaLicmPushSeq(alTail(args), shad, nil, xaLicmPushBarrier(uncondok, rem))
-							return xaLicmCollectLoop(alCons([]any{alHead(args), shad, effun}, s0), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if alEqual(hn, "progn") {
-						return xaLicmCollectLoop(xaLicmPushSeq(args, shad, effun, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-					} else if alEqual(hn, "with-arena") {
-						return xaLicmCollectLoop(xaLicmPushSeq(args, shad, nil, xaLicmPushBarrier(uncondok, rem)), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-					} else if alEqual(hn, "__xa_uniq") {
-						return xaLicmCollectLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), shad, effun}, rem) }; return rem }(), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-					} else if alEqual(hn, "__xa_setq") {
-						if (pairp(args) && pairp(alTail(args))) {
-							return xaLicmCollectLoop(alCons([]any{nth(1, args), shad, effun}, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if (alEqual(hn, "catch-return") || alEqual(hn, "__xa_while")) {
-						if (args == nil) {
-							return xaLicmCollectLoop(xaLicmPushBarrier(uncondok, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							s0 := xaLicmPushSeq(alTail(args), shad, nil, xaLicmPushBarrier(uncondok, rem))
-							return xaLicmCollectLoop(alCons([]any{alHead(args), shad, effun}, s0), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					} else if (alTruthy(hasXmm) && (nf64 < 4) && alTruthy(xaLicmHoistableP(expr, invset, shad, ctx, mod))) {
-						if alTruthy(xaLicmCandHasP(expr, cands)) {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						} else {
-							return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, (nf64 + 1), ngpr, uncondok, alCons([]any{expr, 3, 0, "f64"}, cands))
-						}
-					} else {
-						gty := func() any { if (ngpr < 6) { return xaLicmGprCandType(expr, invset, shad, ctx, mod, hasCfext, hasXmm, effun) }; return nil }()
-						if ((gty == nil) == nil) {
-							if alTruthy(xaLicmCandHasP(expr, cands)) {
-								return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-							} else {
-								return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, (ngpr + 1), uncondok, alCons([]any{expr, 1, 0, gty}, cands))
-							}
-						} else {
-							rem1 := func() any { if alTruthy(xaLicmTrapfreeCallP(hn, args, shad, ctx, mod)) { return rem }; return xaLicmPushBarrier(uncondok, rem) }()
-							return xaLicmCollectLoop(xaLicmPushSeq(args, shad, effun, rem1), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands)
-						}
-					}
-				}
+				return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, (nf64 + 1), ngpr, alCons([]any{expr, 3, 0, "f64"}, cands))
+			}
+		} else {
+			gty := func() any { if (ngpr < 6) { return xaLicmGprCandType(expr, invset, shad, ctx, mod, hasCfext, hasXmm) }; return nil }()
+			if (gty == nil) {
+				return xaLicmCollectLoop(xaLicmPushForm(alStr(alHead(expr)), alTail(expr), shad, rem), invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, cands)
+			} else if alTruthy(xaLicmCandHasP(expr, cands)) {
+				return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, cands)
+			} else {
+				return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, (ngpr + 1), alCons([]any{expr, 1, 0, gty}, cands))
 			}
 		}
 	}
@@ -12291,7 +12120,7 @@ func xaLicmCollectCands(body any, invset any, ctx any, mod any) any {
 	parlocs := xaFnctxXfcparlocs(ctx)
 	hasXmm := xaParlocsHasKind3P(parlocs)
 	hasCfext := xaParlocsHasExtNonleafP(parlocs, nil, nil)
-	return xaLicmCollectLoop(xaLicmPushSeq(body, nil, true, nil), invset, ctx, mod, hasXmm, hasCfext, 0, 0, true, nil)
+	return xaLicmCollectLoop(xaLicmPushSeq(body, nil, nil), invset, ctx, mod, hasXmm, hasCfext, 0, 0, nil)
 }
 
 // Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.

@@ -3652,7 +3652,7 @@ function xaAirLEmitRawF64Struct(tagQ, vnames, st) {
 }
 
 /**
- * Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+ * Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
  * raw-i64-struct fields.
  */
 function xaAirLUnboxI64Loop(vnames, st, acc) {
@@ -3679,7 +3679,7 @@ function xaAirLUnboxI64Loop(vnames, st, acc) {
     const st4b = xaAirLOpenBlk(head(bt), null, ["cold"], st4a);
     const st4c = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "i64"], [sym("var"), v]], null, null), st4b);
     const st4d = xaAirLOpenBlk(head(bb), null, ["cold"], st4c);
-    const rsr = xaAirLEmit1("irs", "i64", "call.rt", [[sym("imm-sym"), "rt_val_to_i64"], [sym("var"), v]], st4d);
+    const rsr = xaAirLEmit1("irs", "i64", "call.rt", [[sym("imm-sym"), "rt_val_to_raw_i64"], [sym("var"), v]], st4d);
     const st5 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bd), [[sym("var"), head(rsr)]]]], null, null), tail(rsr));
     const rvr = xaAirLFreshVal("iru_", st5);
     const st6 = xaAirLOpenBlk(head(bd), [[head(rvr), "i64", null]], null, tail(rvr));

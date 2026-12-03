@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 368 fns, 0 structs | 146 effectful]
+// [Alien pure view (go) | 367 fns, 0 structs | 147 effectful]
 // effects: sys-exec=63, io=2
 package alien
 
@@ -1195,6 +1195,26 @@ func xacTakeStr(flag any, rest any, opts any, key any) any {
 	}
 }
 
+// Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
+// !caps: !try
+func xacValidateArgs(raw any) any {
+	if (raw == nil) {
+		return alCons(true, nil)
+	} else {
+		parsed := xacParseLisp(raw)
+		forms := alTail(parsed)
+		if (alHead(parsed) == nil) {
+			return alCons(nil, alCat("invalid --args: ", forms))
+		} else if (forms == nil) {
+			return alCons(true, nil)
+		} else if (pairp(forms) && (alTail(forms) == nil) && (xacProperListLenLoop(alHead(forms), 0) >= 0)) {
+			return alCons(true, raw)
+		} else {
+			return alCons(nil, "invalid --args: expected exactly one proper list")
+		}
+	}
+}
+
 // Consume and validate a non-negative decimal integer flag argument and continue parsing.
 func xacTakeUint(flag any, rest any, opts any, key any) any {
 	if (rest == nil) {
@@ -2098,78 +2118,6 @@ func xacUnsupportedXaoFlagsErr(opts any, mode any) any {
 	}
 }
 
-// State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
-func xacScanSjitArgs(s any, i any, n any, depth any, inStr any, esc any, closed any) any {
-	if (i >= n) {
-		return alAnd((!alTruthy(inStr)), func() any { return alAnd((!alTruthy(esc)), func() any { return alAnd((depth == 0), func() any { return closed }) }) })
-	} else {
-		cc := alAt(s, i)
-		if alTruthy(inStr) {
-			if alTruthy(esc) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, closed)
-			} else if (cc == 92) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, true, closed)
-			} else if (cc == 34) {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, closed)
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, closed)
-			}
-		} else if ((cc == 10) || (cc == 13)) {
-			return nil
-		} else if (cc == 59) {
-			return alAnd((depth == 0), func() any { return closed })
-		} else if (cc == 34) {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, true, nil, nil)
-			}
-		} else if (cc == 40) {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, nil, nil)
-			}
-		} else if (cc == 41) {
-			if (depth <= 0) {
-				return nil
-			} else {
-				nd := alWrap((depth - 1))
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, nd, nil, nil, (nd == 0))
-			}
-		} else if ((cc == 32) || (cc == 9)) {
-			return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, closed)
-		} else {
-			if alTruthy(closed) {
-				return nil
-			} else {
-				return xacScanSjitArgs(s, alWrap((i + 1)), n, depth, nil, nil, nil)
-			}
-		}
-	}
-}
-
-// Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
-func xacValidateSjitArgs(argsRaw any) any {
-	if (argsRaw == nil) {
-		return alCons(true, nil)
-	} else {
-		tr := xacTrim(argsRaw)
-		n := alLen(tr)
-		if (n == 0) {
-			return alCons(true, nil)
-		} else if (alTruthy(xacStrContainsP(tr, "\n")) || alTruthy(xacStrContainsP(tr, "\r"))) {
-			return alCons(nil, "invalid --args: newlines are not allowed")
-		} else if (!(alAt(tr, 0) == 40)) {
-			return alCons(nil, "invalid --args: expected parenthesized list starting with '('")
-		} else if alTruthy(xacScanSjitArgs(tr, 0, n, 0, nil, nil, nil)) {
-			return alCons(true, tr)
-		} else {
-			return alCons(nil, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms")
-		}
-	}
-}
-
 // Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 func xacSjitArgsExpr(fargSnap any, hasLfarg any) any {
 	e0 := "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))"
@@ -2195,11 +2143,22 @@ func xacSjitRunDriver(opts any, compiler any, jitPath any, ioPack any, fnName an
 	inputPath := xacPathJoin(tmpDir, "input.aln")
 	driverPath := xacPathJoin(tmpDir, "driver.aln")
 	src := nth(0, ioPack)
-	argsTrim := nth(1, ioPack)
+	argsSrc := nth(1, ioPack)
+	argsBody := func() any {
+	if alTruthy(argsSrc) {
+		sb := xacSkipShebang(argsSrc, alLen(argsSrc))
+		if (sb > 0) {
+			return alSub(argsSrc, sb, alLen(argsSrc))
+		} else {
+			return argsSrc
+		}
+	} else {
+		return nil
+	}
+}()
 	fargData := nth(2, ioPack)
 	lfargData := nth(3, ioPack)
-	hasArgs := ((!(argsTrim == nil)) && (alLen(argsTrim) > 0))
-	wrappedArgs := func() any { if alTruthy(hasArgs) { return alCat("((", argsTrim, "\n))") }; return "((nil))" }()
+	wrappedArgs := func() any { if alTruthy(argsBody) { return alCat("((", argsBody, "\n))") }; return "((nil))" }()
 	hasFarg := (!(fargData == nil))
 	hasLfarg := (!(lfargData == nil))
 	fargSnap := func() any { if alTruthy(hasFarg) { return xacPathJoin(tmpDir, "file_arg.dat") }; return nil }()
@@ -2240,7 +2199,7 @@ func xacSjitRunDriver(opts any, compiler any, jitPath any, ioPack any, fnName an
 }
 
 // Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoJitSandboxed(opts any, selfDir any, safeJit any, t0 any) any {
 	capsRaw := alGet(opts, "caps")
 	capsStr := func() any { if (capsRaw == nil) { return "none" }; return capsRaw }()
@@ -2254,7 +2213,6 @@ func xacDoJitSandboxed(opts any, selfDir any, safeJit any, t0 any) any {
 	fnName := func() any { if (runRaw == nil) { return "main" }; return runRaw }()
 	jitPath := alGet(opts, "jit-aln")
 	argsRaw := alGet(opts, "args")
-	argsRes := xacValidateSjitArgs(argsRaw)
 	farg := alGet(opts, "file-arg")
 	lfarg := alGet(opts, "aln-file-arg")
 	if alTruthy(alGet(opts, "check-contracts")) {
@@ -2267,8 +2225,6 @@ func xacDoJitSandboxed(opts any, selfDir any, safeJit any, t0 any) any {
 		return xacErrOpts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1, t0)
 	} else if ((!(argsRaw == nil)) && (alLen(argsRaw) > 1048576)) {
 		return xacErrOpts(opts, "jit", "--args exceeds 1048576 byte limit", 1, t0)
-	} else if (alHead(argsRes) == nil) {
-		return xacErrOpts(opts, "jit", alTail(argsRes), 1, t0)
 	} else if (!alTruthy(xacRegularFileP(jitPath))) {
 		return xacErrOpts(opts, "jit", alCat("JIT input file not found: ", jitPath), 1, t0)
 	} else if (xacFileSize(jitPath) > 1048576) {
@@ -2278,7 +2234,7 @@ func xacDoJitSandboxed(opts any, selfDir any, safeJit any, t0 any) any {
 	} else if ((!(lfarg == nil)) && ((!alTruthy(xacRegularFileP(lfarg))) || (xacFileSize(lfarg) > 1048576))) {
 		return xacErrOpts(opts, "jit", alCat("--aln-file-arg missing or exceeds 1048576 byte limit: ", lfarg), 1, t0)
 	} else {
-		return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), func() any {
+		return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1, t0)), argsSrc(xacValidateArgs(argsRaw))(compiler(xacResolveCompiler(opts, selfDir))), func() any {
 	src := readFile(jitPath)
 	fargData := func() any { if (farg == nil) { return nil }; return readFile(farg) }()
 	lfargData := func() any { if (lfarg == nil) { return nil }; return readFile(lfarg) }()
@@ -2289,7 +2245,7 @@ func xacDoJitSandboxed(opts any, selfDir any, safeJit any, t0 any) any {
 	} else if ((!(lfargData == nil)) && (alLen(lfargData) > 1048576)) {
 		return xacErrOpts(opts, "jit", alCat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0)
 	} else {
-		return xacSjitRunDriver(opts, compiler, jitPath, []any{src, alTail(argsRes), fargData, lfargData}, fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0)
+		return xacSjitRunDriver(opts, compiler, jitPath, []any{src, argsSrc, fargData, lfargData}, fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0)
 	}
 }())
 	}
@@ -6442,6 +6398,7 @@ func xacRcCorpusPath() any {
 func xacReaderSelfTest() any {
 	e1 := xacRcCheckAll(xacRcSnippets(), 0)
 	impOk := alAnd(xacMayHaveImportP("(def a () '|\"|) (import m)"), func() any { return alAnd(xacMayHaveImportP("(def a () '|;|) (IMPORT m)"), func() any { return (!(alTruthy(xacMayHaveImportP("(def a () 1)")))) }) })
+	argsOk := alAnd(alHead(xacValidateArgs("")), func() any { return alAnd(alHead(xacValidateArgs("  ")), func() any { return alAnd(alHead(xacValidateArgs("; comment")), func() any { return alAnd(alHead(xacValidateArgs("()")), func() any { return alAnd(alHead(xacValidateArgs("(|a b| 2.5) ; comment")), func() any { return ((alHead(xacValidateArgs("(42) (43)")) == nil) && (alHead(xacValidateArgs("(42) tail")) == nil) && (alHead(xacValidateArgs("(42 . 43)")) == nil)) }) }) }) }) })
 	cp := xacRcCorpusPath()
 	e2 := func() any { if (cp == nil) { return nil }; return xacRcCheck(readFile(cp)) }()
 	e3 := func() any { if (alTruthy(xacRcMustParseP()) && alTruthy(xacRcFormCountOkP())) { return nil }; return "agreed reader syntax or whitespace bytes not accepted" }()
@@ -6465,7 +6422,8 @@ func xacReaderSelfTest() any {
 	print(alCat(func() any { if (e3 == nil) { return "[PASS] " }; return "[FAIL] " }(), "reader-agreed-syntax", func() any { if (e3 == nil) { return "" }; return alCat(": ", e3) }()))
 	print(alCat(func() any { if alTruthy(impOk) { return "[PASS] " }; return "[FAIL] " }(), "import-prescan sees import after |...| tokens"))
 	print(alCat(func() any { if alTruthy(bOk) { return "[PASS] " }; return "[FAIL] " }(), "bundle-concat strips per-file byte-0 shebangs safely"))
-	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk)) {
+	print(alCat(func() any { if alTruthy(argsOk) { return "[PASS] " }; return "[FAIL] " }(), "--args accepts one proper list"))
+	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk) && alTruthy(argsOk)) {
 		return 0
 	} else {
 		return 1
@@ -6490,7 +6448,7 @@ func xaCliMain() any {
 	} else if (args == nil) {
 		return xacErr("no arguments given (use --help for usage)")
 	} else {
-		return xacLetOkWith(e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(), func() any {
+		return xacLetOkWith(e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(alGet(opts0, "args")))), func() any {
 	preErr := func() any {
 	if alTruthy(alGet(opts0, "help")) {
 		return nil

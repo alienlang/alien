@@ -8541,7 +8541,9 @@ def xal_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
         else:
             ks = string_downcase(str(kw))
             if al_equal(ks, ":as"):
-                if ((not (alias is None)) or (not pairp(tail(opts))) or (not symbolp(head(tail(opts)))) or (head(tail(opts)) is None) or al_eq(head(tail(opts)), True)):
+                if (not (alias is None)):
+                    return cons(None, ("Module error: duplicate :as option in import of " + tname))
+                elif ((not pairp(tail(opts))) or (not symbolp(head(tail(opts)))) or (head(tail(opts)) is None) or al_eq(head(tail(opts)), True)):
                     return cons(None, ("Module error: invalid :as option in import of " + tname))
                 else:
                     al = string_downcase(str(head(tail(opts))))

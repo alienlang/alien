@@ -2019,6 +2019,7 @@
       (equal rt-name "rt_arena_unwind_to_depth")
       (equal rt-name "rt_f64_unbox")
       (equal rt-name "rt_val_to_i64")
+      (equal rt-name "rt_val_to_raw_i64")
       (equal rt-name "rt_b_recv_stash_take")
       (equal rt-name "rt_b_recv_stash_put")
       (equal rt-name "rt_b_recv_deadline")
@@ -2098,7 +2099,7 @@
          (equal rt-name "rt_neg") (equal rt-name "rt_arena_exit")
          (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_box")
          (equal rt-name "rt_f64_box_slow")
-         (equal rt-name "rt_val_to_i64") (equal rt-name "rt_i64_to_val")
+         (equal rt-name "rt_val_to_i64") (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val")
          (equal rt-name "rt_u64_to_val") (equal rt-name "rt_fbip_reverse")
          (equal rt-name "rt_sb_longjmp") (equal rt-name "rt_unwind_return"))
      1)
@@ -10030,7 +10031,7 @@
     (list 'ldr-x 0 16 0)
     (list 'bl "rt_w1s_str_from_cstr")
     (list 'bl "rt_b_parse_lisp")
-    (list 'bl "rt_b_car")
+    (list 'bl "rt_cli_args_list")
     (list 'stur-x 0 29 -32)
     (list 'lbl ".La_cli_args_lp")
     (list 'ldur-x 0 29 -32)
@@ -11706,7 +11707,7 @@
                            "rt_sigaction_ign_pipe" "rt_init_main_stk"
                            "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                            "rt_write_cstr" "rt_b_string_to_number" "rt_w1s_str_from_cstr"
-                           "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_b_car" "rt_b_cdr"
+                           "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
                            "rt_apply_list" "rt_sb_stack_err"
                            "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_emit_result"))
          (jit-roots (if uses-jit-p
@@ -12701,6 +12702,7 @@
              (list 'lbl "rt_find_export") (list 'ret)
              (list 'lbl "rt_b_string_to_number") (list 'ret)
              (list 'lbl "rt_b_parse_lisp") (list 'ret)
+             (list 'lbl "rt_cli_args_list") (list 'ret)
              (list 'lbl "rt_b_car") (list 'ret)
              (list 'lbl "rt_b_cdr") (list 'ret)
              (list 'lbl "rt_b_reverse") (list 'ret)
@@ -12797,6 +12799,7 @@
                 (xa-be-a64-in-list-p "rt_cli_emit_result" er-nojit)
                 (xa-be-a64-in-list-p "rt_b_format_sexp" er-nojit)
                 (xa-be-a64-in-list-p "rt_b_parse_lisp" er-nojit)
+                (xa-be-a64-in-list-p "rt_cli_args_list" er-nojit)
                 (xa-be-a64-in-list-p "rt_sandbox_worker_main" er-jit)
                 (xa-be-a64-in-list-p "rt_w2s_jit_cli_exec" er-jit)
                 (xa-be-a64-in-list-p "rt_w2s_jit_cli_cleanup" er-jit)

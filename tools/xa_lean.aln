@@ -9066,13 +9066,16 @@
         (let ((ks (string-downcase (str kw))))
           (cond
             ((equal ks ":as")
-             (if (or (not (null alias)) (not (pairp (cdr opts)))
-                     (not (symbolp (cadr opts))) (null (cadr opts)) (eq (cadr opts) t))
-               (cons nil (cat "Module error: invalid :as option in import of " tname))
-               (let ((al (string-downcase (str (cadr opts)))))
-                 (if (not (xal-mod-valid-seg-p al))
-                   (cons nil (cat "Module error: invalid import alias " (str (cadr opts))))
-                   (xal-mod-parse-imp-opts (cddr opts) tname expmap al onlyset hasonly)))))
+             (cond
+               ((not (null alias))
+                (cons nil (cat "Module error: duplicate :as option in import of " tname)))
+               ((or (not (pairp (cdr opts))) (not (symbolp (cadr opts))) (null (cadr opts)) (eq (cadr opts) t))
+                (cons nil (cat "Module error: invalid :as option in import of " tname)))
+               (t
+                (let ((al (string-downcase (str (cadr opts)))))
+                  (if (not (xal-mod-valid-seg-p al))
+                    (cons nil (cat "Module error: invalid import alias " (str (cadr opts))))
+                    (xal-mod-parse-imp-opts (cddr opts) tname expmap al onlyset hasonly))))))
             ((equal ks ":only")
              (if (or hasonly (not (pairp (cdr opts))) (not (xal-proper-list-p (cadr opts))))
                (cons nil (cat "Module error: invalid :only option in import of " tname))
