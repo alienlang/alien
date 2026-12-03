@@ -12073,57 +12073,58 @@ function xaAirM4bRtDataScalars(acc) {
   const __th_10 = xaRtDataQ("rt_sym_lock", 0n, __th_9);
   const __th_11 = xaRtDataQ("rt_semi_size", 33554432n, __th_10);
   const __th_12 = xaRtDataQ("rt_multicore_active", 0n, __th_11);
-  const __th_13 = xaRtDataQ("rt_node_id", 0n, __th_12);
-  const __th_14 = xaRtDataQ("rt_next_local_id", 2n, __th_13);
-  const __th_15 = xaRtDataQ("rt_actor_lock", 0n, __th_14);
-  const __th_16 = xaRtDataQ("rt_mon_fl_lock", 0n, __th_15);
-  const __th_17 = xaRtDataQ("rt_mon_freelist", 0n, __th_16);
-  const __th_18 = xaRtDataQ("rt_msg_slab_lock", 0n, __th_17);
-  const __th_19 = xaRtDataQ("rt_msg_slab_head", 0n, __th_18);
-  const __th_20 = xaRtDataQ("rt_msg_slab_cnt", 0n, __th_19);
-  const __th_21 = xaRtDataQ("rt_dead_thr_lock", 0n, __th_20);
-  const __th_22 = xaRtDataQ("rt_dead_thr_head", 0n, __th_21);
-  const __th_23 = xaRtDataQ("rt_pool_lock", 0n, __th_22);
-  const __th_24 = xaRtDataQ("rt_pool_inited", 0n, __th_23);
-  const __th_25 = xaRtDataQ("rt_pool_nworkers", 0n, __th_24);
-  const __th_26 = xaRtDataQ("rt_pool_wake_seq", 0n, __th_25);
-  const __th_27 = xaRtDataQ("rt_pool_l0_lock", 0n, __th_26);
-  const __th_28 = xaRtDataQ("rt_pool_l0_job", 0n, __th_27);
-  const __th_29 = xaRtDataQ("rt_pool_l0_gen", 0n, __th_28);
-  const __th_30 = xaRtDataQ("rt_pool_l0_done", 0n, __th_29);
-  const __th_31 = xaRtDataQ("rt_pool_l0_scratch", 0n, __th_30);
-  const __th_32 = xaRtDataQ("rt_pool_l1_lock", 0n, __th_31);
-  const __th_33 = xaRtDataQ("rt_pool_l1_job", 0n, __th_32);
-  const __th_34 = xaRtDataQ("rt_pool_l1_done", 0n, __th_33);
-  const __th_35 = xaRtDataQ("rt_pool_l1_helpers", 0n, __th_34);
-  const __th_36 = xaRtDataQ("rt_pool_fut_lock", 0n, __th_35);
-  const __th_37 = xaRtDataQ("rt_pool_fut_ring", 0n, __th_36);
-  const __th_38 = xaRtDataQ("rt_pool_fut_head", 0n, __th_37);
-  const __th_39 = xaRtDataQ("rt_pool_fut_tail", 0n, __th_38);
-  const __th_40 = xaRtDataQ("rt_peer_lock", 0n, __th_39);
-  const __th_41 = xaRtDataQ("rt_listen_fd", -1n, __th_40);
-  const __th_42 = xaRtDataQ("rt_listen_port", 0n, __th_41);
-  const __th_43 = xaRtDataQ("rt_tcp_conn_cnt", 0n, __th_42);
-  const __th_44 = xaRtDataQ("rt_remote_pend", 0n, __th_43);
-  const __th_45 = xaRtDataQ("rt_cpend_next", 0n, __th_44);
-  const __th_46 = xaRtDataQ("rt_hs_next", 0n, __th_45);
-  const __th_47 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_46);
-  const __th_48 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_47);
-  const __th_49 = xaRtDataQ("rt_proc_lock", 0n, __th_48);
-  const __th_50 = xaRtDataQ("rt_proc_generation", 0n, __th_49);
-  const __th_51 = xaRtDataQ("rt_opt_sbworker", 0n, __th_50);
-  const __th_52 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_51);
-  const __th_53 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_52);
-  const __th_54 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_53);
-  const __th_55 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_54);
-  const __th_56 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_55);
-  const __th_57 = xaRtDataQ("m4b_opt_bench", 0n, __th_56);
-  const __th_58 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_57);
-  const __th_59 = xaRtDataQ("m4b_opt_raw", 0n, __th_58);
-  const __th_60 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_59);
-  const __th_61 = xaRtDataQ("rt_has_sha_ni", 0n, __th_60);
-  const __th_62 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_61);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_62);
+  const __th_13 = xaRtDataQ("rt_weak_swept", 0n, __th_12);
+  const __th_14 = xaRtDataQ("rt_node_id", 0n, __th_13);
+  const __th_15 = xaRtDataQ("rt_next_local_id", 2n, __th_14);
+  const __th_16 = xaRtDataQ("rt_actor_lock", 0n, __th_15);
+  const __th_17 = xaRtDataQ("rt_mon_fl_lock", 0n, __th_16);
+  const __th_18 = xaRtDataQ("rt_mon_freelist", 0n, __th_17);
+  const __th_19 = xaRtDataQ("rt_msg_slab_lock", 0n, __th_18);
+  const __th_20 = xaRtDataQ("rt_msg_slab_head", 0n, __th_19);
+  const __th_21 = xaRtDataQ("rt_msg_slab_cnt", 0n, __th_20);
+  const __th_22 = xaRtDataQ("rt_dead_thr_lock", 0n, __th_21);
+  const __th_23 = xaRtDataQ("rt_dead_thr_head", 0n, __th_22);
+  const __th_24 = xaRtDataQ("rt_pool_lock", 0n, __th_23);
+  const __th_25 = xaRtDataQ("rt_pool_inited", 0n, __th_24);
+  const __th_26 = xaRtDataQ("rt_pool_nworkers", 0n, __th_25);
+  const __th_27 = xaRtDataQ("rt_pool_wake_seq", 0n, __th_26);
+  const __th_28 = xaRtDataQ("rt_pool_l0_lock", 0n, __th_27);
+  const __th_29 = xaRtDataQ("rt_pool_l0_job", 0n, __th_28);
+  const __th_30 = xaRtDataQ("rt_pool_l0_gen", 0n, __th_29);
+  const __th_31 = xaRtDataQ("rt_pool_l0_done", 0n, __th_30);
+  const __th_32 = xaRtDataQ("rt_pool_l0_scratch", 0n, __th_31);
+  const __th_33 = xaRtDataQ("rt_pool_l1_lock", 0n, __th_32);
+  const __th_34 = xaRtDataQ("rt_pool_l1_job", 0n, __th_33);
+  const __th_35 = xaRtDataQ("rt_pool_l1_done", 0n, __th_34);
+  const __th_36 = xaRtDataQ("rt_pool_l1_helpers", 0n, __th_35);
+  const __th_37 = xaRtDataQ("rt_pool_fut_lock", 0n, __th_36);
+  const __th_38 = xaRtDataQ("rt_pool_fut_ring", 0n, __th_37);
+  const __th_39 = xaRtDataQ("rt_pool_fut_head", 0n, __th_38);
+  const __th_40 = xaRtDataQ("rt_pool_fut_tail", 0n, __th_39);
+  const __th_41 = xaRtDataQ("rt_peer_lock", 0n, __th_40);
+  const __th_42 = xaRtDataQ("rt_listen_fd", -1n, __th_41);
+  const __th_43 = xaRtDataQ("rt_listen_port", 0n, __th_42);
+  const __th_44 = xaRtDataQ("rt_tcp_conn_cnt", 0n, __th_43);
+  const __th_45 = xaRtDataQ("rt_remote_pend", 0n, __th_44);
+  const __th_46 = xaRtDataQ("rt_cpend_next", 0n, __th_45);
+  const __th_47 = xaRtDataQ("rt_hs_next", 0n, __th_46);
+  const __th_48 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_47);
+  const __th_49 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_48);
+  const __th_50 = xaRtDataQ("rt_proc_lock", 0n, __th_49);
+  const __th_51 = xaRtDataQ("rt_proc_generation", 0n, __th_50);
+  const __th_52 = xaRtDataQ("rt_opt_sbworker", 0n, __th_51);
+  const __th_53 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_52);
+  const __th_54 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_53);
+  const __th_55 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_54);
+  const __th_56 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_55);
+  const __th_57 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_56);
+  const __th_58 = xaRtDataQ("m4b_opt_bench", 0n, __th_57);
+  const __th_59 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_58);
+  const __th_60 = xaRtDataQ("m4b_opt_raw", 0n, __th_59);
+  const __th_61 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_60);
+  const __th_62 = xaRtDataQ("rt_has_sha_ni", 0n, __th_61);
+  const __th_63 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_62);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_63);
 }
 
 /** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
@@ -12240,7 +12241,7 @@ function xaAirM4bTrampStartIr(acc) {
 
 /** Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser). */
 function xaAirM4bTrampCliHelpersIr(acc) {
-  return xaAsm(acc, label("m4b_detect_cpu_features"), push(3n), movRi(0n, 0n), movRipr("rt_has_avx2_fma", 0n), movRipr("rt_has_sha_ni", 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 7n), jcc("b", ".Lm4b_cpu_done"), movRi(0n, 1n), cpuid(), movRr(9n, 1n), movRr(10n, 9n), andRi(10n, 402657280n), cmpRi(10n, 402657280n), jcc("ne", ".Lm4b_cpu_chk_shani"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lm4b_cpu_chk_shani"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lm4b_cpu_chk_shani"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lm4b_cpu_chk_shani"), movRr(10n, 9n), andRi(10n, 524800n), cmpRi(10n, 524800n), jcc("ne", ".Lm4b_cpu_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 536870912n), jcc("e", ".Lm4b_cpu_done"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lm4b_cpu_set_shani"), label(".Lm4b_shani_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lm4b_cpu_set_shani"), addRi(8n, 8n), leaRip(10n, "m4b_env_no_shani"), movRi(11n, 16n), label(".Lm4b_shani_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lm4b_shani_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lm4b_shani_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lm4b_shani_env_cmp"), label(".Lm4b_shani_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lm4b_cpu_set_shani"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lm4b_cpu_done"), label(".Lm4b_cpu_set_shani"), movRi(0n, 1n), movRipr("rt_has_sha_ni", 0n), label(".Lm4b_cpu_done"), pop(3n), ret(), label("m4b_cstr_eq"), movRi(2n, 0n), label(".Lm4b_ce_lp"), movzxRx8(0n, 7n, 2n), movzxRx8(1n, 6n, 2n), cmpRr(0n, 1n), jcc("ne", ".Lm4b_ce_no"), cmpRi(0n, 0n), jcc("e", ".Lm4b_ce_yes"), addRi(2n, 1n), jmp(".Lm4b_ce_lp"), label(".Lm4b_ce_yes"), movRi(0n, 1n), ret(), label(".Lm4b_ce_no"), movRi(0n, 0n), ret(), label("m4b_cstr_len"), movRi(0n, 0n), label(".Lm4b_cl_lp"), movzxRx8(1n, 7n, 0n), cmpRi(1n, 0n), jcc("e", ".Lm4b_cl_dn"), addRi(0n, 1n), jmp(".Lm4b_cl_lp"), label(".Lm4b_cl_dn"), ret(), label("m4b_write_u64"), push(5n), movRr(5n, 4n), subRi(4n, 32n), movMr(5n, -32n, 7n), movRr(0n, 6n), movRr(8n, 5n), cmpRi(0n, 0n), jcc("ne", ".Lm4b_wu_lp"), subRi(8n, 1n), movRi(2n, 48n), movMr8(8n, 0n, 2n), jmp(".Lm4b_wu_wr"), label(".Lm4b_wu_lp"), cmpRi(0n, 0n), jcc("e", ".Lm4b_wu_wr"), movRi(2n, 0n), movRi(1n, 10n), divR(1n), addRi(2n, 48n), subRi(8n, 1n), movMr8(8n, 0n, 2n), jmp(".Lm4b_wu_lp"), label(".Lm4b_wu_wr"), movRm(7n, 5n, -32n), movRr(6n, 8n), movRr(2n, 5n), subRr(2n, 8n), call("rt_write_all"), movRr(4n, 5n), pop(5n), ret(), label("m4b_print_gc_stats"), push(5n), movRr(5n, 4n), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_pfx"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 144n), movRgs(0n, 152n), addRr(6n, 0n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_peak"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 168n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_alloc"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 160n), movRr(0n, 12n), movRgs(1n, 16n), subRr(0n, 1n), addRr(6n, 0n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_minor"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 144n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_major"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 152n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_wswept"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRi(6n, 0n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_nl"), addRi(6n, 2n), call("rt_write_cstr"), pop(5n), ret(), label("m4b_parse_cli_dashdash"), push(5n), movRr(5n, 4n), pushI(1n), pushI(7n), subRi(4n, 16n), movRrip(8n, "rt_cli_argc"), movRrip(9n, "rt_cli_argv"), movRi(10n, 1n), label(".Lm4b_dd_find"), cmpRr(10n, 8n), jcc("ge", ".Lm4b_dd_dn"), movMr(5n, -24n, 10n), movRx64(7n, 9n, 10n), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), movRm(10n, 5n, -24n), movRrip(8n, "rt_cli_argc"), movRrip(9n, "rt_cli_argv"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_dd_build"), addRi(10n, 1n), jmp(".Lm4b_dd_find"), label(".Lm4b_dd_build"), addRi(10n, 1n), movMr(5n, -24n, 10n), subRi(8n, 1n), movMr(5n, -32n, 8n), movRi(0n, 7n), movMr(5n, -16n, 0n), label(".Lm4b_dd_lp"), movRm(1n, 5n, -32n), movRm(2n, 5n, -24n), cmpRr(1n, 2n), jcc("l", ".Lm4b_dd_st"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), movRm(1n, 5n, -32n), subRi(1n, 1n), movMr(5n, -32n, 1n), jmp(".Lm4b_dd_lp"), label(".Lm4b_dd_st"), movRm(0n, 5n, -16n), movRipr("rt_user_cli_list", 0n), label(".Lm4b_dd_dn"), movRr(4n, 5n), pop(5n), ret());
+  return xaAsm(acc, label("m4b_detect_cpu_features"), push(3n), movRi(0n, 0n), movRipr("rt_has_avx2_fma", 0n), movRipr("rt_has_sha_ni", 0n), cpuid(), movRr(8n, 0n), cmpRi(8n, 7n), jcc("b", ".Lm4b_cpu_done"), movRi(0n, 1n), cpuid(), movRr(9n, 1n), movRr(10n, 9n), andRi(10n, 402657280n), cmpRi(10n, 402657280n), jcc("ne", ".Lm4b_cpu_chk_shani"), xorRr(1n, 1n), xgetbv(), andRi(0n, 6n), cmpRi(0n, 6n), jcc("ne", ".Lm4b_cpu_chk_shani"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 32n), jcc("e", ".Lm4b_cpu_chk_shani"), movRi(0n, 1n), movRipr("rt_has_avx2_fma", 0n), label(".Lm4b_cpu_chk_shani"), movRr(10n, 9n), andRi(10n, 524800n), cmpRi(10n, 524800n), jcc("ne", ".Lm4b_cpu_done"), movRi(0n, 7n), xorRr(1n, 1n), cpuid(), testRi(3n, 536870912n), jcc("e", ".Lm4b_cpu_done"), movRrip(8n, "rt_cli_envp"), cmpRi(8n, 0n), jcc("e", ".Lm4b_cpu_set_shani"), label(".Lm4b_shani_env_lp"), movRm(9n, 8n, 0n), cmpRi(9n, 0n), jcc("e", ".Lm4b_cpu_set_shani"), addRi(8n, 8n), leaRip(10n, "m4b_env_no_shani"), movRi(11n, 16n), label(".Lm4b_shani_env_cmp"), cmpRi(11n, 0n), jcc("e", ".Lm4b_shani_env_hit"), movzxRm8(0n, 9n, 0n), movzxRm8(2n, 10n, 0n), cmpRr(0n, 2n), jcc("ne", ".Lm4b_shani_env_lp"), addRi(9n, 1n), addRi(10n, 1n), subRi(11n, 1n), jmp(".Lm4b_shani_env_cmp"), label(".Lm4b_shani_env_hit"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 49n), jcc("ne", ".Lm4b_cpu_set_shani"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 0n), jcc("e", ".Lm4b_cpu_done"), label(".Lm4b_cpu_set_shani"), movRi(0n, 1n), movRipr("rt_has_sha_ni", 0n), label(".Lm4b_cpu_done"), pop(3n), ret(), label("m4b_cstr_eq"), movRi(2n, 0n), label(".Lm4b_ce_lp"), movzxRx8(0n, 7n, 2n), movzxRx8(1n, 6n, 2n), cmpRr(0n, 1n), jcc("ne", ".Lm4b_ce_no"), cmpRi(0n, 0n), jcc("e", ".Lm4b_ce_yes"), addRi(2n, 1n), jmp(".Lm4b_ce_lp"), label(".Lm4b_ce_yes"), movRi(0n, 1n), ret(), label(".Lm4b_ce_no"), movRi(0n, 0n), ret(), label("m4b_cstr_len"), movRi(0n, 0n), label(".Lm4b_cl_lp"), movzxRx8(1n, 7n, 0n), cmpRi(1n, 0n), jcc("e", ".Lm4b_cl_dn"), addRi(0n, 1n), jmp(".Lm4b_cl_lp"), label(".Lm4b_cl_dn"), ret(), label("m4b_write_u64"), push(5n), movRr(5n, 4n), subRi(4n, 32n), movMr(5n, -32n, 7n), movRr(0n, 6n), movRr(8n, 5n), cmpRi(0n, 0n), jcc("ne", ".Lm4b_wu_lp"), subRi(8n, 1n), movRi(2n, 48n), movMr8(8n, 0n, 2n), jmp(".Lm4b_wu_wr"), label(".Lm4b_wu_lp"), cmpRi(0n, 0n), jcc("e", ".Lm4b_wu_wr"), movRi(2n, 0n), movRi(1n, 10n), divR(1n), addRi(2n, 48n), subRi(8n, 1n), movMr8(8n, 0n, 2n), jmp(".Lm4b_wu_lp"), label(".Lm4b_wu_wr"), movRm(7n, 5n, -32n), movRr(6n, 8n), movRr(2n, 5n), subRr(2n, 8n), call("rt_write_all"), movRr(4n, 5n), pop(5n), ret(), label("m4b_print_gc_stats"), push(5n), movRr(5n, 4n), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_pfx"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 144n), movRgs(0n, 152n), addRr(6n, 0n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_peak"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 168n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_alloc"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 160n), movRr(0n, 12n), movRgs(1n, 16n), subRr(0n, 1n), addRr(6n, 0n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_minor"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 144n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_major"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRgs(6n, 152n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_gc_wswept"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRrip(6n, "rt_weak_swept"), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_nl"), addRi(6n, 2n), call("rt_write_cstr"), pop(5n), ret(), label("m4b_parse_cli_dashdash"), push(5n), movRr(5n, 4n), pushI(1n), pushI(7n), subRi(4n, 16n), movRrip(8n, "rt_cli_argc"), movRrip(9n, "rt_cli_argv"), movRi(10n, 1n), label(".Lm4b_dd_find"), cmpRr(10n, 8n), jcc("ge", ".Lm4b_dd_dn"), movMr(5n, -24n, 10n), movRx64(7n, 9n, 10n), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), movRm(10n, 5n, -24n), movRrip(8n, "rt_cli_argc"), movRrip(9n, "rt_cli_argv"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_dd_build"), addRi(10n, 1n), jmp(".Lm4b_dd_find"), label(".Lm4b_dd_build"), addRi(10n, 1n), movMr(5n, -24n, 10n), subRi(8n, 1n), movMr(5n, -32n, 8n), movRi(0n, 7n), movMr(5n, -16n, 0n), label(".Lm4b_dd_lp"), movRm(1n, 5n, -32n), movRm(2n, 5n, -24n), cmpRr(1n, 2n), jcc("l", ".Lm4b_dd_st"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), movRm(1n, 5n, -32n), subRi(1n, 1n), movMr(5n, -32n, 1n), jmp(".Lm4b_dd_lp"), label(".Lm4b_dd_st"), movRm(0n, 5n, -16n), movRipr("rt_user_cli_list", 0n), label(".Lm4b_dd_dn"), movRr(4n, 5n), pop(5n), ret());
 }
 
 /** Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports. */

@@ -279,7 +279,7 @@ function xaRtEmitF64ParseDigitsOnto(acc) {
 
 /** Record the significand width once, then parse the optional scientific-notation exponent into r11. */
 function xaRtEmitF64ParseExpOnto(acc) {
-  return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10n, 16n), jcc("l", "rt_f64p_width_done"), orRi(9n, 2n), label("rt_f64p_width_done"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 101n), jcc("e", "rt_f64p_exp_go"), cmpRi(0n, 69n), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1n, 1n), movRi(10n, 0n), movRi(2n, 0n), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 45n), jcc("ne", "rt_f64p_eplus"), movRi(10n, 1n), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0n, 43n), jcc("ne", "rt_f64p_eloop"), addRi(1n, 1n), label("rt_f64p_eloop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_edone"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_edone"), cmpRi(2n, 10000n), jcc("ge", "rt_f64p_enxt"), imulRri(2n, 2n, 10n), addRr(2n, 0n), label("rt_f64p_enxt"), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10n, 0n), jcc("e", "rt_f64p_eadd"), negR(2n), label("rt_f64p_eadd"), addRr(11n, 2n), xaRtEmitF64ParseBuildOnto);
+  return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10n, 16n), jcc("l", "rt_f64p_width_done"), orRi(9n, 2n), label("rt_f64p_width_done"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 101n), jcc("e", "rt_f64p_exp_go"), cmpRi(0n, 69n), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1n, 1n), movRi(10n, 0n), movRi(2n, 0n), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 45n), jcc("ne", "rt_f64p_eplus"), movRi(10n, 1n), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0n, 43n), jcc("ne", "rt_f64p_eloop"), addRi(1n, 1n), label("rt_f64p_eloop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_edone"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_edone"), cmpRi(2n, 10000n), jcc("l", "rt_f64p_eacc"), orRi(9n, 2n), jmp("rt_f64p_enxt"), label("rt_f64p_eacc"), imulRri(2n, 2n, 10n), addRr(2n, 0n), label("rt_f64p_enxt"), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10n, 0n), jcc("e", "rt_f64p_eadd"), negR(2n), label("rt_f64p_eadd"), addRr(11n, 2n), xaRtEmitF64ParseBuildOnto);
 }
 
 /** Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign. */
@@ -370,7 +370,7 @@ function xaRtEmitF64OpsOnto(acc) {
 
 /** Generate a tagged-integer range-checked converter (fixnum fast path + BigInt slow path) for packed typed vectors. */
 function xaRtEmitValToIntRangeOnto(flbl, slow_lbl, chk_lbl, lo, hi, msg, acc) {
-  return xaAsm(acc, label(flbl), testRi(7n, 7n), jcc("ne", slow_lbl), movRr(0n, 7n), sarRi(0n, 3n), label(chk_lbl), cmpRi(0n, lo), jcc("l", (flbl + "_rng")), cmpRi(0n, hi), jcc("g", (flbl + "_rng")), ret(), label((flbl + "_rng")), leaRip(7n, msg), jmp("rt_fatal"), label(slow_lbl), push(3n), call("rt_val_to_i64"), pop(3n), jmp(chk_lbl));
+  return xaAsm(acc, label(flbl), testRi(7n, 7n), jcc("ne", slow_lbl), movRr(0n, 7n), sarRi(0n, 3n), label(chk_lbl), cmpRi(0n, lo), jcc("l", (flbl + "_rng")), cmpRi(0n, hi), jcc("g", (flbl + "_rng")), ret(), label((flbl + "_rng")), leaRip(7n, msg), jmp("rt_fatal"), label(slow_lbl), movRr(0n, 7n), andRi(0n, 7n), cmpRi(0n, 6n), jcc("e", (flbl + "_rng")), jmp("rt_err_not_num"));
 }
 
 /** Emits packed f32 conversion, jamming lost integer bits into an odd f64 significand before narrowing. */

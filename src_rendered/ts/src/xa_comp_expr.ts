@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 794 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 795 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2329,14 +2329,28 @@ export function xaExprTypeQval(qv: unknown): unknown {
   }
 }
 
-/** Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity matches. */
-export function xaExprTypeVec(args: unknown, mod: unknown): unknown {
+/** Verify every field argument of a candidate `(vec '__struct_foo ...)` statically matches its declared field type. */
+export function xaExprTypeVecFieldsOk(es: unknown, st: unknown, idx: unknown, nf: unknown, ctx: unknown, mod: unknown): unknown {
+  if (((es === null) || (idx > nf))) {
+    return true;
+  } else {
+    const ft = xaTypStructFieldType(st, idx, mod);
+    if (((ft === null) || al_equal(ft, 0n) || al_equal(ft, "bool") || al_equal(xaExprType(head(es), ctx, mod), ft))) {
+      return xaExprTypeVecFieldsOk(tail(es), st, (idx + 1n), nf, ctx, mod);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity and field types match. */
+export function xaExprTypeVec(args: unknown, ctx: unknown, mod: unknown): unknown {
   if ((pairp(args) && pairp(head(args)) && symbolp(head(head(args))) && al_equal(String(head(head(args))), "quote") && pairp(tail(head(args))) && (tail(tail(head(args))) === null) && symbolp(nth(1n, head(args))))) {
     const qs = stringDowncase(String(nth(1n, head(args))));
     if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
       const st = ("struct:" + al_sub(qs, 9n, al_len(qs)));
       const nf = xaTypStructNf(st, mod);
-      if ((numberp(nf) && al_equal(xaListLen(args), (nf + 1n)) && (xaRawF64StructP(st, mod) === null) && (xaRawI64StructP(st, mod) === null))) {
+      if ((numberp(nf) && al_equal(xaListLen(args), (nf + 1n)) && (xaRawF64StructP(st, mod) === null) && (xaRawI64StructP(st, mod) === null) && al_truthy(xaExprTypeVecFieldsOk(tail(args), st, 1n, nf, ctx, mod)))) {
         return st;
       } else {
         return "vec";
@@ -2559,7 +2573,7 @@ export function xaExprTypeCall(hname: unknown, args: unknown, ctx: unknown, mod:
         return "list";
       } else if (al_equal(hname_2, "vec")) {
         if ((argc >= 1n)) {
-          return xaExprTypeVec(args, mod);
+          return xaExprTypeVec(args, ctx, mod);
         } else {
           return "vec";
         }
@@ -2651,6 +2665,8 @@ export function xaExprTypeCond(cls: unknown, ctx: unknown, mod: unknown): unknow
 export function xaExprType(expr: unknown, ctx: unknown, mod: unknown): unknown {
   if ((expr === null)) {
     return 0n;
+  } else if (f64p(expr)) {
+    return "f64";
   } else if (numberp(expr)) {
     if (al_truthy(xaFixnumFits(expr))) {
       return 1n;

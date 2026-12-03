@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-AdvRev-Compiler [HIGH]: -O2 must not trust forged structs/ADTs or drop accessor return guards.
+(struct Acct (balance i64) (owner str))
+(data Shape (Circle (r f64)) (Sq (s i64)))
+(def dyn (x) x)
+(def forge-struct (v) (let ((a (dyn (vec '__struct_acct v "mallory")))) (list (acct-balance a) a)))
+(def forge-adt (v) (let ((c (dyn (vec 258664 v)))) (list (circle-r c) c)))
+(def read-bal ((a Acct)) (acct-balance a))
+(def read-r ((s Shape)) (circle-r s))
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def main () !try
+  (list
+    (vec-ref (circle 1.0) 0)
+    (rt-msg (xa-try (lambda () (forge-struct "bogus"))))
+    (rt-msg (xa-try (lambda () (forge-adt "bogus"))))
+    (rt-msg (xa-try (lambda () (read-bal (dyn (vec '__struct_acct "bogus" "mallory"))))))
+    (rt-msg (xa-try (lambda () (read-r (dyn (vec 258664 "bogus"))))))
+    (acct-balance (make-acct 7 "alice"))
+    (circle-r (circle 2.5))))

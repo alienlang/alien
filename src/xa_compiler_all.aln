@@ -632,8 +632,10 @@
 (def xa-sys-slot-ldepth () 20)
 ;; Named index (21) recording unframed rbp memory reads so a later prologue rejects them.
 (def xa-sys-slot-rbpuse () 21)
-;; Expected tuple length (22) of the Alien-S compile state vector, verified by selftest.
-(def xa-sys-state-size () 22)
+;; Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores.
+(def xa-sys-slot-cframe () 22)
+;; Expected tuple length (23) of the Alien-S compile state vector, verified by selftest.
+(def xa-sys-state-size () 23)
 ;; Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
 (def xa-sys-st-set-loop (xs i v k acc)
   (if (equal k i)
@@ -894,7 +896,7 @@
     (t nil)))
 
 ;; index of a register operand whose VALUE is copied into another register / pushed
-;; Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+;; Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
 (def xa-sys-mem-err (what mn args st)
   (let ((r (xa-sys-memrole mn)))
     (if (null r)
@@ -903,6 +905,22 @@
         (cond
           ((and (equal b 4) (equal k "store")) (cat what ": stores through rsp are rejected (the return address lives there)"))
           ((and (equal b 4) (equal k "lea")) (cat what ": lea of rsp is rejected (stack aliasing)"))
+          ((and (equal b 5) (null (nth 9 st)) (or (equal k "store") (equal k "lea")))
+           (let ((cf (nth (xa-sys-slot-cframe) st)))
+             (cond
+               ((null cf)
+                (cat what
+                  (if (equal k "lea")
+                    ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)"
+                    ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)")))
+               ((null off)
+                (cat what ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)"))
+               ((not (and (>= off (car cf)) (<= off (cdr cf))))
+                (cat what
+                  (if (equal k "lea")
+                    ": rbp lea offset outside the declared caller-frame window"
+                    ": rbp store offset outside the declared caller-frame window")))
+               (t nil))))
           ((and (equal b 5) (nth 9 st) (null off))
            (cat what ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)"))
           ((and (equal b 5) (nth 9 st) (not (and (<= off (nth 18 st)) (>= off (- 0 (nth 14 st))))))
@@ -926,14 +944,15 @@
 ;; Recognize flag-only compare/test ops whose register reads do not copy rsp/rbp values.
 (def xa-sys-compare-op-p (mn) (xa-sys-memq mn (list "cmp-ri" "cmp-rr" "test-ri" "test-rr")))
 
-;; STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
-;; as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
-;; op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+;; STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
+;; as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
+;; every other read is rejected so no op can copy or combine it into another register.
 (def xa-sys-copy-scan (spec args i mn st)
   (cond
     ((null args) nil)
     ((and (equal (sub spec i (+ i 1)) "r")
-          (or (equal (car args) 4) (and (equal (car args) 5) (nth 9 st)))
+          (or (equal (car args) 4)
+              (and (equal (car args) 5) (or (nth 9 st) (not (equal mn "push")))))
           (not (equal i (xa-sys-dest-idx mn)))
           (not (and (xa-sys-memrole mn) (equal i (nth 0 (xa-sys-memrole mn)))))
           (not (xa-sys-compare-op-p mn)))
@@ -1354,6 +1373,8 @@
       ((xa-sys-local-jump-before-p (nth 0 st) (nth 10 st)) (xa-sys-err st "prologue: a jump, call or address-of a local label before the prologue could skip it"))
       ((not (null (xa-sys-clobber-bad (nth 4 st) st)))
        (xa-sys-err st "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)"))
+      ((not (null (nth (xa-sys-slot-cframe) st)))
+       (xa-sys-err st "prologue: incompatible with (caller-frame ...)"))
       ((nth (xa-sys-slot-rbpuse) st)
        (xa-sys-err st "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)"))
       ((or (< n 3) (> n 4096)) (xa-sys-err st "prologue: nslots must be in 3..4096"))
@@ -1368,6 +1389,7 @@
     (cond
       ((not (and (equal (xa-list-len f) 2) (xa-sys-int-p n))) (xa-sys-err st "frame-enter: expected (frame-enter <bytes>)"))
       ((not (equal (xa-list-len (nth 0 st)) 1)) (xa-sys-err st "frame-enter must be the first statement (and appear once)"))
+      ((not (null (nth (xa-sys-slot-cframe) st))) (xa-sys-err st "frame-enter: incompatible with (caller-frame ...)"))
       ((or (< n 8) (> n 1048576) (not (equal (mod n 8) 0))) (xa-sys-err st "frame-enter: bytes must be a multiple of 8 in 8..1048576"))
       (t (xa-sys-emit (xa-sys-emit (xa-sys-emit (xa-sys-st-set (xa-sys-st-set (xa-sys-st-set st 9 t) 14 n) 18 -8)
                                                 (xa-sys-op1 "push" 5))
@@ -1739,6 +1761,18 @@
            ((and (null rs) (pairp (cdr (car fs)))) (cons "clobbers: bad register name" nil))
            ((xa-sys-caller-saved-any rs) (cons "clobbers: caller-saved registers are always writable; list only rbx rsp rbp r12-r15" nil))
            (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st 11 (xa-sys-revapp rs (nth 11 st))))))))
+      ((equal h "caller-frame")
+       (if (not (equal (xa-list-len (car fs)) 3))
+         (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil)
+         (let ((lo (nth 1 (car fs))) (hi (nth 2 (car fs))))
+           (cond
+             ((not (and (xa-sys-int-p lo) (xa-sys-int-p hi)))
+              (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil))
+             ((or (< lo -1048576) (> hi -40) (> lo hi))
+              (cons "caller-frame: window must satisfy -1048576 <= lo <= hi <= -40" nil))
+             ((not (null (nth (xa-sys-slot-cframe) st)))
+              (cons "caller-frame: duplicate declaration" nil))
+             (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st (xa-sys-slot-cframe) (cons lo hi))))))))
       (t (list st fs)))))
 
 ;; Find the first modified callee-saved register not permitted by (clobbers ...) or a GC prologue.
@@ -1786,7 +1820,7 @@
 ;; (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 ;; the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 (def xa-sys-st0 (name-op env)
-  (list nil 0 nil (if (stringp env) nil env) nil nil nil nil nil nil name-op nil nil nil nil 0 t 0 nil nil nil nil))
+  (list nil 0 nil (if (stringp env) nil env) nil nil nil nil nil nil name-op nil nil nil nil 0 t 0 nil nil nil nil nil))
 
 ;; Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
 (def xa-sys-compile (name params forms)
@@ -5438,9 +5472,22 @@
     (mov-ri 7 2)
     (lea-rip 6 "rt_msg_err_pfx")
     (call "rt_write_cstr")
-    (pop 6)
+    (mov-rm 6 5 -8)
     (mov-ri 7 2)
     (call "rt_write_cstr")
+    (pop 7)
+    (call "rt_cstr_len")
+    (cmp-ri 0 0)
+    (jcc "e" "rt_fatal_nl_emit")
+    (sub-ri 0 1)
+    (movzx-rx8 1 7 0)
+    (cmp-ri 1 10)
+    (jcc "e" "rt_fatal_bt")
+    (label "rt_fatal_nl_emit")
+    (mov-ri 7 2)
+    (lea-rip 6 "rt_msg_nl")
+    (call "rt_write_cstr")
+    (label "rt_fatal_bt")
     (call "rt_print_backtrace")
     (mov-ri 0 231)
     (mov-ri 7 1)
@@ -20406,7 +20453,10 @@
     (cmp-ri 0 9)
     (jcc "a" "rt_f64p_edone")
     (cmp-ri 2 10000)
-    (jcc "ge" "rt_f64p_enxt")
+    (jcc "l" "rt_f64p_eacc")
+    (or-ri 9 2)
+    (jmp "rt_f64p_enxt")
+    (label "rt_f64p_eacc")
     (imul-rri 2 2 10)
     (add-rr 2 0)
     (label "rt_f64p_enxt")
@@ -20683,10 +20733,11 @@
     (lea-rip 7 msg)
     (jmp "rt_fatal")
     (label slow_lbl)
-    (push 3)
-    (call "rt_val_to_i64")
-    (pop 3)
-    (jmp chk_lbl)))
+    (mov-rr 0 7)
+    (and-ri 0 7)
+    (cmp-ri 0 6)
+    (jcc "e" (cat flbl "_rng"))
+    (jmp "rt_err_not_num")))
 
 ;; Emits packed f32 conversion, jamming lost integer bits into an odd f64 significand before narrowing.
 (def xa-rt-emit-val-to-f32-onto (acc)
@@ -23598,7 +23649,8 @@
     ;; ---- coldio block end ----
 ;; f64 -> shortest decimal (Ryu) and decimal -> f64 (Eisel-Lemire): 1:1 ports of the former xa-rt-ryu-insts / xa-rt-el-insts
     (list "rt_el_scan" nil
-      '((extern "ry_ent" nogc)
+      '((caller-frame -224 -88)
+        (extern "ry_ent" nogc)
         (extern "rt_sandbox_tick" nogc)
         (set rsi (load64 rdi 6))
         (set rdi (lea rdi 14))
@@ -23701,10 +23753,9 @@
         (cmp rax 9)
         (jump-if ugt "rt_el_scan.exd")
         (cmp rdx 1000000)
-        (jump-if gt "rt_el_scan.en")
+        (jump-if gt "rt_el_scan.fail")
         (mul rdx 10)
         (add rdx rax)
-        (label "rt_el_scan.en")
         (add rdi 1)
         (jump "rt_el_scan.el")
         (label "rt_el_scan.exd")
@@ -23951,7 +24002,8 @@
         (ret))
       "f64-el")
     (list "rt_ryu" nil
-      '((extern "ry_ent" nogc)
+      '((caller-frame -464 -160)
+        (extern "ry_ent" nogc)
         (store64 rbp -280 r8)
         (set rax rdi)
         (shr rax 52)
@@ -31866,9 +31918,11 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
-;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
+;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 (def xa-rt-data-bclo (clbl flbl arity acc)
   (xa-asm acc
+    (align8)
     (label clbl)
     (quad-data 10272)
     (quad-label flbl)
@@ -37549,10 +37603,9 @@
     (10 0 9)
     (5 "a" "rt_el_scan.exd")
     (10 2 1000000)
-    (5 "g" "rt_el_scan.en")
+    (5 "g" "rt_el_scan.fail")
     (77 2 2 10)
     (23 2 0)
-    (0 "rt_el_scan.en")
     (11 7 1)
     (7 "rt_el_scan.el")
     (0 "rt_el_scan.exd")
@@ -48944,13 +48997,13 @@
     (let ((c (char-code-at s i)))
       (if (and (>= c 48) (<= c 57)) (xa-std-f64-scan-digits s (+ i 1) n) i))))
 
-;; Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+;; Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 (def xa-std-f64-exp-val (s i n acc)
   (if (>= i n)
     acc
     (let ((c (char-code-at s i)))
       (if (and (>= c 48) (<= c 57))
-        (xa-std-f64-exp-val s (+ i 1) n (if (> acc 1000000) acc (+ (* acc 10) (- c 48))))
+        (xa-std-f64-exp-val s (+ i 1) n (if (> acc 100000000000000) acc (+ (* acc 10) (- c 48))))
         acc))))
 
 ;; Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.
@@ -49610,7 +49663,7 @@
     (cons
       "pws s `+ i 1$ n$\n        i$$$$\n\n`defun xa-std-f64-scan-digits `s i n$\n  `if `>= i n$\n    i\n    `let ``c `char-code-at s i$$$\n      `if `and `>= c 48$ `<= c 57$$ `xa-std-f64-scan-digits s `+ i 1$ n$ i$$$$\n\n`defun xa-std-f64-exp-val `s i n acc$\n  `if `>= i n$\n    acc\n    `let ``c `char-code-at s i$$$\n")
     (cons
-      "      `if `and `>= c 48$ `<= c 57$$\n        `xa-std-f64-exp-val s `+ i 1$ n `if `> acc 1000000$ acc `+ `* acc 10$ `- c 48$$$$\n        acc$$$$\n\n`defun xa-std-f64-exp `s i n$\n  `if `and `< i n$ `or `equal `char-code-at s i$ 101$ `equal `char-code-at s i$ 69$$$\n    `let ``c `if `< `+ i 1$ n$ `char-code")
+      "      `if `and `>= c 48$ `<= c 57$$\n        `xa-std-f64-exp-val s `+ i 1$ n `if `> acc 100000000000000$ acc `+ `* acc 10$ `- c 48$$$$\n        acc$$$$\n\n`defun xa-std-f64-exp `s i n$\n  `if `and `< i n$ `or `equal `char-code-at s i$ 101$ `equal `char-code-at s i$ 69$$$\n    `let ``c `if `< `+ i 1$ n$ `char-code")
     (cons
       "-at s `+ i 1$$ 0$$$\n      `if `equal c 45$\n        `- 0 `xa-std-f64-exp-val s `+ i 2$ n 0$$\n        `if `equal c 43$\n          `xa-std-f64-exp-val s `+ i 2$ n 0$\n          `xa-std-f64-exp-val s `+ i 1$ n 0$$$$\n    0$$\n\n`defun xa-std-f64-lead0 `s i n$\n  `if `and `< i n$ `equal `char-code-at s i$ 48$$")
     (cons
@@ -69120,8 +69173,8 @@
       (attrs noguard noreturn)
       (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
       (call-void "rt_write_cstr" 2 msg)
-      (if (== (call "rt_print_backtrace") 0)
-        (call-void "rt_fatal_nl" msg))
+      (call-void "rt_fatal_nl" msg)
+      (call-void "rt_print_backtrace")
       (sys-void exit_group 1)
       (ret))
 
@@ -71800,7 +71853,7 @@
                         "rt_arena_stack" "rt_rem_head"
                         "rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit"
                         "rt_const_frozen" "rt_perm_lock" "rt_perm_ptr" "rt_perm_end"
-                        "rt_sym_lock" "rt_sym_buckets" "rt_semi_size" "rt_multicore_active"
+                        "rt_sym_lock" "rt_sym_buckets" "rt_semi_size" "rt_multicore_active" "rt_weak_swept"
                         "rt_node_id" "rt_next_local_id" "rt_actor_lock" "rt_actor_buckets"
                         "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock"
                         "rt_msg_slab_head" "rt_msg_slab_cnt" "rt_dead_thr_lock"
@@ -81532,7 +81585,10 @@
                     (store i64 (i64->ptr prev_addr) 0 moved)
                     (store i64 (i64->ptr (+ moved 24)) 0 nxt)
                     (set! prev_addr (+ moved 24)))
-                  (store i64 (i64->ptr prev_addr) 0 nxt)))
+                  (progn
+                    (store i64 (i64->ptr prev_addr) 0 nxt)
+                    (let ((wsp ptr (i64->ptr (sym-addr "rt_weak_swept"))))
+                      (store i64 wsp 0 (+ (load i64 wsp 0) 1))))))
               (set! prev_addr (+ cur 24)))
             (set! cur nxt))))
       (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
@@ -81556,7 +81612,10 @@
                               (store i64 (i64->ptr (+ moved 24)) 0 snxt)
                               (set! pa (+ moved 24))
                               (set! any_surv 1))
-                            (store i64 (i64->ptr pa) 0 snxt)))
+                            (progn
+                              (store i64 (i64->ptr pa) 0 snxt)
+                              (let ((wsp ptr (i64->ptr (sym-addr "rt_weak_swept"))))
+                                (store i64 wsp 0 (+ (load i64 wsp 0) 1))))))
                         (set! pa (+ scur 24)))
                       (set! scur snxt))))
                 (set! bkt (+ bkt 1)))
@@ -84821,8 +84880,8 @@
                 (ret)))))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
         (call-void "rt_write_cstr" 2 msg)
-        (if (== (call "rt_print_backtrace") 0)
-          (call-void "rt_fatal_nl" msg))
+        (call-void "rt_fatal_nl" msg)
+        (call-void "rt_print_backtrace")
         (sys-void exit_group 1)
         (ret)))
 
@@ -88232,7 +88291,7 @@
     ;; Dead thread stack/TC reaper (safely unmaps after kernel destroys /proc/self/task/<tid>)
     (routine "rt_w2p_dead_push" ((sbase i64) (ssz i64) (tc i64) (tid i64)) -> ()
       (attrs noguard)
-      (let ((node i64 (call "rt_perm_alloc" 40)))
+      (let ((node i64 (call "rt_perm_alloc_try" 40)))
         (if (== node 0) (ret))
         (let ((np ptr (i64->ptr node))
               (lk i64 (sym-addr "rt_dead_thr_lock"))
@@ -89315,6 +89374,45 @@
              (arg val (load val sp 48)))
         (ret (call-clo fn arg))))
 
+    ;; Reset a terminating actor's private heap (no live objects remain): rewind nursery to a
+    ;; clean 64 KiB buffer and immediately unmap old-gen, staged old-alt, remset-buf, and any
+    ;; nursery tail above 64 KiB so rt_b_xa_try / rt_try_catch's rt_b_vec(2) allocates in a clean
+    ;; nursery with zero GC and VA headroom is restored for monitor (down ...) notifications.
+    (routine "rt_w2p_actor_reclaim_heap" ((tc i64)) -> ()
+      (attrs noguard)
+      (call-void "rt_w2p_pool_reset_scratch")
+      (tc-store is-major 0)
+      (if (== (load i64 (i64->ptr (+ tc 69632)) 0) 0)
+        (let ((os i64 (tc-load old-start))
+              (oe i64 (tc-load old-end))
+              (alt_s i64 (tc-load old-alt-start))
+              (alt_e i64 (tc-load old-alt-end))
+              (rb i64 (tc-load remset-buf))
+              (rc i64 (tc-load remset-cap))
+              (ns i64 (tc-load nursery-start))
+              (ne i64 (tc-load nursery-end)))
+          (if (and (!= os 0) (u> oe os))
+            (sys-void munmap os (- oe os)))
+          (tc-store old-start 0)
+          (tc-store old-end 0)
+          (tc-store old-bump 0)
+          (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
+            (sys-void munmap alt_s (- alt_e alt_s)))
+          (tc-store old-alt-start 0)
+          (tc-store old-alt-end 0)
+          (if (and (!= rb 0) (> rc 0))
+            (sys-void munmap rb (shl rc 3)))
+          (tc-store remset-buf 0)
+          (tc-store remset-count 0)
+          (tc-store remset-cap 0)
+          (if (and (!= ns 0) (u> ne ns) (u> (- ne ns) 65536))
+            (let ((nend i64 (+ ns 65536)))
+              (sys-void munmap nend (- ne nend))
+              (tc-store nursery-end nend)
+              (tc-store nursery-size 65536)
+              (hl-set nend)))
+          (tc-store semi-size 65536))))
+
     ;; Actor error hook (installed at TC+63392, the same slot as legacy rt_actor_catch). The actor body runs inside the
     ;; rt_b_xa_try frame published by rt_w2p_actor_child_entry, but with TC+320 (sandbox) reset to 0 so user code can use
     ;; xa-try itself. A user xa-try overwrites the unwind record TC+344..392, so the actor's own record is saved in the
@@ -89323,13 +89421,14 @@
       (attrs noguard noreturn)
       (let* ((tc i64 (tc-load base))
              (act i64 (load i64 (i64->ptr (+ tc 264)) 0))
-             (sv i64 (load i64 (i64->ptr act) 96)))
+             (sv i64 (if (!= act 0) (load i64 (i64->ptr act) 96) 0))
+             (cur_msg val msg))
         (store i64 (i64->ptr (+ tc 63392)) 0 0)
         (store i64 (i64->ptr (+ tc 504)) 0 0)
         (if (== sv 0)
           (progn
             (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
-            (call-void "rt_write_cstr" 2 msg)
+            (call-void "rt_write_cstr" 2 cur_msg)
             (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
             (sys-void exit_group 1)
             (ret)))
@@ -89339,18 +89438,94 @@
         (store i64 (i64->ptr (+ tc 376)) 0 (load i64 (i64->ptr sv) 24))
         (store i64 (i64->ptr (+ tc 384)) 0 (load i64 (i64->ptr sv) 32))
         (store i64 (i64->ptr (+ tc 392)) 0 (load i64 (i64->ptr sv) 40))
-        (if (!= (load i64 (i64->ptr (+ tc 400)) 0) 0)
-          (set! msg (call "rt_w2s_unwind_try_jit" msg)))
-        (call-void "rt_sb_unlock_locks" msg)
-        (call-void "rt_sb_longjmp" msg)
+        ;; Unwind any active pool steal frame(s) (TC+69632 -> save_buf) before releasing outer pool
+        ;; locks or actor heap: release inner locks/futures first so workers cannot deadlock, quiesce
+        ;; active L0/L1 workers and free job outputs, then restore the actor's heap and outer state.
+        (while (!= (load i64 (i64->ptr (+ tc 69632)) 0) 0)
+          (call-void "rt_sb_unlock_locks" cur_msg)
+          (let* ((sb_ptr i64 (load i64 (i64->ptr (+ tc 69632)) 0))
+                 (is_n i64 (load i64 (i64->ptr sb_ptr) 2376))
+                 (in_sblim i64 (tc-load sb-stack-limit))
+                 (out_sblim i64 (load i64 (i64->ptr sb_ptr) 216))
+                 (mw i64 (val->i64 cur_msg))
+                 (mobj i64 (and mw -8))
+                 (ns0 i64 (tc-load nursery-start))
+                 (ne0 i64 (tc-load nursery-end))
+                 (os0 i64 (tc-load old-start))
+                 (oe0 i64 (tc-load old-end)))
+            (if (and (!= in_sblim 0) (!= in_sblim out_sblim))
+              (progn
+                (tc-store sb-stack-limit 0)
+                (sys-void munmap (- in_sblim 131072) 16777216)))
+            (if (or (and (!= ns0 0) (u>= mobj ns0) (u< mobj ne0))
+                    (and (!= os0 0) (u>= mobj os0) (u< mobj oe0)))
+              (set! cur_msg (data "rt_d_msg_user")))
+            (if (== is_n 0)
+              (let ((j0 i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_job")) 0)))
+                (if (!= j0 0)
+                  (let ((jn i64 (load i64 (i64->ptr j0) 8))
+                        (nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                        (done_p ptr (i64->ptr (sym-addr "rt_pool_l0_done"))))
+                    (xchg i64 (i64->ptr j0) 16 jn)
+                    (while (== 1 1)
+                      (let ((d i64 (load-acq i64 done_p 0)))
+                        (if (u>= d nw) (break))
+                        (sys-void futex (sym-addr "rt_pool_l0_done") 128 d 0 0 0)))
+                    (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_job")) 0 0)
+                    (let ((out_a i64 (load i64 (i64->ptr j0) 40))
+                          (mbytes i64 (load i64 (i64->ptr j0) 48))
+                          (k i64 0))
+                      (if (!= out_a 0)
+                        (while (< k jn)
+                          (let ((e i64 (loadx i64 (i64->ptr out_a) k 8 0)))
+                            (if (or (== (and e 7) 1) (== (and e 7) 3))
+                              (call-void "rt_w2p_msg_free" (and e -8))))
+                          (set! k (+ k 1))))
+                      (if (!= mbytes 0) (sys-void munmap j0 mbytes))))))
+              (let ((j1 i64 (xchg i64 (i64->ptr (sym-addr "rt_pool_l1_job")) 0 0)))
+                (if (!= j1 0)
+                  (xchg i64 (i64->ptr j1) 16 (load i64 (i64->ptr j1) 8)))
+                (while (== 1 1)
+                  (let ((h i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l1_helpers")) 0)))
+                    (if (== h 0) (break))
+                    (sys-void futex (sym-addr "rt_pool_l1_helpers") 128 h 0 0 0)))
+                (if (!= j1 0)
+                  (let ((jn1 i64 (load i64 (i64->ptr j1) 8))
+                        (out_a i64 (load i64 (i64->ptr j1) 40))
+                        (k i64 0))
+                    (if (!= out_a 0)
+                      (while (< k jn1)
+                        (let ((e i64 (loadx i64 (i64->ptr out_a) k 8 0)))
+                          (if (or (== (and e 7) 1) (== (and e 7) 3))
+                            (call-void "rt_w2p_msg_free" (and e -8))))
+                        (set! k (+ k 1))))))))
+            (call-void "rt_w2p_pool_exit_steal" sb_ptr)))
+        (call-void "rt_sb_unlock_locks" cur_msg)
+        ;; Unmap any active JIT buffers without allocating (actor is dying; msg/root-stash are discarded).
+        (while (== 1 1)
+          (let ((node i64 (load i64 (i64->ptr (+ tc 400)) 0)))
+            (if (== node 0) (break))
+            (store i64 (i64->ptr (+ tc 400)) 0 (load i64 (i64->ptr (+ node 33554424)) 0))
+            (sys-void munmap node 33554432)))
+        (store i64 (i64->ptr (+ tc 280)) 0 0)
+        (store i64 (i64->ptr (+ tc 288)) 0 0)
+        (store i64 (i64->ptr (+ tc 296)) 0 0)
+        (store i64 (i64->ptr (+ tc 304)) 0 0)
+        (store i64 (i64->ptr (+ tc 480)) 0 0)
+        (store i64 (i64->ptr (+ tc 488)) 0 0)
+        ;; Release any active 16 MiB sandbox stack (TC+65472) if unwinding past rt_w2s_sb_common.
+        (let ((sblim i64 (tc-load sb-stack-limit)))
+          (if (!= sblim 0)
+            (progn
+              (tc-store sb-stack-limit 0)
+              (sys-void munmap (- sblim 131072) 16777216))))
+        (call-void "rt_w2p_actor_reclaim_heap" tc)
+        (call-void "rt_sb_longjmp" (nil))
         (ret)))
 
     (routine "rt_w2p_apply_list_entry" () -> (val)
-      (let* ((self val (clo-self))
-             (sp ptr (i64->ptr (- (val->i64 self) 4)))
-             (fn val (load val sp 40))
-             (args val (load val sp 48))
-             (tc0 i64 (tc-load base))
+      (let* ((tc0 i64 (tc-load base))
+             (act i64 (load i64 (i64->ptr (+ tc0 264)) 0))
              (sv ptr (alloca 48)))
         (store i64 sv 0 (load i64 (i64->ptr (+ tc0 344)) 0))
         (store i64 sv 8 (load i64 (i64->ptr (+ tc0 352)) 0))
@@ -89358,11 +89533,31 @@
         (store i64 sv 24 (load i64 (i64->ptr (+ tc0 376)) 0))
         (store i64 sv 32 (load i64 (i64->ptr (+ tc0 384)) 0))
         (store i64 sv 40 (load i64 (i64->ptr (+ tc0 392)) 0))
-        (store i64 (i64->ptr (load i64 (i64->ptr (+ tc0 264)) 0)) 96 (ptr->i64 sv))
+        (store i64 (i64->ptr act) 96 (ptr->i64 sv))
         (store i64 (i64->ptr (+ tc0 63392)) 0 (sym-addr "rt_w2p_actor_catch"))
         (tc-store sandbox 0)
-        ;; non-tail: this frame owns the saved unwind record (sv) that rt_w2p_actor_catch restores
-        (ret (call-rt "rt_apply_list" fn args))))
+        ;; Decode spawn args under rt_w2p_actor_catch so decode OOM isolates to this actor.
+        ;; fn is held as a val local (GC-rooted across decode); amsg stays at act+88 until
+        ;; decode completes so rt_w2p_actor_exit_cleanup still frees it on unwind.
+        (let* ((fn val (load val (i64->ptr act) 80))
+               (amsg i64 (load i64 (i64->ptr act) 88)))
+          (store val (i64->ptr act) 80 (nil))
+          (let ((args val (nil)))
+            (if (!= amsg 0)
+              (let-mv ((dec val) (ok i64)) (call "rt_wire_decode" amsg)
+                (store i64 (i64->ptr act) 88 0)
+                (call-void "rt_w2p_msg_free" amsg)
+                (if (!= ok 0) (set! args dec))))
+            ;; non-tail: this frame owns the saved unwind record (sv) that rt_w2p_actor_catch restores
+            (let ((_ign val (call-rt "rt_apply_list" fn args)))
+              (let* ((tc1 i64 (tc-load base))
+                     (act1 i64 (load i64 (i64->ptr (+ tc1 264)) 0)))
+                ;; Disarm hook & clear sv BEFORE popping this frame, and reclaim dead actor heap
+                ;; so rt_b_xa_try's normal epilogue (rt_b_vec(2)) cannot OOM or read dead sv.
+                (store i64 (i64->ptr (+ tc1 63392)) 0 0)
+                (if (!= act1 0) (store i64 (i64->ptr act1) 96 0))
+                (call-void "rt_w2p_actor_reclaim_heap" tc1))
+              (ret (nil)))))))
 
     (routine "rt_w2p_pmap_chunk_entry" () -> (val)
       (let* ((self val (clo-self))
@@ -89587,6 +89782,7 @@
           (store i64 sb 2352 (load i64 (i64->ptr (+ tc 69776)) 0))
           (store i64 sb 2360 (load i64 (i64->ptr (+ tc 69784)) 0))
           (store i64 sb 2368 (load i64 (i64->ptr (+ tc 69792)) 0))
+          (store i64 sb 2376 is_nest)
           (let ((ad i64 (tc-load arena-depth)))
             (if (> ad 0)
               (let ((cad i64 (if (> ad 64) 64 ad)))
@@ -89611,7 +89807,7 @@
             (tc-store arena-depth 0)
             (tc-store non-main 2)
             (tc-store sandbox 0)
-            (store i64 (i64->ptr (+ tc 69632)) 0 1)
+            (store i64 (i64->ptr (+ tc 69632)) 0 save_buf)
             (store i64 (i64->ptr (+ tc 432)) 0 0)
             (store i64 (i64->ptr (+ tc 69648)) 0 0)
             (store i64 (i64->ptr (+ tc 69696)) 0 0)
@@ -91179,6 +91375,29 @@
         (set! mons (load i64 (i64->ptr act) 56))
         (store i64 (i64->ptr act) 56 0)
         (call-void "rt_spin_unlock" mlk)
+        ;; Drain pending spawn args, unread mailbox messages, sbin refs, and weak-fut tables BEFORE
+        ;; allocating (down ...) notifications so freed message slabs and VA headroom are recycled first.
+        (let ((pend_amsg i64 (load i64 (i64->ptr act) 88)))
+          (if (!= pend_amsg 0)
+            (progn
+              (store i64 (i64->ptr act) 88 0)
+              (call-void "rt_w2p_msg_free" pend_amsg))))
+        (let ((fcur i64 (load i64 (i64->ptr act) 24)))
+          (store i64 (i64->ptr act) 24 0)
+          (while (!= fcur 0)
+            (let ((nxt i64 (load i64 (i64->ptr fcur) 0)))
+              (call-void "rt_w2p_msg_free" fcur)
+              (set! fcur nxt))))
+        (let ((lcur i64 (xchg i64 (i64->ptr act) 16 0)))
+          (while (!= lcur 0)
+            (let ((nxt i64 (load i64 (i64->ptr lcur) 0)))
+              (call-void "rt_w2p_msg_free" lcur)
+              (set! lcur nxt))))
+        (call-void "rt_w2p_sbin_release_all" 1)
+        (let ((tc i64 (tc-load base)))
+          (call-void "rt_w1s_fut_weak_release_all" tc 0)
+          (call-void "rt_w2p_fut_drain_dead" tc)
+          (call-void "rt_w1s_fut_weak_unmap_tab" tc))
         (if (!= mons 0)
           (let* ((nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
                  (lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
@@ -91229,65 +91448,56 @@
                           (store i64 (i64->ptr enc) 16 plen)
                           (if (== (call "rt_w2p_actor_send_if_alive" wact enc) 0)
                             (call-void "rt_w2p_msg_free" enc)))))))
-                (set! mc nxt))))))
-      (let ((fcur i64 (load i64 (i64->ptr act) 24)))
-        (store i64 (i64->ptr act) 24 0)
-        (while (!= fcur 0)
-          (let ((nxt i64 (load i64 (i64->ptr fcur) 0)))
-            (call-void "rt_w2p_msg_free" fcur)
-            (set! fcur nxt))))
-      (let ((lcur i64 (xchg i64 (i64->ptr act) 16 0)))
-        (while (!= lcur 0)
-          (let ((nxt i64 (load i64 (i64->ptr lcur) 0)))
-            (call-void "rt_w2p_msg_free" lcur)
-            (set! lcur nxt))))
-      (call-void "rt_w2p_sbin_release_all" 1)
-      (let ((tc i64 (tc-load base)))
-        (call-void "rt_w1s_fut_weak_release_all" tc 0)
-        (call-void "rt_w2p_fut_drain_dead" tc)
-        (call-void "rt_w1s_fut_weak_unmap_tab" tc)))
+                (set! mc nxt)))))))
 
     ;; Child thread entry for spawned actors
     (routine "rt_w2p_actor_child_entry" ((act i64)) -> ()
       (let ((tc i64 (tc-load base)))
         (store i64 (i64->ptr (+ tc 264)) 0 act)
-        (let* ((fn val (load val (i64->ptr act) 80))
-               (amsg i64 (load i64 (i64->ptr act) 88)))
-          (store val (i64->ptr act) 80 (nil))
-          (store i64 (i64->ptr act) 88 0)
-          (let-mv ((args val) (ok i64)) (call "rt_wire_decode" amsg)
-            (call-void "rt_w2p_msg_free" amsg)
-            (let ((wclo val (call "rt_alloc_clo" (sym-addr "rt_w2p_apply_list_entry") 0 2 (nil))))
-              (store val (i64->ptr (- (val->i64 wclo) 4)) 40 fn)
-              (store val (i64->ptr (- (val->i64 wclo) 4)) 48 (if (!= ok 0) args (nil)))
-              (let ((res val (call-rt "rt_b_xa_try" wclo)))
-                (store i64 (i64->ptr (+ (tc-load base) 63392)) 0 0)
-                (store i64 (i64->ptr act) 96 0)
-                (let* ((tag val (load val (i64->ptr (- (val->i64 res) 5)) 16))
-                       (is_err i64 (if (!= (call "rt_w2p_is_ok_sym" tag) 0) 0 1)))
-                  (if (!= is_err 0)
-                    (progn
-                      (call-void "rt_arena_unwind_to_depth" 0 0)
-                      (call-void "rt_w2p_pool_reset_scratch")))
-                  (call-void "rt_w2p_actor_exit_cleanup" act is_err)))))))
-      ;; Unmap actor private heaps and push stack/TC onto dead-thread reaper
-      (let ((ns i64 (tc-load nursery-start))
-            (nsz i64 (tc-load nursery-size))
-            (os i64 (tc-load old-start))
-            (oe i64 (tc-load old-end))
-            (alt_s i64 (tc-load old-alt-start))
-            (alt_e i64 (tc-load old-alt-end))
-            (rb i64 (tc-load remset-buf))
-            (rc i64 (tc-load remset-cap))
-            (sb i64 (load i64 (i64->ptr act) 64))
+        ;; Allocate a 0-env wrapper in the fresh nursery before decoding spawn args so
+        ;; rt_wire_decode runs inside rt_b_xa_try under rt_w2p_actor_catch protection.
+        (let* ((wclo val (call "rt_alloc_clo" (sym-addr "rt_w2p_apply_list_entry") 0 0 (nil)))
+               (res val (call-rt "rt_b_xa_try" wclo)))
+          (store i64 (i64->ptr (+ (tc-load base) 63392)) 0 0)
+          (store i64 (i64->ptr act) 96 0)
+          (let* ((tag val (load val (i64->ptr (- (val->i64 res) 5)) 16))
+                 (is_err i64 (if (!= (call "rt_w2p_is_ok_sym" tag) 0) 0 1))
+                 (tc1 i64 (tc-load base)))
+            ;; Unmap actor private heaps BEFORE sending (down ...) so a woken monitor cannot
+            ;; race under ulimit -v while this exiting actor still holds mappings.
+            (if (== (load i64 (i64->ptr (+ tc1 69632)) 0) 0)
+              (let ((ns i64 (tc-load nursery-start))
+                    (nsz i64 (tc-load nursery-size))
+                    (os i64 (tc-load old-start))
+                    (oe i64 (tc-load old-end))
+                    (alt_s i64 (tc-load old-alt-start))
+                    (alt_e i64 (tc-load old-alt-end))
+                    (rb i64 (tc-load remset-buf))
+                    (rc i64 (tc-load remset-cap)))
+                (hp-set 0)
+                (hl-set 0)
+                (tc-store nursery-start 0)
+                (tc-store nursery-end 0)
+                (tc-store nursery-size 0)
+                (tc-store old-start 0)
+                (tc-store old-end 0)
+                (tc-store old-bump 0)
+                (tc-store old-alt-start 0)
+                (tc-store old-alt-end 0)
+                (tc-store remset-buf 0)
+                (tc-store remset-count 0)
+                (tc-store remset-cap 0)
+                (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))
+                (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
+                (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
+                  (sys-void munmap alt_s (- alt_e alt_s)))
+                (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3)))))
+            (call-void "rt_w2p_actor_exit_cleanup" act is_err))))
+      ;; Push stack/TC onto dead-thread reaper
+      (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
             (tc i64 (tc-load base))
             (tid i64 (sys gettid)))
-        (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))
-        (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
-        (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
-          (sys-void munmap alt_s (- alt_e alt_s)))
-        (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3)))
         (call-void "rt_w2p_dead_push" sb ssz tc tid)))
 
     ;; spawn(fn, args)
@@ -91299,6 +91509,15 @@
         (progn (call-void "rt_err_notfn") (ret (nil))))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
+      ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
+      ;; rt_try_catch and monitor (down pid reason) decoding always hit the zero-alloc lock-free
+      ;; symbol lookup path even when perm/VA is exhausted.
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_err"))
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_down"))
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_normal"))
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_error"))
+      (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_noproc"))
       (call "rt_w2p_actor_ensure_self")
       (let ((amsg i64 (call "rt_wire_encode" args 256)))
         (let ((lid i64 (call "rt_w2p_alloc_local_id"))
@@ -103809,6 +104028,38 @@
       (xa-be-x64-emit (list 15 reg lbl))
       (xa-be-x64-emit (list 11 reg 5)))))
 
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-x64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (fx- (xa-be-x64-align-up (fx+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-x64-load-const-reg and laid
+;; out from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-x64-raw-str-align-ok-p (n)
+  (if (fx< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-x64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (items (reverse (xa-cmod-xcmdata (nth 2 st))))
+           (p1 (xa-pass1-loop items 3 0 nil))
+           (li (nth 1 items)))
+      (if (and (fx= (car li) 0)
+               (fx= (xa-lookup-label (nth 1 li) (cdr p1)) 8)
+               (fx= (car p1) (fx+ 8 (xa-be-x64-align-up (fx+ n 1) 8))))
+        (xa-be-x64-raw-str-align-ok-p (fx- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record laid out from an odd offset must self-align to 8 (its
+;; tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-x64-bclo-align-ok-p ()
+  (let ((p1 (xa-pass1-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) 3 0 nil)))
+    (and (fx= (xa-lookup-label "c" (cdr p1)) 8) (fx= (car p1) 48))))
+
 ;; Pack a list of byte values little-endian into 64-bit data words in the module data section.
 (def xa-be-x64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -103951,12 +104202,7 @@
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (pad (fx- (xa-be-x64-align-up (len payload) 8) (len payload)))
-                          (cm1 (->> (nth 2 st1)
-                                 (xa-cmod-emit-data (list 50))
-                                 (xa-cmod-emit-data (list 0 lbl))
-                                 (xa-cmod-emit-data (list 48 payload))
-                                 (xa-cmod-emit-data (list 49 (if (fx> pad 0) pad 1))))))
+                          (cm1 (xa-be-x64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-x64-emit (list 15 reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
@@ -111800,7 +112046,10 @@
                       bi-and-ok
                       bi-bj-ok
                       (xa-be-x64-ir-has-exact-op-p fl-peep (list 28 0 0))))
-         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok)))
+         ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
+         ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
+         (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
+         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok raw-ok)))
     (if all-ok
       (xa-air-ok
         (list 'abi abi-ok
@@ -111821,6 +112070,7 @@
               'r3 r3-ok
               'r4e r4e-ok
               'r5 r5-ok
+              'raw-data raw-ok
               'n-funcs (if full-ok (xa-list-len (nth 0 (cdr res-full))) 0)))
       (xa-air-err
         (list 'abi
@@ -111906,7 +112156,8 @@
                    'frameless (list (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
-          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok))))))
+          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
+          'raw-data raw-ok)))))
 
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
@@ -114932,6 +115183,39 @@
       (xa-be-a64-emit (list 'adr-lbl reg lbl))
       (xa-be-a64-emit (list 'add-i reg reg 5)))))
 
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-a64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (- (xa-be-a64-align-up (+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+;; out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-a64-raw-str-align-ok-p (n)
+  (if (< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-a64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (forms (xa-be-a64-x86data-to-a64-loop (reverse (xa-cmod-xcmdata (nth 2 st))) nil))
+           (lay (xa-be-a64-layout-loop forms 3 0 nil (map)))
+           (li (nth 1 forms)))
+      (if (and (eq (car li) 'lbl)
+               (= (xa-be-a64-lookup-lbl (nth 1 li) (cdr lay) nil) 8)
+               (= (car lay) (+ 8 (xa-be-a64-align-up (+ n 1) 8))))
+        (xa-be-a64-raw-str-align-ok-p (- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+;; offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-a64-bclo-align-ok-p ()
+  (let ((lay (xa-be-a64-layout-loop (xa-be-a64-x86data-to-a64-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) nil)
+               3 0 nil (map))))
+    (and (= (xa-be-a64-lookup-lbl "c" (cdr lay) nil) 8) (= (car lay) 48))))
+
 ;; Pack a list of bytes little-endian into 64-bit data words in the module data section.
 (def xa-be-a64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -115070,12 +115354,7 @@
                    (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (pad (fx- (xa-be-a64-align-up (len payload) 8) (len payload)))
-                          (cm1 (->> (nth 2 st1)
-                                 (xa-cmod-emit-data (list 50))
-                                 (xa-cmod-emit-data (list 0 lbl))
-                                 (xa-cmod-emit-data (list 48 payload))
-                                 (xa-cmod-emit-data (list 49 (if (fx> pad 0) pad 1))))))
+                          (cm1 (xa-be-a64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-a64-emit (list 'adr-lbl reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
                    (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
@@ -121337,6 +121616,7 @@
         (xa-be-a64-rt-cstr-data "a64_msg_gc_major" " MAJOR=")
         (xa-be-a64-rt-cstr-data "a64_msg_gc_alloc" " ALLOC_BYTES=")
         (xa-be-a64-rt-cstr-data "a64_msg_gc_live" " LIVE_BYTES=")
+        (xa-be-a64-rt-cstr-data "a64_msg_gc_wswept" " WEAK_SWEPT=")
         (xa-be-a64-rt-cstr-data "a64_msg_dot" ".")
         (xa-be-a64-rt-cstr-data "a64_msg_nl" "\n")
         (xa-be-a64-rt-cstr-data "a64_msg_bad_call" "Unknown --call function\n")
@@ -121372,6 +121652,7 @@
     (list 'lbl "rt_sym_buckets") (list 'u64 0)
     (list 'lbl "rt_semi_size") (list 'u64 33554432)
     (list 'lbl "rt_multicore_active") (list 'u64 0)
+    (list 'lbl "rt_weak_swept") (list 'u64 0)
     (list 'lbl "rt_node_id") (list 'u64 0)
     (list 'lbl "rt_next_local_id") (list 'u64 2)
     (list 'lbl "rt_actor_lock") (list 'u64 0)
@@ -122280,6 +122561,14 @@
     (list 'bl "a64_write_cstr_raw")
     (list 'movz 0 2 0)
     (list 'ldr-x 1 28 168)
+    (list 'movz 2 1 0)
+    (list 'bl "a64_write_u64")
+    (list 'movz 0 2 0)
+    (list 'adr-lbl 1 "a64_msg_gc_wswept")
+    (list 'bl "a64_write_cstr_raw")
+    (list 'adr-lbl 16 "rt_weak_swept")
+    (list 'ldr-x 1 16 0)
+    (list 'movz 0 2 0)
     (list 'movz 2 1 0)
     (list 'bl "a64_write_u64")
     (list 'movz 0 2 0)
@@ -124651,6 +124940,10 @@
          (sp-off-ir (reverse (xa-be-a64-emit-store-off-onto 'x 17 31 -300 31 nil)))
          (_e4g (if (xa-be-a64-ir-has-exact-op-p sp-off-ir (list 'sub-i 15 31 284))
                  nil (error "emit-store-off-onto rn=31 offset adjust check failed")))
+         ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned and static
+         ;; closure records must self-align, so closures emitted after them keep their tag-4 alignment.
+         (_e4h (if (and (xa-be-a64-raw-str-align-ok-p 24) (xa-be-a64-bclo-align-ok-p))
+                 nil (error "raw string / static closure .data 8-byte alignment check failed")))
          ;; 5. Check-ir rejection tests (missing guard, BigInt operand, stlxr Ws==Xt, misordered stp-pre/mov-rr)
          (bad-chk (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'ret)) nil 0 nil))
          (bad-big (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'movz 0 184467440737095516160 0) (list 'ret)) nil 0 t))
@@ -137191,7 +137484,7 @@
     ((equal acc val) acc)
     (t 0)))
 
-;; Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `str`, `sym`, `vec`, `pair`, or `0`).
+;; Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
 (def xa-typ-quote-type (qv)
   (cond
     ((null qv) 0)
@@ -137355,55 +137648,83 @@
         ((or (< idx 1) (> idx (car rec))) 0)
         (t (nth (- idx 1) (cdr rec)))))))
 
-;; Recognizes `(vec '__struct_<name> ...)` constructor calls and returns `"struct:<name>"` (else `"vec"`).
-(def xa-typ-vec-tag-type (args)
+;; Checks whether `(quote __struct_<name>)` names a declared struct matching `hn`'s layout (`vec` vs raw f64/i64),
+;; returning `(list st ftypes)` or `nil`.
+(def xa-typ-vec-struct-spec (hn args stypes)
   (if (and (pairp args)
         (pairp (car args))
-        (equal (car (car args)) 'quote)
+        (symbolp (car (car args)))
+        (equal (str (car (car args))) "quote")
+        (pairp (cdr (car args)))
+        (null (cdr (cdr (car args))))
         (symbolp (nth 1 (car args))))
     (let ((qs (string-downcase (str (nth 1 (car args))))))
       (cond
-        ((equal qs "__pvec") "pvec")
+        ((equal qs "__pvec")
+         (if (and (equal hn "vec") (equal (xa-list-len args) 5))
+           (list "pvec" (list 0 0 0 0))
+           nil))
         ((and (>= (len qs) 10) (equal (sub qs 0 9) "__struct_"))
-         (cat "struct:" (sub qs 9 (len qs))))
-        (t "vec")))
-    "vec"))
-
-;; Recognizes both struct-tagged and ADT-discriminant-tagged `(vec tag ...)` constructor calls using `stypes`.
-(def xa-typ-vec-tag-type-in (args stypes)
-  (let ((st (xa-typ-vec-tag-type args)))
-    (cond
-      ((not (equal st "vec")) st)
-      ((and (pairp args) (numberp (car args)))
-       (let ((hit (xa-sb-get-val (cat "datatag:" (str (car args))) stypes)))
-         (if (null hit) "vec" hit)))
-      (t "vec"))))
-
-;; Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil.
-(def xa-typ-vec-tag-type-in-op (hn args stypes sound-p)
-  (if (null sound-p)
-    (xa-typ-vec-tag-type-in args stypes)
-    (let ((st (xa-typ-vec-tag-type args)))
-      (cond
-        ((equal st "pvec")
-         (if (and (equal hn "vec") (equal (xa-list-len args) 5)) "pvec" "vec"))
-        ((not (equal st "vec"))
-         (let ((rec (xa-typ-stypes-rec st stypes)))
-           (if (or (null rec) (< (car rec) 0) (not (equal (xa-list-len args) (+ (car rec) 1))))
-             "vec"
-             (let* ((nf (car rec))
-                    (ftypes (cdr rec))
+         (let* ((st (cat "struct:" (sub qs 9 (len qs))))
+                (rec (xa-sb-get-val st stypes)))
+           (if (and (not (null rec))
+                 (>= (car rec) 0)
+                 (equal (xa-list-len (cdr args)) (car rec)))
+             (let* ((ftypes (cdr rec))
                     (isgen (xa-typ-stypes-generic-p st stypes))
-                    (israwf64 (and (null isgen) (>= nf 1) (<= nf 6) (xa-typ-all-f64-fields-p ftypes)))
-                    (israwi64 (if israwf64 nil (and (null isgen) (>= nf 1) (<= nf 6) (xa-typ-all-i64-fields-p ftypes)))))
-               (cond
-                 ((equal hn "__xa_raw_f64_struct") (if israwf64 st "vec"))
-                 ((equal hn "__xa_raw_i64_struct") (if israwi64 st "vec"))
-                 (t (if (or israwf64 israwi64) "vec" st)))))))
-        ((and (equal hn "vec") (pairp args) (numberp (car args)))
-         (let ((hit (xa-sb-get-val (cat "datatag:" (str (car args))) stypes)))
-           (if (null hit) "vec" hit)))
-        (t "vec")))))
+                    (israwf64 (and (null isgen) (xa-typ-all-f64-fields-p ftypes)))
+                    (israwi64 (and (null israwf64) (null isgen) (xa-typ-all-i64-fields-p ftypes)))
+                    (repok
+                      (cond
+                        ((equal hn "vec") (and (null israwf64) (null israwi64)))
+                        ((equal hn "__xa_raw_f64_struct") israwf64)
+                        (t israwi64))))
+               (if repok (list st ftypes) nil))
+             nil)))
+        (t nil)))
+    nil))
+
+;; Checks whether `(vec <tagk> ...)` names a declared ADT variant with matching arity, returning `(list dstr ftypes)` or `nil`.
+(def xa-typ-vec-adt-spec (hn args stypes)
+  (if (and (equal hn "vec") (pairp args) (numberp (car args)))
+    (let* ((tagk (car args))
+           (dstr (xa-sb-get-val (cat "datatag:" (str tagk)) stypes)))
+      (if (null dstr)
+        nil
+        (let* ((tname (sub dstr 7 (len dstr)))
+               (dhit (xa-sb-get-val (cat "data:" tname) stypes)))
+          (if (null dhit)
+            nil
+            (let* ((base (car dhit))
+                   (vmeta (nth 1 dhit))
+                   (idx (- tagk base)))
+              (if (and (>= idx 0) (< idx (xa-list-len vmeta)))
+                (let ((ftypes (nth 3 (nth idx vmeta))))
+                  (if (equal (xa-list-len (cdr args)) (xa-list-len ftypes))
+                    (list dstr ftypes)
+                    nil))
+                nil))))))
+    nil))
+
+;; Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
+(def xa-typ-vec-chk-step (st fb es fts env kstk state)
+  (if (null es)
+    (xa-typ-cont st kstk state)
+    (let ((ft (car fts)))
+      (if (or (null ft) (equal ft 0) (equal ft "bool"))
+        (xa-typ-vec-chk-step st fb (cdr es) (cdr fts) env kstk state)
+        (xa-typ-eval (car es) env (cons (list 12 st fb (cdr es) (cdr fts) env ft) kstk) state)))))
+
+;; Types `(vec tag ...)` and raw struct constructors as `"struct:<name>"` or `"pvec"` only when arity, layout,
+;; and every element statically fit the declared fields; otherwise falls back to `"vec"` (or `0` for raw ops).
+(def xa-typ-eval-vec (hn args env kstk state)
+  (let* ((stypes (nth 2 state))
+         (fb (if (equal hn "vec") "vec" 0))
+         (sp0 (xa-typ-vec-struct-spec hn args stypes))
+         (sp (if (not (null sp0)) sp0 (xa-typ-vec-adt-spec hn args stypes))))
+    (if (null sp)
+      (xa-typ-cont fb kstk state)
+      (xa-typ-vec-chk-step (nth 0 sp) fb (cdr args) (nth 1 sp) env kstk state))))
 
 ;; Looks up a struct or ADT record in `stypes`, normalizing bare names with the `"struct:"` prefix.
 (def xa-typ-stypes-rec (sname stypes)
@@ -137455,7 +137776,7 @@
                      (t (nth (- (nth 1 args) 1) ftypes)))))
              (if (or (null exp) (equal exp 0))
                (xa-typ-cont val rem state)
-               (xa-typ-eval (nth 2 args) env (cons (list 11 val exp) rem) state)))
+               (xa-typ-eval (nth 2 args) env (cons (list 13 val exp) rem) state)))
            (xa-typ-cont "vec" rem state)))))))
 
 ;; Detects whether a function body is a single `__xa_raw_i64_ref` accessor (which may return arbitrary i64,
@@ -137537,7 +137858,7 @@
          ((or (equal hn "vec")
             (equal hn "__xa_raw_f64_struct")
             (equal hn "__xa_raw_i64_struct"))
-          (xa-typ-cont (xa-typ-vec-tag-type-in-op hn args (nth 2 state) (nth 4 state)) kstk state))
+          (xa-typ-eval-vec hn args env kstk state))
          ((equal hn "__xa_raw_f64_ref") (xa-typ-cont "f64" kstk state))
          ((equal hn "__xa_raw_i64_ref") (xa-typ-cont 0 kstk state))
          ((equal hn "vec-set")
@@ -137583,8 +137904,8 @@
 (def xa-typ-eval (expr env kstk state)
   (cond
     ((null expr) (xa-typ-cont 0 kstk state))
-    ((numberp expr) (xa-typ-cont (if (xa-fixnum-fits expr) 1 0) kstk state))
     ((f64p expr) (xa-typ-cont "f64" kstk state))
+    ((numberp expr) (xa-typ-cont (if (xa-fixnum-fits expr) 1 0) kstk state))
     ((stringp expr) (xa-typ-cont "str" kstk state))
     ((symbolp expr)
      (let* ((nm (str expr))
@@ -137755,9 +138076,15 @@
            (xa-typ-cont 0 rem state)))
         ((equal kind 10)
          (xa-typ-cont (if (equal val "f64") "f64" 0) rem state))
-        ((equal val "__err__") (xa-typ-cont "__err__" rem state))
-        (t
-         (xa-typ-cont (if (equal val (nth 2 fr)) (nth 1 fr) "vec") rem state))))))
+        ((equal kind 12)
+         (if (equal val (nth 6 fr))
+           (xa-typ-vec-chk-step (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) rem state)
+           (xa-typ-cont (nth 2 fr) rem state)))
+        ((equal kind 13)
+         (if (equal val "__err__")
+           (xa-typ-cont "__err__" rem state)
+           (xa-typ-cont (if (equal val (nth 2 fr)) (nth 1 fr) "vec") rem state)))
+        (t (xa-typ-cont 0 rem state))))))
 
 ;; Evaluates `xa-typ-eval` and maps unreachable `"__err__"` bottom results back to `0` (`any`).
 (def xa-typ-infer-val (expr env state)
@@ -139036,71 +139363,136 @@
       (xa-gtyp-erase-unbound-uvs (cdr uvs) subst
         (cons (if (and (pairp d) (equal (car d) "uv")) nil d) acc)))))
 
-;; Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
-;; variables and unifying fields, or infers untagged vector element types.
+;; Checks element-wise whether a candidate `(vec tag ...)` argument type list statically satisfies expected
+;; field types without throwing on mismatch; returns `(ok . updated-dyn)`.
+(def xa-gtyp-vec-fields-fit-loop (vals exps dyn)
+  (if (null vals)
+    (cons t dyn)
+    (let* ((subst (car dyn))
+           (da (xa-gtyp-deref (car vals) subst))
+           (dk (xa-gtyp-deref (car exps) subst)))
+      (cond
+        ((or (null dk) (equal dk "bool"))
+         (xa-gtyp-vec-fields-fit-loop (cdr vals) (cdr exps) dyn))
+        ((and (pairp dk) (equal (car dk) "uv"))
+         (if (null da)
+           (xa-gtyp-vec-fields-fit-loop (cdr vals) (cdr exps) dyn)
+           (let ((ur (xa-gtyp-unify-one da dk dyn)))
+             (if (car ur)
+               (xa-gtyp-vec-fields-fit-loop (cdr vals) (cdr exps) (cdr ur))
+               (cons nil dyn)))))
+        ((or (null da) (equal da "__err__"))
+         (cons nil dyn))
+        ((and (stringp dk) (stringp da) (not (equal dk da)))
+         (cons nil dyn))
+        (t
+         (let ((ur (xa-gtyp-unify-one da dk dyn)))
+           (if (car ur)
+             (xa-gtyp-vec-fields-fit-loop (cdr vals) (cdr exps) (cdr ur))
+             (cons nil dyn))))))))
+
+;; Verifies length parity and element-wise static type fit for a candidate struct/ADT `(vec ...)` call.
+(def xa-gtyp-vec-fields-fit-p (vals exps dyn)
+  (if (not (equal (xa-list-len vals) (xa-list-len exps)))
+    (cons nil dyn)
+    (xa-gtyp-vec-fields-fit-loop vals exps dyn)))
+
+;; Infers struct/ADT/`pvec` types for `(vec tag ...)` and raw struct constructors only when arity, layout,
+;; and every element statically fit declared field types; otherwise infers untagged vector element types.
 (def xa-gtyp-eval-vec (hn args_orig arg_vals state dyn)
-  (let ((st0 (nth 3 state)))
+  (let ((st0 (nth 3 state))
+        (fb (if (equal hn "vec") "vec" nil)))
     (cond
       ((and (pairp args_orig)
          (pairp (car args_orig))
-         (equal (car (car args_orig)) 'quote)
+         (symbolp (car (car args_orig)))
+         (equal (str (car (car args_orig))) "quote")
+         (pairp (cdr (car args_orig)))
+         (null (cdr (cdr (car args_orig))))
          (symbolp (nth 1 (car args_orig))))
        (let ((qs (string-downcase (str (nth 1 (car args_orig))))))
          (cond
-           ((equal qs "__pvec") (cons "pvec" dyn))
+           ((and (equal qs "__pvec") (equal hn "vec") (equal (xa-list-len args_orig) 5))
+            (cons "pvec" dyn))
            ((and (>= (len qs) 10) (equal (sub qs 0 9) "__struct_"))
             (let* ((sname (sub qs 9 (len qs)))
+                   (st (cat "struct:" sname))
+                   (rec (xa-sb-get-val st st0))
                    (tm (xa-sb-get-val (cat " ?typmeta:" sname) st0)))
-              (if (null tm)
-                (cons (cat "struct:" sname) dyn)
-                (let ((nt (nth 0 tm)))
-                  (if (<= nt 0)
-                    (let* ((exps (xa-gtyp-raw-list (nth 2 tm) nil st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn)))
-                      (cons (cat "struct:" sname) dyn2))
-                    (let* ((tps (nth 1 tm))
-                           (fr (xa-gtyp-fresh-from-list tps nil (cdr dyn)))
-                           (tmap1 (car fr))
-                           (dyn1 (cons (car dyn) (cdr fr)))
-                           (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps (nth 2 tm) tmap1) nil))
-                           (exps (xa-gtyp-raw-list (nth 2 tm) tmap1 st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1))
-                           (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
-                      (cons (xa-gtyp-resolve-eval (list "g" sname euvs) (car dyn2) nil) dyn2)))))))
-           (t (xa-gtyp-eval-vec-elems arg_vals dyn)))))
-      ((and (pairp args_orig) (numberp (car args_orig)))
+              (if (or (null rec) (< (car rec) 0) (null tm))
+                (if (equal hn "vec") (xa-gtyp-eval-vec-elems arg_vals dyn) (cons nil dyn))
+                (let* ((nt (nth 0 tm))
+                       (isgen (> nt 0))
+                       (israwf64 (and (null isgen) (xa-typ-all-f64-fields-p (cdr rec))))
+                       (israwi64 (and (null israwf64) (null isgen) (xa-typ-all-i64-fields-p (cdr rec))))
+                       (repok
+                         (cond
+                           ((equal hn "vec") (and (null israwf64) (null israwi64)))
+                           ((equal hn "__xa_raw_f64_struct") israwf64)
+                           (t israwi64))))
+                  (cond
+                    ((null repok)
+                     (if (equal hn "vec") (xa-gtyp-eval-vec-elems arg_vals dyn) (cons nil dyn)))
+                    ((null isgen)
+                     (let* ((exps (xa-gtyp-raw-list (nth 2 tm) nil st0 nil))
+                            (fit (xa-gtyp-vec-fields-fit-p (cdr arg_vals) exps dyn)))
+                       (cond
+                         ((car fit) (cons st (cdr fit)))
+                         ((equal hn "vec")
+                          (xa-gtyp-eval-vec-elems arg_vals dyn))
+                         (t (cons nil dyn)))))
+                    (t
+                     (let* ((tps (nth 1 tm))
+                            (fr (xa-gtyp-fresh-from-list tps nil (cdr dyn)))
+                            (tmap1 (car fr))
+                            (dyn1 (cons (car dyn) (cdr fr)))
+                            (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps (nth 2 tm) tmap1) nil))
+                            (exps (xa-gtyp-raw-list (nth 2 tm) tmap1 st0 nil))
+                            (fit (xa-gtyp-vec-fields-fit-p (cdr arg_vals) exps dyn1)))
+                       (cond
+                         ((car fit)
+                          (let* ((dyn2 (cdr fit))
+                                 (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
+                            (cons (xa-gtyp-resolve-eval (list "g" sname euvs) (car dyn2) nil) dyn2)))
+                         ((equal hn "vec")
+                          (xa-gtyp-eval-vec-elems arg_vals dyn))
+                         (t (cons nil dyn))))))))))
+           (t (if (equal hn "vec") (xa-gtyp-eval-vec-elems arg_vals dyn) (cons nil dyn))))))
+      ((and (equal hn "vec") (pairp args_orig) (numberp (car args_orig)))
        (let* ((tagk (car args_orig))
               (dstr (xa-sb-get-val (cat "datatag:" (str tagk)) st0)))
          (if (null dstr)
            (xa-gtyp-eval-vec-elems arg_vals dyn)
            (let* ((tname (sub dstr 7 (len dstr)))
+                  (dhit (xa-sb-get-val (cat "data:" tname) st0))
                   (tm (xa-sb-get-val (cat " ?typmeta:" tname) st0)))
-             (if (null tm)
-               (cons dstr dyn)
-               (let* ((nt (nth 0 tm))
-                      (dhit (xa-sb-get-val (cat "data:" tname) st0))
-                      (base (if (null dhit) 0 (car dhit)))
+             (if (or (null dhit) (null tm))
+               (xa-gtyp-eval-vec-elems arg_vals dyn)
+               (let* ((base (car dhit))
+                      (vmeta (nth 1 dhit))
                       (idx (- tagk base))
                       (rawvars (nth 2 tm)))
-                 (cond
-                   ((or (null dhit) (< idx 0) (>= idx (xa-list-len rawvars)))
-                    (cons dstr dyn))
-                   ((<= nt 0)
-                    (let* ((exps (xa-gtyp-raw-list (cdr (nth idx rawvars)) nil st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn)))
-                      (cons dstr dyn2)))
-                   (t
-                    (let* ((tps (nth 1 tm))
-                           (fr (xa-gtyp-fresh-from-list tps nil (cdr dyn)))
-                           (tmap1 (car fr))
-                           (dyn1 (cons (car dyn) (cdr fr)))
-                           (fields (cdr (nth idx rawvars)))
-                           (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps fields tmap1) nil))
-                           (exps (xa-gtyp-raw-list fields tmap1 st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1))
-                           (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
-                      (cons (xa-gtyp-resolve-eval (list "g" tname euvs) (car dyn2) nil) dyn2))))))))))
-      (t (xa-gtyp-eval-vec-elems arg_vals dyn)))))
+                 (if (or (< idx 0) (>= idx (xa-list-len vmeta)) (>= idx (xa-list-len rawvars)))
+                   (xa-gtyp-eval-vec-elems arg_vals dyn)
+                   (let ((nt (nth 0 tm)))
+                     (if (<= nt 0)
+                       (let* ((exps (xa-gtyp-raw-list (cdr (nth idx rawvars)) nil st0 nil))
+                              (fit (xa-gtyp-vec-fields-fit-p (cdr arg_vals) exps dyn)))
+                         (if (car fit) (cons dstr (cdr fit)) (xa-gtyp-eval-vec-elems arg_vals dyn)))
+                       (let* ((tps (nth 1 tm))
+                              (fr (xa-gtyp-fresh-from-list tps nil (cdr dyn)))
+                              (tmap1 (car fr))
+                              (dyn1 (cons (car dyn) (cdr fr)))
+                              (fields (cdr (nth idx rawvars)))
+                              (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps fields tmap1) nil))
+                              (exps (xa-gtyp-raw-list fields tmap1 st0 nil))
+                              (fit (xa-gtyp-vec-fields-fit-p (cdr arg_vals) exps dyn1)))
+                         (if (car fit)
+                           (let* ((dyn2 (cdr fit))
+                                  (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
+                             (cons (xa-gtyp-resolve-eval (list "g" tname euvs) (car dyn2) nil) dyn2))
+                           (xa-gtyp-eval-vec-elems arg_vals dyn))))))))))))
+      (t (if (equal hn "vec") (xa-gtyp-eval-vec-elems arg_vals dyn) (cons fb dyn))))))
 
 ;; Returns the element type (`"i64"` or `"f64"`) for `at`/`vec-ref` on primitive indexable types
 ;; (`str`, `slice`, and packed typed vectors), or `nil` otherwise.
@@ -140567,9 +140959,9 @@
 (def xa-gtyp-eval (expr env kstk state dyn)
   (cond
     ((null expr) (xa-gtyp-cont nil env kstk state dyn))
+    ((f64p expr) (xa-gtyp-cont "f64" env kstk state dyn))
     ((numberp expr)
      (xa-gtyp-cont (if (xa-fixnum-fits expr) "i64" nil) env kstk state dyn))
-    ((f64p expr) (xa-gtyp-cont "f64" env kstk state dyn))
     ((stringp expr) (xa-gtyp-cont "str" env kstk state dyn))
     ((symbolp expr)
      (let* ((nm (str expr))
@@ -145458,6 +145850,7 @@
 (def xa-o2-ctor-ret-ok-p (hn bh b0 params ptypes rtype ftypes stypes funs)
   (cond
     ((or (null rtype) (equal rtype 0) (equal rtype "bool")) t)
+    ((equal bh "vec-ref") nil)
     ((and (equal bh "__xa_raw_i64_ref") (equal rtype 1)) t)
     (t
      (let ((cenv (xa-typ-env-bind-params params ptypes nil)))
@@ -154311,8 +154704,17 @@
     ((f64p qv) "f64")
     (t 0)))
 
-;; Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity matches.
-(def xa-expr-type-vec (args mod)
+;; Verify every field argument of a candidate `(vec '__struct_foo ...)` statically matches its declared field type.
+(def xa-expr-type-vec-fields-ok (es st idx nf ctx mod)
+  (if (or (null es) (> idx nf))
+    t
+    (let ((ft (xa-typ-struct-field-type st idx mod)))
+      (if (or (null ft) (equal ft 0) (equal ft "bool") (equal (xa-expr-type (car es) ctx mod) ft))
+        (xa-expr-type-vec-fields-ok (cdr es) st (+ idx 1) nf ctx mod)
+        nil))))
+
+;; Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity and field types match.
+(def xa-expr-type-vec (args ctx mod)
   (if (and (pairp args)
         (pairp (car args))
         (symbolp (car (car args)))
@@ -154327,7 +154729,8 @@
           (if (and (numberp nf)
                 (equal (xa-list-len args) (+ nf 1))
                 (null (xa-raw-f64-struct-p st mod))
-                (null (xa-raw-i64-struct-p st mod)))
+                (null (xa-raw-i64-struct-p st mod))
+                (xa-expr-type-vec-fields-ok (cdr args) st 1 nf ctx mod))
             st
             "vec"))
         "vec"))
@@ -154492,7 +154895,7 @@
              ((and (equal hname "cons") (equal argc 2)) "pair")
              ((and (equal hname "list") (> argc 0)) "list")
              ((equal hname "vec")
-              (if (>= argc 1) (xa-expr-type-vec args mod) "vec"))
+              (if (>= argc 1) (xa-expr-type-vec args ctx mod) "vec"))
              ((and (equal hname "vec-set") (>= argc 1))
               (xa-expr-type-vecset args ctx mod))
              ((and (equal hname "f64-vec-set") (equal argc 3)) "f64-vec")
@@ -154554,6 +154957,7 @@
 (def xa-expr-type (expr ctx mod)
   (cond
     ((null expr) 0)
+    ((f64p expr) "f64")
     ((numberp expr) (if (xa-fixnum-fits expr) 1 0))
     ((stringp expr) "str")
     ((symbolp expr)
@@ -175807,6 +176211,7 @@
     (xa-rt-data-q "rt_sym_lock" 0)
     (xa-rt-data-q "rt_semi_size" 33554432)
     (xa-rt-data-q "rt_multicore_active" 0)
+    (xa-rt-data-q "rt_weak_swept" 0)
     (xa-rt-data-q "rt_node_id" 0)
     (xa-rt-data-q "rt_next_local_id" 2)
     (xa-rt-data-q "rt_actor_lock" 0)
@@ -176382,7 +176787,7 @@
     (add-ri 6 2)
     (call "rt_write_cstr")
     (mov-ri 7 2)
-    (mov-ri 6 0)
+    (mov-rrip 6 "rt_weak_swept")
     (call "m4b_write_u64")
     (mov-ri 7 2)
     (lea-rip 6 "m4b_msg_nl")

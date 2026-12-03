@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1702 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1705 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -15736,7 +15736,7 @@ export function xaTypJoin2(acc: unknown, val: unknown): unknown {
   }
 }
 
-/** Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `str`, `sym`, `vec`, `pair`, or `0`). */
+/** Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`). */
 export function xaTypQuoteType(qv: unknown): unknown {
   if ((qv === null)) {
     return 0n;
@@ -15975,91 +15975,104 @@ export function xaTypStField(sname: unknown, idx: unknown, stypes: unknown): unk
   }
 }
 
-/** Recognizes `(vec '__struct_<name> ...)` constructor calls and returns `"struct:<name>"` (else `"vec"`). */
-export function xaTypVecTagType(args: unknown): unknown {
-  if ((pairp(args) && pairp(head(args)) && al_equal(head(head(args)), sym("quote")) && symbolp(nth(1n, head(args))))) {
+/**
+ * Checks whether `(quote __struct_<name>)` names a declared struct matching `hn`'s layout (`vec` vs raw f64/i64),
+ * returning `(list st ftypes)` or `nil`.
+ */
+export function xaTypVecStructSpec(hn: unknown, args: unknown, stypes: unknown): unknown {
+  if ((pairp(args) && pairp(head(args)) && symbolp(head(head(args))) && al_equal(String(head(head(args))), "quote") && pairp(tail(head(args))) && (tail(tail(head(args))) === null) && symbolp(nth(1n, head(args))))) {
     const qs = stringDowncase(String(nth(1n, head(args))));
     if (al_equal(qs, "__pvec")) {
-      return "pvec";
-    } else if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
-      return ("struct:" + al_sub(qs, 9n, al_len(qs)));
-    } else {
-      return "vec";
-    }
-  } else {
-    return "vec";
-  }
-}
-
-/** Recognizes both struct-tagged and ADT-discriminant-tagged `(vec tag ...)` constructor calls using `stypes`. */
-export function xaTypVecTagTypeIn(args: unknown, stypes: unknown): unknown {
-  const st = xaTypVecTagType(args);
-  if ((!(al_equal(st, "vec")))) {
-    return st;
-  } else if ((pairp(args) && numberp(head(args)))) {
-    const hit = xaSbGetVal(("datatag:" + String(head(args))), stypes);
-    if ((hit === null)) {
-      return "vec";
-    } else {
-      return hit;
-    }
-  } else {
-    return "vec";
-  }
-}
-
-/** Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil. */
-export function xaTypVecTagTypeInOp(hn: unknown, args: unknown, stypes: unknown, soundP: unknown): unknown {
-  if ((soundP === null)) {
-    return xaTypVecTagTypeIn(args, stypes);
-  } else {
-    const st = xaTypVecTagType(args);
-    if (al_equal(st, "pvec")) {
       if ((al_equal(hn, "vec") && al_equal(xaListLen(args), 5n))) {
-        return "pvec";
+        return ["pvec", [0n, 0n, 0n, 0n]];
       } else {
-        return "vec";
+        return null;
       }
-    } else if ((!(al_equal(st, "vec")))) {
-      const rec = xaTypStypesRec(st, stypes);
-      if (((rec === null) || (head(rec) < 0n) || (!(al_equal(xaListLen(args), (head(rec) + 1n)))))) {
-        return "vec";
-      } else {
-        const nf = head(rec);
+    } else if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
+      const st = ("struct:" + al_sub(qs, 9n, al_len(qs)));
+      const rec = xaSbGetVal(st, stypes);
+      if (((!(rec === null)) && (head(rec) >= 0n) && al_equal(xaListLen(tail(args)), head(rec)))) {
         const ftypes = tail(rec);
         const isgen = xaTypStypesGenericP(st, stypes);
-        const israwf64 = ((isgen === null) ? ((nf >= 1n) ? ((nf <= 6n) ? xaTypAllF64FieldsP(ftypes) : null) : null) : null);
-        const israwi64 = (al_truthy(israwf64) ? null : ((isgen === null) ? ((nf >= 1n) ? ((nf <= 6n) ? xaTypAllI64FieldsP(ftypes) : null) : null) : null));
-        if (al_equal(hn, "__xa_raw_f64_struct")) {
-          if (al_truthy(israwf64)) {
-            return st;
-          } else {
-            return "vec";
-          }
-        } else if (al_equal(hn, "__xa_raw_i64_struct")) {
-          if (al_truthy(israwi64)) {
-            return st;
-          } else {
-            return "vec";
-          }
+        const israwf64 = ((isgen === null) ? xaTypAllF64FieldsP(ftypes) : null);
+        const israwi64 = ((israwf64 === null) ? ((isgen === null) ? xaTypAllI64FieldsP(ftypes) : null) : null);
+        const repok = (al_equal(hn, "vec") ? (al_bool((israwf64 === null)) && al_bool((israwi64 === null))) : (al_equal(hn, "__xa_raw_f64_struct") ? israwf64 : israwi64));
+        if (al_truthy(repok)) {
+          return [st, ftypes];
         } else {
-          if ((al_truthy(israwf64) || al_truthy(israwi64))) {
-            return "vec";
-          } else {
-            return st;
-          }
+          return null;
         }
-      }
-    } else if ((al_equal(hn, "vec") && pairp(args) && numberp(head(args)))) {
-      const hit = xaSbGetVal(("datatag:" + String(head(args))), stypes);
-      if ((hit === null)) {
-        return "vec";
       } else {
-        return hit;
+        return null;
       }
     } else {
-      return "vec";
+      return null;
     }
+  } else {
+    return null;
+  }
+}
+
+/** Checks whether `(vec <tagk> ...)` names a declared ADT variant with matching arity, returning `(list dstr ftypes)` or `nil`. */
+export function xaTypVecAdtSpec(hn: unknown, args: unknown, stypes: unknown): unknown {
+  if ((al_equal(hn, "vec") && pairp(args) && numberp(head(args)))) {
+    const tagk = head(args);
+    const dstr = xaSbGetVal(("datatag:" + String(tagk)), stypes);
+    if ((dstr === null)) {
+      return null;
+    } else {
+      const tname = al_sub(dstr, 7n, al_len(dstr));
+      const dhit = xaSbGetVal(("data:" + tname), stypes);
+      if ((dhit === null)) {
+        return null;
+      } else {
+        const base = head(dhit);
+        const vmeta = nth(1n, dhit);
+        const idx = (tagk - base);
+        if (((idx >= 0n) && (idx < xaListLen(vmeta)))) {
+          const ftypes = nth(3n, nth(idx, vmeta));
+          if (al_equal(xaListLen(tail(args)), xaListLen(ftypes))) {
+            return [dstr, ftypes];
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call. */
+export function xaTypVecChkStep(st: unknown, fb: unknown, es: unknown, fts: unknown, env: unknown, kstk: unknown, state: unknown): unknown {
+  if ((es === null)) {
+    return xaTypCont(st, kstk, state);
+  } else {
+    const ft = head(fts);
+    if (((ft === null) || al_equal(ft, 0n) || al_equal(ft, "bool"))) {
+      return xaTypVecChkStep(st, fb, tail(es), tail(fts), env, kstk, state);
+    } else {
+      return xaTypEval(head(es), env, cons([12n, st, fb, tail(es), tail(fts), env, ft], kstk), state);
+    }
+  }
+}
+
+/**
+ * Types `(vec tag ...)` and raw struct constructors as `"struct:<name>"` or `"pvec"` only when arity, layout,
+ * and every element statically fit the declared fields; otherwise falls back to `"vec"` (or `0` for raw ops).
+ */
+export function xaTypEvalVec(hn: unknown, args: unknown, env: unknown, kstk: unknown, state: unknown): unknown {
+  const stypes = nth(2n, state);
+  const fb = (al_equal(hn, "vec") ? "vec" : 0n);
+  const sp0 = xaTypVecStructSpec(hn, args, stypes);
+  const sp = ((!(sp0 === null)) ? sp0 : xaTypVecAdtSpec(hn, args, stypes));
+  if ((sp === null)) {
+    return xaTypCont(fb, kstk, state);
+  } else {
+    return xaTypVecChkStep(nth(0n, sp), fb, tail(args), nth(1n, sp), env, kstk, state);
   }
 }
 
@@ -16104,7 +16117,7 @@ export function xaTypVecsetStruct(val: unknown, args: unknown, env: unknown, rem
       if (((exp === null) || al_equal(exp, 0n))) {
         return xaTypCont(val, rem, state);
       } else {
-        return xaTypEval(nth(2n, args), env, cons([11n, val, exp], rem), state);
+        return xaTypEval(nth(2n, args), env, cons([13n, val, exp], rem), state);
       }
     } else {
       return xaTypCont("vec", rem, state);
@@ -16209,7 +16222,7 @@ export function xaTypEvalCall(hn0: unknown, args: unknown, env: unknown, kstk: u
     } else if (al_equal(hn, "list")) {
       return xaTypCont(((argc > 0n) ? "list" : 0n), kstk, state);
     } else if ((al_equal(hn, "vec") || al_equal(hn, "__xa_raw_f64_struct") || al_equal(hn, "__xa_raw_i64_struct"))) {
-      return xaTypCont(xaTypVecTagTypeInOp(hn, args, nth(2n, state), nth(4n, state)), kstk, state);
+      return xaTypEvalVec(hn, args, env, kstk, state);
     } else if (al_equal(hn, "__xa_raw_f64_ref")) {
       return xaTypCont("f64", kstk, state);
     } else if (al_equal(hn, "__xa_raw_i64_ref")) {
@@ -16268,10 +16281,10 @@ export function xaTypEvalLet(isstar: unknown, args: unknown, env: unknown, kstk:
 export function xaTypEval(expr: unknown, env: unknown, kstk: unknown, state: unknown): unknown {
   if ((expr === null)) {
     return xaTypCont(0n, kstk, state);
-  } else if (numberp(expr)) {
-    return xaTypCont((al_truthy(xaFixnumFits(expr)) ? 1n : 0n), kstk, state);
   } else if (f64p(expr)) {
     return xaTypCont("f64", kstk, state);
+  } else if (numberp(expr)) {
+    return xaTypCont((al_truthy(xaFixnumFits(expr)) ? 1n : 0n), kstk, state);
   } else if (stringp(expr)) {
     return xaTypCont("str", kstk, state);
   } else if (symbolp(expr)) {
@@ -16488,10 +16501,20 @@ export function xaTypCont(val: unknown, kstk: unknown, state: unknown): unknown 
       }
     } else if (al_equal(kind, 10n)) {
       return xaTypCont((al_equal(val, "f64") ? "f64" : 0n), rem, state);
-    } else if (al_equal(val, "__err__")) {
-      return xaTypCont("__err__", rem, state);
+    } else if (al_equal(kind, 12n)) {
+      if (al_equal(val, nth(6n, fr))) {
+        return xaTypVecChkStep(nth(1n, fr), nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr), rem, state);
+      } else {
+        return xaTypCont(nth(2n, fr), rem, state);
+      }
+    } else if (al_equal(kind, 13n)) {
+      if (al_equal(val, "__err__")) {
+        return xaTypCont("__err__", rem, state);
+      } else {
+        return xaTypCont((al_equal(val, nth(2n, fr)) ? nth(1n, fr) : "vec"), rem, state);
+      }
     } else {
-      return xaTypCont((al_equal(val, nth(2n, fr)) ? nth(1n, fr) : "vec"), rem, state);
+      return xaTypCont(0n, rem, state);
     }
   }
 }
@@ -18089,26 +18112,97 @@ export function xaGtypEraseUnboundUvs(uvs: unknown, subst: unknown, acc: unknown
 }
 
 /**
- * Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
- * variables and unifying fields, or infers untagged vector element types.
+ * Checks element-wise whether a candidate `(vec tag ...)` argument type list statically satisfies expected
+ * field types without throwing on mismatch; returns `(ok . updated-dyn)`.
+ */
+export function xaGtypVecFieldsFitLoop(vals: unknown, exps: unknown, dyn: unknown): unknown {
+  if ((vals === null)) {
+    return cons(true, dyn);
+  } else {
+    const subst = head(dyn);
+    const da = xaGtypDeref(head(vals), subst);
+    const dk = xaGtypDeref(head(exps), subst);
+    if (((dk === null) || al_equal(dk, "bool"))) {
+      return xaGtypVecFieldsFitLoop(tail(vals), tail(exps), dyn);
+    } else if ((pairp(dk) && al_equal(head(dk), "uv"))) {
+      if ((da === null)) {
+        return xaGtypVecFieldsFitLoop(tail(vals), tail(exps), dyn);
+      } else {
+        const ur = xaGtypUnifyOne(da, dk, dyn);
+        if (al_truthy(head(ur))) {
+          return xaGtypVecFieldsFitLoop(tail(vals), tail(exps), tail(ur));
+        } else {
+          return cons(null, dyn);
+        }
+      }
+    } else if (((da === null) || al_equal(da, "__err__"))) {
+      return cons(null, dyn);
+    } else if ((stringp(dk) && stringp(da) && (!(al_equal(dk, da))))) {
+      return cons(null, dyn);
+    } else {
+      const ur = xaGtypUnifyOne(da, dk, dyn);
+      if (al_truthy(head(ur))) {
+        return xaGtypVecFieldsFitLoop(tail(vals), tail(exps), tail(ur));
+      } else {
+        return cons(null, dyn);
+      }
+    }
+  }
+}
+
+/** Verifies length parity and element-wise static type fit for a candidate struct/ADT `(vec ...)` call. */
+export function xaGtypVecFieldsFitP(vals: unknown, exps: unknown, dyn: unknown): unknown {
+  if ((!(al_equal(xaListLen(vals), xaListLen(exps))))) {
+    return cons(null, dyn);
+  } else {
+    return xaGtypVecFieldsFitLoop(vals, exps, dyn);
+  }
+}
+
+/**
+ * Infers struct/ADT/`pvec` types for `(vec tag ...)` and raw struct constructors only when arity, layout,
+ * and every element statically fit declared field types; otherwise infers untagged vector element types.
  */
 export function xaGtypEvalVec(hn: unknown, args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
   const st0 = nth(3n, state);
-  if ((pairp(args_orig) && pairp(head(args_orig)) && al_equal(head(head(args_orig)), sym("quote")) && symbolp(nth(1n, head(args_orig))))) {
+  const fb = (al_equal(hn, "vec") ? "vec" : null);
+  if ((pairp(args_orig) && pairp(head(args_orig)) && symbolp(head(head(args_orig))) && al_equal(String(head(head(args_orig))), "quote") && pairp(tail(head(args_orig))) && (tail(tail(head(args_orig))) === null) && symbolp(nth(1n, head(args_orig))))) {
     const qs = stringDowncase(String(nth(1n, head(args_orig))));
-    if (al_equal(qs, "__pvec")) {
+    if ((al_equal(qs, "__pvec") && al_equal(hn, "vec") && al_equal(xaListLen(args_orig), 5n))) {
       return cons("pvec", dyn);
     } else if (((al_len(qs) >= 10n) && al_equal(al_sub(qs, 0n, 9n), "__struct_"))) {
       const sname = al_sub(qs, 9n, al_len(qs));
+      const st = ("struct:" + sname);
+      const rec = xaSbGetVal(st, st0);
       const tm = xaSbGetVal((" ?typmeta:" + sname), st0);
-      if ((tm === null)) {
-        return cons(("struct:" + sname), dyn);
+      if (((rec === null) || (head(rec) < 0n) || (tm === null))) {
+        if (al_equal(hn, "vec")) {
+          return xaGtypEvalVecElems(arg_vals, dyn);
+        } else {
+          return cons(null, dyn);
+        }
       } else {
         const nt = nth(0n, tm);
-        if ((nt <= 0n)) {
+        const isgen = al_bool((nt > 0n));
+        const israwf64 = ((isgen === null) ? xaTypAllF64FieldsP(tail(rec)) : null);
+        const israwi64 = ((israwf64 === null) ? ((isgen === null) ? xaTypAllI64FieldsP(tail(rec)) : null) : null);
+        const repok = (al_equal(hn, "vec") ? (al_bool((israwf64 === null)) && al_bool((israwi64 === null))) : (al_equal(hn, "__xa_raw_f64_struct") ? israwf64 : israwi64));
+        if ((repok === null)) {
+          if (al_equal(hn, "vec")) {
+            return xaGtypEvalVecElems(arg_vals, dyn);
+          } else {
+            return cons(null, dyn);
+          }
+        } else if ((isgen === null)) {
           const exps = xaGtypRawList(nth(2n, tm), null, st0, null);
-          const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn);
-          return cons(("struct:" + sname), dyn2);
+          const fit = xaGtypVecFieldsFitP(tail(arg_vals), exps, dyn);
+          if (al_truthy(head(fit))) {
+            return cons(st, tail(fit));
+          } else if (al_equal(hn, "vec")) {
+            return xaGtypEvalVecElems(arg_vals, dyn);
+          } else {
+            return cons(null, dyn);
+          }
         } else {
           const tps = nth(1n, tm);
           const fr = xaGtypFreshFromList(tps, null, tail(dyn));
@@ -18116,52 +18210,79 @@ export function xaGtypEvalVec(hn: unknown, args_orig: unknown, arg_vals: unknown
           const dyn1 = cons(head(dyn), tail(fr));
           const uvs = xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, nth(2n, tm), tmap1), null);
           const exps = xaGtypRawList(nth(2n, tm), tmap1, st0, null);
-          const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn1);
-          const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
-          return cons(xaGtypResolveEval(["g", sname, euvs], head(dyn2), null), dyn2);
+          const fit = xaGtypVecFieldsFitP(tail(arg_vals), exps, dyn1);
+          if (al_truthy(head(fit))) {
+            const dyn2 = tail(fit);
+            const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
+            return cons(xaGtypResolveEval(["g", sname, euvs], head(dyn2), null), dyn2);
+          } else if (al_equal(hn, "vec")) {
+            return xaGtypEvalVecElems(arg_vals, dyn);
+          } else {
+            return cons(null, dyn);
+          }
         }
       }
     } else {
-      return xaGtypEvalVecElems(arg_vals, dyn);
+      if (al_equal(hn, "vec")) {
+        return xaGtypEvalVecElems(arg_vals, dyn);
+      } else {
+        return cons(null, dyn);
+      }
     }
-  } else if ((pairp(args_orig) && numberp(head(args_orig)))) {
+  } else if ((al_equal(hn, "vec") && pairp(args_orig) && numberp(head(args_orig)))) {
     const tagk = head(args_orig);
     const dstr = xaSbGetVal(("datatag:" + String(tagk)), st0);
     if ((dstr === null)) {
       return xaGtypEvalVecElems(arg_vals, dyn);
     } else {
       const tname = al_sub(dstr, 7n, al_len(dstr));
+      const dhit = xaSbGetVal(("data:" + tname), st0);
       const tm = xaSbGetVal((" ?typmeta:" + tname), st0);
-      if ((tm === null)) {
-        return cons(dstr, dyn);
+      if (((dhit === null) || (tm === null))) {
+        return xaGtypEvalVecElems(arg_vals, dyn);
       } else {
-        const nt = nth(0n, tm);
-        const dhit = xaSbGetVal(("data:" + tname), st0);
-        const base = ((dhit === null) ? 0n : head(dhit));
+        const base = head(dhit);
+        const vmeta = nth(1n, dhit);
         const idx = (tagk - base);
         const rawvars = nth(2n, tm);
-        if (((dhit === null) || (idx < 0n) || (idx >= xaListLen(rawvars)))) {
-          return cons(dstr, dyn);
-        } else if ((nt <= 0n)) {
-          const exps = xaGtypRawList(tail(nth(idx, rawvars)), null, st0, null);
-          const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn);
-          return cons(dstr, dyn2);
+        if (((idx < 0n) || (idx >= xaListLen(vmeta)) || (idx >= xaListLen(rawvars)))) {
+          return xaGtypEvalVecElems(arg_vals, dyn);
         } else {
-          const tps = nth(1n, tm);
-          const fr = xaGtypFreshFromList(tps, null, tail(dyn));
-          const tmap1 = head(fr);
-          const dyn1 = cons(head(dyn), tail(fr));
-          const fields = tail(nth(idx, rawvars));
-          const uvs = xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), null);
-          const exps = xaGtypRawList(fields, tmap1, st0, null);
-          const dyn2 = xaGtypChkArgPairs(hn, tail(arg_vals), exps, state, dyn1);
-          const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
-          return cons(xaGtypResolveEval(["g", tname, euvs], head(dyn2), null), dyn2);
+          const nt = nth(0n, tm);
+          if ((nt <= 0n)) {
+            const exps = xaGtypRawList(tail(nth(idx, rawvars)), null, st0, null);
+            const fit = xaGtypVecFieldsFitP(tail(arg_vals), exps, dyn);
+            if (al_truthy(head(fit))) {
+              return cons(dstr, tail(fit));
+            } else {
+              return xaGtypEvalVecElems(arg_vals, dyn);
+            }
+          } else {
+            const tps = nth(1n, tm);
+            const fr = xaGtypFreshFromList(tps, null, tail(dyn));
+            const tmap1 = head(fr);
+            const dyn1 = cons(head(dyn), tail(fr));
+            const fields = tail(nth(idx, rawvars));
+            const uvs = xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), null);
+            const exps = xaGtypRawList(fields, tmap1, st0, null);
+            const fit = xaGtypVecFieldsFitP(tail(arg_vals), exps, dyn1);
+            if (al_truthy(head(fit))) {
+              const dyn2 = tail(fit);
+              const euvs = xaGtypEraseUnboundUvs(uvs, head(dyn2), null);
+              return cons(xaGtypResolveEval(["g", tname, euvs], head(dyn2), null), dyn2);
+            } else {
+              return xaGtypEvalVecElems(arg_vals, dyn);
+            }
+          }
         }
       }
     }
   } else {
-    return xaGtypEvalVecElems(arg_vals, dyn);
+    if (al_equal(hn, "vec")) {
+      return xaGtypEvalVecElems(arg_vals, dyn);
+    } else {
+      return cons(fb, dyn);
+    }
   }
 }
 
@@ -19808,10 +19929,10 @@ export function xaGtypShortCircuitItems(args: unknown, truth: unknown, env: unkn
 export function xaGtypEval(expr: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
   if ((expr === null)) {
     return xaGtypCont(null, env, kstk, state, dyn);
-  } else if (numberp(expr)) {
-    return xaGtypCont((al_truthy(xaFixnumFits(expr)) ? "i64" : null), env, kstk, state, dyn);
   } else if (f64p(expr)) {
     return xaGtypCont("f64", env, kstk, state, dyn);
+  } else if (numberp(expr)) {
+    return xaGtypCont((al_truthy(xaFixnumFits(expr)) ? "i64" : null), env, kstk, state, dyn);
   } else if (stringp(expr)) {
     return xaGtypCont("str", env, kstk, state, dyn);
   } else if (symbolp(expr)) {
@@ -25818,6 +25939,8 @@ export function xaO2CtorLocalImmutSymP(a: unknown, tenv: unknown, mset: unknown)
 export function xaO2CtorRetOkP(hn: unknown, bh: unknown, b0: unknown, params: unknown, ptypes: unknown, rtype: unknown, ftypes: unknown, stypes: unknown, funs: unknown): unknown {
   if (((rtype === null) || al_equal(rtype, 0n) || al_equal(rtype, "bool"))) {
     return true;
+  } else if (al_equal(bh, "vec-ref")) {
+    return null;
   } else if ((al_equal(bh, "__xa_raw_i64_ref") && al_equal(rtype, 1n))) {
     return true;
   } else {

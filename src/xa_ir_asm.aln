@@ -632,8 +632,10 @@
 (def xa-sys-slot-ldepth () 20)
 ;; Named index (21) recording unframed rbp memory reads so a later prologue rejects them.
 (def xa-sys-slot-rbpuse () 21)
-;; Expected tuple length (22) of the Alien-S compile state vector, verified by selftest.
-(def xa-sys-state-size () 22)
+;; Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores.
+(def xa-sys-slot-cframe () 22)
+;; Expected tuple length (23) of the Alien-S compile state vector, verified by selftest.
+(def xa-sys-state-size () 23)
 ;; Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
 (def xa-sys-st-set-loop (xs i v k acc)
   (if (equal k i)
@@ -894,7 +896,7 @@
     (t nil)))
 
 ;; index of a register operand whose VALUE is copied into another register / pushed
-;; Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+;; Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
 (def xa-sys-mem-err (what mn args st)
   (let ((r (xa-sys-memrole mn)))
     (if (null r)
@@ -903,6 +905,22 @@
         (cond
           ((and (equal b 4) (equal k "store")) (cat what ": stores through rsp are rejected (the return address lives there)"))
           ((and (equal b 4) (equal k "lea")) (cat what ": lea of rsp is rejected (stack aliasing)"))
+          ((and (equal b 5) (null (nth 9 st)) (or (equal k "store") (equal k "lea")))
+           (let ((cf (nth (xa-sys-slot-cframe) st)))
+             (cond
+               ((null cf)
+                (cat what
+                  (if (equal k "lea")
+                    ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)"
+                    ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)")))
+               ((null off)
+                (cat what ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)"))
+               ((not (and (>= off (car cf)) (<= off (cdr cf))))
+                (cat what
+                  (if (equal k "lea")
+                    ": rbp lea offset outside the declared caller-frame window"
+                    ": rbp store offset outside the declared caller-frame window")))
+               (t nil))))
           ((and (equal b 5) (nth 9 st) (null off))
            (cat what ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)"))
           ((and (equal b 5) (nth 9 st) (not (and (<= off (nth 18 st)) (>= off (- 0 (nth 14 st))))))
@@ -926,14 +944,15 @@
 ;; Recognize flag-only compare/test ops whose register reads do not copy rsp/rbp values.
 (def xa-sys-compare-op-p (mn) (xa-sys-memq mn (list "cmp-ri" "cmp-rr" "test-ri" "test-rr")))
 
-;; STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
-;; as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
-;; op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+;; STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
+;; as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
+;; every other read is rejected so no op can copy or combine it into another register.
 (def xa-sys-copy-scan (spec args i mn st)
   (cond
     ((null args) nil)
     ((and (equal (sub spec i (+ i 1)) "r")
-          (or (equal (car args) 4) (and (equal (car args) 5) (nth 9 st)))
+          (or (equal (car args) 4)
+              (and (equal (car args) 5) (or (nth 9 st) (not (equal mn "push")))))
           (not (equal i (xa-sys-dest-idx mn)))
           (not (and (xa-sys-memrole mn) (equal i (nth 0 (xa-sys-memrole mn)))))
           (not (xa-sys-compare-op-p mn)))
@@ -1354,6 +1373,8 @@
       ((xa-sys-local-jump-before-p (nth 0 st) (nth 10 st)) (xa-sys-err st "prologue: a jump, call or address-of a local label before the prologue could skip it"))
       ((not (null (xa-sys-clobber-bad (nth 4 st) st)))
        (xa-sys-err st "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)"))
+      ((not (null (nth (xa-sys-slot-cframe) st)))
+       (xa-sys-err st "prologue: incompatible with (caller-frame ...)"))
       ((nth (xa-sys-slot-rbpuse) st)
        (xa-sys-err st "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)"))
       ((or (< n 3) (> n 4096)) (xa-sys-err st "prologue: nslots must be in 3..4096"))
@@ -1368,6 +1389,7 @@
     (cond
       ((not (and (equal (xa-list-len f) 2) (xa-sys-int-p n))) (xa-sys-err st "frame-enter: expected (frame-enter <bytes>)"))
       ((not (equal (xa-list-len (nth 0 st)) 1)) (xa-sys-err st "frame-enter must be the first statement (and appear once)"))
+      ((not (null (nth (xa-sys-slot-cframe) st))) (xa-sys-err st "frame-enter: incompatible with (caller-frame ...)"))
       ((or (< n 8) (> n 1048576) (not (equal (mod n 8) 0))) (xa-sys-err st "frame-enter: bytes must be a multiple of 8 in 8..1048576"))
       (t (xa-sys-emit (xa-sys-emit (xa-sys-emit (xa-sys-st-set (xa-sys-st-set (xa-sys-st-set st 9 t) 14 n) 18 -8)
                                                 (xa-sys-op1 "push" 5))
@@ -1739,6 +1761,18 @@
            ((and (null rs) (pairp (cdr (car fs)))) (cons "clobbers: bad register name" nil))
            ((xa-sys-caller-saved-any rs) (cons "clobbers: caller-saved registers are always writable; list only rbx rsp rbp r12-r15" nil))
            (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st 11 (xa-sys-revapp rs (nth 11 st))))))))
+      ((equal h "caller-frame")
+       (if (not (equal (xa-list-len (car fs)) 3))
+         (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil)
+         (let ((lo (nth 1 (car fs))) (hi (nth 2 (car fs))))
+           (cond
+             ((not (and (xa-sys-int-p lo) (xa-sys-int-p hi)))
+              (cons "caller-frame: expected (caller-frame <lo> <hi>)" nil))
+             ((or (< lo -1048576) (> hi -40) (> lo hi))
+              (cons "caller-frame: window must satisfy -1048576 <= lo <= hi <= -40" nil))
+             ((not (null (nth (xa-sys-slot-cframe) st)))
+              (cons "caller-frame: duplicate declaration" nil))
+             (t (xa-sys-attrs (cdr fs) (xa-sys-st-set st (xa-sys-slot-cframe) (cons lo hi))))))))
       (t (list st fs)))))
 
 ;; Find the first modified callee-saved register not permitted by (clobbers ...) or a GC prologue.
@@ -1786,7 +1820,7 @@
 ;; (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 ;; the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 (def xa-sys-st0 (name-op env)
-  (list nil 0 nil (if (stringp env) nil env) nil nil nil nil nil nil name-op nil nil nil nil 0 t 0 nil nil nil nil))
+  (list nil 0 nil (if (stringp env) nil env) nil nil nil nil nil nil name-op nil nil nil nil 0 t 0 nil nil nil nil nil))
 
 ;; Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
 (def xa-sys-compile (name params forms)

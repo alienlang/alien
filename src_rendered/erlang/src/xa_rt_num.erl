@@ -220,7 +220,7 @@ xa_rt_emit_f64_parse_digits_onto(Acc) ->
 
 %% Record the significand width once, then parse the optional scientific-notation exponent into r11.
 xa_rt_emit_f64_parse_exp_onto(Acc) ->
-    xa_asm(Acc, label("rt_f64p_chk_exp"), cmp_ri(10, 16), jcc("l", "rt_f64p_width_done"), or_ri(9, 2), label("rt_f64p_width_done"), cmp_rr(1, 6), jcc("ge", "rt_f64p_build"), movzx_rx8(0, 7, 1), cmp_ri(0, 101), jcc("e", "rt_f64p_exp_go"), cmp_ri(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), add_ri(1, 1), mov_ri(10, 0), mov_ri(2, 0), cmp_rr(1, 6), jcc("ge", "rt_f64p_build"), movzx_rx8(0, 7, 1), cmp_ri(0, 45), jcc("ne", "rt_f64p_eplus"), mov_ri(10, 1), add_ri(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmp_ri(0, 43), jcc("ne", "rt_f64p_eloop"), add_ri(1, 1), label("rt_f64p_eloop"), cmp_rr(1, 6), jcc("ge", "rt_f64p_edone"), movzx_rx8(0, 7, 1), sub_ri(0, 48), cmp_ri(0, 9), jcc("a", "rt_f64p_edone"), cmp_ri(2, 10000), jcc("ge", "rt_f64p_enxt"), imul_rri(2, 2, 10), add_rr(2, 0), label("rt_f64p_enxt"), add_ri(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmp_ri(10, 0), jcc("e", "rt_f64p_eadd"), neg_r(2), label("rt_f64p_eadd"), add_rr(11, 2), fun xa_rt_emit_f64_parse_build_onto/1).
+    xa_asm(Acc, label("rt_f64p_chk_exp"), cmp_ri(10, 16), jcc("l", "rt_f64p_width_done"), or_ri(9, 2), label("rt_f64p_width_done"), cmp_rr(1, 6), jcc("ge", "rt_f64p_build"), movzx_rx8(0, 7, 1), cmp_ri(0, 101), jcc("e", "rt_f64p_exp_go"), cmp_ri(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), add_ri(1, 1), mov_ri(10, 0), mov_ri(2, 0), cmp_rr(1, 6), jcc("ge", "rt_f64p_build"), movzx_rx8(0, 7, 1), cmp_ri(0, 45), jcc("ne", "rt_f64p_eplus"), mov_ri(10, 1), add_ri(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmp_ri(0, 43), jcc("ne", "rt_f64p_eloop"), add_ri(1, 1), label("rt_f64p_eloop"), cmp_rr(1, 6), jcc("ge", "rt_f64p_edone"), movzx_rx8(0, 7, 1), sub_ri(0, 48), cmp_ri(0, 9), jcc("a", "rt_f64p_edone"), cmp_ri(2, 10000), jcc("l", "rt_f64p_eacc"), or_ri(9, 2), jmp("rt_f64p_enxt"), label("rt_f64p_eacc"), imul_rri(2, 2, 10), add_rr(2, 0), label("rt_f64p_enxt"), add_ri(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmp_ri(10, 0), jcc("e", "rt_f64p_eadd"), neg_r(2), label("rt_f64p_eadd"), add_rr(11, 2), fun xa_rt_emit_f64_parse_build_onto/1).
 
 %% Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign.
 xa_rt_emit_f64_parse_build_onto(Acc) ->
@@ -296,7 +296,7 @@ xa_rt_emit_f64_ops_onto(Acc) ->
 
 %% Generate a tagged-integer range-checked converter (fixnum fast path + BigInt slow path) for packed typed vectors.
 xa_rt_emit_val_to_int_range_onto(Flbl, SlowLbl, ChkLbl, Lo, Hi, Msg, Acc) ->
-    xa_asm(Acc, label(Flbl), test_ri(7, 7), jcc("ne", SlowLbl), mov_rr(0, 7), sar_ri(0, 3), label(ChkLbl), cmp_ri(0, Lo), jcc("l", (Flbl ++ "_rng")), cmp_ri(0, Hi), jcc("g", (Flbl ++ "_rng")), ret(), label((Flbl ++ "_rng")), lea_rip(7, Msg), jmp("rt_fatal"), label(SlowLbl), push(3), call("rt_val_to_i64"), pop(3), jmp(ChkLbl)).
+    xa_asm(Acc, label(Flbl), test_ri(7, 7), jcc("ne", SlowLbl), mov_rr(0, 7), sar_ri(0, 3), label(ChkLbl), cmp_ri(0, Lo), jcc("l", (Flbl ++ "_rng")), cmp_ri(0, Hi), jcc("g", (Flbl ++ "_rng")), ret(), label((Flbl ++ "_rng")), lea_rip(7, Msg), jmp("rt_fatal"), label(SlowLbl), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 6), jcc("e", (Flbl ++ "_rng")), jmp("rt_err_not_num")).
 
 %% Emits packed f32 conversion, jamming lost integer bits into an odd f64 significand before narrowing.
 xa_rt_emit_val_to_f32_onto(Acc) ->
