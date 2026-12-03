@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 558 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 559 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2579,10 +2579,11 @@ pub fn xa_be_a64_push_resolved_chunks(placed: Val, tbl3: Val, acc: Val) -> Val {
     }
 }
 
-/// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image.
-pub fn xa_be_a64_par_merge_packed(code_chunks: Val, data_forms: Val, bss_size: Val) -> Val {
+/// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
+/// `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
+pub fn xa_be_a64_par_merge_packed_opts(code_chunks: Val, data_forms: Val, bss_size: Val, jit_note_p: Val) -> Val {
     let vbase = 4194304;
-    let code_off = 176;
+    let code_off = (if al_truthy(jit_note_p) { xa_elf_air_jit_code_off() } else { 176 });
     let sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, HashMap::new(), None);
     let code_end = nth(0, sh);
     let tbl1 = nth(1, sh);
@@ -2597,15 +2598,21 @@ pub fn xa_be_a64_par_merge_packed(code_chunks: Val, data_forms: Val, bss_size: V
     let tbl3 = map_put(tbl2, "xa_bss_base", cons(bss_vaddr, None));
     let entry = xa_be_a64_lookup_lbl("_start", tbl3, true);
     let dmemsz = ((data_sz + bss_pad) + bss_size);
-    let r0 = xa_be_a64_push_ehdr(entry, 2, None);
+    let r0 = xa_be_a64_push_ehdr(entry, (if al_truthy(jit_note_p) { 3 } else { 2 }), None);
     let r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0);
     let r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1);
-    let r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2);
+    let r2b = (if al_truthy(jit_note_p) { xa_push_air_jit_note_raw(vbase, concat("A64_AIR_", "JIT_V01"), r2) } else { r2 });
+    let r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b);
     let gap = (data_off - code_end);
     let r4 = xa_push_zeros_raw(gap, r3);
     let r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4);
     let tot_bytes = (data_off + data_sz);
     cons(tot_bytes, reverse(r5))
+}
+
+/// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
+pub fn xa_be_a64_par_merge_packed(code_chunks: Val, data_forms: Val, bss_size: Val) -> Val {
+    xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, None)
 }
 
 /// Single-segment compatibility wrapper (for origin/arm64-style form lists)
@@ -11738,7 +11745,8 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
     let data_forms = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms), udata);
-    xa_be_a64_par_merge_packed(code_chunks, data_forms, 0)
+    let jit_note_p = (if al_truthy(uses_jit_p) { xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf)) } else { None });
+    xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, jit_note_p)
 }
 
 /// Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.

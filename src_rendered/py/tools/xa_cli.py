@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 395 fns, 0 structs | 160 effectful]
-# effects: sys-exec=57, io=2
+# [Alien pure view (python) | 411 fns, 0 structs | 168 effectful]
+# effects: sys-exec=60, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -667,17 +667,23 @@ def xac_probe_exec(paths: XacStrList) -> Any:
     else:
         return xac_probe_exec(tail(paths))
 
-# Security: only ABSOLUTE results are accepted, so a "." / empty PATH entry (or a
-# CWD-relative hit) can never make the CLI run a repo-planted tool.
+# Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
+# POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
 # !caps: (!fs-ro !exec)
 def xac_which(name: str) -> Any:
-    ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "")
+    ex = sys_exec(["/bin/sh", "-c", "set -f; unset -f printf test 2>/dev/null; case \"$1\" in ''|*/*) exit 1;; esac; IFS=:; for _d in $PATH; do case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ]; then printf %s \"$_p\"; exit 0; fi; done; exit 1", "_", name], "")
     rc = nth(0, ex)
     out = xac_trim(nth(1, ex))
     if (al_num_eq(rc, 0) and al_truthy(xac_abs_path_p(out)) and al_truthy(xac_executable_p(out))):
         return out
     else:
         return None
+
+# POSIX shell trust predicates for tool discovery (the lib/exp/sh.aln policy): same-named shell functions are unset
+# and external tools run with PATH pinned; upg_ok/chk/anc_ok vet ownership and writability of every ancestor up to /,
+# chk_hit vets a hit and its readlink -f target, and path_hit prints the first vetted absolute-$PATH match.
+def xac_sh_trust_fns() -> str:
+    return "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )"
 
 # Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
 def xac_strip_trailing_slashes_loop(p: str, hi: int) -> str:
@@ -1779,13 +1785,251 @@ def xac_sjit_driver_src(farg_snap: Any, has_lfarg: bool, fn_name: str, caps_str:
     sb_call = (("(xa-jit-sandbox-isolated src-str " + xac_lisp_str(fn_name) + " args \"none\" " + max_bytes + " " + max_steps + " " + timeout_ms + ")") if al_truthy(safe_jit) else ("(xa-jit-sandbox forms " + xac_lisp_str(fn_name) + " args " + xac_lisp_str(caps_str) + " " + max_bytes + " " + max_steps + ")"))
     return bytes_concat(["(def xac-proper-list-p (xs)\n", "  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n", "(def xac-safe-jit-run ", params, " ", caps_ann, "\n", "  (let* ((args ", args_expr, ")\n", "         (res ", sb_call, "))\n", "    (if (and (vecp res) (fx>= (len res) 2) (eq (at res 0) 'ok))\n", "      (at res 1)\n", "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n", "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"])
 
-# Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
+# Report whether the host kernel runs natively on AArch64 (`uname -m` is aarch64 or arm64).
+# !caps: !exec
+def xac_jit_host_a64_p() -> bool:
+    ex = sys_exec(["uname", "-m"], "")
+    m = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
+    return (al_equal(m, "aarch64") or al_equal(m, "arm64"))
+
+# Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
+# `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
+# passes `anc_ok`, and entries under $HOME are owned by the current user.
+# !caps: (!fs-ro !exec)
+def xac_jit_safe_exec_p(path: Any) -> bool:
+    if ((not stringp(path)) or (not al_truthy(xac_abs_path_p(path))) or (not al_truthy(xac_regular_file_p(path))) or (not al_truthy(xac_executable_p(path))) or al_truthy(xac_has_bad_path_ctrl_p(path))):
+        return None
+    else:
+        return al_bool(al_num_eq(nth(0, sys_exec(["/bin/sh", "-c", (xac_sh_trust_fns() + "; chk_hit \"$1\""), "_", path], "")), 0))
+
+# Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
+# (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
+# !caps: (!fs-ro !exec)
+def xac_jit_find_qemu_one(name: str) -> Any:
+    q1 = xac_resolve_ext_bin(name)
+    if (al_truthy(xac_abs_path_p(q1)) and al_truthy(xac_regular_file_p(q1)) and al_truthy(xac_executable_p(q1))):
+        return q1
+    else:
+        ex = sys_exec(["/bin/sh", "-c", (xac_sh_trust_fns() + "; path_hit \"$1\""), "_", name], "")
+        q2 = (nth(1, ex) if al_num_eq(nth(0, ex), 0) else None)
+        if al_truthy(xac_jit_safe_exec_p(q2)):
+            return q2
+        else:
+            return None
+
+# Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
+# !caps: (!fs-ro !exec)
+def xac_jit_find_qemu() -> Any:
+    q1 = xac_jit_find_qemu_one("qemu-aarch64")
+    if (not (q1 is None)):
+        return q1
+    else:
+        return xac_jit_find_qemu_one("qemu-aarch64-static")
+
+# Read a little-endian u16 at `off` of a raw byte string.
+def xac_jit_u16_at(raw, off: int) -> int:
+    return (al_at(raw, off) | al_wrap((al_at(raw, al_wrap((off + 1))) << 8)))
+
+# Read a little-endian u64 at `off`, returning -1 for values >= 2^60 (never valid ELF offsets or sizes here).
+def xac_jit_u64_at(raw, off: int) -> int:
+    lo = bytes_u32_at(raw, off)
+    hi = bytes_u32_at(raw, al_wrap((off + 4)))
+    if (hi < 268435456):
+        return al_wrap((lo + al_wrap((hi << 32))))
+    else:
+        return -1
+
+# Round a note field size up to the ELF 4-byte note alignment.
+def xac_jit_align4(n: int) -> int:
+    r = (n & 3)
+    if al_num_eq(r, 0):
+        return n
+    else:
+        return al_wrap((n + al_wrap((4 - r))))
+
+# Collect `(file-start . file-end)` ranges of non-empty PT_LOAD segments, or 'invalid when any PT_LOAD lies
+# outside the file or has memsz < filesz.
+def xac_jit_collect_loads(raw, flen: int, phoff: int, i: int, phnum: int, acc):
+    if (i >= phnum):
+        return acc
+    else:
+        ph = al_wrap((phoff + al_wrap((i * 56))))
+        pty = bytes_u32_at(raw, ph)
+        if al_num_eq(pty, 1):
+            poff = xac_jit_u64_at(raw, al_wrap((ph + 8)))
+            pfsz = xac_jit_u64_at(raw, al_wrap((ph + 32)))
+            pmsz = xac_jit_u64_at(raw, al_wrap((ph + 40)))
+            if ((poff < 0) or (pfsz < 0) or (pmsz < pfsz) or (poff > flen) or (pfsz > al_wrap((flen - poff)))):
+                return sym("invalid")
+            else:
+                return xac_jit_collect_loads(raw, flen, phoff, al_wrap((i + 1)), phnum, (cons(cons(poff, al_wrap((poff + pfsz))), acc) if (pfsz > 0) else acc))
+        else:
+            return xac_jit_collect_loads(raw, flen, phoff, al_wrap((i + 1)), phnum, acc)
+
+# True iff the file range [lo, hi) lies entirely inside one collected PT_LOAD range.
+def xac_jit_in_loads_p(lo: int, hi: int, loads) -> bool:
+    if (loads is None):
+        return None
+    elif ((lo >= head(head(loads))) and (hi <= tail(head(loads)))):
+        return True
+    else:
+        return xac_jit_in_loads_p(lo, hi, tail(loads))
+
+# Walk the ELF notes in [pos, end) for the `ALIEN_AIR_1` JIT capability note (type 0x41495201) whose descriptor
+# matches the ELF machine: 'm4b-x64-jit (EM_X86_64) or 'a64-air-jit (EM_AARCH64); nil if none is present.
+def xac_jit_scan_note_entries(raw, pos: int, end: int, emach: int) -> Any:
+    if (al_wrap((pos + 12)) > end):
+        return None
+    else:
+        nsz = bytes_u32_at(raw, pos)
+        dsz = bytes_u32_at(raw, al_wrap((pos + 4)))
+        nty = bytes_u32_at(raw, al_wrap((pos + 8)))
+        if ((nsz > 1024) or (dsz > 4096)):
+            return None
+        else:
+            npad = xac_jit_align4(nsz)
+            dpad = xac_jit_align4(dsz)
+            nxt = al_wrap((al_wrap((pos + 12)) + al_wrap((npad + dpad))))
+            if ((nxt <= pos) or (nxt > end)):
+                return None
+            elif (al_num_eq(nty, 1095324161) and al_num_eq(nsz, 12) and al_num_eq(dsz, 16) and al_equal(al_sub(raw, al_wrap((pos + 12)), al_wrap((pos + 24))), ("ALIEN_" + "AIR_1" + bytes_byte(0)))):
+                desc = al_sub(raw, al_wrap((pos + 24)), al_wrap((pos + 40)))
+                if (al_num_eq(emach, 62) and al_equal(desc, ("M4B_X64_" + "JIT_V01" + bytes_byte(0)))):
+                    return sym("m4b-x64-jit")
+                elif (al_num_eq(emach, 183) and al_equal(desc, ("A64_AIR_" + "JIT_V01" + bytes_byte(0)))):
+                    return sym("a64-air-jit")
+                else:
+                    return xac_jit_scan_note_entries(raw, nxt, end, emach)
+            else:
+                return xac_jit_scan_note_entries(raw, nxt, end, emach)
+
+# Scan every PT_NOTE program header lying inside a PT_LOAD segment for the AIR JIT capability note.
+def xac_jit_scan_note_phdrs(raw, flen: int, phoff: int, i: int, phnum: int, loads, emach: int) -> Any:
+    if (i >= phnum):
+        return None
+    else:
+        ph = al_wrap((phoff + al_wrap((i * 56))))
+        pty = bytes_u32_at(raw, ph)
+        if al_num_eq(pty, 4):
+            poff = xac_jit_u64_at(raw, al_wrap((ph + 8)))
+            pfsz = xac_jit_u64_at(raw, al_wrap((ph + 32)))
+            pmsz = xac_jit_u64_at(raw, al_wrap((ph + 40)))
+            hit = (xac_jit_scan_note_entries(raw, poff, al_wrap((poff + pfsz)), emach) if ((poff >= 64) and (pfsz >= 12) and (pfsz <= 65536) and (pmsz >= pfsz) and (poff <= flen) and (pfsz <= al_wrap((flen - poff))) and al_truthy(xac_jit_in_loads_p(poff, al_wrap((poff + pfsz)), loads))) else None)
+            if (not (hit is None)):
+                return hit
+            else:
+                return xac_jit_scan_note_phdrs(raw, flen, phoff, al_wrap((i + 1)), phnum, loads, emach)
+        else:
+            return xac_jit_scan_note_phdrs(raw, flen, phoff, al_wrap((i + 1)), phnum, loads, emach)
+
+# Structurally inspect a static ELF64 LE executable (ET_EXEC, EV_CURRENT, 64-byte header) and return (e_machine .
+# note-kind) where note-kind is the AIR JIT capability found via PT_NOTE (or nil); (0 . nil) for unreadable, non-ELF
+# or malformed files. Marker bytes appended to a file or stored in user data never count: only a bounded PT_NOTE
+# inside a PT_LOAD does.
+# !caps: (!fs-ro !try)
+def xac_jit_inspect_bin(path: str) -> tuple[int, Any]:
+    if ((not al_truthy(xac_regular_file_p(path))) or (xac_file_size(path) > 268435456)):
+        return cons(0, None)
+    else:
+        tr = xa_try((lambda : mmap_file(path)))
+        if (vecp(tr) and (al_len(tr) >= 2) and al_eq(al_at(tr, 0), sym("ok"))):
+            raw = al_at(tr, 1)
+            flen = (al_len(raw) if stringp(raw) else 0)
+            if ((flen >= 64) and al_num_eq(al_at(raw, 0), 127) and al_num_eq(al_at(raw, 1), 69) and al_num_eq(al_at(raw, 2), 76) and al_num_eq(al_at(raw, 3), 70) and al_num_eq(al_at(raw, 4), 2) and al_num_eq(al_at(raw, 5), 1) and al_num_eq(al_at(raw, 6), 1)):
+                etype = xac_jit_u16_at(raw, 16)
+                emach = xac_jit_u16_at(raw, 18)
+                phoff = xac_jit_u64_at(raw, 32)
+                phent = xac_jit_u16_at(raw, 54)
+                phnum = xac_jit_u16_at(raw, 56)
+                if (al_num_eq(etype, 2) and al_num_eq(bytes_u32_at(raw, 20), 1) and al_num_eq(xac_jit_u16_at(raw, 52), 64) and al_num_eq(phent, 56) and (phnum >= 1) and (phnum <= 128) and (phoff >= 64) and (phoff <= flen) and (al_wrap((phnum * 56)) <= al_wrap((flen - phoff)))):
+                    loads = xac_jit_collect_loads(raw, flen, phoff, 0, phnum, None)
+                    if (al_eq(loads, sym("invalid")) or (loads is None)):
+                        return cons(0, None)
+                    else:
+                        return cons(emach, xac_jit_scan_note_phdrs(raw, flen, phoff, 0, phnum, loads, emach))
+                else:
+                    return cons(0, None)
+            else:
+                return cons(0, None)
+        else:
+            return cons(0, None)
+
+# Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
+# alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+# `xac-jit-safe-exec-p`, before the default alien-compiler.
+# !caps: (!fs-ro !exec)
+def xac_jit_resolve_comp_for(opts: XacOpts, self_dir: str, alt_name: Any) -> XacResult[str]:
+    if ((opts.get("compiler") is None) and stringp(alt_name)):
+        sib = xac_probe_exec(xac_join_all(xac_real_self_dir(self_dir), [alt_name]))
+        hit = ((lambda ph: (ph if al_truthy(xac_jit_safe_exec_p(ph)) else None))(xac_which(alt_name)) if (sib is None) else sib)
+        if (hit is None):
+            return xac_resolve_compiler(opts, self_dir)
+        else:
+            return cons(True, hit)
+    else:
+        return xac_resolve_compiler(opts, self_dir)
+
+# Absolute, symlink-resolved form of a compiler path for running it under qemu-aarch64, whose option parser would
+# otherwise take a relative path such as `-x/comp` for a flag; the path itself when it cannot be resolved.
+# !caps: (!fs-ro !try)
+def xac_jit_abs_comp(comp: str) -> str:
+    rp = xac_realpath(comp)
+    if (stringp(rp) and al_truthy(xac_abs_path_p(rp))):
+        return rp
+    else:
+        return comp
+
+# Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
+# carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
+# never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+# !caps: (!fs-ro !exec !try)
+def xac_jit_resolve_runner(opts: XacOpts, self_dir: str) -> XacResult[Any]:
+    if al_truthy(xac_a64_target_p(opts)):
+        host_a64 = xac_jit_host_a64_p()
+        qbin = (None if al_truthy(host_a64) else xac_jit_find_qemu())
+        if ((not al_truthy(host_a64)) and (qbin is None)):
+            return cons(None, "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)")
+        else:
+            cr = xac_jit_resolve_comp_for(opts, self_dir, "alien-compiler-a64")
+            if (head(cr) is None):
+                return cr
+            else:
+                comp = tail(cr)
+                info = xac_jit_inspect_bin(comp)
+                if al_eq(tail(info), sym("a64-air-jit")):
+                    if (qbin is None):
+                        return cons(True, cons(None, comp))
+                    else:
+                        return cons(True, cons([qbin], xac_jit_abs_comp(comp)))
+                elif al_num_eq(head(info), 183):
+                    return cons(None, ("--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " + comp + ")"))
+                else:
+                    return cons(None, ("--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: " + comp + ")"))
+    elif al_equal(opts.get("backend"), "air-m4b"):
+        cr = xac_jit_resolve_comp_for(opts, self_dir, "alien-compiler-air-m4b")
+        if (head(cr) is None):
+            return cr
+        else:
+            comp = tail(cr)
+            if al_eq(tail(xac_jit_inspect_bin(comp)), sym("m4b-x64-jit")):
+                return cons(True, cons(None, comp))
+            else:
+                return cons(None, ("--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: " + comp + ")"))
+    else:
+        cr = xac_resolve_compiler(opts, self_dir)
+        if (head(cr) is None):
+            return cr
+        else:
+            return cons(True, cons(None, tail(cr)))
+
+# Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
+# e.g. qemu-aarch64, when non-nil), and format output.
 # !caps: (!io !fs !exec)
-def xac_sjit_run_driver(opts: XacOpts, compiler: str, jit_path: str, io_pack: list[Any], fn_name: str, caps_str: str, max_bytes: str, max_steps: str, timeout_ms: str, safe_jit: bool, t0: int) -> int:
-    return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), (lambda input_path: (lambda driver_path: (lambda src: (lambda args_src: (lambda args_body: (lambda farg_data: (lambda lfarg_data: (lambda wrapped_args: (lambda has_farg: (lambda has_lfarg: (lambda farg_snap: (lambda lfarg_snap: (lambda _w1: (lambda _w1b: (lambda _w1c: (lambda drv: (lambda _w3: (lambda in_flag: (lambda r0: (lambda r0b: (lambda r1: (lambda r2: (lambda r3: (lambda gcsz_s: (lambda r4: (lambda r5: (lambda cmd: (lambda ex: (lambda _rm: (lambda rc: (lambda out: (lambda err: (lambda nrc: (lambda mode_s: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"mode\":", xac_json_str(mode_s), ",\"file\":", xac_json_str(jit_path), ",\"fn\":", xac_json_str(fn_name), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err_fn("jit", xac_pick_err_msg(out, err, "JIT sandbox execution failed"), fn_name, nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(("safe-jit" if al_truthy(safe_jit) else "sandbox")))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(xac_rm_temp_dir(tmp_dir)))(sys_exec(cmd, "")))(reverse(r5)))(xac_push_opt_flag(r4, "--no-typecheck", opts.get("no-typecheck"))))((xac_push_opt_kv(r3, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r3)))(opts.get("gc-size")))(xac_push_opt_flag(r2, "--gc-stats", opts.get("gc-stats"))))(xac_push_opt_flag(r1, "--format-program", opts.get("format-program"))))(xac_push_opt_flag(r0b, "--raw", opts.get("raw"))))((xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) if al_truthy(has_lfarg) else r0)))(reverse([compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args])))(("--file-arg" if al_truthy(safe_jit) else "--aln-file-arg")))(write_file(driver_path, drv)))(xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit)))((write_file(lfarg_snap, lfarg_data) if al_truthy(has_lfarg) else None)))((write_file(farg_snap, farg_data) if al_truthy(has_farg) else None)))(write_file(input_path, src)))((xac_path_join(tmp_dir, "aln_file_arg.aln") if al_truthy(has_lfarg) else None)))((xac_path_join(tmp_dir, "file_arg.dat") if al_truthy(has_farg) else None)))(al_bool((not (lfarg_data is None)))))(al_bool((not (farg_data is None)))))((("((" + args_body + "\n))") if al_truthy(args_body) else "((nil))")))(nth(3, io_pack)))(nth(2, io_pack)))(((lambda sb: (al_sub(args_src, sb, al_len(args_src)) if (sb > 0) else args_src))(xac_skip_shebang(args_src, al_len(args_src))) if al_truthy(args_src) else None)))(nth(1, io_pack)))(nth(0, io_pack)))(xac_path_join(tmp_dir, "driver.aln")))(xac_path_join(tmp_dir, "input.aln")))
+def xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: str, jit_path: str, io_pack: list[Any], fn_name: str, caps_str: str, max_bytes: str, max_steps: str, timeout_ms: str, safe_jit: bool, t0: int) -> int:
+    return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), (lambda input_path: (lambda driver_path: (lambda src: (lambda args_src: (lambda args_body: (lambda farg_data: (lambda lfarg_data: (lambda wrapped_args: (lambda has_farg: (lambda has_lfarg: (lambda farg_snap: (lambda lfarg_snap: (lambda _w1: (lambda _w1b: (lambda _w1c: (lambda drv: (lambda _w3: (lambda in_flag: (lambda r0: (lambda r0b: (lambda r1: (lambda r2: (lambda r3: (lambda gcsz_s: (lambda r4: (lambda r5: (lambda cmd: (lambda ex: (lambda _rm: (lambda rc: (lambda out: (lambda err: (lambda nrc: (lambda mode_s: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"mode\":", xac_json_str(mode_s), ",\"file\":", xac_json_str(jit_path), ",\"fn\":", xac_json_str(fn_name), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err_fn("jit", xac_pick_err_msg(out, err, "JIT sandbox execution failed"), fn_name, nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(("safe-jit" if al_truthy(safe_jit) else "sandbox")))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(xac_rm_temp_dir(tmp_dir)))(sys_exec(cmd, "")))(reverse(r5)))(xac_push_opt_flag(r4, "--no-typecheck", opts.get("no-typecheck"))))((xac_push_opt_kv(r3, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r3)))(opts.get("gc-size")))(xac_push_opt_flag(r2, "--gc-stats", opts.get("gc-stats"))))(xac_push_opt_flag(r1, "--format-program", opts.get("format-program"))))(xac_push_opt_flag(r0b, "--raw", opts.get("raw"))))((xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) if al_truthy(has_lfarg) else r0)))(reverse(append(exec_pfx, [compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args]))))(("--file-arg" if al_truthy(safe_jit) else "--aln-file-arg")))(write_file(driver_path, drv)))(xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit)))((write_file(lfarg_snap, lfarg_data) if al_truthy(has_lfarg) else None)))((write_file(farg_snap, farg_data) if al_truthy(has_farg) else None)))(write_file(input_path, src)))((xac_path_join(tmp_dir, "aln_file_arg.aln") if al_truthy(has_lfarg) else None)))((xac_path_join(tmp_dir, "file_arg.dat") if al_truthy(has_farg) else None)))(al_bool((not (lfarg_data is None)))))(al_bool((not (farg_data is None)))))((("((" + args_body + "\n))") if al_truthy(args_body) else "((nil))")))(nth(3, io_pack)))(nth(2, io_pack)))(((lambda sb: (al_sub(args_src, sb, al_len(args_src)) if (sb > 0) else args_src))(xac_skip_shebang(args_src, al_len(args_src))) if al_truthy(args_src) else None)))(nth(1, io_pack)))(nth(0, io_pack)))(xac_path_join(tmp_dir, "driver.aln")))(xac_path_join(tmp_dir, "input.aln")))
 
 # Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_jit_sandboxed(opts: XacOpts, self_dir: str, safe_jit: bool, t0: int) -> int:
     caps_str = al_map_get_or(opts, "caps", "none")
     max_bytes = al_map_get_or(opts, "max-bytes", "4194304")
@@ -1815,18 +2059,30 @@ def xac_do_jit_sandboxed(opts: XacOpts, self_dir: str, safe_jit: bool, t0: int) 
     elif ((not (lfarg is None)) and ((not al_truthy(xac_regular_file_p(lfarg))) or (xac_file_size(lfarg) > 1048576))):
         return xac_err_opts(opts, "jit", ("--aln-file-arg missing or exceeds 1048576 byte limit: " + lfarg), 1, t0)
     else:
-        return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(compiler(xac_resolve_compiler(opts, self_dir))), (lambda src: (lambda farg_data: (lambda lfarg_data: (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, compiler, jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)))))((None if (lfarg is None) else read_file(lfarg))))((None if (farg is None) else read_file(farg))))(read_file(jit_path)))
+        return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))), (lambda src: (lambda farg_data: (lambda lfarg_data: (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)))))((None if (lfarg is None) else read_file(lfarg))))((None if (farg is None) else read_file(farg))))(read_file(jit_path)))
 
-# Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+# Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
+# then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 # !caps: (!io !fs !exec !try)
 def xac_do_jit(opts: XacOpts, self_dir: str, t0: int) -> int:
     safe_jit = al_bool((not (opts.get("safe-jit") is None)))
     sandbox = al_bool((not (opts.get("sandbox") is None)))
     b = opts.get("backend")
-    if al_truthy(xac_a64_target_p(opts)):
-        return xac_err_opts(opts, "jit", "--jit-aln does not support --target aarch64-linux", 1, t0)
-    elif (al_equal(b, "gas") or al_equal(b, "air")):
+    a64 = xac_a64_target_p(opts)
+    air_mode = (a64 if al_truthy(a64) else al_equal(b, "air-m4b"))
+    mode_s = ("--target aarch64-linux" if al_truthy(a64) else "--backend air-m4b")
+    if (not (al_equal(b, "elf") or al_equal(b, "air-m4b"))):
         return xac_err_opts(opts, "jit", ("--jit-aln does not support --backend " + b), 1, t0)
+    elif (al_truthy(a64) and al_equal(b, "air-m4b")):
+        return xac_err_opts(opts, "jit", "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)", 1, t0)
+    elif (al_truthy(air_mode) and (not (opts.get("bench") is None))):
+        return xac_err_opts(opts, "jit", ("--jit-aln with " + mode_s + " does not support --bench"), 1, t0)
+    elif (al_truthy(air_mode) and al_truthy(opts.get("profile"))):
+        return xac_err_opts(opts, "jit", ("--jit-aln with " + mode_s + " does not support --profile / --profile-json"), 1, t0)
+    elif (al_truthy(air_mode) and al_truthy(opts.get("format-program"))):
+        return xac_err_opts(opts, "jit", ("--jit-aln with " + mode_s + " does not support --format-program"), 1, t0)
+    elif (al_truthy(a64) and al_truthy(safe_jit) and (not al_truthy(xac_jit_host_a64_p()))):
+        return xac_err_opts(opts, "jit", "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)", 1, t0)
     elif (al_truthy(safe_jit) or al_truthy(sandbox)):
         return xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0)
     else:
@@ -1838,7 +2094,7 @@ def xac_do_jit(opts: XacOpts, self_dir: str, t0: int) -> int:
             if (not al_truthy(xac_regular_file_p(jit_path))):
                 return xac_err_opts(opts, "jit", ("JIT input file not found: " + jit_path), 1, t0)
             else:
-                return xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, jit_path), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "jit", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(), (lambda run_fn: (lambda base0: (lambda base1: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (lambda nrc: (xac_cleanup_bundle(bpair), (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"file\":", xac_json_str(jit_path), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err("jit", xac_pick_err_msg(out, err, "JIT execution failed"), nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))[-1])(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(xac_append_run_flags(base1, opts)))((base0 if (run_fn is None) else append(base0, ["--call", run_fn]))))(([compiler, "--no-typecheck", "--jit-aln", work_path] if al_truthy(opts.get("no-typecheck")) else [compiler, "--jit-aln", work_path])))(opts.get("run"))))
+                return xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, jit_path), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "jit", e, 1, t0))[-1]), (runner(xac_jit_resolve_runner(opts, self_dir)))(), (lambda compiler: (lambda run_fn: (lambda base0: (lambda base1: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (lambda nrc: (xac_cleanup_bundle(bpair), (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"file\":", xac_json_str(jit_path), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err("jit", xac_pick_err_msg(out, err, "JIT execution failed"), nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))[-1])(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(xac_append_run_flags(base1, opts)))((base0 if (run_fn is None) else append(base0, ["--call", run_fn]))))(append(head(runner), ([compiler, "--no-typecheck", "--jit-aln", work_path] if al_truthy(opts.get("no-typecheck")) else [compiler, "--jit-aln", work_path]))))(opts.get("run")))(tail(runner))))
 
 # Pick the default compiler ELF entrypoint symbol matching the requested -O2, --shake, and --profile flags.
 def xac_select_elf_entry(opts: XacOpts) -> str:
@@ -2069,10 +2325,11 @@ def xac_publish_gas(opts: XacOpts, s_path: str, bin_path: str, err: str, t0: int
     else:
         return xac_finish_build(opts, bin_path, "gas", err, t0, emit_ok)
 
-# Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin.
+# Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+# ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
 # !caps: !exec
 def xac_resolve_ext_bin(name: str) -> str:
-    sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac"
+    sh_cmd = (xac_sh_trust_fns() + "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", name], "")
     p = (head(tail(ex)) if al_num_eq(head(ex), 0) else "")
     if (al_len(p) > 0):

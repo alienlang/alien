@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 528 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 532 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7420,8 +7420,8 @@ func xaPageAlign(n any) any {
 	}
 }
 
-// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-func xaPushElfEhdrRaw(entry any, acc any) any {
+// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+func xaPushElfEhdrPhnumRaw(entry any, phnum any, acc any) any {
 	__th_1 := acc
 	__th_2 := alCons(xaPk4(127, 69, 76, 70), __th_1)
 	__th_3 := alCons(xaPk4(2, 1, 1, 0), __th_2)
@@ -7432,8 +7432,45 @@ func xaPushElfEhdrRaw(entry any, acc any) any {
 	__th_8 := xaPushU64Raw(64, __th_7)
 	__th_9 := alCons(-12, __th_8)
 	__th_10 := alCons(xaPk4(64, 0, 56, 0), __th_9)
-	__th_11 := alCons(xaPk4(2, 0, 0, 0), __th_10)
+	__th_11 := alCons(xaPkU32(phnum), __th_10)
 	return alCons(-4, __th_11)
+}
+
+// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+func xaPushElfEhdrRaw(entry any, acc any) any {
+	return xaPushElfEhdrPhnumRaw(entry, 2, acc)
+}
+
+// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+func xaElfAirJitCodeOff() any {
+	return 272
+}
+
+// Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
+// (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
+// AIR compiler binaries; it must be the last PHDR so the note bytes land at 232..272.
+func xaPushAirJitNoteRaw(vbase any, desc any, acc any) any {
+	if (!(stringp(desc) && (alLen(desc) == 15))) {
+		panic("AIR JIT ELF note descriptor must be a 15-byte string")
+	} else {
+		nva := (vbase + 232)
+		__th_1 := acc
+		__th_2 := alCons(xaPkU32(4), __th_1)
+		__th_3 := alCons(xaPkU32(4), __th_2)
+		__th_4 := xaPushU64Raw(232, __th_3)
+		__th_5 := xaPushU64Raw(nva, __th_4)
+		__th_6 := xaPushU64Raw(nva, __th_5)
+		__th_7 := xaPushU64Raw(40, __th_6)
+		__th_8 := xaPushU64Raw(40, __th_7)
+		__th_9 := xaPushU64Raw(4, __th_8)
+		__th_10 := alCons(xaPkU32(12), __th_9)
+		__th_11 := alCons(xaPkU32(16), __th_10)
+		__th_12 := alCons(xaPkU32(1095324161), __th_11)
+		__th_13 := alCons(alCat("ALIEN_", "AIR_1"), __th_12)
+		__th_14 := alCons(-1, __th_13)
+		__th_15 := alCons(desc, __th_14)
+		return alCons(-1, __th_15)
+	}
 }
 
 // Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
@@ -8380,8 +8417,9 @@ func xaStreamResolveLoop(revacc any, tbl any, out any) any {
 	}
 }
 
-// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching.
-func xaStreamFinishElf(sst any, rtdata any, udata any, bsssize any) any {
+// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
+// `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
+func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc any) any {
 	vbase := 4194304
 	codeend := alHead(sst)
 	tbl1 := nth(1, sst)
@@ -8405,12 +8443,19 @@ func xaStreamFinishElf(sst any, rtdata any, udata any, bsssize any) any {
 	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, r4)
 	r5 := xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)
 	bodychunks := xaStreamResolveAll(r5, tbl3)
-	h0 := xaPushElfEhdrRaw(entry, nil)
+	noteP := (!(noteDesc == nil))
+	h0 := xaPushElfEhdrPhnumRaw(entry, func() any { if alTruthy(noteP) { return 3 }; return 2 }(), nil)
 	h1 := xaPushElfPhdrRaw(5, 0, vbase, codeend, codeend, h0)
 	h2 := xaPushElfPhdrRaw(6, dataoff, datavaddr, datasz, dmemsz, h1)
-	chunks := xaRevPrepend(h2, bodychunks)
+	h3 := func() any { if alTruthy(noteP) { return xaPushAirJitNoteRaw(vbase, noteDesc, h2) }; return h2 }()
+	chunks := xaRevPrepend(h3, bodychunks)
 	totbytes := (dataoff + datasz)
 	return alCons(totbytes, chunks)
+}
+
+// Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
+func xaStreamFinishElf(sst any, rtdata any, udata any, bsssize any) any {
+	return xaStreamFinishElfOpts(sst, rtdata, udata, bsssize, nil)
 }
 
 // Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.

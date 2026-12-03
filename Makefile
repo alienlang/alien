@@ -58,7 +58,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 	@if [ "$(NO_RENDER)" = "0" ]; then $(run-render-src); fi
@@ -320,6 +320,11 @@ air-m4a-selftest: build/alien-compiler build/alien build/alien-air-eval build/al
 
 air-m4b-selftest: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
+
+# x86-64 AIR W^X JIT gate: live air-m4b JIT/sandboxes/defmacro, CLI --jit-aln (air-m4b + aarch64 via qemu-aarch64),
+# PT_NOTE capability checks, and a legacy-JIT-poisoned air-m4b compiler self-hosting defmacro to a fixed point
+air-m4b-jit-selftest: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_jit_selftest.aln
 
 air-m5a-selftest: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5a_selftest.aln

@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 395 fns, 0 structs | 160 effectful]
-// effects: sys-exec=57, io=2
+// [Alien pure view (rust) | 411 fns, 0 structs | 168 effectful]
+// effects: sys-exec=60, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -796,11 +796,11 @@ pub fn xac_probe_exec(paths: XacStrList) -> Val {
     }
 }
 
-/// Security: only ABSOLUTE results are accepted, so a "." / empty PATH entry (or a
-/// CWD-relative hit) can never make the CLI run a repo-planted tool.
+/// Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
+/// POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
 // !caps: (!fs-ro !exec)
 pub fn xac_which(name: String) -> Val {
-    let ex = sys_exec(vec!["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
+    let ex = sys_exec(vec!["/bin/sh", "-c", "set -f; unset -f printf test 2>/dev/null; case \"$1\" in ''|*/*) exit 1;; esac; IFS=:; for _d in $PATH; do case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ]; then printf %s \"$_p\"; exit 0; fi; done; exit 1", "_", name], "");
     let rc = nth(0, ex);
     let out = xac_trim(nth(1, ex));
     if ((rc == 0) && al_truthy(xac_abs_path_p(out)) && al_truthy(xac_executable_p(out))) {
@@ -808,6 +808,13 @@ pub fn xac_which(name: String) -> Val {
     } else {
         None
     }
+}
+
+/// POSIX shell trust predicates for tool discovery (the lib/exp/sh.aln policy): same-named shell functions are unset
+/// and external tools run with PATH pinned; upg_ok/chk/anc_ok vet ownership and writability of every ancestor up to /,
+/// chk_hit vets a hit and its readlink -f target, and path_hit prints the first vetted absolute-$PATH match.
+pub fn xac_sh_trust_fns() -> String {
+    "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )"
 }
 
 /// Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
@@ -2239,9 +2246,304 @@ pub fn xac_sjit_driver_src(farg_snap: Val, has_lfarg: bool, fn_name: String, cap
     bytes_concat(vec!["(def xac-proper-list-p (xs)\n", "  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n", "(def xac-safe-jit-run ", params, " ", caps_ann, "\n", "  (let* ((args ", args_expr, ")\n", "         (res ", sb_call, "))\n", "    (if (and (vecp res) (fx>= (len res) 2) (eq (at res 0) 'ok))\n", "      (at res 1)\n", "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n", "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"])
 }
 
-/// Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
+/// Report whether the host kernel runs natively on AArch64 (`uname -m` is aarch64 or arm64).
+// !caps: !exec
+pub fn xac_jit_host_a64_p() -> bool {
+    let ex = sys_exec(vec!["uname", "-m"], "");
+    let m = (if (nth(0, ex) == 0) { xac_trim(nth(1, ex)) } else { "" });
+    ((m == "aarch64") || (m == "arm64"))
+}
+
+/// Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
+/// `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
+/// passes `anc_ok`, and entries under $HOME are owned by the current user.
+// !caps: (!fs-ro !exec)
+pub fn xac_jit_safe_exec_p(path: Val) -> bool {
+    if ((!stringp(path)) || (!al_truthy(xac_abs_path_p(path))) || (!al_truthy(xac_regular_file_p(path))) || (!al_truthy(xac_executable_p(path))) || al_truthy(xac_has_bad_path_ctrl_p(path))) {
+        None
+    } else {
+        (nth(0, sys_exec(vec!["/bin/sh", "-c", concat(xac_sh_trust_fns(), "; chk_hit \"$1\""), "_", path], "")) == 0)
+    }
+}
+
+/// Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
+/// (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
+// !caps: (!fs-ro !exec)
+pub fn xac_jit_find_qemu_one(name: String) -> Val {
+    let q1 = xac_resolve_ext_bin(name);
+    if (al_truthy(xac_abs_path_p(q1)) && al_truthy(xac_regular_file_p(q1)) && al_truthy(xac_executable_p(q1))) {
+        q1
+    } else {
+        let ex = sys_exec(vec!["/bin/sh", "-c", concat(xac_sh_trust_fns(), "; path_hit \"$1\""), "_", name], "");
+        let q2 = (if (nth(0, ex) == 0) { nth(1, ex) } else { None });
+        if al_truthy(xac_jit_safe_exec_p(q2)) {
+            q2
+        } else {
+            None
+        }
+    }
+}
+
+/// Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
+// !caps: (!fs-ro !exec)
+pub fn xac_jit_find_qemu() -> Val {
+    let q1 = xac_jit_find_qemu_one("qemu-aarch64");
+    if (!q1.is_none()) {
+        q1
+    } else {
+        xac_jit_find_qemu_one("qemu-aarch64-static")
+    }
+}
+
+/// Read a little-endian u16 at `off` of a raw byte string.
+pub fn xac_jit_u16_at(raw: Val, off: i64) -> i64 {
+    (al_at(raw, off) | al_wrap((al_at(raw, al_wrap((off + 1))) << 8)))
+}
+
+/// Read a little-endian u64 at `off`, returning -1 for values >= 2^60 (never valid ELF offsets or sizes here).
+pub fn xac_jit_u64_at(raw: Val, off: i64) -> i64 {
+    let lo = bytes_u32_at(raw, off);
+    let hi = bytes_u32_at(raw, al_wrap((off + 4)));
+    if (hi < 268435456) {
+        al_wrap((lo + al_wrap((hi << 32))))
+    } else {
+        -1
+    }
+}
+
+/// Round a note field size up to the ELF 4-byte note alignment.
+pub fn xac_jit_align4(n: i64) -> i64 {
+    let r = (n & 3);
+    if (r == 0) {
+        n
+    } else {
+        al_wrap((n + al_wrap((4 - r))))
+    }
+}
+
+/// Collect `(file-start . file-end)` ranges of non-empty PT_LOAD segments, or 'invalid when any PT_LOAD lies
+/// outside the file or has memsz < filesz.
+pub fn xac_jit_collect_loads(raw: Val, flen: i64, phoff: i64, i: i64, phnum: i64, acc: Val) -> Val {
+    if (i >= phnum) {
+        acc
+    } else {
+        let ph = al_wrap((phoff + al_wrap((i * 56))));
+        let pty = bytes_u32_at(raw, ph);
+        if (pty == 1) {
+            let poff = xac_jit_u64_at(raw, al_wrap((ph + 8)));
+            let pfsz = xac_jit_u64_at(raw, al_wrap((ph + 32)));
+            let pmsz = xac_jit_u64_at(raw, al_wrap((ph + 40)));
+            if ((poff < 0) || (pfsz < 0) || (pmsz < pfsz) || (poff > flen) || (pfsz > al_wrap((flen - poff)))) {
+                sym("invalid")
+            } else {
+                xac_jit_collect_loads(raw, flen, phoff, al_wrap((i + 1)), phnum, (if (pfsz > 0) { cons(cons(poff, al_wrap((poff + pfsz))), acc) } else { acc }))
+            }
+        } else {
+            xac_jit_collect_loads(raw, flen, phoff, al_wrap((i + 1)), phnum, acc)
+        }
+    }
+}
+
+/// True iff the file range [lo, hi) lies entirely inside one collected PT_LOAD range.
+pub fn xac_jit_in_loads_p(lo: i64, hi: i64, loads: Val) -> bool {
+    if loads.is_none() {
+        None
+    } else if ((lo >= head(head(loads))) && (hi <= tail(head(loads)))) {
+        true
+    } else {
+        xac_jit_in_loads_p(lo, hi, tail(loads))
+    }
+}
+
+/// Walk the ELF notes in [pos, end) for the `ALIEN_AIR_1` JIT capability note (type 0x41495201) whose descriptor
+/// matches the ELF machine: 'm4b-x64-jit (EM_X86_64) or 'a64-air-jit (EM_AARCH64); nil if none is present.
+pub fn xac_jit_scan_note_entries(raw: Val, pos: i64, end: i64, emach: i64) -> Val {
+    if (al_wrap((pos + 12)) > end) {
+        None
+    } else {
+        let nsz = bytes_u32_at(raw, pos);
+        let dsz = bytes_u32_at(raw, al_wrap((pos + 4)));
+        let nty = bytes_u32_at(raw, al_wrap((pos + 8)));
+        if ((nsz > 1024) || (dsz > 4096)) {
+            None
+        } else {
+            let npad = xac_jit_align4(nsz);
+            let dpad = xac_jit_align4(dsz);
+            let nxt = al_wrap((al_wrap((pos + 12)) + al_wrap((npad + dpad))));
+            if ((nxt <= pos) || (nxt > end)) {
+                None
+            } else if ((nty == 1095324161) && (nsz == 12) && (dsz == 16) && ((&raw[al_wrap((pos + 12))..al_wrap((pos + 24))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == concat("ALIEN_", "AIR_1", bytes_byte(0)))) {
+                let desc = (&raw[al_wrap((pos + 24))..al_wrap((pos + 40))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                if ((emach == 62) && (desc == concat("M4B_X64_", "JIT_V01", bytes_byte(0)))) {
+                    sym("m4b-x64-jit")
+                } else if ((emach == 183) && (desc == concat("A64_AIR_", "JIT_V01", bytes_byte(0)))) {
+                    sym("a64-air-jit")
+                } else {
+                    xac_jit_scan_note_entries(raw, nxt, end, emach)
+                }
+            } else {
+                xac_jit_scan_note_entries(raw, nxt, end, emach)
+            }
+        }
+    }
+}
+
+/// Scan every PT_NOTE program header lying inside a PT_LOAD segment for the AIR JIT capability note.
+pub fn xac_jit_scan_note_phdrs(raw: Val, flen: i64, phoff: i64, i: i64, phnum: i64, loads: Val, emach: i64) -> Val {
+    if (i >= phnum) {
+        None
+    } else {
+        let ph = al_wrap((phoff + al_wrap((i * 56))));
+        let pty = bytes_u32_at(raw, ph);
+        if (pty == 4) {
+            let poff = xac_jit_u64_at(raw, al_wrap((ph + 8)));
+            let pfsz = xac_jit_u64_at(raw, al_wrap((ph + 32)));
+            let pmsz = xac_jit_u64_at(raw, al_wrap((ph + 40)));
+            let hit = (if ((poff >= 64) && (pfsz >= 12) && (pfsz <= 65536) && (pmsz >= pfsz) && (poff <= flen) && (pfsz <= al_wrap((flen - poff))) && al_truthy(xac_jit_in_loads_p(poff, al_wrap((poff + pfsz)), loads))) { xac_jit_scan_note_entries(raw, poff, al_wrap((poff + pfsz)), emach) } else { None });
+            if (!hit.is_none()) {
+                hit
+            } else {
+                xac_jit_scan_note_phdrs(raw, flen, phoff, al_wrap((i + 1)), phnum, loads, emach)
+            }
+        } else {
+            xac_jit_scan_note_phdrs(raw, flen, phoff, al_wrap((i + 1)), phnum, loads, emach)
+        }
+    }
+}
+
+/// Structurally inspect a static ELF64 LE executable (ET_EXEC, EV_CURRENT, 64-byte header) and return (e_machine .
+/// note-kind) where note-kind is the AIR JIT capability found via PT_NOTE (or nil); (0 . nil) for unreadable, non-ELF
+/// or malformed files. Marker bytes appended to a file or stored in user data never count: only a bounded PT_NOTE
+/// inside a PT_LOAD does.
+// !caps: (!fs-ro !try)
+pub fn xac_jit_inspect_bin(path: String) -> (i64, Val) {
+    if ((!al_truthy(xac_regular_file_p(path))) || (xac_file_size(path) > 268435456)) {
+        cons(0, None)
+    } else {
+        let tr = xa_try((|| {
+    mmap_file(path)
+}));
+        if (vecp(tr) && (tr.len() >= 2) && al_eq(al_at(tr, 0), sym("ok"))) {
+            let raw = al_at(tr, 1);
+            let flen = (if stringp(raw) { raw.len() } else { 0 });
+            if ((flen >= 64) && (al_at(raw, 0) == 127) && (al_at(raw, 1) == 69) && (al_at(raw, 2) == 76) && (al_at(raw, 3) == 70) && (al_at(raw, 4) == 2) && (al_at(raw, 5) == 1) && (al_at(raw, 6) == 1)) {
+                let etype = xac_jit_u16_at(raw, 16);
+                let emach = xac_jit_u16_at(raw, 18);
+                let phoff = xac_jit_u64_at(raw, 32);
+                let phent = xac_jit_u16_at(raw, 54);
+                let phnum = xac_jit_u16_at(raw, 56);
+                if ((etype == 2) && (bytes_u32_at(raw, 20) == 1) && (xac_jit_u16_at(raw, 52) == 64) && (phent == 56) && (phnum >= 1) && (phnum <= 128) && (phoff >= 64) && (phoff <= flen) && (al_wrap((phnum * 56)) <= al_wrap((flen - phoff)))) {
+                    let loads = xac_jit_collect_loads(raw, flen, phoff, 0, phnum, None);
+                    if (al_eq(loads, sym("invalid")) || loads.is_none()) {
+                        cons(0, None)
+                    } else {
+                        cons(emach, xac_jit_scan_note_phdrs(raw, flen, phoff, 0, phnum, loads, emach))
+                    }
+                } else {
+                    cons(0, None)
+                }
+            } else {
+                cons(0, None)
+            }
+        } else {
+            cons(0, None)
+        }
+    }
+}
+
+/// Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
+/// alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+/// `xac-jit-safe-exec-p`, before the default alien-compiler.
+// !caps: (!fs-ro !exec)
+pub fn xac_jit_resolve_comp_for(opts: XacOpts, self_dir: String, alt_name: Val) -> XacResult<String> {
+    if (opts.get("compiler").is_none() && stringp(alt_name)) {
+        let sib = xac_probe_exec(xac_join_all(xac_real_self_dir(self_dir), vec![alt_name]));
+        let hit = (if sib.is_none() { {
+    let ph = xac_which(alt_name);
+    if al_truthy(xac_jit_safe_exec_p(ph)) {
+        ph
+    } else {
+        None
+    }
+} } else { sib });
+        if hit.is_none() {
+            xac_resolve_compiler(opts, self_dir)
+        } else {
+            cons(true, hit)
+        }
+    } else {
+        xac_resolve_compiler(opts, self_dir)
+    }
+}
+
+/// Absolute, symlink-resolved form of a compiler path for running it under qemu-aarch64, whose option parser would
+/// otherwise take a relative path such as `-x/comp` for a flag; the path itself when it cannot be resolved.
+// !caps: (!fs-ro !try)
+pub fn xac_jit_abs_comp(comp: String) -> String {
+    let rp = xac_realpath(comp);
+    if (stringp(rp) && al_truthy(xac_abs_path_p(rp))) {
+        rp
+    } else {
+        comp
+    }
+}
+
+/// Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
+/// carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
+/// never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+// !caps: (!fs-ro !exec !try)
+pub fn xac_jit_resolve_runner(opts: XacOpts, self_dir: String) -> XacResult<Val> {
+    if al_truthy(xac_a64_target_p(opts)) {
+        let host_a64 = xac_jit_host_a64_p();
+        let qbin = (if al_truthy(host_a64) { None } else { xac_jit_find_qemu() });
+        if ((!al_truthy(host_a64)) && qbin.is_none()) {
+            cons(None, "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)")
+        } else {
+            let cr = xac_jit_resolve_comp_for(opts, self_dir, "alien-compiler-a64");
+            if head(cr).is_none() {
+                cr
+            } else {
+                let comp = tail(cr);
+                let info = xac_jit_inspect_bin(comp);
+                if al_eq(tail(info), sym("a64-air-jit")) {
+                    if qbin.is_none() {
+                        cons(true, cons(None, comp))
+                    } else {
+                        cons(true, cons(vec![qbin], xac_jit_abs_comp(comp)))
+                    }
+                } else if (head(info) == 183) {
+                    cons(None, concat("--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: ", comp, ")"))
+                } else {
+                    cons(None, concat("--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: ", comp, ")"))
+                }
+            }
+        }
+    } else if (opts.get("backend") == "air-m4b") {
+        let cr = xac_jit_resolve_comp_for(opts, self_dir, "alien-compiler-air-m4b");
+        if head(cr).is_none() {
+            cr
+        } else {
+            let comp = tail(cr);
+            if al_eq(tail(xac_jit_inspect_bin(comp)), sym("m4b-x64-jit")) {
+                cons(true, cons(None, comp))
+            } else {
+                cons(None, concat("--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: ", comp, ")"))
+            }
+        }
+    } else {
+        let cr = xac_resolve_compiler(opts, self_dir);
+        if head(cr).is_none() {
+            cr
+        } else {
+            cons(true, cons(None, tail(cr)))
+        }
+    }
+}
+
+/// Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
+/// e.g. qemu-aarch64, when non-nil), and format output.
 // !caps: (!io !fs !exec)
-pub fn xac_sjit_run_driver(opts: XacOpts, compiler: String, jit_path: String, io_pack: Vec<Val>, fn_name: String, caps_str: String, max_bytes: String, max_steps: String, timeout_ms: String, safe_jit: bool, t0: i64) -> i64 {
+pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String, jit_path: String, io_pack: Vec<Val>, fn_name: String, caps_str: String, max_bytes: String, max_steps: String, timeout_ms: String, safe_jit: bool, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), {
     let input_path = xac_path_join(tmp_dir, "input.aln");
     let driver_path = xac_path_join(tmp_dir, "driver.aln");
@@ -2268,7 +2570,7 @@ pub fn xac_sjit_run_driver(opts: XacOpts, compiler: String, jit_path: String, io
     let drv = xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit);
     let _w3 = write_file(driver_path, drv);
     let in_flag = (if al_truthy(safe_jit) { "--file-arg" } else { "--aln-file-arg" });
-    let r0 = reverse(vec![compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args]);
+    let r0 = reverse(append(exec_pfx, vec![compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args]));
     let r0b = (if al_truthy(has_lfarg) { xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) } else { r0 });
     let r1 = xac_push_opt_flag(r0b, "--raw", opts.get("raw"));
     let r2 = xac_push_opt_flag(r1, "--format-program", opts.get("format-program"));
@@ -2299,7 +2601,7 @@ pub fn xac_sjit_run_driver(opts: XacOpts, compiler: String, jit_path: String, io
 }
 
 /// Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_do_jit_sandboxed(opts: XacOpts, self_dir: String, safe_jit: bool, t0: i64) -> i64 {
     let caps_str = al_map_get_or(opts, "caps", "none");
     let max_bytes = al_map_get_or(opts, "max-bytes", "4194304");
@@ -2329,7 +2631,7 @@ pub fn xac_do_jit_sandboxed(opts: XacOpts, self_dir: String, safe_jit: bool, t0:
     } else if ((!lfarg.is_none()) && ((!al_truthy(xac_regular_file_p(lfarg))) || (xac_file_size(lfarg) > 1048576))) {
         xac_err_opts(opts, "jit", concat("--aln-file-arg missing or exceeds 1048576 byte limit: ", lfarg), 1, t0)
     } else {
-        xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(compiler(xac_resolve_compiler(opts, self_dir))), {
+        xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))), {
     let src = read_file(jit_path);
     let farg_data = (if farg.is_none() { None } else { read_file(farg) });
     let lfarg_data = (if lfarg.is_none() { None } else { read_file(lfarg) });
@@ -2340,22 +2642,34 @@ pub fn xac_do_jit_sandboxed(opts: XacOpts, self_dir: String, safe_jit: bool, t0:
     } else if ((!lfarg_data.is_none()) && (lfarg_data.len() > 1048576)) {
         xac_err_opts(opts, "jit", concat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0)
     } else {
-        xac_sjit_run_driver(opts, compiler, jit_path, vec![src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)
+        xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, vec![src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)
     }
 })
     }
 }
 
-/// Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+/// Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
+/// then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_jit(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let safe_jit = (!opts.get("safe-jit").is_none());
     let sandbox = (!opts.get("sandbox").is_none());
     let b = opts.get("backend");
-    if al_truthy(xac_a64_target_p(opts)) {
-        xac_err_opts(opts, "jit", "--jit-aln does not support --target aarch64-linux", 1, t0)
-    } else if ((b == "gas") || (b == "air")) {
+    let a64 = xac_a64_target_p(opts);
+    let air_mode = (if al_truthy(a64) { a64 } else { (b == "air-m4b") });
+    let mode_s = (if al_truthy(a64) { "--target aarch64-linux" } else { "--backend air-m4b" });
+    if (!((b == "elf") || (b == "air-m4b"))) {
         xac_err_opts(opts, "jit", concat("--jit-aln does not support --backend ", b), 1, t0)
+    } else if (al_truthy(a64) && (b == "air-m4b")) {
+        xac_err_opts(opts, "jit", "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)", 1, t0)
+    } else if (al_truthy(air_mode) && (!opts.get("bench").is_none())) {
+        xac_err_opts(opts, "jit", concat("--jit-aln with ", mode_s, " does not support --bench"), 1, t0)
+    } else if (al_truthy(air_mode) && al_truthy(opts.get("profile"))) {
+        xac_err_opts(opts, "jit", concat("--jit-aln with ", mode_s, " does not support --profile / --profile-json"), 1, t0)
+    } else if (al_truthy(air_mode) && al_truthy(opts.get("format-program"))) {
+        xac_err_opts(opts, "jit", concat("--jit-aln with ", mode_s, " does not support --format-program"), 1, t0)
+    } else if (al_truthy(a64) && al_truthy(safe_jit) && (!al_truthy(xac_jit_host_a64_p()))) {
+        xac_err_opts(opts, "jit", "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)", 1, t0)
     } else if (al_truthy(safe_jit) || al_truthy(sandbox)) {
         xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0)
     } else {
@@ -2370,9 +2684,10 @@ pub fn xac_do_jit(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, jit_path), xac_let_ok_with(e({
     xac_cleanup_bundle(bpair);
     xac_err_opts(opts, "jit", e, 1, t0)
-}), (compiler(xac_resolve_compiler(opts, self_dir)))(), {
+}), (runner(xac_jit_resolve_runner(opts, self_dir)))(), {
+    let compiler = tail(runner);
     let run_fn = opts.get("run");
-    let base0 = (if al_truthy(opts.get("no-typecheck")) { vec![compiler, "--no-typecheck", "--jit-aln", work_path] } else { vec![compiler, "--jit-aln", work_path] });
+    let base0 = append(head(runner), (if al_truthy(opts.get("no-typecheck")) { vec![compiler, "--no-typecheck", "--jit-aln", work_path] } else { vec![compiler, "--jit-aln", work_path] }));
     let base1 = (if run_fn.is_none() { base0 } else { append(base0, vec!["--call", run_fn]) });
     let cmd = xac_append_run_flags(base1, opts);
     let ex = sys_exec(cmd, "");
@@ -2704,10 +3019,11 @@ pub fn xac_publish_gas(opts: XacOpts, s_path: String, bin_path: String, err: Str
     }
 }
 
-/// Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin.
+/// Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+/// ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
 // !caps: !exec
 pub fn xac_resolve_ext_bin(name: String) -> String {
-    let sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac";
+    let sh_cmd = concat(xac_sh_trust_fns(), "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac");
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", name], "");
     let p = (if (head(ex) == 0) { head(tail(ex)) } else { "" });
     if (p.len() > 0) {

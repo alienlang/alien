@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 825 fns, 0 structs | 118 effectful]
+// [Alien pure view (ts) | 829 fns, 0 structs | 120 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3701,12 +3701,30 @@ export function xaCompileAirA64ToJitSandbox(forms0: unknown, symalist: unknown, 
   return xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps);
 }
 
-/** Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded). */
+/** Dispatch x86-64 W^X JIT compilation to the AIR x86-64 backend. */
+/** @caps (!jit !io !try) */
+export function xaCompileAirX64ToJit(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  return xaBeX64CompileJit(forms, symalist, jitvbase);
+}
+
+/** Dispatch sandboxed x86-64 W^X JIT compilation to the AIR x86-64 backend. */
+/** @caps !io */
+export function xaCompileAirX64ToJitSandbox(forms0: unknown, symalist: unknown, jitvbase: unknown, caps: unknown): unknown {
+  return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps);
+}
+
+/**
+ * Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
+ * `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
+ * otherwise the legacy x86-64 codegen for legacy-runtime hosts.
+ */
 /** @caps (!jit !io !try) */
 export function xaJitCompile(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
   const seedtbl = xaBuildSymTblLoop(symalist, null);
   if ((!(xaSbGet("__xa_arch_a64", seedtbl) === null))) {
     return xaBeA64CompileJit(forms, symalist, jitvbase);
+  } else if ((!(xaSbGet("__xa_arch_x64_air", seedtbl) === null))) {
+    return xaBeX64CompileJit(forms, symalist, jitvbase);
   } else {
     const uforms = xaExpandUserMacros(forms);
     const mforms = xaPrepFormsWith(uforms, xaFormsUseStdP([uforms]));
@@ -3847,12 +3865,17 @@ export function xaSbxCheckDepth(forms: unknown): unknown {
   }
 }
 
-/** Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules. */
+/**
+ * Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
+ * no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
+ */
 /** @caps !io */
 export function xaJitCompileSandbox(forms0: unknown, symalist: unknown, jitvbase: unknown, caps: unknown): unknown {
   const seedtbl = xaBuildSymTblLoop(symalist, null);
   if ((!(xaSbGet("__xa_arch_a64", seedtbl) === null))) {
     return xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps);
+  } else if ((!(xaSbGet("__xa_arch_x64_air", seedtbl) === null))) {
+    return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps);
   } else {
     const forms = xaNormVecLits(forms0);
     const _dchk = xaSbxCheckDepth(forms);
@@ -12582,15 +12605,21 @@ export function xaAirM4bRtJsymEnts(syms: unknown, idx: unknown, acc: unknown): u
   }
 }
 
-/** Emit the `rt_jit_symtab` lookup table enabling runtime W^X JIT units to link against M4b runtime functions. */
+/**
+ * Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
+ * AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
+ */
 export function xaAirM4bRtSymtabOnto(jitSyms: unknown, acc: unknown): unknown {
   if ((jitSyms === null)) {
     return xaAsm(acc, label("rt_jit_symtab"), quadData(0n), quadData(0n));
   } else {
-    const __th_1 = acc;
+    const acc1 = xaAsm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zeroBytes(1n), align8());
+    const __th_1 = acc1;
     const __th_2 = xaAirM4bRtJsymStrs(jitSyms, 0n, __th_1);
     const __th_3 = xaAsmLbl("rt_jit_symtab", __th_2);
-    return xaAirM4bRtJsymEnts(jitSyms, 0n, __th_3);
+    const __th_4 = xaOp1("quad-label", "rt_js_arch", __th_3);
+    const __th_5 = xaOp1("quad-data", 1n, __th_4);
+    return xaAirM4bRtJsymEnts(jitSyms, 0n, __th_5);
   }
 }
 
@@ -12929,7 +12958,12 @@ export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknow
   }
 }
 
-export function xaAirM4bStage2RtFromRefs(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown): unknown {
+/**
+ * M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+ * stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+ * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+ */
+export function xaAirM4bStage2RtFromRefs(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, jitNoteP: unknown): unknown {
   const bcloTbl = xaAirRtBcloTable();
   const er0 = (al_truthy(usesJitP) ? null : xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null));
   const extraRoots = (((!al_truthy(usesJitP)) && al_truthy(hasQuosP)) ? cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) : er0);
@@ -12946,7 +12980,7 @@ export function xaAirM4bStage2RtFromRefs(uRefs: unknown, cmod0b: unknown, usesJi
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
-  const sst0 = xaStreamNew(176n, null);
+  const sst0 = xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null);
   const sst1a = xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, sst0);
   const sst1 = (al_truthy(usesJitP) ? xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a) : (() => {
   const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
@@ -13041,10 +13075,26 @@ export function xaAirM4bStage1User(forms: unknown, capsStr: unknown, shk: unknow
   return [topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0];
 }
 
+/**
+ * M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+ * compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+ */
+export function xaAirM4bStage2RtOpts(lmod: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, jitNoteP: unknown): unknown {
+  const uRefs = ((al_truthy(usesJitP) || (lmod === null)) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
+  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null, jitNoteP);
+}
+
 /** M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`. */
 export function xaAirM4bStage2Rt(lmod: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown): unknown {
-  const uRefs = ((al_truthy(usesJitP) || (lmod === null)) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
-  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null);
+  return xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, null);
+}
+
+/**
+ * True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+ * so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+ */
+export function xaAirM4bJitNoteP(usesJitP: unknown, cmod: unknown): unknown {
+  return (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(cmod)) : null);
 }
 
 /** M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`. */
@@ -13109,8 +13159,9 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
       const cmodBclos = (al_truthy(jitChunks) ? null : xaAirRtCollectBcloRefs(null, cmodp));
       const bcloRefs0 = (al_truthy(jitChunks) ? null : xaAirM4bMergeBclos(chunkBclos, cmodBclos));
       const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirRtAnyJitRefP(bcloRefs0));
+      const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
       const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + 100000000n));
-      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP);
+      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP);
       const cmod0d = nth(0n, s2);
       const sst2 = nth(1n, s2);
       const bcloRefs = nth(2n, s2);
@@ -13130,7 +13181,7 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
       const bcloRefsF = (al_truthy(usesJitP) ? bcloRefs : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf)));
       const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
       const udata = xaBuildUserData(modf);
-      return xaStreamFinishElf(sstf, rtdata, udata, 0n);
+      return xaStreamFinishElfOpts(sstf, rtdata, udata, 0n, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
     }
   } else {
     const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -13145,8 +13196,9 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
     const lmod0 = xaAirOptCompileHmodOpts(null, hmod, noInl);
     const lmod = ((prof === null) ? lmod0 : xaAirMkMod(xaAirModName(lmod0), xaAirModData(lmod0), xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null), xaAirModAttrs(lmod0)));
     const usesJitP = xaAirRtModUsesJitP(lmod);
+    const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
     const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
-    const s2 = xaAirM4bStage2Rt(lmod, cmod0b, usesJitP, bcloRefs0);
+    const s2 = xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP);
     const cmod0d = nth(0n, s2);
     const sst2 = nth(1n, s2);
     const bcloRefs = nth(2n, s2);
@@ -13157,7 +13209,7 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
     const bcloRefsF = (al_truthy(usesJitP) ? bcloRefs : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf)));
     const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
     const udata = xaBuildUserData(modf);
-    return xaStreamFinishElf(sstf, rtdata, udata, 0n);
+    return xaStreamFinishElfOpts(sstf, rtdata, udata, 0n, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
   }
 }
 

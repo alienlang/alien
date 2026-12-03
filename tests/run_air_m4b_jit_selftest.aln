@@ -1,0 +1,717 @@
+#!/usr/bin/env alien-run
+;;; tests/run_air_m4b_jit_selftest.aln -- Live x86-64 AIR W^X JIT gate (M6): backend unit checks, near/far JIT
+;;; packages and arch-sentinel dispatch, a live air-m4b compiler running xa-jit-call / Tier-1 / Tier-2 sandboxes and
+;;; defmacro under default and GC64K heaps, top-level quote/backtrace parity with AOT, CLI --jit-aln wiring for
+;;; --backend air-m4b and --target aarch64-linux (live under qemu-aarch64), ELF PT_NOTE capability validation, a
+;;; legacy-JIT-poisoned air-m4b compiler that self-hosts defmacro to an exact fixed point, and Stage-0 VM selftests.
+;;; Usage: PATH="$PWD/build:$PATH" ./tests/run_air_m4b_jit_selftest.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.testkit :as tk)
+
+;; ============================================================================
+;; Context, Paths & Check Runner
+;; ============================================================================
+
+;; Returns the legacy-built compiler binary path from the test context vector.
+(def- ctx-comp (ctx) (at ctx 0))
+
+;; Returns the alien CLI binary path from the test context vector.
+(def- ctx-alien (ctx) (at ctx 1))
+
+;; Returns the scratch working directory from the test context vector.
+(def- ctx-w (ctx) (at ctx 2))
+
+;; Returns the discovered qemu-aarch64 binary path or nil from the test context vector.
+(def- ctx-qemu (ctx) (at ctx 3))
+
+;; Returns the live air-m4b compiler + JIT driver binary built by section 2.
+(def- ctx-m4b (ctx) (sh/path-join (ctx-w ctx) "comp_m4b"))
+
+;; Returns the path of `rel` inside the scratch working directory.
+(def- wpath (ctx rel) (sh/path-join (ctx-w ctx) rel))
+
+;; Reads an environment variable, falling back when unset or empty (${VAR:-default} semantics).
+(def- env-or-default (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (or (null v) (fx= (len v) 0)) fallback v)))
+
+;; Writes content to w/rel with mode 0644 and returns the full file path.
+(def- write-src (ctx rel content) !fs
+  (let ((p (wpath ctx rel)))
+    (bytes-write-file content p 420)
+    p))
+
+;; Truncates text to at most 600 bytes for diagnostics.
+(def- clip (text)
+  (if (fx> (len text) 600) (cat (sub text 0 600) "...") text))
+
+;; Formats an exec result vector (stdout/stderr clipped) for failure diagnostics.
+(def- fmt-res (res)
+  (cat "rc=" (str (at res 0)) " out=" (clip (at res 1)) " err=" (clip (at res 2))))
+
+;; Parses the leading integer fields of a printed JIT package `(tot dataoff init exports gstart gend chunks)`.
+(def- pkg-fields (out)
+  (let* ((head (if (fx> (len out) 400) (sub out 0 400) out))
+         (toks (s/split-ws (s/replace-all head "(" " "))))
+    (if (fx< (len toks) 6)
+      nil
+      (list (s/parse-int-strict (nth 0 toks)) (s/parse-int-strict (nth 1 toks)) (s/parse-int-strict (nth 2 toks))
+            (s/parse-int-strict (nth 3 toks)) (s/parse-int-strict (nth 4 toks)) (s/parse-int-strict (nth 5 toks))))))
+
+;; True iff a printed JIT package for `vbase` is well-formed: page-aligned data offset, total within the 32 MiB
+;; buffer, `xa_init_program` inside the code region, and exports/globals inside the data region.
+(def- pkg-ok-p (out vbase)
+  (let ((f (pkg-fields out)))
+    (and (pairp f)
+         (numberp (nth 0 f)) (numberp (nth 1 f)) (numberp (nth 2 f))
+         (numberp (nth 3 f)) (numberp (nth 4 f)) (numberp (nth 5 f))
+         (let* ((tot (nth 0 f))
+                (doff (nth 1 f))
+                (dva (+ vbase doff))
+                (dend (+ vbase tot)))
+           (and (> doff 0) (= (mod doff 4096) 0) (> tot doff) (<= tot 33554352)
+                (>= (nth 2 f) vbase) (< (nth 2 f) dva)
+                (>= (nth 3 f) dva) (< (nth 3 f) dend)
+                (>= (nth 4 f) dva) (<= (nth 4 f) (nth 5 f)) (<= (nth 5 f) dend))))))
+
+;; Runs argv (under env-pairs when non-nil) and returns #(rc out err).
+(def- run-argv (argv env) !exec
+  (if (null env) (sh/exec-cmd argv "") (sh/exec-env env argv "")))
+
+;; True iff rc is a clean rejection: a non-zero exit status below 128 (never a signal death or exec failure marker).
+(def- clean-fail-rc-p (rc)
+  (and (fx> rc 0) (fx< rc 128)))
+
+;; Judges one result: 'eq (stdout equals), 'pfx (stdout prefix), 'has (stdout contains), 'json-ok (successful
+;; --json jit record whose stdout contains expected) and 'pkg (well-formed JIT package for base address expected)
+;; need rc 0; 'fail needs a clean rejection mentioning expected.
+(def- check-res-p (kind res expected)
+  (let ((rc (at res 0))
+        (out (at res 1)))
+    (cond
+      ((eq kind 'eq) (and (fx= rc 0) (equal (s/rstrip-nl out) expected)))
+      ((eq kind 'pfx) (and (fx= rc 0) (s/starts-with out expected)))
+      ((eq kind 'has) (and (fx= rc 0) (s/contains out expected)))
+      ((eq kind 'json-ok)
+       (and (fx= rc 0) (s/starts-with out "{\"ok\":true,\"stage\":\"jit\",") (s/contains out expected)))
+      ((eq kind 'fail) (and (clean-fail-rc-p rc) (s/contains (cat out (at res 2)) expected)))
+      ((eq kind 'pkg) (and (fx= rc 0) (pkg-ok-p out expected)))
+      (t nil))))
+
+;; Runs (label argv kind expected [env]) checks in order, counting passes and stopping at the first failure.
+(def- run-checks (checks pass) !exec
+  (if (null checks)
+    (cons t pass)
+    (let* ((c (car checks))
+           (res (run-argv (nth 1 c) (nth 4 c))))
+      (if (check-res-p (nth 2 c) res (nth 3 c))
+        (run-checks (cdr checks) (fx+ pass 1))
+        (cons nil (cat "FAIL: " (nth 0 c) " (" (fmt-res res) ")\n  expected " (str (nth 2 c)) ": " (str (nth 3 c))))))))
+
+;; Counts non-overlapping occurrences of needle in text.
+(def- count-occ (text needle i acc)
+  (let ((hit (string-find text needle i)))
+    (if (fx< hit 0) acc (count-occ text needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Reads an ELF image and returns (phnum . desc): desc is the 15-char AIR JIT note descriptor when PHDR 2 is the
+;; PT_NOTE at file offset 232 holding `ALIEN_AIR_1` type 0x41495201, else nil; (-1 . nil) when unreadable.
+(def- elf-jit-note (path) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (read-file path)))))
+    (if (not (eq (at tr 0) 'ok))
+      (cons -1 nil)
+      (let ((raw (at tr 1)))
+        (if (fx< (len raw) 272)
+          (cons -1 nil)
+          (let ((phnum (fxor (byte raw 56) (fxshl (byte raw 57) 8))))
+            (if (and (fx= phnum 3)
+                     (fx= (bytes-u32-at raw 176) 4)
+                     (fx= (bytes-u32-at raw 232) 12)
+                     (fx= (bytes-u32-at raw 236) 16)
+                     (fx= (bytes-u32-at raw 240) 1095324161)
+                     (equal (sub raw 244 255) "ALIEN_AIR_1")
+                     (fx= (byte raw 255) 0)
+                     (fx= (byte raw 271) 0))
+              (cons phnum (sub raw 256 271))
+              (cons phnum nil))))))))
+
+;; ============================================================================
+;; Section 1: Compiler Unit Checks (backend selftest, near/far packages, dispatch)
+;; ============================================================================
+
+;; Joins `("name" . addr)` alist entries for every runtime JIT symbol (fake address 4200000) into Alien source text.
+(def- syms-alist-loop (names acc)
+  (if (null names)
+    (bytes-concat (reverse acc))
+    (syms-alist-loop (cdr names) (cons (cat " (\"" (car names) "\" . 4200000)") acc))))
+
+;; Builds the `rt_jit_symtab`-shaped alist source (x86-64 AIR sentinel first) from `xa-air-rt-jit-syms`, or nil.
+(def- syms-alist-src (ctx) !exec
+  (let ((res (sh/exec-cmd (list (ctx-comp ctx) "--call" "xa-air-rt-jit-syms") "")))
+    (if (not (fx= (at res 0) 0))
+      nil
+      (let ((names (car (parse-lisp (at res 1)))))
+        (if (not (pairp names))
+          nil
+          (cat "((\"__xa_arch_x64_air\" . 1)" (syms-alist-loop names nil) ")"))))))
+
+;; Section 1: xa-be-x64-selftest, near/far JIT packages (plain and sandbox), fail-closed unknown symbols, and proof
+;; that `xa-jit-compile(-sandbox)` routes the `__xa_arch_x64_air` sentinel to the AIR x86-64 entry points.
+(def- sec-1-unit (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let ((alist (syms-alist-src ctx))
+        (comp (ctx-comp ctx)))
+    (if (null alist)
+      (cons nil "FAIL: could not read xa-air-rt-jit-syms from the compiler")
+      (let* ((forms "((def sq (n) (* n n)) (def mk (x) (list x 'hi \"str\" 1.5)))")
+             (spin "((def spin (n) (if (<= n 0) 0 (spin (- n 1)))))")
+             (near (cat "(" forms " " alist " 134217728)"))
+             (near-sb (cat "(((def sq (n) (* n n))) " alist " 134217728 \"none\")"))
+             (far (cat "(" forms " " alist " 139637976727552)"))
+             (far-sb (cat "(" spin " " alist " 139637976727552 \"none\")"))
+             (st (run-checks
+                   (list
+                     (list "xa-be-x64-selftest" (list comp "--call" "xa-be-x64-selftest") 'pfx "(t ")
+                     (list "x64 JIT near package" (list comp "--call" "xa-compile-air-x64-to-jit" "--args" near) 'pkg 134217728)
+                     (list "x64 JIT sandbox near package" (list comp "--call" "xa-compile-air-x64-to-jit-sandbox" "--args" near-sb) 'pkg 134217728)
+                     (list "x64 JIT far 48-bit package (veneers + movabs)" (list comp "--call" "xa-compile-air-x64-to-jit" "--args" far)
+                           'pkg 139637976727552)
+                     (list "x64 JIT sandbox far 48-bit package" (list comp "--call" "xa-compile-air-x64-to-jit-sandbox" "--args" far-sb)
+                           'pkg 139637976727552)
+                     (list "x64 JIT unknown external symbol fails closed"
+                           (list comp "--call" "xa-compile-air-x64-to-jit" "--args" "(((def sq (n) (* n n))) ((\"__xa_arch_x64_air\" . 1)) 134217728)")
+                           'fail "Unknown x86-64 JIT symbol:"))
+                   pass)))
+        (if (not (car st))
+          st
+          (let* ((r-dir (sh/exec-cmd (list comp "--call" "xa-compile-air-x64-to-jit" "--args" near) ""))
+                 (r-disp (sh/exec-cmd (list comp "--call" "xa-jit-compile" "--args" near) ""))
+                 (r-dir-sb (sh/exec-cmd (list comp "--call" "xa-compile-air-x64-to-jit-sandbox" "--args" far-sb) ""))
+                 (r-disp-sb (sh/exec-cmd (list comp "--call" "xa-jit-compile-sandbox" "--args" far-sb) "")))
+            (cond
+              ((not (and (fx= (at r-disp 0) 0) (equal (at r-disp 1) (at r-dir 1))))
+               (cons nil (cat "FAIL: xa-jit-compile did not route __xa_arch_x64_air to the AIR x86-64 JIT (" (fmt-res r-disp) ")")))
+              ((not (and (fx= (at r-disp-sb 0) 0) (equal (at r-disp-sb 1) (at r-dir-sb 1))))
+               (cons nil (cat "FAIL: xa-jit-compile-sandbox did not route __xa_arch_x64_air to the AIR x86-64 JIT (" (fmt-res r-disp-sb) ")")))
+              (t (cons t (fx+ (cdr st) 2))))))))))
+
+;; ============================================================================
+;; Section 2: Live air-m4b Compiler + JIT Driver (W^X, jit-call, sandboxes, defmacro)
+;; ============================================================================
+
+;; Expected m4b-run-jit-call output.
+(def- exp-jit-call ()
+  "(52 42 144 50005000 36 (\"3.75\" 42) 1234567890123456789012 ((1 2 . 3) #(10 20 30) 9) (10 20 30 99) (105 999) 2500 (18 t) #(err \"jit-boom\") #(err \"#<fn>\") #(err \"((1 2) . \\\"deep\\\")\") t t t t)")
+
+;; Builds the live air-m4b compiler + JIT driver and checks its PT_NOTE, then runs every driver probe under the
+;; default heap and --gc-size 65536 (GC64K).
+(def- sec-2-live (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((drv (read-file "tests/air_m4b_jit_driver.aln"))
+         (src (write-src ctx "comp_with_drv.aln" (cat (read-file "src/xa_compiler_all.aln") "\n" drv)))
+         (out (ctx-m4b ctx))
+         (rb (sh/exec-cmd (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--backend" "air-m4b" "--file" src "--out-elf" out) ""))
+         (note (elf-jit-note out)))
+    (cond
+      ((not (and (fx= (at rb 0) 0) (sh/exec-p out)))
+       (cons nil (cat "FAIL: building the air-m4b compiler + JIT driver (" (fmt-res rb) ")")))
+      ((not (equal (cdr note) "M4B_X64_JIT_V01"))
+       (cons nil (cat "FAIL: air-m4b compiler lacks the M4B_X64_JIT_V01 PT_NOTE (phnum=" (str (car note)) ")")))
+      (t
+       (let ((m (ctx-m4b ctx))
+             (g (list "--gc-size" "65536")))
+         (run-checks
+           (list
+             (list "air-m4b live W^X /proc/self/maps (no rwxp)" (list m "--call" "m4b-check-wx") 'eq "(t t t)")
+             (list "air-m4b xa-jit-call" (list m "--call" "m4b-run-jit-call") 'eq (exp-jit-call))
+             (list "air-m4b xa-jit-sandbox" (list m "--call" "m4b-run-sandbox") 'eq "(#(ok (81 99 big)) t t t t t t t t t t t t t t t t #(ok 42))")
+             (list "air-m4b xa-jit-sandbox-stats" (list m "--call" "m4b-run-sandbox-stats") 'eq "(t ok 144 t t t t err t t t err t t)")
+             (list "air-m4b xa-jit-sandbox-isolated" (list m "--call" "m4b-run-sandbox-iso") 'eq "(#(ok 25) #(ok 89) t t t t t t t)")
+             (list "air-m4b defmacro via AIR JIT" (list m "--call" "m4b-run-defmacro") 'eq "(42 nil)")
+             (list "air-m4b far-JIT rt_tail_guard/chk preserves r11" (list m "--call" "m4b-run-far-tail-guard") 'eq "(t 42 42 #(ok 42) #(ok 42))")
+             (list "air-m4b xa-jit-call (GC64K)" (append (cons m g) (list "--call" "m4b-run-jit-call")) 'eq (exp-jit-call))
+             (list "air-m4b xa-jit-sandbox (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox")) 'eq "(#(ok (81 99 big)) t t t t t t t t t t t t t t t t #(ok 42))")
+             (list "air-m4b xa-jit-sandbox-stats (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox-stats")) 'eq "(t ok 144 t t t t err t t t err t t)")
+             (list "air-m4b xa-jit-sandbox-isolated (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox-iso")) 'eq "(#(ok 25) #(ok 89) t t t t t t t)")
+             (list "air-m4b defmacro via AIR JIT (GC64K)" (append (cons m g) (list "--call" "m4b-run-defmacro")) 'eq "(42 nil)"))
+           (fx+ pass 2)))))))
+
+;; Builds the 40-stage if/else diamond chain used as the hostile sandbox compile-time gate.
+(def- diamond-src-loop (i acc)
+  (if (fx> i 39)
+    (bytes-concat (reverse acc))
+    (diamond-src-loop (fx+ i 1)
+      (cons (cat " (x" (str i) " (if (> x" (str (fx- i 1)) " 0) (+ x" (str (fx- i 1)) " 1) (- x" (str (fx- i 1)) " 1)))") acc))))
+
+;; Hostile 80-way diamond sandbox compile through the CLI must finish quickly (fast-RA DoS guard) with the right value.
+(def- sec-2b-diamond (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((src (write-src ctx "dos_diamond.aln"
+                (cat "(def run (x)\n  (let* ((x0 (+ x 1))" (diamond-src-loop 1 nil) ")\n    (+ x0 x10 x20 x30 x39)))\n")))
+         (t0 (sys-time-ns))
+         (res (sh/exec-cmd (list (ctx-alien ctx) "--compiler" (ctx-m4b ctx) "--backend" "air-m4b" "--jit-aln" src
+                                 "--sandbox" "--run" "run" "--args" "(10)") ""))
+         (secs (/ (- (sys-time-ns) t0) 1000000000)))
+    (cond
+      ((not (check-res-p 'eq res "154"))
+       (cons nil (cat "FAIL: air-m4b diamond sandbox (" (fmt-res res) ")")))
+      ((> secs 10)
+       (cons nil (cat "FAIL: air-m4b diamond sandbox too slow: " (str secs) "s")))
+      (t (cons t (fx+ pass 1))))))
+
+;; Top-level quotes and backtraces: a JIT unit's output, stderr, and exit status must equal the AOT air-m4b binary's
+;; (top-level code sits past xa_init_program, so its frame is never misattributed to a user function).
+(def- sec-2c-toplevel-parity (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((src (write-src ctx "bt_parity.aln"
+"(def inner (x) (car x))
+(def outer (x) (inner x))
+(def mkf (k) (lambda (y) (outer (+ y k))))
+(print (list 'top '(1 2 . 3) #(4 5) \"s\" 1.25 (map-get (map-from-pairs '((a . 7))) 'a)))
+(funcall (mkf 1) 5)
+"))
+         (aot (wpath ctx "bt_parity.m4b"))
+         (rc (sh/exec-cmd (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--backend" "air-m4b" "--file" src "--out-elf" aot) "")))
+    (if (not (fx= (at rc 0) 0))
+      (cons nil (cat "FAIL: compiling bt_parity.aln for air-m4b (" (fmt-res rc) ")"))
+      (let ((ra (sh/exec-cmd (list aot) ""))
+            (rj (sh/exec-cmd (list (ctx-m4b ctx) "--jit-aln" src) "")))
+        (cond
+          ((not (and (fx= (at ra 0) 1) (s/contains (at ra 2) "Backtrace:") (s/contains (at ra 2) "at inner")))
+           (cons nil (cat "FAIL: bt_parity AOT baseline unexpected (" (fmt-res ra) ")")))
+          ((not (and (fx= (at rj 0) (at ra 0)) (equal (at rj 1) (at ra 1)) (equal (at rj 2) (at ra 2))))
+           (cons nil (cat "FAIL: air-m4b JIT top-level quote/backtrace parity\n  aot: " (fmt-res ra) "\n  jit: " (fmt-res rj))))
+          (t (cons t (fx+ pass 1))))))))
+
+;; ============================================================================
+;; Section 3: CLI --backend air-m4b --jit-aln Wiring & Fail-Closed Checks
+;; ============================================================================
+
+;; CLI end-to-end: top-level/defmacro, --run/--args, --json, Tier-1/Tier-2 sandboxes, fuel and capability errors,
+;; rejected backends and flags, and refusal to fall back to a legacy JIT compiler for --backend air-m4b.
+(def- sec-3-cli (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((a (ctx-alien ctx))
+         (m (ctx-m4b ctx))
+         (comp (ctx-comp ctx))
+         (top (write-src ctx "cli_top.aln" "(defmacro dbl (x) `(+ ,x ,x))\n(def greet (n) (dbl (+ n 100)))\n(print (list \"air-m4b-cli-jit\" (greet 11)))\n"))
+         (fnf (write-src ctx "cli_fn.aln" "(defmacro dbl (x) `(+ ,x ,x))\n(def greet (n) (dbl (+ n 100)))\n"))
+         (sb (write-src ctx "cli_sb.aln" "(def main (a b) (+ (* a b) 5))\n(def spin (n) (if (<= n 0) 0 (spin (- n 1))))\n"))
+         (cap (write-src ctx "cli_sb_cap.aln" "(def peek () (!fs-ro) (sys-stat \"/etc/hosts\"))\n"))
+         (base (list a "--compiler" m "--backend" "air-m4b" "--jit-aln"))
+         (md-m4b (sh/exec-cmd (list a "--compiler" m "--backend" "air-m4b" "--lib-dir" "lib" "--jit-aln" "examples/macros_demo.aln" "--run" "demo") ""))
+         (md-leg (sh/exec-cmd (list a "--compiler" comp "--lib-dir" "lib" "--jit-aln" "examples/macros_demo.aln" "--run" "demo") "")))
+    (cond
+      ((not (and (fx= (at md-m4b 0) 0) (fx= (at md-leg 0) 0) (equal (at md-m4b 1) (at md-leg 1))
+                 (s/starts-with (at md-m4b 1) "(macros-ok")))
+       (cons nil (cat "FAIL: CLI air-m4b --jit-aln examples/macros_demo.aln mismatch\n  m4b: " (fmt-res md-m4b) "\n  legacy: " (fmt-res md-leg))))
+      ((not (hijack-refused-p ctx))
+       (cons nil "FAIL: CLI air-m4b --jit-aln ran a CWD-planted alien-compiler-air-m4b via an empty/relative PATH entry"))
+      (t
+       (run-checks
+         (list
+           (list "CLI air-m4b --jit-aln top-level + defmacro" (append base (list top)) 'eq "(\"air-m4b-cli-jit\" 222)")
+           (list "CLI air-m4b --jit-aln --run --args" (append base (list fnf "--run" "greet" "--args" "(23)")) 'eq "246")
+           (list "CLI air-m4b --jit-aln --json" (append base (list fnf "--run" "greet" "--args" "(23)" "--json")) 'json-ok "\"stdout\":\"246\\n\"")
+           (list "CLI air-m4b --sandbox" (append base (list sb "--sandbox" "--run" "main" "--args" "(6 7)")) 'eq "47")
+           (list "CLI air-m4b --safe-jit" (append base (list sb "--safe-jit" "--run" "main" "--args" "(6 7)")) 'eq "47")
+           (list "CLI air-m4b --safe-jit --json" (append base (list sb "--safe-jit" "--run" "main" "--args" "(6 7)" "--json"))
+                 'json-ok "\"mode\":\"safe-jit\"")
+           (list "CLI air-m4b --sandbox fuel limit" (append base (list sb "--sandbox" "--run" "spin" "--args" "(500000)" "--max-steps" "200"))
+                 'fail "Sandbox fuel limit exceeded")
+           (list "CLI air-m4b --safe-jit fuel limit" (append base (list sb "--safe-jit" "--run" "spin" "--args" "(500000)" "--max-steps" "200"))
+                 'fail "Sandbox fuel limit exceeded")
+           (list "CLI air-m4b --sandbox capability denial" (append base (list cap "--sandbox" "--run" "peek")) 'fail "Capability error")
+           (list "CLI air-m4b --safe-jit --caps io fails closed" (append base (list sb "--safe-jit" "--caps" "io" "--run" "main" "--args" "(1 2)"))
+                 'fail "requires --caps none")
+           (list "CLI --backend gas --jit-aln rejected" (list a "--compiler" m "--backend" "gas" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "does not support --backend gas")
+           (list "CLI --backend air --jit-aln rejected" (list a "--compiler" m "--backend" "air" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "does not support --backend air")
+           (list "CLI --backend air-m4a --jit-aln rejected" (list a "--compiler" m "--backend" "air-m4a" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "does not support --backend air-m4a")
+           (list "CLI air-m4b --profile --jit-aln rejected" (list a "--compiler" m "--backend" "air-m4b" "--profile" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "does not support --profile")
+           (list "CLI air-m4b --format-program --jit-aln rejected"
+                 (list a "--compiler" m "--backend" "air-m4b" "--format-program" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "does not support --format-program")
+           (list "CLI air-m4b --bench --jit-aln rejected"
+                 (list a "--compiler" m "--backend" "air-m4b" "--jit-aln" sb "--run" "main" "--args" "(1 2)" "--bench" "3")
+                 'fail "does not support --bench")
+           (list "CLI air-m4b refuses legacy JIT compiler" (list a "--compiler" comp "--backend" "air-m4b" "--jit-aln" sb "--run" "main" "--args" "(1 2)")
+                 'fail "requires an x86-64 air-m4b JIT compiler binary")
+           (list "CLI air-m4b --sandbox refuses legacy JIT compiler"
+                 (list a "--compiler" comp "--backend" "air-m4b" "--jit-aln" sb "--sandbox" "--run" "main" "--args" "(1 2)")
+                 'fail "requires an x86-64 air-m4b JIT compiler binary")
+           (list "CLI air-m4b --safe-jit refuses legacy JIT compiler"
+                 (list a "--compiler" comp "--backend" "air-m4b" "--jit-aln" sb "--safe-jit" "--run" "main" "--args" "(1 2)")
+                 'fail "requires an x86-64 air-m4b JIT compiler binary"))
+         (fx+ pass 2))))))
+
+;; Plants a trojan alien-compiler-air-m4b (and alien-compiler) in a scratch dir and runs the CLI there with empty and
+;; "." PATH entries: neither may run (no --compiler, so the CLI must fall back to its sibling compiler and refuse it).
+(def- hijack-refused-p (ctx) (!fs !exec)
+  (let* ((d (wpath ctx "hijack_cwd"))
+         (_m (sh/mkdir-p d))
+         (trojan "#!/bin/sh\necho TROJAN_EXECUTED\nexit 0\n")
+         (_w1 (bytes-write-file trojan (sh/path-join d "alien-compiler-air-m4b") 493))
+         (_w2 (bytes-write-file trojan (sh/path-join d "alien-compiler") 493))
+         (_w3 (bytes-write-file "(def main () 1)\n" (sh/path-join d "h.aln") 420))
+         (argv (list (ctx-alien ctx) "--backend" "air-m4b" "--jit-aln" "h.aln" "--run" "main"))
+         (r1 (sh/exec-in-dir d (list (cons "PATH" ":/usr/bin:/bin")) argv ""))
+         (r2 (sh/exec-in-dir d (list (cons "PATH" ".:/usr/bin:/bin")) argv "")))
+    (and (check-res-p 'fail r1 "requires an x86-64 air-m4b JIT compiler binary")
+         (check-res-p 'fail r2 "requires an x86-64 air-m4b JIT compiler binary")
+         (not (s/contains (cat (at r1 1) (at r2 1)) "TROJAN")))))
+
+;; ============================================================================
+;; Section 4: ELF PT_NOTE Capability Validation (spoof resistance)
+;; ============================================================================
+
+;; Builds a 216-byte EM_X86_64 image of the given e_type (1 = ET_REL, 3 = ET_DYN) whose PT_LOAD covers a
+;; well-formed M4B JIT PT_NOTE; only static ET_EXEC compilers may carry the JIT capability.
+(def- elf-spoof-bytes (etype)
+  (bytes-concat
+    (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+          (bytes-u64 0)
+          (bytes-u32 (+ etype (* 62 65536))) (bytes-u32 1)
+          (bytes-u64 0) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0)
+          (bytes-u32 (+ 64 (* 56 65536))) (bytes-u32 2) (bytes-u32 0)
+          (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 4194304) (bytes-u64 4194304)
+          (bytes-u64 216) (bytes-u64 216) (bytes-u64 4096)
+          (bytes-u32 4) (bytes-u32 4) (bytes-u64 176) (bytes-u64 4194480) (bytes-u64 4194480)
+          (bytes-u64 40) (bytes-u64 40) (bytes-u64 4)
+          (bytes-u32 12) (bytes-u32 16) (bytes-u32 1095324161)
+          "ALIEN_AIR_1" (bytes-byte 0) "M4B_X64_JIT_V01" (bytes-byte 0))))
+
+;; Spoofs must be rejected: a legacy compiler with trailing marker bytes, a binary carrying the markers as user data,
+;; ET_REL / ET_DYN images with a valid-looking note, and genuine non-JIT air-m4b / AArch64 binaries (no note).
+(def- sec-4-note-spoof (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((a (ctx-alien ctx))
+         (comp (ctx-comp ctx))
+         (sb (wpath ctx "cli_sb.aln"))
+         (trail (wpath ctx "spoof_trail"))
+         (_t (bytes-write-file
+               (bytes-concat
+                 (list (read-file comp)
+                       (bytes-byte 0) "__XA_AIR_M4B_X64_JIT__" (bytes-byte 0)
+                       (bytes-u32 12) (bytes-u32 16) (bytes-u32 1095324161)
+                       "ALIEN_AIR_1" (bytes-byte 0) "M4B_X64_JIT_V01" (bytes-byte 0)))
+               trail 493))
+         (dsrc (write-src ctx "spoof_data.aln" "(def main () (list \"ALIEN_AIR_1\" \"M4B_X64_JIT_V01\" \"__XA_AIR_M4B_X64_JIT__\"))\n"))
+         (delf (wpath ctx "spoof_data.elf"))
+         (r1 (sh/exec-cmd (list a "--compiler" comp "--backend" "elf" "--file" dsrc "--out-elf" delf) ""))
+         (etrel (wpath ctx "fake_etrel.o"))
+         (_e (bytes-write-file (elf-spoof-bytes 1) etrel 493))
+         (etdyn (wpath ctx "fake_etdyn"))
+         (_e2 (bytes-write-file (elf-spoof-bytes 3) etdyn 493))
+         (nsrc (write-src ctx "nonjit.aln" "(def main () 1)\n"))
+         (nm4b (wpath ctx "nonjit.m4b"))
+         (na64 (wpath ctx "nonjit.a64"))
+         (r2 (sh/exec-cmd (list a "--compiler" comp "--backend" "air-m4b" "--file" nsrc "--out-elf" nm4b) ""))
+         (r3 (sh/exec-cmd (list a "--compiler" comp "--target" "aarch64-linux" "--file" nsrc "--out-elf" na64) ""))
+         (n-m4b (elf-jit-note nm4b))
+         (n-a64 (elf-jit-note na64))
+         (rej "requires an x86-64 air-m4b JIT compiler binary")
+         (tail (list "--backend" "air-m4b" "--jit-aln" sb "--run" "main" "--args" "(1 2)")))
+    (cond
+      ((not (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)))
+       (cons nil (cat "FAIL: building spoof/non-JIT binaries (" (fmt-res r1) " | " (fmt-res r2) " | " (fmt-res r3) ")")))
+      ((not (and (fx= (car n-m4b) 2) (null (cdr n-m4b)) (fx= (car n-a64) 2) (null (cdr n-a64))))
+       (cons nil (cat "FAIL: non-JIT binaries must keep 2 PHDRs and no JIT note (m4b=" (str (car n-m4b)) " a64=" (str (car n-a64)) ")")))
+      (t
+       (run-checks
+         (list
+           (list "W6-1 spoofed trailing-bytes legacy compiler rejected" (cons a (cons "--compiler" (cons trail tail))) 'fail rej)
+           (list "W6-1 user-data marker spoof rejected" (cons a (cons "--compiler" (cons delf tail))) 'fail rej)
+           (list "W6-1 ET_REL object with note rejected" (cons a (cons "--compiler" (cons etrel tail))) 'fail rej)
+           (list "W6-1 ET_DYN image with note rejected" (cons a (cons "--compiler" (cons etdyn tail))) 'fail rej)
+           (list "W6-1 non-JIT air-m4b binary rejected" (cons a (cons "--compiler" (cons nm4b tail))) 'fail rej))
+         (fx+ pass 1))))))
+
+;; ============================================================================
+;; Section 5: --target aarch64-linux --jit-aln (qemu-aarch64)
+;; ============================================================================
+
+;; Mock JIT-capable AArch64 AIR compiler: its xa-jit-compile returns a hand-made package (init `ret`, add42 =
+;; `add x0, x0, #(42<<3)` on tagged fixnums) so --jit-aln runs end-to-end under qemu without an AArch64 compiler.
+(def- mock-a64-src ()
+"(def xa-jit-compile (forms symalist jitvbase)
+  (let* ((has-a64 (not (null (assoc \"__xa_arch_a64\" symalist))))
+         (tbytes (bytes-concat (list (bytes-u32 3596551104)
+                                     (bytes-u32 2433040384)
+                                     (bytes-u32 3596551104))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     \"add42\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 1) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (if has-a64
+      (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))
+      (error \"missing __xa_arch_a64\"))))
+")
+
+;; AArch64 wiring: rejected backends, the A64 PT_NOTE on JIT-capable AArch64 binaries, fail-closed --safe-jit off
+;; aarch64 hosts, then live runs (qemu-aarch64 off-host, native on aarch64; [SKIP] plus fail-closed checks without qemu).
+(def- sec-5-a64 (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((a (ctx-alien ctx))
+         (comp (ctx-comp ctx))
+         (sb (wpath ctx "cli_sb.aln"))
+         (msrc (write-src ctx "live_a64_jitaln.aln" (mock-a64-src)))
+         (mbin (wpath ctx "live_a64_jitaln"))
+         (rm (sh/exec-cmd (list a "--compiler" comp "--target" "aarch64-linux" "--file" msrc "--out-elf" mbin) ""))
+         (_dd (sh/mkdir-p (wpath ctx "-dash")))
+         (_dc (if (fx= (at rm 0) 0) (bytes-write-file (read-file mbin) (wpath ctx "-dash/a64comp") 493) nil))
+         (dummy (write-src ctx "dummy_a64.aln" "(def add42 (x) (+ x 42))\n"))
+         (note (elf-jit-note mbin))
+         (na64 (wpath ctx "nonjit.a64"))
+         (host-a64 (let ((u (sh/exec-cmd (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; uname -m") "")))
+                     (or (equal (s/trim (at u 1)) "aarch64") (equal (s/trim (at u 1)) "arm64"))))
+         (st0 (run-checks
+                (list
+                  (list "--target aarch64-linux --backend gas --jit-aln rejected"
+                        (list a "--compiler" comp "--target" "aarch64-linux" "--backend" "gas" "--jit-aln" sb "--run" "main")
+                        'fail "does not support --backend gas")
+                  (list "--target aarch64-linux --backend air --jit-aln rejected"
+                        (list a "--compiler" comp "--target" "aarch64-linux" "--backend" "air" "--jit-aln" sb "--run" "main")
+                        'fail "does not support --backend air")
+                  (list "--target aarch64-linux --backend air-m4a --jit-aln rejected"
+                        (list a "--compiler" comp "--target" "aarch64-linux" "--backend" "air-m4a" "--jit-aln" sb "--run" "main")
+                        'fail "does not support --backend air-m4a")
+                  (list "--target aarch64-linux --backend air-m4b --jit-aln rejected"
+                        (list a "--compiler" comp "--target" "aarch64-linux" "--backend" "air-m4b" "--jit-aln" sb "--run" "main")
+                        'fail "does not support --backend air-m4b"))
+                pass)))
+    (cond
+      ((not (car st0)) st0)
+      ((not (fx= (at rm 0) 0))
+       (cons nil (cat "FAIL: building the mock JIT-capable AArch64 compiler (" (fmt-res rm) ")")))
+      ((not (equal (cdr note) "A64_AIR_JIT_V01"))
+       (cons nil (cat "FAIL: mock AArch64 JIT compiler lacks the A64_AIR_JIT_V01 PT_NOTE (phnum=" (str (car note)) ")")))
+      (t
+       (let* ((pass1 (fx+ (cdr st0) 1))
+              (live (list a "--compiler" mbin "--target" "aarch64-linux" "--jit-aln" dummy "--run" "add42" "--args" "(1000)"))
+              (st1 (if host-a64
+                     (progn
+                       (print "[SKIP] W6-3 aarch64 --safe-jit off-host fail-closed checks: native aarch64 host")
+                       (cons t pass1))
+                     (run-checks
+                       (list
+                         (list "W6-3 aarch64 --safe-jit fails closed off aarch64 hosts"
+                               (append live (list "--safe-jit")) 'fail "requires a native aarch64 host")
+                         (list "W6-3 aarch64 --safe-jit --json fails closed off aarch64 hosts"
+                               (append live (list "--safe-jit" "--json")) 'fail "requires a native aarch64 host"))
+                       pass1))))
+         (cond
+           ((not (car st1)) st1)
+           ((and (null (ctx-qemu ctx)) (not host-a64))
+            (progn
+              (print "[SKIP] live AArch64 --jit-aln execution under qemu-aarch64: qemu-aarch64 not found")
+              (run-checks
+                (list
+                  (list "aarch64 --jit-aln fails closed without qemu-aarch64" live 'fail "requires qemu-aarch64")
+                  (list "aarch64 --jit-aln --sandbox fails closed without qemu-aarch64" (append live (list "--sandbox"))
+                        'fail "requires qemu-aarch64"))
+                (cdr st1))))
+           (t
+            (run-checks
+              (list
+                (list "aarch64 --jit-aln rejects a non-AArch64 compiler"
+                      (list a "--compiler" comp "--target" "aarch64-linux" "--jit-aln" dummy "--run" "add42" "--args" "(1000)")
+                      'fail "requires an AArch64 AIR compiler binary")
+                (list "W6-1 aarch64 --jit-aln rejects a non-JIT AArch64 binary"
+                      (list a "--compiler" na64 "--target" "aarch64-linux" "--jit-aln" dummy "--run" "add42" "--args" "(1000)")
+                      'fail "requires a JIT-capable AArch64 AIR compiler binary")
+                (list "live aarch64 --jit-aln via qemu-aarch64" live 'eq "1042")
+                (list "live aarch64 --jit-aln --json via qemu-aarch64" (append live (list "--json")) 'json-ok "\"stdout\":\"1042\\n\"")
+                (list "live aarch64 --jit-aln with a relative leading-dash --compiler path"
+                      (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "_" (ctx-w ctx) a "--compiler" "-dash/a64comp"
+                            "--target" "aarch64-linux" "--jit-aln" dummy "--run" "add42" "--args" "(1000)")
+                      'eq "1042")
+                (list "live aarch64 --jit-aln --sandbox driver reaches the AArch64 runtime via qemu-aarch64"
+                      (append live (list "--sandbox")) 'fail "LispError: Function not found"))
+              (cdr st1)))))))))
+
+;; ============================================================================
+;; Section 6: Safe Helper-Exec Validation (W6-4)
+;; ============================================================================
+
+;; xac-jit-safe-exec-p (PATH-found qemu validation) accepts a user-owned executable and rejects world-writable
+;; files, files in world-writable directories or under a world-writable non-sticky ancestor, and relative paths.
+(def- sec-6-safe-exec (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((sd (wpath ctx "safe_dir"))
+         (wd (wpath ctx "ww_dir"))
+         (_m1 (sh/mkdir-p sd))
+         (_m2 (sh/mkdir-p wd))
+         (_c1 (sh/chmod "700" sd))
+         (_c2 (sh/chmod "777" wd))
+         (q-ok (sh/path-join sd "q_ok"))
+         (q-ww (sh/path-join sd "q_ww"))
+         (q-in (sh/path-join wd "q_in_ww"))
+         (_w1 (bytes-write-file "#!/bin/sh\nexit 0\n" q-ok 493))
+         (_w2 (bytes-write-file "#!/bin/sh\nexit 0\n" q-ww 493))
+         (_c3 (sh/chmod "777" q-ww))
+         (_w3 (bytes-write-file "#!/bin/sh\nexit 0\n" q-in 493))
+         (ad (wpath ctx "ww_anc"))
+         (_m3 (sh/mkdir-p (sh/path-join ad "sub")))
+         (_c4 (sh/chmod "777" ad))
+         (_c5 (sh/chmod "700" (sh/path-join ad "sub")))
+         (q-anc (sh/path-join ad "sub/q_anc"))
+         (_w4 (bytes-write-file "#!/bin/sh\nexit 0\n" q-anc 493))
+         (probe (list (ctx-comp ctx) "--jit-aln" "tools/xa_cli.aln" "--call" "xac-jit-safe-exec-p" "--args")))
+    (run-checks
+      (list
+        (list "W6-4 safe user-owned exec accepted" (append probe (list (args-lit q-ok))) 'eq "t")
+        (list "W6-4 world-writable exec rejected" (append probe (list (args-lit q-ww))) 'eq "nil")
+        (list "W6-4 exec in world-writable dir rejected" (append probe (list (args-lit q-in))) 'eq "nil")
+        (list "W6-4 exec under a world-writable non-sticky ancestor rejected" (append probe (list (args-lit q-anc))) 'eq "nil")
+        (list "W6-4 relative path rejected" (append probe (list (args-lit "qemu-aarch64"))) 'eq "nil"))
+      pass)))
+
+;; Escapes backslashes and double quotes in a single-string `--args` literal: ("text").
+(def- args-lit (text)
+  (cat "(\"" (s/replace-all (s/replace-all text "\\" "\\\\") "\"" "\\\"") "\")"))
+
+;; ============================================================================
+;; Section 7: Legacy-JIT-Poisoned air-m4b Compiler Self-Hosts defmacro (zero legacy JIT dependency)
+;; ============================================================================
+
+;; Self-host proof: both legacy x86-64 JIT codegen call sites are replaced by a POISON error; the poisoned legacy
+;; build must hit it on defmacro, while the poisoned air-m4b build JITs defmacro and compiles the poisoned compiler
+;; (whose own macros expand through the AIR W^X JIT) to an exact air-m4b fixed point.
+(def- sec-7-poison-selfhost (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((text (read-file "src/xa_compiler_all.aln"))
+         (needle "(dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))")
+         (n (count-occ text needle 0 0)))
+    (if (not (fx= n 2))
+      (cons nil (cat "FAIL: expected exactly 2 legacy JIT codegen call sites to poison, found " (str n)))
+      (let* ((psrc (write-src ctx "poison.aln" (s/replace-all text needle "(dpr (error \"POISON: legacy x86 JIT codegen reached\"))")))
+             (pleg (wpath ctx "poison_legacy"))
+             (p1 (wpath ctx "poison_m4b_1"))
+             (p2 (wpath ctx "poison_m4b_2"))
+             (p3 (wpath ctx "poison_m4b_3"))
+             (top (wpath ctx "cli_top.aln"))
+             (fnf (wpath ctx "cli_fn.aln"))
+             (comp (ctx-comp ctx))
+             (rl (sh/exec-cmd (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" psrc "--out-elf" pleg) ""))
+             (r1 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" psrc "--out-elf" p1) "")))
+        (if (not (and (fx= (at rl 0) 0) (fx= (at r1 0) 0)))
+          (cons nil (cat "FAIL: building poisoned compilers (" (fmt-res rl) " | " (fmt-res r1) ")"))
+          (let ((st (run-checks
+                      (list
+                        (list "poisoned legacy-built compiler hits POISON on defmacro"
+                              (list pleg "--jit-aln" fnf "--call" "greet" "--args" "(11)")
+                              'fail "POISON: legacy x86 JIT codegen reached")
+                        (list "poisoned air-m4b compiler JITs defmacro via AIR"
+                              (list p1 "--jit-aln" fnf "--call" "greet" "--args" "(11)") 'eq "222")
+                        (list "poisoned air-m4b compiler runs top-level defmacro code" (list p1 "--jit-aln" top)
+                              'eq "(\"air-m4b-cli-jit\" 222)")
+                        (list "poisoned air-m4b compiler via CLI --backend air-m4b --jit-aln"
+                              (list (ctx-alien ctx) "--compiler" p1 "--backend" "air-m4b" "--jit-aln" top) 'eq "(\"air-m4b-cli-jit\" 222)")
+                        (list "poisoned air-m4b compiler self-compiles (stage 2)"
+                              (list p1 "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" psrc "--out-elf" p2) 'eq "")
+                        (list "poisoned air-m4b stage 2 self-compiles (stage 3)"
+                              (list p2 "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" psrc "--out-elf" p3) 'eq ""))
+                      pass)))
+            (cond
+              ((not (car st)) st)
+              ((not (sh/files-equal-p p2 p3))
+               (cons nil "FAIL: poisoned air-m4b self-host stage 2 != stage 3"))
+              ((not (sh/files-equal-p p1 p2))
+               (cons nil "FAIL: poisoned air-m4b stage 1 (legacy-built) != stage 2 (air-m4b-built)"))
+              (t (cons t (fx+ (cdr st) 1))))))))))
+
+;; ============================================================================
+;; Section 8: Stage-0 VM Backend Selftests (cold-bootstrap macro ordering)
+;; ============================================================================
+
+;; The single-pass Stage-0 C VM expands macros top to bottom, so backend code must not use a macro defined in a later
+;; module: build bootstrap/stage0_vm.c with cc and run both backend selftests inside it ([SKIP] without cc).
+(def- sec-8-stage0 (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Stage-0 VM backend selftests: cc not found")
+        (cons t pass))
+      (let* ((vm (wpath ctx "stage0_vm"))
+             (rc (sh/exec-cmd (list cc "-O2" "-std=c11" "-o" vm "bootstrap/stage0_vm.c" "-lm") "")))
+        (if (not (fx= (at rc 0) 0))
+          (cons nil (cat "FAIL: building bootstrap/stage0_vm.c (" (fmt-res rc) ")"))
+          (run-checks
+            (list
+              (list "Stage-0 VM runs xa-be-x64-selftest (incl. AIR JIT checks)"
+                    (list vm "src/xa_compiler_all.aln" "(car (xa-be-x64-selftest))") 'eq "t")
+              (list "Stage-0 VM runs xa-be-a64-selftest" (list vm "src/xa_compiler_all.aln" "(xa-be-a64-selftest)") 'eq "t"))
+            pass))))))
+
+;; ============================================================================
+;; Suite Driver & CLI Entrypoint
+;; ============================================================================
+
+;; Resolves the optional positional work-dir or creates an owned temp dir, returning #(ok w own-w err).
+(def- setup-work-dir (args) (!fs !exec)
+  (let ((arg1 (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0)) (car args) nil)))
+    (if (not (null arg1))
+      (if (not (sh/mkdir-p arg1))
+        (vec nil nil nil (cat "FAIL: cannot create work-dir: " arg1))
+        (let ((ap (sh/abs-path arg1)))
+          (if (null ap)
+            (vec nil nil nil (cat "FAIL: cannot resolve absolute path for work-dir: " arg1))
+            (vec t ap nil ""))))
+      (let ((tmp (sh/mktemp-dir "air-m4b-jit-selftest")))
+        (if (null tmp)
+          (vec nil nil nil "FAIL: failed to create temporary work directory")
+          (let ((ap (sh/abs-path tmp)))
+            (vec t (if (null ap) tmp ap) t "")))))))
+
+;; Runs every section in order, short-circuiting on the first failure.
+(def- run-all (ctx) (!io !fs-ro !fs !exec !try)
+  (let* ((st (sec-1-unit ctx 0))
+         (st (if (car st) (sec-2-live ctx (cdr st)) st))
+         (st (if (car st) (sec-2b-diamond ctx (cdr st)) st))
+         (st (if (car st) (sec-2c-toplevel-parity ctx (cdr st)) st))
+         (st (if (car st) (sec-3-cli ctx (cdr st)) st))
+         (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))
+         (st (if (car st) (sec-5-a64 ctx (cdr st)) st))
+         (st (if (car st) (sec-6-safe-exec ctx (cdr st)) st))
+         (st (if (car st) (sec-7-poison-selfhost ctx (cdr st)) st))
+         (st (if (car st) (sec-8-stage0 ctx (cdr st)) st)))
+    st))
+
+;; CLI entrypoint for the x86-64 AIR W^X JIT selftest; returns 0 on full pass or 1 on failure.
+(def xa-cli-main () (!io !fs-ro !fs !exec !try)
+  (let* ((comp (env-or-default "COMPILER" "build/alien-compiler"))
+         (alien (env-or-default "ALIEN" "build/alien"))
+         (asm (tk/check-assembled ".")))
+    (cond
+      ((not (car asm))
+       (print (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm)))
+       1)
+      ((not (sh/exec-p comp))
+       (print (cat "FAIL: missing " comp " (run make compiler)"))
+       1)
+      ((not (sh/exec-p alien))
+       (print (cat "FAIL: missing " alien " (run make tools)"))
+       1)
+      (t
+       (let ((wd (setup-work-dir (cdr (sys-argv)))))
+         (if (not (at wd 0))
+           (progn
+             (print (at wd 3))
+             1)
+           (let* ((w (at wd 1))
+                  (own-w (at wd 2))
+                  (ctx (vec (sh/abs-path comp) (sh/abs-path alien) w (sh/find-qemu-aarch64)))
+                  (tr (xa-try (lambda () (run-all ctx))))
+                  (_cl (if own-w (sh/rm-rf w) nil))
+                  (st (if (eq (at tr 0) 'ok)
+                        (at tr 1)
+                        (cons nil (cat "FAIL: unhandled runtime error: " (str (at tr 1)))))))
+             (if (car st)
+               (progn
+                 (print (cat "AIR-M4B JIT SELFTEST: " (str (cdr st))
+                             " checks passed (x86-64 AIR W^X JIT + Tier1/Tier2 sandbox + defmacro self-host + CLI wiring)"))
+                 0)
+               (progn
+                 (print (cdr st))
+                 1)))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 825 fns, 0 structs | 118 effectful]
+// [Alien pure view (rust) | 829 fns, 0 structs | 120 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3631,12 +3631,28 @@ pub fn xa_compile_air_a64_to_jit_sandbox(forms0: Val, symalist: Val, jitvbase: V
     xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 }
 
-/// Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
+/// Dispatch x86-64 W^X JIT compilation to the AIR x86-64 backend.
+// !caps: (!jit !io !try)
+pub fn xa_compile_air_x64_to_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
+    xa_be_x64_compile_jit(forms, symalist, jitvbase)
+}
+
+/// Dispatch sandboxed x86-64 W^X JIT compilation to the AIR x86-64 backend.
+// !caps: !io
+pub fn xa_compile_air_x64_to_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
+    xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
+}
+
+/// Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
+/// `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
+/// otherwise the legacy x86-64 codegen for legacy-runtime hosts.
 // !caps: (!jit !io !try)
 pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let seedtbl = xa_build_sym_tbl_loop(symalist, None);
     if (!(xa_sb_get("__xa_arch_a64", seedtbl)).is_none()) {
         xa_be_a64_compile_jit(forms, symalist, jitvbase)
+    } else if (!(xa_sb_get("__xa_arch_x64_air", seedtbl)).is_none()) {
+        xa_be_x64_compile_jit(forms, symalist, jitvbase)
     } else {
         let uforms = xa_expand_user_macros(forms);
         let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
@@ -3775,12 +3791,15 @@ pub fn xa_sbx_check_depth(forms: Val) -> Val {
     }
 }
 
-/// Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+/// Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
+/// no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 // !caps: !io
 pub fn xa_jit_compile_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let seedtbl = xa_build_sym_tbl_loop(symalist, None);
     if (!(xa_sb_get("__xa_arch_a64", seedtbl)).is_none()) {
         xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
+    } else if (!(xa_sb_get("__xa_arch_x64_air", seedtbl)).is_none()) {
+        xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
     } else {
         let forms = xa_norm_vec_lits(forms0);
         let _dchk = xa_sbx_check_depth(forms);
@@ -12313,15 +12332,19 @@ pub fn xa_air_m4b_rt_jsym_ents(syms: Val, idx: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit the `rt_jit_symtab` lookup table enabling runtime W^X JIT units to link against M4b runtime functions.
+/// Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
+/// AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 pub fn xa_air_m4b_rt_symtab_onto(jit_syms: Val, acc: Val) -> Val {
     if jit_syms.is_none() {
         xa_asm(acc, label("rt_jit_symtab"), quad_data(0), quad_data(0))
     } else {
-        let __th_1 = acc;
+        let acc1 = xa_asm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zero_bytes(1), align8());
+        let __th_1 = acc1;
         let __th_2 = xa_air_m4b_rt_jsym_strs(jit_syms, 0, __th_1);
         let __th_3 = xa_asm_lbl("rt_jit_symtab", __th_2);
-        xa_air_m4b_rt_jsym_ents(jit_syms, 0, __th_3)
+        let __th_4 = xa_op1("quad-label", "rt_js_arch", __th_3);
+        let __th_5 = xa_op1("quad-data", 1, __th_4);
+        xa_air_m4b_rt_jsym_ents(jit_syms, 0, __th_5)
     }
 }
 
@@ -12652,7 +12675,10 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
     }
 }
 
-pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val) -> Val {
+/// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+/// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+/// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, jit_note_p: Val) -> Val {
     let bclo_tbl = xa_air_rt_bclo_table();
     let er0 = (if al_truthy(uses_jit_p) { None } else { xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None) });
     let extra_roots = (if ((!al_truthy(uses_jit_p)) && al_truthy(has_quos_p)) { cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) } else { er0 });
@@ -12669,7 +12695,7 @@ pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val,
     let rt_data = nth(0, raw);
     let rt_rforms = nth(1, raw);
     let rt_fn_lbl_map = nth(3, raw);
-    let sst0 = xa_stream_new(176, None);
+    let sst0 = xa_stream_new((if al_truthy(jit_note_p) { xa_elf_air_jit_code_off() } else { 176 }), None);
     let sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0);
     let sst1 = (if al_truthy(uses_jit_p) { xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a) } else { {
     let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
@@ -12764,10 +12790,22 @@ pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2
     vec![top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0]
 }
 
+/// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+/// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+pub fn xa_air_m4b_stage2_rt_opts(lmod: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, jit_note_p: Val) -> Val {
+    let u_refs = (if (al_truthy(uses_jit_p) || lmod.is_none()) { None } else { xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None) });
+    xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None, jit_note_p)
+}
+
 /// M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 pub fn xa_air_m4b_stage2_rt(lmod: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val) -> Val {
-    let u_refs = (if (al_truthy(uses_jit_p) || lmod.is_none()) { None } else { xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None) });
-    xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None)
+    xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, None)
+}
+
+/// True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+/// so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+pub fn xa_air_m4b_jit_note_p(uses_jit_p: Val, cmod: Val) -> Val {
+    (if al_truthy(uses_jit_p) { xa_str_in_list_p("xa-jit-compile", xa_export_names_for(cmod)) } else { None })
 }
 
 /// M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
@@ -12830,8 +12868,9 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
             let cmod_bclos = (if al_truthy(jit_chunks) { None } else { xa_air_rt_collect_bclo_refs(None, cmodp) });
             let bclo_refs0 = (if al_truthy(jit_chunks) { None } else { xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos) });
             let uses_jit_p = (if al_truthy(jit_chunks) { jit_chunks } else { xa_air_rt_any_jit_ref_p(bclo_refs0) });
+            let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
             let cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + 100000000));
-            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p);
+            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p);
             let cmod0d = nth(0, s2);
             let sst2 = nth(1, s2);
             let bclo_refs = nth(2, s2);
@@ -12851,7 +12890,7 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
             let bclo_refs_f = (if al_truthy(uses_jit_p) { bclo_refs } else { xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)) });
             let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
             let udata = xa_build_user_data(modf);
-            xa_stream_finish_elf(sstf, rtdata, udata, 0)
+            xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None }))
         }
     } else {
         let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -12866,8 +12905,9 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
         let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
         let lmod = (if prof.is_none() { lmod0 } else { xa_air_mk_mod(xa_air_mod_name(lmod0), xa_air_mod_data(lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None), xa_air_mod_attrs(lmod0)) });
         let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
+        let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
         let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
-        let s2 = xa_air_m4b_stage2_rt(lmod, cmod0b, uses_jit_p, bclo_refs0);
+        let s2 = xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p);
         let cmod0d = nth(0, s2);
         let sst2 = nth(1, s2);
         let bclo_refs = nth(2, s2);
@@ -12878,7 +12918,7 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
         let bclo_refs_f = (if al_truthy(uses_jit_p) { bclo_refs } else { xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)) });
         let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
         let udata = xa_build_user_data(modf);
-        xa_stream_finish_elf(sstf, rtdata, udata, 0)
+        xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None }))
     }
 }
 

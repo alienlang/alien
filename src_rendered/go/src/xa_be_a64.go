@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 558 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 559 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2750,10 +2750,11 @@ func xaBeA64PushResolvedChunks(placed any, tbl3 any, acc any) any {
 	}
 }
 
-// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image.
-func xaBeA64ParMergePacked(codeChunks any, dataForms any, bssSize any) any {
+// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
+// `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
+func xaBeA64ParMergePackedOpts(codeChunks any, dataForms any, bssSize any, jitNoteP any) any {
 	vbase := 4194304
-	codeOff := 176
+	codeOff := func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }()
 	sh := xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, map[any]any{}, nil)
 	codeEnd := nth(0, sh)
 	tbl1 := nth(1, sh)
@@ -2768,15 +2769,21 @@ func xaBeA64ParMergePacked(codeChunks any, dataForms any, bssSize any) any {
 	tbl3 := alPut(tbl2, "xa_bss_base", alCons(bssVaddr, nil))
 	entry := xaBeA64LookupLbl("_start", tbl3, true)
 	dmemsz := ((dataSz + bssPad) + bssSize)
-	r0 := xaBeA64PushEhdr(entry, 2, nil)
+	r0 := xaBeA64PushEhdr(entry, func() any { if alTruthy(jitNoteP) { return 3 }; return 2 }(), nil)
 	r1 := xaBeA64PushPhdr(5, 0, vbase, codeEnd, codeEnd, 65536, r0)
 	r2 := xaBeA64PushPhdr(6, dataOff, dataVaddr, dataSz, dmemsz, 65536, r1)
-	r3 := xaBeA64PushResolvedChunks(placed, tbl3, r2)
+	r2b := func() any { if alTruthy(jitNoteP) { return xaPushAirJitNoteRaw(vbase, alCat("A64_AIR_", "JIT_V01"), r2) }; return r2 }()
+	r3 := xaBeA64PushResolvedChunks(placed, tbl3, r2b)
 	gap := (dataOff - codeEnd)
 	r4 := xaPushZerosRaw(gap, r3)
 	r5 := xaBeA64EncodeLoop(dataForms, 0, dataVaddr, tbl3, r4)
 	totBytes := (dataOff + dataSz)
 	return alCons(totBytes, reverse(r5))
+}
+
+// Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
+func xaBeA64ParMergePacked(codeChunks any, dataForms any, bssSize any) any {
+	return xaBeA64ParMergePackedOpts(codeChunks, dataForms, bssSize, nil)
 }
 
 // Single-segment compatibility wrapper (for origin/arm64-style form lists)
@@ -12803,7 +12810,8 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	codeChunks := alCons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, alCons(initChunk, topChunks))))
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
 	dataForms := xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, jitSyms), udata)
-	return xaBeA64ParMergePacked(codeChunks, dataForms, 0)
+	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
+	return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, jitNoteP)
 }
 
 // Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.

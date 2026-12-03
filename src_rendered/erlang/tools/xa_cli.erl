@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 395 fns, 0 structs | 160 effectful]
-% effects: sys-exec=57, io=2
+% [Alien pure view (erlang) | 411 fns, 0 structs | 168 effectful]
+% effects: sys-exec=60, io=3
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_probe_exec/1, xac_which/1, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_backend/2, xac_a64_target_p/1, xac_take_target/2, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/2, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_launch_daemon/5, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_air_backend_p/1, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_sjit_run_driver/11, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_select_elf_entry/1, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_elf_args_str/2, xac_elf_full_args/1, xac_elf_full_prof_args/1, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_publish_gas/6, xac_resolve_ext_bin/1, xac_build_gas_ld/6, xac_build_gas_as/6, xac_compile_gas/6, xac_build_gas/5, xac_run_built/5, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_gas_assembly_destination/1, xac_build_output_alias_p/3, xac_same_output_path_p/2, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_import_at_p/3, xac_may_have_import_loop/3, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_type_expr_p/2, xac_ret_has_refinement_p/2, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/4, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_has_action_after_assemble/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_no_typecheck_conflict_err/1, xa_cli_main/0]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_backend/2, xac_a64_target_p/1, xac_take_target/2, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/2, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_launch_daemon/5, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_air_backend_p/1, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_select_elf_entry/1, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_elf_args_str/2, xac_elf_full_args/1, xac_elf_full_prof_args/1, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_publish_gas/6, xac_resolve_ext_bin/1, xac_build_gas_ld/6, xac_build_gas_as/6, xac_compile_gas/6, xac_build_gas/5, xac_run_built/5, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_gas_assembly_destination/1, xac_build_output_alias_p/3, xac_same_output_path_p/2, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_import_at_p/3, xac_may_have_import_loop/3, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_type_expr_p/2, xac_ret_has_refinement_p/2, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/4, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_has_action_after_assemble/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_no_typecheck_conflict_err/1, xa_cli_main/0]).
 -export_type([xac_strlist/0, xac_opts/0, xac_strset/0, xac_symset/0, xac_strintmap/0, xac_strmap/0, xac_modtypemap/0, xac_dupseenmap/0, xac_strpair/0, xac_result/1, xac_tagged/1]).
 
 %% List of string tokens, paths, or lines.
@@ -821,18 +821,25 @@ xac_probe_exec(Paths) ->
         end
     end.
 
-%% Security: only ABSOLUTE results are accepted, so a "." / empty PATH entry (or a
-%% CWD-relative hit) can never make the CLI run a repo-planted tool.
+%% Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
+%% POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
 % !caps: (!fs-ro !exec)
 % -spec xac_which(string()) -> any().
 xac_which(Name) ->
-    Ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", Name], ""),
+    Ex = sys_exec(["/bin/sh", "-c", "set -f; unset -f printf test 2>/dev/null; case \"$1\" in ''|*/*) exit 1;; esac; IFS=:; for _d in $PATH; do case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ]; then printf %s \"$_p\"; exit 0; fi; done; exit 1", "_", Name], ""),
     Rc = al_nth(0, Ex),
     Out = xac_trim(al_nth(1, Ex)),
     case ((Rc =:= 0) andalso al_truthy(xac_abs_path_p(Out)) andalso al_truthy(xac_executable_p(Out))) of
         true -> Out;
         false -> nil
     end.
+
+%% POSIX shell trust predicates for tool discovery (the lib/exp/sh.aln policy): same-named shell functions are unset
+%% and external tools run with PATH pinned; upg_ok/chk/anc_ok vet ownership and writability of every ancestor up to /,
+%% chk_hit vets a hit and its readlink -f target, and path_hit prints the first vetted absolute-$PATH match.
+% -spec xac_sh_trust_fns() -> string().
+xac_sh_trust_fns() ->
+    "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )".
 
 %% Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
 % -spec xac_strip_trailing_slashes_loop(string(), integer()) -> string().
@@ -2426,10 +2433,310 @@ xac_sjit_driver_src(FargSnap, HasLfarg, FnName, CapsStr, MaxBytes, MaxSteps, Tim
     end,
     bytes_concat(["(def xac-proper-list-p (xs)\n", "  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n", "(def xac-safe-jit-run ", Params, " ", CapsAnn, "\n", "  (let* ((args ", ArgsExpr, ")\n", "         (res ", SbCall, "))\n", "    (if (and (vecp res) (fx>= (len res) 2) (eq (at res 0) 'ok))\n", "      (at res 1)\n", "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n", "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"]).
 
-%% Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
+%% Report whether the host kernel runs natively on AArch64 (`uname -m` is aarch64 or arm64).
+% !caps: !exec
+% -spec xac_jit_host_a64_p() -> boolean().
+xac_jit_host_a64_p() ->
+    Ex = sys_exec(["uname", "-m"], ""),
+    M = case (al_nth(0, Ex) =:= 0) of
+        true -> xac_trim(al_nth(1, Ex));
+        false -> ""
+    end,
+    ((M =:= "aarch64") orelse (M =:= "arm64")).
+
+%% Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
+%% `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
+%% passes `anc_ok`, and entries under $HOME are owned by the current user.
+% !caps: (!fs-ro !exec)
+% -spec xac_jit_safe_exec_p(any()) -> boolean().
+xac_jit_safe_exec_p(Path) ->
+    case ((not is_list(Path)) orelse (not al_truthy(xac_abs_path_p(Path))) orelse (not al_truthy(xac_regular_file_p(Path))) orelse (not al_truthy(xac_executable_p(Path))) orelse al_truthy(xac_has_bad_path_ctrl_p(Path))) of
+        true -> nil;
+        false -> (al_nth(0, sys_exec(["/bin/sh", "-c", (xac_sh_trust_fns() ++ "; chk_hit \"$1\""), "_", Path], "")) =:= 0)
+    end.
+
+%% Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
+%% (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
+% !caps: (!fs-ro !exec)
+% -spec xac_jit_find_qemu_one(string()) -> any().
+xac_jit_find_qemu_one(Name) ->
+    Q1 = xac_resolve_ext_bin(Name),
+    case (al_truthy(xac_abs_path_p(Q1)) andalso al_truthy(xac_regular_file_p(Q1)) andalso al_truthy(xac_executable_p(Q1))) of
+        true -> Q1;
+        false ->
+            Ex = sys_exec(["/bin/sh", "-c", (xac_sh_trust_fns() ++ "; path_hit \"$1\""), "_", Name], ""),
+            Q2 = case (al_nth(0, Ex) =:= 0) of
+                true -> al_nth(1, Ex);
+                false -> nil
+            end,
+            case al_truthy(xac_jit_safe_exec_p(Q2)) of
+                true -> Q2;
+                false -> nil
+            end
+    end.
+
+%% Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
+% !caps: (!fs-ro !exec)
+% -spec xac_jit_find_qemu() -> any().
+xac_jit_find_qemu() ->
+    Q1 = xac_jit_find_qemu_one("qemu-aarch64"),
+    case (not (Q1 =:= nil orelse Q1 =:= [])) of
+        true -> Q1;
+        false -> xac_jit_find_qemu_one("qemu-aarch64-static")
+    end.
+
+%% Read a little-endian u16 at `off` of a raw byte string.
+% -spec xac_jit_u16_at(any(), integer()) -> integer().
+xac_jit_u16_at(Raw, Off) ->
+    (al_at(Raw, Off) bor al_wrap((al_at(Raw, al_wrap((Off + 1))) bsl 8))).
+
+%% Read a little-endian u64 at `off`, returning -1 for values >= 2^60 (never valid ELF offsets or sizes here).
+% -spec xac_jit_u64_at(any(), integer()) -> integer().
+xac_jit_u64_at(Raw, Off) ->
+    Lo = bytes_u32_at(Raw, Off),
+    Hi = bytes_u32_at(Raw, al_wrap((Off + 4))),
+    case (Hi < 268435456) of
+        true -> al_wrap((Lo + al_wrap((Hi bsl 32))));
+        false -> -1
+    end.
+
+%% Round a note field size up to the ELF 4-byte note alignment.
+% -spec xac_jit_align4(integer()) -> integer().
+xac_jit_align4(N) ->
+    R = (N band 3),
+    case (R =:= 0) of
+        true -> N;
+        false -> al_wrap((N + al_wrap((4 - R))))
+    end.
+
+%% Collect `(file-start . file-end)` ranges of non-empty PT_LOAD segments, or 'invalid when any PT_LOAD lies
+%% outside the file or has memsz < filesz.
+% -spec xac_jit_collect_loads(any(), integer(), integer(), integer(), integer(), any()) -> any().
+xac_jit_collect_loads(Raw, Flen, Phoff, I, Phnum, Acc) ->
+    case (I >= Phnum) of
+        true -> Acc;
+        false ->
+            Ph = al_wrap((Phoff + al_wrap((I * 56)))),
+            Pty = bytes_u32_at(Raw, Ph),
+            case (Pty =:= 1) of
+                true ->
+                    Poff = xac_jit_u64_at(Raw, al_wrap((Ph + 8))),
+                    Pfsz = xac_jit_u64_at(Raw, al_wrap((Ph + 32))),
+                    Pmsz = xac_jit_u64_at(Raw, al_wrap((Ph + 40))),
+                    case ((Poff < 0) orelse (Pfsz < 0) orelse (Pmsz < Pfsz) orelse (Poff > Flen) orelse (Pfsz > al_wrap((Flen - Poff)))) of
+                        true -> invalid;
+                        false ->
+                            xac_jit_collect_loads(Raw, Flen, Phoff, al_wrap((I + 1)), Phnum, case (Pfsz > 0) of
+    true -> [[Poff | al_wrap((Poff + Pfsz))] | Acc];
+    false -> Acc
+end)
+                    end;
+                false -> xac_jit_collect_loads(Raw, Flen, Phoff, al_wrap((I + 1)), Phnum, Acc)
+            end
+    end.
+
+%% True iff the file range [lo, hi) lies entirely inside one collected PT_LOAD range.
+% -spec xac_jit_in_loads_p(integer(), integer(), any()) -> boolean().
+xac_jit_in_loads_p(Lo, Hi, Loads) ->
+    case (Loads =:= nil orelse Loads =:= []) of
+        true -> nil;
+        false -> case ((Lo >= al_car(al_car(Loads))) andalso (Hi =< al_cdr(al_car(Loads)))) of
+            true -> true;
+            false -> xac_jit_in_loads_p(Lo, Hi, al_cdr(Loads))
+        end
+    end.
+
+%% Walk the ELF notes in [pos, end) for the `ALIEN_AIR_1` JIT capability note (type 0x41495201) whose descriptor
+%% matches the ELF machine: 'm4b-x64-jit (EM_X86_64) or 'a64-air-jit (EM_AARCH64); nil if none is present.
+% -spec xac_jit_scan_note_entries(any(), integer(), integer(), integer()) -> any().
+xac_jit_scan_note_entries(Raw, Pos, End, Emach) ->
+    case (al_wrap((Pos + 12)) > End) of
+        true -> nil;
+        false ->
+            Nsz = bytes_u32_at(Raw, Pos),
+            Dsz = bytes_u32_at(Raw, al_wrap((Pos + 4))),
+            Nty = bytes_u32_at(Raw, al_wrap((Pos + 8))),
+            case ((Nsz > 1024) orelse (Dsz > 4096)) of
+                true -> nil;
+                false ->
+                    Npad = xac_jit_align4(Nsz),
+                    Dpad = xac_jit_align4(Dsz),
+                    Nxt = al_wrap((al_wrap((Pos + 12)) + al_wrap((Npad + Dpad)))),
+                    case ((Nxt =< Pos) orelse (Nxt > End)) of
+                        true -> nil;
+                        false -> case ((Nty =:= 1095324161) andalso (Nsz =:= 12) andalso (Dsz =:= 16) andalso (al_sub(Raw, al_wrap((Pos + 12)), al_wrap((Pos + 24))) =:= ("ALIEN_" ++ "AIR_1" ++ bytes_byte(0)))) of
+                            true -> Desc = al_sub(Raw, al_wrap((Pos + 24)), al_wrap((Pos + 40))),
+                            case ((Emach =:= 62) andalso (Desc =:= ("M4B_X64_" ++ "JIT_V01" ++ bytes_byte(0)))) of
+                                true -> 'm4b-x64-jit';
+                                false -> case ((Emach =:= 183) andalso (Desc =:= ("A64_AIR_" ++ "JIT_V01" ++ bytes_byte(0)))) of
+                                    true -> 'a64-air-jit';
+                                    false -> xac_jit_scan_note_entries(Raw, Nxt, End, Emach)
+                                end
+                            end;
+                            false -> xac_jit_scan_note_entries(Raw, Nxt, End, Emach)
+                        end
+                    end
+            end
+    end.
+
+%% Scan every PT_NOTE program header lying inside a PT_LOAD segment for the AIR JIT capability note.
+% -spec xac_jit_scan_note_phdrs(any(), integer(), integer(), integer(), integer(), any(), integer()) -> any().
+xac_jit_scan_note_phdrs(Raw, Flen, Phoff, I, Phnum, Loads, Emach) ->
+    case (I >= Phnum) of
+        true -> nil;
+        false ->
+            Ph = al_wrap((Phoff + al_wrap((I * 56)))),
+            Pty = bytes_u32_at(Raw, Ph),
+            case (Pty =:= 4) of
+                true ->
+                    Poff = xac_jit_u64_at(Raw, al_wrap((Ph + 8))),
+                    Pfsz = xac_jit_u64_at(Raw, al_wrap((Ph + 32))),
+                    Pmsz = xac_jit_u64_at(Raw, al_wrap((Ph + 40))),
+                    Hit = case ((Poff >= 64) andalso (Pfsz >= 12) andalso (Pfsz =< 65536) andalso (Pmsz >= Pfsz) andalso (Poff =< Flen) andalso (Pfsz =< al_wrap((Flen - Poff))) andalso al_truthy(xac_jit_in_loads_p(Poff, al_wrap((Poff + Pfsz)), Loads))) of
+                        true -> xac_jit_scan_note_entries(Raw, Poff, al_wrap((Poff + Pfsz)), Emach);
+                        false -> nil
+                    end,
+                    case (not (Hit =:= nil orelse Hit =:= [])) of
+                        true -> Hit;
+                        false -> xac_jit_scan_note_phdrs(Raw, Flen, Phoff, al_wrap((I + 1)), Phnum, Loads, Emach)
+                    end;
+                false -> xac_jit_scan_note_phdrs(Raw, Flen, Phoff, al_wrap((I + 1)), Phnum, Loads, Emach)
+            end
+    end.
+
+%% Structurally inspect a static ELF64 LE executable (ET_EXEC, EV_CURRENT, 64-byte header) and return (e_machine .
+%% note-kind) where note-kind is the AIR JIT capability found via PT_NOTE (or nil); (0 . nil) for unreadable, non-ELF
+%% or malformed files. Marker bytes appended to a file or stored in user data never count: only a bounded PT_NOTE
+%% inside a PT_LOAD does.
+% !caps: (!fs-ro !try)
+% -spec xac_jit_inspect_bin(string()) -> {integer(), any()}.
+xac_jit_inspect_bin(Path) ->
+    case ((not al_truthy(xac_regular_file_p(Path))) orelse (xac_file_size(Path) > 268435456)) of
+        true -> [0];
+        false ->
+            Tr = al_try(fun() -> mmap_file(Path) end),
+            case ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_len(Tr) >= 2) andalso (al_at(Tr, 0) =:= ok)) of
+                true ->
+                    Raw = al_at(Tr, 1),
+                    Flen = case is_list(Raw) of
+                        true -> al_len(Raw);
+                        false -> 0
+                    end,
+                    case ((Flen >= 64) andalso (al_at(Raw, 0) =:= 127) andalso (al_at(Raw, 1) =:= 69) andalso (al_at(Raw, 2) =:= 76) andalso (al_at(Raw, 3) =:= 70) andalso (al_at(Raw, 4) =:= 2) andalso (al_at(Raw, 5) =:= 1) andalso (al_at(Raw, 6) =:= 1)) of
+                        true ->
+                            Etype = xac_jit_u16_at(Raw, 16),
+                            Emach = xac_jit_u16_at(Raw, 18),
+                            Phoff = xac_jit_u64_at(Raw, 32),
+                            Phent = xac_jit_u16_at(Raw, 54),
+                            Phnum = xac_jit_u16_at(Raw, 56),
+                            case ((Etype =:= 2) andalso (bytes_u32_at(Raw, 20) =:= 1) andalso (xac_jit_u16_at(Raw, 52) =:= 64) andalso (Phent =:= 56) andalso (Phnum >= 1) andalso (Phnum =< 128) andalso (Phoff >= 64) andalso (Phoff =< Flen) andalso (al_wrap((Phnum * 56)) =< al_wrap((Flen - Phoff)))) of
+                                true ->
+                                    Loads = xac_jit_collect_loads(Raw, Flen, Phoff, 0, Phnum, nil),
+                                    case ((Loads =:= invalid) orelse (Loads =:= nil orelse Loads =:= [])) of
+                                        true -> [0];
+                                        false -> [Emach | xac_jit_scan_note_phdrs(Raw, Flen, Phoff, 0, Phnum, Loads, Emach)]
+                                    end;
+                                false -> [0]
+                            end;
+                        false -> [0]
+                    end;
+                false -> [0]
+            end
+    end.
+
+%% Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
+%% alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+%% `xac-jit-safe-exec-p`, before the default alien-compiler.
+% !caps: (!fs-ro !exec)
+% -spec xac_jit_resolve_comp_for(xac_opts(), string(), any()) -> xac_result(string()).
+xac_jit_resolve_comp_for(Opts, SelfDir, AltName) ->
+    case (al_null(maps:get("compiler", Opts, nil)) andalso is_list(AltName)) of
+        true ->
+            Sib = xac_probe_exec(xac_join_all(xac_real_self_dir(SelfDir), [AltName])),
+            Hit = case (Sib =:= nil orelse Sib =:= []) of
+                true ->
+                    Ph = xac_which(AltName),
+                    case al_truthy(xac_jit_safe_exec_p(Ph)) of
+                        true -> Ph;
+                        false -> nil
+                    end;
+                false -> Sib
+            end,
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xac_resolve_compiler(Opts, SelfDir);
+                false -> [true | Hit]
+            end;
+        false -> xac_resolve_compiler(Opts, SelfDir)
+    end.
+
+%% Absolute, symlink-resolved form of a compiler path for running it under qemu-aarch64, whose option parser would
+%% otherwise take a relative path such as `-x/comp` for a flag; the path itself when it cannot be resolved.
+% !caps: (!fs-ro !try)
+% -spec xac_jit_abs_comp(string()) -> string().
+xac_jit_abs_comp(Comp) ->
+    Rp = xac_realpath(Comp),
+    case (is_list(Rp) andalso al_truthy(xac_abs_path_p(Rp))) of
+        true -> Rp;
+        false -> Comp
+    end.
+
+%% Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
+%% carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
+%% never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+% !caps: (!fs-ro !exec !try)
+% -spec xac_jit_resolve_runner(xac_opts(), string()) -> xac_result(any()).
+xac_jit_resolve_runner(Opts, SelfDir) ->
+    case al_truthy(xac_a64_target_p(Opts)) of
+        true -> HostA64 = xac_jit_host_a64_p(),
+        Qbin = case al_truthy(HostA64) of
+            true -> nil;
+            false -> xac_jit_find_qemu()
+        end,
+        case ((not al_truthy(HostA64)) andalso (Qbin =:= nil orelse Qbin =:= [])) of
+            true -> [nil | "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)"];
+            false ->
+                Cr = xac_jit_resolve_comp_for(Opts, SelfDir, "alien-compiler-a64"),
+                case al_null(al_car(Cr)) of
+                    true -> Cr;
+                    false ->
+                        Comp = al_cdr(Cr),
+                        Info = xac_jit_inspect_bin(Comp),
+                        case (al_cdr(Info) =:= 'a64-air-jit') of
+                            true -> case (Qbin =:= nil orelse Qbin =:= []) of
+                                true -> [true | [nil | Comp]];
+                                false -> [true | [[Qbin] | xac_jit_abs_comp(Comp)]]
+                            end;
+                            false -> case (al_car(Info) =:= 183) of
+                                true -> [nil | ("--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " ++ Comp ++ ")")];
+                                false -> [nil | ("--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: " ++ Comp ++ ")")]
+                            end
+                        end
+                end
+        end;
+        false -> case (maps:get("backend", Opts, nil) =:= "air-m4b") of
+            true -> Cr_1 = xac_jit_resolve_comp_for(Opts, SelfDir, "alien-compiler-air-m4b"),
+            case al_null(al_car(Cr_1)) of
+                true -> Cr_1;
+                false ->
+                    Comp_1 = al_cdr(Cr_1),
+                    case (al_cdr(xac_jit_inspect_bin(Comp_1)) =:= 'm4b-x64-jit') of
+                        true -> [true | [nil | Comp_1]];
+                        false -> [nil | ("--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: " ++ Comp_1 ++ ")")]
+                    end
+            end;
+            false -> Cr_2 = xac_resolve_compiler(Opts, SelfDir),
+            case al_null(al_car(Cr_2)) of
+                true -> Cr_2;
+                false -> [true | [nil | al_cdr(Cr_2)]]
+            end
+        end
+    end.
+
+%% Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
+%% e.g. qemu-aarch64, when non-nil), and format output.
 % !caps: (!io !fs !exec)
-% -spec xac_sjit_run_driver(xac_opts(), string(), string(), list(any()), string(), string(), string(), string(), string(), boolean(), integer()) -> integer().
-xac_sjit_run_driver(Opts, Compiler, JitPath, IoPack, FnName, CapsStr, MaxBytes, MaxSteps, TimeoutMs, SafeJit, T0) ->
+% -spec xac_sjit_run_driver(xac_opts(), xac_strlist(), string(), string(), list(any()), string(), string(), string(), string(), string(), boolean(), integer()) -> integer().
+xac_sjit_run_driver(Opts, ExecPfx, Compiler, JitPath, IoPack, FnName, CapsStr, MaxBytes, MaxSteps, TimeoutMs, SafeJit, T0) ->
     xac_let_ok_with(e(xac_err_opts(Opts, "jit", e, 1, T0)), (tmp_dir(xac_mktemp_dir("xa_cli_sjit")))(), begin
     InputPath = xac_path_join('tmp-dir', "input.aln"),
     DriverPath = xac_path_join('tmp-dir', "driver.aln"),
@@ -2475,7 +2782,7 @@ xac_sjit_run_driver(Opts, Compiler, JitPath, IoPack, FnName, CapsStr, MaxBytes, 
         true -> "--file-arg";
         false -> "--aln-file-arg"
     end,
-    R0 = lists:reverse([Compiler, "--jit-aln", DriverPath, "--call", "xac-safe-jit-run", InFlag, InputPath, "--args", WrappedArgs]),
+    R0 = lists:reverse((ExecPfx ++ [Compiler, "--jit-aln", DriverPath, "--call", "xac-safe-jit-run", InFlag, InputPath, "--args", WrappedArgs])),
     R0b = case al_truthy(HasLfarg) of
         true -> xac_push_opt_kv(R0, "--aln-file-arg", LfargSnap);
         false -> R0
@@ -2515,7 +2822,7 @@ xac_sjit_run_driver(Opts, Compiler, JitPath, IoPack, FnName, CapsStr, MaxBytes, 
 end).
 
 %% Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-% !caps: (!io !fs !exec)
+% !caps: (!io !fs !exec !try)
 % -spec xac_do_jit_sandboxed(xac_opts(), string(), boolean(), integer()) -> integer().
 xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0) ->
     CapsStr = al_map_get_or(Opts, "caps", "none"),
@@ -2545,7 +2852,7 @@ xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0) ->
                                     true -> xac_err_opts(Opts, "jit", ("--file-arg missing or exceeds 1048576 byte limit: " ++ Farg), 1, T0);
                                     false -> case ((not (Lfarg =:= nil orelse Lfarg =:= [])) andalso ((not al_truthy(xac_regular_file_p(Lfarg))) orelse (xac_file_size(Lfarg) > 1048576))) of
                                         true -> xac_err_opts(Opts, "jit", ("--aln-file-arg missing or exceeds 1048576 byte limit: " ++ Lfarg), 1, T0);
-                                        false -> xac_let_ok_with(e(xac_err_opts(Opts, "jit", e, 1, T0)), (args_src(xac_validate_args(ArgsRaw)))(compiler(xac_resolve_compiler(Opts, SelfDir))), begin
+                                        false -> xac_let_ok_with(e(xac_err_opts(Opts, "jit", e, 1, T0)), (args_src(xac_validate_args(ArgsRaw)))(runner(xac_jit_resolve_runner(Opts, SelfDir))), begin
     Src = read_file(JitPath),
     FargData = case (Farg =:= nil orelse Farg =:= []) of
         true -> nil;
@@ -2561,7 +2868,7 @@ xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0) ->
             true -> xac_err_opts(Opts, "jit", ("--file-arg exceeds 1048576 byte limit: " ++ Farg), 1, T0);
             false -> case ((not (LfargData =:= nil orelse LfargData =:= [])) andalso (al_len(LfargData) > 1048576)) of
                 true -> xac_err_opts(Opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " ++ Lfarg), 1, T0);
-                false -> xac_sjit_run_driver(Opts, compiler, JitPath, [Src, 'args-src', FargData, LfargData], FnName, CapsStr, MaxBytes, MaxSteps, TimeoutMs, SafeJit, T0)
+                false -> xac_sjit_run_driver(Opts, al_car(runner), al_cdr(runner), JitPath, [Src, 'args-src', FargData, LfargData], FnName, CapsStr, MaxBytes, MaxSteps, TimeoutMs, SafeJit, T0)
             end
         end
     end
@@ -2576,36 +2883,52 @@ end)
         end
     end.
 
-%% Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+%% Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
+%% then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 % !caps: (!io !fs !exec !try)
 % -spec xac_do_jit(xac_opts(), string(), integer()) -> integer().
 xac_do_jit(Opts, SelfDir, T0) ->
     SafeJit = (not al_null(maps:get("safe-jit", Opts, nil))),
     Sandbox = (not al_null(maps:get("sandbox", Opts, nil))),
     B = maps:get("backend", Opts, nil),
-    case al_truthy(xac_a64_target_p(Opts)) of
-        true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --target aarch64-linux", 1, T0);
-        false -> case ((B =:= "gas") orelse (B =:= "air")) of
-            true -> xac_err_opts(Opts, "jit", ("--jit-aln does not support --backend " ++ B), 1, T0);
-            false -> case (al_truthy(SafeJit) orelse al_truthy(Sandbox)) of
-                true -> xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0);
-                false -> SecErr = xac_unsupported_sec_flags_err(Opts, "--jit-aln"),
-                case (not (SecErr =:= nil orelse SecErr =:= [])) of
-                    true -> xac_err_opts(Opts, "jit", SecErr, 1, T0);
-                    false ->
-                        JitPath = maps:get("jit-aln", Opts, nil),
-                        case (not al_truthy(xac_regular_file_p(JitPath))) of
-                            true -> xac_err_opts(Opts, "jit", ("JIT input file not found: " ++ JitPath), 1, T0);
-                            false ->
-                                xac_let_tagged(e(xac_err_opts(Opts, "jit", e, 1, T0)), bundled, 'work-path', bpair, xac_prepare_bundled_file(Opts, JitPath), xac_let_ok_with(e(begin
+    A64 = xac_a64_target_p(Opts),
+    AirMode = case A64 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (B =:= "air-m4b") end,
+    ModeS = case al_truthy(A64) of
+        true -> "--target aarch64-linux";
+        false -> "--backend air-m4b"
+    end,
+    case (not ((B =:= "elf") orelse (B =:= "air-m4b"))) of
+        true -> xac_err_opts(Opts, "jit", ("--jit-aln does not support --backend " ++ B), 1, T0);
+        false -> case (al_truthy(A64) andalso (B =:= "air-m4b")) of
+            true -> xac_err_opts(Opts, "jit", "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)", 1, T0);
+            false -> case (al_truthy(AirMode) andalso (not al_null(maps:get("bench", Opts, nil)))) of
+                true -> xac_err_opts(Opts, "jit", ("--jit-aln with " ++ ModeS ++ " does not support --bench"), 1, T0);
+                false -> case (al_truthy(AirMode) andalso al_truthy(maps:get("profile", Opts, nil))) of
+                    true -> xac_err_opts(Opts, "jit", ("--jit-aln with " ++ ModeS ++ " does not support --profile / --profile-json"), 1, T0);
+                    false -> case (al_truthy(AirMode) andalso al_truthy(maps:get("format-program", Opts, nil))) of
+                        true -> xac_err_opts(Opts, "jit", ("--jit-aln with " ++ ModeS ++ " does not support --format-program"), 1, T0);
+                        false -> case (al_truthy(A64) andalso al_truthy(SafeJit) andalso (not al_truthy(xac_jit_host_a64_p()))) of
+                            true -> xac_err_opts(Opts, "jit", "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)", 1, T0);
+                            false -> case (al_truthy(SafeJit) orelse al_truthy(Sandbox)) of
+                                true -> xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0);
+                                false -> SecErr = xac_unsupported_sec_flags_err(Opts, "--jit-aln"),
+                                case (not (SecErr =:= nil orelse SecErr =:= [])) of
+                                    true -> xac_err_opts(Opts, "jit", SecErr, 1, T0);
+                                    false ->
+                                        JitPath = maps:get("jit-aln", Opts, nil),
+                                        case (not al_truthy(xac_regular_file_p(JitPath))) of
+                                            true -> xac_err_opts(Opts, "jit", ("JIT input file not found: " ++ JitPath), 1, T0);
+                                            false ->
+                                                xac_let_tagged(e(xac_err_opts(Opts, "jit", e, 1, T0)), bundled, 'work-path', bpair, xac_prepare_bundled_file(Opts, JitPath), xac_let_ok_with(e(begin
     xac_cleanup_bundle(bpair),
     xac_err_opts(Opts, "jit", e, 1, T0)
-end), (compiler(xac_resolve_compiler(Opts, SelfDir)))(), begin
+end), (runner(xac_jit_resolve_runner(Opts, SelfDir)))(), begin
+    Compiler = al_cdr(runner),
     RunFn = maps:get("run", Opts, nil),
-    Base0 = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-        true -> [compiler, "--no-typecheck", "--jit-aln", 'work-path'];
-        false -> [compiler, "--jit-aln", 'work-path']
-    end,
+    Base0 = (al_car(runner) ++ case al_truthy(maps:get("no-typecheck", Opts, nil)) of
+    true -> [Compiler, "--no-typecheck", "--jit-aln", 'work-path'];
+    false -> [Compiler, "--jit-aln", 'work-path']
+end),
     Base1 = case (RunFn =:= nil orelse RunFn =:= []) of
         true -> Base0;
         false -> (Base0 ++ ["--call", RunFn])
@@ -2630,7 +2953,11 @@ end), (compiler(xac_resolve_compiler(Opts, SelfDir)))(), begin
             Nrc
     end
 end))
+                                        end
+                                end
+                            end
                         end
+                    end
                 end
             end
         end
@@ -3069,11 +3396,12 @@ xac_publish_gas(Opts, SPath, BinPath, Err, T0, EmitOk) ->
         end
     end.
 
-%% Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin.
+%% Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+%% ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
 % !caps: !exec
 % -spec xac_resolve_ext_bin(string()) -> string().
 xac_resolve_ext_bin(Name) ->
-    ShCmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac",
+    ShCmd = (xac_sh_trust_fns() ++ "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac"),
     Ex = sys_exec(["/bin/sh", "-c", ShCmd, "_", Name], ""),
     P = case (al_car(Ex) =:= 0) of
         true -> al_car(al_cdr(Ex));

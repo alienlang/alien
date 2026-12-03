@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 558 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 559 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2211,10 +2211,11 @@ def xa_be_a64_push_resolved_chunks(placed, tbl3, acc):
         acc1 = (acc if al_num_eq(al_len(pvec), 0) else cons([pvec, xa_be_a64_resolve_rels_loop(rels, cvbase, tbl3, None)], acc))
         return xa_be_a64_push_resolved_chunks(tail(placed), tbl3, acc1)
 
-# Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image.
-def xa_be_a64_par_merge_packed(code_chunks, data_forms, bss_size):
+# Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
+# `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
+def xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, jit_note_p):
     vbase = 4194304
-    code_off = 176
+    code_off = (xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176)
     sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, {}, None)
     code_end = nth(0, sh)
     tbl1 = nth(1, sh)
@@ -2229,15 +2230,20 @@ def xa_be_a64_par_merge_packed(code_chunks, data_forms, bss_size):
     tbl3 = map_put(tbl2, "xa_bss_base", cons(bss_vaddr, None))
     entry = xa_be_a64_lookup_lbl("_start", tbl3, True)
     dmemsz = ((data_sz + bss_pad) + bss_size)
-    r0 = xa_be_a64_push_ehdr(entry, 2, None)
+    r0 = xa_be_a64_push_ehdr(entry, (3 if al_truthy(jit_note_p) else 2), None)
     r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0)
     r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1)
-    r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2)
+    r2b = (xa_push_air_jit_note_raw(vbase, ("A64_AIR_" + "JIT_V01"), r2) if al_truthy(jit_note_p) else r2)
+    r3 = xa_be_a64_push_resolved_chunks(placed, tbl3, r2b)
     gap = (data_off - code_end)
     r4 = xa_push_zeros_raw(gap, r3)
     r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4)
     tot_bytes = (data_off + data_sz)
     return cons(tot_bytes, reverse(r5))
+
+# Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
+def xa_be_a64_par_merge_packed(code_chunks, data_forms, bss_size):
+    return xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, None)
 
 # Single-segment compatibility wrapper (for origin/arm64-style form lists)
 # Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
@@ -9327,7 +9333,8 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))))
     udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
     data_forms = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms), udata)
-    return xa_be_a64_par_merge_packed(code_chunks, data_forms, 0)
+    jit_note_p = (xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf)) if al_truthy(uses_jit_p) else None)
+    return xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, jit_note_p)
 
 # Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 def xa_be_a64_finish_elf_from_user(u_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0):

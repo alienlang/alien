@@ -2146,8 +2146,33 @@
     st
     (xa-be-x64-emit-entry-aliases (cdr aliases) (xa-be-x64-emit (list 0 (car aliases)) st))))
 
-;; Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard),
-;; counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+;; Emit the sandbox fuel tick: decrement the gs:[328] budget through r11 and `jl rt_sandbox_fuel_err` once it goes
+;; negative (direct jump: only valid where rsp == 8 mod 16, i.e. a function entry or a frameless body).
+(def xa-be-x64-emit-sb-fuel (st)
+  (->> st
+    (xa-be-x64-emit (list 70 11 328))
+    (xa-be-x64-emit (list 12 11 1))
+    (xa-be-x64-emit (list 71 328 11))
+    (xa-be-x64-emit (list 5 "l" "rt_sandbox_fuel_err"))))
+
+;; Loop-header sandbox fuel tick: frameless functions keep rsp == 8 (mod 16) so the direct `jl` matches the callee
+;; ABI; framed bodies sit at rsp == 0 (mod 16), so branch to a cold stub that CALLs rt_sandbox_fuel_err instead.
+(def xa-be-x64-emit-sb-fuel-loop (frameless-p st)
+  (if frameless-p
+    (xa-be-x64-emit-sb-fuel st)
+    (let* ((lr (xa-be-x64-new-lbl ".Lsbf_" st))
+           (lsbf (car lr)))
+      (->> (cdr lr)
+        (xa-be-x64-emit (list 70 11 328))
+        (xa-be-x64-emit (list 12 11 1))
+        (xa-be-x64-emit (list 71 328 11))
+        (xa-be-x64-emit (list 5 "l" lsbf))
+        (xa-be-x64-emit-cold (list 0 lsbf))
+        (xa-be-x64-emit-cold (list 9 "rt_sandbox_fuel_err"))
+        (xa-be-x64-emit-cold (list 75))))))
+
+;; Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
+;; fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
 (def xa-be-x64-emit-prologue-opts (fn-lbl aliases noguard-p fr st)
   (let* ((counted-p (xa-be-x64-fr-counted-p fr))
          (frameless-p (xa-be-x64-fr-frameless-p fr))
@@ -2155,13 +2180,18 @@
          (saved-roots (xa-be-x64-fr-saved-roots fr))
          (k-roots (xa-list-len saved-roots))
          (raw-sub (xa-be-x64-fr-raw-sub fr))
+         (sb-p (and (not noguard-p) (xa-cmod-sandbox-p (nth 2 st))))
+         (_sb-fchk (if (and sb-p (fx> (xa-be-x64-fr-tot-bytes fr) 32768))
+                     (error "Sandbox frame size limit exceeded")
+                     t))
          (st0 (xa-be-x64-emit-entry-aliases aliases (xa-be-x64-emit (list 0 fn-lbl) st)))
-         (st1 (if noguard-p
-                st0
-                (->> st0
-                  (xa-be-x64-emit (list 70 11 504))
-                  (xa-be-x64-emit (list 22 4 11))
-                  (xa-be-x64-emit (list 5 "be" "rt_sb_stack_err"))))))
+         (st1a (if noguard-p
+                 st0
+                 (->> st0
+                   (xa-be-x64-emit (list 70 11 504))
+                   (xa-be-x64-emit (list 22 4 11))
+                   (xa-be-x64-emit (list 5 "be" "rt_sb_stack_err")))))
+         (st1 (if sb-p (xa-be-x64-emit-sb-fuel st1a) st1a)))
     (cond
       (frameless-p st1)
       (counted-p
@@ -7625,7 +7655,8 @@
                nil nil))
             (t term)))))))
 
-;; Emit all blocks in hot-before-cold order with 16B loop-header alignment, handler entries, and cmp+br fusion.
+;; Emit all blocks in hot-before-cold order with 16B loop-header alignment, sandbox loop-header fuel ticks, handler
+;; entries, and cmp+br fusion.
 (def xa-be-x64-lower-blks-loop (ord air-fn ctx st)
   (if (null ord)
     st
@@ -7645,8 +7676,15 @@
                                 (xa-air-v-has-attr-p battrs "loop-header"))))
            (st-al (if lh-align-p (xa-be-x64-emit (list 51) st) st))
            (st0 (xa-be-x64-emit (list 0 blbl) st-al))
+           (lh-tick-p (and (xa-cmod-sandbox-p (nth 2 st0))
+                           (pairp battrs)
+                           (xa-air-v-has-attr-p battrs "loop-header")
+                           (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "noguard"))))
+           (st0b (if lh-tick-p
+                   (xa-be-x64-emit-sb-fuel-loop (xa-be-x64-fr-frameless-p (at ctx 4)) st0)
+                   st0))
            (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
-           (st1 (if handler-p (xa-be-x64-emit-handler-entry blk ctx st0) st0))
+           (st1 (if handler-p (xa-be-x64-emit-handler-entry blk ctx st0b) st0b))
            (insts (xa-air-blk-insts blk))
            (ni (xa-air-v-ninsts insts))
            (orig-term (xa-air-blk-term blk))
@@ -8708,6 +8746,324 @@
   (xa-be-x64-compile-mod-opts air-l-mod fn-lbl-map cmod fast-ra-p nil))
 
 ;;; ============================================================================
+;;; 8b. x86-64 In-Process W^X AIR JIT Emitter & Entrypoints
+;;; ============================================================================
+;;; JIT units link against the host binary's `rt_jit_symtab` (an alist of runtime name -> absolute address). An
+;;; air-m4b host seeds `__xa_arch_x64_air`, so `xa-jit-compile(-sandbox)` routes here instead of the legacy x86
+;;; codegen. Near externals keep rel32/RIP-relative forms (the assembler fails closed on any i32 overflow); far
+;;; externals (no MAP_32BIT buffer) go through `movabs r11; jmp r11` veneers or `movabs` loads.
+
+;; Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
+(def xa-be-x64-jit-ext-tbl (symalist tbl)
+  (if (null symalist)
+    tbl
+    (let ((ent (car symalist)))
+      (xa-be-x64-jit-ext-tbl (cdr symalist) (put tbl (car ent) (cdr ent))))))
+
+;; Seed the assembler's global label table with host symbols not shadowed by a unit-local label, so a forward
+;; reference to a local definition can never be pre-bound to a same-named runtime address.
+(def xa-be-x64-jit-seed-tbl (symalist local-lbls tbl)
+  (if (null symalist)
+    tbl
+    (let ((ent (car symalist)))
+      (xa-be-x64-jit-seed-tbl (cdr symalist) local-lbls
+        (if (has local-lbls (car ent)) tbl (xa-lbl-put (car ent) (cdr ent) tbl))))))
+
+;; Look up an external host symbol address, failing closed on names missing from `rt_jit_symtab`.
+(def xa-be-x64-jit-lookup-ext (sym ext-tbl)
+  (let ((hit (get ext-tbl sym)))
+    (if (null hit)
+      (error (cat "Unknown x86-64 JIT symbol: " (str sym)))
+      hit)))
+
+;; True iff a rel32/RIP-relative reference from anywhere inside the 32 MiB (+64 KiB) JIT buffer at `jitvbase`
+;; reaches `addr` without signed 32-bit displacement overflow.
+(def xa-be-x64-jit-rel32-safe-p (addr jitvbase)
+  (and (>= (- addr (+ jitvbase 33619968)) -2147483648)
+       (<= (- addr jitvbase) 2147483647)))
+
+;; Record every string label defined in a normalized IR/data list (numeric labels stay function-local).
+(def xa-be-x64-jit-collect-lbls (insts tbl)
+  (if (null insts)
+    tbl
+    (let ((ins (car insts)))
+      (if (and (pairp ins) (fx= (car ins) 0) (stringp (nth 1 ins)))
+        (xa-be-x64-jit-collect-lbls (cdr insts) (put tbl (nth 1 ins) t))
+        (xa-be-x64-jit-collect-lbls (cdr insts) tbl)))))
+
+;; Record the string labels of every normalized function IR in `irs`.
+(def xa-be-x64-jit-collect-irs-lbls (irs tbl)
+  (if (null irs)
+    tbl
+    (xa-be-x64-jit-collect-irs-lbls (cdr irs) (xa-be-x64-jit-collect-lbls (car irs) tbl))))
+
+;; Normalize every function IR in `irs` to numeric opcodes, preserving order.
+(def xa-be-x64-jit-norm-irs (irs acc)
+  (if (null irs)
+    (reverse acc)
+    (xa-be-x64-jit-norm-irs (cdr irs) (cons (xa-norm-insts (car irs)) acc))))
+
+;; External target of a label operand: a string label not defined by the unit itself, else nil.
+(def xa-be-x64-jit-ext-target (lbl local-lbls)
+  (if (and (stringp lbl) (not (has local-lbls lbl))) lbl nil))
+
+;; Clear the hot and cold code accumulators of an xa-cmod. Plain functions stand in for `xa-cmod-upd` here: that
+;; macro is defined in a later module, which the single-pass Stage-0 VM cannot expand inside this file.
+(def xa-be-x64-cmod-reset-code (mod)
+  (cons nil (cons nil (cdr (cdr mod)))))
+
+;; Clear only the hot code accumulator of an xa-cmod, keeping its cold code, id counter, and metadata.
+(def xa-be-x64-cmod-reset-hot (mod)
+  (cons nil (cdr mod)))
+
+;; Set the pure flag (metadata slot 20) and `xcmo2` (slot 21) of an xa-cmod, as for sandboxed JIT modules.
+(def xa-be-x64-cmod-set-pure-o2 (mod o2val)
+  (xa-cmod-with-v mod (put (put (cdr (cdr (cdr mod))) 20 t) 21 o2val)))
+
+;; First veneer id at or after `id` whose `.Ljit_ven_<id>` label collides with no unit-local or external label.
+(def xa-be-x64-jit-free-ven-id (id local-lbls ext-tbl)
+  (let ((vlbl (cat ".Ljit_ven_" (str id))))
+    (if (or (has local-lbls vlbl) (has ext-tbl vlbl))
+      (xa-be-x64-jit-free-ven-id (fx+ id 1) local-lbls ext-tbl)
+      id)))
+
+;; Return (label next-id ven-map ven-rev) for the deduplicated register-free far veneer
+;; `jmp qword ptr [rip + 2]; ud2; .quad addr` (`FF 25 02 00 00 00 0F 0B` = 796855659068007935 LE + 8-byte addr).
+;; Preserves every GPR (including r11 live into rt_tail_guard / rt_tail_guard_chk), flags, and stack.
+(def xa-be-x64-jit-add-veneer (sym jc next-id ven-map ven-rev)
+  (let ((hit (get ven-map sym)))
+    (if (not (null hit))
+      (list hit next-id ven-map ven-rev)
+      (let* ((addr (xa-be-x64-jit-lookup-ext sym (nth 1 jc)))
+             (vid (xa-be-x64-jit-free-ven-id next-id (nth 0 jc) (nth 1 jc)))
+             (vlbl (cat ".Ljit_ven_" (str vid)))
+             (ven-rev2 (cons (list 46 addr) (cons (list 46 796855659068007935) (cons (list 0 vlbl) ven-rev)))))
+        (list vlbl (fx+ vid 1) (put ven-map sym vlbl) ven-rev2)))))
+
+;; Rewrite one branch (`op`/`cc` prefix + external `ext`) as a rel32 form when near, else through a far veneer;
+;; short rel8 forms are widened since external targets are never within rel8 range.
+(def xa-be-x64-jit-rw-branch (wop cc ext jc next-id ven-map ven-rev acc)
+  (let ((addr (xa-be-x64-jit-lookup-ext ext (nth 1 jc))))
+    (if (xa-be-x64-jit-rel32-safe-p addr (nth 2 jc))
+      (list (cons (if (null cc) (list wop ext) (list wop cc ext)) acc) next-id ven-map ven-rev)
+      (let* ((vr (xa-be-x64-jit-add-veneer ext jc next-id ven-map ven-rev))
+             (vlbl (nth 0 vr)))
+        (list (cons (if (null cc) (list wop vlbl) (list wop cc vlbl)) acc) (nth 1 vr) (nth 2 vr) (nth 3 vr))))))
+
+;; Rewrite one normalized instruction against the JIT link context `jc` = (local-lbls ext-tbl jitvbase), returning
+;; (acc next-id ven-map ven-rev): far `lea-rip`/`mov-rrip` become `movabs` (+ load), far `mov-ripr` stores go
+;; through r11, and external `quad-label` words become absolute quads.
+(def xa-be-x64-jit-rw-ins (ins jc next-id ven-map ven-rev acc)
+  (let* ((op (car ins))
+         (local-lbls (nth 0 jc))
+         (ext-tbl (nth 1 jc))
+         (jitvbase (nth 2 jc)))
+    (cond
+      ((or (fx= op 7) (fx= op 8) (fx= op 9))
+       (let ((ext (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls)))
+         (if (null ext)
+           (list (cons ins acc) next-id ven-map ven-rev)
+           (xa-be-x64-jit-rw-branch (if (fx= op 9) 9 7) nil ext jc next-id ven-map ven-rev acc))))
+      ((or (fx= op 5) (fx= op 6))
+       (let ((ext (xa-be-x64-jit-ext-target (nth 2 ins) local-lbls)))
+         (if (null ext)
+           (list (cons ins acc) next-id ven-map ven-rev)
+           (xa-be-x64-jit-rw-branch 5 (nth 1 ins) ext jc next-id ven-map ven-rev acc))))
+      ((or (fx= op 15) (fx= op 16))
+       (let ((ext (xa-be-x64-jit-ext-target (nth 2 ins) local-lbls)))
+         (if (null ext)
+           (list (cons ins acc) next-id ven-map ven-rev)
+           (let ((addr (xa-be-x64-jit-lookup-ext ext ext-tbl))
+                 (reg (nth 1 ins)))
+             (cond
+               ((xa-be-x64-jit-rel32-safe-p addr jitvbase) (list (cons ins acc) next-id ven-map ven-rev))
+               ((fx= op 15) (list (cons (list 4 reg addr) acc) next-id ven-map ven-rev))
+               (t (list (cons (list 2 reg reg 0) (cons (list 4 reg addr) acc)) next-id ven-map ven-rev)))))))
+      ((fx= op 17)
+       (let ((ext (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls)))
+         (if (null ext)
+           (list (cons ins acc) next-id ven-map ven-rev)
+           (let ((addr (xa-be-x64-jit-lookup-ext ext ext-tbl))
+                 (reg (nth 2 ins)))
+             (cond
+               ((xa-be-x64-jit-rel32-safe-p addr jitvbase) (list (cons ins acc) next-id ven-map ven-rev))
+               ((fx= reg 11) (error "x86-64 JIT far mov-ripr from r11 unsupported"))
+               (t (list (cons (list 3 11 0 reg) (cons (list 4 11 addr) acc)) next-id ven-map ven-rev)))))))
+      ((fx= op 47)
+       (let ((ext (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls)))
+         (if (null ext)
+           (list (cons ins acc) next-id ven-map ven-rev)
+           (list (cons (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl)) acc) next-id ven-map ven-rev))))
+      (t (list (cons ins acc) next-id ven-map ven-rev)))))
+
+;; Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+(def xa-be-x64-jit-rw-loop (insts jc next-id ven-map ven-rev acc)
+  (if (null insts)
+    (list (reverse acc) next-id ven-map ven-rev)
+    (let ((r (xa-be-x64-jit-rw-ins (car insts) jc next-id ven-map ven-rev acc)))
+      (xa-be-x64-jit-rw-loop (cdr insts) jc (nth 1 r) (nth 2 r) (nth 3 r) (nth 0 r)))))
+
+;; Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute).
+(def xa-be-x64-jit-rewrite-data (dforms local-lbls ext-tbl acc)
+  (if (null dforms)
+    (reverse acc)
+    (let* ((ins (car dforms))
+           (ext (if (fx= (car ins) 47) (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls) nil)))
+      (xa-be-x64-jit-rewrite-data (cdr dforms) local-lbls ext-tbl
+        (cons (if (null ext) ins (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl))) acc)))))
+
+;; Rewrite and stream each function IR into `sst` (per-function numeric label scopes), threading veneer state;
+;; returns (sst next-id ven-map ven-rev).
+(def xa-be-x64-jit-stream-irs (irs jc next-id ven-map ven-rev sst)
+  (if (null irs)
+    (list sst next-id ven-map ven-rev)
+    (let ((rw (xa-be-x64-jit-rw-loop (car irs) jc next-id ven-map ven-rev nil)))
+      (xa-be-x64-jit-stream-irs (cdr irs) jc (nth 1 rw) (nth 2 rw) (nth 3 rw)
+        (xa-stream-add-fn-ir (nth 0 rw) (nth 2 jc) sst)))))
+
+;; Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
+;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+(def xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
+  (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
+         (init-n (xa-norm-insts init-ir))
+         (top-n (xa-be-x64-jit-norm-irs top-irs nil))
+         (udata-n (xa-norm-insts udata))
+         (local-lbls (->> (map)
+                       (xa-be-x64-jit-collect-irs-lbls u-n)
+                       (xa-be-x64-jit-collect-lbls init-n)
+                       (xa-be-x64-jit-collect-irs-lbls top-n)
+                       (xa-be-x64-jit-collect-lbls udata-n)))
+         (ext-tbl (xa-be-x64-jit-ext-tbl symalist (map)))
+         (jc (list local-lbls ext-tbl jitvbase))
+         (sst0 (xa-stream-new 0 (xa-be-x64-jit-seed-tbl symalist local-lbls nil)))
+         (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
+         (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
+         (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
+         (ven-rev (nth 3 r3))
+         (sst4 (if (null ven-rev) (nth 0 r3) (xa-stream-add-ir (reverse ven-rev) jitvbase (nth 0 r3)))))
+    (xa-stream-finish-jit sst4 (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil) jitvbase)))
+
+;; Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
+;; symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
+;; sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+(def xa-be-x64-jit-init-program-ir (cmod top-fn fn-lbl-map)
+  (let* ((initregs (list 3 14 15))
+         (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
+         (qmod0 (xa-be-x64-cmod-reset-code cmod))
+         (rq (xa-init-quotes-loop (reverse (xa-cmod-xcmquos qmod0)) ctx0 qmod0))
+         (qmod1 (cdr rq))
+         (quocode (reverse (xa-cmod-xcmcode qmod1)))
+         (smod2 (xa-be-x64-cmod-reset-hot qmod1))
+         (objpfx (xa-cmod-xcmobjpfx smod2))
+         (nslots0 (fx+ 3 (xa-fnctx-xfcmaxslot (car rq))))
+         (nslots (if (fx= (fxand nslots0 1) 0) (fx+ nslots0 1) nslots0))
+         (sb-p (xa-cmod-sandbox-p smod2))
+         (_sb-fchk (if (and sb-p (fx> nslots 4096))
+                     (error "Sandbox frame size limit exceeded")
+                     t))
+         (b0 (xa-asm nil
+               (label "xa_init_program")
+               (mov-rgs 11 504)
+               (add-ri 11 (fx* 8 (fx+ (if (fx> nslots 4096) 4096 nslots) 4)))
+               (cmp-rr 4 11)
+               (jcc "be" "rt_sb_stack_err")))
+         (b1 (if sb-p
+               (xa-asm b0
+                 (mov-rgs 11 328)
+                 (sub-ri 11 1)
+                 (mov-gsr 328 11)
+                 (jcc "l" "rt_sandbox_fuel_err"))
+               b0))
+         (b2 (xa-rt-pro-with nslots 0 b1))
+         (b3 (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx b2))
+         (b4 (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx b3))
+         (b5 (xa-rev-prepend quocode b4))
+         (b6 (if (null (xa-cmod-xcmtops smod2))
+               b5
+               (xa-asm b5 (call (xa-be-x64-fn-lbl top-fn fn-lbl-map)))))
+         (b7 (xa-rt-epi-onto b6)))
+    (cons smod2 (xa-peephole-for-mod (reverse b7) smod2))))
+
+;; Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
+;; user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+(def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+  (if (null funcs)
+    (cons (reverse acc) cmod)
+    (let ((res (xa-be-x64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (cmod1 (xa-be-x64-cmod-reset-hot (nth 1 payload)))
+               (ir (nth 0 payload))
+               (opt (if o2-peep-p (xa-peephole-o2 ir) (xa-peephole-for-mod ir cmod1))))
+          (xa-be-x64-jit-compile-irs (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
+            (cons opt acc)))))))
+
+;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
+;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
+;; `xa_init_program` exactly like the AOT layout so top-level quotes and backtraces behave identically.
+(def xa-be-x64-compile-jit-from-cmod (cmod0 symalist jitvbase)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hfuncs0 (xa-air-mod-funcs hmod))
+         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
+         (data-map (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)))
+         (sb (not (null (xa-cmod-sandbox-p cmod0b))))
+         (lmod (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod)))
+         (target (xa-air-ra-target-x64))
+         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+         (upr (xa-be-x64-jit-compile-irs (car f-sp) fn-lbl-map data-map cmod0b sb sb (not sb) target nil))
+         (tpr (xa-be-x64-jit-compile-irs (cdr f-sp) fn-lbl-map data-map (cdr upr) sb sb nil target nil))
+         (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
+    (xa-be-x64-emit-jit (car upr) (cdr ipr) (car tpr) (xa-build-user-data (car ipr)) symalist jitvbase)))
+
+;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+(def xa-be-x64-compile-jit (forms symalist jitvbase) (!jit !io !try)
+  (let* ((uforms (xa-expand-user-macros forms))
+         (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
+         (no-tc (xa-cli-no-typecheck-p))
+         (mod0a (xa-cmod-new))
+         (mod0 (if no-tc (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod1 (xa-scan-top-loop-pre mforms mod0))
+         (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
+         (mod1f (xa-infer-fixparams mod1s))
+         (mod1ty (xa-infer-types-mod mod1f)))
+    (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
+
+;; Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
+;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
+(def xa-be-x64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
+  (let* ((forms (xa-norm-vec-lits forms0))
+         (_dchk (xa-sbx-check-depth forms))
+         (_chk (xa-check-no-internal-ops forms))
+         (_pchk (xa-check-pure-syntax forms))
+         (_sbok (xa-sb-validate-ast forms))
+         (_nchk (xa-mod-chk-nested-modimp forms))
+         (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
+         (_nomac (if (xa-umac-has-defmacro-p mforms)
+                   (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
+                   t))
+         (expanded (xa-expand-macros-lim mforms 20000))
+         (_dchk2 (xa-sbx-check-depth expanded))
+         (_nstd (xa-sb-check-no-std-redef expanded))
+         (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
+         (cspec (xa-sandbox-caps-spec caps))
+         (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
+         (mod0a (xa-cmod-new))
+         (mod0 (xa-be-x64-cmod-set-pure-o2 mod0a (list nil nil nil cf)))
+         (mod1 (xa-scan-top-loop pforms mod0))
+         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
+         (mod1s (xa-shake-mod mod1u nil))
+         (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
+         (mod1f (xa-infer-fixparams mod1c))
+         (mod1ty (xa-infer-types-mod mod1f)))
+    (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
+
+;;; ============================================================================
 ;;; 9. Built-In Self-Test (xa-be-x64-selftest)
 ;;; ============================================================================
 
@@ -8871,6 +9227,146 @@
          (target (if a64-p (xa-air-ra-target-a64) (xa-air-ra-target-x64))))
     (and (xa-be-x64-tail-frame-test-loop fns target a64-p nil)
          (xa-be-x64-tail-frame-test-loop fns target a64-p t))))
+
+;; Selftest helper: collect the `jl` targets of every contiguous sandbox fuel tick (gs:[328] load, `sub 1`, store, `jl`).
+(def xa-be-x64-ir-fuel-tick-tgts (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (equal (car ir) (list 70 11 328))
+          (equal (nth 1 ir) (list 12 11 1))
+          (equal (nth 2 ir) (list 71 328 11))
+          (pairp (nth 3 ir))
+          (fx= (car (nth 3 ir)) 5)
+          (equal (nth 1 (nth 3 ir)) "l"))
+     (xa-be-x64-ir-fuel-tick-tgts (cdr ir) (cons (nth 2 (nth 3 ir)) acc)))
+    (t (xa-be-x64-ir-fuel-tick-tgts (cdr ir) acc))))
+
+;; Selftest helper: true iff `ir` defines label `lbl` immediately followed by `call rt_sandbox_fuel_err; pause`.
+(def xa-be-x64-ir-has-fuel-stub-p (ir lbl)
+  (cond
+    ((null ir) nil)
+    ((and (equal (car ir) (list 0 lbl))
+          (equal (nth 1 ir) (list 9 "rt_sandbox_fuel_err"))
+          (equal (nth 2 ir) (list 75)))
+     t)
+    (t (xa-be-x64-ir-has-fuel-stub-p (cdr ir) lbl))))
+
+;; Selftest helper: every loop-header tick target is a direct `rt_sandbox_fuel_err` (`cold-p` nil) or a local label
+;; whose cold stub CALLs it (`cold-p` t).
+(def xa-be-x64-fuel-loop-tgts-ok-p (ir tgts cold-p)
+  (cond
+    ((null tgts) t)
+    ((if cold-p
+       (and (numberp (car tgts)) (xa-be-x64-ir-has-fuel-stub-p ir (car tgts)))
+       (equal (car tgts) "rt_sandbox_fuel_err"))
+     (xa-be-x64-fuel-loop-tgts-ok-p ir (cdr tgts) cold-p))
+    (t nil)))
+
+;; Selftest helper: true iff `ir` carries exactly one direct prologue fuel tick followed by `n-loop` loop-header ticks
+;; of the expected kind (direct `jl` when frameless, cold CALL stub when framed).
+(def xa-be-x64-fuel-ticks-ok-p (ir n-loop cold-p)
+  (let ((tgts (xa-be-x64-ir-fuel-tick-tgts ir nil)))
+    (and (fx= (xa-list-len tgts) (fx+ 1 n-loop))
+         (equal (car tgts) "rt_sandbox_fuel_err")
+         (xa-be-x64-fuel-loop-tgts-ok-p ir (cdr tgts) cold-p))))
+
+;; Selftest helper: true iff `ir` references the sandbox fuel trap anywhere (it must not in non-sandbox code).
+(def xa-be-x64-ir-refs-fuel-p (ir)
+  (or (xa-be-x64-ir-has-exact-op-p ir (list 5 "l" "rt_sandbox_fuel_err"))
+      (xa-be-x64-ir-has-exact-op-p ir (list 9 "rt_sandbox_fuel_err"))
+      (not (null (xa-be-x64-ir-fuel-tick-tgts ir nil)))))
+
+;; Selftest for the M6 x86-64 AIR JIT: sandbox prologue/loop-header fuel ticks (direct `jl` in frameless bodies,
+;; cold CALL stub in framed ones) that survive both peepholes and stay out of non-sandbox code, plus near/far
+;; external-reference rewriting, data relocation, and shadow-safe seeding. Returns t or a diagnostic list.
+(def xa-be-x64-jit-selftest (cmod0)
+  (let* ((pr (xa-air-parse-str
+               "(air-module jit_sb_x64
+                  (func jsb_framed ((n i64) (f f64)) -> (i64)
+                    (attrs (effects read write alloc move hp trap div) (caps))
+                    (block entry ((n i64) (f f64))
+                      (jump (lh n)))
+                    (block lh ((k i64)) (attrs loop-header)
+                      (= (s val) (call.rt (sym rt_f64_to_str_raw) f))
+                      (= (k1 i64) (l.sub k (i 1)))
+                      (= (done b1) (l.eq k1 (i 0)))
+                      (br done (ex k1) (lh k1)))
+                    (block ex ((res i64))
+                      (ret res)))
+                  (func jsb_leaf ((x i64)) -> (i64)
+                    (attrs (effects div) (caps))
+                    (block entry ((x i64))
+                      (jump (lh2 x)))
+                    (block lh2 ((k i64)) (attrs loop-header)
+                      (= (k1 i64) (l.sub k (i 1)))
+                      (= (done b1) (l.eq k1 (i 0)))
+                      (br done (ex2 k1) (lh2 k1)))
+                    (block ex2 ((res i64))
+                      (ret res))))"))
+         (amod (if (car pr) (cdr pr) nil))
+         (sb-cmod (xa-be-x64-cmod-set-pure-o2 cmod0 (list nil nil nil (list nil nil t))))
+         (fa-res (if (null amod) (xa-air-err "jit parse") (xa-be-x64-compile-mod amod (map) sb-cmod t)))
+         (fu-res (if (null amod) (xa-air-err "jit parse") (xa-be-x64-compile-mod amod (map) sb-cmod nil)))
+         (pl-res (if (null amod) (xa-air-err "jit parse") (xa-be-x64-compile-mod amod (map) cmod0 nil)))
+         (fa-irs (if (xa-air-err-p fa-res) nil (nth 0 (cdr fa-res))))
+         (fu-irs (if (xa-air-err-p fu-res) nil (nth 0 (cdr fu-res))))
+         (pl-irs (if (xa-air-err-p pl-res) nil (nth 0 (cdr pl-res))))
+         (fr-ir (nth 0 fa-irs))
+         (lf-ir (nth 1 fu-irs))
+         (fuel-ok (and (not (xa-air-err-p fa-res))
+                       (not (xa-air-err-p fu-res))
+                       (not (xa-air-err-p pl-res))
+                       (xa-be-x64-ir-has-exact-op-p fr-ir (list 18 5))
+                       (xa-be-x64-fuel-ticks-ok-p fr-ir 1 t)
+                       (xa-be-x64-fuel-ticks-ok-p (xa-peephole-for-mod fr-ir sb-cmod) 1 t)
+                       (xa-be-x64-fuel-ticks-ok-p (xa-peephole-o2 fr-ir) 1 t)
+                       (not (xa-be-x64-ir-has-exact-op-p lf-ir (list 18 5)))
+                       (xa-be-x64-fuel-ticks-ok-p lf-ir 1 nil)
+                       (xa-be-x64-fuel-ticks-ok-p (xa-peephole-for-mod lf-ir sb-cmod) 1 nil)
+                       (xa-be-x64-fuel-ticks-ok-p (xa-peephole-o2 lf-ir) 1 nil)
+                       (not (xa-be-x64-ir-has-exact-op-p lf-ir (list 9 "rt_sandbox_fuel_err")))
+                       (not (xa-be-x64-ir-refs-fuel-p (nth 0 pl-irs)))
+                       (not (xa-be-x64-ir-refs-fuel-p (nth 1 pl-irs)))))
+         (ext (xa-be-x64-jit-ext-tbl
+                (list (cons "rt_alloc" 4200000) (cons "rt_val_t" 4204096) (cons "rt_clo_x" 4208192)) (map)))
+         (lcl (put (map) "xfn_f" t))
+         (src (list (list 0 "xfn_f") (list 9 "rt_alloc") (list 6 "e" "rt_alloc") (list 8 "rt_alloc")
+                    (list 16 0 "rt_val_t") (list 15 1 "rt_clo_x") (list 17 "rt_val_t" 2) (list 9 "xfn_f") (list 21)))
+         (far (xa-be-x64-jit-rw-loop src (list lcl ext 139637976727552) 0 (map) nil nil))
+         (near (xa-be-x64-jit-rw-loop src (list lcl ext 134217728) 0 (map) nil nil))
+         (rw-ok (and (equal (nth 0 far)
+                            (list (list 0 "xfn_f") (list 9 ".Ljit_ven_0") (list 5 "e" ".Ljit_ven_0") (list 7 ".Ljit_ven_0")
+                                  (list 4 0 4204096) (list 2 0 0 0) (list 4 1 4208192) (list 4 11 4204096) (list 3 11 0 2)
+                                  (list 9 "xfn_f") (list 21)))
+                     (fx= (nth 1 far) 1)
+                     (equal (reverse (nth 3 far)) (list (list 0 ".Ljit_ven_0") (list 46 796855659068007935) (list 46 4200000)))
+                     (equal (nth 0 near)
+                            (list (list 0 "xfn_f") (list 9 "rt_alloc") (list 5 "e" "rt_alloc") (list 7 "rt_alloc")
+                                  (list 16 0 "rt_val_t") (list 15 1 "rt_clo_x") (list 17 "rt_val_t" 2) (list 9 "xfn_f")
+                                  (list 21)))
+                     (null (nth 3 near))
+                     (equal (xa-be-x64-jit-rewrite-data (list (list 47 "rt_clo_x") (list 47 "xfn_f") (list 46 5)) lcl ext nil)
+                            (list (list 46 4208192) (list 47 "xfn_f") (list 46 5)))
+                     (let ((seed (xa-be-x64-jit-seed-tbl (list (cons "xfn_f" 1) (cons "rt_alloc" 4200000)) lcl nil)))
+                       (and (equal (get seed "rt_alloc") 4200000) (not (has seed "xfn_f"))))
+                     (let ((cv (xa-be-x64-jit-rw-loop (list (list 9 "rt_alloc") (list 9 ".Ljit_ven_0"))
+                                 (list (put lcl ".Ljit_ven_0" t) ext 139637976727552) 0 (map) nil nil)))
+                       (and (equal (nth 0 cv) (list (list 9 ".Ljit_ven_1") (list 9 ".Ljit_ven_0")))
+                            (fx= (nth 1 cv) 2)
+                            (equal (reverse (nth 3 cv)) (list (list 0 ".Ljit_ven_1") (list 46 796855659068007935) (list 46 4200000)))))
+                     (xa-be-x64-jit-rel32-safe-p (+ 134217728 2147483647) 134217728)
+                     (not (xa-be-x64-jit-rel32-safe-p (+ 134217728 2147483648) 134217728))
+                     (xa-be-x64-jit-rel32-safe-p (- (+ 134217728 33619968) 2147483648) 134217728)
+                     (not (xa-be-x64-jit-rel32-safe-p (- (+ 134217728 33619968) 2147483649) 134217728)))))
+    (if (and fuel-ok rw-ok)
+      t
+      (list 'fuel fuel-ok
+            'errs (list (if (xa-air-err-p fa-res) (cdr fa-res) t) (if (xa-air-err-p fu-res) (cdr fu-res) t)
+                        (if (xa-air-err-p pl-res) (cdr pl-res) t))
+            'framed (xa-be-x64-ir-fuel-tick-tgts fr-ir nil)
+            'leaf (list (xa-be-x64-ir-has-exact-op-p lf-ir (list 18 5)) (xa-be-x64-ir-fuel-tick-tgts lf-ir nil))
+            'rw rw-ok
+            'far (nth 0 far)))))
 
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
@@ -9759,7 +10255,10 @@
          ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
          ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
          (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
-         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok raw-ok)))
+         ;; M6 x86-64 AIR JIT: sandbox fuel ticks (prologue + loop header, frameless/framed) and near/far link rewrites
+         (jit-res (xa-be-x64-jit-selftest cmod0))
+         (jit-ok (eq jit-res t))
+         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok raw-ok jit-ok)))
     (if all-ok
       (xa-air-ok
         (list 'abi abi-ok
@@ -9781,6 +10280,7 @@
               'r4e r4e-ok
               'r5 r5-ok
               'raw-data raw-ok
+              'jit jit-ok
               'n-funcs (if full-ok (xa-list-len (nth 0 (cdr res-full))) 0)))
       (xa-air-err
         (list 'abi
@@ -9867,4 +10367,5 @@
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
           'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
-          'raw-data raw-ok)))))
+          'raw-data raw-ok
+          'jit jit-res)))))

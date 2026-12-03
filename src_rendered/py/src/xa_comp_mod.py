@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 825 fns, 0 structs | 118 effectful]
+# [Alien pure view (python) | 829 fns, 0 structs | 120 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3154,12 +3154,26 @@ def xa_compile_air_a64_to_jit(forms, symalist, jitvbase):
 def xa_compile_air_a64_to_jit_sandbox(forms0, symalist, jitvbase, caps):
     return xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 
-# Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
+# Dispatch x86-64 W^X JIT compilation to the AIR x86-64 backend.
+# !caps: (!jit !io !try)
+def xa_compile_air_x64_to_jit(forms, symalist, jitvbase):
+    return xa_be_x64_compile_jit(forms, symalist, jitvbase)
+
+# Dispatch sandboxed x86-64 W^X JIT compilation to the AIR x86-64 backend.
+# !caps: !io
+def xa_compile_air_x64_to_jit_sandbox(forms0, symalist, jitvbase, caps):
+    return xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
+
+# Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
+# `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
+# otherwise the legacy x86-64 codegen for legacy-runtime hosts.
 # !caps: (!jit !io !try)
 def xa_jit_compile(forms, symalist, jitvbase):
     seedtbl = xa_build_sym_tbl_loop(symalist, None)
     if (not (xa_sb_get("__xa_arch_a64", seedtbl) is None)):
         return xa_be_a64_compile_jit(forms, symalist, jitvbase)
+    elif (not (xa_sb_get("__xa_arch_x64_air", seedtbl) is None)):
+        return xa_be_x64_compile_jit(forms, symalist, jitvbase)
     else:
         uforms = xa_expand_user_macros(forms)
         mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
@@ -3277,12 +3291,15 @@ def xa_sbx_check_depth(forms):
     else:
         return True
 
-# Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+# Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
+# no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 # !caps: !io
 def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
     seedtbl = xa_build_sym_tbl_loop(symalist, None)
     if (not (xa_sb_get("__xa_arch_a64", seedtbl) is None)):
         return xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
+    elif (not (xa_sb_get("__xa_arch_x64_air", seedtbl) is None)):
+        return xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
     else:
         forms = xa_norm_vec_lits(forms0)
         _dchk = xa_sbx_check_depth(forms)
@@ -10275,15 +10292,19 @@ def xa_air_m4b_rt_jsym_ents(syms, idx, acc):
         lbl = ("rt_js_" + str(idx))
         return xa_asm(acc, quad_label(lbl), quad_label(head(syms)), xa_air_m4b_rt_jsym_ents(tail(syms), (idx + 1)))
 
-# Emit the `rt_jit_symtab` lookup table enabling runtime W^X JIT units to link against M4b runtime functions.
+# Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
+# AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 def xa_air_m4b_rt_symtab_onto(jit_syms, acc):
     if (jit_syms is None):
         return xa_asm(acc, label("rt_jit_symtab"), quad_data(0), quad_data(0))
     else:
-        __th_1 = acc
+        acc1 = xa_asm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zero_bytes(1), align8())
+        __th_1 = acc1
         __th_2 = xa_air_m4b_rt_jsym_strs(jit_syms, 0, __th_1)
         __th_3 = xa_asm_lbl("rt_jit_symtab", __th_2)
-        return xa_air_m4b_rt_jsym_ents(jit_syms, 0, __th_3)
+        __th_4 = xa_op1("quad-label", "rt_js_arch", __th_3)
+        __th_5 = xa_op1("quad-data", 1, __th_4)
+        return xa_air_m4b_rt_jsym_ents(jit_syms, 0, __th_5)
 
 # Emit a bare label pseudo-instruction `(0 nm)` onto an IR accumulator (pipeline helper).
 def xa_asm_lbl(nm, acc):
@@ -10564,7 +10585,10 @@ def xa_air_m4b_unpack_fused_loop(raw_vec, idx, n, chunks_rev, jit_p, bseen, bacc
         rr = (cons(rseen, racc) if al_truthy(njit) else xa_air_m4b_dedup_refs_loop(crefs, rseen, racc))
         return xa_air_m4b_unpack_fused_loop(raw_vec, al_wrap((idx + 1)), n, cons(pch, chunks_rev), njit, head(br), tail(br), head(rr), tail(rr), nhq)
 
-def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p):
+# M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+# stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+# collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p):
     bclo_tbl = xa_air_rt_bclo_table()
     er0 = (None if al_truthy(uses_jit_p) else xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
     extra_roots = (cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) if ((not al_truthy(uses_jit_p)) and al_truthy(has_quos_p)) else er0)
@@ -10572,7 +10596,7 @@ def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_q
     rt_data = nth(0, raw)
     rt_rforms = nth(1, raw)
     rt_fn_lbl_map = nth(3, raw)
-    sst0 = xa_stream_new(176, None)
+    sst0 = xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
     sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0)
     sst1 = (xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a) if al_truthy(uses_jit_p) else (lambda stubs: (sst1a if (stubs is None) else xa_stream_add_ir(stubs, 4194304, sst1a)))(xa_air_m4b_nonjit_stubs_ir(nth(4, raw))))
     rt_dm = xa_be_x64_build_data_map_loop(rt_data, {})
@@ -10620,10 +10644,20 @@ def xa_air_m4b_stage1_user(forms, caps_str, shk, pure, o2):
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
     return [top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0]
 
+# M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+# compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+def xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p):
+    u_refs = (None if (al_truthy(uses_jit_p) or (lmod is None)) else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None))
+    return xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None, jit_note_p)
+
 # M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 def xa_air_m4b_stage2_rt(lmod, cmod0b, uses_jit_p, bclo_refs0):
-    u_refs = (None if (al_truthy(uses_jit_p) or (lmod is None)) else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None))
-    return xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, None)
+    return xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, None)
+
+# True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+# so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+def xa_air_m4b_jit_note_p(uses_jit_p, cmod):
+    return (xa_str_in_list_p("xa-jit-compile", xa_export_names_for(cmod)) if al_truthy(uses_jit_p) else None)
 
 # M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 def xa_air_m4b_stage3_compile(lfuncs, fn_lbl_map, data_map, cmod0d, top_fn, sst2):
@@ -10678,8 +10712,9 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
             cmod_bclos = (None if al_truthy(jit_chunks) else xa_air_rt_collect_bclo_refs(None, cmodp))
             bclo_refs0 = (None if al_truthy(jit_chunks) else xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos))
             uses_jit_p = (jit_chunks if al_truthy(jit_chunks) else xa_air_rt_any_jit_ref_p(bclo_refs0))
+            jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp)
             cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + 100000000))
-            s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p)
+            s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p)
             cmod0d = nth(0, s2)
             sst2 = nth(1, s2)
             bclo_refs = nth(2, s2)
@@ -10699,7 +10734,7 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
             bclo_refs_f = (bclo_refs if al_truthy(uses_jit_p) else xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)))
             rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
             udata = xa_build_user_data(modf)
-            return xa_stream_finish_elf(sstf, rtdata, udata, 0)
+            return xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None))
     else:
         fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
@@ -10713,8 +10748,9 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
         lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
         lmod = (lmod0 if (prof is None) else xa_air_mk_mod(xa_air_mod_name(lmod0), xa_air_mod_data(lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None), xa_air_mod_attrs(lmod0)))
         uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod)
+        jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b)
         bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
-        s2 = xa_air_m4b_stage2_rt(lmod, cmod0b, uses_jit_p, bclo_refs0)
+        s2 = xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p)
         cmod0d = nth(0, s2)
         sst2 = nth(1, s2)
         bclo_refs = nth(2, s2)
@@ -10725,7 +10761,7 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
         bclo_refs_f = (bclo_refs if al_truthy(uses_jit_p) else xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf)))
         rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
         udata = xa_build_user_data(modf)
-        return xa_stream_finish_elf(sstf, rtdata, udata, 0)
+        return xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None))
 
 # Default-option M4b build (no profiling, contracts, or tracing).
 # !caps: (!jit !io !try)

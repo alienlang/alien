@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 528 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 532 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7866,8 +7866,8 @@ pub fn xa_page_align(n: Val) -> Val {
     }
 }
 
-/// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
+/// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+pub fn xa_push_elf_ehdr_phnum_raw(entry: Val, phnum: Val, acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = cons(xa_pk4(127, 69, 76, 70), __th_1);
     let __th_3 = cons(xa_pk4(2, 1, 1, 0), __th_2);
@@ -7878,8 +7878,45 @@ pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
     let __th_8 = xa_push_u64_raw(64, __th_7);
     let __th_9 = cons(-12, __th_8);
     let __th_10 = cons(xa_pk4(64, 0, 56, 0), __th_9);
-    let __th_11 = cons(xa_pk4(2, 0, 0, 0), __th_10);
+    let __th_11 = cons(xa_pk_u32(phnum), __th_10);
     cons(-4, __th_11)
+}
+
+/// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
+    xa_push_elf_ehdr_phnum_raw(entry, 2, acc)
+}
+
+/// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+pub fn xa_elf_air_jit_code_off() -> Val {
+    272
+}
+
+/// Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
+/// (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
+/// AIR compiler binaries; it must be the last PHDR so the note bytes land at 232..272.
+pub fn xa_push_air_jit_note_raw(vbase: Val, desc: Val, acc: Val) -> Val {
+    if (!(stringp(desc) && (desc.len() == 15))) {
+        panic!("{}", "AIR JIT ELF note descriptor must be a 15-byte string");
+    } else {
+        let nva = (vbase + 232);
+        let __th_1 = acc;
+        let __th_2 = cons(xa_pk_u32(4), __th_1);
+        let __th_3 = cons(xa_pk_u32(4), __th_2);
+        let __th_4 = xa_push_u64_raw(232, __th_3);
+        let __th_5 = xa_push_u64_raw(nva, __th_4);
+        let __th_6 = xa_push_u64_raw(nva, __th_5);
+        let __th_7 = xa_push_u64_raw(40, __th_6);
+        let __th_8 = xa_push_u64_raw(40, __th_7);
+        let __th_9 = xa_push_u64_raw(4, __th_8);
+        let __th_10 = cons(xa_pk_u32(12), __th_9);
+        let __th_11 = cons(xa_pk_u32(16), __th_10);
+        let __th_12 = cons(xa_pk_u32(1095324161), __th_11);
+        let __th_13 = cons(concat("ALIEN_", "AIR_1"), __th_12);
+        let __th_14 = cons(-1, __th_13);
+        let __th_15 = cons(desc, __th_14);
+        cons(-1, __th_15)
+    }
 }
 
 /// Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
@@ -8886,8 +8923,9 @@ pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
     }
 }
 
-/// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching.
-pub fn xa_stream_finish_elf(sst: Val, rtdata: Val, udata: Val, bsssize: Val) -> Val {
+/// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
+/// `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
+pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val, note_desc: Val) -> Val {
     let vbase = 4194304;
     let codeend = head(sst);
     let tbl1 = nth(1, sst);
@@ -8911,12 +8949,19 @@ pub fn xa_stream_finish_elf(sst: Val, rtdata: Val, udata: Val, bsssize: Val) -> 
     let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4);
     let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
     let bodychunks = xa_stream_resolve_all(r5, tbl3);
-    let h0 = xa_push_elf_ehdr_raw(entry, None);
+    let note_p = (!note_desc.is_none());
+    let h0 = xa_push_elf_ehdr_phnum_raw(entry, (if al_truthy(note_p) { 3 } else { 2 }), None);
     let h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0);
     let h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1);
-    let chunks = xa_rev_prepend(h2, bodychunks);
+    let h3 = (if al_truthy(note_p) { xa_push_air_jit_note_raw(vbase, note_desc, h2) } else { h2 });
+    let chunks = xa_rev_prepend(h3, bodychunks);
     let totbytes = (dataoff + datasz);
     cons(totbytes, chunks)
+}
+
+/// Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
+pub fn xa_stream_finish_elf(sst: Val, rtdata: Val, udata: Val, bsssize: Val) -> Val {
+    xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, None)
 }
 
 /// Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
