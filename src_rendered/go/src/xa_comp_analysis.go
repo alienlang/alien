@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1543 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1571 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -13983,6 +13983,25 @@ func xaFpScanLam(args any, pfix any, rem any, curfn any, mset any, mod any, tbl 
 	return xaFpScanLoop(xaPushExprsWith(npfix, rem, body), curfn, mset, mod, tbl)
 }
 
+// Precomputes `(fn params body mset)` records for functions mentioning any candidate in `raw0`, reusing `mres-tbl`.
+func xaFpPrepareDefunsWith(names any, funs any, raw0 any, mresTbl any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(names)
+		frec := xaSbGetVal(fn, funs)
+		body := nth(3, frec)
+		if ((body == nil) || (xaO2BodyMentionsTblLoop(body, raw0) == nil)) {
+			return xaFpPrepareDefunsWith(alTail(names), funs, raw0, mresTbl, acc)
+		} else {
+			params := nth(2, frec)
+			mhit := xaSbGetVal(fn, mresTbl)
+			mset := func() any { if (!(mhit == nil)) { return nth(2, mhit) }; return nth(2, xaAnalyzeFnBodyWith(params, body)) }()
+			return xaFpPrepareDefunsWith(alTail(names), funs, raw0, mresTbl, alCons([]any{fn, params, body, mset}, acc))
+		}
+	}
+}
+
 // Precomputes `(fn params body mset)` records for all module functions before running fixparam sweeps.
 func xaFpPrepareDefuns(names any, funs any, acc any) any {
 	if (names == nil) {
@@ -14033,14 +14052,12 @@ func xaFpFinalize(names any, rawtbl any, out any) any {
 // Executes one full fixparam analysis sweep over all functions and top-level forms and finalizes proven flags.
 func xaFpRunPass(names any, defs any, tops any, known any, mod any, raw0 any) any {
 	r1 := xaFpScanDefuns(defs, known, mod, raw0)
-	tstk := xaPushExprsWith(nil, nil, tops)
-	r2 := xaFpScanLoop(tstk, "", nil, mod, r1)
+	r2 := func() any { if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, r1) == nil)) { return r1 }; return xaFpScanLoop(xaPushExprsWith(nil, nil, tops), "", nil, mod, r1) }()
 	return xaFpFinalize(names, r2, nil)
 }
 
-// Up-to-3-pass inter-procedural fixnum-parameter inference populating `xcmfixparams` (slot 17) to skip
-// fixnum tag checks.
-func xaInferFixparams(mod any) any {
+// Up-to-3-pass inter-procedural fixnum-parameter inference reusing precomputed `mres-tbl` entries.
+func xaInferFixparamsWith(mod any, mresTbl any) any {
 	exps := xaCmodXcmexports(mod)
 	hasexps := ((exps == nil) == nil)
 	expset := xaFpBuildExpSet(exps, nil)
@@ -14050,13 +14067,19 @@ func xaInferFixparams(mod any) any {
 		return mod
 	} else {
 		tops := xaCmodXcmtops(mod)
-		defs := xaFpPrepareDefuns(names, xaCmodXcmfuns(mod), nil)
+		defs := xaFpPrepareDefunsWith(names, xaCmodXcmfuns(mod), raw0, mresTbl, nil)
 		fix1 := xaFpRunPass(names, defs, tops, nil, mod, raw0)
 		fix2 := func() any { if (fix1 == nil) { return nil }; return xaFpRunPass(names, defs, tops, fix1, mod, raw0) }()
 		fix3 := func() any { if alEqual(fix1, fix2) { return fix2 }; return xaFpRunPass(names, defs, tops, fix2, mod, raw0) }()
 		v := alTail(alTail(alTail(mod)))
 		return xaCmodWithV(mod, alPut(v, 17, fix3))
 	}
+}
+
+// Up-to-3-pass inter-procedural fixnum-parameter inference populating `xcmfixparams` (slot 17) to skip
+// fixnum tag checks.
+func xaInferFixparams(mod any) any {
+	return xaInferFixparamsWith(mod, nil)
 }
 
 // Builds a list of `n` `0` (`any`) gradual-type tags.
@@ -16812,9 +16835,8 @@ func xaTypTableEmptyP(tt any) any {
 	return ((tt == nil) || ((alHead(tt) == nil) && (alHead(alTail(tt)) == nil)))
 }
 
-// Top-level gradual/generic type inference and checking pass syncing fixparams, running 2 infer rounds,
-// checking, and attaching `$f64` ABI.
-func xaInferTypesMod(mod any) any {
+// Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates.
+func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
 	tt0 := xaCmodTyptbl(mod)
 	hasexp := (!alTruthy(xaTypTableEmptyP(tt0)))
 	fixp0 := xaCmodXcmfixparams(mod)
@@ -16838,9 +16860,9 @@ func xaInferTypesMod(mod any) any {
 		ft0s := alHead(synced)
 		ft1 := xaTypInferRound(names, funs, ft0s, st0)
 		ft2 := func() any { if alEq(ft1, ft0s) { return ft1 }; return xaTypInferRound(names, funs, ft1, st0) }()
-		ftc := xaXifMergeExtft(ft2, st0)
 		ok := func() any {
-	if alTruthy(hasexp) {
+	if (alTruthy(doChk) && alTruthy(hasexp)) {
+		ftc := xaXifMergeExtft(ft2, st0)
 		if alTruthy(xaTypChkDefuns(names, funs, ftc, st0)) {
 			tops := xaCmodXcmtops(mod)
 			oktop := func() any {
@@ -16867,11 +16889,21 @@ func xaInferTypesMod(mod any) any {
 			v := alTail(alTail(alTail(mod)))
 			mod1 := xaCmodWithV(mod, alPut(v, 17, alTail(synced)))
 			mod2 := xaCmodSetTyptbl(mod1, []any{ft2, st0})
-			return xaO2AttachF64abi(mod2)
+			if alTruthy(doF64abi) {
+				return xaO2AttachF64abi(mod2)
+			} else {
+				return mod2
+			}
 		} else {
 			return mod
 		}
 	}
+}
+
+// Top-level gradual/generic type inference and checking pass syncing fixparams, running 2 infer rounds,
+// checking, and attaching `$f64` ABI.
+func xaInferTypesMod(mod any) any {
+	return xaInferTypesModOpts(mod, true, true)
 }
 
 // Extern (sibling-module) function types recorded by the linker interface live
@@ -21532,6 +21564,16 @@ func xaO2SimplifyLetstarLoop(rbnds any, renvs any, curbody any, kept any, mset a
 	}
 }
 
+// Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
+func xaO2SimplifyLetWith(hd any, bnds any, rbnds any, renvs any, body any, mset any, globs any, shad any, otenv any, osf any, ctxinfo any) any {
+	if alEqual(alStr(hd), "let*") {
+		return xaO2SimplifyLetstarLoop(rbnds, renvs, body, nil, mset, globs, ctxinfo)
+	} else {
+		bshad := xaSymSetAddList(xaO2LetBndNames(bnds, nil), shad)
+		return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)
+	}
+}
+
 // Dispatches `-O2` binding-level simplification for `let` vs `let*`.
 func xaO2SimplifyLet(hd any, bnds any, body any, mset any, globs any, shad any, otenv any, osf any, ctxinfo any) any {
 	if alEqual(alStr(hd), "let*") {
@@ -21567,11 +21609,11 @@ func xaO2RwLet(hd any, args any, shad any, tenv any, sfenv any, kstk any, mset a
 	bnds := alHead(args)
 	body := alTail(args)
 	if (bnds == nil) {
-		return xaO2RwList(body, shad, tenv, sfenv, alCons([]any{9, hd, nil, shad, tenv, sfenv}, kstk), mset, globs, ctxinfo)
+		return xaO2RwList(body, shad, tenv, sfenv, alCons([]any{9, hd, nil, shad, tenv, sfenv, nil, nil}, kstk), mset, globs, ctxinfo)
 	} else {
 		b0 := alHead(bnds)
 		isstar := alEqual(alStr(hd), "let*")
-		return xaO2RwEval(nth(1, b0), shad, tenv, sfenv, alCons([]any{2, hd, nil, alTail(bnds), body, alHead(b0), shad, isstar, shad, tenv, tenv, sfenv, sfenv}, kstk), mset, globs, ctxinfo)
+		return xaO2RwEval(nth(1, b0), shad, tenv, sfenv, alCons([]any{2, hd, nil, alTail(bnds), body, alHead(b0), shad, isstar, shad, tenv, tenv, sfenv, sfenv, nil}, kstk), mset, globs, ctxinfo)
 	}
 }
 
@@ -21650,6 +21692,8 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 			otenv := nth(10, fr)
 			csf := nth(11, fr)
 			osf := nth(12, fr)
+			renvs := nth(13, fr)
+			nrenvs := func() any { if alTruthy(isstar) { return alCons([]any{cshad, ctenv, csf}, renvs) }; return renvs }()
 			bnm := alStr(xaMacBndVar([]any{vsym, nil}))
 			nshad := func() any { if alTruthy(isstar) { return xaAvlPut(bnm, true, cshad) }; return cshad }()
 			ntenv := func() any {
@@ -21669,14 +21713,14 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 	}
 }()
 			if (btodo == nil) {
-				rbnds := reverse(ndone)
+				rbnds := func() any { if alTruthy(isstar) { return nil }; return reverse(ndone) }()
 				fshad := func() any { if alTruthy(isstar) { return nshad }; return xaSymSetAddList(xaO2LetBndNames(rbnds, nil), cshad) }()
 				ftenv := func() any { if alTruthy(isstar) { return ntenv }; return xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv) }()
 				fsf := func() any { if alTruthy(isstar) { return nsf }; return xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf) }()
-				return xaO2RwList(body, fshad, ftenv, fsf, alCons([]any{9, hd, rbnds, oshad, otenv, osf}, rem), mset, globs, ctxinfo)
+				return xaO2RwList(body, fshad, ftenv, fsf, alCons([]any{9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs}, rem), mset, globs, ctxinfo)
 			} else {
 				bn := alHead(btodo)
-				return xaO2RwEval(nth(1, bn), nshad, ntenv, nsf, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar, oshad, ntenv, otenv, nsf, osf}, rem), mset, globs, ctxinfo)
+				return xaO2RwEval(nth(1, bn), nshad, ntenv, nsf, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar, oshad, ntenv, otenv, nsf, osf, nrenvs}, rem), mset, globs, ctxinfo)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -21707,7 +21751,7 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 			exp := func() any { if (pairp(c1) && alEq(alHead(c1), nth(1, fr))) { return xaO2TryExpandCtorCall(alStr(nth(1, fr)), val, nth(2, fr), ctxinfo, nth(3, fr), mset) }; return nil }()
 			return xaO2RwCont(func() any { if (exp == nil) { return c1 }; return alTail(exp) }(), rem, mset, globs, ctxinfo)
 		} else if alEqual(kind, 9) {
-			return xaO2RwCont(xaO2SimplifyLet(nth(1, fr), nth(2, fr), val, mset, globs, nth(3, fr), nth(4, fr), nth(5, fr), ctxinfo), rem, mset, globs, ctxinfo)
+			return xaO2RwCont(xaO2SimplifyLetWith(nth(1, fr), nth(2, fr), nth(6, fr), nth(7, fr), val, mset, globs, nth(3, fr), nth(4, fr), nth(5, fr), ctxinfo), rem, mset, globs, ctxinfo)
 		} else {
 			return xaO2RwCont(xaO2SimplifyCase(nth(1, fr), nth(2, fr), val, nth(3, fr)), rem, mset, globs, ctxinfo)
 		}
@@ -21987,17 +22031,23 @@ func xaO2TryExpandCtorCall(hn any, args any, shad any, ctxinfo any, tenv any, ms
 	}
 }
 
-// Iterates `-O2` AST rewriting on one function body up to 5 rounds until convergence, returning `(body . changed-p)`.
-func xaO2RwFixptChg(body any, params any, fseed any, funs any, mset any, globs any, ctxinfo any, tenv0 any, sfenv0 any, iter any, chg any) any {
-	nshad := xaO2BshadLoop(body, xaO2BshadNames(params, xaSymSetAddList(params, fseed)))
+// Iterates `-O2` AST rewriting on one function body up to 5 rounds with precomputed parameter shadow set `pseed`, returning `(body . changed-p)`.
+func xaO2RwFixptPseed(body any, pseed any, funs any, mset any, globs any, ctxinfo any, tenv0 any, sfenv0 any, iter any, chg any) any {
+	nshad := xaO2BshadLoop(body, pseed)
 	nbody := xaO2RwList(body, nshad, tenv0, sfenv0, nil, mset, globs, ctxinfo)
 	if alEqual(nbody, body) {
 		return alCons(nbody, chg)
 	} else if (iter >= 4) {
 		return alCons(nbody, true)
 	} else {
-		return xaO2RwFixptChg(nbody, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, (iter + 1), true)
+		return xaO2RwFixptPseed(nbody, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, (iter + 1), true)
 	}
+}
+
+// Iterates `-O2` AST rewriting on one function body up to 5 rounds until convergence, returning `(body . changed-p)`.
+func xaO2RwFixptChg(body any, params any, fseed any, funs any, mset any, globs any, ctxinfo any, tenv0 any, sfenv0 any, iter any, chg any) any {
+	pseed := xaO2BshadNames(params, xaSymSetAddList(params, fseed))
+	return xaO2RwFixptPseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, chg)
 }
 
 // Iterates `-O2` bottom-up AST simplification to a fixed point (capped at 4 passes) per function.
@@ -22005,11 +22055,10 @@ func xaO2RwFixpt(body any, params any, fseed any, funs any, mset any, globs any,
 	return alHead(xaO2RwFixptChg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, nil))
 }
 
-// Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
-// can reuse precomputed `noalloc`/`totaltbl` tables.
-func xaO2RwDefunsLoopChg(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, chg any) any {
+// Rewrites every module function under `-O2`, reusing and updating cached `mres-tbl` entries, and returns `(list updated-funs changed-p updated-mres-tbl)`.
+func xaO2RwDefunsLoopMres(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, mresTbl any, chg any) any {
 	if (names == nil) {
-		return alCons(funs, chg)
+		return []any{funs, chg, mresTbl}
 	} else {
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
@@ -22018,17 +22067,28 @@ func xaO2RwDefunsLoopChg(names any, funs any, globs any, fseed any, tfn any, typ
 		ft0 := func() any { if (typtbl == nil) { return nil }; return alHead(typtbl) }()
 		fhit := xaSbGetVal(fn, ft0)
 		ptypes := func() any { if (fhit == nil) { return nil }; return alHead(fhit) }()
-		mset := nth(2, xaAnalyzeFnBodyWith(params, body))
+		mhit := xaSbGetVal(fn, mresTbl)
+		mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
+		mset := nth(2, mres)
 		allowbig := xaO2RawI64CtorBodyP(fn, body, typtbl)
 		tenv0 := xaTypEnvBindParams(params, ptypes, nil)
 		sfenv0 := xaO2SfenvInitParams(params, ptypes, allowbig, mset, nil)
 		ctxinfo := []any{fn, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts}
-		rw := xaO2RwFixptChg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, nil)
+		pseed := xaO2BshadNames(params, xaSymSetAddList(params, fseed))
+		rw := xaO2RwFixptPseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, nil)
 		nbody := alHead(rw)
 		fchg := alTail(rw)
 		nfuns := func() any { if alTruthy(fchg) { return xaSbPut(fn, []any{nth(0, frec), nth(1, frec), params, nbody}, funs) }; return funs }()
-		return xaO2RwDefunsLoopChg(alTail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, alOr(chg, func() any { return fchg }))
+		nmres := func() any { if alTruthy(fchg) { return xaSbPut(fn, xaAnalyzeFnBodyWith(params, nbody), mresTbl) }; return mresTbl }()
+		return xaO2RwDefunsLoopMres(alTail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nmres, alOr(chg, func() any { return fchg }))
 	}
+}
+
+// Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
+// can reuse precomputed `noalloc`/`totaltbl` tables.
+func xaO2RwDefunsLoopChg(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, chg any) any {
+	res := xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil, chg)
+	return alCons(nth(0, res), nth(1, res))
 }
 
 // Runs `-O2` AST simplification across every function in the module with initialized `tenv`, `sfenv`, and `ctxinfo`.
@@ -22401,36 +22461,120 @@ func xaO2LinInitFlags(fname any, arity any, params any, idx any, allparams any, 
 	}
 }
 
-// Seeds closed-call-site functions with FBIP linear-spine candidate parameters into the ownership table.
-func xaO2LinSeedCands(names any, mod any, hasexps any, expset any, tbl any) any {
+// Explicit-stack AST scan returning `t` if any symbol in `stk` is a key in `tbl`, enabling O(AST)
+// zero-allocation skipping of unrelated functions in fixparam, FBIP, and BCE call-site scanners.
+// Intentionally walks into all sub-forms (never skipping `quote`/`__xa_vec_lit` heads) so executable
+// clauses/bindings like `(case k (quote <expr>))`, `(cond (quote <expr>))`, and `(let ((quote <expr>)) ...)`
+// are never missed; false positives are harmless because the exact scanner runs next.
+func xaO2BodyMentionsTblLoop(stk any, tbl any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(e) {
+			if alTruthy(xaSbHasP(alStr(e), tbl)) {
+				return true
+			} else {
+				return xaO2BodyMentionsTblLoop(rem, tbl)
+			}
+		} else if (pairp(e) == nil) {
+			return xaO2BodyMentionsTblLoop(rem, tbl)
+		} else {
+			hd := alHead(e)
+			if symbolp(hd) {
+				if alTruthy(xaSbHasP(alStr(hd), tbl)) {
+					return true
+				} else {
+					return xaO2BodyMentionsTblLoop(alCons(alTail(e), rem), tbl)
+				}
+			} else {
+				return xaO2BodyMentionsTblLoop(alCons(hd, alCons(alTail(e), rem)), tbl)
+			}
+		}
+	}
+}
+
+// Explicit-stack single-pass bitmask scan of a function body for FBIP eligibility:
+// bit 0 = self-call `fname`, bit 1 = `cons`, bit 2 = vector-set/`put`/`axpy`, bit 3 = `map-put`/`put`, bit 4 = `reverse`.
+// Walks all sub-forms without skipping `quote`/`__xa_vec_lit` heads so executable `(case k (quote ...))` /
+// `(let ((quote ...)))` forms are never missed; exact FBIP verifiers run next on matching candidates.
+func xaO2FbipBodyMaskLoop(stk any, fname any, mask any) any {
+	if ((stk == nil) || (mask == 31)) {
+		return mask
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(e) == nil) {
+			return xaO2FbipBodyMaskLoop(rem, fname, mask)
+		} else {
+			hd := alHead(e)
+			if symbolp(hd) {
+				hn := alStr(hd)
+				m1 := func() any { if alEqual(hn, fname) { return (mask | 1) }; return mask }()
+				m2 := func() any {
+	if alEqual(hn, "cons") {
+		return (m1 | 2)
+	} else if alEqual(hn, "put") {
+		return (m1 | 12)
+	} else if alEqual(hn, "map-put") {
+		return (m1 | 8)
+	} else if alEqual(hn, "reverse") {
+		return (m1 | 16)
+	} else if (alEqual(hn, "i64-vec-set") || alEqual(hn, "vec-set") || alEqual(hn, "f64-vec-set") || alEqual(hn, "f32-vec-set") || alEqual(hn, "i32-vec-set") || alEqual(hn, "u8-vec-set") || alEqual(hn, "f64-vec-axpy")) {
+		return (m1 | 4)
+	} else {
+		return m1
+	}
+}()
+				return xaO2FbipBodyMaskLoop(alCons(alTail(e), rem), fname, m2)
+			} else {
+				return xaO2FbipBodyMaskLoop(alCons(hd, alCons(alTail(e), rem)), fname, mask)
+			}
+		}
+	}
+}
+
+// Seeds closed-call-site functions with FBIP linear-spine candidate parameters using precomputed `fseed`.
+func xaO2LinSeedCandsWith(names any, mod any, hasexps any, expset any, fseed any, tbl any) any {
 	if (names == nil) {
 		return tbl
 	} else {
 		fn := alHead(names)
 		if (xaFpCanSeedP(fn, mod, hasexps, expset) == nil) {
-			return xaO2LinSeedCands(alTail(names), mod, hasexps, expset, tbl)
+			return xaO2LinSeedCandsWith(alTail(names), mod, hasexps, expset, fseed, tbl)
 		} else {
 			frec := xaSbGetVal(fn, xaCmodXcmfuns(mod))
 			arity := nth(1, frec)
 			if alEqual(arity, 0) {
-				return xaO2LinSeedCands(alTail(names), mod, hasexps, expset, tbl)
+				return xaO2LinSeedCandsWith(alTail(names), mod, hasexps, expset, fseed, tbl)
 			} else {
 				params := nth(2, frec)
 				body := nth(3, frec)
-				mres := xaAnalyzeFnBodyWith(params, body)
-				cset := nth(1, mres)
-				mset := nth(2, mres)
-				bs := xaO2BshadLoop(body, xaO2BshadNames(params, xaO2BshadFns(xaCmodXcmfunord(mod), nil)))
-				fres := xaO2LinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, nil, bs)
-				if (fres == nil) {
-					return xaO2LinSeedCands(alTail(names), mod, hasexps, expset, tbl)
+				mask := xaO2FbipBodyMaskLoop(body, fn, 0)
+				if (!((mask & 3) == 3)) {
+					return xaO2LinSeedCandsWith(alTail(names), mod, hasexps, expset, fseed, tbl)
 				} else {
-					ent := []any{0, 0, alTail(fres)}
-					return xaO2LinSeedCands(alTail(names), mod, hasexps, expset, xaSbPut(fn, ent, tbl))
+					mres := xaAnalyzeFnBodyWith(params, body)
+					cset := nth(1, mres)
+					mset := nth(2, mres)
+					bs := xaO2BshadLoop(body, xaO2BshadNames(params, fseed))
+					fres := xaO2LinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, nil, bs)
+					if (fres == nil) {
+						return xaO2LinSeedCandsWith(alTail(names), mod, hasexps, expset, fseed, tbl)
+					} else {
+						ent := []any{0, 0, alTail(fres)}
+						return xaO2LinSeedCandsWith(alTail(names), mod, hasexps, expset, fseed, xaSbPut(fn, ent, tbl))
+					}
 				}
 			}
 		}
 	}
+}
+
+// Seeds closed-call-site functions with FBIP linear-spine candidate parameters into the ownership table.
+func xaO2LinSeedCands(names any, mod any, hasexps any, expset any, tbl any) any {
+	return xaO2LinSeedCandsWith(names, mod, hasexps, expset, xaO2BshadFns(xaCmodXcmfunord(mod), nil), tbl)
 }
 
 // Verifies an external call-site argument builds a freshly owned list spine (`nil`, `list`, or nested
@@ -22570,10 +22714,15 @@ func xaO2LinScanDefuns(names any, mod any, tbl any) any {
 	} else {
 		fn := alHead(names)
 		frec := alTail(xaSbGet(fn, xaCmodXcmfuns(mod)))
-		shad0 := xaSymSetAddList(nth(2, frec), nil)
-		stk0 := xaPushExprsWith(shad0, nil, nth(3, frec))
-		tbl2 := xaO2LinScanLoop(stk0, fn, mod, tbl)
-		return xaO2LinScanDefuns(alTail(names), mod, tbl2)
+		body := nth(3, frec)
+		if (xaO2BodyMentionsTblLoop(body, tbl) == nil) {
+			return xaO2LinScanDefuns(alTail(names), mod, tbl)
+		} else {
+			shad0 := xaSymSetAddList(nth(2, frec), nil)
+			stk0 := xaPushExprsWith(shad0, nil, body)
+			tbl2 := xaO2LinScanLoop(stk0, fn, mod, tbl)
+			return xaO2LinScanDefuns(alTail(names), mod, tbl2)
+		}
 	}
 }
 
@@ -23130,10 +23279,15 @@ func xaO2VlinScanDefuns(names any, mod any, tbl any) any {
 	} else {
 		fn := alHead(names)
 		frec := alTail(xaSbGet(fn, xaCmodXcmfuns(mod)))
-		shad0 := xaSymSetAddList(nth(2, frec), nil)
-		stk0 := xaPushExprsWith(shad0, nil, nth(3, frec))
-		tbl2 := xaO2VlinScanLoop(stk0, fn, mod, tbl)
-		return xaO2VlinScanDefuns(alTail(names), mod, tbl2)
+		body := nth(3, frec)
+		if (xaO2BodyMentionsTblLoop(body, tbl) == nil) {
+			return xaO2VlinScanDefuns(alTail(names), mod, tbl)
+		} else {
+			shad0 := xaSymSetAddList(nth(2, frec), nil)
+			stk0 := xaPushExprsWith(shad0, nil, body)
+			tbl2 := xaO2VlinScanLoop(stk0, fn, mod, tbl)
+			return xaO2VlinScanDefuns(alTail(names), mod, tbl2)
+		}
 	}
 }
 
@@ -23703,10 +23857,15 @@ func xaO2MlinScanDefuns(names any, mod any, tbl any) any {
 	} else {
 		fn := alHead(names)
 		frec := alTail(xaSbGet(fn, xaCmodXcmfuns(mod)))
-		shad0 := xaSymSetAddList(nth(2, frec), nil)
-		stk0 := xaPushExprsWith(shad0, nil, nth(3, frec))
-		tbl2 := xaO2MlinScanLoop(stk0, fn, mod, tbl)
-		return xaO2MlinScanDefuns(alTail(names), mod, tbl2)
+		body := nth(3, frec)
+		if (xaO2BodyMentionsTblLoop(body, tbl) == nil) {
+			return xaO2MlinScanDefuns(alTail(names), mod, tbl)
+		} else {
+			shad0 := xaSymSetAddList(nth(2, frec), nil)
+			stk0 := xaPushExprsWith(shad0, nil, body)
+			tbl2 := xaO2MlinScanLoop(stk0, fn, mod, tbl)
+			return xaO2MlinScanDefuns(alTail(names), mod, tbl2)
+		}
 	}
 }
 
@@ -24293,10 +24452,15 @@ func xaO2RlinScanDefuns(names any, mod any, tbl any) any {
 	} else {
 		fn := alHead(names)
 		frec := alTail(xaSbGet(fn, xaCmodXcmfuns(mod)))
-		shad0 := xaSymSetAddList(nth(2, frec), nil)
-		stk0 := xaO2RlinPush3(nth(3, frec), shad0, nil, nil)
-		tbl2 := xaO2RlinScanLoop(stk0, fn, mod, tbl)
-		return xaO2RlinScanDefuns(alTail(names), mod, tbl2)
+		body := nth(3, frec)
+		if (xaO2BodyMentionsTblLoop(body, tbl) == nil) {
+			return xaO2RlinScanDefuns(alTail(names), mod, tbl)
+		} else {
+			shad0 := xaSymSetAddList(nth(2, frec), nil)
+			stk0 := xaO2RlinPush3(body, shad0, nil, nil)
+			tbl2 := xaO2RlinScanLoop(stk0, fn, mod, tbl)
+			return xaO2RlinScanDefuns(alTail(names), mod, tbl2)
+		}
 	}
 }
 
@@ -24548,31 +24712,54 @@ func xaO2NoallocBodyOkP(params any, body any, funs any, curset any, hasraw any) 
 	return xaO2NoallocBodyLoop(xaPushExprsWith(shad0, nil, body), funs, curset, hasraw)
 }
 
+// Builds a per-function `(boxed cset mset)` cache table once for all non-empty function bodies in the module.
+func xaO2MresBuild(names any, funs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fn := alHead(names)
+		frec := xaSbGetVal(fn, funs)
+		body := func() any { if (frec == nil) { return nil }; return nth(3, frec) }()
+		if (body == nil) {
+			return xaO2MresBuild(alTail(names), funs, acc)
+		} else {
+			return xaO2MresBuild(alTail(names), funs, xaSbPut(fn, xaAnalyzeFnBodyWith(nth(2, frec), body), acc))
+		}
+	}
+}
+
 // Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
-// direct user calls.
-func xaO2NoallocSeed(names any, funs any, hasraw any, cands any, candlist any) any {
+// direct user calls, reusing precomputed `mres-tbl` entries when available.
+func xaO2NoallocSeedWith(names any, funs any, hasraw any, mresTbl any, cands any, candlist any) any {
 	if (names == nil) {
 		return alCons(cands, candlist)
 	} else {
 		fn := alHead(names)
 		if alEqual(alLen(fn), 0) {
-			return xaO2NoallocSeed(alTail(names), funs, hasraw, cands, candlist)
+			return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, cands, candlist)
 		} else {
 			frec := xaSbGetVal(fn, funs)
 			if (alEqual(alHead(frec), 0) || (nth(3, frec) == nil)) {
-				return xaO2NoallocSeed(alTail(names), funs, hasraw, cands, candlist)
+				return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, cands, candlist)
 			} else {
 				params := nth(2, frec)
 				body := nth(3, frec)
-				mres := xaAnalyzeFnBodyWith(params, body)
+				mhit := xaSbGetVal(fn, mresTbl)
+				mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
 				if ((alHead(mres) == nil) && (nth(1, mres) == nil) && alTruthy(xaO2NoallocBodyOkP(params, body, funs, nil, hasraw))) {
-					return xaO2NoallocSeed(alTail(names), funs, hasraw, xaSbPut(fn, true, cands), alCons(fn, candlist))
+					return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, xaSbPut(fn, true, cands), alCons(fn, candlist))
 				} else {
-					return xaO2NoallocSeed(alTail(names), funs, hasraw, cands, candlist)
+					return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, cands, candlist)
 				}
 			}
 		}
 	}
+}
+
+// Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
+// direct user calls.
+func xaO2NoallocSeed(names any, funs any, hasraw any, cands any, candlist any) any {
+	return xaO2NoallocSeedWith(names, funs, hasraw, nil, cands, candlist)
 }
 
 // Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
@@ -24603,31 +24790,37 @@ func xaO2NoallocFixpt(candlist any, funs any, curset any, hasraw any) any {
 	}
 }
 
-// Top-level `-O2` non-allocating function analysis (`noalloc`) enabling GC-root elision and CSE.
-func xaO2ComputeNoalloc(mod any) any {
-	hasraw := xaO2ModHasRawStructP(mod)
-	sr := xaO2NoallocSeed(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hasraw, nil, nil)
+// Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries.
+func xaO2ComputeNoallocWith(mod any, hasraw any, mresTbl any) any {
+	sr := xaO2NoallocSeedWith(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hasraw, mresTbl, nil, nil)
 	return xaO2NoallocFixpt(alTail(sr), xaCmodXcmfuns(mod), alHead(sr), hasraw)
 }
 
-// Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist.
-func xaO2TotalSeedCands(names any, funs any, fncaps any, globs any, tfn any, ftypes any, stypes any, acc any) any {
+// Top-level `-O2` non-allocating function analysis (`noalloc`) enabling GC-root elision and CSE.
+func xaO2ComputeNoalloc(mod any) any {
+	return xaO2ComputeNoallocWith(mod, xaO2ModHasRawStructP(mod), nil)
+}
+
+// Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
+// reusing precomputed `mres-tbl` entries when available.
+func xaO2TotalSeedCandsWith(names any, funs any, fncaps any, globs any, tfn any, ftypes any, stypes any, mresTbl any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
 	} else {
 		fn := alHead(names)
 		if (xaO2FunsPureRawP(fn, funs, fncaps, globs, tfn) == nil) {
-			return xaO2TotalSeedCands(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, acc)
+			return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, acc)
 		} else {
 			frec := xaSbGetVal(fn, funs)
 			params := nth(2, frec)
 			body := nth(3, frec)
 			if (xaProperListP(body) == nil) {
-				return xaO2TotalSeedCands(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, acc)
+				return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, acc)
 			} else {
-				mres := xaAnalyzeFnBodyWith(params, body)
+				mhit := xaSbGetVal(fn, mresTbl)
+				mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
 				if ((!(alHead(mres) == nil)) || (!(nth(1, mres) == nil)) || (!(nth(2, mres) == nil))) {
-					return xaO2TotalSeedCands(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, acc)
+					return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, acc)
 				} else {
 					fhit := xaSbGetVal(fn, ftypes)
 					ptypes := func() any { if (fhit == nil) { return nil }; return alHead(fhit) }()
@@ -24635,17 +24828,22 @@ func xaO2TotalSeedCands(names any, funs any, fncaps any, globs any, tfn any, fty
 					tenv0 := xaTypEnvBindParams(params, ptypes, nil)
 					retok := func() any { if ((rtype == nil) || alEqual(rtype, 0) || alEqual(rtype, "bool")) { return true }; return alEqual(xaTypInferVal(xaTypLastExpr(body), tenv0, []any{fn, ftypes, stypes, nth(2, mres), nil, funs}), rtype) }()
 					if (retok == nil) {
-						return xaO2TotalSeedCands(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, acc)
+						return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, acc)
 					} else {
 						lex0 := xaSymSetAddList(params, nil)
 						allowbig := xaO2RawI64CtorBodyP(fn, body, []any{ftypes, stypes})
 						sfenv0 := xaO2SfenvInitParams(params, ptypes, allowbig, nil, nil)
-						return xaO2TotalSeedCands(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, alCons([]any{fn, body, lex0, tenv0, sfenv0, rtype}, acc))
+						return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, alCons([]any{fn, body, lex0, tenv0, sfenv0, rtype}, acc))
 					}
 				}
 			}
 		}
 	}
+}
+
+// Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist.
+func xaO2TotalSeedCands(names any, funs any, fncaps any, globs any, tfn any, ftypes any, stypes any, acc any) any {
+	return xaO2TotalSeedCandsWith(names, funs, fncaps, globs, tfn, ftypes, stypes, nil, acc)
 }
 
 // Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
@@ -24684,18 +24882,23 @@ func xaO2TotalRounds(todo any, curset any, round any, funs any, ftypes any, styp
 	}
 }
 
-// Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM.
-func xaO2ComputeTotaltbl(mod any) any {
+// Top-level `-O2` totality analysis (`totaltbl`) reusing precomputed `mres-tbl` entries.
+func xaO2ComputeTotaltblWith(mod any, mresTbl any) any {
 	funs := xaCmodXcmfuns(mod)
 	tt := xaCmodTyptbl(mod)
 	ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	cands := xaO2TotalSeedCands(xaCmodXcmfunord(mod), funs, xaCmodFncaps(mod), xaCmodXcmglobs(mod), xaCmodTraceFn(mod), ftypes, stypes, nil)
+	cands := xaO2TotalSeedCandsWith(xaCmodXcmfunord(mod), funs, xaCmodFncaps(mod), xaCmodXcmglobs(mod), xaCmodTraceFn(mod), ftypes, stypes, mresTbl, nil)
 	if (cands == nil) {
 		return nil
 	} else {
 		return xaO2TotalRounds(cands, nil, 0, funs, ftypes, stypes, xaCmodXcmglobs(mod))
 	}
+}
+
+// Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM.
+func xaO2ComputeTotaltbl(mod any) any {
+	return xaO2ComputeTotaltblWith(mod, nil)
 }
 
 // Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
@@ -25921,15 +26124,27 @@ func xaO2BceSeedGe0(pnames any, ptypes any, mset any, seen any, acc any) any {
 	}
 }
 
-// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE.
-func xaO2BceInitCands(names any, mod any, hasexps any, expset any, tfn any, funs any, ftypes any, finfo any, tbl any) any {
+// Returns `t` if any entry in a BCE `ge0` flag list is `1` (candidate non-negative parameter).
+func xaO2BceAnyGe0P(flags any) any {
+	if (flags == nil) {
+		return nil
+	} else if alEqual(alHead(flags), 1) {
+		return true
+	} else {
+		return xaO2BceAnyGe0P(alTail(flags))
+	}
+}
+
+// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
+// skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
+func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, funs any, ftypes any, mresTbl any, finfo any, tbl any) any {
 	if (names == nil) {
 		return alCons(finfo, tbl)
 	} else {
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
 		if (frec == nil) {
-			return xaO2BceInitCands(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, finfo, tbl)
+			return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
 		} else {
 			fid := alHead(frec)
 			arity := nth(1, frec)
@@ -25939,23 +26154,33 @@ func xaO2BceInitCands(names any, mod any, hasexps any, expset any, tfn any, funs
 			isloc := alAnd((!(lhit == nil)), func() any { return alTail(lhit) })
 			isexp := (!(xaSbHasP(fn, expset) == nil))
 			if ((isloc == nil) || alTruthy(isexp) || (fid <= 0) || (arity <= 0) || (body == nil) || alTruthy(xaTraceMatchesP(tfn, fn)) || alEqual(fn, "xa-std-lparen") || alEqual(fn, "xa-std-rparen")) {
-				return xaO2BceInitCands(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, finfo, tbl)
+				return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
 			} else {
-				mres := xaAnalyzeFnBodyWith(params, body)
+				mhit := xaSbGetVal(fn, mresTbl)
+				mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
 				mset := nth(2, mres)
 				pnames := xaParamNamesList(params, nil)
 				fthit := xaSbGetVal(fn, ftypes)
 				ptypes := func() any { if (fthit == nil) { return nil }; return alHead(fthit) }()
 				le0 := xaO2BceSeedLelen(pnames, ptypes, 0, pnames, ptypes, mset, nil, nil)
 				ge0 := xaO2BceSeedGe0(pnames, ptypes, mset, nil, nil)
-				shad0 := xaSymSetAddList(params, nil)
-				tenv0 := xaTypEnvBindParams(params, ptypes, nil)
-				nfinfo := xaSbPut(fn, []any{pnames, ptypes, mset, shad0, tenv0}, finfo)
-				ntbl := xaSbPut(fn, []any{nil, nil, le0, ge0}, tbl)
-				return xaO2BceInitCands(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, nfinfo, ntbl)
+				if ((le0 == nil) && (xaO2BceAnyGe0P(ge0) == nil)) {
+					return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
+				} else {
+					shad0 := xaSymSetAddList(params, nil)
+					tenv0 := xaTypEnvBindParams(params, ptypes, nil)
+					nfinfo := xaSbPut(fn, []any{pnames, ptypes, mset, shad0, tenv0}, finfo)
+					ntbl := xaSbPut(fn, []any{nil, nil, le0, ge0}, tbl)
+					return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, nfinfo, ntbl)
+				}
 			}
 		}
 	}
+}
+
+// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE.
+func xaO2BceInitCands(names any, mod any, hasexps any, expset any, tfn any, funs any, ftypes any, finfo any, tbl any) any {
+	return xaO2BceInitCandsWith(names, mod, hasexps, expset, tfn, funs, ftypes, nil, finfo, tbl)
 }
 
 // Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
@@ -26006,38 +26231,61 @@ func xaO2BceFnBenv0(fn any, funs any, ftypes any, tbl any, finfo any) any {
 	}
 }
 
-// Runs one BCE call-site/escape scan sweep across every function body in the module.
-func xaO2BceScanDefuns(names any, mode any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
+// Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`.
+func xaO2BceScanDefunsWith(names any, mode any, funs any, globs any, ftypes any, stypes any, finfo any, mresTbl any, tbl any) any {
 	if (names == nil) {
 		return tbl
 	} else {
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
 		body := nth(3, frec)
-		if (body == nil) {
-			return xaO2BceScanDefuns(alTail(names), mode, funs, globs, ftypes, stypes, finfo, tbl)
+		if ((body == nil) || (xaO2BodyMentionsTblLoop(body, tbl) == nil)) {
+			return xaO2BceScanDefunsWith(alTail(names), mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl)
 		} else {
 			params := nth(2, frec)
 			fi := xaSbGetVal(fn, finfo)
-			mset := func() any { if (!(fi == nil)) { return nth(2, fi) }; return nth(2, xaAnalyzeFnBodyWith(params, body)) }()
+			mset := func() any {
+	if (!(fi == nil)) {
+		return nth(2, fi)
+	} else if (!(xaSbGetVal(fn, mresTbl) == nil)) {
+		return nth(2, xaSbGetVal(fn, mresTbl))
+	} else {
+		return nth(2, xaAnalyzeFnBodyWith(params, body))
+	}
+}()
 			benv0 := xaO2BceFnBenv0(fn, funs, ftypes, tbl, finfo)
 			tstate := []any{fn, ftypes, stypes, mset, nil, funs}
 			ntbl := xaO2BceScanLoop(xaO2BcePushList(body, benv0, nil, nil), fn, mode, tstate, funs, globs, mset, finfo, tbl)
-			return xaO2BceScanDefuns(alTail(names), mode, funs, globs, ftypes, stypes, finfo, ntbl)
+			return xaO2BceScanDefunsWith(alTail(names), mode, funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
 		}
+	}
+}
+
+// Runs one BCE call-site/escape scan sweep across every function body in the module.
+func xaO2BceScanDefuns(names any, mode any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
+	return xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, nil, tbl)
+}
+
+// Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
+func xaO2BceRunPassWith(names any, tops any, mode any, funs any, globs any, ftypes any, stypes any, finfo any, mresTbl any, tbl any) any {
+	t1 := xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl)
+	if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, t1) == nil)) {
+		return t1
+	} else {
+		tmset := xaTypScanMsetLoop(tops, nil)
+		benv0 := xaO2BceEnvMk(nil, nil, nil, nil, nil, nil)
+		tstate := []any{"", ftypes, stypes, tmset, nil, funs}
+		return xaO2BceScanLoop(xaO2BcePushList(tops, benv0, nil, nil), "", mode, tstate, funs, globs, tmset, finfo, t1)
 	}
 }
 
 // Executes one full BCE analysis sweep across all module functions and top-level forms.
 func xaO2BceRunPass(names any, tops any, mode any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
-	t1 := xaO2BceScanDefuns(names, mode, funs, globs, ftypes, stypes, finfo, tbl)
-	tmset := xaTypScanMsetLoop(tops, nil)
-	benv0 := xaO2BceEnvMk(nil, nil, nil, nil, nil, nil)
-	tstate := []any{"", ftypes, stypes, tmset, nil, funs}
-	return xaO2BceScanLoop(xaO2BcePushList(tops, benv0, nil, nil), "", mode, tstate, funs, globs, tmset, finfo, t1)
+	return xaO2BceRunPassWith(names, tops, mode, funs, globs, ftypes, stypes, finfo, nil, tbl)
 }
 
-// Diffs two BCE summary tables over the function list and returns the names whose summaries changed to drive incremental fixpoint rounds.
+// Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
+// actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
 func xaO2BceChangedNames(names any, t1 any, t2 any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
@@ -26045,7 +26293,7 @@ func xaO2BceChangedNames(names any, t1 any, t2 any, acc any) any {
 		fn := alHead(names)
 		h1 := xaSbGetVal(fn, t1)
 		h2 := xaSbGetVal(fn, t2)
-		if alEqual(h1, h2) {
+		if (alEqual(h1, h2) || ((!(h1 == nil)) && (!(h2 == nil)) && alEqual(nth(0, h1), nth(0, h2)) && alEqual(nth(2, h1), nth(2, h2)) && alEqual(nth(3, h1), nth(3, h2)))) {
 			return xaO2BceChangedNames(alTail(names), t1, t2, acc)
 		} else {
 			return xaO2BceChangedNames(alTail(names), t1, t2, alCons(fn, acc))
@@ -26069,35 +26317,45 @@ func xaO2BceTblSameP(names any, t1 any, t2 any) any {
 	}
 }
 
-// Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), returning
-// the converged table or `nil` on cap overflow.
-func xaO2BceFixptDirty(allnames any, dirty any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
+// Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
+func xaO2BceFixptDirtyWith(allnames any, dirty any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, mresTbl any, tbl any) any {
 	if (round >= 64) {
 		return nil
 	} else {
-		ntbl := xaO2BceScanDefuns(dirty, mode, funs, globs, ftypes, stypes, finfo, tbl)
+		ntbl := xaO2BceScanDefunsWith(dirty, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl)
 		ndirty := xaO2BceChangedNames(allnames, tbl, ntbl, nil)
 		if (ndirty == nil) {
 			return ntbl
 		} else {
-			return xaO2BceFixptDirty(allnames, ndirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, ntbl)
+			return xaO2BceFixptDirtyWith(allnames, ndirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
+		}
+	}
+}
+
+// Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), returning
+// the converged table or `nil` on cap overflow.
+func xaO2BceFixptDirty(allnames any, dirty any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
+	return xaO2BceFixptDirtyWith(allnames, dirty, mode, round, funs, globs, ftypes, stypes, finfo, nil, tbl)
+}
+
+// Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
+func xaO2BceFixptWith(names any, tops any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, mresTbl any, tbl any) any {
+	if (round >= 64) {
+		return nil
+	} else {
+		ntbl := xaO2BceRunPassWith(names, tops, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl)
+		dirty := xaO2BceChangedNames(names, tbl, ntbl, nil)
+		if (dirty == nil) {
+			return ntbl
+		} else {
+			return xaO2BceFixptDirtyWith(names, dirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
 		}
 	}
 }
 
 // Iterates `xa-o2-bce-run-pass` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
 func xaO2BceFixpt(names any, tops any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
-	if (round >= 64) {
-		return nil
-	} else {
-		ntbl := xaO2BceRunPass(names, tops, mode, funs, globs, ftypes, stypes, finfo, tbl)
-		dirty := xaO2BceChangedNames(names, tbl, ntbl, nil)
-		if (dirty == nil) {
-			return ntbl
-		} else {
-			return xaO2BceFixptDirty(names, dirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, ntbl)
-		}
-	}
+	return xaO2BceFixptWith(names, tops, mode, round, funs, globs, ftypes, stypes, finfo, nil, tbl)
 }
 
 // Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
@@ -26143,23 +26401,22 @@ func xaO2BceFinalize(names any, tbl any, finfo any, out any) any {
 	}
 }
 
-// Top-level `-O2` inter-procedural BCE analysis computing loop-range `ge0` and `<= (len ctr)` facts for `def-` helpers.
-func xaO2ComputeBcetbl(mod any) any {
+// Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
+func xaO2ComputeBcetblWith(mod any, hasexps any, expset any, mresTbl any) any {
 	names := xaCmodXcmfunord(mod)
 	funs := xaCmodXcmfuns(mod)
 	globs := xaCmodXcmglobs(mod)
 	tt := xaCmodTyptbl(mod)
 	ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	exps := xaCmodXcmexports(mod)
-	sr := xaO2BceInitCands(names, mod, ((exps == nil) == nil), xaFpBuildExpSet(exps, nil), xaCmodTraceFn(mod), funs, ftypes, nil, nil)
+	sr := xaO2BceInitCandsWith(names, mod, hasexps, expset, xaCmodTraceFn(mod), funs, ftypes, mresTbl, nil, nil)
 	finfo := alHead(sr)
 	tbl0 := alTail(sr)
 	if (tbl0 == nil) {
 		return nil
 	} else {
 		tops := xaCmodXcmtops(mod)
-		tbl1 := xaO2BceFixpt(names, tops, alSym("both"), 0, funs, globs, ftypes, stypes, finfo, tbl0)
+		tbl1 := xaO2BceFixptWith(names, tops, alSym("both"), 0, funs, globs, ftypes, stypes, finfo, mresTbl, tbl0)
 		if (tbl1 == nil) {
 			return nil
 		} else {
@@ -26168,39 +26425,167 @@ func xaO2ComputeBcetbl(mod any) any {
 	}
 }
 
-// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-// reusing precomputed `noalloc`/`totaltbl` when AST rewriting made no changes.
-func xaO2ComputeLintblWith(mod any, reuse any, noalloc0 any, totaltbl0 any) any {
-	ctbl := func() any {
-	if alTruthy(xaO2LinOpsShadowedP(xaCmodXcmfuns(mod))) {
-		return nil
+// Top-level `-O2` inter-procedural BCE analysis computing loop-range `ge0` and `<= (len ctr)` facts for `def-` helpers.
+func xaO2ComputeBcetbl(mod any) any {
+	exps := xaCmodXcmexports(mod)
+	return xaO2ComputeBcetblWith(mod, ((exps == nil) == nil), xaFpBuildExpSet(exps, nil), nil)
+}
+
+// Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
+// simultaneously while reusing `fseed` and cached `mres-tbl`.
+func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fseed any, doC any, doR any, mresTbl any, c0 any, v0 any, m0 any, r0 any) any {
+	if (names == nil) {
+		return []any{c0, v0, m0, r0}
 	} else {
-		exps := xaCmodXcmexports(mod)
-		hasexps := ((exps == nil) == nil)
-		expset := xaFpBuildExpSet(exps, nil)
-		names := xaCmodXcmfunord(mod)
-		cand := xaO2LinSeedCands(names, mod, hasexps, expset, nil)
-		if (cand == nil) {
-			return nil
+		fn := alHead(names)
+		if (xaFpCanSeedP(fn, mod, hasexps, expset) == nil) {
+			return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
 		} else {
-			tbl1 := xaO2LinScanDefuns(names, mod, cand)
-			tstk := xaPushExprsWith(nil, nil, xaCmodXcmtops(mod))
-			tbl2 := xaO2LinScanLoop(tstk, "", mod, tbl1)
-			return xaO2LinFinalize(names, xaCmodXcmfuns(mod), tbl2, nil)
+			frec := xaSbGetVal(fn, funs)
+			arity := nth(1, frec)
+			if alEqual(arity, 0) {
+				return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
+			} else {
+				params := nth(2, frec)
+				body := nth(3, frec)
+				mask := xaO2FbipBodyMaskLoop(body, fn, 0)
+				needC := alAnd(doC, func() any { return ((mask & 3) == 3) })
+				needV := ((mask & 5) == 5)
+				needM := ((mask & 9) == 9)
+				needR := alAnd(doR, func() any { return (!((mask & 16) == 0)) })
+				if (alOr(needC, func() any { return alOr(needV, func() any { return alOr(needM, func() any { return needR }) }) }) == nil) {
+					return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
+				} else {
+					mhit := xaSbGetVal(fn, mresTbl)
+					mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
+					cset := nth(1, mres)
+					mset := nth(2, mres)
+					nc := func() any {
+	if alTruthy(needC) {
+		bs := xaO2BshadLoop(body, xaO2BshadNames(params, fseed))
+		fres := xaO2LinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, nil, bs)
+		if (fres == nil) {
+			return c0
+		} else {
+			return xaSbPut(fn, []any{0, 0, alTail(fres)}, c0)
 		}
+	} else {
+		return c0
 	}
 }()
-	vtbl := xaO2ComputeVlintbl(mod, nil)
-	mtbl := xaO2ComputeMlintbl(mod, nil)
-	rtbl := xaO2ComputeRlintbl(mod, nil)
-	noalloc := func() any { if alTruthy(reuse) { return noalloc0 }; return xaO2ComputeNoalloc(mod) }()
-	totaltbl := func() any { if alTruthy(reuse) { return totaltbl0 }; return xaO2ComputeTotaltbl(mod) }()
-	bcetbl := xaO2ComputeBcetbl(mod)
+					nv := func() any {
+	if alTruthy(needV) {
+		fres := xaO2VlinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, funs, nil)
+		if (fres == nil) {
+			return v0
+		} else {
+			return xaSbPut(fn, []any{0, 0, alTail(fres)}, v0)
+		}
+	} else {
+		return v0
+	}
+}()
+					nm := func() any {
+	if alTruthy(needM) {
+		fres := xaO2MlinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, funs, nil)
+		if (fres == nil) {
+			return m0
+		} else {
+			return xaSbPut(fn, []any{0, 0, alTail(fres)}, m0)
+		}
+	} else {
+		return m0
+	}
+}()
+					nr := func() any {
+	if alTruthy(needR) {
+		fres := xaO2RlinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, nil)
+		if (fres == nil) {
+			return r0
+		} else {
+			return xaSbPut(fn, []any{0, 0, alTail(fres)}, r0)
+		}
+	} else {
+		return r0
+	}
+}()
+					return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, nc, nv, nm, nr)
+				}
+			}
+		}
+	}
+}
+
+// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+// using unified single-pass FBIP seeding, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing `noalloc`/`totaltbl`
+// when AST rewriting made no changes.
+func xaO2ComputeLintblMres(mod any, reuse any, noalloc0 any, totaltbl0 any, fseed any, hasraw any, mresTbl any) any {
+	names := xaCmodXcmfunord(mod)
+	funs := xaCmodXcmfuns(mod)
+	tops := xaCmodXcmtops(mod)
+	exps := xaCmodXcmexports(mod)
+	hasexps := ((exps == nil) == nil)
+	expset := xaFpBuildExpSet(exps, nil)
+	doC := (xaO2LinOpsShadowedP(funs) == nil)
+	doR := (xaO2RlinOpsShadowedP(funs) == nil)
+	seeds := xaO2FbipSeedAll(names, mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, nil, nil, nil, nil)
+	ccand := nth(0, seeds)
+	vcand := nth(1, seeds)
+	mcand := nth(2, seeds)
+	rcand := nth(3, seeds)
+	ctbl := func() any {
+	if (ccand == nil) {
+		return nil
+	} else {
+		t1 := xaO2LinScanDefuns(names, mod, ccand)
+		t2 := func() any { if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, t1) == nil)) { return t1 }; return xaO2LinScanLoop(xaPushExprsWith(nil, nil, tops), "", mod, t1) }()
+		return xaO2LinFinalize(names, funs, t2, nil)
+	}
+}()
+	vtbl := func() any {
+	if (vcand == nil) {
+		return nil
+	} else {
+		t1 := xaO2VlinScanDefuns(names, mod, vcand)
+		t2 := func() any { if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, t1) == nil)) { return t1 }; return xaO2VlinScanLoop(xaPushExprsWith(nil, nil, tops), "", mod, t1) }()
+		return xaO2VlinFinalize(names, funs, t2, nil)
+	}
+}()
+	mtbl := func() any {
+	if (mcand == nil) {
+		return nil
+	} else {
+		t1 := xaO2MlinScanDefuns(names, mod, mcand)
+		t2 := func() any { if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, t1) == nil)) { return t1 }; return xaO2MlinScanLoop(xaPushExprsWith(nil, nil, tops), "", mod, t1) }()
+		return xaO2MlinFinalize(names, funs, t2, nil)
+	}
+}()
+	rtbl := func() any {
+	if (rcand == nil) {
+		return nil
+	} else {
+		t1 := xaO2RlinScanDefuns(names, mod, rcand)
+		t2 := func() any { if ((tops == nil) || (xaO2BodyMentionsTblLoop(tops, t1) == nil)) { return t1 }; return xaO2RlinScanLoop(xaO2RlinPush3(tops, nil, nil, nil), "", mod, t1) }()
+		return xaO2VlinFinalize(names, funs, t2, nil)
+	}
+}()
+	noalloc := func() any { if alTruthy(reuse) { return noalloc0 }; return xaO2ComputeNoallocWith(mod, hasraw, mresTbl) }()
+	totaltbl := func() any { if alTruthy(reuse) { return totaltbl0 }; return xaO2ComputeTotaltblWith(mod, mresTbl) }()
+	bcetbl := xaO2ComputeBcetblWith(mod, hasexps, expset, mresTbl)
 	if ((ctbl == nil) && (vtbl == nil) && (mtbl == nil) && (rtbl == nil) && (noalloc == nil) && (totaltbl == nil) && (bcetbl == nil)) {
 		return nil
 	} else {
 		return []any{ctbl, vtbl, mtbl, rtbl, noalloc, totaltbl, bcetbl}
 	}
+}
+
+// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+// reusing precomputed `noalloc`/`totaltbl` when AST rewriting made no changes.
+func xaO2ComputeLintblWith(mod any, reuse any, noalloc0 any, totaltbl0 any) any {
+	names := xaCmodXcmfunord(mod)
+	fseed := xaO2BshadFns(names, nil)
+	hasraw := xaO2ModHasRawStructP(mod)
+	return xaO2ComputeLintblMres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, nil)
 }
 
 // Master `-O2` inter-procedural analysis bundle computing `(cons vlin mlin rlin noalloc totaltbl bcetbl)`.
@@ -26300,8 +26685,9 @@ func xaO2FunsExceedDepthP(names any, funs any, lim any) any {
 	}
 }
 
-// Worker running `-O2` AST rewrites over one chunk of function names and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
-func xaO2RwChunkLoop(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, acc any) any {
+// Worker running `-O2` AST rewrites over one chunk of function names, reusing `mres-tbl` and hoisted `pseed`,
+// and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
+func xaO2RwChunkLoop(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, mresTbl any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
 	} else {
@@ -26312,22 +26698,24 @@ func xaO2RwChunkLoop(names any, funs any, globs any, fseed any, tfn any, typtbl 
 		ft0 := func() any { if (typtbl == nil) { return nil }; return alHead(typtbl) }()
 		fhit := xaSbGetVal(fn, ft0)
 		ptypes := func() any { if (fhit == nil) { return nil }; return alHead(fhit) }()
-		mset := nth(2, xaAnalyzeFnBodyWith(params, body))
+		mhit := xaSbGetVal(fn, mresTbl)
+		mset := nth(2, func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }())
 		allowbig := xaO2RawI64CtorBodyP(fn, body, typtbl)
 		tenv0 := xaTypEnvBindParams(params, ptypes, nil)
 		sfenv0 := xaO2SfenvInitParams(params, ptypes, allowbig, mset, nil)
 		ctxinfo := []any{fn, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts}
-		rw := xaO2RwFixptChg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, nil)
+		pseed := xaO2BshadNames(params, xaSymSetAddList(params, fseed))
+		rw := xaO2RwFixptPseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, nil)
 		nbody := alHead(rw)
 		fchg := alTail(rw)
 		nacc := func() any { if alTruthy(fchg) { return func() any { if alTruthy(xaAstExceedsDepthP(nbody, 200)) { return alCons(alCons(alSym("deep"), fn), acc) }; return alCons(alCons(fn, []any{nth(0, frec), nth(1, frec), params, nbody}), acc) }() }; return acc }()
-		return xaO2RwChunkLoop(alTail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nacc)
+		return xaO2RwChunkLoop(alTail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nacc)
 	}
 }
 
 // `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
 func xaO2RwChunkWorker(task any) any {
-	return xaO2RwChunkLoop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nil)
+	return xaO2RwChunkLoop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), nil)
 }
 
 // Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
@@ -26342,75 +26730,103 @@ func xaO2SplitNamesLoop(names any, remk any, q any, r any, acc any) any {
 }
 
 // Build a vector of parallel worker tasks from split function-name chunks.
-func xaO2MkRwTasksLoop(chunks any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, acc any) any {
+func xaO2MkRwTasksLoop(chunks any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, mresTbl any, acc any) any {
 	if (chunks == nil) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		return xaO2MkRwTasksLoop(alTail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, alCons([]any{alHead(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts}, acc))
+		return xaO2MkRwTasksLoop(alTail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, alCons([]any{alHead(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl}, acc))
 	}
 }
 
-// Apply one worker's `(fn . new-frec)` updates onto `funs` and collect any `(deep . fn)` names for sequential fallback.
-func xaO2ApplyRwUpdates(upds any, funs any, chg any, deep any) any {
+// Apply one worker's `(fn . new-frec)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+func xaO2ApplyRwUpdatesMres(upds any, funs any, mres any, chg any, deep any) any {
 	if (upds == nil) {
-		return []any{funs, chg, deep}
+		return []any{funs, chg, deep, mres}
 	} else {
 		u := alHead(upds)
 		if alEq(alHead(u), alSym("deep")) {
-			return xaO2ApplyRwUpdates(alTail(upds), funs, true, alCons(alTail(u), deep))
+			return xaO2ApplyRwUpdatesMres(alTail(upds), funs, mres, true, alCons(alTail(u), deep))
 		} else {
-			return xaO2ApplyRwUpdates(alTail(upds), xaSbPut(alHead(u), alTail(u), funs), true, deep)
+			fn := alHead(u)
+			nfrec := alTail(u)
+			nmres := func() any { if (mres == nil) { return nil }; return xaSbPut(fn, xaAnalyzeFnBodyWith(nth(2, nfrec), nth(3, nfrec)), mres) }()
+			return xaO2ApplyRwUpdatesMres(alTail(upds), xaSbPut(fn, nfrec, funs), nmres, true, deep)
 		}
 	}
 }
 
-// Merge all parallel `-O2` worker update lists into `funs` in deterministic chunk order, recording any deep fallback names.
-func xaO2MergeRwVec(resVec any, idx any, n any, funs any, chg any, deep any) any {
+// Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
+func xaO2MergeRwVecMres(resVec any, idx any, n any, funs any, mres any, chg any, deep any) any {
 	if (idx >= n) {
-		return []any{funs, chg, reverse(deep)}
+		return []any{funs, chg, reverse(deep), mres}
 	} else {
-		pr := xaO2ApplyRwUpdates(alAt(resVec, idx), funs, chg, deep)
-		return xaO2MergeRwVec(resVec, alWrap((idx + 1)), n, nth(0, pr), nth(1, pr), nth(2, pr))
+		pr := xaO2ApplyRwUpdatesMres(alAt(resVec, idx), funs, mres, chg, deep)
+		return xaO2MergeRwVecMres(resVec, alWrap((idx + 1)), n, nth(0, pr), nth(3, pr), nth(1, pr), nth(2, pr))
+	}
+}
+
+// Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` for non-sandbox modules with >=160
+// safe-depth defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, mresTbl any, sb any) any {
+	n := xaListLen(names)
+	if ((sb == nil) && (n >= 160) && (xaO2FunsExceedDepthP(names, funs, 200) == nil)) {
+		nw := func() any { if (n >= 640) { return 8 }; return 4 }()
+		chunks := xaO2SplitNamesLoop(names, nw, alWrap(alDiv(n, nw)), alMod(n, nw), nil)
+		tasks := xaO2MkRwTasksLoop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nil)
+		resVec := pmapVec(xaO2RwChunkWorker, tasks)
+		mr := xaO2MergeRwVecMres(resVec, 0, alLen(resVec), funs, mresTbl, nil, nil)
+		funs1 := nth(0, mr)
+		chg1 := nth(1, mr)
+		deep := nth(2, mr)
+		mres1 := nth(3, mr)
+		if (deep == nil) {
+			return []any{funs1, chg1, mres1}
+		} else {
+			return xaO2RwDefunsLoopMres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres1, chg1)
+		}
+	} else {
+		return xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nil)
 	}
 }
 
 // Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
 func xaO2RwDefunsPar(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, sb any) any {
-	n := xaListLen(names)
-	if ((sb == nil) && (n >= 160) && (xaO2FunsExceedDepthP(names, funs, 200) == nil)) {
-		nw := func() any { if (n >= 640) { return 8 }; return 4 }()
-		chunks := xaO2SplitNamesLoop(names, nw, alWrap(alDiv(n, nw)), alMod(n, nw), nil)
-		tasks := xaO2MkRwTasksLoop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil)
-		resVec := pmapVec(xaO2RwChunkWorker, tasks)
-		mr := xaO2MergeRwVec(resVec, 0, alLen(resVec), funs, nil, nil)
-		funs1 := nth(0, mr)
-		chg1 := nth(1, mr)
-		deep := nth(2, mr)
-		if (deep == nil) {
-			return alCons(funs1, chg1)
-		} else {
-			return xaO2RwDefunsLoopChg(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, chg1)
-		}
-	} else {
-		return xaO2RwDefunsLoopChg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil)
-	}
+	res := xaO2RwDefunsParMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil, sb)
+	return alCons(nth(0, res), nth(1, res))
+}
+
+// Top-level `-O2` AST optimization driver reusing precomputed `mres0` and returning `(list mod2 rwchg mres1)`.
+func xaO2TransformModMres(mod any, mres0 any) any {
+	names := xaCmodXcmfunord(mod)
+	funs0 := xaCmodXcmfuns(mod)
+	mr0 := func() any { if (!(mres0 == nil)) { return mres0 }; return xaO2MresBuild(names, funs0, nil) }()
+	fseed := xaO2BshadFns(names, nil)
+	totaltbl0 := xaO2ComputeTotaltblWith(mod, mr0)
+	hasraw := xaO2ModHasRawStructP(mod)
+	sr0 := xaO2NoallocSeedWith(names, funs0, hasraw, mr0, nil, nil)
+	noalloc0 := xaO2NoallocFixpt(alTail(sr0), funs0, alHead(sr0), hasraw)
+	rwr := xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5, xaCmodCflags(mod)), mr0, xaCmodSandboxP(mod))
+	nfuns := nth(0, rwr)
+	rwchg := nth(1, rwr)
+	mres1 := nth(2, rwr)
+	v := alTail(alTail(alTail(mod)))
+	mod1 := func() any { if alTruthy(rwchg) { return xaCmodWithV(mod, alPut(v, 0, nfuns)) }; return mod }()
+	lintbl := xaO2ComputeLintblMres(mod1, (rwchg == nil), noalloc0, totaltbl0, fseed, hasraw, mres1)
+	mod2 := xaCmodSetLintbl(xaCmodSetO2(mod1, []any{true, nil, xaCmodTyptbl(mod1), xaCmodCflags(mod1), xaCmodRetguard(mod1), xaCmodExtra(mod1)}), lintbl)
+	return []any{mod2, rwchg, mres1}
+}
+
+// Top-level `-O2` AST optimization driver returning `(transformed-mod . changed-p)` so callers can skip
+// redundant post-rewrite inference passes when no function body changed.
+func xaO2TransformModChg(mod any) any {
+	res := xaO2TransformModMres(mod, nil)
+	return alCons(nth(0, res), nth(1, res))
 }
 
 // Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
 // then computes final `lintbl`.
 func xaO2TransformMod(mod any) any {
-	names := xaCmodXcmfunord(mod)
-	totaltbl0 := xaO2ComputeTotaltbl(mod)
-	hasraw := xaO2ModHasRawStructP(mod)
-	sr0 := xaO2NoallocSeed(names, xaCmodXcmfuns(mod), hasraw, nil, nil)
-	noalloc0 := xaO2NoallocFixpt(alTail(sr0), xaCmodXcmfuns(mod), alHead(sr0), hasraw)
-	rwr := xaO2RwDefunsPar(names, xaCmodXcmfuns(mod), xaCmodXcmglobs(mod), xaO2BshadFns(names, nil), xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5, xaCmodCflags(mod)), xaCmodSandboxP(mod))
-	nfuns := alHead(rwr)
-	rwchg := alTail(rwr)
-	v := alTail(alTail(alTail(mod)))
-	mod1 := func() any { if alTruthy(rwchg) { return xaCmodWithV(mod, alPut(v, 0, nfuns)) }; return mod }()
-	lintbl := xaO2ComputeLintblWith(mod1, (rwchg == nil), noalloc0, totaltbl0)
-	return xaCmodSetLintbl(xaCmodSetO2(mod1, []any{true, nil, xaCmodTyptbl(mod1), xaCmodCflags(mod1), xaCmodRetguard(mod1), xaCmodExtra(mod1)}), lintbl)
+	return alHead(xaO2TransformModChg(mod))
 }
 
 // Linear string membership test used when querying FBIP linear-ownership parameter lists.
@@ -26810,41 +27226,47 @@ func xaO2PreLoop(stk any, funs any, globs any, cspec any, intop any) any {
 }
 
 // Validates parameter counts (<=1030), form shapes, `TAG_CELL` bans, and bodies for all module functions in
-// `-O2` precheck.
-func xaO2PreCheckDefuns(names any, funs any, globs any, cspec any) any {
+// `-O2` precheck, reusing precomputed `mres-tbl` entries when available.
+func xaO2PreCheckDefunsWith(names any, funs any, globs any, cspec any, mresTbl any) any {
 	if (names == nil) {
 		return true
 	} else {
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
 		if (frec == nil) {
-			return xaO2PreCheckDefuns(alTail(names), funs, globs, cspec)
+			return xaO2PreCheckDefunsWith(alTail(names), funs, globs, cspec, mresTbl)
 		} else {
 			params := nth(2, frec)
 			body := nth(3, frec)
 			if (body == nil) {
-				return xaO2PreCheckDefuns(alTail(names), funs, globs, cspec)
+				return xaO2PreCheckDefunsWith(alTail(names), funs, globs, cspec, mresTbl)
 			} else if (xaListLen(params) > 1030) {
 				panic("Too many function parameters (max 1030)")
 			} else if ((xaProperListP(params) == nil) || (xaO2ScAllSymsP(params) == nil) || (xaProperListP(body) == nil)) {
 				panic(alCat("Malformed defun form: ", fn))
 			} else {
-				mc := xaAnalyzeFnBodyWith(params, body)
+				mhit := xaSbGetVal(fn, mresTbl)
+				mc := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
 				if ((alHead(mc) == nil) == nil) {
 					panic("Pure error: TAG_CELL mutable closure box is not supported")
 				} else {
 					lex0 := xaSymSetAddList(params, nil)
 					_ok := xaO2PreLoop(xaPushExprsWith(lex0, nil, body), funs, globs, cspec, nil)
-					return xaO2PreCheckDefuns(alTail(names), funs, globs, cspec)
+					return xaO2PreCheckDefunsWith(alTail(names), funs, globs, cspec, mresTbl)
 				}
 			}
 		}
 	}
 }
 
-// Entry point running `-O1`-equivalent compile-time validation over all functions and top-level forms
-// before `-O2` transforms.
-func xaO2PrecheckMod(mod any) any {
+// Validates parameter counts (<=1030), form shapes, `TAG_CELL` bans, and bodies for all module functions in
+// `-O2` precheck.
+func xaO2PreCheckDefuns(names any, funs any, globs any, cspec any) any {
+	return xaO2PreCheckDefunsWith(names, funs, globs, cspec, nil)
+}
+
+// Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.
+func xaO2PrecheckModWith(mod any, mresTbl any) any {
 	gord := xaCmodXcmglobord(mod)
 	if (!(gord == nil)) {
 		panic(alCat("Pure error: mutable globals are not supported: ", alTail(alHead(gord))))
@@ -26852,10 +27274,16 @@ func xaO2PrecheckMod(mod any) any {
 		funs := xaCmodXcmfuns(mod)
 		globs := xaCmodXcmglobs(mod)
 		cspec := xaCmodCaps(mod)
-		_ok1 := xaO2PreCheckDefuns(xaCmodXcmfunord(mod), funs, globs, cspec)
+		_ok1 := xaO2PreCheckDefunsWith(xaCmodXcmfunord(mod), funs, globs, cspec, mresTbl)
 		_ok2 := xaO2PreLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), funs, globs, cspec, true)
 		return mod
 	}
+}
+
+// Entry point running `-O1`-equivalent compile-time validation over all functions and top-level forms
+// before `-O2` transforms.
+func xaO2PrecheckMod(mod any) any {
+	return xaO2PrecheckModWith(mod, nil)
 }
 
 // Queries whether a function has an unboxed `$f64` dual-entry ABI in `lintbl`.

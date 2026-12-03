@@ -130,7 +130,11 @@ For large modules (**`>= 160` defuns**), the compiler automatically partitions p
 
 ### `-O2` (Opt-In Optimizing Tier)
 
-`-O2` enables the full suite of purity-driven, inter-procedural, representation, FBIP, loop, and SIMD optimizations while maintaining a fast **O(AST) precheck** (replacing the earlier discarded pre-validation codegen pass for **`-23%` `-O2` compile CPU time**).
+`-O2` enables the full suite of purity-driven, inter-procedural, representation, FBIP, loop, and SIMD optimizations while keeping compile times low via:
+
+- **Fast O(AST) precheck & single-pass pipeline reuse**: replaces the earlier discarded pre-validation codegen pass (`-23%` `-O2` compile CPU time), skips redundant post-rewrite capability/type re-checks once the un-rewritten module is validated (preserving exact `-O1 == -O2` soundness), skips `$f64` ABI construction during precheck, and reuses prechecked fixparams/types verbatim when `-O2` AST rewriting makes zero changes.
+- **Cached per-function analysis & unified FBIP/BCE passes**: builds `(boxed cset mset)` once per function across precheck, `totaltbl`, `noalloc`, rewriting, FBIP, and BCE; unifies all four FBIP candidate seeders (`cons`, `vec`, `map`, `rev`) behind a single-pass 5-bit op-mask pre-filter with hoisted builtin-shadow seeding; skips unrelated functions in fixparam, FBIP, and BCE call-site scanners via O(AST) symbol-table mention checks; ignores `called`-only flips during BCE fixpoint iteration; and threads `let*` env snapshots directly into simplification without recomputing `xa-o2-letstar-prep`.
+- **Zero-`/bin/sh` native CLI wrapper (`tools/xa_cli.aln`)**: resolves `/proc/self/exe`, `getcwd(2)`, canonical `realpath`, symlink/regular-file checks, `--lib-dir` module probing, and output-vs-input alias checks directly via native `sys-readlink`/`sys-lstat`/`sys-stat`/`sys-getcwd` syscalls (falling back to shell `test -ef` only when distinct canonical paths share identical `(size, mtime, mode)` for hard-link parity), eliminating all `/bin/sh` forks on standard manifest and single-file builds.
 
 | Category | `-O2` Passes & Techniques |
 |---|---|

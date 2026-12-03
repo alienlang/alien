@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 776 fns, 0 structs | 104 effectful]
+// [Alien pure view (go) | 778 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 package alien
 
@@ -3454,13 +3454,27 @@ func xaCompileStreamOpts3Pre(forms any, pfx any, shk any, prof any, pure any, o2
 	return xaCompileStreamOpts3Core(forms, pfx, shk, prof, pure, o2, cflags)
 }
 
-// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-func xaO2PrecheckTypes(mod any) any {
+// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+// reusing precomputed `mres-tbl` entries during fixparam inference.
+func xaO2PrecheckTypesWith(mod any, mresTbl any) any {
 	if alTruthy(xaTypTableEmptyP(xaCmodTyptbl(mod))) {
 		return nil
 	} else {
-		return xaInferTypesMod(xaInferFixparams(mod))
+		return xaInferTypesModOpts(xaInferFixparamsWith(mod, mresTbl), true, nil)
 	}
+}
+
+// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+func xaO2PrecheckTypes(mod any) any {
+	return xaO2PrecheckTypesWith(mod, nil)
+}
+
+// Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+func xaO2ReusePrety(mod1t any, prety any) any {
+	v := alTail(alTail(alTail(mod1t)))
+	mod1f := xaCmodWithV(mod1t, alPut(v, 17, xaCmodXcmfixparams(prety)))
+	mod1ty := xaCmodSetTyptbl(mod1f, xaCmodTyptbl(prety))
+	return xaO2AttachF64abi(mod1ty)
 }
 
 // Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
@@ -3473,11 +3487,14 @@ func xaCompileStreamOpts3Core(forms any, pfx any, shk any, prof any, pure any, o
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaShakeMod(mod1u, shk)
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
-	_prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypes(mod1c) }; return nil }()
-	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckMod(mod1c) }; return mod1c }()
-	mod1t := func() any { if alTruthy(o2) { return xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) }; return mod1pre }()
-	mod1f := xaInferFixparams(mod1t)
-	mod1ty := xaInferTypesMod(mod1f)
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
+	prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypesWith(mod1c, mres0) }; return nil }()
+	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
+	tr := func() any { if alTruthy(o2) { return xaO2TransformModMres(mod1pre, mres0) }; return []any{mod1pre, true, nil} }()
+	mod1t := nth(0, tr)
+	rwchg := nth(1, tr)
+	mres1 := nth(2, tr)
+	mod1ty := func() any { if (alTruthy(o2) && (!(prety == nil)) && (rwchg == nil)) { return xaO2ReusePrety(mod1t, prety) }; return xaInferTypesModOpts(xaInferFixparamsWith(mod1t, mres1), (prety == nil), true) }()
 	inltbl := xaBuildInlineTblMod(mod1ty, o2)
 	mod1b := xaCmodUpd(mod1ty, _inline, inltbl)
 	sst0 := alHead(pfx)
@@ -6397,7 +6414,7 @@ func xaBuildUserIrForLean(forms any, o2 any) any {
 	mod0 := xaCmodUpd(mod0a, _o2, xcmo2)
 	mod1 := xaScanTopLoopPre(pforms, mod0)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil)), nil)
-	mod1t := func() any { if alTruthy(o2) { return xaCheckFnCapsMod(xaO2TransformMod(mod1s), nil) }; return mod1s }()
+	mod1t := func() any { if alTruthy(o2) { return xaO2TransformMod(mod1s) }; return mod1s }()
 	mod1f := xaInferFixparams(mod1t)
 	mod1ty := xaInferTypesMod(mod1f)
 	inltbl := xaBuildInlineTblMod(mod1ty, o2)
@@ -10352,10 +10369,11 @@ func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
-	_prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypes(mod1c) }; return nil }()
-	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckMod(mod1c) }; return mod1c }()
-	mod1t := func() any { if alTruthy(o2) { return xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) }; return mod1pre }()
-	return xaTraceCacheRetcounts(xaInferTypesMod(mod1t))
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
+	prety := func() any { if alTruthy(o2) { return xaO2PrecheckTypesWith(mod1c, mres0) }; return nil }()
+	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
+	mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMres(mod1pre, mres0)) }; return mod1pre }()
+	return xaTraceCacheRetcounts(xaInferTypesModOpts(mod1t, (prety == nil), true))
 }
 
 // Standard AIR frontend preparation wrapper with stdlib hooks enabled.

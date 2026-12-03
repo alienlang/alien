@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 776 fns, 0 structs | 104 effectful]
+// [Alien pure view (rust) | 778 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3293,13 +3293,27 @@ pub fn xa_compile_stream_opts3_pre(forms: Val, pfx: Val, shk: Val, prof: Val, pu
     xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags)
 }
 
-/// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-pub fn xa_o2_precheck_types(mod_: Val) -> Val {
+/// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+/// reusing precomputed `mres-tbl` entries during fixparam inference.
+pub fn xa_o2_precheck_types_with(mod_: Val, mres_tbl: Val) -> Val {
     if al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod_))) {
         None
     } else {
-        xa_infer_types_mod(xa_infer_fixparams(mod_))
+        xa_infer_types_mod_opts(xa_infer_fixparams_with(mod_, mres_tbl), true, None)
     }
+}
+
+/// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+pub fn xa_o2_precheck_types(mod_: Val) -> Val {
+    xa_o2_precheck_types_with(mod_, None)
+}
+
+/// Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+pub fn xa_o2_reuse_prety(mod1t: Val, prety: Val) -> Val {
+    let v = tail(tail(tail(mod1t)));
+    let mod1f = xa_cmod_with_v(mod1t, map_put(v, 17, xa_cmod_xcmfixparams(prety)));
+    let mod1ty = xa_cmod_set_typtbl(mod1f, xa_cmod_typtbl(prety));
+    xa_o2_attach_f64abi(mod1ty)
 }
 
 /// Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
@@ -3312,11 +3326,14 @@ pub fn xa_compile_stream_opts3_core(forms: Val, pfx: Val, shk: Val, prof: Val, p
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_shake_mod(mod1u, shk);
     let mod1c = xa_check_caps_mod((if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) { mod1s } else { xa_check_fn_caps_mod(mod1s, true) }));
-    let _prety = (if al_truthy(o2) { xa_o2_precheck_types(mod1c) } else { None });
-    let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod(mod1c) } else { mod1c });
-    let mod1t = (if al_truthy(o2) { xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), true)) } else { mod1pre });
-    let mod1f = xa_infer_fixparams(mod1t);
-    let mod1ty = xa_infer_types_mod(mod1f);
+    let mres0 = (if al_truthy(o2) { xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) } else { None });
+    let prety = (if al_truthy(o2) { xa_o2_precheck_types_with(mod1c, mres0) } else { None });
+    let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
+    let tr = (if al_truthy(o2) { xa_o2_transform_mod_mres(mod1pre, mres0) } else { vec![mod1pre, true, None] });
+    let mod1t = nth(0, tr);
+    let rwchg = nth(1, tr);
+    let mres1 = nth(2, tr);
+    let mod1ty = (if (al_truthy(o2) && (!prety.is_none()) && rwchg.is_none()) { xa_o2_reuse_prety(mod1t, prety) } else { xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), prety.is_none(), true) });
     let inltbl = xa_build_inline_tbl_mod(mod1ty, o2);
     let mod1b = xa_cmod_upd(mod1ty, _inline, inltbl);
     let sst0 = head(pfx);
@@ -6225,7 +6242,7 @@ pub fn xa_build_user_ir_for_lean(forms: Val, o2: Val) -> Val {
     let mod0 = xa_cmod_upd(mod0a, _o2, xcmo2);
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None);
-    let mod1t = (if al_truthy(o2) { xa_check_fn_caps_mod(xa_o2_transform_mod(mod1s), None) } else { mod1s });
+    let mod1t = (if al_truthy(o2) { xa_o2_transform_mod(mod1s) } else { mod1s });
     let mod1f = xa_infer_fixparams(mod1t);
     let mod1ty = xa_infer_types_mod(mod1f);
     let inltbl = xa_build_inline_tbl_mod(mod1ty, o2);
@@ -10165,10 +10182,11 @@ pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std);
     let mod1c = xa_check_caps_mod((if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) { mod1s } else { xa_check_fn_caps_mod(mod1s, true) }));
-    let _prety = (if al_truthy(o2) { xa_o2_precheck_types(mod1c) } else { None });
-    let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod(mod1c) } else { mod1c });
-    let mod1t = (if al_truthy(o2) { xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), true)) } else { mod1pre });
-    xa_trace_cache_retcounts(xa_infer_types_mod(mod1t))
+    let mres0 = (if al_truthy(o2) { xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) } else { None });
+    let prety = (if al_truthy(o2) { xa_o2_precheck_types_with(mod1c, mres0) } else { None });
+    let mod1pre = (if al_truthy(o2) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
+    let mod1t = (if al_truthy(o2) { nth(0, xa_o2_transform_mod_mres(mod1pre, mres0)) } else { mod1pre });
+    xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, prety.is_none(), true))
 }
 
 /// Standard AIR frontend preparation wrapper with stdlib hooks enabled.

@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; P3-compile: verifies unified FBIP bitmask seeding (cons/vec/map/rev), BCE dirty-fixpt
+;; (ignoring called-only flips and skipping zero-fact def- helpers), let* env-snapshot reuse,
+;; and -O1 == -O2 == GC64K == eval parity.
+(def- str-only ((s str)) -> i64 (len s))
+
+(def- sum-slice-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (sum-slice-loop s (fx+ i 1) n (fx+ acc (char-code-at s i)))))
+
+(def- sum-str ((s str)) -> i64
+  (sum-slice-loop s 0 (str-only s) 0))
+
+(def- bump-list (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (bump-list (cdr xs) (cons (fx+ (car xs) 1) acc))))
+
+(def- map-inc-spine (xs)
+  (if (null xs)
+    nil
+    (let ((tl (cdr xs)))
+      (cons (fx+ (car xs) 10) (map-inc-spine tl)))))
+
+(def- fill-ivec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (fill-ivec (i64-vec-set v i (fx* i 3)) (fx+ i 1) n)))
+
+(def- fill-map ((m map) (i i64) (n i64)) -> map
+  (if (fx>= i n)
+    m
+    (fill-map (map-put m i (fx* i i)) (fx+ i 1) n)))
+
+(def- f64-poly ((x f64) (a f64) (b f64)) -> f64
+  (f64+ (f64* x a) b))
+
+(def- letstar-shadow-chain ((x i64)) -> i64
+  (let* ((a (fx+ x 1))
+         (b (fx+ a 2))
+         (a (fx* b 3))
+         (c (fx+ a b))
+         (b (fx- c x)))
+    (fx+ a b)))
+
+(def main ()
+  (let* ((s (sum-str "ABCD"))
+         (bl (bump-list (list 1 2 3 4) nil))
+         (ms (map-inc-spine (list 1 2 3)))
+         (iv (fill-ivec (i64-vec-make 6 0) 0 6))
+         (mp (fill-map (map) 0 8))
+         (fp (int (f64-poly 2.5 4.0 3.0)))
+         (ls (letstar-shadow-chain 5)))
+    (list s bl ms (i64-vec-ref iv 5) (map-get mp 7) (map-len mp) fp ls)))

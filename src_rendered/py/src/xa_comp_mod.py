@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 776 fns, 0 structs | 104 effectful]
+# [Alien pure view (python) | 778 fns, 0 structs | 104 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2861,12 +2861,24 @@ def xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags):
 def xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags):
     return xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags)
 
-# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-def xa_o2_precheck_types(mod):
+# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+# reusing precomputed `mres-tbl` entries during fixparam inference.
+def xa_o2_precheck_types_with(mod, mres_tbl):
     if al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod))):
         return None
     else:
-        return xa_infer_types_mod(xa_infer_fixparams(mod))
+        return xa_infer_types_mod_opts(xa_infer_fixparams_with(mod, mres_tbl), True, None)
+
+# Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+def xa_o2_precheck_types(mod):
+    return xa_o2_precheck_types_with(mod, None)
+
+# Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+def xa_o2_reuse_prety(mod1t, prety):
+    v = tail(tail(tail(mod1t)))
+    mod1f = xa_cmod_with_v(mod1t, map_put(v, 17, xa_cmod_xcmfixparams(prety)))
+    mod1ty = xa_cmod_set_typtbl(mod1f, xa_cmod_typtbl(prety))
+    return xa_o2_attach_f64abi(mod1ty)
 
 # Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
 def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
@@ -2878,11 +2890,14 @@ def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_shake_mod(mod1u, shk)
     mod1c = xa_check_caps_mod((mod1s if ((shk is None) or (xa_cmod_caps(mod1s) is None)) else xa_check_fn_caps_mod(mod1s, True)))
-    _prety = (xa_o2_precheck_types(mod1c) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod(mod1c) if al_truthy(o2) else mod1c)
-    mod1t = (xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), True)) if al_truthy(o2) else mod1pre)
-    mod1f = xa_infer_fixparams(mod1t)
-    mod1ty = xa_infer_types_mod(mod1f)
+    mres0 = (xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) if al_truthy(o2) else None)
+    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
+    tr = (xa_o2_transform_mod_mres(mod1pre, mres0) if al_truthy(o2) else [mod1pre, True, None])
+    mod1t = nth(0, tr)
+    rwchg = nth(1, tr)
+    mres1 = nth(2, tr)
+    mod1ty = (xa_o2_reuse_prety(mod1t, prety) if (al_truthy(o2) and (not (prety is None)) and (rwchg is None)) else xa_infer_types_mod_opts(xa_infer_fixparams_with(mod1t, mres1), al_bool((prety is None)), True))
     inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
     mod1b = xa_cmod_upd(mod1ty, _inline, inltbl)
     sst0 = head(pfx)
@@ -5285,7 +5300,7 @@ def xa_build_user_ir_for_lean(forms, o2):
     mod0 = xa_cmod_upd(mod0a, _o2, xcmo2)
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None)
-    mod1t = (xa_check_fn_caps_mod(xa_o2_transform_mod(mod1s), None) if al_truthy(o2) else mod1s)
+    mod1t = (xa_o2_transform_mod(mod1s) if al_truthy(o2) else mod1s)
     mod1f = xa_infer_fixparams(mod1t)
     mod1ty = xa_infer_types_mod(mod1f)
     inltbl = xa_build_inline_tbl_mod(mod1ty, o2)
@@ -8524,10 +8539,11 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std)
     mod1c = xa_check_caps_mod((mod1s if ((shk is None) or (xa_cmod_caps(mod1s) is None)) else xa_check_fn_caps_mod(mod1s, True)))
-    _prety = (xa_o2_precheck_types(mod1c) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod(mod1c) if al_truthy(o2) else mod1c)
-    mod1t = (xa_check_caps_mod(xa_check_fn_caps_mod(xa_o2_transform_mod(mod1pre), True)) if al_truthy(o2) else mod1pre)
-    return xa_trace_cache_retcounts(xa_infer_types_mod(mod1t))
+    mres0 = (xa_o2_mres_build(xa_cmod_xcmfunord(mod1c), xa_cmod_xcmfuns(mod1c), None) if al_truthy(o2) else None)
+    prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
+    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
+    mod1t = (nth(0, xa_o2_transform_mod_mres(mod1pre, mres0)) if al_truthy(o2) else mod1pre)
+    return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
 
 # Standard AIR frontend preparation wrapper with stdlib hooks enabled.
 # !caps: !jit

@@ -2907,13 +2907,25 @@
 (def xa-compile-stream-opts3-pre (forms pfx shk prof pure o2 cflags)
   (xa-compile-stream-opts3-core forms pfx shk prof pure o2 cflags))
 
-;; Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-(def xa-o2-precheck-types (mod)
-  ;; Check declared types before rewriting can erase expressions. Inferred types
-  ;; for code generation are computed separately on the rewritten module.
+;; Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+;; reusing precomputed `mres-tbl` entries during fixparam inference.
+(def xa-o2-precheck-types-with (mod mres-tbl)
+  ;; Check declared types before rewriting can erase expressions (skipping `$f64` ABI,
+  ;; which is attached once on the final rewritten module).
   (if (xa-typ-table-empty-p (xa-cmod-typtbl mod))
     nil
-    (xa-infer-types-mod (xa-infer-fixparams mod))))
+    (xa-infer-types-mod-opts (xa-infer-fixparams-with mod mres-tbl) t nil)))
+
+;; Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
+(def xa-o2-precheck-types (mod)
+  (xa-o2-precheck-types-with mod nil))
+
+;; Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
+(def xa-o2-reuse-prety (mod1t prety)
+  (let* ((v (cdr (cdr (cdr mod1t))))
+         (mod1f (xa-cmod-with-v mod1t (put v 17 (xa-cmod-xcmfixparams prety))))
+         (mod1ty (xa-cmod-set-typtbl mod1f (xa-cmod-typtbl prety))))
+    (xa-o2-attach-f64abi mod1ty)))
 
 ;; Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
 (def xa-compile-stream-opts3-core (forms pfx shk prof pure o2 cflags)
@@ -2928,11 +2940,16 @@
                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
                     mod1s
                     (xa-check-fn-caps-mod mod1s t))))
-         (_prety (if o2 (xa-o2-precheck-types mod1c) nil))
-         (mod1pre (if o2 (xa-o2-precheck-mod mod1c) mod1c))
-         (mod1t (if o2 (xa-check-caps-mod (xa-check-fn-caps-mod (xa-o2-transform-mod mod1pre) t)) mod1pre))
-         (mod1f (xa-infer-fixparams mod1t))
-         (mod1ty (xa-infer-types-mod mod1f))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
+         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil))
+         (mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
+         (tr (if o2 (xa-o2-transform-mod-mres mod1pre mres0) (list mod1pre t nil)))
+         (mod1t (nth 0 tr))
+         (rwchg (nth 1 tr))
+         (mres1 (nth 2 tr))
+         (mod1ty (if (and o2 (not (null prety)) (null rwchg))
+                   (xa-o2-reuse-prety mod1t prety)
+                   (xa-infer-types-mod-opts (xa-infer-fixparams-with mod1t mres1) (null prety) t)))
          (inltbl (xa-build-inline-tbl-mod mod1ty o2))
          (mod1b (xa-cmod-upd mod1ty :inline inltbl))
          (sst0 (car pfx))
@@ -5186,7 +5203,7 @@
          (mod0 (xa-cmod-upd mod0a :o2 xcmo2))
          (mod1 (xa-scan-top-loop-pre pforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)) nil))
-         (mod1t (if o2 (xa-check-fn-caps-mod (xa-o2-transform-mod mod1s) nil) mod1s))
+         (mod1t (if o2 (xa-o2-transform-mod mod1s) mod1s))
          (mod1f (xa-infer-fixparams mod1t))
          (mod1ty (xa-infer-types-mod mod1f))
          (inltbl (xa-build-inline-tbl-mod mod1ty o2))
@@ -8276,10 +8293,11 @@
                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
                     mod1s
                     (xa-check-fn-caps-mod mod1s t))))
-         (_prety (if o2 (xa-o2-precheck-types mod1c) nil))
-         (mod1pre (if o2 (xa-o2-precheck-mod mod1c) mod1c))
-         (mod1t (if o2 (xa-check-caps-mod (xa-check-fn-caps-mod (xa-o2-transform-mod mod1pre) t)) mod1pre)))
-    (xa-trace-cache-retcounts (xa-infer-types-mod mod1t))))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
+         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil))
+         (mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
+         (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres mod1pre mres0)) mod1pre)))
+    (xa-trace-cache-retcounts (xa-infer-types-mod-opts mod1t (null prety) t))))
 
 ;; Standard AIR frontend preparation wrapper with stdlib hooks enabled.
 (def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) !jit

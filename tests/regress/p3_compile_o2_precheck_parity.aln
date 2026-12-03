@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; P3-compile: verifies -O2 precheck reuse on unchanged typed functions, struct/ADT SRA
+;; expansion + CSE + DCE under let* shadowing, and multi-hop BCE propagation.
+(struct pair2 (fst i64) (snd i64))
+
+(def- pure-id ((x i64)) -> i64 x)
+
+(def- bce-inner ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bce-inner v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))
+
+(def- bce-mid ((v i64-vec) (n i64)) -> i64
+  (bce-inner v 0 n 0))
+
+(def- sum-vec ((v i64-vec)) -> i64
+  (bce-mid v (i64-vec-len v)))
+
+(def- struct-letstar ((x i64)) -> i64
+  (let* ((p (make-pair2 (pure-id x) (fx+ x 10)))
+         (a (pair2-fst p))
+         (b (pair2-snd p))
+         (dead (fx+ a b))
+         (x (fx* a 2))
+         (q (make-pair2 x (fx+ b 1))))
+    (fx+ (pair2-fst q) (pair2-snd q))))
+
+(def main ()
+  (let* ((v (i64-vec-from-list (list 2 4 6 8 10)))
+         (sv (sum-vec v))
+         (sl (struct-letstar 7)))
+    (list sv sl (pure-id 42))))
