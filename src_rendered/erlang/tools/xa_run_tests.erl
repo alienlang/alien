@@ -619,9 +619,9 @@ xrt_all_def_dash_p(Kw, I, N) ->
         end
     end.
 
-%% Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+%% Test whether a column-0 form head matches def|defun|defun-local|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
 xrt_def_keyword_p(Kw) ->
-    case (Kw =:= "def") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Kw =:= "defun") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Kw =:= "defmacro") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Kw =:= "defvar") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case (Kw =:= "defconst") of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> case (Kw =:= "defstruct") of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> case (Kw =:= "defn") of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> case (al_len(Kw) >= 4) of true -> case al_truthy(exp_str:starts_with(Kw, "def-")) of true -> xrt_all_def_dash_p(Kw, 4, al_len(Kw)); false -> nil end; false -> nil end end end end end end end end.
+    case (Kw =:= "def") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Kw =:= "defun") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Kw =:= "defun-local") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Kw =:= "defmacro") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case (Kw =:= "defvar") of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> case (Kw =:= "defconst") of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> case (Kw =:= "defstruct") of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> case (Kw =:= "defn") of AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8; _ -> case (al_len(Kw) >= 4) of true -> case al_truthy(exp_str:starts_with(Kw, "def-")) of true -> xrt_all_def_dash_p(Kw, 4, al_len(Kw)); false -> nil end; false -> nil end end end end end end end end end.
 
 %% Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
 xrt_name_delim_p(C) ->
@@ -648,7 +648,7 @@ xrt_scan_name_end(Ln, I, N) ->
         false -> I
     end.
 
-%% Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+%% Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
 xrt_extract_def_name(Ln) ->
     N = al_len(Ln),
     case ((N < 5) orelse (not (al_at(Ln, 0) =:= 40))) of
@@ -659,7 +659,11 @@ xrt_extract_def_name(Ln) ->
             case ((not al_truthy(xrt_def_keyword_p(Kw))) orelse (KwEnd >= N) orelse (not al_truthy(xrt_hws_byte_p(al_at(Ln, KwEnd))))) of
                 true -> nil;
                 false ->
-                    NmStart = xrt_skip_hws(Ln, KwEnd, N),
+                    Nm0 = xrt_skip_hws(Ln, KwEnd, N),
+                    NmStart = case ((Nm0 < N) andalso (al_at(Ln, Nm0) =:= 40)) of
+                        true -> xrt_skip_hws(Ln, al_wrap((Nm0 + 1)), N);
+                        false -> Nm0
+                    end,
                     NmEnd = xrt_scan_name_end(Ln, NmStart, N),
                     case (NmEnd > NmStart) of
                         true -> al_sub(Ln, NmStart, NmEnd);
@@ -1639,7 +1643,7 @@ xrt_fmt_check_files(RepoRoot) ->
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = ["bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"],
     ScriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"],
-    TestFs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/legacy_callgraph_check.aln"],
+    TestFs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/exp_sse_regress_test.aln", "tests/exp_jsonrpc_regress_test.aln", "tests/legacy_callgraph_check.aln"],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
 %% Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
@@ -2002,10 +2006,16 @@ xrt_cmd_summary_selftest(Cfg) ->
             _W5 = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"),
             Dd2 = xrt_dup_defs_check(DdRoot),
             F13 = xrt_st_check((not (al_at(Dd2, 0) =:= 0)), "case3b dup_defs_check missed a def/defmacro repeat in tools/", F12),
-            _W6 = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def a (x) 1)\n"),
+            _W6 = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n"),
+            Dd2b = xrt_dup_defs_check(DdRoot),
+            F13b = xrt_st_check((not (al_at(Dd2b, 0) =:= 0)), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", F13),
+            _W6b = write_file(exp_sh:path_join(DdTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n"),
             _W7 = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n"),
             Dd3 = xrt_dup_defs_check(DdRoot),
-            F14 = xrt_st_check((not (al_at(Dd3, 0) =:= 0)), "case3b dup_defs_check missed a cross-module repeat in src/", F13),
+            F14a = xrt_st_check((not (al_at(Dd3, 0) =:= 0)), "case3b dup_defs_check missed a cross-module repeat in src/", F13b),
+            _W7b = write_file(exp_sh:path_join(DdSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n"),
+            Dd3b = xrt_dup_defs_check(DdRoot),
+            F14 = xrt_st_check((not (al_at(Dd3b, 0) =:= 0)), "case3b dup_defs_check missed a generic cross-module repeat in src/", F14a),
             P4Log = exp_sh:path_join(Tdir, "p4.log"),
             S4a = xrt_run_wave(xrt_new_state(true), 2, [xrt_cmd_job("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], nil, nil, nil), xrt_cmd_job("fake-p2", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], nil, nil, nil), xrt_cmd_job("fake-p3", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], nil, nil, nil), xrt_cmd_job("fake-p4", P4Log, ["/bin/sh", "-c", "echo saved-line; exit 0"], nil, nil, nil)]),
             R4 = xrt_summary(S4a),

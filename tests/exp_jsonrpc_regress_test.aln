@@ -372,6 +372,27 @@
     (assert-false "parse-single malformed code" (car ps-bad))
     (assert-equal "parse-single parse err" -32700 (get (cdr ps-bad) "code")))
 
+  ;; UTF-8 payloads and falsy-looking IDs survive batch dispatch; only the absent ID is a notification.
+  (let* ((wire (rpc/encode-batch
+                 (list (rpc/encode-request 0 "echo" (vec "雪😀"))
+                       (rpc/encode-notification "ping" nil)
+                       (rpc/encode-request "" "ping" nil)
+                       (rpc/encode-request 'json-null "ping" nil))))
+         (items (get (cdr (rpc/parse-frame (rpc/dispatch-frame wire demo-handler))) "items")))
+    (assert-equal "only the notification is suppressed" 3 (len items))
+    (assert-equal "zero id" 0 (get (cdr (nth 0 items)) "id"))
+    (assert-equal "UTF-8 batch result" (vec "雪😀") (get (cdr (nth 0 items)) "result"))
+    (assert-equal "empty-string id" "" (get (cdr (nth 1 items)) "id"))
+    (assert-equal "null id" 'json-null (get (cdr (nth 2 items)) "id")))
+
+  ;; Transport headers and concatenated bodies are not JSON payload framing.
+  (let* ((body (rpc/encode-request 0 "雪😀" nil))
+         (headers (cat "Content-Length: " (str (len body)) "\r\n\r\n")))
+    (assert-equal "transport header is not a JSON-RPC body" -32700
+                  (get (cdr (rpc/parse-frame (cat headers body))) "code"))
+    (assert-equal "must supply one complete JSON-RPC body" -32700
+                  (get (cdr (rpc/parse-frame (cat body "\r\n" body))) "code")))
+
   ;; Single-element request batch stays a 1-element response array
   (let* ((b1-wire "[{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}]")
          (b1-p (rpc/parse-frame b1-wire))

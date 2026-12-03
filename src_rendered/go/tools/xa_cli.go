@@ -1357,10 +1357,10 @@ func xacPrintHelp() int64 {
 	print(" \\     /")
 	print("  `- -'")
 	print("")
-	print("Usage: xa_cli [options]")
+	print("Usage: alien [options]")
 	print("")
 	print("Modes:")
-	print("  --assemble [dir]          Assemble 15 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+	print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
 	print("  --file <path>             Input .aln source file to compile or extract")
 	print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
 	print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -1392,7 +1392,8 @@ func xacPrintHelp() int64 {
 	print("                            Configure git diff.alien.textconv + .gitattributes for Alien files")
 	print("")
 	print("Backend & Output:")
-	print("  --backend <elf|gas|air|air-m4b>  Backend: elf (default), gas, air, or air-m4b")
+	print("  --backend <elf|gas|air|air-m4a|air-m4b>")
+	print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
 	print("  --target <x86-64-linux|aarch64-linux>")
 	print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
 	print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -1411,10 +1412,11 @@ func xacPrintHelp() int64 {
 	print("  --opt-laws <path>         Custom agent rewrite laws file for --opt")
 	print("  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile")
 	print("  --opt-bin <path>          Path to native alien-opt binary")
-	print("  --out, --lean-out <path>  Output .lean path for --lean (default: stdout)")
+	print("  --out, --lean-out, --render-out <path>")
+	print("                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)")
 	print("  --module, --lean-module <Name>")
 	print("                            Lean 4 namespace name for --lean (default: AlienExtracted)")
-	print("  --stats                   Print LEAN stats summary in --lean mode")
+	print("  --stats                   Print stats summary in --lean or --render mode")
 	print("  --lean-bin <path>         Path to native alien-lean binary")
 	print("  --verify-bin <path>       Path to native alien-verify binary")
 	print("  --annotate                Include original Alien signature comments in --render output")
@@ -1434,10 +1436,10 @@ func xacPrintHelp() int64 {
 	print("  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)")
 	print("  --max-steps <N>           Sandbox step limit (default: 1000000)")
 	print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
-	print("  --xao-cache <dir>         Incremental .xao object cache via native xa_xao_linker")
+	print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
 	print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
 	print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
-	print("  --xao-linker <path>       Path to native xa_xao_linker binary")
+	print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
 	print("  --workers <N>             Parallel compile workers for --xao-cache")
 	print("  --compiler, --native-compiler <path>")
 	print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
@@ -1803,8 +1805,6 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacParseArgsLoop(rest, alPut(opts, "profile", true))
 		} else if alEqual(a, "--profile-json") {
 			return xacParseArgsLoop(rest, alPut(alPut(opts, "profile", true), "profile-json", true))
-		} else if alEqual(a, "--recompile") {
-			return xacParseArgsLoop(rest, alPut(opts, "recompile", true))
 		} else if alEqual(a, "--") {
 			if (rest == nil) {
 				return alCons(true, opts)
@@ -2450,7 +2450,7 @@ func xacAirBackendP(b any) bool {
 }
 
 // Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-// -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
+// -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
 func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 	secErr := xacUnsupportedSecFlagsErr(opts, mode)
 	b := alGet(opts, "backend")
@@ -2459,7 +2459,7 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 	} else if alTruthy(alGet(opts, "no-typecheck")) {
 		return alCat(mode, " does not support --no-typecheck")
 	} else if alEqual(b, "air") {
-		return alCat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
+		return alCat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)")
 	} else if alEqual(b, "air-m4a") {
 		return alCat(mode, " does not support --backend ", b)
 	} else if (alTruthy(xacA64TargetP(opts)) && alEqual(b, "air-m4b")) {
@@ -3908,10 +3908,24 @@ func xacSameOutputPathP(a any, b any) bool {
 // `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 // own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 // two PUBLIC definitions of one name in different files are an error there.
-// Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
+// Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil for other forms.
 func xacDupDefName(f any) any {
-	if (pairp(f) && pairp(alTail(f)) && symbolp(alHead(f)) && symbolp(nth(1, f)) && (alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "def-") || alEqual(alStr(alHead(f)), "defun-local"))) {
-		return alCons(alStr(nth(1, f)), (alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "defun")))
+	if (pairp(f) && pairp(alTail(f)) && symbolp(alHead(f)) && (alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "def-") || alEqual(alStr(alHead(f)), "defun-local"))) {
+		hdr := nth(1, f)
+		nm := func() any {
+	if symbolp(hdr) {
+		return hdr
+	} else if (pairp(hdr) && symbolp(alHead(hdr))) {
+		return alHead(hdr)
+	} else {
+		return nil
+	}
+}()
+		if alTruthy(nm) {
+			return alCons(alStr(nm), (alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "defun")))
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}
@@ -7551,6 +7565,13 @@ func xacReaderSelfTest() int64 {
 })
 	return (alEq(alAt(p1, 0), alSym("ok")) && (alLen(alAt(p1, 1)) == 3) && alEq(alAt(p2, 0), alSym("ok")) && (alLen(alAt(p2, 1)) == 2))
 }()
+	dupOk := func() any {
+	f1 := alTail(xacParseLisp("(def (gid a) ((x a)) -> a x)"))
+	f2 := alTail(xacParseLisp("(def (gid a) ((x a)) -> a x)"))
+	s1 := xacDupScanForms(f1, "a.aln", map[any]any{}, nil)
+	r2 := func() any { if mapp(s1) { return xacDupScanForms(f2, "b.aln", s1, nil) }; return "" }()
+	return (stringp(r2) && (stringFind(r2, "Duplicate definition of gid", 0) >= 0))
+}()
 	if (cp == nil) {
 		print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
 	} else {
@@ -7561,7 +7582,8 @@ func xacReaderSelfTest() int64 {
 	print(alCat(func() any { if alTruthy(impOk) { return "[PASS] " }; return "[FAIL] " }(), "import-prescan sees import after |...| tokens"))
 	print(alCat(func() any { if alTruthy(bOk) { return "[PASS] " }; return "[FAIL] " }(), "bundle-concat strips per-file byte-0 shebangs safely"))
 	print(alCat(func() any { if alTruthy(argsOk) { return "[PASS] " }; return "[FAIL] " }(), "--args accepts one proper list"))
-	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk) && alTruthy(argsOk)) {
+	print(alCat(func() any { if alTruthy(dupOk) { return "[PASS] " }; return "[FAIL] " }(), "dup-scan detects cross-file generic (def (f a) ...) duplicates"))
+	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk) && alTruthy(argsOk) && alTruthy(dupOk)) {
 		return 0
 	} else {
 		return 1

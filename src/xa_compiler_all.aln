@@ -186637,7 +186637,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-hex-loop (nth 1 r) nil) (nth 2 r) (nth 3 r))))
 
-;; Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+;; Encode XAO `.text` IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 (def xa-xao-enc-text-bin (codeinsts)
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
@@ -186673,7 +186673,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (let ((r (xa-xao-enc-data-chs datainsts)))
     (list (nth 0 r) (xa-chunks-to-hex-loop (nth 1 r) nil) (nth 2 r) (nth 3 r))))
 
-;; Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO6` objects.
+;; Encode XAO data IR into `(length raw-bytes defs rels)` for binary-format `XAO7` objects.
 (def xa-xao-enc-data-bin (datainsts)
   (let ((r (xa-xao-enc-data-chs datainsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
@@ -186971,7 +186971,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         ((> (car (cdr hit)) 0) (xa-emit-stdlib-hooks-in mod))
         (t mod)))))
 
-;; Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO6` payloads.
+;; Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 (def xa-zero-bytes-loop (n acc)
   (cond
     ((fx<= n 0) acc)
@@ -187014,7 +187014,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
     ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    (t (error "Invalid hex digit in XAO6"))))
+    (t (error "Invalid hex digit in XAO7"))))
 
 ;; Decode the trailing `< 4` bytes of a hex string into raw bytes.
 (def xa-xao6-hex-dec-tail (s i end acc)
@@ -187051,7 +187051,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         ((fx< ca cb) -1)
         (t 1)))))
 
-;; Strict lexicographical `<` predicate on strings for deterministic `XAO6` table sorting.
+;; Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
 (def xa-xao6-str< (a b)
   (let* ((la (len a))
          (lb (len b))
@@ -187094,7 +187094,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((null (cdr runs)) (car runs))
     (t (xa-xao6-msort-str-runs (xa-xao6-merge-str-pass runs nil)))))
 
-;; Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
+;; Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
 (def xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
   (if (or (null xs) (null (cdr xs)))
     xs
@@ -187148,7 +187148,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((equal (car (car defs)) "_start") t)
     (t (xa-xao6-has-start-def (cdr defs)))))
 
-;; Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`.
+;; Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
 (def xa-xao6-obj-has-local-pfx (obj-id)
   (let ((n (len obj-id)))
     (and (fx>= n 3)
@@ -187161,7 +187161,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (or (and has-pfx (string-eq-at sym 0 obj-id))
       (and is-text (string-eq-at sym 0 "xbody:"))))
 
-;; Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO6`.
+;; Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
 (def xa-xao6-split-defs-loop (defs obj-id has-pfx sec sec-len loc-map gacc)
   (if (null defs)
     (cons (if (null gacc) "" (bytes-concat (reverse gacc))) loc-map)
@@ -187210,7 +187210,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 off) gacc)))
            xacc))))))
 
-;; Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO6` kind codes (0..3).
+;; Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
 (def xa-xao6-a64-rel-kind (tag)
   (cond
     ((equal tag "TEXT_REL_A64_CALL26") 0)
@@ -187219,7 +187219,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((equal tag "TEXT_REL_A64_ABS64") 3)
     (t (error (cat "Unknown AArch64 reloc tag: " tag)))))
 
-;; Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO6`.
+;; Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
 (def xa-xao6-pack-a64-trels (rels acc)
   (if (null rels)
     (reverse acc)
@@ -187231,9 +187231,9 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                (fx< off 536870912)
                (or (fx= kind 3) (fx= (fxand off 3) 0)))
         (xa-xao6-pack-a64-trels (cdr rels) (cons (cons (fxor (fxshl kind 29) off) sym) acc))
-        (error (cat "Malformed AArch64 XAO6 text reloc offset: " (str off)))))))
+        (error (cat "Malformed AArch64 XAO7 text reloc offset: " (str off)))))))
 
-;; Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO6`.
+;; Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
 (def xa-xao6-intern-rels-loop (rels loc-map smap srev cnt out)
   (if (null rels)
     (list (reverse out) smap srev cnt)
@@ -187262,7 +187262,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (cdr rps)
         (cons (bytes-u32 (cdr p)) (cons (bytes-u32 (car p)) acc))))))
 
-;; Sort x86-64 relocations by offset and serialize them into `XAO6` binary format.
+;; Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
 (def xa-xao6-pack-rel-pairs (rps)
   (if (null rps) "" (xa-xao6-pack-rel-pairs-loop (xa-xao6-sort-by-car-fx rps) nil)))
 
@@ -187279,7 +187279,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (reverse acc)
     (xa-xao6-untag-rel-pairs (cdr tagged) (cons (cdr (car tagged)) acc))))
 
-;; Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO6` binary format.
+;; Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
 (def xa-xao6-pack-rel-pairs-a64 (rps)
   (if (null rps)
     ""
@@ -187294,7 +187294,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (cdr syms)
         (cons s (cons (bytes-u32 (len s)) acc))))))
 
-;; Serialize exported function records into `XAO6` binary format, replacing local closure/name refs with direct offsets when possible.
+;; Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
 (def xa-xao6-pack-exports-loop (names mod loc-map xclo-map acc)
   (if (null names)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -187329,12 +187329,12 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (cdr keys) mp
         (cons (bytes-u64 (get mp k)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
-;; Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
+;; Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
 (def xa-xao6-pack-u64-map ((mp xa-comp-u64-map)) -> str
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xa-xao6-pack-u64-map-loop (xa-xao6-sort-str-list keys) mp nil))))
 
-;; Collect exported functions' unique-parameter bitmasks into a map for `XAO6`.
+;; Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-uexp (names utbl acc)
   (if (null names)
     acc
@@ -187349,21 +187349,21 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (xa-xao6-collect-uexp (cdr names) utbl
             (if (> umask 0) (put acc (string-downcase fname) umask) acc)))))))
 
-;; Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
+;; Convert `(name . mask)` pairs into a lowercased map for `XAO7` serialization.
 (def (xa-xao6-pairs-to-map v) ((pairs (xa-comp-str-alist v)) (mp (map str v))) -> (map str v)
   (if (null pairs)
     mp
     (let ((p (car pairs)))
       (xa-xao6-pairs-to-map (cdr pairs) (put mp (string-downcase (car p)) (cdr p))))))
 
-;; Collect caller-checked extern uniqueness bitmasks into a map for `XAO6`.
+;; Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-uchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       (map)
       (xa-xao6-pairs-to-map (xa-xao-collect-checked-uniq (map-keys globs) globs nil) (map)))))
 
-;; Collect exported functions' required capability bitmasks into a map for `XAO6`.
+;; Collect exported functions' required capability bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-cexp (names mod acc)
   (if (null names)
     acc
@@ -187378,7 +187378,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-xao6-collect-cexp (cdr names) mod
         (if (> cmask 0) (put acc low cmask) acc)))))
 
-;; Collect caller-checked extern capability bitmasks into a map for `XAO6`.
+;; Collect caller-checked extern capability bitmasks into a map for `XAO7`.
 (def xa-xao6-collect-cchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
@@ -187997,7 +187997,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
 
 ;;; ---------------------------------------------------------------------------
-;;; x86-64 AIR XAO1 / XAO6 compilation (portable runtime + AIR x86-64 backend)
+;;; x86-64 AIR XAO1 / XAO7 compilation (portable runtime + AIR x86-64 backend)
 ;;; ---------------------------------------------------------------------------
 
 ;; Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
@@ -188021,7 +188021,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-air-xao-x64-flatten-irs (cdr irs) mod (xa-rev-prepend opt acc)))))
 
 ;; Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-;; accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+;; accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
 (def xa-air-xao-x64-quotes-buf (wquos qenv acc)
   (if (null wquos)
     acc
@@ -193980,7 +193980,42 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (smod3 (xa-cmod-upd smod2b :code nil)))
     (cons smod3 sst2)))
 
-;; Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+;; True if a relocation names a runtime symbol that the minimal M4a image does not define.
+(def xa-air-m4a-missing-rt-label-p (lbl tbl)
+  (and (stringp lbl) (fx>= (len lbl) 3) (equal (sub lbl 0 3) "rt_")
+       (null (xa-lbl-get-val lbl tbl))))
+
+;; Scan the serial M4a code stream's deferred rel32/RIP-relative references.
+(def xa-air-m4a-missing-code-rt-p (rev-code tbl)
+  (if (null rev-code)
+    nil
+    (let ((chunk (car rev-code)))
+      (if (and (pairp chunk) (xa-air-m4a-missing-rt-label-p (car chunk) tbl))
+        t
+        (xa-air-m4a-missing-code-rt-p (cdr rev-code) tbl)))))
+
+;; Include absolute runtime relocations in static closure and export data.
+(def xa-air-m4a-missing-data-rt-p (data tbl)
+  (if (null data)
+    nil
+    (let ((ins (car data)))
+      (if (and (equal (car ins) 47) (xa-air-m4a-missing-rt-label-p (nth 1 ins) tbl))
+        t
+        (xa-air-m4a-missing-data-rt-p (cdr data) tbl)))))
+
+;; Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
+;; Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
+(def xa-air-m4a-finish-elf (sst rtdata udata cmod prof) (!jit !try)
+  (let* ((rt (xa-norm-insts rtdata))
+         (user (xa-norm-insts udata))
+         (tbl (xa-air-m4b-collect-data-lbls user (xa-air-m4b-collect-data-lbls rt (nth 1 sst)))))
+    (if (or (xa-air-m4a-missing-code-rt-p (nth 2 sst) tbl)
+            (xa-air-m4a-missing-data-rt-p rt tbl)
+            (xa-air-m4a-missing-data-rt-p user tbl))
+      (xa-compile-air-m4b-cmod-elf cmod prof)
+      (xa-stream-finish-elf sst rt user 0))))
+
+;; Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
 ;; `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 (def xa-compile-air-m4a-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t))
@@ -194020,7 +194055,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (modf (car ipr))
          (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
          (udata (xa-build-user-data modf)))
-    (xa-stream-finish-elf sstf rtdata udata 0)))
+    (xa-air-m4a-finish-elf sstf rtdata udata cmod0 prof)))
 
 ;; Default-option M4a build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) (!jit !io !try)
