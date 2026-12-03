@@ -11,7 +11,8 @@
           segs-safe-p
           segs-safe-root-p
           resolve-lexical
-          starts-with-p)
+          starts-with-p
+          has-nul-p)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal character and string helpers
@@ -26,7 +27,7 @@
         (has-nul-loop s (fx+ i 1) n))))
 
   ;; Scans string for embedded NUL characters to prevent path truncation attacks.
-  (def- has-nul-p ((s str)) -> bool
+  (def has-nul-p ((s str)) -> bool
     (has-nul-loop s 0 (len s)))
 
   ;; Tests whether string begins with exact prefix string without copying characters.

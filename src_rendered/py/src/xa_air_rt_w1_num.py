@@ -6,13 +6,21 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 
 # Stage-0 tail-recursive helper extracting fixed-width little-endian bytes from an integer.
 def xa_air_rt_w1n_u64_bytes(v, k, acc):
     if (k <= 0):
         return reverse(acc)
     else:
-        return xa_air_rt_w1n_u64_bytes((v // 256), (k - 1), cons((v % 256), acc))
+        return xa_air_rt_w1n_u64_bytes(al_div(v, 256), (k - 1), cons((v % 256), acc))
 
 # Flattens a list of 64-bit unsigned table entries into contiguous little-endian raw bytes.
 def xa_air_rt_w1n_u64s_bytes(xs, acc):

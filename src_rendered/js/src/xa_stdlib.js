@@ -4,14 +4,17 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-function al_equal(a, b) { // equal: structural
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -201,7 +204,7 @@ function xaStdIsQuoteForm(v) {
       if ((pairp(tl) === null)) {
         return null;
       } else {
-        return (tail(tl) === null);
+        return al_bool((tail(tl) === null));
       }
     }
   }
@@ -719,13 +722,13 @@ function xaStdFlLitP(s) {
   if (al_equal(e1, i1)) {
     return null;
   } else {
-    const dot = ((e1 < n) && al_equal(al_at(s, e1), 46n));
+    const dot = (al_bool((e1 < n)) && al_equal(al_at(s, e1), 46n));
     const e2 = (al_truthy(dot) ? xaStdF64ScanDigits(s, (e1 + 1n), n) : e1);
     if ((al_truthy(dot) && al_equal(e2, (e1 + 1n)))) {
       return null;
     } else {
       const e3 = xaStdFlExpEnd(s, e2, n);
-      return (al_equal(e3, n) ? (al_truthy(dot) ? dot : (e3 > e2)) : null);
+      return (al_equal(e3, n) ? (al_truthy(dot) ? dot : al_bool((e3 > e2))) : null);
     }
   }
 }
@@ -769,7 +772,7 @@ function xaStdDotMarker() {
 /** Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal). */
 function xaStdDotP(x) {
   if (f64p(x)) {
-    return (!(x === x));
+    return al_bool((!(x === x)));
   } else {
     return null;
   }
@@ -1197,10 +1200,10 @@ function xaStdF64Parse(s) {
   const c0 = ((i0 < n) ? al_at(s, i0) : 0n);
   const i1 = ((al_equal(c0, 45n) || al_equal(c0, 43n)) ? (i0 + 1n) : i0);
   const e1 = xaStdF64ScanDigits(s, i1, n);
-  const dot = ((e1 < n) && al_equal(al_at(s, e1), 46n));
+  const dot = (al_bool((e1 < n)) && al_equal(al_at(s, e1), 46n));
   const e2 = (al_truthy(dot) ? xaStdF64ScanDigits(s, (e1 + 1n), n) : e1);
   const fs = (al_truthy(dot) ? al_sub(s, (e1 + 1n), e2) : "");
-  return xaStdF64FromDigits((al_sub(s, i1, e1) + fs), al_len(fs), xaStdF64Exp(s, e2, n), (al_equal(c0, 45n) && ((e1 > i1) || (e2 > (e1 + 1n)))));
+  return xaStdF64FromDigits((al_sub(s, i1, e1) + fs), al_len(fs), xaStdF64Exp(s, e2, n), (al_equal(c0, 45n) && (al_bool((e1 > i1)) || al_bool((e2 > (e1 + 1n))))));
 }
 
 /** Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes. */
@@ -1217,7 +1220,7 @@ function xaStdJxU00(c) {
 function xaStdJxCont(s, i, n) {
   if ((i < n)) {
     const b = al_at(s, i);
-    return ((b >= 128n) && (b < 192n));
+    return (al_bool((b >= 128n)) && al_bool((b < 192n)));
   } else {
     return null;
   }
@@ -1227,7 +1230,7 @@ function xaStdJxCont(s, i, n) {
 function xaStdJxIn(s, i, n, lo, hi) {
   if ((i < n)) {
     const b = al_at(s, i);
-    return ((b >= lo) && (b <= hi));
+    return (al_bool((b >= lo)) && al_bool((b <= hi)));
   } else {
     return null;
   }

@@ -4,6 +4,7 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -67,7 +68,7 @@ function parsePositive(n: unknown): unknown {
 /** Exercises all 12 standard macros from lib/macros.aln and returns a tagged summary list. */
 export function demo(): unknown {
   const scores = new Map([["alpha", 10n], ["beta", 0n]]);
-  const a = when((3n > 2n), 10n, 11n);
+  const a = when(al_bool((3n > 2n)), 10n, 11n);
   const b = unless(null, 22n);
   const c = ifLet(v(lookupPos(scores, "alpha")), (v * 3n), 0n);
   const d = whenLet(v(lookupPos(scores, "alpha")), (v + 5n));
@@ -78,7 +79,7 @@ export function demo(): unknown {
   const i = someTo(scores, lookupPos("alpha"), safeHalf, inc);
   const j = someTo(scores, lookupPos("beta"), safeHalf, inc);
   const k = asTo(3n, n, (n + 7n), (n * 2n), (100n - n));
-  const l = condTo(10n, (2n > 1n), 5n, (2n < 1n), 99n, true, dbl);
+  const l = condTo(10n, al_bool((2n > 1n)), 5n, al_bool((2n < 1n)), 99n, true, dbl);
   const m = andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y));
   return [sym("macros-ok"), [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d], [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h], [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m]];
 }

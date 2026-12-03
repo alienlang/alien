@@ -7,6 +7,22 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Alien-S ports of runtime routines (were hand-written xa-asm; byte-identical, see xa-sys-selftest).
@@ -37,7 +53,7 @@ def xa_sys_ported_routines():
 def xa_sys_registered_p(nm, rs):
     if (rs is None):
         return None
-    elif (nth(0, head(rs)) == nm):
+    elif al_equal(nth(0, head(rs)), nm):
         return True
     else:
         return xa_sys_registered_p(nm, tail(rs))
@@ -53,7 +69,7 @@ def xa_sys_last_form(xs):
 def xa_sys_next_in_group(rs, group):
     if (rs is None):
         return None
-    elif (nth(3, head(rs)) == group):
+    elif al_equal(nth(3, head(rs)), group):
         return head(rs)
     else:
         return xa_sys_next_in_group(tail(rs), group)
@@ -61,9 +77,9 @@ def xa_sys_next_in_group(rs, group):
 # a routine ending in (falls-into "X") must be followed in its group by the routine X
 def xa_sys_fall_ok(r, rs, group):
     lf = xa_sys_last_form(nth(2, r))
-    if (xa_sys_head(lf) == "falls-into"):
+    if al_equal(xa_sys_head(lf), "falls-into"):
         nx = xa_sys_next_in_group(rs, group)
-        return ((not (nx is None)) and (nth(0, nx) == nth(1, lf)))
+        return (al_bool((not (nx is None))) and al_equal(nth(0, nx), nth(1, lf)))
     else:
         return True
 
@@ -71,7 +87,7 @@ def xa_sys_fall_ok(r, rs, group):
 def xa_sys_emit_registry(rs, group, acc):
     if (rs is None):
         return acc
-    elif (nth(3, head(rs)) == group):
+    elif al_equal(nth(3, head(rs)), group):
         if al_truthy(xa_sys_fall_ok(head(rs), tail(rs), group)):
             return xa_sys_emit_registry(tail(rs), group, xa_sys_emit_routine(nth(0, head(rs)), nth(1, head(rs)), nth(2, head(rs)), acc))
         else:
@@ -174,7 +190,7 @@ def xa_rt_emit_eqb_cross_struct_onto(lbl, is_152, acc):
     buf_30 = xa_asm(buf_29, mov_rx64(9, 10, 1))
     buf_31 = xa_asm(buf_30, lea_rm(11, 6, 11))
     buf_32 = xa_asm(buf_31, mov_rx64(10, 11, 1))
-    return xa_asm((xa_rt_emit_eqb_cross_152_elem_onto(buf_32) if (is_152 == 1) else xa_rt_emit_eqb_cross_120_elem_onto(buf_32)), label((lbl + "_next")), add_ri(1, 1), jmp((lbl + "_loop")))
+    return xa_asm((xa_rt_emit_eqb_cross_152_elem_onto(buf_32) if al_num_eq(is_152, 1) else xa_rt_emit_eqb_cross_120_elem_onto(buf_32)), label((lbl + "_next")), add_ri(1, 1), jmp((lbl + "_loop")))
 
 # Emits structural equality handlers for cross-representation structs, unboxed f64/i64 structs, i64-vecs, and packed vecs.
 def xa_rt_emit_eqb_extra_onto(acc):
@@ -362,7 +378,7 @@ def xa_rt_emit_vh_pvec_kind_onto(lbl, loop_lbl, norm_lbl, salt, kind, acc):
     buf_13 = xa_asm(buf_12, jcc("ae", "rt_vh_ret"))
     buf_14 = xa_asm(buf_13, cmp_ri(1, 32))
     buf_15 = xa_asm(buf_14, jcc("ae", "rt_vh_ret"))
-    return xa_asm((xa_asm(buf_15, movzx_rx8(2, 10, 1)) if (kind == 0) else (xa_asm(buf_15, movsxd_rx32(2, 10, 1)) if (kind == 1) else xa_asm(buf_15, mov_rx32(2, 10, 1), mov_rr(11, 2), shl_ri(11, 33), cmp_ri(11, 0), jcc("ne", norm_lbl), mov_ri(2, 0), label(norm_lbl)))), xor_rr(0, 2), imul_rr(0, 8), add_ri(1, 1), jmp(loop_lbl))
+    return xa_asm((xa_asm(buf_15, movzx_rx8(2, 10, 1)) if al_equal(kind, 0) else (xa_asm(buf_15, movsxd_rx32(2, 10, 1)) if al_equal(kind, 1) else xa_asm(buf_15, mov_rx32(2, 10, 1), mov_rr(11, 2), shl_ri(11, 33), cmp_ri(11, 0), jcc("ne", norm_lbl), mov_ri(2, 0), label(norm_lbl)))), xor_rr(0, 2), imul_rr(0, 8), add_ri(1, 1), jmp(loop_lbl))
 
 # Instantiates value hashers for packed f32-vec, i32-vec, and u8-vec.
 def xa_rt_emit_vh_pvec_onto(acc):
@@ -407,12 +423,12 @@ def xa_rt_emit_coll_hdr_onto(pfx, miss_lbl, acc):
 # Emits the lookup hit return sequence yielding the raw pair, mapped value, or rt_val_t depending on mode.
 def xa_rt_emit_map_hit_onto(hit_lbl, mode, acc):
     buf = xa_asm(acc, label(hit_lbl))
-    buf_2 = (xa_asm(buf, mov_rr(0, 2)) if (mode == "pair") else (xa_asm(buf, mov_rm(0, 2, 15)) if (mode == "get") else xa_asm(buf, mov_rrip(0, "rt_val_t"))))
+    buf_2 = (xa_asm(buf, mov_rr(0, 2)) if al_equal(mode, "pair") else (xa_asm(buf, mov_rm(0, 2, 15)) if al_equal(mode, "get") else xa_asm(buf, mov_rrip(0, "rt_val_t"))))
     return xa_asm(buf_2, ret())
 
 # Emits the lookup miss return sequence yielding 0 (internal pair find) or tagged nil (7).
 def xa_rt_emit_map_miss_onto(miss_lbl, mode, acc):
-    return xa_asm(acc, label(miss_lbl), mov_ri(0, (0 if (mode == "pair") else 7)), ret())
+    return xa_asm(acc, label(miss_lbl), mov_ri(0, (0 if al_equal(mode, "pair") else 7)), ret())
 
 # Emits a complete HAMT lookup routine (pair, get, or has) with trie descent, equality checks, and collision-bucket scan.
 def xa_rt_emit_map_lookup_onto(lbl, pfx, mode, acc):
@@ -436,7 +452,7 @@ def xa_rt_emit_map_put_onto(acc):
 
 # Sets rdx to the count-delta flag (0, 1, or spilled child delta) returned alongside the updated hnode in FBIP put.
 def xa_rt_emit_fbip_rdx_added_onto(added_mode, acc):
-    if (added_mode == 2):
+    if al_num_eq(added_mode, 2):
         return xa_asm(acc, mov_rm(2, 5, -112))
     else:
         return xa_asm(acc, mov_ri(2, added_mode))
@@ -1004,7 +1020,7 @@ def xa_rt_emit_idx_bounds_r6_r1_onto(pos_lbl, acc):
 
 # Unboxes a fixnum, boxed f64, or BigInt element value in rdx into raw IEEE-754 bits in dstreg.
 def xa_rt_emit_fvset_unbox_onto(dstreg, pfx, acc):
-    altreg = (9 if (dstreg == 8) else 8)
+    altreg = (9 if al_equal(dstreg, 8) else 8)
     return xa_asm(acc, test_ri(2, 7), jcc("e", (pfx + "_fix")), mov_rr(0, 2), and_ri(0, 7), cmp_ri(0, 5), jcc("ne", (pfx + "_big")), mov_rm(0, 2, -5), and_ri(0, 248), cmp_ri(0, 216), jcc("ne", "rt_err_f64_r2"), mov_rm(dstreg, 2, 3), jmp((pfx + "_ok")), label((pfx + "_big")), cmp_ri(0, 6), jcc("ne", "rt_err_f64_r2"), push(7), push(6), push(altreg), mov_rr(7, 2), call("rt_f64_unbox"), pop(altreg), pop(6), pop(7), movq_rx(dstreg, 0), jmp((pfx + "_ok")), label((pfx + "_fix")), sar_ri(2, 3), cvtsi2sd_xr(0, 2), movq_rx(dstreg, 0), label((pfx + "_ok")))
 
 # Emits persistent copy-on-write rt_b_f64_vec_set validating vector, index bounds, and numeric value.
@@ -1097,7 +1113,7 @@ def xa_rt_jit_exp_list(specs, acc):
         s = head(specs)
         if stringp(s):
             return xa_rt_jit_exp_list(tail(specs), cons(s, acc))
-        elif (pairp(s) and symbolp(head(s)) and (string_downcase(str(head(s))) == ":range") and pairp(tail(s)) and stringp(nth(1, s)) and pairp(tail(tail(s))) and numberp(nth(2, s)) and pairp(tail(tail(tail(s)))) and numberp(nth(3, s)) and (tail(tail(tail(tail(s)))) is None)):
+        elif (pairp(s) and symbolp(head(s)) and al_equal(string_downcase(str(head(s))), ":range") and pairp(tail(s)) and stringp(nth(1, s)) and pairp(tail(tail(s))) and numberp(nth(2, s)) and pairp(tail(tail(tail(s)))) and numberp(nth(3, s)) and (tail(tail(tail(tail(s)))) is None)):
             return xa_rt_jit_exp_list(tail(specs), xa_rt_jit_range(nth(1, s), nth(2, s), nth(3, s), acc))
         else:
             raise RuntimeError("xa-rt-jit-sym-list: invalid entry")
@@ -1117,13 +1133,13 @@ def xa_rt_jit_bc_split(specs, bacc, cacc):
         elif (pairp(s) and symbolp(head(s)) and pairp(tail(s)) and stringp(head(tail(s))) and (tail(tail(s)) is None)):
             tag = string_downcase(str(head(s)))
             nm = head(tail(s))
-            if (tag == ":b"):
+            if al_equal(tag, ":b"):
                 return xa_rt_jit_bc_split(tail(specs), cons(("rt_b_" + nm), bacc), cacc)
-            elif (tag == ":c"):
+            elif al_equal(tag, ":c"):
                 return xa_rt_jit_bc_split(tail(specs), bacc, cons(("rt_clo_" + nm), cacc))
-            elif (tag == ":b-raw"):
+            elif al_equal(tag, ":b-raw"):
                 return xa_rt_jit_bc_split(tail(specs), cons(nm, bacc), cacc)
-            elif (tag == ":c-raw"):
+            elif al_equal(tag, ":c-raw"):
                 return xa_rt_jit_bc_split(tail(specs), bacc, cons(nm, cacc))
             else:
                 raise RuntimeError(("xa-rt-def-jit-bc-group: unknown tag " + tag))
@@ -1197,7 +1213,7 @@ def xa_rt_emit_jit_symtab_onto(acc):
 
 # Validates a register holds a tag-5 heap pointer with the expected packed-vector subtag, trapping on mismatch.
 def xa_rt_emit_pvec_chk5_onto(reg, subtag, err_lbl, acc):
-    elbl = (("rt_err_pv" + str(subtag) + "_r" + str(reg)) if (err_lbl == "rt_prim_oob") else err_lbl)
+    elbl = (("rt_err_pv" + str(subtag) + "_r" + str(reg)) if al_equal(err_lbl, "rt_prim_oob") else err_lbl)
     return xa_asm(acc, mov_rr(0, reg), and_ri(0, 7), cmp_ri(0, 5), jcc("ne", elbl), mov_rm(0, reg, -5), and_ri(0, 248), cmp_ri(0, subtag), jcc("ne", elbl))
 
 # Emits the type predicate and length accessor pair for a packed vector subtag (f32-vec, i32-vec, or u8-vec).
@@ -1206,7 +1222,7 @@ def xa_rt_emit_pvec_pred_len_onto(pred_lbl, len_lbl, subtag, acc):
 
 # Broadcasts a 32-bit or 8-bit fill value across 64-bit qwords and fills a newly allocated packed vector.
 def xa_rt_emit_pvec_make_fill_onto(pfx, shift, acc):
-    if (shift == 2):
+    if al_equal(shift, 2):
         return xa_asm(acc, shl_ri(2, 32), shr_ri(2, 32), mov_rr(9, 2), shl_ri(9, 32), or_rr(2, 9), label((pfx + "_qloop")), cmp_ri(1, 2), jcc("b", (pfx + "_tail")), mov_mr(8, 0, 2), add_ri(8, 8), sub_ri(1, 2), jmp((pfx + "_qloop")), label((pfx + "_tail")), cmp_ri(1, 0), jcc("e", (pfx + "_done")), mov_ri(9, 0), mov_xr32(8, 9, 2))
     else:
         return xa_asm(acc, mov_ri(9, 72340172838076673), imul_rr(2, 9), label((pfx + "_qloop")), cmp_ri(1, 8), jcc("b", (pfx + "_tail")), mov_mr(8, 0, 2), add_ri(8, 8), sub_ri(1, 8), jmp((pfx + "_qloop")), label((pfx + "_tail")), cmp_ri(1, 0), jcc("e", (pfx + "_done")), mov_ri(9, 0), mov_xr8(8, 9, 2), add_ri(8, 1), sub_ri(1, 1), jmp((pfx + "_tail")))
@@ -1276,7 +1292,7 @@ def xa_rt_emit_pvec_from_list_onto(flbl, pfx, subtag, maxn, shift, conv_fn, acc)
     buf_47 = xa_asm(buf_46, mov_rm(7, 15, 7))
     buf_48 = xa_asm(buf_47, call(conv_fn))
     buf_49 = xa_asm(buf_48, mov_ri(9, 0))
-    return xa_asm((xa_asm(buf_49, mov_xr32(3, 9, 0), add_ri(3, 4)) if (shift == 2) else xa_asm(buf_49, mov_xr8(3, 9, 0), add_ri(3, 1))), mov_rm(15, 15, 15), jmp((pfx + "_fill")), label((pfx + "_done")), mov_rr(0, 14), add_ri(0, 5), xa_rt_epi_onto)
+    return xa_asm((xa_asm(buf_49, mov_xr32(3, 9, 0), add_ri(3, 4)) if al_equal(shift, 2) else xa_asm(buf_49, mov_xr8(3, 9, 0), add_ri(3, 1))), mov_rm(15, 15, 15), jmp((pfx + "_fill")), label((pfx + "_done")), mov_rr(0, 14), add_ri(0, 5), xa_rt_epi_onto)
 
 # Emits bounds-checked element lookup for f32-vec (promoted/boxed to f64), i32-vec (sign-extended fixnum), or u8-vec.
 def xa_rt_emit_pvec_ref_onto(flbl, pfx, subtag, kind, acc):
@@ -1288,9 +1304,9 @@ def xa_rt_emit_pvec_ref_onto(flbl, pfx, subtag, kind, acc):
     buf_6 = xa_asm(buf_5, mov_rm(1, 7, 3))
     buf_7 = xa_rt_emit_idx_bounds_r6_r1_onto((pfx + "_pos"), buf_6)
     buf_8 = xa_asm(buf_7, lea_rm(8, 7, 11))
-    if (kind == 0):
+    if al_equal(kind, 0):
         return xa_asm(buf_8, shl_ri(6, 2), add_rr(8, 6), movss_xm(0, 8, 0), cvtss2sd_xx(0, 0), jmp("rt_f64_box"))
-    elif (kind == 1):
+    elif al_equal(kind, 1):
         return xa_asm(buf_8, movsxd_rx32(0, 8, 6), shl_ri(0, 3), ret())
     else:
         return xa_asm(buf_8, movzx_rx8(0, 8, 6), shl_ri(0, 3), ret())
@@ -1314,7 +1330,7 @@ def xa_rt_emit_pvec_set_onto(flbl, fbip_lbl, pfx, subtag, shift, conv_fn, acc):
     buf_15 = xa_asm(buf_14, pop(6))
     buf_16 = xa_asm(buf_15, pop(7))
     buf_17 = xa_asm(buf_16, lea_rm(8, 7, 11))
-    buf_18 = (xa_asm(buf_17, mov_xr32(8, 6, 0)) if (shift == 2) else xa_asm(buf_17, mov_xr8(8, 6, 0)))
+    buf_18 = (xa_asm(buf_17, mov_xr32(8, 6, 0)) if al_equal(shift, 2) else xa_asm(buf_17, mov_xr8(8, 6, 0)))
     buf_19 = xa_asm(buf_18, mov_rr(0, 7))
     buf_20 = xa_asm(buf_19, ret())
     buf_21 = xa_asm(buf_20, label(flbl))
@@ -1352,7 +1368,7 @@ def xa_rt_emit_pvec_set_onto(flbl, fbip_lbl, pfx, subtag, shift, conv_fn, acc):
     buf_53 = xa_asm(buf_52, mov_rm(6, 5, -48))
     buf_54 = xa_asm(buf_53, mov_rm(2, 5, -56))
     buf_55 = xa_asm(buf_54, lea_rm(8, 0, 16))
-    return xa_asm((xa_asm(buf_55, mov_xr32(8, 6, 2)) if (shift == 2) else xa_asm(buf_55, mov_xr8(8, 6, 2))), add_ri(0, 5), xa_rt_epi_onto)
+    return xa_asm((xa_asm(buf_55, mov_xr32(8, 6, 2)) if al_equal(shift, 2) else xa_asm(buf_55, mov_xr8(8, 6, 2))), add_ri(0, 5), xa_rt_epi_onto)
 
 # Emits one 8-wide 32-bit AVX2 load-add-store step (f32 or i32) at byte offset off.
 def xa_rt_emit_pvec_add32_step_onto(y0, y1, off, yload, yop, ystore, acc):
@@ -1794,7 +1810,7 @@ def xa_rt_emit_all_code_onto(acc):
 def xa_rt_lut_has_p(b, vals):
     if (vals is None):
         return None
-    elif (b == head(vals)):
+    elif al_equal(b, head(vals)):
         return True
     else:
         return xa_rt_lut_has_p(b, tail(vals))
@@ -1809,7 +1825,7 @@ def xa_rt_lut_quad_loop(base, k, acc, vals):
 
 # Emits 32 consecutive qwords (256 bytes) forming a static byte classification table.
 def xa_rt_emit_lut256_loop(q, vals, acc):
-    if (q == 32):
+    if al_equal(q, 32):
         return acc
     else:
         qv = xa_rt_lut_quad_loop((q * 8), 7, 0, vals)
@@ -1869,12 +1885,12 @@ def xa_rt_emit_rtfix_i64_stubs(n, acc):
         return acc
     else:
         buf = xa_asm(acc, label(("rt_err_i64_r" + str(n))))
-        return xa_asm((buf if (n == 6) else xa_asm(buf, mov_rr(6, n))), jmp("rt_err_i64_val"), xa_rt_emit_rtfix_i64_stubs((n + 1)))
+        return xa_asm((buf if al_equal(n, 6) else xa_asm(buf, mov_rr(6, n))), jmp("rt_err_i64_val"), xa_rt_emit_rtfix_i64_stubs((n + 1)))
 
 # Emits a compact register-forwarding error stub invoking rt_err_expects with a fixed expectation prefix.
 def xa_rt_emit_rtfix_stub_onto(lbl, reg, pfx, acc):
     buf = xa_asm(acc, label(lbl))
-    return xa_asm((buf if (reg == 6) else xa_asm(buf, mov_rr(6, reg))), lea_rip(7, pfx), jmp("rt_err_expects"))
+    return xa_asm((buf if al_equal(reg, 6) else xa_asm(buf, mov_rr(6, reg))), lea_rip(7, pfx), jmp("rt_err_expects"))
 
 # Emits all register-specific f64 and packed-vector type-error trap stubs.
 def xa_rt_emit_rtfix_stubs_onto(acc):
@@ -2001,55 +2017,55 @@ def xa_sys_lowered_f64_ryu():
     return [[0, "rt_ryu"], [3, 5, -280, 8], [1, 0, 7], [35, 0, 52], [1, 1, 7], [4, 2, 4503599627370495], [26, 1, 2], [28, 0, 0], [5, "ne", "rt_ryu.norm"], [1, 9, 1], [4, 10, -1076], [7, "rt_ryu.dec2"], [0, "rt_ryu.norm"], [1, 9, 1], [4, 2, 4503599627370496], [25, 9, 2], [14, 10, 0, -1077], [0, "rt_ryu.dec2"], [4, 11, 1], [28, 1, 1], [5, "ne", "rt_ryu.mm"], [10, 0, 1], [5, "be", "rt_ryu.mm"], [4, 11, 0], [0, "rt_ryu.mm"], [3, 5, -160, 9], [3, 5, -168, 10], [3, 5, -176, 11], [1, 0, 9], [31, 0, 1], [33, 0, 1], [3, 5, -184, 0], [4, 0, 0], [3, 5, -216, 0], [3, 5, -224, 0], [2, 0, 5, -168], [28, 0, 0], [5, "s", "rt_ryu.neg"], [1, 1, 0], [77, 1, 1, 78913], [35, 1, 18], [10, 0, 3], [5, "be", "rt_ryu.p1"], [12, 1, 1], [0, "rt_ryu.p1"], [3, 5, -232, 1], [3, 5, -264, 1], [1, 2, 1], [77, 2, 2, 1217359], [35, 2, 19], [11, 2, 125], [24, 2, 0], [23, 2, 1], [12, 2, 64], [3, 5, -272, 2], [4, 2, 1], [14, 11, 5, -464], [9, "ry_ent"], [9, "rt_ryu.ms3"], [2, 1, 5, -264], [10, 1, 21], [5, "a", "rt_ryu.digits"], [2, 0, 5, -160], [34, 0, 2], [3, 5, -288, 0], [4, 2, 0], [4, 9, 5], [65, 9], [28, 2, 2], [5, "ne", "rt_ryu.p_nz"], [2, 7, 5, -288], [1, 6, 1], [9, "rt_ryu.mp5"], [3, 5, -224, 0], [7, "rt_ryu.digits"], [0, "rt_ryu.p_nz"], [2, 0, 5, -184], [28, 0, 0], [5, "e", "rt_ryu.p_nacc"], [2, 7, 5, -288], [12, 7, 1], [2, 0, 5, -176], [24, 7, 0], [2, 6, 5, -264], [9, "rt_ryu.mp5"], [3, 5, -216, 0], [7, "rt_ryu.digits"], [0, "rt_ryu.p_nacc"], [2, 7, 5, -288], [11, 7, 2], [2, 6, 5, -264], [9, "rt_ryu.mp5"], [2, 1, 5, -200], [24, 1, 0], [3, 5, -200, 1], [7, "rt_ryu.digits"], [0, "rt_ryu.neg"], [61, 0], [1, 1, 0], [77, 1, 1, 732923], [35, 1, 20], [10, 0, 1], [5, "be", "rt_ryu.n1"], [12, 1, 1], [0, "rt_ryu.n1"], [1, 2, 1], [24, 2, 0], [3, 5, -232, 2], [3, 5, -264, 1], [1, 2, 0], [24, 2, 1], [1, 6, 2], [77, 6, 6, 1217359], [35, 6, 19], [1, 0, 1], [24, 0, 6], [11, 0, 124], [12, 0, 64], [3, 5, -272, 0], [1, 1, 2], [4, 2, 0], [14, 11, 5, -464], [9, "ry_ent"], [9, "rt_ryu.ms3"], [2, 1, 5, -264], [10, 1, 1], [5, "a", "rt_ryu.n_big"], [4, 0, 1], [3, 5, -224, 0], [2, 0, 5, -184], [28, 0, 0], [5, "e", "rt_ryu.n_nacc"], [2, 0, 5, -176], [3, 5, -216, 0], [7, "rt_ryu.digits"], [0, "rt_ryu.n_nacc"], [2, 0, 5, -200], [12, 0, 1], [3, 5, -200, 0], [7, "rt_ryu.digits"], [0, "rt_ryu.n_big"], [10, 1, 63], [5, "ae", "rt_ryu.digits"], [2, 0, 5, -160], [34, 0, 2], [4, 2, 1], [57, 2], [12, 2, 1], [26, 0, 2], [28, 0, 0], [5, "ne", "rt_ryu.digits"], [4, 0, 1], [3, 5, -224, 0], [0, "rt_ryu.digits"], [2, 6, 5, -192], [2, 7, 5, -200], [2, 1, 5, -208], [4, 8, 0], [4, 10, 0], [2, 0, 5, -216], [2, 2, 5, -224], [25, 0, 2], [5, "ne", "rt_ryu.general"], [1, 0, 7], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [1, 11, 0], [1, 0, 1], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [22, 11, 0], [5, "be", "rt_ryu.c10"], [1, 0, 6], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 100], [1, 10, 6], [24, 10, 2], [10, 10, 50], [5, "b", "rt_ryu.c_r0"], [4, 10, 1], [7, "rt_ryu.c_r1"], [0, "rt_ryu.c_r0"], [4, 10, 0], [0, "rt_ryu.c_r1"], [1, 6, 0], [1, 7, 11], [1, 0, 1], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [1, 1, 0], [11, 8, 2], [0, "rt_ryu.c10"], [1, 0, 7], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [1, 11, 0], [1, 0, 1], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [22, 11, 0], [5, "be", "rt_ryu.cdone"], [1, 7, 11], [1, 1, 0], [1, 0, 6], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 10], [1, 10, 6], [24, 10, 2], [10, 10, 5], [5, "b", "rt_ryu.c_a0"], [4, 10, 1], [7, "rt_ryu.c_a1"], [0, "rt_ryu.c_a0"], [4, 10, 0], [0, "rt_ryu.c_a1"], [1, 6, 0], [11, 8, 1], [7, "rt_ryu.c10"], [0, "rt_ryu.cdone"], [1, 0, 6], [22, 6, 1], [5, "e", "rt_ryu.c_inc"], [28, 10, 10], [5, "e", "rt_ryu.cfin"], [0, "rt_ryu.c_inc"], [11, 0, 1], [0, "rt_ryu.cfin"], [3, 5, -256, 0], [3, 5, -240, 8], [7, "rt_ryu.emit"], [0, "rt_ryu.general"], [4, 10, 0], [0, "rt_ryu.g1"], [1, 0, 7], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [1, 11, 0], [1, 0, 1], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [22, 11, 0], [5, "be", "rt_ryu.g2"], [77, 2, 0, 10], [1, 9, 1], [24, 9, 2], [28, 9, 9], [5, "e", "rt_ryu.g1a"], [4, 2, 0], [3, 5, -216, 2], [0, "rt_ryu.g1a"], [28, 10, 10], [5, "e", "rt_ryu.g1b"], [4, 2, 0], [3, 5, -224, 2], [0, "rt_ryu.g1b"], [1, 7, 11], [1, 1, 0], [1, 0, 6], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 10], [1, 10, 6], [24, 10, 2], [1, 6, 0], [11, 8, 1], [7, "rt_ryu.g1"], [0, "rt_ryu.g2"], [2, 0, 5, -216], [28, 0, 0], [5, "e", "rt_ryu.g3"], [0, "rt_ryu.g2l"], [1, 0, 1], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 10], [1, 9, 1], [24, 9, 2], [28, 9, 9], [5, "ne", "rt_ryu.g3"], [28, 10, 10], [5, "e", "rt_ryu.g2a"], [4, 2, 0], [3, 5, -224, 2], [0, "rt_ryu.g2a"], [1, 1, 0], [1, 0, 7], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [1, 7, 0], [1, 0, 6], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 10], [1, 10, 6], [24, 10, 2], [1, 6, 0], [11, 8, 1], [7, "rt_ryu.g2l"], [0, "rt_ryu.g3"], [2, 0, 5, -224], [28, 0, 0], [5, "e", "rt_ryu.g4"], [10, 10, 5], [5, "ne", "rt_ryu.g4"], [1, 0, 6], [31, 0, 1], [28, 0, 0], [5, "ne", "rt_ryu.g4"], [4, 10, 4], [0, "rt_ryu.g4"], [1, 0, 6], [22, 6, 1], [5, "ne", "rt_ryu.g5"], [2, 2, 5, -184], [28, 2, 2], [5, "e", "rt_ryu.ginc"], [2, 2, 5, -216], [28, 2, 2], [5, "e", "rt_ryu.ginc"], [0, "rt_ryu.g5"], [10, 10, 5], [5, "b", "rt_ryu.gfin"], [0, "rt_ryu.ginc"], [11, 0, 1], [0, "rt_ryu.gfin"], [3, 5, -256, 0], [3, 5, -240, 8], [0, "rt_ryu.emit"], [2, 0, 5, -256], [9, "rt_ryu.utoa"], [3, 5, -312, 6], [3, 5, -320, 1], [2, 0, 5, -232], [2, 2, 5, -240], [23, 0, 2], [23, 0, 1], [12, 0, 1], [3, 5, -328, 0], [2, 8, 5, -280], [10, 0, -4], [5, "l", "rt_ryu.sci"], [10, 0, 14], [5, "g", "rt_ryu.sci"], [28, 0, 0], [5, "s", "rt_ryu.small"], [11, 0, 1], [3, 5, -392, 0], [22, 1, 0], [5, "be", "rt_ryu.nofrac"], [2, 6, 5, -312], [1, 1, 0], [9, "rt_ryu.copy"], [4, 0, 46], [39, 8, 0, 0], [11, 8, 1], [2, 0, 5, -392], [2, 6, 5, -312], [23, 6, 0], [2, 1, 5, -320], [24, 1, 0], [9, "rt_ryu.copy"], [7, "rt_ryu.done"], [0, "rt_ryu.nofrac"], [2, 6, 5, -312], [2, 1, 5, -320], [9, "rt_ryu.copy"], [2, 1, 5, -392], [2, 0, 5, -320], [24, 1, 0], [9, "rt_ryu.zeros"], [4, 0, 46], [39, 8, 0, 0], [4, 0, 48], [39, 8, 1, 0], [11, 8, 2], [7, "rt_ryu.done"], [0, "rt_ryu.small"], [4, 0, 48], [39, 8, 0, 0], [4, 0, 46], [39, 8, 1, 0], [11, 8, 2], [2, 1, 5, -328], [61, 1], [12, 1, 1], [9, "rt_ryu.zeros"], [2, 6, 5, -312], [2, 1, 5, -320], [9, "rt_ryu.copy"], [7, "rt_ryu.done"], [0, "rt_ryu.sci"], [2, 6, 5, -312], [4, 1, 1], [9, "rt_ryu.copy"], [4, 0, 46], [39, 8, 0, 0], [11, 8, 1], [2, 1, 5, -320], [10, 1, 1], [5, "be", "rt_ryu.sci0"], [12, 1, 1], [2, 6, 5, -312], [11, 6, 1], [9, "rt_ryu.copy"], [7, "rt_ryu.sci_e"], [0, "rt_ryu.sci0"], [4, 0, 48], [39, 8, 0, 0], [11, 8, 1], [0, "rt_ryu.sci_e"], [4, 0, 101], [39, 8, 0, 0], [11, 8, 1], [2, 0, 5, -328], [4, 2, 43], [28, 0, 0], [5, "ns", "rt_ryu.sci_s"], [61, 0], [4, 2, 45], [0, "rt_ryu.sci_s"], [39, 8, 0, 2], [11, 8, 1], [9, "rt_ryu.utoa"], [9, "rt_ryu.copy"], [0, "rt_ryu.done"], [21], [0, "rt_ryu.utoa"], [14, 6, 5, -336], [0, "rt_ryu.utl"], [1, 11, 0], [4, 9, -3689348814741910323], [63, 9], [35, 2, 3], [1, 0, 2], [77, 2, 0, 10], [24, 11, 2], [11, 11, 48], [12, 6, 1], [39, 6, 0, 11], [28, 0, 0], [5, "ne", "rt_ryu.utl"], [14, 1, 5, -336], [24, 1, 6], [21], [0, "rt_ryu.copy"], [1, 7, 8], [54], [1, 8, 7], [21], [0, "rt_ryu.zeros"], [28, 1, 1], [5, "e", "rt_ryu.zret"], [4, 0, 48], [0, "rt_ryu.zl"], [39, 8, 0, 0], [11, 8, 1], [12, 1, 1], [5, "ne", "rt_ryu.zl"], [0, "rt_ryu.zret"], [21], [0, "rt_ryu.mp5"], [4, 9, 5], [0, "rt_ryu.mp5l"], [28, 6, 6], [5, "e", "rt_ryu.mp5y"], [1, 0, 7], [4, 2, 0], [65, 9], [28, 2, 2], [5, "ne", "rt_ryu.mp5n"], [1, 7, 0], [12, 6, 1], [7, "rt_ryu.mp5l"], [0, "rt_ryu.mp5y"], [4, 0, 1], [21], [0, "rt_ryu.mp5n"], [4, 0, 0], [21], [0, "rt_ryu.ms3"], [3, 5, -400, 6], [2, 7, 5, -160], [34, 7, 2], [2, 1, 5, -272], [9, "rt_ryu.ms"], [3, 5, -192, 0], [2, 7, 5, -160], [34, 7, 2], [11, 7, 2], [2, 6, 5, -400], [2, 1, 5, -272], [9, "rt_ryu.ms"], [3, 5, -200, 0], [2, 7, 5, -160], [34, 7, 2], [12, 7, 1], [2, 0, 5, -176], [24, 7, 0], [2, 6, 5, -400], [2, 1, 5, -272], [9, "rt_ryu.ms"], [3, 5, -208, 0], [21], [0, "rt_ryu.ms"], [4, 10, 0], [1, 0, 7], [2, 8, 6, 0], [63, 8], [1, 9, 2], [1, 0, 7], [2, 8, 6, 8], [63, 8], [23, 0, 9], [29, 2, 10], [58, 0], [33, 1, 63], [34, 2, 1], [57, 2], [25, 0, 2], [21], [0, "ry_ent"], [28, 2, 2], [5, "ne", "rt_ryu.ent_i"], [1, 0, 1], [77, 0, 0, 2521], [35, 0, 16], [77, 2, 0, 26], [1, 8, 1], [24, 8, 2], [15, 9, "rt_ryu_bsp"], [1, 10, 0], [34, 10, 4], [23, 9, 10], [28, 8, 8], [5, "ne", "rt_ryu.ent_p1"], [2, 0, 9, 0], [3, 11, 0, 0], [2, 0, 9, 8], [3, 11, 8, 0], [1, 6, 11], [21], [0, "rt_ryu.ent_p1"], [1, 0, 1], [77, 0, 0, 1217359], [35, 0, 19], [77, 2, 2, 1217359], [35, 2, 19], [24, 0, 2], [18, 0], [4, 2, 0], [3, 11, 16, 2], [15, 0, "rt_ryu_csp"], [7, "rt_ryu.ent_c"], [0, "rt_ryu.ent_i"], [1, 0, 1], [11, 0, 25], [77, 0, 0, 2521], [35, 0, 16], [77, 2, 0, 26], [1, 8, 2], [24, 8, 1], [15, 9, "rt_ryu_binv"], [1, 10, 0], [34, 10, 4], [23, 9, 10], [28, 8, 8], [5, "ne", "rt_ryu.ent_i1"], [2, 0, 9, 0], [3, 11, 0, 0], [2, 0, 9, 8], [3, 11, 8, 0], [1, 6, 11], [21], [0, "rt_ryu.ent_i1"], [1, 0, 2], [77, 0, 0, 1217359], [35, 0, 19], [1, 2, 1], [77, 2, 2, 1217359], [35, 2, 19], [24, 0, 2], [18, 0], [2, 0, 9, 0], [2, 2, 9, 8], [4, 7, 0], [12, 0, 1], [30, 2, 7], [3, 11, 0, 0], [3, 11, 8, 2], [1, 9, 11], [4, 2, 1], [3, 11, 16, 2], [15, 0, "rt_ryu_cinv"], [0, "rt_ryu.ent_c"], [1, 10, 1], [35, 10, 5], [34, 10, 3], [23, 10, 0], [2, 10, 10, 0], [1, 2, 1], [31, 2, 31], [34, 2, 1], [1, 1, 2], [58, 10], [31, 10, 3], [2, 2, 11, 16], [23, 10, 2], [1, 0, 8], [4, 6, 1], [0, "rt_ryu.ent_l"], [77, 6, 6, 5], [12, 0, 1], [5, "ne", "rt_ryu.ent_l"], [1, 0, 6], [2, 1, 9, 0], [63, 1], [1, 8, 0], [1, 7, 2], [1, 0, 6], [2, 1, 9, 8], [63, 1], [1, 9, 0], [1, 6, 2], [19, 1], [1, 0, 8], [58, 0], [1, 2, 7], [58, 7], [34, 2, 1], [33, 1, 63], [57, 2], [25, 0, 2], [1, 2, 9], [34, 2, 1], [57, 2], [34, 6, 1], [57, 6], [33, 1, 63], [58, 9], [25, 6, 9], [23, 0, 2], [29, 7, 6], [4, 9, 0], [23, 0, 10], [29, 7, 9], [3, 11, 0, 0], [3, 11, 8, 7], [1, 6, 11], [21]]
 
 def xa_sys_lowered_steps(g):
-    if (g == "pairs"):
+    if al_equal(g, "pairs"):
         return xa_sys_lowered_pairs()
-    elif (g == "preds"):
+    elif al_equal(g, "preds"):
         return xa_sys_lowered_preds()
-    elif (g == "length"):
+    elif al_equal(g, "length"):
         return xa_sys_lowered_length()
-    elif (g == "member"):
+    elif al_equal(g, "member"):
         return xa_sys_lowered_member()
-    elif (g == "sha-core"):
+    elif al_equal(g, "sha-core"):
         return xa_sys_lowered_sha_core()
-    elif (g == "sha-builtins"):
+    elif al_equal(g, "sha-builtins"):
         return xa_sys_lowered_sha_builtins()
-    elif (g == "list-bulk"):
+    elif al_equal(g, "list-bulk"):
         return xa_sys_lowered_list_bulk()
-    elif (g == "reverse"):
+    elif al_equal(g, "reverse"):
         return xa_sys_lowered_reverse()
-    elif (g == "fbip-reverse"):
+    elif al_equal(g, "fbip-reverse"):
         return xa_sys_lowered_fbip_reverse()
-    elif (g == "nth-elt"):
+    elif al_equal(g, "nth-elt"):
         return xa_sys_lowered_nth_elt()
-    elif (g == "vec-head"):
+    elif al_equal(g, "vec-head"):
         return xa_sys_lowered_vec_head()
-    elif (g == "vec-ref"):
+    elif al_equal(g, "vec-ref"):
         return xa_sys_lowered_vec_ref()
-    elif (g == "vec-lenp"):
+    elif al_equal(g, "vec-lenp"):
         return xa_sys_lowered_vec_lenp()
-    elif (g == "nsec-env"):
+    elif al_equal(g, "nsec-env"):
         return xa_sys_lowered_nsec_env()
-    elif (g == "nsec-cookie"):
+    elif al_equal(g, "nsec-cookie"):
         return xa_sys_lowered_nsec_cookie()
-    elif (g == "nsec-mac"):
+    elif al_equal(g, "nsec-mac"):
         return xa_sys_lowered_nsec_mac()
-    elif (g == "nsec-server-hs"):
+    elif al_equal(g, "nsec-server-hs"):
         return xa_sys_lowered_nsec_server_hs()
-    elif (g == "nsec-client-hs"):
+    elif al_equal(g, "nsec-client-hs"):
         return xa_sys_lowered_nsec_client_hs()
-    elif (g == "hs-slots"):
+    elif al_equal(g, "hs-slots"):
         return xa_sys_lowered_hs_slots()
-    elif (g == "hs-rel"):
+    elif al_equal(g, "hs-rel"):
         return xa_sys_lowered_hs_rel()
-    elif (g == "os-cold"):
+    elif al_equal(g, "os-cold"):
         return xa_sys_lowered_os_cold()
-    elif (g == "ux-write-bounded"):
+    elif al_equal(g, "ux-write-bounded"):
         return xa_sys_lowered_ux_write_bounded()
-    elif (g == "ux-write-close"):
+    elif al_equal(g, "ux-write-close"):
         return xa_sys_lowered_ux_write_close()
-    elif (g == "f64-el"):
+    elif al_equal(g, "f64-el"):
         return xa_sys_lowered_f64_el()
-    elif (g == "f64-ryu"):
+    elif al_equal(g, "f64-ryu"):
         return xa_sys_lowered_f64_ryu()
     else:
         return None

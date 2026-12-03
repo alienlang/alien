@@ -13,22 +13,25 @@
 ;; Assertion helpers
 ;; ---------------------------------------------------------------------------
 
+;; Asserts condition is truthy, raising descriptive error on failure.
 (def assert-true (name cond-val)
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
 
+;; Asserts condition is false/nil, raising descriptive error on failure.
 (def assert-false (name cond-val)
   (if (not cond-val)
     t
     (error (cat "ASSERTION FAILED (expected false): " name))))
 
+;; Asserts expected value equals actual value, raising formatted error on mismatch.
 (def assert-equal (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
 
-;; Helper to build deeply nested JSON: "[[[[...]]]]"
+;; Helper to build deeply nested JSON arrays for parser recursion depth testing.
 (def- make-nesting (depth)
   (if (fx<= depth 0)
     "42"
@@ -38,6 +41,7 @@
 ;; 1. exp.json Tests
 ;; ---------------------------------------------------------------------------
 
+;; Tests RFC 8259 primitive parsing and roundtrips for null, booleans, numbers, and strings.
 (def test-json-primitives ()
   ;; Null
   (let ((p-null (json/parse "null")))
@@ -93,6 +97,7 @@
     (assert-equal "unicode AB" "AB" (cdr ps3))
     (assert-true "emoji pair ok" (car ps4))))
 
+;; Tests parsing and accessors for JSON arrays, objects, and empty compound structures.
 (def test-json-compounds ()
   ;; Array
   (let* ((p-arr (json/parse "[1, true, null, \"text\", [2, 3]]"))
@@ -123,6 +128,7 @@
     (assert-true "empty obj ok" (car p-empty-obj))
     (assert-equal "empty obj len" 0 (len (cdr p-empty-obj)))))
 
+;; Tests adversarial parser rejects for leading zeros, bad exponents, surrogates, and depth.
 (def test-json-adversarial-rejects ()
   ;; RFC 8259 Leading zero rejects: 01, -01, 00, -00, 00.5
   (assert-false "reject 01" (car (json/parse "01")))
@@ -178,6 +184,7 @@
   (assert-false "reject empty input" (car (json/parse "")))
   (assert-false "reject whitespace-only input" (car (json/parse "   \n\t  "))))
 
+;; Tests 64-bit bignum fallback handling in get-int and non-finite float stringification.
 (def test-json-bignums-and-floats ()
   ;; Bignum parsing & safe get-int (61-bit fixnum guard)
   (let* ((p (json/parse "{\"big\": 999999999999999999999999999999, \"small\": 42, \"neg_big\": -999999999999999999999999999999}"))
@@ -200,6 +207,7 @@
 ;; 2. exp.path Tests
 ;; ---------------------------------------------------------------------------
 
+;; Tests trailing slash removal on empty paths, root "/", and relative path strings.
 (def test-path-strip-slash ()
   (assert-equal "strip empty" "" (path/strip-trailing-slash ""))
   (assert-equal "strip root /" "/" (path/strip-trailing-slash "/"))
@@ -209,6 +217,7 @@
   (assert-equal "strip relative trailing" "a/b" (path/strip-trailing-slash "a/b/"))
   (assert-equal "strip no trailing" "/a/b" (path/strip-trailing-slash "/a/b")))
 
+;; Tests splitting path strings into segment lists across duplicate and trailing slashes.
 (def test-path-split-segments ()
   (assert-equal "split empty" nil (path/split-segments ""))
   (assert-equal "split root" nil (path/split-segments "/"))
@@ -217,6 +226,7 @@
   (assert-equal "split with slashes" (list "a" "b" "c") (path/split-segments "/a//b///c/"))
   (assert-equal "split single" (list "one") (path/split-segments "one")))
 
+;; Tests pure lexical path normalization for ".", "..", and root escape suppression.
 (def test-path-normalize-lexical ()
   (assert-equal "norm empty" "." (path/normalize-lexical ""))
   (assert-equal "norm dot" "." (path/normalize-lexical "."))
@@ -230,6 +240,7 @@
   (assert-equal "norm rel leading dot" "a/b" (path/normalize-lexical "./a/b"))
   (assert-equal "norm rel trailing dot" "a/b" (path/normalize-lexical "a/b/.")))
 
+;; Tests relative path segment depth tracking and traversal boundary enforcement.
 (def test-path-segs-safe ()
   (assert-true "segs safe normal" (path/segs-safe-p (list "a" "b" "c") 0))
   (assert-true "segs safe cancel" (path/segs-safe-p (list "a" ".." "b") 0))
@@ -240,6 +251,7 @@
   (assert-true "segs-safe-root-p ok" (path/segs-safe-root-p (list "a" "b")))
   (assert-false "segs-safe-root-p esc" (path/segs-safe-root-p (list ".."))))
 
+;; Tests lexical workspace confinement rejecting escapes, empty paths, and NUL bytes.
 (def test-path-resolve-lexical-adversarial ()
   ;; Empty workspace reject
   (let ((r (path/resolve-lexical "" "foo.txt")))
@@ -312,6 +324,7 @@
 ;; 3. exp.jsonl Tests
 ;; ---------------------------------------------------------------------------
 
+;; Tests JSONL multi-line decoding, empty input, whitespace handling, and round-trips.
 (def test-jsonl-parse-and-encode ()
   ;; Empty input
   (let ((r-empty (jsonl/parse-lines "")))
@@ -336,6 +349,7 @@
       (assert-equal "roundtrip count" 3 (len recs2))
       (assert-equal "roundtrip rec 0" (at recs 0) (at recs2 0)))))
 
+;; Tests 1-based line number reporting on syntax errors across multi-line JSONL streams.
 (def test-jsonl-1based-line-errors ()
   ;; Line 2 error
   (let* ((input "{\"id\": 1}\n{bad json}\n{\"id\": 3}\n")
@@ -349,6 +363,7 @@
     (assert-false "line 4 fail" (car r))
     (assert-true "mentions line 4" (>= (string-find (cdr r) "line 4" 0) 0))))
 
+;; Tests recovery of valid preceding records when trailing line is abruptly truncated.
 (def test-jsonl-truncated-tail-recovery ()
   (let* ((base "{\"turn\": 1, \"msg\": \"hello\"}\n{\"turn\": 2, \"msg\": \"world\"}\n")
          (trunc (cat base "{\"turn\": 3, \"msg\": \"interrup")) ; truncated tail
@@ -368,6 +383,7 @@
 ;; Runner Entry Point
 ;; ---------------------------------------------------------------------------
 
+;; Executes all test suites for exp.json, exp.path, and exp.jsonl, returning success marker.
 (def run-all-tests ()
   (progn
     (test-json-primitives)
@@ -384,5 +400,6 @@
     (test-jsonl-truncated-tail-recovery)
     "ALL_TESTS_PASSED"))
 
+;; Entry point for the experimental package test runner.
 (def main ()
   (run-all-tests))

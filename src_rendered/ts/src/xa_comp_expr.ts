@@ -4,16 +4,19 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -370,12 +373,12 @@ export function xaCgQuote(qval: unknown, intail: unknown, ctx: unknown, mod: unk
 /** Load a variable reference into a target register, resolving locals, `__xa_b_` builtin aliases, `t`/`nil`, functions, and builtins. */
 export function xaCgVarInto(vname: unknown, reg: unknown, ctx: unknown, mod: unknown): unknown {
   const loc = xaLexLookup(vname, xaFnctxXfcenv(ctx));
-  if (((loc === null) === null)) {
+  if ((al_bool((loc === null)) === null)) {
     return xaEmitReadVar(loc, reg, mod);
   } else if (al_truthy(xaBiAliasP(vname))) {
     const bn = al_sub(vname, 7n, al_len(vname));
     const binfo = xaBuiltinInfo(bn);
-    if (((binfo === null) === null)) {
+    if ((al_bool((binfo === null)) === null)) {
       return xaCgVarBuiltinInto(nth(2n, binfo), reg, xaCgCapGuard(bn, ctx, mod));
     } else {
       throw new Error(("Unbound variable: " + vname));
@@ -390,7 +393,7 @@ export function xaCgVarInto(vname: unknown, reg: unknown, ctx: unknown, mod: unk
       return xaCgVarFunInto(head(frec), vname, reg, mod);
     } else {
       const binfo = xaBuiltinInfo(vname);
-      if (((binfo === null) === null)) {
+      if ((al_bool((binfo === null)) === null)) {
         return xaCgVarBuiltinInto(nth(2n, binfo), reg, xaCgCapGuard(vname, ctx, mod));
       } else {
         throw new Error(("Unbound variable: " + vname));
@@ -487,7 +490,7 @@ export function xaAtomP(expr: unknown): unknown {
 export function xaAtomInP(expr: unknown, ctx: unknown): unknown {
   if (symbolp(expr)) {
     const loc = xaLexLookup(String(expr), xaFnctxXfcenv(ctx));
-    if ((((loc === null) === null) && al_equal(head(loc), 3n))) {
+    if (((al_bool((loc === null)) === null) && al_equal(head(loc), 3n))) {
       return null;
     } else {
       return true;
@@ -998,7 +1001,7 @@ export function xaCgSeq(forms: unknown, intail: unknown, ctx: unknown, mod: unkn
 export function xaCgIf(args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const tst = head(args);
   const thn = nth(1n, args);
-  const haselse = ((tail(tail(args)) === null) === null);
+  const haselse = al_bool((al_bool((tail(tail(args)) === null)) === null));
   if (al_truthy(haselse)) {
     return xaCgIfFull(tst, thn, nth(2n, args), intail, ctx, mod);
   } else {
@@ -1537,14 +1540,14 @@ export function xaNarrowFixLoop(wl: unknown, fix: unknown, ctx: unknown, mod: un
       } else if (((wt === null) && al_equal(hn, "or"))) {
         return xaNarrowFixLoop(xaBcePushList(reverse(args), null, rem), fix, ctx, mod);
       } else if (((al_equal(hn, "not") || al_equal(hn, "null")) && pairp(args) && (tail(args) === null) && al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod)))) {
-        return xaNarrowFixLoop(cons(cons(head(args), (wt === null)), rem), fix, ctx, mod);
+        return xaNarrowFixLoop(cons(cons(head(args), al_bool((wt === null))), rem), fix, ctx, mod);
       } else {
         const nt = ((al_truthy(wt) && pairp(args) && (tail(args) === null) && al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod))) ? xaNarrowPredType(hn) : null);
         if (((!(nt === null)) && symbolp(head(args)))) {
           const vn = String(head(args));
-          const nfix = ((((xaLexLookup(vn, xaFnctxXfcenv(ctx)) === null) === null) && (xaAvlGet(vn, xaFnctxXfcmut(ctx)) === null) && al_truthy((() => {
+          const nfix = (((al_bool((xaLexLookup(vn, xaFnctxXfcenv(ctx)) === null)) === null) && (xaAvlGet(vn, xaFnctxXfcmut(ctx)) === null) && al_truthy((() => {
   const cur = xaLexLookup(vn, fix);
-  return ((cur === null) || al_equal(cur, 0n));
+  return (al_bool((cur === null)) || al_equal(cur, 0n));
 })())) ? cons(cons(vn, nt), fix) : fix);
           return xaNarrowFixLoop(rem, nfix, ctx, mod);
         } else {
@@ -1922,7 +1925,7 @@ export function xaBceInboundsP(vexpr: unknown, iexpr: unknown, ctx: unknown, mod
       const fix = xaFnctxXfcfix(ctx);
       if ((numberp(iexpr) && (iexpr >= 0n) && (iexpr <= 1000000n))) {
         const ml = xaLexLookup(cons(sym("bce_minlen"), vname), fix);
-        return ((!(ml === null)) ? (al_truthy(xaBceStampOkP(vname, head(ml), ctx)) ? (iexpr < tail(ml)) : null) : null);
+        return ((!(ml === null)) ? (al_truthy(xaBceStampOkP(vname, head(ml), ctx)) ? al_bool((iexpr < tail(ml))) : null) : null);
       } else if (symbolp(iexpr)) {
         if ((xaExprFixnumP(iexpr, ctx, mod) === null)) {
           return null;
@@ -2042,11 +2045,11 @@ export function xaCgIfCmovTagpFinish(tag: unknown, m1: unknown, thn: unknown, el
 /** Compile branchless CMOV for `(eq a b)`, folding small immediate operands to avoid register-register comparisons. */
 export function xaCgIfCmovEq(e1: unknown, e2: unknown, thn: unknown, els: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const imm2 = xaSmallEqImm(e2, ctx);
-  if (((imm2 === null) === null)) {
+  if ((al_bool((imm2 === null)) === null)) {
     return xaCgIfCmovImm(e1, tail(imm2), "e", thn, els, intail, ctx, mod);
   } else {
     const imm1 = xaSmallEqImm(e1, ctx);
-    if (((imm1 === null) === null)) {
+    if ((al_bool((imm1 === null)) === null)) {
       return xaCgIfCmovImm(e2, tail(imm1), "e", thn, els, intail, ctx, mod);
     } else {
       return xaCgIfCmovPair("e", e1, e2, thn, els, intail, ctx, mod);
@@ -2171,7 +2174,7 @@ export function xaExprTypeBindLet(bnds: unknown, origctx: unknown, env: unknown,
       return xaExprTypeBindLet(tail(bnds), origctx, env, fix, mod);
     } else {
       const vn = String(head(b));
-      const ismut = ((xaAvlGet(vn, xaFnctxXfcmut(origctx)) === null) === null);
+      const ismut = al_bool((al_bool((xaAvlGet(vn, xaFnctxXfcmut(origctx)) === null)) === null));
       const vt = (al_truthy(ismut) ? 0n : xaExprType(nth(1n, b), origctx, mod));
       const nenv = cons(cons(vn, [0n, 0n, 0n]), env);
       const nfix = cons(cons(vn, vt), fix);
@@ -2190,7 +2193,7 @@ export function xaExprTypeBindLetstar(bnds: unknown, ctx: unknown, mod: unknown)
       return xaExprTypeBindLetstar(tail(bnds), ctx, mod);
     } else {
       const vn = String(head(b));
-      const ismut = ((xaAvlGet(vn, xaFnctxXfcmut(ctx)) === null) === null);
+      const ismut = al_bool((al_bool((xaAvlGet(vn, xaFnctxXfcmut(ctx)) === null)) === null));
       const vt = (al_truthy(ismut) ? 0n : xaExprType(nth(1n, b), ctx, mod));
       const nenv = cons(cons(vn, [0n, 0n, 0n]), xaFnctxXfcenv(ctx));
       const nfix = cons(cons(vn, vt), xaFnctxXfcfix(ctx));
@@ -2411,7 +2414,7 @@ export function xaExprTypeCall(hname: unknown, args: unknown, ctx: unknown, mod:
     return "vec";
   } else if ((al_equal(hname, "__xa_par_ref") || al_equal(hname, "__xa_future"))) {
     return 0n;
-  } else if (((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null) === null)) {
+  } else if ((al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null)) {
     return 0n;
   } else if ((al_equal(hname, "xa-std-lparen") || al_equal(hname, "xa-std-rparen"))) {
     return "str";
@@ -2441,7 +2444,7 @@ export function xaExprTypeCall(hname: unknown, args: unknown, ctx: unknown, mod:
     } else {
       const argc = xaListLen(args);
       const prt = xaExprTypePoly(hname_2, args, argc, ctx, mod);
-      if (((prt === null) === null)) {
+      if ((al_bool((prt === null)) === null)) {
         return prt;
       } else if ((al_equal(hname_2, "cons") && al_equal(argc, 2n))) {
         return "pair";
@@ -2648,7 +2651,7 @@ export function xaExprFixnumBuiltinP(hname: unknown, args: unknown, argc: unknow
   } else if ((al_equal(argc, 2n) && al_equal(hname, "mod"))) {
     return xaExprFixnumDivmodP(args, ctx, mod);
   } else if ((al_equal(argc, 2n) && al_equal(hname, "vec-ref") && numberp(nth(1n, args)) && (nth(1n, args) >= 1n))) {
-    return ((xaRawI64StructP(xaExprType(head(args), ctx, mod), mod) === null) && al_equal(xaExprTypeVecref(head(args), nth(1n, args), ctx, mod), 1n));
+    return (al_bool((xaRawI64StructP(xaExprType(head(args), ctx, mod), mod) === null)) && al_equal(xaExprTypeVecref(head(args), nth(1n, args), ctx, mod), 1n));
   } else {
     return al_equal(xaTypBuiltinRet(hname, argc), 1n);
   }
@@ -2672,10 +2675,10 @@ export function xaExprFixnumP(expr: unknown, ctx: unknown, mod: unknown): unknow
         return xaExprFixnumQvalP(nth(1n, expr));
       } else if ((al_equal(hname, "if") || al_equal(hname, "cond") || al_equal(hname, "let") || al_equal(hname, "let*") || al_equal(hname, "progn") || al_equal(hname, "with-arena") || al_equal(hname, "__xa_uniq"))) {
         return al_equal(xaExprType(expr, ctx, mod), 1n);
-      } else if (((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null) === null)) {
+      } else if ((al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null)) {
         return null;
       } else if (al_truthy(xaSbHasP(hname, xaCmodXcmfuns(mod)))) {
-        return (al_equal(xaTypFnRet(hname, mod), 1n) && (xaFnReturnsRawI64P(hname, mod) === null));
+        return (al_equal(xaTypFnRet(hname, mod), 1n) && al_bool((xaFnReturnsRawI64P(hname, mod) === null)));
       } else {
         const hname_2 = xaBiName(hname);
         if ((xaBuiltinInfo(hname_2) === null)) {
@@ -2752,7 +2755,7 @@ export function xaO2LiveRegMask(env: unknown, remexprs: unknown, seen: unknown, 
   } else {
     const ent = head(env);
     const vname = head(ent);
-    if (((xaAvlGet(vname, seen) === null) === null)) {
+    if ((al_bool((xaAvlGet(vname, seen) === null)) === null)) {
       return xaO2LiveRegMask(tail(env), remexprs, seen, mask);
     } else {
       const nseen = xaAvlPut(vname, true, seen);
@@ -2902,7 +2905,7 @@ export function xaRawStructP(sname: unknown, mod: unknown): unknown {
 /** Check whether a type name denotes a registered algebraic data type (`data`). */
 export function xaAdtTypeP(ty: unknown, mod: unknown): unknown {
   if (stringp(ty)) {
-    return ((xaTypDataRec(ty, mod) === null) === null);
+    return al_bool((al_bool((xaTypDataRec(ty, mod) === null)) === null));
   } else {
     return null;
   }
@@ -2915,7 +2918,7 @@ export function xaBoxedVecTypeP(ty: unknown, mod: unknown): unknown {
   } else if (al_truthy(xaAdtTypeP(ty, mod))) {
     return true;
   } else {
-    return (numberp(xaTypStructNf(ty, mod)) && (xaRawStructP(ty, mod) === null));
+    return (numberp(xaTypStructNf(ty, mod)) && al_bool((xaRawStructP(ty, mod) === null)));
   }
 }
 
@@ -3010,7 +3013,7 @@ export function xaO2Cf2LetstarStep(bnds: unknown, curctx: unknown, mod: unknown,
       return null;
     } else {
       const vn = String(head(b));
-      const ismut = ((xaAvlGet(vn, xaFnctxXfcmut(curctx)) === null) === null);
+      const ismut = al_bool((al_bool((xaAvlGet(vn, xaFnctxXfcmut(curctx)) === null)) === null));
       const vt = (al_truthy(ismut) ? 0n : xaExprType(nth(1n, b), curctx, mod));
       const nenv = cons(cons(vn, [0n, 0n, 0n]), xaFnctxXfcenv(curctx));
       const nfix = cons(cons(vn, vt), xaFnctxXfcfix(curctx));
@@ -3065,7 +3068,7 @@ export function xaO2Cf2CaseLoop(cls: unknown, ctx: unknown, tail_2: unknown, wl:
 /** Check whether a builtin compiles without clobbering caller-saved scratch registers, flagging `'dyn-cca` when `r8` is needed. */
 export function xaO2Cf2Builtin(hname: unknown, args: unknown, argc: unknown, ctx: unknown, mod: unknown, allowcca: unknown, mode: unknown, rem: unknown): unknown {
   const br = xaO2CfBuiltinP(hname, args, argc, ctx, mod, null);
-  if (((br === null) === null)) {
+  if ((al_bool((br === null)) === null)) {
     return cons(mode, xaO2CfWrapNontail(tail(br), rem));
   } else if ((al_truthy(allowcca) && al_equal(argc, 2n) && (al_equal(hname, "byte") || al_equal(hname, "char-code-at") || al_equal(hname, "at")) && al_equal(xaExprType(head(args), ctx, mod), "str") && al_truthy(xaExprFixnumP(nth(1n, args), ctx, mod)))) {
     const nmode = (al_truthy(xaO2NonnegFixlitP(nth(1n, args))) ? mode : sym("dyn-cca"));
@@ -3085,7 +3088,7 @@ export function xaBndsAnyBoxedP(bnds: unknown, boxed: unknown): unknown {
     const b = head(bnds);
     if (((pairp(b) === null) || (symbolp(head(b)) === null))) {
       return true;
-    } else if (((xaAvlGet(String(head(b)), boxed) === null) === null)) {
+    } else if ((al_bool((xaAvlGet(String(head(b)), boxed) === null)) === null)) {
       return true;
     } else {
       return xaBndsAnyBoxedP(tail(bnds), boxed);
@@ -3097,7 +3100,7 @@ export function xaBndsAnyBoxedP(bnds: unknown, boxed: unknown): unknown {
 export function xaAccAnyBoxedP(acc: unknown, boxed: unknown): unknown {
   if (((acc === null) || (boxed === null))) {
     return null;
-  } else if (((xaAvlGet(head(head(acc)), boxed) === null) === null)) {
+  } else if ((al_bool((xaAvlGet(head(head(acc)), boxed) === null)) === null)) {
     return true;
   } else {
     return xaAccAnyBoxedP(tail(acc), boxed);
@@ -3118,7 +3121,7 @@ export function xaO2CfExtLoop(wl: unknown, selffn: unknown, allowcca: unknown, m
       return xaO2CfExtLoop(rem, selffn, allowcca, mod, mode);
     } else if (symbolp(expr)) {
       const loc = xaLexLookup(String(expr), xaFnctxXfcenv(ctx));
-      if ((((loc === null) === null) && al_equal(head(loc), 3n))) {
+      if (((al_bool((loc === null)) === null) && al_equal(head(loc), 3n))) {
         return null;
       } else {
         return xaO2CfExtLoop(rem, selffn, allowcca, mod, mode);
@@ -3254,7 +3257,7 @@ export function xaO2CfLetstarStep(bnds: unknown, curctx: unknown, mod: unknown, 
       return null;
     } else {
       const vn = String(head(b));
-      const ismut = ((xaAvlGet(vn, xaFnctxXfcmut(curctx)) === null) === null);
+      const ismut = al_bool((al_bool((xaAvlGet(vn, xaFnctxXfcmut(curctx)) === null)) === null));
       const vt = (al_truthy(ismut) ? 0n : xaExprType(nth(1n, b), curctx, mod));
       const nenv = cons(cons(vn, [0n, 0n, 0n]), xaFnctxXfcenv(curctx));
       const nfix = cons(cons(vn, vt), xaFnctxXfcfix(curctx));
@@ -3424,7 +3427,7 @@ export function xaO2CallfreeLoop(wl: unknown, mod: unknown): unknown {
       return xaO2CallfreeLoop(rem, mod);
     } else if (symbolp(expr)) {
       const loc = xaLexLookup(String(expr), xaFnctxXfcenv(ctx));
-      if ((((loc === null) === null) && al_equal(head(loc), 3n))) {
+      if (((al_bool((loc === null)) === null) && al_equal(head(loc), 3n))) {
         return null;
       } else {
         return xaO2CallfreeLoop(rem, mod);
@@ -3592,17 +3595,17 @@ export function xaCgLetEval(bnds: unknown, outerctx: unknown, ctx: unknown, mod:
     const vname = String(head(b));
     const rhs = nth(1n, b);
     const fregs = xaFnctxXfcfreeregs(ctx);
-    const isbox = ((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null) === null);
-    const ismut = ((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null) === null);
-    if ((((fregs === null) === null) && (isbox === null) && (ismut === null))) {
+    const isbox = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null)) === null));
+    const ismut = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null)) === null));
+    if (((al_bool((fregs === null)) === null) && (isbox === null) && (ismut === null))) {
       return xaCgLetEvalReg(vname, rhs, head(fregs), tail(fregs), tail(bnds), outerctx, ctx, mod, acc, tailo2, allowscr, body);
     } else if ((al_truthy(tailo2) && (isbox === null) && (ismut === null))) {
       return xaCgLetEvalReclaim(vname, rhs, tail(bnds), outerctx, ctx, mod, acc, allowscr, body);
     } else {
-      const iscapt = ((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null) === null);
+      const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null)) === null));
       const isfix = xaFixFlag(isbox, ismut, rhs, outerctx, mod);
       const sreg = ((al_truthy(allowscr) && (isbox === null) && (ismut === null) && (iscapt === null)) ? xaCgLetPickScratch([8n, 9n, 11n], vname, isfix, acc, tail(bnds), body, outerctx, tailo2, mod) : null);
-      if (((sreg === null) === null)) {
+      if ((al_bool((sreg === null)) === null)) {
         return xaCgLetEvalScratch(vname, rhs, isfix, sreg, tail(bnds), outerctx, ctx, mod, acc, tailo2, allowscr, body);
       } else {
         const sp = xaCtxAllocSlot(ctx);
@@ -3651,7 +3654,7 @@ export function xaCgLetEvalReclaim(vname: unknown, rhs: unknown, rembnds: unknow
   const remexprs = xaAppendFast(xaBndsRhss(rembnds, null), body);
   const accmask = xaO2AccRegMask(acc, 0n);
   const nfregs = xaO2ReclaimTailRegsMask(xaFnctxXfcenv(outerctx), null, remexprs, accmask);
-  if (((nfregs === null) === null)) {
+  if ((al_bool((nfregs === null)) === null)) {
     const reg = head(nfregs);
     const ctx2 = xaFnctxUpd(ctx, _maxslot, mx, _freeregs, tail(nfregs));
     const outerctx2 = xaCtxReserveReg(outerctx, reg);
@@ -3659,9 +3662,9 @@ export function xaCgLetEvalReclaim(vname: unknown, rhs: unknown, rembnds: unknow
     const ent = [vname, [0n, reg, 0n], isfix];
     return xaCgLetEval(rembnds, outerctx2, ctx2, mod2, cons(ent, acc), true, allowscr, body);
   } else {
-    const iscapt = ((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null) === null);
+    const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null)) === null));
     const sreg = ((al_truthy(allowscr) && (iscapt === null)) ? xaCgLetPickScratch([8n, 9n, 11n], vname, isfix, acc, rembnds, body, outerctx, true, mod1) : null);
-    if (((sreg === null) === null)) {
+    if ((al_bool((sreg === null)) === null)) {
       const ctx2 = xaFnctxUpd(ctx, _maxslot, mx, _freeregs, null);
       const outerctx2 = xaCtxReserveReg(outerctx, sreg);
       const mod2 = xaEmit(mod1, movRr(sreg, 0n));
@@ -3736,8 +3739,8 @@ export function xaCgLet(args: unknown, intail: unknown, ctx: unknown, mod: unkno
   const savedslot = xaFnctxXfcslot(ctx);
   const savedregs = xaFnctxXfcfreeregs(ctx);
   const savedfix = xaFnctxXfcfix(ctx);
-  const tailo2 = (al_truthy(xaCmodO2P(mod)) ? (al_equal(intail, true) && (xaFnctxXfcleaf(ctx) === null)) : null);
-  const allowscr = (al_truthy(xaCmodO2P(mod)) ? ((xaFnctxXfcleaf(ctx) === null) && (!(al_equal(intail, 2n)))) : null);
+  const tailo2 = (al_truthy(xaCmodO2P(mod)) ? (al_equal(intail, true) && al_bool((xaFnctxXfcleaf(ctx) === null))) : null);
+  const allowscr = (al_truthy(xaCmodO2P(mod)) ? (al_bool((xaFnctxXfcleaf(ctx) === null)) && al_bool((!(al_equal(intail, 2n))))) : null);
   const initregs = (al_truthy(tailo2) ? xaO2ReclaimTailRegs(savedenv, savedregs, xaAppendFast(xaBndsRhss(bnds, null), body)) : savedregs);
   const ctx0 = (al_truthy(tailo2) ? xaCtxWithFreeregs(ctx, initregs) : ctx);
   const ev = xaCgLetEval(bnds, ctx, ctx0, mod, null, tailo2, allowscr, body);
@@ -3804,17 +3807,17 @@ export function xaCgLetstarLoop(bnds: unknown, tailo2: unknown, allowscr: unknow
     const vname = String(head(b));
     const rhs = nth(1n, b);
     const fregs = xaFnctxXfcfreeregs(ctx);
-    const isbox = ((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null) === null);
-    const ismut = ((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null) === null);
-    if ((((fregs === null) === null) && (isbox === null) && (ismut === null))) {
+    const isbox = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null)) === null));
+    const ismut = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null)) === null));
+    if (((al_bool((fregs === null)) === null) && (isbox === null) && (ismut === null))) {
       return xaCgLetstarReg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, ctx, mod);
     } else if ((al_truthy(tailo2) && (isbox === null) && (ismut === null))) {
       return xaCgLetstarReclaim(vname, rhs, tail(bnds), allowscr, body, ctx, mod);
     } else {
-      const iscapt = ((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null) === null);
+      const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null)) === null));
       const isfix = xaFixFlag(isbox, ismut, rhs, ctx, mod);
       const sreg = ((al_truthy(allowscr) && (isbox === null) && (ismut === null) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, tail(bnds), body, ctx, tailo2, mod) : null);
-      if (((sreg === null) === null)) {
+      if ((al_bool((sreg === null)) === null)) {
         return xaCgLetstarScratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, ctx, mod);
       } else {
         const sp = xaCtxAllocSlot(ctx);
@@ -3863,7 +3866,7 @@ export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknow
   const mod1 = tail(ev);
   const remexprs = xaAppendFast(xaBndsRhss(rembnds, null), body);
   const nfregs = xaO2ReclaimTailRegs(xaFnctxXfcenv(ctx1), null, remexprs);
-  if (((nfregs === null) === null)) {
+  if ((al_bool((nfregs === null)) === null)) {
     const reg = head(nfregs);
     const mod2 = xaEmit(mod1, movRr(reg, 0n));
     const loc = [0n, reg, 0n];
@@ -3873,9 +3876,9 @@ export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknow
     const ctx2 = xaFnctxUpd(ctx1, _env, nenv, _freeregs, tail(nfregs), _fix, nfix);
     return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx2, mod2);
   } else {
-    const iscapt = ((xaAvlGet(vname, xaFnctxXfccapt(ctx1)) === null) === null);
+    const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx1)) === null)) === null));
     const sreg = ((al_truthy(allowscr) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, rembnds, body, ctx1, true, mod1) : null);
-    if (((sreg === null) === null)) {
+    if ((al_bool((sreg === null)) === null)) {
       const mod2 = xaEmit(mod1, movRr(sreg, 0n));
       const loc = [0n, sreg, 0n];
       const nenv = cons(cons(vname, loc), xaFnctxXfcenv(ctx1));
@@ -3937,8 +3940,8 @@ export function xaCgLetstar(args: unknown, intail: unknown, ctx: unknown, mod: u
   const savedslot = xaFnctxXfcslot(ctx);
   const savedregs = xaFnctxXfcfreeregs(ctx);
   const savedfix = xaFnctxXfcfix(ctx);
-  const tailo2 = (al_truthy(xaCmodO2P(mod)) ? (al_equal(intail, true) && (xaFnctxXfcleaf(ctx) === null)) : null);
-  const allowscr = (al_truthy(xaCmodO2P(mod)) ? ((xaFnctxXfcleaf(ctx) === null) && (!(al_equal(intail, 2n)))) : null);
+  const tailo2 = (al_truthy(xaCmodO2P(mod)) ? (al_equal(intail, true) && al_bool((xaFnctxXfcleaf(ctx) === null))) : null);
+  const allowscr = (al_truthy(xaCmodO2P(mod)) ? (al_bool((xaFnctxXfcleaf(ctx) === null)) && al_bool((!(al_equal(intail, 2n))))) : null);
   const initregs = (al_truthy(tailo2) ? xaO2ReclaimTailRegs(savedenv, savedregs, xaAppendFast(xaBndsRhss(bnds, null), body)) : savedregs);
   const ctx0 = (al_truthy(tailo2) ? xaCtxWithFreeregs(ctx, initregs) : ctx);
   const bd = xaCgLetstarLoop(bnds, tailo2, allowscr, body, ctx0, mod);
@@ -4054,7 +4057,7 @@ export function xaCgCond(cls: unknown, intail: unknown, ctx: unknown, mod: unkno
 
 /** else/otherwise act as the catch-all clause only when not bound as a local, global or function. */
 export function xaCgKwFreeP(nm: unknown, ctx: unknown, mod: unknown): unknown {
-  return ((xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null) && ((xaSbHasP(nm, xaCmodXcmglobs(mod)) === null) && (xaSbHasP(nm, xaCmodXcmfuns(mod)) === null)));
+  return (al_bool((xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null)) && (al_bool((xaSbHasP(nm, xaCmodXcmglobs(mod)) === null)) && al_bool((xaSbHasP(nm, xaCmodXcmfuns(mod)) === null))));
 }
 
 /** Emit `cond` clauses in order, handling catch-all `t`/`else`/`otherwise`, test-only clauses, and fused-branch clauses. */
@@ -4072,7 +4075,7 @@ export function xaCgCondLoop(cls: unknown, ldone: unknown, intail: unknown, ctx:
       const np = xaCmodLabel(".Ln", mod);
       const lnxt = head(np);
       const mod2 = tail(np);
-      if (((body === null) === null)) {
+      if ((al_bool((body === null)) === null)) {
         return xaCgCondFused(tst, body, tail(cls), lnxt, ldone, intail, ctx, mod2);
       } else {
         const rtst = xaCgExpr(tst, null, ctx, mod2);
@@ -4352,7 +4355,7 @@ export function xaCgCall(hname: unknown, args: unknown, intail: unknown, ctx: un
     return xaCgBuiltin(hname, pbi, args, intail, ctx, xaCgArityGuardBi(hname, pbi, args, xaCgCapGuard(hname, ctx, mod)));
   } else {
     const lhit = xaLexLookup(hname, xaFnctxXfcenv(ctx));
-    if (((lhit === null) === null)) {
+    if ((al_bool((lhit === null)) === null)) {
       return xaCgIndirectCall(stringToSymbol(hname), args, intail, ctx, mod);
     } else if (al_truthy(xaBiAliasP(hname))) {
       return xaCgBiAliasCall(xaBiName(hname), args, intail, ctx, mod);
@@ -4376,7 +4379,7 @@ export function xaCgCall(hname: unknown, args: unknown, intail: unknown, ctx: un
         return xaCgDefunCall(hname, frec, args, intail, ctx, xaCgArityGuardFn(hname, frec, args, mod));
       } else {
         const binfo = xaBuiltinInfo(hname);
-        if (((binfo === null) === null)) {
+        if ((al_bool((binfo === null)) === null)) {
           return xaCgBuiltin(hname, binfo, args, intail, ctx, xaCgArityGuardBi(hname, binfo, args, xaCgCapGuard(hname, ctx, mod)));
         } else {
           return xaCgIndirectCall(stringToSymbol(hname), args, intail, ctx, mod);
@@ -4510,7 +4513,7 @@ export function xaSelfUnchangedP(arg: unknown, pname: unknown, loc: unknown, ctx
     return null;
   } else if ((al_equal(String(arg), pname) === null)) {
     return null;
-  } else if (((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null) === null)) {
+  } else if ((al_bool((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null)) === null)) {
     return null;
   } else {
     const curloc = xaLexLookup(pname, xaFnctxXfcenv(ctx));
@@ -4586,7 +4589,7 @@ export function xaFbipConsCdrMatch(arg: unknown, pname: unknown, loc: unknown, c
     return null;
   } else if ((al_equal(xaEnvCountName(pname, xaFnctxXfcenv(ctx), 0n), 1n) === null)) {
     return null;
-  } else if (((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null) === null)) {
+  } else if ((al_bool((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null)) === null)) {
     return null;
   } else {
     const curloc = xaLexLookup(pname, xaFnctxXfcenv(ctx));
@@ -4642,7 +4645,7 @@ export function xaO2VlinMatch(arg: unknown, pname: unknown, loc: unknown, ctx: u
     return null;
   } else if (((pairp(arg) && symbolp(head(arg))) === null)) {
     return null;
-  } else if (((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null) === null)) {
+  } else if ((al_bool((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null)) === null)) {
     return null;
   } else {
     const curloc = xaLexLookup(pname, xaFnctxXfcenv(ctx));
@@ -4697,7 +4700,7 @@ export function xaO2MlinMatch(arg: unknown, pname: unknown, loc: unknown, ctx: u
     return null;
   } else if (((pairp(arg) && symbolp(head(arg))) === null)) {
     return null;
-  } else if (((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null) === null)) {
+  } else if ((al_bool((xaAvlGet(pname, xaFnctxXfcmut(ctx)) === null)) === null)) {
     return null;
   } else {
     const curloc = xaLexLookup(pname, xaFnctxXfcenv(ctx));
@@ -4993,7 +4996,7 @@ export function xaEnvVarsAtLoc(env: unknown, kind: unknown, lidx: unknown, seen:
   } else {
     const ent = head(env);
     const vname = head(ent);
-    if ((al_equal(al_len(vname), 0n) || ((xaAvlGet(vname, seen) === null) === null))) {
+    if ((al_equal(al_len(vname), 0n) || (al_bool((xaAvlGet(vname, seen) === null)) === null))) {
       return xaEnvVarsAtLoc(tail(env), kind, lidx, seen, acc);
     } else {
       const nseen = xaAvlPut(vname, true, seen);
@@ -5262,7 +5265,7 @@ export function xaO2SpillSafeLoop(stk: unknown, mod: unknown): unknown {
       return xaO2SpillSafeLoop(rem, mod);
     } else if (symbolp(expr)) {
       const sn = String(expr);
-      if ((al_equal(sn, "t") || ((xaLexLookup(sn, xaFnctxXfcenv(ctx)) === null) === null))) {
+      if ((al_equal(sn, "t") || (al_bool((xaLexLookup(sn, xaFnctxXfcenv(ctx)) === null)) === null))) {
         return xaO2SpillSafeLoop(rem, mod);
       } else {
         return null;
@@ -5387,7 +5390,7 @@ export function xaSelfHasVlinOrMlinP(chg: unknown, ctx: unknown, mod: unknown): 
     return null;
   } else {
     const it = head(chg);
-    if (((xaO2LinMatchAny(head(it), nth(1n, it), nth(2n, it), ctx, mod) === null) === null)) {
+    if ((al_bool((xaO2LinMatchAny(head(it), nth(1n, it), nth(2n, it), ctx, mod) === null)) === null)) {
       return true;
     } else {
       return xaSelfHasVlinOrMlinP(tail(chg), ctx, mod);
@@ -5420,7 +5423,7 @@ export function xaCgSelfEvalChgToSlots(chg: unknown, curslot: unknown, guardSlot
     const pname = nth(1n, it);
     const loc = nth(2n, it);
     const lm = ((al_truthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) === null)) ? xaO2LinMatchAny(arg, pname, loc, ctx, mod) : null);
-    const rr = ((((lm === null) === null) && (xaSelfItemsConflictLocP(rest, pname, loc, ctx) === null)) ? xaCgFixed3(head(lm), tail(lm), null, ctx, mod) : xaCgExpr(arg, null, ctx, mod));
+    const rr = (((al_bool((lm === null)) === null) && (xaSelfItemsConflictLocP(rest, pname, loc, ctx) === null)) ? xaCgFixed3(head(lm), tail(lm), null, ctx, mod) : xaCgExpr(arg, null, ctx, mod));
     const ctx1 = xaCtxRestoreCar(guardSlot, rr);
     const m1 = xaEmit(tail(rr), movMr(5n, xaSlotOff(curslot), 0n));
     return xaCgSelfEvalChgToSlots(rest, (curslot + 1n), guardSlot, ctx1, m1);
@@ -5450,7 +5453,7 @@ export function xaCgSelfTcoSpillBody(chg: unknown, ctx: unknown, mod: unknown): 
     return cons(head(ev), m1);
   } else {
     const spv = (al_truthy(xaCmodO2P(mod)) ? xaSelfSplitVlin(chg, ctx, mod, null, null) : null);
-    if ((((spv === null) === null) && pairp(tail(spv)) && (tail(tail(spv)) === null))) {
+    if (((al_bool((spv === null)) === null) && pairp(tail(spv)) && (tail(tail(spv)) === null))) {
       const nvs = head(spv);
       const vp = head(tail(spv));
       if ((nvs === null)) {
@@ -5533,9 +5536,9 @@ export function xaCgInlineEvalArgs(params: unknown, args: unknown, outerctx: unk
 export function xaCgInlineArgSym(pname: unknown, arg: unknown, remp: unknown, rema: unknown, outerctx: unknown, curctx: unknown, ienv: unknown, mod: unknown): unknown {
   const aname = String(arg);
   const aloc = xaLexLookup(aname, xaFnctxXfcenv(outerctx));
-  const isbox = ((xaAvlGet(aname, xaFnctxXfcboxed(outerctx)) === null) === null);
-  const ismut = ((xaAvlGet(aname, xaFnctxXfcmut(outerctx)) === null) === null);
-  if ((((aloc === null) === null) && (isbox === null) && (ismut === null))) {
+  const isbox = al_bool((al_bool((xaAvlGet(aname, xaFnctxXfcboxed(outerctx)) === null)) === null));
+  const ismut = al_bool((al_bool((xaAvlGet(aname, xaFnctxXfcmut(outerctx)) === null)) === null));
+  if (((al_bool((aloc === null)) === null) && (isbox === null) && (ismut === null))) {
     return xaCgInlineEvalArgs(remp, rema, outerctx, curctx, cons(cons(pname, aloc), ienv), mod);
   } else {
     return xaCgInlineArgExpr(pname, arg, remp, rema, outerctx, curctx, ienv, mod);
@@ -5545,7 +5548,7 @@ export function xaCgInlineArgSym(pname: unknown, arg: unknown, remp: unknown, re
 /** Evaluate a non-aliased argument of an inlined callee into a free callee-saved register or a stack slot. */
 export function xaCgInlineArgExpr(pname: unknown, arg: unknown, remp: unknown, rema: unknown, outerctx: unknown, curctx: unknown, ienv: unknown, mod: unknown): unknown {
   const fregs = xaFnctxXfcfreeregs(curctx);
-  if (((fregs === null) === null)) {
+  if ((al_bool((fregs === null)) === null)) {
     return xaCgInlineArgReg(pname, arg, head(fregs), tail(fregs), remp, rema, outerctx, curctx, ienv, mod);
   } else {
     const sp = xaCtxAllocSlot(curctx);
@@ -5652,7 +5655,7 @@ export function xaCgDefunCall(hname: unknown, frec: unknown, args: unknown, inta
   } else {
     const flbl = xaFnLblOf(fid, hname, mod);
     const maxd = (al_truthy(xaCmodO2P(mod)) ? 4n : 2n);
-    const caninl = ((xaCmodXcmprof(mod) === null) && ((xaFnctxXfcleaf(ctx) === null) && ((!(al_eq(xaCgCallTailMode(hname, intail, ctx, mod), sym("scalar-tail")))) && ((((!(al_equal(intail, true))) && (!(al_equal(intail, 2n)))) || (!(al_equal(xaCmodDeclaredRetcnt(hname, mod), 1n)))) && ((xaFnctxXfcinlinedepth(ctx) < maxd) && (!(al_equal(hname, xaFnctxXfcfn(ctx)))))))));
+    const caninl = (al_bool((xaCmodXcmprof(mod) === null)) && (al_bool((xaFnctxXfcleaf(ctx) === null)) && (al_bool((!(al_eq(xaCgCallTailMode(hname, intail, ctx, mod), sym("scalar-tail"))))) && (((al_bool((!(al_equal(intail, true)))) && al_bool((!(al_equal(intail, 2n))))) || al_bool((!(al_equal(xaCmodDeclaredRetcnt(hname, mod), 1n))))) && (al_bool((xaFnctxXfcinlinedepth(ctx) < maxd)) && al_bool((!(al_equal(hname, xaFnctxXfcfn(ctx))))))))));
     if (al_truthy(caninl)) {
       return xaCgDefunTryInline(hname, flbl, argc, args, intail, ctx, mod);
     } else {
@@ -5681,7 +5684,7 @@ export function xaTraceActiveP(mod: unknown): unknown {
   if ((tfn === null)) {
     return null;
   } else {
-    return (al_len(tfn) > 0n);
+    return al_bool((al_len(tfn) > 0n));
   }
 }
 
@@ -5690,9 +5693,9 @@ export function xaNilLitP(arg: unknown, ctx: unknown): unknown {
   if ((arg === null)) {
     return true;
   } else if ((symbolp(arg) && al_equal(String(arg), "nil"))) {
-    return (xaLexLookup("nil", xaFnctxXfcenv(ctx)) === null);
+    return al_bool((xaLexLookup("nil", xaFnctxXfcenv(ctx)) === null));
   } else {
-    return (pairp(arg) && (symbolp(head(arg)) && (al_equal(String(head(arg)), "quote") && (pairp(tail(arg)) && ((tail(tail(arg)) === null) && (nth(1n, arg) === null))))));
+    return (pairp(arg) && (symbolp(head(arg)) && (al_equal(String(head(arg)), "quote") && (pairp(tail(arg)) && (al_bool((tail(tail(arg)) === null)) && al_bool((nth(1n, arg) === null)))))));
   }
 }
 
@@ -5763,7 +5766,7 @@ export function xaCallULbl(hname: unknown, flbl: unknown, argc: unknown, args: u
 /** Inline a direct call if the callee is in the inline table and passes argument-type and return-guard checks; else call directly. */
 export function xaCgDefunTryInline(hname: unknown, flbl: unknown, argc: unknown, args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const ihit = xaSbGet(hname, xaCmodXcminline(mod));
-  if ((((ihit === null) === null) && al_equal(head(tail(ihit)), argc) && al_truthy(xaInlineArgsTypedOkP(xaTypFnParams(hname, mod), args, ctx, mod)) && (xaFnNeedsRetGuardP(hname, mod) === null))) {
+  if (((al_bool((ihit === null)) === null) && al_equal(head(tail(ihit)), argc) && al_truthy(xaInlineArgsTypedOkP(xaTypFnParams(hname, mod), args, ctx, mod)) && (xaFnNeedsRetGuardP(hname, mod) === null))) {
     return xaCgInlineCallExpr(hname, tail(ihit), args, intail, ctx, mod);
   } else {
     return xaCgDefunCallDirect(hname, flbl, argc, args, intail, ctx, mod);
@@ -5784,7 +5787,7 @@ export function xaF64abiCountParts(ptypes: unknown, ng: unknown, nf: unknown): u
 /** Check whether every call argument is unboxable (`f64`) or type-matched (GPR) for calling a `$f64` unboxed-ABI entry. */
 export function xaF64abiCallArgsUnboxOkP(ptypes: unknown, args: unknown, ctx: unknown, mod: unknown, depth: unknown): unknown {
   if (((ptypes === null) || (args === null))) {
-    return ((ptypes === null) && (args === null));
+    return (al_bool((ptypes === null)) && al_bool((args === null)));
   } else {
     const pt = head(ptypes);
     const arg = head(args);
@@ -5895,7 +5898,7 @@ export function xaCgDefunCallDirect(hname: unknown, flbl: unknown, argc: unknown
   if (al_equal(argc, 0n)) {
     return xaCgDefunCall0(hname, flbl, intail, ctx, mod);
   } else {
-    const isself = (al_equal(intail, true) && (al_equal(hname, xaFnctxXfcfn(ctx)) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)));
+    const isself = (al_equal(intail, true) && (al_equal(hname, xaFnctxXfcfn(ctx)) && al_bool((al_len(xaFnctxXfcbodylbl(ctx)) > 0n))));
     if (al_truthy(isself)) {
       return xaCgSelfTcoSmart(args, ctx, mod);
     } else if ((al_truthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) === null) && (xaCmodXcmprof(mod) === null) && (xaCmodSandboxP(mod) === null) && (xaTraceActiveP(mod) === null) && al_truthy(xaO2FnF64abiP(hname, mod)) && al_truthy(xaF64abiCallArgsUnboxOkP(xaTypFnParams(hname, mod), args, ctx, mod, 0n)))) {
@@ -5928,7 +5931,7 @@ export function xaCgDefunCallDirect(hname: unknown, flbl: unknown, argc: unknown
 
 /** Compile a 0-argument direct user function call as a self-TCO loop jump or standard call/tail-jump. */
 export function xaCgDefunCall0(hname: unknown, flbl: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
-  const isself = (al_equal(intail, true) && (al_equal(hname, xaFnctxXfcfn(ctx)) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)));
+  const isself = (al_equal(intail, true) && (al_equal(hname, xaFnctxXfcfn(ctx)) && al_bool((al_len(xaFnctxXfcbodylbl(ctx)) > 0n))));
   if (al_truthy(isself)) {
     return cons(ctx, xaEmit(mod, jmp(xaFnctxXfcbodylbl(ctx))));
   } else {
@@ -6047,7 +6050,7 @@ export function xaEqOnlySymLitP(nm: unknown, ctx: unknown): unknown {
   if (((!(al_equal(nm, "t"))) && (!(al_equal(nm, "nil"))))) {
     return null;
   } else {
-    return (xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null);
+    return al_bool((xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null));
   }
 }
 
@@ -6162,7 +6165,7 @@ export function xaPickCc(cc: unknown, wanttrue: unknown): unknown {
 
 /** Verify a builtin name is neither lexically bound nor shadowed by a top-level user function in the module. */
 export function xaUnshadowedBuiltinP(hname: unknown, ctx: unknown, mod: unknown): unknown {
-  if (((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null) === null)) {
+  if ((al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null)) {
     return null;
   } else if (al_truthy(xaSbHasP(hname, xaCmodXcmfuns(mod)))) {
     return null;
@@ -6311,11 +6314,11 @@ export function xaCgBranchF64Cmp(expr: unknown, hname: unknown, e1: unknown, e2:
 
 /** Attempt to inline a small user predicate directly into branch context before falling back to value-then-test. */
 export function xaCgBranchUserOrFallback(expr: unknown, hname: unknown, args: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
-  if (((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null) === null)) {
+  if ((al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null)) {
     return xaCgBranchFallback(expr, wanttrue, lbl, ctx, mod);
   } else {
     const maxd = (al_truthy(xaCmodO2P(mod)) ? 4n : 2n);
-    const caninl = ((xaCmodXcmprof(mod) === null) && ((xaFnctxXfcleaf(ctx) === null) && ((xaFnctxXfcinlinedepth(ctx) < maxd) && (!(al_equal(hname, xaFnctxXfcfn(ctx)))))));
+    const caninl = (al_bool((xaCmodXcmprof(mod) === null)) && (al_bool((xaFnctxXfcleaf(ctx) === null)) && (al_bool((xaFnctxXfcinlinedepth(ctx) < maxd)) && al_bool((!(al_equal(hname, xaFnctxXfcfn(ctx))))))));
     if ((caninl === null)) {
       return xaCgBranchFallback(expr, wanttrue, lbl, ctx, mod);
     } else {
@@ -6336,13 +6339,13 @@ export function xaCgBranchUserOrFallback(expr: unknown, hname: unknown, args: un
 
 /** Compile `(not x)` / `(null x)` in branch context by inverting `wanttrue` without emitting extra instructions. */
 export function xaCgBranchFlip(arg: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
-  const inv = (wanttrue === null);
+  const inv = al_bool((wanttrue === null));
   return xaCgBranch(arg, inv, lbl, ctx, mod);
 }
 
 /** Constant-fold a known truthy/falsy branch condition into either an unconditional `jmp` or a no-op fallthrough. */
 export function xaCgBranchConst(val: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
-  const truthy = ((val === null) === null);
+  const truthy = al_bool((al_bool((val === null)) === null));
   if ((al_equal(truthy, wanttrue) === null)) {
     return cons(ctx, mod);
   } else {
@@ -6466,7 +6469,7 @@ export function xaCgBranchOrFalseLoop(args: unknown, lbl: unknown, lskip: unknow
 /** Emit a 3-bit low-tag branch check (with static folding when the operand's type is already known). */
 export function xaCgBranchTagp(tag: unknown, arg: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticTagpFold(tag, arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgBranchConst(al_equal(fold, 1n), wanttrue, lbl, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -6483,7 +6486,7 @@ export function xaCgBranchTagp(tag: unknown, arg: unknown, wanttrue: unknown, lb
 /** Emit a branch check for `numberp` (fixnum low tag 0 or bignum low tag 6), folding statically when type is known. */
 export function xaCgBranchNumpOn(arg: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticNumpFold(arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgBranchConst(al_equal(fold, 1n), wanttrue, lbl, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -6508,11 +6511,11 @@ export function xaCgBranchNumpTrueTo(lbl: unknown, ctx: unknown, mod: unknown): 
 /** Emit a fused `(eq a b)` conditional branch using an immediate compare when either operand is a small literal. */
 export function xaCgBranchEq(e1: unknown, e2: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
   const imm2 = xaSmallEqImm(e2, ctx);
-  if (((imm2 === null) === null)) {
+  if ((al_bool((imm2 === null)) === null)) {
     return xaCgBranchEqImm(e1, tail(imm2), wanttrue, lbl, ctx, mod);
   } else {
     const imm1 = xaSmallEqImm(e1, ctx);
-    if (((imm1 === null) === null)) {
+    if ((al_bool((imm1 === null)) === null)) {
       return xaCgBranchEqImm(e2, tail(imm1), wanttrue, lbl, ctx, mod);
     } else {
       const pr = xaCgPairArgs(e1, e2, ctx, mod);
@@ -6928,7 +6931,7 @@ export function xaCgBuiltin(hname: unknown, binfo: unknown, args: unknown, intai
 export function xaCgBuiltinChecked(hname: unknown, binfo: unknown, args: unknown, argc: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const _chk_argc = argc;
   const poly = xaCgBuiltinPoly(hname, args, argc, intail, ctx, mod);
-  if (((poly === null) === null)) {
+  if ((al_bool((poly === null)) === null)) {
     return poly;
   } else if (al_equal(hname, "list")) {
     return xaCgInlineList(args, intail, ctx, mod);
@@ -7306,7 +7309,7 @@ export function xaF64SafeFixexprLoop(wl: unknown, ctx: unknown, mod: unknown): u
       }
     } else if (symbolp(expr)) {
       const vname = String(expr);
-      if ((((xaLexLookup(vname, xaFnctxXfcenv(ctx)) === null) === null) && al_equal(xaLexLookup(vname, xaFnctxXfcfix(ctx)), 1n))) {
+      if (((al_bool((xaLexLookup(vname, xaFnctxXfcenv(ctx)) === null)) === null) && al_equal(xaLexLookup(vname, xaFnctxXfcfix(ctx)), 1n))) {
         return xaF64SafeFixexprLoop(rem, ctx, mod);
       } else {
         return null;
@@ -7330,14 +7333,14 @@ export function xaF64SafeFixexprLoop(wl: unknown, ctx: unknown, mod: unknown): u
             return xaF64SafeFixexprLoop(cons(head(args), cons(nth(1n, args), rem)), ctx, mod);
           } else if ((al_equal(argc, 1n) && al_equal(hname, "string-length"))) {
             const s = head(args);
-            if ((symbolp(s) && ((xaLexLookup(String(s), xaFnctxXfcenv(ctx)) === null) === null) && al_equal(xaExprType(s, ctx, mod), "str"))) {
+            if ((symbolp(s) && (al_bool((xaLexLookup(String(s), xaFnctxXfcenv(ctx)) === null)) === null) && al_equal(xaExprType(s, ctx, mod), "str"))) {
               return xaF64SafeFixexprLoop(rem, ctx, mod);
             } else {
               return null;
             }
           } else if ((al_equal(argc, 1n) && al_equal(hname, "vec-len"))) {
             const v = head(args);
-            if ((symbolp(v) && ((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null) === null) && al_truthy(xaBoxedVecTypeP(xaExprType(v, ctx, mod), mod)))) {
+            if ((symbolp(v) && (al_bool((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null)) === null) && al_truthy(xaBoxedVecTypeP(xaExprType(v, ctx, mod), mod)))) {
               return xaF64SafeFixexprLoop(rem, ctx, mod);
             } else {
               return null;
@@ -7345,14 +7348,14 @@ export function xaF64SafeFixexprLoop(wl: unknown, ctx: unknown, mod: unknown): u
           } else if ((al_equal(argc, 1n) && (al_equal(hname, "i64-vec-len") || al_equal(hname, "f32-vec-len") || al_equal(hname, "i32-vec-len") || al_equal(hname, "u8-vec-len")))) {
             const v = head(args);
             const want = (al_equal(hname, "i64-vec-len") ? "i64-vec" : (al_equal(hname, "f32-vec-len") ? "f32-vec" : (al_equal(hname, "i32-vec-len") ? "i32-vec" : "u8-vec")));
-            if ((symbolp(v) && ((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null) === null) && al_equal(xaExprType(v, ctx, mod), want))) {
+            if ((symbolp(v) && (al_bool((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null)) === null) && al_equal(xaExprType(v, ctx, mod), want))) {
               return xaF64SafeFixexprLoop(rem, ctx, mod);
             } else {
               return null;
             }
           } else if ((al_equal(argc, 1n) && al_equal(hname, "len"))) {
             const x = head(args);
-            if ((symbolp(x) && ((xaLexLookup(String(x), xaFnctxXfcenv(ctx)) === null) === null) && al_truthy((() => {
+            if ((symbolp(x) && (al_bool((xaLexLookup(String(x), xaFnctxXfcenv(ctx)) === null)) === null) && al_truthy((() => {
   const xt = xaExprType(x, ctx, mod);
   return (al_equal(xt, "str") ? true : (al_equal(xt, "i64-vec") ? true : (al_equal(xt, "f32-vec") ? true : (al_equal(xt, "i32-vec") ? true : (al_equal(xt, "u8-vec") ? true : xaBoxedVecTypeP(xt, mod))))));
 })()))) {
@@ -7376,11 +7379,11 @@ export function xaF64SafeFixexprP(expr: unknown, ctx: unknown, mod: unknown): un
 
 /** Check whether `(vec-ref v ci)` reads a valid field from a statically typed local raw all-`f64` struct. */
 export function xaF64StructVecrefP(v: unknown, ci: unknown, ctx: unknown, mod: unknown): unknown {
-  if ((symbolp(v) && ((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null) === null) && numberp(ci) && (ci >= 1n))) {
+  if ((symbolp(v) && (al_bool((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null)) === null) && numberp(ci) && (ci >= 1n))) {
     const vt = xaExprType(v, ctx, mod);
     if ((stringp(vt) && al_truthy(xaRawF64StructP(vt, mod)))) {
       const nf = xaTypStructNf(vt, mod);
-      return (numberp(nf) && (ci <= nf));
+      return (numberp(nf) && al_bool((ci <= nf)));
     } else {
       return null;
     }
@@ -7391,7 +7394,7 @@ export function xaF64StructVecrefP(v: unknown, ci: unknown, ctx: unknown, mod: u
 
 /** Recognize 1-argument user struct field getter functions so unboxed `f64` codegen can load their field directly into XMM. */
 export function xaF64StructAccIdx(hname: unknown, args: unknown, ctx: unknown, mod: unknown): unknown {
-  if (((!(al_equal(xaListLen(args), 1n))) || ((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null) === null) || al_truthy(xaTraceMatchesP(xaCmodTraceFn(mod), hname)))) {
+  if (((!(al_equal(xaListLen(args), 1n))) || (al_bool((xaLexLookup(hname, xaFnctxXfcenv(ctx)) === null)) === null) || al_truthy(xaTraceMatchesP(xaCmodTraceFn(mod), hname)))) {
     return null;
   } else {
     const frec = xaSbGetVal(hname, xaCmodXcmfuns(mod));
@@ -7438,11 +7441,11 @@ export function xaF64UnboxableOpP(hname: unknown, args: unknown, argc: unknown, 
   } else if ((al_equal(argc, 2n) && al_equal(hname, "__xa_raw_f64_ref"))) {
     const s = head(args);
     const ci = nth(1n, args);
-    if ((symbolp(s) && ((xaLexLookup(String(s), xaFnctxXfcenv(ctx)) === null) === null) && numberp(ci) && (ci >= 1n) && (ci <= 6n))) {
+    if ((symbolp(s) && (al_bool((xaLexLookup(String(s), xaFnctxXfcenv(ctx)) === null)) === null) && numberp(ci) && (ci >= 1n) && (ci <= 6n))) {
       const st = xaExprType(s, ctx, mod);
       if (al_truthy(xaRawF64StructP(st, mod))) {
         const nf = xaTypStructNf(st, mod);
-        return (numberp(nf) && (ci <= nf));
+        return (numberp(nf) && al_bool((ci <= nf)));
       } else {
         return null;
       }
@@ -7451,7 +7454,7 @@ export function xaF64UnboxableOpP(hname: unknown, args: unknown, argc: unknown, 
     }
   } else if (((al_equal(argc, 2n) && al_equal(hname, "f64-vec-ref")) || (al_equal(argc, 2n) && al_equal(hname, "at") && al_equal(xaExprType(head(args), ctx, mod), "f64-vec")))) {
     const v = head(args);
-    return (symbolp(v) ? (((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null) === null) ? (al_equal(xaExprType(v, ctx, mod), "f64-vec") ? xaF64SafeFixexprP(nth(1n, args), ctx, mod) : null) : null) : null);
+    return (symbolp(v) ? ((al_bool((xaLexLookup(String(v), xaFnctxXfcenv(ctx)) === null)) === null) ? (al_equal(xaExprType(v, ctx, mod), "f64-vec") ? xaF64SafeFixexprP(nth(1n, args), ctx, mod) : null) : null) : null);
   } else if ((al_equal(argc, 2n) && (al_equal(hname, "vec-ref") || al_equal(hname, "at")))) {
     return xaF64StructVecrefP(head(args), nth(1n, args), ctx, mod);
   } else if (((argc >= 3n) && (al_equal(hname, "+") || al_equal(hname, "*")) && al_truthy(xaAllF64P(args, ctx, mod)))) {
@@ -7474,7 +7477,7 @@ export function xaF64UnboxableP(expr: unknown, ctx: unknown, mod: unknown, depth
     return null;
   } else if (symbolp(expr)) {
     const vname = String(expr);
-    return (((xaLexLookup(vname, xaFnctxXfcenv(ctx)) === null) === null) && al_equal(xaLexLookup(vname, xaFnctxXfcfix(ctx)), "f64"));
+    return (al_bool((al_bool((xaLexLookup(vname, xaFnctxXfcenv(ctx)) === null)) === null)) && al_equal(xaLexLookup(vname, xaFnctxXfcfix(ctx)), "f64"));
   } else if ((pairp(expr) === null)) {
     return null;
   } else {
@@ -7583,7 +7586,7 @@ export function xaCgRawVerifiedRef(vloc: unknown, sub: unknown, ci: unknown, int
 /** Load an unboxed `f64` struct field directly into `dstxmm`, skipping header checks on verified params and emitting cold fallback otherwise. */
 export function xaCgF64LoadRawField(s: unknown, ci: unknown, dstxmm: unknown, ctx: unknown, mod: unknown): unknown {
   const vloc = xaVerifiedRawStructParamP(s, 120n, ci, ctx, mod);
-  if (((vloc === null) === null)) {
+  if ((al_bool((vloc === null)) === null)) {
     const isreg = (al_equal(head(vloc), 0n) && al_equal(nth(2n, vloc), 0n));
     const fastreg = (al_truthy(isreg) ? nth(1n, vloc) : 0n);
     const m0 = (al_truthy(isreg) ? mod : xaEmitReadVar(vloc, 0n, mod));
@@ -8202,7 +8205,7 @@ export function xaCgEmitStaticBool(isone: unknown, intail: unknown, ctx: unknown
 /** Emit inline 3-bit low-tag predicate check (`pairp`/`stringp`/`symbolp`/`functionp`) with static folding. */
 export function xaCgInlineTagp(tag: unknown, arg: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticTagpFold(tag, arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgEmitStaticBool(fold, intail, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -8215,7 +8218,7 @@ export function xaCgInlineTagp(tag: unknown, arg: unknown, intail: unknown, ctx:
 /** Emit branchless inline `numberp` testing both fixnum (tag 0) and bignum (tag 6) via two `cmov` instructions. */
 export function xaCgInlineNumpOn(arg: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticNumpFold(arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgEmitStaticBool(fold, intail, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -8680,7 +8683,7 @@ export function xaCgRawF64Ref(args: unknown, intail: unknown, ctx: unknown, mod:
     return xaCgFixed2("rt_b_vec_ref", args, intail, ctx, mod);
   } else {
     const vloc = xaVerifiedRawStructParamP(s, 120n, ci, ctx, mod);
-    if (((vloc === null) === null)) {
+    if ((al_bool((vloc === null)) === null)) {
       return xaCgRawVerifiedRef(vloc, 120n, ci, intail, ctx, mod);
     } else {
       const saved = xaFnctxXfcslot(ctx);
@@ -8774,7 +8777,7 @@ export function xaCgRawI64Ref(args: unknown, intail: unknown, ctx: unknown, mod:
     return xaCgFixed2("rt_b_vec_ref", args, intail, ctx, mod);
   } else {
     const vloc = xaVerifiedRawStructParamP(s, 152n, ci, ctx, mod);
-    if (((vloc === null) === null)) {
+    if ((al_bool((vloc === null)) === null)) {
       return xaCgRawVerifiedRef(vloc, 152n, ci, intail, ctx, mod);
     } else {
       const saved = xaFnctxXfcslot(ctx);
@@ -8790,11 +8793,11 @@ export function xaCgInlineEqOver(args: unknown, intail: unknown, ctx: unknown, m
   const e1 = head(args);
   const e2 = nth(1n, args);
   const imm2 = xaSmallEqImm(e2, ctx);
-  if (((imm2 === null) === null)) {
+  if ((al_bool((imm2 === null)) === null)) {
     return xaCgInlineEqImm(e1, tail(imm2), intail, ctx, mod);
   } else {
     const imm1 = xaSmallEqImm(e1, ctx);
-    if (((imm1 === null) === null)) {
+    if ((al_bool((imm1 === null)) === null)) {
       return xaCgInlineEqImm(e2, tail(imm1), intail, ctx, mod);
     } else {
       const pr = xaCgPairArgs(e1, e2, ctx, mod);
@@ -8916,7 +8919,7 @@ export function xaSmallFixImmP(expr: unknown): unknown {
   if ((numberp(expr) === null)) {
     return null;
   } else {
-    return ((expr >= -268435456n) && (expr <= 268435455n));
+    return (al_bool((expr >= -268435456n)) && al_bool((expr <= 268435455n)));
   }
 }
 
@@ -8944,7 +8947,7 @@ export function xaCgArithDivmod(ismod: unknown, e1: unknown, e2: unknown, intail
     return xaCgFoldDivmod(ismod, e1, e2, intail, ctx, mod);
   } else {
     const p2 = xaPow2Exp(e2);
-    if (((p2 === null) === null)) {
+    if ((al_bool((p2 === null)) === null)) {
       return xaCgDivmodPow2(ismod, e1, e2, p2, intail, ctx, mod);
     } else if ((numberp(e2) && (e2 >= 1n) && (e2 <= 2147483647n))) {
       return xaCgDivmodPosconst(ismod, e1, e2, intail, ctx, mod);
@@ -9219,7 +9222,7 @@ export function xaMulConstOkP(expr: unknown): unknown {
   if ((numberp(expr) === null)) {
     return null;
   } else {
-    return ((expr >= -2147483648n) && (expr <= 4294967295n));
+    return (al_bool((expr >= -2147483648n)) && al_bool((expr <= 4294967295n)));
   }
 }
 
@@ -9618,9 +9621,9 @@ export function xaCgMvletStoreLoop(exactp: unknown, vars: unknown, idx: unknown,
   } else {
     const vname = String(head(vars));
     const fregs = xaFnctxXfcfreeregs(ctx);
-    const isbox = ((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null) === null);
-    const ismut = ((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null) === null);
-    if ((((fregs === null) === null) && (isbox === null) && (ismut === null))) {
+    const isbox = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null)) === null));
+    const ismut = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null)) === null));
+    if (((al_bool((fregs === null)) === null) && (isbox === null) && (ismut === null))) {
       return xaCgMvletStoreReg(exactp, vname, idx, head(fregs), tail(fregs), tail(vars), ctx, mod, acc);
     } else {
       const sp = xaCtxAllocSlot(ctx);
@@ -10041,7 +10044,7 @@ export function xaSymcaseFindSels2(syms: unknown, c1: unknown, rem2: unknown, al
     }
   } else {
     const res = xaSymcasePairKeys(syms, head(c1), head(rem2), null, null);
-    if (((res === null) === null)) {
+    if ((al_bool((res === null)) === null)) {
       return [head(c1), head(rem2), res];
     } else {
       return xaSymcaseFindSels2(syms, c1, tail(rem2), allc);
@@ -10055,7 +10058,7 @@ export function xaSymcaseFindSels1(syms: unknown, cands: unknown, allc: unknown)
     return xaSymcaseFindSels2(syms, allc, (pairp(allc) ? tail(allc) : null), allc);
   } else {
     const res = xaSymcasePairKeys(syms, head(cands), null, null, null);
-    if (((res === null) === null)) {
+    if ((al_bool((res === null)) === null)) {
       return [head(cands), null, res];
     } else {
       return xaSymcaseFindSels1(syms, tail(cands), allc);
@@ -10091,17 +10094,17 @@ export function xaSymcasePairKeys3(syms: unknown, sel1: unknown, sel2: unknown, 
 /** Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols. */
 export function xaSymcaseFindSels(syms: unknown, minlen: unknown): unknown {
   const res0 = xaSymcasePairKeys(syms, null, null, null, null);
-  if (((res0 === null) === null)) {
+  if ((al_bool((res0 === null)) === null)) {
     return [null, null, null, res0];
   } else {
     const lim = ((minlen < 16n) ? minlen : 16n);
     const cands = xaSymcaseCandsLoop(0n, lim, null);
     const r12 = xaSymcaseFindSels1(syms, cands, cands);
-    if (((r12 === null) === null)) {
+    if ((al_bool((r12 === null)) === null)) {
       return [head(r12), nth(1n, r12), null, nth(2n, r12)];
     } else {
       const r3 = xaSymcasePairKeys3(syms, 0n, -2n, -1n, null, null);
-      if (((r3 === null) === null)) {
+      if ((al_bool((r3 === null)) === null)) {
         return [0n, -2n, -1n, r3];
       } else {
         return null;
@@ -10126,7 +10129,7 @@ export function xaSymcaseTrySlots(klist: unknown, mask: unknown, mult: unknown, 
   } else {
     const it = head(klist);
     const key = head(it);
-    const slot = ((al_wrap((key * mult)) >> sh) & mask);
+    const slot = ((al_wrap((key * mult)) >> (sh & 63n)) & mask);
     const sstr = String(slot);
     if (al_truthy(xaSbHasP(sstr, smap))) {
       return null;
@@ -10143,7 +10146,7 @@ export function xaSymcaseTryShifts(klist: unknown, mask: unknown, mult: unknown,
   } else {
     const sh = head(shifts);
     const hit = xaSymcaseTrySlots(klist, mask, mult, sh, null);
-    if (((hit === null) === null)) {
+    if ((al_bool((hit === null)) === null)) {
       return cons(sh, hit);
     } else {
       return xaSymcaseTryShifts(klist, mask, mult, tail(shifts));
@@ -10158,7 +10161,7 @@ export function xaSymcaseTryMults(klist: unknown, mask: unknown, mults: unknown,
   } else {
     const mult = head(mults);
     const hit = xaSymcaseTryShifts(klist, mask, mult, shifts);
-    if (((hit === null) === null)) {
+    if ((al_bool((hit === null)) === null)) {
       return cons(mult, hit);
     } else {
       return xaSymcaseTryMults(klist, mask, tail(mults), shifts);
@@ -10173,7 +10176,7 @@ export function xaSymcaseTryMs(klist: unknown, ms: unknown, mults: unknown, shif
   } else {
     const m = head(ms);
     const hit = xaSymcaseTryMults(klist, (m - 1n), mults, shifts);
-    if (((hit === null) === null)) {
+    if ((al_bool((hit === null)) === null)) {
       return [m, head(hit), head(tail(hit)), tail(tail(hit))];
     } else {
       return xaSymcaseTryMs(klist, tail(ms), mults, shifts);
@@ -10197,7 +10200,7 @@ export function xaSymcaseSolve(syms: unknown, cnt: unknown, minlen: unknown): un
     const ms = (al_equal(m0, 256n) ? [256n] : (al_equal(m1, m2) ? [m0, m1] : [m0, m1, m2]));
     const s1 = [16n, 8n, 0n, 12n, 4n, 20n, 24n, 28n, 22n, 18n, 14n, 10n, 6n, 2n, 26n, 30n, 32n, 34n, 36n];
     const h1 = xaSymcaseTryMs(klist, ms, [1n], [0n, 8n, 16n, 1n, 2n, 4n, 12n, 20n]);
-    const sol = (((h1 === null) === null) ? h1 : xaSymcaseTryMs(klist, ms, [1103515245n, 1664525n, 2147483629n, 1597334677n, 2050157723n, 1839767929n, 134775813n, 2000000033n, 1013904223n, 48271n], s1));
+    const sol = ((al_bool((h1 === null)) === null) ? h1 : xaSymcaseTryMs(klist, ms, [1103515245n, 1664525n, 2147483629n, 1597334677n, 2050157723n, 1839767929n, 134775813n, 2000000033n, 1013904223n, 48271n], s1));
     if ((sol === null)) {
       return null;
     } else {
@@ -10232,7 +10235,7 @@ export function xaSymcaseEmitLoadByte(sel: unknown, mod: unknown): unknown {
 
 /** Emit instructions computing the packed length+bytes hash pre-key into `r10` matching `xa-symcase-key`/`xa-symcase-key3`. */
 export function xaSymcaseEmitKeyBuild(sel1: unknown, sel2: unknown, sel3: unknown, mod: unknown): unknown {
-  if (((sel3 === null) === null)) {
+  if ((al_bool((sel3 === null)) === null)) {
     return xaEmit(mod, movRr(10n, 1n), shlRi(10n, 18n), xaSymcaseEmitLoadByte(sel1), shlRi(2n, 11n), xorRr(10n, 2n), xaSymcaseEmitLoadByte(sel2), shlRi(2n, 5n), xorRr(10n, 2n), xaSymcaseEmitLoadByte(sel3), xorRr(10n, 2n));
   } else {
     const m1 = xaEmit(mod, movRr(10n, 1n));
@@ -10377,7 +10380,7 @@ export function xaCgCase(args: unknown, intail: unknown, ctx: unknown, mod: unkn
       return xaCgCaseJtbl(keye, mink, span, kmap, nth(1n, sc), nth(2n, sc), intail, ctx, mod);
     } else {
       const sres = xaCgCaseTrySym(keye, cls, intail, ctx, mod);
-      if (((sres === null) === null)) {
+      if ((al_bool((sres === null)) === null)) {
         return sres;
       } else {
         const saved = xaFnctxXfcslot(ctx);
@@ -10415,7 +10418,7 @@ export function xaCgCaseEmpty(keye: unknown, intail: unknown, ctx: unknown, mod:
 /** Emit a fused tag-5 + header-subtag conditional branch (matching raw structs 120/152 alongside boxed vec 104 for `vecp`). */
 export function xaCgBranchTag5p(sub: unknown, arg: unknown, wanttrue: unknown, lbl: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticTag5pFold(sub, arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgBranchConst(al_equal(fold, 1n), wanttrue, lbl, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -10458,7 +10461,7 @@ export function xaCgBranchTag5pFalse(sub: unknown, lbl: unknown, ctx: unknown, m
 /** Compile a value-producing tag-5 heap-subtag predicate (`vecp`, `mapp`, `f64p`, etc.) with static folding and branchless `cmov`. */
 export function xaCgInlineTag5p(sub: unknown, arg: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const fold = xaStaticTag5pFold(sub, arg, ctx, mod);
-  if (((fold === null) === null)) {
+  if ((al_bool((fold === null)) === null)) {
     return xaCgEmitStaticBool(fold, intail, ctx, mod);
   } else {
     const saved = xaFnctxXfcslot(ctx);
@@ -10560,7 +10563,7 @@ export function xaCgInlineVecrefConst(vexpr: unknown, idx: unknown, intail: unkn
   } else if ((numberp(nf) && (idx >= 0n) && (idx <= nf))) {
     if (al_truthy(israw)) {
       const vloc = ((idx >= 1n) ? xaVerifiedRawStructParamP(vexpr, 120n, idx, ctx, mod) : null);
-      if (((vloc === null) === null)) {
+      if ((al_bool((vloc === null)) === null)) {
         return xaCgRawVerifiedRef(vloc, 120n, idx, intail, ctx, mod);
       } else {
         const saved = xaFnctxXfcslot(ctx);
@@ -10570,7 +10573,7 @@ export function xaCgInlineVecrefConst(vexpr: unknown, idx: unknown, intail: unkn
       }
     } else if (al_truthy(isi64raw)) {
       const vloc = ((idx >= 1n) ? xaVerifiedRawStructParamP(vexpr, 152n, idx, ctx, mod) : null);
-      if (((vloc === null) === null)) {
+      if ((al_bool((vloc === null)) === null)) {
         return xaCgRawVerifiedRef(vloc, 152n, idx, intail, ctx, mod);
       } else {
         const saved = xaFnctxXfcslot(ctx);
@@ -10926,7 +10929,7 @@ export function xaCgInlineFxmulConstOn(e1: unknown, k: unknown, intail: unknown,
     return cons(ctx1, xaFinishTail(intail, ctx1, xaEmit(m0, negR(0n))));
   } else {
     const p2 = ((k > 0n) ? xaPow2Exp(k) : null);
-    if (((p2 === null) === null)) {
+    if ((al_bool((p2 === null)) === null)) {
       return cons(ctx1, xaFinishTail(intail, ctx1, xaEmit(m0, shlRi(0n, p2))));
     } else if (al_truthy(xaI32Fits(k))) {
       return cons(ctx1, xaFinishTail(intail, ctx1, xaEmit(m0, imulRri(0n, 0n, k))));
@@ -10940,7 +10943,7 @@ export function xaCgInlineFxmulConstOn(e1: unknown, k: unknown, intail: unknown,
 export function xaCgInlineFxdivmod(ismod: unknown, e1: unknown, e2: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
   const isf1 = xaExprFixnumP(e1, ctx, mod);
   const p2 = xaPow2Exp(e2);
-  if (((p2 === null) === null)) {
+  if ((al_bool((p2 === null)) === null)) {
     if (al_truthy(isf1)) {
       return xaCgDivmodPow2Fast(ismod, e1, e2, p2, intail, ctx, mod);
     } else {
@@ -11050,7 +11053,7 @@ export function xaCgInlineFxshrFast(sh: unknown, ctx: unknown, mod: unknown, int
 /** Check whether a parameter name is still marked true (loop-invariant) in the LICM AVL set. */
 export function xaLicmInSetP(nm: unknown, set_2: unknown): unknown {
   const hit = xaAvlGet(nm, set_2);
-  return (((hit === null) === null) ? tail(hit) : null);
+  return ((al_bool((hit === null)) === null) ? tail(hit) : null);
 }
 
 /** Initialize the LICM candidate set with all non-mutable, non-boxed function parameters. */
@@ -11220,13 +11223,13 @@ export function xaLicmVerifiedF64AccP(hname: unknown, args: unknown, invset: unk
     const accCi = ((xaUnshadowedBuiltinP(hname, ctx, mod) === null) ? xaF64StructAccIdx(hname, args, ctx, mod) : null);
     if ((pairp(accCi) && al_eq(head(accCi), sym("raw")))) {
       const s = head(args);
-      return (symbolp(s) ? ((xaAvlGet(String(s), shad) === null) ? (al_truthy(xaLicmInSetP(String(s), invset)) ? ((xaVerifiedRawStructParamP(s, 120n, tail(accCi), ctx, mod) === null) === null) : null) : null) : null);
+      return (symbolp(s) ? ((xaAvlGet(String(s), shad) === null) ? (al_truthy(xaLicmInSetP(String(s), invset)) ? al_bool((al_bool((xaVerifiedRawStructParamP(s, 120n, tail(accCi), ctx, mod) === null)) === null)) : null) : null) : null);
     } else {
       return null;
     }
   } else if ((al_equal(argc, 2n) && (al_equal(hname, "__xa_raw_f64_ref") || ((al_equal(hname, "vec-ref") || al_equal(hname, "at")) && (xaAvlGet(hname, shad) === null) && al_truthy(xaUnshadowedBuiltinP(hname, ctx, mod)))))) {
     const s = head(args);
-    return (symbolp(s) ? ((xaAvlGet(String(s), shad) === null) ? (al_truthy(xaLicmInSetP(String(s), invset)) ? ((xaVerifiedRawStructParamP(s, 120n, nth(1n, args), ctx, mod) === null) === null) : null) : null) : null);
+    return (symbolp(s) ? ((xaAvlGet(String(s), shad) === null) ? (al_truthy(xaLicmInSetP(String(s), invset)) ? al_bool((al_bool((xaVerifiedRawStructParamP(s, 120n, nth(1n, args), ctx, mod) === null)) === null)) : null) : null) : null);
   } else {
     return null;
   }
@@ -11327,7 +11330,7 @@ export function xaLicmInvParamP(e: unknown, invset: unknown, shad: unknown, ctx:
     return null;
   } else {
     const nm = String(e);
-    return ((xaAvlGet(nm, shad) === null) ? (al_truthy(xaLicmInSetP(nm, invset)) ? (((xaPnamesFindIdx(nm, xaFnctxXfcparams(ctx), 0n) === null) === null) && al_equal(xaEnvCountName(nm, xaFnctxXfcenv(ctx), 0n), 1n)) : null) : null);
+    return ((xaAvlGet(nm, shad) === null) ? (al_truthy(xaLicmInSetP(nm, invset)) ? (al_bool((al_bool((xaPnamesFindIdx(nm, xaFnctxXfcparams(ctx), 0n) === null)) === null)) && al_equal(xaEnvCountName(nm, xaFnctxXfcenv(ctx), 0n), 1n)) : null) : null);
   }
 }
 
@@ -11400,7 +11403,7 @@ export function xaLicmGprLenOkP(hn: unknown, args: unknown, invset: unknown, sha
       } else if (al_equal(hn, "string-length")) {
         return al_equal(pt, "str");
       } else if (al_equal(hn, "vec-len")) {
-        return al_or(xaBoxedVecTypeP(pt, mod), () => (al_equal(pt, "vec") && (hasCfext === null)));
+        return al_or(xaBoxedVecTypeP(pt, mod), () => (al_equal(pt, "vec") && al_bool((hasCfext === null))));
       } else if (al_equal(hn, "i64-vec-len")) {
         return al_equal(pt, "i64-vec");
       } else if (al_equal(hn, "f32-vec-len")) {
@@ -11410,13 +11413,13 @@ export function xaLicmGprLenOkP(hn: unknown, args: unknown, invset: unknown, sha
       } else if (al_equal(hn, "u8-vec-len")) {
         return al_equal(pt, "u8-vec");
       } else if (al_equal(hn, "f64-vec-len")) {
-        return (al_equal(pt, "f64-vec") && (hasCfext === null));
+        return (al_equal(pt, "f64-vec") && al_bool((hasCfext === null)));
       } else if (al_equal(hn, "map-len")) {
         return al_equal(pt, "map");
       } else if (al_equal(hn, "slice-len")) {
         return al_equal(pt, "slice");
       } else if (al_equal(hn, "len")) {
-        return (al_equal(pt, "str") ? true : al_or(xaBoxedVecTypeP(pt, mod), () => (al_equal(pt, "i64-vec") || (al_equal(pt, "f32-vec") || (al_equal(pt, "i32-vec") || (al_equal(pt, "u8-vec") || (al_equal(pt, "map") || (al_equal(pt, "slice") || ((hasCfext === null) && (al_equal(pt, "vec") || al_equal(pt, "f64-vec")))))))))));
+        return (al_equal(pt, "str") ? true : al_or(xaBoxedVecTypeP(pt, mod), () => (al_equal(pt, "i64-vec") || (al_equal(pt, "f32-vec") || (al_equal(pt, "i32-vec") || (al_equal(pt, "u8-vec") || (al_equal(pt, "map") || (al_equal(pt, "slice") || (al_bool((hasCfext === null)) && (al_equal(pt, "vec") || al_equal(pt, "f64-vec")))))))))));
       } else {
         return null;
       }
@@ -11482,7 +11485,7 @@ export function xaLicmGprStructRefOkP(hn: unknown, args: unknown, invset: unknow
           return null;
         } else {
           const nf = xaTypStructNf(pt, mod);
-          return (numberp(nf) && ((xaRawStructP(pt, mod) === null) && ((xaAdtTypeP(pt, mod) === null) && ((idx >= 0n) && (idx <= nf)))));
+          return (numberp(nf) && (al_bool((xaRawStructP(pt, mod) === null)) && (al_bool((xaAdtTypeP(pt, mod) === null)) && (al_bool((idx >= 0n)) && al_bool((idx <= nf))))));
         }
       }
     }
@@ -11499,7 +11502,7 @@ export function xaLicmGprStructRefOkP(hn: unknown, args: unknown, invset: unknow
         if (((numberp(nf) === null) || al_truthy(xaRawStructP(pt, mod)) || al_truthy(xaAdtTypeP(pt, mod)))) {
           return null;
         } else {
-          return (!(xaLicmGprAccIdx(hn, pt, nf, mod) === null));
+          return al_bool((!(xaLicmGprAccIdx(hn, pt, nf, mod) === null)));
         }
       }
     }
@@ -11518,9 +11521,9 @@ export function xaLicmArgInvOrLitP(a: unknown, invset: unknown, shad: unknown, c
     return true;
   } else if (symbolp(a)) {
     const nm = String(a);
-    return ((al_equal(nm, "nil") || al_equal(nm, "t")) && ((xaAvlGet(nm, shad) === null) && (xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null)));
+    return ((al_equal(nm, "nil") || al_equal(nm, "t")) && (al_bool((xaAvlGet(nm, shad) === null)) && al_bool((xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null))));
   } else {
-    return (pairp(a) && (symbolp(head(a)) && (al_equal(String(head(a)), "quote") && (pairp(tail(a)) && (tail(tail(a)) === null)))));
+    return (pairp(a) && (symbolp(head(a)) && (al_equal(String(head(a)), "quote") && (pairp(tail(a)) && al_bool((tail(tail(a)) === null))))));
   }
 }
 
@@ -11550,7 +11553,7 @@ export function xaLicmVerifiedFixnumArgP(a: unknown, shad: unknown, ctx: unknown
     return true;
   } else if (symbolp(a)) {
     const nm = String(a);
-    return ((xaAvlGet(nm, shad) === null) && ((!(xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null)) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), 1n)));
+    return (al_bool((xaAvlGet(nm, shad) === null)) && (al_bool((!(xaLexLookup(nm, xaFnctxXfcenv(ctx)) === null))) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), 1n)));
   } else {
     return null;
   }
@@ -11679,7 +11682,7 @@ export function xaLicmPureReadType(expr: unknown, hn: unknown, args: unknown, in
       return null;
     } else {
       const pt = xaExprType(a0, ctx, mod);
-      const ok = ((al_equal(hn, "map-get") || al_equal(hn, "get")) ? (al_equal(pt, "map") ? xaLicmArgInvOrLitP(a1, invset, shad, ctx) : null) : (((numberp(a1) && al_truthy(xaFixnumFits(a1))) || al_truthy(xaLicmInvParamP(a1, invset, shad, ctx))) ? ((al_equal(hn, "i32-vec-ref") || al_equal(hn, "u8-vec-ref")) ? true : (al_equal(hn, "vec-ref") ? al_or(xaBoxedVecTypeP(pt, mod), () => ((xaO2ModHasRawStructP(mod) === null) && (al_equal(pt, "vec") || al_equal(pt, 0n)))) : (al_equal(hn, "at") ? al_or(xaBoxedVecTypeP(pt, mod), () => ((al_equal(pt, "vec") && (xaO2ModHasRawStructP(mod) === null)) || (al_equal(pt, "i32-vec") || al_equal(pt, "u8-vec")))) : null))) : null));
+      const ok = ((al_equal(hn, "map-get") || al_equal(hn, "get")) ? (al_equal(pt, "map") ? xaLicmArgInvOrLitP(a1, invset, shad, ctx) : null) : (((numberp(a1) && al_truthy(xaFixnumFits(a1))) || al_truthy(xaLicmInvParamP(a1, invset, shad, ctx))) ? ((al_equal(hn, "i32-vec-ref") || al_equal(hn, "u8-vec-ref")) ? true : (al_equal(hn, "vec-ref") ? al_or(xaBoxedVecTypeP(pt, mod), () => (al_bool((xaO2ModHasRawStructP(mod) === null)) && (al_equal(pt, "vec") || al_equal(pt, 0n)))) : (al_equal(hn, "at") ? al_or(xaBoxedVecTypeP(pt, mod), () => ((al_equal(pt, "vec") && al_bool((xaO2ModHasRawStructP(mod) === null))) || (al_equal(pt, "i32-vec") || al_equal(pt, "u8-vec")))) : null))) : null));
       if (al_truthy(ok)) {
         const et = xaExprType(expr, ctx, mod);
         if ((et === null)) {
@@ -11966,7 +11969,7 @@ export function xaLicmCollectLoop(stk: unknown, invset: unknown, ctx: unknown, m
             }
           } else {
             const gty = ((ngpr < 6n) ? xaLicmGprCandType(expr, invset, shad, ctx, mod, hasCfext, hasXmm, effun) : null);
-            if (((gty === null) === null)) {
+            if ((al_bool((gty === null)) === null)) {
               if (al_truthy(xaLicmCandHasP(expr, cands))) {
                 return xaLicmCollectLoop(rem, invset, ctx, mod, hasXmm, hasCfext, nf64, ngpr, uncondok, cands);
               } else {
@@ -12167,7 +12170,7 @@ export function xaLicmSubstEval(expr: unknown, shad: unknown, kstk: unknown, can
         }
       } else {
         const hit = xaLicmFindCand(expr, cands, 0n, shad);
-        if (((hit === null) === null)) {
+        if ((al_bool((hit === null)) === null)) {
           return xaLicmSubstCont(hit, kstk, cands);
         } else {
           return xaLicmSubstList(args, shad, cons([8n, hd], kstk), cands);
@@ -12557,7 +12560,7 @@ export function xaO2UnrollSafeGprLoop(stk: unknown, mod: unknown): unknown {
         return xaO2UnrollSafeGprLoop(rem, mod);
       } else {
         const loc = xaLexLookup(sn, xaFnctxXfcenv(ctx));
-        if ((((loc === null) === null) && (!(al_equal(head(loc), 3n))))) {
+        if (((al_bool((loc === null)) === null) && (!(al_equal(head(loc), 3n))))) {
           return xaO2UnrollSafeGprLoop(rem, mod);
         } else {
           return null;
@@ -12624,7 +12627,7 @@ export function xaO2UnrollSafeF64Loop(wl: unknown, ctx: unknown, mod: unknown): 
     if (symbolp(expr)) {
       const nm = String(expr);
       const loc = xaLexLookup(nm, xaFnctxXfcenv(ctx));
-      if ((((loc === null) === null) && al_equal(head(loc), 3n) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), "f64"))) {
+      if (((al_bool((loc === null)) === null) && al_equal(head(loc), 3n) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), "f64"))) {
         return xaO2UnrollSafeF64Loop(rem, ctx, mod);
       } else {
         return null;
@@ -12783,7 +12786,7 @@ export function xaCgTightXmmChainEmit(items: unknown, txmm: unknown, ctx: unknow
     const sop = head(it);
     const rhs = tail(it);
     const rloc = (symbolp(rhs) ? xaLexLookup(String(rhs), xaFnctxXfcenv(ctx)) : null);
-    if ((((rloc === null) === null) && al_equal(head(rloc), 3n) && (!(al_equal(nth(1n, rloc), txmm))))) {
+    if (((al_bool((rloc === null)) === null) && al_equal(head(rloc), 3n) && (!(al_equal(nth(1n, rloc), txmm))))) {
       return xaCgTightXmmChainEmit(tail(items), txmm, ctx, xaCmodEmit([sop, txmm, nth(1n, rloc)], mod));
     } else {
       const saved = xaFnctxXfcslot(ctx);
@@ -12815,14 +12818,14 @@ export function xaCgTightDirectGpr(item: unknown, ctx: unknown, mod: unknown): u
         return cons(ctx, (al_equal(head(args), 0n) ? mod : xaEmit(mod, addRi(rdst, (head(args) * 8n)))));
       } else if ((al_truthy(xaO2IsVarP(head(args), pname)) && symbolp(nth(1n, args)))) {
         const vl = xaLexLookup(String(nth(1n, args)), xaFnctxXfcenv(ctx));
-        if ((((vl === null) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
+        if (((al_bool((vl === null)) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
           return cons(ctx, xaEmit(mod, addRr(rdst, nth(1n, vl))));
         } else {
           return null;
         }
       } else if ((al_truthy(xaO2IsVarP(nth(1n, args), pname)) && symbolp(head(args)))) {
         const vl = xaLexLookup(String(head(args)), xaFnctxXfcenv(ctx));
-        if ((((vl === null) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
+        if (((al_bool((vl === null)) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
           return cons(ctx, xaEmit(mod, addRr(rdst, nth(1n, vl))));
         } else {
           return null;
@@ -12835,7 +12838,7 @@ export function xaCgTightDirectGpr(item: unknown, ctx: unknown, mod: unknown): u
         return cons(ctx, (al_equal(nth(1n, args), 0n) ? mod : xaEmit(mod, subRi(rdst, (nth(1n, args) * 8n)))));
       } else if ((al_truthy(xaO2IsVarP(head(args), pname)) && symbolp(nth(1n, args)))) {
         const vl = xaLexLookup(String(nth(1n, args)), xaFnctxXfcenv(ctx));
-        if ((((vl === null) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
+        if (((al_bool((vl === null)) === null) && al_equal(head(vl), 0n) && (!(al_equal(nth(1n, vl), rdst))))) {
           return cons(ctx, xaEmit(mod, subRr(rdst, nth(1n, vl))));
         } else {
           return null;
@@ -13011,7 +13014,7 @@ export function xaO2UnrollAnalyze(tst: unknown, thn: unknown, els: unknown, ctx:
       const arity = xaListLen(xaFnctxXfcparams(ctx));
       const sEls = xaO2UnrollMatchSelf(els, fname, arity, ctx);
       const sThn = ((sEls === null) ? xaO2UnrollMatchSelf(thn, fname, arity, ctx) : null);
-      const wanttrue = (sEls === null);
+      const wanttrue = al_bool((sEls === null));
       const selfargs = (al_truthy(wanttrue) ? sThn : sEls);
       const exitExpr = (al_truthy(wanttrue) ? els : thn);
       if (((selfargs === null) || al_truthy(xaExprUsesVarP(exitExpr, fname)))) {
@@ -13152,9 +13155,9 @@ export function xaCgTightTcoEmitIfOk(iname: unknown, iloc: unknown, dir: unknown
   } else if (((!(k3s === null)) && (!(otherGprs === null)) && (xaO2CallfreeExprsP(xaSelfExtractArgs(otherGprs, null), ctx, mod) === null))) {
     return null;
   } else if ((al_truthy(xaFnctxXfcleaf(ctx)) && al_truthy((() => {
-  const needLim = ((al_eq(head(liminfo), sym("param")) && ((xaO2UnrollPickLimreg(xaFnctxXfcenv(ctx)) === null) === null)) ? 1n : 0n);
+  const needLim = ((al_eq(head(liminfo), sym("param")) && (al_bool((xaO2UnrollPickLimreg(xaFnctxXfcenv(ctx)) === null)) === null)) ? 1n : 0n);
   const maxLets = xaO2TightMaxLets(cons(exitExpr, xaSelfExtractArgs(otherGprs, null)));
-  return (xaListLen(xaFnctxXfcfreeregs(ctx)) < (needLim + maxLets));
+  return al_bool((xaListLen(xaFnctxXfcfreeregs(ctx)) < (needLim + maxLets)));
 })()))) {
     return null;
   } else {
@@ -13181,7 +13184,7 @@ export function xaCgTightTcoTry(e0: unknown, ctx: unknown, mod: unknown): unknow
     } else {
       const ptypes = xaTypFnParams(xaFnctxXfcfn(ctx), mod);
       const guards = ((ptypes === null) ? null : xaSelfCollectGuards(selfargs, xaFnctxXfcparams(ctx), xaFnctxXfcparlocs(ctx), ptypes, ctx, mod, null));
-      if (((guards === null) === null)) {
+      if ((al_bool((guards === null)) === null)) {
         return null;
       } else {
         const otherChg = xaO2UnrollOtherChg(chg, iname, null);
@@ -13279,7 +13282,7 @@ export function xaF64abiFinishRet(intail: unknown, ctx: unknown, mod: unknown): 
 /** Check whether an expression is a non-`f64` atom loadable directly into a GPR inside `$f64` ABI codegen. */
 export function xaF64abiAtomOkP(expr: unknown, ctx: unknown): unknown {
   if (symbolp(expr)) {
-    return (!(al_equal(xaLexLookup(String(expr), xaFnctxXfcfix(ctx)), "f64")));
+    return al_bool((!(al_equal(xaLexLookup(String(expr), xaFnctxXfcfix(ctx)), "f64"))));
   } else {
     return xaAtomP(expr);
   }
@@ -13423,7 +13426,7 @@ export function xaF64abiRtIsF64P(expr: unknown, ctx: unknown, mod: unknown): unk
       if (al_truthy(xaSbHasP(hn, xaCmodXcmfuns(mod)))) {
         return al_or(xaO2FnF64abiP(hn, mod), () => pairp(xaF64StructAccIdx(hn, args, ctx, mod)));
       } else {
-        return ((al_equal(argc, 1n) && (al_equal(hn, "f64") || al_equal(hn, "f64sqrt"))) ? true : ((al_equal(argc, 2n) && (al_equal(hn, "f64+") || (al_equal(hn, "f64-") || (al_equal(hn, "f64*") || al_equal(hn, "f64/"))))) ? true : ((al_equal(argc, 2n) && (al_equal(hn, "__xa_raw_f64_ref") || al_equal(hn, "f64-vec-ref"))) ? true : ((al_equal(argc, 2n) && (al_equal(hn, "at") && al_equal(xaExprType(head(args), ctx, mod), "f64-vec"))) ? true : ((argc >= 2n) ? ((al_equal(hn, "+") || (al_equal(hn, "-") || (al_equal(hn, "*") || al_equal(hn, "/")))) ? xaF64abiAllF64P(args, ctx, mod) : null) : null)))));
+        return ((al_equal(argc, 1n) && (al_equal(hn, "f64") || al_equal(hn, "f64sqrt"))) ? true : ((al_equal(argc, 2n) && (al_equal(hn, "f64+") || al_equal(hn, "f64-") || al_equal(hn, "f64*") || al_equal(hn, "f64/"))) ? true : ((al_equal(argc, 2n) && (al_equal(hn, "__xa_raw_f64_ref") || al_equal(hn, "f64-vec-ref"))) ? true : ((al_equal(argc, 2n) && al_equal(hn, "at") && al_equal(xaExprType(head(args), ctx, mod), "f64-vec")) ? true : ((argc >= 2n) ? ((al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/")) ? xaF64abiAllF64P(args, ctx, mod) : null) : null)))));
       }
     }
   }
@@ -14090,7 +14093,7 @@ export function xaCgF64abiBranch(expr: unknown, wt: unknown, lbl: unknown, ctx: 
     } else if (al_equal(hn, "or")) {
       return xaCgF64abiBranchOr(args, wt, lbl, ctx, mod);
     } else if ((al_equal(argc, 1n) && (al_equal(hn, "not") || al_equal(hn, "null")))) {
-      return xaCgF64abiBranch(head(args), (wt === null), lbl, ctx, mod);
+      return xaCgF64abiBranch(head(args), al_bool((wt === null)), lbl, ctx, mod);
     } else if ((al_equal(argc, 2n) && (al_equal(hn, "f64<") || al_equal(hn, "f64<=") || al_equal(hn, "f64>") || al_equal(hn, "f64>=") || al_equal(hn, "f64=") || ((al_equal(hn, "<") || al_equal(hn, ">") || al_equal(hn, "=")) && al_truthy(xaF64abiRtIsF64P(head(args), ctx, mod)) && al_truthy(xaF64abiRtIsF64P(nth(1n, args), ctx, mod)))))) {
       return xaCgF64abiBranchF64cmp(hn, head(args), nth(1n, args), wt, lbl, ctx, mod);
     } else if ((al_equal(argc, 2n) && (al_equal(hn, "fx<") || al_equal(hn, "<") || al_equal(hn, "fx<=") || al_equal(hn, "<=") || al_equal(hn, "fx>") || al_equal(hn, ">") || al_equal(hn, "fx>=") || al_equal(hn, ">=") || al_equal(hn, "fx=") || al_equal(hn, "=")))) {

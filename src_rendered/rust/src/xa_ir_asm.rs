@@ -4596,7 +4596,7 @@ pub fn xa_gas_inst(ins: Val) -> Val {
             xa_gas_movsx_rr(nth(1, ins), nth(2, ins), nth(3, ins))
         }
         148 => {
-            xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << nth(4, ins))), nth(5, ins)), "\n")
+            xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << (nth(4, ins) & 63))), nth(5, ins)), "\n")
         }
         150 => {
             xa_cat5("  mov qword ptr gs:[", (nth(1, ins)).to_string(), "], ", (nth(2, ins)).to_string(), "\n")

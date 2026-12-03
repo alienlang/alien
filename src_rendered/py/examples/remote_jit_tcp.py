@@ -10,7 +10,25 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -89,7 +107,7 @@ def ast_bounded_p(form, max_nodes, max_depth):
 # so malformed requests are dropped before reaching the JIT sandbox.
 # local
 def valid_req_fields_p(reply_pid, reply_port, code, fn_name) -> bool:
-    return (((((((stringp(fn_name) and ((al_len(fn_name) > 0) and (al_len(fn_name) <= 128))) if al_truthy(ast_bounded_p(code, 4096, 64)) else None) if pairp(code) else None) if (reply_port <= 65535) else None) if (reply_port >= 1024) else None) if numberp(reply_port) else None) if al_truthy(pidp(reply_pid)) else None)
+    return (((((((stringp(fn_name) and (al_bool((al_len(fn_name) > 0)) and al_bool((al_len(fn_name) <= 128)))) if al_truthy(ast_bounded_p(code, 4096, 64)) else None) if pairp(code) else None) if (reply_port <= 65535) else None) if (reply_port >= 1024) else None) if numberp(reply_port) else None) if al_truthy(pidp(reply_pid)) else None)
 
 # Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.
 # local
@@ -98,7 +116,7 @@ def rstrip_nl_loop(s: str, end: int) -> str:
         return ""
     else:
         cc = al_at(s, al_wrap((end - 1)))
-        if ((cc == 10) or (cc == 13)):
+        if (al_num_eq(cc, 10) or al_num_eq(cc, 13)):
             return rstrip_nl_loop(s, al_wrap((end - 1)))
         else:
             return al_sub(s, 0, end)
@@ -106,7 +124,7 @@ def rstrip_nl_loop(s: str, end: int) -> str:
 # Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 # local
 def parse_port_pair(p1: int, p2_raw: int) -> int:
-    if (p2_raw == p1):
+    if al_num_eq(p2_raw, p1):
         if (p1 < 31999):
             return al_wrap((p1 + 1))
         else:
@@ -165,7 +183,7 @@ def mk_priv_dir() -> str:
     ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\""], "")
     rc = nth(0, ex)
     td = rstrip_nl_loop(nth(1, ex), al_len(nth(1, ex)))
-    if ((rc == 0) and (al_len(td) > 0) and (al_at(td, 0) == 47)):
+    if (al_num_eq(rc, 0) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
         return td
     else:
         raise RuntimeError("failed to create private temp dir")
@@ -176,8 +194,8 @@ def mk_priv_dir() -> str:
 def random_port() -> int:
     r = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "")
     out = rstrip_nl_loop(nth(1, r), al_len(nth(1, r)))
-    if ((nth(0, r) == 0) and (al_len(out) > 0)):
-        return int(out)
+    if (al_num_eq(nth(0, r), 0) and (al_len(out) > 0)):
+        return al_int(out)
     else:
         raise RuntimeError("no random port")
 

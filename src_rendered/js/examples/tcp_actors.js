@@ -5,7 +5,8 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
   for (const ch of s) {
@@ -46,7 +47,7 @@ function TcpOk(tag, doubled, count) { return { _tag: "TcpOk", tag, doubled, coun
 // local
 /** @returns {boolean} */
 function validTcpReqP(n, vals) {
-  return (numberp(n) && ((!f64p(n)) && vecp(vals)));
+  return (numberp(n) && (al_bool((!f64p(n))) && vecp(vals)));
 }
 
 /** Builds the TcpOk reply carrying twice the received integer and the vector's element count. */

@@ -8,8 +8,48 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -78,7 +118,7 @@ def xae_single(v):
 
 # Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
 def xae_fix61p(n):
-    return ((n >= -1152921504606846976) and (n <= 1152921504606846975))
+    return (al_bool((n >= -1152921504606846976)) and al_bool((n <= 1152921504606846975)))
 
 # Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
 def xae_to_fix61(n):
@@ -128,7 +168,7 @@ def xae_make_future(val):
 
 # Recognizes interpreted future objects without misclassifying ordinary closures.
 def xae_futurep(v):
-    return ((lambda desc: (vecp(desc) and ((al_len(desc) >= 2) and al_eq(al_at(desc, 0), xae_future_sentinel))))(v()) if al_truthy(functionp(v)) else None)
+    return ((lambda desc: (vecp(desc) and (al_bool((al_len(desc) >= 2)) and al_eq(al_at(desc, 0), xae_future_sentinel))))(v()) if al_truthy(functionp(v)) else None)
 
 # genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache)
 # Reads the global symbol-to-value binding map from evaluator state.
@@ -317,18 +357,18 @@ def xae_type_name(v):
 
 # Normalizes anonymous lambda/future/empty names to "function" for arity mismatch messages.
 def xae_arity_display_name(fn_name):
-    if ((fn_name is None) or (fn_name == "") or (fn_name == "<lambda>") or (fn_name == "<future>")):
+    if ((fn_name is None) or al_equal(fn_name, "") or al_equal(fn_name, "<lambda>") or al_equal(fn_name, "<future>")):
         return "function"
     else:
         return fn_name
 
 # Raises an exact-arity mismatch error matching the compiled runtime's diagnostic format.
 def xae_raise_arity(fn_name, expected, got):
-    return xae_raise(("Arity mismatch: " + xae_arity_display_name(fn_name) + " expects " + str(expected) + (" argument, got " if (expected == 1) else " arguments, got ") + str(got)))
+    return xae_raise(("Arity mismatch: " + xae_arity_display_name(fn_name) + " expects " + str(expected) + (" argument, got " if al_num_eq(expected, 1) else " arguments, got ") + str(got)))
 
 # Raises a minimum-arity mismatch error for variadic callables like funcall and apply.
 def xae_raise_arity_min(fn_name, min_n, got):
-    return xae_raise(("Arity mismatch: " + xae_arity_display_name(fn_name) + " expects at least " + str(min_n) + (" argument, got " if (min_n == 1) else " arguments, got ") + str(got)))
+    return xae_raise(("Arity mismatch: " + xae_arity_display_name(fn_name) + " expects at least " + str(min_n) + (" argument, got " if al_num_eq(min_n, 1) else " arguments, got ") + str(got)))
 
 # Tests whether a list has strictly more than a threshold number of pairs without scanning the full tail.
 def xae_len_gt_p(xs, lim):
@@ -408,11 +448,11 @@ def xae_expect_str(v, name):
 def xae_expect_vec(v, name):
     if vecp(v):
         return v
-    elif ((name == "vec-ref") or (name == "vec-set")):
+    elif (al_equal(name, "vec-ref") or al_equal(name, "vec-set")):
         return xae_raise((name + " expects vec, got " + xae_type_name(v)))
-    elif (name == "vec-len"):
+    elif al_equal(name, "vec-len"):
         return xae_raise("Index out of bounds")
-    elif (name == "pmap-vec"):
+    elif al_equal(name, "pmap-vec"):
         return xae_raise("Runtime type error")
     else:
         return xae_raise("Expected vector")
@@ -442,7 +482,7 @@ def xae_expect_slice(v, name):
 def xae_expect_f64num(v, name):
     if (f64p(v) or numberp(v)):
         return v
-    elif ((name == "f64-vec-from-list") or (name == "f64-vec-set")):
+    elif (al_equal(name, "f64-vec-from-list") or al_equal(name, "f64-vec-set")):
         return xae_raise(("expected an f64 value, got " + xae_type_name(v)))
     else:
         return xae_raise("Expected integer")
@@ -483,19 +523,19 @@ def xae_check_sym_list(xs, who):
 
 # Maps escapable ASCII control/quote/backslash byte codes to their Lisp string-literal escapes.
 def xae_esc_char(cc, ch):
-    match cc:
-        case 92:
-            return "\\\\"
-        case 34:
-            return "\\\""
-        case 10:
-            return "\\n"
-        case 9:
-            return "\\t"
-        case 13:
-            return "\\r"
-        case _:
-            return ch
+    __xar_case_k = cc
+    if al_equal(__xar_case_k, 92):
+        return "\\\\"
+    elif al_equal(__xar_case_k, 34):
+        return "\\\""
+    elif al_equal(__xar_case_k, 10):
+        return "\\n"
+    elif al_equal(__xar_case_k, 9):
+        return "\\t"
+    elif al_equal(__xar_case_k, 13):
+        return "\\r"
+    else:
+        return ch
 
 # Tail-recursively scans string bytes and wraps the escaped text in double quotes.
 def xae_esc_loop(s, idx, lim, acc):
@@ -503,7 +543,7 @@ def xae_esc_loop(s, idx, lim, acc):
         return bytes_concat(reverse(cons("\"", acc)))
     else:
         cc = al_at(s, idx)
-        rep = (xae_esc_char(cc, "") if ((cc == 92) or (cc == 34) or (cc == 10) or (cc == 9) or (cc == 13)) else string_ref(s, idx))
+        rep = (xae_esc_char(cc, "") if (al_num_eq(cc, 92) or al_num_eq(cc, 34) or al_num_eq(cc, 10) or al_num_eq(cc, 9) or al_num_eq(cc, 13)) else string_ref(s, idx))
         return xae_esc_loop(s, al_wrap((idx + 1)), lim, cons(rep, acc))
 
 # Formats a string as a double-quoted Lisp literal with standard backslash escapes.
@@ -512,7 +552,7 @@ def xae_escape_str(s):
 
 # Recognizes 2-element (quote x) lists so the formatter prints them using shorthand 'x syntax.
 def xae_is_quote_form(v):
-    return (pairp(v) and (al_eq(head(v), sym("quote")) and (pairp(tail(v)) and (tail(tail(v)) is None))))
+    return (pairp(v) and (al_eq(head(v), sym("quote")) and (pairp(tail(v)) and al_bool((tail(tail(v)) is None)))))
 
 # Splits a pair chain into reversed proper elements and its final tail (nil or dotted cdr).
 def xae_collect_list(cur, acc):
@@ -539,7 +579,7 @@ def xae_push_vec_elems(v, idx, stk):
         return stk
     else:
         s1 = cons(cons(1, al_at(v, idx)), stk)
-        if (idx == 0):
+        if al_num_eq(idx, 0):
             return s1
         else:
             return xae_push_vec_elems(v, al_wrap((idx - 1)), cons(cons(0, " "), s1))
@@ -553,7 +593,7 @@ def xae_fmt_loop(stk, out):
         rem = tail(stk)
         tag = head(top)
         item = tail(top)
-        if (tag == 0):
+        if al_num_eq(tag, 0):
             return xae_fmt_loop(rem, cons(item, out))
         elif (item is None):
             return xae_fmt_loop(rem, cons("nil", out))
@@ -672,10 +712,10 @@ def xae_format_pretty(val, ind):
                     rest_b = xae_fmt_pretty_items(tail(bnds), bindind, bpad, None)
                     body = tail(tail(val))
                     return ("(" + kw + " (" + first_b + rest_b + ")" + xae_fmt_pretty_items(body, nind, pad, None) + ")")
-                elif (al_eq(hd, sym("if")) and ((n == 3) or (n == 4))):
+                elif (al_eq(hd, sym("if")) and (al_num_eq(n, 3) or al_num_eq(n, 4))):
                     tst = xae_format_pretty(nth(1, val), al_wrap((ind + 4)))
                     thn = xae_format_pretty(nth(2, val), nind)
-                    if (n == 4):
+                    if al_num_eq(n, 4):
                         return ("(if " + tst + pad + thn + pad + xae_format_pretty(nth(3, val), nind) + ")")
                     else:
                         return ("(if " + tst + pad + thn + ")")
@@ -706,17 +746,17 @@ def xae_format_program(forms):
 
 # Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR).
 def xae_is_ws(cc):
-    return ((cc == 32) or ((cc == 9) or ((cc == 10) or (cc == 13))))
+    return (al_bool(al_num_eq(cc, 32)) or (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13)))))
 
 # Tests whether an ASCII byte code terminates an unquoted atom token.
 def xae_is_delim(cc):
-    return al_or(xae_is_ws(cc), lambda: ((cc == 40) or ((cc == 41) or ((cc == 59) or ((cc == 34) or ((cc == 39) or ((cc == 44) or (cc == 96))))))))
+    return al_or(xae_is_ws(cc), lambda: (al_bool(al_num_eq(cc, 40)) or (al_bool(al_num_eq(cc, 41)) or (al_bool(al_num_eq(cc, 59)) or (al_bool(al_num_eq(cc, 34)) or (al_bool(al_num_eq(cc, 39)) or (al_bool(al_num_eq(cc, 44)) or al_bool(al_num_eq(cc, 96)))))))))
 
 # Advances the scanner index past a semicolon line comment up to the terminating newline or EOF.
 def xae_skip_comment(s, idx, n):
     if (idx >= n):
         return idx
-    elif (al_at(s, idx) == 10):
+    elif al_num_eq(al_at(s, idx), 10):
         return idx
     else:
         return xae_skip_comment(s, al_wrap((idx + 1)), n)
@@ -732,33 +772,33 @@ def xae_scan_atom(s, idx, n):
 
 # Translates backslash escape characters inside string and |symbol| literals.
 def xae_unesc_char(cc, ch):
-    match cc:
-        case 110:
-            return "\n"
-        case 116:
-            return "\t"
-        case 114:
-            return "\r"
-        case 34:
-            return "\""
-        case 92:
-            return "\\"
-        case _:
-            return ch
+    __xar_case_k = cc
+    if al_equal(__xar_case_k, 110):
+        return "\n"
+    elif al_equal(__xar_case_k, 116):
+        return "\t"
+    elif al_equal(__xar_case_k, 114):
+        return "\r"
+    elif al_equal(__xar_case_k, 34):
+        return "\""
+    elif al_equal(__xar_case_k, 92):
+        return "\\"
+    else:
+        return ch
 
 # Scans a quoted string or |...| escaped symbol until its matching terminator, raising on EOF.
 def xae_scan_str(s, idx, n, seg_start, acc, term):
     if (idx >= n):
-        return xae_raise(("Unterminated string literal" if (term == 34) else "Unterminated |symbol|"))
+        return xae_raise(("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"))
     else:
         cc = al_at(s, idx)
-        if (cc == term):
+        if al_num_eq(cc, term):
             acc2 = (cons(al_sub(s, seg_start, idx), acc) if (idx > seg_start) else acc)
             return cons(al_wrap((idx + 1)), bytes_concat(reverse(acc2)))
-        elif ((cc == 92) and (al_wrap((idx + 1)) < n)):
+        elif (al_num_eq(cc, 92) and (al_wrap((idx + 1)) < n)):
             acc2 = (cons(al_sub(s, seg_start, idx), acc) if (idx > seg_start) else acc)
             ncc = al_at(s, al_wrap((idx + 1)))
-            rep = (xae_unesc_char(ncc, "") if ((ncc == 110) or (ncc == 116) or (ncc == 114) or (ncc == 34) or (ncc == 92)) else string_ref(s, al_wrap((idx + 1))))
+            rep = (xae_unesc_char(ncc, "") if (al_num_eq(ncc, 110) or al_num_eq(ncc, 116) or al_num_eq(ncc, 114) or al_num_eq(ncc, 34) or al_num_eq(ncc, 92)) else string_ref(s, al_wrap((idx + 1))))
             return xae_scan_str(s, al_wrap((idx + 2)), n, al_wrap((idx + 2)), cons(rep, acc2), term)
         else:
             return xae_scan_str(s, al_wrap((idx + 1)), n, seg_start, acc, term)
@@ -772,27 +812,27 @@ def xae_tok_loop(s, idx, n, acc):
         cc = al_at(s, idx)
         if al_truthy(xae_is_ws(cc)):
             return xae_tok_loop(s, al_wrap((idx + 1)), n, acc)
-        elif (cc == 59):
+        elif al_num_eq(cc, 59):
             return xae_tok_loop(s, xae_skip_comment(s, al_wrap((idx + 1)), n), n, acc)
-        elif ((cc == 35) and (al_wrap((idx + 1)) < n) and (al_at(s, al_wrap((idx + 1))) == 40)):
+        elif (al_num_eq(cc, 35) and (al_wrap((idx + 1)) < n) and al_num_eq(al_at(s, al_wrap((idx + 1))), 40)):
             return xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(6, None), acc))
-        elif (cc == 40):
+        elif al_num_eq(cc, 40):
             return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(1, None), acc))
-        elif (cc == 41):
+        elif al_num_eq(cc, 41):
             return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(2, None), acc))
-        elif (cc == 39):
+        elif al_num_eq(cc, 39):
             return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(3, None), acc))
-        elif (cc == 96):
+        elif al_num_eq(cc, 96):
             return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(7, None), acc))
-        elif (cc == 44):
-            if ((al_wrap((idx + 1)) < n) and (al_at(s, al_wrap((idx + 1))) == 64)):
+        elif al_num_eq(cc, 44):
+            if ((al_wrap((idx + 1)) < n) and al_num_eq(al_at(s, al_wrap((idx + 1))), 64)):
                 return xae_tok_loop(s, al_wrap((idx + 2)), n, cons(cons(9, None), acc))
             else:
                 return xae_tok_loop(s, al_wrap((idx + 1)), n, cons(cons(8, None), acc))
-        elif (cc == 34):
+        elif al_num_eq(cc, 34):
             res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 34)
             return xae_tok_loop(s, head(res), n, cons(cons(4, tail(res)), acc))
-        elif (cc == 124):
+        elif al_num_eq(cc, 124):
             res = xae_scan_str(s, al_wrap((idx + 1)), n, al_wrap((idx + 1)), None, 124)
             return xae_tok_loop(s, head(res), n, cons(cons(10, tail(res)), acc))
         else:
@@ -813,11 +853,11 @@ def xae_all_digits(s, idx, n):
 # Recognizes optional-minus decimal integer literals for exact Fixnum/BigInt parsing.
 def xae_is_int_str(s):
     n = al_len(s)
-    if (n == 0):
+    if al_num_eq(n, 0):
         return None
     else:
         c0 = al_at(s, 0)
-        if ((c0 == 45) and (n > 1)):
+        if (al_num_eq(c0, 45) and (n > 1)):
             return xae_all_digits(s, 1, n)
         else:
             return xae_all_digits(s, 0, n)
@@ -837,10 +877,10 @@ def xae_fl_digits(s, i, n):
 
 # Parses an optional [eE][+-]?D+ float exponent suffix, returning -1 if the exponent has no digits.
 def xae_fl_exp_end(s, i, n):
-    if ((i < n) and ((al_at(s, i) == 101) or (al_at(s, i) == 69))):
-        j = ((i + 2) if (((i + 1) < n) and ((al_at(s, (i + 1)) == 45) or (al_at(s, (i + 1)) == 43))) else (i + 1))
+    if ((i < n) and (al_equal(al_at(s, i), 101) or al_equal(al_at(s, i), 69))):
+        j = ((i + 2) if (((i + 1) < n) and (al_equal(al_at(s, (i + 1)), 45) or al_equal(al_at(s, (i + 1)), 43))) else (i + 1))
         k = xae_fl_digits(s, j, n)
-        if (k == j):
+        if al_equal(k, j):
             return -1
         else:
             return k
@@ -851,31 +891,31 @@ def xae_fl_exp_end(s, i, n):
 def xae_fl_lit_p(s):
     n = al_len(s)
     c0 = (al_at(s, 0) if (n > 0) else 0)
-    i1 = (1 if ((c0 == 45) or (c0 == 43)) else 0)
+    i1 = (1 if (al_equal(c0, 45) or al_equal(c0, 43)) else 0)
     e1 = xae_fl_digits(s, i1, n)
-    if (e1 == i1):
+    if al_equal(e1, i1):
         return None
     else:
-        dot = ((e1 < n) and (al_at(s, e1) == 46))
+        dot = (al_bool((e1 < n)) and al_equal(al_at(s, e1), 46))
         e2 = (xae_fl_digits(s, (e1 + 1), n) if al_truthy(dot) else e1)
-        if (al_truthy(dot) and (e2 == (e1 + 1))):
+        if (al_truthy(dot) and al_equal(e2, (e1 + 1))):
             return None
         else:
             e3 = xae_fl_exp_end(s, e2, n)
-            return ((dot if al_truthy(dot) else (e3 > e2)) if (e3 == n) else None)
+            return ((dot if al_truthy(dot) else al_bool((e3 > e2))) if al_equal(e3, n) else None)
 
 # Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol.
 def xae_parse_atom(s):
     low = string_downcase(s)
-    if (low == "nil"):
+    if al_equal(low, "nil"):
         return None
-    elif (low == "t"):
+    elif al_equal(low, "t"):
         return True
     elif al_truthy(xae_is_int_str(s)):
-        return int(s)
+        return al_int(s)
     elif al_truthy(xae_fl_lit_p(s)):
         return f64(s)
-    elif (s == "."):
+    elif al_equal(s, "."):
         return xae_dot_marker()
     else:
         return string_to_symbol(s)
@@ -886,11 +926,11 @@ def xae_wrap_quotes(val, qs):
         return val
     else:
         q = head(qs)
-        if (q == 7):
+        if al_num_eq(q, 7):
             return xae_wrap_quotes([sym("quasiquote"), val], tail(qs))
-        elif (q == 8):
+        elif al_num_eq(q, 8):
             return xae_wrap_quotes([sym("unquote"), val], tail(qs))
-        elif (q == 9):
+        elif al_num_eq(q, 9):
             return xae_wrap_quotes([sym("unquote-splicing"), val], tail(qs))
         else:
             return xae_wrap_quotes([sym("quote"), val], tail(qs))
@@ -902,7 +942,7 @@ def xae_dot_marker():
 
 # Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token.
 def xae_dot_p(x):
-    return (f64p(x) and (not (x == x)))
+    return (f64p(x) and al_bool((not al_num_eq(x, x))))
 
 # Converts a non-structural dotted-pair sentinel back into the ordinary symbol '.
 def xae_undot(x):
@@ -931,7 +971,7 @@ def xae_has_dot_penult(ritems):
 
 # Finalizes a closed list or #(...) vector frame, rejecting dotted pairs inside vector literals.
 def xae_close_frame(fkind, ritems):
-    if (fkind == 2):
+    if al_num_eq(fkind, 2):
         if al_truthy(xae_has_dot_penult(ritems)):
             return xae_raise("Dotted pair syntax not allowed inside vector literal")
         else:
@@ -962,33 +1002,33 @@ def xae_parse_loop(toks, stk, kstk, qstk):
         rem = tail(toks)
         kind = head(tok)
         val = tail(tok)
-        match kind:
-            case 3:
-                return xae_parse_loop(rem, stk, kstk, cons(cons(3, head(qstk)), tail(qstk)))
-            case 7:
-                return xae_parse_loop(rem, stk, kstk, cons(cons(7, head(qstk)), tail(qstk)))
-            case 8:
-                return xae_parse_loop(rem, stk, kstk, cons(cons(8, head(qstk)), tail(qstk)))
-            case 9:
-                return xae_parse_loop(rem, stk, kstk, cons(cons(9, head(qstk)), tail(qstk)))
-            case 1:
-                return xae_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
-            case 6:
-                return xae_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
-            case 2:
-                if (tail(stk) is None):
-                    return xae_raise("Unexpected ')'")
-                elif (not (head(qstk) is None)):
-                    return xae_raise("Dangling quote before ')'")
-                else:
-                    closed = xae_close_frame(head(kstk), head(stk))
-                    return xae_parse_attach(closed, tail(stk), tail(kstk), tail(qstk), rem)
-            case 4:
-                return xae_parse_attach(val, stk, kstk, qstk, rem)
-            case 10:
-                return xae_parse_attach(string_to_symbol(val), stk, kstk, qstk, rem)
-            case _:
-                return xae_parse_attach(xae_parse_atom(val), stk, kstk, qstk, rem)
+        __xar_case_k = kind
+        if al_equal(__xar_case_k, 3):
+            return xae_parse_loop(rem, stk, kstk, cons(cons(3, head(qstk)), tail(qstk)))
+        elif al_equal(__xar_case_k, 7):
+            return xae_parse_loop(rem, stk, kstk, cons(cons(7, head(qstk)), tail(qstk)))
+        elif al_equal(__xar_case_k, 8):
+            return xae_parse_loop(rem, stk, kstk, cons(cons(8, head(qstk)), tail(qstk)))
+        elif al_equal(__xar_case_k, 9):
+            return xae_parse_loop(rem, stk, kstk, cons(cons(9, head(qstk)), tail(qstk)))
+        elif al_equal(__xar_case_k, 1):
+            return xae_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
+        elif al_equal(__xar_case_k, 6):
+            return xae_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
+        elif al_equal(__xar_case_k, 2):
+            if (tail(stk) is None):
+                return xae_raise("Unexpected ')'")
+            elif (not (head(qstk) is None)):
+                return xae_raise("Dangling quote before ')'")
+            else:
+                closed = xae_close_frame(head(kstk), head(stk))
+                return xae_parse_attach(closed, tail(stk), tail(kstk), tail(qstk), rem)
+        elif al_equal(__xar_case_k, 4):
+            return xae_parse_attach(val, stk, kstk, qstk, rem)
+        elif al_equal(__xar_case_k, 10):
+            return xae_parse_attach(string_to_symbol(val), stk, kstk, qstk, rem)
+        else:
+            return xae_parse_attach(xae_parse_atom(val), stk, kstk, qstk, rem)
 
 # The compiler merges identical string / BigInt literals into one constant, so
 # (eq "ab" "ab") is t in compiled code: intern literals per source text.
@@ -999,14 +1039,14 @@ def xae_intern_toks(toks, m, acc):
         tok = head(toks)
         kind = head(tok)
         val = tail(tok)
-        if (kind == 4):
+        if al_num_eq(kind, 4):
             hit = m.get(val)
             if (hit is None):
                 return xae_intern_toks(tail(toks), map_put(m, val, [val]), cons(tok, acc))
             else:
                 return xae_intern_toks(tail(toks), m, cons(cons(4, head(hit)), acc))
-        elif ((kind == 5) and (al_len(val) >= 19) and al_truthy(xae_is_int_str(val))):
-            n = int(val)
+        elif (al_num_eq(kind, 5) and (al_len(val) >= 19) and al_truthy(xae_is_int_str(val))):
+            n = al_int(val)
             key = [sym("big"), val]
             hit = m.get(key)
             if (hit is None):
@@ -1071,14 +1111,14 @@ def xae_check_pure(val, who):
 def xae_pid_node_id(pid):
     s = format_sexp(pid)
     dot = string_find(s, ".", 6)
-    return int(al_sub(s, 6, dot))
+    return al_int(al_sub(s, 6, dot))
 
 # Extracts the numeric local actor id from a formatted #<pid node.local> value.
 def xae_pid_local_id(pid):
     s = format_sexp(pid)
     dot = string_find(s, ".", 6)
     n = al_len(s)
-    return int(al_sub(s, al_wrap((dot + 1)), al_wrap((n - 1))))
+    return al_int(al_sub(s, al_wrap((dot + 1)), al_wrap((n - 1))))
 
 # Serializes an interpreted closure descriptor and its captured lexical snapshot into a pure vector for spawn.
 def xae_snap_clo(desc, sub):
@@ -1242,14 +1282,14 @@ def xae_recv_mbox_until(deadline, genv):
     if (deadline < 0):
         m, ng = xae_recv_raw_blocking(genv)
         return (cons(sym("ok"), m), ng)
-    elif (deadline == 0):
+    elif al_num_eq(deadline, 0):
         return xae_recv_raw_timeout(0, genv)
     else:
         rem = (deadline - sys_time_ns())
         if (rem <= 0):
             return (None, genv)
         else:
-            wms0 = (rem // 1000000)
+            wms0 = al_div(rem, 1000000)
             wms = (1 if (wms0 <= 0) else wms0)
             hit, ng = xae_recv_raw_timeout(wms, genv)
             if (hit is None):
@@ -1387,7 +1427,7 @@ def xae_extract_bind_lhs(lhs):
     if symbolp(lhs):
         return lhs
     elif (pairp(lhs) and symbolp(head(lhs)) and pairp(tail(lhs)) and (tail(tail(lhs)) is None)):
-        _chk = (xae_check_bang_type(head(tail(lhs))) if (symbolp(head(tail(lhs))) and (al_len(str(head(tail(lhs)))) > 0) and (al_at(str(head(tail(lhs))), 0) == 33)) else True)
+        _chk = (xae_check_bang_type(head(tail(lhs))) if (symbolp(head(tail(lhs))) and (al_len(str(head(tail(lhs)))) > 0) and al_num_eq(al_at(str(head(tail(lhs))), 0), 33)) else True)
         return head(lhs)
     else:
         return None
@@ -1450,7 +1490,7 @@ def xae_case_match_list(key, datums):
     if (datums is None):
         return None
     elif pairp(datums):
-        if (key == head(datums)):
+        if al_equal(key, head(datums)):
             return True
         else:
             return xae_case_match_list(key, tail(datums))
@@ -1497,7 +1537,7 @@ def xae_eval_case_clauses(key, cls, lenv, genv):
         else:
             chd = head(cl)
             cbody = tail(cl)
-            hit = (True if (al_eq(chd, sym("else")) or al_eq(chd, True)) else (xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") if al_truthy(xae_case_float_key_p(chd)) else (xae_case_match_list(key, xae_case_check_datums(chd)) if pairp(chd) else (None if (chd is None) else (key == chd)))))
+            hit = (True if (al_eq(chd, sym("else")) or al_eq(chd, True)) else (xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") if al_truthy(xae_case_float_key_p(chd)) else (xae_case_match_list(key, xae_case_check_datums(chd)) if pairp(chd) else (None if (chd is None) else al_equal(key, chd)))))
             if al_truthy(hit):
                 if (cbody is None):
                     return (None, genv)
@@ -1511,9 +1551,9 @@ def xae_eval_case_clauses(key, cls, lenv, genv):
 # Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally.
 def xae_cond_default_p(tst, lenv, genv):
     if al_eq(tst, True):
-        return (xae_lenv_find(True, lenv) is None)
+        return al_bool((xae_lenv_find(True, lenv) is None))
     elif (al_eq(tst, sym("else")) or al_eq(tst, sym("otherwise"))):
-        return ((xae_lenv_find(tst, lenv) is None) and (not (tst in xae_genv_bindings(genv))))
+        return (al_bool((xae_lenv_find(tst, lenv) is None)) and al_bool((not (tst in xae_genv_bindings(genv)))))
     else:
         return None
 
@@ -1591,7 +1631,7 @@ def xae_eval_catch(body, lenv, genv):
     c0 = xae_genv_chk(genv)
     b0 = xae_genv_barrier(genv)
     caught = catch_return(lambda: (lambda v, ng: [xae_ok_sentinel, v, ng])(*(xae_eval_nt_raw(cons(sym("progn"), body), lenv, xae_genv_with_barrier(genv, None)))))
-    if (vecp(caught) and (al_len(caught) == 3) and (al_eq(al_at(caught, 0), xae_ok_sentinel) or al_eq(al_at(caught, 0), xae_ret_sentinel))):
+    if (vecp(caught) and al_num_eq(al_len(caught), 3) and (al_eq(al_at(caught, 0), xae_ok_sentinel) or al_eq(al_at(caught, 0), xae_ret_sentinel))):
         return (al_at(caught, 1), xae_genv_with_barrier(xae_genv_with_chk(xae_genv_with_depth(al_at(caught, 2), d0), c0), b0))
     else:
         raise ReturnVal(caught)
@@ -1645,7 +1685,7 @@ def xae_walk_apply_tail(cur, cnt, fn, large_ok):
         return cnt
     elif pairp(cur):
         ncnt = al_wrap((cnt + 1))
-        if ((ncnt == 1031) and (not al_truthy(large_ok))):
+        if (al_num_eq(ncnt, 1031) and (not al_truthy(large_ok))):
             return xae_raise_apply_limit(fn)
         else:
             return xae_walk_apply_tail(tail(cur), ncnt, fn, large_ok)
@@ -1725,7 +1765,7 @@ def xae_apply_tail(fn, arg_vals, genv):
             same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv))
             use_genv = (genv if al_truthy(same_env) else xae_genv_with_depth(cgenv, xae_genv_depth(genv)))
             chk_ctr = xae_genv_ctr(use_genv)
-            has_rt = ((rt == "any") or ((rt == "bool") or (not al_truthy(xae_pt_trivial_p(rt)))))
+            has_rt = (al_equal(rt, "any") or (al_equal(rt, "bool") or al_bool((not al_truthy(xae_pt_trivial_p(rt))))))
             call_lenv = xae_bind_params(params, arg_vals, clenv, cname)
             if (not (ptypes is None)):
                 xae_check_ptypes(ptypes, arg_vals, xae_genv_structs(use_genv), cname)
@@ -1801,7 +1841,7 @@ def xae_is_adt_variant_sym_p(s, smap):
         return None
     else:
         st = xae_struct_lookup(s, smap)
-        return ((not (st is None)) and numberp(head(st)))
+        return (al_bool((not (st is None))) and numberp(head(st)))
 
 # Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
 def xae_is_adt_match_p(cls, smap):
@@ -1820,7 +1860,7 @@ def xae_is_adt_match_p(cls, smap):
                     return xae_is_adt_match_p(tail(cls), smap)
             elif symbolp(pat):
                 sn = string_downcase(str(pat))
-                if ((sn == "_") or (sn == "else") or (sn == "t") or (sn == "nil")):
+                if (al_equal(sn, "_") or al_equal(sn, "else") or al_equal(sn, "t") or al_equal(sn, "nil")):
                     return xae_is_adt_match_p(tail(cls), smap)
                 elif al_truthy(xae_is_adt_variant_sym_p(pat, smap)):
                     return True
@@ -1831,7 +1871,7 @@ def xae_is_adt_match_p(cls, smap):
 
 # Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _.
 def xae_norm_top_pat(pat, is_adt):
-    if (al_truthy(is_adt) and (al_eq(pat, True) or (symbolp(pat) and al_truthy((lambda sn: ((sn == "t") or (sn == "else")))(string_downcase(str(pat))))))):
+    if (al_truthy(is_adt) and (al_eq(pat, True) or (symbolp(pat) and al_truthy((lambda sn: (al_equal(sn, "t") or al_equal(sn, "else")))(string_downcase(str(pat))))))):
         return sym("_")
     else:
         return pat
@@ -1849,7 +1889,7 @@ def xae_match_pat(pat, val, lenv, genv):
         else:
             return None
     elif (numberp(pat) or stringp(pat)):
-        if (val == pat):
+        if al_equal(val, pat):
             return cons(True, lenv)
         else:
             return None
@@ -1871,16 +1911,16 @@ def xae_match_pat(pat, val, lenv, genv):
             if ((not (st is None)) and numberp(head(st))):
                 vtag = head(st)
                 nf = tail(st)
-                if (not (nf == 0)):
+                if (not al_num_eq(nf, 0)):
                     return xae_raise(("match: wrong arity for variant " + str(pat)))
-                elif (vecp(val) and (al_len(val) == 1) and numberp(al_at(val, 0)) and (al_at(val, 0) == vtag)):
+                elif (vecp(val) and al_num_eq(al_len(val), 1) and numberp(al_at(val, 0)) and al_num_eq(al_at(val, 0), vtag)):
                     return cons(True, lenv)
                 else:
                     return None
             else:
                 return cons(True, cons(cons(pat, val), lenv))
     elif (not pairp(pat)):
-        if (val == pat):
+        if al_equal(val, pat):
             return cons(True, lenv)
         else:
             return None
@@ -1890,12 +1930,12 @@ def xae_match_pat(pat, val, lenv, genv):
         if (not symbolp(hd)):
             return xae_raise("match: invalid pattern")
         elif al_eq(hd, sym("quote")):
-            if (pairp(pargs) and (val == head(pargs))):
+            if (pairp(pargs) and al_equal(val, head(pargs))):
                 return cons(True, lenv)
             else:
                 return None
         elif al_eq(hd, sym("__xa_vec_lit")):
-            if (val == vec(*pargs)):
+            if al_equal(val, vec(*pargs)):
                 return cons(True, lenv)
             else:
                 return None
@@ -1914,7 +1954,7 @@ def xae_match_pat(pat, val, lenv, genv):
                     return xae_match_pat(head(tail(pargs)), tail(val), tail(r1), genv)
         elif al_eq(hd, sym("vec")):
             k = xae_proper_list_len_loop(pargs, 0)
-            if (vecp(val) and (al_len(val) == k)):
+            if (vecp(val) and al_num_eq(al_len(val), k)):
                 return xae_match_vec_elems(pargs, val, 0, k, lenv, genv)
             else:
                 return None
@@ -1928,9 +1968,9 @@ def xae_match_pat(pat, val, lenv, genv):
                 tag = head(st)
                 nf = tail(st)
                 np = xae_proper_list_len_loop(pargs, 0)
-                if (not (np == nf)):
+                if (not al_num_eq(np, nf)):
                     return xae_raise(("match: wrong arity for struct " + str(hd)))
-                elif (vecp(val) and (al_len(val) == al_wrap((nf + 1))) and (al_at(val, 0) == tag)):
+                elif (vecp(val) and al_num_eq(al_len(val), al_wrap((nf + 1))) and al_equal(al_at(val, 0), tag)):
                     return xae_match_vec_elems(pargs, val, 1, al_wrap((nf + 1)), lenv, genv)
                 else:
                     return None
@@ -1990,7 +2030,7 @@ def xae_split_match_clause(cl):
     else:
         pat = head(cl)
         crest = tail(cl)
-        if (pairp(crest) and symbolp(head(crest)) and (string_downcase(str(head(crest))) == ":when")):
+        if (pairp(crest) and symbolp(head(crest)) and al_equal(string_downcase(str(head(crest))), ":when")):
             if (not pairp(tail(crest))):
                 return xae_raise("Match error: :when expects guard expression")
             elif (not pairp(tail(tail(crest)))):
@@ -2056,15 +2096,15 @@ def xae_known_type_sym_p(sym_2):
         return None
     else:
         s = string_downcase(str(sym_2))
-        return ((s == "i64") or ((s == "int") or ((s == "fixnum") or ((s == "f64") or ((s == "float") or ((s == "bool") or ((s == "boolean") or ((s == "str") or ((s == "string") or ((s == "sym") or ((s == "symbol") or ((s == "slice") or ((s == "f64-vec") or ((s == "i64-vec") or ((s == "f32-vec") or ((s == "i32-vec") or ((s == "u8-vec") or ((s == "vec") or ((s == "vector") or ((s == "map") or ((s == "pid") or ((s == "any") or ((s == "t") or ((s == "nil") or ((s == "_") or ((s == "list") or ((s == "pair") or ((s == "fn") or ((s == "function") or ((s == "values") or ((s == "struct") or ((s == "data") or ((s == "module") or (s == "import"))))))))))))))))))))))))))))))))))
+        return (al_equal(s, "i64") or (al_equal(s, "int") or (al_equal(s, "fixnum") or (al_equal(s, "f64") or (al_equal(s, "float") or (al_equal(s, "bool") or (al_equal(s, "boolean") or (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or (al_equal(s, "symbol") or (al_equal(s, "slice") or (al_equal(s, "f64-vec") or (al_equal(s, "i64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or (al_equal(s, "u8-vec") or (al_equal(s, "vec") or (al_equal(s, "vector") or (al_equal(s, "map") or (al_equal(s, "pid") or (al_equal(s, "any") or (al_equal(s, "t") or (al_equal(s, "nil") or (al_equal(s, "_") or (al_equal(s, "list") or (al_equal(s, "pair") or (al_equal(s, "fn") or (al_equal(s, "function") or (al_equal(s, "values") or (al_equal(s, "struct") or (al_equal(s, "data") or (al_equal(s, "module") or al_equal(s, "import"))))))))))))))))))))))))))))))))))
 
 # Lists the container base types eligible for ! uniqueness/FBIP annotations.
 def xae_type_fbip_base_p(s):
-    return ((s == "vec") or ((s == "map") or ((s == "i64-vec") or ((s == "f64-vec") or ((s == "f32-vec") or ((s == "i32-vec") or (s == "u8-vec")))))))
+    return (al_equal(s, "vec") or (al_equal(s, "map") or (al_equal(s, "i64-vec") or (al_equal(s, "f64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))))))
 
 # Tests whether a symbol starts with '!' (used for capability and uniqueness type annotations).
 def xae_sym_bang_p(x):
-    return ((lambda s: ((al_len(s) > 0) and (al_at(s, 0) == 33)))(str(x)) if symbolp(x) else None)
+    return ((lambda s: (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33))))(str(x)) if symbolp(x) else None)
 
 # Validates a !-prefixed uniqueness type annotation and returns its lowercase base container name.
 def xae_check_bang_type(typ):
@@ -2091,7 +2131,7 @@ def xae_validate_type_expr_bangs(texpr):
 
 # Recognizes built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
 def xae_builtin_type_ctor_p(s):
-    return ((s == "vec") or ((s == "list") or ((s == "map") or ((s == "pair") or ((s == "values") or ((s == "fn") or (s == "struct")))))))
+    return (al_equal(s, "vec") or (al_equal(s, "list") or (al_equal(s, "map") or (al_equal(s, "pair") or (al_equal(s, "values") or (al_equal(s, "fn") or al_equal(s, "struct")))))))
 
 # Validates and lowercases generic type parameters, rejecting reserved names, slashes, !-prefixes, and duplicates.
 def xae_parse_tparams_loop(ps, nstr, seen, acc):
@@ -2104,7 +2144,7 @@ def xae_parse_tparams_loop(ps, nstr, seen, acc):
         else:
             raw = str(p)
             low = string_downcase(raw)
-            if ((al_len(raw) == 0) or (al_at(raw, 0) == 33) or (string_find(raw, "/", 0) >= 0) or al_truthy(xae_known_type_sym_p(p))):
+            if (al_num_eq(al_len(raw), 0) or al_num_eq(al_at(raw, 0), 33) or (string_find(raw, "/", 0) >= 0) or al_truthy(xae_known_type_sym_p(p))):
                 return xae_raise(("Type error: invalid type parameter " + raw + " in " + nstr))
             elif (low in seen):
                 return xae_raise(("Type error: duplicate type parameter " + low + " in " + nstr))
@@ -2133,7 +2173,7 @@ def xae_split_mod_prefix_loop(s, i, last):
         else:
             return cons(al_sub(s, 0, al_wrap((last + 1))), al_sub(s, al_wrap((last + 1)), al_len(s)))
     else:
-        return xae_split_mod_prefix_loop(s, al_wrap((i + 1)), (i if (al_at(s, i) == 47) else last))
+        return xae_split_mod_prefix_loop(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
 
 # Splits a possibly module-qualified type name into (prefix-with-slash . base-name).
 def xae_split_mod_prefix(s):
@@ -2150,7 +2190,7 @@ def xae_lookup_tdecl_arity(nm, smap):
 # Lowercases a type symbol and strips any leading '!' uniqueness sigil.
 def xae_unbang_type_str(sym_2):
     s = string_downcase(str(sym_2))
-    if ((al_len(s) > 1) and (al_at(s, 0) == 33)):
+    if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
         return al_sub(s, 1, al_len(s))
     else:
         return s
@@ -2168,31 +2208,31 @@ def xae_type_expr_list_p(xs, smap):
 def xae_type_expr_p(expr, smap):
     if symbolp(expr):
         s = xae_unbang_type_str(expr)
-        return al_or(xae_known_type_sym_p(expr), lambda: al_or(xae_sym_bang_p(expr), lambda: (lambda ar: ((not (ar is None)) and (ar == 0)))(xae_lookup_tdecl_arity(s, smap))))
+        return al_or(xae_known_type_sym_p(expr), lambda: al_or(xae_sym_bang_p(expr), lambda: (lambda ar: (al_bool((not (ar is None))) and al_bool(al_num_eq(ar, 0))))(xae_lookup_tdecl_arity(s, smap))))
     elif (pairp(expr) and (xae_proper_list_len_loop(expr, 0) >= 0) and symbolp(head(expr)) and (not (head(expr) is None)) and (not al_eq(head(expr), True))):
         hd = head(expr)
         args = tail(expr)
         s = xae_unbang_type_str(hd)
         n = xae_proper_list_len_loop(args, 0)
-        if ((s == "list") or (s == "vec")):
-            return (xae_type_expr_p(head(args), smap) if (n == 1) else None)
-        elif ((s == "map") or (s == "pair")):
-            return (xae_type_expr_list_p(args, smap) if (n == 2) else None)
-        elif (s == "values"):
+        if (al_equal(s, "list") or al_equal(s, "vec")):
+            return (xae_type_expr_p(head(args), smap) if al_num_eq(n, 1) else None)
+        elif (al_equal(s, "map") or al_equal(s, "pair")):
+            return (xae_type_expr_list_p(args, smap) if al_num_eq(n, 2) else None)
+        elif al_equal(s, "values"):
             return xae_type_expr_list_p(args, smap)
-        elif (s == "struct"):
-            return (xae_type_expr_p(head(args), smap) if (n == 1) else None)
-        elif ((s == "fn") or (s == "function")):
-            return (((xae_type_expr_p(head(tail(args)), smap) if al_truthy(xae_type_expr_list_p(head(args), smap)) else None) if (xae_proper_list_len_loop(head(args), 0) >= 0) else None) if (n == 2) else None)
+        elif al_equal(s, "struct"):
+            return (xae_type_expr_p(head(args), smap) if al_num_eq(n, 1) else None)
+        elif (al_equal(s, "fn") or al_equal(s, "function")):
+            return (((xae_type_expr_p(head(tail(args)), smap) if al_truthy(xae_type_expr_list_p(head(args), smap)) else None) if (xae_proper_list_len_loop(head(args), 0) >= 0) else None) if al_num_eq(n, 2) else None)
         else:
             ar = xae_lookup_tdecl_arity(string_downcase(str(hd)), smap)
-            return (((xae_type_expr_list_p(args, smap) if (n == ar) else None) if (ar > 0) else None) if (not (ar is None)) else None)
+            return (((xae_type_expr_list_p(args, smap) if al_num_eq(n, ar) else None) if (ar > 0) else None) if (not (ar is None)) else None)
     else:
         return None
 
 # Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
 def xae_split_ret_refinement(rawret, smap):
-    if (pairp(rawret) and (xae_proper_list_len_loop(rawret, 0) == 2)):
+    if (pairp(rawret) and al_num_eq(xae_proper_list_len_loop(rawret, 0), 2)):
         t0 = head(rawret)
         p0 = head(tail(rawret))
         if al_eq(p0, sym("result")):
@@ -2206,7 +2246,7 @@ def xae_split_ret_refinement(rawret, smap):
 
 # Validates lowercase capability names against Alien's supported capability set.
 def xae_cap_name_valid_p(low):
-    return ((low == "io") or ((low == "fs-ro") or ((low == "fs-rw") or ((low == "fs") or ((low == "net") or ((low == "exec") or ((low == "actors") or ((low == "jit") or ((low == "try") or (low == "dyn"))))))))))
+    return (al_equal(low, "io") or (al_equal(low, "fs-ro") or (al_equal(low, "fs-rw") or (al_equal(low, "fs") or (al_equal(low, "net") or (al_equal(low, "exec") or (al_equal(low, "actors") or (al_equal(low, "jit") or (al_equal(low, "try") or al_equal(low, "dyn"))))))))))
 
 # Validates a single !cap annotation, explicitly rejecting the removed !pure annotation.
 def xae_check_one_cap(sym_2):
@@ -2214,11 +2254,11 @@ def xae_check_one_cap(sym_2):
         return xae_raise(("Unknown capability annotation: " + xae_format_sexp(sym_2)))
     else:
         raw = str(sym_2)
-        if ((al_len(raw) < 2) or (not (al_at(raw, 0) == 33))):
+        if ((al_len(raw) < 2) or (not al_num_eq(al_at(raw, 0), 33))):
             return xae_raise(("Unknown capability annotation: " + raw))
         else:
             low = string_downcase(al_sub(raw, 1, al_len(raw)))
-            if (low == "pure"):
+            if al_equal(low, "pure"):
                 return xae_raise("Capability error: functions are pure by default; !pure is removed")
             elif al_truthy(xae_cap_name_valid_p(low)):
                 return low
@@ -2268,11 +2308,11 @@ def xae_rev_append(rxs, tail_2):
 def xae_split_contracts_loop(forms, reqs_rev, ens_rev, decs_rev):
     if (pairp(forms) and pairp(tail(forms)) and pairp(head(forms)) and symbolp(head(head(forms)))):
         hd = string_downcase(str(head(head(forms))))
-        if (hd == "requires"):
+        if al_equal(hd, "requires"):
             return xae_split_contracts_loop(tail(forms), xae_rev_append(tail(head(forms)), reqs_rev), ens_rev, decs_rev)
-        elif (hd == "ensures"):
+        elif al_equal(hd, "ensures"):
             return xae_split_contracts_loop(tail(forms), reqs_rev, xae_rev_append(tail(head(forms)), ens_rev), decs_rev)
-        elif (hd == "decreases"):
+        elif al_equal(hd, "decreases"):
             return xae_split_contracts_loop(tail(forms), reqs_rev, ens_rev, xae_rev_append(tail(head(forms)), decs_rev))
         else:
             return [reverse(reqs_rev), reverse(ens_rev), reverse(decs_rev), forms]
@@ -2343,25 +2383,25 @@ def xae_struct_pt(s):
 
 # Normalizes a lowercase atomic type name into the evaluator's compact runtime type descriptor.
 def xae_norm_sym_type(s):
-    if ((s == "any") or (s == "t") or (s == "nil")):
+    if (al_equal(s, "any") or al_equal(s, "t") or al_equal(s, "nil")):
         return 0
-    elif ((s == "i64") or (s == "int") or (s == "fixnum")):
+    elif (al_equal(s, "i64") or al_equal(s, "int") or al_equal(s, "fixnum")):
         return 1
-    elif ((s == "f64") or (s == "float")):
+    elif (al_equal(s, "f64") or al_equal(s, "float")):
         return "f64"
-    elif ((s == "bool") or (s == "boolean")):
+    elif (al_equal(s, "bool") or al_equal(s, "boolean")):
         return "bool"
-    elif ((s == "str") or (s == "string")):
+    elif (al_equal(s, "str") or al_equal(s, "string")):
         return "str"
-    elif ((s == "sym") or (s == "symbol")):
+    elif (al_equal(s, "sym") or al_equal(s, "symbol")):
         return "sym"
-    elif ((s == "slice") or (s == "f64-vec") or (s == "i64-vec") or (s == "f32-vec") or (s == "i32-vec") or (s == "u8-vec")):
+    elif (al_equal(s, "slice") or al_equal(s, "f64-vec") or al_equal(s, "i64-vec") or al_equal(s, "f32-vec") or al_equal(s, "i32-vec") or al_equal(s, "u8-vec")):
         return s
-    elif ((s == "vec") or (s == "vector")):
+    elif (al_equal(s, "vec") or al_equal(s, "vector")):
         return "vec"
-    elif ((s == "map") or (s == "pid") or (s == "pair") or (s == "list")):
+    elif (al_equal(s, "map") or al_equal(s, "pid") or al_equal(s, "pair") or al_equal(s, "list")):
         return s
-    elif ((s == "fn") or (s == "function")):
+    elif (al_equal(s, "fn") or al_equal(s, "function")):
         return "fn"
     else:
         return xae_struct_pt(s)
@@ -2372,7 +2412,7 @@ def xae_norm_type(typ, tpset):
         return 0
     elif symbolp(typ):
         s = string_downcase(str(typ))
-        if ((al_len(s) > 1) and (al_at(s, 0) == 33)):
+        if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
             return xae_norm_sym_type(al_sub(s, 1, al_len(s)))
         elif (s in tpset):
             return 0
@@ -2380,11 +2420,11 @@ def xae_norm_type(typ, tpset):
             return xae_norm_sym_type(s)
     elif (pairp(typ) and symbolp(head(typ))):
         hs = string_downcase(str(head(typ)))
-        if ((hs == "vec") or (hs == "list") or (hs == "map") or (hs == "pair") or (hs == "fn")):
+        if (al_equal(hs, "vec") or al_equal(hs, "list") or al_equal(hs, "map") or al_equal(hs, "pair") or al_equal(hs, "fn")):
             return hs
-        elif (hs == "values"):
+        elif al_equal(hs, "values"):
             return 0
-        elif ((hs == "struct") and pairp(tail(typ)) and symbolp(head(tail(typ)))):
+        elif (al_equal(hs, "struct") and pairp(tail(typ)) and symbolp(head(tail(typ)))):
             return xae_struct_pt(string_downcase(str(head(tail(typ)))))
         else:
             return xae_struct_pt(hs)
@@ -2396,7 +2436,7 @@ def xae_norm_type(typ, tpset):
 # `-> (values ...)` declares multiple results and keeps them (marker nil).
 # Recognizes a (values ...) return-type annotation so multiple return values are not truncated.
 def xae_values_type_p(typ):
-    return (pairp(typ) and (symbolp(head(typ)) and (string_downcase(str(head(typ))) == "values")))
+    return (pairp(typ) and (symbolp(head(typ)) and al_equal(string_downcase(str(head(typ))), "values")))
 
 # Produces the return-type check marker for a -> annotation, preserving multi-values only for -> (values ...).
 def xae_ret_marker(typ):
@@ -2404,66 +2444,66 @@ def xae_ret_marker(typ):
         return None
     else:
         nt = xae_norm_type(typ, {})
-        if (nt == 0):
+        if al_equal(nt, 0):
             return "any"
         else:
             return nt
 
 # Checks whether an integer fits in signed 64-bit two's-complement raw i64 range.
 def xae_fix64p(v):
-    return (numberp(v) and ((v >= -9223372036854775808) and (v <= 9223372036854775807)))
+    return (numberp(v) and (al_bool((v >= -9223372036854775808)) and al_bool((v <= 9223372036854775807))))
 
 # Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, and fixnum/raw-i64 checks.
 def xae_type_ok_p(pt, v, smap):
-    if (pt == 0):
+    if al_equal(pt, 0):
         return True
-    elif (pt == "any"):
+    elif al_equal(pt, "any"):
         return True
-    elif (pt == 1):
+    elif al_equal(pt, 1):
         return (xae_fix61p(v) if numberp(v) else None)
     elif pairp(pt):
         st = smap.get(head(pt))
         if ((not (st is None)) and symbolp(head(st))):
-            return (vecp(v) and ((al_len(v) == al_wrap((tail(st) + 1))) and al_eq(al_at(v, 0), head(st))))
+            return (vecp(v) and (al_bool(al_num_eq(al_len(v), al_wrap((tail(st) + 1)))) and al_eq(al_at(v, 0), head(st))))
         else:
             dt = smap.get(tail(pt))
             if (dt is None):
                 return True
             else:
-                return (((lambda tg: ((((tg >= head(dt)) and (tg < al_wrap((head(dt) + tail(dt))))) if al_truthy(xae_fix61p(tg)) else None) if numberp(tg) else None))(al_at(v, 0)) if (al_len(v) >= 1) else None) if vecp(v) else None)
-    elif (pt == "f64"):
+                return (((lambda tg: (((al_bool((tg >= head(dt))) and al_bool((tg < al_wrap((head(dt) + tail(dt)))))) if al_truthy(xae_fix61p(tg)) else None) if numberp(tg) else None))(al_at(v, 0)) if (al_len(v) >= 1) else None) if vecp(v) else None)
+    elif al_equal(pt, "f64"):
         return f64p(v)
-    elif (pt == "str"):
+    elif al_equal(pt, "str"):
         return stringp(v)
-    elif (pt == "sym"):
+    elif al_equal(pt, "sym"):
         return symbolp(v)
-    elif (pt == "bool"):
+    elif al_equal(pt, "bool"):
         return True
-    elif (pt == "list"):
-        return ((v is None) or pairp(v))
-    elif (pt == "pair"):
+    elif al_equal(pt, "list"):
+        return (al_bool((v is None)) or pairp(v))
+    elif al_equal(pt, "pair"):
         return pairp(v)
-    elif (pt == "fn"):
+    elif al_equal(pt, "fn"):
         return functionp(v)
-    elif (pt == "vec"):
+    elif al_equal(pt, "vec"):
         return vecp(v)
-    elif (pt == "map"):
+    elif al_equal(pt, "map"):
         return mapp(v)
-    elif (pt == "slice"):
+    elif al_equal(pt, "slice"):
         return slicep(v)
-    elif (pt == "pid"):
+    elif al_equal(pt, "pid"):
         return pidp(v)
-    elif (pt == "i64-vec"):
-        return isinstance(v, list)
-    elif (pt == "f32-vec"):
-        return isinstance(v, list)
-    elif (pt == "i32-vec"):
-        return isinstance(v, list)
-    elif (pt == "u8-vec"):
-        return isinstance(v, list)
-    elif (pt == "f64-vec"):
-        return isinstance(v, list)
-    elif (pt == "i64raw"):
+    elif al_equal(pt, "i64-vec"):
+        return al_bool(isinstance(v, list))
+    elif al_equal(pt, "f32-vec"):
+        return al_bool(isinstance(v, list))
+    elif al_equal(pt, "i32-vec"):
+        return al_bool(isinstance(v, list))
+    elif al_equal(pt, "u8-vec"):
+        return al_bool(isinstance(v, list))
+    elif al_equal(pt, "f64-vec"):
+        return al_bool(isinstance(v, list))
+    elif al_equal(pt, "i64raw"):
         return xae_fix64p(v)
     else:
         return True
@@ -2474,12 +2514,12 @@ def xae_check_ptypes(pts, vals, smap, cname):
         return True
     elif al_truthy(xae_type_ok_p(head(pts), head(vals), smap)):
         return xae_check_ptypes(tail(pts), tail(vals), smap, cname)
-    elif (head(pts) == 1):
+    elif al_equal(head(pts), 1):
         if numberp(head(vals)):
             return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
         else:
             return xae_raise(("Type error: expected i64, got " + xae_type_name(head(vals))))
-    elif (head(pts) == "i64raw"):
+    elif al_equal(head(pts), "i64raw"):
         if numberp(head(vals)):
             return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
         else:
@@ -2493,12 +2533,12 @@ def xae_check_rets(pend, v, smap, cname):
         return True
     elif al_truthy(xae_type_ok_p(head(pend), v, smap)):
         return xae_check_rets(tail(pend), v, smap, cname)
-    elif (head(pend) == 1):
+    elif al_equal(head(pend), 1):
         if numberp(v):
             return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
         else:
             return xae_raise(("Type error: expected i64, got " + xae_type_name(v)))
-    elif (head(pend) == "i64raw"):
+    elif al_equal(head(pend), "i64raw"):
         if numberp(v):
             return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
         else:
@@ -2508,13 +2548,13 @@ def xae_check_rets(pend, v, smap, cname):
 
 # Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check.
 def xae_pt_trivial_p(pt):
-    return ((pt is None) or ((pt == 0) or (pt == "bool")))
+    return (al_bool((pt is None)) or (al_equal(pt, 0) or al_equal(pt, "bool")))
 
 # Tests whether a return-type descriptor is already registered in the current tail frame's pending list.
 def xae_pt_in(pt, xs):
     if (xs is None):
         return None
-    elif (pt == head(xs)):
+    elif al_equal(pt, head(xs)):
         return True
     else:
         return xae_pt_in(pt, tail(xs))
@@ -2528,7 +2568,7 @@ def xae_pt_in(pt, xs):
 def xae_eval_seq_rt(body, lenv, cgenv, rt, cname):
     cur = xae_genv_chk(cgenv)
     d = xae_genv_depth(cgenv)
-    if ((not (cur is None)) and (head(cur) == d)):
+    if ((not (cur is None)) and al_num_eq(head(cur), d)):
         g1 = (cgenv if al_truthy(xae_pt_in(rt, tail(cur))) else xae_genv_with_chk(cgenv, cons(d, cons(rt, tail(cur)))))
         return xae_eval_seq(body, lenv, g1)
     elif (d >= xae_max_depth(cgenv)):
@@ -2538,7 +2578,7 @@ def xae_eval_seq_rt(body, lenv, cgenv, rt, cname):
         g1 = xae_genv_with_chk(xae_genv_with_depth(cgenv, nd), cons(nd, [rt]))
         res, ng = xae_eval_seq(body, lenv, g1)
         pend_pair = xae_genv_chk(ng)
-        pend = (tail(pend_pair) if (pairp(pend_pair) and (head(pend_pair) == nd)) else [rt])
+        pend = (tail(pend_pair) if (pairp(pend_pair) and al_num_eq(head(pend_pair), nd)) else [rt])
         ng1 = xae_genv_with_chk(xae_genv_with_depth(ng, d), cur)
         xae_check_rets(pend, xae_single(res), xae_genv_structs(ng1), cname)
         return (xae_single(res), ng1)
@@ -2554,7 +2594,7 @@ def xae_params_ptypes(xs, tpset):
 def xae_all_trivial_p(pts):
     if (pts is None):
         return True
-    elif (head(pts) == 0):
+    elif al_equal(head(pts), 0):
         return xae_all_trivial_p(tail(pts))
     else:
         return None
@@ -2568,7 +2608,7 @@ def xae_field_texpr_p(texpr, tpset, smap):
         return True
     elif symbolp(texpr):
         low = string_downcase(str(texpr))
-        return ((string_find(low, "/", 0) >= 0) or ((low in tpset) or ((not (smap.get(texpr) is None)) or ((not (smap.get(string_to_symbol(low)) is None)) or (not (smap.get(string_to_symbol(("__typ_decl:" + low))) is None))))))
+        return (al_bool((string_find(low, "/", 0) >= 0)) or (al_bool((low in tpset)) or (al_bool((not (smap.get(texpr) is None))) or (al_bool((not (smap.get(string_to_symbol(low)) is None))) or al_bool((not (smap.get(string_to_symbol(("__typ_decl:" + low))) is None)))))))
     elif (pairp(texpr) and (xae_proper_list_len_loop(texpr, 0) >= 0) and symbolp(head(texpr))):
         return True
     else:
@@ -2600,7 +2640,7 @@ def xae_field_pts(raw_fields, tpset):
 def xae_all_i64_pts_p(pts):
     if (pts is None):
         return True
-    elif (head(pts) == 1):
+    elif al_equal(head(pts), 1):
         return xae_all_i64_pts_p(tail(pts))
     else:
         return None
@@ -2656,7 +2696,7 @@ def xae_eval_defstruct(args, genv):
         fields = xae_strip_param_types(raw_fields, "defstruct")
         nf = xae_proper_list_len_loop(fields, 0)
         pts = xae_field_pts(raw_fields, tpset)
-        rawi64 = (((xae_all_i64_pts_p(pts) if (nf <= 6) else None) if (nf >= 1) else None) if (ntparams == 0) else None)
+        rawi64 = (((xae_all_i64_pts_p(pts) if (nf <= 6) else None) if (nf >= 1) else None) if al_num_eq(ntparams, 0) else None)
         cpts = (xae_raw_i64_pts(pts) if al_truthy(rawi64) else pts)
         tag = string_to_symbol(("__struct_" + nstr))
         mp = xae_split_mod_prefix(nstr)
@@ -2750,7 +2790,7 @@ def xae_eval_data(args, genv):
         smap = xae_genv_structs(genv)
         bhit = smap.get(bkey)
         if (not (bhit is None)):
-            if (bhit == tlow):
+            if al_equal(bhit, tlow):
                 return xae_raise(("Data error: duplicate data type " + tlow))
             else:
                 return xae_raise(("Data error: tag hash collision for " + tlow))
@@ -2760,7 +2800,7 @@ def xae_eval_data(args, genv):
             arities, g2 = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow))
             nv = xae_proper_list_len_loop(arities, 0)
             tpredsym = string_to_symbol((tlow + "-p"))
-            g3 = (xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [None], None, g2, str(tpredsym)), g2) if (nv == 0) else (lambda avec: xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [[sym("and"), [sym("vecp"), sym("v")], [sym("and"), [sym("fx>="), [sym("vec-len"), sym("v")], 1], [sym("and"), [sym("numberp"), [sym("vec-ref"), sym("v"), 0]], [sym("let"), [[sym("idx"), [sym("fx-"), [sym("vec-ref"), sym("v"), 0], base_tag]]], [sym("and"), [sym("fx>="), sym("idx"), 0], [sym("and"), [sym("fx<"), sym("idx"), nv], [sym("fx="), [sym("vec-len"), sym("v")], [sym("fx+"), [sym("vec-ref"), [sym("quote"), avec], sym("idx")], 1]]]]]]]]], None, g2, str(tpredsym)), g2))(vec(*arities)))
+            g3 = (xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [None], None, g2, str(tpredsym)), g2) if al_num_eq(nv, 0) else (lambda avec: xae_env_define_global(tpredsym, xae_make_clo([sym("v")], [[sym("and"), [sym("vecp"), sym("v")], [sym("and"), [sym("fx>="), [sym("vec-len"), sym("v")], 1], [sym("and"), [sym("numberp"), [sym("vec-ref"), sym("v"), 0]], [sym("let"), [[sym("idx"), [sym("fx-"), [sym("vec-ref"), sym("v"), 0], base_tag]]], [sym("and"), [sym("fx>="), sym("idx"), 0], [sym("and"), [sym("fx<"), sym("idx"), nv], [sym("fx="), [sym("vec-len"), sym("v")], [sym("fx+"), [sym("vec-ref"), [sym("quote"), avec], sym("idx")], 1]]]]]]]]], None, g2, str(tpredsym)), g2))(vec(*arities)))
             return (tname, g3)
 
 # Parses recv-match clauses and optional trailing ((:after ms) body...) timeout arm.
@@ -2778,9 +2818,9 @@ def xae_parse_recv_clauses_loop(clauses, seen_after, pcls, after_spec):
             return xae_raise("recv-match: :after clause must be last")
         else:
             c0 = head(cl)
-            if (symbolp(c0) and (string_downcase(str(c0)) == ":after")):
+            if (symbolp(c0) and al_equal(string_downcase(str(c0)), ":after")):
                 return xae_raise("recv-match: :after clause must be ((:after timeout-ms) body...)")
-            elif (pairp(c0) and symbolp(head(c0)) and (string_downcase(str(head(c0))) == ":after")):
+            elif (pairp(c0) and symbolp(head(c0)) and al_equal(string_downcase(str(head(c0))), ":after")):
                 if ((not pairp(tail(c0))) or (not (tail(tail(c0)) is None))):
                     return xae_raise("recv-match: :after expects 1 timeout expression")
                 else:
@@ -2885,7 +2925,7 @@ def xae_eval_recv_match(clauses, lenv, genv):
     is_adt = xae_recv_match_adt_p(pcls, xae_genv_structs(genv))
     xae_recv_check_pcls(pcls, genv, is_adt)
     ams, ng1 = ((lambda av, ng0: (xae_expect_int(av, "recv-match :after"), ng0))(*(xae_eval_nt(head(aspec), lenv, genv))) if al_truthy(has_after) else (-1, genv))
-    deadline = (-1 if (ams < 0) else (0 if (ams == 0) else (lambda cms: (sys_time_ns() + (cms * 1000000)))((1000000000 if (ams > 1000000000) else ams))))
+    deadline = (-1 if (ams < 0) else (0 if al_num_eq(ams, 0) else (lambda cms: (sys_time_ns() + (cms * 1000000)))((1000000000 if (ams > 1000000000) else ams))))
     abody = (tail(aspec) if al_truthy(has_after) else None)
     q = xae_genv_stash(ng1)
     ng2 = xae_genv_with_stash(ng1, None)
@@ -3013,7 +3053,7 @@ def xae_eval_special(hd, args, lenv, genv):
             params = head(pinfo)
             preqs = tail(pinfo)
             after = tail(tail(args))
-            has_ret = (pairp(after) and (symbolp(head(after)) and (string_downcase(str(head(after))) == "->")))
+            has_ret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
             rawret = ((head(tail(after)) if (pairp(tail(after)) and pairp(tail(tail(after)))) else xae_raise("defun -> requires return type and body")) if al_truthy(has_ret) else None)
             _retchk = (xae_validate_type_expr_bangs(rawret) if al_truthy(has_ret) else True)
             rpair = (xae_split_ret_refinement(rawret, xae_genv_structs(genv)) if al_truthy(has_ret) else cons(None, None))
@@ -3067,7 +3107,7 @@ def xae_eval_qq_vec_loop(v, i, n, depth, lenv, genv, acc):
         return (vec(*reverse(acc)), genv)
     else:
         el = al_at(v, i)
-        if ((depth == 0) and pairp(el) and al_eq(head(el), sym("unquote-splicing"))):
+        if (al_num_eq(depth, 0) and pairp(el) and al_eq(head(el), sym("unquote-splicing"))):
             if (not (pairp(tail(el)) and (tail(tail(el)) is None))):
                 return xae_raise("Malformed unquote-splicing: expects 1 argument")
             else:
@@ -3088,14 +3128,14 @@ def xae_eval_qq(form, depth, lenv, genv):
     else:
         hd = head(form)
         tl = tail(form)
-        if ((depth == 0) and al_eq(hd, sym("__xa_vec_lit"))):
+        if (al_num_eq(depth, 0) and al_eq(hd, sym("__xa_vec_lit"))):
             els, ng = xae_eval_qq(tl, 0, lenv, genv)
             xae_check_proper_list(els, "quasiquote vector")
             return (vec(*els), ng)
         elif al_eq(hd, sym("unquote")):
             if (not (pairp(tl) and (tail(tl) is None))):
                 return xae_raise("Malformed unquote: expects 1 argument")
-            elif (depth == 0):
+            elif al_num_eq(depth, 0):
                 return xae_eval_nt(head(tl), lenv, genv)
             else:
                 v, ng = xae_eval_qq(head(tl), al_wrap((depth - 1)), lenv, genv)
@@ -3103,7 +3143,7 @@ def xae_eval_qq(form, depth, lenv, genv):
         elif al_eq(hd, sym("unquote-splicing")):
             if (not (pairp(tl) and (tail(tl) is None))):
                 return xae_raise("Malformed unquote-splicing: expects 1 argument")
-            elif (depth == 0):
+            elif al_num_eq(depth, 0):
                 return xae_raise("unquote-splicing (,@) only valid inside list quasiquote")
             else:
                 v, ng = xae_eval_qq(head(tl), al_wrap((depth - 1)), lenv, genv)
@@ -3114,7 +3154,7 @@ def xae_eval_qq(form, depth, lenv, genv):
             else:
                 v, ng = xae_eval_qq(head(tl), al_wrap((depth + 1)), lenv, genv)
                 return ([sym("quasiquote"), v], ng)
-        elif ((depth == 0) and pairp(hd) and al_eq(head(hd), sym("unquote-splicing"))):
+        elif (al_num_eq(depth, 0) and pairp(hd) and al_eq(head(hd), sym("unquote-splicing"))):
             if (not (pairp(tail(hd)) and (tail(tail(hd)) is None))):
                 return xae_raise("Malformed unquote-splicing: expects 1 argument")
             else:
@@ -3138,7 +3178,7 @@ def xae_proper_list_p(xs):
 
 # Rejects special forms and reserved keywords as ->> thread-last step heads for compiler parity.
 def xae_thread_bad_head_p(hn):
-    return ((hn == "quote") or ((hn == "quasiquote") or ((hn == "unquote") or ((hn == "unquote-splicing") or ((hn == "defmacro") or ((hn == "__xa_vec_lit") or ((hn == "if") or ((hn == "cond") or ((hn == "case") or ((hn == "match") or ((hn == "recv-match") or ((hn == "let") or ((hn == "let*") or ((hn == "par-let") or ((hn == "mv-let") or ((hn == "bind") or ((hn == "lambda") or ((hn == "progn") or ((hn == "and") or ((hn == "or") or ((hn == "def") or ((hn == "defun") or ((hn == "def-") or ((hn == "defun-local") or ((hn == "struct") or ((hn == "defstruct") or ((hn == "data") or ((hn == "module") or ((hn == "import") or ((hn == "export") or ((hn == "setq") or ((hn == "defvar") or ((hn == "while") or ((hn == "with-arena") or ((hn == "catch-return") or ((hn == "return-val") or ((hn == "values") or ((hn == "future") or ((hn == "map") or (hn == "->>"))))))))))))))))))))))))))))))))))))))))
+    return (al_equal(hn, "quote") or (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or (al_equal(hn, "unquote-splicing") or (al_equal(hn, "defmacro") or (al_equal(hn, "__xa_vec_lit") or (al_equal(hn, "if") or (al_equal(hn, "cond") or (al_equal(hn, "case") or (al_equal(hn, "match") or (al_equal(hn, "recv-match") or (al_equal(hn, "let") or (al_equal(hn, "let*") or (al_equal(hn, "par-let") or (al_equal(hn, "mv-let") or (al_equal(hn, "bind") or (al_equal(hn, "lambda") or (al_equal(hn, "progn") or (al_equal(hn, "and") or (al_equal(hn, "or") or (al_equal(hn, "def") or (al_equal(hn, "defun") or (al_equal(hn, "def-") or (al_equal(hn, "defun-local") or (al_equal(hn, "struct") or (al_equal(hn, "defstruct") or (al_equal(hn, "data") or (al_equal(hn, "module") or (al_equal(hn, "import") or (al_equal(hn, "export") or (al_equal(hn, "setq") or (al_equal(hn, "defvar") or (al_equal(hn, "while") or (al_equal(hn, "with-arena") or (al_equal(hn, "catch-return") or (al_equal(hn, "return-val") or (al_equal(hn, "values") or (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>"))))))))))))))))))))))))))))))))))))))))
 
 # Validates that a single ->> pipeline step is a callable symbol or proper list with an allowed head.
 def xae_thread_validate_step(step):
@@ -3207,43 +3247,43 @@ def xae_eval(expr, genv):
 # Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 def xae_bmac_wrap_arg(expr, kind, bname):
     __xar_case_k = kind
-    if __xar_case_k == sym("any"):
+    if al_equal(__xar_case_k, sym("any")):
         return expr
-    elif __xar_case_k == sym("str"):
+    elif al_equal(__xar_case_k, sym("str")):
         return [sym("xae-expect-str"), expr, bname]
-    elif __xar_case_k == sym("int"):
+    elif al_equal(__xar_case_k, sym("int")):
         return [sym("xae-expect-int"), expr, bname]
-    elif __xar_case_k == sym("idx"):
+    elif al_equal(__xar_case_k, sym("idx")):
         return [sym("xae-expect-idx"), expr, bname]
-    elif __xar_case_k == sym("vec"):
+    elif al_equal(__xar_case_k, sym("vec")):
         return [sym("xae-expect-vec"), expr, bname]
-    elif __xar_case_k == sym("map"):
+    elif al_equal(__xar_case_k, sym("map")):
         return [sym("xae-expect-map"), expr, bname]
-    elif __xar_case_k == sym("pid"):
+    elif al_equal(__xar_case_k, sym("pid")):
         return [sym("xae-expect-pid"), expr, bname]
-    elif __xar_case_k == sym("slice"):
+    elif al_equal(__xar_case_k, sym("slice")):
         return [sym("xae-expect-slice"), expr, bname]
-    elif __xar_case_k == sym("f64"):
+    elif al_equal(__xar_case_k, sym("f64")):
         return [sym("xae-expect-f64"), expr, bname]
-    elif __xar_case_k == sym("f64num"):
+    elif al_equal(__xar_case_k, sym("f64num")):
         return [sym("xae-expect-f64num"), expr, bname]
-    elif __xar_case_k == sym("f64num-f64"):
+    elif al_equal(__xar_case_k, sym("f64num-f64")):
         return [sym("f64"), [sym("xae-expect-f64num"), expr, bname]]
-    elif __xar_case_k == sym("f64vec"):
+    elif al_equal(__xar_case_k, sym("f64vec")):
         return [sym("xae-expect-f64vec"), expr, bname]
-    elif __xar_case_k == sym("i64vec"):
+    elif al_equal(__xar_case_k, sym("i64vec")):
         return [sym("xae-expect-i64vec"), expr, bname]
-    elif __xar_case_k == sym("f32vec"):
+    elif al_equal(__xar_case_k, sym("f32vec")):
         return [sym("xae-expect-f32vec"), expr, bname]
-    elif __xar_case_k == sym("i32vec"):
+    elif al_equal(__xar_case_k, sym("i32vec")):
         return [sym("xae-expect-i32vec"), expr, bname]
-    elif __xar_case_k == sym("u8vec"):
+    elif al_equal(__xar_case_k, sym("u8vec")):
         return [sym("xae-expect-u8vec"), expr, bname]
-    elif __xar_case_k == sym("i32"):
+    elif al_equal(__xar_case_k, sym("i32")):
         return [sym("xae-expect-i32"), expr, bname]
-    elif __xar_case_k == sym("u8"):
+    elif al_equal(__xar_case_k, sym("u8")):
         return [sym("xae-expect-u8"), expr, bname]
-    elif __xar_case_k == sym("pvec"):
+    elif al_equal(__xar_case_k, sym("pvec")):
         return [sym("xae-expect-pvec"), expr, bname]
     else:
         raise RuntimeError(("Unknown xae-def-b arg kind: " + str(kind)))
@@ -3263,13 +3303,13 @@ defmacro(xae_def_b, fname(bname, op, _rest, kinds), xae_bmac_build(fname, bname,
 defmacro(xae_def_b_cap, fname(bname, caps, op, _rest, kinds), xae_bmac_build(fname, bname, caps, op, kinds, quasiquote(a_), quasiquote(g_)))
 
 # Defines a 2-arg indexed-read builtin supporting negative indexing and caller-specific out-of-bounds errors.
-defmacro(xae_def_b_ref, fname(bname, ckind, ikind, len_fn, ref_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(ref_fn)(v_, ridx_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-ref: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))((bname == "pvec-ref")))(xae_bmac_wrap_arg([sym("cadr"), asym], ikind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+defmacro(xae_def_b_ref, fname(bname, ckind, ikind, len_fn, ref_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(ref_fn)(v_, ridx_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-ref: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))(al_equal(bname, "pvec-ref")))(xae_bmac_wrap_arg([sym("cadr"), asym], ikind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
 
 # Defines a 3-arg indexed-write builtin supporting negative indexing and caller-specific out-of-bounds errors.
-defmacro(xae_def_b_set, fname(bname, ckind, vkind, len_fn, set_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda v_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity3(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda val_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(set_fn)(v_, ridx_, val_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(v_expr)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-set: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))((bname == "pvec-set")))(xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)))([sym("xae-expect-int"), [sym("cadr"), asym], bname]))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+defmacro(xae_def_b_set, fname(bname, ckind, vkind, len_fn, set_fn), (lambda asym: (lambda gsym: (lambda c_expr: (lambda i_expr: (lambda v_expr: (lambda is_pvec: (lambda oob_expr: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity3(unquote(asym), unquote(bname)), (lambda v_: (lambda idx_: (lambda val_: (lambda n_: (lambda ridx_: (unquote(oob_expr) if ((ridx_ < 0) or (ridx_ >= n_)) else unquote(set_fn)(v_, ridx_, val_)))(((idx_ + n_) if (idx_ < 0) else idx_)))(unquote(len_fn)(v_)))(unquote(v_expr)))(unquote(i_expr)))(unquote(c_expr)))))(([sym("xae-raise-nonl"), "pvec-set: index out of bounds"] if al_truthy(is_pvec) else [sym("xae-raise"), "Index out of bounds"])))(al_equal(bname, "pvec-set")))(xae_bmac_wrap_arg([sym("nth"), 2, asym], vkind, bname)))([sym("xae-expect-int"), [sym("cadr"), asym], bname]))(xae_bmac_wrap_arg([sym("car"), asym], ckind, bname)))(quasiquote(g_)))(quasiquote(a_)))
 
 # Defines a binary typed-vector builtin that checks equal vector lengths before delegating to the native op.
-defmacro(xae_def_b_veclen2, fname(bname, vkind, len_fn, op), (lambda asym: (lambda gsym: (lambda a_expr: (lambda b_expr: (lambda mm: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda x_, y_: (xae_raise(unquote(mm)) if (not (unquote(len_fn)(x_) == unquote(len_fn)(y_))) else unquote(op)(x_, y_)))(unquote(a_expr), unquote(b_expr)))))(((bname + " length mismatch") if ((bname == "f32-vec-add") or (bname == "i32-vec-add")) else "Index out of bounds")))(xae_bmac_wrap_arg([sym("cadr"), asym], vkind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], vkind, bname)))(quasiquote(g_)))(quasiquote(a_)))
+defmacro(xae_def_b_veclen2, fname(bname, vkind, len_fn, op), (lambda asym: (lambda gsym: (lambda a_expr: (lambda b_expr: (lambda mm: quasiquote(def_(unquote(fname), unquote(asym)(unquote(gsym)), xae_arity2(unquote(asym), unquote(bname)), (lambda x_, y_: (xae_raise(unquote(mm)) if (not al_num_eq(unquote(len_fn)(x_), unquote(len_fn)(y_))) else unquote(op)(x_, y_)))(unquote(a_expr), unquote(b_expr)))))(((bname + " length mismatch") if (al_equal(bname, "f32-vec-add") or al_equal(bname, "i32-vec-add")) else "Index out of bounds")))(xae_bmac_wrap_arg([sym("cadr"), asym], vkind, bname)))(xae_bmac_wrap_arg([sym("car"), asym], vkind, bname)))(quasiquote(g_)))(quasiquote(a_)))
 
 # Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length.
 defmacro(xae_def_b_bytes_at, fname(bname, width, op), quasiquote(def_(unquote(fname), a_(g_), xae_arity2(a_, unquote(bname)), (lambda s_: (lambda off_: (lambda n_: (xae_raise("Index out of bounds") if ((off_ < 0) or ((off_ + unquote(width)) > n_)) else unquote(op)(s_, off_)))(al_len(s_)))(xae_expect_int(head(tail(a_)), unquote(bname))))(xae_expect_str(head(a_), unquote(bname))))))
@@ -3337,7 +3377,7 @@ xae_def_b(xae_b_numberp, "numberp", numberp, any)
 # Builtin handler for functionp that excludes interpreted futures from matching as functions.
 def xae_b_functionp(args, genv):
     v = xae_arity1(args, "functionp")
-    return ((not al_truthy(xae_futurep(v))) if al_truthy(functionp(v)) else None)
+    return (al_bool((not al_truthy(xae_futurep(v)))) if al_truthy(functionp(v)) else None)
 
 xae_def_b(xae_b_eq, "eq", eq, any, any)
 
@@ -3379,7 +3419,7 @@ xae_def_b(xae_b_length, "length", length, any)
 # Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
 def xae_nth_walk(idx, cur):
     if ((idx <= 0) or (not pairp(cur))):
-        if ((idx == 0) and pairp(cur)):
+        if (al_num_eq(idx, 0) and pairp(cur)):
             return head(cur)
         else:
             return None
@@ -3512,17 +3552,17 @@ def xae_b_div(args, genv):
     else:
         a = xae_expect_int(head(args), "/")
         b = xae_expect_int(head(tail(args)), "/")
-        if (b == 0):
+        if al_num_eq(b, 0):
             return xae_raise("Division by zero")
         else:
-            return (a // b)
+            return al_div(a, b)
 
 # Builtin handler for mod enforcing integer operands and raising Division by zero on 0 divisor.
 def xae_b_mod(args, genv):
     xae_arity2(args, "mod")
     a = xae_expect_int(head(args), "mod")
     b = xae_expect_int(head(tail(args)), "mod")
-    if (b == 0):
+    if al_num_eq(b, 0):
         return xae_raise("Division by zero")
     else:
         return (a % b)
@@ -3531,17 +3571,17 @@ def xae_b_mod(args, genv):
 def xae_b_lt(args, genv):
     xae_arity2(args, "<")
     if (f64p(head(args)) and f64p(head(tail(args)))):
-        return (head(args) < head(tail(args)))
+        return al_bool((head(args) < head(tail(args))))
     else:
-        return (xae_expect_int(head(args), "<") < xae_expect_int(head(tail(args)), "<"))
+        return al_bool((xae_expect_int(head(args), "<") < xae_expect_int(head(tail(args)), "<")))
 
 # Builtin handler for > dispatching f64 comparison when both operands are f64, else integer comparison.
 def xae_b_gt(args, genv):
     xae_arity2(args, ">")
     if (f64p(head(args)) and f64p(head(tail(args)))):
-        return (head(args) > head(tail(args)))
+        return al_bool((head(args) > head(tail(args))))
     else:
-        return (xae_expect_int(head(args), ">") > xae_expect_int(head(tail(args)), ">"))
+        return al_bool((xae_expect_int(head(args), ">") > xae_expect_int(head(tail(args)), ">")))
 
 xae_def_b(xae_b_le, "<=", _lt__eq_, int, int)
 
@@ -3551,9 +3591,9 @@ xae_def_b(xae_b_ge, ">=", _gt__eq_, int, int)
 def xae_b_num_eq(args, genv):
     xae_arity2(args, "=")
     if (f64p(head(args)) and f64p(head(tail(args)))):
-        return (head(args) == head(tail(args)))
+        return al_bool(al_num_eq(head(args), head(tail(args))))
     else:
-        return (xae_expect_int(head(args), "=") == xae_expect_int(head(tail(args)), "="))
+        return al_bool(al_num_eq(xae_expect_int(head(args), "="), xae_expect_int(head(tail(args)), "=")))
 
 xae_def_b(xae_b_string_length, "string-length", len, str)
 
@@ -3788,7 +3828,7 @@ def xae_b_fx_div(args, genv):
     xae_arity2(args, "fx/")
     a = xae_expect_idx(head(args), "fx/")
     b = xae_expect_idx(head(tail(args)), "fx/")
-    if (b == 0):
+    if al_num_eq(b, 0):
         return xae_raise("Division by zero")
     else:
         return al_wrap((a // b))
@@ -3798,7 +3838,7 @@ def xae_b_fx_mod(args, genv):
     xae_arity2(args, "fxmod")
     a = xae_expect_idx(head(args), "fxmod")
     b = xae_expect_idx(head(tail(args)), "fxmod")
-    if (b == 0):
+    if al_num_eq(b, 0):
         return xae_raise("Division by zero")
     else:
         return (a % b)
@@ -3863,7 +3903,7 @@ def xae_b_send(args, genv):
     if (not al_truthy(xae_genv_is_child(genv))):
         tnid = xae_pid_node_id(pid)
         lnid = xae_pid_node_id(self())
-        if ((not (tnid == lnid)) and (not (tnid in xae_genv_peers(genv)))):
+        if ((not al_num_eq(tnid, lnid)) and (not (tnid in xae_genv_peers(genv)))):
             xae_raise(("send: remote node " + str(tnid) + " is not connected"))
     return send(pid, msg)
 
@@ -3914,11 +3954,11 @@ def xae_b_node_connect(args, genv):
 
 # Checks whether an ASCII byte code is a valid leading identifier character (A-Z, a-z, _).
 def xae_mod_alpha_p(c):
-    return (((c >= 65) and (c <= 90)) or (((c >= 97) and (c <= 122)) or (c == 95)))
+    return ((al_bool((c >= 65)) and al_bool((c <= 90))) or ((al_bool((c >= 97)) and al_bool((c <= 122))) or al_bool(al_num_eq(c, 95))))
 
 # Checks whether an ASCII byte code is valid inside a module/alias segment (alphanumeric, _, -).
 def xae_mod_rest_p(c):
-    return al_or(xae_mod_alpha_p(c), lambda: (((c >= 48) and (c <= 57)) or (c == 45)))
+    return al_or(xae_mod_alpha_p(c), lambda: ((al_bool((c >= 48)) and al_bool((c <= 57))) or al_bool(al_num_eq(c, 45))))
 
 # Scans remaining bytes of a module alias segment to ensure all match xae-mod-rest-p.
 def xae_mod_valid_seg_loop(s, i, n):
@@ -3936,15 +3976,15 @@ def xae_mod_valid_seg_p(s):
 # Validates dot-separated module path segments (at most 8 segments, each starting with alpha/_).
 def xae_mod_valid_name_loop(s, i, n, dotstart, seg_cnt):
     if (i >= n):
-        return ((i > dotstart) and (seg_cnt <= 8))
+        return (al_bool((i > dotstart)) and al_bool((seg_cnt <= 8)))
     else:
         c = al_at(s, i)
-        if (c == 46):
-            if ((i == dotstart) or (seg_cnt >= 8)):
+        if al_num_eq(c, 46):
+            if (al_num_eq(i, dotstart) or (seg_cnt >= 8)):
                 return None
             else:
                 return xae_mod_valid_name_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), al_wrap((seg_cnt + 1)))
-        elif (i == dotstart):
+        elif al_num_eq(i, dotstart):
             if al_truthy(xae_mod_alpha_p(c)):
                 return xae_mod_valid_name_loop(s, al_wrap((i + 1)), n, dotstart, seg_cnt)
             else:
@@ -3963,7 +4003,7 @@ def xae_mod_last_slash(s, i, last):
     if (i >= al_len(s)):
         return last
     else:
-        return xae_mod_last_slash(s, al_wrap((i + 1)), (i if (al_at(s, i) == 47) else last))
+        return xae_mod_last_slash(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
 
 # Fast-path check testing whether a top-level form list contains any module or import declarations.
 def xae_mod_has_forms_p(forms):
@@ -3973,7 +4013,7 @@ def xae_mod_has_forms_p(forms):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if ((hn == "module") or (hn == "import")):
+            if (al_equal(hn, "module") or al_equal(hn, "import")):
                 return True
             else:
                 return xae_mod_has_forms_p(tail(forms))
@@ -4044,7 +4084,7 @@ def xae_mod_field_texpr_p(texpr, tpset, typmap):
         return True
     elif symbolp(texpr):
         low = string_downcase(str(texpr))
-        return ((string_find(low, "/", 0) >= 0) or ((low in tpset) or (low in typmap)))
+        return (al_bool((string_find(low, "/", 0) >= 0)) or (al_bool((low in tpset)) or al_bool((low in typmap))))
     elif (pairp(texpr) and (xae_proper_list_len_loop(texpr, 0) >= 0) and symbolp(head(texpr))):
         return True
     else:
@@ -4073,22 +4113,22 @@ def xae_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
         f = head(body)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "module"):
+            if al_equal(hn, "module"):
                 return xae_raise("Module error: nested modules are not allowed")
-            elif (hn == "export"):
+            elif al_equal(hn, "export"):
                 if (xae_proper_list_len_loop(f, 0) < 0):
                     return xae_raise(("Module error: invalid export form in module " + mname))
                 else:
                     return xae_mod_scan_body(tail(body), mname, xae_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset)
-            elif ((hn == "def") or (hn == "def-") or (hn == "defun") or (hn == "defun-local") or (hn == "defmacro")):
+            elif (al_equal(hn, "def") or al_equal(hn, "def-") or al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "defmacro")):
                 if (not pairp(tail(f))):
                     return xae_raise(("Module error: malformed definition in module " + mname))
                 else:
                     nm = xae_mod_check_no_slash_sym(head(tail(f)), (hn + " in module " + mname))
                     return xae_mod_scan_body(tail(body), mname, exps, map_put(defmap, nm, True), typmap, adtset)
-            elif (hn == "defvar"):
+            elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
-            elif ((hn == "struct") or (hn == "defstruct")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 if (not pairp(tail(f))):
                     return xae_raise(("Module error: invalid struct in module " + mname))
                 else:
@@ -4101,7 +4141,7 @@ def xae_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                     d0 = map_put(map_put(map_put(defmap, sname, True), ("make-" + sname), True), (sname + "-p"), True)
                     d1 = xae_mod_add_struct_defs(sname, fields, d0)
                     return xae_mod_scan_body(tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)
-            elif (hn == "data"):
+            elif al_equal(hn, "data"):
                 if (not pairp(tail(f))):
                     return xae_raise(("Module error: invalid data type in module " + mname))
                 else:
@@ -4134,7 +4174,7 @@ def xae_mod_macro_names(body, acc):
         return acc
     else:
         f = head(body)
-        if (pairp(f) and symbolp(head(f)) and (string_downcase(str(head(f))) == "defmacro") and pairp(tail(f)) and symbolp(head(tail(f)))):
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "defmacro") and pairp(tail(f)) and symbolp(head(tail(f)))):
             return xae_mod_macro_names(tail(body), map_put(acc, string_downcase(str(head(tail(f)))), True))
         else:
             return xae_mod_macro_names(tail(body), acc)
@@ -4147,7 +4187,7 @@ def xae_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "module"):
+            if al_equal(hn, "module"):
                 if ((xae_proper_list_len_loop(f, 0) < 0) or (not pairp(tail(f))) or (not symbolp(head(tail(f))))):
                     return xae_raise("Module error: expected (module name ...)")
                 else:
@@ -4161,21 +4201,21 @@ def xae_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                         expmap = xae_mod_verify_exports(al_at(sc, 0), al_at(sc, 1), mname, {})
                         mrec = [expmap, al_at(sc, 1), al_at(sc, 2), al_at(sc, 3), xae_mod_macro_names(tail(tail(f)), {})]
                         return xae_mod_collect_loop(tail(forms), map_put(modmap, mname, mrec), topdefs, toptypes, topadt)
-            elif ((hn == "def") or (hn == "def-") or (hn == "defun") or (hn == "defun-local") or (hn == "defmacro")):
+            elif (al_equal(hn, "def") or al_equal(hn, "def-") or al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "defmacro")):
                 if pairp(tail(f)):
                     nm = xae_mod_check_no_slash_sym(head(tail(f)), hn)
                     return xae_mod_collect_loop(tail(forms), modmap, map_put(topdefs, nm, True), toptypes, topadt)
                 else:
                     return xae_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
-            elif (hn == "defvar"):
+            elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
-            elif ((hn == "struct") or (hn == "defstruct")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
                 sname = al_at(hinfo, 0)
                 ntparams = al_at(hinfo, 1)
                 _chk = (xae_raise(("Module error: identifier cannot contain '/': " + sname)) if (string_find(sname, "/", 0) >= 0) else True)
                 return xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
-            elif (hn == "data"):
+            elif al_equal(hn, "data"):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
                 tname = al_at(hinfo, 0)
                 ntparams = al_at(hinfo, 1)
@@ -4208,7 +4248,7 @@ def xae_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
             return xae_raise(("Module error: invalid import option in import of " + tname))
         else:
             ks = string_downcase(str(kw))
-            if (ks == ":as"):
+            if al_equal(ks, ":as"):
                 if ((not (alias is None)) or (not pairp(tail(opts))) or (not symbolp(head(tail(opts))))):
                     return xae_raise(("Module error: invalid :as option in import of " + tname))
                 else:
@@ -4217,7 +4257,7 @@ def xae_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
                         return xae_raise(("Module error: invalid import alias " + str(head(tail(opts)))))
                     else:
                         return xae_mod_parse_imp_opts(tail(tail(opts)), tname, expmap, al, onlyset, hasonly)
-            elif (ks == ":only"):
+            elif al_equal(ks, ":only"):
                 if (al_truthy(hasonly) or (not pairp(tail(opts))) or (xae_proper_list_len_loop(head(tail(opts)), 0) < 0)):
                     return xae_raise(("Module error: invalid :only option in import of " + tname))
                 else:
@@ -4239,7 +4279,7 @@ def xae_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset):
             nq = (tname + "/" + k)
             if ((curmod is None) and (k in localdefs) and (k in macset)):
                 xae_raise(("Module error: local definition of " + k + " conflicts with imported macro " + nq))
-            if ((not (prev is None)) and (not (tail(prev) == nq))):
+            if ((not (prev is None)) and (not al_equal(tail(prev), nq))):
                 return xae_raise(("Module error: ambiguous unqualified import of " + k + " from " + head(prev) + " and " + tname))
             else:
                 return xae_mod_bind_unqual_keys(tail(keys), tname, curmod, localdefs, map_put(unqual, k, cons(tname, nq)), macset)
@@ -4252,7 +4292,7 @@ def xae_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap):
         tname = string_downcase(str(head(tail(impform))))
         if (not al_truthy(xae_mod_valid_name_p(tname))):
             return xae_raise(("Module error: invalid module name " + str(head(tail(impform)))))
-        elif ((not (curmod is None)) and (tname == curmod)):
+        elif ((not (curmod is None)) and al_equal(tname, curmod)):
             return xae_raise(("Module error: module cannot import itself: " + curmod))
         else:
             mrec = modmap.get(tname)
@@ -4268,7 +4308,7 @@ def xae_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap):
                 qallowed = (expmap if (alias is None) else allowed)
                 apfx = (tname if (alias is None) else alias)
                 aprev = aliases.get(apfx)
-                if ((not (aprev is None)) and (not (al_at(aprev, 0) == tname))):
+                if ((not (aprev is None)) and (not al_equal(al_at(aprev, 0), tname))):
                     return xae_raise(("Module error: duplicate import alias " + apfx))
                 else:
                     naliases = map_put(aliases, apfx, [tname, qallowed, expmap])
@@ -4284,7 +4324,7 @@ def xae_mod_is_exported_type_p(tmod, nm, modmap):
     if (mrec is None):
         return None
     else:
-        return ((nm in al_at(mrec, 0)) and (nm in al_at(mrec, 2)))
+        return (al_bool((nm in al_at(mrec, 0))) and al_bool((nm in al_at(mrec, 2))))
 
 # Checks whether an unqualified name resolves to a local or imported nullary ADT variant constructor.
 def xae_mod_is_adt_ctor_p(nm, unqual, env):
@@ -4302,7 +4342,7 @@ def xae_mod_is_adt_ctor_p(nm, unqual, env):
             if (mrec is None):
                 return None
             else:
-                return ((nm in al_at(mrec, 0)) and al_eq((al_at(mrec, 3)).get(nm), sym("nullary")))
+                return (al_bool((nm in al_at(mrec, 0))) and al_eq((al_at(mrec, 3)).get(nm), sym("nullary")))
 
 # Qualifies a free symbol reference using lexical shadowing, alias/module lookup, and export visibility rules.
 def xae_mod_rw_sym(s, lex, istype, env):
@@ -4310,7 +4350,7 @@ def xae_mod_rw_sym(s, lex, istype, env):
         return s
     else:
         nm = string_downcase(str(s))
-        if ((nm == "/") or (nm == "fx/") or (nm == "f64/") or (nm in lex)):
+        if (al_equal(nm, "/") or al_equal(nm, "fx/") or al_equal(nm, "f64/") or (nm in lex)):
             return s
         else:
             curmod = al_at(env, 0)
@@ -4323,7 +4363,7 @@ def xae_mod_rw_sym(s, lex, istype, env):
             if (sl >= 0):
                 pfx = al_sub(nm, 0, sl)
                 mem = al_sub(nm, al_wrap((sl + 1)), al_len(nm))
-                if ((al_len(pfx) == 0) or (al_len(mem) == 0)):
+                if (al_num_eq(al_len(pfx), 0) or al_num_eq(al_len(mem), 0)):
                     return xae_raise(("Module error: invalid qualified symbol " + nm))
                 else:
                     ahit = aliases.get(pfx)
@@ -4365,7 +4405,7 @@ def xae_mod_rw_sym(s, lex, istype, env):
 def xae_mod_rw_type(texpr, tpset, env):
     if symbolp(texpr):
         s = str(texpr)
-        if ((al_len(s) > 0) and (al_at(s, 0) == 33)):
+        if ((al_len(s) > 0) and al_num_eq(al_at(s, 0), 33)):
             return texpr
         else:
             return xae_mod_rw_sym(texpr, tpset, True, env)
@@ -4387,7 +4427,7 @@ def xae_mod_pat_eval(pat, headp, env, pvars):
         return cons(pat, pvars)
     elif symbolp(pat):
         sn = string_downcase(str(pat))
-        if ((sn == "_") or (sn == "nil") or (sn == "t") or (sn == "else")):
+        if (al_equal(sn, "_") or al_equal(sn, "nil") or al_equal(sn, "t") or al_equal(sn, "else")):
             return cons(pat, pvars)
         elif al_truthy(headp):
             return cons(xae_mod_rw_sym(pat, {}, None, env), pvars)
@@ -4403,10 +4443,10 @@ def xae_mod_pat_eval(pat, headp, env, pvars):
             return cons(pat, pvars)
         else:
             hn = string_downcase(str(hd))
-            if ((hn == "quote") or (hn == "__xa_vec_lit")):
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return cons(pat, pvars)
             else:
-                nhd = (hd if ((hn == "cons") or (hn == "vec") or (hn == "list") or (hn == "or")) else xae_mod_rw_sym(hd, {}, None, env))
+                nhd = (hd if (al_equal(hn, "cons") or al_equal(hn, "vec") or al_equal(hn, "list") or al_equal(hn, "or")) else xae_mod_rw_sym(hd, {}, None, env))
                 res = xae_mod_pat_list(tail(pat), env, pvars, None)
                 return cons(cons(nhd, head(res)), tail(res))
 
@@ -4482,7 +4522,7 @@ def xae_mod_rw_match_cls(cls, isrecv, lex, env, acc):
         return reverse(acc)
     else:
         cl = head(cls)
-        if (al_truthy(isrecv) and pairp(head(cl)) and symbolp(head(head(cl))) and (string_downcase(str(head(head(cl)))) == ":after")):
+        if (al_truthy(isrecv) and pairp(head(cl)) and symbolp(head(head(cl))) and al_equal(string_downcase(str(head(head(cl)))), ":after")):
             a0 = head(cl)
             nt = xae_mod_rw_expr(head(tail(a0)), lex, env)
             nb = xae_mod_rw_exprs(tail(cl), lex, env)
@@ -4525,15 +4565,15 @@ def xae_mod_rw_params_loop(ps, lex, env, acc):
 # set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 # Identifies data-consuming primitives (comparisons, predicates, math, string builders) that halt template flow.
 def xae_mfl_consume_p(hn):
-    return ((hn == "equal") or ((hn == "eq") or ((hn == "null") or ((hn == "not") or ((hn == "pairp") or ((hn == "symbolp") or ((hn == "numberp") or ((hn == "stringp") or ((hn == "atom") or ((hn == "length") or ((hn == "len") or ((hn == "has") or ((hn == "map-has") or ((hn == "str") or ((hn == "cat") or ((hn == "format-sexp") or ((hn == "error") or ((hn == "=") or ((hn == "<") or ((hn == ">") or ((hn == "<=") or ((hn == ">=") or ((hn == "+") or ((hn == "-") or ((hn == "*") or ((hn == "/") or ((hn == "mod") or ((hn == "fx=") or ((hn == "fx<") or ((hn == "fx>") or ((hn == "fx<=") or ((hn == "fx>=") or ((hn == "fx+") or (hn == "fx-"))))))))))))))))))))))))))))))))))
+    return (al_equal(hn, "equal") or (al_equal(hn, "eq") or (al_equal(hn, "null") or (al_equal(hn, "not") or (al_equal(hn, "pairp") or (al_equal(hn, "symbolp") or (al_equal(hn, "numberp") or (al_equal(hn, "stringp") or (al_equal(hn, "atom") or (al_equal(hn, "length") or (al_equal(hn, "len") or (al_equal(hn, "has") or (al_equal(hn, "map-has") or (al_equal(hn, "str") or (al_equal(hn, "cat") or (al_equal(hn, "format-sexp") or (al_equal(hn, "error") or (al_equal(hn, "=") or (al_equal(hn, "<") or (al_equal(hn, ">") or (al_equal(hn, "<=") or (al_equal(hn, ">=") or (al_equal(hn, "+") or (al_equal(hn, "-") or (al_equal(hn, "*") or (al_equal(hn, "/") or (al_equal(hn, "mod") or (al_equal(hn, "fx=") or (al_equal(hn, "fx<") or (al_equal(hn, "fx>") or (al_equal(hn, "fx<=") or (al_equal(hn, "fx>=") or (al_equal(hn, "fx+") or al_equal(hn, "fx-"))))))))))))))))))))))))))))))))))
 
 # results are (parts of) their arguments: the arguments flow when the call's value does
 def xae_mfl_derive_p(hn):
-    return ((hn == "car") or ((hn == "cdr") or ((hn == "cadr") or ((hn == "cddr") or ((hn == "caar") or ((hn == "nth") or ((hn == "first") or ((hn == "second") or ((hn == "third") or ((hn == "rest") or (hn == "last")))))))))))
+    return (al_equal(hn, "car") or (al_equal(hn, "cdr") or (al_equal(hn, "cadr") or (al_equal(hn, "cddr") or (al_equal(hn, "caar") or (al_equal(hn, "nth") or (al_equal(hn, "first") or (al_equal(hn, "second") or (al_equal(hn, "third") or (al_equal(hn, "rest") or al_equal(hn, "last")))))))))))
 
 # Recognizes lookup primitives (assoc, member, map-get, get) whose quoted probe keys are data, not templates.
 def xae_mfl_lookup_p(hn):
-    return ((hn == "assoc") or ((hn == "member") or ((hn == "map-get") or (hn == "get"))))
+    return (al_equal(hn, "assoc") or (al_equal(hn, "member") or (al_equal(hn, "map-get") or al_equal(hn, "get"))))
 
 # Pointer-identity membership test used to recognize flow-tagged AST template nodes without structural equality.
 def xae_mfl_memq(x, xs):
@@ -4546,7 +4586,7 @@ def xae_mfl_memq(x, xs):
 
 # Checks whether a symbol's lowercase name is in the set of flowing variable/helper names.
 def xae_mfl_name_in_p(v, fv):
-    return (symbolp(v) and ((not (v is None)) and (not (fv.get(string_downcase(str(v))) is None))))
+    return (symbolp(v) and (al_bool((not (v is None))) and al_bool((not (fv.get(string_downcase(str(v))) is None)))))
 
 # Checks whether any variable in a bind/mv-let target list is in the flowing-names set.
 def xae_mfl_names_in_p(vs, fv):
@@ -4559,11 +4599,11 @@ def xae_mfl_names_in_p(vs, fv):
 
 # Recognizes (quote ...) AST nodes during macro template flow analysis.
 def xae_mfl_quote_form_p(x):
-    return (pairp(x) and (symbolp(head(x)) and ((string_downcase(str(head(x))) == "quote") and pairp(tail(x)))))
+    return (pairp(x) and (symbolp(head(x)) and (al_equal(string_downcase(str(head(x))), "quote") and pairp(tail(x)))))
 
 # Recognizes quoted def/defun/def-/defun-local/defmacro keywords so emitted definition names stay use-site local.
 def xae_mfl_definer_quote_p(x):
-    return (((lambda s: ((s == "def") or ((s == "defun") or ((s == "def-") or ((s == "defun-local") or (s == "defmacro"))))))(string_downcase(str(nth(1, x)))) if symbolp(nth(1, x)) else None) if al_truthy(xae_mfl_quote_form_p(x)) else None)
+    return (((lambda s: (al_equal(s, "def") or (al_equal(s, "defun") or (al_equal(s, "def-") or (al_equal(s, "defun-local") or al_equal(s, "defmacro"))))))(string_downcase(str(nth(1, x)))) if symbolp(nth(1, x)) else None) if al_truthy(xae_mfl_quote_form_p(x)) else None)
 
 # Mutual-recursion helper dispatching sub-expression flow analysis to xae-mfl-expr.
 def xae_mfl_sub(e, fl, fv, acc):
@@ -4581,7 +4621,7 @@ def xae_mfl_list(xs, fl, fv, acc):
 # plain probe, so it is not a template and the helpers building it keep their run-time values
 # Recognizes non-quote call expressions when detecting computed lookup tables probed by quoted keys.
 def xae_mfl_call_form_p(x):
-    return (pairp(x) and (symbolp(head(x)) and (not al_truthy(xae_mfl_quote_form_p(x)))))
+    return (pairp(x) and (symbolp(head(x)) and al_bool((not al_truthy(xae_mfl_quote_form_p(x))))))
 
 # Checks whether any argument to a lookup call is a quoted probe literal.
 def xae_mfl_any_quote_p(xs):
@@ -4595,7 +4635,7 @@ def xae_mfl_any_quote_p(xs):
 # Analyzes lookup arguments so quoted probes and computed tables probed by quoted keys do not flow as templates.
 def xae_mfl_lookup_args_in(xs, fl, qp, fv, acc):
     if pairp(xs):
-        return xae_mfl_lookup_args_in(tail(xs), fl, qp, fv, xae_mfl_sub(head(xs), (((not al_truthy(xae_mfl_quote_form_p(head(xs)))) and (not (al_truthy(qp) and al_truthy(xae_mfl_call_form_p(head(xs)))))) if al_truthy(fl) else None), fv, acc))
+        return xae_mfl_lookup_args_in(tail(xs), fl, qp, fv, xae_mfl_sub(head(xs), ((al_bool((not al_truthy(xae_mfl_quote_form_p(head(xs))))) and al_bool((not (al_truthy(qp) and al_truthy(xae_mfl_call_form_p(head(xs))))))) if al_truthy(fl) else None), fv, acc))
     else:
         return acc
 
@@ -4606,7 +4646,7 @@ def xae_mfl_lookup_args(xs, fl, fv, acc):
 # (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
 def xae_mfl_list_args(xs, fv, acc):
     if (pairp(xs) and al_truthy(xae_mfl_definer_quote_p(head(xs))) and pairp(tail(xs))):
-        return xae_mfl_list(tail(tail(xs)), True, fv, xae_mfl_sub(nth(1, xs), (not al_truthy(xae_mfl_quote_form_p(nth(1, xs)))), fv, acc))
+        return xae_mfl_list(tail(tail(xs)), True, fv, xae_mfl_sub(nth(1, xs), al_bool((not al_truthy(xae_mfl_quote_form_p(nth(1, xs))))), fv, acc))
     else:
         return xae_mfl_list(xs, True, fv, acc)
 
@@ -4624,14 +4664,14 @@ def xae_mfl_qq_loop(stk, fl, fv, acc):
         else:
             hd = head(q)
             tl = tail(q)
-            if (symbolp(hd) and ((string_downcase(str(hd)) == "unquote") or (string_downcase(str(hd)) == "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
-                if (depth == 0):
+            if (symbolp(hd) and (al_equal(string_downcase(str(hd)), "unquote") or al_equal(string_downcase(str(hd)), "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
+                if al_equal(depth, 0):
                     return xae_mfl_qq_loop(rem, fl, fv, xae_mfl_sub(head(tl), fl, fv, acc))
                 else:
                     return xae_mfl_qq_loop(cons(cons(head(tl), (depth - 1)), rem), fl, fv, acc)
-            elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
                 return xae_mfl_qq_loop(cons(cons(head(tl), (depth + 1)), rem), fl, fv, acc)
-            elif (symbolp(hd) and (string_downcase(str(hd)) == "quote") and (depth == 0) and pairp(tl) and (tail(tl) is None) and al_truthy(xae_mtp_hole_p(head(tl)))):
+            elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quote") and al_equal(depth, 0) and pairp(tl) and (tail(tl) is None) and al_truthy(xae_mtp_hole_p(head(tl)))):
                 return xae_mfl_qq_loop(rem, fl, fv, xae_mfl_sub(nth(1, head(tl)), None, fv, acc))
             else:
                 return xae_mfl_qq_loop(cons(cons(hd, depth), cons(cons(tl, depth), rem)), fl, fv, acc)
@@ -4669,7 +4709,7 @@ def xae_mfl_call(e, hd, hn, tl, fl, fv, acc):
         return xae_mfl_list(tl, fl, fv, acc1)
     elif al_truthy(xae_mfl_lookup_p(hn)):
         return xae_mfl_lookup_args(tl, fl, fv, acc1)
-    elif (hn == "list"):
+    elif al_equal(hn, "list"):
         return xae_mfl_list_args(tl, fv, acc1)
     else:
         return xae_mfl_list(tl, True, fv, acc1)
@@ -4690,53 +4730,53 @@ def xae_mfl_expr(e, fl, fv, acc):
             return xae_mfl_list(e, True, fv, acc)
         else:
             hn = string_downcase(str(hd))
-            if (hn == "__xa_vec_lit"):
+            if al_equal(hn, "__xa_vec_lit"):
                 return acc
-            elif (hn == "quote"):
+            elif al_equal(hn, "quote"):
                 if (al_truthy(fl) and pairp(tl) and symbolp(head(tl)) and (not (head(tl) is None))):
                     return cons(e, acc)
                 else:
                     return acc
-            elif (hn == "quasiquote"):
+            elif al_equal(hn, "quasiquote"):
                 if (pairp(tl) and (tail(tl) is None)):
                     return xae_mfl_qq_loop([cons(head(tl), 0)], fl, fv, (cons(e, acc) if al_truthy(fl) else acc))
                 else:
                     return acc
-            elif (hn == "if"):
+            elif al_equal(hn, "if"):
                 if pairp(tl):
                     return xae_mfl_list(tail(tl), fl, fv, xae_mfl_sub(head(tl), None, fv, acc))
                 else:
                     return acc
-            elif (hn == "cond"):
+            elif al_equal(hn, "cond"):
                 return xae_mfl_clauses(tl, fl, fv, acc)
-            elif ((hn == "let") or (hn == "let*") or (hn == "par-let")):
+            elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
                 if pairp(tl):
                     return xae_mfl_list(tail(tl), fl, fv, xae_mfl_let_bnds(head(tl), fv, acc))
                 else:
                     return acc
-            elif ((hn == "bind") or (hn == "mv-let")):
+            elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
                 if (pairp(tl) and pairp(tail(tl))):
                     return xae_mfl_list(tail(tail(tl)), fl, fv, xae_mfl_sub(nth(1, tl), xae_mfl_names_in_p(head(tl), fv), fv, acc))
                 else:
                     return acc
-            elif (hn == "lambda"):
+            elif al_equal(hn, "lambda"):
                 if pairp(tl):
                     return xae_mfl_list(tail(tl), fl, fv, acc)
                 else:
                     return acc
-            elif (hn == "case"):
+            elif al_equal(hn, "case"):
                 if pairp(tl):
                     return xae_mfl_body_clauses(tail(tl), fl, fv, xae_mfl_sub(head(tl), None, fv, acc))
                 else:
                     return acc
-            elif (hn == "match"):
+            elif al_equal(hn, "match"):
                 if pairp(tl):
                     return xae_mfl_body_clauses(tail(tl), fl, fv, xae_mfl_sub(head(tl), True, fv, acc))
                 else:
                     return acc
-            elif (hn == "recv-match"):
+            elif al_equal(hn, "recv-match"):
                 return xae_mfl_body_clauses(tl, fl, fv, acc)
-            elif ((hn == "and") or (hn == "or") or (hn == "progn") or (hn == "values") or (hn == "catch-return") or (hn == "return-val") or (hn == "with-arena") or (hn == "future") or (hn == "->>")):
+            elif (al_equal(hn, "and") or al_equal(hn, "or") or al_equal(hn, "progn") or al_equal(hn, "values") or al_equal(hn, "catch-return") or al_equal(hn, "return-val") or al_equal(hn, "with-arena") or al_equal(hn, "future") or al_equal(hn, "->>")):
                 return xae_mfl_list(tl, fl, fv, acc)
             else:
                 return xae_mfl_call(e, hd, hn, tl, fl, fv, acc)
@@ -4753,7 +4793,7 @@ def xae_mfl_body_loop(xs, fv, acc):
 # body forms of a (def name params [-> ret] [!caps] body...) form
 def xae_mfl_def_body(f):
     after = tail(tail(tail(f)))
-    hasret = (pairp(after) and (symbolp(head(after)) and (string_downcase(str(head(after))) == "->")))
+    hasret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
     after1 = (tail(tail(after)) if al_truthy(hasret) else after)
     hascap = ((al_or(xae_sym_bang_p(head(after1)), lambda: (xae_sym_bang_p(head(head(after1))) if pairp(head(after1)) else None)) if pairp(tail(after1)) else None) if pairp(after1) else None)
     if al_truthy(hascap):
@@ -4768,7 +4808,7 @@ def xae_mfl_specs(forms, acc):
         return reverse(acc)
     else:
         f = head(forms)
-        return xae_mfl_specs(tail(forms), ((lambda hn: (cons([True, "", tail(tail(tail(f)))], acc) if (hn == "defmacro") else (cons([None, string_downcase(str(nth(1, f))), xae_mfl_def_body(f)], acc) if ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")) else acc)))(string_downcase(str(head(f)))) if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(nth(1, f)) and pairp(tail(tail(f)))) else acc))
+        return xae_mfl_specs(tail(forms), ((lambda hn: (cons([True, "", tail(tail(tail(f)))], acc) if al_equal(hn, "defmacro") else (cons([None, string_downcase(str(nth(1, f))), xae_mfl_def_body(f)], acc) if (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) else acc)))(string_downcase(str(head(f)))) if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(nth(1, f)) and pairp(tail(tail(f)))) else acc))
 
 # Checks whether a module defines at least one defmacro so hygiene flow analysis can be skipped otherwise.
 def xae_mfl_has_macro_p(specs):
@@ -4825,7 +4865,7 @@ def xae_mfl_module(forms):
 # ---- scope-aware template walker ----
 # Recognizes unary (unquote ...) and (unquote-splicing ...) holes inside a quasiquote template.
 def xae_mtp_hole_p(x):
-    return (((((lambda hn: ((hn == "unquote") or (hn == "unquote-splicing")))(string_downcase(str(head(x)))) if (tail(tail(x)) is None) else None) if pairp(tail(x)) else None) if symbolp(head(x)) else None) if pairp(x) else None)
+    return (((((lambda hn: (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))(string_downcase(str(head(x)))) if (tail(tail(x)) is None) else None) if pairp(tail(x)) else None) if symbolp(head(x)) else None) if pairp(x) else None)
 
 # Rewrites the expression inside an unquote/unquote-splicing hole using the macro's own lexical scope.
 def xae_mtp_hole(x, mlex, env):
@@ -4847,7 +4887,7 @@ def xae_mtp_sym(s, sc, env):
 # Records a template-introduced binder (skipping &rest and unquote holes) into the template lexical scope.
 def xae_mtp_bind(x, sc):
     s = (head(x) if (pairp(x) and (xae_mtp_hole_p(x) is None)) else x)
-    if (symbolp(s) and (not (s is None)) and (not (string_downcase(str(s)) == "&rest"))):
+    if (symbolp(s) and (not (s is None)) and (not al_equal(string_downcase(str(s)), "&rest"))):
         return map_put(sc, string_downcase(str(s)), True)
     else:
         return sc
@@ -4916,7 +4956,7 @@ def xae_mtp_lambda(f, sc, mlex, env):
 
 # (def name params body...) emitted by a template: the name belongs to the use site; params scope the body
 def xae_mtp_def(f, sc, mlex, env):
-    if (pairp(tail(f)) and pairp(tail(tail(f))) and (symbolp(nth(1, f)) or al_truthy(xae_mtp_hole_p(nth(1, f)))) and al_truthy(xae_mtp_params_ok(nth(2, f))) and ((pairp(tail(tail(tail(f)))) and (symbolp(nth(3, f)) and (str(nth(3, f)) == "->"))) is None)):
+    if (pairp(tail(f)) and pairp(tail(tail(f))) and (symbolp(nth(1, f)) or al_truthy(xae_mtp_hole_p(nth(1, f)))) and al_truthy(xae_mtp_params_ok(nth(2, f))) and ((pairp(tail(tail(tail(f)))) and (symbolp(nth(3, f)) and al_equal(str(nth(3, f)), "->"))) is None)):
         pr = xae_mtp_params_loop(nth(2, f), sc, map_put(sc, "result", True), mlex, env, None)
         nm = nth(1, f)
         return cons(head(f), cons((xae_mtp_hole(nm, mlex, env) if al_truthy(xae_mtp_hole_p(nm)) else nm), cons(head(pr), xae_mtp_list(tail(tail(tail(f))), tail(pr), mlex, env))))
@@ -4960,7 +5000,7 @@ def xae_mtp_let(f, sc, mlex, env):
     elif al_truthy(xae_mtp_hole_p(bnds)):
         return cons(head(f), cons(xae_mtp_hole(bnds, mlex, env), xae_mtp_list(tail(tail(f)), sc, mlex, env)))
     elif al_truthy(xae_mtp_bnds_ok(bnds)):
-        isstar = (string_downcase(str(head(f))) == "let*")
+        isstar = al_equal(string_downcase(str(head(f))), "let*")
         br = xae_mtp_bnds_loop(bnds, sc, isstar, sc, mlex, env, None)
         return cons(head(f), cons(head(br), xae_mtp_list(tail(tail(f)), tail(br), mlex, env)))
     else:
@@ -5015,13 +5055,13 @@ def xae_mtp_pat_syms(stk, sc):
         return sc
     elif symbolp(head(stk)):
         s = string_downcase(str(head(stk)))
-        if ((head(stk) is None) or (s == "_") or (s == "else") or (s == "t")):
+        if ((head(stk) is None) or al_equal(s, "_") or al_equal(s, "else") or al_equal(s, "t")):
             return xae_mtp_pat_syms(tail(stk), sc)
         else:
             return xae_mtp_pat_syms(tail(stk), map_put(sc, s, True))
     elif pairp(head(stk)):
         p = head(stk)
-        if (symbolp(head(p)) and ((string_downcase(str(head(p))) == "quote") or (string_downcase(str(head(p))) == "__xa_vec_lit"))):
+        if (symbolp(head(p)) and (al_equal(string_downcase(str(head(p))), "quote") or al_equal(string_downcase(str(head(p))), "__xa_vec_lit"))):
             return xae_mtp_pat_syms(tail(stk), sc)
         else:
             return xae_mtp_pat_syms(cons((tail(p) if symbolp(head(p)) else head(p)), cons((None if symbolp(head(p)) else tail(p)), tail(stk))), sc)
@@ -5038,7 +5078,7 @@ def xae_mtp_match_cls(cls, isrecv, sc, mlex, env, acc):
         return xae_mtp_rev_onto(acc, xae_mtp_hole(cls, mlex, env))
     else:
         cl = head(cls)
-        return xae_mtp_match_cls(tail(cls), isrecv, sc, mlex, env, cons((xae_mtp_hole(cl, mlex, env) if al_truthy(xae_mtp_hole_p(cl)) else (cl if (pairp(cl) is None) else (cons([head(head(cl)), xae_mtp_sub(nth(1, head(cl)), sc, mlex, env)], xae_mtp_list(tail(cl), sc, mlex, env)) if (al_truthy(isrecv) and pairp(head(cl)) and symbolp(head(head(cl))) and (string_downcase(str(head(head(cl)))) == ":after") and pairp(tail(head(cl)))) else (cons(xae_mtp_opaque(head(cl), mlex, env), xae_mtp_list(tail(cl), xae_mtp_pat_syms([head(cl)], sc), mlex, env)) if al_truthy(xae_mtp_pat_has_hole([head(cl)])) else (lambda pr: cons(head(pr), xae_mtp_list(tail(cl), tail(pr), mlex, env)))(xae_mod_pat_eval(head(cl), None, env, sc)))))), acc))
+        return xae_mtp_match_cls(tail(cls), isrecv, sc, mlex, env, cons((xae_mtp_hole(cl, mlex, env) if al_truthy(xae_mtp_hole_p(cl)) else (cl if (pairp(cl) is None) else (cons([head(head(cl)), xae_mtp_sub(nth(1, head(cl)), sc, mlex, env)], xae_mtp_list(tail(cl), sc, mlex, env)) if (al_truthy(isrecv) and pairp(head(cl)) and symbolp(head(head(cl))) and al_equal(string_downcase(str(head(head(cl)))), ":after") and pairp(tail(head(cl)))) else (cons(xae_mtp_opaque(head(cl), mlex, env), xae_mtp_list(tail(cl), xae_mtp_pat_syms([head(cl)], sc), mlex, env)) if al_truthy(xae_mtp_pat_has_hole([head(cl)])) else (lambda pr: cons(head(pr), xae_mtp_list(tail(cl), tail(pr), mlex, env)))(xae_mod_pat_eval(head(cl), None, env, sc)))))), acc))
 
 # Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 def xae_mtp_expr(f, sc, mlex, env):
@@ -5057,31 +5097,31 @@ def xae_mtp_expr(f, sc, mlex, env):
         return xae_mtp_list(f, sc, mlex, env)
     else:
         hn = string_downcase(str(head(f)))
-        if ((hn == "quote") or (hn == "__xa_vec_lit") or (hn == "quasiquote") or (hn == "unquote") or (hn == "unquote-splicing") or (hn == "struct") or (hn == "defstruct") or (hn == "data") or (hn == "module") or (hn == "import") or (hn == "export")):
+        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, "quasiquote") or al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing") or al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "module") or al_equal(hn, "import") or al_equal(hn, "export")):
             return xae_mtp_opaque(f, mlex, env)
-        elif ((hn == "let") or (hn == "let*") or (hn == "par-let")):
+        elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
             return xae_mtp_let(f, sc, mlex, env)
-        elif (hn == "lambda"):
+        elif al_equal(hn, "lambda"):
             return xae_mtp_lambda(f, sc, mlex, env)
-        elif ((hn == "bind") or (hn == "mv-let")):
+        elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
             return xae_mtp_bind_form(f, sc, mlex, env)
-        elif ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local") or (hn == "defmacro")):
+        elif (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local") or al_equal(hn, "defmacro")):
             return xae_mtp_def(f, sc, mlex, env)
-        elif (hn == "cond"):
+        elif al_equal(hn, "cond"):
             return cons(head(f), xae_mtp_cond_cls(tail(f), sc, mlex, env, None))
-        elif (hn == "case"):
+        elif al_equal(hn, "case"):
             if pairp(tail(f)):
                 return cons(head(f), cons(xae_mtp_sub(nth(1, f), sc, mlex, env), xae_mtp_case_cls(tail(tail(f)), sc, mlex, env, None)))
             else:
                 return f
-        elif (hn == "match"):
+        elif al_equal(hn, "match"):
             if pairp(tail(f)):
                 return cons(head(f), cons(xae_mtp_sub(nth(1, f), sc, mlex, env), xae_mtp_match_cls(tail(tail(f)), None, sc, mlex, env, None)))
             else:
                 return f
-        elif (hn == "recv-match"):
+        elif al_equal(hn, "recv-match"):
             return cons(head(f), xae_mtp_match_cls(tail(f), True, sc, mlex, env, None))
-        elif ((hn == "if") or (hn == "and") or (hn == "or") or (hn == "progn") or (hn == "__xa_while") or (hn == "catch-return") or (hn == "return-val") or (hn == "values") or (hn == "with-arena") or (hn == "future") or (hn == "->>")):
+        elif (al_equal(hn, "if") or al_equal(hn, "and") or al_equal(hn, "or") or al_equal(hn, "progn") or al_equal(hn, "__xa_while") or al_equal(hn, "catch-return") or al_equal(hn, "return-val") or al_equal(hn, "values") or al_equal(hn, "with-arena") or al_equal(hn, "future") or al_equal(hn, "->>")):
             return cons(head(f), xae_mtp_list(tail(f), sc, mlex, env))
         else:
             return cons(xae_mtp_sym(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
@@ -5096,7 +5136,7 @@ def xae_mtp_def_names(stk, sc):
         x = head(stk)
         hd = head(x)
         hn = (string_downcase(str(hd)) if symbolp(hd) else "")
-        sc2 = (map_put(sc, string_downcase(str(nth(1, x))), True) if (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local") or (hn == "defmacro")) and pairp(tail(x)) and symbolp(nth(1, x)) and (not (nth(1, x) is None))) else sc)
+        sc2 = (map_put(sc, string_downcase(str(nth(1, x))), True) if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local") or al_equal(hn, "defmacro")) and pairp(tail(x)) and symbolp(nth(1, x)) and (not (nth(1, x) is None))) else sc)
         return xae_mtp_def_names(cons(head(x), cons(tail(x), tail(stk))), sc2)
 
 # Entry point for hygienic module template rewriting, pre-seeding scope with use-site def names in the template.
@@ -5119,12 +5159,12 @@ def xae_mod_rw_qq(form, depth, lex, env):
     else:
         hd = head(form)
         tl = tail(form)
-        if (symbolp(hd) and ((string_downcase(str(hd)) == "unquote") or (string_downcase(str(hd)) == "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
-            if (depth == 0):
+        if (symbolp(hd) and (al_equal(string_downcase(str(hd)), "unquote") or al_equal(string_downcase(str(hd)), "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
+            if al_num_eq(depth, 0):
                 return [hd, xae_mod_rw_expr(head(tl), lex, env)]
             else:
                 return [hd, xae_mod_rw_qq(head(tl), al_wrap((depth - 1)), lex, env)]
-        elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
             return [hd, xae_mod_rw_qq(head(tl), al_wrap((depth + 1)), lex, env)]
         else:
             return cons(xae_mod_rw_qq(hd, depth, lex, env), xae_mod_rw_qq(tl, depth, lex, env))
@@ -5135,7 +5175,7 @@ def xae_mod_rw_csym(s, lex, env, callp):
     r = xae_mod_rw_sym(s, lex, None, env)
     if (al_truthy(callp) and (al_len(env) > 10) and (not (al_at(env, 7) is None)) and (not (al_at(env, 0) is None)) and symbolp(s) and (not (s is None))):
         nm = string_downcase(str(s))
-        if ((not (nm in lex)) and (nm in al_at(env, 10)) and (string_downcase(str(r)) == (al_at(env, 0) + "/" + nm))):
+        if ((not (nm in lex)) and (nm in al_at(env, 10)) and al_equal(string_downcase(str(r)), (al_at(env, 0) + "/" + nm))):
             return string_to_symbol((al_at(env, 0) + "/__xa_mh_" + nm))
         else:
             return r
@@ -5156,42 +5196,42 @@ def xae_mod_rw_expr(expr, lex, env):
             return xae_mod_rw_exprs(expr, lex, env)
         else:
             hn = string_downcase(str(hd))
-            if ((hn == "quote") or (hn == "__xa_vec_lit")):
-                if ((hn == "quote") and (al_len(env) > 7) and (not (al_at(env, 7) is None)) and pairp(args) and al_truthy(xae_mfl_memq(expr, al_at(env, 8)))):
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                if (al_equal(hn, "quote") and (al_len(env) > 7) and (not (al_at(env, 7) is None)) and pairp(args) and al_truthy(xae_mfl_memq(expr, al_at(env, 8)))):
                     return [hd, xae_mtp_sym(head(args), {}, env)]
                 else:
                     return expr
-            elif (hn == "quasiquote"):
+            elif al_equal(hn, "quasiquote"):
                 if (not (pairp(args) and (tail(args) is None))):
                     return xae_raise("Malformed quasiquote: expects 1 argument")
                 else:
                     return [hd, (xae_mod_tpl_root(head(args), lex, env) if ((al_len(env) > 7) and (not (al_at(env, 7) is None)) and al_truthy(xae_mfl_memq(expr, al_at(env, 8)))) else xae_mod_rw_qq(head(args), 0, lex, env))]
-            elif (hn == "module"):
+            elif al_equal(hn, "module"):
                 return xae_raise("Module error: module must be at top level")
-            elif (hn == "import"):
+            elif al_equal(hn, "import"):
                 return xae_raise("Module error: import must be at top level")
-            elif ((hn == "let") or (hn == "par-let") or (hn == "let*")):
-                br = xae_mod_rw_let_bnds(head(args), lex, lex, (hn == "let*"), env, None)
+            elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
+                br = xae_mod_rw_let_bnds(head(args), lex, lex, al_equal(hn, "let*"), env, None)
                 rbnds = head(br)
                 blex = tail(br)
                 return cons(hd, cons(rbnds, xae_mod_rw_exprs(tail(args), blex, env)))
-            elif ((hn == "mv-let") or (hn == "bind")):
+            elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                 nlex = xae_mod_add_syms_lex(head(args), lex)
                 return cons(hd, cons(head(args), cons(xae_mod_rw_expr(head(tail(args)), lex, env), xae_mod_rw_exprs(tail(tail(args)), nlex, env))))
-            elif (hn == "lambda"):
+            elif al_equal(hn, "lambda"):
                 pr = xae_mod_rw_params(head(args), lex, env)
                 return cons(hd, cons(head(pr), xae_mod_rw_exprs(tail(args), tail(pr), env)))
-            elif (hn == "case"):
+            elif al_equal(hn, "case"):
                 return cons(hd, cons(xae_mod_rw_expr(head(args), lex, env), xae_mod_rw_case_cls(tail(args), lex, env, None)))
-            elif (hn == "cond"):
+            elif al_equal(hn, "cond"):
                 return cons(hd, xae_mod_rw_cond_cls(args, lex, env, None))
-            elif (hn == "match"):
+            elif al_equal(hn, "match"):
                 return cons(hd, cons(xae_mod_rw_expr(head(args), lex, env), xae_mod_rw_match_cls(tail(args), None, lex, env, None)))
-            elif (hn == "recv-match"):
+            elif al_equal(hn, "recv-match"):
                 return cons(hd, xae_mod_rw_match_cls(args, True, lex, env, None))
-            elif ((hn == "if") or (hn == "and") or (hn == "or") or (hn == "progn") or (hn == "catch-return") or (hn == "return-val") or (hn == "values") or (hn == "with-arena") or (hn == "future") or (hn == "->>")):
+            elif (al_equal(hn, "if") or al_equal(hn, "and") or al_equal(hn, "or") or al_equal(hn, "progn") or al_equal(hn, "catch-return") or al_equal(hn, "return-val") or al_equal(hn, "values") or al_equal(hn, "with-arena") or al_equal(hn, "future") or al_equal(hn, "->>")):
                 return cons(hd, xae_mod_rw_exprs(args, lex, env))
-            elif ((hn == "setq") or (hn == "defvar") or (hn == "while")):
+            elif (al_equal(hn, "setq") or al_equal(hn, "defvar") or al_equal(hn, "while")):
                 return xae_raise(("Pure error: Alien is strictly pure; " + hn + " is not supported"))
             else:
                 nhd = xae_mod_rw_csym(hd, lex, env, xae_mfl_memq(expr, al_at(env, 8)))
@@ -5262,25 +5302,25 @@ def xae_mod_type_expr_list_p(xs, typs, aliases, modmap):
 def xae_mod_type_expr_p(expr, typs, aliases, modmap):
     if symbolp(expr):
         ls = xae_unbang_type_str(expr)
-        return al_or(xae_known_type_sym_p(expr), lambda: al_or(xae_sym_bang_p(expr), lambda: (lambda ar: ((not (ar is None)) and (ar == 0)))(xae_mod_lookup_type_arity(ls, typs, aliases, modmap))))
+        return al_or(xae_known_type_sym_p(expr), lambda: al_or(xae_sym_bang_p(expr), lambda: (lambda ar: (al_bool((not (ar is None))) and al_bool(al_num_eq(ar, 0))))(xae_mod_lookup_type_arity(ls, typs, aliases, modmap))))
     elif (pairp(expr) and (xae_proper_list_len_loop(expr, 0) >= 0) and symbolp(head(expr)) and (not (head(expr) is None)) and (not al_eq(head(expr), True))):
         hd = head(expr)
         args = tail(expr)
         s = xae_unbang_type_str(hd)
         n = xae_proper_list_len_loop(args, 0)
-        if ((s == "list") or (s == "vec")):
-            return (xae_mod_type_expr_p(head(args), typs, aliases, modmap) if (n == 1) else None)
-        elif ((s == "map") or (s == "pair")):
-            return (xae_mod_type_expr_list_p(args, typs, aliases, modmap) if (n == 2) else None)
-        elif (s == "values"):
+        if (al_equal(s, "list") or al_equal(s, "vec")):
+            return (xae_mod_type_expr_p(head(args), typs, aliases, modmap) if al_num_eq(n, 1) else None)
+        elif (al_equal(s, "map") or al_equal(s, "pair")):
+            return (xae_mod_type_expr_list_p(args, typs, aliases, modmap) if al_num_eq(n, 2) else None)
+        elif al_equal(s, "values"):
             return xae_mod_type_expr_list_p(args, typs, aliases, modmap)
-        elif (s == "struct"):
-            return (xae_mod_type_expr_p(head(args), typs, aliases, modmap) if (n == 1) else None)
-        elif ((s == "fn") or (s == "function")):
-            return (((xae_mod_type_expr_p(head(tail(args)), typs, aliases, modmap) if al_truthy(xae_mod_type_expr_list_p(head(args), typs, aliases, modmap)) else None) if (xae_proper_list_len_loop(head(args), 0) >= 0) else None) if (n == 2) else None)
+        elif al_equal(s, "struct"):
+            return (xae_mod_type_expr_p(head(args), typs, aliases, modmap) if al_num_eq(n, 1) else None)
+        elif (al_equal(s, "fn") or al_equal(s, "function")):
+            return (((xae_mod_type_expr_p(head(tail(args)), typs, aliases, modmap) if al_truthy(xae_mod_type_expr_list_p(head(args), typs, aliases, modmap)) else None) if (xae_proper_list_len_loop(head(args), 0) >= 0) else None) if al_num_eq(n, 2) else None)
         else:
             ar = xae_mod_lookup_type_arity(string_downcase(str(hd)), typs, aliases, modmap)
-            return (((xae_mod_type_expr_list_p(args, typs, aliases, modmap) if (n == ar) else None) if (ar > 0) else None) if (not (ar is None)) else None)
+            return (((xae_mod_type_expr_list_p(args, typs, aliases, modmap) if al_num_eq(n, ar) else None) if (ar > 0) else None) if (not (ar is None)) else None)
     else:
         return None
 
@@ -5289,7 +5329,7 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
     typs = xae_mod_all_types_map(env)
     aliases = al_at(env, 5)
     modmap = al_at(env, 6)
-    if (pairp(rawret) and (xae_proper_list_len_loop(rawret, 0) == 2)):
+    if (pairp(rawret) and al_num_eq(xae_proper_list_len_loop(rawret, 0), 2)):
         t0 = head(rawret)
         p0 = head(tail(rawret))
         if al_eq(p0, sym("result")):
@@ -5309,9 +5349,9 @@ def xae_mod_rw_contracts_body(xs, lex, env, acc):
         f = head(xs)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "ensures"):
+            if al_equal(hn, "ensures"):
                 return xae_mod_rw_contracts_body(tail(xs), lex, env, cons(cons(head(f), xae_mod_rw_exprs(tail(f), map_put(lex, "result", True), env)), acc))
-            elif ((hn == "requires") or (hn == "decreases")):
+            elif (al_equal(hn, "requires") or al_equal(hn, "decreases")):
                 return xae_mod_rw_contracts_body(tail(xs), lex, env, cons(cons(head(f), xae_mod_rw_exprs(tail(f), lex, env)), acc))
             else:
                 return append(reverse(acc), xae_mod_rw_exprs(xs, lex, env))
@@ -5328,7 +5368,7 @@ def xae_mfl_copyset(forms, fv, acc):
         return acc
     else:
         f = head(forms)
-        return xae_mfl_copyset(tail(forms), fv, (map_put(acc, string_downcase(str(head(tail(f)))), True) if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(head(tail(f))) and pairp(tail(tail(f))) and al_truthy((lambda hn: ((hn == "def") or ((hn == "defun") or ((hn == "def-") or (hn == "defun-local")))))(string_downcase(str(head(f))))) and (string_downcase(str(head(tail(f)))) in fv)) else acc))
+        return xae_mfl_copyset(tail(forms), fv, (map_put(acc, string_downcase(str(head(tail(f)))), True) if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(head(tail(f))) and pairp(tail(tail(f))) and al_truthy((lambda hn: (al_equal(hn, "def") or (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))))(string_downcase(str(head(f))))) and (string_downcase(str(head(tail(f)))) in fv)) else acc))
 
 # Rewrites a def/defun/def-/defun-local definition, qualifying its name, params, return sig, contracts, and body.
 def xae_mod_rw_def_form(f, env):
@@ -5339,7 +5379,7 @@ def xae_mod_rw_def_form(f, env):
     nparams = head(pr)
     lex0 = tail(pr)
     after = tail(tail(tail(f)))
-    hasret = (pairp(after) and (symbolp(head(after)) and (string_downcase(str(head(after))) == "->")))
+    hasret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
     nret = (xae_mod_rw_ret_sig(head(tail(after)), lex0, env) if al_truthy(hasret) else None)
     after1 = (tail(tail(after)) if al_truthy(hasret) else after)
     hascap = ((al_or(xae_sym_bang_p(head(after1)), lambda: (xae_sym_bang_p(head(head(after1))) if pairp(head(after1)) else None)) if pairp(tail(after1)) else None) if pairp(after1) else None)
@@ -5409,25 +5449,25 @@ def xae_mod_rw_top_list(forms, env, stk, acc):
         curmod = al_at(env, 0)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "module"):
+            if al_equal(hn, "module"):
                 mname = string_downcase(str(head(tail(f))))
                 mrec = (al_at(env, 6)).get(mname)
                 mfl = xae_mfl_module(tail(tail(f)))
-                menv = [mname, al_at(mrec, 1), al_at(mrec, 2), al_at(mrec, 3), {}, {}, al_at(env, 6), None, tail(mfl), head(mfl), ({} if (al_len(head(mfl)) == 0) else xae_mfl_copyset(tail(tail(f)), head(mfl), {}))]
+                menv = [mname, al_at(mrec, 1), al_at(mrec, 2), al_at(mrec, 3), {}, {}, al_at(env, 6), None, tail(mfl), head(mfl), ({} if al_num_eq(al_len(head(mfl)), 0) else xae_mfl_copyset(tail(tail(f)), head(mfl), {}))]
                 return xae_mod_rw_top_list(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
-            elif (hn == "import"):
+            elif al_equal(hn, "import"):
                 res = xae_mod_process_import(f, curmod, al_at(env, 1), al_at(env, 4), al_at(env, 5), al_at(env, 6))
                 nenv = [curmod, al_at(env, 1), al_at(env, 2), al_at(env, 3), head(res), tail(res), al_at(env, 6), None, al_at(env, 8), al_at(env, 9), al_at(env, 10)]
                 return xae_mod_rw_top_list(tail(forms), nenv, stk, acc)
-            elif (hn == "export"):
+            elif al_equal(hn, "export"):
                 if (curmod is None):
                     return xae_mod_rw_top_list(tail(forms), env, stk, cons(f, acc))
                 else:
                     return xae_mod_rw_top_list(tail(forms), env, stk, acc)
-            elif ((hn == "def") or (hn == "def-") or (hn == "defun") or (hn == "defun-local")):
+            elif (al_equal(hn, "def") or al_equal(hn, "def-") or al_equal(hn, "defun") or al_equal(hn, "defun-local")):
                 cp = xae_mod_rw_def_copy(f, env)
                 return xae_mod_rw_top_list(tail(forms), env, stk, (cons(xae_mod_rw_def_form(f, env), acc) if (cp is None) else cons(cp, cons(xae_mod_rw_def_form(f, env), acc))))
-            elif (hn == "defmacro"):
+            elif al_equal(hn, "defmacro"):
                 if ((not al_truthy(xae_proper_list_p(f))) or (xae_proper_list_len_loop(f, 0) < 4) or (not symbolp(head(tail(f))))):
                     return xae_raise("Malformed defmacro")
                 else:
@@ -5438,7 +5478,7 @@ def xae_mod_rw_top_list(forms, env, stk, acc):
                     menv2 = (env if (curmod is None) else xae_mod_env_mt(env))
                     nbody = xae_mod_rw_exprs(tail(tail(tail(f))), mlex, menv2)
                     return xae_mod_rw_top_list(tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
-            elif ((hn == "struct") or (hn == "defstruct")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
                 typs = xae_mod_all_types_map(env)
@@ -5446,13 +5486,13 @@ def xae_mod_rw_top_list(forms, env, stk, acc):
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                 nfs = xae_mod_rw_struct_fields(fields, tpset, env, None)
                 return xae_mod_rw_top_list(tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
-            elif (hn == "data"):
+            elif al_equal(hn, "data"):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                 nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
                 return xae_mod_rw_top_list(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
-            elif (hn == "defvar"):
+            elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             else:
                 rw = xae_mod_rw_expr(f, {}, env)
@@ -5496,7 +5536,7 @@ def xae_mod_priv_of_fn(fnm):
 
 # Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
 def xae_mod_chk_priv_stk(stk, privmap, ownmod):
-    if ((al_len(privmap) == 0) or (stk is None)):
+    if (al_num_eq(al_len(privmap), 0) or (stk is None)):
         return True
     else:
         x = head(stk)
@@ -5504,7 +5544,7 @@ def xae_mod_chk_priv_stk(stk, privmap, ownmod):
         if symbolp(x):
             low = string_downcase(str(x))
             pmod = privmap.get(low)
-            if ((not (pmod is None)) and ((ownmod is None) or (not (pmod == ownmod)))):
+            if ((not (pmod is None)) and ((ownmod is None) or (not al_equal(pmod, ownmod)))):
                 sl = xae_mod_last_slash(low, 0, -1)
                 mem = (low if (sl < 0) else al_sub(low, al_wrap((sl + 1)), al_len(low)))
                 return xae_raise(("Module error: symbol " + mem + " is not exported by module " + pmod))
@@ -5525,16 +5565,16 @@ def xae_mod_enforce_privs_loop(forms, privmap, acc):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if ((hn == "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f))) and (tail(tail(tail(f))) is None)):
+            if (al_equal(hn, "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f))) and (tail(tail(tail(f))) is None)):
                 own = head(tail(f))
                 inn = nth(2, f)
                 _ok = xae_mod_chk_priv_stk([inn], privmap, own)
                 return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(inn, acc))
-            elif (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")) and pairp(tail(f)) and symbolp(head(tail(f)))):
+            elif ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and pairp(tail(f)) and symbolp(head(tail(f)))):
                 own = xae_mod_priv_of_fn(str(head(tail(f))))
                 _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own)
                 return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            elif ((hn == "struct") or (hn == "defstruct") or (hn == "data")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
             else:
                 _ok = xae_mod_chk_priv_stk([f], privmap, None)
@@ -5565,7 +5605,7 @@ def xae_prescan_type_decls_loop(forms, smap):
         f = head(forms)
         if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
             hn = string_downcase(str(head(f)))
-            if ((hn == "struct") or (hn == "defstruct") or (hn == "data")):
+            if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 hdr = head(tail(f))
                 if symbolp(hdr):
                     nm = string_downcase(str(hdr))
@@ -5597,7 +5637,7 @@ def xae_pv_plen(xs, n):
 def xae_pv_member(s, names):
     if (names is None):
         return None
-    elif (s == head(names)):
+    elif al_equal(s, head(names)):
         return True
     else:
         return xae_pv_member(s, tail(names))
@@ -5608,16 +5648,16 @@ def xae_pv_internal_op_p(hn):
 
 # Checks whether a symbol name carries the reserved __xa_ compiler prefix.
 def xae_pv_xa_pfx_p(s):
-    return ((al_len(s) >= 5) and (al_sub(string_downcase(s), 0, 5) == "__xa_"))
+    return (al_bool((al_len(s) >= 5)) and al_equal(al_sub(string_downcase(s), 0, 5), "__xa_"))
 
 # Checks whether a symbol name carries the __xa_licm_ loop-invariant code motion prefix allowed in let/setq.
 def xae_pv_licm_pfx_p(s):
-    return ((al_len(s) >= 10) and (al_sub(string_downcase(s), 0, 10) == "__xa_licm_"))
+    return (al_bool((al_len(s) >= 10)) and al_equal(al_sub(string_downcase(s), 0, 10), "__xa_licm_"))
 
 # Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 def xae_pv_bad_bind_p(s, allow_licm):
     low = string_downcase(s)
-    if ((low == "quote") or (low == "__xa_vec_lit")):
+    if (al_equal(low, "quote") or al_equal(low, "__xa_vec_lit")):
         return True
     elif al_truthy(xae_pv_internal_op_p(low)):
         return True
@@ -5625,7 +5665,7 @@ def xae_pv_bad_bind_p(s, allow_licm):
         return True
     elif al_truthy(xae_pv_xa_pfx_p(low)):
         if al_truthy(allow_licm):
-            return (xae_pv_licm_pfx_p(low) is None)
+            return al_bool((xae_pv_licm_pfx_p(low) is None))
         else:
             return True
     else:
@@ -5634,12 +5674,12 @@ def xae_pv_bad_bind_p(s, allow_licm):
 # Rejects forbidden internal compiler symbols appearing in expression value positions.
 def xae_pv_bad_val_sym_p(s):
     low = string_downcase(s)
-    return (True if (low == "__xa_vec_lit") else al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: ((xae_pv_licm_pfx_p(low) is None) if al_truthy(xae_pv_xa_pfx_p(low)) else None))))
+    return (True if al_equal(low, "__xa_vec_lit") else al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: (al_bool((xae_pv_licm_pfx_p(low) is None)) if al_truthy(xae_pv_xa_pfx_p(low)) else None))))
 
 # Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
 def xae_pv_bad_op_head_p(s):
     low = string_downcase(s)
-    return al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: ((not (low == "__xa_vec_lit")) if al_truthy(xae_pv_xa_pfx_p(low)) else None)))
+    return al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: (al_bool((not al_equal(low, "__xa_vec_lit"))) if al_truthy(xae_pv_xa_pfx_p(low)) else None)))
 
 # Raises the compiler-parity error for forbidden internal compiler operators in user code.
 def xae_pv_forbid(s):
@@ -5651,7 +5691,7 @@ def xae_pv_case_else_p(hd):
         return None
     else:
         nm = str(hd)
-        return ((nm == "else") or (nm == "t"))
+        return (al_equal(nm, "else") or al_equal(nm, "t"))
 
 # Identifies special forms whose argument list shape is validated up front before execution.
 def xae_pv_shape_special_p(hn):
@@ -5666,7 +5706,7 @@ def xae_pv_shape_let_bnds(bnds, hn):
     else:
         b = head(bnds)
         n = (xae_pv_plen(b, 0) if pairp(b) else -1)
-        if ((n == 2) and ((head(b) is None) is None) and (symbolp(head(b)) or (pairp(head(b)) and symbolp(head(head(b)))))):
+        if (al_equal(n, 2) and (al_bool((head(b) is None)) is None) and (symbolp(head(b)) or (pairp(head(b)) and symbolp(head(head(b)))))):
             return xae_pv_shape_let_bnds(tail(bnds), hn)
         else:
             return xae_raise(("Invalid " + hn + " binding: " + xae_format_sexp(b)))
@@ -5679,7 +5719,7 @@ def xae_pv_shape_params(ps):
         return xae_raise("Malformed argument list")
     else:
         p = head(ps)
-        if ((symbolp(p) and ((p is None) is None)) or (pairp(p) and symbolp(head(p)))):
+        if ((symbolp(p) and (al_bool((p is None)) is None)) or (pairp(p) and symbolp(head(p)))):
             return xae_pv_shape_params(tail(ps))
         else:
             return xae_raise("Malformed argument list")
@@ -5728,39 +5768,39 @@ def xae_pv_shape_match_cls(cls):
 
 # Validates arity and sub-clause structure for case, cond, defvar, match, def*, return-val, future, and ->>.
 def xae_pv_shape_form_b(hn, args, n):
-    if (hn == "case"):
+    if al_equal(hn, "case"):
         if (n < 1):
             return xae_raise("case requires a key expression")
         else:
             return xae_pv_shape_case_cls(tail(args), None)
-    elif (hn == "cond"):
+    elif al_equal(hn, "cond"):
         return xae_pv_shape_cond_cls(args)
-    elif (hn == "defvar"):
-        if ((n == 2) and symbolp(head(args)) and ((head(args) is None) is None)):
+    elif al_equal(hn, "defvar"):
+        if (al_equal(n, 2) and symbolp(head(args)) and (al_bool((head(args) is None)) is None)):
             return True
         else:
             return xae_raise("defvar requires name and value")
-    elif (hn == "match"):
+    elif al_equal(hn, "match"):
         if (n < 1):
             return xae_raise("match requires a scrutinee expression")
         else:
             return xae_pv_shape_match_cls(tail(args))
-    elif ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")):
-        if ((n >= 3) and symbolp(head(args)) and ((head(args) is None) is None)):
+    elif (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")):
+        if ((n >= 3) and symbolp(head(args)) and (al_bool((head(args) is None)) is None)):
             return xae_pv_shape_params(nth(1, args))
         else:
             return xae_raise("defun requires name, params, and body")
-    elif (hn == "return-val"):
+    elif al_equal(hn, "return-val"):
         if (n > 1):
             return xae_raise("return-val expects at most 1 arg")
         else:
             return True
-    elif (hn == "future"):
-        if (n == 1):
+    elif al_equal(hn, "future"):
+        if al_equal(n, 1):
             return True
         else:
             return xae_raise("future expects 1 arg")
-    elif (hn == "->>"):
+    elif al_equal(hn, "->>"):
         if (n < 1):
             return xae_raise("Syntax error: ->> requires at least 1 argument")
         else:
@@ -5770,40 +5810,40 @@ def xae_pv_shape_form_b(hn, args, n):
 
 # Validates arity and binder structure for if, let*, quote, setq, while, lambda, and bind/mv-let.
 def xae_pv_shape_form_a(hn, args, n):
-    if (hn == "if"):
+    if al_equal(hn, "if"):
         if ((n < 2) or (n > 3)):
             return xae_raise("Malformed if")
         else:
             return True
-    elif ((hn == "let") or (hn == "par-let") or (hn == "let*")):
+    elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
         if (n < 2):
             return xae_raise(("Malformed " + hn))
         else:
             return xae_pv_shape_let_bnds(head(args), hn)
-    elif (hn == "quote"):
-        if (n == 1):
+    elif al_equal(hn, "quote"):
+        if al_equal(n, 1):
             return True
         else:
             return xae_raise("quote expects 1 arg")
-    elif (hn == "setq"):
-        if ((n == 2) is None):
+    elif al_equal(hn, "setq"):
+        if (al_equal(n, 2) is None):
             return xae_raise("Malformed setq")
-        elif (symbolp(head(args)) and ((head(args) is None) is None)):
+        elif (symbolp(head(args)) and (al_bool((head(args) is None)) is None)):
             return True
         else:
             return xae_raise(("setq target must be symbol: " + xae_format_sexp(head(args))))
-    elif (hn == "while"):
+    elif al_equal(hn, "while"):
         if (n < 1):
             return xae_raise("Malformed while")
         else:
             return True
-    elif (hn == "lambda"):
+    elif al_equal(hn, "lambda"):
         if (n < 2):
             return xae_raise("lambda requires params and body")
         else:
             _r = xae_reject_typed_binders(head(args))
             return xae_pv_shape_params(head(args))
-    elif ((hn == "bind") or (hn == "mv-let")):
+    elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
         if (n < 3):
             return xae_raise("mv-let requires vars, producer, and body")
         else:
@@ -5814,7 +5854,7 @@ def xae_pv_shape_form_a(hn, args, n):
 
 # Rejects impure setq/while/defvar up front and delegates remaining special-form shape checks.
 def xae_pv_shape_form(hn, args):
-    if ((hn == "setq") or (hn == "while") or (hn == "defvar")):
+    if (al_equal(hn, "setq") or al_equal(hn, "while") or al_equal(hn, "defvar")):
         return xae_raise(("Pure error: Alien is strictly pure; " + hn + " is not supported"))
     else:
         return xae_pv_shape_form_c(hn, args)
@@ -5884,7 +5924,7 @@ def xae_pv_clauses_all(cls):
 def xae_pv_recv_clauses(cls):
     if pairp(cls):
         cl = head(cls)
-        _a = (xae_pv_expr(cl, None) if (pairp(cl) is None) else (lambda pat: ((lambda _b: xae_pv_exprs(tail(cl), None))(xae_pv_exprs(tail(pat), None)) if (pairp(pat) and symbolp(head(pat)) and (string_downcase(str(head(pat))) == ":after")) else (lambda rest: xae_pv_exprs((tail(rest) if (pairp(rest) and symbolp(head(rest)) and (string_downcase(str(head(rest))) == ":when")) else rest), None))(tail(cl))))(head(cl)))
+        _a = (xae_pv_expr(cl, None) if (pairp(cl) is None) else (lambda pat: ((lambda _b: xae_pv_exprs(tail(cl), None))(xae_pv_exprs(tail(pat), None)) if (pairp(pat) and symbolp(head(pat)) and al_equal(string_downcase(str(head(pat))), ":after")) else (lambda rest: xae_pv_exprs((tail(rest) if (pairp(rest) and symbolp(head(rest)) and al_equal(string_downcase(str(head(rest))), ":when")) else rest), None))(tail(cl))))(head(cl)))
         return xae_pv_recv_clauses(tail(cls))
     else:
         return True
@@ -5949,7 +5989,7 @@ def xae_pv_def_form(args):
         _f = (xae_pv_forbid(str(fn)) if al_truthy(xae_pv_bad_bind_p(str(fn), None)) else True)
         _p = xae_pv_typed_params(nth(1, args))
         rest = tail(tail(args))
-        if (pairp(rest) and symbolp(head(rest)) and (str(head(rest)) == "->") and pairp(tail(rest))):
+        if (pairp(rest) and symbolp(head(rest)) and al_equal(str(head(rest)), "->") and pairp(tail(rest))):
             _r = xae_pv_decl(nth(1, rest))
             return xae_pv_exprs(tail(tail(rest)), None)
         else:
@@ -5959,27 +5999,27 @@ def xae_pv_def_form(args):
 
 # Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data, export, and module forms.
 def xae_pv_form_b(hn, args, istop):
-    if ((hn == "lambda") or (hn == "mv-let") or (hn == "bind")):
+    if (al_equal(hn, "lambda") or al_equal(hn, "mv-let") or al_equal(hn, "bind")):
         if pairp(args):
             _a = xae_pv_syms_or_exprs(head(args), None)
             return xae_pv_exprs(tail(args), None)
         else:
             return xae_pv_exprs(args, None)
-    elif ((hn == "setq") or (hn == "defvar")):
+    elif (al_equal(hn, "setq") or al_equal(hn, "defvar")):
         if (pairp(args) and symbolp(head(args))):
-            if al_truthy(xae_pv_bad_bind_p(str(head(args)), (hn == "setq"))):
+            if al_truthy(xae_pv_bad_bind_p(str(head(args)), al_equal(hn, "setq"))):
                 return xae_pv_forbid(str(head(args)))
             else:
                 return xae_pv_exprs(tail(args), None)
         else:
             return xae_pv_exprs(args, None)
-    elif (al_truthy(istop) and ((hn == "defun") or (hn == "def") or (hn == "def-") or (hn == "defun-local"))):
+    elif (al_truthy(istop) and (al_equal(hn, "defun") or al_equal(hn, "def") or al_equal(hn, "def-") or al_equal(hn, "defun-local"))):
         return xae_pv_def_form(args)
-    elif (al_truthy(istop) and ((hn == "defstruct") or (hn == "struct") or (hn == "data"))):
+    elif (al_truthy(istop) and (al_equal(hn, "defstruct") or al_equal(hn, "struct") or al_equal(hn, "data"))):
         return xae_pv_decl_list(args)
-    elif (al_truthy(istop) and (hn == "export")):
+    elif (al_truthy(istop) and al_equal(hn, "export")):
         return xae_pv_syms_or_exprs(args, None)
-    elif (al_truthy(istop) and (hn == "module")):
+    elif (al_truthy(istop) and al_equal(hn, "module")):
         return xae_pv_exprs((tail(args) if pairp(args) else args), True)
     else:
         return xae_pv_exprs(args, None)
@@ -6013,12 +6053,12 @@ def xae_pv_qq_walk(e, depth):
         tl = tail(e)
         if symbolp(hd):
             hn = string_downcase(str(hd))
-            if (((hn == "unquote") or (hn == "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
-                if (depth == 0):
+            if ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
+                if al_num_eq(depth, 0):
                     return xae_pv_expr(head(tl), None)
                 else:
                     return xae_pv_qq_walk(head(tl), al_wrap((depth - 1)))
-            elif ((hn == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
                 return xae_pv_qq_walk(head(tl), al_wrap((depth + 1)))
             else:
                 _a = xae_pv_qq_walk(hd, depth)
@@ -6106,27 +6146,27 @@ def xae_pv_case_dups(cls, seen):
 
 # Dispatches up-front duplicate binder and duplicate case-key checks for binding and case forms.
 def xae_pv_dup_form(hn, args):
-    if ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")):
+    if (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")):
         if (pairp(args) and symbolp(head(args)) and pairp(tail(args))):
             return xae_pv_dup_binders(nth(1, args), {}, "parameter", str(head(args)))
         else:
             return True
-    elif (hn == "lambda"):
+    elif al_equal(hn, "lambda"):
         if pairp(args):
             return xae_pv_dup_binders(head(args), {}, "parameter", "lambda")
         else:
             return True
-    elif ((hn == "bind") or (hn == "mv-let")):
+    elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
         if pairp(args):
             return xae_pv_dup_binders(head(args), {}, "variable", hn)
         else:
             return True
-    elif ((hn == "let") or (hn == "par-let")):
+    elif (al_equal(hn, "let") or al_equal(hn, "par-let")):
         if pairp(args):
             return xae_pv_dup_let_bnds(head(args), {}, hn)
         else:
             return True
-    elif ((hn == "case") and pairp(args)):
+    elif (al_equal(hn, "case") and pairp(args)):
         return xae_pv_case_dups(tail(args), {})
     else:
         return True
@@ -6134,36 +6174,36 @@ def xae_pv_dup_form(hn, args):
 # Validates one special form or call expression for shape, duplicates, forbidden ops, and sub-expressions.
 def xae_pv_form(hd, hn, args, istop):
     _shape = xae_pv_shape_form(hn, args)
-    _dup = (True if (hn == "quote") else xae_pv_dup_form(hn, args))
-    if (hn == "quote"):
+    _dup = (True if al_equal(hn, "quote") else xae_pv_dup_form(hn, args))
+    if al_equal(hn, "quote"):
         return True
-    elif (hn == "quasiquote"):
+    elif al_equal(hn, "quasiquote"):
         if (pairp(args) and (tail(args) is None)):
             return xae_pv_qq_walk(head(args), 0)
         else:
             return xae_raise("quasiquote expects 1 arg")
-    elif (hn == "__xa_vec_lit"):
+    elif al_equal(hn, "__xa_vec_lit"):
         if (xae_pv_plen(args, 0) < 0):
             return xae_raise("Malformed vector literal: improper argument list")
         else:
             return True
     elif al_truthy(xae_pv_bad_op_head_p(hn)):
         return xae_pv_forbid(str(hd))
-    elif ((hn == "let") or (hn == "par-let") or (hn == "let*")):
+    elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
         if pairp(args):
             _a = xae_pv_let_bnds(head(args))
             return xae_pv_exprs(tail(args), None)
         else:
             return xae_pv_exprs(args, None)
-    elif (hn == "cond"):
+    elif al_equal(hn, "cond"):
         return xae_pv_clauses_all(args)
-    elif ((hn == "case") or (hn == "match")):
+    elif (al_equal(hn, "case") or al_equal(hn, "match")):
         if pairp(args):
             _a = xae_pv_expr(head(args), None)
             return xae_pv_clauses_bodies(tail(args))
         else:
             return xae_pv_exprs(args, None)
-    elif (hn == "recv-match"):
+    elif al_equal(hn, "recv-match"):
         return xae_pv_recv_clauses(args)
     else:
         return xae_pv_form_b(hn, args, istop)
@@ -6171,7 +6211,7 @@ def xae_pv_form(hd, hn, args, istop):
 # Recursively validates a single expression node for forbidden symbols and malformed special forms.
 def xae_pv_expr(e, istop):
     if symbolp(e):
-        if (((e is None) is None) and al_truthy(xae_pv_bad_val_sym_p(str(e)))):
+        if ((al_bool((e is None)) is None) and al_truthy(xae_pv_bad_val_sym_p(str(e)))):
             return xae_pv_forbid(str(e))
         else:
             return True
@@ -6217,12 +6257,12 @@ def xae_pvi_qq_walk(e, depth):
         tl = tail(e)
         if symbolp(hd):
             hn = string_downcase(str(hd))
-            if (((hn == "unquote") or (hn == "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
-                if (depth == 0):
+            if ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and pairp(tl) and (tail(tl) is None)):
+                if al_num_eq(depth, 0):
                     return xae_pvi_expr(head(tl))
                 else:
                     return xae_pvi_qq_walk(head(tl), al_wrap((depth - 1)))
-            elif ((hn == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
                 return xae_pvi_qq_walk(head(tl), al_wrap((depth + 1)))
             else:
                 _a = xae_pvi_qq_walk(hd, depth)
@@ -6295,37 +6335,37 @@ def xae_pvi_expr(e):
         hd = head(e)
         hn = string_downcase(str(hd))
         tl = tail(e)
-        if (hn == "quote"):
+        if al_equal(hn, "quote"):
             if (pairp(tl) and (tail(tl) is None)):
                 return True
             else:
                 return xae_raise("Malformed quote: expects 1 argument")
-        elif (hn == "__xa_vec_lit"):
+        elif al_equal(hn, "__xa_vec_lit"):
             if (xae_pv_plen(tl, 0) < 0):
                 return xae_raise("Malformed vector literal: improper argument list")
             else:
                 return True
-        elif (hn == "quasiquote"):
+        elif al_equal(hn, "quasiquote"):
             if (pairp(tl) and (tail(tl) is None)):
                 return xae_pvi_qq_walk(head(tl), 0)
             else:
                 return xae_raise("quasiquote expects 1 arg")
         elif al_truthy(xae_pv_bad_op_head_p(hn)):
             return xae_pv_forbid(str(hd))
-        elif ((hn == "let") or (hn == "par-let") or (hn == "let*")):
+        elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
             if pairp(tl):
                 _a = xae_pvi_let_bnds(head(tl))
                 return xae_pvi_list(tail(tl))
             else:
                 return xae_pvi_list(tl)
-        elif (hn == "defmacro"):
+        elif al_equal(hn, "defmacro"):
             _n = (xae_pv_forbid(str(head(tl))) if (pairp(tl) and symbolp(head(tl)) and al_truthy(xae_pv_bad_bind_p(str(head(tl)), None))) else True)
             if (pairp(tl) and pairp(tail(tl))):
                 _p = xae_pvi_mac_params(head(tail(tl)))
                 return xae_pvi_list(tail(tail(tl)))
             else:
                 return xae_pvi_list((tail(tl) if pairp(tl) else tl))
-        elif ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")):
+        elif (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")):
             _n = (xae_pv_forbid(str(head(tl))) if (pairp(tl) and symbolp(head(tl)) and al_truthy(xae_pv_bad_bind_p(str(head(tl)), None))) else True)
             if (pairp(tl) and pairp(tail(tl))):
                 _p = xae_pvi_def_params(head(tail(tl)))
@@ -6373,9 +6413,9 @@ def xae_has_defmacro_p(forms):
         return None
     elif (pairp(head(forms)) and symbolp(head(head(forms)))):
         hn = string_downcase(str(head(head(forms))))
-        if (hn == "defmacro"):
+        if al_equal(hn, "defmacro"):
             return True
-        elif ((hn == "module") and pairp(tail(head(forms))) and pairp(tail(tail(head(forms))))):
+        elif (al_equal(hn, "module") and pairp(tail(head(forms))) and pairp(tail(tail(head(forms))))):
             return al_or(xae_has_defmacro_p(tail(tail(head(forms)))), lambda: xae_has_defmacro_p(tail(forms)))
         else:
             return xae_has_defmacro_p(tail(forms))
@@ -6389,11 +6429,11 @@ def xae_mac_cap_spec_p(x):
 # Checks whether a symbol carries the reserved __xam_ internal macro-expander prefix.
 def xae_mac_xam_pfx_p(s):
     low = string_downcase(s)
-    return ((al_len(low) >= 6) and (al_sub(low, 0, 6) == "__xam_"))
+    return (al_bool((al_len(low) >= 6)) and al_equal(al_sub(low, 0, 6), "__xam_"))
 
 # Lists special forms, contract/proof keywords, and reserved prefixes that cannot be named by defmacro.
 def xae_mac_reserved_p(hn):
-    return ((hn == "nil") or ((hn == "t") or ((hn == "quote") or ((hn == "quasiquote") or ((hn == "unquote") or ((hn == "unquote-splicing") or ((hn == "if") or ((hn == "cond") or ((hn == "case") or ((hn == "match") or ((hn == "recv-match") or ((hn == "let") or ((hn == "let*") or ((hn == "par-let") or ((hn == "mv-let") or ((hn == "bind") or ((hn == "lambda") or ((hn == "progn") or ((hn == "and") or ((hn == "or") or ((hn == "def") or ((hn == "defun") or ((hn == "def-") or ((hn == "defun-local") or ((hn == "defmacro") or ((hn == "struct") or ((hn == "defstruct") or ((hn == "data") or ((hn == "module") or ((hn == "import") or ((hn == "export") or ((hn == "law") or ((hn == "bidi-law") or ((hn == "verify-theorem") or ((hn == "requires") or ((hn == "ensures") or ((hn == "decreases") or ((hn == "setq") or ((hn == "defvar") or ((hn == "while") or ((hn == "with-arena") or ((hn == "catch-return") or ((hn == "return-val") or ((hn == "values") or ((hn == "future") or ((hn == "map") or ((hn == "->>") or (((al_len(hn) >= 5) and (al_sub(hn, 0, 5) == "__xa_")) or (((al_len(hn) >= 6) and (al_sub(hn, 0, 6) == "__xam_")) or ((al_len(hn) >= 7) and (al_sub(hn, 0, 7) == "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))))
+    return (al_equal(hn, "nil") or (al_equal(hn, "t") or (al_equal(hn, "quote") or (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or (al_equal(hn, "unquote-splicing") or (al_equal(hn, "if") or (al_equal(hn, "cond") or (al_equal(hn, "case") or (al_equal(hn, "match") or (al_equal(hn, "recv-match") or (al_equal(hn, "let") or (al_equal(hn, "let*") or (al_equal(hn, "par-let") or (al_equal(hn, "mv-let") or (al_equal(hn, "bind") or (al_equal(hn, "lambda") or (al_equal(hn, "progn") or (al_equal(hn, "and") or (al_equal(hn, "or") or (al_equal(hn, "def") or (al_equal(hn, "defun") or (al_equal(hn, "def-") or (al_equal(hn, "defun-local") or (al_equal(hn, "defmacro") or (al_equal(hn, "struct") or (al_equal(hn, "defstruct") or (al_equal(hn, "data") or (al_equal(hn, "module") or (al_equal(hn, "import") or (al_equal(hn, "export") or (al_equal(hn, "law") or (al_equal(hn, "bidi-law") or (al_equal(hn, "verify-theorem") or (al_equal(hn, "requires") or (al_equal(hn, "ensures") or (al_equal(hn, "decreases") or (al_equal(hn, "setq") or (al_equal(hn, "defvar") or (al_equal(hn, "while") or (al_equal(hn, "with-arena") or (al_equal(hn, "catch-return") or (al_equal(hn, "return-val") or (al_equal(hn, "values") or (al_equal(hn, "future") or (al_equal(hn, "map") or (al_equal(hn, "->>") or ((al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or ((al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))))
 
 # Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
 def xae_mac_mgid_loop(s, i, n, acc):
@@ -6401,7 +6441,7 @@ def xae_mac_mgid_loop(s, i, n, acc):
         return -1
     else:
         c = al_at(s, i)
-        if (c == 95):
+        if al_num_eq(c, 95):
             if (i > 5):
                 return acc
             else:
@@ -6420,7 +6460,7 @@ def xae_mac_mg_collect(stk, am):
         rem = tail(stk)
         if symbolp(x):
             s = string_downcase(str(x))
-            if ((al_len(s) >= 7) and (al_sub(s, 0, 5) == "__mg_") and (xae_mac_mgid_loop(s, 5, al_len(s), 0) >= 0)):
+            if ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 5), "__mg_") and (xae_mac_mgid_loop(s, 5, al_len(s), 0) >= 0)):
                 return xae_mac_mg_collect(rem, map_put(am, s, True))
             else:
                 return xae_mac_mg_collect(rem, am)
@@ -6444,7 +6484,7 @@ def xae_mac_ids_put(ids, am):
 def xae_mac_derived_p(s, am, i, n):
     if (i >= n):
         return None
-    elif al_truthy((lambda c: (not (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 122)) or ((c >= 65) and (c <= 90)))))(al_at(s, i))):
+    elif al_truthy((lambda c: al_bool((not (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 122)) or ((c >= 65) and (c <= 90))))))(al_at(s, i))):
         if (al_sub(s, 0, i) in am):
             return True
         else:
@@ -6461,11 +6501,11 @@ def xae_mac_chk_out_loop(stk, args, mid, am, dids):
         rem = tail(stk)
         if symbolp(x):
             s = string_downcase(str(x))
-            if (((al_len(s) >= 5) and (al_sub(s, 0, 5) == "__xa_")) or ((al_len(s) >= 6) and (al_sub(s, 0, 6) == "__xam_"))):
+            if (((al_len(s) >= 5) and al_equal(al_sub(s, 0, 5), "__xa_")) or ((al_len(s) >= 6) and al_equal(al_sub(s, 0, 6), "__xam_"))):
                 return xae_raise(("Macro output cannot emit internal symbol " + str(x)))
-            elif ((al_len(s) >= 7) and (al_sub(s, 0, 5) == "__mg_")):
+            elif ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 5), "__mg_")):
                 id = xae_mac_mgid_loop(s, 5, al_len(s), 0)
-                if ((id < 0) or (id == mid)):
+                if ((id < 0) or al_num_eq(id, mid)):
                     return xae_mac_chk_out_loop(rem, args, mid, am, dids)
                 else:
                     am2 = (xae_mac_ids_put(dids, xae_mac_mg_collect([args], {})) if numberp(am) else am)
@@ -6476,7 +6516,7 @@ def xae_mac_chk_out_loop(stk, args, mid, am, dids):
             else:
                 return xae_mac_chk_out_loop(rem, args, mid, am, dids)
         elif pairp(x):
-            if (symbolp(head(x)) and (string_downcase(str(head(x))) == "__xa_vec_lit")):
+            if (symbolp(head(x)) and al_equal(string_downcase(str(head(x))), "__xa_vec_lit")):
                 return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids)
             else:
                 return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids)
@@ -6510,7 +6550,7 @@ def xae_mac_parse_params(ps, seen, fixed, mname):
         return cons(reverse(fixed), None)
     elif symbolp(ps):
         pn = string_downcase(str(ps))
-        if ((pn == "nil") or (pn == "t") or (pn == "&rest") or al_truthy(xae_mac_xam_pfx_p(pn)) or al_truthy(xae_pv_bad_bind_p(pn, None))):
+        if (al_equal(pn, "nil") or al_equal(pn, "t") or al_equal(pn, "&rest") or al_truthy(xae_mac_xam_pfx_p(pn)) or al_truthy(xae_pv_bad_bind_p(pn, None))):
             return xae_raise(("Invalid defmacro rest parameter in " + mname))
         elif (pn in seen):
             return xae_raise(("Duplicate defmacro parameter " + pn + " in " + mname))
@@ -6523,12 +6563,12 @@ def xae_mac_parse_params(ps, seen, fixed, mname):
             return xae_raise(("Invalid defmacro parameter in " + mname))
         else:
             pn = string_downcase(str(p))
-            if (pn == "&rest"):
+            if al_equal(pn, "&rest"):
                 if ((not pairp(tl)) or (not (tail(tl) is None)) or (not symbolp(head(tl))) or (head(tl) is None) or al_eq(head(tl), True)):
                     return xae_raise(("Malformed &rest parameter in defmacro " + mname))
                 else:
                     rn = string_downcase(str(head(tl)))
-                    if ((rn == "&rest") or al_truthy(xae_mac_xam_pfx_p(rn)) or al_truthy(xae_pv_bad_bind_p(rn, None))):
+                    if (al_equal(rn, "&rest") or al_truthy(xae_mac_xam_pfx_p(rn)) or al_truthy(xae_pv_bad_bind_p(rn, None))):
                         return xae_raise(("Invalid &rest parameter name in defmacro " + mname))
                     elif (rn in seen):
                         return xae_raise(("Duplicate defmacro parameter " + rn + " in " + mname))
@@ -6553,10 +6593,10 @@ def xae_mac_rw_gs_vec(v, i, n, depth, acc):
 # Rewrites depth-0 quasiquoted foo# symbols into ,(sym (cat "__mg_" (str __xam_mid) "_foo")) hygiene forms.
 def xae_mac_rw_gs(form, in_qq, depth):
     if symbolp(form):
-        if (al_truthy(in_qq) and (depth == 0)):
+        if (al_truthy(in_qq) and al_num_eq(depth, 0)):
             st = str(form)
             n = al_len(st)
-            if ((n >= 2) and (al_at(st, al_wrap((n - 1))) == 35)):
+            if ((n >= 2) and al_num_eq(al_at(st, al_wrap((n - 1))), 35)):
                 return [sym("unquote"), [sym("sym"), [sym("cat"), "__mg_", [sym("str"), sym("__xam_mid")], ("_" + al_sub(st, 0, al_wrap((n - 1))))]]]
             else:
                 return form
@@ -6573,18 +6613,18 @@ def xae_mac_rw_gs(form, in_qq, depth):
         hd = head(form)
         tl = tail(form)
         if (not al_truthy(in_qq)):
-            if (symbolp(hd) and al_truthy((lambda hn: ((hn == "quote") or (hn == "__xa_vec_lit")))(string_downcase(str(hd))))):
+            if (symbolp(hd) and al_truthy((lambda hn: (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")))(string_downcase(str(hd))))):
                 return form
-            elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
                 return [hd, xae_mac_rw_gs(head(tl), True, 0)]
             else:
                 return cons(xae_mac_rw_gs(hd, None, 0), xae_mac_rw_gs(tl, None, 0))
-        elif (symbolp(hd) and al_truthy((lambda hn: ((hn == "unquote") or (hn == "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
-            if (depth == 0):
+        elif (symbolp(hd) and al_truthy((lambda hn: (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
+            if al_num_eq(depth, 0):
                 return [hd, xae_mac_rw_gs(head(tl), None, 0)]
             else:
                 return [hd, xae_mac_rw_gs(head(tl), True, al_wrap((depth - 1)))]
-        elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
             return [hd, xae_mac_rw_gs(head(tl), True, al_wrap((depth + 1)))]
         else:
             return cons(xae_mac_rw_gs(hd, True, depth), xae_mac_rw_gs(tl, True, depth))
@@ -6595,7 +6635,7 @@ def xae_mac_parse_mg_id(s, i, n, acc):
         return -1
     else:
         c = al_at(s, i)
-        if (c == 95):
+        if al_num_eq(c, 95):
             if (i > 5):
                 return acc
             else:
@@ -6615,7 +6655,7 @@ def xae_mac_mg_ids(stk, acc):
         if symbolp(x):
             s = string_downcase(str(x))
             n = al_len(s)
-            v = (xae_mac_parse_mg_id(s, 5, n, 0) if ((n > 6) and (al_sub(s, 0, 5) == "__mg_")) else -1)
+            v = (xae_mac_parse_mg_id(s, 5, n, 0) if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")) else -1)
             return xae_mac_mg_ids(rem, (cons(s, acc) if (v >= 0) else acc))
         elif pairp(x):
             return xae_mac_mg_ids(cons(head(x), cons(tail(x), rem)), acc)
@@ -6634,7 +6674,7 @@ def xae_mac_max_mg(stk, best):
         if symbolp(x):
             s = string_downcase(str(x))
             n = al_len(s)
-            if ((n > 6) and (al_sub(s, 0, 5) == "__mg_")):
+            if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")):
                 v = xae_mac_parse_mg_id(s, 5, n, 0)
                 return xae_mac_max_mg(rem, (v if (v > best) else best))
             else:
@@ -6664,12 +6704,12 @@ def xae_mac_uses_code_qq(form, depth, mset, lex):
     else:
         hd = head(form)
         tl = tail(form)
-        if (symbolp(hd) and al_truthy((lambda hn: ((hn == "unquote") or (hn == "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
-            if (depth == 0):
+        if (symbolp(hd) and al_truthy((lambda hn: (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
+            if al_num_eq(depth, 0):
                 return xae_mac_uses_code([cons(head(tl), lex)], mset)
             else:
                 return xae_mac_uses_code_qq(head(tl), al_wrap((depth - 1)), mset, lex)
-        elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
             return xae_mac_uses_code_qq(head(tl), al_wrap((depth + 1)), mset, lex)
         else:
             return al_or(xae_mac_uses_code_qq(hd, depth, mset, lex), lambda: xae_mac_uses_code_qq(tl, depth, mset, lex))
@@ -6714,7 +6754,7 @@ def xae_mac_uses_match_cls(cls, isrecv, lex, stk):
         else:
             pat = head(cl)
             crem = tail(cl)
-            if (al_truthy(isrecv) and pairp(pat) and symbolp(head(pat)) and (string_downcase(str(head(pat))) == ":after") and pairp(tail(pat))):
+            if (al_truthy(isrecv) and pairp(pat) and symbolp(head(pat)) and al_equal(string_downcase(str(head(pat))), ":after") and pairp(tail(pat))):
                 return xae_mac_uses_match_cls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xae_mac_push_lex(crem, lex, stk)))
             else:
                 nlex = xae_mac_pat_lex([pat], lex)
@@ -6743,26 +6783,26 @@ def xae_mac_uses_code(stk, mset):
             hd = head(x)
             tl = tail(x)
             hn = string_downcase(str(head(x)))
-            if ((hn == "quote") or (hn == "__xa_vec_lit")):
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return xae_mac_uses_code(rem, mset)
-            elif ((hn == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
                 if al_truthy(xae_mac_uses_code_qq(head(tl), 0, mset, lex)):
                     return True
                 else:
                     return xae_mac_uses_code(rem, mset)
-            elif (((hn == "let") or (hn == "let*") or (hn == "par-let")) and pairp(tl)):
-                pr = xae_mac_uses_let_bnds(head(tl), lex, lex, (hn == "let*"), rem)
+            elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and pairp(tl)):
+                pr = xae_mac_uses_let_bnds(head(tl), lex, lex, al_equal(hn, "let*"), rem)
                 return xae_mac_uses_code(xae_mac_push_lex(tail(tl), tail(pr), head(pr)), mset)
-            elif (((hn == "mv-let") or (hn == "bind")) and pairp(tl) and pairp(tail(tl))):
+            elif ((al_equal(hn, "mv-let") or al_equal(hn, "bind")) and pairp(tl) and pairp(tail(tl))):
                 nlex = xae_mac_bind_ps(head(tl), lex)
                 return xae_mac_uses_code(cons(cons(head(tail(tl)), lex), xae_mac_push_lex(tail(tail(tl)), nlex, rem)), mset)
-            elif ((hn == "lambda") and pairp(tl)):
+            elif (al_equal(hn, "lambda") and pairp(tl)):
                 return xae_mac_uses_code(xae_mac_push_lex(tail(tl), xae_mac_bind_ps(head(tl), lex), rem), mset)
-            elif ((hn == "case") and pairp(tl)):
+            elif (al_equal(hn, "case") and pairp(tl)):
                 return xae_mac_uses_code(cons(cons(head(tl), lex), xae_mac_uses_case_cls(tail(tl), lex, rem)), mset)
-            elif ((hn == "match") and pairp(tl)):
+            elif (al_equal(hn, "match") and pairp(tl)):
                 return xae_mac_uses_code(cons(cons(head(tl), lex), xae_mac_uses_match_cls(tail(tl), None, lex, rem)), mset)
-            elif (hn == "recv-match"):
+            elif al_equal(hn, "recv-match"):
                 return xae_mac_uses_code(xae_mac_uses_match_cls(tl, True, lex, rem), mset)
             else:
                 return xae_mac_uses_code(cons(cons(hd, lex), xae_mac_push_lex(tl, lex, rem)), mset)
@@ -6792,7 +6832,7 @@ def xae_mac_collect_set(forms, acc):
         return acc
     else:
         f = head(forms)
-        if (pairp(f) and symbolp(head(f)) and (string_downcase(str(head(f))) == "defmacro")):
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "defmacro")):
             if ((not al_truthy(xae_proper_list_p(f))) or (xae_proper_list_len_loop(f, 0) < 4) or (not symbolp(head(tail(f))))):
                 return xae_raise("Malformed defmacro")
             else:
@@ -6835,7 +6875,7 @@ def xae_mac_apply(mrec, args, mid, menv):
     lenv0 = [cons(sym("__xam_mid"), mid)]
     nargs = xae_proper_list_len_loop(args, 0)
     nfix = xae_proper_list_len_loop(fixed, 0)
-    _arity = (True if (nargs < 0) else (xae_raise(("Macro " + mname + " expects " + str(nfix) + " arg(s)")) if ((rest_sym is None) and (not (nargs == nfix))) else (xae_raise(("Macro " + mname + " expects at least " + str(nfix) + " arg(s)")) if ((not (rest_sym is None)) and (nargs < nfix)) else True)))
+    _arity = (True if (nargs < 0) else (xae_raise(("Macro " + mname + " expects " + str(nfix) + " arg(s)")) if ((rest_sym is None) and (not al_num_eq(nargs, nfix))) else (xae_raise(("Macro " + mname + " expects at least " + str(nfix) + " arg(s)")) if ((not (rest_sym is None)) and (nargs < nfix)) else True)))
     lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname)
     res, _ng = xae_eval_nt(body, lenv, menv)
     xae_mac_chk_out_loop([res], args, mid, 0, (al_at(mrec, 4) if (al_len(mrec) > 4) else None))
@@ -6869,14 +6909,14 @@ def xae_mac_exp_qq(form, depth, mmap, lex, mid, tot, menv):
     else:
         hd = head(form)
         tl = tail(form)
-        if (symbolp(hd) and al_truthy((lambda hn: ((hn == "unquote") or (hn == "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
-            if (depth == 0):
+        if (symbolp(hd) and al_truthy((lambda hn: (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))(string_downcase(str(hd)))) and pairp(tl) and (tail(tl) is None)):
+            if al_num_eq(depth, 0):
                 v, m1, t1 = xae_mac_exp_expr(head(tl), mmap, lex, 0, mid, tot, menv)
                 return ([hd, v], m1, t1)
             else:
                 v, m1, t1 = xae_mac_exp_qq(head(tl), al_wrap((depth - 1)), mmap, lex, mid, tot, menv)
                 return ([hd, v], m1, t1)
-        elif (symbolp(hd) and (string_downcase(str(hd)) == "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "quasiquote") and pairp(tl) and (tail(tl) is None)):
             v, m1, t1 = xae_mac_exp_qq(head(tl), al_wrap((depth + 1)), mmap, lex, mid, tot, menv)
             return ([hd, v], m1, t1)
         else:
@@ -6947,7 +6987,7 @@ def xae_mac_pat_lex(stk, lex):
             return xae_mac_pat_lex(rem, lex)
         elif symbolp(p):
             s = string_downcase(str(p))
-            if ((s == "_") or (s == "else")):
+            if (al_equal(s, "_") or al_equal(s, "else")):
                 return xae_mac_pat_lex(rem, lex)
             else:
                 return xae_mac_pat_lex(rem, map_put(lex, s, True))
@@ -6971,13 +7011,13 @@ def xae_mac_exp_match(cls, isrecv, mmap, lex, mid, tot, menv, acc):
         else:
             pat = head(cl)
             crem = tail(cl)
-            if (al_truthy(isrecv) and pairp(pat) and symbolp(head(pat)) and (string_downcase(str(head(pat))) == ":after") and pairp(tail(pat))):
+            if (al_truthy(isrecv) and pairp(pat) and symbolp(head(pat)) and al_equal(string_downcase(str(head(pat))), ":after") and pairp(tail(pat))):
                 nt, m1, t1 = xae_mac_exp_expr(head(tail(pat)), mmap, lex, 0, mid, tot, menv)
                 nb, m2, t2 = xae_mac_exp_list(crem, mmap, lex, m1, t1, menv, None)
                 return xae_mac_exp_match(tail(cls), isrecv, mmap, lex, m2, t2, menv, cons(cons([head(pat), nt], nb), acc))
             else:
                 nlex = xae_mac_pat_lex([pat], lex)
-                if (symbolp(head(crem)) and (string_downcase(str(head(crem))) == ":when") and pairp(tail(crem)) and pairp(tail(tail(crem)))):
+                if (symbolp(head(crem)) and al_equal(string_downcase(str(head(crem))), ":when") and pairp(tail(crem)) and pairp(tail(tail(crem)))):
                     ng, m1, t1 = xae_mac_exp_expr(head(tail(crem)), mmap, nlex, 0, mid, tot, menv)
                     nb, m2, t2 = xae_mac_exp_list(tail(tail(crem)), mmap, nlex, m1, t1, menv, None)
                     return xae_mac_exp_match(tail(cls), isrecv, mmap, lex, m2, t2, menv, cons(cons(pat, cons(head(crem), cons(ng, nb))), acc))
@@ -7003,10 +7043,10 @@ def xae_mac_exp_tsteps(sts, mmap, lex, mid, tot, menv, acc):
 def xae_mac_exp_expr(expr, mmap, lex, step, mid, tot, menv):
     if (not pairp(expr)):
         return (expr, mid, tot)
-    elif ((step == 0) and (not al_truthy(xae_mac_uses_any([expr], mmap)))):
+    elif (al_num_eq(step, 0) and (not al_truthy(xae_mac_uses_any([expr], mmap)))):
         return (expr, mid, tot)
     elif (not al_truthy(xae_proper_list_p(expr))):
-        if (symbolp(head(expr)) and al_truthy((lambda hn: ((hn in mmap) and (not (hn in lex))))(string_downcase(str(head(expr)))))):
+        if (symbolp(head(expr)) and al_truthy((lambda hn: (al_bool((hn in mmap)) and al_bool((not (hn in lex)))))(string_downcase(str(head(expr)))))):
             return xae_raise(("Malformed macro call: improper argument list in " + str(head(expr))))
         else:
             return (expr, mid, tot)
@@ -7017,37 +7057,37 @@ def xae_mac_exp_expr(expr, mmap, lex, step, mid, tot, menv):
             return xae_mac_exp_list(expr, mmap, lex, mid, tot, menv, None)
         else:
             hn = string_downcase(str(hd))
-            if ((hn == "quote") or (hn == "__xa_vec_lit")):
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return (expr, mid, tot)
-            elif ((hn == "quasiquote") and pairp(args) and (tail(args) is None)):
+            elif (al_equal(hn, "quasiquote") and pairp(args) and (tail(args) is None)):
                 v, m1, t1 = xae_mac_exp_qq(head(args), 0, mmap, lex, mid, tot, menv)
                 return ([hd, v], m1, t1)
-            elif (((hn == "let") or (hn == "let*") or (hn == "par-let")) and pairp(args)):
-                nb, blex, m1, t1 = xae_mac_exp_let_bnds(head(args), mmap, lex, lex, (hn == "let*"), mid, tot, menv, None)
+            elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and pairp(args)):
+                nb, blex, m1, t1 = xae_mac_exp_let_bnds(head(args), mmap, lex, lex, al_equal(hn, "let*"), mid, tot, menv, None)
                 nbody, m2, t2 = xae_mac_exp_list(tail(args), mmap, blex, m1, t1, menv, None)
                 return (cons(hd, cons(nb, nbody)), m2, t2)
-            elif (((hn == "bind") or (hn == "mv-let")) and pairp(args) and pairp(tail(args))):
+            elif ((al_equal(hn, "bind") or al_equal(hn, "mv-let")) and pairp(args) and pairp(tail(args))):
                 np, m1, t1 = xae_mac_exp_expr(head(tail(args)), mmap, lex, 0, mid, tot, menv)
                 nbody, m2, t2 = xae_mac_exp_list(tail(tail(args)), mmap, xae_mac_bind_ps(head(args), lex), m1, t1, menv, None)
                 return (cons(hd, cons(head(args), cons(np, nbody))), m2, t2)
-            elif ((hn == "lambda") and pairp(args)):
+            elif (al_equal(hn, "lambda") and pairp(args)):
                 nbody, m1, t1 = xae_mac_exp_list(tail(args), mmap, xae_mac_bind_ps(head(args), lex), mid, tot, menv, None)
                 return (cons(hd, cons(head(args), nbody)), m1, t1)
-            elif (hn == "cond"):
+            elif al_equal(hn, "cond"):
                 ncls, m1, t1 = xae_mac_exp_cond(args, mmap, lex, mid, tot, menv, None)
                 return (cons(hd, ncls), m1, t1)
-            elif ((hn == "case") and pairp(args)):
+            elif (al_equal(hn, "case") and pairp(args)):
                 nk, m1, t1 = xae_mac_exp_expr(head(args), mmap, lex, 0, mid, tot, menv)
                 ncls, m2, t2 = xae_mac_exp_case(tail(args), mmap, lex, m1, t1, menv, None)
                 return (cons(hd, cons(nk, ncls)), m2, t2)
-            elif ((hn == "match") and pairp(args)):
+            elif (al_equal(hn, "match") and pairp(args)):
                 ns, m1, t1 = xae_mac_exp_expr(head(args), mmap, lex, 0, mid, tot, menv)
                 ncls, m2, t2 = xae_mac_exp_match(tail(args), None, mmap, lex, m1, t1, menv, None)
                 return (cons(hd, cons(ns, ncls)), m2, t2)
-            elif (hn == "recv-match"):
+            elif al_equal(hn, "recv-match"):
                 ncls, m1, t1 = xae_mac_exp_match(args, True, mmap, lex, mid, tot, menv, None)
                 return (cons(hd, ncls), m1, t1)
-            elif ((hn == "->>") and pairp(args)):
+            elif (al_equal(hn, "->>") and pairp(args)):
                 nf, m1, t1 = xae_mac_exp_expr(head(args), mmap, lex, 0, mid, tot, menv)
                 nsts, m2, t2 = xae_mac_exp_tsteps(tail(args), mmap, lex, m1, t1, menv, None)
                 return (cons(hd, cons(nf, nsts)), m2, t2)
@@ -7086,7 +7126,7 @@ def xae_mac_exp_params(ps, mmap, lex, mid, tot, menv, acc):
         return (reverse(acc), mid, tot)
     else:
         p = head(ps)
-        if (pairp(p) and (xae_proper_list_len_loop(p, 0) == 3)):
+        if (pairp(p) and al_num_eq(xae_proper_list_len_loop(p, 0), 3)):
             np, m1, t1 = xae_mac_exp_expr(nth(2, p), mmap, lex, 0, mid, tot, menv)
             return xae_mac_exp_params(tail(ps), mmap, lex, m1, t1, menv, cons([head(p), head(tail(p)), np], acc))
         else:
@@ -7109,9 +7149,9 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
         rem = tail(todo)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "module"):
+            if al_equal(hn, "module"):
                 return xae_raise("Macro expansion cannot emit (module ...) declarations")
-            elif (hn == "defmacro"):
+            elif al_equal(hn, "defmacro"):
                 if (pairp(tail(f)) and symbolp(head(tail(f))) and (string_downcase(str(head(tail(f)))) in mmap)):
                     return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc)
                 elif (al_truthy(xae_mac_uses_any([f], mmap)) and (xae_proper_list_len_loop(f, 0) >= 4)):
@@ -7122,36 +7162,36 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                     return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
             elif (hn in mmap):
                 ef, m1, t1 = xae_mac_exp_top_mac(f, mmap, 0, mid, tot, menv)
-                if (pairp(ef) and symbolp(head(ef)) and (string_downcase(str(head(ef))) == "progn") and al_truthy(xae_proper_list_p(ef))):
+                if (pairp(ef) and symbolp(head(ef)) and al_equal(string_downcase(str(head(ef))), "progn") and al_truthy(xae_proper_list_p(ef))):
                     return xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc)
                 else:
                     return xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc)
-            elif ((hn == "progn") and al_truthy(xae_proper_list_p(f))):
+            elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
                 return xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
-            elif ((hn == "struct") or (hn == "defstruct") or (hn == "data") or (hn == "export")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "export")):
                 return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
             elif (not al_truthy(xae_mac_uses_any([f], mmap))):
                 return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
-            elif ((hn == "__xa_mod_top") and (xae_proper_list_len_loop(f, 0) == 3)):
+            elif (al_equal(hn, "__xa_mod_top") and al_num_eq(xae_proper_list_len_loop(f, 0), 3)):
                 own = head(tail(f))
                 inn = nth(2, f)
                 eout, m1, t1 = xae_mac_exp_top_loop([inn], mmap, mid, tot, menv, None)
                 return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, xae_mac_wrap_mtop_onto(own, eout, acc))
-            elif (((hn == "law") or (hn == "bidi-law") or (hn == "verify-theorem")) and (xae_proper_list_len_loop(f, 0) == 5)):
+            elif ((al_equal(hn, "law") or al_equal(hn, "bidi-law") or al_equal(hn, "verify-theorem")) and al_num_eq(xae_proper_list_len_loop(f, 0), 5)):
                 lex = xae_mac_bind_ps(nth(2, f), {})
                 e1, m1, t1 = xae_mac_exp_expr(nth(3, f), mmap, lex, 0, mid, tot, menv)
                 e2, m2, t2 = xae_mac_exp_expr(nth(4, f), mmap, lex, 0, m1, t1, menv)
                 return xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons([head(f), head(tail(f)), nth(2, f), e1, e2], acc))
-            elif (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")) and pairp(tail(f)) and pairp(tail(tail(f))) and pairp(tail(tail(tail(f))))):
+            elif ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and pairp(tail(f)) and pairp(tail(tail(f))) and pairp(tail(tail(tail(f))))):
                 ps = nth(2, f)
                 lex = xae_mac_bind_ps(ps, {})
                 after = tail(tail(tail(f)))
-                has_ret = (pairp(after) and (symbolp(head(after)) and ((string_downcase(str(head(after))) == "->") and (pairp(tail(after)) and pairp(tail(tail(after)))))))
+                has_ret = (pairp(after) and (symbolp(head(after)) and (al_equal(string_downcase(str(head(after))), "->") and (pairp(tail(after)) and pairp(tail(tail(after)))))))
                 after1 = (tail(tail(after)) if al_truthy(has_ret) else after)
                 has_cap = ((xae_mac_cap_spec_p(head(after1)) if pairp(tail(after1)) else None) if pairp(after1) else None)
                 body = (tail(after1) if al_truthy(has_cap) else after1)
                 nps, m0, t0 = xae_mac_exp_params(ps, mmap, lex, mid, tot, menv, None)
-                nret, m1, t1 = ((lambda rp, mr, tr: ([head(head(tail(after))), rp], mr, tr))(*(xae_mac_exp_expr(head(tail(head(tail(after)))), mmap, map_put(lex, "result", True), 0, m0, t0, menv))) if (al_truthy(has_ret) and pairp(head(tail(after))) and (xae_proper_list_len_loop(head(tail(after)), 0) == 2) and pairp(head(tail(head(tail(after)))))) else ((head(tail(after)) if al_truthy(has_ret) else None), m0, t0))
+                nret, m1, t1 = ((lambda rp, mr, tr: ([head(head(tail(after))), rp], mr, tr))(*(xae_mac_exp_expr(head(tail(head(tail(after)))), mmap, map_put(lex, "result", True), 0, m0, t0, menv))) if (al_truthy(has_ret) and pairp(head(tail(after))) and al_num_eq(xae_proper_list_len_loop(head(tail(after)), 0), 2) and pairp(head(tail(head(tail(after)))))) else ((head(tail(after)) if al_truthy(has_ret) else None), m0, t0))
                 nb, m2, t2 = xae_mac_exp_list(body, mmap, lex, m1, t1, menv, None)
                 wcap = (cons(head(after1), nb) if al_truthy(has_cap) else nb)
                 wret = (cons(head(after), cons(nret, wcap)) if al_truthy(has_ret) else wcap)
@@ -7166,7 +7206,7 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
 # Checks whether a def/defun carries a capability annotation so impure helpers are excluded from the macro env.
 def xae_mac_def_has_cap_p(f):
     after = tail(tail(tail(f)))
-    has_ret = (pairp(after) and (symbolp(head(after)) and ((string_downcase(str(head(after))) == "->") and (pairp(tail(after)) and pairp(tail(tail(after)))))))
+    has_ret = (pairp(after) and (symbolp(head(after)) and (al_equal(string_downcase(str(head(after))), "->") and (pairp(tail(after)) and pairp(tail(tail(after)))))))
     after1 = (tail(tail(after)) if al_truthy(has_ret) else after)
     return ((xae_mac_cap_spec_p(head(after1)) if pairp(tail(after1)) else None) if pairp(after1) else None)
 
@@ -7178,7 +7218,7 @@ def xae_mac_blocked_pass(forms, blocked, changed):
         f = head(forms)
         if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(head(tail(f)))):
             hn = string_downcase(str(head(f)))
-            if (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")) and pairp(tail(tail(f))) and pairp(tail(tail(tail(f))))):
+            if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and pairp(tail(tail(f))) and pairp(tail(tail(tail(f))))):
                 nm = string_downcase(str(head(tail(f))))
                 hlex = xae_mac_bind_ps(nth(2, f), {})
                 if ((not (nm in blocked)) and al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), hlex, None), blocked))):
@@ -7207,7 +7247,7 @@ def xae_mac_prep_wave(forms, blocked, menv, mmap):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (hn == "defmacro"):
+            if al_equal(hn, "defmacro"):
                 mname = string_downcase(str(head(tail(f))))
                 raw_body = tail(tail(tail(f)))
                 body0 = (head(raw_body) if (tail(raw_body) is None) else cons(sym("progn"), raw_body))
@@ -7219,14 +7259,14 @@ def xae_mac_prep_wave(forms, blocked, menv, mmap):
                     ps = xae_mac_parse_params(nth(2, f), {}, None, mname)
                     body1 = xae_mac_rw_gs(body0, None, 0)
                     return xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, [mname, head(ps), tail(ps), body1, xae_mac_mg_ids([body0], None)]))
-            elif ((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")):
+            elif (al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")):
                 nm = (string_downcase(str(head(tail(f)))) if (pairp(tail(f)) and symbolp(head(tail(f)))) else "")
                 if (al_truthy(xae_mac_xam_pfx_p(nm)) or al_truthy(xae_mac_def_has_cap_p(f)) or (pairp(tail(tail(f))) and pairp(tail(tail(tail(f)))) and al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), xae_mac_bind_ps(nth(2, f), {}), None), blocked)))):
                     return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
                 else:
                     _v, ng = xae_eval(f, menv)
                     return xae_mac_prep_wave(tail(forms), blocked, ng, mmap)
-            elif ((hn == "struct") or (hn == "defstruct") or (hn == "data")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 if al_truthy(xae_mac_uses_code([cons(f, {})], blocked)):
                     return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
                 else:
@@ -7246,7 +7286,7 @@ def xae_mac_chk_fn_clash(forms, mset):
         if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(head(tail(f)))):
             hn = string_downcase(str(head(f)))
             nm = string_downcase(str(head(tail(f))))
-            if (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local")) and (nm in mset)):
+            if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and (nm in mset)):
                 return xae_raise(("Name defined as both a function and a macro: " + nm))
             else:
                 return xae_mac_chk_fn_clash(tail(forms), mset)
@@ -7267,7 +7307,7 @@ def xae_mac_run_waves(forms, start_id, pass_num):
         menv0 = xae_make_pure_env()
         menv1 = xae_genv_with_structs(menv0, xae_prescan_type_decls_loop(forms, xae_genv_structs(menv0)))
         menv, mmap = xae_mac_prep_wave(forms, blocked, menv1, {})
-        if (al_len(mmap) == 0):
+        if al_num_eq(al_len(mmap), 0):
             return xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         else:
             nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, 0, menv, None)
@@ -7275,19 +7315,19 @@ def xae_mac_run_waves(forms, start_id, pass_num):
 
 # Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 def xae_mod_chk_all_privs_pre(forms, privmap):
-    if ((al_len(privmap) == 0) or (forms is None)):
+    if (al_num_eq(al_len(privmap), 0) or (forms is None)):
         return True
     else:
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if ((hn == "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f))) and (tail(tail(tail(f))) is None)):
+            if (al_equal(hn, "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f))) and (tail(tail(tail(f))) is None)):
                 xae_mod_chk_priv_stk([nth(2, f)], privmap, head(tail(f)))
                 return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif (((hn == "def") or (hn == "defun") or (hn == "def-") or (hn == "defun-local") or (hn == "defmacro")) and pairp(tail(f)) and symbolp(head(tail(f)))):
+            elif ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local") or al_equal(hn, "defmacro")) and pairp(tail(f)) and symbolp(head(tail(f)))):
                 xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(str(head(tail(f)))))
                 return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif ((hn == "struct") or (hn == "defstruct") or (hn == "data")):
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 return xae_mod_chk_all_privs_pre(tail(forms), privmap)
             else:
                 xae_mod_chk_priv_stk([f], privmap, None)
@@ -7332,7 +7372,7 @@ def xae_nfl_pk3(rev, i, ma, mb, mc, stk):
     if (rev is None):
         return stk
     else:
-        return xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons((ma if (i == 0) else (mb if (i == 1) else mc)), head(rev)), stk))
+        return xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons((ma if al_num_eq(i, 0) else (mb if al_num_eq(i, 1) else mc)), head(rev)), stk))
 
 # Counts cons cells along the spine of a possibly improper list for iterative f64-literal reconstruction.
 def xae_nfl_list_len(x, n):
@@ -7350,40 +7390,40 @@ def xae_nfl_list_tail(x):
 
 # Pops n reconstructed child values from the value stack onto a target tail list.
 def xae_nfl_pop_n(n, vals, acc):
-    if (n == 0):
+    if al_num_eq(n, 0):
         return cons(acc, vals)
     else:
         return xae_nfl_pop_n(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
 
 # Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data, and rejects it as a case key.
 def xae_nfl_f64_atom(kind, x):
-    if (kind == 4):
+    if al_num_eq(kind, 4):
         return x
-    elif (kind == 6):
+    elif al_num_eq(kind, 6):
         return xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
     else:
         return [sym("quote"), x]
 
 # Keeps case-key rejection mode inside vectors while treating all other vector contents as quoted data.
 def xae_nfl_vec_mode(kind):
-    if (kind == 6):
+    if al_num_eq(kind, 6):
         return kind
     else:
         return 4
 
 # Selects child traversal modes (code, quoted data, case clause, case key) based on parent mode and head symbol.
 def xae_nfl_modes(kind, hn):
-    if (kind == 4):
+    if al_num_eq(kind, 4):
         return [4, 4, 4]
-    elif (kind == 6):
+    elif al_num_eq(kind, 6):
         return [6, 6, 6]
-    elif (kind == 5):
+    elif al_num_eq(kind, 5):
         return [6, 1, 1]
-    elif (hn == "quote"):
+    elif al_equal(hn, "quote"):
         return [1, 4, 4]
-    elif (hn == "case"):
+    elif al_equal(hn, "case"):
         return [1, 1, 5]
-    elif (hn == "__xa_vec_lit"):
+    elif al_equal(hn, "__xa_vec_lit"):
         return [4, 4, 4]
     else:
         return [1, 1, 1]
@@ -7394,7 +7434,7 @@ def xae_nfl_visit_pair(kind, x, stk, vals):
     tl = xae_nfl_list_tail(x)
     hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
     md = xae_nfl_modes(kind, hn)
-    stk1 = (cons(cons(nth(2, md), tl), cons(cons(7, n), stk)) if ((not (tl is None)) and ((kind == 4) or ((kind == 6) and f64p(tl)))) else cons(cons(2, cons(n, tl)), stk))
+    stk1 = (cons(cons(nth(2, md), tl), cons(cons(7, n), stk)) if ((not (tl is None)) and (al_num_eq(kind, 4) or (al_num_eq(kind, 6) and f64p(tl)))) else cons(cons(2, cons(n, tl)), stk))
     return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
 
 # Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
@@ -7417,13 +7457,13 @@ def xae_nfl_loop(stk, vals):
         fr = head(stk)
         kind = head(fr)
         x = tail(fr)
-        if (kind == 2):
+        if al_num_eq(kind, 2):
             pr = xae_nfl_pop_n(head(x), vals, tail(x))
             return xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
-        elif (kind == 3):
+        elif al_num_eq(kind, 3):
             pr = xae_nfl_pop_n(x, vals, None)
             return xae_nfl_loop(tail(stk), cons(vec(*head(pr)), tail(pr)))
-        elif (kind == 7):
+        elif al_num_eq(kind, 7):
             pr = xae_nfl_pop_n(x, tail(vals), head(vals))
             return xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
         else:
@@ -7438,7 +7478,7 @@ def xae_norm_f64_lits(forms):
 
 # macro-time helper copies only serve the macro expansion: drop them from the expanded program
 def xae_mh_copy_form_p(f):
-    return ((((((string_find(string_downcase(str(head(tail(f)))), "/__xa_mh_", 0) >= 0) if al_truthy((lambda hn: ((hn == "def") or ((hn == "defun") or ((hn == "def-") or (hn == "defun-local")))))(string_downcase(str(head(f))))) else None) if symbolp(head(tail(f))) else None) if pairp(tail(f)) else None) if symbolp(head(f)) else None) if pairp(f) else None)
+    return (((((al_bool((string_find(string_downcase(str(head(tail(f)))), "/__xa_mh_", 0) >= 0)) if al_truthy((lambda hn: (al_equal(hn, "def") or (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))))(string_downcase(str(head(f))))) else None) if symbolp(head(tail(f))) else None) if pairp(tail(f)) else None) if symbolp(head(f)) else None) if pairp(f) else None)
 
 # Strips temporary /__xa_mh_* macro-time helper copies out of the form list after macro expansion completes.
 def xae_mh_strip_loop(forms, acc):
@@ -7610,15 +7650,15 @@ def xae_pfold_list_loop(fn, combine, xs, acc, genv):
 # Reads element i from a generic or packed typed vector (vec, i64, f64, f32, i32, u8) for pfold.
 def xae_pfold_elem(coll, kind, i):
     __xar_case_k = kind
-    if __xar_case_k == sym("vec"):
+    if al_equal(__xar_case_k, sym("vec")):
         return al_at(coll, i)
-    elif __xar_case_k == sym("i64"):
+    elif al_equal(__xar_case_k, sym("i64")):
         return al_vec_ref(coll, i)
-    elif __xar_case_k == sym("f64"):
+    elif al_equal(__xar_case_k, sym("f64")):
         return f64_vec_ref(coll, i)
-    elif __xar_case_k == sym("f32"):
+    elif al_equal(__xar_case_k, sym("f32")):
         return al_vec_ref(coll, i)
-    elif __xar_case_k == sym("i32"):
+    elif al_equal(__xar_case_k, sym("i32")):
         return al_vec_ref(coll, i)
     else:
         return al_vec_ref(coll, i)
@@ -7634,7 +7674,7 @@ def xae_pfold_idx_loop(fn, combine, coll, kind, i, n, acc, genv):
 
 # Computes the chunk count floor(n/32) clamped to [1, 4096], matching the compiled runtime's pfold reduction tree.
 def xae_pfold_k(n):
-    k = (n // 32)
+    k = al_div(n, 32)
     if (k < 1):
         return 1
     elif (k > 4096):
@@ -7648,9 +7688,9 @@ def xae_pfold_chunks(fn, combine, init, coll, kind, n, k, j, lo, total, genv):
     if (j >= k):
         return (total, genv)
     else:
-        hi = (((j + 1) * n) // k)
+        hi = al_div(((j + 1) * n), k)
         r, g1 = xae_pfold_idx_loop(fn, combine, coll, kind, lo, hi, init, genv)
-        if (j == 0):
+        if al_num_eq(j, 0):
             return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
         else:
             nt, g2 = xae_apply_task(combine, [total, xae_single(r)], g1)
@@ -7801,7 +7841,7 @@ def xae_b_f64_vec_axpy(args, genv):
     a = xae_expect_f64(head(args), "f64-vec-axpy")
     x = xae_expect_f64vec(head(tail(args)), "f64-vec-axpy")
     y = xae_expect_f64vec(head(tail(tail(args))), "f64-vec-axpy")
-    if (not (f64_vec_len(x) == f64_vec_len(y))):
+    if (not al_num_eq(f64_vec_len(x), f64_vec_len(y))):
         return xae_raise("Index out of bounds")
     else:
         return f64_vec_axpy(a, x, y)
@@ -8009,7 +8049,7 @@ def xae_b_i32_vec_dot(args, genv):
     xae_arity2(args, "i32-vec-dot")
     a = xae_expect_i32vec(head(args), "i32-vec-dot")
     b = xae_expect_i32vec(head(tail(args)), "i32-vec-dot")
-    if (not (al_len(a) == al_len(b))):
+    if (not al_num_eq(al_len(a), al_len(b))):
         return xae_raise("Index out of bounds")
     else:
         return xae_i32_dot_loop(a, b, 0, al_len(a), 0)
@@ -8238,9 +8278,9 @@ def xae_b_int(args, genv):
     if numberp(x):
         return x
     elif f64p(x):
-        return int(x)
+        return al_int(x)
     elif stringp(x):
-        return int(x)
+        return al_int(x)
     else:
         return xae_raise(("int expects integer, str, or f64, got " + xae_type_name(x)))
 
@@ -8255,11 +8295,11 @@ def xae_b_byte(args, genv):
 def xae_try_unwrap(r, genv):
     if al_eq(al_at(r, 0), sym("ok")):
         res = al_at(r, 1)
-        if (vecp(res) and (al_len(res) == 3) and al_eq(al_at(res, 0), xae_ok_sentinel)):
+        if (vecp(res) and al_num_eq(al_len(res), 3) and al_eq(al_at(res, 0), xae_ok_sentinel)):
             return ([sym("ok"), al_at(res, 1)], al_at(res, 2))
         elif (pairp(res) and al_eq(head(res), xae_err_sentinel)):
             return ([sym("err"), (al_at(tail(res), 1) if vecp(tail(res)) else (tail(res) + "\n"))], genv)
-        elif (vecp(res) and (al_len(res) == 3) and al_eq(al_at(res, 0), xae_ret_sentinel)):
+        elif (vecp(res) and al_num_eq(al_len(res), 3) and al_eq(al_at(res, 0), xae_ret_sentinel)):
             return ([sym("err"), "return-val outside catch-return\n"], genv)
         else:
             raise ReturnVal(res)
@@ -8278,215 +8318,215 @@ def xae_b_xa_try(args, genv):
 # Second-stage pure builtin case dispatcher covering fixnum ops, slices, packed vectors, f64, pvec, and 1-token aliases.
 def xae_dispatch_pure_2(bname, arg_vals, genv):
     __xar_case_k = bname
-    if __xar_case_k == sym("fx+"):
+    if al_equal(__xar_case_k, sym("fx+")):
         return xae_b_fx_add(arg_vals, genv)
-    elif __xar_case_k == sym("fx-"):
+    elif al_equal(__xar_case_k, sym("fx-")):
         return xae_b_fx_sub(arg_vals, genv)
-    elif __xar_case_k == sym("fx*"):
+    elif al_equal(__xar_case_k, sym("fx*")):
         return xae_b_fx_mul(arg_vals, genv)
-    elif __xar_case_k == sym("fx/"):
+    elif al_equal(__xar_case_k, sym("fx/")):
         return xae_b_fx_div(arg_vals, genv)
-    elif __xar_case_k == sym("fxmod"):
+    elif al_equal(__xar_case_k, sym("fxmod")):
         return xae_b_fx_mod(arg_vals, genv)
-    elif __xar_case_k == sym("fx<"):
+    elif al_equal(__xar_case_k, sym("fx<")):
         return xae_b_fx_lt(arg_vals, genv)
-    elif __xar_case_k == sym("fx>"):
+    elif al_equal(__xar_case_k, sym("fx>")):
         return xae_b_fx_gt(arg_vals, genv)
-    elif __xar_case_k == sym("fx<="):
+    elif al_equal(__xar_case_k, sym("fx<=")):
         return xae_b_fx_le(arg_vals, genv)
-    elif __xar_case_k == sym("fx>="):
+    elif al_equal(__xar_case_k, sym("fx>=")):
         return xae_b_fx_ge(arg_vals, genv)
-    elif __xar_case_k == sym("fx="):
+    elif al_equal(__xar_case_k, sym("fx=")):
         return xae_b_fx_eq(arg_vals, genv)
-    elif __xar_case_k == sym("fxand"):
+    elif al_equal(__xar_case_k, sym("fxand")):
         return xae_b_fxand(arg_vals, genv)
-    elif __xar_case_k == sym("fxor"):
+    elif al_equal(__xar_case_k, sym("fxor")):
         return xae_b_fxor(arg_vals, genv)
-    elif __xar_case_k == sym("fxxor"):
+    elif al_equal(__xar_case_k, sym("fxxor")):
         return xae_b_fxxor(arg_vals, genv)
-    elif __xar_case_k == sym("fxshl"):
+    elif al_equal(__xar_case_k, sym("fxshl")):
         return xae_b_fxshl(arg_vals, genv)
-    elif __xar_case_k == sym("fxshr"):
+    elif al_equal(__xar_case_k, sym("fxshr")):
         return xae_b_fxshr(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-skip-ws"):
+    elif al_equal(__xar_case_k, sym("bytes-skip-ws")):
         return xae_b_bytes_skip_ws(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-scan-atom"):
+    elif al_equal(__xar_case_k, sym("bytes-scan-atom")):
         return xae_b_bytes_scan_atom(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-find-byte"):
+    elif al_equal(__xar_case_k, sym("bytes-find-byte")):
         return xae_b_bytes_find_byte(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-i64-at"):
+    elif al_equal(__xar_case_k, sym("bytes-i64-at")):
         return xae_b_bytes_i64_at(arg_vals, genv)
-    elif __xar_case_k == sym("slice"):
+    elif al_equal(__xar_case_k, sym("slice")):
         return xae_b_slice(arg_vals, genv)
-    elif __xar_case_k == sym("slicep"):
+    elif al_equal(__xar_case_k, sym("slicep")):
         return xae_b_slicep(arg_vals, genv)
-    elif __xar_case_k == sym("slice-len"):
+    elif al_equal(__xar_case_k, sym("slice-len")):
         return xae_b_slice_len(arg_vals, genv)
-    elif __xar_case_k == sym("slice-ref"):
+    elif al_equal(__xar_case_k, sym("slice-ref")):
         return xae_b_slice_ref(arg_vals, genv)
-    elif __xar_case_k == sym("slice-to-string"):
+    elif al_equal(__xar_case_k, sym("slice-to-string")):
         return xae_b_slice_to_string(arg_vals, genv)
-    elif __xar_case_k == sym("slice-to-symbol"):
+    elif al_equal(__xar_case_k, sym("slice-to-symbol")):
         return xae_b_slice_to_symbol(arg_vals, genv)
-    elif __xar_case_k == sym("slice-eq"):
+    elif al_equal(__xar_case_k, sym("slice-eq")):
         return xae_b_slice_eq(arg_vals, genv)
-    elif __xar_case_k == sym("map-from-pairs"):
+    elif al_equal(__xar_case_k, sym("map-from-pairs")):
         return xae_b_map_from_pairs(arg_vals, genv)
-    elif __xar_case_k == sym("map-merge"):
+    elif al_equal(__xar_case_k, sym("map-merge")):
         return xae_b_map_merge(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-from-list"):
+    elif al_equal(__xar_case_k, sym("f64-vec-from-list")):
         return xae_b_f64_vec_from_list(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-len"):
+    elif al_equal(__xar_case_k, sym("f64-vec-len")):
         return xae_b_f64_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-ref"):
+    elif al_equal(__xar_case_k, sym("f64-vec-ref")):
         return xae_b_f64_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-set"):
+    elif al_equal(__xar_case_k, sym("f64-vec-set")):
         return xae_b_f64_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-dot"):
+    elif al_equal(__xar_case_k, sym("f64-vec-dot")):
         return xae_b_f64_vec_dot(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-add"):
+    elif al_equal(__xar_case_k, sym("f64-vec-add")):
         return xae_b_f64_vec_add(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-mul"):
+    elif al_equal(__xar_case_k, sym("f64-vec-mul")):
         return xae_b_f64_vec_mul(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-scale"):
+    elif al_equal(__xar_case_k, sym("f64-vec-scale")):
         return xae_b_f64_vec_scale(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-sum"):
+    elif al_equal(__xar_case_k, sym("f64-vec-sum")):
         return xae_b_f64_vec_sum(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vecp"):
+    elif al_equal(__xar_case_k, sym("f64-vecp")):
         return xae_b_f64_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("f64-vec-axpy"):
+    elif al_equal(__xar_case_k, sym("f64-vec-axpy")):
         return xae_b_f64_vec_axpy(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-make"):
+    elif al_equal(__xar_case_k, sym("i64-vec-make")):
         return xae_b_i64_vec_make(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-from-list"):
+    elif al_equal(__xar_case_k, sym("i64-vec-from-list")):
         return xae_b_i64_vec_from_list(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-len"):
+    elif al_equal(__xar_case_k, sym("i64-vec-len")):
         return xae_b_i64_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-ref"):
+    elif al_equal(__xar_case_k, sym("i64-vec-ref")):
         return xae_b_i64_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-set"):
+    elif al_equal(__xar_case_k, sym("i64-vec-set")):
         return xae_b_i64_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vec-sum"):
+    elif al_equal(__xar_case_k, sym("i64-vec-sum")):
         return xae_b_i64_vec_sum(arg_vals, genv)
-    elif __xar_case_k == sym("i64-vecp"):
+    elif al_equal(__xar_case_k, sym("i64-vecp")):
         return xae_b_i64_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-make"):
+    elif al_equal(__xar_case_k, sym("f32-vec-make")):
         return xae_b_f32_vec_make(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-from-list"):
+    elif al_equal(__xar_case_k, sym("f32-vec-from-list")):
         return xae_b_f32_vec_from_list(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vecp"):
+    elif al_equal(__xar_case_k, sym("f32-vecp")):
         return xae_b_f32_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-len"):
+    elif al_equal(__xar_case_k, sym("f32-vec-len")):
         return xae_b_f32_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-ref"):
+    elif al_equal(__xar_case_k, sym("f32-vec-ref")):
         return xae_b_f32_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-set"):
+    elif al_equal(__xar_case_k, sym("f32-vec-set")):
         return xae_b_f32_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-dot"):
+    elif al_equal(__xar_case_k, sym("f32-vec-dot")):
         return xae_b_f32_vec_dot(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-add"):
+    elif al_equal(__xar_case_k, sym("f32-vec-add")):
         return xae_b_f32_vec_add(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-scale"):
+    elif al_equal(__xar_case_k, sym("f32-vec-scale")):
         return xae_b_f32_vec_scale(arg_vals, genv)
-    elif __xar_case_k == sym("f32-vec-sum"):
+    elif al_equal(__xar_case_k, sym("f32-vec-sum")):
         return xae_b_f32_vec_sum(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-make"):
+    elif al_equal(__xar_case_k, sym("i32-vec-make")):
         return xae_b_i32_vec_make(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-from-list"):
+    elif al_equal(__xar_case_k, sym("i32-vec-from-list")):
         return xae_b_i32_vec_from_list(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vecp"):
+    elif al_equal(__xar_case_k, sym("i32-vecp")):
         return xae_b_i32_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-len"):
+    elif al_equal(__xar_case_k, sym("i32-vec-len")):
         return xae_b_i32_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-ref"):
+    elif al_equal(__xar_case_k, sym("i32-vec-ref")):
         return xae_b_i32_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-set"):
+    elif al_equal(__xar_case_k, sym("i32-vec-set")):
         return xae_b_i32_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-add"):
+    elif al_equal(__xar_case_k, sym("i32-vec-add")):
         return xae_b_i32_vec_add(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-dot"):
+    elif al_equal(__xar_case_k, sym("i32-vec-dot")):
         return xae_b_i32_vec_dot(arg_vals, genv)
-    elif __xar_case_k == sym("i32-vec-sum"):
+    elif al_equal(__xar_case_k, sym("i32-vec-sum")):
         return xae_b_i32_vec_sum(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-make"):
+    elif al_equal(__xar_case_k, sym("u8-vec-make")):
         return xae_b_u8_vec_make(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-from-list"):
+    elif al_equal(__xar_case_k, sym("u8-vec-from-list")):
         return xae_b_u8_vec_from_list(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vecp"):
+    elif al_equal(__xar_case_k, sym("u8-vecp")):
         return xae_b_u8_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-len"):
+    elif al_equal(__xar_case_k, sym("u8-vec-len")):
         return xae_b_u8_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-ref"):
+    elif al_equal(__xar_case_k, sym("u8-vec-ref")):
         return xae_b_u8_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-set"):
+    elif al_equal(__xar_case_k, sym("u8-vec-set")):
         return xae_b_u8_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-find"):
+    elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return xae_b_u8_vec_find(arg_vals, genv)
-    elif __xar_case_k == sym("u8-vec-sum"):
+    elif al_equal(__xar_case_k, sym("u8-vec-sum")):
         return xae_b_u8_vec_sum(arg_vals, genv)
-    elif __xar_case_k == sym("f64"):
+    elif al_equal(__xar_case_k, sym("f64")):
         return xae_b_f64(arg_vals, genv)
-    elif __xar_case_k == sym("f64->int"):
+    elif al_equal(__xar_case_k, sym("f64->int")):
         return xae_b_f64_to_int(arg_vals, genv)
-    elif __xar_case_k == sym("f64->str"):
+    elif al_equal(__xar_case_k, sym("f64->str")):
         return xae_b_f64_to_str(arg_vals, genv)
-    elif __xar_case_k == sym("f64p"):
+    elif al_equal(__xar_case_k, sym("f64p")):
         return xae_b_f64p(arg_vals, genv)
-    elif __xar_case_k == sym("f64+"):
+    elif al_equal(__xar_case_k, sym("f64+")):
         return xae_b_f64_add(arg_vals, genv)
-    elif __xar_case_k == sym("f64-"):
+    elif al_equal(__xar_case_k, sym("f64-")):
         return xae_b_f64_sub(arg_vals, genv)
-    elif __xar_case_k == sym("f64*"):
+    elif al_equal(__xar_case_k, sym("f64*")):
         return xae_b_f64_mul(arg_vals, genv)
-    elif __xar_case_k == sym("f64/"):
+    elif al_equal(__xar_case_k, sym("f64/")):
         return xae_b_f64_div(arg_vals, genv)
-    elif __xar_case_k == sym("f64sqrt"):
+    elif al_equal(__xar_case_k, sym("f64sqrt")):
         return xae_b_f64sqrt(arg_vals, genv)
-    elif __xar_case_k == sym("f64<"):
+    elif al_equal(__xar_case_k, sym("f64<")):
         return xae_b_f64_lt(arg_vals, genv)
-    elif __xar_case_k == sym("f64>"):
+    elif al_equal(__xar_case_k, sym("f64>")):
         return xae_b_f64_gt(arg_vals, genv)
-    elif __xar_case_k == sym("f64="):
+    elif al_equal(__xar_case_k, sym("f64=")):
         return xae_b_f64_eq(arg_vals, genv)
-    elif __xar_case_k == sym("pvec-empty"):
+    elif al_equal(__xar_case_k, sym("pvec-empty")):
         return xae_b_pvec_empty(arg_vals, genv)
-    elif __xar_case_k == sym("pvecp"):
+    elif al_equal(__xar_case_k, sym("pvecp")):
         return xae_b_pvecp(arg_vals, genv)
-    elif __xar_case_k == sym("pvec-len"):
+    elif al_equal(__xar_case_k, sym("pvec-len")):
         return xae_b_pvec_len(arg_vals, genv)
-    elif __xar_case_k == sym("pvec-ref"):
+    elif al_equal(__xar_case_k, sym("pvec-ref")):
         return xae_b_pvec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("pvec-set"):
+    elif al_equal(__xar_case_k, sym("pvec-set")):
         return xae_b_pvec_set(arg_vals, genv)
-    elif __xar_case_k == sym("pvec-push"):
+    elif al_equal(__xar_case_k, sym("pvec-push")):
         return xae_b_pvec_push(arg_vals, genv)
-    elif __xar_case_k == sym("map"):
+    elif al_equal(__xar_case_k, sym("map")):
         return xae_b_map(arg_vals, genv)
-    elif __xar_case_k == sym("len"):
+    elif al_equal(__xar_case_k, sym("len")):
         return xae_b_len(arg_vals, genv)
-    elif __xar_case_k == sym("at"):
+    elif al_equal(__xar_case_k, sym("at")):
         return xae_b_at(arg_vals, genv)
-    elif __xar_case_k == sym("put"):
+    elif al_equal(__xar_case_k, sym("put")):
         return xae_b_put(arg_vals, genv)
-    elif __xar_case_k == sym("str"):
+    elif al_equal(__xar_case_k, sym("str")):
         return xae_b_str(arg_vals, genv)
-    elif __xar_case_k == sym("sym"):
+    elif al_equal(__xar_case_k, sym("sym")):
         return xae_b_sym(arg_vals, genv)
-    elif __xar_case_k == sym("int"):
+    elif al_equal(__xar_case_k, sym("int")):
         return xae_b_int(arg_vals, genv)
-    elif __xar_case_k == sym("cat"):
+    elif al_equal(__xar_case_k, sym("cat")):
         return xae_b_string_append(arg_vals, genv)
-    elif __xar_case_k == sym("sub"):
+    elif al_equal(__xar_case_k, sym("sub")):
         return xae_b_substring(arg_vals, genv)
-    elif __xar_case_k == sym("byte"):
+    elif al_equal(__xar_case_k, sym("byte")):
         return xae_b_byte(arg_vals, genv)
-    elif __xar_case_k == sym("get"):
+    elif al_equal(__xar_case_k, sym("get")):
         return xae_b_map_get(arg_vals, genv)
-    elif __xar_case_k == sym("has"):
+    elif al_equal(__xar_case_k, sym("has")):
         return xae_b_map_has(arg_vals, genv)
-    elif __xar_case_k == sym("del"):
+    elif al_equal(__xar_case_k, sym("del")):
         return xae_b_map_del(arg_vals, genv)
-    elif __xar_case_k == sym("futurep"):
+    elif al_equal(__xar_case_k, sym("futurep")):
         return xae_b_futurep(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
@@ -8494,155 +8534,155 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
 # First-stage pure builtin case dispatcher covering pairs, arithmetic, strings, vecs, maps, bytes, and formatting.
 def xae_dispatch_pure_1(bname, arg_vals, genv):
     __xar_case_k = bname
-    if __xar_case_k == sym("cons"):
+    if al_equal(__xar_case_k, sym("cons")):
         return xae_b_cons(arg_vals, genv)
-    elif __xar_case_k == sym("car"):
+    elif al_equal(__xar_case_k, sym("car")):
         return xae_b_car(arg_vals, genv)
-    elif __xar_case_k == sym("cdr"):
+    elif al_equal(__xar_case_k, sym("cdr")):
         return xae_b_cdr(arg_vals, genv)
-    elif __xar_case_k == sym("cadr"):
+    elif al_equal(__xar_case_k, sym("cadr")):
         return xae_b_cadr(arg_vals, genv)
-    elif __xar_case_k == sym("cddr"):
+    elif al_equal(__xar_case_k, sym("cddr")):
         return xae_b_cddr(arg_vals, genv)
-    elif __xar_case_k == sym("caar"):
+    elif al_equal(__xar_case_k, sym("caar")):
         return xae_b_caar(arg_vals, genv)
-    elif __xar_case_k == sym("cdar"):
+    elif al_equal(__xar_case_k, sym("cdar")):
         return xae_b_cdar(arg_vals, genv)
-    elif __xar_case_k == sym("list"):
+    elif al_equal(__xar_case_k, sym("list")):
         return xae_b_list(arg_vals, genv)
-    elif __xar_case_k == sym("null"):
+    elif al_equal(__xar_case_k, sym("null")):
         return xae_b_null(arg_vals, genv)
-    elif __xar_case_k == sym("not"):
+    elif al_equal(__xar_case_k, sym("not")):
         return xae_b_not(arg_vals, genv)
-    elif __xar_case_k == sym("pairp"):
+    elif al_equal(__xar_case_k, sym("pairp")):
         return xae_b_pairp(arg_vals, genv)
-    elif __xar_case_k == sym("symbolp"):
+    elif al_equal(__xar_case_k, sym("symbolp")):
         return xae_b_symbolp(arg_vals, genv)
-    elif __xar_case_k == sym("stringp"):
+    elif al_equal(__xar_case_k, sym("stringp")):
         return xae_b_stringp(arg_vals, genv)
-    elif __xar_case_k == sym("numberp"):
+    elif al_equal(__xar_case_k, sym("numberp")):
         return xae_b_numberp(arg_vals, genv)
-    elif __xar_case_k == sym("functionp"):
+    elif al_equal(__xar_case_k, sym("functionp")):
         return xae_b_functionp(arg_vals, genv)
-    elif __xar_case_k == sym("eq"):
+    elif al_equal(__xar_case_k, sym("eq")):
         return xae_b_eq(arg_vals, genv)
-    elif __xar_case_k == sym("equal"):
+    elif al_equal(__xar_case_k, sym("equal")):
         return xae_b_equal(arg_vals, genv)
-    elif __xar_case_k == sym("append"):
+    elif al_equal(__xar_case_k, sym("append")):
         return xae_b_append(arg_vals, genv)
-    elif __xar_case_k == sym("reverse"):
+    elif al_equal(__xar_case_k, sym("reverse")):
         return xae_b_reverse(arg_vals, genv)
-    elif __xar_case_k == sym("length"):
+    elif al_equal(__xar_case_k, sym("length")):
         return xae_b_length(arg_vals, genv)
-    elif __xar_case_k == sym("nth"):
+    elif al_equal(__xar_case_k, sym("nth")):
         return xae_b_nth(arg_vals, genv)
-    elif __xar_case_k == sym("elt"):
+    elif al_equal(__xar_case_k, sym("elt")):
         return xae_b_elt(arg_vals, genv)
-    elif __xar_case_k == sym("assoc"):
+    elif al_equal(__xar_case_k, sym("assoc")):
         return xae_b_assoc(arg_vals, genv)
-    elif __xar_case_k == sym("member"):
+    elif al_equal(__xar_case_k, sym("member")):
         return xae_b_member(arg_vals, genv)
-    elif __xar_case_k == sym("+"):
+    elif al_equal(__xar_case_k, sym("+")):
         return xae_b_add(arg_vals, genv)
-    elif __xar_case_k == sym("-"):
+    elif al_equal(__xar_case_k, sym("-")):
         return xae_b_sub(arg_vals, genv)
-    elif __xar_case_k == sym("*"):
+    elif al_equal(__xar_case_k, sym("*")):
         return xae_b_mul(arg_vals, genv)
-    elif __xar_case_k == sym("/"):
+    elif al_equal(__xar_case_k, sym("/")):
         return xae_b_div(arg_vals, genv)
-    elif __xar_case_k == sym("mod"):
+    elif al_equal(__xar_case_k, sym("mod")):
         return xae_b_mod(arg_vals, genv)
-    elif __xar_case_k == sym("<"):
+    elif al_equal(__xar_case_k, sym("<")):
         return xae_b_lt(arg_vals, genv)
-    elif __xar_case_k == sym(">"):
+    elif al_equal(__xar_case_k, sym(">")):
         return xae_b_gt(arg_vals, genv)
-    elif __xar_case_k == sym("<="):
+    elif al_equal(__xar_case_k, sym("<=")):
         return xae_b_le(arg_vals, genv)
-    elif __xar_case_k == sym(">="):
+    elif al_equal(__xar_case_k, sym(">=")):
         return xae_b_ge(arg_vals, genv)
-    elif __xar_case_k == sym("="):
+    elif al_equal(__xar_case_k, sym("=")):
         return xae_b_num_eq(arg_vals, genv)
-    elif __xar_case_k == sym("string-length"):
+    elif al_equal(__xar_case_k, sym("string-length")):
         return xae_b_string_length(arg_vals, genv)
-    elif __xar_case_k == sym("string-ref"):
+    elif al_equal(__xar_case_k, sym("string-ref")):
         return xae_b_string_ref(arg_vals, genv)
-    elif __xar_case_k == sym("substring"):
+    elif al_equal(__xar_case_k, sym("substring")):
         return xae_b_substring(arg_vals, genv)
-    elif __xar_case_k == sym("string-append"):
+    elif al_equal(__xar_case_k, sym("string-append")):
         return xae_b_string_append(arg_vals, genv)
-    elif __xar_case_k == sym("string-downcase"):
+    elif al_equal(__xar_case_k, sym("string-downcase")):
         return xae_b_string_downcase(arg_vals, genv)
-    elif __xar_case_k == sym("sha256"):
+    elif al_equal(__xar_case_k, sym("sha256")):
         return xae_b_sha256(arg_vals, genv)
-    elif __xar_case_k == sym("hmac-sha256"):
+    elif al_equal(__xar_case_k, sym("hmac-sha256")):
         return xae_b_hmac_sha256(arg_vals, genv)
-    elif __xar_case_k == sym("char-code"):
+    elif al_equal(__xar_case_k, sym("char-code")):
         return xae_b_char_code(arg_vals, genv)
-    elif __xar_case_k == sym("string-to-symbol"):
+    elif al_equal(__xar_case_k, sym("string-to-symbol")):
         return xae_b_string_to_symbol(arg_vals, genv)
-    elif __xar_case_k == sym("symbol-to-string"):
+    elif al_equal(__xar_case_k, sym("symbol-to-string")):
         return xae_b_symbol_to_string(arg_vals, genv)
-    elif __xar_case_k == sym("string-to-number"):
+    elif al_equal(__xar_case_k, sym("string-to-number")):
         return xae_b_string_to_number(arg_vals, genv)
-    elif __xar_case_k == sym("number-to-string"):
+    elif al_equal(__xar_case_k, sym("number-to-string")):
         return xae_b_number_to_string(arg_vals, genv)
-    elif __xar_case_k == sym("format-sexp"):
+    elif al_equal(__xar_case_k, sym("format-sexp")):
         return xae_b_format_sexp(arg_vals, genv)
-    elif __xar_case_k == sym("format-program"):
+    elif al_equal(__xar_case_k, sym("format-program")):
         return xae_b_format_program(arg_vals, genv)
-    elif __xar_case_k == sym("parse-lisp"):
+    elif al_equal(__xar_case_k, sym("parse-lisp")):
         return xae_b_parse_lisp(arg_vals, genv)
-    elif __xar_case_k == sym("error"):
+    elif al_equal(__xar_case_k, sym("error")):
         return xae_b_error(arg_vals, genv)
-    elif __xar_case_k == sym("vec"):
+    elif al_equal(__xar_case_k, sym("vec")):
         return xae_b_vec(arg_vals, genv)
-    elif __xar_case_k == sym("vec-ref"):
+    elif al_equal(__xar_case_k, sym("vec-ref")):
         return xae_b_vec_ref(arg_vals, genv)
-    elif __xar_case_k == sym("vec-set"):
+    elif al_equal(__xar_case_k, sym("vec-set")):
         return xae_b_vec_set(arg_vals, genv)
-    elif __xar_case_k == sym("vec-len"):
+    elif al_equal(__xar_case_k, sym("vec-len")):
         return xae_b_vec_len(arg_vals, genv)
-    elif __xar_case_k == sym("vecp"):
+    elif al_equal(__xar_case_k, sym("vecp")):
         return xae_b_vecp(arg_vals, genv)
-    elif __xar_case_k == sym("make-map"):
+    elif al_equal(__xar_case_k, sym("make-map")):
         return xae_b_make_map(arg_vals, genv)
-    elif __xar_case_k == sym("map-get"):
+    elif al_equal(__xar_case_k, sym("map-get")):
         return xae_b_map_get(arg_vals, genv)
-    elif __xar_case_k == sym("map-put"):
+    elif al_equal(__xar_case_k, sym("map-put")):
         return xae_b_map_put(arg_vals, genv)
-    elif __xar_case_k == sym("map-del"):
+    elif al_equal(__xar_case_k, sym("map-del")):
         return xae_b_map_del(arg_vals, genv)
-    elif __xar_case_k == sym("map-has"):
+    elif al_equal(__xar_case_k, sym("map-has")):
         return xae_b_map_has(arg_vals, genv)
-    elif __xar_case_k == sym("map-len"):
+    elif al_equal(__xar_case_k, sym("map-len")):
         return xae_b_map_len(arg_vals, genv)
-    elif __xar_case_k == sym("map-keys"):
+    elif al_equal(__xar_case_k, sym("map-keys")):
         return xae_b_map_keys(arg_vals, genv)
-    elif __xar_case_k == sym("mapp"):
+    elif al_equal(__xar_case_k, sym("mapp")):
         return xae_b_mapp(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-byte"):
+    elif al_equal(__xar_case_k, sym("bytes-byte")):
         return xae_b_bytes_byte(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-u32"):
+    elif al_equal(__xar_case_k, sym("bytes-u32")):
         return xae_b_bytes_u32(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-u64"):
+    elif al_equal(__xar_case_k, sym("bytes-u64")):
         return xae_b_bytes_u64(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-concat"):
+    elif al_equal(__xar_case_k, sym("bytes-concat")):
         return xae_b_bytes_concat(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-patch-u32"):
+    elif al_equal(__xar_case_k, sym("bytes-patch-u32")):
         return xae_b_bytes_patch_u32(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-u32-at"):
+    elif al_equal(__xar_case_k, sym("bytes-u32-at")):
         return xae_b_bytes_u32_at(arg_vals, genv)
-    elif __xar_case_k == sym("bytes-u64-at"):
+    elif al_equal(__xar_case_k, sym("bytes-u64-at")):
         return xae_b_bytes_u64_at(arg_vals, genv)
-    elif __xar_case_k == sym("char-code-at"):
+    elif al_equal(__xar_case_k, sym("char-code-at")):
         return xae_b_char_code_at(arg_vals, genv)
-    elif __xar_case_k == sym("string-eq-at"):
+    elif al_equal(__xar_case_k, sym("string-eq-at")):
         return xae_b_string_eq_at(arg_vals, genv)
-    elif __xar_case_k == sym("string-find"):
+    elif al_equal(__xar_case_k, sym("string-find")):
         return xae_b_string_find(arg_vals, genv)
-    elif __xar_case_k == sym("string-join"):
+    elif al_equal(__xar_case_k, sym("string-join")):
         return xae_b_string_join(arg_vals, genv)
-    elif __xar_case_k == sym("pidp"):
+    elif al_equal(__xar_case_k, sym("pidp")):
         return xae_b_pidp(arg_vals, genv)
     else:
         return xae_dispatch_pure_2(bname, arg_vals, genv)
@@ -8651,79 +8691,79 @@ def xae_dispatch_pure_1(bname, arg_vals, genv):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_dispatch_builtin(bname, arg_vals, genv):
     __xar_case_k = bname
-    if __xar_case_k == sym("funcall"):
+    if al_equal(__xar_case_k, sym("funcall")):
         return xae_b_funcall(arg_vals, genv)
-    elif __xar_case_k == sym("apply"):
+    elif al_equal(__xar_case_k, sym("apply")):
         return xae_b_apply(arg_vals, genv)
-    elif __xar_case_k == sym("read-file"):
+    elif al_equal(__xar_case_k, sym("read-file")):
         return (xae_b_read_file(arg_vals, genv), genv)
-    elif __xar_case_k == sym("mmap-file"):
+    elif al_equal(__xar_case_k, sym("mmap-file")):
         return (xae_b_read_file(arg_vals, genv), genv)
-    elif __xar_case_k == sym("write-file"):
+    elif al_equal(__xar_case_k, sym("write-file")):
         return (xae_b_write_file(arg_vals, genv), genv)
-    elif __xar_case_k == sym("append-file"):
+    elif al_equal(__xar_case_k, sym("append-file")):
         return (xae_b_append_file(arg_vals, genv), genv)
-    elif __xar_case_k == sym("read-line"):
+    elif al_equal(__xar_case_k, sym("read-line")):
         return (xae_b_read_line(arg_vals, genv), genv)
-    elif __xar_case_k == sym("cli-args"):
+    elif al_equal(__xar_case_k, sym("cli-args")):
         return (xae_b_cli_args(arg_vals, genv), genv)
-    elif __xar_case_k == sym("print"):
+    elif al_equal(__xar_case_k, sym("print")):
         return (xae_b_print(arg_vals, genv), genv)
-    elif __xar_case_k == sym("print-err"):
+    elif al_equal(__xar_case_k, sym("print-err")):
         return (xae_b_print_err(arg_vals, genv), genv)
-    elif __xar_case_k == sym("bytes-write-file"):
+    elif al_equal(__xar_case_k, sym("bytes-write-file")):
         return (xae_b_bytes_write_file(arg_vals, genv), genv)
-    elif __xar_case_k == sym("spawn"):
+    elif al_equal(__xar_case_k, sym("spawn")):
         return (xae_b_spawn(arg_vals, genv), genv)
-    elif __xar_case_k == sym("self"):
+    elif al_equal(__xar_case_k, sym("self")):
         return (xae_b_self(arg_vals, genv), genv)
-    elif __xar_case_k == sym("make-pid"):
+    elif al_equal(__xar_case_k, sym("make-pid")):
         return (xae_b_make_pid(arg_vals, genv), genv)
-    elif __xar_case_k == sym("send"):
+    elif al_equal(__xar_case_k, sym("send")):
         return (xae_b_send(arg_vals, genv), genv)
-    elif __xar_case_k == sym("recv"):
+    elif al_equal(__xar_case_k, sym("recv")):
         return xae_b_recv(arg_vals, genv)
-    elif __xar_case_k == sym("recv-timeout"):
+    elif al_equal(__xar_case_k, sym("recv-timeout")):
         return xae_b_recv_timeout(arg_vals, genv)
-    elif __xar_case_k == sym("monitor"):
+    elif al_equal(__xar_case_k, sym("monitor")):
         return (xae_b_monitor(arg_vals, genv), genv)
-    elif __xar_case_k == sym("node-listen"):
+    elif al_equal(__xar_case_k, sym("node-listen")):
         return xae_b_node_listen(arg_vals, genv)
-    elif __xar_case_k == sym("node-connect"):
+    elif al_equal(__xar_case_k, sym("node-connect")):
         return xae_b_node_connect(arg_vals, genv)
-    elif __xar_case_k == sym("xa-jit-call"):
+    elif al_equal(__xar_case_k, sym("xa-jit-call")):
         return (xae_b_xa_jit_call(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-argv"):
+    elif al_equal(__xar_case_k, sym("sys-argv")):
         return (xae_b_sys_argv(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-stat"):
+    elif al_equal(__xar_case_k, sym("sys-stat")):
         return (xae_b_sys_stat(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-lstat"):
+    elif al_equal(__xar_case_k, sym("sys-lstat")):
         return (xae_b_sys_lstat(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-readlink"):
+    elif al_equal(__xar_case_k, sym("sys-readlink")):
         return (xae_b_sys_readlink(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-getcwd"):
+    elif al_equal(__xar_case_k, sym("sys-getcwd")):
         return (xae_b_sys_getcwd(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-mkdir"):
+    elif al_equal(__xar_case_k, sym("sys-mkdir")):
         return (xae_b_sys_mkdir(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-rename"):
+    elif al_equal(__xar_case_k, sym("sys-rename")):
         return (xae_b_sys_rename(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-unlink"):
+    elif al_equal(__xar_case_k, sym("sys-unlink")):
         return (xae_b_sys_unlink(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-time-ns"):
+    elif al_equal(__xar_case_k, sym("sys-time-ns")):
         return (xae_b_sys_time_ns(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-readdir"):
+    elif al_equal(__xar_case_k, sym("sys-readdir")):
         return (xae_b_sys_readdir(arg_vals, genv), genv)
-    elif __xar_case_k == sym("sys-exec"):
+    elif al_equal(__xar_case_k, sym("sys-exec")):
         return (xae_b_sys_exec(arg_vals, genv), genv)
-    elif __xar_case_k == sym("pmap"):
+    elif al_equal(__xar_case_k, sym("pmap")):
         return xae_b_pmap(arg_vals, genv)
-    elif __xar_case_k == sym("xa-try"):
+    elif al_equal(__xar_case_k, sym("xa-try")):
         return xae_b_xa_try(arg_vals, genv)
-    elif __xar_case_k == sym("pmap-vec"):
+    elif al_equal(__xar_case_k, sym("pmap-vec")):
         return xae_b_pmap_vec(arg_vals, genv)
-    elif __xar_case_k == sym("pfold"):
+    elif al_equal(__xar_case_k, sym("pfold")):
         return xae_b_pfold(arg_vals, genv)
-    elif __xar_case_k == sym("force"):
+    elif al_equal(__xar_case_k, sym("force")):
         return xae_b_force(arg_vals, genv)
     else:
         return (xae_dispatch_pure_1(bname, arg_vals, genv), genv)
@@ -8769,7 +8809,7 @@ def xae_make_env_ct():
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_try_run_ex(src, genv):
     res = catch_return(lambda: (lambda forms: (lambda v, ng: [xae_ok_sentinel, v, ng])(*(xae_eval_program(forms, genv))))(xae_parse_lisp(src)))
-    if (vecp(res) and (al_len(res) == 3) and al_eq(al_at(res, 0), xae_ok_sentinel)):
+    if (vecp(res) and al_num_eq(al_len(res), 3) and al_eq(al_at(res, 0), xae_ok_sentinel)):
         return (True, al_at(res, 1), al_at(res, 2))
     elif (pairp(res) and al_eq(head(res), xae_err_sentinel)):
         return (None, xae_err_text(tail(res)), genv)
@@ -8804,7 +8844,7 @@ def xae_try_parse_args(args_str):
 # Self-test assertion comparing an actual value against expected via equal and printing diagnostic details on mismatch.
 # !caps: !io
 def xae_assert_ok(label, got, exp):
-    if (got == exp):
+    if al_equal(got, exp):
         return True
     else:
         print("FAIL", label, "GOT:", xae_format_sexp(got), "EXP:", xae_format_sexp(exp))
@@ -8918,7 +8958,7 @@ def xae_run_dist_node2(p1_str, p2_str, elid_str):
     code = ("(let* ((ok-l (node-listen 2 " + p2_str + "))\n                         (ok-c (node-connect 1 \"127.0.0.1\" " + p1_str + "))\n                         (raw-bin (bytes-concat (list (bytes-u32 -1) (bytes-byte 195) (bytes-byte 169))))\n                         (pm (map-put (map-put (make-map) 'k1 #(10 20)) \"bin\" raw-bin))\n                         (payload (list 'hello 1000000000000000000000123456789 nil (cons 'dot 99) pm (self) \"dist-utf8-ok\"))\n                         (target-main (make-pid 1 1))\n                         (target-echo (make-pid 1 " + elid_str + ")))\n                    (send target-main (list 'ready-n2 (self) " + p2_str + "))\n                    (let ((ack (recv-timeout 5000)))\n                      (send target-echo (cons (self) payload))\n                      (send target-main (list 'direct-hi (self) 777))\n                      (let ((reply (recv-timeout 5000)))\n                        (list ok-l ok-c (format-sexp (self)) (car ack)\n                              (car reply) (car (cdr reply))\n                              (equal (car (cdr (cdr (cdr reply)))) payload)\n                              (string-length (map-get (nth 4 (car (cdr (cdr (cdr reply))))) \"bin\"))\n                              (char-code-at (map-get (nth 4 (car (cdr (cdr (cdr reply))))) \"bin\") 4)\n                              (char-code-at (map-get (nth 4 (car (cdr (cdr (cdr reply))))) \"bin\") 5)))))")
     r = xae_try_run(code, env2)
     err_unconn = xae_try_run("(send (make-pid 99 1) 'nope)", env2)
-    if (al_truthy(head(r)) and (head(err_unconn) is None) and (tail(r) == [True, True, "#<pid:2.1>", sym("ok"), sym("ok"), sym("echo-from"), True, 6, 195, 169])):
+    if (al_truthy(head(r)) and (head(err_unconn) is None) and al_equal(tail(r), [True, True, "#<pid:2.1>", sym("ok"), sym("ok"), sym("echo-from"), True, 6, 195, 169])):
         print("DIST_NODE2_PASS")
         return 0
     else:
@@ -8972,7 +9012,7 @@ def xae_test_dist_at(base):
         c_res = (tail(tail(child_msg)) if al_truthy(c_ok) else None)
         c_rc = (nth(0, c_res) if al_truthy(c_ok) else -1)
         c_out = (nth(1, c_res) if al_truthy(c_ok) else "")
-        return (((((xae_assert_err("dist-unconn", "(send (make-pid 99 1) 'nope)", env3) if al_truthy(xae_assert_ok("dist-child-out", (string_find(c_out, "DIST_NODE2_PASS", 0) >= 0), True)) else None) if al_truthy(xae_assert_ok("dist-child-rc", c_rc, 0)) else None) if al_truthy(xae_assert_ok("dist-n1-rx", (n2_val if al_truthy(n2_ok) else None), [True, cons(sym("ok"), [sym("direct-hi"), make_pid(2, 1), 777])])) else None) if al_truthy(xae_assert_ok("dist-me1", me1_s, "#<pid:1.1>")) else None) if al_truthy(xae_assert_ok("dist-ok-l", ok_l, True)) else None)
+        return (((((xae_assert_err("dist-unconn", "(send (make-pid 99 1) 'nope)", env3) if al_truthy(xae_assert_ok("dist-child-out", al_bool((string_find(c_out, "DIST_NODE2_PASS", 0) >= 0)), True)) else None) if al_truthy(xae_assert_ok("dist-child-rc", c_rc, 0)) else None) if al_truthy(xae_assert_ok("dist-n1-rx", (n2_val if al_truthy(n2_ok) else None), [True, cons(sym("ok"), [sym("direct-hi"), make_pid(2, 1), 777])])) else None) if al_truthy(xae_assert_ok("dist-me1", me1_s, "#<pid:1.1>")) else None) if al_truthy(xae_assert_ok("dist-ok-l", ok_l, True)) else None)
 
 # Suite 12: OS Builtins (sys)
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -9000,35 +9040,35 @@ def xae_test_sprint234():
 # Dispatches a single built-in self-test suite by short name across all 15 verification suites.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_run_suite_by_name(nm):
-    if (nm == "vec"):
+    if al_equal(nm, "vec"):
         return xae_test_vec()
-    elif (nm == "mv"):
+    elif al_equal(nm, "mv"):
         return xae_test_mv()
-    elif (nm == "fx"):
+    elif al_equal(nm, "fx"):
         return xae_test_fx()
-    elif (nm == "case"):
+    elif al_equal(nm, "case"):
         return xae_test_case()
-    elif (nm == "pmap"):
+    elif al_equal(nm, "pmap"):
         return xae_test_pmap()
-    elif (nm == "bytes"):
+    elif al_equal(nm, "bytes"):
         return xae_test_bytes()
-    elif (nm == "str"):
+    elif al_equal(nm, "str"):
         return xae_test_str()
-    elif (nm == "vis"):
+    elif al_equal(nm, "vis"):
         return xae_test_vis()
-    elif (nm == "jit"):
+    elif al_equal(nm, "jit"):
         return xae_test_jit()
-    elif (nm == "actor"):
+    elif al_equal(nm, "actor"):
         return xae_test_actor()
-    elif (nm == "dist"):
+    elif al_equal(nm, "dist"):
         return xae_test_dist()
-    elif (nm == "sys"):
+    elif al_equal(nm, "sys"):
         return xae_test_sys()
-    elif (nm == "v2"):
+    elif al_equal(nm, "v2"):
         return xae_test_v2()
-    elif (nm == "sprint234"):
+    elif al_equal(nm, "sprint234"):
         return xae_test_sprint234()
-    elif (nm == "parity"):
+    elif al_equal(nm, "parity"):
         return xae_test_parity()
     else:
         return None
@@ -9081,42 +9121,42 @@ def xae_cli_parse(argv, mode, eval_file, call_fn, args_str, raw_flag, eval_expr,
     else:
         a = head(argv)
         rem = tail(argv)
-        if (a == "--"):
+        if al_equal(a, "--"):
             return [mode, eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args]
-        elif ((a == "--gc-size") or (a == "--gc-thresh")):
+        elif (al_equal(a, "--gc-size") or al_equal(a, "--gc-thresh")):
             if pairp(rem):
                 return xae_cli_parse(tail(rem), mode, eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args)
             else:
                 return [sym("err"), "Missing value for --gc-size", None, None, None, None, None]
-        elif ((a == "--gc-stats") or (a == "--profile") or (a == "--check-contracts")):
+        elif (al_equal(a, "--gc-stats") or al_equal(a, "--profile") or al_equal(a, "--check-contracts")):
             return xae_cli_parse(rem, mode, eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args)
-        elif ((a == "--help") or (a == "-h")):
+        elif (al_equal(a, "--help") or al_equal(a, "-h")):
             return [sym("help"), eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args]
-        elif (a == "--self-test"):
+        elif al_equal(a, "--self-test"):
             return xae_cli_parse(rem, sym("self-test"), eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args)
-        elif (a == "--raw"):
+        elif al_equal(a, "--raw"):
             return xae_cli_parse(rem, mode, eval_file, call_fn, args_str, True, eval_expr, dist_args)
-        elif (a == "--eval-file"):
+        elif al_equal(a, "--eval-file"):
             if pairp(rem):
                 return xae_cli_parse(tail(rem), sym("eval-file"), head(rem), call_fn, args_str, raw_flag, eval_expr, dist_args)
             else:
                 return [sym("err"), "Missing path for --eval-file", None, None, None, None, None]
-        elif (a == "--call"):
+        elif al_equal(a, "--call"):
             if pairp(rem):
                 return xae_cli_parse(tail(rem), mode, eval_file, head(rem), args_str, raw_flag, eval_expr, dist_args)
             else:
                 return [sym("err"), "Missing fn for --call", None, None, None, None, None]
-        elif (a == "--args"):
+        elif al_equal(a, "--args"):
             if pairp(rem):
                 return xae_cli_parse(tail(rem), mode, eval_file, call_fn, head(rem), raw_flag, eval_expr, dist_args)
             else:
                 return [sym("err"), "Missing sexp for --args", None, None, None, None, None]
-        elif (a == "--eval"):
+        elif al_equal(a, "--eval"):
             if pairp(rem):
                 return xae_cli_parse(tail(rem), sym("eval-expr"), eval_file, call_fn, args_str, raw_flag, head(rem), dist_args)
             else:
                 return [sym("err"), "Missing expr for --eval", None, None, None, None, None]
-        elif (a == "--dist-node2"):
+        elif al_equal(a, "--dist-node2"):
             if (pairp(rem) and pairp(tail(rem)) and pairp(tail(tail(rem)))):
                 return xae_cli_parse(tail(tail(tail(rem))), sym("dist-node2"), eval_file, call_fn, args_str, raw_flag, eval_expr, [head(rem), head(tail(rem)), nth(2, rem)])
             else:
@@ -9136,7 +9176,7 @@ def xae_print_result(val, raw_flag):
 def xae_cli_has_flag(argv, flag):
     if (argv is None):
         return None
-    elif (head(argv) == flag):
+    elif al_equal(head(argv), flag):
         return True
     else:
         return xae_cli_has_flag(tail(argv), flag)

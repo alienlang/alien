@@ -3102,7 +3102,7 @@ pub fn xa_be_a64_term_may_use_tmp_p(tm: Val, valtbl: Val) -> Val {
     } else {
         let op = xa_air_term_op(tm).to_string();
         let args = xa_air_term_args(tm);
-        al_or((if ((op == "tailcall") || ((op == "tailcall.u") || (op == "tailcall.rt"))) { (if pairp(args) { {
+        al_or((if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) { (if pairp(args) { {
     let kc = xa_be_a64_count_args_kinds(tail(args), 0, 0, valtbl);
     ((head(kc) > 8) || (tail(kc) >= 2))
 } } else { None }) } else { None }), || (((op == "switch") && (pairp(args) && ((!(al_eq(xa_air_v_op_tag(head(args)), sym("var")))) || (!(xa_be_a64_switch_jtbl_info(args, valtbl)).is_none())))) || ((op == "ret") && (xa_list_len(args) > 1))))
@@ -9855,7 +9855,7 @@ pub fn xa_be_a64_chk_neg_fp_p(ins: Val) -> Val {
         None
     } else {
         let op = head(ins);
-        al_or((if (al_eq(op, sym("ldur-x")) || (al_eq(op, sym("stur-x")) || (al_eq(op, sym("ldur-w")) || (al_eq(op, sym("stur-w")) || (al_eq(op, sym("ldursw-x")) || (al_eq(op, sym("ldur-h")) || (al_eq(op, sym("stur-h")) || (al_eq(op, sym("ldursh-x")) || (al_eq(op, sym("ldur-b")) || (al_eq(op, sym("stur-b")) || (al_eq(op, sym("ldursb-x")) || (al_eq(op, sym("ldur-d")) || (al_eq(op, sym("stur-d")) || (al_eq(op, sym("ldur-s")) || (al_eq(op, sym("stur-s")) || (al_eq(op, sym("ldur-q")) || al_eq(op, sym("stur-q")))))))))))))))))) { (if (nth(2, ins) == 29) { (if al_truthy(xa_be_a64_chk_fx_p(nth(3, ins))) { (nth(3, ins) < 0) } else { None }) } else { None }) } else { None }), || ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) && (nth(2, ins) == 29)))
+        al_or((if (al_eq(op, sym("ldur-x")) || al_eq(op, sym("stur-x")) || al_eq(op, sym("ldur-w")) || al_eq(op, sym("stur-w")) || al_eq(op, sym("ldursw-x")) || al_eq(op, sym("ldur-h")) || al_eq(op, sym("stur-h")) || al_eq(op, sym("ldursh-x")) || al_eq(op, sym("ldur-b")) || al_eq(op, sym("stur-b")) || al_eq(op, sym("ldursb-x")) || al_eq(op, sym("ldur-d")) || al_eq(op, sym("stur-d")) || al_eq(op, sym("ldur-s")) || al_eq(op, sym("stur-s")) || al_eq(op, sym("ldur-q")) || al_eq(op, sym("stur-q"))) { (if (nth(2, ins) == 29) { (if al_truthy(xa_be_a64_chk_fx_p(nth(3, ins))) { (nth(3, ins) < 0) } else { None }) } else { None }) } else { None }), || ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) && (nth(2, ins) == 29)))
     }
 }
 

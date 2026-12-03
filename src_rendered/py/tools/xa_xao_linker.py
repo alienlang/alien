@@ -8,8 +8,27 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -55,7 +74,7 @@ def xal_rev_append(xs, acc):
 # Compute the byte padding needed to round offset n up to a multiple of align.
 def xal_align_pad(n, align):
     rem = (n % align)
-    if (rem == 0):
+    if al_num_eq(rem, 0):
         return 0
     else:
         return al_wrap((align - rem))
@@ -76,7 +95,7 @@ def xal_repeat_chunk(chunk, cnt, acc):
     if (cnt <= 0):
         return bytes_concat(acc)
     else:
-        nacc = (cons(chunk, acc) if ((cnt & 1) == 1) else acc)
+        nacc = (cons(chunk, acc) if al_num_eq((cnt & 1), 1) else acc)
         nh = (cnt >> 1)
         if (nh <= 0):
             return bytes_concat(nacc)
@@ -92,9 +111,9 @@ def xal_zeros(n):
         r = (n & 7)
         qstr = (xal_repeat_chunk(bytes_u64(0), q, None) if (q > 0) else "")
         rstr = (xal_repeat_chunk(bytes_byte(0), r, None) if (r > 0) else "")
-        if (q == 0):
+        if al_num_eq(q, 0):
             return rstr
-        elif (r == 0):
+        elif al_num_eq(r, 0):
             return qstr
         else:
             return (qstr + rstr)
@@ -110,7 +129,7 @@ def xal_nops(n):
 def xal_a64_nops(n):
     if (n <= 0):
         return ""
-    elif (not ((n & 3) == 0)):
+    elif (not al_num_eq((n & 3), 0)):
         raise RuntimeError("AArch64 NOP padding must be a multiple of 4")
     else:
         return xal_repeat_chunk(bytes_u32(3573751839), (n >> 2), None)
@@ -215,9 +234,9 @@ def xal_u64bin_to_v256_loop(bin, pos, n, acc):
 # Unpack a packed u64 address table binary into an O(1) 256-way vector.
 def xal_u64bin_to_v256(bin):
     n = al_len(bin)
-    if (not ((n & 7) == 0)):
+    if (not al_num_eq((n & 7), 0)):
         raise RuntimeError("Truncated u64 table")
-    elif (n == 0):
+    elif al_num_eq(n, 0):
         return []
     else:
         return xal_u64bin_to_v256_loop(bin, 0, n, None)
@@ -230,7 +249,7 @@ def xal_str_cmp_loop(a, b, i, lim):
     else:
         ca = al_at(a, i)
         cb = al_at(b, i)
-        if (ca == cb):
+        if al_num_eq(ca, cb):
             return xal_str_cmp_loop(a, b, al_wrap((i + 1)), lim)
         elif (ca < cb):
             return -1
@@ -243,10 +262,10 @@ def xal_str_lt_(a, b):
     lb = al_len(b)
     lim = (la if (la < lb) else lb)
     c = xal_str_cmp_loop(a, b, 0, lim)
-    if (c == 0):
-        return (la < lb)
+    if al_num_eq(c, 0):
+        return al_bool((la < lb))
     else:
-        return (c < 0)
+        return al_bool((c < 0))
 
 # Merge two sorted lists of (string . value) pairs in ascending car order.
 def xal_merge_str_car(a, b, acc):
@@ -442,7 +461,7 @@ def xal_sort_vdesc(xs, slot):
 def xal_rfind_byte(s, b, i):
     if (i < 0):
         return -1
-    elif (al_at(s, i) == b):
+    elif al_num_eq(al_at(s, i), b):
         return i
     else:
         return xal_rfind_byte(s, b, al_wrap((i - 1)))
@@ -453,7 +472,7 @@ def xal_path_dirname(p):
     idx = xal_rfind_byte(p, 47, al_wrap((n - 1)))
     if (idx < 0):
         return "."
-    elif (idx == 0):
+    elif al_num_eq(idx, 0):
         return "/"
     else:
         return al_sub(p, 0, idx)
@@ -470,9 +489,9 @@ def xal_path_basename(p):
 # Join two path components with a single slash, omitting empty or '.' prefixes.
 def xal_path_join(a, b):
     la = al_len(a)
-    if ((la == 0) or (a == ".")):
+    if (al_num_eq(la, 0) or al_equal(a, ".")):
         return b
-    elif (al_at(a, al_wrap((la - 1))) == 47):
+    elif al_num_eq(al_at(a, al_wrap((la - 1))), 47):
         return (a + b)
     else:
         return (a + "/" + b)
@@ -488,7 +507,7 @@ def xal_strip_ext(name):
 
 # Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.').
 def xal_is_stem_ok(c):
-    return (((c >= 48) and (c <= 57)) or (((c >= 65) and (c <= 90)) or (((c >= 97) and (c <= 122)) or ((c == 95) or ((c == 45) or (c == 46))))))
+    return ((al_bool((c >= 48)) and al_bool((c <= 57))) or ((al_bool((c >= 65)) and al_bool((c <= 90))) or ((al_bool((c >= 97)) and al_bool((c <= 122))) or (al_bool(al_num_eq(c, 95)) or (al_bool(al_num_eq(c, 45)) or al_bool(al_num_eq(c, 46)))))))
 
 # Collapse runs of unsafe path characters into single underscores to form a safe cache stem.
 def xal_safe_stem_loop(s, i, n, in_bad, acc):
@@ -506,7 +525,7 @@ def xal_safe_stem_loop(s, i, n, in_bad, acc):
 # Sanitize a source filename stem for cache artifact naming, using fallback if empty.
 def xal_safe_stem(raw, fallback):
     res = xal_safe_stem_loop(raw, 0, al_len(raw), None, None)
-    if (al_len(res) == 0):
+    if al_num_eq(al_len(res), 0):
         return fallback
     else:
         return res
@@ -528,7 +547,7 @@ def xal_mkdir_p_loop(dir, pos, n):
 # Ensure a directory and all its parents exist on disk.
 # !caps: !fs
 def xal_mkdir_p(dir):
-    if ((dir == "") or (dir == ".") or (dir == "/")):
+    if (al_equal(dir, "") or al_equal(dir, ".") or al_equal(dir, "/")):
         return True
     else:
         st = sys_stat(dir)
@@ -588,7 +607,7 @@ def xal_read_regular_notry(path):
 def xal_read_authentic(key, path):
     data = xal_read_regular(path)
     mac = xal_read_regular(xal_mac_path(path))
-    if ((not (data is None)) and (not (mac is None)) and (al_len(mac) == 32) and (mac == hmac_sha256(key, xal_mac_msg(path, data)))):
+    if ((not (data is None)) and (not (mac is None)) and al_num_eq(al_len(mac), 32) and al_equal(mac, hmac_sha256(key, xal_mac_msg(path, data)))):
         return data
     else:
         return None
@@ -598,7 +617,7 @@ def xal_read_authentic(key, path):
 def xal_read_authentic_notry(key, path):
     data = xal_read_regular_notry(path)
     mac = xal_read_regular_notry(xal_mac_path(path))
-    if ((not (data is None)) and (not (mac is None)) and (al_len(mac) == 32) and (mac == hmac_sha256(key, xal_mac_msg(path, data)))):
+    if ((not (data is None)) and (not (mac is None)) and al_num_eq(al_len(mac), 32) and al_equal(mac, hmac_sha256(key, xal_mac_msg(path, data)))):
         return data
     else:
         return None
@@ -606,7 +625,7 @@ def xal_read_authentic_notry(key, path):
 # Return true if a cached file exists and passes HMAC-SHA256 authentication under key.
 # !caps: (!fs-ro !try)
 def xal_authentic_p(key, path):
-    return (not (xal_read_authentic(key, path) is None))
+    return al_bool((not (xal_read_authentic(key, path) is None)))
 
 # Keep the authenticated object bytes for decoding after the entire plan has passed validation.
 # !caps: (!fs-ro !try)
@@ -647,8 +666,8 @@ def xal_cache_secret_script():
 def xal_resolve_cache_secret_with_path():
     res = sys_exec(["/bin/sh", "-c", xal_cache_secret_script()], "")
     out = head(tail(res))
-    nul = (bytes_find_byte(out, 0, 0) if (head(res) == 0) else -1)
-    if ((head(res) == 0) and (nul > 0) and (al_wrap((al_len(out) - al_wrap((nul + 1)))) >= 32)):
+    nul = (bytes_find_byte(out, 0, 0) if al_num_eq(head(res), 0) else -1)
+    if (al_num_eq(head(res), 0) and (nul > 0) and (al_wrap((al_len(out) - al_wrap((nul + 1)))) >= 32)):
         return (al_sub(out, al_wrap((nul + 1)), al_len(out)), al_sub(out, 0, nul), None)
     else:
         return (None, None, ("Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory): " + xal_tail_str(nth(2, res), 300)))
@@ -667,7 +686,7 @@ def xal_output_staging(path):
     check = ("set -eu; umask 077; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); " + xal_check_ancestors_script() + "/usr/bin/mkdir -p -- \"$directory\"; " + "exec /usr/bin/mktemp -d -- \"$directory/.alien-xao.XXXXXXXX\"")
     res = sys_exec(["/bin/sh", "-c", check, "_", dir], "")
     out = head(tail(res))
-    if ((not (head(res) == 0)) or (al_len(out) < 2)):
+    if ((not al_num_eq(head(res), 0)) or (al_len(out) < 2)):
         return (None, "Cannot stage XAO output under an untrusted or inaccessible directory")
     else:
         return (al_sub(out, 0, al_wrap((al_len(out) - 1))), None)
@@ -688,39 +707,39 @@ def xal_publish_elf(data, path):
 
 # Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string.
 def xal_hex_ch(n):
-    match n:
-        case 0:
-            return "0"
-        case 1:
-            return "1"
-        case 2:
-            return "2"
-        case 3:
-            return "3"
-        case 4:
-            return "4"
-        case 5:
-            return "5"
-        case 6:
-            return "6"
-        case 7:
-            return "7"
-        case 8:
-            return "8"
-        case 9:
-            return "9"
-        case 10:
-            return "a"
-        case 11:
-            return "b"
-        case 12:
-            return "c"
-        case 13:
-            return "d"
-        case 14:
-            return "e"
-        case _:
-            return "f"
+    __xar_case_k = n
+    if al_equal(__xar_case_k, 0):
+        return "0"
+    elif al_equal(__xar_case_k, 1):
+        return "1"
+    elif al_equal(__xar_case_k, 2):
+        return "2"
+    elif al_equal(__xar_case_k, 3):
+        return "3"
+    elif al_equal(__xar_case_k, 4):
+        return "4"
+    elif al_equal(__xar_case_k, 5):
+        return "5"
+    elif al_equal(__xar_case_k, 6):
+        return "6"
+    elif al_equal(__xar_case_k, 7):
+        return "7"
+    elif al_equal(__xar_case_k, 8):
+        return "8"
+    elif al_equal(__xar_case_k, 9):
+        return "9"
+    elif al_equal(__xar_case_k, 10):
+        return "a"
+    elif al_equal(__xar_case_k, 11):
+        return "b"
+    elif al_equal(__xar_case_k, 12):
+        return "c"
+    elif al_equal(__xar_case_k, 13):
+        return "d"
+    elif al_equal(__xar_case_k, 14):
+        return "e"
+    else:
+        return "f"
 
 # Format a 32-bit unsigned integer as an 8-character lowercase hexadecimal string.
 def xal_u32_hex8(u):
@@ -827,9 +846,9 @@ def xal_hex_dec_u32(s, i, lim, end, acc):
 # Decode an even-length hex slice [start, end) into raw section bytes.
 def xal_hex_decode(s, start, end):
     len_2 = al_wrap((end - start))
-    if (len_2 == 0):
+    if al_num_eq(len_2, 0):
         return ("", None)
-    elif (not ((len_2 & 1) == 0)):
+    elif (not al_num_eq((len_2 & 1), 0)):
         return (None, "Odd-length hex string")
     else:
         return xal_hex_dec_u32(s, start, al_wrap((end - 8)), end, None)
@@ -864,8 +883,8 @@ def xal_parse_int_digits(s, i, end, acc):
 def xal_parse_int_slice(s, start, end):
     if (start >= end):
         return (0, None)
-    elif (al_at(s, start) == 45):
-        if (al_wrap((start + 1)) == end):
+    elif al_num_eq(al_at(s, start), 45):
+        if al_num_eq(al_wrap((start + 1)), end):
             return (0, None)
         else:
             v, ok = xal_parse_int_digits(s, al_wrap((start + 1)), end, 0)
@@ -891,7 +910,7 @@ def xal_all_digits_slice(s, i, end):
 def xal_is_int_slice(s, start, end):
     if (start >= end):
         return None
-    elif (al_at(s, start) == 45):
+    elif al_num_eq(al_at(s, start), 45):
         return (xal_all_digits_slice(s, al_wrap((start + 1)), end) if (al_wrap((start + 1)) < end) else None)
     else:
         return xal_all_digits_slice(s, start, end)
@@ -904,7 +923,7 @@ def xal_parse_u60_digits(s, i, end, acc):
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
             d = al_wrap((c - 48))
-            if ((acc > 115292150460684697) or ((acc == 115292150460684697) and (d > 5))):
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
                 return (0, None)
             else:
                 return xal_parse_u60_digits(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + d)))
@@ -921,7 +940,7 @@ def xal_parse_u60_slice(s, start, end):
 # Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals.
 def xal_obj_has_local_pfx(obj_id):
     n = al_len(obj_id)
-    return ((n >= 3) and ((not (obj_id == "_runtime")) and ((al_at(obj_id, 0) == 111) and (al_at(obj_id, al_wrap((n - 1))) == 95))))
+    return (al_bool((n >= 3)) and (al_bool((not al_equal(obj_id, "_runtime"))) and (al_bool(al_num_eq(al_at(obj_id, 0), 111)) and al_bool(al_num_eq(al_at(obj_id, al_wrap((n - 1))), 95)))))
 
 # Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
 def xal_body_suffix_p(sym_2):
@@ -943,7 +962,7 @@ def xal_is_private_sym(sym_2, obj_id, has_pfx):
 
 # Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
 def xal_is_private_text_sym(sym_2, body_closures):
-    return al_or(string_eq_at(sym_2, 0, "xbody:"), lambda: (((not (("xclo:" + xal_slice_opt(sym_2, 4, al_len(sym_2))) in body_closures)) if al_truthy(xal_body_suffix_p(sym_2)) else None) if al_truthy(string_eq_at(sym_2, 0, "xfn:")) else None))
+    return al_or(string_eq_at(sym_2, 0, "xbody:"), lambda: ((al_bool((not (("xclo:" + xal_slice_opt(sym_2, 4, al_len(sym_2))) in body_closures))) if al_truthy(xal_body_suffix_p(sym_2)) else None) if al_truthy(string_eq_at(sym_2, 0, "xfn:")) else None))
 
 # Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off
 def xal_split_defs_loop(defs, obj_id, has_pfx, sec, sec_len, loc_map, body_closures, gacc):
@@ -953,9 +972,9 @@ def xal_split_defs_loop(defs, obj_id, has_pfx, sec, sec_len, loc_map, body_closu
         d = head(defs)
         sym_2 = head(d)
         off = tail(d)
-        if ((off < 0) or (off > sec_len) or (off >= 536870912) or (((sec == 1) or (sec == 2)) and (sec_len == 0))):
+        if ((off < 0) or (off > sec_len) or (off >= 536870912) or ((al_num_eq(sec, 1) or al_num_eq(sec, 2)) and al_num_eq(sec_len, 0))):
             raise RuntimeError(("Object " + obj_id + ": def " + sym_2 + " offset " + str(off) + " out of range"))
-        elif (al_truthy(xal_is_private_sym(sym_2, obj_id, has_pfx)) or ((sec == 0) and al_truthy(xal_is_private_text_sym(sym_2, body_closures)))):
+        elif (al_truthy(xal_is_private_sym(sym_2, obj_id, has_pfx)) or (al_num_eq(sec, 0) and al_truthy(xal_is_private_text_sym(sym_2, body_closures)))):
             code = (2147483648 | (al_wrap((sec << 29)) | off))
             return xal_split_defs_loop(tail(defs), obj_id, has_pfx, sec, sec_len, map_put(loc_map, sym_2, code), body_closures, gacc)
         else:
@@ -974,7 +993,7 @@ def xal_split_cdata_defs_loop(defs, obj_id, has_pfx, clen, loc_map, xclo_map, ga
         d = head(defs)
         sym_2 = head(d)
         off = tail(d)
-        if ((off < 0) or (off > clen) or (off >= 536870912) or (clen == 0)):
+        if ((off < 0) or (off > clen) or (off >= 536870912) or al_num_eq(clen, 0)):
             raise RuntimeError(("Object " + obj_id + ": CDATA_DEF " + sym_2 + " offset " + str(off) + " out of range"))
         elif al_truthy(xal_is_private_sym(sym_2, obj_id, has_pfx)):
             code = (2147483648 | (1610612736 | off))
@@ -1071,7 +1090,7 @@ def xal_pack_exports_loop(exps, loc_map, xclo_map, acc):
         xoff = xclo_map.get(clo)
         a1 = (cons(bytes_u32(xoff), a0) if al_truthy(xoff) else cons(clo, cons(bytes_u32(al_len(clo)), cons(bytes_u32(4294967295), a0))))
         lv = loc_map.get(cstr)
-        if (al_truthy(lv) and (((lv >> 29) & 3) == 3)):
+        if (al_truthy(lv) and al_num_eq(((lv >> 29) & 3), 3)):
             coff = (lv & 536870911)
             return xal_pack_exports_loop(tail(exps), loc_map, xclo_map, cons(bytes_u32(ar), cons(bytes_u32(coff), a1)))
         else:
@@ -1081,7 +1100,7 @@ def xal_pack_exports_loop(exps, loc_map, xclo_map, acc):
 def xal_has_start_def(defs):
     if (defs is None):
         return None
-    elif (caar(defs) == "_start"):
+    elif al_equal(caar(defs), "_start"):
         return True
     else:
         return xal_has_start_def(tail(defs))
@@ -1116,14 +1135,14 @@ def xal_unpack_u64_map_loop(bin, pos, n, mp):
 
 # Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
 def xal_unpack_u64_map(bin):
-    if (al_len(bin) == 0):
+    if al_num_eq(al_len(bin), 0):
         return {}
     else:
         return xal_unpack_u64_map_loop(bin, 0, al_len(bin), {})
 
 # Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
 def xal_build_obj_arch(obj_id, init_sym, is_rt, text_b, text_defs, text_rel32, gdata_b, gdata_defs, mdata_b, mdata_defs, cdata_b, cdata_defs, cdata_rel64, exports, is_a64):
-    rt = (is_rt if al_truthy(is_rt) else (True if (obj_id == "_runtime") else (True if (obj_id == "rt") else (True if (obj_id == "runtime") else xal_has_start_def(text_defs)))))
+    rt = (is_rt if al_truthy(is_rt) else (True if al_equal(obj_id, "_runtime") else (True if al_equal(obj_id, "rt") else (True if al_equal(obj_id, "runtime") else xal_has_start_def(text_defs)))))
     has_pfx = (xal_obj_has_local_pfx(obj_id) if (not al_truthy(rt)) else None)
     td_bin, lm1 = xal_split_defs(text_defs, obj_id, has_pfx, 0, al_len(text_b), {}, xal_body_name_closures(cdata_defs, {}))
     gd_bin, lm2 = xal_split_defs(gdata_defs, obj_id, has_pfx, 1, al_len(gdata_b), lm1, None)
@@ -1209,12 +1228,12 @@ def xal_decode_xao2(raw):
         p17 = al_wrap((p16 + l_uc))
         p18 = al_wrap((p17 + l_ce))
         p19 = al_wrap((p18 + l_cc))
-        if ((not ((l_tr & 7) == 0)) or (not ((l_cr & 7) == 0))):
+        if ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
             raise RuntimeError("Malformed XAO6 relocation table length")
-        elif (not (p19 == n)):
+        elif (not al_num_eq(p19, n)):
             raise RuntimeError("Corrupted XAO6 payload length mismatch")
         else:
-            return ([xal_slice_opt(raw, p0, p1), (None if ((flags & 2) == 0) else xal_slice_opt(raw, p1, p2)), (not ((flags & 1) == 0)), xal_slice_opt(raw, p2, p3), xal_slice_opt(raw, p3, p4), xal_slice_opt(raw, p4, p5), xal_slice_opt(raw, p5, p6), xal_slice_opt(raw, p6, p7), xal_slice_opt(raw, p7, p8), xal_slice_opt(raw, p8, p9), xal_slice_opt(raw, p9, p10), xal_slice_opt(raw, p10, p11), xal_slice_opt(raw, p11, p12), xal_slice_opt(raw, p12, p13), xal_slice_opt(raw, p13, p14), xal_slice_opt(raw, p14, p15), xal_slice_opt(raw, p15, p16), xal_slice_opt(raw, p16, p17), xal_slice_opt(raw, p17, p18), xal_slice_opt(raw, p18, p19), (not ((flags & 4) == 0)), (not ((flags & 8) == 0)), (not ((flags & 16) == 0))], None)
+            return ([xal_slice_opt(raw, p0, p1), (None if al_num_eq((flags & 2), 0) else xal_slice_opt(raw, p1, p2)), al_bool((not al_num_eq((flags & 1), 0))), xal_slice_opt(raw, p2, p3), xal_slice_opt(raw, p3, p4), xal_slice_opt(raw, p4, p5), xal_slice_opt(raw, p5, p6), xal_slice_opt(raw, p6, p7), xal_slice_opt(raw, p7, p8), xal_slice_opt(raw, p8, p9), xal_slice_opt(raw, p9, p10), xal_slice_opt(raw, p10, p11), xal_slice_opt(raw, p11, p12), xal_slice_opt(raw, p12, p13), xal_slice_opt(raw, p13, p14), xal_slice_opt(raw, p14, p15), xal_slice_opt(raw, p15, p16), xal_slice_opt(raw, p16, p17), xal_slice_opt(raw, p17, p18), xal_slice_opt(raw, p18, p19), al_bool((not al_num_eq((flags & 4), 0))), al_bool((not al_num_eq((flags & 8), 0))), al_bool((not al_num_eq((flags & 16), 0)))], None)
 
 # Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
 # !caps: (!fs-ro !try)
@@ -1241,15 +1260,15 @@ def xal_unpack_syms_v256(bin):
 # XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
 # Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
 def xal_esc_rep(c):
-    if (c == 92):
+    if al_num_eq(c, 92):
         return "\\\\"
-    elif (c == 32):
+    elif al_num_eq(c, 32):
         return "\\s"
-    elif (c == 9):
+    elif al_num_eq(c, 9):
         return "\\t"
-    elif (c == 10):
+    elif al_num_eq(c, 10):
         return "\\n"
-    elif (c == 13):
+    elif al_num_eq(c, 13):
         return "\\r"
     else:
         return None
@@ -1267,7 +1286,7 @@ def xal_esc_loop(s, i, n, start, acc):
 
 # Escape an arbitrary symbol name into a single whitespace-free XAO1 ASCII token (empty -> \e).
 def xal_esc(s):
-    if (al_len(s) == 0):
+    if al_num_eq(al_len(s), 0):
         return "\\e"
     else:
         return xal_esc_loop(s, 0, al_len(s), 0, None)
@@ -1276,13 +1295,13 @@ def xal_esc(s):
 def xal_unesc_loop(s, i, b, start, acc):
     if (i >= b):
         return bytes_concat(reverse(cons(al_sub(s, start, b), acc)))
-    elif (not (al_at(s, i) == 92)):
+    elif (not al_num_eq(al_at(s, i), 92)):
         return xal_unesc_loop(s, al_wrap((i + 1)), b, start, acc)
     elif (al_wrap((i + 1)) >= b):
         return None
     else:
         c = al_at(s, al_wrap((i + 1)))
-        rep = ("\\" if (c == 92) else (" " if (c == 115) else ("\t" if (c == 116) else ("\n" if (c == 110) else ("\r" if (c == 114) else None)))))
+        rep = ("\\" if al_num_eq(c, 92) else (" " if al_num_eq(c, 115) else ("\t" if al_num_eq(c, 116) else ("\n" if al_num_eq(c, 110) else ("\r" if al_num_eq(c, 114) else None)))))
         if (rep is None):
             return None
         else:
@@ -1290,7 +1309,7 @@ def xal_unesc_loop(s, i, b, start, acc):
 
 # Unescape an XAO1 symbol token slice (decoding \e to empty string), returning nil on malformed escapes.
 def xal_unesc_slice(s, a, b):
-    if ((al_wrap((b - a)) == 2) and (al_at(s, a) == 92) and (al_at(s, al_wrap((a + 1))) == 101)):
+    if (al_num_eq(al_wrap((b - a)), 2) and al_num_eq(al_at(s, a), 92) and al_num_eq(al_at(s, al_wrap((a + 1))), 101)):
         return ""
     else:
         return xal_unesc_loop(s, a, b, a, None)
@@ -1322,7 +1341,7 @@ def xal_ser_rels_loop(tag, bin, pos, n, sv256, acc):
 # Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'.
 def xal_read_exp_field_str(bin, pos):
     off = xal_read_u32_at(bin, pos)
-    if (off == 4294967295):
+    if al_num_eq(off, 4294967295):
         return xal_read_str_at(bin, al_wrap((pos + 4)))
     else:
         return (("@cdata+" + str(off)), al_wrap((pos + 4)))
@@ -1351,17 +1370,17 @@ def xal_ser_uniq_lines_loop(tag, bin, pos, n, acc):
 
 # Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name.
 def xal_a64_rel_tag(kind):
-    match kind:
-        case 0:
-            return "TEXT_REL_A64_CALL26"
-        case 1:
-            return "TEXT_REL_A64_JUMP26"
-        case 2:
-            return "TEXT_REL_A64_ADR21"
-        case 3:
-            return "TEXT_REL_A64_ABS64"
-        case _:
-            raise RuntimeError("Invalid AArch64 relocation kind")
+    __xar_case_k = kind
+    if al_equal(__xar_case_k, 0):
+        return "TEXT_REL_A64_CALL26"
+    elif al_equal(__xar_case_k, 1):
+        return "TEXT_REL_A64_JUMP26"
+    elif al_equal(__xar_case_k, 2):
+        return "TEXT_REL_A64_ADR21"
+    elif al_equal(__xar_case_k, 3):
+        return "TEXT_REL_A64_ABS64"
+    else:
+        raise RuntimeError("Invalid AArch64 relocation kind")
 
 # Serialize packed AArch64 relocations (unpacking kind and 29-bit offset) into XAO1 ASCII lines.
 def xal_ser_a64_rels_loop(bin, pos, n, sv256, acc):
@@ -1431,7 +1450,7 @@ def xal_serialize_xao1(obj):
 # XAO1 ASCII Parser (zero-line-copy fast path using string-find)
 # Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
 def xal_is_line_ws(c):
-    return ((c == 32) or ((c == 9) or (c == 13)))
+    return (al_bool(al_num_eq(c, 32)) or (al_bool(al_num_eq(c, 9)) or al_bool(al_num_eq(c, 13))))
 
 # Advance past leading horizontal whitespace within an XAO1 line slice.
 def xal_skip_ws_l(s, i, end):
@@ -1567,8 +1586,8 @@ def xal_parse_flag_arg(s, p0, end):
             return (None, None)
         else:
             v, ok = xal_parse_int_slice(s, a0, a1)
-            if (al_truthy(ok) and ((v == 0) or (v == 1))):
-                return ((v == 1), True)
+            if (al_truthy(ok) and (al_num_eq(v, 0) or al_num_eq(v, 1))):
+                return (al_bool(al_num_eq(v, 1)), True)
             else:
                 return (None, None)
 
@@ -1586,7 +1605,7 @@ def xal_check_defs_bounds(defs, sec_len, disallow_empty, kind, obj_id):
         d = head(defs)
         sym_2 = head(d)
         off = tail(d)
-        if ((off < 0) or (off > sec_len) or (off >= 536870912) or (al_truthy(disallow_empty) and (sec_len == 0))):
+        if ((off < 0) or (off > sec_len) or (off >= 536870912) or (al_truthy(disallow_empty) and al_num_eq(sec_len, 0))):
             return ("Object " + obj_id + ": " + kind + " " + sym_2 + " offset " + str(off) + " out of range")
         else:
             return xal_check_defs_bounds(tail(defs), sec_len, disallow_empty, kind, obj_id)
@@ -1617,19 +1636,19 @@ def xal_xao1_finish(st, saw_end):
         return (None, ("Object " + obj_id + ": missing END directive"))
     elif ((al_len(tb) > 268435456) or (al_len(gb) > 268435456) or (al_len(mb) > 268435456) or (al_len(cb) > 268435456)):
         return (None, ("Object " + obj_id + ": section exceeds 256 MiB limit"))
-    elif ((tlen >= 0) and (not (al_len(tb) == tlen))):
+    elif ((tlen >= 0) and (not al_num_eq(al_len(tb), tlen))):
         return (None, ("Object " + obj_id + ": TEXT_LEN mismatch"))
-    elif (al_truthy(is_a64) and (not ((al_len(tb) & 3) == 0))):
+    elif (al_truthy(is_a64) and (not al_num_eq((al_len(tb) & 3), 0))):
         return (None, ("Object " + obj_id + ": malformed AArch64 .text length (not a multiple of 4)"))
     elif (al_truthy(is_a64) and al_truthy(saw_x64_rel)):
         return (None, ("Object " + obj_id + ": TEXT_REL32 not valid in ARCH aarch64 object"))
     elif ((not al_truthy(is_a64)) and al_truthy(saw_a64_rel)):
         return (None, ("Object " + obj_id + ": AArch64 text relocations require ARCH aarch64"))
-    elif ((glen >= 0) and (not (al_len(gb) == glen))):
+    elif ((glen >= 0) and (not al_num_eq(al_len(gb), glen))):
         return (None, ("Object " + obj_id + ": GDATA_LEN mismatch"))
-    elif ((mlen >= 0) and (not (al_len(mb) == mlen))):
+    elif ((mlen >= 0) and (not al_num_eq(al_len(mb), mlen))):
         return (None, ("Object " + obj_id + ": MDATA_LEN mismatch"))
-    elif ((clen >= 0) and (not (al_len(cb) == clen))):
+    elif ((clen >= 0) and (not al_num_eq(al_len(cb), clen))):
         return (None, ("Object " + obj_id + ": CDATA_LEN mismatch"))
     elif al_truthy(def_err):
         return (None, def_err)
@@ -1640,12 +1659,12 @@ def xal_xao1_finish(st, saw_end):
 
 # Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 def xal_xao1_sec_len_ok(v, ok):
-    return (((v >= 0) and (v <= 268435456)) if al_truthy(ok) else None)
+    return ((al_bool((v >= 0)) and al_bool((v <= 268435456))) if al_truthy(ok) else None)
 
 # Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state.
 def xal_parse_a64_rel_line(text, r0, l1, lineno, st, kind, tag):
     off, sym_2, ok = xal_parse_rel_args(text, r0, l1)
-    if (al_truthy(ok) and (off >= 0) and (off < 536870912) and ((kind == 3) or ((off & 3) == 0))):
+    if (al_truthy(ok) and (off >= 0) and (off < 536870912) and (al_num_eq(kind, 3) or al_num_eq((off & 3), 0))):
         packed = (al_wrap((kind << 29)) | off)
         st1 = map_put(st, 5, cons(cons(packed, sym_2), al_at(st, 5)))
         return (map_put(st1, 24, True), None, None)
@@ -1657,21 +1676,21 @@ def xal_xao1_line(text, l0, l1, lineno, st):
     k0, k1 = xal_next_tok(text, l0, l1)
     tag = al_sub(text, k0, k1)
     r0 = xal_skip_ws_l(text, k1, l1)
-    if (tag == "TEXT_REL32"):
+    if al_equal(tag, "TEXT_REL32"):
         off, sym_2, ok = xal_parse_rel_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(map_put(st, 5, cons(cons(off, sym_2), al_at(st, 5))), 25, True), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed TEXT_REL32"))
-    elif (tag == "TEXT_REL_A64_CALL26"):
+    elif al_equal(tag, "TEXT_REL_A64_CALL26"):
         return xal_parse_a64_rel_line(text, r0, l1, lineno, st, 0, tag)
-    elif (tag == "TEXT_REL_A64_JUMP26"):
+    elif al_equal(tag, "TEXT_REL_A64_JUMP26"):
         return xal_parse_a64_rel_line(text, r0, l1, lineno, st, 1, tag)
-    elif (tag == "TEXT_REL_A64_ADR21"):
+    elif al_equal(tag, "TEXT_REL_A64_ADR21"):
         return xal_parse_a64_rel_line(text, r0, l1, lineno, st, 2, tag)
-    elif (tag == "TEXT_REL_A64_ABS64"):
+    elif al_equal(tag, "TEXT_REL_A64_ABS64"):
         return xal_parse_a64_rel_line(text, r0, l1, lineno, st, 3, tag)
-    elif (tag == "ARCH"):
+    elif al_equal(tag, "ARCH"):
         if al_truthy(al_at(st, 26)):
             return (None, None, ("Line " + str(lineno) + ": Duplicate ARCH directive in XAO1"))
         else:
@@ -1685,101 +1704,101 @@ def xal_xao1_line(text, l0, l1, lineno, st):
                 else:
                     arch = al_sub(text, a0, a1)
                     st1 = map_put(st, 26, True)
-                    if (arch == "aarch64"):
+                    if al_equal(arch, "aarch64"):
                         return (map_put(st1, 23, True), None, None)
-                    elif (arch == "x86_64"):
+                    elif al_equal(arch, "x86_64"):
                         return (map_put(st1, 23, None), None, None)
                     else:
                         return (None, None, ("Line " + str(lineno) + ": unknown ARCH " + arch))
-    elif (tag == "TEXT_DEF"):
+    elif al_equal(tag, "TEXT_DEF"):
         sym_2, off, ok = xal_parse_def_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 4, cons(cons(sym_2, off), al_at(st, 4))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed TEXT_DEF"))
-    elif (tag == "CDATA_DEF"):
+    elif al_equal(tag, "CDATA_DEF"):
         sym_2, off, ok = xal_parse_def_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 14, cons(cons(sym_2, off), al_at(st, 14))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed CDATA_DEF"))
-    elif (tag == "CDATA_REL64"):
+    elif al_equal(tag, "CDATA_REL64"):
         off, sym_2, ok = xal_parse_rel_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 15, cons(cons(off, sym_2), al_at(st, 15))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed CDATA_REL64"))
-    elif (tag == "GDATA_DEF"):
+    elif al_equal(tag, "GDATA_DEF"):
         sym_2, off, ok = xal_parse_def_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 8, cons(cons(sym_2, off), al_at(st, 8))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed GDATA_DEF"))
-    elif (tag == "MDATA_DEF"):
+    elif al_equal(tag, "MDATA_DEF"):
         sym_2, off, ok = xal_parse_def_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 11, cons(cons(sym_2, off), al_at(st, 11))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed MDATA_DEF"))
-    elif (tag == "EXPORT"):
+    elif al_equal(tag, "EXPORT"):
         exp, ok = xal_parse_exp_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 16, cons(exp, al_at(st, 16))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed EXPORT"))
-    elif (tag == "UNIQ_EXPORT"):
+    elif al_equal(tag, "UNIQ_EXPORT"):
         nm, um, ok = xal_parse_uniq_args(text, r0, l1)
         if al_truthy(ok):
             return ((map_put(st, 17, map_put(al_at(st, 17), string_downcase(nm), um)) if (um > 0) else st), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed UNIQ_EXPORT"))
-    elif (tag == "UNIQ_CHECKED"):
+    elif al_equal(tag, "UNIQ_CHECKED"):
         nm, um, ok = xal_parse_uniq_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 18, map_put(al_at(st, 18), string_downcase(nm), um)), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed UNIQ_CHECKED"))
-    elif (tag == "CAP_EXPORT"):
+    elif al_equal(tag, "CAP_EXPORT"):
         nm, cm, ok = xal_parse_uniq_args(text, r0, l1)
         if al_truthy(ok):
             return ((map_put(st, 19, map_put(al_at(st, 19), string_downcase(nm), cm)) if (cm > 0) else st), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed CAP_EXPORT"))
-    elif (tag == "CAP_CHECKED"):
+    elif al_equal(tag, "CAP_CHECKED"):
         nm, cm, ok = xal_parse_uniq_args(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 20, map_put(al_at(st, 20), string_downcase(nm), cm)), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed CAP_CHECKED"))
-    elif (tag == "EFF_ESCAPE"):
+    elif al_equal(tag, "EFF_ESCAPE"):
         flg, ok = xal_parse_flag_arg(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 21, flg), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed EFF_ESCAPE"))
-    elif (tag == "PURE_IND_CALL"):
+    elif al_equal(tag, "PURE_IND_CALL"):
         flg, ok = xal_parse_flag_arg(text, r0, l1)
         if al_truthy(ok):
             return (map_put(st, 22, flg), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed PURE_IND_CALL"))
-    elif (tag == "END"):
+    elif al_equal(tag, "END"):
         return (st, True, None)
-    elif (tag == "XAO1"):
+    elif al_equal(tag, "XAO1"):
         if (r0 >= l1):
             return (None, None, ("Line " + str(lineno) + ": XAO1 missing obj_id"))
         else:
             return (map_put(st, 0, al_sub(text, r0, l1)), None, None)
-    elif (tag == "INIT"):
+    elif al_equal(tag, "INIT"):
         v = ("" if (r0 >= l1) else al_sub(text, r0, l1))
-        return (map_put(st, 1, (None if ((v == "") or (v == "NONE")) else v)), None, None)
-    elif (tag == "TEXT_LEN"):
+        return (map_put(st, 1, (None if (al_equal(v, "") or al_equal(v, "NONE")) else v)), None, None)
+    elif al_equal(tag, "TEXT_LEN"):
         v, ok = xal_parse_int_slice(text, r0, l1)
         if al_truthy(xal_xao1_sec_len_ok(v, ok)):
             return (map_put(st, 2, v), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": bad TEXT_LEN"))
-    elif (tag == "TEXT_HEX"):
+    elif al_equal(tag, "TEXT_HEX"):
         if (al_wrap((l1 - r0)) > 536870912):
             return (None, None, ("Line " + str(lineno) + ": TEXT_HEX exceeds 256 MiB limit"))
         else:
@@ -1788,13 +1807,13 @@ def xal_xao1_line(text, l0, l1, lineno, st):
                 return (None, None, ("Line " + str(lineno) + ": " + err))
             else:
                 return (map_put(st, 3, b), None, None)
-    elif (tag == "GDATA_LEN"):
+    elif al_equal(tag, "GDATA_LEN"):
         v, ok = xal_parse_int_slice(text, r0, l1)
         if al_truthy(xal_xao1_sec_len_ok(v, ok)):
             return (map_put(st, 6, v), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": bad GDATA_LEN"))
-    elif (tag == "GDATA_HEX"):
+    elif al_equal(tag, "GDATA_HEX"):
         if (al_wrap((l1 - r0)) > 536870912):
             return (None, None, ("Line " + str(lineno) + ": GDATA_HEX exceeds 256 MiB limit"))
         else:
@@ -1803,13 +1822,13 @@ def xal_xao1_line(text, l0, l1, lineno, st):
                 return (None, None, ("Line " + str(lineno) + ": " + err))
             else:
                 return (map_put(st, 7, b), None, None)
-    elif (tag == "MDATA_LEN"):
+    elif al_equal(tag, "MDATA_LEN"):
         v, ok = xal_parse_int_slice(text, r0, l1)
         if al_truthy(xal_xao1_sec_len_ok(v, ok)):
             return (map_put(st, 9, v), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": bad MDATA_LEN"))
-    elif (tag == "MDATA_HEX"):
+    elif al_equal(tag, "MDATA_HEX"):
         if (al_wrap((l1 - r0)) > 536870912):
             return (None, None, ("Line " + str(lineno) + ": MDATA_HEX exceeds 256 MiB limit"))
         else:
@@ -1818,13 +1837,13 @@ def xal_xao1_line(text, l0, l1, lineno, st):
                 return (None, None, ("Line " + str(lineno) + ": " + err))
             else:
                 return (map_put(st, 10, b), None, None)
-    elif (tag == "CDATA_LEN"):
+    elif al_equal(tag, "CDATA_LEN"):
         v, ok = xal_parse_int_slice(text, r0, l1)
         if al_truthy(xal_xao1_sec_len_ok(v, ok)):
             return (map_put(st, 12, v), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": bad CDATA_LEN"))
-    elif (tag == "CDATA_HEX"):
+    elif al_equal(tag, "CDATA_HEX"):
         if (al_wrap((l1 - r0)) > 536870912):
             return (None, None, ("Line " + str(lineno) + ": CDATA_HEX exceeds 256 MiB limit"))
         else:
@@ -1864,11 +1883,11 @@ def xal_parse_xao1(text):
 
 # Check whether a byte is Lisp whitespace recognized by the signature scanner.
 def xal_is_lisp_ws(c):
-    return ((c == 32) or ((c == 10) or ((c == 9) or ((c == 13) or ((c == 12) or ((c == 11) or ((c >= 28) and (c <= 31))))))))
+    return (al_bool(al_num_eq(c, 32)) or (al_bool(al_num_eq(c, 10)) or (al_bool(al_num_eq(c, 9)) or (al_bool(al_num_eq(c, 13)) or (al_bool(al_num_eq(c, 12)) or (al_bool(al_num_eq(c, 11)) or (al_bool((c >= 28)) and al_bool((c <= 31)))))))))
 
 # Check whether a byte delimits a Lisp atom token in the signature scanner.
 def xal_is_lisp_delim(c):
-    return al_or(xal_is_lisp_ws(c), lambda: ((c == 40) or ((c == 41) or ((c == 34) or ((c == 39) or ((c == 59) or ((c == 44) or (c == 96))))))))
+    return al_or(xal_is_lisp_ws(c), lambda: (al_bool(al_num_eq(c, 40)) or (al_bool(al_num_eq(c, 41)) or (al_bool(al_num_eq(c, 34)) or (al_bool(al_num_eq(c, 39)) or (al_bool(al_num_eq(c, 59)) or (al_bool(al_num_eq(c, 44)) or al_bool(al_num_eq(c, 96)))))))))
 
 # Skip a double-quoted Lisp string literal while respecting backslash escapes.
 def xal_skip_lisp_str(s, i, n):
@@ -1876,9 +1895,9 @@ def xal_skip_lisp_str(s, i, n):
         return n
     else:
         c = al_at(s, i)
-        if (c == 34):
+        if al_num_eq(c, 34):
             return al_wrap((i + 1))
-        elif (c == 92):
+        elif al_num_eq(c, 92):
             return xal_skip_lisp_str(s, al_wrap((i + 2)), n)
         else:
             return xal_skip_lisp_str(s, al_wrap((i + 1)), n)
@@ -1890,9 +1909,9 @@ def xal_skip_bar_sym(s, i, n):
         return n
     else:
         c = al_at(s, i)
-        if (c == 124):
+        if al_num_eq(c, 124):
             return al_wrap((i + 1))
-        elif (c == 92):
+        elif al_num_eq(c, 92):
             return xal_skip_bar_sym(s, al_wrap((i + 2)), n)
         else:
             return xal_skip_bar_sym(s, al_wrap((i + 1)), n)
@@ -1916,29 +1935,29 @@ def xal_scan_lisp_atom(s, i, n, has_up):
         if al_truthy(xal_is_lisp_delim(c)):
             return (i, has_up)
         else:
-            return xal_scan_lisp_atom(s, al_wrap((i + 1)), n, (has_up if al_truthy(has_up) else ((c >= 65) and (c <= 90))))
+            return xal_scan_lisp_atom(s, al_wrap((i + 1)), n, (has_up if al_truthy(has_up) else (al_bool((c >= 65)) and al_bool((c <= 90)))))
 
 # Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
 def xal_cap_name_mask(c):
-    if (c == "io"):
+    if al_equal(c, "io"):
         return 1
-    elif (c == "fs-ro"):
+    elif al_equal(c, "fs-ro"):
         return 2
-    elif (c == "fs-rw"):
+    elif al_equal(c, "fs-rw"):
         return 4
-    elif (c == "fs"):
+    elif al_equal(c, "fs"):
         return 6
-    elif (c == "net"):
+    elif al_equal(c, "net"):
         return 8
-    elif (c == "exec"):
+    elif al_equal(c, "exec"):
         return 16
-    elif (c == "actors"):
+    elif al_equal(c, "actors"):
         return 32
-    elif (c == "jit"):
+    elif al_equal(c, "jit"):
         return 64
-    elif (c == "try"):
+    elif al_equal(c, "try"):
         return 128
-    elif (c == "dyn"):
+    elif al_equal(c, "dyn"):
         return 256
     else:
         return 0
@@ -1946,7 +1965,7 @@ def xal_cap_name_mask(c):
 # Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation.
 def xal_cap_tok_mask(tok):
     n = al_len(tok)
-    if ((n >= 2) and (al_at(tok, 0) == 33)):
+    if ((n >= 2) and al_num_eq(al_at(tok, 0), 33)):
         return xal_cap_name_mask(al_sub(tok, 1, n))
     else:
         return 0
@@ -1965,7 +1984,7 @@ def xal_rec_defun(meta, umask, cmask, defuns, ldefuns, top_ord, mst):
     kind = al_at(meta, 0)
     name = al_at(meta, 1)
     pc = al_at(meta, 2)
-    if (kind == 1):
+    if al_num_eq(kind, 1):
         uq1 = xal_put_nonzero_mask(al_at(mst, 9), name, umask)
         cp1 = xal_put_nonzero_mask(al_at(mst, 11), name, cmask)
         return (map_put(defuns, name, pc), ldefuns, cons(cons(name, pc), top_ord), map_put(map_put(mst, 9, uq1), 11, cp1))
@@ -1984,8 +2003,8 @@ def xal_finalize_mod_defs_loop(cur_mod, mexp, mdefs, defuns, ldefuns, top_ord, u
         umask = al_at(ent, 3)
         cmask = al_at(ent, 4)
         mangled = (cur_mod + "/" + raw)
-        is_exp = ((raw in mexp) or (("*" in mexp) or (":all" in mexp)))
-        if ((kind == 1) and al_truthy(is_exp)):
+        is_exp = (al_bool((raw in mexp)) or (al_bool(("*" in mexp)) or al_bool((":all" in mexp))))
+        if (al_num_eq(kind, 1) and al_truthy(is_exp)):
             return xal_finalize_mod_defs_loop(cur_mod, mexp, tail(mdefs), map_put(defuns, mangled, ar), ldefuns, cons(cons(mangled, ar), top_ord), xal_put_nonzero_mask(uniqs, mangled, umask), xal_put_nonzero_mask(caps, mangled, cmask))
         else:
             return xal_finalize_mod_defs_loop(cur_mod, mexp, tail(mdefs), defuns, map_put(ldefuns, mangled, ar), top_ord, uniqs, caps)
@@ -2009,7 +2028,7 @@ def xal_flush_mod_refs_loop(ks, mraw, tr):
 # Flush deferred symbol references recorded inside a closed (module ...) block into unit-level references.
 def xal_flush_mod_refs(mst):
     mrefs = al_at(mst, 13)
-    if (al_len(mrefs) == 0):
+    if al_num_eq(al_len(mrefs), 0):
         return al_at(mst, 12)
     else:
         return xal_flush_mod_refs_loop(map_keys(mrefs), xal_mdefs_raw_map(al_at(mst, 2), {}), al_at(mst, 12))
@@ -2018,7 +2037,7 @@ def xal_flush_mod_refs(mst):
 def xal_rec_form_def(kind, name, pc, umask, cmask, mst, defuns, ldefuns, top_ord):
     cur_mod = al_at(mst, 0)
     mst0 = map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0)
-    if (al_len(cur_mod) == 0):
+    if al_num_eq(al_len(cur_mod), 0):
         return xal_rec_defun([kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, mst0)
     else:
         nm2 = map_put(map_put(mst0, 2, cons([kind, name, pc, umask, cmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, True))
@@ -2056,14 +2075,14 @@ def xal_finish_scan_decls(u2, c2, mst):
 
 # Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
 def xal_scan_in_hdr_p(hst):
-    return ((hst == 9) or ((hst == 10) or ((hst == 12) or ((hst == 13) or (hst == 14)))))
+    return (al_bool(al_num_eq(hst, 9)) or (al_bool(al_num_eq(hst, 10)) or (al_bool(al_num_eq(hst, 12)) or (al_bool(al_num_eq(hst, 13)) or al_bool(al_num_eq(hst, 14))))))
 
 # Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks.
 # !caps: !try
 # !unique: refs: !map
 def xal_scan_loop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs: dict[Any, Any], mst):
     cur_mod = al_at(mst, 0)
-    in_mod = (not (al_len(cur_mod) == 0))
+    in_mod = al_bool((not al_num_eq(al_len(cur_mod), 0)))
     bdepth = (1 if al_truthy(in_mod) else 0)
     if (i >= n):
         if al_truthy(in_mod):
@@ -2078,165 +2097,165 @@ def xal_scan_loop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, to
             return [defuns, ldefuns, reverse(top_ord), refs, al_at(mst, 4), al_at(mst, 5), al_at(mst, 3), dh16, u2, c2, al_at(mst, 12)]
     else:
         c = al_at(s, i)
-        if ((c == 32) or (c == 10) or (c == 9) or (c == 13)):
+        if (al_num_eq(c, 32) or al_num_eq(c, 10) or al_num_eq(c, 9) or al_num_eq(c, 13)):
             return xal_scan_loop(s, bytes_skip_ws(s, al_wrap((i + 1))), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
         elif al_truthy(xal_is_lisp_ws(c)):
             return xal_scan_loop(s, al_wrap((i + 1)), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
-        elif (c == 59):
+        elif al_num_eq(c, 59):
             nl = bytes_find_byte(s, al_wrap((i + 1)), 10)
             ni = (n if (nl < 0) else al_wrap((nl + 1)))
             return xal_scan_loop(s, ni, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
-        elif (c == 34):
+        elif al_num_eq(c, 34):
             ni = xal_skip_lisp_str(s, al_wrap((i + 1)), n)
-            if (depth == bdepth):
+            if al_num_eq(depth, bdepth):
                 return xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
             elif al_truthy(xal_scan_in_hdr_p(hst)):
-                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (al_at(mst, 10) if (hst == 14) else 0), mst, defuns, ldefuns, top_ord)
+                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (al_at(mst, 10) if al_num_eq(hst, 14) else 0), mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
             else:
-                nmst0 = (xal_push_decl_tok(mst, al_sub(s, i, ni)) if ((hst == 8) or (hst == 7)) else mst)
-                nmst = ((lambda ptok: (lambda k: (lambda is_bang: (lambda um0: (lambda um1: map_put(map_put(nmst0, 7, um1), 8, al_wrap((ptok + 1))))(((um0 | al_wrap((1 << k))) if (al_truthy(is_bang) and ((um0 & al_wrap((1 << k))) == 0)) else um0)))(al_at(nmst0, 7)))(((ptok == 1) and ((al_wrap((ni - i)) >= 4) and ((al_at(s, al_wrap((i + 1))) == 33) and ((k >= 0) and (k < 60)))))))(al_wrap((pc - 1))))(al_at(nmst0, 8)) if ((hst == 4) and (depth == al_wrap((bdepth + 3)))) else nmst0)
-                nhst = (hst if ((hst == 4) or (hst == 7) or (hst == 8) or (hst == 11)) else 0)
+                nmst0 = (xal_push_decl_tok(mst, al_sub(s, i, ni)) if (al_num_eq(hst, 8) or al_num_eq(hst, 7)) else mst)
+                nmst = ((lambda ptok: (lambda k: (lambda is_bang: (lambda um0: (lambda um1: map_put(map_put(nmst0, 7, um1), 8, al_wrap((ptok + 1))))(((um0 | al_wrap((1 << (k & 63)))) if (al_truthy(is_bang) and al_num_eq((um0 & al_wrap((1 << (k & 63)))), 0)) else um0)))(al_at(nmst0, 7)))((al_bool(al_num_eq(ptok, 1)) and (al_bool((al_wrap((ni - i)) >= 4)) and (al_bool(al_num_eq(al_at(s, al_wrap((i + 1))), 33)) and (al_bool((k >= 0)) and al_bool((k < 60))))))))(al_wrap((pc - 1))))(al_at(nmst0, 8)) if (al_num_eq(hst, 4) and al_num_eq(depth, al_wrap((bdepth + 3)))) else nmst0)
+                nhst = (hst if (al_num_eq(hst, 4) or al_num_eq(hst, 7) or al_num_eq(hst, 8) or al_num_eq(hst, 11)) else 0)
                 return xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
-        elif ((c == 39) or (c == 96) or (c == 44)):
-            ni = (al_wrap((i + 2)) if ((c == 44) and (al_wrap((i + 1)) < n) and (al_at(s, al_wrap((i + 1))) == 64)) else al_wrap((i + 1)))
-            if (depth == bdepth):
-                return xal_scan_loop(s, ni, n, depth, ((c == 39) or (c == 96)), 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
+            ni = (al_wrap((i + 2)) if (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)) else al_wrap((i + 1)))
+            if al_num_eq(depth, bdepth):
+                return xal_scan_loop(s, ni, n, depth, (al_bool(al_num_eq(c, 39)) or al_bool(al_num_eq(c, 96))), 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
             elif al_truthy(xal_scan_in_hdr_p(hst)):
-                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (al_at(mst, 10) if (hst == 14) else 0), mst, defuns, ldefuns, top_ord)
+                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (al_at(mst, 10) if al_num_eq(hst, 14) else 0), mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
             else:
-                nmst0 = (xal_push_decl_tok(mst, al_sub(s, i, ni)) if ((hst == 8) or (hst == 7)) else mst)
-                nmst = (map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) if ((hst == 4) and (depth == al_wrap((bdepth + 3)))) else nmst0)
-                nhst = (hst if ((hst == 4) or (hst == 7) or (hst == 8) or (hst == 11)) else 0)
+                nmst0 = (xal_push_decl_tok(mst, al_sub(s, i, ni)) if (al_num_eq(hst, 8) or al_num_eq(hst, 7)) else mst)
+                nmst = (map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) if (al_num_eq(hst, 4) and al_num_eq(depth, al_wrap((bdepth + 3)))) else nmst0)
+                nhst = (hst if (al_num_eq(hst, 4) or al_num_eq(hst, 7) or al_num_eq(hst, 8) or al_num_eq(hst, 11)) else 0)
                 return xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
-        elif (c == 40):
-            if (depth == bdepth):
+        elif al_num_eq(c, 40):
+            if al_num_eq(depth, bdepth):
                 if al_truthy(tq):
                     return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
                 else:
                     return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 1, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
-            elif ((depth == al_wrap((bdepth + 1))) and (hst == 3)):
+            elif (al_num_eq(depth, al_wrap((bdepth + 1))) and al_num_eq(hst, 3)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
-            elif ((depth == al_wrap((bdepth + 2))) and (hst == 4)):
+            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 4)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, al_wrap((pc + 1)), defuns, ldefuns, top_ord, refs, map_put(mst, 8, 0))
-            elif ((depth == al_wrap((bdepth + 1))) and ((hst == 9) or (hst == 12))):
+            elif (al_num_eq(depth, al_wrap((bdepth + 1))) and (al_num_eq(hst, 9) or al_num_eq(hst, 12))):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 13, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
-            elif ((depth == al_wrap((bdepth + 1))) and (hst == 10)):
+            elif (al_num_eq(depth, al_wrap((bdepth + 1))) and al_num_eq(hst, 10)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 11, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
-            elif ((hst == 13) or (hst == 14)):
+            elif (al_num_eq(hst, 13) or al_num_eq(hst, 14)):
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), 0, mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
             else:
-                nmst0 = (xal_push_decl_tok(mst, "(") if ((hst == 7) or (hst == 8)) else mst)
-                nmst = (map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) if ((hst == 4) and (depth == al_wrap((bdepth + 3)))) else nmst0)
-                nhst = (hst if ((hst == 4) or (hst == 7) or (hst == 8) or (hst == 11)) else 0)
+                nmst0 = (xal_push_decl_tok(mst, "(") if (al_num_eq(hst, 7) or al_num_eq(hst, 8)) else mst)
+                nmst = (map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) if (al_num_eq(hst, 4) and al_num_eq(depth, al_wrap((bdepth + 3)))) else nmst0)
+                nhst = (hst if (al_num_eq(hst, 4) or al_num_eq(hst, 7) or al_num_eq(hst, 8) or al_num_eq(hst, 11)) else 0)
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
-        elif (c == 41):
-            if (depth == 0):
+        elif al_num_eq(c, 41):
+            if al_num_eq(depth, 0):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
-            elif ((depth == 1) and al_truthy(in_mod)):
+            elif (al_num_eq(depth, 1) and al_truthy(in_mod)):
                 d2, ld2, to2, u2, c2 = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11))
                 tr2 = xal_flush_mod_refs(mst)
                 nmst = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, {}), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, {})
                 return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
-            elif ((depth == al_wrap((bdepth + 2))) and (hst == 4)):
+            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 4)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 9, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
-            elif ((depth == al_wrap((bdepth + 1))) and ((hst == 9) or (hst == 10) or (hst == 12))):
+            elif (al_num_eq(depth, al_wrap((bdepth + 1))) and (al_num_eq(hst, 9) or al_num_eq(hst, 10) or al_num_eq(hst, 12))):
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), 0, mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
-            elif ((depth == al_wrap((bdepth + 2))) and ((hst == 13) or (hst == 14))):
-                cm = (al_at(mst, 10) if (hst == 14) else 0)
+            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and (al_num_eq(hst, 13) or al_num_eq(hst, 14))):
+                cm = (al_at(mst, 10) if al_num_eq(hst, 14) else 0)
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), cm, mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
             else:
                 nd = al_wrap((depth - 1))
-                in_decl = ((hst == 6) or ((hst == 7) or (hst == 8)))
+                in_decl = (al_bool(al_num_eq(hst, 6)) or (al_bool(al_num_eq(hst, 7)) or al_bool(al_num_eq(hst, 8))))
                 nmst = (xal_push_decl_tok(mst, ")") if al_truthy(in_decl) else mst)
-                nhst = (4 if ((hst == 4) and (nd >= al_wrap((bdepth + 2)))) else ((11 if (nd >= al_wrap((bdepth + 2))) else 12) if (hst == 11) else (7 if ((hst == 7) and (nd >= al_wrap((bdepth + 1)))) else (8 if ((hst == 8) and (nd >= al_wrap((bdepth + 1)))) else 0))))
+                nhst = (4 if (al_num_eq(hst, 4) and (nd >= al_wrap((bdepth + 2)))) else ((11 if (nd >= al_wrap((bdepth + 2))) else 12) if al_num_eq(hst, 11) else (7 if (al_num_eq(hst, 7) and (nd >= al_wrap((bdepth + 1)))) else (8 if (al_num_eq(hst, 8) and (nd >= al_wrap((bdepth + 1)))) else 0))))
                 return xal_scan_loop(s, al_wrap((i + 1)), n, nd, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
         else:
-            e, has_up = ((xal_skip_bar_sym(s, al_wrap((i + 1)), n), None) if (c == 124) else xal_scan_lisp_atom(s, al_wrap((i + 1)), n, ((c >= 65) and (c <= 90))))
-            is_dot = ((al_wrap((e - i)) == 1) and (c == 46))
-            is_int = ((xal_is_int_slice(s, i, e) if ((c == 45) or ((c >= 48) and (c <= 57))) else None) if (not al_truthy(is_dot)) else None)
-            is_sym = ((not al_truthy(is_dot)) and (not al_truthy(is_int)))
-            raw_tok = ((xal_bar_name(al_sub(s, i, e)) if (c == 124) else al_sub(s, i, e)) if (al_truthy(is_sym) or (not (hst == 0))) else "")
+            e, has_up = ((xal_skip_bar_sym(s, al_wrap((i + 1)), n), None) if al_num_eq(c, 124) else xal_scan_lisp_atom(s, al_wrap((i + 1)), n, (al_bool((c >= 65)) and al_bool((c <= 90)))))
+            is_dot = (al_bool(al_num_eq(al_wrap((e - i)), 1)) and al_bool(al_num_eq(c, 46)))
+            is_int = ((xal_is_int_slice(s, i, e) if (al_num_eq(c, 45) or ((c >= 48) and (c <= 57))) else None) if (not al_truthy(is_dot)) else None)
+            is_sym = (al_bool((not al_truthy(is_dot))) and al_bool((not al_truthy(is_int))))
+            raw_tok = ((xal_bar_name(al_sub(s, i, e)) if al_num_eq(c, 124) else al_sub(s, i, e)) if (al_truthy(is_sym) or (not al_num_eq(hst, 0))) else "")
             tok = (string_downcase(raw_tok) if al_truthy(has_up) else raw_tok)
             nrefs: dict[Any, Any] = (map_put(refs, tok, True) if al_truthy(is_sym) else refs)  # !unique
             mst_tr = ((map_put(mst, 13, map_put(al_at(mst, 13), tok, True)) if al_truthy(in_mod) else map_put(mst, 12, map_put(al_at(mst, 12), tok, True))) if al_truthy(is_sym) else mst)
-            if (depth == bdepth):
+            if al_num_eq(depth, bdepth):
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 1):
-                if ((tok == "defun") or (tok == "def")):
+            elif al_num_eq(hst, 1):
+                if (al_equal(tok, "defun") or al_equal(tok, "def")):
                     return xal_scan_loop(s, e, n, depth, None, 2, 1, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-                elif ((tok == "defun-local") or (tok == "def-")):
+                elif (al_equal(tok, "defun-local") or al_equal(tok, "def-")):
                     return xal_scan_loop(s, e, n, depth, None, 2, 2, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-                elif ((not al_truthy(in_mod)) and (tok == "module")):
+                elif ((not al_truthy(in_mod)) and al_equal(tok, "module")):
                     return xal_scan_loop(s, e, n, depth, None, 5, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-                elif (tok == "import"):
+                elif al_equal(tok, "import"):
                     return xal_scan_loop(s, e, n, depth, None, 6, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "import"))
-                elif (al_truthy(in_mod) and (tok == "export")):
+                elif (al_truthy(in_mod) and al_equal(tok, "export")):
                     return xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "export"))
-                elif ((tok == "struct") or (tok == "defstruct") or (tok == "data") or (tok == "defmacro")):
+                elif (al_equal(tok, "struct") or al_equal(tok, "defstruct") or al_equal(tok, "data") or al_equal(tok, "defmacro")):
                     return xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, tok))
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 2):
+            elif al_num_eq(hst, 2):
                 if al_truthy(is_int):
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
-            elif (hst == 3):
-                if (tok == "nil"):
+            elif al_num_eq(hst, 3):
+                if al_equal(tok, "nil"):
                     return xal_scan_loop(s, e, n, depth, None, 9, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 4):
-                if (depth == al_wrap((bdepth + 2))):
+            elif al_num_eq(hst, 4):
+                if al_num_eq(depth, al_wrap((bdepth + 2))):
                     npc = (al_wrap((pc + 1)) if al_truthy(is_sym) else pc)
                     return xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, npc, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 else:
-                    nmst = ((lambda ptok: (lambda k: (lambda is_bang: (lambda um0: (lambda um1: map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1))))(((um0 | al_wrap((1 << k))) if (al_truthy(is_bang) and ((um0 & al_wrap((1 << k))) == 0)) else um0)))(al_at(mst_tr, 7)))(((((al_len(tok) >= 2) and ((al_at(tok, 0) == 33) and ((k >= 0) and (k < 60)))) if al_truthy(is_sym) else None) if (ptok == 1) else None)))(al_wrap((pc - 1))))(al_at(mst_tr, 8)) if (depth == al_wrap((bdepth + 3))) else ((lambda k: (lambda um0: (lambda um1: map_put(mst_tr, 7, um1))(((um0 | al_wrap((1 << k))) if ((k >= 0) and (k < 60) and ((um0 & al_wrap((1 << k))) == 0)) else um0)))(al_at(mst_tr, 7)))(al_wrap((pc - 1))) if ((depth == al_wrap((bdepth + 4))) and al_truthy(is_sym) and (tok == "!unique") and (al_at(mst_tr, 8) == 2)) else mst_tr))
+                    nmst = ((lambda ptok: (lambda k: (lambda is_bang: (lambda um0: (lambda um1: map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1))))(((um0 | al_wrap((1 << (k & 63)))) if (al_truthy(is_bang) and al_num_eq((um0 & al_wrap((1 << (k & 63)))), 0)) else um0)))(al_at(mst_tr, 7)))((((al_bool((al_len(tok) >= 2)) and (al_bool(al_num_eq(al_at(tok, 0), 33)) and (al_bool((k >= 0)) and al_bool((k < 60))))) if al_truthy(is_sym) else None) if al_num_eq(ptok, 1) else None)))(al_wrap((pc - 1))))(al_at(mst_tr, 8)) if al_num_eq(depth, al_wrap((bdepth + 3))) else ((lambda k: (lambda um0: (lambda um1: map_put(mst_tr, 7, um1))(((um0 | al_wrap((1 << (k & 63)))) if ((k >= 0) and (k < 60) and al_num_eq((um0 & al_wrap((1 << (k & 63)))), 0)) else um0)))(al_at(mst_tr, 7)))(al_wrap((pc - 1))) if (al_num_eq(depth, al_wrap((bdepth + 4))) and al_truthy(is_sym) and al_equal(tok, "!unique") and al_num_eq(al_at(mst_tr, 8), 2)) else mst_tr))
                     return xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
-            elif (hst == 5):
-                if (al_truthy(is_sym) and (not (tok == "nil")) and (not (tok == "t"))):
+            elif al_num_eq(hst, 5):
+                if (al_truthy(is_sym) and (not al_equal(tok, "nil")) and (not al_equal(tok, "t"))):
                     nmst = map_put(map_put(map_put(map_put(map_put(mst_tr, 0, tok), 1, {}), 2, None), 5, map_put(al_at(mst_tr, 5), tok, True)), 13, {})
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 6):
+            elif al_num_eq(hst, 6):
                 nmst0 = xal_push_decl_tok(mst_tr, tok)
-                nmst = (map_put(nmst0, 4, map_put(al_at(nmst0, 4), tok, True)) if (al_truthy(is_sym) and (not (tok == "nil")) and (not (tok == "t"))) else nmst0)
+                nmst = (map_put(nmst0, 4, map_put(al_at(nmst0, 4), tok, True)) if (al_truthy(is_sym) and (not al_equal(tok, "nil")) and (not al_equal(tok, "t"))) else nmst0)
                 return xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
-            elif (hst == 7):
+            elif al_num_eq(hst, 7):
                 nmst0 = xal_push_decl_tok(mst_tr, tok)
-                nmst = (map_put(nmst0, 1, map_put(al_at(nmst0, 1), tok, True)) if (al_truthy(is_sym) and (depth == al_wrap((bdepth + 1))) and (not (tok == "nil")) and (not (tok == "t"))) else nmst0)
+                nmst = (map_put(nmst0, 1, map_put(al_at(nmst0, 1), tok, True)) if (al_truthy(is_sym) and al_num_eq(depth, al_wrap((bdepth + 1))) and (not al_equal(tok, "nil")) and (not al_equal(tok, "t"))) else nmst0)
                 return xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, nmst)
-            elif (hst == 8):
+            elif al_num_eq(hst, 8):
                 return xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_push_decl_tok(mst_tr, tok))
-            elif (hst == 9):
-                if (al_truthy(is_sym) and (tok == "->")):
+            elif al_num_eq(hst, 9):
+                if (al_truthy(is_sym) and al_equal(tok, "->")):
                     return xal_scan_loop(s, e, n, depth, None, 10, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 else:
                     cm = (xal_cap_tok_mask(tok) if al_truthy(is_sym) else 0)
                     d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), cm, mst_tr, defuns, ldefuns, top_ord)
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
-            elif (hst == 10):
+            elif al_num_eq(hst, 10):
                 return xal_scan_loop(s, e, n, depth, None, 12, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 11):
+            elif al_num_eq(hst, 11):
                 return xal_scan_loop(s, e, n, depth, None, 11, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, mst_tr)
-            elif (hst == 12):
+            elif al_num_eq(hst, 12):
                 cm = (xal_cap_tok_mask(tok) if al_truthy(is_sym) else 0)
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), cm, mst_tr, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
-            elif (hst == 13):
-                cm = (xal_cap_tok_mask(tok) if (al_truthy(is_sym) and (al_len(tok) >= 2) and (al_at(tok, 0) == 33)) else -1)
+            elif al_num_eq(hst, 13):
+                cm = (xal_cap_tok_mask(tok) if (al_truthy(is_sym) and (al_len(tok) >= 2) and al_num_eq(al_at(tok, 0), 33)) else -1)
                 if (cm >= 0):
                     return xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
                 else:
                     d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), 0, mst_tr, defuns, ldefuns, top_ord)
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
-            elif (hst == 14):
+            elif al_num_eq(hst, 14):
                 cm = ((al_at(mst_tr, 10) | xal_cap_tok_mask(tok)) if al_truthy(is_sym) else al_at(mst_tr, 10))
                 return xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
             else:
@@ -2305,7 +2324,7 @@ def xal_scan_summary(src, sz, mt, hash16):
     dbin = al_at(sig, 7)
     ubin = xal_pack_u64_map(al_at(sig, 8))
     cbin_caps = xal_pack_u64_map(al_at(sig, 9))
-    has_std = (("xa-std-parse-lisp" in defuns) or ("xa-std-parse-lisp" in ldefuns))
+    has_std = (al_bool(("xa-std-parse-lisp" in defuns)) or al_bool(("xa-std-parse-lisp" in ldefuns)))
     tbin = xal_pack_top_ord_loop(top_ord, None)
     cbin = xal_pack_ext_cands_loop(xal_sort_str_list(map_keys(refs)), defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None)
@@ -2357,7 +2376,7 @@ def xal_save_sig_cache(key, cache_path, cmap):
 # !unique: cmap: !map, -> !map
 def xal_dec_sig_entries(buf, pos, n, rem, cmap: dict[Any, Any]) -> dict[Any, Any]:
     if (rem <= 0):
-        if (pos == n):
+        if al_num_eq(pos, n):
             return cmap
         else:
             raise RuntimeError("Trailing bytes in XSG7 sig cache")
@@ -2368,7 +2387,7 @@ def xal_dec_sig_entries(buf, pos, n, rem, cmap: dict[Any, Any]) -> dict[Any, Any
         sz = xal_read_u64_at(buf, p1)
         mt = xal_read_u64_at(buf, al_wrap((p1 + 8)))
         h16 = xal_read_slice_at(buf, al_wrap((p1 + 16)), 64, "XSG7 hash16")
-        hstd = (not (xal_read_u32_at(buf, al_wrap((p1 + 80))) == 0))
+        hstd = al_bool((not al_num_eq(xal_read_u32_at(buf, al_wrap((p1 + 80))), 0)))
         tl = xal_read_u32_at(buf, al_wrap((p1 + 84)))
         t0 = al_wrap((p1 + 88))
         tbin = xal_read_slice_at(buf, t0, tl, "XSG7 top-ord")
@@ -2442,7 +2461,7 @@ def xal_read_manifest_loop(text, pos, n, man_dir, acc):
         nxt = (n if (nl < 0) else al_wrap((nl + 1)))
         l0 = xal_skip_ws_l(text, pos, raw_end)
         l1 = xal_trim_ws_r(text, l0, raw_end)
-        if ((l0 >= l1) or (al_at(text, l0) == 35)):
+        if ((l0 >= l1) or al_num_eq(al_at(text, l0), 35)):
             return xal_read_manifest_loop(text, nxt, n, man_dir, acc)
         else:
             line = al_sub(text, l0, l1)
@@ -2463,8 +2482,8 @@ def xal_read_manifest_loop(text, pos, n, man_dir, acc):
 # (the whole-program CLI path rejects private collisions too, since it has one flat scope).
 # Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil otherwise.
 def xal_dup_def_name(f):
-    if (pairp(f) and pairp(tail(f)) and symbolp(head(f)) and symbolp(nth(1, f)) and ((str(head(f)) == "def") or (str(head(f)) == "defun") or (str(head(f)) == "def-") or (str(head(f)) == "defun-local"))):
-        return cons(str(nth(1, f)), ((str(head(f)) == "def") or (str(head(f)) == "defun")))
+    if (pairp(f) and pairp(tail(f)) and symbolp(head(f)) and symbolp(nth(1, f)) and (al_equal(str(head(f)), "def") or al_equal(str(head(f)), "defun") or al_equal(str(head(f)), "def-") or al_equal(str(head(f)), "defun-local"))):
+        return cons(str(nth(1, f)), (al_equal(str(head(f)), "def") or al_equal(str(head(f)), "defun")))
     else:
         return None
 
@@ -2479,9 +2498,9 @@ def xal_dup_scan_forms(forms, path, seen, strict):
         pub_path = (tail(prev) if al_truthy(prev) else None)
         if (nm is None):
             return xal_dup_scan_forms(tail(forms), path, seen, strict)
-        elif (al_truthy(strict) and al_truthy(prev) and (not (head(prev) == path))):
+        elif (al_truthy(strict) and al_truthy(prev) and (not al_equal(head(prev), path))):
             return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")")
-        elif (al_truthy(tail(d)) and al_truthy(pub_path) and (not (pub_path == path))):
+        elif (al_truthy(tail(d)) and al_truthy(pub_path) and (not al_equal(pub_path, path))):
             return ("Duplicate definition of " + nm + " (in " + pub_path + " and " + path + ")")
         else:
             return xal_dup_scan_forms(tail(forms), path, map_put(seen, nm, cons((head(prev) if al_truthy(prev) else path), ((pub_path if al_truthy(pub_path) else path) if al_truthy(tail(d)) else pub_path))), strict)
@@ -2575,7 +2594,7 @@ def xal_detect_arch_loop(objs, seen_x64, seen_a64):
     else:
         obj = head(objs)
         a64 = (al_at(obj, 22) if (al_len(obj) > 22) else None)
-        nx64 = (seen_x64 if al_truthy(seen_x64) else (not al_truthy(a64)))
+        nx64 = (seen_x64 if al_truthy(seen_x64) else al_bool((not al_truthy(a64))))
         na64 = (seen_a64 if al_truthy(seen_a64) else a64)
         if (al_truthy(nx64) and al_truthy(na64)):
             return (None, "Cannot link mixed x86-64 and aarch64 objects")
@@ -2612,7 +2631,7 @@ def xal_p1_text(iobjs, cur_off, sym_va, toffs_map, init_syms_rev, rt_rev, nonrt_
         tdefs = al_at(obj, 7)
         n_ven = ((lambda c: (c if al_truthy(c) else 0))(ven_counts.get(idx)) if (al_truthy(is_a64) and al_truthy(ven_counts)) else 0)
         vbytes = al_wrap((n_ven * 16))
-        if (al_truthy(is_a64) and (not ((tlen & 3) == 0))):
+        if (al_truthy(is_a64) and (not al_num_eq((tlen & 3), 0))):
             return [None, None, 0, 0, None, None, None, ("Object " + obj_id + ": malformed AArch64 .text length (not a multiple of 4)"), 0]
         elif (al_truthy(is_a64) and (al_wrap((tlen + vbytes)) > 134217724)):
             return [None, None, 0, 0, None, None, None, ("Object " + obj_id + ": AArch64 .text + veneers exceeds 134217724 bytes"), 0]
@@ -2623,7 +2642,7 @@ def xal_p1_text(iobjs, cur_off, sym_va, toffs_map, init_syms_rev, rt_rev, nonrt_
             if al_truthy(err):
                 return [None, None, 0, 0, None, None, None, err, 0]
             else:
-                n_inits = (cons(init_sym, init_syms_rev) if (al_truthy(init_sym) and (not (init_sym == "")) and (not (init_sym == "NONE")) and (not (init_sym == "_start"))) else init_syms_rev)
+                n_inits = (cons(init_sym, init_syms_rev) if (al_truthy(init_sym) and (not al_equal(init_sym, "")) and (not al_equal(init_sym, "NONE")) and (not al_equal(init_sym, "_start"))) else init_syms_rev)
                 n_rt = (cons(pair, rt_rev) if al_truthy(is_rt) else rt_rev)
                 n_nrt = (nonrt_rev if al_truthy(is_rt) else cons(pair, nonrt_rev))
                 return xal_p1_text(tail(iobjs), al_wrap((obj_off + al_wrap((tlen + vbytes)))), sym_va2, map_put(toffs_map, idx, obj_off), n_inits, n_rt, n_nrt, is_a64, ven_counts)
@@ -2652,8 +2671,8 @@ def xal_a64_scan_obj_rels(tr, pos, rlen, obj_off, sym_v256, sym_va, thresh, vmap
         tc = xal_read_u32_at(tr, al_wrap((pos + 4)))
         kind = ((raw_off >> 29) & 7)
         rel_off = (raw_off & 536870911)
-        if ((kind == 0) or (kind == 1)):
-            tva = ((al_wrap((4194304 + al_wrap((obj_off + (tc & 536870911))))) if (((tc >> 29) & 3) == 0) else None) if (tc >= 2147483648) else sym_va.get(xal_v256_ref(sym_v256, tc)))
+        if (al_num_eq(kind, 0) or al_num_eq(kind, 1)):
+            tva = ((al_wrap((4194304 + al_wrap((obj_off + (tc & 536870911))))) if al_num_eq(((tc >> 29) & 3), 0) else None) if (tc >= 2147483648) else sym_va.get(xal_v256_ref(sym_v256, tc)))
             if (tva is None):
                 return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
             else:
@@ -2686,7 +2705,7 @@ def xal_a64_scan_objs(iobjs, toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps,
         obj = tail(pair)
         tr = al_at(obj, 11)
         rlen = al_len(tr)
-        if (rlen == 0):
+        if al_num_eq(rlen, 0):
             return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
         else:
             sym_v256 = sym_v256_map.get(idx)
@@ -2726,14 +2745,14 @@ def xal_map_fx_keys_eq(ks, m1, m2):
         return True
     else:
         k = head(ks)
-        if (m1.get(k) == m2.get(k)):
+        if al_equal(m1.get(k), m2.get(k)):
             return xal_map_fx_keys_eq(tail(ks), m1, m2)
         else:
             return None
 
 # Test structural equality of two per-object veneer-count maps for fixed-point convergence.
 def xal_map_fx_eq(m1, m2):
-    return (xal_map_fx_keys_eq(map_keys(m1), m1, m2) if (al_len(m1) == al_len(m2)) else None)
+    return (xal_map_fx_keys_eq(map_keys(m1), m1, m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
 
 # Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
 def xal_p1_layout_a64_loop(iobjs, sym_v256_map, thresh, ven_counts, iter):
@@ -2782,7 +2801,7 @@ def xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva_map):
         cdefs = al_at(obj, 10)
         crels = al_at(obj, 12)
         xdefs = al_at(obj, 15)
-        if ((clen == 0) and (al_len(cdefs) == 0) and (al_len(xdefs) == 0) and (al_len(crels) == 0)):
+        if (al_num_eq(clen, 0) and al_num_eq(al_len(cdefs), 0) and al_num_eq(al_len(xdefs), 0) and al_num_eq(al_len(crels), 0)):
             return xal_p1_cdata_loop(tail(iobjs), cur_dlen, datavaddr, sym_va, map_put(cva_map, idx, 0))
         else:
             base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)))
@@ -2809,7 +2828,7 @@ def xal_p1_gmdata_loop(iobjs, byte_slot, def_slot, kind, cur_dlen, datavaddr, sy
         obj_id = al_at(obj, 0)
         slen = al_len(al_at(obj, byte_slot))
         defs = al_at(obj, def_slot)
-        if ((slen == 0) and (al_len(defs) == 0)):
+        if (al_num_eq(slen, 0) and al_num_eq(al_len(defs), 0)):
             return xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, cur_dlen, datavaddr, sym_va, map_put(va_map, idx, 0))
         else:
             base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)))
@@ -2829,7 +2848,7 @@ def xal_p1_gmdata_start(iobjs, spec, cur_dlen, datavaddr, sym_va):
 # Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
 def xal_read_exp_va_or_sym(bin, pos, cdata_va, cdata_len):
     off = xal_read_u32_at(bin, pos)
-    if (off == 4294967295):
+    if al_num_eq(off, 4294967295):
         return xal_read_str_at(bin, al_wrap((pos + 4)))
     elif ((off < 0) or (off > cdata_len) or (al_wrap((off + 8)) > cdata_len)):
         raise RuntimeError("export cdata offset out of range")
@@ -2867,7 +2886,7 @@ def xal_collect_exps_all(iobjs, cva_map, seen, dups, has_ext, n_exps, chunks):
         obj = tail(pair)
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
-        if (elen == 0):
+        if al_num_eq(elen, 0):
             return xal_collect_exps_all(tail(iobjs), cva_map, seen, dups, has_ext, n_exps, chunks)
         else:
             r = xal_collect_exps_obj(ebin, 0, elen, cons(cva_map.get(idx), al_len(al_at(obj, 6))), seen, dups, has_ext, n_exps, chunks)
@@ -2906,7 +2925,7 @@ def xal_resolve_all_objs_loop(iobjs, sym_va, miss_map, miss_rev, vas_map, miss_i
         pair = head(iobjs)
         idx = head(pair)
         rbin = al_at(tail(pair), 13)
-        if (al_len(rbin) == 0):
+        if al_num_eq(al_len(rbin), 0):
             return xal_resolve_all_objs_loop(tail(iobjs), sym_va, miss_map, miss_rev, map_put(vas_map, idx, ""), miss_iobjs)
         else:
             vbin, mm2, mr2, hmiss = xal_resolve_obj(rbin, sym_va, miss_map, miss_rev)
@@ -2955,7 +2974,7 @@ def xal_resolve_lazy_xclo(iobjs, cva_map, need_map, sym_va):
         obj = tail(pair)
         xbin = al_at(obj, 15)
         xlen = al_len(xbin)
-        if (xlen == 0):
+        if al_num_eq(xlen, 0):
             return xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, sym_va)
         else:
             return xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, xal_scan_xclo_defs_loop(xbin, 0, xlen, cva_map.get(idx), al_len(al_at(obj, 6)), need_map, sym_va))
@@ -3009,7 +3028,7 @@ def xal_collect_ext_exp_all(iobjs, cva_map, sym_va, mm, mr):
         obj = tail(pair)
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
-        if (elen == 0):
+        if al_num_eq(elen, 0):
             return xal_collect_ext_exp_all(tail(iobjs), cva_map, sym_va, mm, mr)
         else:
             r = xal_collect_ext_exp_obj(ebin, 0, elen, cons(cva_map.get(idx), al_len(al_at(obj, 6))), sym_va, mm, mr)
@@ -3057,7 +3076,7 @@ def xal_build_exps_slow_all(iobjs, cva_map, dups, dup_done, sym_va, mm, mr, chun
         obj = tail(pair)
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
-        if (elen == 0):
+        if al_num_eq(elen, 0):
             return xal_build_exps_slow_all(tail(iobjs), cva_map, dups, dup_done, sym_va, mm, mr, chunks)
         else:
             r = xal_build_exps_slow_obj(ebin, 0, elen, cons(cva_map.get(idx), al_len(al_at(obj, 6))), dups, dup_done, sym_va, mm, mr, chunks)
@@ -3087,7 +3106,7 @@ def xal_format_missing(miss_list):
 def xal_resolve_target(tc, base_vas, vas_v256):
     if (tc >= 2147483648):
         bva = al_at(base_vas, ((tc >> 29) & 3))
-        if (bva == 0):
+        if al_num_eq(bva, 0):
             return None
         else:
             return al_wrap((bva + (tc & 536870911)))
@@ -3132,7 +3151,7 @@ def xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, pos, rend, base_vas,
         rsize = (8 if (kind >= 2) else 4)
         if ((kind < 0) or (kind > 3)):
             return [None, ("Object " + obj_id + ": unknown AArch64 relocation kind")]
-        elif ((kind < 3) and (not ((rel_off & 3) == 0))):
+        elif ((kind < 3) and (not al_num_eq((rel_off & 3), 0))):
             return [None, ("Object " + obj_id + ": unaligned AArch64 text relocation")]
         elif ((rel_off < 0) or (al_wrap((rel_off + rsize)) > tlim)):
             return [None, ("Object " + obj_id + ": AArch64 text relocation offset out of range")]
@@ -3145,29 +3164,29 @@ def xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, pos, rend, base_vas,
             else:
                 pc = al_wrap((text_va + rel_off))
                 c1 = (cons(al_sub(tbytes, prev, rel_off), chunks) if (rel_off > prev) else chunks)
-                if ((kind == 0) or (kind == 1)):
+                if (al_num_eq(kind, 0) or al_num_eq(kind, 1)):
                     veneer_map = al_at(a64_cfg, 0)
                     thresh = al_at(a64_cfg, 1)
                     raw_d = al_wrap((tva - pc))
                     abs_d = (al_wrap((0 - raw_d)) if (raw_d < 0) else raw_d)
-                    use_v = (abs_d >= thresh)
+                    use_v = al_bool((abs_d >= thresh))
                     eff_tva = ((veneer_map.get(tva) if al_truthy(veneer_map) else None) if al_truthy(use_v) else tva)
                     if (eff_tva is None):
                         return [None, ("Object " + obj_id + ": missing AArch64 veneer for target")]
                     else:
                         delta = al_wrap((eff_tva - pc))
-                        if ((not ((delta & 3) == 0)) or (delta < -134217728) or (delta > 134217724)):
+                        if ((not al_num_eq((delta & 3), 0)) or (delta < -134217728) or (delta > 134217724)):
                             return [None, ("Object " + obj_id + ": AArch64 CALL26/JUMP26 overflow")]
                         else:
-                            base_op = (2483027968 if (kind == 0) else 335544320)
+                            base_op = (2483027968 if al_num_eq(kind, 0) else 335544320)
                             word = (base_op | ((delta >> 2) & 67108863))
                             c2 = cons(bytes_u32(word), c1)
                             return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
-                elif (kind == 2):
+                elif al_num_eq(kind, 2):
                     w0 = xal_read_u32_at(tbytes, rel_off)
                     w1 = xal_read_u32_at(tbytes, al_wrap((rel_off + 4)))
                     rd = (w0 & 31)
-                    if (not (((w0 & 2667577344) == 2415919104) and ((w1 & 4290772992) == 2432696320) and ((w1 & 31) == rd) and (((w1 >> 5) & 31) == rd) and (not (rd == 31)))):
+                    if (not (al_num_eq((w0 & 2667577344), 2415919104) and al_num_eq((w1 & 4290772992), 2432696320) and al_num_eq((w1 & 31), rd) and al_num_eq(((w1 >> 5) & 31), rd) and (not al_num_eq(rd, 31)))):
                         return [None, ("Object " + obj_id + ": invalid AArch64 ADR21 template or rd=31")]
                     else:
                         pdelta = al_wrap(((tva >> 12) - (pc >> 12)))
@@ -3219,21 +3238,21 @@ def xal_exec_patch_job(job):
     vas_v256 = xal_u64bin_to_v256(al_at(job, 7))
     oid = al_at(job, 8)
     a64_cfg = (al_at(job, 10) if (al_len(job) > 10) else None)
-    if (kind == 0):
+    if al_num_eq(kind, 0):
         tb = al_at(job, 2)
         tr = al_at(job, 3)
         cb = al_at(job, 4)
         cr = al_at(job, 5)
-        pt_res = ([tb, None] if (al_len(tr) == 0) else (xal_patch_text_a64_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, a64_cfg, 0, None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, 0, None, oid)))
+        pt_res = ([tb, None] if al_num_eq(al_len(tr), 0) else (xal_patch_text_a64_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, a64_cfg, 0, None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, 0, None, oid)))
         if al_truthy(al_at(pt_res, 1)):
             return [sym("err"), key, al_at(pt_res, 1)]
         else:
-            pc_res = ([cb, None] if (al_len(cr) == 0) else xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_v256, 0, None, oid))
+            pc_res = ([cb, None] if al_num_eq(al_len(cr), 0) else xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_v256, 0, None, oid))
             if al_truthy(al_at(pc_res, 1)):
                 return [sym("err"), key, al_at(pc_res, 1)]
             else:
                 return [sym("ok"), key, cons(al_at(pt_res, 0), al_at(pc_res, 0))]
-    elif (kind == 1):
+    elif al_num_eq(kind, 1):
         tb = al_at(job, 2)
         tr = al_at(job, 3)
         rng = al_at(job, 4)
@@ -3326,7 +3345,7 @@ def xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, w
         trlen = al_len(tr)
         crlen = al_len(cr)
         work = al_wrap((trlen + crlen))
-        if (work == 0):
+        if al_num_eq(work, 0):
             return xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, acc)
         else:
             bvas = [al_wrap((4194304 + toffs_map.get(idx))), gva_map.get(idx), mva_map.get(idx), cva_map.get(idx)]
@@ -3410,13 +3429,13 @@ def xal_emit_init_calls_a64(init_syms, cur_off, sym_va, veneer_map, veneer_thres
         pc = al_wrap((4194304 + cur_off))
         raw_d = al_wrap((tva - pc))
         abs_d = (al_wrap((0 - raw_d)) if (raw_d < 0) else raw_d)
-        use_v = (abs_d >= veneer_thresh)
+        use_v = al_bool((abs_d >= veneer_thresh))
         eff_tva = ((veneer_map.get(tva) if al_truthy(veneer_map) else None) if al_truthy(use_v) else tva)
         if (eff_tva is None):
             return (0, None, ("xa_init_program AArch64 veneer missing for " + isym))
         else:
             delta = al_wrap((eff_tva - pc))
-            if ((not ((delta & 3) == 0)) or (delta < -134217728) or (delta > 134217724)):
+            if ((not al_num_eq((delta & 3), 0)) or (delta < -134217728) or (delta > 134217724)):
                 return (0, None, ("xa_init_program AArch64 CALL26 overflow for " + isym))
             else:
                 word = (2483027968 | ((delta >> 2) & 67108863))
@@ -3451,7 +3470,7 @@ def xal_emit_cdatas_patched(iobjs, cur_dlen, pmap, chunks):
         cdefs = al_at(obj, 10)
         crels = al_at(obj, 12)
         xdefs = al_at(obj, 15)
-        if ((clen == 0) and (al_len(cdefs) == 0) and (al_len(xdefs) == 0) and (al_len(crels) == 0)):
+        if (al_num_eq(clen, 0) and al_num_eq(al_len(cdefs), 0) and al_num_eq(al_len(xdefs), 0) and al_num_eq(al_len(crels), 0)):
             return xal_emit_cdatas_patched(tail(iobjs), cur_dlen, pmap, chunks)
         else:
             pad = xal_align_pad(cur_dlen, 8)
@@ -3468,7 +3487,7 @@ def xal_emit_gmdatas(iobjs, byte_slot, def_slot, cur_dlen, chunks):
         b = al_at(obj, byte_slot)
         blen = al_len(b)
         defs = al_at(obj, def_slot)
-        if ((blen == 0) and (al_len(defs) == 0)):
+        if (al_num_eq(blen, 0) and al_num_eq(al_len(defs), 0)):
             return xal_emit_gmdatas(tail(iobjs), byte_slot, def_slot, cur_dlen, chunks)
         else:
             pad = xal_align_pad(cur_dlen, 8)
@@ -3503,7 +3522,7 @@ def xal_collect_all_uexp(iobjs, mp: dict[Any, Any]) -> dict[Any, Any]:
         oi = head(pair)
         ue = al_at(tail(pair), 16)
         ulen = al_len(ue)
-        return xal_collect_all_uexp(tail(iobjs), (mp if (ulen == 0) else xal_collect_all_uexp_bin(ue, 0, ulen, oi, mp)))
+        return xal_collect_all_uexp(tail(iobjs), (mp if al_num_eq(ulen, 0) else xal_collect_all_uexp_bin(ue, 0, ulen, oi, mp)))
 
 # Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
 def xal_strip_uniq_suffix(s):
@@ -3544,10 +3563,10 @@ def xal_check_obj_uniq_rels(rbin, pos, n, oi, obj_uchk, all_uexp):
                 return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
             elif al_eq(kind, sym("clo")):
                 return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2")
-            elif (not (head(exp) == oi)):
+            elif (not al_num_eq(head(exp), oi)):
                 want = tail(exp)
                 got = obj_uchk.get(fn)
-                if (al_truthy(got) and (got == want)):
+                if (al_truthy(got) and al_num_eq(got, want)):
                     return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
                 else:
                     return ("Link error: cross-unit !unique contract mismatch for " + fn)
@@ -3564,7 +3583,7 @@ def xal_verify_uniq_links_loop(iobjs, all_uexp):
         obj = tail(pair)
         rbin = al_at(obj, 13)
         rlen = al_len(rbin)
-        if (rlen == 0):
+        if al_num_eq(rlen, 0):
             return xal_verify_uniq_links_loop(tail(iobjs), all_uexp)
         else:
             obj_uchk = xal_unpack_u64_map(al_at(obj, 17))
@@ -3578,7 +3597,7 @@ def xal_verify_uniq_links_loop(iobjs, all_uexp):
 def xal_verify_uniq_links(iobjs):
     # with-arena
     all_uexp = xal_collect_all_uexp(iobjs, {})
-    if (al_len(all_uexp) == 0):
+    if al_num_eq(al_len(all_uexp), 0):
         return None
     else:
         return xal_verify_uniq_links_loop(iobjs, all_uexp)
@@ -3594,7 +3613,7 @@ def xal_collect_cap_info(iobjs, all_cexp: dict[Any, Any], any_ee, any_pic):
         obj = tail(pair)
         ce = al_at(obj, 18)
         clen = al_len(ce)
-        nce: dict[Any, Any] = (all_cexp if (clen == 0) else xal_collect_all_uexp_bin(ce, 0, clen, oi, all_cexp))  # !unique
+        nce: dict[Any, Any] = (all_cexp if al_num_eq(clen, 0) else xal_collect_all_uexp_bin(ce, 0, clen, oi, all_cexp))  # !unique
         nee = (any_ee if al_truthy(any_ee) else al_at(obj, 20))
         npic = (any_pic if al_truthy(any_pic) else al_at(obj, 21))
         return xal_collect_cap_info(tail(iobjs), nce, nee, npic)
@@ -3618,7 +3637,7 @@ def xal_check_obj_cap_rels(rbin, pos, n, oi, obj_ee, obj_cchk, all_cexp):
                 owner = head(exp)
                 cmask = tail(exp)
                 if al_eq(kind, sym("clo")):
-                    if (owner == oi):
+                    if al_num_eq(owner, oi):
                         if ((cmask > 0) and (not al_truthy(obj_ee))):
                             return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
                         else:
@@ -3626,16 +3645,16 @@ def xal_check_obj_cap_rels(rbin, pos, n, oi, obj_ee, obj_cchk, all_cexp):
                     else:
                         got = obj_cchk.get(fn)
                         if (cmask > 0):
-                            if (al_truthy(obj_ee) and (got == cmask)):
+                            if (al_truthy(obj_ee) and al_equal(got, cmask)):
                                 return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
                             else:
                                 return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
-                        elif (got == cmask):
+                        elif al_equal(got, cmask):
                             return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
                         else:
                             return ("Link error: cross-unit capability mismatch for " + fn)
-                elif (not (owner == oi)):
-                    if (obj_cchk.get(fn) == cmask):
+                elif (not al_num_eq(owner, oi)):
+                    if al_equal(obj_cchk.get(fn), cmask):
                         return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
                     else:
                         return ("Link error: cross-unit capability mismatch for " + fn)
@@ -3652,7 +3671,7 @@ def xal_verify_cap_links_loop(iobjs, all_cexp):
         obj = tail(pair)
         rbin = al_at(obj, 13)
         rlen = al_len(rbin)
-        if (rlen == 0):
+        if al_num_eq(rlen, 0):
             return xal_verify_cap_links_loop(tail(iobjs), all_cexp)
         else:
             obj_ee = al_at(obj, 20)
@@ -3672,7 +3691,7 @@ def xal_verify_cap_links(iobjs):
     any_pic = al_at(info, 2)
     if (al_truthy(any_ee) and al_truthy(any_pic)):
         return "Link error: cannot link pure dynamic closure call with escaping effectful closure"
-    elif (al_len(all_cexp) == 0):
+    elif al_num_eq(al_len(all_cexp), 0):
         return None
     else:
         return xal_verify_cap_links_loop(iobjs, all_cexp)
@@ -3748,7 +3767,7 @@ def xal_link_xao_objects_with_thresh(objs, out_elf, bss_size, workers, veneer_th
                                     sv5b = map_put(sym_va5, "xa_exports_table", al_wrap((datavaddr + d4a)))
                                     d5 = al_wrap((d4a + al_wrap((al_wrap((n_exps * 24)) + 24))))
                                     d5a = al_wrap((d5 + xal_align_pad(d5, 8)))
-                                    need_prof = (not al_truthy(sv5b.get("xa_prof_table")))
+                                    need_prof = al_bool((not al_truthy(sv5b.get("xa_prof_table"))))
                                     sv5c = (map_put(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) if al_truthy(need_prof) else sv5b)
                                     datasz = (al_wrap((d5a + 8)) if al_truthy(need_prof) else d5a)
                                     bsspad = xal_align_pad(datasz, 8)
@@ -3844,7 +3863,7 @@ def xal_link_emit_elf64(st):
         elf_bytes = bytes_concat(reverse(ch11))
         n_rel32 = al_wrap((xal_count_rels_loop(objs, 11, 0) + xal_list_len(init_syms)))
         n_rel64 = al_wrap((xal_count_rels_loop(objs, 12, 0) + al_wrap((n_exps * 2))))
-        if (not (al_len(elf_bytes) == al_wrap((dataoff + datasz)))):
+        if (not al_num_eq(al_len(elf_bytes), al_wrap((dataoff + datasz)))):
             return (None, "Internal ELF64 size mismatch")
         elif al_truthy(xal_publish_elf(elf_bytes, out_elf)):
             return ([out_elf, al_len(elf_bytes), al_wrap((codeend - 176)), datasz, bss_size, al_len(sym_va), n_exps, n_rel32, n_rel64], None)
@@ -3947,7 +3966,7 @@ def xal_recv_hash_batches(rem, hmap, first_err):
     if (rem <= 0):
         return (hmap, first_err)
     else:
-        res = (lambda __xar_m: ((lambda msg: cons(None, msg))(__xar_m[1]) if (isinstance(__xar_m, list) and len(__xar_m) == 2 and (__xar_m[0] == sym("err")) and True) else ((lambda items: cons(True, items))(__xar_m[1]) if (isinstance(__xar_m, list) and len(__xar_m) == 2 and (__xar_m[0] == sym("ok")) and True) else None)))(recv())
+        res = (lambda __xar_m: ((lambda msg: cons(None, msg))(__xar_m[1]) if (isinstance(__xar_m, list) and len(__xar_m) == 2 and al_equal(__xar_m[0], sym("err")) and True) else ((lambda items: cons(True, items))(__xar_m[1]) if (isinstance(__xar_m, list) and len(__xar_m) == 2 and al_equal(__xar_m[0], sym("ok")) and True) else None)))(recv())
         if al_truthy(head(res)):
             return xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(tail(res), hmap), first_err)
         else:
@@ -4000,7 +4019,7 @@ def xal_hash_all_sources(paths, workers):
 # !caps: (!fs-ro !try)
 def xal_read_matching_source(path, expected):
     source = xal_read_input(path)
-    if (al_truthy(source) and (xal_hash16(source) == expected)):
+    if (al_truthy(source) and al_equal(xal_hash16(source), expected)):
         return source
     else:
         return None
@@ -4009,7 +4028,7 @@ def xal_read_matching_source(path, expected):
 # !caps: !fs-ro
 def xal_read_matching_source_notry(path, expected):
     source = xal_read_input_notry(path)
-    if (al_truthy(source) and (xal_hash16(source) == expected)):
+    if (al_truthy(source) and al_equal(xal_hash16(source), expected)):
         return source
     else:
         return None
@@ -4038,7 +4057,7 @@ def xal_scan_pool_loop(rem_jobs, pending, res_map):
     if (pending <= 0):
         return res_map
     else:
-        msg = (lambda __xar_m: ((lambda wpid, idx, sum_2: [wpid, idx, sum_2])(__xar_m[1], __xar_m[2], __xar_m[3]) if (isinstance(__xar_m, list) and len(__xar_m) == 4 and (__xar_m[0] == sym("ok")) and True and True and True) else None))(recv())
+        msg = (lambda __xar_m: ((lambda wpid, idx, sum_2: [wpid, idx, sum_2])(__xar_m[1], __xar_m[2], __xar_m[3]) if (isinstance(__xar_m, list) and len(__xar_m) == 4 and al_equal(__xar_m[0], sym("ok")) and True and True and True) else None))(recv())
         wpid = al_at(msg, 0)
         idx = al_at(msg, 1)
         sum_2 = al_at(msg, 2)
@@ -4093,24 +4112,24 @@ def xal_tail_str(s, maxn):
 
 # Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
 def xal_xao6_entry_name(fn):
-    if (fn == "xa-compile-xao"):
+    if al_equal(fn, "xa-compile-xao"):
         return "xa-compile-xao6"
-    elif (fn == "xa-compile-xao-a64"):
+    elif al_equal(fn, "xa-compile-xao-a64"):
         return "xa-compile-xao6-a64"
-    elif (fn == "xa-compile-stdlib-xao"):
+    elif al_equal(fn, "xa-compile-stdlib-xao"):
         return "xa-compile-stdlib-xao6"
-    elif (fn == "xa-compile-stdlib-xao-a64"):
+    elif al_equal(fn, "xa-compile-stdlib-xao-a64"):
         return "xa-compile-stdlib-xao6-a64"
-    elif (fn == "xa-compile-rt-xao"):
+    elif al_equal(fn, "xa-compile-rt-xao"):
         return "xa-compile-rt-xao6"
-    elif (fn == "xa-compile-rt-xao-a64"):
+    elif al_equal(fn, "xa-compile-rt-xao-a64"):
         return "xa-compile-rt-xao6-a64"
     else:
         return None
 
 # Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
 def xal_xao6_cmd(cmd):
-    if (pairp(cmd) and pairp(tail(cmd)) and pairp(tail(tail(cmd))) and (head(tail(cmd)) == "--call")):
+    if (pairp(cmd) and pairp(tail(cmd)) and pairp(tail(tail(cmd))) and al_equal(head(tail(cmd)), "--call")):
         x6 = xal_xao6_entry_name(nth(2, cmd))
         if al_truthy(x6):
             return cons(head(cmd), cons("--call", cons(x6, tail(tail(tail(cmd))))))
@@ -4121,7 +4140,7 @@ def xal_xao6_cmd(cmd):
 
 # Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
 def xal_xao6_missing_err_p(out_s, err_s):
-    return ((string_find(err_s, "Unknown exported function", 0) >= 0) or ((string_find(out_s, "Unknown exported function", 0) >= 0) or ((string_find(err_s, "Unknown --call function", 0) >= 0) or (string_find(out_s, "Unknown --call function", 0) >= 0))))
+    return (al_bool((string_find(err_s, "Unknown exported function", 0) >= 0)) or (al_bool((string_find(out_s, "Unknown exported function", 0) >= 0)) or (al_bool((string_find(err_s, "Unknown --call function", 0) >= 0)) or al_bool((string_find(out_s, "Unknown --call function", 0) >= 0)))))
 
 # Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
 # !caps: (!io !fs !exec)
@@ -4132,7 +4151,7 @@ def xal_compile_one_xao_exec(cmd, tmp_xao1):
     else:
         r6 = sys_exec(append(x6_cmd, ["--raw", "--out", tmp_xao1]), "")
         rc6 = head(r6)
-        if (rc6 == 0):
+        if al_num_eq(rc6, 0):
             return r6
         elif al_truthy(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6))):
             sys_unlink(tmp_xao1)
@@ -4148,7 +4167,7 @@ def xal_compile_one_xao_nt(cmd, out_xao2, label, cache_dir, tag, key, ts):
     rc = head(res)
     out_s = head(tail(res))
     err_s = nth(2, res)
-    if (not (rc == 0)):
+    if (not al_num_eq(rc, 0)):
         sys_unlink(tmp_xao1)
         return bytes_concat(["Compiler failed for ", label, " (rc=", str(rc), "):\nstdout: ", xal_tail_str(out_s, 800), "\nstderr: ", xal_tail_str(err_s, 800)])
     else:
@@ -4202,7 +4221,7 @@ def xal_exec_iface_job_nt(job, ts):
         res = sys_exec([comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp], "")
         rc = head(res)
         sys_unlink(src_tmp)
-        if (not (rc == 0)):
+        if (not al_num_eq(rc, 0)):
             sys_unlink(out_tmp)
             return bytes_concat(["Compiler failed for ", orig_path, " (interface, rc=", str(rc), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)])
         else:
@@ -4239,9 +4258,9 @@ def xal_exec_mexp_job_nt(job, ts):
     src_tmp = xal_path_join(cdir, (".tmp_msrc_" + suffix))
     pre_tmp = xal_path_join(cdir, (".tmp_mpre_" + suffix))
     out_tmp = xal_path_join(cdir, (".tmp_xme_" + suffix))
-    if ((source is None) or (not (xal_sha256_hex(source) == src_sha))):
+    if ((source is None) or (not al_equal(xal_sha256_hex(source), src_sha))):
         return ("Source changed during XAO build: " + src_path)
-    elif ((pre_src is None) or (not (xal_sha256_multi_hex([comp_key, "xmac2", pre_src]) == pre_sha))):
+    elif ((pre_src is None) or (not al_equal(xal_sha256_multi_hex([comp_key, "xmac2", pre_src]), pre_sha))):
         return ("Macro prelude authentication failed: " + pre_path)
     else:
         bytes_write_file(source, src_tmp, 420)
@@ -4250,7 +4269,7 @@ def xal_exec_mexp_job_nt(job, ts):
         rc = head(res)
         sys_unlink(src_tmp)
         sys_unlink(pre_tmp)
-        if (not (rc == 0)):
+        if (not al_num_eq(rc, 0)):
             sys_unlink(out_tmp)
             return bytes_concat(["Compiler failed for ", src_path, " (macro expansion, rc=", str(rc), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)])
         else:
@@ -4259,7 +4278,7 @@ def xal_exec_mexp_job_nt(job, ts):
                 sys_unlink(out_tmp)
                 return ("Compiler produced no macro expansion output for " + src_path)
             else:
-                txt = ("" if (head(st) == 0) else read_file(out_tmp))
+                txt = ("" if al_num_eq(head(st), 0) else read_file(out_tmp))
                 sys_unlink(out_tmp)
                 if al_truthy(xal_atomic_write_auth_ts(secret, txt, out, 420, ("xme" + str(idx)), ts)):
                     return None
@@ -4391,7 +4410,7 @@ def xal_comp_pool_loop(rem_jobs, pending, first_err):
     if (pending <= 0):
         return first_err
     else:
-        msg = (lambda __xar_m: ((lambda wpid, err: cons(wpid, err))(__xar_m[1], __xar_m[2]) if (isinstance(__xar_m, list) and len(__xar_m) == 3 and (__xar_m[0] == sym("err")) and True and True) else ((lambda wpid, _ok: cons(wpid, None))(__xar_m[1], __xar_m[2]) if (isinstance(__xar_m, list) and len(__xar_m) == 3 and (__xar_m[0] == sym("ok")) and True and True) else None)))(recv())
+        msg = (lambda __xar_m: ((lambda wpid, err: cons(wpid, err))(__xar_m[1], __xar_m[2]) if (isinstance(__xar_m, list) and len(__xar_m) == 3 and al_equal(__xar_m[0], sym("err")) and True and True) else ((lambda wpid, _ok: cons(wpid, None))(__xar_m[1], __xar_m[2]) if (isinstance(__xar_m, list) and len(__xar_m) == 3 and al_equal(__xar_m[0], sym("ok")) and True and True) else None)))(recv())
         wpid = head(msg)
         nerr = (tail(msg) if (al_truthy(tail(msg)) and (first_err is None)) else first_err)
         if ((rem_jobs is None) or al_truthy(nerr)):
@@ -4459,14 +4478,14 @@ def xal_sig_file_name():
 
 # Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 def xal_plan_file_name_for(target):
-    if ((target is None) or (target == "x86_64-linux")):
+    if ((target is None) or al_equal(target, "x86_64-linux")):
         return "_plan_v2.bin"
     else:
         return ("_plan_v2_" + target + ".bin")
 
 # Return the target-qualified binary signature cache filename for the active target architecture.
 def xal_sig_file_name_for(target):
-    if ((target is None) or (target == "x86_64-linux")):
+    if ((target is None) or al_equal(target, "x86_64-linux")):
         return "_sigs_v6.bin"
     else:
         return ("_sigs_v6_" + target + ".bin")
@@ -4507,7 +4526,7 @@ def xal_save_plan(key, plan_path, mkey, include_stdlib, all_x2_paths):
 def xal_has_nul_p(s, i, n):
     if (i >= n):
         return None
-    elif (al_at(s, i) == 0):
+    elif al_num_eq(al_at(s, i), 0):
         return True
     else:
         return xal_has_nul_p(s, al_wrap((i + 1)), n)
@@ -4516,10 +4535,10 @@ def xal_has_nul_p(s, i, n):
 def xal_bad_rel_segs_p(s, i, n, seg_start):
     if (i >= n):
         seg = al_sub(s, seg_start, n)
-        return ((al_len(seg) == 0) or ((seg == ".") or (seg == "..")))
-    elif (al_at(s, i) == 47):
+        return (al_bool(al_num_eq(al_len(seg), 0)) or (al_equal(seg, ".") or al_equal(seg, "..")))
+    elif al_num_eq(al_at(s, i), 47):
         seg = al_sub(s, seg_start, i)
-        if ((al_len(seg) == 0) or (seg == ".") or (seg == "..")):
+        if (al_num_eq(al_len(seg), 0) or al_equal(seg, ".") or al_equal(seg, "..")):
             return True
         else:
             return xal_bad_rel_segs_p(s, al_wrap((i + 1)), n, al_wrap((i + 1)))
@@ -4529,22 +4548,22 @@ def xal_bad_rel_segs_p(s, i, n, seg_start):
 # Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes.
 def xal_valid_plan_path_p(p, cache_dir):
     pn = al_len(p)
-    if ((pn == 0) or al_truthy(xal_has_nul_p(p, 0, pn))):
+    if (al_num_eq(pn, 0) or al_truthy(xal_has_nul_p(p, 0, pn))):
         return None
     else:
-        is_dot = ((al_len(cache_dir) == 0) or (cache_dir == "."))
-        pfx = ("" if al_truthy(is_dot) else (cache_dir if (al_at(cache_dir, al_wrap((al_len(cache_dir) - 1))) == 47) else (cache_dir + "/")))
+        is_dot = (al_bool(al_num_eq(al_len(cache_dir), 0)) or al_equal(cache_dir, "."))
+        pfx = ("" if al_truthy(is_dot) else (cache_dir if al_num_eq(al_at(cache_dir, al_wrap((al_len(cache_dir) - 1))), 47) else (cache_dir + "/")))
         plen = al_len(pfx)
         if al_truthy(is_dot):
-            return ((not (al_at(p, 0) == 47)) and (not al_truthy(xal_bad_rel_segs_p(p, 0, pn, 0))))
+            return (al_bool((not al_num_eq(al_at(p, 0), 47))) and al_bool((not al_truthy(xal_bad_rel_segs_p(p, 0, pn, 0)))))
         else:
-            return (((lambda rel: ((string_find(rel, "/", 0) < 0) and (not al_truthy(xal_bad_rel_segs_p(rel, 0, al_len(rel), 0)))))(al_sub(p, plen, pn)) if al_truthy(string_eq_at(p, 0, pfx)) else None) if (pn > plen) else None)
+            return (((lambda rel: (al_bool((string_find(rel, "/", 0) < 0)) and al_bool((not al_truthy(xal_bad_rel_segs_p(rel, 0, al_len(rel), 0))))))(al_sub(p, plen, pn)) if al_truthy(string_eq_at(p, 0, pfx)) else None) if (pn > plen) else None)
 
 # Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent.
 # !caps: !fs-ro
 def xal_dec_plan_paths(buf, pos, n, rem, cache_dir, acc):
     if (rem <= 0):
-        if (pos == n):
+        if al_num_eq(pos, n):
             return (reverse(acc), True)
         else:
             raise RuntimeError("Trailing bytes in _plan_v2.bin")
@@ -4574,7 +4593,7 @@ def xal_try_load_plan(key, plan_path, mkey, cache_dir):
         elif (not al_truthy(string_eq_at(buf, 4, mkey))):
             return (None, None, None, None)
         else:
-            inc_std = (not (xal_read_u32_at(buf, 68) == 0))
+            inc_std = al_bool((not al_num_eq(xal_read_u32_at(buf, 68), 0)))
             cnt = xal_read_u32_at(buf, 72)
             if ((cnt < 0) or (cnt > 1000000)):
                 raise RuntimeError("Invalid _plan_v2.bin entry count")
@@ -4602,7 +4621,7 @@ def xal_prep_sources(orig_paths, fstats, sig_cache, hashes_rev, sizes_rev, hits_
         mt = al_at(fs, 3)
         h16 = al_at(fs, 4)
         ent = sig_cache.get(orig_p)
-        if (al_truthy(ent) and (al_at(ent, 0) == sz) and (al_at(ent, 1) == mt) and (al_at(ent, 2) == h16)):
+        if (al_truthy(ent) and al_num_eq(al_at(ent, 0), sz) and al_num_eq(al_at(ent, 1), mt) and al_equal(al_at(ent, 2), h16)):
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), map_put(hits_map, idx, ent), misses_rev)
         else:
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), hits_map, cons([idx, read_p, sz, mt, h16, orig_p], misses_rev))
@@ -4645,7 +4664,7 @@ def xal_first_missing_scan(jobs, scans):
 # Advance past one packed EXPORT closure or cstring field (either local u32 offset or length-prefixed symbol).
 def xal_skip_exp_field(ebin, pos):
     off = xal_read_u32_at(ebin, pos)
-    if (off == 4294967295):
+    if al_num_eq(off, 4294967295):
         slen = xal_read_u32_at(ebin, al_wrap((pos + 4)))
         xal_check_range(ebin, al_wrap((pos + 8)), slen, "export field")
         return al_wrap((pos + al_wrap((8 + slen))))
@@ -4683,8 +4702,8 @@ def xal_merge_all_sigs_loop(sums, gmap, umap, cmap):
         ubin = al_at(sum_2, 8)
         cpbin = al_at(sum_2, 9)
         gm1, um1, cm1 = xal_merge_top_ord_bin(tbin, 0, al_len(tbin), gmap, umap, cmap)
-        um2 = (um1 if (al_len(ubin) == 0) else xal_unpack_u64_map_loop(ubin, 0, al_len(ubin), um1))
-        cm2 = (cm1 if (al_len(cpbin) == 0) else xal_unpack_u64_map_loop(cpbin, 0, al_len(cpbin), cm1))
+        um2 = (um1 if al_num_eq(al_len(ubin), 0) else xal_unpack_u64_map_loop(ubin, 0, al_len(ubin), um1))
+        cm2 = (cm1 if al_num_eq(al_len(cpbin), 0) else xal_unpack_u64_map_loop(cpbin, 0, al_len(cpbin), cm1))
         return xal_merge_all_sigs_loop(tail(sums), gm1, um2, cm2)
 
 # Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
@@ -4816,7 +4835,7 @@ def xal_xif_line_end(text, pos, n):
 def xal_xif_split_sp(s, i, n, start, acc):
     if (i >= n):
         return reverse((cons(al_sub(s, start, n), acc) if (start < n) else acc))
-    elif (al_at(s, i) == 32):
+    elif al_num_eq(al_at(s, i), 32):
         return xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (cons(al_sub(s, start, i), acc) if (start < i) else acc))
     else:
         return xal_xif_split_sp(s, al_wrap((i + 1)), n, start, acc)
@@ -4844,16 +4863,16 @@ def xal_xif_parse_loop(text, pos, n, trigs, metas, sigs):
     else:
         e = xal_xif_line_end(text, pos, n)
         nxt = al_wrap((e + 1))
-        if (e == pos):
+        if al_num_eq(e, pos):
             return xal_xif_parse_loop(text, nxt, n, trigs, metas, sigs)
         else:
             c = al_at(text, pos)
-            if ((al_wrap((e - pos)) > 1) and (al_at(text, al_wrap((pos + 1))) == 32)):
-                if (c == 84):
+            if ((al_wrap((e - pos)) > 1) and al_num_eq(al_at(text, al_wrap((pos + 1))), 32)):
+                if al_num_eq(c, 84):
                     return xal_xif_parse_loop(text, nxt, n, xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None), metas, sigs)
-                elif (c == 77):
+                elif al_num_eq(c, 77):
                     return xal_xif_parse_loop(text, nxt, n, trigs, cons(al_sub(text, al_wrap((pos + 2)), e), metas), sigs)
-                elif (c == 83):
+                elif al_num_eq(c, 83):
                     sg = xal_xif_parse_sig(al_sub(text, al_wrap((pos + 2)), e))
                     if al_truthy(sg):
                         return xal_xif_parse_loop(text, nxt, n, trigs, metas, cons(sg, sigs))
@@ -4861,7 +4880,7 @@ def xal_xif_parse_loop(text, pos, n, trigs, metas, sigs):
                         return (None, "Malformed interface signature line")
                 else:
                     return (None, "Unknown interface line")
-            elif ((c == 84) and (al_wrap((e - pos)) == 1)):
+            elif (al_num_eq(c, 84) and al_num_eq(al_wrap((e - pos)), 1)):
                 return xal_xif_parse_loop(text, nxt, n, None, metas, sigs)
             else:
                 return (None, "Unknown interface line")
@@ -4946,7 +4965,7 @@ def xal_xif_dup_metas(ms, idx, paths, seen):
             return xal_xif_dup_metas(tail(ms), idx, paths, seen)
         else:
             prev = seen.get(nm)
-            if ((not (prev is None)) and (not (prev == idx))):
+            if ((not (prev is None)) and (not al_num_eq(prev, idx))):
                 return cons(("Link error: duplicate struct/data type " + nm + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)), seen)
             else:
                 return xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, nm, idx))
@@ -5015,12 +5034,12 @@ def xal_xif_add_idxs(idxs, self, mods):
     if (idxs is None):
         return mods
     else:
-        return xal_xif_add_idxs(tail(idxs), self, (mods if (head(idxs) == self) else map_put(mods, head(idxs), True)))
+        return xal_xif_add_idxs(tail(idxs), self, (mods if al_num_eq(head(idxs), self) else map_put(mods, head(idxs), True)))
 
 # Record a referenced sibling XIF1 signature name when owned by a different unit.
 def xal_xif_add_sig(nm, self, smap, sigs):
     rec = smap.get(nm)
-    if (al_truthy(rec) and (not (al_at(rec, 0) == self))):
+    if (al_truthy(rec) and (not al_num_eq(al_at(rec, 0), self))):
         return map_put(sigs, nm, True)
     else:
         return sigs
@@ -5091,10 +5110,10 @@ def xal_xif_sort_fx(xs):
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self, cbin, ibin, ictx):
     r1 = xal_xif_scan_cands(cbin, 0, al_len(cbin), self, ictx, {}, {})
-    r2 = (r1 if (al_len(ibin) == 0) else xal_xif_scan_imports(ibin, 0, al_len(ibin), self, ictx, al_at(r1, 0), al_at(r1, 1)))
+    r2 = (r1 if al_num_eq(al_len(ibin), 0) else xal_xif_scan_imports(ibin, 0, al_len(ibin), self, ictx, al_at(r1, 0), al_at(r1, 1)))
     mods = al_at(r2, 0)
     sigs = al_at(r2, 1)
-    if ((xal_list_len(map_keys(mods)) == 0) and (xal_list_len(map_keys(sigs)) == 0)):
+    if (al_num_eq(xal_list_len(map_keys(mods)), 0) and al_num_eq(xal_list_len(map_keys(sigs)), 0)):
         return ""
     else:
         midx = xal_xif_sort_fx(map_keys(mods))
@@ -5119,7 +5138,7 @@ def xal_collect_global_decls_h16(sums, has_any, acc):
             return ""
     else:
         dbin = al_at(head(sums), 7)
-        return xal_collect_global_decls_h16(tail(sums), (has_any if al_truthy(has_any) else (al_len(dbin) > 0)), cons(dbin, acc))
+        return xal_collect_global_decls_h16(tail(sums), (has_any if al_truthy(has_any) else al_bool((al_len(dbin) > 0))), cons(dbin, acc))
 
 # Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
 def xal_mac_tolower(c):
@@ -5130,11 +5149,11 @@ def xal_mac_tolower(c):
 
 # Check whether a byte terminates a Lisp symbol token during defmacro prescanning.
 def xal_mac_delim_p(c):
-    return ((c <= 32) or ((c == 40) or ((c == 41) or ((c == 59) or ((c == 34) or ((c == 39) or ((c == 44) or (c == 96))))))))
+    return (al_bool((c <= 32)) or (al_bool(al_num_eq(c, 40)) or (al_bool(al_num_eq(c, 41)) or (al_bool(al_num_eq(c, 59)) or (al_bool(al_num_eq(c, 34)) or (al_bool(al_num_eq(c, 39)) or (al_bool(al_num_eq(c, 44)) or al_bool(al_num_eq(c, 96)))))))))
 
 # Skip from ';' to the end of the line during defmacro prescanning.
 def xal_mac_skip_cmt(s, i, n):
-    if ((i >= n) or (al_at(s, i) == 10)):
+    if ((i >= n) or al_num_eq(al_at(s, i), 10)):
         return i
     else:
         return xal_mac_skip_cmt(s, al_wrap((i + 1)), n)
@@ -5145,49 +5164,49 @@ def xal_mac_skip_str(s, i, n):
         return n
     else:
         c = al_at(s, i)
-        if (c == 34):
+        if al_num_eq(c, 34):
             return al_wrap((i + 1))
-        elif ((c == 92) and (al_wrap((i + 1)) < n)):
+        elif (al_num_eq(c, 92) and (al_wrap((i + 1)) < n)):
             return xal_mac_skip_str(s, al_wrap((i + 2)), n)
         else:
             return xal_mac_skip_str(s, al_wrap((i + 1)), n)
 
 # Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
 def xal_mac_match_at_p(s, i, n):
-    return ((((((((((True if (al_wrap((i + 8)) == n) else xal_mac_delim_p(al_at(s, al_wrap((i + 8))))) if (xal_mac_tolower(al_at(s, al_wrap((i + 7)))) == 111) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 6)))) == 114) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 5)))) == 99) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 4)))) == 97) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 3)))) == 109) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 2)))) == 102) else None) if (xal_mac_tolower(al_at(s, al_wrap((i + 1)))) == 101) else None) if (xal_mac_tolower(al_at(s, i)) == 100) else None) if (al_wrap((i + 8)) <= n) else None)
+    return ((((((((((True if al_num_eq(al_wrap((i + 8)), n) else xal_mac_delim_p(al_at(s, al_wrap((i + 8))))) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 7)))), 111) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 6)))), 114) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 5)))), 99) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 4)))), 97) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 3)))), 109) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 2)))), 102) else None) if al_num_eq(xal_mac_tolower(al_at(s, al_wrap((i + 1)))), 101) else None) if al_num_eq(xal_mac_tolower(al_at(s, i)), 100) else None) if (al_wrap((i + 8)) <= n) else None)
 
 # Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
 def xal_mac_bar_unesc(c):
-    if (c == 110):
+    if al_num_eq(c, 110):
         return 10
-    elif (c == 116):
+    elif al_num_eq(c, 116):
         return 9
-    elif (c == 114):
+    elif al_num_eq(c, 114):
         return 13
-    elif (c == 34):
+    elif al_num_eq(c, 34):
         return 34
-    elif (c == 92):
+    elif al_num_eq(c, 92):
         return 92
     else:
         return c
 
 # Return the expected lowercase ASCII byte at offset pos of 'defmacro'.
 def xal_mac_defmacro_byte(pos):
-    if (pos == 0):
+    if al_num_eq(pos, 0):
         return 100
-    elif (pos == 1):
+    elif al_num_eq(pos, 1):
         return 101
-    elif (pos == 2):
+    elif al_num_eq(pos, 2):
         return 102
-    elif (pos == 3):
+    elif al_num_eq(pos, 3):
         return 109
-    elif (pos == 4):
+    elif al_num_eq(pos, 4):
         return 97
-    elif (pos == 5):
+    elif al_num_eq(pos, 5):
         return 99
-    elif (pos == 6):
+    elif al_num_eq(pos, 6):
         return 114
-    elif (pos == 7):
+    elif al_num_eq(pos, 7):
         return 111
     else:
         return -1
@@ -5198,17 +5217,17 @@ def xal_mac_scan_bar(s, idx, n, pos, ok):
         return cons(None, n)
     else:
         c = al_at(s, idx)
-        if (c == 124):
-            return cons(((pos == 8) if al_truthy(ok) else None), al_wrap((idx + 1)))
-        elif (c == 92):
+        if al_num_eq(c, 124):
+            return cons((al_bool(al_num_eq(pos, 8)) if al_truthy(ok) else None), al_wrap((idx + 1)))
+        elif al_num_eq(c, 92):
             if (al_wrap((idx + 1)) >= n):
                 return cons(None, n)
             else:
                 uc = xal_mac_bar_unesc(al_at(s, al_wrap((idx + 1))))
-                nok = (((pos < 8) and (xal_mac_tolower(uc) == xal_mac_defmacro_byte(pos))) if al_truthy(ok) else None)
+                nok = ((al_bool((pos < 8)) and al_bool(al_num_eq(xal_mac_tolower(uc), xal_mac_defmacro_byte(pos)))) if al_truthy(ok) else None)
                 return xal_mac_scan_bar(s, al_wrap((idx + 2)), n, al_wrap((pos + 1)), nok)
         else:
-            nok = (((pos < 8) and (xal_mac_tolower(c) == xal_mac_defmacro_byte(pos))) if al_truthy(ok) else None)
+            nok = ((al_bool((pos < 8)) and al_bool(al_num_eq(xal_mac_tolower(c), xal_mac_defmacro_byte(pos)))) if al_truthy(ok) else None)
             return xal_mac_scan_bar(s, al_wrap((idx + 1)), n, al_wrap((pos + 1)), nok)
 
 # Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro.
@@ -5217,11 +5236,11 @@ def xal_may_have_defmacro_loop(s, i, n, prev_delim):
         return None
     else:
         c = al_at(s, i)
-        if (c == 59):
+        if al_num_eq(c, 59):
             return xal_may_have_defmacro_loop(s, xal_mac_skip_cmt(s, al_wrap((i + 1)), n), n, True)
-        elif (c == 34):
+        elif al_num_eq(c, 34):
             return xal_may_have_defmacro_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, True)
-        elif (al_truthy(prev_delim) and (c == 124)):
+        elif (al_truthy(prev_delim) and al_num_eq(c, 124)):
             res = xal_mac_scan_bar(s, al_wrap((i + 1)), n, 0, True)
             if al_truthy(head(res)):
                 return True
@@ -5290,7 +5309,7 @@ def xal_xme_collect_loop(fstats, src_shas, pre_path, pre_sha, comp_key, cache_di
         h16 = al_at(fs, 4)
         src_sha = head(src_shas)
         xp = xal_xme_path(cache_dir, comp_key, idx, src_sha, pre_sha)
-        need = ((not (xp in queued)) and (not al_truthy(xal_authentic_p(secret, xp))))
+        need = (al_bool((not (xp in queued))) and al_bool((not al_truthy(xal_authentic_p(secret, xp)))))
         queued2 = (map_put(queued, xp, True) if al_truthy(need) else queued)
         jobs2 = (cons([sym("mexp"), compiler_bin, p, pre_path, [cache_dir, idx, h16, src_sha, pre_sha, comp_key], xp, sz, secret], jobs_rev) if al_truthy(need) else jobs_rev)
         return xal_xme_collect_loop(tail(fstats), tail(src_shas), pre_path, pre_sha, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(xp, paths_rev))
@@ -5332,7 +5351,7 @@ def xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_b
                 res = sys_exec([compiler_bin, "--call", "xa-xao-macro-prelude-srcs", "--aln-file-arg", all_tmp, "--format-program", "--out", pre_tmp], "")
                 rc = head(res)
                 sys_unlink(all_tmp)
-                if (not (rc == 0)):
+                if (not al_num_eq(rc, 0)):
                     sys_unlink(pre_tmp)
                     return (None, None, bytes_concat(["Compiler failed extracting manifest macro prelude (rc=", str(rc), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)]))
                 else:
@@ -5341,19 +5360,19 @@ def xal_prepare_macro_fstats(user_paths, fstats, comp_key, cache_dir, compiler_b
                         sys_unlink(pre_tmp)
                         return (None, None, "Compiler produced no macro prelude output")
                     else:
-                        rd = ([sym("ok"), ""] if (head(st) == 0) else xa_try((lambda : read_file(pre_tmp))))
+                        rd = ([sym("ok"), ""] if al_num_eq(head(st), 0) else xa_try((lambda : read_file(pre_tmp))))
                         sys_unlink(pre_tmp)
                         if (not al_eq(al_at(rd, 0), sym("ok"))):
                             return (None, None, ("Failed reading macro prelude output: " + al_at(rd, 1)))
                         else:
                             pre_txt = al_at(rd, 1)
-                            if (al_len(pre_txt) == 0):
+                            if al_num_eq(al_len(pre_txt), 0):
                                 return (user_paths, fstats, None)
                             else:
                                 pre_sha = xal_sha256_multi_hex([comp_key, "xmac2", pre_txt])
                                 pre_path = xal_path_join(cache_dir, ("xmp_" + pre_sha + ".xmp"))
                                 existing_pre = xal_read_authentic(secret, pre_path)
-                                pre_res = ([sym("ok"), True] if ((not (existing_pre is None)) and (existing_pre == pre_txt)) else xa_try((lambda : xal_atomic_write_auth_ts(secret, pre_txt, pre_path, 420, "xmp", ts))))
+                                pre_res = ([sym("ok"), True] if ((not (existing_pre is None)) and al_equal(existing_pre, pre_txt)) else xa_try((lambda : xal_atomic_write_auth_ts(secret, pre_txt, pre_path, 420, "xmp", ts))))
                                 if (not al_eq(al_at(pre_res, 0), sym("ok"))):
                                     xal_cleanup_atomic_tmps(pre_path, "xmp", ts)
                                     return (None, None, ("Failed writing macro prelude cache: " + pre_path + " (" + al_at(pre_res, 1) + ")"))
@@ -5387,11 +5406,11 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         nused = map_put(used_ids, obj_id, True)
         cbin = al_at(sum_2, 5)
         ibin = al_at(sum_2, 6)
-        exts_raw = (xal_collect_externs_bin(cbin, 0, al_len(cbin), gmap, umap, cmap, None) if (al_len(ibin) == 0) else (lambda self_sigs: (lambda em0: (lambda em1: xal_map_to_alist(map_keys(em1), em1, None))(xal_collect_import_externs(ibin, 0, al_len(ibin), mod_sig_map, self_sigs, em0)))(xal_collect_externs_map(cbin, 0, al_len(cbin), gmap, umap, cmap, {})))(xal_collect_tbin_set(al_at(sum_2, 4), 0, al_len(al_at(sum_2, 4)), {})))
+        exts_raw = (xal_collect_externs_bin(cbin, 0, al_len(cbin), gmap, umap, cmap, None) if al_num_eq(al_len(ibin), 0) else (lambda self_sigs: (lambda em0: (lambda em1: xal_map_to_alist(map_keys(em1), em1, None))(xal_collect_import_externs(ibin, 0, al_len(ibin), mod_sig_map, self_sigs, em0)))(xal_collect_externs_map(cbin, 0, al_len(cbin), gmap, umap, cmap, {})))(xal_collect_tbin_set(al_at(sum_2, 4), 0, al_len(al_at(sum_2, 4)), {})))
         selfrec = (al_at(ictx, 0)).get(idx)
         exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), {}), None))
         ext_bytes = (xal_format_externs(exts) + xal_xif_text_for(idx, cbin, ibin, ictx))
-        key_parts = ([compiler_key, "xif2", obj_id, src_h16, ext_bytes] if (al_len(global_decls_h16) == 0) else [compiler_key, "xif2", obj_id, src_h16, ext_bytes, global_decls_h16])
+        key_parts = ([compiler_key, "xif2", obj_id, src_h16, ext_bytes] if al_num_eq(al_len(global_decls_h16), 0) else [compiler_key, "xif2", obj_id, src_h16, ext_bytes, global_decls_h16])
         key16 = xal_hash16_multi(key_parts)
         raw_stem = xal_strip_ext(xal_path_basename(orig_path))
         stem = xal_safe_stem(raw_stem, ("eng" + str(idx)))
@@ -5478,7 +5497,7 @@ def xal_reap_old_format_script():
 def xal_prepare_cache_dir(path):
     check = ("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); " + xal_check_ancestors_script() + "/usr/bin/mkdir -p -- \"$directory\"; [ \"$(/usr/bin/stat -c %u -- \"$directory\")\" = \"$me\" ]; " + "mode=$(/usr/bin/stat -c %a -- \"$directory\"); [ \"$mode\" = 700 ]; " + "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 " + "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); " + "[ -z \"$bad\" ]; " + xal_reap_stale_tmps_script() + xal_reap_old_format_script() + "printf %s \"$directory\"")
     res = sys_exec(["/bin/sh", "-c", check, "_", path], "")
-    if (head(res) == 0):
+    if al_num_eq(head(res), 0):
         return head(tail(res))
     else:
         return None
@@ -5489,13 +5508,13 @@ def xal_sh_resolve_out_script():
 
 # Turn a tagged cache-alias probe result (key:/plan:/cache:/stage:) into a clear error message.
 def xal_format_cache_alias(raw):
-    if ((al_len(raw) >= 4) and (al_sub(raw, 0, 4) == "key:")):
+    if ((al_len(raw) >= 4) and al_equal(al_sub(raw, 0, 4), "key:")):
         return ("XAO output aliases the XAO cache key file: " + al_sub(raw, 4, al_len(raw)))
-    elif ((al_len(raw) >= 5) and (al_sub(raw, 0, 5) == "plan:")):
+    elif ((al_len(raw) >= 5) and al_equal(al_sub(raw, 0, 5), "plan:")):
         return ("XAO output aliases the XAO cache plan file: " + al_sub(raw, 5, al_len(raw)))
-    elif ((al_len(raw) >= 6) and (al_sub(raw, 0, 6) == "cache:")):
+    elif ((al_len(raw) >= 6) and al_equal(al_sub(raw, 0, 6), "cache:")):
         return ("XAO output aliases the XAO cache directory or a file inside it: " + al_sub(raw, 6, al_len(raw)))
-    elif ((al_len(raw) >= 6) and (al_sub(raw, 0, 6) == "stage:")):
+    elif ((al_len(raw) >= 6) and al_equal(al_sub(raw, 0, 6), "stage:")):
         return ("XAO output aliases the XAO private staging directory: " + al_sub(raw, 6, al_len(raw)))
     else:
         return ("XAO output aliases an XAO cache path: " + raw)
@@ -5506,9 +5525,9 @@ def xal_format_cache_alias(raw):
 def xal_output_cache_alias(output, cache_dir, key_path, plan_path, staging_dir):
     check = ("out=$1; cdir=$2; kf=$3; pf=$4; sdir=$5; " + xal_sh_resolve_out_script() + "in_dir() { [ \"$1\" = \"$2\" ] && return 0; case \"$2\" in /) return 0;; *) case \"$1\" in \"$2\"/*) return 0;; esac;; esac; return 1; }; " + "same_p() { [ \"$out\" -ef \"$1\" ] && return 0; r=$(/usr/bin/realpath -m -- \"$1\") || exit 2; [ \"$out_r\" = \"$r\" ] || [ \"$out_d\" = \"$r\" ]; }; " + "if [ -z \"$kf\" ]; then " + "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; " + "elif [ -n \"${XDG_CONFIG_HOME:-}\" ]; then kf=$XDG_CONFIG_HOME/alien/xao-cache.key; " + "elif [ -n \"${HOME:-}\" ]; then kf=$HOME/.config/alien/xao-cache.key; fi; fi; " + "if [ -n \"$kf\" ] && same_p \"$kf\"; then printf 'key:%s' \"$kf\" || exit 2; exit 0; fi; " + "if [ -n \"$pf\" ] && same_p \"$pf\"; then printf 'plan:%s' \"$pf\" || exit 2; exit 0; fi; " + "if [ -n \"$cdir\" ]; then cr=$(/usr/bin/realpath -m -- \"$cdir\") || exit 2; " + "if [ \"$out\" -ef \"$cdir\" ] || in_dir \"$out_r\" \"$cr\" || in_dir \"$out_d\" \"$cr\" || in_dir \"$out_p\" \"$cr\"; then printf 'cache:%s' \"$cr\" || exit 2; exit 0; fi; fi; " + "if [ -n \"$sdir\" ]; then sr=$(/usr/bin/realpath -m -- \"$sdir\") || exit 2; " + "if [ \"$out\" -ef \"$sdir\" ] || in_dir \"$out_r\" \"$sr\" || in_dir \"$out_d\" \"$sr\" || in_dir \"$out_p\" \"$sr\"; then printf 'stage:%s' \"$sr\" || exit 2; exit 0; fi; fi; " + "exit 1")
     res = sys_exec(["/bin/sh", "-c", check, "_", output, ("" if (cache_dir is None) else cache_dir), ("" if (key_path is None) else key_path), ("" if (plan_path is None) else plan_path), ("" if (staging_dir is None) else staging_dir)], "")
-    if (head(res) == 0):
+    if al_num_eq(head(res), 0):
         return (xal_format_cache_alias(head(tail(res))), None)
-    elif (head(res) == 1):
+    elif al_num_eq(head(res), 1):
         return (None, None)
     else:
         return (None, "Cannot check XAO output against XAO cache paths")
@@ -5522,9 +5541,9 @@ def xal_output_input_alias_loop(output, inputs, batch_size):
         batch, remaining = xal_split_prefix(inputs, batch_size, None)
         check = ("out=$1; shift; " + xal_sh_resolve_out_script() + (("check_batch() { resolved=$(/usr/bin/realpath -m -- \"$@\" && printf .) || return; " + "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; " + "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; " + "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; " + "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; " + "check_batch \"$@\"; ") if pairp(tail(batch)) else "") + "for input do " + "if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " + "in_r=$(/usr/bin/realpath -m -- \"$input\") || exit 2; " + "if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " + "done; exit 1")
         res = sys_exec(cons("/bin/sh", cons("-c", cons(check, cons("_", cons(output, batch))))), "")
-        if (head(res) == 0):
+        if al_num_eq(head(res), 0):
             return (head(tail(res)), None)
-        elif (head(res) == 1):
+        elif al_num_eq(head(res), 1):
             return xal_output_input_alias_loop(output, remaining, batch_size)
         elif pairp(tail(batch)):
             return xal_output_input_alias_loop(output, inputs, 1)
@@ -5538,9 +5557,9 @@ def xal_output_input_alias(output, inputs):
 
 # Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
 def xal_norm_target(tgt):
-    if ((tgt == "x86_64-linux") or (tgt == "x86-64-linux")):
+    if (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "x86-64-linux")):
         return "x86_64-linux"
-    elif ((tgt == "aarch64-linux") or (tgt == "arm64-linux")):
+    elif (al_equal(tgt, "aarch64-linux") or al_equal(tgt, "arm64-linux")):
         return "aarch64-linux"
     else:
         return None
@@ -5548,7 +5567,7 @@ def xal_norm_target(tgt):
 # Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
 # !caps: (!io !fs !exec !actors !try)
 def xal_build_manifest_target(manifest_path, out_elf, compiler_bin, cache_dir, wb_pair, target):
-    ntgt = xal_norm_target(("x86_64-linux" if ((target is None) or (target == "")) else target))
+    ntgt = xal_norm_target(("x86_64-linux" if ((target is None) or al_equal(target, "")) else target))
     if (ntgt is None):
         return (None, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target))
     else:
@@ -5605,7 +5624,7 @@ def xal_join_rt_actor(rt_pid):
     else:
         __xar_msg = recv()  # recv-match
         match __xar_msg:
-            case [_xa_m0, pid, err] if _xa_m0 == sym("rt-done") and (pid == rt_pid):
+            case [_xa_m0, pid, err] if _xa_m0 == sym("rt-done") and al_equal(pid, rt_pid):
                 return err
 
 # Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, _stdlib, XIF1 interfaces, and parallel user .xao2 builds.
@@ -5626,7 +5645,7 @@ def xal_incr_pipeline(user_paths, fstats, rt_x2, rt_hit, rt_seq_job, manifest_pa
         else:
             sums, sig_cache1, has_std_parse = xal_merge_all_summaries(user_paths, hit_map, miss_map, sig_cache0)
             _sv = (xal_save_sig_cache(secret, sig_cache_path, sig_cache1) if (not (misses is None)) else None)
-            include_stdlib = (not al_truthy(has_std_parse))
+            include_stdlib = al_bool((not al_truthy(has_std_parse)))
             scan_ns = al_wrap((sys_time_ns() - t_scan0))
             t_comp0 = sys_time_ns()
             std_x2 = xal_path_join(cache_dir, ("_stdlib_" + comp_key + ".xao2"))
@@ -5678,8 +5697,8 @@ def xal_build_manifest_private(manifest_path, out_elf, compiler, cache_dir, wb_p
     raw_target = (al_at(compiler, 4) if (al_len(compiler) > 4) else "x86_64-linux")
     key_path = (al_at(compiler, 5) if (al_len(compiler) > 5) else None)
     staging_dir = (al_at(compiler, 6) if (al_len(compiler) > 6) else None)
-    target = xal_norm_target(("x86_64-linux" if ((raw_target is None) or (raw_target == "")) else raw_target))
-    is_a64 = (target == "aarch64-linux")
+    target = xal_norm_target(("x86_64-linux" if ((raw_target is None) or al_equal(raw_target, "")) else raw_target))
+    is_a64 = al_equal(target, "aarch64-linux")
     if (target is None):
         return (None, ("Invalid target (expected x86_64-linux or aarch64-linux): " + raw_target))
     elif ((workers < 0) or (workers > 64)):
@@ -5789,9 +5808,9 @@ def xal_run_self_test_sigs():
     ldf = al_at(sig, 1)
     refs = al_at(sig, 3)
     ext_str = xal_format_externs([cons("ext-fn", 1), cons("mut", cons(1, 1)), cons("log1", cons(1, cons(0, 1))), cons("um", cons(2, cons(1, 257)))])
-    if (not ((al_len(df) == 4) and (df.get("g-str") == 0) and (df.get("after-str") == 1) and (df.get("add-two") == 2) and (df.get("zero-nil") == 0))):
+    if (not (al_num_eq(al_len(df), 4) and al_num_eq(df.get("g-str"), 0) and al_num_eq(df.get("after-str"), 1) and al_num_eq(df.get("add-two"), 2) and al_num_eq(df.get("zero-nil"), 0))):
         return "Self-test failed: bad defuns map"
-    elif (not ((al_len(ldf) == 1) and (ldf.get("helper") == 0))):
+    elif (not (al_num_eq(al_len(ldf), 1) and al_num_eq(ldf.get("helper"), 0))):
         return "Self-test failed: bad local-defuns map"
     elif (not (("*ext-g*" in refs) and ("ext-fn" in refs))):
         return "Self-test failed: missing referenced_syms"
@@ -5799,7 +5818,7 @@ def xal_run_self_test_sigs():
         return "Self-test failed: comment or string leaked into referenced_syms"
     elif ("quoted-fn" in df):
         return "Self-test failed: quoted-fn wrongly recorded as defun"
-    elif (not (ext_str == "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")):
+    elif (not al_equal(ext_str, "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")):
         return ("Self-test failed: bad format-externs: " + ext_str)
     elif (not al_truthy(xal_is_int_slice("99999999999999999999", 0, 20))):
         return "Self-test failed: BigInt token should scan as integer"
@@ -5809,9 +5828,9 @@ def xal_run_self_test_sigs():
         mdf = al_at(msig, 0)
         mldf = al_at(msig, 1)
         mimps = al_at(msig, 4)
-        if (not ((al_len(mdf) == 2) and (mdf.get("util.math/add") == 2) and (mdf.get("util.math/typed") == 2))):
+        if (not (al_num_eq(al_len(mdf), 2) and al_num_eq(mdf.get("util.math/add"), 2) and al_num_eq(mdf.get("util.math/typed"), 2))):
             return "Self-test failed: bad module exported defuns map"
-        elif (not ((al_len(mldf) == 2) and (mldf.get("util.math/priv") == 1) and (mldf.get("util.math/unexp") == 0))):
+        elif (not (al_num_eq(al_len(mldf), 2) and al_num_eq(mldf.get("util.math/priv"), 1) and al_num_eq(mldf.get("util.math/unexp"), 0))):
             return "Self-test failed: bad module local-defuns map"
         elif (not (("base" in mimps) and ("helper" in mimps))):
             return "Self-test failed: missing module imports"
@@ -5873,13 +5892,13 @@ def xal_run_self_test_sigs():
                             hlp_tok = (bytes_u32(6) + "helper")
                             if ((string_find(al_at(sum_mm, 5), hlp_tok, 0) < 0) or (string_find(al_at(sum_mm_loc, 5), hlp_tok, 0) >= 0)):
                                 return "Self-test failed: cross-module top-level extern hidden by sibling module def"
-                            elif ((s_a1 == s_a2) or (s_b1 == s_b2) or (s_c1 == s_c2) or (s_d1 == s_d2) or (s_d1 == s_d3) or (s_d1 == s_d4) or (not (al_at(cmap1.get("u.aln"), 7) == s_a1))):
+                            elif (al_equal(s_a1, s_a2) or al_equal(s_b1, s_b2) or al_equal(s_c1, s_c2) or al_equal(s_d1, s_d2) or al_equal(s_d1, s_d3) or al_equal(s_d1, s_d4) or (not al_equal(al_at(cmap1.get("u.aln"), 7), s_a1))):
                                 return "Self-test failed: XSG7 decl signature mismatch"
-                            elif ((not (umap_u.get("mut") == 1)) or ("mut" in umap_s) or (al_at(sum_u, 7) == al_at(sum_s, 7)) or (not (umap_m.get("mfn") == 10)) or (not (umap_mod.get("um/mu") == 1)) or ("um/hu" in umap_mod)):
+                            elif ((not al_equal(umap_u.get("mut"), 1)) or ("mut" in umap_s) or al_equal(al_at(sum_u, 7), al_at(sum_s, 7)) or (not al_equal(umap_m.get("mfn"), 10)) or (not al_equal(umap_mod.get("um/mu"), 1)) or ("um/hu" in umap_mod)):
                                 return "Self-test failed: !unique umask extraction or hash invalidation"
-                            elif ((not (ext_u == "((mut 1 . 1))\n")) or (not (ext_s == "((mut . 1))\n"))):
+                            elif ((not al_equal(ext_u, "((mut 1 . 1))\n")) or (not al_equal(ext_s, "((mut . 1))\n"))):
                                 return ("Self-test failed: !unique externs formatting: " + ext_u + " / " + ext_s)
-                            elif (("cfn" in cpm_c0) or (not (cpm_c1.get("cfn") == 1)) or (al_at(sum_c0, 7) == al_at(sum_c1, 7)) or (not (cpm_c2.get("cret") == 258)) or (not (cpm_c3.get("cnil") == 129)) or (not (cpm_cm.get("cm/cpub") == 16)) or ("cm/chid" in cpm_cm) or (not (al_at(ccache1.get("c.aln"), 9) == al_at(sum_c1, 9)))):
+                            elif (("cfn" in cpm_c0) or (not al_equal(cpm_c1.get("cfn"), 1)) or al_equal(al_at(sum_c0, 7), al_at(sum_c1, 7)) or (not al_equal(cpm_c2.get("cret"), 258)) or (not al_equal(cpm_c3.get("cnil"), 129)) or (not al_equal(cpm_cm.get("cm/cpub"), 16)) or ("cm/chid" in cpm_cm) or (not al_equal(al_at(ccache1.get("c.aln"), 9), al_at(sum_c1, 9)))):
                                 return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip"
                             else:
                                 return None
@@ -5890,7 +5909,7 @@ def xal_run_self_test_xif():
     rec, err = xal_xif_parse(txt)
     if al_truthy(err):
         return ("Self-test failed: interface parse: " + err)
-    elif (not ((al_at(rec, 0) == ["pt", "make-pt", "mod:m"]) and (xal_list_len(al_at(rec, 1)) == 1) and (head(al_at(rec, 1)) == "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") and (xal_list_len(al_at(rec, 2)) == 1) and (al_at(head(al_at(rec, 2)), 0) == "make-pt") and (al_at(head(al_at(rec, 2)), 1) == 1) and (al_at(head(al_at(rec, 2)), 2) == "(def make-pt ((x any)) -> pt nil)"))):
+    elif (not (al_equal(al_at(rec, 0), ["pt", "make-pt", "mod:m"]) and al_num_eq(xal_list_len(al_at(rec, 1)), 1) and al_equal(head(al_at(rec, 1)), "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") and al_num_eq(xal_list_len(al_at(rec, 2)), 1) and al_equal(al_at(head(al_at(rec, 2)), 0), "make-pt") and al_num_eq(al_at(head(al_at(rec, 2)), 1), 1) and al_equal(al_at(head(al_at(rec, 2)), 2), "(def make-pt ((x any)) -> pt nil)"))):
         return "Self-test failed: bad interface record"
     else:
         _r2, e2 = xal_xif_parse("XIF0\n")
@@ -5932,11 +5951,11 @@ def xal_st_uniq_link_checks():
                 _st2, err_b = xal_link_xao_objects([q1, q2b], "/dev/null", 0, 1)
                 _st3, err_c = xal_link_xao_objects([q1, q2c], "/dev/null", 0, 1)
                 err_ok = xal_verify_uniq_links(xal_idx_list([q1, q2k], 0, None))
-                if (not (err_m == "Link error: cross-unit !unique contract mismatch for mut")):
+                if (not al_equal(err_m, "Link error: cross-unit !unique contract mismatch for mut")):
                     return ("Self-test failed: missing UNIQ_CHECKED not caught: " + (err_m if al_truthy(err_m) else "nil"))
-                elif (not (err_b == "Link error: cross-unit !unique contract mismatch for mut")):
+                elif (not al_equal(err_b, "Link error: cross-unit !unique contract mismatch for mut")):
                     return ("Self-test failed: mismatched UNIQ_CHECKED not caught: " + (err_b if al_truthy(err_b) else "nil"))
-                elif (not (err_c == "Link error: !unique function mut cannot escape as closure across .xao2")):
+                elif (not al_equal(err_c, "Link error: !unique function mut cannot escape as closure across .xao2")):
                     return ("Self-test failed: cross-unit closure escape not caught: " + (err_c if al_truthy(err_c) else "nil"))
                 elif al_truthy(err_ok):
                     return ("Self-test failed: valid UNIQ_CHECKED rejected: " + err_ok)
@@ -5945,7 +5964,7 @@ def xal_st_uniq_link_checks():
                     u_map = al_at(s_uq, 8)
                     s_mr = xal_scan_summary("(module M (def helper () 2))\n(def main () (helper))\n", 52, 1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                     cbin = al_at(s_mr, 5)
-                    if (not (u_map.get("f") == 3)):
+                    if (not al_num_eq(u_map.get("f"), 3)):
                         return ("Self-test failed: (!unique vec) + !map umask expected 3, got " + str(u_map.get("f")))
                     elif (string_find(cbin, (bytes_u32(6) + "helper"), 0) < 0):
                         return "Self-test failed: mod-raw hid top-level external helper"
@@ -6028,15 +6047,15 @@ def xal_st_cap_link_checks():
             err_cok = xal_verify_cap_links(xal_idx_list([q1, q2ck], 0, None))
             err_sok = xal_verify_cap_links(xal_idx_list([qself], 0, None))
             err_dyn_ok = xal_verify_cap_links(xal_idx_list([qu1, qu2], 0, None))
-            if (not (err_m == "Link error: cross-unit capability mismatch for log1")):
+            if (not al_equal(err_m, "Link error: cross-unit capability mismatch for log1")):
                 return ("Self-test failed: missing CAP_CHECKED not caught: " + (err_m if al_truthy(err_m) else "nil"))
-            elif (not (err_b == "Link error: cross-unit capability mismatch for log1")):
+            elif (not al_equal(err_b, "Link error: cross-unit capability mismatch for log1")):
                 return ("Self-test failed: mismatched CAP_CHECKED not caught: " + (err_b if al_truthy(err_b) else "nil"))
-            elif (not (err_c == "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")):
+            elif (not al_equal(err_c, "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")):
                 return ("Self-test failed: cap closure escape without !dyn not caught: " + (err_c if al_truthy(err_c) else "nil"))
-            elif (not (err_c2 == "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")):
+            elif (not al_equal(err_c2, "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn")):
                 return ("Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: " + (err_c2 if al_truthy(err_c2) else "nil"))
-            elif (not (err_pic == "Link error: cannot link pure dynamic closure call with escaping effectful closure")):
+            elif (not al_equal(err_pic, "Link error: cannot link pure dynamic closure call with escaping effectful closure")):
                 return ("Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: " + (err_pic if al_truthy(err_pic) else "nil"))
             elif (not (al_truthy(err_dyn_esc) and (string_find(err_dyn_esc, "Link error", 0) >= 0))):
                 return ("Self-test failed: !dyn closure escape without EFF_ESCAPE not caught: " + (err_dyn_esc if al_truthy(err_dyn_esc) else "nil"))
@@ -6059,9 +6078,9 @@ def xal_mktemp_dir(pfx):
     ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "")
     rc = head(ex)
     out = head(tail(ex))
-    if ((rc == 0) and (al_len(out) > 0)):
+    if (al_num_eq(rc, 0) and (al_len(out) > 0)):
         n = al_len(out)
-        clean = (al_sub(out, 0, al_wrap((n - 1))) if (al_at(out, al_wrap((n - 1))) == 10) else out)
+        clean = (al_sub(out, 0, al_wrap((n - 1))) if al_num_eq(al_at(out, al_wrap((n - 1))), 10) else out)
         return (clean, None)
     else:
         return (None, "Failed to create private temporary directory")
@@ -6082,7 +6101,7 @@ def xal_rm_temp_dir(dir):
 def xal_rc_expected_defs(forms, acc):
     if (forms is None):
         return acc
-    elif (pairp(head(forms)) and symbolp(head(head(forms))) and (str(head(head(forms))) == "def") and pairp(tail(head(forms))) and symbolp(head(tail(head(forms)))) and pairp(tail(tail(head(forms))))):
+    elif (pairp(head(forms)) and symbolp(head(head(forms))) and al_equal(str(head(head(forms))), "def") and pairp(tail(head(forms))) and symbolp(head(tail(head(forms)))) and pairp(tail(tail(head(forms))))):
         return xal_rc_expected_defs(tail(forms), map_put(acc, str(head(tail(head(forms)))), al_len(head(tail(tail(head(forms)))))))
     else:
         return xal_rc_expected_defs(tail(forms), acc)
@@ -6091,7 +6110,7 @@ def xal_rc_expected_defs(forms, acc):
 def xal_rc_map_same(a, b, ks):
     if (ks is None):
         return True
-    elif (not ((head(ks) in b) and (a.get(head(ks)) == b.get(head(ks))))):
+    elif (not ((head(ks) in b) and al_num_eq(a.get(head(ks)), b.get(head(ks))))):
         return None
     else:
         return xal_rc_map_same(a, b, tail(ks))
@@ -6106,7 +6125,7 @@ def xal_rc_check_text(label, txt):
         want = xal_rc_expected_defs(al_at(r, 1), {})
         sig = xal_scan_sigs(txt)
         got = al_at(sig, 0)
-        if ((al_len(want) == al_len(got)) and al_truthy(xal_rc_map_same(want, got, map_keys(want)))):
+        if (al_num_eq(al_len(want), al_len(got)) and al_truthy(xal_rc_map_same(want, got, map_keys(want)))):
             return None
         else:
             return (label + ": scanner defuns " + format_sexp(map_keys(got)) + " differ from the compiler reader's " + format_sexp(map_keys(want)))
@@ -6195,13 +6214,13 @@ def xal_run_self_test():
                                             return (None, ("Self-test link: " + lerr))
                                         else:
                                             st = sys_stat(elf_path)
-                                            is_exec = ((not ((nth(2, st) & 64) == 0)) if al_truthy(st) else None)
+                                            is_exec = (al_bool((not al_num_eq((nth(2, st) & 64), 0))) if al_truthy(st) else None)
                                             exres = sys_exec([elf_path], "")
                                             rc = head(exres)
                                             xal_rm_temp_dir(td)
                                             if (not al_truthy(is_exec)):
                                                 return (None, "Self-test failed: output ELF64 not executable")
-                                            elif (not (rc == 42)):
+                                            elif (not al_num_eq(rc, 42)):
                                                 return (None, ("Self-test ELF64 exited with " + str(rc) + ", expected 42"))
                                             else:
                                                 return (stats, None)
@@ -6215,31 +6234,31 @@ def xal_parse_cli(args, opts):
     else:
         flag = head(args)
         rem = tail(args)
-        if (flag == "--self-test"):
+        if al_equal(flag, "--self-test"):
             return xal_parse_cli(rem, map_put(opts, 7, True))
-        elif (flag == "--json"):
+        elif al_equal(flag, "--json"):
             return xal_parse_cli(rem, map_put(opts, 6, True))
-        elif (flag == "--manifest"):
+        elif al_equal(flag, "--manifest"):
             if (rem is None):
                 return (None, "Missing value for --manifest")
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 0, head(rem)))
-        elif (flag == "--out-elf"):
+        elif al_equal(flag, "--out-elf"):
             if (rem is None):
                 return (None, "Missing value for --out-elf")
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 1, head(rem)))
-        elif (flag == "--compiler"):
+        elif al_equal(flag, "--compiler"):
             if (rem is None):
                 return (None, "Missing value for --compiler")
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 2, head(rem)))
-        elif (flag == "--cache-dir"):
+        elif al_equal(flag, "--cache-dir"):
             if (rem is None):
                 return (None, "Missing value for --cache-dir")
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 3, head(rem)))
-        elif (flag == "--target"):
+        elif al_equal(flag, "--target"):
             if (rem is None):
                 return (None, "Missing value for --target")
             else:
@@ -6248,7 +6267,7 @@ def xal_parse_cli(args, opts):
                     return xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
                 else:
                     return (None, ("Invalid --target (expected x86_64-linux or aarch64-linux): " + head(rem)))
-        elif (flag == "--workers"):
+        elif al_equal(flag, "--workers"):
             if (rem is None):
                 return (None, "Missing value for --workers")
             else:
@@ -6257,7 +6276,7 @@ def xal_parse_cli(args, opts):
                     return xal_parse_cli(tail(rem), map_put(opts, 4, w))
                 else:
                     return (None, ("Invalid --workers (must be 0..64): " + head(rem)))
-        elif (flag == "--bss-size"):
+        elif al_equal(flag, "--bss-size"):
             if (rem is None):
                 return (None, "Missing value for --bss-size")
             else:
@@ -6278,22 +6297,22 @@ def xalj_hex_nibble(v):
 
 # Escape a special or invalid byte into its JSON string escape sequence.
 def xalj_json_esc_char(cc):
-    if (cc == 92):
+    if al_num_eq(cc, 92):
         return "\\\\"
-    elif (cc == 34):
+    elif al_num_eq(cc, 34):
         return "\\\""
-    elif (cc == 10):
+    elif al_num_eq(cc, 10):
         return "\\n"
-    elif (cc == 13):
+    elif al_num_eq(cc, 13):
         return "\\r"
-    elif (cc == 9):
+    elif al_num_eq(cc, 9):
         return "\\t"
     else:
         return ("\\u00" + xalj_hex_nibble(((cc >> 4) & 15)) + xalj_hex_nibble((cc & 15)))
 
 # Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
 def xalj_cont_at_p(s, i, n, lo, hi):
-    return ((i < n) and ((al_at(s, i) >= lo) and (al_at(s, i) <= hi)))
+    return (al_bool((i < n)) and (al_bool((al_at(s, i) >= lo)) and al_bool((al_at(s, i) <= hi))))
 
 # Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
 # byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
@@ -6305,12 +6324,12 @@ def xalj_utf8_len(s, i, n):
             return 2
         else:
             return 0
-    elif (c == 224):
+    elif al_num_eq(c, 224):
         if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 160, 191)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))):
             return 3
         else:
             return 0
-    elif (c == 237):
+    elif al_num_eq(c, 237):
         if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 159)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))):
             return 3
         else:
@@ -6320,12 +6339,12 @@ def xalj_utf8_len(s, i, n):
             return 3
         else:
             return 0
-    elif (c == 240):
+    elif al_num_eq(c, 240):
         if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 144, 191)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))):
             return 4
         else:
             return 0
-    elif (c == 244):
+    elif al_num_eq(c, 244):
         if (al_truthy(xalj_cont_at_p(s, al_wrap((i + 1)), n, 128, 143)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) and al_truthy(xalj_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))):
             return 4
         else:
@@ -6347,7 +6366,7 @@ def xalj_json_esc_loop(s, i, n, seg, acc):
     else:
         cc = al_at(s, i)
         if (cc < 128):
-            if ((cc == 34) or (cc == 92) or (cc < 32)):
+            if (al_num_eq(cc, 34) or al_num_eq(cc, 92) or (cc < 32)):
                 acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
                 return xalj_json_esc_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xalj_json_esc_char(cc), acc2))
             else:
@@ -6404,7 +6423,7 @@ def xal_st_name_escape():
                 return "name-escape: empty name not re-escaped"
             else:
                 o2, e2 = xal_parse_xao1(s1)
-                if (al_truthy(e2) or (not (al_at(o2, 7) == defs))):
+                if (al_truthy(e2) or (not al_equal(al_at(o2, 7), defs))):
                     return "name-escape: serialize/parse round trip differs"
                 else:
                     _o3, e3 = xal_parse_xao1("XAO1 o_bad_\nTEXT_DEF xfn:a\\q 0\nEND\n")
@@ -6416,7 +6435,7 @@ def xal_st_name_escape():
 # Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
 # Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
 def xal_st_hex_ok_p(h):
-    return ((al_len(h) == 64) and (h == string_downcase(h)))
+    return (al_bool(al_num_eq(al_len(h), 64)) and al_equal(h, string_downcase(h)))
 
 # Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
 def xal_st_cache_checks_1():
@@ -6425,21 +6444,21 @@ def xal_st_cache_checks_1():
     k1 = xal_manifest_key("ck", fa)
     k2 = xal_manifest_key("ck", fb)
     k3 = xal_manifest_key("ck2", fa)
-    if (not (xal_hash16("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")):
+    if (not al_equal(xal_hash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")):
         return "cache self-test: xal-hash16 is not SHA-256"
     elif (not al_truthy(xal_st_hex_ok_p(k1))):
         return "cache self-test: manifest key is not a 256-bit hex digest"
-    elif (k1 == k2):
+    elif al_equal(k1, k2):
         return "cache self-test: manifest key unchanged after a one-byte source change"
-    elif (k1 == k3):
+    elif al_equal(k1, k3):
         return "cache self-test: manifest key ignores the compiler key"
-    elif (xal_hash16("(def f () 1)") == xal_hash16("(def f () 2)")):
+    elif al_equal(xal_hash16("(def f () 1)"), xal_hash16("(def f () 2)")):
         return "cache self-test: source hash ignores a one-byte change"
-    elif (xal_hash16_multi(["ab", "c"]) == xal_hash16_multi(["a", "bc"])):
+    elif al_equal(xal_hash16_multi(["ab", "c"]), xal_hash16_multi(["a", "bc"])):
         return "cache self-test: multi-key encoding is ambiguous"
-    elif (xal_plan_file_name() == "_plan_v1.bin"):
+    elif al_equal(xal_plan_file_name(), "_plan_v1.bin"):
         return "cache self-test: plan cache format not bumped"
-    elif (xal_sig_file_name() == "_sigs_v5.bin"):
+    elif al_equal(xal_sig_file_name(), "_sigs_v5.bin"):
         return "cache self-test: sig cache format not bumped"
     else:
         return None
@@ -6509,7 +6528,7 @@ def xal_st_cache_dir_checks(td):
         key = "0123456789abcdef0123456789abcdef0123456789abcdef"
         sg = xa_try((lambda : xal_load_sig_cache(key, xal_path_join(td, xal_sig_file_name()))))
         pl = xa_try((lambda : xal_try_load_plan(key, xal_path_join(td, xal_plan_file_name()), xal_hash16("m"), td)))
-        if (not (al_eq(al_at(sg, 0), sym("ok")) and (xal_list_len(map_keys(al_at(sg, 1))) == 0))):
+        if (not (al_eq(al_at(sg, 0), sym("ok")) and al_num_eq(xal_list_len(map_keys(al_at(sg, 1))), 0))):
             return "cache self-test: old-format sig cache was not ignored"
         elif (not al_eq(al_at(pl, 0), sym("ok"))):
             return "cache self-test: old-format plan cache was not ignored"
@@ -6568,7 +6587,7 @@ def xal_st_cli_alias_reject(label, exe, kf, man, comp, cdir, out, want_sub):
     cmd = (["/usr/bin/env", ("ALIEN_XAO_KEY_FILE=" + kf), exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] if al_truthy(kf) else [exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir])
     r = sys_exec(cmd, "")
     comb = (head(tail(r)) + nth(2, r))
-    if (head(r) == 0):
+    if al_num_eq(head(r), 0):
         return ("cache-alias CLI (" + label + "): accepted aliased --out-elf " + out)
     elif (string_find(comb, want_sub, 0) < 0):
         return ("cache-alias CLI (" + label + "): expected '" + want_sub + "', got: " + xal_tail_str(comb, 200))
@@ -6603,10 +6622,10 @@ def xal_st_cache_alias_checks(td):
     wc = xa_try((lambda : bytes_write_file("fake-compiler-bytes", comp, 448)))
     ws = xa_try((lambda : bytes_write_file("(def xa-cli-main () 0)\n", src, 384)))
     wm = xa_try((lambda : bytes_write_file((src + "\n"), man, 384)))
-    if (not ((head(setup) == 0) and al_eq(al_at(wc, 0), sym("ok")) and al_eq(al_at(ws, 0), sym("ok")) and al_eq(al_at(wm, 0), sym("ok")))):
+    if (not (al_num_eq(head(setup), 0) and al_eq(al_at(wc, 0), sym("ok")) and al_eq(al_at(ws, 0), sym("ok")) and al_eq(al_at(wm, 0), sym("ok")))):
         return "cache-alias self-test: cannot create fixtures"
     else:
-        return al_or(xal_st_alias_expect_hit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-slash", (cdir + "/"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-dot", xal_path_join(cdir, "."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-dotdot", xal_path_join(cdir, ".."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-sub-dotdot2", xal_path_join(cdir, "sub/../.."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-sym", sym_cdir, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file"), lambda: al_or(xal_st_alias_expect_hit("key-sym", sym_key, cdir, kfile, plan, sdir, "cache key file"), lambda: al_or(xal_st_alias_expect_hit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file"), lambda: al_or(xal_st_alias_expect_hit("plan-dangling-sym", sym_plan, cdir, kfile, plan, sdir, "plan file"), lambda: al_or(xal_st_alias_expect_hit("cache-new-file", xal_path_join(cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-new-sub", xal_path_join(cdir, "sub/new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-new", xal_path_join(sym_cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dangling-sym", sym_new, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-pointing-out", out_in_cache, cdir_sym, kfile, "", sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-pointing-out-slash", (out_in_cache + "/"), cdir_sym, kfile, "", sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_hit("stage-file", xal_path_join(sdir, "compiler"), cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_hit("stage-new", xal_path_join(sdir, "new.elf"), cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_ok("normal-new", xal_path_join(td, "normal.elf"), cdir, kfile, plan, sdir), lambda: al_or(xal_st_alias_expect_ok("sibling-prefix", xal_path_join(cdir2, "sibling.elf"), cdir, kfile, plan, sdir), lambda: al_or(xal_st_alias_expect_ok("new-parent-dir", xal_path_join(td, "fresh_out/normal.elf"), cdir, kfile, plan, sdir), lambda: al_or((lambda a1, e1: (lambda a2, e2: (lambda a3, e3: (lambda a4, e4: ("cache-alias self-test: symlink to input was not caught" if (al_truthy(e1) or (not (a1 == src))) else ("cache-alias self-test: dangling symlink to non-existent input was not caught" if (al_truthy(e2) or (a2 is None)) else ("cache-alias self-test: symlinked-dir path to input was not caught" if (al_truthy(e3) or (not (a3 == src))) else ("cache-alias self-test: non-existent non-aliasing output falsely flagged" if (al_truthy(e4) or al_truthy(a4)) else None)))))(*(xal_output_input_alias(xal_path_join(td, "brand_new.elf"), [comp, man, src]))))(*(xal_output_input_alias(xal_path_join(sym_dir, "u.aln"), [comp, man, src]))))(*(xal_output_input_alias(sym_dang_in, [xal_path_join(td, "not_yet.aln")]))))(*(xal_output_input_alias(sym_in, [comp, man, src]))), lambda: al_or((lambda lf_path: (lambda alias, err: ("cache-alias self-test: input with a newline was not caught" if (al_truthy(err) or (not (alias == lf_path))) else None))(*(xal_output_input_alias(lf_path, [comp, lf_path, src]))))(xal_path_join(td, "line\nbreak.aln")), lambda: al_or((lambda fake_comp: (lambda _s1, b1: (lambda _s2, b2: (lambda _s3, b3: (lambda _s4, b4: ("cache-alias private: plan file not rejected" if ((b1 is None) or (string_find(b1, "plan file", 0) < 0)) else ("cache-alias private: dangling plan symlink not rejected" if ((b2 is None) or (string_find(b2, "plan file", 0) < 0)) else ("cache-alias private: key file not rejected" if ((b3 is None) or (string_find(b3, "key file", 0) < 0)) else ("cache-alias private: staging path not rejected" if ((b4 is None) or (string_find(b4, "staging directory", 0) < 0)) else None)))))(*(xal_build_manifest_private(man, xal_path_join(sdir, "new.elf"), fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, kfile, fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, sym_plan, fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, plan, fake_comp, cdir, cons(1, 65536)))))([comp, "ck", comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", kfile, sdir]), lambda: al_or(xal_st_cli_alias_reject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases"), lambda: al_or(xal_st_cli_alias_reject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-key", exe, kfile, man, comp, cdir, sym_key, "cache key file"), lambda: al_or(xal_st_cli_alias_reject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-plan", exe, kfile, man, comp, cdir, sym_plan, "plan file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-new", exe, kfile, man, comp, cdir, sym_new, "cache directory"), lambda: al_or(xal_st_cli_alias_reject("cli-sub-in-cache", exe, kfile, man, comp, cdir, xal_path_join(cdir, "sub/evil"), "cache directory"), lambda: al_or(("cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" if al_truthy(sys_stat(xal_path_join(cdir, "sub"))) else None), lambda: (lambda rd: (lambda comb: ("cache-alias CLI (default-key): accepted default key file as --out-elf" if (head(rd) == 0) else (("cache-alias CLI (default-key): expected 'cache key file', got: " + xal_tail_str(comb, 200)) if (string_find(comb, "cache key file", 0) < 0) else ("cache-alias CLI: key file content was modified" if (not (read_file(kfile) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) else None))))((head(tail(rd)) + nth(2, rd))))(sys_exec(["/usr/bin/env", "-u", "ALIEN_XAO_KEY_FILE", "-u", "XDG_CONFIG_HOME", ("HOME=" + fhome), exe, "--manifest", man, "--out-elf", defkey, "--compiler", comp, "--cache-dir", cdir], "")))))))))))))))))))))))))))))))))))
+        return al_or(xal_st_alias_expect_hit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-slash", (cdir + "/"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-dot", xal_path_join(cdir, "."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-dotdot", xal_path_join(cdir, ".."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-sub-dotdot2", xal_path_join(cdir, "sub/../.."), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dir-sym", sym_cdir, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file"), lambda: al_or(xal_st_alias_expect_hit("key-sym", sym_key, cdir, kfile, plan, sdir, "cache key file"), lambda: al_or(xal_st_alias_expect_hit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file"), lambda: al_or(xal_st_alias_expect_hit("plan-dangling-sym", sym_plan, cdir, kfile, plan, sdir, "plan file"), lambda: al_or(xal_st_alias_expect_hit("cache-new-file", xal_path_join(cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-new-sub", xal_path_join(cdir, "sub/new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-new", xal_path_join(sym_cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-dangling-sym", sym_new, cdir, kfile, plan, sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-pointing-out", out_in_cache, cdir_sym, kfile, "", sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("cache-sym-pointing-out-slash", (out_in_cache + "/"), cdir_sym, kfile, "", sdir, "cache directory"), lambda: al_or(xal_st_alias_expect_hit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_hit("stage-file", xal_path_join(sdir, "compiler"), cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_hit("stage-new", xal_path_join(sdir, "new.elf"), cdir, kfile, plan, sdir, "staging directory"), lambda: al_or(xal_st_alias_expect_ok("normal-new", xal_path_join(td, "normal.elf"), cdir, kfile, plan, sdir), lambda: al_or(xal_st_alias_expect_ok("sibling-prefix", xal_path_join(cdir2, "sibling.elf"), cdir, kfile, plan, sdir), lambda: al_or(xal_st_alias_expect_ok("new-parent-dir", xal_path_join(td, "fresh_out/normal.elf"), cdir, kfile, plan, sdir), lambda: al_or((lambda a1, e1: (lambda a2, e2: (lambda a3, e3: (lambda a4, e4: ("cache-alias self-test: symlink to input was not caught" if (al_truthy(e1) or (not al_equal(a1, src))) else ("cache-alias self-test: dangling symlink to non-existent input was not caught" if (al_truthy(e2) or (a2 is None)) else ("cache-alias self-test: symlinked-dir path to input was not caught" if (al_truthy(e3) or (not al_equal(a3, src))) else ("cache-alias self-test: non-existent non-aliasing output falsely flagged" if (al_truthy(e4) or al_truthy(a4)) else None)))))(*(xal_output_input_alias(xal_path_join(td, "brand_new.elf"), [comp, man, src]))))(*(xal_output_input_alias(xal_path_join(sym_dir, "u.aln"), [comp, man, src]))))(*(xal_output_input_alias(sym_dang_in, [xal_path_join(td, "not_yet.aln")]))))(*(xal_output_input_alias(sym_in, [comp, man, src]))), lambda: al_or((lambda lf_path: (lambda alias, err: ("cache-alias self-test: input with a newline was not caught" if (al_truthy(err) or (not al_equal(alias, lf_path))) else None))(*(xal_output_input_alias(lf_path, [comp, lf_path, src]))))(xal_path_join(td, "line\nbreak.aln")), lambda: al_or((lambda fake_comp: (lambda _s1, b1: (lambda _s2, b2: (lambda _s3, b3: (lambda _s4, b4: ("cache-alias private: plan file not rejected" if ((b1 is None) or (string_find(b1, "plan file", 0) < 0)) else ("cache-alias private: dangling plan symlink not rejected" if ((b2 is None) or (string_find(b2, "plan file", 0) < 0)) else ("cache-alias private: key file not rejected" if ((b3 is None) or (string_find(b3, "key file", 0) < 0)) else ("cache-alias private: staging path not rejected" if ((b4 is None) or (string_find(b4, "staging directory", 0) < 0)) else None)))))(*(xal_build_manifest_private(man, xal_path_join(sdir, "new.elf"), fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, kfile, fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, sym_plan, fake_comp, cdir, cons(1, 65536)))))(*(xal_build_manifest_private(man, plan, fake_comp, cdir, cons(1, 65536)))))([comp, "ck", comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", kfile, sdir]), lambda: al_or(xal_st_cli_alias_reject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases"), lambda: al_or(xal_st_cli_alias_reject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-key", exe, kfile, man, comp, cdir, sym_key, "cache key file"), lambda: al_or(xal_st_cli_alias_reject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-plan", exe, kfile, man, comp, cdir, sym_plan, "plan file"), lambda: al_or(xal_st_cli_alias_reject("cli-sym-new", exe, kfile, man, comp, cdir, sym_new, "cache directory"), lambda: al_or(xal_st_cli_alias_reject("cli-sub-in-cache", exe, kfile, man, comp, cdir, xal_path_join(cdir, "sub/evil"), "cache directory"), lambda: al_or(("cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" if al_truthy(sys_stat(xal_path_join(cdir, "sub"))) else None), lambda: (lambda rd: (lambda comb: ("cache-alias CLI (default-key): accepted default key file as --out-elf" if al_num_eq(head(rd), 0) else (("cache-alias CLI (default-key): expected 'cache key file', got: " + xal_tail_str(comb, 200)) if (string_find(comb, "cache key file", 0) < 0) else ("cache-alias CLI: key file content was modified" if (not al_equal(read_file(kfile), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) else None))))((head(tail(rd)) + nth(2, rd))))(sys_exec(["/usr/bin/env", "-u", "ALIEN_XAO_KEY_FILE", "-u", "XDG_CONFIG_HOME", ("HOME=" + fhome), exe, "--manifest", man, "--out-elf", defkey, "--compiler", comp, "--cache-dir", cdir], "")))))))))))))))))))))))))))))))))))
 
 # Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 # !caps: (!io !fs !exec !actors !try)
@@ -6636,9 +6655,9 @@ def xal_st_a64_xao6_and_parse():
         o2, e2 = xal_decode_xao2(enc)
         if al_truthy(e2):
             return ("a64 XAO6 decode failed: " + e2)
-        elif ((xal_read_u32_at(enc, 4) & 16) == 0):
+        elif al_num_eq((xal_read_u32_at(enc, 4) & 16), 0):
             return "a64 XAO6 flags bit 4 (16) not set"
-        elif (not ((al_len(o2) == 23) and al_truthy(al_at(o2, 22)))):
+        elif (not (al_num_eq(al_len(o2), 23) and al_truthy(al_at(o2, 22)))):
             return "a64 XAO6 decode did not set slot 22 = t"
         else:
             ser = xal_serialize_xao1(o2)
@@ -6724,25 +6743,25 @@ def xal_st_a64_link_and_relocs():
                     w_init5 = xal_read_u32_at(elf, 264)
                     w_init6 = xal_read_u32_at(elf, 268)
                     v_crel64 = xal_read_u64_at(elf, 65552)
-                    if (not (emach == 183)):
+                    if (not al_num_eq(emach, 183)):
                         return ("a64 ELF64 e_machine expected 183, got " + str(emach))
-                    elif (not ((p1_align == 65536) and (p2_align == 65536) and (p2_off == 65536) and (p2_va == 4259840))):
+                    elif (not (al_num_eq(p1_align, 65536) and al_num_eq(p2_align, 65536) and al_num_eq(p2_off, 65536) and al_num_eq(p2_va, 4259840))):
                         return "a64 ELF64 64KiB p_align/dataoff mismatch"
-                    elif (not ((w_pad1 == 3573751839) and (w_pad2 == 3573751839))):
+                    elif (not (al_num_eq(w_pad1, 3573751839) and al_num_eq(w_pad2, 3573751839))):
                         return "a64 inter-object NOP padding mismatch"
-                    elif (not (w_bl == 2483027984)):
+                    elif (not al_num_eq(w_bl, 2483027984)):
                         return ("a64 CALL26 mismatch: " + str(w_bl))
-                    elif (not (w_b == 335544328)):
+                    elif (not al_num_eq(w_b, 335544328)):
                         return ("a64 JUMP26 mismatch: " + str(w_b))
-                    elif (not ((w_adrp == 2415919233) and (w_add == 2432696353))):
+                    elif (not (al_num_eq(w_adrp, 2415919233) and al_num_eq(w_add, 2432696353))):
                         return "a64 external ADR21 mismatch"
-                    elif (not (v_abs64 == 4259848)):
+                    elif (not al_num_eq(v_abs64, 4259848)):
                         return ("a64 ABS64 mismatch: " + str(v_abs64))
-                    elif (not ((w_loc_adrp == 2415919234) and (w_loc_add == 2432712770))):
+                    elif (not (al_num_eq(w_loc_adrp, 2415919234) and al_num_eq(w_loc_add, 2432712770))):
                         return "a64 local ADR21 mismatch"
-                    elif (not ((w_init0 == 2847898621) and (w_init1 == 2432697341) and (w_init2 == 3506455551) and (w_init3 == 2835382271) and (w_init_bl == 2550136820) and (w_init4 == 2432697279) and (w_init5 == 2831252477) and (w_init6 == 3596551104))):
+                    elif (not (al_num_eq(w_init0, 2847898621) and al_num_eq(w_init1, 2432697341) and al_num_eq(w_init2, 3506455551) and al_num_eq(w_init3, 2835382271) and al_num_eq(w_init_bl, 2550136820) and al_num_eq(w_init4, 2432697279) and al_num_eq(w_init5, 2831252477) and al_num_eq(w_init6, 3596551104))):
                         return "a64 xa_init_program stub mismatch"
-                    elif (not (v_crel64 == 4194516)):
+                    elif (not al_num_eq(v_crel64, 4194516)):
                         return "a64 CDATA_REL64 mismatch"
                     else:
                         return None
@@ -6756,7 +6775,7 @@ def xal_st_a64_veneer_and_guards():
     q_o2 = xal_build_obj_arch("o_ven_", None, None, o2_b, [cons("target_near", 0), cons("target_far", 64)], None, "", None, "", None, "", None, None, None, True)
     q_x64 = xal_build_obj("_runtime", None, True, xal_bytes_of([195]), [cons("_start", 0)], None, "", None, "", None, "", None, None, None)
     _ms, merr = xal_link_xao_objects([q_x64, q_o2], "/dev/null", 0, 1)
-    if (not (merr == "Cannot link mixed x86-64 and aarch64 objects")):
+    if (not al_equal(merr, "Cannot link mixed x86-64 and aarch64 objects")):
         return ("a64 mixed-arch guard mismatch: " + (merr if al_truthy(merr) else "nil"))
     else:
         td, td_err = xal_mktemp_dir("xa_a64_veneer")
@@ -6788,25 +6807,25 @@ def xal_st_a64_veneer_and_guards():
                 fake_fs = [[0, "a.aln", 1, 0, xal_hash16("x")]]
                 cli_a64, cli_err1 = xal_parse_cli(["--target", "arm64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
                 _cli_bad, cli_err2 = xal_parse_cli(["--target", "riscv64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
-                if (not (w_far_bl == 2483027972)):
+                if (not al_num_eq(w_far_bl, 2483027972)):
                     return ("a64 veneer bl mismatch: " + str(w_far_bl))
-                elif (not (w_far_b == 335544323)):
+                elif (not al_num_eq(w_far_b, 335544323)):
                     return ("a64 veneer b mismatch: " + str(w_far_b))
-                elif (not (w_near_bl == 2483027974)):
+                elif (not al_num_eq(w_near_bl, 2483027974)):
                     return ("a64 near direct bl mismatch: " + str(w_near_bl))
-                elif (not ((v0 == exp_v0) and (v1 == exp_v1) and (v2 == exp_v2) and (v3 == exp_v3))):
+                elif (not (al_num_eq(v0, exp_v0) and al_num_eq(v1, exp_v1) and al_num_eq(v2, exp_v2) and al_num_eq(v3, exp_v3))):
                     return "a64 x16 veneer instruction words mismatch"
-                elif (not (xal_read_u64_at(elf, al_wrap((64 + 32))) == 316)):
+                elif (not al_num_eq(xal_read_u64_at(elf, al_wrap((64 + 32))), 316)):
                     return "a64 veneer island codeend / deduplication mismatch"
-                elif (k_x64 == k_a64):
+                elif al_equal(k_x64, k_a64):
                     return "cache key collided between x86_64-linux and aarch64-linux"
-                elif (xal_plan_file_name_for("x86_64-linux") == xal_plan_file_name_for("aarch64-linux")):
+                elif al_equal(xal_plan_file_name_for("x86_64-linux"), xal_plan_file_name_for("aarch64-linux")):
                     return "plan file name collided between x86_64-linux and aarch64-linux"
-                elif (xal_sig_file_name_for("x86_64-linux") == xal_sig_file_name_for("aarch64-linux")):
+                elif al_equal(xal_sig_file_name_for("x86_64-linux"), xal_sig_file_name_for("aarch64-linux")):
                     return "sig file name collided between x86_64-linux and aarch64-linux"
-                elif (xal_manifest_key(k_x64, fake_fs) == xal_manifest_key(k_a64, fake_fs)):
+                elif al_equal(xal_manifest_key(k_x64, fake_fs), xal_manifest_key(k_a64, fake_fs)):
                     return "manifest key collided between x86_64-linux and aarch64-linux"
-                elif (al_truthy(cli_err1) or (not (al_at(cli_a64, 8) == "aarch64-linux"))):
+                elif (al_truthy(cli_err1) or (not al_equal(al_at(cli_a64, 8), "aarch64-linux"))):
                     return "alien-link --target arm64-linux normalization failed"
                 elif (cli_err2 is None):
                     return "alien-link invalid --target was not rejected"
@@ -6860,15 +6879,15 @@ def xal_st_a64_fwd_veneer_and_guards():
                 return "a64 forward veneer test geometry invalid"
             elif ((veneer_va >= obj1_va) or (al_wrap((veneer_va - pc)) >= thresh)):
                 return "a64 forward veneer placement invalid"
-            elif (not (w_bl == 2483027972)):
+            elif (not al_num_eq(w_bl, 2483027972)):
                 return ("a64 forward veneer bl mismatch: " + str(w_bl))
-            elif (not ((v0 == exp_v0) and (v1 == exp_v1) and (v2 == exp_v2) and (v3 == exp_v3))):
+            elif (not (al_num_eq(v0, exp_v0) and al_num_eq(v1, exp_v1) and al_num_eq(v2, exp_v2) and al_num_eq(v3, exp_v3))):
                 return "a64 forward veneer x16 words mismatch"
             elif ((err_nop is None) or (string_find(err_nop, "invalid AArch64 ADR21 template or rd=31", 0) < 0)):
                 return "a64 ADR21 NOP;NOP template was not rejected"
             elif ((err_xzr is None) or (string_find(err_xzr, "invalid AArch64 ADR21 template or rd=31", 0) < 0)):
                 return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
-            elif (not ((xal_norm_target("arm64-linux") == "aarch64-linux") and (xal_norm_target("x86-64-linux") == "x86_64-linux") and (xal_norm_target("riscv64-linux") is None))):
+            elif (not (al_equal(xal_norm_target("arm64-linux"), "aarch64-linux") and al_equal(xal_norm_target("x86-64-linux"), "x86_64-linux") and (xal_norm_target("riscv64-linux") is None))):
                 return "xal-norm-target failed"
             elif (not al_eq(al_at(rtag_bad, 0), sym("err"))):
                 return "xal-a64-rel-tag accepted invalid kind 4"
@@ -6904,7 +6923,7 @@ def xal_usage_line():
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args):
-    return (pairp(cli_args) and ((head(cli_args) == "--help") or (head(cli_args) == "-h")))
+    return (pairp(cli_args) and (al_equal(head(cli_args), "--help") or al_equal(head(cli_args), "-h")))
 
 # Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 # !caps: (!io !fs !exec !actors !try)
@@ -6936,11 +6955,11 @@ def xa_cli_main():
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
             target = al_at(opts, 8)
-            if ((man == "") or (out_elf == "") or (comp == "")):
+            if (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
                 return 1
             else:
-                cdir = (xal_path_join(xal_path_dirname(out_elf), ".xao_cache") if (cdir0 == "") else cdir0)
+                cdir = (xal_path_join(xal_path_dirname(out_elf), ".xao_cache") if al_equal(cdir0, "") else cdir0)
                 st, berr = xal_build_manifest_target(man, out_elf, comp, cdir, cons(workers, bss_sz), target)
                 if al_truthy(berr):
                     print(("ERROR: " + berr))

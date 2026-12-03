@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -76,7 +79,7 @@ defmacro(xatCmdCallOk, bin(arg1, arg2, fn, exp, msg), quasiquote(xatExpectOkExac
 
 /** Test whether a substring appears anywhere inside a target string. */
 function xatContains(hay, needle) {
-  return (stringFind(hay, needle, 0n) >= 0n);
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Test whether a string begins with a given prefix. */
@@ -97,7 +100,7 @@ function xatEndswith(s, sfx) {
 
 /** Classify ASCII whitespace byte codes (space, tab, LF, CR). */
 function xatIsWsCc(cc) {
-  return ((cc === 32n) || ((cc === 9n) || ((cc === 10n) || (cc === 13n))));
+  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Scan backward past trailing LF/CR bytes to normalize subprocess output. */
@@ -340,7 +343,7 @@ function xatMapPutList(m, xs) {
 /** Check whether a filesystem path exists via `sys-stat`. */
 /** @caps !fs-ro */
 function xatStatExists(path) {
-  return (!(sysStat(path) === null));
+  return al_bool((!(sysStat(path) === null)));
 }
 
 /** Probe standard system directories for an executable regular file matching a bare tool name. */
@@ -783,7 +786,7 @@ function xatDmKillLeftovers(td) {
 function xatDmColdCompile(comp, lp, bp, o2) {
   const entry = (al_truthy(o2) ? "xa-compile-to-elf-o2" : "xa-compile-to-elf-packed");
   const r = sysExec([comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp], "");
-  return [(head(r) === 0n), (head(tail(r)) + nth(2n, r))];
+  return [al_bool((head(r) === 0n)), (head(tail(r)) + nth(2n, r))];
 }
 
 /**
@@ -880,7 +883,7 @@ function xatSafeUnlink(path) {
 /** Check whether both optional GNU `as` and `ld` tools are installed for GAS-backend parity checks. */
 /** @caps (!fs-ro !exec) */
 function xatGasAvailable() {
-  return ((!(al_equal(xatWhich("as"), ""))) && (!(al_equal(xatWhich("ld"), ""))));
+  return (al_bool((!(al_equal(xatWhich("as"), "")))) && al_bool((!(al_equal(xatWhich("ld"), "")))));
 }
 
 /** Compile a `.aln` file via `xa-compile-to-gas`, assemble with `as --64`, and link with `ld`. */
@@ -1078,12 +1081,12 @@ function xatStripCap(rest) {
     const c0 = head(rest);
     if ((symbolp(c0) && al_truthy((() => {
   const s = String(c0);
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })()))) {
       return tail(rest);
     } else if ((pairp(c0) && symbolp(head(c0)) && al_truthy((() => {
   const s = String(head(c0));
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })()))) {
       return tail(rest);
     } else {
@@ -7287,7 +7290,7 @@ function xatCheckP17a(cliBin, comp, td) {
 /** Check whether a usable `lean` binary is present on the host. */
 /** @caps !exec */
 function xatHasLeanP() {
-  return (!(al_equal(xatLeanPath(), "")));
+  return al_bool((!(al_equal(xatLeanPath(), ""))));
 }
 
 /** Phase 18B: verify inline parameter/return refinements at -O1/-O2/`--check-contracts` and (when Lean is installed) 8 `--verify` proof checks. */
@@ -8735,7 +8738,7 @@ function xatRgPrintLines(lines, kn) {
 /** Lexicographically compare two strings byte-by-byte for deterministic corpus ordering. */
 function xatStrLtLoop(a, b, idx, na, nb) {
   if ((idx >= na)) {
-    return (na < nb);
+    return al_bool((na < nb));
   } else if ((idx >= nb)) {
     return null;
   } else if ((al_at(a, idx) < al_at(b, idx))) {
@@ -8994,7 +8997,7 @@ function xatRgExecLeg(dm, comp, evalBin, td, name, lp, exp, cerr, sub, modes) {
   xatSafeUnlink(b1);
   const acc1 = ((rGc === null) ? null : [rGc]);
   return [((rO1 === null) ? acc1 : cons(rO1, acc1)), dmh];
-})() : [null, (!(dm === null))]);
+})() : [null, al_bool((!(dm === null)))]);
   const rEv = (al_truthy(mEv) ? cons("eval", xatRgNoteLine(name, "eval", ((al_equal(evalBin, "") || (xatStatExists(evalBin) === null)) ? ("regress " + name + " eval: alien-eval binary '" + evalBin + "' not found (part of the toolchain; cannot skip)") : (al_truthy(cerr) ? xatRgExpectEvalCerr([evalBin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) : xatRgExpectLine([evalBin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval")))))) : null);
   return [((rEv === null) ? resO1Gc : xatAppendList(resO1Gc, [rEv])), h1];
 }
@@ -9050,7 +9053,7 @@ function xatRgExecUnit(dm, comp, evalBin, qemu, td, unit) {
     const m = xatRgKindToAirMode(kind);
     const bp = xatPathJoin(td, ("rg_" + name + "_" + m));
     const r = xatRgAirResult(comp, qemu, m, name, lp, bp, exp, cerr, sub, known);
-    return cons(((r === null) ? null : [cons(m, r)]), (!(dm === null)));
+    return cons(((r === null) ? null : [cons(m, r)]), al_bool((!(dm === null))));
   }
 }
 
@@ -9736,7 +9739,7 @@ function xatCleanupAndFinishCfg(cfg, td, t0, res) {
   const nps = nth(3n, res);
   const nfail = xatListLen(fails);
   const totMs = xatMsSince(t0);
-  const workerP = (!(cfg.get("worker") === null));
+  const workerP = al_bool((!(cfg.get("worker") === null)));
   xatWriteWorkerOuts(cfg, skips, npass, nws, nps, fails);
   if ((!al_truthy(workerP))) {
     print(("=== SUMMARY: PASS=" + String(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + String(nws) + " SKIPPED-PHASES=" + String(nps) + " FAIL=" + String(nfail) + " SKIP=" + String(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
@@ -10062,8 +10065,8 @@ function xatAggregateBuckets(idx, specs, td, resMap, npass, failsRev, nws, nps) 
         const cNws = nth(1n, parsed);
         const cNps = nth(2n, parsed);
         const cFails = nth(3n, parsed);
-        const zeroRun = ((cNpass === 0n) && ((cNps === 0n) && (cFails === null)));
-        const synNeeded = (al_truthy(zeroRun) ? zeroRun : ((!(rc === 0n)) && (cFails === null)));
+        const zeroRun = (al_bool((cNpass === 0n)) && (al_bool((cNps === 0n)) && al_bool((cFails === null))));
+        const synNeeded = (al_truthy(zeroRun) ? zeroRun : (al_bool((!(rc === 0n))) && al_bool((cFails === null))));
         const syn = (al_truthy(synNeeded) ? (al_truthy(zeroRun) ? ("Phase bucket " + spec + " executed zero phases (rc=" + String(rc) + ")") : ("Phase bucket " + spec + " failed unexpectedly (rc=" + String(rc) + ")")) : "");
         const _psyn = (al_truthy(synNeeded) ? print(("  [FAIL] " + syn)) : null);
         const nfails = (al_truthy(synNeeded) ? cons(syn, failsRev) : xatRevPrepend(cFails, failsRev));
@@ -10116,7 +10119,7 @@ function xatUsageLine() {
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */
 /** @caps (!io !fs !net !exec !actors !try) */
 function xatMainRun(t0, cfg) {
-  const workerP = (!(cfg.get("worker") === null));
+  const workerP = al_bool((!(cfg.get("worker") === null)));
   if ((!al_truthy(workerP))) {
     print(("=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler=" + cfg.get("compiler") + ") ==="));
     xatPreflight();
@@ -10224,7 +10227,7 @@ function xatResolveDefaults(cfg) {
 /** Phase 6 needs a 16..256 byte ALIEN_NODE_COOKIE: fail with a clear hint instead of a LispError. */
 /** @caps !exec */
 function xatCookieOk() {
-  return (head(sysExec(["/bin/sh", "-c", "n=${#ALIEN_NODE_COOKIE}; [ \"$n\" -ge 16 ] && [ \"$n\" -le 256 ]"], "")) === 0n);
+  return al_bool((head(sysExec(["/bin/sh", "-c", "n=${#ALIEN_NODE_COOKIE}; [ \"$n\" -ge 16 ] && [ \"$n\" -le 256 ]"], "")) === 0n));
 }
 
 /** Check whether Phase 6 (which requires `ALIEN_NODE_COOKIE`) is included in the selected phases. */

@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -61,7 +64,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /** Check whether a byte code is ASCII whitespace (space, tab, LF, CR). */
 export function xafIsWs(cc: unknown): unknown {
-  return ((cc === 32n) || ((cc === 9n) || ((cc === 10n) || (cc === 13n))));
+  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Advance past leading ASCII whitespace to find the first non-blank index. */
@@ -100,7 +103,7 @@ export function xafTrim(s: unknown): unknown {
 
 /** Test whether a substring appears anywhere in a string (used for output/axiom checks). */
 export function xafContains(hay: unknown, needle: unknown): unknown {
-  return (stringFind(hay, needle, 0n) >= 0n);
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Truncate diagnostic output to a bounded prefix for compact failure reports. */
@@ -127,14 +130,14 @@ export function xafPathJoin(dir: unknown, name: unknown): unknown {
 /** Check whether a path exists on disk via sys-stat. */
 /** @caps !fs-ro */
 export function xafFileExistsP(path: unknown): unknown {
-  return (!(sysStat(path) === null));
+  return al_bool((!(sysStat(path) === null)));
 }
 
 /** Check that a path is a non-directory entry with at least one execute mode bit set. */
 /** @caps !fs-ro */
 export function xafExecutableP(path: unknown): unknown {
   const st = sysStat(path);
-  return ((!(st === null)) && ((!(al_truthy(nth(3n, st)))) && (!((nth(2n, st) & 73n) === 0n))));
+  return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
 /** Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp. */
@@ -317,8 +320,8 @@ export function xafGenIntExpr(seed: unknown, depth: unknown, vars: unknown, vid:
       const vid2 = al_wrap((vid + 2n));
       const [s3, f1r] = xafRngRange(s2, 2n);
       const [s4, f2r] = xafRngRange(s3, 2n);
-      const f1 = (f1r === 0n);
-      const f2 = (f2r === 0n);
+      const f1 = al_bool((f1r === 0n));
+      const f2 = al_bool((f2r === 0n));
       const [s5, v3, e1] = xafGenIntExpr(s4, al_wrap((depth - 1n)), vars, vid2, f1);
       const [s6, v4, e2] = xafGenIntExpr(s5, al_wrap((depth - 1n)), vars, v3, f2);
       const vars2 = cons(cons(n1, f1), cons(cons(n2, f2), vars));
@@ -330,9 +333,9 @@ export function xafGenIntExpr(seed: unknown, depth: unknown, vars: unknown, vid:
       const [s3, shR] = xafRngRange(s2, 3n);
       const [s4, f1r] = xafRngRange(s3, 2n);
       const [s5, f2r] = xafRngRange(s4, 2n);
-      const f1 = (f1r === 0n);
-      const f2 = (f2r === 0n);
-      const shad = ((shR === 0n) && (!(vars === null)));
+      const f1 = al_bool((f1r === 0n));
+      const f2 = al_bool((f2r === 0n));
+      const shad = (al_bool((shR === 0n)) && al_bool((!(vars === null))));
       const n2 = (al_truthy(shad) ? head(head(vars)) : ("v" + String(vid1)));
       const vid2 = (al_truthy(shad) ? vid1 : al_wrap((vid1 + 1n)));
       const [s6, v3, e1] = xafGenIntExpr(s5, al_wrap((depth - 1n)), vars, vid2, f1);
@@ -1021,7 +1024,7 @@ export function xafGenJitBatchLoop(i: unknown, n: unknown, seed: unknown, accLin
     const mode = xafNthList([0n, 1n, 2n, 4n], al_mod(i, 4n));
     const [s2, src] = xafGenJitBatchByMode(seed, mode);
     const datum = ("(" + String(i) + " " + formatSexp(src) + " (" + src + "))");
-    const takeEv = ((al_mod(i, 5n) === 0n) && (evalCnt < 16n));
+    const takeEv = (al_bool((al_mod(i, 5n) === 0n)) && al_bool((evalCnt < 16n)));
     const nevs = (al_truthy(takeEv) ? cons(cons(i, src), evalCases) : evalCases);
     const nevc = (al_truthy(takeEv) ? al_wrap((evalCnt + 1n)) : evalCnt);
     return xafGenJitBatchLoop(al_wrap((i + 1n)), n, s2, cons(datum, accLines), nevs, nevc);

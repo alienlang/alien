@@ -1,4 +1,6 @@
 # [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# Alien semantics helpers used below
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 
 # Execute an mmap syscall and abort via rt_io_err if it returns <= 0.
 def xa_rt_act_emit_mmap_chk_onto(acc):
@@ -242,7 +244,7 @@ def xa_rt_act_steal_gs_list():
 # Set or clear held-lock tracking bits in TLS[432] so actor unwinds can release any held runtime spinlocks.
 def xa_rt_act_emit_gs432_mask_onto(is_or, imm, acc):
     buf = xa_asm(acc, mov_rgs(0, 432))
-    buf_2 = (xa_asm(buf, and_ri(0, imm)) if (is_or == 0) else xa_asm(buf, or_ri(0, imm)))
+    buf_2 = (xa_asm(buf, and_ri(0, imm)) if al_num_eq(is_or, 0) else xa_asm(buf, or_ri(0, imm)))
     return xa_asm(buf_2, mov_gsr(432, 0))
 
 # Non-blockingly try-acquire a thread-pool level lock via lock-xchg, recording ownership in TLS[432].
@@ -265,9 +267,9 @@ def xa_rt_act_emit_arena_xfer_onto(is_save, pfx, acc):
     buf_6 = xa_asm(buf_5, mov_ri(1, 64))
     buf_7 = xa_asm(buf_6, label(lok))
     buf_8 = xa_asm(buf_7, shl_ri(1, 2))
-    buf_9 = (xa_asm(buf_8, mov_rm(6, 6, 72), mov_rgs(0, 0), lea_rm(7, 0, 63424)) if (is_save == 0) else xa_asm(buf_8, push(7), push(6), mov_rm(7, 6, 72), mov_rgs(0, 0), lea_rm(6, 0, 63424)))
+    buf_9 = (xa_asm(buf_8, mov_rm(6, 6, 72), mov_rgs(0, 0), lea_rm(7, 0, 63424)) if al_num_eq(is_save, 0) else xa_asm(buf_8, push(7), push(6), mov_rm(7, 6, 72), mov_rgs(0, 0), lea_rm(6, 0, 63424)))
     buf_10 = xa_asm(buf_9, rep_movsq())
-    buf_11 = (buf_10 if (is_save == 0) else xa_asm(buf_10, pop(6), pop(7)))
+    buf_11 = (buf_10 if al_num_eq(is_save, 0) else xa_asm(buf_10, pop(6), pop(7)))
     return xa_asm(buf_11, label(ldone))
 
 # Return the 11 TLS offsets (error/catch/sandbox/stack-limit) saved and restored around inline future execution.

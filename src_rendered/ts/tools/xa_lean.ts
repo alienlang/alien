@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -218,7 +221,7 @@ export function xalProperListLen(xs: unknown): unknown {
 
 /** Tests whether a value is a nil-terminated proper list. */
 export function xalProperListP(xs: unknown): unknown {
-  return (xalProperListLen(xs) >= 0n);
+  return al_bool((xalProperListLen(xs) >= 0n));
 }
 
 /** Validates that a value is a proper list whose elements are all symbols (e.g. law binder lists). */
@@ -266,14 +269,14 @@ export function xalFormatMs(dtNs: unknown): unknown {
 /** @caps !fs-ro */
 export function xalRegularFileP(path: unknown): unknown {
   const st = sysStat(path);
-  return ((!(st === null)) && (!(al_truthy(nth(3n, st)))));
+  return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
 }
 
 /** Checks that a path is a regular file with any POSIX execute permission bit (0o111) set. */
 /** @caps !fs-ro */
 export function xalExecutableP(path: unknown): unknown {
   const st = sysStat(path);
-  return ((!(st === null)) && ((!(al_truthy(nth(3n, st)))) && (!((nth(2n, st) & 73n) === 0n))));
+  return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
 /** Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string. */
@@ -1811,7 +1814,7 @@ export function xalArrowSymP(x: unknown): unknown {
 export function xalSymBangP(x: unknown): unknown {
   return (symbolp(x) ? (() => {
   const s = String(x);
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })() : null);
 }
 
@@ -1900,7 +1903,7 @@ export function xalTypeExprListP(xs: unknown, tmap: unknown): unknown {
 /** Recognizes valid built-in, parameterized, function, and user-declared Alien type expressions. */
 export function xalTypeExprP(expr: unknown, tmap: unknown): unknown {
   if (symbolp(expr)) {
-    return al_or(xalKnownTypeSymP(expr), () => ((!(tmap === null)) && (tmap.has(expr) && (tmap.get(expr) === 0n))));
+    return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n)))));
   } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
@@ -2021,7 +2024,7 @@ export function xalParseDefunForm(f: unknown): unknown {
 export function xalTparamSymValidP(tp: unknown): unknown {
   return (symbolp(tp) ? ((!(tp === null)) ? ((!(al_eq(tp, true))) ? ((!(al_eq(tp, sym("_")))) ? (() => {
   const s = stringDowncase(String(tp));
-  return ((al_len(s) > 0n) && ((!(al_at(s, 0n) === 33n)) && (!al_truthy(xalKnownTypeSymP(tp)))));
+  return (al_bool((al_len(s) > 0n)) && (al_bool((!(al_at(s, 0n) === 33n))) && al_bool((!al_truthy(xalKnownTypeSymP(tp))))));
 })() : null) : null) : null) : null);
 }
 
@@ -2104,7 +2107,7 @@ export function xalParseDefstructFormWith(f: unknown, tmap: unknown): unknown {
         return null;
       } else {
         const info = tail(pres);
-        const hasT = al_or(al_at(info, 2n), () => (!(tparams === null)));
+        const hasT = al_or(al_at(info, 2n), () => al_bool((!(tparams === null))));
         return [sn, al_at(info, 0n), al_at(info, 1n), hasT, tparams];
       }
     }
@@ -2990,12 +2993,12 @@ export function xalFxDivOpP(op: unknown): unknown {
 
 /** Tests whether a literal divisor evaluates to zero (including multiples of 2^61 for fixnum ops). */
 export function xalZeroLitP(expr: unknown, isFx: unknown): unknown {
-  return (numberp(expr) ? (al_truthy(isFx) ? (al_mod(expr, xalFxModConst()) === 0n) : (expr === 0n)) : null);
+  return (numberp(expr) ? (al_truthy(isFx) ? al_bool((al_mod(expr, xalFxModConst()) === 0n)) : al_bool((expr === 0n))) : null);
 }
 
 /** Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero. */
 export function xalNonzeroLitP(expr: unknown, isFx: unknown): unknown {
-  return (numberp(expr) && (!(al_truthy(xalZeroLitP(expr, isFx)))));
+  return (numberp(expr) && al_bool((!(al_truthy(xalZeroLitP(expr, isFx))))));
 }
 
 /** Recognizes integer arithmetic/bitwise operators that strictly accept two arguments. */
@@ -3211,7 +3214,7 @@ export function xalPureIntExprP(expr: unknown, vars: unknown): unknown {
   if (numberp(expr)) {
     return true;
   } else if (symbolp(expr)) {
-    return (!(member(expr, vars) === null));
+    return al_bool((!(member(expr, vars) === null)));
   } else if ((!pairp(expr))) {
     return null;
   } else if ((!symbolp(head(expr)))) {
@@ -3343,7 +3346,7 @@ export function xalLeanKeywordP(s: unknown): unknown {
 
 /** Checks whether a byte is an ASCII alphanumeric or underscore allowed directly in Lean identifiers. */
 export function xalIsIdentChar(c: unknown): unknown {
-  return (((c >= 97n) && (c <= 122n)) || (((c >= 65n) && (c <= 90n)) || (((c >= 48n) && (c <= 57n)) || (c === 95n))));
+  return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 95n)))));
 }
 
 /** Translates Alien punctuation characters (`-`, `?`, `!`, `+`, etc.) into readable Lean identifier fragments. */
@@ -3677,7 +3680,7 @@ export function xalEmitOr(args: unknown, nf: unknown, intVars: unknown, tenv: un
 
 /** Recognizes an unshadowed `t` cond clause as an unconditional fallback branch. */
 export function xalEmitCondDefaultP(test: unknown, intVars: unknown, tenv: unknown, bvars: unknown): unknown {
-  return (al_eq(test, true) && ((!(al_truthy(member(test, bvars)))) && (!(al_truthy(member(test, intVars))))));
+  return (al_eq(test, true) && (al_bool((!(al_truthy(member(test, bvars))))) && al_bool((!(al_truthy(member(test, intVars)))))));
 }
 
 /** Translates `cond` clauses into nested Lean `if aTruth ... then ... else ...` expressions. */
@@ -4756,7 +4759,7 @@ export function xalEmitExpr(expr: unknown, nf: unknown, intVars: unknown, tenv: 
       return ("(" + xalBuiltinTernary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + ")");
     } else if (al_truthy((() => {
   const vmap = xalTenvVmap(tenv);
-  return ((!(vmap === null)) && (vmap.has(hd) && (xalProperListLen(args) === xalProperListLen(al_at(vmap.get(hd), 2n)))));
+  return (al_bool((!(vmap === null))) && (al_bool(vmap.has(hd)) && al_bool((xalProperListLen(args) === xalProperListLen(al_at(vmap.get(hd), 2n))))));
 })())) {
       const vi = xalTenvVmap(tenv).get(hd);
       const tag = xalDataTag(al_at(vi, 0n), al_at(vi, 1n));
@@ -4765,7 +4768,7 @@ export function xalEmitExpr(expr: unknown, nf: unknown, intVars: unknown, tenv: 
     } else {
       const lname = xalLeanIdent(hd);
       const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
-      const needF = nf.has(hd);
+      const needF = al_bool(nf.has(hd));
       const allArgs = (al_truthy(needF) ? cons("fuel", es) : es);
       if ((allArgs === null)) {
         return lname;
@@ -5744,7 +5747,7 @@ export function xalVtGetNzMap(vt: unknown, isFx: unknown): unknown {
 
 /** Tests whether a variable symbol is statically known to be nonzero in the current branch. */
 export function xalVtIsNzP(vt: unknown, sym_2: unknown, isFx: unknown): unknown {
-  return (symbolp(sym_2) && (xalVtGetNzMap(vt, isFx)).has(sym_2));
+  return (symbolp(sym_2) && al_bool((xalVtGetNzMap(vt, isFx)).has(sym_2)));
 }
 
 /** Records that a variable symbol is proven nonzero under the current branch condition. */
@@ -5765,7 +5768,7 @@ export function xalVtGetFixMap(vt: unknown): unknown {
 
 /** Tests whether a variable is statically known to be a valid 61-bit fixnum. */
 export function xalVtIsFixP(vt: unknown, sym_2: unknown): unknown {
-  return (symbolp(sym_2) && xalVtGetFixMap(vt).has(sym_2));
+  return (symbolp(sym_2) && al_bool(xalVtGetFixMap(vt).has(sym_2)));
 }
 
 /** Records that a variable is proven to be within the 61-bit signed fixnum range. */
@@ -5826,7 +5829,7 @@ export function xalVtGetListK(vt: unknown, k: unknown): unknown {
 
 /** Tests whether a variable is statically known to be non-negative in `vt`. */
 export function xalVtIsNonnegP(vt: unknown, sym_2: unknown): unknown {
-  return (symbolp(sym_2) && (xalVtGetMapK(vt, 3n)).has(sym_2));
+  return (symbolp(sym_2) && al_bool((xalVtGetMapK(vt, 3n)).has(sym_2)));
 }
 
 /** Records a non-negativity fact for a variable in `vt`. */
@@ -5836,7 +5839,7 @@ export function xalVtMarkNonneg(vt: unknown, sym_2: unknown): unknown {
 
 /** Tests whether a variable is known to be within the safe `i64-vec` capacity cap. */
 export function xalVtIsCapOkP(vt: unknown, sym_2: unknown): unknown {
-  return (symbolp(sym_2) && (xalVtGetMapK(vt, 4n)).has(sym_2));
+  return (symbolp(sym_2) && al_bool((xalVtGetMapK(vt, 4n)).has(sym_2)));
 }
 
 /** Marks a variable as bounded below the `i64-vec` allocation limit. */
@@ -6174,7 +6177,7 @@ export function xalConstIntVal(e: unknown): unknown {
 export function xalSafeConstForCmp(c: unknown, isFx: unknown): unknown {
   return (numberp(c) ? (al_truthy(isFx) ? (() => {
   const half = xalFxHalfConst();
-  return ((c >= (0n - half)) && (c < half));
+  return (al_bool((c >= (0n - half))) && al_bool((c < half)));
 })() : true) : null);
 }
 
@@ -6421,7 +6424,7 @@ export function xalVecSameLenP(va: unknown, vb: unknown, vt: unknown): unknown {
     } else {
       const sa = xalVecExprLenSym(va, vt);
       const sb = xalVecExprLenSym(vb, vt);
-      return ((!(sa === null)) && ((!(sb === null)) && al_eq(sa, sb)));
+      return (al_bool((!(sa === null))) && (al_bool((!(sb === null))) && al_eq(sa, sb)));
     }
   }
 }
@@ -6639,19 +6642,19 @@ export function xalDivDivisorSafeP(dexpr: unknown, vt: unknown, isFx: unknown): 
 /** Checks that a `*-vec-make` length argument is statically proven to lie in `[0, maxcap]`. */
 export function xalVecLenArgSafeP(nexpr: unknown, maxcap: unknown, vt: unknown): unknown {
   const b = xalExprIbound(nexpr, vt);
-  return ((!(head(b) === null)) && ((head(b) >= 0n) && ((!(tail(b) === null)) && (tail(b) <= maxcap))));
+  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= maxcap)))));
 }
 
 /** Verifies that an integer expression's interval fits inside signed 32-bit `[-2^31, 2^31-1]` without wrapping mismatch. */
 export function xalI32ValSafeP(vexpr: unknown, vt: unknown): unknown {
   const b = xalExprIbound(vexpr, vt);
-  return ((!(head(b) === null)) && ((head(b) >= xalI32MinVal()) && ((!(tail(b) === null)) && (tail(b) <= xalI32MaxVal()))));
+  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= xalI32MinVal())) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= xalI32MaxVal())))));
 }
 
 /** Verifies that an integer expression's interval fits inside unsigned byte range `[0, 255]`. */
 export function xalU8ValSafeP(vexpr: unknown, vt: unknown): unknown {
   const b = xalExprIbound(vexpr, vt);
-  return ((!(head(b) === null)) && ((head(b) >= 0n) && ((!(tail(b) === null)) && (tail(b) <= 255n))));
+  return (al_bool((!(head(b) === null))) && (al_bool((head(b) >= 0n)) && (al_bool((!(tail(b) === null))) && al_bool((tail(b) <= 255n)))));
 }
 
 /** Verifies that every operand of an arithmetic expression can safely convert to a runtime float value. */
@@ -6671,7 +6674,7 @@ export function xalF32ValSafeP(vexpr: unknown, vt: unknown): unknown {
     return true;
   } else if (symbolp(vexpr)) {
     const k = vt.get(vexpr);
-    return (al_eq(k, sym("float")) ? true : (al_eq(k, sym("int")) ? true : al_or(xalVtIsFixP(vt, vexpr), () => ((!(head(xalVtGetIbound(vt, vexpr)) === null)) || (!(tail(xalVtGetIbound(vt, vexpr)) === null))))));
+    return (al_eq(k, sym("float")) ? true : (al_eq(k, sym("int")) ? true : al_or(xalVtIsFixP(vt, vexpr), () => (al_bool((!(head(xalVtGetIbound(vt, vexpr)) === null))) || al_bool((!(tail(xalVtGetIbound(vt, vexpr)) === null)))))));
   } else if ((pairp(vexpr) && al_truthy(xalProperListP(vexpr)) && symbolp(head(vexpr)))) {
     const hd = head(vexpr);
     const args = tail(vexpr);
@@ -6970,7 +6973,7 @@ export function xalBoolishP(r: unknown): unknown {
 
 /** Lists operators and typed user functions guaranteed to return canonical runtime booleans (`t`/`nil`). */
 export function xalRealBoolHeadP(hd: unknown, tsigs: unknown): unknown {
-  return (((!(tsigs === null)) && tsigs.has(hd)) || (!(member(hd, [sym("eq"), sym("equal"), sym("not"), sym("null"), sym("pairp"), sym("and"), sym("or"), sym("if"), sym("cond"), sym("case"), sym("match"), sym("progn"), sym("with-arena"), sym("let"), sym("par-let"), sym("let*"), sym("->>"), sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("fx<"), sym("fx<="), sym("fx>"), sym("fx>="), sym("fx=")]) === null)));
+  return ((al_bool((!(tsigs === null))) && al_bool(tsigs.has(hd))) || al_bool((!(member(hd, [sym("eq"), sym("equal"), sym("not"), sym("null"), sym("pairp"), sym("and"), sym("or"), sym("if"), sym("cond"), sym("case"), sym("match"), sym("progn"), sym("with-arena"), sym("let"), sym("par-let"), sym("let*"), sym("->>"), sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("fx<"), sym("fx<="), sym("fx>"), sym("fx>="), sym("fx=")]) === null))));
 }
 
 /**
@@ -7259,7 +7262,7 @@ export function xalTypedProgn(exprs: unknown, vt: unknown, tsigs: unknown, tenv:
 
 /** Recognizes an unshadowed `t` branch in typed `cond` as the unconditional fallback. */
 export function xalTypedCondDefaultP(test: unknown, vt: unknown, tenv: unknown): unknown {
-  return (al_eq(test, true) && (!vt.has(test)));
+  return (al_eq(test, true) && al_bool((!vt.has(test))));
 }
 
 /** Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements. */
@@ -7546,7 +7549,7 @@ export function xalMatchCovCompleteP(sk: unknown, seenCtors: unknown, covWild: u
   if (al_truthy(covWild)) {
     return true;
   } else if (al_eq(sk, sym("bool"))) {
-    return (seenCtors.has(sym("bool_true")) && seenCtors.has(sym("bool_false")));
+    return (al_bool(seenCtors.has(sym("bool_true"))) && al_bool(seenCtors.has(sym("bool_false"))));
   } else if ((pairp(sk) && al_truthy(xalnTagP(sk, sym("data"))))) {
     const drec = xalTenvDmap(tenv).get(head(tail(sk)));
     return ((!(drec === null)) ? xalAllVariantsCoveredP(al_at(drec, 1n), seenCtors) : null);
@@ -7567,7 +7570,7 @@ export function xalTypedMatchClausesWith(clauses: unknown, scrutStr: unknown, sk
     const item = head(clauses);
     const cl = (vecp(item) ? al_at(item, 0n) : item);
     const fromOr = (vecp(item) ? al_at(item, 1n) : null);
-    const isLast = (tail(clauses) === null);
+    const isLast = al_bool((tail(clauses) === null));
     const sr = xalSplitMatchClause(cl);
     if (((al_at(sr, 0n) === null) || (al_at(sr, 4n) === null))) {
       return cons(null, null);
@@ -7587,7 +7590,7 @@ export function xalTypedMatchClausesWith(clauses: unknown, scrutStr: unknown, sk
         if ((al_truthy(isOrTElse) && pairp(sk) && al_truthy(xalnTagP(sk, sym("data"))))) {
           return cons(null, null);
         } else {
-          return xalLetOkOr(xalFailCons, (pinfo(xalTypedMatchPat(pat, sk, vt, tenv, (!al_truthy(fromOr)), isLast)))(), (() => {
+          return xalLetOkOr(xalFailCons, (pinfo(xalTypedMatchPat(pat, sk, vt, tenv, al_bool((!al_truthy(fromOr))), isLast)))(), (() => {
   const pstr = al_at(pinfo, 0n);
   const vt1 = al_at(pinfo, 1n);
   const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
@@ -7598,7 +7601,7 @@ export function xalTypedMatchClausesWith(clauses: unknown, scrutStr: unknown, sk
     } else {
       const rk = ((retK === null) ? head(br) : retK);
       const arm = ("| " + pstr + " => " + tail(br));
-      const isWildCov = (al_truthy(irref) ? irref : ((!al_truthy(fromOr)) && (al_eq(pat, true) && (pairp(sk) && al_eq(head(sk), sym("data"))))));
+      const isWildCov = (al_truthy(irref) ? irref : (al_bool((!al_truthy(fromOr))) && (al_eq(pat, true) && (pairp(sk) && al_eq(head(sk), sym("data"))))));
       const cv = (al_eq(sk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(sk) && al_eq(head(sk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
       const sc2 = ((cv === null) ? seenCtors : mapPut(seenCtors, cv, true));
       const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
@@ -7627,7 +7630,7 @@ export function xalTypedMatchClausesWith(clauses: unknown, scrutStr: unknown, sk
   const garm = ("| " + pstr + " => (if _h_wg : " + tail(gr) + " then " + tail(br) + " else " + remStr + ")");
   const cv = (al_eq(sk, sym("bool")) ? xalPatBoolLit(pat) : ((al_eq(pat, true) && pairp(sk) && al_eq(head(sk), sym("data"))) ? null : xalPatTopCtorCovered(pat, tenv)));
   const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
-  const isWildSyn = (al_truthy(irref) ? irref : ((!al_truthy(fromOr)) && (al_eq(pat, true) && (pairp(sk) && al_eq(head(sk), sym("data"))))));
+  const isWildSyn = (al_truthy(irref) ? irref : (al_bool((!al_truthy(fromOr))) && (al_eq(pat, true) && (pairp(sk) && al_eq(head(sk), sym("data"))))));
   const allSyn = xalMatchCovCompleteP(sk, syc2, (al_truthy(synWild) ? synWild : isWildSyn), tenv);
   const acc2 = (al_truthy(allSyn) ? cons(garm, acc) : cons(("| _ => " + remStr), cons(garm, acc)));
   return cons(rk, reverse(acc2));
@@ -7652,7 +7655,7 @@ export function xalTypedMatch(scrut: unknown, clauses: unknown, vt: unknown, tsi
       return null;
     } else {
       const sstr = tail(rs);
-      const useLet = (!symbolp(scrut));
+      const useLet = al_bool((!symbolp(scrut)));
       const scId = (al_truthy(useLet) ? "__xal_tm" : sstr);
       const cr = xalTypedMatchClausesWith(xalTagMatchClauses(clauses, null, null), scId, head(rs), vt, tsigs, tenv, expectedK, null, new Map(), null, null, new Map(), null);
       if ((head(cr) === null)) {
@@ -7916,7 +7919,7 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
         } else {
           return xalLetOkNil((rs(xalTypedExprList(args, vt, tsigs, tenv, sym("int"), null)))(), cons(sym("int"), xalFoldLeft(fxop, tail(rs), head(rs))));
         }
-      } else if (al_truthy((al_truthy(xalIntBinOnlyOpP(hd)) ? (len_2 === 2n) : (len_2 >= 2n)))) {
+      } else if (al_truthy((al_truthy(xalIntBinOnlyOpP(hd)) ? al_bool((len_2 === 2n)) : al_bool((len_2 >= 2n))))) {
         return xalLetOkNil((rs(xalTypedExprList(args, vt, tsigs, tenv, sym("int"), null)))(), cons(sym("int"), xalFoldLeft(fxop, tail(rs), head(rs))));
       } else {
         return null;
@@ -8849,7 +8852,7 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
         } else {
           return xalLetOkNil((rs(xalContractTermList(args, vt, tsigs, tenv, sym("int"), null)))(), cons(sym("int"), xalFoldLeft(fxop, tail(rs), head(rs))));
         }
-      } else if (al_truthy((al_truthy(xalIntBinOnlyOpP(hd)) ? (len_2 === 2n) : (len_2 >= 2n)))) {
+      } else if (al_truthy((al_truthy(xalIntBinOnlyOpP(hd)) ? al_bool((len_2 === 2n)) : al_bool((len_2 >= 2n))))) {
         return xalLetOkNil((rs(xalContractTermList(args, vt, tsigs, tenv, sym("int"), null)))(), cons(sym("int"), xalFoldLeft(fxop, tail(rs), head(rs))));
       } else {
         return null;
@@ -9645,8 +9648,8 @@ export function xalTryEmitTypedDefun(d: unknown, tsigs: unknown, tenv: unknown, 
   const reqs = al_at(d, 6n);
   const ens = al_at(d, 7n);
   const decs = al_at(d, 8n);
-  const hasEns = (!(ens === null));
-  const hasContract = ((!(reqs === null)) ? true : (al_truthy(hasEns) ? hasEns : (!(decs === null))));
+  const hasEns = al_bool((!(ens === null)));
+  const hasContract = ((!(reqs === null)) ? true : (al_truthy(hasEns) ? hasEns : al_bool((!(decs === null)))));
   const failMsg = ("Lean verify error: cannot extract contract for " + String(nm));
   const smap = xalTenvSmap(tenv);
   const dmap = xalTenvDmap(tenv);
@@ -9677,7 +9680,7 @@ export function xalTryEmitTypedDefun(d: unknown, tsigs: unknown, tenv: unknown, 
       } else {
         const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
         const vt0 = xalTypedBindVars(params, pkinds, new Map(), allowBig);
-        const hasReqs = (!(reqs === null));
+        const hasReqs = al_bool((!(reqs === null)));
         const rrRes = (al_truthy(hasReqs) ? xalRecReqBinders(reqs, 0n, vt0, tsigs, tenv, null) : cons(true, null));
         if ((head(rrRes) === null)) {
           if (al_truthy(hasContract)) {
@@ -9842,7 +9845,7 @@ export function xalEmitRecTypedArena(d: unknown, cyc: unknown, cg: unknown, nf: 
   {
     // with-arena
     const nm = al_at(d, 0n);
-    const isRec = cyc.has(nm);
+    const isRec = al_bool(cyc.has(nm));
     const inMut = al_eq(cyc.get(nm), sym("mutual"));
     const res = xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMut);
     if ((al_at(res, 0n) === null)) {
@@ -10010,7 +10013,7 @@ export function xalExpandMatchClausesChk(clauses: unknown, acc: unknown): unknow
 
 /** Tests whether a pattern matches a literal boolean (`t`, `nil`, `'t`, or `'nil`). */
 export function xalPatBoolLitP(pat: unknown): unknown {
-  return ((pat === null) ? true : (al_eq(pat, true) ? true : (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? (al_truthy(xalnTagP(pat, sym("quote"))) ? ((xalProperListLen(pat) === 2n) && ((head(tail(pat)) === null) || al_eq(head(tail(pat)), true))) : null) : null) : null)));
+  return ((pat === null) ? true : (al_eq(pat, true) ? true : (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? (al_truthy(xalnTagP(pat, sym("quote"))) ? (al_bool((xalProperListLen(pat) === 2n)) && (al_bool((head(tail(pat)) === null)) || al_eq(head(tail(pat)), true))) : null) : null) : null)));
 }
 
 /** Identifies the parent `data` type name if a pattern matches a declared ADT constructor. */
@@ -10053,13 +10056,13 @@ export function xalMatchExhaustStep(cls: unknown, hasAdt: unknown, covWild: unkn
     if ((al_truthy(hasAdt) && al_truthy(isOrTElse))) {
       return cons(null, "Lean verify error: t/else inside (or ...) is not an ADT wildcard");
     } else {
-      const isLast = (tail(cls) === null);
+      const isLast = al_bool((tail(cls) === null));
       const vmap = xalTenvVmap(tenv);
       const dmap = xalTenvDmap(tenv);
       const irref = (al_truthy(isOrTElse) ? null : xalPatIrrefutableP(pat, tenv));
       const atp = xalPatAdtType(pat, vmap);
       const nadt = ((adtType === null) ? atp : adtType);
-      const nmixed = (al_truthy(mixedAdt) ? mixedAdt : ((!(adtType === null)) && ((!(atp === null)) && (!(al_eq(adtType, atp))))));
+      const nmixed = (al_truthy(mixedAdt) ? mixedAdt : (al_bool((!(adtType === null))) && (al_bool((!(atp === null))) && al_bool((!(al_eq(adtType, atp)))))));
       const adtDone = ((!(nadt === null)) ? ((!al_truthy(nmixed)) ? ((!(dmap === null)) ? (dmap.has(nadt) ? xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts) : null) : null) : null) : null);
       const nowPrev = (al_truthy(prevCov) ? prevCov : (al_truthy(covWild) ? covWild : (al_truthy(adtDone) ? adtDone : (al_truthy(onlyBool) ? (al_truthy(ungBt) ? ungBf : null) : null))));
       if (al_truthy(hasg)) {
@@ -10070,13 +10073,13 @@ export function xalMatchExhaustStep(cls: unknown, hasAdt: unknown, covWild: unkn
           return xalMatchExhaustStep(tail(cls), hasAdt, covWild, ungBt, ungBf, true, nowPrev, nadt, nmixed, ungAdts, nb, tenv);
         }
       } else {
-        const isWc = (al_truthy(irref) ? irref : (al_truthy(hasAdt) ? ((!al_truthy(fromOr)) && al_eq(pat, true)) : null));
+        const isWc = (al_truthy(irref) ? irref : (al_truthy(hasAdt) ? (al_bool((!al_truthy(fromOr))) && al_eq(pat, true)) : null));
         const bl = xalPatBoolLit(pat);
         const nbt = (al_truthy(ungBt) ? ungBt : al_eq(bl, sym("bool_true")));
         const nbf = (al_truthy(ungBf) ? ungBf : al_eq(bl, sym("bool_false")));
         const cv = xalPatTopCtorCovered(pat, tenv);
         const nuadts = ((cv === null) ? ungAdts : mapPut(ungAdts, cv, true));
-        const nb = (al_truthy(onlyBool) ? (al_truthy(isWc) ? isWc : (!(bl === null))) : null);
+        const nb = (al_truthy(onlyBool) ? (al_truthy(isWc) ? isWc : al_bool((!(bl === null)))) : null);
         return xalMatchExhaustStep(tail(cls), hasAdt, (al_truthy(covWild) ? covWild : isWc), nbt, nbf, sawGuard, nowPrev, nadt, nmixed, nuadts, nb, tenv);
       }
     }
@@ -10886,12 +10889,12 @@ export function xalCheckI64vecForms(defuns: unknown, forms: unknown, tmap: unkno
 
 /** Checks whether a byte is an ASCII letter or underscore allowed to start a module path segment. */
 export function xalModSegStartP(c: unknown): unknown {
-  return (((c >= 65n) && (c <= 90n)) || (((c >= 97n) && (c <= 122n)) || (c === 95n)));
+  return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || al_bool((c === 95n))));
 }
 
 /** Checks whether a byte is allowed inside a module path segment (alphanumeric, `_`, or `-`). */
 export function xalModSegCharP(c: unknown): unknown {
-  return al_or(xalModSegStartP(c), () => (((c >= 48n) && (c <= 57n)) || (c === 45n)));
+  return al_or(xalModSegStartP(c), () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n))));
 }
 
 /** Verifies that every trailing character of a module segment satisfies `xal-mod-seg-char-p`. */
@@ -10913,7 +10916,7 @@ export function xalModValidSegP(s: unknown): unknown {
 /** Validates a dot-separated module path, enforcing non-empty segments and at most 8 segments. */
 export function xalModValidNameLoop(s: unknown, i: unknown, n: unknown, segLen: unknown, segCnt: unknown): unknown {
   if ((i >= n)) {
-    return ((segLen > 0n) && (segCnt <= 8n));
+    return (al_bool((segLen > 0n)) && al_bool((segCnt <= 8n)));
   } else {
     const c = al_at(s, i);
     if ((c === 46n)) {
@@ -11432,12 +11435,12 @@ export function xalModTypeArityInMod(tmod: unknown, nm: unknown, modmap: unknown
 
 /** Tests whether a name is an exported `struct` or `data` type of a given module. */
 export function xalModIsExportedTypeP(tmod: unknown, nm: unknown, modmap: unknown): unknown {
-  return (!(xalModTypeArityInMod(tmod, nm, modmap) === null));
+  return al_bool((!(xalModTypeArityInMod(tmod, nm, modmap) === null)));
 }
 
 /** Tests whether a symbol name is recorded as a nullary ADT constructor in an `adtset` map. */
 export function xalModIsNullaryAdtP(nm: unknown, adtset: unknown): unknown {
-  return ((!(adtset === null)) && (adtset.has(nm) && al_eq(adtset.get(nm), sym("nullary"))));
+  return (al_bool((!(adtset === null))) && (al_bool(adtset.has(nm)) && al_eq(adtset.get(nm), sym("nullary"))));
 }
 
 /** Checks whether an unqualified match-pattern symbol resolves to a local or imported nullary ADT constructor. */
@@ -11613,7 +11616,7 @@ export function xalModTypeExprListP(xs: unknown, env: unknown): unknown {
 export function xalModTypeExprP(expr: unknown, env: unknown): unknown {
   if (symbolp(expr)) {
     const ar = xalModTypeAritySym(expr, env);
-    return al_or(xalKnownTypeSymP(expr), () => ((!(ar === null)) && (ar === 0n)));
+    return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(ar === null))) && al_bool((ar === 0n))));
   } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
@@ -12956,18 +12959,18 @@ export function xalStPurityReject(): unknown {
   const flBad = ["(def bad-fl () 1.5)", "(def bad-fl () -0.0)", "(def bad-fl () '(a 1e5))", "(def bad-fl () (list 2E-3 +1.25 1.0e+22))"];
   const flOk = xalParseLisp("(def ok-fl () (list 'a.b 'e5 '1e '1. '.5 '1.2.3 '1/2 '0x1f 12 -7))");
   const flRej = xalStAllParseFailP(flBad);
-  const pass = (al_truthy(allBadRej) ? ((!(head(r3) === null)) ? (al_truthy(flRej) ? (!(head(flOk) === null)) : null) : null) : null);
+  const pass = (al_truthy(allBadRej) ? ((!(head(r3) === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null) : null);
   return xalStReport("purity-refuses-defvar-setq", pass, (al_truthy(pass) ? ("rejected " + String(al_len(badSrcs)) + " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols") : "FAILED strict purity/validation check"));
 }
 
 /** Confirms Lean's `#print axioms` output contains no `sorryAx` dependency. */
 export function xalStNoSorryAxP(out: unknown, err: unknown): unknown {
-  return ((!(al_truthy(xalStrContainsP(out, "sorryAx")))) && (!(al_truthy(xalStrContainsP(err, "sorryAx")))));
+  return (al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx"))))));
 }
 
 /** Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr. */
 export function xalStNoWarnP(out: unknown, err: unknown): unknown {
-  return ((!(al_truthy(xalStrContainsP(out, "warning:")))) && (!(al_truthy(xalStrContainsP(err, "warning:")))));
+  return (al_bool((!(al_truthy(xalStrContainsP(out, "warning:"))))) && al_bool((!(al_truthy(xalStrContainsP(err, "warning:"))))));
 }
 
 /** Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially if absent. */
@@ -13132,7 +13135,7 @@ export function xalStPrepLive(leanBin: unknown, tmpDir: unknown): unknown {
         const lpath = (tmpDir + "/live.lean");
         const extraChecks = ("\n-- Live kernel theorem checks on extracted defs\n" + "theorem st_poly_eq (a b c : Int) : SelfTest.poly_expanded_int a b c = SelfTest.poly_factored_int a b c := by\n" + "  simp [SelfTest.poly_expanded_int, SelfTest.poly_factored_int, Int.mul_add]\n" + "theorem st_env_same (env v : SelfTest.AVal) (s : String) : SelfTest.env_get (SelfTest.env_put env (.sym s) v) (.sym s) = v := by\n" + "  cases env <;> simp [SelfTest.env_get, SelfTest.env_put]\n" + "theorem st_even_4 : SelfTest.even_p 10 (.int 4) = SelfTest.aTrue := by rfl\n" + "theorem st_rev_123 : SelfTest.list_rev 10 (SelfTest.aList [.int 1, .int 2, .int 3]) = SelfTest.aList [.int 3, .int 2, .int 1] := by rfl\n" + "#print axioms SelfTest.law_mul_distrib\n" + "#print axioms SelfTest.law_sub_add_cancel\n" + "#print axioms SelfTest.law_car_cons\n" + "#print axioms st_poly_eq\n" + "#print axioms st_env_same\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["live", lpath]], [lpath, dcnt, lcnt, noSorrySrc]];
       }
@@ -13186,7 +13189,7 @@ export function xalStPrepTyped(leanBin: unknown, tmpDir: unknown): unknown {
         const hasPair = xalStrContainsP(leanCode, "structure Tpair where");
         const extraChecks = ("\n-- Typed native Lean 4 kernel checks\n" + "example : TypedTest.Tpoint := { x := 3, y := 4 }\n" + "example : TypedTest.Tbox := { val := 42 }\n" + "example : TypedTest.Tpair := { fst := 1, snd := 2 }\n" + "theorem st_tadd_comm (x y : Int) : TypedTest.tadd_typed x y = TypedTest.tadd_typed y x := by\n" + "  simp [TypedTest.tadd_typed]; omega\n" + "theorem st_tclamp_bounds (x lo hi : Int) (h : lo <= hi) :\n" + "    lo <= TypedTest.tclamp_typed x lo hi ∧ TypedTest.tclamp_typed x lo hi <= hi := by\n" + "  simp [TypedTest.tclamp_typed]; split <;> (try split) <;> omega\n" + "theorem st_tin_range (x lo hi : Int) : TypedTest.tin_range_typed x lo hi = true <-> (lo <= x ∧ x <= hi) := by\n" + "  simp [TypedTest.tin_range_typed]\n" + "theorem st_tpoint_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpt_sum (TypedTest.make_tpoint (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpt_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_tpair_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpair_sum (TypedTest.make_tpair (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpair_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_short_demo :\n" + "    TypedTest.short_demo (.str \"ABC\") (.vec [.int 7]) =\n" + "      TypedTest.aList [.int 3, .int 7, .sym \"ab6\", .int 0, .vec [.int 99]] := by\n" + "  decide\n" + "theorem st_fdiv_neg : TypedTest.tdiv_typed 7 (-2) = -4 ∧ TypedTest.tmod_typed 7 (-2) = -1 := by decide\n" + "theorem st_safe_div : TypedTest.safe_div_typed 7 (-2) = -4 ∧ TypedTest.safe_div_typed 7 0 = 0 := by decide\n" + "theorem st_div0_err : TypedTest.aDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aMod (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxMod (.int 7) (.int 0) = .err \"div0\" := by decide\n" + "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by decide\n" + "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by decide\n" + "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by decide\n" + "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by decide\n" + "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n" + "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n" + "open TypedTest in\n" + "theorem st_extracted_nested_keys : nested_keys = aList [.int 7, aTrue, .int 1, .int 8, .int 0, .int 1, .int 7] := by simp [nested_keys]\n" + "#print axioms st_extracted_nested_keys\n" + "theorem st_fx_bigint_err : TypedTest.aFxAdd (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" ∧ TypedTest.aFxLt (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" := by decide\n" + "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by decide\n" + "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n" + "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by decide\n" + "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by rfl\n" + "#print axioms st_tadd_comm\n" + "#print axioms st_tclamp_bounds\n" + "#print axioms st_tpoint_sum\n" + "#print axioms st_tpair_sum\n" + "#print axioms st_short_demo\n" + "#print axioms st_fdiv_neg\n" + "#print axioms st_safe_div\n" + "#print axioms st_div0_err\n" + "#print axioms st_i64vec_disjoint\n" + "#print axioms st_neg_idx_set\n" + "#print axioms st_i64vec_sum_exact\n" + "#print axioms st_utf8_bytes\n" + "#print axioms st_eq_heap_err\n" + "#print axioms st_map_eq_order\n" + "#print axioms st_fx_bigint_err\n" + "#print axioms st_fx_wrap\n" + "#print axioms st_plet_par\n" + "#print axioms st_at_str_byte\n" + "#print axioms st_map_overwrite_len\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["typed", lpath]], [lpath, dcnt, lcnt, hasDoc, hasStruct, hasBox, hasPair, noSorrySrc]];
       }
@@ -13252,7 +13255,7 @@ export function xalStPrepContracts(leanBin: unknown, tmpDir: unknown): unknown {
         const hasAxioms = xalStrContainsP(leanCode, "#print axioms clamp_spec");
         const extraChecks = ("\n-- Contract auto-proof axiom verification\n" + "#print axioms ContractsTest.clamp_spec\n" + "#print axioms ContractsTest.abs_val_spec\n" + "#print axioms ContractsTest.max2_spec\n" + "#print axioms ContractsTest.half_nonneg_spec\n" + "#print axioms ContractsTest.plet_contract_spec\n" + "#print axioms ContractsTest.sum_pos_spec\n" + "#print axioms ContractsTest.make_len_spec\n" + "#print axioms ContractsTest.set_len_spec\n" + "#print axioms ContractsTest.ref_set_same_spec\n" + "#print axioms ContractsTest.list_nonneg_spec\n" + "#print axioms ContractsTest.list_empty_len_spec\n" + "theorem st_vec_smoke : ContractsTest.vec_smoke (ContractsTest.aI64VecFromList (ContractsTest.aList [.int 1, .int 2, .int 3])) .nil = .int 9 := by rfl\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["contracts", lpath]], [lpath, dcnt, lcnt, hasClamp, hasAbs, hasMax2, hasHalf, hasPlet, hasSumpos, hasMakelen, hasSetlen, hasRefset, hasListnn, hasListemp, hasAxioms, noSorrySrc]];
       }
@@ -13318,7 +13321,7 @@ export function xalStPrepAdt(leanBin: unknown, tmpDir: unknown): unknown {
         const hasSpec = xalStrContainsP(leanCode, "theorem size_expr_spec");
         const extraChecks = ("\n-- Live ADT inductive + structural induction kernel checks\n" + "theorem st_eval_expr_typed : AdtTest.eval_expr_typed AdtTest.sample_expr_typed = 5 := by rfl\n" + "theorem st_eval_expr_aval : AdtTest.eval_expr 10 AdtTest.sample_expr = .int 5 := by rfl\n" + "theorem st_size_expr_typed : AdtTest.size_expr_typed (.add (.lit 1) (.add (.lit 2) (.lit 3))) = 5 := by rfl\n" + "theorem st_wild_t : AdtTest.is_lit_typed AdtTest.sample_expr_typed = 0 ∧ AdtTest.is_lit AdtTest.sample_expr = .int 0 := by decide\n" + "theorem st_wild_else : AdtTest.is_add_typed (.lit 9) = 0 ∧ AdtTest.is_add (.vec [.err \"__data_4:expr:lit\", .int 9]) = .int 0 := by decide\n" + "#print axioms AdtTest.size_expr_spec\n" + "#print axioms st_eval_expr_typed\n" + "#print axioms st_eval_expr_aval\n" + "#print axioms st_wild_t\n" + "#print axioms st_wild_else\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["adt", lpath]], [lpath, dcnt, lcnt, hasInd, hasEval, hasSpec, noSorrySrc]];
       }
@@ -13382,7 +13385,7 @@ export function xalStPrepDecreases(leanBin: unknown, tmpDir: unknown): unknown {
           const hasFact = xalStrContainsP(leanCode, "theorem fact_spec");
           const extraChecks = ("\n-- Live recursive termination_by + fun_induction kernel checks\n" + "theorem st_sum_to_5 : DecTest.sum_to_typed 5 = 15 := by simp [DecTest.sum_to_typed]\n" + "theorem st_double_down_4 : DecTest.double_down_typed 4 = 8 := by simp [DecTest.double_down_typed]\n" + "theorem st_fact_5 : DecTest.fact_typed 5 = 120 := by simp [DecTest.fact_typed]\n" + "#print axioms DecTest.sum_to_spec\n" + "#print axioms DecTest.double_down_spec\n" + "#print axioms DecTest.fact_spec\n");
           const fullLean = (leanCode + extraChecks);
-          const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+          const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
           writeFile(lpath, fullLean);
           writeFile(bpath, bleanCode);
           return [sym("run"), [["decreases", lpath], ["decreases_invalid", bpath]], [lpath, bpath, dcnt, lcnt, hasTerm, hasSum, hasDbl, hasFact, noSorrySrc]];
@@ -13417,7 +13420,7 @@ export function xalStFinishDecreases(leanBin: unknown, tmpDir: unknown, prep: un
     const err = nth(2n, ex);
     const bex = xalStGetLeanRes(leanBin, tmpDir, resMap, "decreases_invalid", bpath);
     const brc = nth(0n, bex);
-    const buggyRejected = (!(brc === 0n));
+    const buggyRejected = al_bool((!(brc === 0n)));
     const noSorryAx = xalStNoSorryAxP(out, err);
     const pass = ((rc === 0n) ? (al_truthy(hasTerm) ? (al_truthy(hasSum) ? (al_truthy(hasDbl) ? (al_truthy(hasFact) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? buggyRejected : null) : null) : null) : null) : null) : null) : null);
     return xalStReport("recursive-decreases-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" + String(dcnt) + " lean_lines=" + String(lcnt)) : ("rc=" + String(rc) + " brc=" + String(brc) + " term=" + (al_truthy(hasTerm) ? "t" : "nil") + " sum=" + (al_truthy(hasSum) ? "t" : "nil") + " dbl=" + (al_truthy(hasDbl) ? "t" : "nil") + " fact=" + (al_truthy(hasFact) ? "t" : "nil") + " no_sorry=" + (al_truthy(noSorrySrc) ? "t" : "nil") + " err=" + err + " out=" + out)));
@@ -13448,7 +13451,7 @@ export function xalStPrepHardening(leanBin: unknown, tmpDir: unknown): unknown {
         const hasResBinder = xalStrContainsP(leanCode, "let __xal_result := res_inc_typed __xal_var_result");
         const extraChecks = ("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["hardening", lpath]], [lpath, dcnt, allRej, rejCnt, hasOpt, hasBoolTrue, hasResBinder, noSorrySrc]];
       }
@@ -13523,8 +13526,8 @@ export function xalStPrepSprint234(leanBin: unknown, tmpDir: unknown): unknown {
         return [sym("done"), null, leanCode];
       } else {
         const lpath = (tmpDir + "/sprint234.lean");
-        const skippedIo = (!(al_truthy(xalStrContainsP(leanCode, "io_logger"))));
-        const skippedDyn = (!(al_truthy(xalStrContainsP(leanCode, "dyn_wrapper"))));
+        const skippedIo = al_bool((!(al_truthy(xalStrContainsP(leanCode, "io_logger")))));
+        const skippedDyn = al_bool((!(al_truthy(xalStrContainsP(leanCode, "dyn_wrapper")))));
         const hasGenOpt = xalStrContainsP(leanCode, "inductive MathOption (a : Type)");
         const hasGenRes = xalStrContainsP(leanCode, "inductive MathResult (o : Type) (e : Type)");
         const hasGenBox = xalStrContainsP(leanCode, "structure MathBox (a : Type)");
@@ -13535,7 +13538,7 @@ export function xalStPrepSprint234(leanBin: unknown, tmpDir: unknown): unknown {
         const hasArenaSpec = xalStrContainsP(leanCode, "theorem arena_uniq_demo_spec");
         const extraChecks = ("\n-- Sprint 2-4 Parity Lean 4 Kernel Verification\n" + "#print axioms Sprint234Test.math_add_pos_spec\n" + "#print axioms Sprint234Test.app_bumped_spec\n" + "#print axioms Sprint234Test.caller_bumped_spec\n" + "#print axioms Sprint234Test.opt_positive_or_spec\n" + "#print axioms Sprint234Test.when_fallthrough_spec\n" + "#print axioms Sprint234Test.when_or_test_spec\n" + "#print axioms Sprint234Test.arena_uniq_demo_spec\n" + "#print axioms Sprint234Test.box_str_len_spec\n" + "#print axioms Sprint234Test.pt_pos_spec\n" + "#print axioms Sprint234Test.list_ne_spec\n" + "#print axioms Sprint234Test.i32_safe_add_len_spec\n" + "#print axioms Sprint234Test.f32_safe_add_len_spec\n" + "#print axioms Sprint234Test.req_pos_spec\n" + "#print axioms Sprint234Test.use_req_let_spec\n" + "#print axioms Sprint234Test.use_req_contract_spec\n" + "#print axioms Sprint234Test.par_let_shadow_spec\n" + "#print axioms Sprint234Test.law_math_add_zero\n" + "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some (.math_ok 42) ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by decide\n" + "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by decide\n" + "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by decide\n" + "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by decide\n" + "theorem st_box_str : Sprint234Test.box_str_len_typed ⟨\"abcd\"⟩ = 4 := by decide\n" + "theorem st_par_let_shadow : Sprint234Test.par_let_shadow_typed 5 3 = 23 ∧ Sprint234Test.par_let_shadow_int 5 3 = 23 := by decide\n" + "theorem st_par_let_aval : Sprint234Test.par_let_aval (.int 5) = Sprint234Test.aList [.int 10, .int 5] := by decide\n" + "#print axioms st_nested_res\n" + "#print axioms st_when_fall\n" + "#print axioms st_when_or\n" + "#print axioms st_packed_smoke\n" + "#print axioms st_box_str\n" + "#print axioms st_par_let_shadow\n" + "#print axioms st_par_let_aval\n");
         const fullLean = (leanCode + extraChecks);
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(fullLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
         return [sym("run"), [["sprint234", lpath]], [lpath, dcnt, lcnt, rejCnt, allRej, pureErrOk, valLeakOk, skippedIo, skippedDyn, hasGenOpt, hasGenRes, hasGenBox, hasAddSpec, hasBumpSpec, hasOptSpec, hasWhenSpec, hasArenaSpec, noSorrySrc]];
       }
@@ -13665,7 +13668,7 @@ export function xalStCountNl(s: unknown, i: unknown, n: unknown, acc: unknown): 
  * Tests whether a byte is an ASCII decimal digit (`0`..`9`) while parsing Lean diagnostic line numbers.
  */
 export function xalStDigitP(c: unknown): unknown {
-  return ((c >= 48n) && (c <= 57n));
+  return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
 }
 
 /** Scans backwards over contiguous ASCII digits to locate the start of a line or column number in Lean diagnostics. */
@@ -13686,7 +13689,7 @@ export function xalStErrLinesLoop(out: unknown, i: unknown, n: unknown, acc: unk
     const cstart = xalStDigitsBack(out, cend);
     const lend = al_wrap((cstart - 1n));
     const lstart = xalStDigitsBack(out, lend);
-    const ok = ((cstart < cend) && ((cstart >= 0n) && ((al_at(out, cstart) === 58n) && ((lstart < lend) && ((lstart >= 0n) && (al_at(out, lstart) === 58n))))));
+    const ok = (al_bool((cstart < cend)) && (al_bool((cstart >= 0n)) && (al_bool((al_at(out, cstart) === 58n)) && (al_bool((lstart < lend)) && (al_bool((lstart >= 0n)) && al_bool((al_at(out, lstart) === 58n)))))));
     return xalStErrLinesLoop(out, al_wrap((i + 7n)), n, cons((al_truthy(ok) ? al_int(al_sub(out, al_wrap((lstart + 1n)), al_wrap((lend + 1n)))) : -1n), acc));
   } else {
     return xalStErrLinesLoop(out, al_wrap((i + 1n)), n, acc);
@@ -13810,7 +13813,7 @@ export function xalStPrepModelFidelity(leanBin: unknown, tmpDir: unknown): unkno
         const tab = xalStFidTable();
         const posPath = (tmpDir + "/fid_pos.lean");
         const posLean = (leanCode + "\ntheorem st_fid_ext : FidTest.f_sym_eq = FidTest.aTrue ∧ FidTest.f_symstr = .str \"abc\" ∧ FidTest.f_pr = .str \"(1 2)\" := by first | decide +kernel | (simp [FidTest.f_sym_eq, FidTest.f_symstr, FidTest.f_pr] <;> decide +kernel)\n" + xalStFidPosChecks() + "\n-- TRUE counterparts of every negative below (same tactic): the negatives fail only because they are false\n" + xalJoin(xalStFidPosLines(tab), "\n") + "\n");
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(posLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(posLean, "sorry")))));
         const negPrep = xalStFidPrepNeg(tmpDir, "fid", leanCode, xalStFidNegLines(tab));
         const negPath = al_at(negPrep, 0n);
         const want = al_at(negPrep, 1n);
@@ -13892,7 +13895,7 @@ export function xalStReaderParity(): unknown {
   const badRej = xalStAllParseFailP(xalStReaderFloatBad());
   const r1 = xalParseLisp("(eq (quote |\"|) (quote |\"|))");
   const eqForm = head(tail(r1));
-  const twoArgs = (xalProperListLen(tail(eqForm)) === 2n);
+  const twoArgs = al_bool((xalProperListLen(tail(eqForm)) === 2n));
   const qsym = head(tail(head(tail(eqForm))));
   const symOk = al_equal(String(qsym), "\"");
   const r2 = xalParseLisp("'|a\\|b|");
@@ -13961,7 +13964,7 @@ export function xalStPrepSoundness2(leanBin: unknown, tmpDir: unknown): unknown 
         const tab = xalStSound2Entries();
         const posPath = (tmpDir + "/sound2_pos.lean");
         const posLean = (leanCode + "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n" + xalJoin(xalStSound2PlainLines(xalStSound2Plain()), "\n") + "\n" + xalJoin(xalStFidPosLines(tab), "\n") + "\n" + "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n");
-        const noSorrySrc = (!(al_truthy(xalStrContainsP(posLean, "sorry"))));
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(posLean, "sorry")))));
         const negPrep = xalStFidPrepNeg(tmpDir, "sound2", leanCode, xalStFidNegLines(tab));
         const negPath = al_at(negPrep, 0n);
         const want = al_at(negPrep, 1n);
@@ -14016,7 +14019,7 @@ export function xalStPrepThread(leanBin: unknown, tmpDir: unknown): unknown {
   const pr = xalParseLisp("(def cq (x) (case x (quote (->> 1 (+ 2))) (else 0)))");
   if (al_truthy(head(pr))) {
     const [ok, _lc, _d, _l] = xalTranslateProgram(tail(pr), "CaseQuoteThread");
-    return (!(ok === null));
+    return al_bool((!(ok === null)));
   } else {
     return null;
   }
@@ -14034,7 +14037,7 @@ export function xalStPrepThread(leanBin: unknown, tmpDir: unknown): unknown {
     } else {
       const p = (tmpDir + "/thread_test.lean");
       const full = (leanCode + "\ntheorem st_thread_eval : ThreadTest.pipe_test_typed 5 = 28 ∧ ThreadTest.pipe_id_typed 42 = 42 ∧ ThreadTest.mt_run_typed 3 = 8 ∧ ThreadTest.cond_t_typed 2 = 20 ∧ ThreadTest.cond_shadow_else = .int 2 := by decide\n" + "#print axioms st_thread_eval\n");
-      const noSorrySrc = (!(al_truthy(xalStrContainsP(full, "sorry"))));
+      const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(full, "sorry")))));
       writeFile(p, full);
       return [sym("run"), [["thread_test", p]], [p, dcnt, noSorrySrc]];
     }
@@ -14074,7 +14077,7 @@ export function xalStCallgraphCycles(): unknown {
   const mixedCg = mapPut(mapPut(mapPut(mapPut(cg, sym("wrapper"), [sym("first"), sym("leaf")]), sym("first"), [sym("second")]), sym("second"), [sym("first")]), sym("self"), [sym("self")]);
   const forward = xalFindCycles(mixed, mixedCg);
   const backward = xalFindCycles(reverse(mixed), mixedCg);
-  const pass = ((al_len(xalFindCycles(diamond, cg)) === 0n) && ((al_len(xalFindCycles(reverse(diamond), cg)) === 0n) && ((al_len(forward) === 3n) && (al_eq(forward.get(sym("first")), sym("mutual")) && (al_eq(forward.get(sym("second")), sym("mutual")) && (al_eq(forward.get(sym("self")), sym("self")) && ((forward.get(sym("wrapper")) === null) && ((forward.get(sym("leaf")) === null) && ((al_len(backward) === 3n) && (al_eq(backward.get(sym("first")), sym("mutual")) && (al_eq(backward.get(sym("second")), sym("mutual")) && (al_eq(backward.get(sym("self")), sym("self")) && ((backward.get(sym("wrapper")) === null) && (backward.get(sym("leaf")) === null))))))))))))));
+  const pass = (al_bool((al_len(xalFindCycles(diamond, cg)) === 0n)) && (al_bool((al_len(xalFindCycles(reverse(diamond), cg)) === 0n)) && (al_bool((al_len(forward) === 3n)) && (al_eq(forward.get(sym("first")), sym("mutual")) && (al_eq(forward.get(sym("second")), sym("mutual")) && (al_eq(forward.get(sym("self")), sym("self")) && (al_bool((forward.get(sym("wrapper")) === null)) && (al_bool((forward.get(sym("leaf")) === null)) && (al_bool((al_len(backward) === 3n)) && (al_eq(backward.get(sym("first")), sym("mutual")) && (al_eq(backward.get(sym("second")), sym("mutual")) && (al_eq(backward.get(sym("self")), sym("self")) && (al_bool((backward.get(sym("wrapper")) === null)) && al_bool((backward.get(sym("leaf")) === null)))))))))))))));
   return xalStReport("callgraph-cycles", pass, (al_truthy(pass) ? "diamond, mutual and self recursion in both declaration orders" : "incorrect cycle membership"));
 }
 
