@@ -4224,26 +4224,17 @@ function xaPeepOpModifiesRegP(ins, reg) {
   }
 }
 
-/** Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS. */
+/** Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them. */
 function xaPeepEflagsSafeNextP(ins) {
   if ((pairp(ins) === null)) {
     return null;
   } else {
-    const op = head(ins);
-    switch (op) {
-      case 1n:
-      case 2n:
-      case 3n:
-      case 4n:
-      case 7n:
-      case 8n:
+    switch (head(ins)) {
       case 9n:
       case 10n:
       case 11n:
       case 12n:
       case 13n:
-      case 16n:
-      case 17n:
       case 21n:
       case 22n:
       case 23n:
@@ -4256,7 +4247,6 @@ function xaPeepEflagsSafeNextP(ins) {
       case 32n:
       case 33n:
       case 59n:
-      case 60n:
       {
         return true;
       }

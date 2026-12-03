@@ -3858,14 +3858,13 @@ pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     }
 }
 
-/// Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+/// Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
 pub fn xa_peep_eflags_safe_next_p(ins: Val) -> Val {
     if pairp(ins).is_none() {
         None
     } else {
-        let op = head(ins);
-        match op {
-            1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 16 | 17 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 | 60 => {
+        match head(ins) {
+            9 | 10 | 11 | 12 | 13 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 => {
                 true
             }
             _ => {
