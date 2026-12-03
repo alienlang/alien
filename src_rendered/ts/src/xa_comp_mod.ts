@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 776 fns, 0 structs | 104 effectful]
+// [Alien pure view (ts) | 778 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3360,13 +3360,29 @@ export function xaCompileStreamOpts3Pre(forms: unknown, pfx: unknown, shk: unkno
   return xaCompileStreamOpts3Core(forms, pfx, shk, prof, pure, o2, cflags);
 }
 
-/** Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away. */
-export function xaO2PrecheckTypes(mod: unknown): unknown {
+/**
+ * Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
+ * reusing precomputed `mres-tbl` entries during fixparam inference.
+ */
+export function xaO2PrecheckTypesWith(mod: unknown, mresTbl: unknown): unknown {
   if (al_truthy(xaTypTableEmptyP(xaCmodTyptbl(mod)))) {
     return null;
   } else {
-    return xaInferTypesMod(xaInferFixparams(mod));
+    return xaInferTypesModOpts(xaInferFixparamsWith(mod, mresTbl), true, null);
   }
+}
+
+/** Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away. */
+export function xaO2PrecheckTypes(mod: unknown): unknown {
+  return xaO2PrecheckTypesWith(mod, null);
+}
+
+/** Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI. */
+export function xaO2ReusePrety(mod1t: unknown, prety: unknown): unknown {
+  const v = tail(tail(tail(mod1t)));
+  const mod1f = xaCmodWithV(mod1t, mapPut(v, 17n, xaCmodXcmfixparams(prety)));
+  const mod1ty = xaCmodSetTyptbl(mod1f, xaCmodTyptbl(prety));
+  return xaO2AttachF64abi(mod1ty);
 }
 
 /** Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish. */
@@ -3379,11 +3395,14 @@ export function xaCompileStreamOpts3Core(forms: unknown, pfx: unknown, shk: unkn
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaShakeMod(mod1u, shk);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
-  const _prety = (al_truthy(o2) ? xaO2PrecheckTypes(mod1c) : null);
-  const mod1pre = (al_truthy(o2) ? xaO2PrecheckMod(mod1c) : mod1c);
-  const mod1t = (al_truthy(o2) ? xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) : mod1pre);
-  const mod1f = xaInferFixparams(mod1t);
-  const mod1ty = xaInferTypesMod(mod1f);
+  const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
+  const prety = (al_truthy(o2) ? xaO2PrecheckTypesWith(mod1c, mres0) : null);
+  const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
+  const tr = (al_truthy(o2) ? xaO2TransformModMres(mod1pre, mres0) : [mod1pre, true, null]);
+  const mod1t = nth(0n, tr);
+  const rwchg = nth(1n, tr);
+  const mres1 = nth(2n, tr);
+  const mod1ty = ((al_truthy(o2) && (!(prety === null)) && (rwchg === null)) ? xaO2ReusePrety(mod1t, prety) : xaInferTypesModOpts(xaInferFixparamsWith(mod1t, mres1), al_bool((prety === null)), true));
   const inltbl = xaBuildInlineTblMod(mod1ty, o2);
   const mod1b = xaCmodUpd(mod1ty, _inline, inltbl);
   const sst0 = head(pfx);
@@ -6437,7 +6456,7 @@ export function xaBuildUserIrForLean(forms: unknown, o2: unknown): unknown {
   const mod0 = xaCmodUpd(mod0a, _o2, xcmo2);
   const mod1 = xaScanTopLoopPre(pforms, mod0);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null)), null);
-  const mod1t = (al_truthy(o2) ? xaCheckFnCapsMod(xaO2TransformMod(mod1s), null) : mod1s);
+  const mod1t = (al_truthy(o2) ? xaO2TransformMod(mod1s) : mod1s);
   const mod1f = xaInferFixparams(mod1t);
   const mod1ty = xaInferTypesMod(mod1f);
   const inltbl = xaBuildInlineTblMod(mod1ty, o2);
@@ -10395,10 +10414,11 @@ export function xaAirPrepCmodOpts(forms: unknown, capsStr: unknown, shk: unknown
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
-  const _prety = (al_truthy(o2) ? xaO2PrecheckTypes(mod1c) : null);
-  const mod1pre = (al_truthy(o2) ? xaO2PrecheckMod(mod1c) : mod1c);
-  const mod1t = (al_truthy(o2) ? xaCheckCapsMod(xaCheckFnCapsMod(xaO2TransformMod(mod1pre), true)) : mod1pre);
-  return xaTraceCacheRetcounts(xaInferTypesMod(mod1t));
+  const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
+  const prety = (al_truthy(o2) ? xaO2PrecheckTypesWith(mod1c, mres0) : null);
+  const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
+  const mod1t = (al_truthy(o2) ? nth(0n, xaO2TransformModMres(mod1pre, mres0)) : mod1pre);
+  return xaTraceCacheRetcounts(xaInferTypesModOpts(mod1t, al_bool((prety === null)), true));
 }
 
 /** Standard AIR frontend preparation wrapper with stdlib hooks enabled. */

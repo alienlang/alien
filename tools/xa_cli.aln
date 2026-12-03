@@ -566,21 +566,116 @@
       out
       nil)))
 
-;; Canonical absolute path of PATH (symlinks resolved) or nil.
-(def xac-realpath (path) !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f -- \"$1\" 2>/dev/null" "_" path) ""))
-         (out (xac-trim (nth 1 ex))))
-    (if (and (fx= (nth 0 ex) 0) (xac-abs-path-p out))
-      out
-      nil)))
+;; Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
+(def xac-strip-trailing-slashes-loop (p hi)
+  (if (and (fx> hi 1) (fx= (at p (fx- hi 1)) 47))
+    (xac-strip-trailing-slashes-loop p (fx- hi 1))
+    (sub p 0 hi)))
 
-;; Directory of the running binary, from the kernel (/proc/<our pid>/exe; the
-;; helper shell's PPID is this process), never from argv[0]/CWD.  "" when unknown.
-(def xac-real-self-dir (argv0) !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
-         (out (xac-trim (nth 1 ex))))
+;; Return path with any redundant trailing slashes removed while preserving root "/".
+(def xac-strip-trailing-slashes (p)
+  (let ((n (len p)))
+    (if (fx<= n 1) p (xac-strip-trailing-slashes-loop p n))))
+
+;; Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK = 0120000).
+(def xac-lstat-symlink-p (p) !fs-ro
+  (let ((st (sys-lstat p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Check via sys-lstat whether a path entry itself is a non-symlink regular file (S_IFREG = 0100000).
+(def xac-lstat-regular-p (p) !fs-ro
+  (let ((st (sys-lstat p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; Tail-recursively split a path string on '/' into non-empty path segments.
+(def xac-split-path-segs-loop (s i n start acc)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((fx= (at s i) 47)
+     (let ((acc2 (if (fx> i start) (cons (sub s start i) acc) acc)))
+       (xac-split-path-segs-loop s (fx+ i 1) n (fx+ i 1) acc2)))
+    (t
+     (xac-split-path-segs-loop s (fx+ i 1) n start acc))))
+
+;; Split a POSIX path into its non-empty '/' delimited segments.
+(def xac-split-path-segs (s)
+  (xac-split-path-segs-loop s 0 (len s) 0 nil))
+
+;; Pop the last component of a canonical absolute path, clamping at root "/".
+(def xac-path-parent (cur)
+  (let ((n (len cur)))
+    (if (fx<= n 1)
+      "/"
+      (let ((idx (xac-last-slash cur (fx- n 1))))
+        (if (fx<= idx 0) "/" (sub cur 0 idx))))))
+
+;; Walk canonical path segments via sys-lstat and sys-readlink (capped at 40 hops), matching readlink -f or -m.
+(def xac-realpath-loop (cur segs hops allow-missing trail) !fs-ro
+  (cond
+    ((fx> hops 40) nil)
+    ((null segs)
+     (if (and (not allow-missing) trail (not (equal cur "/")))
+       (let ((st (sys-lstat cur)))
+         (if (and (not (null st)) (null (nth 3 st))) nil cur))
+       cur))
+    (t
+     (let ((seg (car segs))
+           (rem (cdr segs)))
+       (cond
+         ((or (equal seg "") (equal seg "."))
+          (xac-realpath-loop cur rem hops allow-missing trail))
+         ((equal seg "..")
+          (xac-realpath-loop (xac-path-parent cur) rem hops allow-missing trail))
+         (t
+          (let* ((next-p (if (equal cur "/") (cat "/" seg) (cat cur "/" seg)))
+                 (st (sys-lstat next-p)))
+            (cond
+              ((and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+               (let ((target (sys-readlink next-p)))
+                 (if (or (null target) (fx= (len target) 0) (xac-has-bad-ctrl-p target))
+                   nil
+                   (let* ((ttrail (and (fx> (len target) 1) (fx= (at target -1) 47)))
+                          (tsegs (xac-split-path-segs target))
+                          (ntrail (if (null rem) (or trail ttrail) trail))
+                          (base (if (xac-abs-path-p target) "/" cur)))
+                     (xac-realpath-loop base (append tsegs rem) (fx+ hops 1) allow-missing ntrail)))))
+              (allow-missing
+               (xac-realpath-loop next-p rem hops t trail))
+              ((null rem)
+               (xac-realpath-loop next-p nil hops nil trail))
+              ((and (not (null st)) (not (null (nth 3 st))))
+               (xac-realpath-loop next-p rem hops nil trail))
+              (t nil)))))))))
+
+;; Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
+(def xac-realpath-core (path allow-missing) !fs-ro
+  (if (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path))
+    nil
+    (let* ((trail (and (fx> (len path) 1) (fx= (at path -1) 47)))
+           (abs-p (if (xac-abs-path-p path)
+                    path
+                    (let ((cwd (xac-current-dir)))
+                      (if (null cwd) nil (xac-path-join cwd path))))))
+      (if (null abs-p)
+        nil
+        (xac-realpath-loop "/" (xac-split-path-segs abs-p) 0 allow-missing trail)))))
+
+;; Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil.
+(def xac-realpath (path) !fs-ro
+  (xac-realpath-core path nil))
+
+;; Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil.
+(def xac-realpath-missing (path) !fs-ro
+  (xac-realpath-core path t))
+
+;; Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
+(def xac-real-self-dir (argv0) !fs-ro
+  (let ((out (sys-readlink "/proc/self/exe")))
     (cond
-      ((and (fx= (nth 0 ex) 0) (fx> (len out) 1) (xac-abs-path-p out))
+      ((and (not (null out)) (fx> (len out) 1) (xac-abs-path-p out))
        (xac-dirname out))
       ((xac-abs-path-p argv0) (xac-dirname argv0))
       (t ""))))
@@ -642,9 +737,12 @@
     p
     (cat "./" p)))
 
-;; Verify via shell test -x that the current user actually has execute permission on path.
-(def xac-exec-ok-p (path) !exec
-  (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))
+;; Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat.
+(def xac-exec-ok-p (path) (!fs-ro !exec)
+  (let ((st (sys-stat path)))
+    (if (and (not (null st)) (not (nth 3 st)) (fx= (fxand (nth 2 st) 73) 73))
+      t
+      (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))))
 
 ;; Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
 (def xac-resolve-tool (opts key self-dir names label flag) (!fs-ro !exec)
@@ -1274,7 +1372,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
-(def xac-resolve-daemon-dir (opts create-p) !exec
+(def xac-resolve-daemon-dir (opts create-p) (!fs-ro !exec)
   (let ((d (get opts "daemon-dir")))
     (if (and (not (null d)) (or (fx= (len d) 0) (xac-has-bad-ctrl-p d)))
       (cons nil "invalid --daemon-dir path")
@@ -1600,13 +1698,11 @@
 ;; Mode 2b: --setup-git-diff <py|js|ts|rust|go|erl> [--dry-run]
 ;; ---------------------------------------------------------------------------
 
-;; True when .gitattributes exists but is a symlink (write-file would follow it and
-;; modify the target) or is not a regular file.
-(def xac-gitattributes-unsafe-p () !exec
-  (let ((ex (sys-exec (list "/bin/sh" "-c"
-                            "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && [ ! -f .gitattributes ]; then exit 1; fi; exit 0")
-                      "")))
-    (not (fx= (nth 0 ex) 0))))
+;; True when .gitattributes exists via lstat but is a symlink or not a regular file.
+(def xac-gitattributes-unsafe-p () !fs-ro
+  (let ((st (sys-lstat ".gitattributes")))
+    (and (not (null st))
+         (not (fx= (fxand (nth 2 st) 61440) 32768)))))
 
 ;; The new content is built in a fresh O_EXCL temp file (mktemp) in the same directory and
 ;; rename(2)d over .gitattributes, so a symlink/hardlink swapped in at .gitattributes is
@@ -2248,13 +2344,10 @@
        (null (get opts "gc-size"))
        (null (get opts "profile"))))
 
-;; Resolve the caller's physical working directory via /bin/pwd -P so daemon paths resolve reliably.
-(def xac-current-dir () !exec
-  (let* ((ex (sys-exec (list "/bin/pwd" "-P") ""))
-         (out (cadr ex)))
-    (if (and (fx= (car ex) 0) (fx> (len out) 1))
-      (sub out 0 (fx- (len out) 1))
-      nil)))
+;; Resolve the caller's physical working directory directly via getcwd(2) without forking.
+(def xac-current-dir () !fs-ro
+  (let ((d (sys-getcwd)))
+    (if (xac-abs-path-p d) d nil)))
 
 ;; Absolutize a relative path against the caller's working directory for daemon IPC requests.
 (def xac-caller-path (cwd path)
@@ -2648,10 +2741,9 @@
                (xac-cleanup-bundle bpair)
                rc))))))))
 
-;; Return true if a path is a symlink or not a regular file (used to guard --fmt-in-place against symlink overwrites).
-(def xac-path-not-regular-p (path) !exec
-  (let ((ex (sys-exec (list "/bin/sh" "-c" "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi" "_" path) "")))
-    (fx= (nth 0 ex) 0)))
+;; Return true if a path is a symlink or not a regular file via sys-lstat (guards --fmt-in-place without forking).
+(def xac-path-not-regular-p (path) !fs-ro
+  (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path) (not (xac-lstat-regular-p path))))
 
 ;; Tail-recursively replace every occurrence of needle in text with repl.
 (def xac-replace-all-loop (text needle repl pos acc)
@@ -2725,7 +2817,7 @@
                  nrc)))))))))
 
 ;; Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
-(def xac-ensure-bundle-cached (xao-dir bundle-src) !exec
+(def xac-ensure-bundle-cached (xao-dir bundle-src) (!fs-ro !exec)
   (cond
     ((or (null xao-dir) (fx= (len xao-dir) 0) (xac-has-bad-ctrl-p xao-dir))
      (cons nil "invalid --xao-cache path"))
@@ -2794,25 +2886,44 @@
               (xac-cleanup-bundle bpair)
               rc)))))))
 
-;; Check via shell test -ef whether two paths refer to the same inode/device to prevent clobbering compiler inputs.
-(def xac-output-alias-p (output input) !exec
-  (and output input
-       (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0)))
+;; Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
+(def xac-output-alias-st-p (output out-st input) (!fs-ro !exec)
+  (if (or (null output) (null out-st) (null input))
+    nil
+    (let ((in-st (sys-stat input)))
+      (cond
+        ((null in-st) nil)
+        ((or (not (equal (nth 0 out-st) (nth 0 in-st)))
+             (not (equal (nth 1 out-st) (nth 1 in-st)))
+             (not (fx= (nth 2 out-st) (nth 2 in-st))))
+         nil)
+        (t
+         (let ((ro (xac-realpath output))
+               (ri (xac-realpath input)))
+           (if (and ro ri (equal ro ri))
+             t
+             (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0))))))))
+
+;; Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
+(def xac-output-alias-p (output input) (!fs-ro !exec)
+  (if (or (null output) (null input))
+    nil
+    (xac-output-alias-st-p output (sys-stat output) input)))
 
 ;; Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
-(def xac-manifest-output-alias-loop (text pos output man-dir) (!exec !fs-ro)
+(def xac-manifest-output-alias-loop (text pos output out-st man-dir) (!exec !fs-ro)
   (if (fx>= pos (len text))
     nil
     (let* ((nl (string-find text "\n" pos))
            (end (if (fx< nl 0) (len text) nl))
            (entry (xac-trim (sub text pos end))))
       (if (and (fx> (len entry) 0) (not (fx= (at entry 0) 35))
-               (xac-output-alias-p output
+               (xac-output-alias-st-p output out-st
                  (if (and man-dir (not (xac-abs-path-p entry)) (not (xac-regular-file-p entry)))
                    (xac-path-join man-dir entry)
                    entry)))
         t
-        (xac-manifest-output-alias-loop text (fx+ end 1) output man-dir)))))
+        (xac-manifest-output-alias-loop text (fx+ end 1) output out-st man-dir)))))
 
 ;; Return the effective --out-s path only when GAS assembly will actually be written there.
 (def xac-gas-assembly-destination (opts)
@@ -2823,26 +2934,35 @@
 
 ;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 (def xac-build-output-alias-p (opts output compiler) (!exec !fs-ro)
-  (let ((manifest (get opts "manifest")))
-    (and output
-         (or (xac-output-alias-p output compiler)
-             (xac-output-alias-p output (get opts "file"))
-             (xac-output-alias-p output manifest)
-             (and manifest
-                  (xac-manifest-output-alias-loop
-                    (read-file manifest) 0 output
-                    (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))
+  (if (null output)
+    nil
+    (let ((out-st (sys-stat output)))
+      (if (null out-st)
+        nil
+        (let ((manifest (get opts "manifest")))
+          (or (xac-output-alias-st-p output out-st compiler)
+              (xac-output-alias-st-p output out-st (get opts "file"))
+              (xac-output-alias-st-p output out-st manifest)
+              (and manifest
+                   (xac-manifest-output-alias-loop
+                     (read-file manifest) 0 output out-st
+                     (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))
 
-;; Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path.
-(def xac-same-output-path-p (a b) !exec
+;; Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
+;; falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
+(def xac-same-output-path-p (a b) (!fs-ro !exec)
   (and a b
        (or (xac-output-alias-p a b)
-           (fx= (car (sys-exec
-                       (list "/bin/sh" "-c"
-                         "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]"
-                         "_" a b)
-                       ""))
-                0))))
+           (let ((ra (xac-realpath-missing a))
+                 (rb (xac-realpath-missing b)))
+             (if (and ra rb)
+               (equal ra rb)
+               (fx= (car (sys-exec
+                           (list "/bin/sh" "-c"
+                             "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]"
+                             "_" a b)
+                           ""))
+                    0))))))
 
 ;; Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
 ;; `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
@@ -2921,26 +3041,27 @@
        (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0))
       ((and (not (null man-p)) (not (xac-regular-file-p man-p)))
        (xac-err-opts opts "cli" (cat "manifest file not found: " man-p) 1 t0))
-      ((and (not (null man-p)) (stringp (xac-manifest-dup-err man-p (null (get opts "xao-cache")))))
-       (xac-err-opts opts "compile" (xac-manifest-dup-err man-p (null (get opts "xao-cache"))) 1 t0))
       (t
-       (let ((lib-err (xac-validate-lib-dir opts)))
-         (if (not (null lib-err))
-           (xac-err-opts opts "cli" lib-err 1 t0)
-           (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-             ((compiler (xac-resolve-compiler opts self-dir)))
-             (let ((binary (get opts "bin"))
-                   (assembly (xac-gas-assembly-destination opts)))
-               (cond
-                 ((or (xac-build-output-alias-p opts binary compiler)
-                      (xac-build-output-alias-p opts assembly compiler))
-                  (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
-                 ((xac-same-output-path-p binary assembly)
-                  (xac-err-opts opts "compile" "GAS assembly and ELF output paths alias" 1 t0))
-                 (file-p
-                  (xac-do-compile-file opts file-p compiler self-dir t0))
-                 (t
-                  (xac-do-compile-with opts compiler self-dir t0)))))))))))
+       (let ((dup-err (if (null man-p) nil (xac-manifest-dup-err man-p (null (get opts "xao-cache"))))))
+         (if (stringp dup-err)
+           (xac-err-opts opts "compile" dup-err 1 t0)
+           (let ((lib-err (xac-validate-lib-dir opts)))
+             (if (not (null lib-err))
+               (xac-err-opts opts "cli" lib-err 1 t0)
+               (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+                 ((compiler (xac-resolve-compiler opts self-dir)))
+                 (let ((binary (get opts "bin"))
+                       (assembly (xac-gas-assembly-destination opts)))
+                   (cond
+                     ((or (xac-build-output-alias-p opts binary compiler)
+                          (xac-build-output-alias-p opts assembly compiler))
+                      (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
+                     ((xac-same-output-path-p binary assembly)
+                      (xac-err-opts opts "compile" "GAS assembly and ELF output paths alias" 1 t0))
+                     (file-p
+                      (xac-do-compile-file opts file-p compiler self-dir t0))
+                     (t
+                      (xac-do-compile-with opts compiler self-dir t0)))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode 4b: --eval-fast <code-str> (Warm AF_UNIX Sandbox Evaluation)
@@ -3663,37 +3784,37 @@
 (def xac-split-mod-segs (name)
   (xac-split-mod-segs-loop name 0 (len name) 0 nil))
 
-;; Test whether a path (with trailing slashes stripped) is itself a symbolic link.
-(def xac-symlink-p (path) !exec
+;; Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
+(def xac-symlink-p (path) !fs-ro
   (if (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path))
     nil
-    (let* ((sh-cmd "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; [ -L \"$p\" ]")
-           (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" path) "")))
-      (fx= (nth 0 ex) 0))))
+    (xac-lstat-symlink-p (xac-strip-trailing-slashes path))))
 
-;; Walk every prefix component of a path and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
-(def xac-path-symlink-hit (path) !exec
+;; Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean.
+(def xac-path-symlink-hit-loop (cur segs) !fs-ro
+  (if (null segs)
+    nil
+    (let* ((seg (car segs))
+           (next-p (cond
+                     ((fx= (len cur) 0) seg)
+                     ((equal cur "/") (cat "/" seg))
+                     (t (cat cur "/" seg)))))
+      (if (xac-lstat-symlink-p next-p)
+        next-p
+        (xac-path-symlink-hit-loop next-p (cdr segs))))))
+
+;; Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
+(def xac-path-symlink-hit (path) !fs-ro
   (cond
     ((or (null path) (fx= (len path) 0)) nil)
     ((xac-has-bad-ctrl-p path) path)
     (t
-     (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; p=\"$1\"; "
-                         "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
-                         "[ -n \"$p\" ] || exit 0; "
-                         "case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; "
-                         "while [ -n \"$p\" ]; do "
-                         "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
-                         "[ -n \"$seg\" ] || continue; "
-                         "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
-                         "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                         "done; exit 0"))
-            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" path) "")))
-       (if (fx= (nth 0 ex) 2)
-         (nth 1 ex)
-         nil)))))
+     (let* ((p (xac-strip-trailing-slashes path))
+            (init (if (xac-abs-path-p p) "/" "")))
+       (xac-path-symlink-hit-loop init (xac-split-path-segs p))))))
 
 ;; Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
-(def xac-validate-lib-dir (opts) (!fs-ro !exec)
+(def xac-validate-lib-dir (opts) !fs-ro
   (let ((ld (get opts "lib-dir")))
     (cond
       ((null ld) nil)
@@ -3708,53 +3829,42 @@
                (cat "--lib-dir is not an existing directory: " ld)
                nil))))))))
 
-;; Convert module path segments into shell arguments, appending '.aln' to the final filename segment.
-(def xac-mod-probe-args-loop (segs acc)
-  (cond
-    ((null segs) (reverse acc))
-    ((null (cdr segs)) (reverse (cons (cat (car segs) ".aln") acc)))
-    (t (xac-mod-probe-args-loop (cdr segs) (cons (car segs) acc)))))
+;; Walk module segments under a verified root via sys-lstat, refusing symlinks and non-regular leaf files.
+(def xac-probe-mod-segs-loop (cur segs) !fs-ro
+  (if (null segs)
+    (cons 'missing nil)
+    (let* ((last-p (null (cdr segs)))
+           (seg (if last-p (cat (car segs) ".aln") (car segs)))
+           (next-p (if (fx= (at cur -1) 47) (cat cur seg) (cat cur "/" seg)))
+           (st (sys-lstat next-p)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (cons 'sec (cat "Security error: refusing symlinked module path: " next-p)))
+        (last-p
+         (if (fx= (fxand (nth 2 st) 61440) 32768)
+           (cons 'ok next-p)
+           (cons 'sec (cat "Security error: module path is not a regular file: " next-p))))
+        ((null (nth 3 st)) (cons 'missing nil))
+        (t (xac-probe-mod-segs-loop next-p (cdr segs)))))))
 
-;; Safely resolve a module under a trusted root, refusing symlinks at any ancestor or leaf and requiring a regular file.
-(def xac-probe-mod-in-root (root segs) !exec
+;; Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+(def xac-probe-mod-in-root (root segs) !fs-ro
   (if (xac-has-bad-ctrl-p root)
     (cons 'sec (cat "Security error: invalid search root: " root))
-    (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; r=\"$1\"; shift; "
-                        "while [ \"${#r}\" -gt 1 ]; do case \"$r\" in */) r=\"${r%/}\";; *) break;; esac; done; "
-                        "[ -n \"$r\" ] || exit 1; "
-                        "p=\"$r\"; case \"$p\" in /*) cur=\"/\"; p=\"${p#/}\";; *) cur=\"\";; esac; "
-                        "while [ -n \"$p\" ]; do "
-                        "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
-                        "[ -n \"$seg\" ] || continue; "
-                        "if [ -z \"$cur\" ]; then cur=\"$seg\"; elif [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
-                        "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                        "done; "
-                        "cur=\"$r\"; if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; "
-                        "while [ \"$#\" -gt 1 ]; do "
-                        "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; "
-                        "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                        "if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then exit 1; fi; "
-                        "shift; done; "
-                        "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; "
-                        "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                        "if [ ! -e \"$cur\" ]; then exit 1; fi; "
-                        "if [ ! -f \"$cur\" ]; then printf '%s' \"$cur\"; exit 3; fi; "
-                        "printf '%s' \"$cur\"; exit 0"))
-           (args (xac-mod-probe-args-loop segs nil))
-           (cmd (append (list "/bin/sh" "-c" sh-cmd "_" root) args))
-           (ex (sys-exec cmd ""))
-           (rc (nth 0 ex))
-           (out (nth 1 ex)))
-      (cond
-        ((fx= rc 0) (cons 'ok out))
-        ((fx= rc 2)
-         (cons 'sec (cat "Security error: refusing symlinked module path: " out)))
-        ((fx= rc 3)
-         (cons 'sec (cat "Security error: module path is not a regular file: " out)))
-        (t (cons 'missing nil))))))
+    (let ((r (xac-strip-trailing-slashes root)))
+      (if (fx= (len r) 0)
+        (cons 'missing nil)
+        (let ((shit (xac-path-symlink-hit r)))
+          (if (not (null shit))
+            (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
+            (let ((rst (sys-lstat r)))
+              (if (or (null rst) (null (nth 3 rst)))
+                (cons 'missing nil)
+                (xac-probe-mod-segs-loop r segs)))))))))
 
 ;; Locate an imported module file by probing the entry directory first and optional --lib-dir second.
-(def xac-find-mod-file (mod-name entry-dir lib-dir) !exec
+(def xac-find-mod-file (mod-name entry-dir lib-dir) !fs-ro
   (if (not (xac-valid-mod-name-p mod-name))
     (cons 'err (cat "Security error: invalid module name: " mod-name))
     (let* ((segs (xac-split-mod-segs mod-name))
@@ -3904,12 +4014,21 @@
                             st2 (put visiting mname t) (cons mname active)
                             visited (fx+ cnt 1) ordered-rev entry-dir lib-dir)))))))))))))))
 
+;; Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
+(def xac-module-output-alias-loop (output out-st modules) (!fs-ro !exec)
+  (if (null modules)
+    nil
+    (or (xac-output-alias-st-p output out-st (car (car modules)))
+        (xac-module-output-alias-loop output out-st (cdr modules)))))
+
 ;; Check whether a build output path aliases any resolved imported module file.
-(def xac-module-output-alias-p (output modules) !exec
+(def xac-module-output-alias-p (output modules) (!fs-ro !exec)
   (if (or (null output) (null modules))
     nil
-    (or (xac-output-alias-p output (car (car modules)))
-        (xac-module-output-alias-p output (cdr modules)))))
+    (let ((out-st (sys-stat output)))
+      (if (null out-st)
+        nil
+        (xac-module-output-alias-loop output out-st modules)))))
 
 ;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
 (def xac-resolve-entry-deps (opts entry-path) (!fs-ro !exec !try)
