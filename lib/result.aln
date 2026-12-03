@@ -21,25 +21,25 @@
   ;; ---- Pure Option combinators ----
 
   ;; Extracts the payload from Some or yields the fallback on None without raising.
-  (def option-unwrap-or ((o (Option a)) (default a)) -> a
+  (def (option-unwrap-or a) ((o (Option a)) (default a)) -> a
     (match o
       ((None) default)
       ((Some v) v)))
 
   ;; Transforms a Some payload with a pure unary function while preserving None.
-  (def option-map ((o (Option a)) f) -> (Option any)
+  (def (option-map a b) ((o (Option a)) (f (fn (a) b))) -> (Option b)
     (match o
       ((None) (None))
       ((Some v) (Some (f v)))))
 
   ;; Chains a fallible Option-returning step over Some, short-circuiting on None.
-  (def option-and-then ((o (Option a)) f) -> (Option any)
+  (def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)
     (match o
       ((None) (None))
       ((Some v) (f v))))
 
   ;; Returns the primary Option when present, falling back to an alternative Option on None.
-  (def option-or ((o (Option a)) (alt (Option a))) -> (Option a)
+  (def (option-or a) ((o (Option a)) (alt (Option a))) -> (Option a)
     (match o
       ((None) alt)
       ((Some _) o)))
@@ -47,37 +47,37 @@
   ;; ---- Pure Result combinators ----
 
   ;; Extracts the payload from Ok or yields the fallback on Err without raising.
-  (def result-unwrap-or ((r (Result ok err)) (default ok)) -> ok
+  (def (result-unwrap-or ok err) ((r (Result ok err)) (default ok)) -> ok
     (match r
       ((Ok v) v)
       ((Err _e) default)))
 
   ;; Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
-  (def result-map ((r (Result ok err)) f) -> (Result any err)
+  (def (result-map ok ok2 err) ((r (Result ok err)) (f (fn (ok) ok2))) -> (Result ok2 err)
     (match r
       ((Ok v) (Ok (f v)))
       ((Err e) (Err e))))
 
   ;; Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
-  (def result-map-err ((r (Result ok err)) f) -> (Result ok any)
+  (def (result-map-err ok err err2) ((r (Result ok err)) (f (fn (err) err2))) -> (Result ok err2)
     (match r
       ((Ok v) (Ok v))
       ((Err e) (Err (f e)))))
 
   ;; Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
-  (def result-and-then ((r (Result ok err)) f) -> (Result any err)
+  (def (result-and-then ok ok2 err) ((r (Result ok err)) (f (fn (ok) (Result ok2 err)))) -> (Result ok2 err)
     (match r
       ((Ok v) (f v))
       ((Err e) (Err e))))
 
   ;; Converts Ok to Some and discards any Err payload as None.
-  (def result-to-option ((r (Result ok err))) -> (Option ok)
+  (def (result-to-option ok err) ((r (Result ok err))) -> (Option ok)
     (match r
       ((Ok v) (Some v))
       ((Err _e) (None))))
 
   ;; Promotes an Option into a Result, supplying the given error value when absent.
-  (def option-to-result ((o (Option a)) (e err)) -> (Result a err)
+  (def (option-to-result a err) ((o (Option a)) (e err)) -> (Result a err)
     (match o
       ((None) (Err e))
       ((Some v) (Ok v))))
@@ -85,13 +85,13 @@
   ;; ---- Pure container Option lookups ----
 
   ;; Safe map lookup returning Some even when the stored value is nil, or None if absent.
-  (def map-get-opt ((m map) key) -> (Option any)
+  (def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v)
     (if (map-has m key)
       (Some (map-get m key))
       (None)))
 
   ;; Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-  (def vec-get-opt ((v vec) i) -> (Option any)
+  (def (vec-get-opt a) ((v (vec a)) i) -> (Option a)
     (if (null (numberp i))
       (error "vec-get-opt: expected integer index")
       (let* ((n (vec-len v))
@@ -100,24 +100,21 @@
           (None)
           (Some (vec-ref v idx))))))
 
-  ;; Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-pvec or non-integer index.
-  (def pvec-get-opt (pv i) -> (Option any)
-    (cond
-      ((null (pvecp pv)) (error "pvec-get-opt: expected pvec"))
-      ((null (numberp i)) (error "pvec-get-opt: expected integer index"))
-      (t
-       (let* ((n (pvec-len pv))
-              (idx (if (< i 0) (+ i n) i)))
-         (if (or (< idx 0) (>= idx n))
-           (None)
-           (Some (pvec-ref pv idx)))))))
+  ;; Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+  (def (pvec-get-opt a) ((pv (pvec a)) i) -> (Option a)
+    (if (null (numberp i))
+      (error "pvec-get-opt: expected integer index")
+      (let* ((n (pvec-len pv))
+             (idx (if (< i 0) (+ i n) i)))
+        (if (or (< idx 0) (>= idx n))
+          (None)
+          (Some (pvec-ref pv idx))))))
 
-  ;; Safe list head extraction returning Some on pairs (including nil car), None on nil, or error on non-lists.
-  (def list-head-opt (xs) -> (Option any)
-    (cond
-      ((pairp xs) (Some (car xs)))
-      ((null xs) (None))
-      (t (error "list-head-opt: expected list"))))
+  ;; Safe list head extraction returning Some on pairs (including nil car) and None on nil.
+  (def (list-head-opt a) ((xs (list a))) -> (Option a)
+    (if (pairp xs)
+      (Some (car xs))
+      (None)))
 
   ;; ---- Pure Result wrappers ----
 
