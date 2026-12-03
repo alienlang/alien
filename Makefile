@@ -1,4 +1,4 @@
-# Alien -- A Lisp: Immutable, Executed Natively
+# Alien -- Agent Language: Immutable, Effect-safe, Native
 # Day-to-day toolchain (compile, link, test, fmt, render, eval, native verifier): zero gcc, zero as/ld, zero libc,
 # zero Python. Two stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm, and
 # `make verify` needs python3 + lean (it fails closed without them).
