@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 802 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 803 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5308,7 +5308,9 @@ func xaCgSelfStoreVlin(vmatch any, loc any, ctx any, mod any) any {
 }
 
 // Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
+// The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
 func xaCgSelfStoreParam(arg any, pname any, loc any, ctx any, mod any) any {
+	return xaSelfClaimParamReg(loc, func() any {
 	if alTruthy(xaFbipConsCdrMatch(arg, pname, loc, ctx, mod)) {
 		return xaCgSelfStoreFbip(nth(1, arg), loc, ctx, mod)
 	} else {
@@ -5318,6 +5320,23 @@ func xaCgSelfStoreParam(arg any, pname any, loc any, ctx any, mod any) any {
 		} else {
 			return xaCgSelfStoreVlin(vm, loc, ctx, mod)
 		}
+	}
+}())
+}
+
+// A tail `let*` may hand a dead parameter's home register back to `:freeregs`; once a self-TCO update has written
+// the new value there, drop and reserve it so an inlined callee or scratch binding in a later update cannot clobber it.
+func xaSelfClaimParamReg(loc any, r any) any {
+	if alEqual(alHead(loc), 0) {
+		reg := nth(1, loc)
+		c := alHead(r)
+		if alTruthy(xaIntInListP(reg, xaFnctxXfcfreeregs(c))) {
+			return alCons(xaCtxReserveReg(xaCtxWithFreeregs(c, xaO2UnrollDropReg(xaFnctxXfcfreeregs(c), reg, nil)), reg), alTail(r))
+		} else {
+			return r
+		}
+	} else {
+		return r
 	}
 }
 

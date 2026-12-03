@@ -492,10 +492,31 @@
         (let* ((c0 i64 (hp-get))
                (l0 i64 (hl-get))
                (n0 i64 (+ c0 sz)))
-          ;; Inside a with-arena frame the main nursery grows into its reservation before collecting.
+          ;; Inside a with-arena frame the main nursery grows into its reservation before anything else, so the
+          ;; scope's temporaries (large ones included) stay young and its O(1) reset stays valid.
           (if (and (not (and (u>= n0 c0) (u<= n0 l0)))
                    (or (u< n0 c0) (== (call "rt_w1s_arena_grow" n0) 0)))
             (progn
+              ;; A large request on a small nursery (or one far past the nursery size) goes straight to old-gen, as
+              ;; legacy rt_alloc_large does (rt_w2s_large_old_p). The sandbox budget was charged above (TC+336), so
+              ;; TC+408 moves to the current heap pointer before a possible major GC and the limit is re-capped after
+              ;; from TC+368, which holds the uncapped nursery end (rt_old_alloc's post-GC fixup may cap hl).
+              (if (!= (call "rt_w2s_large_old_p" sz) 0)
+                (let ((sbm i64 (load i64 (i64->ptr (+ tc 320)) 0)))
+                  (if (== sbm 2)
+                    (store i64 (i64->ptr (+ tc 408)) 0 (hp-get)))
+                  (let ((lp i64 (call "rt_w2s_alloc_old_large" sz)))
+                    (if (== sbm 2)
+                      (let* ((lhp i64 (hp-get))
+                             (lhl0 i64 (load i64 (i64->ptr (+ tc 368)) 0))
+                             (lhl i64 (if (== lhl0 0) (hl-get) lhl0))
+                             (lmlft i64 (load i64 (i64->ptr (+ tc 336)) 0))
+                             (lavail i64 (if (u>= lhl lhp) (- lhl lhp) 0)))
+                        (store i64 (i64->ptr (+ tc 368)) 0 lhl)
+                        (store i64 (i64->ptr (+ tc 408)) 0 lhp)
+                        (store i64 (i64->ptr (+ tc 416)) 0 lhp)
+                        (hl-set (if (u< lmlft lavail) (+ lhp lmlft) lhl))))
+                    (ret lp))))
               (call-void "rt_gc_entry")
               (let* ((c1 i64 (hp-get))
                      (l1 i64 (hl-get))
@@ -521,6 +542,63 @@
               (if (u< mlft2 avail2)
                 (hl-set (+ np mlft2)))))
           (ret p))))
+
+    ;; 1 when an rt_alloc_slow request of sz bytes that does not fit the young space goes straight to old-gen: over
+    ;; half the nursery on a small nursery (< 4 MiB: GC64K main heaps, actor heaps), where nursery growth meant a
+    ;; collection per allocation, or over 4x any nursery. Other large requests keep the nursery path (collect, then
+    ;; rt_gc_grow_for), whose warm pages make short-lived large objects cheap.
+    (routine "rt_w2s_large_old_p" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((nsz i64 (tc-load nursery-size)))
+        (if (or (== nsz 0) (== (tc-load nursery-start) 0) (u<= sz (shr nsz 1)))
+          (ret 0))
+        (ret (if (or (u< nsz 4194304) (u> sz (shl nsz 2))) 1 0))))
+
+    ;; Old-gen allocation of a large rt_alloc_slow request (rt_old_alloc: lazy old-gen, then a major GC sized for sz
+    ;; when old-gen is full). Callers fill the block with plain stores as if it were young, so it gets a pointer-free
+    ;; header until the caller writes its own and a whole-object remembered-set entry (p | 1) that the next minor GC
+    ;; scans; the innermost open with-arena frame gets flag bit 1, so rt_arena_exit checks whether such a block ended
+    ;; up pointer-bearing before its O(1) reset (rt_w1s_remset_ptr_obj_p). Pool worker and steal scratch heaps
+    ;; (non-main 2) rewind old-bump between jobs, so their block is zeroed first and that scan never sees stale slots.
+    (routine "rt_w2s_alloc_old_large" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((p i64 (call "rt_old_alloc" sz)))
+        (if (== p 0)
+          (ret 0))
+        (if (== (tc-load non-main) 2)
+          (memset (i64->ptr p) (trunc i8 0) sz))
+        (store i64 (i64->ptr p) 0 (or (shl sz 8) 16))
+        (call-void "rt_w2s_rem_push_obj" p)
+        (let ((ad i64 (tc-load arena-depth)))
+          (if (> ad 0)
+            (let* ((ent i64 (+ (+ (tc-load base) 63424) (shl (- ad 1) 5)))
+                   (fl i64 (load i64 (i64->ptr ent) 16)))
+              (store i64 (i64->ptr ent) 16 (or fl 2)))))
+        (ret p)))
+
+    ;; Append the whole-object remembered-set entry (obj | 1) for an old-gen object whose slots were not written through
+    ;; rt_rem_slot; the minor GC scans such an object by its header (rt_w1s_gc_scan_all_roots_minor). Grows the remset
+    ;; buffer exactly like rt_rem_slot.
+    (routine "rt_w2s_rem_push_obj" ((obj i64)) -> ()
+      (attrs noguard)
+      (let ((cnt i64 (tc-load remset-count))
+            (cap i64 (tc-load remset-cap))
+            (buf i64 (tc-load remset-buf)))
+        (if (or (== buf 0) (>= cnt cap))
+          (let* ((ncap i64 (if (<= cap 0) 512 (shl cap 1)))
+                 (nbytes i64 (shl ncap 3))
+                 (m i64 (sys mmap 0 nbytes 3 34 -1 0)))
+            (if (or (<= m 0) (u> m -4096))
+              (progn (call-void "rt_gc_oom") (ret)))
+            (if (and (!= buf 0) (> cnt 0))
+              (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3)))
+            (if (and (!= buf 0) (> cap 0))
+              (sys-void munmap buf (shl cap 3)))
+            (set! buf m)
+            (tc-store remset-buf m)
+            (tc-store remset-cap ncap)))
+        (storex i64 (i64->ptr buf) cnt 8 0 (or obj 1))
+        (tc-store remset-count (+ cnt 1))))
    ))
 
 ;;; ----------------------------------------------------------------------------

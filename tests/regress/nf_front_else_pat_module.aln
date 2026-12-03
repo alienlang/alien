@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Module rewriting keeps a nested `else` pattern variable local to its clause even when the module defines
+;; `else`, while a bare top-level `else` head still lets the body reach the module definition.
+(module mm
+  (export f g)
+  (data W (Wr (x any)))
+  ;; A module-level definition that a nested `else` pattern variable must shadow.
+  (def else () 'module-else)
+  ;; The nested `else` binds the field.
+  (def f () (match (Wr 99) ((Wr else) else)))
+  ;; The top-level `else` head is the catch-all, so `(else)` calls the module function.
+  (def g () (match (Wr 98) (else (else)))))
+(import mm)
+
+;; Returns both module results.
+(def main () (list (f) (g)))

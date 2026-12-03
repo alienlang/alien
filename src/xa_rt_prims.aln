@@ -4119,8 +4119,10 @@
     (jcc "l" "rt_hn_err_fuel")
     (label oklbl)))
 
-;; Enforces sandbox memory quota on new_bytes (r6) plus the sibling scratch buffer's cap at [rbp+other_off] before anon mmap.
-(def xa-rt-emit-hn-sbmem-chk-onto (pfx other_off acc)
+;; Enforces the sandbox memory quota before rt_has_nan's anon mmap on the peak simultaneous mapping: new_bytes (r6)
+;; plus the sibling buffer at [rbp+other_off] plus the old table at [rbp+self_off], which stays mapped until the rehash
+;; or copy finishes (inline 64-entry buffers count 0).
+(def xa-rt-emit-hn-sbmem-chk-onto (pfx other_off self_off acc)
   (xa-asm acc
     (mov-rgs 0 320)
     (cmp-ri 0 2)
@@ -4133,6 +4135,12 @@
     (shl-ri 11 3)
     (label (cat pfx "_obok"))
     (add-rr 11 6)
+    (mov-rm 10 5 self_off)
+    (cmp-ri 10 64)
+    (jcc "e" (cat pfx "_sbok"))
+    (shl-ri 10 3)
+    (add-rr 11 10)
+    (label (cat pfx "_sbok"))
     (cmp-ri 11 67108864)
     (jcc "a" "rt_hn_vg_sbmem")
     (mov-ri 1 0)
@@ -4204,7 +4212,7 @@
     (shl-ri 6 1)
     (label "rt_hn_vg_capok")
     (shl-ri 6 3)
-    (xa-rt-emit-hn-sbmem-chk-onto "rt_hn_vg" -72)
+    (xa-rt-emit-hn-sbmem-chk-onto "rt_hn_vg" -72 -48)
     (mov-ri 0 9)
     (mov-ri 7 0)
     (mov-ri 2 3)
@@ -4301,7 +4309,7 @@
     (shl-ri 6 1)
     (label "rt_hn_sg_capok")
     (shl-ri 6 3)
-    (xa-rt-emit-hn-sbmem-chk-onto "rt_hn_sg" -48)
+    (xa-rt-emit-hn-sbmem-chk-onto "rt_hn_sg" -48 -72)
     (mov-ri 0 9)
     (mov-ri 7 0)
     (mov-ri 2 3)
@@ -9495,20 +9503,57 @@
     (jcc "ne" "rt_err_pair")
     (cmp-ri 9 0)))
 
-;; Emits f64-vec-from-list, f64-vec-len, f64-vec-ref, inline f64 boxing (rt_f64vec_box_r2), f64-vecp, and f64-vec-dot.
+;; Routes an i64/f64-vec-from-list count walk to its fuel-ticking copy only inside a Tier-1 sandbox (gs:[320] == 2), so
+;; unsandboxed walks run the unmetered loop. Clobbers rax.
+(def xa-rt-emit-fl-sb-route-onto (sblbl acc)
+  (xa-asm acc
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" sblbl)))
+
+;; Emits one rt_b_f64_vec_from_list count walk (cells in r9) exiting to rt_fvfl_cnt_done; the sandboxed copy (tick 1)
+;; calls rt_sandbox_tick once per visited cell (n+1 ticks, like the packed-vector from-list builtins).
+(def xa-rt-emit-fvfl-cnt-onto (cnt tick acc)
+  (let ((buf (if (equal tick 1) (xa-asm acc (label cnt) (call "rt_sandbox_tick")) (xa-asm acc (label cnt)))))
+    (xa-asm buf
+      (mov-rr 1 8)
+      (and-ri 1 7)
+      (cmp-ri 1 1)
+      (jcc "ne" "rt_fvfl_cnt_done")
+      (add-ri 9 1)
+      (mov-rm 8 8 15)
+      (jmp cnt))))
+
+;; BigInt (tag 6) element in rcx for the rt_fvfl_fill loop: rt_f64_unbox's non-allocating round-to-nearest-even
+;; conversion (the one f64-vec-set uses), saving the raw vector, cursor, dest and count registers around it.
+(def xa-rt-emit-fvfl-big-onto (acc)
+  (xa-asm acc
+    (label "rt_fvfl_big")
+    (cmp-ri 2 6)
+    (jcc "ne" "rt_err_f64_r1")
+    (push 0)
+    (push 8)
+    (push 9)
+    (push 10)
+    (mov-rr 7 1)
+    (call "rt_f64_unbox")
+    (pop 10)
+    (pop 9)
+    (pop 8)
+    (pop 0)
+    (movq-rx 2 0)
+    (jmp "rt_fvfl_store")))
+
+;; Emits f64-vec-from-list (one sandbox tick per counted cell; fixnum, f64 and BigInt elements), f64-vec-len, f64-vec-ref,
+;; inline f64 boxing (rt_f64vec_box_r2), f64-vecp, and f64-vec-dot.
 (def xa-rt-emit-f64vec-ops-onto (acc)
   (xa-asm acc
     (label "rt_b_f64_vec_from_list")
     (mov-rr 8 7)
     (mov-ri 9 0)
-    (label "rt_fvfl_cnt")
-    (mov-rr 1 8)
-    (and-ri 1 7)
-    (cmp-ri 1 1)
-    (jcc "ne" "rt_fvfl_cnt_done")
-    (add-ri 9 1)
-    (mov-rm 8 8 15)
-    (jmp "rt_fvfl_cnt")
+    (xa-rt-emit-fl-sb-route-onto "rt_fvfl_scnt")
+    (xa-rt-emit-fvfl-cnt-onto "rt_fvfl_cnt" 0)
+    (xa-rt-emit-fvfl-cnt-onto "rt_fvfl_scnt" 1)
     (label "rt_fvfl_cnt_done")
     xa-rt-emit-fvfl-chk-nil-onto
     (label "rt_fvfl_alloc")
@@ -9541,7 +9586,7 @@
     (mov-rr 2 1)
     (and-ri 2 7)
     (cmp-ri 2 5)
-    (jcc "ne" "rt_err_f64_r1")
+    (jcc "ne" "rt_fvfl_big")
     (mov-rm 2 1 -5)
     (and-ri 2 248)
     (cmp-ri 2 216)
@@ -9557,6 +9602,7 @@
     (add-ri 9 8)
     (sub-ri 10 1)
     (jmp "rt_fvfl_fill")
+    xa-rt-emit-fvfl-big-onto
     (label "rt_fvfl_done")
     (add-ri 0 5)
     xa-rt-epi-onto
@@ -9844,7 +9890,8 @@
     (xa-rt-emit-f64vec-dot-avx-onto pfx)
     (xa-rt-emit-f64vec-dot-sse-onto pfx is_kern)))
 
-;; Charges sandbox fuel proportional to SIMD vector size (n/64 + 1) when executing inside a sandbox.
+;; Charges sandbox fuel proportional to SIMD vector size (n/64 + 1) when executing inside a sandbox. Traps only when
+;; the charge exceeds the remaining fuel (result < 0), like rt_sandbox_tick and the portable rt_w1d_sb_charge.
 (def xa-rt-emit-simd-fuel-onto (lreg sreg oklbl acc)
   (xa-asm acc
     (mov-rgs 0 320)
@@ -9856,7 +9903,7 @@
     (mov-rgs 0 328)
     (sub-rr 0 sreg)
     (mov-gsr 328 0)
-    (jcc "le" "rt_sandbox_fuel_err")
+    (jcc "l" "rt_sandbox_fuel_err")
     (label oklbl)))
 
 ;; Emits rt_b_f64_vec_dot with length/type validation, sandbox fuel, 128 KiB 4-way parallel threshold, and worker kernel.
@@ -9958,7 +10005,8 @@
       (let ((buf2 (xa-asm buf (movq-rx 2 0))))
         (xa-asm buf2 (jmp "rt_f64vec_box_r2"))))))
 
-;; Emits i64-vecp, i64-vec-len, and i64-vec-make (subtag 136, capped at 33,554,432 elements) and chains ops2.
+;; Emits i64-vecp, i64-vec-len, and i64-vec-make (subtag 136, capped at 33,554,432 elements, SIMD-proportional sandbox fuel)
+;; and chains ops2.
 (def xa-rt-emit-i64vec-ops-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vecp")
@@ -9989,6 +10037,7 @@
     (sar-ri 7 3)
     (cmp-ri 7 0)
     xa-rt-emit-i64vm-cap-onto
+    (xa-rt-emit-simd-fuel-onto 7 9 "rt_i64vm_fok")
     (test-ri 6 7)
     (jcc "ne" "rt_i64vm_slow")
     (mov-rr 8 7)
@@ -10071,32 +10120,41 @@
     xa-rt-epi-onto
     xa-rt-emit-i64vec-ops2-onto))
 
-;; Emits rt_b_i64_vec_from_list, validating proper lists of signed 64-bit integers before allocation.
+;; Emits one rt_b_i64_vec_from_list count walk (cells in r9, range-checking BigInt elements before allocating) exiting to
+;; rt_i64fl_cdone; the sandboxed copy (tick 1) calls rt_sandbox_tick once per visited cell (n+1 ticks).
+(def xa-rt-emit-i64fl-cnt-onto (cnt next tick acc)
+  (let ((buf (if (equal tick 1) (xa-asm acc (label cnt) (call "rt_sandbox_tick")) (xa-asm acc (label cnt)))))
+    (xa-asm buf
+      (mov-rr 1 8)
+      (and-ri 1 7)
+      (cmp-ri 1 1)
+      (jcc "ne" "rt_i64fl_cdone")
+      (mov-rm 2 8 7)
+      (test-ri 2 7)
+      (jcc "e" next)
+      (push 7)
+      (push 8)
+      (push 9)
+      (mov-rr 7 2)
+      (call "rt_i64vec_to_raw")
+      (pop 9)
+      (pop 8)
+      (pop 7)
+      (label next)
+      (add-ri 9 1)
+      (mov-rm 8 8 15)
+      (jmp cnt))))
+
+;; Emits rt_b_i64_vec_from_list, validating proper lists of signed 64-bit integers before allocation (one sandbox tick per
+;; counted cell, like the packed-vector from-list builtins).
 (def xa-rt-emit-i64vec-ops2-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vec_from_list")
     (mov-rr 8 7)
     (mov-ri 9 0)
-    (label "rt_i64fl_cnt")
-    (mov-rr 1 8)
-    (and-ri 1 7)
-    (cmp-ri 1 1)
-    (jcc "ne" "rt_i64fl_cdone")
-    (mov-rm 2 8 7)
-    (test-ri 2 7)
-    (jcc "e" "rt_i64fl_cnext")
-    (push 7)
-    (push 8)
-    (push 9)
-    (mov-rr 7 2)
-    (call "rt_i64vec_to_raw")
-    (pop 9)
-    (pop 8)
-    (pop 7)
-    (label "rt_i64fl_cnext")
-    (add-ri 9 1)
-    (mov-rm 8 8 15)
-    (jmp "rt_i64fl_cnt")
+    (xa-rt-emit-fl-sb-route-onto "rt_i64fl_scnt")
+    (xa-rt-emit-i64fl-cnt-onto "rt_i64fl_cnt" "rt_i64fl_cnext" 0)
+    (xa-rt-emit-i64fl-cnt-onto "rt_i64fl_scnt" "rt_i64fl_scnext" 1)
     (label "rt_i64fl_cdone")
     (cmp-ri 8 7)
     (jcc "ne" "rt_err_pair")
@@ -10148,7 +10206,8 @@
     xa-rt-epi-onto
     xa-rt-emit-i64vec-ops3-onto))
 
-;; Emits i64-vec-ref, copy-on-write i64-vec-set, and overflow-checked/parallel i64-vec-sum (promoting to BigInt on overflow).
+;; Emits i64-vec-ref, fuel-charged copy-on-write i64-vec-set, and overflow-checked/parallel i64-vec-sum (promoting to BigInt
+;; on overflow).
 (def xa-rt-emit-i64vec-ops3-onto (acc)
   (xa-asm acc
     (label "rt_b_i64_vec_ref")
@@ -10204,6 +10263,7 @@
     (call "rt_i64vec_to_raw")
     (mov-mr 5 -56 0)
     (mov-rm 7 5 -64)
+    (xa-rt-emit-simd-fuel-onto 7 9 "rt_i64set_fok")
     (shl-ri 7 3)
     (add-ri 7 16)
     (call "rt_alloc")
@@ -11140,6 +11200,7 @@
     xa-rt-emit-f64vec-set-alloc-onto))
 
 ;; Allocates and copies an f64-vec with rep movsq, patching one element at the validated index.
+;; Charges proportional sandbox fuel (elements/64 + 1) before allocating, like the packed-vector setters.
 (def xa-rt-emit-f64vec-set-alloc-onto (acc)
   (xa-asm acc
     (xa-rt-pro-with 4 40)
@@ -11147,6 +11208,9 @@
     (mov-mr 5 -48 6)
     (mov-mr 5 -56 2)
     (mov-mr 5 -64 8)
+    (mov-rr 1 8)
+    (shr-ri 1 3)
+    (xa-rt-emit-simd-fuel-onto 1 9 "rt_fvset_fok")
     (mov-rr 7 8)
     (add-ri 7 16)
     (mov-mr 5 -72 7)

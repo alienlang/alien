@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 763 fns, 0 structs | 138 effectful]
+// [Alien pure view (go) | 770 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -2597,12 +2597,12 @@ func xaeIsAdtMatchP(cls any, smap XaeSymMap) bool {
 	}
 }
 
-// Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _.
+// Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
+// (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
 func xaeNormTopPat(pat any, isAdt any) any {
-	if (alTruthy(isAdt) && (alEq(pat, true) || (symbolp(pat) && alTruthy(func() any {
-	sn := stringDowncase(alStr(pat))
-	return (alEqual(sn, "t") || alEqual(sn, "else"))
-}())))) {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return alSym("_")
+	} else if (alTruthy(isAdt) && alEq(pat, true)) {
 		return alSym("_")
 	} else {
 		return pat
@@ -2784,6 +2784,102 @@ func xaePatCheckDups(pat any, genv any, seen any) any {
 	}
 }
 
+// Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
+// alternative), mirroring the compiler's binder-consistency rule.
+func xaePatOrVars(pat any, genv any, acc any) any {
+	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
+		return acc
+	} else if symbolp(pat) {
+		if (alEq(pat, alSym("_")) || alEq(pat, nil) || alEq(pat, true)) {
+			return acc
+		} else {
+			st := xaeStructLookup(pat, xaeGenvStructs(genv))
+			if ((!(st == nil)) && numberp(alHead(st))) {
+				return acc
+			} else {
+				return alPut(acc, pat, true)
+			}
+		}
+	} else if ((!pairp(pat)) || (!symbolp(alHead(pat)))) {
+		return acc
+	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
+		return acc
+	} else if alEq(alHead(pat), alSym("or")) {
+		if pairp(alTail(pat)) {
+			return xaePatOrVars(alHead(alTail(pat)), genv, acc)
+		} else {
+			return acc
+		}
+	} else {
+		return xaePatOrVarsList(alTail(pat), genv, acc)
+	}
+}
+
+// Folds xae-pat-or-vars over the sub-patterns of a compound pattern.
+func xaePatOrVarsList(pats any, genv any, acc any) any {
+	if pairp(pats) {
+		return xaePatOrVarsList(alTail(pats), genv, xaePatOrVars(alHead(pats), genv, acc))
+	} else {
+		return acc
+	}
+}
+
+// Tests whether every key of a variable list is present in a variable map.
+func xaeVarKeysInP(ks any, m any) any {
+	if (ks == nil) {
+		return true
+	} else if alHas(m, alHead(ks)) {
+		return xaeVarKeysInP(alTail(ks), m)
+	} else {
+		return nil
+	}
+}
+
+// Rejects an or-pattern alternative whose bound variables differ from the first alternative's.
+func xaePatCheckOrAlts(alts any, genv any, ref any) any {
+	if (alts == nil) {
+		return true
+	} else {
+		vs := xaePatOrVars(alHead(alts), genv, map[any]any{})
+		if ((alLen(vs) == alLen(ref)) && alTruthy(xaeVarKeysInP(mapKeys(vs), ref))) {
+			return xaePatCheckOrAlts(alTail(alts), genv, ref)
+		} else {
+			return xaeRaise("Match error: or-pattern alternatives must bind identical variables")
+		}
+	}
+}
+
+// Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
+// raising the compiler's diagnostics.
+func xaePatCheckOrs(pat any, genv any) any {
+	if ((!pairp(pat)) || (!symbolp(alHead(pat)))) {
+		return true
+	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
+		return true
+	} else {
+		if alEq(alHead(pat), alSym("or")) {
+			if ((alTail(pat) == nil) || (xaeProperListLenLoop(alTail(pat), 0) < 0)) {
+				xaeRaise("Match error: invalid or-pattern")
+			} else {
+				xaePatCheckOrAlts(alTail(alTail(pat)), genv, xaePatOrVars(alHead(alTail(pat)), genv, map[any]any{}))
+			}
+		} else {
+			_ = true
+		}
+		return xaePatCheckOrsList(alTail(pat), genv)
+	}
+}
+
+// Applies xae-pat-check-ors to each sub-pattern of a compound pattern.
+func xaePatCheckOrsList(pats any, genv any) any {
+	if pairp(pats) {
+		xaePatCheckOrs(alHead(pats), genv)
+		return xaePatCheckOrsList(alTail(pats), genv)
+	} else {
+		return true
+	}
+}
+
 // Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards.
 func xaeSplitMatchClause(cl any) any {
 	if ((!pairp(cl)) || (xaeProperListLenLoop(cl, 0) < 0)) {
@@ -2816,6 +2912,7 @@ func xaeValidateMatchClauses(cls any, genv any, isAdt any) any {
 		pat := alAt(sc, 0)
 		npat := xaeNormTopPat(pat, isAdt)
 		xaePatCheckDups(npat, genv, map[any]any{})
+		xaePatCheckOrs(npat, genv)
 		if (alTruthy(isAdt) && (!(alTruthy(alAt(sc, 1)))) && alEq(npat, alSym("_")) && pairp(alTail(cls))) {
 			return xaeRaise("Match error: unreachable arm after wildcard")
 		} else {
@@ -4601,12 +4698,14 @@ func xaeRecvMatchAdtP(pcls any, smap any) any {
 	}
 }
 
-// Checks all parsed recv-match clauses up front for duplicate pattern binders.
+// Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns.
 func xaeRecvCheckPcls(pcls any, genv any, isAdt any) any {
 	if (pcls == nil) {
 		return true
 	} else {
-		xaePatCheckDups(xaeNormTopPat(alAt(alHead(pcls), 0), isAdt), genv, map[any]any{})
+		npat := xaeNormTopPat(alAt(alHead(pcls), 0), isAdt)
+		xaePatCheckDups(npat, genv, map[any]any{})
+		xaePatCheckOrs(npat, genv)
 		return xaeRecvCheckPcls(alTail(pcls), genv, isAdt)
 	}
 }
@@ -7234,13 +7333,23 @@ func xaeModRwTypeList(xs any, tpset any, env any, acc any) any {
 	}
 }
 
-// Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables.
+// Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
+// (a bare top-level else clause head binds nothing; an else nested in a pattern is a variable, like the compiler).
 func xaeModPatEval(pat any, headp any, env any, pvars any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return alCons(pat, pvars)
+	} else {
+		return xaeModSubpatEval(pat, headp, env, pvars)
+	}
+}
+
+// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
+func xaeModSubpatEval(pat any, headp any, env any, pvars any) any {
 	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return alCons(pat, pvars)
 	} else if symbolp(pat) {
 		sn := stringDowncase(alStr(pat))
-		if (alEqual(sn, "_") || alEqual(sn, "nil") || alEqual(sn, "t") || alEqual(sn, "else")) {
+		if (alEqual(sn, "_") || alEqual(sn, "nil") || alEqual(sn, "t")) {
 			return alCons(pat, pvars)
 		} else if alTruthy(headp) {
 			return alCons(xaeModRwSym(pat, map[any]any{}, nil, env), pvars)
@@ -7273,7 +7382,7 @@ func xaeModPatList(xs any, env any, pvars any, acc any) any {
 	if (xs == nil) {
 		return alCons(reverse(acc), pvars)
 	} else {
-		r1 := xaeModPatEval(alHead(xs), nil, env, pvars)
+		r1 := xaeModSubpatEval(alHead(xs), nil, env, pvars)
 		return xaeModPatList(alTail(xs), env, alTail(r1), alCons(alHead(r1), acc))
 	}
 }
@@ -8202,13 +8311,13 @@ func xaeMtpPatHasHole(stk any) any {
 	}
 }
 
-// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 func xaeMtpPatSyms(stk any, sc any) any {
 	if (stk == nil) {
 		return sc
 	} else if symbolp(alHead(stk)) {
 		s := stringDowncase(alStr(alHead(stk)))
-		if ((alHead(stk) == nil) || alEqual(s, "_") || alEqual(s, "else") || alEqual(s, "t")) {
+		if ((alHead(stk) == nil) || alEqual(s, "_") || alEqual(s, "t")) {
 			return xaeMtpPatSyms(alTail(stk), sc)
 		} else {
 			return xaeMtpPatSyms(alTail(stk), alPut(sc, s, true))
@@ -11585,29 +11694,19 @@ func xaeBSysExec(args any, genv any) any {
 	}
 }
 
-// Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+// Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+// Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
 // !caps: !exec
 func xaeBProcSpawn(args any, genv any) any {
-	argv := xaeArity1(args, "proc-spawn")
-	if (!pairp(argv)) {
-		return xaeRaise("proc-spawn expects non-empty argv list")
-	} else {
-		xaeCheckStrList(argv, "proc-spawn")
-		return procSpawn(argv)
-	}
+	return procSpawn(xaeArity1(args, "proc-spawn"))
 }
 
-// Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+// Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+// exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
 // !caps: !exec
 func xaeBProcWrite(args any, genv any) any {
 	xaeArity2(args, "proc-write")
-	h := alHead(args)
-	data := alHead(alTail(args))
-	if (!((data == nil) || stringp(data))) {
-		return xaeRaise("Expected string")
-	} else {
-		return procWrite(h, data)
-	}
+	return procWrite(alHead(args), alHead(alTail(args)))
 }
 
 // Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
@@ -11617,7 +11716,7 @@ func xaeBProcReadLine(args any, genv any) any {
 	return procReadLine(h)
 }
 
-// Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+// Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status.
 // !caps: !exec
 func xaeBProcWait(args any, genv any) any {
 	h := xaeArity1(args, "proc-wait")

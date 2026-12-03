@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; `else` binds like any other pattern variable at every nesting depth (cons, list, vec, nested variants,
+;; symmetric or-patterns, guards), and a bound `else` shadows the `cond` default keyword.
+(data Shape (Circle (r any)) (Pair (a any) (b any)))
+
+;; Collects the bindings of `else` from patterns at several depths.
+(def main ()
+  (list
+    (match (cons 1 2) ((cons else 2) else))
+    (match (list 3 4) ((list _ else) else))
+    (match (vec 5 6) ((vec else _) else))
+    (match (Pair (Circle 7) 8) ((Pair (Circle else) _) else) (_ 0))
+    (match (Circle 9) ((or (Pair else _) (Circle else)) else))
+    (match (Circle 10) ((Circle else) :when (> else 5) (+ else 1)) (_ 0))
+    (match (list nil 11) ((list else x) (cond (else 1) (t x))))))

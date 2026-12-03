@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 972 fns, 0 structs | 80 effectful]
-// effects: sys-exec=39, spawn=1
+// [Alien pure view (go) | 996 fns, 0 structs | 83 effectful]
+// effects: sys-exec=41, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -5200,7 +5200,7 @@ func xarPatCollectBindsIn(pat any, access any, env any, stbl any, lang any, acc 
 		return acc
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if (alEqual(nm, "_") || alEqual(nm, "else") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
+		if (alEqual(nm, "_") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
 			return acc
 		} else {
 			return alCons(alCons(pat, access), acc)
@@ -5266,7 +5266,7 @@ func xarPatBindVarsIn(pat any, env any, stbl any, acc any) any {
 		return acc
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if (alEqual(nm, "_") || alEqual(nm, "else") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
+		if (alEqual(nm, "_") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
 			return acc
 		} else {
 			return alPut(acc, nm, true)
@@ -5525,7 +5525,7 @@ func xarPyMatchExprOrAlts(mv any, alts any, guard any, body any, rem any, env an
 		return xarPyMatchExprLoop(mv, rem, env, stbl, isAdt)
 	} else {
 		pat := alHead(alts)
-		isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+		isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 		condS := func() any { if alTruthy(isWild) { return "True" }; return xarPatExprCondIn(pat, mv, env, stbl) }()
 		bnds := func() any { if alTruthy(isWild) { return nil }; return reverse(xarPatCollectBindsIn(pat, mv, env, stbl, "py", nil)) }()
 		bExpr := xarPyWrapPatBinds(bnds, body, env, stbl)
@@ -5557,7 +5557,7 @@ func xarPyMatchExprLoop(mv any, clauses any, env any, stbl any, isAdt any) any {
 					return xarPyMatchExprLoop(mv, xarOrPlainClauses(alts, body, rem), env, stbl, isAdt)
 				}
 			} else {
-				isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+				isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 				condS := func() any { if alTruthy(isWild) { return "True" }; return xarPatExprCondIn(pat, mv, env, stbl) }()
 				bnds := func() any { if alTruthy(isWild) { return nil }; return reverse(xarPatCollectBindsIn(pat, mv, env, stbl, "py", nil)) }()
 				bExpr := xarPyWrapPatBinds(bnds, body, env, stbl)
@@ -5626,12 +5626,12 @@ func xarPyPatBindsPrep(bnds any, env any, accPs any, accAs any) (any, any, any) 
 }
 
 // Python 3.10+ native `match` statement pattern compiler
-// Test whether a pattern symbol is a variable binder rather than `_`, `else`, `nil`, `t`, or a
-// 0-field ADT variant.
+// Test whether a pattern symbol is a variable binder rather than `_`, `nil`, `t`, or a 0-field ADT variant (a
+// top-level `else` head was already normalized to `_`).
 func xarPyPatIsVarInP(pat any, env any, stbl any) any {
 	return alAnd(symbolp(pat), func() any { return func() any {
 	nm := alStr(pat)
-	return ((!(alEqual(nm, "_"))) && (!(alEqual(nm, "else"))) && (!(alEqual(nm, "nil"))) && (!(alEqual(nm, "t"))) && (!(alTruthy(xarAdtZeroFieldInP(pat, env, stbl)))))
+	return ((!(alEqual(nm, "_"))) && (!(alEqual(nm, "nil"))) && (!(alEqual(nm, "t"))) && (!(alTruthy(xarAdtZeroFieldInP(pat, env, stbl)))))
 }() })
 }
 
@@ -5673,7 +5673,7 @@ func xarPyConsFlatten(pat any, env any, stbl any, acc any) any {
 		return alValues(reverse(acc), nil, true)
 	} else if (pairp(pat) && symbolp(alHead(pat)) && alEqual(alStr(alHead(pat)), "list") && alTruthy(xarProperListP(alTail(pat)))) {
 		return alValues(xarAppendFast(reverse(acc), alTail(pat)), nil, true)
-	} else if (symbolp(pat) && alTruthy(xarStrEq2(alStr(pat), "_", "else"))) {
+	} else if (symbolp(pat) && alEqual(alStr(pat), "_")) {
 		return alValues(reverse(acc), alSym("_"), true)
 	} else if alTruthy(xarPyPatIsVarInP(pat, env, stbl)) {
 		return alValues(reverse(acc), pat, true)
@@ -5693,7 +5693,7 @@ func xarPyPatCanMatchInP(pat any, env any, stbl any, isLast any) any {
 		return nil
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		return alOr(alEqual(nm, "_"), func() any { return alOr(alEqual(nm, "else"), func() any { return alOr(alEqual(nm, "nil"), func() any { return alOr(alEqual(nm, "t"), func() any { return alOr(xarAdtZeroFieldInP(pat, env, stbl), func() any { return isLast }) }) }) }) })
+		return alOr(alEqual(nm, "_"), func() any { return alOr(alEqual(nm, "nil"), func() any { return alOr(alEqual(nm, "t"), func() any { return alOr(xarAdtZeroFieldInP(pat, env, stbl), func() any { return isLast }) }) }) })
 	} else if (!pairp(pat)) {
 		return nil
 	} else if (symbolp(alHead(pat)) && alEq(alHead(pat), alSym("quote"))) {
@@ -5827,7 +5827,7 @@ func xarPyCompilePatIn(pat any, env any, stbl any, guards any, stars any, gid an
 		return alValues(xarEscapeStr(pat), guards, stars, env, gid)
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if alTruthy(xarStrEq2(nm, "_", "else")) {
+		if alEqual(nm, "_") {
 			return alValues("_", guards, stars, env, gid)
 		} else if alEqual(nm, "nil") {
 			return alValues("None", guards, stars, env, gid)
@@ -5928,7 +5928,7 @@ func xarRenderPyMatchClauses(clauses any, mode any, lvl any, env any, stbl any, 
 			return xarRenderPyMatchClauses(rem, mode, lvl, env, stbl, isAdt, acc)
 		} else {
 			pat, hasG, guard, rawBody := xarSplitMatchClause(cl)
-			isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+			isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 			pstr, guards0, stars0, env2, _gid := func() any { if alTruthy(isWild) { return alValues("_", nil, nil, env, 0) }; return xarPyCompilePat(pat, env, stbl, nil, 0) }()
 			svs := reverse(stars0)
 			g0 := func() any { if alTruthy(hasG) { return xarRenderCond(guard, env2, stbl, "py") }; return nil }()
@@ -6292,7 +6292,7 @@ func xarRenderIfMatchOrGuarded(scrut any, alts any, guard any, body any, rem any
 		return xarRenderIfMatchClauses(scrut, rem, mode, lvl, env, stbl, lang, first, isAdt, acc)
 	} else {
 		pat := alHead(alts)
-		isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+		isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 		condBase := xarIfPatCond(pat, scrut, env, stbl, lang, isWild)
 		baseTrue := xarStrEq2(condBase, "True", "true")
 		pad := xarLangIndent(lang, lvl)
@@ -6371,7 +6371,7 @@ func xarRenderIfMatchClauses(scrut any, clauses any, mode any, lvl any, env any,
 					return xarRenderIfMatchClauses(scrut, xarOrPlainClauses(alts, body, rem), mode, lvl, env, stbl, lang, first, isAdt, acc)
 				}
 			} else {
-				isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+				isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 				condBase := xarIfPatCond(pat, scrut, env, stbl, lang, isWild)
 				baseTrue := xarStrEq2(condBase, "True", "true")
 				isElse := alAnd((!alTruthy(hasG)), func() any { return baseTrue })
@@ -6446,7 +6446,7 @@ func xarRustPatOkInP(pat any, env any, stbl any, isLast any) any {
 		return true
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		return alOr(alEqual(nm, "_"), func() any { return alOr(alEqual(nm, "else"), func() any { return alOr(alEqual(nm, "nil"), func() any { return alOr(alEqual(nm, "t"), func() any { return alOr(xarAdtZeroFieldInP(pat, env, stbl), func() any { return isLast }) }) }) }) })
+		return alOr(alEqual(nm, "_"), func() any { return alOr(alEqual(nm, "nil"), func() any { return alOr(alEqual(nm, "t"), func() any { return alOr(xarAdtZeroFieldInP(pat, env, stbl), func() any { return isLast }) }) }) })
 	} else if (!pairp(pat)) {
 		return nil
 	} else if (symbolp(alHead(pat)) && (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit")))) {
@@ -6511,7 +6511,7 @@ func xarRustCompilePatIn(pat any, env any, stbl any, shared any) any {
 		return alValues(xarEscapeStr(pat), env)
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if alTruthy(xarStrEq2(nm, "_", "else")) {
+		if alEqual(nm, "_") {
 			return alValues("_", env)
 		} else if alEqual(nm, "nil") {
 			return alValues("None", env)
@@ -6595,7 +6595,7 @@ func xarRenderRustMatchClauses(clauses any, mode any, lvl any, env any, stbl any
 			return xarRenderRustMatchClauses(rem, mode, lvl, env, stbl, isAdt, lastGuarded, acc)
 		} else {
 			pat, hasG, guard, rawBody := xarSplitMatchClause(cl)
-			isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+			isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 			pstr, env2 := func() any { if alTruthy(isWild) { return alValues("_", env) }; return xarRustCompilePat(pat, env, stbl) }()
 			pad := xarIndent(lvl)
 			gpart := func() any { if alTruthy(hasG) { return alCat(" if ", xarRenderCond(guard, env2, stbl, "rust")) }; return "" }()
@@ -10134,9 +10134,309 @@ func xarRenderCompactSrc(src any, forms any, _opts any) (any, any, any, any, any
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)
 }
 
+// Collects every declared ADT variant name (lowercased), descending into module bodies.
+func xarMnormVariants(forms any, acc any) any {
+	if (!pairp(forms)) {
+		return acc
+	} else if (pairp(alHead(forms)) && symbolp(alHead(alHead(forms))) && alTruthy(xarProperListP(alHead(forms)))) {
+		f := alHead(forms)
+		hn := stringDowncase(alStr(alHead(f)))
+		return xarMnormVariants(alTail(forms), func() any {
+	if (alEqual(hn, "data") && pairp(alTail(f))) {
+		return xarMnormVariantNames(alTail(alTail(f)), acc)
+	} else if (alEqual(hn, "module") && pairp(alTail(f))) {
+		return xarMnormVariants(alTail(alTail(f)), acc)
+	} else {
+		return acc
+	}
+}())
+	} else {
+		return xarMnormVariants(alTail(forms), acc)
+	}
+}
+
+// Adds the names of a `data` form's variant specs (bare symbols or `(Name fields...)`).
+func xarMnormVariantNames(vs any, acc any) any {
+	if (!pairp(vs)) {
+		return acc
+	} else if (symbolp(alHead(vs)) && (!(alHead(vs) == nil))) {
+		return xarMnormVariantNames(alTail(vs), alPut(acc, stringDowncase(alStr(alHead(vs))), true))
+	} else if (pairp(alHead(vs)) && symbolp(alHead(alHead(vs))) && (!(alHead(alHead(vs)) == nil))) {
+		return xarMnormVariantNames(alTail(vs), alPut(acc, stringDowncase(alStr(alHead(alHead(vs)))), true))
+	} else {
+		return xarMnormVariantNames(alTail(vs), acc)
+	}
+}
+
+// Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative).
+func xarMnormAltVars(pat any, vars any, acc any) any {
+	if ((pat == nil) || alEq(pat, true) || numberp(pat) || f64p(pat) || stringp(pat)) {
+		return acc
+	} else if symbolp(pat) {
+		nm := stringDowncase(alStr(pat))
+		if (alEqual(nm, "_") || alEqual(nm, "nil") || alEqual(nm, "t") || alHas(vars, nm) || (stringFind(nm, "/", 0) >= 0)) {
+			return acc
+		} else {
+			return alPut(acc, nm, true)
+		}
+	} else if (pairp(pat) && alTruthy(xarProperListP(pat)) && symbolp(alHead(pat))) {
+		if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
+			return acc
+		} else if alEq(alHead(pat), alSym("or")) {
+			if pairp(alTail(pat)) {
+				return xarMnormAltVars(alHead(alTail(pat)), vars, acc)
+			} else {
+				return acc
+			}
+		} else {
+			return xarMnormAltVarsList(alTail(pat), vars, acc)
+		}
+	} else {
+		return acc
+	}
+}
+
+// Folds `xar-mnorm-alt-vars` over the sub-patterns of a compound pattern.
+func xarMnormAltVarsList(pats any, vars any, acc any) any {
+	if pairp(pats) {
+		return xarMnormAltVarsList(alTail(pats), vars, xarMnormAltVars(alHead(pats), vars, acc))
+	} else {
+		return acc
+	}
+}
+
+// Raises the compiler's error for an empty `or` or for `or` alternatives binding different variables, at any depth.
+func xarMnormCheckPat(pat any, vars any) any {
+	if (!(pairp(pat) && alTruthy(xarProperListP(pat)) && symbolp(alHead(pat)))) {
+		return true
+	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
+		return true
+	} else if alEq(alHead(pat), alSym("or")) {
+		if (alTail(pat) == nil) {
+			panic("Match error: invalid or-pattern")
+		} else {
+			ref := xarMnormAltVars(alHead(alTail(pat)), vars, map[any]any{})
+			xarMnormCheckAlts(alTail(alTail(pat)), vars, ref)
+			return xarMnormCheckPats(alTail(pat), vars)
+		}
+	} else {
+		return xarMnormCheckPats(alTail(pat), vars)
+	}
+}
+
+// Checks every sub-pattern of a compound pattern.
+func xarMnormCheckPats(pats any, vars any) any {
+	if pairp(pats) {
+		xarMnormCheckPat(alHead(pats), vars)
+		return xarMnormCheckPats(alTail(pats), vars)
+	} else {
+		return true
+	}
+}
+
+// Compares each remaining `or` alternative's bound-variable set with the first alternative's.
+func xarMnormCheckAlts(alts any, vars any, ref any) any {
+	if (alts == nil) {
+		return true
+	} else {
+		vs := xarMnormAltVars(alHead(alts), vars, map[any]any{})
+		if ((alLen(vs) == alLen(ref)) && alTruthy(xarMapSameKeysLoop(mapKeys(vs), ref))) {
+			return xarMnormCheckAlts(alTail(alts), vars, ref)
+		} else {
+			panic("Match error: or-pattern alternatives must bind identical variables")
+		}
+	}
+}
+
+// Returns the ADT constructor an alternative requires (a declared variant name), or nil.
+func xarMnormCtor(pat any, vars any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alHas(vars, stringDowncase(alStr(pat)))) {
+		return stringDowncase(alStr(pat))
+	} else if (pairp(pat) && symbolp(alHead(pat)) && (!(alHead(pat) == nil)) && alHas(vars, stringDowncase(alStr(alHead(pat))))) {
+		return stringDowncase(alStr(alHead(pat)))
+	} else {
+		return nil
+	}
+}
+
+// Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+// common position); nil means they may overlap.
+func xarMnormDisjointP(p1 any, p2 any, vars any) any {
+	c1 := xarMnormCtor(p1, vars)
+	c2 := xarMnormCtor(p2, vars)
+	if ((!(c1 == nil)) && (!(c2 == nil))) {
+		if alEqual(c1, c2) {
+			return alAnd(pairp(p1), func() any { return alAnd(pairp(p2), func() any { return xarMnormDisjointListP(alTail(p1), alTail(p2), vars) }) })
+		} else {
+			return true
+		}
+	} else if (numberp(p1) && numberp(p2)) {
+		return (!(alEqual(p1, p2)))
+	} else if (stringp(p1) && stringp(p2)) {
+		return (!(alEqual(p1, p2)))
+	} else if (((p1 == nil) && alEq(p2, true)) || (alEq(p1, true) && (p2 == nil))) {
+		return true
+	} else if (pairp(p1) && pairp(p2) && alEq(alHead(p1), alSym("cons")) && alEq(alHead(p2), alSym("cons")) && (xarProperListLen(p1) == 3) && (xarProperListLen(p2) == 3)) {
+		return xarMnormDisjointListP(alTail(p1), alTail(p2), vars)
+	} else if (pairp(p1) && pairp(p2) && alEq(alHead(p1), alSym("vec")) && alEq(alHead(p2), alSym("vec")) && alTruthy(xarProperListP(p1)) && alTruthy(xarProperListP(p2))) {
+		if (xarProperListLen(p1) == xarProperListLen(p2)) {
+			return xarMnormDisjointListP(alTail(p1), alTail(p2), vars)
+		} else {
+			return true
+		}
+	} else if (pairp(p1) && pairp(p2) && alEq(alHead(p1), alSym("list")) && alEq(alHead(p2), alSym("list")) && alTruthy(xarProperListP(p1)) && alTruthy(xarProperListP(p2))) {
+		if (xarProperListLen(p1) == xarProperListLen(p2)) {
+			return xarMnormDisjointListP(alTail(p1), alTail(p2), vars)
+		} else {
+			return true
+		}
+	} else if ((alTruthy(xarMnormSeqKindP(p1, alSym("list"))) && alTruthy(xarMnormSeqKindP(p2, alSym("vec")))) || (alTruthy(xarMnormSeqKindP(p1, alSym("vec"))) && alTruthy(xarMnormSeqKindP(p2, alSym("list"))))) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap.
+func xarMnormSeqKindP(p any, kind any) any {
+	return alAnd(pairp(p), func() any { return alAnd(symbolp(alHead(p)), func() any { return func() any { if alEq(kind, alSym("vec")) { return alEq(alHead(p), alSym("vec")) }; return (alEq(alHead(p), alSym("cons")) || alEq(alHead(p), alSym("list"))) }() }) })
+}
+
+// Tests whether some pair of corresponding sub-patterns is disjoint.
+func xarMnormDisjointListP(ps1 any, ps2 any, vars any) any {
+	if ((!pairp(ps1)) || (!pairp(ps2))) {
+		return nil
+	} else if alTruthy(xarMnormDisjointP(alHead(ps1), alHead(ps2), vars)) {
+		return true
+	} else {
+		return xarMnormDisjointListP(alTail(ps1), alTail(ps2), vars)
+	}
+}
+
+// Tests whether the alternatives of an `or` pattern are pairwise disjoint.
+func xarMnormAltsDisjointP(alts any, vars any) any {
+	if (alts == nil) {
+		return true
+	} else if alTruthy(xarMnormDisjointAllP(alHead(alts), alTail(alts), vars)) {
+		return xarMnormAltsDisjointP(alTail(alts), vars)
+	} else {
+		return nil
+	}
+}
+
+// Tests whether an alternative is disjoint from every alternative in a list.
+func xarMnormDisjointAllP(p any, ps any, vars any) any {
+	if (ps == nil) {
+		return true
+	} else if alTruthy(xarMnormDisjointP(p, alHead(ps), vars)) {
+		return xarMnormDisjointAllP(p, alTail(ps), vars)
+	} else {
+		return nil
+	}
+}
+
+// Finds a variable-binding `or` the target cannot render faithfully: any in Go (its if-chain drops `or` bindings), a
+// guarded overlapping one in Rust/Erlang (they re-run the guard per alternative, Alien runs it on the first match).
+func xarMnormBadOrP(pat any, vars any, lang any, hasg any) any {
+	if (!(pairp(pat) && alTruthy(xarProperListP(pat)) && symbolp(alHead(pat)))) {
+		return nil
+	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
+		return nil
+	} else if (alEq(alHead(pat), alSym("or")) && (alLen(xarMnormAltVars(pat, vars, map[any]any{})) > 0) && (alEqual(lang, "go") || (alTruthy(hasg) && (alEqual(lang, "rust") || alEqual(lang, "erl")) && (!(alTruthy(xarMnormAltsDisjointP(alTail(pat), vars))))))) {
+		return true
+	} else {
+		return xarMnormBadOrListP(alTail(pat), vars, lang, hasg)
+	}
+}
+
+// Tests whether any sub-pattern contains an unsupported binding `or`.
+func xarMnormBadOrListP(pats any, vars any, lang any, hasg any) any {
+	if (!pairp(pats)) {
+		return nil
+	} else if alTruthy(xarMnormBadOrP(alHead(pats), vars, lang, hasg)) {
+		return true
+	} else {
+		return xarMnormBadOrListP(alTail(pats), vars, lang, hasg)
+	}
+}
+
+// Normalizes and validates the clause patterns of a `match`/`recv-match` clause list (`:after` arms kept).
+func xarMnormClauses(cls any, vars any, lang any, racc any) any {
+	if (cls == nil) {
+		return reverse(racc)
+	} else if (!pairp(cls)) {
+		return xarRevAppend(racc, cls)
+	} else if (!pairp(alHead(cls))) {
+		return xarMnormClauses(alTail(cls), vars, lang, alCons(alHead(cls), racc))
+	} else {
+		cl := alHead(cls)
+		pat := alHead(cl)
+		hasg := (pairp(alTail(cl)) && symbolp(alHead(alTail(cl))) && (!(alHead(alTail(cl)) == nil)) && alEqual(stringDowncase(alStr(alHead(alTail(cl)))), ":when"))
+		if (pairp(pat) && symbolp(alHead(pat)) && alEqual(stringDowncase(alStr(alHead(pat))), ":after")) {
+			return xarMnormClauses(alTail(cls), vars, lang, alCons(cl, racc))
+		} else if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+			return xarMnormClauses(alTail(cls), vars, lang, alCons(alCons(alSym("_"), alTail(cl)), racc))
+		} else {
+			xarMnormCheckPat(pat, vars)
+			if alTruthy(xarMnormBadOrP(pat, vars, lang, hasg)) {
+				panic(func() any { if alEqual(lang, "go") { return "Match error: go rendering does not support variable-binding or-patterns" }; return alCat("Match error: ", lang, " rendering does not support a guarded variable-binding or-pattern", " with overlapping alternatives") }())
+			}
+			return xarMnormClauses(alTail(cls), vars, lang, alCons(cl, racc))
+		}
+	}
+}
+
+// Normalizes the clause patterns of one `match`/`recv-match` form.
+func xarMnormMatchForm(e any, vars any, lang any) any {
+	if alEq(alHead(e), alSym("recv-match")) {
+		return alCons(alHead(e), xarMnormClauses(alTail(e), vars, lang, nil))
+	} else if pairp(alTail(e)) {
+		return alCons(alHead(e), alCons(alHead(alTail(e)), xarMnormClauses(alTail(alTail(e)), vars, lang, nil)))
+	} else {
+		return e
+	}
+}
+
+// Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
+func xarMnormEval(e any, vars any, lang any, kstk any) any {
+	if ((!pairp(e)) || (!alTruthy(xarProperListP(e))) || alEq(alHead(e), alSym("quote")) || alEq(alHead(e), alSym("__xa_vec_lit")) || alEq(alHead(e), alSym("quasiquote"))) {
+		return xarMnormCont(e, vars, lang, kstk)
+	} else {
+		e2 := func() any { if (alEq(alHead(e), alSym("match")) || alEq(alHead(e), alSym("recv-match"))) { return xarMnormMatchForm(e, vars, lang) }; return e }()
+		return xarMnormEval(alHead(e2), vars, lang, alCons([]any{nil, alTail(e2)}, kstk))
+	}
+}
+
+// Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
+func xarMnormCont(val any, vars any, lang any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		done := alCons(val, alAt(fr, 0))
+		todo := alAt(fr, 1)
+		if (todo == nil) {
+			return xarMnormCont(reverse(done), vars, lang, alTail(kstk))
+		} else {
+			return xarMnormEval(alHead(todo), vars, lang, alCons([]any{done, alTail(todo)}, alTail(kstk)))
+		}
+	}
+}
+
+// Normalizes every match clause pattern of a program before rendering it in `lang`.
+func xarMnormForms(forms any, lang any) any {
+	return xarMnormEval(forms, xarMnormVariants(forms, map[any]any{}), lang, nil)
+}
+
 // Full rendering pipeline: pre-scan, injective mangling, PascalCase collision fix, banner, body,
 // minimal `al_*` prelude, and UTF-8 byte escaping.
-func xarRenderProgramWithCases(forms any, lang any, annotate any, cases any, docmap any) any {
+func xarRenderProgramWithCases(forms0 any, lang any, annotate any, cases any, docmap any) any {
+	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(forms0, lang) }()
+	return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap)
+}
+
+// Dispatches a (normalized) program to the compact, Go, Erlang or shared py/js/ts/rust renderer.
+func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docmap any) any {
 	if alEqual(lang, "compact") {
 		return xarRenderCompact(forms, "", func() any { if alTruthy(annotate) { return alPut(map[any]any{}, "annotate", true) }; return map[any]any{} }())
 	} else if alEqual(lang, "go") {
@@ -11733,7 +12033,7 @@ func xarGoPatCollectBinds(pat any, access any, env any, stbl any, acc any) any {
 		return acc
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if (alEqual(nm, "_") || alEqual(nm, "else") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
+		if (alEqual(nm, "_") || alEqual(nm, "nil") || alEqual(nm, "t") || alTruthy(xarAdtZeroFieldInP(pat, env, stbl))) {
 			return acc
 		} else {
 			return alCons(alCons(pat, access), acc)
@@ -11818,7 +12118,7 @@ func xarGoRenderMatchClauses(scrut any, clauses any, mode any, lvl any, env any,
 		} else {
 			pat, hasG, guard, rawBody := xarSplitMatchClause(cl)
 			body := func() any { if (rawBody == nil) { return []any{nil} }; return rawBody }()
-			isWild := alOr(alEq(pat, alSym("_")), func() any { return alOr(alEq(pat, alSym("else")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) }) })
+			isWild := alOr(alEq(pat, alSym("_")), func() any { return alAnd(isAdt, func() any { return alEq(pat, true) }) })
 			condBase := func() any { if alTruthy(isWild) { return "true" }; return xarGoPatCond(pat, scrut, env, stbl) }()
 			baseTrue := alEqual(condBase, "true")
 			isElse := alAnd((!alTruthy(hasG)), func() any { return baseTrue })
@@ -13859,7 +14159,7 @@ func xarErlRenderPat(pat any, env any, stbl any, isAdt any, pvars any) any {
 		return alValues(xarErlEscapeStr(pat), env, pvars)
 	} else if symbolp(pat) {
 		nm := alStr(pat)
-		if (alEqual(nm, "_") || alEqual(nm, "else")) {
+		if alEqual(nm, "_") {
 			return alValues("_", env, pvars)
 		} else if alEqual(nm, "nil") {
 			return alValues("nil", env, pvars)
@@ -16867,6 +17167,83 @@ func xarStR410Match(td any) any {
 	}
 }
 
+// Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output.
+// !caps: !try
+func xarStRenderRaisesP(forms any, lang any) any {
+	r := xaTry(func() any {
+	out, _d, _s, _e, _l := xarRenderProgram(forms, lang, nil)
+	return out
+})
+	return (!(alEq(alAt(r, 0), alSym("ok"))))
+}
+
+// Tests whether rendering fails closed for every language in a list.
+// !caps: !try
+func xarStRenderRaisesAllP(forms any, langs any) any {
+	if (langs == nil) {
+		return true
+	} else if alTruthy(xarStRenderRaisesP(forms, alHead(langs))) {
+		return xarStRenderRaisesAllP(forms, alTail(langs))
+	} else {
+		return nil
+	}
+}
+
+// Neon-audit #5: nested `else` binds and a top-level `else` head stays the catch-all (live py/node values match the
+// compiler); asymmetric or-patterns and binding ors a target cannot express faithfully fail closed.
+// !caps: (!io !fs !exec !try)
+func xarStElseOrPatterns(td any) any {
+	src := alCat("(data Wrapper (WrapElse (item any)))\n", "(data Pair2 (P2 (a any) (b any)))\n", "(def f ()\n", "  (let ((else 1))\n", "    (list (match (WrapElse 99) ((WrapElse else) else))\n", "          (match (P2 3 4) ((P2 _ else) else))\n", "          (match 7 (else else))\n", "          (match (P2 5 6) ((or (P2 else 0) (P2 else 6)) else) (_ 0))\n", "          (match (WrapElse 8) ((WrapElse else) :when (> else 5) else) (_ 0)))))\n", "(def g (a b) (match (P2 a b) ((or (P2 x _) (P2 _ x)) :when (>= x 1) x) (_ 0)))\n")
+	nogoSrc := alCat("(data Wrapper (WrapElse (item any)))\n", "(def f () (let ((else 1)) (list (match (WrapElse 99) ((WrapElse else) else)) (match 7 (else else)))))\n")
+	asymSrc := "(data Color Red Blue)\n(def f () (let ((else 1)) (match (Blue) ((or Red else) else))))\n"
+	pres := xarParseLisp(src)
+	gres := xarParseLisp(nogoSrc)
+	ares := xarParseLisp(asymSrc)
+	if ((alHead(pres) == nil) || (alHead(gres) == nil) || (alHead(ares) == nil)) {
+		return xarStReport("else-or-pattern-semantics", nil, "self-test source parse error")
+	} else {
+		forms := alTail(pres)
+		gforms := alTail(gres)
+		aforms := alTail(ares)
+		py, _a, _b, _c, _d := xarRenderProgram(forms, "py", nil)
+		js, _a2, _b2, _c2, _d2 := xarRenderProgram(forms, "js", nil)
+		rs, _a3, _b3, _c3, _d3 := xarRenderProgram(gforms, "rust", nil)
+		er, _a4, _b4, _c4, _d4 := xarRenderProgram(gforms, "erl", nil)
+		go_, _a5, _b5, _c5, _d5 := xarRenderProgram(gforms, "go", nil)
+		return xarWithPyJsCheck(td, "elsepat", py, js, pyOk, pyErr, jsOk, jsErr, func() any {
+	pyb := xarWhichCached("python3", td)
+	nodeb := xarWhichCached("node", td)
+	pyWant := "[99, 4, 1, 5, 8] 0 3 0"
+	pr := func() any {
+	if alEqual(pyb, "") {
+		xarSkip("python3", "else-pattern python execution", alCat(td, "/x"))
+		return []any{0, pyWant, ""}
+	} else {
+		return sysExec([]any{pyb, "-"}, alCat(py, "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))
+	}
+}()
+	jsWant := "99,4,1,5,8 0 3 0"
+	jr := func() any {
+	if alEqual(nodeb, "") {
+		xarSkip("node", "else-pattern node execution", alCat(td, "/x"))
+		return []any{0, jsWant, ""}
+	} else {
+		return sysExec([]any{nodeb, "-"}, alCat(js, "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"))
+	}
+}()
+	pyRun := ((alHead(pr) == 0) && alEqual(xarTrim(alHead(alTail(pr))), pyWant))
+	jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), jsWant))
+	rsOk := (!(alTruthy(xarStrContainsP(rs, "WrapElse(_)"))))
+	erOk := (!(alTruthy(xarStrContainsP(er, "{wrapelse, _} -> Else"))))
+	goOk := xarHasAll(go_, "else__2 := __xar_m.", ".Item", "return else__2")
+	rejAsym := xarStRenderRaisesAllP(aforms, []any{"py", "js", "ts", "rust", "go", "erl"})
+	rejGuard := xarStRenderRaisesAllP(forms, []any{"rust", "erl", "go"})
+	ok := alAnd(pyOk, func() any { return alAnd(jsOk, func() any { return alAnd(pyRun, func() any { return alAnd(jsRun, func() any { return alAnd(rsOk, func() any { return alAnd(erOk, func() any { return alAnd(goOk, func() any { return alAnd(rejAsym, func() any { return rejGuard }) }) }) }) }) }) }) })
+	return xarStReport("else-or-pattern-semantics", ok, func() any { if alTruthy(ok) { return "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded/go binding ors fail closed" }; return alCat("py_ok=", xarOkstr(pyOk, pyErr), " js_ok=", xarOkstr(jsOk, jsErr), " py_run=", xarTrim(alHead(alTail(pr))), " ", xarTrim(nth(2, pr)), " js_run=", xarTrim(alHead(alTail(jr))), " ", xarTrim(nth(2, jr)), " rs=", func() any { if alTruthy(rsOk) { return "t" }; return "nil" }(), " erl=", func() any { if alTruthy(erOk) { return "t" }; return "nil" }(), " go=", func() any { if alTruthy(goOk) { return "t" }; return "nil" }(), " rej_asym=", func() any { if alTruthy(rejAsym) { return "t" }; return "nil" }(), " rej_guard=", func() any { if alTruthy(rejGuard) { return "t" }; return "nil" }()) }())
+}())
+	}
+}
+
 // R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
 // !caps: (!io !fs !exec)
 func xarStR411Sem(td any) any {
@@ -17163,7 +17540,7 @@ func xarStNeonN23N24N25(td any) any {
 	}
 }
 
-// Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses.
+// Dispatch one numbered self-test case (1..32) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -17230,6 +17607,8 @@ func xarStRunOne(idx any, td any) any {
 		return xarStSol1ShebangEof(td)
 	case 31:
 		return xarStNeonN23N24N25(td)
+	case 32:
+		return xarStElseOrPatterns(td)
 	default:
 		return nil
 	}
@@ -17367,11 +17746,11 @@ func xarRunSelfTest() any {
 		t0 := sysTimeNs()
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
-		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 31, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
+		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 31, 32, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 31, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 32, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
@@ -17560,8 +17939,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 31)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..31): ", sidx))
+			if ((idx < 1) || (idx > 32)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..32): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

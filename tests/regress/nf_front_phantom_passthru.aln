@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Bottom survives an unannotated polymorphic passthrough whose result type is inferred.
+(data (Option a) (None) (Some (val a)))
+(data (Either a b) (Lft (l a)) (Rgt (r b)))
+
+;; Consumes a string payload.
+(def needs-str ((opt (Option str))) -> i64 (match opt ((Some s) (string-length s)) (None 0)))
+
+;; Unannotated passthrough: its result type comes from return inference.
+(def passthrough ((x (Option a))) x)
+
+;; Joins the passthrough phantom with an i64 payload.
+(def pick (flag) (if flag (passthrough (None)) (Some 17)))
+
+;; Passes the joined value at the wrong instantiation.
+(def main () (needs-str (pick nil)))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1771 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1801 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3637,13 +3637,16 @@ export function xaMacDesugarList(pats: unknown): unknown {
   return xaMacDesugarListLoop(reverse(pats), null);
 }
 
-/** Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`, `else`). */
+/**
+ * Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`); `else`
+ * binds like any name, only a bare top-level `else` clause head is a catch-all (`xa-mac-norm-top-else`).
+ */
 export function xaMacPatIsVarP(pat: unknown): unknown {
   if ((symbolp(pat) === null)) {
     return null;
   } else {
     const nm = stringDowncase(String(pat));
-    return (al_bool((!(al_equal(nm, "_")))) && (al_bool((!(al_equal(nm, "nil")))) && (al_bool((!(al_equal(nm, "t")))) && al_bool((!(al_equal(nm, "else")))))));
+    return (al_bool((!(al_equal(nm, "_")))) && (al_bool((!(al_equal(nm, "nil")))) && al_bool((!(al_equal(nm, "t"))))));
   }
 }
 
@@ -4002,12 +4005,24 @@ export function xaMacBindSimple(pat: unknown, vsym: unknown, allowAdt: unknown, 
   }
 }
 
+/**
+ * Rewrites a bare top-level `else` clause head to the non-binding wildcard `_` (in every `match` and
+ * `recv-match`); an `else` nested inside a pattern stays an ordinary binding variable.
+ */
+export function xaMacNormTopElse(pat: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+    return sym("_");
+  } else {
+    return pat;
+  }
+}
+
 /** Splits a `match` clause `(pat [:when guard] body...)` into `(pat has-guard guard body)` and validates its shape. */
 export function xaMacSplitMatchClause(cl: unknown): unknown {
   if (((pairp(cl) === null) || (xaMacProperListP(cl) === null))) {
     throw new Error("Match error: invalid match clause");
   } else {
-    const pat = head(cl);
+    const pat = xaMacNormTopElse(head(cl));
     const crest = tail(cl);
     if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(String(head(crest))), ":when"))) {
       if ((pairp(tail(crest)) === null)) {
@@ -4629,7 +4644,7 @@ export function xaMacAdtSimpleFieldsP(pats: unknown, stbl: unknown): unknown {
     const p = head(pats);
     if (symbolp(p)) {
       const nm = stringDowncase(String(p));
-      if ((al_equal(nm, "nil") || al_equal(nm, "t") || al_equal(nm, "else"))) {
+      if ((al_equal(nm, "nil") || al_equal(nm, "t"))) {
         return null;
       } else if ((!(xaSbHasP(("__data_var:" + nm), stbl) === null))) {
         return null;
@@ -4806,31 +4821,114 @@ export function xaMacMatFindCol(rows: unknown, c: unknown, ncols: unknown, stbl:
   }
 }
 
-/** Identifies an ADT domain from the manifest annotation or, for erased type parameters, the pattern's constructor. */
-export function xaMacMatTypeRecord(tp: unknown, rows: unknown, c: unknown, stbl: unknown): unknown {
-  if (al_truthy(xaTypIsStructP(tp))) {
-    return xaSbGetVal(("__data_type:" + al_sub(tp, 7n, al_len(tp))), stbl);
-  } else if ((al_eq(tp, sym("type-param")) && pairp(rows))) {
-    const p = nth(c, head(rows));
-    const hd = (pairp(p) ? head(p) : p);
-    const v = (symbolp(hd) ? xaSbGetVal(("__data_var:" + stringDowncase(String(hd))), stbl) : null);
-    if (al_truthy(v)) {
-      return xaSbGetVal(("__data_type:" + head(v)), stbl);
+/**
+ * Tests whether a name is an explicit type parameter of the enclosing function (`(def (name tp ...) ...)`), recorded
+ * under "__fn_tparams" in the definition-scoped macro table.
+ */
+export function xaMacFnTparamP(s: unknown, stbl: unknown): unknown {
+  const h = ((stbl === null) ? null : xaAvlGet("__fn_tparams", stbl));
+  if ((h === null)) {
+    return null;
+  } else {
+    return al_bool((!(xaSbHasP(s, tail(h)) === null)));
+  }
+}
+
+/**
+ * Resolves an instantiated raw (or normalized "struct:") column type to `(data-record . type-args)` for a declared
+ * ADT; type variables, builtins, structs and unknown instantiations (0) yield nil, an open domain.
+ */
+export function xaMacMatResolve(rt: unknown, stbl: unknown): unknown {
+  if ((rt === null)) {
+    return null;
+  } else if (symbolp(rt)) {
+    const s = stringDowncase(String(rt));
+    if ((al_truthy(xaAllTparamsHasP(s, stbl, null)) || al_truthy(xaMacFnTparamP(s, stbl)))) {
+      return null;
     } else {
-      return xaMacMatTypeRecord(tp, tail(rows), c, stbl);
+      const d = xaSbGetVal(("__data_type:" + s), stbl);
+      if ((d === null)) {
+        return null;
+      } else {
+        return cons(d, null);
+      }
+    }
+  } else if ((pairp(rt) && symbolp(head(rt)) && (!(head(rt) === null)) && al_truthy(xaProperListP(rt)))) {
+    const d = xaSbGetVal(("__data_type:" + stringDowncase(String(head(rt)))), stbl);
+    if ((d === null)) {
+      return null;
+    } else {
+      return cons(d, tail(rt));
+    }
+  } else if (al_truthy(xaTypIsStructP(rt))) {
+    const d = xaSbGetVal(("__data_type:" + al_sub(rt, 7n, al_len(rt))), stbl);
+    if ((d === null)) {
+      return null;
+    } else {
+      return cons(d, null);
     }
   } else {
     return null;
   }
 }
 
-/** Distinguishes erased type parameters from open fields in the exhaustiveness matrix. */
-export function xaMacMatFieldDomains(types: unknown, raw: unknown, params: unknown, acc: unknown): unknown {
+/**
+ * Returns the type argument bound to the ADT type parameter `s` (0 when the instantiation is unknown), or
+ * `rt` unchanged when `s` is not one of the ADT's parameters.
+ */
+export function xaMacMatTargFor(s: unknown, rt: unknown, tps: unknown, targs: unknown): unknown {
+  if ((tps === null)) {
+    return rt;
+  } else if (al_equal(s, head(tps))) {
+    if (pairp(targs)) {
+      return head(targs);
+    } else {
+      return 0n;
+    }
+  } else {
+    return xaMacMatTargFor(s, rt, tail(tps), (pairp(targs) ? tail(targs) : null));
+  }
+}
+
+/**
+ * Explicit-stack substitution of an ADT's type parameters inside a raw field type, so nested generic fields
+ * carry the scrutinee's instantiation (an unknown parameter becomes 0, an open domain).
+ */
+export function xaMacMatSubstEval(rt: unknown, tps: unknown, targs: unknown, kstk: unknown): unknown {
+  if ((symbolp(rt) && (!(rt === null)))) {
+    return xaMacMatSubstCont(xaMacMatTargFor(stringDowncase(String(rt)), rt, tps, targs), tps, targs, kstk);
+  } else if ((pairp(rt) && pairp(tail(rt)) && al_truthy(xaProperListP(rt)))) {
+    return xaMacMatSubstEval(head(tail(rt)), tps, targs, cons([head(rt), null, tail(tail(rt))], kstk));
+  } else {
+    return xaMacMatSubstCont(rt, tps, targs, kstk);
+  }
+}
+
+/** Continuation step of `xa-mac-mat-subst-eval` rebuilding substituted `(Head arg...)` type applications. */
+export function xaMacMatSubstCont(val: unknown, tps: unknown, targs: unknown, kstk: unknown): unknown {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const ndone = cons(val, nth(1n, fr));
+    const todo = nth(2n, fr);
+    if ((todo === null)) {
+      return xaMacMatSubstCont(cons(nth(0n, fr), reverse(ndone)), tps, targs, tail(kstk));
+    } else {
+      return xaMacMatSubstEval(head(todo), tps, targs, cons([nth(0n, fr), ndone, tail(todo)], tail(kstk)));
+    }
+  }
+}
+
+/**
+ * Instantiates a variant's field domains for the exhaustiveness matrix from its raw field types under the
+ * column's type arguments, falling back to the normalized field type when no raw type was recorded.
+ */
+export function xaMacMatFieldDomains(types: unknown, raw: unknown, tps: unknown, targs: unknown, acc: unknown): unknown {
   if ((types === null)) {
     return reverse(acc);
   } else {
-    const r = head(raw);
-    return xaMacMatFieldDomains(tail(types), tail(raw), params, cons(((symbolp(r) && al_truthy(member(stringDowncase(String(r)), params))) ? sym("type-param") : head(types)), acc));
+    return xaMacMatFieldDomains(tail(types), (pairp(raw) ? tail(raw) : null), tps, targs, cons((pairp(raw) ? xaMacMatSubstEval(head(raw), tps, targs, null) : head(types)), acc));
   }
 }
 
@@ -4857,16 +4955,16 @@ export function xaMacMatSpecRows(rows: unknown, c: unknown, vname: unknown, vari
 }
 
 /** Pushes each constructor's specialized rows with the corresponding field types. */
-export function xaMacMatPushVmeta(vmeta: unknown, drec: unknown, rows: unknown, types: unknown, c: unknown, stbl: unknown, work: unknown): unknown {
+export function xaMacMatPushVmeta(vmeta: unknown, drec: unknown, targs: unknown, rows: unknown, types: unknown, c: unknown, stbl: unknown, work: unknown): unknown {
   if ((vmeta === null)) {
     return work;
   } else {
     const vent = head(vmeta);
     const raw = tail(assoc(head(vent), nth(5n, drec)));
-    const fields = xaMacMatFieldDomains(nth(3n, vent), raw, nth(4n, drec), null);
+    const fields = xaMacMatFieldDomains(nth(3n, vent), raw, nth(4n, drec), targs, null);
     const srows = xaMacMatSpecRows(rows, c, head(vent), xaListLen(fields), stbl, null);
     const stypes = xaMacMatReplaceCol(types, c, fields, null);
-    return xaMacMatPushVmeta(tail(vmeta), drec, rows, types, c, stbl, cons(cons(srows, stypes), work));
+    return xaMacMatPushVmeta(tail(vmeta), drec, targs, rows, types, c, stbl, cons(cons(srows, stypes), work));
   }
 }
 
@@ -4885,9 +4983,9 @@ export function xaMacMatExhaustLoop(work: unknown, stbl: unknown): unknown {
     } else {
       const c = xaMacMatFindCol(rows, 0n, xaListLen(types), stbl);
       const erows = xaMacMatExpandColRows(rows, c, null);
-      const drec = xaMacMatTypeRecord(nth(c, types), erows, c, stbl);
-      if (al_truthy(drec)) {
-        return xaMacMatExhaustLoop(xaMacMatPushVmeta(nth(2n, drec), drec, erows, types, c, stbl, rem), stbl);
+      const dr = xaMacMatResolve(nth(c, types), stbl);
+      if (al_truthy(dr)) {
+        return xaMacMatExhaustLoop(xaMacMatPushVmeta(nth(2n, head(dr)), head(dr), tail(dr), erows, types, c, stbl, rem), stbl);
       } else {
         const defaults = xaMacMatSpecRows(erows, c, null, 0n, stbl, null);
         const stypes = xaMacMatReplaceCol(types, c, null, null);
@@ -4921,21 +5019,42 @@ export function xaMacAdtUngSubsRows(subs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Enforces ADT match exhaustiveness across all declared variants via direct hits or Maranget matrix solving. */
-export function xaMacAdtCheckExhaust(vmeta: unknown, seen: unknown, tname: unknown, scls: unknown, stbl: unknown): unknown {
+/**
+ * Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
+ * definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
+ */
+export function xaMacScrutTargs(scrut: unknown, tname: unknown, stbl: unknown): unknown {
+  const pm = ((symbolp(scrut) && (!(scrut === null))) ? xaSbGetVal(" ?mtparams", stbl) : null);
+  if ((pm === null)) {
+    return null;
+  } else {
+    const rt = xaSbGetVal(stringDowncase(String(scrut)), pm);
+    if ((pairp(rt) && symbolp(head(rt)) && (!(head(rt) === null)) && al_equal(stringDowncase(String(head(rt))), tname))) {
+      return tail(rt);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Enforces ADT match exhaustiveness across all declared variants via direct hits or Maranget matrix solving.
+ * `targs` are the scrutinee's declared type arguments (nil when unknown, leaving type-parameter fields open).
+ */
+export function xaMacAdtCheckExhaust(vmeta: unknown, seen: unknown, tname: unknown, scls: unknown, targs: unknown, stbl: unknown): unknown {
   if ((vmeta === null)) {
     return true;
   } else {
     const vn = head(head(vmeta));
     if ((!(xaSbHasP(vn, seen) === null))) {
-      return xaMacAdtCheckExhaust(tail(vmeta), seen, tname, scls, stbl);
+      return xaMacAdtCheckExhaust(tail(vmeta), seen, tname, scls, targs, stbl);
     } else {
       const rows = xaMacAdtUngVrows(scls, vn, null);
       const drec = xaSbGetVal(("__data_type:" + tname), stbl);
       const raw = tail(assoc(vn, nth(5n, drec)));
-      const types = xaMacMatFieldDomains(nth(3n, head(vmeta)), raw, nth(4n, drec), null);
+      const types = xaMacMatFieldDomains(nth(3n, head(vmeta)), raw, nth(4n, drec), targs, null);
       if (((!(rows === null)) && al_truthy(xaMacMatExhaustLoop([cons(rows, types)], stbl)))) {
-        return xaMacAdtCheckExhaust(tail(vmeta), seen, tname, scls, stbl);
+        return xaMacAdtCheckExhaust(tail(vmeta), seen, tname, scls, targs, stbl);
       } else {
         throw new Error(("Non-exhaustive match on " + (tname + (": missing variant " + vn))));
       }
@@ -5598,7 +5717,8 @@ export function xaMacExpandMatch(scrut: unknown, clauses: unknown, stbl: unknown
   const seen = nth(0n, vres);
   const haswild = nth(1n, vres);
   const canjtbl = nth(2n, vres);
-  const _ok = ((haswild === null) ? xaMacAdtCheckExhaust(vmeta, seen, tname, scls, stbl) : true);
+  const targs = xaMacScrutTargs(scrut, tname, stbl);
+  const _ok = ((haswild === null) ? xaMacAdtCheckExhaust(vmeta, seen, tname, scls, targs, stbl) : true);
   const sp = (al_truthy(canjtbl) ? xaMacAdtSplitWilds(scls, stbl, null) : null);
   if (((canjtbl === null) || al_truthy(xaMacAdtNeedsSequentialOrP(head(sp), stbl)))) {
     const cr = xaMacMatchSclsLoop(reverse(scls), vsym, true, stbl, gid1, (al_truthy(haswild) ? null : [sym("__xa_b_error"), "Match failure"]));
@@ -5744,11 +5864,11 @@ export function xaMacParseRecvRaw(clauses: unknown, seenAfter: unknown, pcls: un
           if ((pairp(tail(crest)) === null)) {
             throw new Error("recv-match: :when expects guard expression");
           } else {
-            const item = [c0, true, nth(1n, crest), tail(tail(crest))];
+            const item = [xaMacNormTopElse(c0), true, nth(1n, crest), tail(tail(crest))];
             return xaMacParseRecvRaw(tail(clauses), null, cons(item, pcls), afterSpec);
           }
         } else {
-          const item = [c0, null, true, crest];
+          const item = [xaMacNormTopElse(c0), null, true, crest];
           return xaMacParseRecvRaw(tail(clauses), null, cons(item, pcls), afterSpec);
         }
       }
@@ -6412,6 +6532,103 @@ export function xaMacRwRetPred(hasret: unknown, rawret: unknown, stbl: unknown, 
   }
 }
 
+/** Adds the names bound by a parameter list (bare symbols and `(name T ...)` entries) to an AVL set. */
+export function xaMacParamNamesAvl(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    if ((symbolp(ps) && (!(ps === null)))) {
+      return xaAvlPut(stringDowncase(String(ps)), true, acc);
+    } else {
+      return acc;
+    }
+  } else {
+    const p = head(ps);
+    return xaMacParamNamesAvl(tail(ps), ((symbolp(p) && (!(p === null))) ? xaAvlPut(stringDowncase(String(p)), true, acc) : ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? xaAvlPut(stringDowncase(String(head(p))), true, acc) : acc)));
+  }
+}
+
+/** Adds the binder names of a `let`/`let*`/`par-let` binding list (plain or typed binders) to an AVL set. */
+export function xaMacBndNamesAvl(bnds: unknown, acc: unknown): unknown {
+  if ((pairp(bnds) === null)) {
+    return acc;
+  } else {
+    const b = head(bnds);
+    const v = (symbolp(b) ? b : (pairp(b) ? xaMacBndVar(b) : null));
+    return xaMacBndNamesAvl(tail(bnds), ((symbolp(v) && (!(v === null))) ? xaAvlPut(stringDowncase(String(v)), true, acc) : acc));
+  }
+}
+
+/** Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set. */
+export function xaMacPatSymsAvl(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const p = head(stk);
+    if (pairp(p)) {
+      return xaMacPatSymsAvl(cons(head(p), cons(tail(p), tail(stk))), acc);
+    } else if ((symbolp(p) && (!(p === null)))) {
+      return xaMacPatSymsAvl(tail(stk), xaAvlPut(stringDowncase(String(p)), true, acc));
+    } else {
+      return xaMacPatSymsAvl(tail(stk), acc);
+    }
+  }
+}
+
+/** Adds the pattern symbols of every `match`/`recv-match` clause to an AVL set. */
+export function xaMacClsPatSymsAvl(cls: unknown, acc: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return acc;
+  } else if (pairp(head(cls))) {
+    return xaMacClsPatSymsAvl(tail(cls), xaMacPatSymsAvl([head(head(cls))], acc));
+  } else {
+    return xaMacClsPatSymsAvl(tail(cls), acc);
+  }
+}
+
+/**
+ * Explicit-stack scan collecting every name a definition body may rebind or assign: let/lambda/bind binders,
+ * nested definition names and parameters, match/recv-match pattern symbols, and setq/defvar targets.
+ */
+export function xaMacBodyBinders(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((pairp(e) === null)) {
+      return xaMacBodyBinders(rem, acc);
+    } else {
+      const hd = head(e);
+      const args = tail(e);
+      const hn = ((symbolp(hd) && (!(hd === null))) ? stringDowncase(String(hd)) : "");
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        return xaMacBodyBinders(rem, acc);
+      } else {
+        const nacc = ((pairp(args) === null) ? acc : ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) ? xaMacBndNamesAvl(head(args), acc) : ((al_equal(hn, "lambda") || al_equal(hn, "mv-let") || al_equal(hn, "bind")) ? xaMacParamNamesAvl(head(args), acc) : ((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local") || al_equal(hn, "defmacro")) ? xaMacParamNamesAvl((pairp(tail(args)) ? nth(1n, args) : null), xaMacParamNamesAvl([head(args)], acc)) : ((al_equal(hn, "setq") || al_equal(hn, "defvar")) ? xaMacParamNamesAvl([head(args)], acc) : (al_equal(hn, "match") ? xaMacClsPatSymsAvl(tail(args), acc) : (al_equal(hn, "recv-match") ? xaMacClsPatSymsAvl(args, acc) : acc)))))));
+        return xaMacBodyBinders(xaModPushAny(e, rem), nacc);
+      }
+    }
+  }
+}
+
+/** Collects `name -> raw type` for the typed parameters `(name T ...)` that the body never rebinds. */
+export function xaMacTypedParams(params: unknown, rebound: unknown, acc: unknown): unknown {
+  if ((pairp(params) === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const nacc = ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)) && pairp(tail(p)) && (xaSbHasP(stringDowncase(String(head(p))), rebound) === null)) ? xaAvlPut(stringDowncase(String(head(p))), nth(1n, p), acc) : acc);
+    return xaMacTypedParams(tail(params), rebound, nacc);
+  }
+}
+
+/**
+ * Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
+ * `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+ */
+export function xaMacDefScopeStbl(params: unknown, body: unknown, stbl: unknown): unknown {
+  return xaAvlPut(" ?mtparams", xaMacTypedParams(params, xaMacBodyBinders(body, null), null), stbl);
+}
+
 /**
  * Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
  * `defun`/`defun-local`, and expanding bodies.
@@ -6459,7 +6676,7 @@ export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, 
         } else {
           const rwp = xaMacRwParamPreds(nth(2n, f), fnstbl, gid, null);
           const rwr = xaMacRwRetPred(hasret, rawret, fnstbl, tail(rwp));
-          const rw = (al_truthy(bodyNeeds) ? xaMacRwList(body, null, fnstbl, tail(rwr)) : cons(body, tail(rwr)));
+          const rw = (al_truthy(bodyNeeds) ? xaMacRwList(body, null, xaMacDefScopeStbl(nth(2n, f), body, fnstbl), tail(rwr)) : cons(body, tail(rwr)));
           const withcap = (al_truthy(hascap) ? cons(rawcap, head(rw)) : head(rw));
           const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(head(rwr), withcap)) : withcap);
           const nf = cons(normhd, cons(hdr, cons(head(rwp), nrest)));
@@ -8984,14 +9201,14 @@ export function xaModRwType(texpr: unknown, tpset: unknown, env: unknown): unkno
 
 /**
  * Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
- * pattern variables.
+ * pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
  */
 export function xaModPatEval(pat: unknown, headp: unknown, env: unknown, pvars: unknown, kstk: unknown): unknown {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return xaModPatCont(pat, pvars, env, kstk);
   } else if (symbolp(pat)) {
     const sn = stringDowncase(String(pat));
-    if ((al_equal(sn, "_") || al_equal(sn, "nil") || al_equal(sn, "t") || al_equal(sn, "else"))) {
+    if ((al_equal(sn, "_") || al_equal(sn, "nil") || al_equal(sn, "t") || (al_equal(sn, "else") && (kstk === null)))) {
       return xaModPatCont(pat, pvars, env, kstk);
     } else if (al_truthy(headp)) {
       return xaModPatCont(xaModRwSym(pat, null, null, env), pvars, env, kstk);
@@ -9754,13 +9971,13 @@ export function xaMtpPatHasHole(stk: unknown): unknown {
   }
 }
 
-/** variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else */
+/** variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t */
 export function xaMtpPatSyms(stk: unknown, sc: unknown): unknown {
   if ((stk === null)) {
     return sc;
   } else if (symbolp(head(stk))) {
     const s = stringDowncase(String(head(stk)));
-    if (((head(stk) === null) || al_equal(s, "_") || al_equal(s, "else") || al_equal(s, "t"))) {
+    if (((head(stk) === null) || al_equal(s, "_") || al_equal(s, "t"))) {
       return xaMtpPatSyms(tail(stk), sc);
     } else {
       return xaMtpPatSyms(tail(stk), xaAvlPut(s, true, sc));
@@ -20140,40 +20357,276 @@ export function xaGtypEraseUvsetCont(val: unknown, uvset: unknown, kstk: unknown
   }
 }
 
-/** Recognizes a generated constructor's tagged vector body before marking absent return parameters. */
-export function xaGtypCallRetTmap(hn: unknown, rawret: unknown, tmap: unknown, rawps: unknown, funs: unknown, st0: unknown): unknown {
-  if ((pairp(rawret) && symbolp(head(rawret)))) {
-    const tname = stringDowncase(String(head(rawret)));
-    const tm = xaSbGetVal((" ?typmeta:" + tname), st0);
-    const dhit = xaSbGetVal(("data:" + tname), st0);
-    const frec = xaSbGetVal(hn, funs);
-    const body = ((frec === null) ? null : nth(3n, frec));
-    const expr = (pairp(body) ? head(body) : null);
-    if ((al_truthy(tm) && pairp(body) && (tail(body) === null) && pairp(expr) && al_eq(head(expr), sym("vec")) && al_equal(xaListLen(tail(tail(expr))), xaListLen(rawps)))) {
-      if ((al_truthy(dhit) && numberp(nth(1n, expr)))) {
-        const idx = (nth(1n, expr) - head(dhit));
-        const rawvars = nth(2n, tm);
-        const variant = (((idx >= 0n) && (idx < xaListLen(rawvars))) ? nth(idx, rawvars) : null);
-        if ((al_truthy(variant) && al_equal(head(variant), hn))) {
-          return xaGtypVariantTmap(nth(1n, tm), tail(variant), tmap);
-        } else {
-          return tmap;
-        }
-      } else if ((dhit === null)) {
-        const mp = xaSplitModPrefix(tname);
-        if ((al_equal(hn, (head(mp) + "make-" + tail(mp))) && al_equal(nth(1n, expr), [sym("quote"), stringToSymbol(("__struct_" + tname))]))) {
-          return xaGtypVariantTmap(nth(1n, tm), nth(2n, tm), tmap);
-        } else {
-          return tmap;
-        }
-      } else {
-        return tmap;
-      }
-    } else {
-      return tmap;
-    }
+/**
+ * Explicit-stack walk pairing an instantiated type `pt` with an actual type, classifying the occurrences of the
+ * unification variable `uid` in `pt`: 0 none, 1 every occurrence meets bottom ("__err__"), 2 some may hold a value.
+ * Occurrences under constructors other than `"g"` (functions, maps, unions, ...) conservatively count as values.
+ */
+export function xaGtypOccBotLoop(stk: unknown, uid: unknown, subst: unknown, st: unknown): unknown {
+  if (((stk === null) || al_equal(st, 2n))) {
+    return st;
   } else {
+    const pt = head(head(stk));
+    const at = tail(head(stk));
+    const rem = tail(stk);
+    if ((pairp(pt) && al_equal(head(pt), "uv"))) {
+      if (al_equal(nth(1n, pt), uid)) {
+        return xaGtypOccBotLoop(rem, uid, subst, (al_equal(xaGtypDeref(at, subst), "__err__") ? (al_equal(st, 0n) ? 1n : st) : 2n));
+      } else {
+        return xaGtypOccBotLoop(rem, uid, subst, st);
+      }
+    } else if ((pairp(pt) && al_equal(head(pt), "g"))) {
+      const d = xaGtypDeref(at, subst);
+      const pargs = nth(2n, pt);
+      if (al_equal(d, "__err__")) {
+        return xaGtypOccBotLoop(xaGtypPushPairs(pargs, pargs, rem), uid, subst, st);
+      } else if ((pairp(d) && al_equal(head(d), "g") && al_equal(nth(1n, d), nth(1n, pt)) && al_equal(xaListLen(nth(2n, d)), xaListLen(pargs)))) {
+        return xaGtypOccBotLoop(xaGtypPushPairs(pargs, nth(2n, d), rem), uid, subst, st);
+      } else {
+        return xaGtypOccBotLoop(xaGtypOccUnknown(pargs, rem), uid, subst, st);
+      }
+    } else if ((pairp(pt) && al_truthy(xaGtypOccursP(uid, [pt], null)))) {
+      return 2n;
+    } else {
+      return xaGtypOccBotLoop(rem, uid, subst, st);
+    }
+  }
+}
+
+/** Pairs every sub-type with `nil` (an unknown actual) for `xa-gtyp-occ-bot-loop`. */
+export function xaGtypOccUnknown(pts: unknown, stk: unknown): unknown {
+  if ((pts === null)) {
+    return stk;
+  } else {
+    return xaGtypOccUnknown(tail(pts), cons(cons(head(pts), null), stk));
+  }
+}
+
+/**
+ * Lists the names in `qs` whose marker variables ("p:<q>") in a return template meet bottom at every occurrence
+ * of an inferred body type.
+ */
+export function xaGtypBotQs(qs: unknown, template: unknown, inf: unknown, acc: unknown): unknown {
+  if ((qs === null)) {
+    return reverse(acc);
+  } else {
+    return xaGtypBotQs(tail(qs), template, inf, (al_equal(xaGtypOccBotLoop([cons(template, inf)], ("p:" + head(qs)), null, 0n), 1n) ? cons(head(qs), acc) : acc));
+  }
+}
+
+/** Maps every type parameter name of a return type to its marker variable ("uv" "p:<q>") for return templates. */
+export function xaGtypMarkerTmap(qs: unknown, tmap: unknown): unknown {
+  if ((qs === null)) {
     return tmap;
+  } else {
+    return xaGtypMarkerTmap(tail(qs), xaAvlPut(head(qs), ["uv", ("p:" + head(qs))], tmap));
+  }
+}
+
+/** Lists the type parameter names bound in a (possibly empty) type-parameter map. */
+export function xaGtypTmapNames(tmap: unknown): unknown {
+  if ((tmap === null)) {
+    return null;
+  } else {
+    return mapKeys(tmap);
+  }
+}
+
+/**
+ * The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
+ * own explicit `(def (name tp ...) ...)` parameters.
+ */
+export function xaGtypFnTparamSet(fn: unknown, st0: unknown): unknown {
+  const ap = xaSbGet(" ?all_tparams", st0);
+  return xaStrListToAvl(xaSbGetVal((" ?gfntp:" + fn), st0), ((ap === null) ? null : tail(ap)));
+}
+
+/**
+ * Infers a polymorphic function body's result type with its parameters at their declared types under the function's
+ * skolem map overridden by `tmap` (bottom for probed parameters), mirroring `xa-gtyp-infer-round`; returns
+ * `(type . w)`, charging the sandbox work clock `w` when `wlim` is set.
+ */
+export function xaGtypProbeBody(fn: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, tmap: unknown, wlim: unknown, w: unknown): unknown {
+  const frec = xaSbGetVal(fn, funs);
+  const rawps = head(xaSbGetVal((" ?gfn:" + fn), st0));
+  const body = nth(3n, frec);
+  const sktmap = xaGtypSkolemTmap(xaSbGetVal((" ?gfntp:" + fn), st0), null);
+  const ptmap = xaGtypTmapMerge(xaGtypTmapNames(tmap), tmap, sktmap);
+  const ptypes = xaGtypRawList(rawps, ptmap, st0, null);
+  const env0 = xaGtypEnvBindParams(nth(2n, frec), ptypes, cons(null, null));
+  const state = [fn, funs, ft2, st0, xaTypScanMsetLoop(body, null), grtbl, true, sktmap, wlim];
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
+  return cons(xaGtypResolveEval(head(er), head(tail(er)), null), ((wlim === null) ? w : tail(tail(er))));
+}
+
+/** Copies the entries named in `ks` from `src` over `dst`. */
+export function xaGtypTmapMerge(ks: unknown, src: unknown, dst: unknown): unknown {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return xaGtypTmapMerge(tail(ks), src, xaAvlPut(head(ks), tail(xaAvlGet(head(ks), src)), dst));
+  }
+}
+
+/**
+ * Keeps the parameters `q` (beyond those already in `bot`) for which the body yields bottom at every result slot of
+ * `q` when every input slot of `q` is bottom; returns `(qs . w)` with the sandbox work clock.
+ */
+export function xaGtypPresQs(qs: unknown, bot: unknown, template: unknown, fn: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, acc: unknown, wlim: unknown, w: unknown): unknown {
+  if ((qs === null)) {
+    return cons(reverse(acc), w);
+  } else if (al_truthy(member(head(qs), bot))) {
+    return xaGtypPresQs(tail(qs), bot, template, fn, funs, ft2, st0, grtbl, cons(head(qs), acc), wlim, w);
+  } else {
+    const pr = xaGtypProbeBody(fn, funs, ft2, st0, grtbl, xaAvlPut(head(qs), "__err__", null), wlim, w);
+    const inf = head(pr);
+    return xaGtypPresQs(tail(qs), bot, template, fn, funs, ft2, st0, grtbl, (al_equal(xaGtypOccBotLoop([cons(template, inf)], ("p:" + head(qs)), null, 0n), 1n) ? cons(head(qs), acc) : acc), wlim, tail(pr));
+  }
+}
+
+/**
+ * One round of the optimistic bottom-flag fixpoint over candidates `(fn template qs)`: re-probes every function
+ * with remaining flags and returns `(grtbl changed w)` with the sandbox work clock.
+ */
+export function xaGtypFlagsRound(cands: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, changed: unknown, wlim: unknown, w: unknown): unknown {
+  if ((cands === null)) {
+    return [grtbl, changed, w];
+  } else {
+    const c = head(cands);
+    const fn = nth(0n, c);
+    const template = nth(1n, c);
+    const bkey = (" ?bot:" + fn);
+    const pkey = (" ?pres:" + fn);
+    const bot0 = xaSbGetVal(bkey, grtbl);
+    const pres0 = xaSbGetVal(pkey, grtbl);
+    if (((bot0 === null) && (pres0 === null))) {
+      return xaGtypFlagsRound(tail(cands), funs, ft2, st0, grtbl, changed, wlim, w);
+    } else {
+      const bp = ((bot0 === null) ? cons(null, w) : xaGtypProbeBody(fn, funs, ft2, st0, grtbl, null, wlim, w));
+      const bot1 = ((bot0 === null) ? null : xaGtypBotQs(bot0, template, head(bp), null));
+      const pr = xaGtypPresQs(pres0, bot1, template, fn, funs, ft2, st0, grtbl, null, wlim, tail(bp));
+      const pres1 = head(pr);
+      const chg = (al_truthy(changed) ? changed : (al_bool((!(al_equal(bot0, bot1)))) || al_bool((!(al_equal(pres0, pres1))))));
+      return xaGtypFlagsRound(tail(cands), funs, ft2, st0, xaSbPut(pkey, pres1, xaSbPut(bkey, bot1, grtbl)), chg, wlim, tail(pr));
+    }
+  }
+}
+
+/**
+ * Iterates `xa-gtyp-flags-round` to the greatest fixpoint (flags only shrink); past the round cap every flag is
+ * dropped, which is always sound (no bottom). Returns `(grtbl . w)` with the sandbox work clock.
+ */
+export function xaGtypFlagsFix(cands: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, rounds: unknown, wlim: unknown, w: unknown): unknown {
+  if ((rounds > 64n)) {
+    return cons(xaGtypFlagsClear(cands, grtbl), w);
+  } else {
+    const r = xaGtypFlagsRound(cands, funs, ft2, st0, grtbl, null, wlim, w);
+    if (al_truthy(nth(1n, r))) {
+      return xaGtypFlagsFix(cands, funs, ft2, st0, nth(0n, r), (rounds + 1n), wlim, nth(2n, r));
+    } else {
+      return cons(nth(0n, r), nth(2n, r));
+    }
+  }
+}
+
+/** Drops the bottom flags of every candidate. */
+export function xaGtypFlagsClear(cands: unknown, grtbl: unknown): unknown {
+  if ((cands === null)) {
+    return grtbl;
+  } else {
+    const fn = nth(0n, head(cands));
+    return xaGtypFlagsClear(tail(cands), xaSbPut((" ?pres:" + fn), null, xaSbPut((" ?bot:" + fn), null, grtbl)));
+  }
+}
+
+/** Seeds the optimistic fixpoint: every return-template parameter starts flagged both bottom and bottom-preserving. */
+export function xaGtypFlagsSeed(cands: unknown, grtbl: unknown): unknown {
+  if ((cands === null)) {
+    return grtbl;
+  } else {
+    const c = head(cands);
+    return xaGtypFlagsSeed(tail(cands), xaSbPut((" ?pres:" + nth(0n, c)), nth(2n, c), xaSbPut((" ?bot:" + nth(0n, c)), nth(2n, c), grtbl)));
+  }
+}
+
+/**
+ * Collects `(fn template qs)` for polymorphic functions with a body and type parameters in their result: the
+ * template is the declared return type (`decl` mode) or, for unannotated ones, the inferred `grtbl` type.
+ */
+export function xaGtypFlagCands(names: unknown, funs: unknown, st0: unknown, grtbl: unknown, decl: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(names);
+    const ghit = xaSbGetVal((" ?gfn:" + fn), st0);
+    const body = nth(3n, xaSbGetVal(fn, funs));
+    const rawret = ((ghit === null) ? null : tail(ghit));
+    const alltp = xaGtypFnTparamSet(fn, st0);
+    const c = (((ghit === null) || (body === null)) ? null : ((al_truthy(decl) && (!(rawret === null))) ? (() => {
+  const qs = xaGtypTmapNames(head(xaGtypFreshTmapLoop([rawret], alltp, null, 0n)));
+  if ((qs === null)) {
+    return null;
+  } else {
+    return [fn, xaGtypRawEval(rawret, xaGtypMarkerTmap(qs, null), st0, null), qs];
+  }
+})() : (((decl === null) && (rawret === null) && (!(xaSbGetVal(fn, grtbl) === null))) ? (() => {
+  const qs = xaGtypTmapNames(head(xaGtypFreshTmapLoop([head(ghit)], alltp, null, 0n)));
+  const tpl = nth(0n, xaGtypFreshUvsEval(xaSbGetVal(fn, grtbl), xaGtypMarkerTmap(qs, null), null, null, 0n));
+  if ((qs === null)) {
+    return null;
+  } else {
+    return [fn, tpl, qs];
+  }
+})() : null)));
+    return xaGtypFlagCands(tail(names), funs, st0, grtbl, decl, ((c === null) ? acc : cons(c, acc)));
+  }
+}
+
+/**
+ * Instantiates a polymorphic callee's result: a parameter whose result slots its body proves empty becomes bottom,
+ * and so does a bottom-preserving parameter whose every argument slot is bottom; the rest keep their variables.
+ */
+export function xaGtypCallRetTmap(hn: unknown, tmap: unknown, iptypes: unknown, arg_vals: unknown, subst: unknown, grtbl: unknown): unknown {
+  const bot = xaSbGetVal((" ?bot:" + hn), grtbl);
+  const pres = xaSbGetVal((" ?pres:" + hn), grtbl);
+  return xaGtypCallRetPres(pres, iptypes, arg_vals, subst, xaGtypCallRetBot(bot, tmap));
+}
+
+/** Binds every body-proven bottom parameter to "__err__". */
+export function xaGtypCallRetBot(qs: unknown, tmap: unknown): unknown {
+  if ((qs === null)) {
+    return tmap;
+  } else {
+    return xaGtypCallRetBot(tail(qs), xaAvlPut(head(qs), "__err__", tmap));
+  }
+}
+
+/**
+ * Binds a bottom-preserving parameter to "__err__" when its variable is still unbound and all of its argument slots
+ * are bottom.
+ */
+export function xaGtypCallRetPres(qs: unknown, iptypes: unknown, arg_vals: unknown, subst: unknown, tmap: unknown): unknown {
+  if ((qs === null)) {
+    return tmap;
+  } else {
+    const hit = xaAvlGet(head(qs), tmap);
+    const u = ((hit === null) ? null : tail(hit));
+    const d = ((pairp(u) && al_equal(head(u), "uv")) ? xaGtypDeref(u, subst) : null);
+    const allbot = (pairp(d) && (al_equal(head(d), "uv") && al_equal(xaGtypOccBotLoop(xaGtypPushPairs(iptypes, arg_vals, null), nth(1n, u), subst, 0n), 1n)));
+    return xaGtypCallRetPres(tail(qs), iptypes, arg_vals, subst, (al_truthy(allbot) ? xaAvlPut(head(qs), "__err__", tmap) : tmap));
+  }
+}
+
+/**
+ * Erases the call's own unbound type variables in its result (`uvset` built from `terms`) to `any`, so a parameter
+ * the arguments do not determine and the body does not prove empty never acts as bottom in a later join.
+ */
+export function xaGtypEraseCallUvs(r0: unknown, terms: unknown): unknown {
+  const uvset = xaGtypCollectUvsLoop(terms, null);
+  if ((uvset === null)) {
+    return r0;
+  } else {
+    return xaGtypEraseUvsetEval(r0, uvset, null);
   }
 }
 
@@ -20240,15 +20693,16 @@ export function xaGtypApplyCallVal(hn: unknown, args_orig: unknown, arg_vals: un
           const dyn2a = xaGtypChkArgPairs(hn, arg_vals, iptypes, state, dyn1);
           const dyn2 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a);
           if ((!(rawret === null))) {
-            const rtmap = xaGtypCallRetTmap(hn, rawret, tmap1, rawps, funs, st0);
+            const rtmap = xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, head(dyn2), grtbl);
             const iret = xaGtypRawEval(rawret, rtmap, st0, null);
             const r0 = xaGtypResolveEval(iret, head(dyn2), null);
-            const uvset = xaGtypCollectUvsLoop(iptypes, null);
-            return cons(((uvset === null) ? r0 : xaGtypEraseUvsetEval(r0, uvset, null)), dyn2);
+            return cons(xaGtypEraseCallUvs(r0, cons(iret, iptypes)), dyn2);
           } else if ((!(grhit === null))) {
-            const ufr = xaGtypFreshUvsEval(grhit, tmap1, null, null, tail(dyn2));
+            const rtmap = xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, head(dyn2), grtbl);
+            const ufr = xaGtypFreshUvsEval(grhit, rtmap, null, null, tail(dyn2));
             const dyn3 = cons(head(dyn2), nth(2n, ufr));
-            return cons(xaGtypResolveEval(nth(0n, ufr), head(dyn3), null), dyn3);
+            const r0 = xaGtypResolveEval(nth(0n, ufr), head(dyn3), null);
+            return cons(xaGtypEraseCallUvs(r0, [nth(0n, ufr)]), dyn3);
           } else if ((al_truthy(isinf) && al_equal(hn, curfn))) {
             return cons("__err__", dyn2);
           } else {
@@ -20992,32 +21446,38 @@ export function xaGtypChkDefuns(names: unknown, funs: unknown, ft2: unknown, st0
   }
 }
 
-/**
- * Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
- * all functions and top-level forms.
- */
+/** Whole-module generic typechecking pass without a work budget (see `xa-gtyp-check-mod-lim`). */
 export function xaGtypCheckMod(names: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown): unknown {
   return xaGtypCheckModLim(names, funs, tops, ft2, st0, null);
 }
 
 /**
- * `xa-gtyp-check-mod` under an optional module-wide work budget `wlim` (Tier-1 sandbox compiles): every
- * sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
- * thousands of times fails fast instead of costing seconds.
+ * Flags annotated polymorphic functions, runs two return-inference rounds (caching mutable sets once), flags
+ * unannotated polymorphic functions (plus one more round for their callers), then checks everything. Under a
+ * module-wide work budget `wlim` (Tier-1 sandbox compiles) every sub-expression type, bottom-flag probes included,
+ * charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type fails fast.
  */
 export function xaGtypCheckModLim(names: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown, wlim: unknown): unknown {
   const hasGen = xaSbHasP(" ?has_gen", st0);
   const msets = xaGtypBuildMsets(names, funs, new Map());
-  const r1 = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, null, wlim, 1n);
+  const c1 = xaGtypFlagCands(names, funs, st0, null, true, null);
+  const f1 = ((c1 === null) ? cons(null, 1n) : xaGtypFlagsFix(c1, funs, ft2, st0, xaGtypFlagsSeed(c1, null), 0n, wlim, 1n));
+  const r1 = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, head(f1), wlim, tail(f1));
   const gr1 = head(r1);
   const r2 = ((gr1 === null) ? r1 : xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, gr1, wlim, tail(r1)));
   const gr2 = head(r2);
-  const w3 = xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr2, wlim, tail(r2));
+  const c2 = xaGtypFlagCands(names, funs, st0, gr2, null, null);
+  const r3 = ((c2 === null) ? r2 : (() => {
+  const f2 = xaGtypFlagsFix(c2, funs, ft2, st0, xaGtypFlagsSeed(c2, gr2), 0n, wlim, tail(r2));
+  return xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, head(f2), wlim, tail(f2));
+})());
+  const gr3 = head(r3);
+  const w3 = xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr3, wlim, tail(r3));
   if ((tops === null)) {
     return true;
   } else {
     const tmset = xaTypScanMsetLoop(tops, null);
-    const _dyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), ["<top>", funs, ft2, st0, tmset, gr2, null, null, wlim], cons(null, ((wlim === null) ? 1n : w3)));
+    const _dyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), ["<top>", funs, ft2, st0, tmset, gr3, null, null, wlim], cons(null, ((wlim === null) ? 1n : w3)));
     return true;
   }
 }

@@ -477,7 +477,8 @@
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
           (xan-str-starts-with-p s "sys-")
-          (xan-str-starts-with-p s "proc-")
+          (equal s "proc-spawn") (equal s "proc-write")
+          (equal s "proc-read-line") (equal s "proc-wait")
           (xan-str-starts-with-p s "unix-")
           (xan-str-starts-with-p s "node-")
           (xan-str-starts-with-p s "xa-jit-")
@@ -948,13 +949,14 @@
             (xan-mod-rw-let-binds (cdr binds) cur-mod ldefs ltyps impenv mods neval nbnd seq-p
               (cons (list (car b) vr) acc))))))))
 
-;; Rewrite match patterns in module scope, distinguishing nullary ADT constructors from pattern variables.
+;; Rewrite match patterns in module scope, distinguishing nullary ADT constructors from pattern variables (patterns are
+;; pre-normalized by `xan-mnorm-eval`, so an `else` left here is an ordinary binder).
 (def xan-mod-rw-pat (pat cur-mod ldefs ltyps impenv mods bnd)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons t (cons pat bnd)))
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else))
+     (if (eq pat '_)
        (cons t (cons pat bnd))
        (let* ((s (string-downcase (str pat)))
               ;; Check if pat is a nullary ADT ctor in local/imported scope (exact origin, immune to '__' in variant/module names!)
@@ -1521,7 +1523,7 @@
 (def xan-thread-pat-bind (pat bnd)
   (cond
     ((symbolp pat)
-     (if (or (null pat) (eq pat t) (eq pat '_) (eq pat 'else))
+     (if (or (null pat) (eq pat t) (eq pat '_))
        bnd
        (put bnd pat t)))
     ((and (pairp pat) (xan-proper-list-p pat))
@@ -2755,7 +2757,7 @@
      (cons t seen))
     ((symbolp pat)
      (cond
-       ((or (eq pat '_) (eq pat 'else)
+       ((or (eq pat '_)
             (and (has vmap pat) (null (at (get vmap pat) 2))))
         (cons t seen))
        ((has seen pat)
@@ -2804,7 +2806,7 @@
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else)
+     (if (or (eq pat '_)
              (and (has vmap pat) (null (at (get vmap pat) 2))))
        acc
        (cons pat acc)))
@@ -2839,10 +2841,10 @@
               (xan-pat-check-or-alts (cdr alts) vmap smap outer-seen ctx ref-info)
               (cons nil (cat "Match error: (or ...) alternatives bind different variables in " ctx)))))))))
 
-;; Return true if a match pattern always succeeds (wildcard, else, or non-nullary-ADT variable).
+;; Return true if a match pattern always succeeds (wildcard or a variable that is not a nullary ADT constructor).
 (def xan-pat-irrefutable-p (pat vmap)
   (cond
-    ((or (eq pat '_) (eq pat 'else)) t)
+    ((eq pat '_) t)
     ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
      (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
     (t nil)))
@@ -3006,7 +3008,7 @@
 (def xan-check-match-exhaust (items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx)
   (xan-check-match-exhaust-loop items items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx))
 
-;; Walk expanded match items enforcing guard fallbacks, forbidding t/else in (or ...), and checking ADT/Bool coverage.
+;; Walk expanded match items enforcing guard fallbacks, forbidding t in (or ...), and checking ADT/Bool coverage.
 (def xan-check-match-exhaust-loop (all-items items has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-ty mixed-adt ung-adts only-bool dmap vmap ctx)
   (if (null items)
     (let* ((adt-cov (and (not (null adt-ty)) (not mixed-adt) (has dmap adt-ty)
@@ -3025,9 +3027,9 @@
            (pat (at it 0))
            (hasg (at it 1))
            (from-or (at it 2))
-           (is-or-te (and from-or (or (eq pat t) (eq pat 'else)))))
+           (is-or-te (and from-or (eq pat t))))
       (if (and has-adt is-or-te)
-        (cons nil (cat "Match error in " ctx ": t/else inside (or ...) is not an ADT wildcard"))
+        (cons nil (cat "Match error in " ctx ": t inside (or ...) is not an ADT wildcard"))
         (let* ((is-last (null (cdr items)))
                (irref (if is-or-te nil (xan-pat-irrefutable-p pat vmap)))
                (atp (xan-pat-adt-type pat vmap))
@@ -6899,10 +6901,8 @@
      (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
     ((and u (or (eq pat t) (null pat)))
      (cons nil (cat "Pattern t/nil on an unvalidated value is unmodeled: " (str sk))))
-    ((or (eq pat '_) (and (eq pat 'else) (not from-or)))
+    ((eq pat '_)
      (cons t (vec (list (cons env st)) nil)))
-    ((and (eq pat 'else) from-or)
-     (cons nil "Pattern 'else' is not allowed inside (or ...)"))
     ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
      (let ((vmap (xan-ge-vmap genv)))
        (if (and (has vmap pat) (null (at (get vmap pat) 2)))
@@ -8817,9 +8817,58 @@
                 (xan-norm-struct-form f))
               acc)))))
 
+;; Compiler match semantics: a bare top-level `else` clause head is the non-binding catch-all, so it is rewritten to
+;; `_` once up front and every later pattern pass treats any remaining `else` as an ordinary binder.
+(def xan-mnorm-clauses (cls racc)
+  (cond
+    ((null cls) (cons t (reverse racc)))
+    ((not (pairp cls)) (cons t (xan-rev-append racc cls)))
+    ((and (pairp (car cls)) (symbolp (car (car cls))) (not (null (car (car cls))))
+          (equal (string-downcase (str (car (car cls)))) "else"))
+     (xan-mnorm-clauses (cdr cls) (cons (cons '_ (cdr (car cls))) racc)))
+    (t (xan-mnorm-clauses (cdr cls) (cons (car cls) racc)))))
+
+;; Normalizes the clause heads of one `match`/`recv-match` form.
+(def xan-mnorm-match-form (e)
+  (cond
+    ((eq (car e) 'recv-match)
+     (xan-let-ok ((ncls (xan-mnorm-clauses (cdr e) nil)))
+       (cons t (cons (car e) ncls))))
+    ((pairp (cdr e))
+     (xan-let-ok ((ncls (xan-mnorm-clauses (cddr e) nil)))
+       (cons t (cons (car e) (cons (cadr e) ncls)))))
+    (t (cons t e))))
+
+;; Explicit-stack rewriter applying `xan-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
+;; quoted data is left untouched. Returns `(t . expr)`.
+(def xan-mnorm-eval (e kstk)
+  (cond
+    ((or (not (pairp e)) (not (xan-proper-list-p e))
+         (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) '__xan_float) (eq (car e) 'quasiquote))
+     (xan-mnorm-cont (cons t e) kstk))
+    (t
+     (let ((r (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xan-mnorm-match-form e) (cons t e))))
+       (if (null (car r))
+         r
+         (xan-mnorm-eval (car (cdr r)) (cons (vec nil (cdr (cdr r))) kstk)))))))
+
+;; Continuation step of `xan-mnorm-eval` rebuilding normalized lists bottom-up.
+(def xan-mnorm-cont (res kstk)
+  (cond
+    ((null (car res)) res)
+    ((null kstk) res)
+    (t
+     (let* ((fr (car kstk))
+            (done (cons (cdr res) (at fr 0)))
+            (todo (at fr 1)))
+       (if (null todo)
+         (xan-mnorm-cont (cons t (reverse done)) (cdr kstk))
+         (xan-mnorm-eval (car todo) (cons (vec done (cdr todo)) (cdr kstk))))))))
+
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion)) | (cons nil err)
 (def xan-prepare-forms (raw-forms)
-  (xan-let-ok ((flat (xan-flatten-modules (xan-norm-struct-forms raw-forms nil)))
+  (xan-let-ok ((nforms (xan-mnorm-eval (xan-norm-struct-forms raw-forms nil) nil))
+               (flat (xan-flatten-modules nforms))
                (forms (xan-expand-thread-forms flat))
                (tav (xan-collect-type-arities forms (map) (map) nil (map)))
                (norm-amap (xan-validate-and-norm-aliases (at tav 2) (at tav 0) (at tav 1)))
@@ -9717,12 +9766,21 @@
              "(module m (export f) (def f () 1)) (data)"
              "(def bad-vec-len () -> i64 (ensures (= result 3)) (len #(1 2)))"
              "(def bad-vec-eq () -> bool (equal #(1 2) #(1 2)))"
-             "(def bad-vec-type () -> i64-vec #(1 2))"))
-         (r (xan-st-all-rejected reject-srcs 0)))
-    (xan-st-report "hardening-fail-closed" (car r)
-      (if (car r)
-        (cat "rejected=" (str (cdr r)) "/" (str (xan-proper-list-len reject-srcs)))
-        (cdr r)))))
+             "(def bad-vec-type () -> i64-vec #(1 2))"
+             ;; Neon-audit #13: only the four exact proc builtins are reserved, so redefining one still fails closed.
+             "(def proc-wait ((x i64)) -> i64 x)"
+             "(def proc-spawn ((x i64)) -> i64 x)"))
+         (r (xan-st-all-rejected reject-srcs 0))
+         ;; Neon-audit #13: a pure user function merely prefixed `proc-` verifies like any other name.
+         (okp (xan-verify-source
+                (cat "(def proc-item ((x i64)) -> i64 (requires (and (>= x 0) (< x 1000))) (ensures (>= result 1)) (+ x 1))\n"
+                     "(def use-proc-item ((x i64)) -> i64 (if (and (>= x 0) (< x 1000)) (proc-item x) 1))\n")))
+         (pass (and (car r) (car okp))))
+    (xan-st-report "hardening-fail-closed" pass
+      (cond
+        (pass (cat "rejected=" (str (cdr r)) "/" (str (xan-proper-list-len reject-srcs)) " + pure proc-item accepted"))
+        ((null (car r)) (cdr r))
+        (t (cat "pure user proc-item rejected: " (str (cdr okp))))))))
 
 ;; Test 7: Kernel-Certified Optimizer Equivalence (--equiv-orig)
 (def xan-st-opt-equiv () !io
@@ -10145,7 +10203,39 @@
         ((null (car ok-r)) (cat "positive suite failed: " (cdr ok-r)))
         (t (cdr bad-r))))))
 
-;; Execute all 12 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2, types-audit).
+;; Neon-audit #5: a nested `else` match pattern binds like any variable (the old wildcard reading proved false
+;; contracts), a bare top-level `else` head stays the catch-all, and asymmetric `or` alternatives fail closed.
+(def xan-st-else-or-patterns () (!io !try)
+  (let* ((ok-src
+           (cat
+             "(data WrapE (WrapElse (item i64)))\n"
+             "(def else-pat-id ((n i64)) -> i64 (ensures (= result n))\n"
+             "  (let ((else 1)) (match (WrapElse n) ((WrapElse else) else))))\n"
+             "(def else-top ((n i64)) -> i64 (ensures (= result 7)) (let ((else 7)) (match n (else else))))\n"
+             "(def or-else-sym ((n i64)) -> i64 (ensures (= result n)) (let ((else 1)) (match n ((or else else) else))))\n"
+             "(data W10 (A10 (x i64)) (B10 (x i64)) (C10))\n"
+             "(def or-else-nested ((n i64)) -> i64 (ensures (= result n))\n"
+             "  (let ((else 1)) (match (B10 n) ((or (A10 else) (B10 else)) else) (_ 0))))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             "(data WrapE (WrapElse (item i64))) (def bad-else-pat ((w WrapE)) -> i64 (ensures (= result 1)) (let ((else 1)) (match w ((WrapElse else) else))))"
+             "(data WrapE (WrapElse (item i64))) (def bad-else-id ((n i64)) -> i64 (ensures (= result 1)) (let ((else 1)) (match (WrapElse n) ((WrapElse else) else))))"
+             "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))"
+             "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))"
+             "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((else 1)) (match v ((Wr8c (or (A8 else) (B8 y))) else))))"
+             "(data Pr9 (Pr9c (a i64) (b i64))) (def bad-guarded-or ((a i64) (b i64)) -> i64 (requires (and (>= a 0) (< a 100) (>= b 0) (< b 100))) (ensures (or (> result 0) (< b 1))) (match (Pr9c a b) ((or (Pr9c x _) (Pr9c _ x)) :when (>= x 1) x) (_ 0)))"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "else-or-pattern-semantics" ok
+      (cond
+        (ok (cat "nested else binds (true specs proved, false specs refused), top-level else catch-all, asymmetric or rejected="
+                 (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs))))
+        ((null (car ok-r)) (cat "valid else/or patterns failed: " (str (cdr ok-r))))
+        (t (cdr bad-r))))))
+
+;; Execute all 13 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -10160,7 +10250,8 @@
          (p10 (xan-st-r5-or-hygiene))
          (p11 (xan-st-w2-aliases-poly-containers))
          (p12 (xan-st-types-audit-soundness))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12))
+         (p13 (xan-st-else-or-patterns))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

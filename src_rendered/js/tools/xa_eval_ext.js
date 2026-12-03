@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 763 fns, 0 structs | 138 effectful]
+// [Alien pure view (js) | 770 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2775,12 +2775,14 @@ function xaeIsAdtMatchP(cls, smap) {
   }
 }
 
-/** Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _. */
+/**
+ * Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
+ * (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
+ */
 function xaeNormTopPat(pat, isAdt) {
-  if ((al_truthy(isAdt) && (al_eq(pat, true) || (symbolp(pat) && al_truthy((() => {
-  const sn = stringDowncase(String(pat));
-  return (al_equal(sn, "t") || al_equal(sn, "else"));
-})()))))) {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+    return sym("_");
+  } else if ((al_truthy(isAdt) && al_eq(pat, true))) {
     return sym("_");
   } else {
     return pat;
@@ -2962,6 +2964,106 @@ function xaePatCheckDups(pat, genv, seen) {
   }
 }
 
+/**
+ * Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
+ * alternative), mirroring the compiler's binder-consistency rule.
+ */
+function xaePatOrVars(pat, genv, acc) {
+  if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
+    return acc;
+  } else if (symbolp(pat)) {
+    if ((al_eq(pat, sym("_")) || al_eq(pat, null) || al_eq(pat, true))) {
+      return acc;
+    } else {
+      const st = xaeStructLookup(pat, xaeGenvStructs(genv));
+      if (((!(st === null)) && numberp(head(st)))) {
+        return acc;
+      } else {
+        return mapPut(acc, pat, true);
+      }
+    }
+  } else if (((!pairp(pat)) || (!symbolp(head(pat))))) {
+    return acc;
+  } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return acc;
+  } else if (al_eq(head(pat), sym("or"))) {
+    if (pairp(tail(pat))) {
+      return xaePatOrVars(head(tail(pat)), genv, acc);
+    } else {
+      return acc;
+    }
+  } else {
+    return xaePatOrVarsList(tail(pat), genv, acc);
+  }
+}
+
+/** Folds xae-pat-or-vars over the sub-patterns of a compound pattern. */
+function xaePatOrVarsList(pats, genv, acc) {
+  if (pairp(pats)) {
+    return xaePatOrVarsList(tail(pats), genv, xaePatOrVars(head(pats), genv, acc));
+  } else {
+    return acc;
+  }
+}
+
+/** Tests whether every key of a variable list is present in a variable map. */
+function xaeVarKeysInP(ks, m) {
+  if ((ks === null)) {
+    return true;
+  } else if (m.has(head(ks))) {
+    return xaeVarKeysInP(tail(ks), m);
+  } else {
+    return null;
+  }
+}
+
+/** Rejects an or-pattern alternative whose bound variables differ from the first alternative's. */
+function xaePatCheckOrAlts(alts, genv, ref) {
+  if ((alts === null)) {
+    return true;
+  } else {
+    const vs = xaePatOrVars(head(alts), genv, new Map());
+    if (((al_len(vs) === al_len(ref)) && al_truthy(xaeVarKeysInP(mapKeys(vs), ref)))) {
+      return xaePatCheckOrAlts(tail(alts), genv, ref);
+    } else {
+      return xaeRaise("Match error: or-pattern alternatives must bind identical variables");
+    }
+  }
+}
+
+/**
+ * Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
+ * raising the compiler's diagnostics.
+ */
+function xaePatCheckOrs(pat, genv) {
+  if (((!pairp(pat)) || (!symbolp(head(pat))))) {
+    return true;
+  } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return true;
+  } else {
+    if (al_eq(head(pat), sym("or"))) {
+      if (((tail(pat) === null) || (xaeProperListLenLoop(tail(pat), 0n) < 0n))) {
+        xaeRaise("Match error: invalid or-pattern");
+      } else {
+        xaePatCheckOrAlts(tail(tail(pat)), genv, xaePatOrVars(head(tail(pat)), genv, new Map()));
+      }
+    } else {
+      true;
+    }
+    return xaePatCheckOrsList(tail(pat), genv);
+  }
+}
+
+/** Applies xae-pat-check-ors to each sub-pattern of a compound pattern. */
+function xaePatCheckOrsList(pats, genv) {
+  if (pairp(pats)) {
+    xaePatCheckOrs(head(pats), genv);
+    return xaePatCheckOrsList(tail(pats), genv);
+  } else {
+    return true;
+  }
+}
+
 /** Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards. */
 function xaeSplitMatchClause(cl) {
   if (((!pairp(cl)) || (xaeProperListLenLoop(cl, 0n) < 0n))) {
@@ -2994,6 +3096,7 @@ function xaeValidateMatchClauses(cls, genv, isAdt) {
     const pat = al_at(sc, 0n);
     const npat = xaeNormTopPat(pat, isAdt);
     xaePatCheckDups(npat, genv, new Map());
+    xaePatCheckOrs(npat, genv);
     if ((al_truthy(isAdt) && (!(al_truthy(al_at(sc, 1n)))) && al_eq(npat, sym("_")) && pairp(tail(cls)))) {
       return xaeRaise("Match error: unreachable arm after wildcard");
     } else {
@@ -4803,12 +4906,14 @@ function xaeRecvMatchAdtP(pcls, smap) {
   }
 }
 
-/** Checks all parsed recv-match clauses up front for duplicate pattern binders. */
+/** Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns. */
 function xaeRecvCheckPcls(pcls, genv, isAdt) {
   if ((pcls === null)) {
     return true;
   } else {
-    xaePatCheckDups(xaeNormTopPat(al_at(head(pcls), 0n), isAdt), genv, new Map());
+    const npat = xaeNormTopPat(al_at(head(pcls), 0n), isAdt);
+    xaePatCheckDups(npat, genv, new Map());
+    xaePatCheckOrs(npat, genv);
     return xaeRecvCheckPcls(tail(pcls), genv, isAdt);
   }
 }
@@ -7465,13 +7570,25 @@ function xaeModRwTypeList(xs, tpset, env, acc) {
   }
 }
 
-/** Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables. */
+/**
+ * Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
+ * (a bare top-level else clause head binds nothing; an else nested in a pattern is a variable, like the compiler).
+ */
 function xaeModPatEval(pat, headp, env, pvars) {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+    return cons(pat, pvars);
+  } else {
+    return xaeModSubpatEval(pat, headp, env, pvars);
+  }
+}
+
+/** Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included). */
+function xaeModSubpatEval(pat, headp, env, pvars) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(pat, pvars);
   } else if (symbolp(pat)) {
     const sn = stringDowncase(String(pat));
-    if ((al_equal(sn, "_") || al_equal(sn, "nil") || al_equal(sn, "t") || al_equal(sn, "else"))) {
+    if ((al_equal(sn, "_") || al_equal(sn, "nil") || al_equal(sn, "t"))) {
       return cons(pat, pvars);
     } else if (al_truthy(headp)) {
       return cons(xaeModRwSym(pat, new Map(), null, env), pvars);
@@ -7504,7 +7621,7 @@ function xaeModPatList(xs, env, pvars, acc) {
   if ((xs === null)) {
     return cons(reverse(acc), pvars);
   } else {
-    const r1 = xaeModPatEval(head(xs), null, env, pvars);
+    const r1 = xaeModSubpatEval(head(xs), null, env, pvars);
     return xaeModPatList(tail(xs), env, tail(r1), cons(head(r1), acc));
   }
 }
@@ -8406,13 +8523,13 @@ function xaeMtpPatHasHole(stk) {
   }
 }
 
-/** variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else */
+/** variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t */
 function xaeMtpPatSyms(stk, sc) {
   if ((stk === null)) {
     return sc;
   } else if (symbolp(head(stk))) {
     const s = stringDowncase(String(head(stk)));
-    if (((head(stk) === null) || al_equal(s, "_") || al_equal(s, "else") || al_equal(s, "t"))) {
+    if (((head(stk) === null) || al_equal(s, "_") || al_equal(s, "t"))) {
       return xaeMtpPatSyms(tail(stk), sc);
     } else {
       return xaeMtpPatSyms(tail(stk), mapPut(sc, s, true));
@@ -11694,29 +11811,23 @@ function xaeBSysExec(args, genv) {
   }
 }
 
-/** Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child. */
+/**
+ * Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+ * Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+ */
 /** @caps !exec */
 function xaeBProcSpawn(args, genv) {
-  const argv = xaeArity1(args, "proc-spawn");
-  if ((!pairp(argv))) {
-    return xaeRaise("proc-spawn expects non-empty argv list");
-  } else {
-    xaeCheckStrList(argv, "proc-spawn");
-    return procSpawn(argv);
-  }
+  return procSpawn(xaeArity1(args, "proc-spawn"));
 }
 
-/** Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil. */
+/**
+ * Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+ * exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
+ */
 /** @caps !exec */
 function xaeBProcWrite(args, genv) {
   xaeArity2(args, "proc-write");
-  const h = head(args);
-  const data = head(tail(args));
-  if ((!((data === null) || stringp(data)))) {
-    return xaeRaise("Expected string");
-  } else {
-    return procWrite(h, data);
-  }
+  return procWrite(head(args), head(tail(args)));
 }
 
 /** Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout. */
@@ -11726,7 +11837,7 @@ function xaeBProcReadLine(args, genv) {
   return procReadLine(h);
 }
 
-/** Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status. */
+/** Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status. */
 /** @caps !exec */
 function xaeBProcWait(args, genv) {
   const h = xaeArity1(args, "proc-wait");

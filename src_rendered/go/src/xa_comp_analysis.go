@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1771 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1801 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -3582,13 +3582,14 @@ func xaMacDesugarList(pats any) any {
 	return xaMacDesugarListLoop(reverse(pats), nil)
 }
 
-// Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`, `else`).
+// Tests whether a pattern atom is a binding variable (excluding wildcard `_` and literals `nil`, `t`); `else`
+// binds like any name, only a bare top-level `else` clause head is a catch-all (`xa-mac-norm-top-else`).
 func xaMacPatIsVarP(pat any) any {
 	if (symbolp(pat) == nil) {
 		return nil
 	} else {
 		nm := stringDowncase(alStr(pat))
-		return ((!(alEqual(nm, "_"))) && (!(alEqual(nm, "nil"))) && (!(alEqual(nm, "t"))) && (!(alEqual(nm, "else"))))
+		return ((!(alEqual(nm, "_"))) && (!(alEqual(nm, "nil"))) && (!(alEqual(nm, "t"))))
 	}
 }
 
@@ -3941,12 +3942,22 @@ func xaMacBindSimple(pat any, vsym any, allowAdt any, body any, stbl any, gid an
 	}
 }
 
+// Rewrites a bare top-level `else` clause head to the non-binding wildcard `_` (in every `match` and
+// `recv-match`); an `else` nested inside a pattern stays an ordinary binding variable.
+func xaMacNormTopElse(pat any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return alSym("_")
+	} else {
+		return pat
+	}
+}
+
 // Splits a `match` clause `(pat [:when guard] body...)` into `(pat has-guard guard body)` and validates its shape.
 func xaMacSplitMatchClause(cl any) any {
 	if ((pairp(cl) == nil) || (xaMacProperListP(cl) == nil)) {
 		panic("Match error: invalid match clause")
 	} else {
-		pat := alHead(cl)
+		pat := xaMacNormTopElse(alHead(cl))
 		crest := alTail(cl)
 		if (pairp(crest) && symbolp(alHead(crest)) && alEqual(stringDowncase(alStr(alHead(crest))), ":when")) {
 			if (pairp(alTail(crest)) == nil) {
@@ -4564,7 +4575,7 @@ func xaMacAdtSimpleFieldsP(pats any, stbl any) any {
 		p := alHead(pats)
 		if symbolp(p) {
 			nm := stringDowncase(alStr(p))
-			if (alEqual(nm, "nil") || alEqual(nm, "t") || alEqual(nm, "else")) {
+			if (alEqual(nm, "nil") || alEqual(nm, "t")) {
 				return nil
 			} else if (!(xaSbHasP(alCat("__data_var:", nm), stbl) == nil)) {
 				return nil
@@ -4739,31 +4750,104 @@ func xaMacMatFindCol(rows any, c any, ncols any, stbl any) any {
 	}
 }
 
-// Identifies an ADT domain from the manifest annotation or, for erased type parameters, the pattern's constructor.
-func xaMacMatTypeRecord(tp any, rows any, c any, stbl any) any {
-	if alTruthy(xaTypIsStructP(tp)) {
-		return xaSbGetVal(alCat("__data_type:", alSub(tp, 7, alLen(tp))), stbl)
-	} else if (alEq(tp, alSym("type-param")) && pairp(rows)) {
-		p := nth(c, alHead(rows))
-		hd := func() any { if pairp(p) { return alHead(p) }; return p }()
-		v := func() any { if symbolp(hd) { return xaSbGetVal(alCat("__data_var:", stringDowncase(alStr(hd))), stbl) }; return nil }()
-		if alTruthy(v) {
-			return xaSbGetVal(alCat("__data_type:", alHead(v)), stbl)
+// Tests whether a name is an explicit type parameter of the enclosing function (`(def (name tp ...) ...)`), recorded
+// under "__fn_tparams" in the definition-scoped macro table.
+func xaMacFnTparamP(s any, stbl any) any {
+	h := func() any { if (stbl == nil) { return nil }; return xaAvlGet("__fn_tparams", stbl) }()
+	if (h == nil) {
+		return nil
+	} else {
+		return (!(xaSbHasP(s, alTail(h)) == nil))
+	}
+}
+
+// Resolves an instantiated raw (or normalized "struct:") column type to `(data-record . type-args)` for a declared
+// ADT; type variables, builtins, structs and unknown instantiations (0) yield nil, an open domain.
+func xaMacMatResolve(rt any, stbl any) any {
+	if (rt == nil) {
+		return nil
+	} else if symbolp(rt) {
+		s := stringDowncase(alStr(rt))
+		if (alTruthy(xaAllTparamsHasP(s, stbl, nil)) || alTruthy(xaMacFnTparamP(s, stbl))) {
+			return nil
 		} else {
-			return xaMacMatTypeRecord(tp, alTail(rows), c, stbl)
+			d := xaSbGetVal(alCat("__data_type:", s), stbl)
+			if (d == nil) {
+				return nil
+			} else {
+				return alCons(d, nil)
+			}
+		}
+	} else if (pairp(rt) && symbolp(alHead(rt)) && (!(alHead(rt) == nil)) && alTruthy(xaProperListP(rt))) {
+		d := xaSbGetVal(alCat("__data_type:", stringDowncase(alStr(alHead(rt)))), stbl)
+		if (d == nil) {
+			return nil
+		} else {
+			return alCons(d, alTail(rt))
+		}
+	} else if alTruthy(xaTypIsStructP(rt)) {
+		d := xaSbGetVal(alCat("__data_type:", alSub(rt, 7, alLen(rt))), stbl)
+		if (d == nil) {
+			return nil
+		} else {
+			return alCons(d, nil)
 		}
 	} else {
 		return nil
 	}
 }
 
-// Distinguishes erased type parameters from open fields in the exhaustiveness matrix.
-func xaMacMatFieldDomains(types any, raw any, params any, acc any) any {
+// Returns the type argument bound to the ADT type parameter `s` (0 when the instantiation is unknown), or
+// `rt` unchanged when `s` is not one of the ADT's parameters.
+func xaMacMatTargFor(s any, rt any, tps any, targs any) any {
+	if (tps == nil) {
+		return rt
+	} else if alEqual(s, alHead(tps)) {
+		if pairp(targs) {
+			return alHead(targs)
+		} else {
+			return 0
+		}
+	} else {
+		return xaMacMatTargFor(s, rt, alTail(tps), func() any { if pairp(targs) { return alTail(targs) }; return nil }())
+	}
+}
+
+// Explicit-stack substitution of an ADT's type parameters inside a raw field type, so nested generic fields
+// carry the scrutinee's instantiation (an unknown parameter becomes 0, an open domain).
+func xaMacMatSubstEval(rt any, tps any, targs any, kstk any) any {
+	if (symbolp(rt) && (!(rt == nil))) {
+		return xaMacMatSubstCont(xaMacMatTargFor(stringDowncase(alStr(rt)), rt, tps, targs), tps, targs, kstk)
+	} else if (pairp(rt) && pairp(alTail(rt)) && alTruthy(xaProperListP(rt))) {
+		return xaMacMatSubstEval(alHead(alTail(rt)), tps, targs, alCons([]any{alHead(rt), nil, alTail(alTail(rt))}, kstk))
+	} else {
+		return xaMacMatSubstCont(rt, tps, targs, kstk)
+	}
+}
+
+// Continuation step of `xa-mac-mat-subst-eval` rebuilding substituted `(Head arg...)` type applications.
+func xaMacMatSubstCont(val any, tps any, targs any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		ndone := alCons(val, nth(1, fr))
+		todo := nth(2, fr)
+		if (todo == nil) {
+			return xaMacMatSubstCont(alCons(nth(0, fr), reverse(ndone)), tps, targs, alTail(kstk))
+		} else {
+			return xaMacMatSubstEval(alHead(todo), tps, targs, alCons([]any{nth(0, fr), ndone, alTail(todo)}, alTail(kstk)))
+		}
+	}
+}
+
+// Instantiates a variant's field domains for the exhaustiveness matrix from its raw field types under the
+// column's type arguments, falling back to the normalized field type when no raw type was recorded.
+func xaMacMatFieldDomains(types any, raw any, tps any, targs any, acc any) any {
 	if (types == nil) {
 		return reverse(acc)
 	} else {
-		r := alHead(raw)
-		return xaMacMatFieldDomains(alTail(types), alTail(raw), params, alCons(func() any { if (symbolp(r) && alTruthy(member(stringDowncase(alStr(r)), params))) { return alSym("type-param") }; return alHead(types) }(), acc))
+		return xaMacMatFieldDomains(alTail(types), func() any { if pairp(raw) { return alTail(raw) }; return nil }(), tps, targs, alCons(func() any { if pairp(raw) { return xaMacMatSubstEval(alHead(raw), tps, targs, nil) }; return alHead(types) }(), acc))
 	}
 }
 
@@ -4790,16 +4874,16 @@ func xaMacMatSpecRows(rows any, c any, vname any, varity any, stbl any, acc any)
 }
 
 // Pushes each constructor's specialized rows with the corresponding field types.
-func xaMacMatPushVmeta(vmeta any, drec any, rows any, types any, c any, stbl any, work any) any {
+func xaMacMatPushVmeta(vmeta any, drec any, targs any, rows any, types any, c any, stbl any, work any) any {
 	if (vmeta == nil) {
 		return work
 	} else {
 		vent := alHead(vmeta)
 		raw := alTail(assoc(alHead(vent), nth(5, drec)))
-		fields := xaMacMatFieldDomains(nth(3, vent), raw, nth(4, drec), nil)
+		fields := xaMacMatFieldDomains(nth(3, vent), raw, nth(4, drec), targs, nil)
 		srows := xaMacMatSpecRows(rows, c, alHead(vent), xaListLen(fields), stbl, nil)
 		stypes := xaMacMatReplaceCol(types, c, fields, nil)
-		return xaMacMatPushVmeta(alTail(vmeta), drec, rows, types, c, stbl, alCons(alCons(srows, stypes), work))
+		return xaMacMatPushVmeta(alTail(vmeta), drec, targs, rows, types, c, stbl, alCons(alCons(srows, stypes), work))
 	}
 }
 
@@ -4818,9 +4902,9 @@ func xaMacMatExhaustLoop(work any, stbl any) any {
 		} else {
 			c := xaMacMatFindCol(rows, 0, xaListLen(types), stbl)
 			erows := xaMacMatExpandColRows(rows, c, nil)
-			drec := xaMacMatTypeRecord(nth(c, types), erows, c, stbl)
-			if alTruthy(drec) {
-				return xaMacMatExhaustLoop(xaMacMatPushVmeta(nth(2, drec), drec, erows, types, c, stbl, rem), stbl)
+			dr := xaMacMatResolve(nth(c, types), stbl)
+			if alTruthy(dr) {
+				return xaMacMatExhaustLoop(xaMacMatPushVmeta(nth(2, alHead(dr)), alHead(dr), alTail(dr), erows, types, c, stbl, rem), stbl)
 			} else {
 				defaults := xaMacMatSpecRows(erows, c, nil, 0, stbl, nil)
 				stypes := xaMacMatReplaceCol(types, c, nil, nil)
@@ -4854,21 +4938,38 @@ func xaMacAdtUngSubsRows(subs any, acc any) any {
 	}
 }
 
+// Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
+// definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
+func xaMacScrutTargs(scrut any, tname any, stbl any) any {
+	pm := func() any { if (symbolp(scrut) && (!(scrut == nil))) { return xaSbGetVal(" ?mtparams", stbl) }; return nil }()
+	if (pm == nil) {
+		return nil
+	} else {
+		rt := xaSbGetVal(stringDowncase(alStr(scrut)), pm)
+		if (pairp(rt) && symbolp(alHead(rt)) && (!(alHead(rt) == nil)) && alEqual(stringDowncase(alStr(alHead(rt))), tname)) {
+			return alTail(rt)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Enforces ADT match exhaustiveness across all declared variants via direct hits or Maranget matrix solving.
-func xaMacAdtCheckExhaust(vmeta any, seen any, tname any, scls any, stbl any) any {
+// `targs` are the scrutinee's declared type arguments (nil when unknown, leaving type-parameter fields open).
+func xaMacAdtCheckExhaust(vmeta any, seen any, tname any, scls any, targs any, stbl any) any {
 	if (vmeta == nil) {
 		return true
 	} else {
 		vn := alHead(alHead(vmeta))
 		if (!(xaSbHasP(vn, seen) == nil)) {
-			return xaMacAdtCheckExhaust(alTail(vmeta), seen, tname, scls, stbl)
+			return xaMacAdtCheckExhaust(alTail(vmeta), seen, tname, scls, targs, stbl)
 		} else {
 			rows := xaMacAdtUngVrows(scls, vn, nil)
 			drec := xaSbGetVal(alCat("__data_type:", tname), stbl)
 			raw := alTail(assoc(vn, nth(5, drec)))
-			types := xaMacMatFieldDomains(nth(3, alHead(vmeta)), raw, nth(4, drec), nil)
+			types := xaMacMatFieldDomains(nth(3, alHead(vmeta)), raw, nth(4, drec), targs, nil)
 			if ((!(rows == nil)) && alTruthy(xaMacMatExhaustLoop([]any{alCons(rows, types)}, stbl))) {
-				return xaMacAdtCheckExhaust(alTail(vmeta), seen, tname, scls, stbl)
+				return xaMacAdtCheckExhaust(alTail(vmeta), seen, tname, scls, targs, stbl)
 			} else {
 				panic(alCat("Non-exhaustive match on ", alCat(tname, alCat(": missing variant ", vn))))
 			}
@@ -5528,7 +5629,8 @@ func xaMacExpandMatch(scrut any, clauses any, stbl any, gid any) any {
 		seen := nth(0, vres)
 		haswild := nth(1, vres)
 		canjtbl := nth(2, vres)
-		_ok := func() any { if (haswild == nil) { return xaMacAdtCheckExhaust(vmeta, seen, tname, scls, stbl) }; return true }()
+		targs := xaMacScrutTargs(scrut, tname, stbl)
+		_ok := func() any { if (haswild == nil) { return xaMacAdtCheckExhaust(vmeta, seen, tname, scls, targs, stbl) }; return true }()
 		sp := func() any { if alTruthy(canjtbl) { return xaMacAdtSplitWilds(scls, stbl, nil) }; return nil }()
 		if ((canjtbl == nil) || alTruthy(xaMacAdtNeedsSequentialOrP(alHead(sp), stbl))) {
 			cr := xaMacMatchSclsLoop(reverse(scls), vsym, true, stbl, gid1, func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }())
@@ -5675,11 +5777,11 @@ func xaMacParseRecvRaw(clauses any, seenAfter any, pcls any, afterSpec any) any 
 					if (pairp(alTail(crest)) == nil) {
 						panic("recv-match: :when expects guard expression")
 					} else {
-						item := []any{c0, true, nth(1, crest), alTail(alTail(crest))}
+						item := []any{xaMacNormTopElse(c0), true, nth(1, crest), alTail(alTail(crest))}
 						return xaMacParseRecvRaw(alTail(clauses), nil, alCons(item, pcls), afterSpec)
 					}
 				} else {
-					item := []any{c0, nil, true, crest}
+					item := []any{xaMacNormTopElse(c0), nil, true, crest}
 					return xaMacParseRecvRaw(alTail(clauses), nil, alCons(item, pcls), afterSpec)
 				}
 			}
@@ -6339,6 +6441,133 @@ func xaMacRwRetPred(hasret any, rawret any, stbl any, gid any) any {
 	}
 }
 
+// Adds the names bound by a parameter list (bare symbols and `(name T ...)` entries) to an AVL set.
+func xaMacParamNamesAvl(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		if (symbolp(ps) && (!(ps == nil))) {
+			return xaAvlPut(stringDowncase(alStr(ps)), true, acc)
+		} else {
+			return acc
+		}
+	} else {
+		p := alHead(ps)
+		return xaMacParamNamesAvl(alTail(ps), func() any {
+	if (symbolp(p) && (!(p == nil))) {
+		return xaAvlPut(stringDowncase(alStr(p)), true, acc)
+	} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
+		return xaAvlPut(stringDowncase(alStr(alHead(p))), true, acc)
+	} else {
+		return acc
+	}
+}())
+	}
+}
+
+// Adds the binder names of a `let`/`let*`/`par-let` binding list (plain or typed binders) to an AVL set.
+func xaMacBndNamesAvl(bnds any, acc any) any {
+	if (pairp(bnds) == nil) {
+		return acc
+	} else {
+		b := alHead(bnds)
+		v := func() any {
+	if symbolp(b) {
+		return b
+	} else if pairp(b) {
+		return xaMacBndVar(b)
+	} else {
+		return nil
+	}
+}()
+		return xaMacBndNamesAvl(alTail(bnds), func() any { if (symbolp(v) && (!(v == nil))) { return xaAvlPut(stringDowncase(alStr(v)), true, acc) }; return acc }())
+	}
+}
+
+// Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+func xaMacPatSymsAvl(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		p := alHead(stk)
+		if pairp(p) {
+			return xaMacPatSymsAvl(alCons(alHead(p), alCons(alTail(p), alTail(stk))), acc)
+		} else if (symbolp(p) && (!(p == nil))) {
+			return xaMacPatSymsAvl(alTail(stk), xaAvlPut(stringDowncase(alStr(p)), true, acc))
+		} else {
+			return xaMacPatSymsAvl(alTail(stk), acc)
+		}
+	}
+}
+
+// Adds the pattern symbols of every `match`/`recv-match` clause to an AVL set.
+func xaMacClsPatSymsAvl(cls any, acc any) any {
+	if (pairp(cls) == nil) {
+		return acc
+	} else if pairp(alHead(cls)) {
+		return xaMacClsPatSymsAvl(alTail(cls), xaMacPatSymsAvl([]any{alHead(alHead(cls))}, acc))
+	} else {
+		return xaMacClsPatSymsAvl(alTail(cls), acc)
+	}
+}
+
+// Explicit-stack scan collecting every name a definition body may rebind or assign: let/lambda/bind binders,
+// nested definition names and parameters, match/recv-match pattern symbols, and setq/defvar targets.
+func xaMacBodyBinders(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(e) == nil) {
+			return xaMacBodyBinders(rem, acc)
+		} else {
+			hd := alHead(e)
+			args := alTail(e)
+			hn := func() any { if (symbolp(hd) && (!(hd == nil))) { return stringDowncase(alStr(hd)) }; return "" }()
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return xaMacBodyBinders(rem, acc)
+			} else {
+				nacc := func() any {
+	if (pairp(args) == nil) {
+		return acc
+	} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
+		return xaMacBndNamesAvl(alHead(args), acc)
+	} else if (alEqual(hn, "lambda") || alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+		return xaMacParamNamesAvl(alHead(args), acc)
+	} else if (alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defmacro")) {
+		return xaMacParamNamesAvl(func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }(), xaMacParamNamesAvl([]any{alHead(args)}, acc))
+	} else if (alEqual(hn, "setq") || alEqual(hn, "defvar")) {
+		return xaMacParamNamesAvl([]any{alHead(args)}, acc)
+	} else if alEqual(hn, "match") {
+		return xaMacClsPatSymsAvl(alTail(args), acc)
+	} else if alEqual(hn, "recv-match") {
+		return xaMacClsPatSymsAvl(args, acc)
+	} else {
+		return acc
+	}
+}()
+				return xaMacBodyBinders(xaModPushAny(e, rem), nacc)
+			}
+		}
+	}
+}
+
+// Collects `name -> raw type` for the typed parameters `(name T ...)` that the body never rebinds.
+func xaMacTypedParams(params any, rebound any, acc any) any {
+	if (pairp(params) == nil) {
+		return acc
+	} else {
+		p := alHead(params)
+		nacc := func() any { if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil)) && pairp(alTail(p)) && (xaSbHasP(stringDowncase(alStr(alHead(p))), rebound) == nil)) { return xaAvlPut(stringDowncase(alStr(alHead(p))), nth(1, p), acc) }; return acc }()
+		return xaMacTypedParams(alTail(params), rebound, nacc)
+	}
+}
+
+// Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
+// `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+func xaMacDefScopeStbl(params any, body any, stbl any) any {
+	return xaAvlPut(" ?mtparams", xaMacTypedParams(params, xaMacBodyBinders(body, nil), nil), stbl)
+}
+
 // Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
 // `defun`/`defun-local`, and expanding bodies.
 func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
@@ -6388,7 +6617,7 @@ func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
 				} else {
 					rwp := xaMacRwParamPreds(nth(2, f), fnstbl, gid, nil)
 					rwr := xaMacRwRetPred(hasret, rawret, fnstbl, alTail(rwp))
-					rw := func() any { if alTruthy(bodyNeeds) { return xaMacRwList(body, nil, fnstbl, alTail(rwr)) }; return alCons(body, alTail(rwr)) }()
+					rw := func() any { if alTruthy(bodyNeeds) { return xaMacRwList(body, nil, xaMacDefScopeStbl(nth(2, f), body, fnstbl), alTail(rwr)) }; return alCons(body, alTail(rwr)) }()
 					withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, alHead(rw)) }; return alHead(rw) }()
 					nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(alHead(rwr), withcap)) }; return withcap }()
 					nf := alCons(normhd, alCons(hdr, alCons(alHead(rwp), nrest)))
@@ -8908,13 +9137,13 @@ func xaModRwType(texpr any, tpset any, env any) any {
 }
 
 // Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
-// pattern variables.
+// pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 func xaModPatEval(pat any, headp any, env any, pvars any, kstk any) any {
 	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return xaModPatCont(pat, pvars, env, kstk)
 	} else if symbolp(pat) {
 		sn := stringDowncase(alStr(pat))
-		if (alEqual(sn, "_") || alEqual(sn, "nil") || alEqual(sn, "t") || alEqual(sn, "else")) {
+		if (alEqual(sn, "_") || alEqual(sn, "nil") || alEqual(sn, "t") || (alEqual(sn, "else") && (kstk == nil))) {
 			return xaModPatCont(pat, pvars, env, kstk)
 		} else if alTruthy(headp) {
 			return xaModPatCont(xaModRwSym(pat, nil, nil, env), pvars, env, kstk)
@@ -9689,13 +9918,13 @@ func xaMtpPatHasHole(stk any) any {
 	}
 }
 
-// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 func xaMtpPatSyms(stk any, sc any) any {
 	if (stk == nil) {
 		return sc
 	} else if symbolp(alHead(stk)) {
 		s := stringDowncase(alStr(alHead(stk)))
-		if ((alHead(stk) == nil) || alEqual(s, "_") || alEqual(s, "else") || alEqual(s, "t")) {
+		if ((alHead(stk) == nil) || alEqual(s, "_") || alEqual(s, "t")) {
 			return xaMtpPatSyms(alTail(stk), sc)
 		} else {
 			return xaMtpPatSyms(alTail(stk), xaAvlPut(s, true, sc))
@@ -19800,40 +20029,260 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 	}
 }
 
-// Recognizes a generated constructor's tagged vector body before marking absent return parameters.
-func xaGtypCallRetTmap(hn any, rawret any, tmap any, rawps any, funs any, st0 any) any {
-	if (pairp(rawret) && symbolp(alHead(rawret))) {
-		tname := stringDowncase(alStr(alHead(rawret)))
-		tm := xaSbGetVal(alCat(" ?typmeta:", tname), st0)
-		dhit := xaSbGetVal(alCat("data:", tname), st0)
-		frec := xaSbGetVal(hn, funs)
-		body := func() any { if (frec == nil) { return nil }; return nth(3, frec) }()
-		expr := func() any { if pairp(body) { return alHead(body) }; return nil }()
-		if (alTruthy(tm) && pairp(body) && (alTail(body) == nil) && pairp(expr) && alEq(alHead(expr), alSym("vec")) && alEqual(xaListLen(alTail(alTail(expr))), xaListLen(rawps))) {
-			if (alTruthy(dhit) && numberp(nth(1, expr))) {
-				idx := (nth(1, expr) - alHead(dhit))
-				rawvars := nth(2, tm)
-				variant := func() any { if ((idx >= 0) && (idx < xaListLen(rawvars))) { return nth(idx, rawvars) }; return nil }()
-				if (alTruthy(variant) && alEqual(alHead(variant), hn)) {
-					return xaGtypVariantTmap(nth(1, tm), alTail(variant), tmap)
-				} else {
-					return tmap
-				}
-			} else if (dhit == nil) {
-				mp := xaSplitModPrefix(tname)
-				if (alEqual(hn, alCat(alHead(mp), "make-", alTail(mp))) && alEqual(nth(1, expr), []any{alSym("quote"), alSym(alCat("__struct_", tname))})) {
-					return xaGtypVariantTmap(nth(1, tm), nth(2, tm), tmap)
-				} else {
-					return tmap
-				}
+// Explicit-stack walk pairing an instantiated type `pt` with an actual type, classifying the occurrences of the
+// unification variable `uid` in `pt`: 0 none, 1 every occurrence meets bottom ("__err__"), 2 some may hold a value.
+// Occurrences under constructors other than `"g"` (functions, maps, unions, ...) conservatively count as values.
+func xaGtypOccBotLoop(stk any, uid any, subst any, st any) any {
+	if ((stk == nil) || alEqual(st, 2)) {
+		return st
+	} else {
+		pt := alHead(alHead(stk))
+		at := alTail(alHead(stk))
+		rem := alTail(stk)
+		if (pairp(pt) && alEqual(alHead(pt), "uv")) {
+			if alEqual(nth(1, pt), uid) {
+				return xaGtypOccBotLoop(rem, uid, subst, func() any { if alEqual(xaGtypDeref(at, subst), "__err__") { return func() any { if alEqual(st, 0) { return 1 }; return st }() }; return 2 }())
 			} else {
-				return tmap
+				return xaGtypOccBotLoop(rem, uid, subst, st)
 			}
+		} else if (pairp(pt) && alEqual(alHead(pt), "g")) {
+			d := xaGtypDeref(at, subst)
+			pargs := nth(2, pt)
+			if alEqual(d, "__err__") {
+				return xaGtypOccBotLoop(xaGtypPushPairs(pargs, pargs, rem), uid, subst, st)
+			} else if (pairp(d) && alEqual(alHead(d), "g") && alEqual(nth(1, d), nth(1, pt)) && alEqual(xaListLen(nth(2, d)), xaListLen(pargs))) {
+				return xaGtypOccBotLoop(xaGtypPushPairs(pargs, nth(2, d), rem), uid, subst, st)
+			} else {
+				return xaGtypOccBotLoop(xaGtypOccUnknown(pargs, rem), uid, subst, st)
+			}
+		} else if (pairp(pt) && alTruthy(xaGtypOccursP(uid, []any{pt}, nil))) {
+			return 2
 		} else {
-			return tmap
+			return xaGtypOccBotLoop(rem, uid, subst, st)
+		}
+	}
+}
+
+// Pairs every sub-type with `nil` (an unknown actual) for `xa-gtyp-occ-bot-loop`.
+func xaGtypOccUnknown(pts any, stk any) any {
+	if (pts == nil) {
+		return stk
+	} else {
+		return xaGtypOccUnknown(alTail(pts), alCons(alCons(alHead(pts), nil), stk))
+	}
+}
+
+// Lists the names in `qs` whose marker variables ("p:<q>") in a return template meet bottom at every occurrence
+// of an inferred body type.
+func xaGtypBotQs(qs any, template any, inf any, acc any) any {
+	if (qs == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypBotQs(alTail(qs), template, inf, func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }())
+	}
+}
+
+// Maps every type parameter name of a return type to its marker variable ("uv" "p:<q>") for return templates.
+func xaGtypMarkerTmap(qs any, tmap any) any {
+	if (qs == nil) {
+		return tmap
+	} else {
+		return xaGtypMarkerTmap(alTail(qs), xaAvlPut(alHead(qs), []any{"uv", alCat("p:", alHead(qs))}, tmap))
+	}
+}
+
+// Lists the type parameter names bound in a (possibly empty) type-parameter map.
+func xaGtypTmapNames(tmap any) any {
+	if (tmap == nil) {
+		return nil
+	} else {
+		return mapKeys(tmap)
+	}
+}
+
+// The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
+// own explicit `(def (name tp ...) ...)` parameters.
+func xaGtypFnTparamSet(fn any, st0 any) any {
+	ap := xaSbGet(" ?all_tparams", st0)
+	return xaStrListToAvl(xaSbGetVal(alCat(" ?gfntp:", fn), st0), func() any { if (ap == nil) { return nil }; return alTail(ap) }())
+}
+
+// Infers a polymorphic function body's result type with its parameters at their declared types under the function's
+// skolem map overridden by `tmap` (bottom for probed parameters), mirroring `xa-gtyp-infer-round`; returns
+// `(type . w)`, charging the sandbox work clock `w` when `wlim` is set.
+func xaGtypProbeBody(fn any, funs any, ft2 any, st0 any, grtbl any, tmap any, wlim any, w any) any {
+	frec := xaSbGetVal(fn, funs)
+	rawps := alHead(xaSbGetVal(alCat(" ?gfn:", fn), st0))
+	body := nth(3, frec)
+	sktmap := xaGtypSkolemTmap(xaSbGetVal(alCat(" ?gfntp:", fn), st0), nil)
+	ptmap := xaGtypTmapMerge(xaGtypTmapNames(tmap), tmap, sktmap)
+	ptypes := xaGtypRawList(rawps, ptmap, st0, nil)
+	env0 := xaGtypEnvBindParams(nth(2, frec), ptypes, alCons(nil, nil))
+	state := []any{fn, funs, ft2, st0, xaTypScanMsetLoop(body, nil), grtbl, true, sktmap, wlim}
+	er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
+	return alCons(xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil), func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }())
+}
+
+// Copies the entries named in `ks` from `src` over `dst`.
+func xaGtypTmapMerge(ks any, src any, dst any) any {
+	if (ks == nil) {
+		return dst
+	} else {
+		return xaGtypTmapMerge(alTail(ks), src, xaAvlPut(alHead(ks), alTail(xaAvlGet(alHead(ks), src)), dst))
+	}
+}
+
+// Keeps the parameters `q` (beyond those already in `bot`) for which the body yields bottom at every result slot of
+// `q` when every input slot of `q` is bottom; returns `(qs . w)` with the sandbox work clock.
+func xaGtypPresQs(qs any, bot any, template any, fn any, funs any, ft2 any, st0 any, grtbl any, acc any, wlim any, w any) any {
+	if (qs == nil) {
+		return alCons(reverse(acc), w)
+	} else if alTruthy(member(alHead(qs), bot)) {
+		return xaGtypPresQs(alTail(qs), bot, template, fn, funs, ft2, st0, grtbl, alCons(alHead(qs), acc), wlim, w)
+	} else {
+		pr := xaGtypProbeBody(fn, funs, ft2, st0, grtbl, xaAvlPut(alHead(qs), "__err__", nil), wlim, w)
+		inf := alHead(pr)
+		return xaGtypPresQs(alTail(qs), bot, template, fn, funs, ft2, st0, grtbl, func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }(), wlim, alTail(pr))
+	}
+}
+
+// One round of the optimistic bottom-flag fixpoint over candidates `(fn template qs)`: re-probes every function
+// with remaining flags and returns `(grtbl changed w)` with the sandbox work clock.
+func xaGtypFlagsRound(cands any, funs any, ft2 any, st0 any, grtbl any, changed any, wlim any, w any) any {
+	if (cands == nil) {
+		return []any{grtbl, changed, w}
+	} else {
+		c := alHead(cands)
+		fn := nth(0, c)
+		template := nth(1, c)
+		bkey := alCat(" ?bot:", fn)
+		pkey := alCat(" ?pres:", fn)
+		bot0 := xaSbGetVal(bkey, grtbl)
+		pres0 := xaSbGetVal(pkey, grtbl)
+		if ((bot0 == nil) && (pres0 == nil)) {
+			return xaGtypFlagsRound(alTail(cands), funs, ft2, st0, grtbl, changed, wlim, w)
+		} else {
+			bp := func() any { if (bot0 == nil) { return alCons(nil, w) }; return xaGtypProbeBody(fn, funs, ft2, st0, grtbl, nil, wlim, w) }()
+			bot1 := func() any { if (bot0 == nil) { return nil }; return xaGtypBotQs(bot0, template, alHead(bp), nil) }()
+			pr := xaGtypPresQs(pres0, bot1, template, fn, funs, ft2, st0, grtbl, nil, wlim, alTail(bp))
+			pres1 := alHead(pr)
+			chg := alOr(changed, func() any { return ((!(alEqual(bot0, bot1))) || (!(alEqual(pres0, pres1)))) })
+			return xaGtypFlagsRound(alTail(cands), funs, ft2, st0, xaSbPut(pkey, pres1, xaSbPut(bkey, bot1, grtbl)), chg, wlim, alTail(pr))
+		}
+	}
+}
+
+// Iterates `xa-gtyp-flags-round` to the greatest fixpoint (flags only shrink); past the round cap every flag is
+// dropped, which is always sound (no bottom). Returns `(grtbl . w)` with the sandbox work clock.
+func xaGtypFlagsFix(cands any, funs any, ft2 any, st0 any, grtbl any, rounds any, wlim any, w any) any {
+	if (rounds > 64) {
+		return alCons(xaGtypFlagsClear(cands, grtbl), w)
+	} else {
+		r := xaGtypFlagsRound(cands, funs, ft2, st0, grtbl, nil, wlim, w)
+		if alTruthy(nth(1, r)) {
+			return xaGtypFlagsFix(cands, funs, ft2, st0, nth(0, r), (rounds + 1), wlim, nth(2, r))
+		} else {
+			return alCons(nth(0, r), nth(2, r))
+		}
+	}
+}
+
+// Drops the bottom flags of every candidate.
+func xaGtypFlagsClear(cands any, grtbl any) any {
+	if (cands == nil) {
+		return grtbl
+	} else {
+		fn := nth(0, alHead(cands))
+		return xaGtypFlagsClear(alTail(cands), xaSbPut(alCat(" ?pres:", fn), nil, xaSbPut(alCat(" ?bot:", fn), nil, grtbl)))
+	}
+}
+
+// Seeds the optimistic fixpoint: every return-template parameter starts flagged both bottom and bottom-preserving.
+func xaGtypFlagsSeed(cands any, grtbl any) any {
+	if (cands == nil) {
+		return grtbl
+	} else {
+		c := alHead(cands)
+		return xaGtypFlagsSeed(alTail(cands), xaSbPut(alCat(" ?pres:", nth(0, c)), nth(2, c), xaSbPut(alCat(" ?bot:", nth(0, c)), nth(2, c), grtbl)))
+	}
+}
+
+// Collects `(fn template qs)` for polymorphic functions with a body and type parameters in their result: the
+// template is the declared return type (`decl` mode) or, for unannotated ones, the inferred `grtbl` type.
+func xaGtypFlagCands(names any, funs any, st0 any, grtbl any, decl any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(names)
+		ghit := xaSbGetVal(alCat(" ?gfn:", fn), st0)
+		body := nth(3, xaSbGetVal(fn, funs))
+		rawret := func() any { if (ghit == nil) { return nil }; return alTail(ghit) }()
+		alltp := xaGtypFnTparamSet(fn, st0)
+		c := func() any {
+	if ((ghit == nil) || (body == nil)) {
+		return nil
+	} else if (alTruthy(decl) && (!(rawret == nil))) {
+		qs := xaGtypTmapNames(alHead(xaGtypFreshTmapLoop([]any{rawret}, alltp, nil, 0)))
+		if (qs == nil) {
+			return nil
+		} else {
+			return []any{fn, xaGtypRawEval(rawret, xaGtypMarkerTmap(qs, nil), st0, nil), qs}
+		}
+	} else if ((decl == nil) && (rawret == nil) && (!(xaSbGetVal(fn, grtbl) == nil))) {
+		qs := xaGtypTmapNames(alHead(xaGtypFreshTmapLoop([]any{alHead(ghit)}, alltp, nil, 0)))
+		tpl := nth(0, xaGtypFreshUvsEval(xaSbGetVal(fn, grtbl), xaGtypMarkerTmap(qs, nil), nil, nil, 0))
+		if (qs == nil) {
+			return nil
+		} else {
+			return []any{fn, tpl, qs}
 		}
 	} else {
+		return nil
+	}
+}()
+		return xaGtypFlagCands(alTail(names), funs, st0, grtbl, decl, func() any { if (c == nil) { return acc }; return alCons(c, acc) }())
+	}
+}
+
+// Instantiates a polymorphic callee's result: a parameter whose result slots its body proves empty becomes bottom,
+// and so does a bottom-preserving parameter whose every argument slot is bottom; the rest keep their variables.
+func xaGtypCallRetTmap(hn any, tmap any, iptypes any, arg_vals any, subst any, grtbl any) any {
+	bot := xaSbGetVal(alCat(" ?bot:", hn), grtbl)
+	pres := xaSbGetVal(alCat(" ?pres:", hn), grtbl)
+	return xaGtypCallRetPres(pres, iptypes, arg_vals, subst, xaGtypCallRetBot(bot, tmap))
+}
+
+// Binds every body-proven bottom parameter to "__err__".
+func xaGtypCallRetBot(qs any, tmap any) any {
+	if (qs == nil) {
 		return tmap
+	} else {
+		return xaGtypCallRetBot(alTail(qs), xaAvlPut(alHead(qs), "__err__", tmap))
+	}
+}
+
+// Binds a bottom-preserving parameter to "__err__" when its variable is still unbound and all of its argument slots
+// are bottom.
+func xaGtypCallRetPres(qs any, iptypes any, arg_vals any, subst any, tmap any) any {
+	if (qs == nil) {
+		return tmap
+	} else {
+		hit := xaAvlGet(alHead(qs), tmap)
+		u := func() any { if (hit == nil) { return nil }; return alTail(hit) }()
+		d := func() any { if (pairp(u) && alEqual(alHead(u), "uv")) { return xaGtypDeref(u, subst) }; return nil }()
+		allbot := (pairp(d) && alEqual(alHead(d), "uv") && alEqual(xaGtypOccBotLoop(xaGtypPushPairs(iptypes, arg_vals, nil), nth(1, u), subst, 0), 1))
+		return xaGtypCallRetPres(alTail(qs), iptypes, arg_vals, subst, func() any { if alTruthy(allbot) { return xaAvlPut(alHead(qs), "__err__", tmap) }; return tmap }())
+	}
+}
+
+// Erases the call's own unbound type variables in its result (`uvset` built from `terms`) to `any`, so a parameter
+// the arguments do not determine and the body does not prove empty never acts as bottom in a later join.
+func xaGtypEraseCallUvs(r0 any, terms any) any {
+	uvset := xaGtypCollectUvsLoop(terms, nil)
+	if (uvset == nil) {
+		return r0
+	} else {
+		return xaGtypEraseUvsetEval(r0, uvset, nil)
 	}
 }
 
@@ -19898,15 +20347,16 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals any, env any, state any,
 					dyn2a := xaGtypChkArgPairs(hn, arg_vals, iptypes, state, dyn1)
 					dyn2 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
 					if (!(rawret == nil)) {
-						rtmap := xaGtypCallRetTmap(hn, rawret, tmap1, rawps, funs, st0)
+						rtmap := xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, alHead(dyn2), grtbl)
 						iret := xaGtypRawEval(rawret, rtmap, st0, nil)
 						r0 := xaGtypResolveEval(iret, alHead(dyn2), nil)
-						uvset := xaGtypCollectUvsLoop(iptypes, nil)
-						return alCons(func() any { if (uvset == nil) { return r0 }; return xaGtypEraseUvsetEval(r0, uvset, nil) }(), dyn2)
+						return alCons(xaGtypEraseCallUvs(r0, alCons(iret, iptypes)), dyn2)
 					} else if (!(grhit == nil)) {
-						ufr := xaGtypFreshUvsEval(grhit, tmap1, nil, nil, alTail(dyn2))
+						rtmap := xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, alHead(dyn2), grtbl)
+						ufr := xaGtypFreshUvsEval(grhit, rtmap, nil, nil, alTail(dyn2))
 						dyn3 := alCons(alHead(dyn2), nth(2, ufr))
-						return alCons(xaGtypResolveEval(nth(0, ufr), alHead(dyn3), nil), dyn3)
+						r0 := xaGtypResolveEval(nth(0, ufr), alHead(dyn3), nil)
+						return alCons(xaGtypEraseCallUvs(r0, []any{nth(0, ufr)}), dyn3)
 					} else if (alTruthy(isinf) && alEqual(hn, curfn)) {
 						return alCons("__err__", dyn2)
 					} else {
@@ -20656,28 +21106,40 @@ func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets an
 	}
 }
 
-// Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
-// all functions and top-level forms.
+// Whole-module generic typechecking pass without a work budget (see `xa-gtyp-check-mod-lim`).
 func xaGtypCheckMod(names any, funs any, tops any, ft2 any, st0 any) any {
 	return xaGtypCheckModLim(names, funs, tops, ft2, st0, nil)
 }
 
-// `xa-gtyp-check-mod` under an optional module-wide work budget `wlim` (Tier-1 sandbox compiles): every
-// sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
-// thousands of times fails fast instead of costing seconds.
+// Flags annotated polymorphic functions, runs two return-inference rounds (caching mutable sets once), flags
+// unannotated polymorphic functions (plus one more round for their callers), then checks everything. Under a
+// module-wide work budget `wlim` (Tier-1 sandbox compiles) every sub-expression type, bottom-flag probes included,
+// charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type fails fast.
 func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, wlim any) any {
 	hasGen := xaSbHasP(" ?has_gen", st0)
 	msets := xaGtypBuildMsets(names, funs, map[any]any{})
-	r1 := xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, nil, wlim, 1)
+	c1 := xaGtypFlagCands(names, funs, st0, nil, true, nil)
+	f1 := func() any { if (c1 == nil) { return alCons(nil, 1) }; return xaGtypFlagsFix(c1, funs, ft2, st0, xaGtypFlagsSeed(c1, nil), 0, wlim, 1) }()
+	r1 := xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, alHead(f1), wlim, alTail(f1))
 	gr1 := alHead(r1)
 	r2 := func() any { if (gr1 == nil) { return r1 }; return xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, gr1, wlim, alTail(r1)) }()
 	gr2 := alHead(r2)
-	w3 := xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr2, wlim, alTail(r2))
+	c2 := xaGtypFlagCands(names, funs, st0, gr2, nil, nil)
+	r3 := func() any {
+	if (c2 == nil) {
+		return r2
+	} else {
+		f2 := xaGtypFlagsFix(c2, funs, ft2, st0, xaGtypFlagsSeed(c2, gr2), 0, wlim, alTail(r2))
+		return xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, alHead(f2), wlim, alTail(f2))
+	}
+}()
+	gr3 := alHead(r3)
+	w3 := xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr3, wlim, alTail(r3))
 	if (tops == nil) {
 		return true
 	} else {
 		tmset := xaTypScanMsetLoop(tops, nil)
-		_dyn := xaGtypChkLoop(xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil), []any{"<top>", funs, ft2, st0, tmset, gr2, nil, nil, wlim}, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w3 }()))
+		_dyn := xaGtypChkLoop(xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil), []any{"<top>", funs, ft2, st0, tmset, gr3, nil, nil, wlim}, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w3 }()))
 		return true
 	}
 }

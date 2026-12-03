@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 763 fns, 0 structs | 138 effectful]
+# [Alien pure view (python) | 770 fns, 0 structs | 138 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2067,9 +2067,12 @@ def xae_is_adt_match_p(cls, smap: XaeSymMap) -> bool:
             else:
                 return xae_is_adt_match_p(tail(cls), smap)
 
-# Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _.
+# Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
+# (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
 def xae_norm_top_pat(pat, is_adt):
-    if (al_truthy(is_adt) and (al_eq(pat, True) or (symbolp(pat) and al_truthy((lambda sn: (al_equal(sn, "t") or al_equal(sn, "else")))(string_downcase(str(pat))))))):
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return sym("_")
+    elif (al_truthy(is_adt) and al_eq(pat, True)):
         return sym("_")
     else:
         return pat
@@ -2221,6 +2224,84 @@ def xae_pat_check_dups(pat, genv, seen):
         else:
             return xae_pat_check_dups_list(pargs, genv, seen)
 
+# Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
+# alternative), mirroring the compiler's binder-consistency rule.
+def xae_pat_or_vars(pat, genv, acc):
+    if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
+        return acc
+    elif symbolp(pat):
+        if (al_eq(pat, sym("_")) or al_eq(pat, None) or al_eq(pat, True)):
+            return acc
+        else:
+            st = xae_struct_lookup(pat, xae_genv_structs(genv))
+            if ((not (st is None)) and numberp(head(st))):
+                return acc
+            else:
+                return map_put(acc, pat, True)
+    elif ((not pairp(pat)) or (not symbolp(head(pat)))):
+        return acc
+    elif (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit"))):
+        return acc
+    elif al_eq(head(pat), sym("or")):
+        if pairp(tail(pat)):
+            return xae_pat_or_vars(head(tail(pat)), genv, acc)
+        else:
+            return acc
+    else:
+        return xae_pat_or_vars_list(tail(pat), genv, acc)
+
+# Folds xae-pat-or-vars over the sub-patterns of a compound pattern.
+def xae_pat_or_vars_list(pats, genv, acc):
+    if pairp(pats):
+        return xae_pat_or_vars_list(tail(pats), genv, xae_pat_or_vars(head(pats), genv, acc))
+    else:
+        return acc
+
+# Tests whether every key of a variable list is present in a variable map.
+def xae_var_keys_in_p(ks, m):
+    if (ks is None):
+        return True
+    elif (head(ks) in m):
+        return xae_var_keys_in_p(tail(ks), m)
+    else:
+        return None
+
+# Rejects an or-pattern alternative whose bound variables differ from the first alternative's.
+def xae_pat_check_or_alts(alts, genv, ref):
+    if (alts is None):
+        return True
+    else:
+        vs = xae_pat_or_vars(head(alts), genv, {})
+        if (al_num_eq(al_len(vs), al_len(ref)) and al_truthy(xae_var_keys_in_p(map_keys(vs), ref))):
+            return xae_pat_check_or_alts(tail(alts), genv, ref)
+        else:
+            return xae_raise("Match error: or-pattern alternatives must bind identical variables")
+
+# Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
+# raising the compiler's diagnostics.
+def xae_pat_check_ors(pat, genv):
+    if ((not pairp(pat)) or (not symbolp(head(pat)))):
+        return True
+    elif (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit"))):
+        return True
+    else:
+        if al_eq(head(pat), sym("or")):
+            if ((tail(pat) is None) or (xae_proper_list_len_loop(tail(pat), 0) < 0)):
+                xae_raise("Match error: invalid or-pattern")
+            else:
+                xae_pat_check_or_alts(tail(tail(pat)), genv, xae_pat_or_vars(head(tail(pat)), genv, {}))
+        else:
+            True
+        return xae_pat_check_ors_list(tail(pat), genv)
+
+# Applies xae-pat-check-ors to each sub-pattern of a compound pattern.
+def xae_pat_check_ors_list(pats, genv):
+    if pairp(pats):
+        xae_pat_check_ors(head(pats), genv)
+        return xae_pat_check_ors_list(tail(pats), genv)
+    else:
+        return True
+
 # Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards.
 def xae_split_match_clause(cl):
     if ((not pairp(cl)) or (xae_proper_list_len_loop(cl, 0) < 0)):
@@ -2249,6 +2330,7 @@ def xae_validate_match_clauses(cls, genv, is_adt):
         pat = al_at(sc, 0)
         npat = xae_norm_top_pat(pat, is_adt)
         xae_pat_check_dups(npat, genv, {})
+        xae_pat_check_ors(npat, genv)
         if (al_truthy(is_adt) and (not al_truthy(al_at(sc, 1))) and al_eq(npat, sym("_")) and pairp(tail(cls))):
             return xae_raise("Match error: unreachable arm after wildcard")
         else:
@@ -3722,12 +3804,14 @@ def xae_recv_match_adt_p(pcls, smap):
         else:
             return xae_recv_match_adt_p(tail(pcls), smap)
 
-# Checks all parsed recv-match clauses up front for duplicate pattern binders.
+# Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns.
 def xae_recv_check_pcls(pcls, genv, is_adt):
     if (pcls is None):
         return True
     else:
-        xae_pat_check_dups(xae_norm_top_pat(al_at(head(pcls), 0), is_adt), genv, {})
+        npat = xae_norm_top_pat(al_at(head(pcls), 0), is_adt)
+        xae_pat_check_dups(npat, genv, {})
+        xae_pat_check_ors(npat, genv)
         return xae_recv_check_pcls(tail(pcls), genv, is_adt)
 
 # Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
@@ -5800,13 +5884,21 @@ def xae_mod_rw_type_list(xs, tpset, env, acc):
     else:
         return xae_mod_rw_type_list(tail(xs), tpset, env, cons(xae_mod_rw_type(head(xs), tpset, env), acc))
 
-# Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables.
+# Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
+# (a bare top-level else clause head binds nothing; an else nested in a pattern is a variable, like the compiler).
 def xae_mod_pat_eval(pat, headp, env, pvars):
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return cons(pat, pvars)
+    else:
+        return xae_mod_subpat_eval(pat, headp, env, pvars)
+
+# Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
+def xae_mod_subpat_eval(pat, headp, env, pvars):
     if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
         return cons(pat, pvars)
     elif symbolp(pat):
         sn = string_downcase(str(pat))
-        if (al_equal(sn, "_") or al_equal(sn, "nil") or al_equal(sn, "t") or al_equal(sn, "else")):
+        if (al_equal(sn, "_") or al_equal(sn, "nil") or al_equal(sn, "t")):
             return cons(pat, pvars)
         elif al_truthy(headp):
             return cons(xae_mod_rw_sym(pat, {}, None, env), pvars)
@@ -5834,7 +5926,7 @@ def xae_mod_pat_list(xs, env, pvars, acc):
     if (xs is None):
         return cons(reverse(acc), pvars)
     else:
-        r1 = xae_mod_pat_eval(head(xs), None, env, pvars)
+        r1 = xae_mod_subpat_eval(head(xs), None, env, pvars)
         return xae_mod_pat_list(tail(xs), env, tail(r1), cons(head(r1), acc))
 
 # Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
@@ -6559,13 +6651,13 @@ def xae_mtp_pat_has_hole(stk):
     else:
         return xae_mtp_pat_has_hole(tail(stk))
 
-# variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+# variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 def xae_mtp_pat_syms(stk, sc):
     if (stk is None):
         return sc
     elif symbolp(head(stk)):
         s = string_downcase(str(head(stk)))
-        if ((head(stk) is None) or al_equal(s, "_") or al_equal(s, "else") or al_equal(s, "t")):
+        if ((head(stk) is None) or al_equal(s, "_") or al_equal(s, "t")):
             return xae_mtp_pat_syms(tail(stk), sc)
         else:
             return xae_mtp_pat_syms(tail(stk), map_put(sc, s, True))
@@ -9233,26 +9325,18 @@ def xae_b_sys_exec(args, genv):
         xae_check_str_list(argv, "sys-exec")
         return sys_exec(argv, stdin_s)
 
-# Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+# Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+# Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
 # !caps: !exec
 def xae_b_proc_spawn(args, genv):
-    argv = xae_arity1(args, "proc-spawn")
-    if (not pairp(argv)):
-        return xae_raise("proc-spawn expects non-empty argv list")
-    else:
-        xae_check_str_list(argv, "proc-spawn")
-        return proc_spawn(argv)
+    return proc_spawn(xae_arity1(args, "proc-spawn"))
 
-# Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+# Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+# exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
 # !caps: !exec
 def xae_b_proc_write(args, genv):
     xae_arity2(args, "proc-write")
-    h = head(args)
-    data = head(tail(args))
-    if (not ((data is None) or stringp(data))):
-        return xae_raise("Expected string")
-    else:
-        return proc_write(h, data)
+    return proc_write(head(args), head(tail(args)))
 
 # Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
 # !caps: !exec
@@ -9260,7 +9344,7 @@ def xae_b_proc_read_line(args, genv):
     h = xae_arity1(args, "proc-read-line")
     return proc_read_line(h)
 
-# Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+# Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status.
 # !caps: !exec
 def xae_b_proc_wait(args, genv):
     h = xae_arity1(args, "proc-wait")

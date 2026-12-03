@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 565 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 566 fns, 0 structs | 50 effectful]
 // effects: sys-exec=12
 package alien
 
@@ -1883,12 +1883,22 @@ func xaoIntvarsDelParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
 	}
 }
 
-// Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals.
+// Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
+// top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
 func xaoCollectMatchPatVars(pat any, acc any) any {
+	if alEq(pat, alSym("else")) {
+		return acc
+	} else {
+		return xaoCollectMatchSubpatVars(pat, acc)
+	}
+}
+
+// Collect variable symbols bound by a (sub-)pattern, where every symbol except `_`, `nil` and `t` binds.
+func xaoCollectMatchSubpatVars(pat any, acc any) any {
 	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return acc
 	} else if symbolp(pat) {
-		if (alEq(pat, alSym("_")) || alEq(pat, alSym("else"))) {
+		if alEq(pat, alSym("_")) {
 			return acc
 		} else {
 			return alCons(pat, acc)
@@ -1909,9 +1919,9 @@ func xaoCollectMatchPatVarsList(pats any, acc any) any {
 	if (pats == nil) {
 		return acc
 	} else if pairp(pats) {
-		return xaoCollectMatchPatVarsList(alTail(pats), xaoCollectMatchPatVars(alHead(pats), acc))
+		return xaoCollectMatchPatVarsList(alTail(pats), xaoCollectMatchSubpatVars(alHead(pats), acc))
 	} else {
-		return xaoCollectMatchPatVars(pats, acc)
+		return xaoCollectMatchSubpatVars(pats, acc)
 	}
 }
 
@@ -8537,7 +8547,10 @@ func xaoStTestSprint234(laws any) any {
 	shGen := xaoCollectTopShadow([]any{[]any{alSym("struct"), []any{alSym("box"), alSym("a")}, []any{alSym("val"), alSym("a")}}, []any{alSym("data"), []any{alSym("opt"), alSym("a")}, []any{alSym("n")}, []any{alSym("s"), []any{alSym("v"), alSym("a")}}}, []any{alSym("module"), alSym("q"), []any{alSym("def"), alSym("h"), []any{alSym("x")}, alSym("x")}}}, map[any]any{})
 	shOk := (alHas(shGen, alSym("box")) && alHas(shGen, alSym("make-box")) && alHas(shGen, alSym("box-val")) && alHas(shGen, alSym("opt")) && alHas(shGen, alSym("opt-p")) && alHas(shGen, alSym("s-v")) && alHas(shGen, alSym("q/h")))
 	t7 := xaoStReport("sp234-generic-and-mod-shadow", shOk, "generic Box/Opt and module shadows collected")
-	return alAnd(t1, func() any { return alAnd(t2, func() any { return alAnd(t3, func() any { return alAnd(t4, func() any { return alAnd(t5, func() any { return alAnd(t6, func() any { return alAnd(t6b, func() any { return t7 }) }) }) }) }) }) })
+	elseSrc := alCat("(data Wrapper (WrapElse (item any)))\n", "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n")
+	elseExp := []any{[]any{alSym("data"), alSym("wrapper"), []any{alSym("wrapelse"), []any{alSym("item"), alSym("any")}}}, []any{alSym("def"), alSym("f"), []any{[]any{alSym("else"), alSym("i64")}}, []any{alSym("match"), []any{alSym("wrapelse"), "s"}, []any{[]any{alSym("wrapelse"), alSym("else")}, []any{alSym("*"), alSym("else"), 0}}, []any{alSym("else"), alSym("else")}}}}
+	t8 := xaoStCheckProg("sp234-nested-else-pattern-shadow", elseSrc, elseExp, laws)
+	return alAnd(t1, func() any { return alAnd(t2, func() any { return alAnd(t3, func() any { return alAnd(t4, func() any { return alAnd(t5, func() any { return alAnd(t6, func() any { return alAnd(t6b, func() any { return alAnd(t7, func() any { return t8 }) }) }) }) }) }) }) })
 }
 
 // Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.

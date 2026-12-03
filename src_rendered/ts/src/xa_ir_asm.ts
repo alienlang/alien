@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 539 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 540 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3882,7 +3882,10 @@ export function xaModrm(m: bigint, reg: bigint, rm: bigint): bigint {
   return (al_wrap((m << 6n)) | (al_wrap((reg << 3n)) | rm));
 }
 
-/** O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads. */
+/**
+ * O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+ * It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
+ */
 export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
   const op2 = head(ins);
   if ((acc === null)) {
@@ -3896,10 +3899,6 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
           return cons(ins, acc);
         }
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
@@ -3962,10 +3961,6 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
           return cons(ins, acc);
         }
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
@@ -4057,7 +4052,10 @@ export function xaPeepFoldStoreload(sreg: unknown, dreg: unknown, acc: unknown):
   }
 }
 
-/** Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop. */
+/**
+ * Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+ * are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
+ */
 export function xaPeepNopP(ins: unknown): unknown {
   const op = head(ins);
   switch (op) {
@@ -4066,10 +4064,6 @@ export function xaPeepNopP(ins: unknown): unknown {
     {
       return al_bool((nth(1n, ins) === nth(2n, ins)));
     }
-    case 11n:
-    case 12n:
-    case 32n:
-    case 33n:
     case 34n:
     case 35n:
     case 36n:
@@ -4103,15 +4097,22 @@ export function xaPeepLoop(xs: unknown, acc: unknown): unknown {
       {
         return xaPeepLoop(r1, xaPeepEmit(i1, acc));
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
       {
         if (al_equal(nth(2n, i1), 0n)) {
+          return xaPeepLoop(r1, acc);
+        } else {
+          return xaPeepLoop(r1, cons(i1, acc));
+        }
+      }
+      case 11n:
+      case 12n:
+      case 32n:
+      case 33n:
+      {
+        if (al_truthy(xaPeepDeadZeroAluP(i1, xaPeepNextRealIns(r1)))) {
           return xaPeepLoop(r1, acc);
         } else {
           return xaPeepLoop(r1, cons(i1, acc));
@@ -4597,6 +4598,15 @@ export function xaPeepEflagsSafeNextP(ins: unknown): unknown {
   }
 }
 
+/**
+ * Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+ * instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+ */
+export function xaPeepDeadZeroAluP(ins: unknown, nextIns: unknown): unknown {
+  const op = head(ins);
+  return (((op === 11n) || (op === 12n) || (op === 32n) || (op === 33n)) ? (al_equal(nth(2n, ins), 0n) ? xaPeepEflagsSafeNextP(nextIns) : null) : null);
+}
+
 /** Scan lookahead instruction stream skipping nops and align directives to find the next real instruction. */
 export function xaPeepNextRealIns(xs: unknown): unknown {
   if ((xs === null)) {
@@ -4629,10 +4639,17 @@ export function xaPeepO2EmitMov(prev: unknown, ins: unknown, acc: unknown, nextI
   }
 }
 
-/** Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding. */
+/**
+ * Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+ * EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
+ */
 export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unknown {
   if ((acc === null)) {
-    return cons(ins, acc);
+    if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+      return acc;
+    } else {
+      return cons(ins, acc);
+    }
   } else {
     const prev = head(acc);
     const op1 = head(prev);
@@ -4714,7 +4731,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 11n:
       {
-        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else if (((op1 === 11n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
@@ -4731,7 +4748,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 12n:
       {
-        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else if (((op1 === 12n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
@@ -4789,7 +4806,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
@@ -4806,7 +4823,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
@@ -4819,11 +4836,18 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
           return cons(ins, acc);
         }
       }
-      case 32n:
-      case 33n:
       case 35n:
       {
         if (al_equal(nth(2n, ins), 0n)) {
+          return acc;
+        } else {
+          return cons(ins, acc);
+        }
+      }
+      case 32n:
+      case 33n:
+      {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else {
           return cons(ins, acc);

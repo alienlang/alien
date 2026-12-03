@@ -4282,13 +4282,27 @@
     (cons (car rr) (xa-emit-store-loc loc 0 (cdr rr)))))
 
 ;; Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
+;; The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
 (def xa-cg-self-store-param (arg pname loc ctx mod)
-  (if (xa-fbip-cons-cdr-match arg pname loc ctx mod)
-    (xa-cg-self-store-fbip (nth 1 arg) loc ctx mod)
-    (let ((vm (xa-o2-lin-match-any arg pname loc ctx mod)))
-      (if (null vm)
-        (xa-cg-self-store-expr arg loc ctx mod)
-        (xa-cg-self-store-vlin vm loc ctx mod)))))
+  (xa-self-claim-param-reg loc
+    (if (xa-fbip-cons-cdr-match arg pname loc ctx mod)
+      (xa-cg-self-store-fbip (nth 1 arg) loc ctx mod)
+      (let ((vm (xa-o2-lin-match-any arg pname loc ctx mod)))
+        (if (null vm)
+          (xa-cg-self-store-expr arg loc ctx mod)
+          (xa-cg-self-store-vlin vm loc ctx mod))))))
+
+;; A tail `let*` may hand a dead parameter's home register back to `:freeregs`; once a self-TCO update has written
+;; the new value there, drop and reserve it so an inlined callee or scratch binding in a later update cannot clobber it.
+(def xa-self-claim-param-reg (loc r)
+  (if (equal (car loc) 0)
+    (let* ((reg (nth 1 loc))
+           (c (car r)))
+      (if (xa-int-in-list-p reg (xa-fnctx-xfcfreeregs c))
+        (cons (xa-ctx-reserve-reg (xa-ctx-with-freeregs c (xa-o2-unroll-drop-reg (xa-fnctx-xfcfreeregs c) reg nil)) reg)
+              (cdr r))
+        r))
+    r))
 
 ;; Evaluate a self-TCO argument and write it into the parameter's register or stack slot, using atomic direct load when possible.
 (def xa-cg-self-store-expr (arg loc ctx mod)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 802 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 803 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4421,15 +4421,22 @@ def xa_cg_self_store_vlin(vmatch, loc, ctx, mod):
     return cons(head(rr), xa_emit_store_loc(loc, 0, tail(rr)))
 
 # Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
+# The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
 def xa_cg_self_store_param(arg, pname, loc, ctx, mod):
-    if al_truthy(xa_fbip_cons_cdr_match(arg, pname, loc, ctx, mod)):
-        return xa_cg_self_store_fbip(nth(1, arg), loc, ctx, mod)
-    else:
-        vm = xa_o2_lin_match_any(arg, pname, loc, ctx, mod)
-        if (vm is None):
-            return xa_cg_self_store_expr(arg, loc, ctx, mod)
+    return xa_self_claim_param_reg(loc, (xa_cg_self_store_fbip(nth(1, arg), loc, ctx, mod) if al_truthy(xa_fbip_cons_cdr_match(arg, pname, loc, ctx, mod)) else (lambda vm: (xa_cg_self_store_expr(arg, loc, ctx, mod) if (vm is None) else xa_cg_self_store_vlin(vm, loc, ctx, mod)))(xa_o2_lin_match_any(arg, pname, loc, ctx, mod))))
+
+# A tail `let*` may hand a dead parameter's home register back to `:freeregs`; once a self-TCO update has written
+# the new value there, drop and reserve it so an inlined callee or scratch binding in a later update cannot clobber it.
+def xa_self_claim_param_reg(loc, r):
+    if al_equal(head(loc), 0):
+        reg = nth(1, loc)
+        c = head(r)
+        if al_truthy(xa_int_in_list_p(reg, xa_fnctx_xfcfreeregs(c))):
+            return cons(xa_ctx_reserve_reg(xa_ctx_with_freeregs(c, xa_o2_unroll_drop_reg(xa_fnctx_xfcfreeregs(c), reg, None)), reg), tail(r))
         else:
-            return xa_cg_self_store_vlin(vm, loc, ctx, mod)
+            return r
+    else:
+        return r
 
 # Evaluate a self-TCO argument and write it into the parameter's register or stack slot, using atomic direct load when possible.
 def xa_cg_self_store_expr(arg, loc, ctx, mod):

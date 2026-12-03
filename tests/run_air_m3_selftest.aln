@@ -7,7 +7,8 @@
 ;;;   3. AIR self-compile fixed point (AIR-Stage-1 -> AIR-Stage-2 == AIR-Stage-3).
 ;;;   4. Benchmark parity (f64_rt, hmac_bulk, mini_alien_eval, mini_alien_parse).
 ;;;   5. Hostile sandbox/fast-RA DoS compile-time gate (§13, < 5000ms each).
-;;;   6. Audit regressions (C2, H2, H3, H4+M2, H5, M4, catch+loop -O1/-O2, R2 SIMD/catch, R3 linearity/FBIP).
+;;;   6. Audit regressions (C2, H2, H3, H4+M2, H5, M4, catch+loop -O1/-O2, R2 SIMD/catch, R3 linearity/FBIP,
+;;;      Neon #17 peephole EFLAGS, #18 privileged fix-effects, #19 movdqu-mx frameless check).
 ;;; Usage: ./tests/run_air_m3_selftest.aln [work-dir]
 
 (import exp.str :as s)
@@ -1151,7 +1152,89 @@
                 (print "  [PASS] opus-o2audit-m3 (F3 movsx-rr peephole + P5 AIR self-TCO pguards)")
                 t))))))))
 
-;; Run Step 6 (all 14 counted audit regression checks 6a..6l), returning final pass-cnt or -1.
+;; Run check 6m: Neon-audit regressions #17 (peephole EFLAGS: zero-imm add/sub/or/xor kept before flag readers,
+;; shl/sar folds only when EFLAGS are dead), #19 (opcode 151 in the frameless [rbp-k] check) and #18 (the optimizing
+;; xa-air-opt-compile-hmod-opts path honors the `privileged` effect override like the fast and AIR-L paths).
+(def check-audit-6m-neon (w comp alien) (!io !fs !exec)
+  (let* ((peep-cases
+           (list
+             (list "xa-peephole-o2" "(((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (32 0 0) (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (11 0 0) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((34 0 1) (34 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((34 0 1) (34 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((0 \"f\") (36 0 1) (36 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((0 \"f\") (36 0 1) (36 0 1) (5 \"o\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((34 0 1) (34 0 1) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((34 0 2) (10 0 5) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole-o2" "(((35 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((11 0 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((32 0 0) (33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21)))"
+                   "((33 1 0) (5 \"e\" \"L2\") (4 0 1) (0 \"L2\") (21))")
+             (list "xa-peephole" "(((34 0 0) (12 0 0) (10 0 5) (5 \"e\" \"L2\") (21)))"
+                   "((10 0 5) (5 \"e\" \"L2\") (21))")
+             (list "xa-be-x64-chk-neg-rbp-p" "((151 5 -16 0))" "t")
+             (list "xa-be-x64-check-ir-opts" "(((0 \"bad_frameless\") (151 5 -16 0) (21)) nil 0 t)"
+                   "(nil \"frameless function accesses negative [rbp-k] frame offset\")")))
+         (bad (neon-peep-first-bad comp peep-cases)))
+    (if (not (null bad))
+      (progn
+        (print (cat "FAIL: neon #17/#19 peephole/frameless check: " bad))
+        nil)
+      (let* ((drv-aln (sh/path-join w "neon18_drv.aln"))
+             (drv-bin (sh/path-join w "neon18_drv"))
+             (drv-src (string-join
+                        (list "(def xa-n18-src ()"
+                              "  \"(air-module m_n18 (attrs privileged)"
+                              "     (func shani ((a val) (b val) (c val)) -> (val) (attrs (effects read write) (caps))"
+                              "       (block entry ((a val) (b val) (c val))"
+                              "         (= (r val) (call.rt rt_sha256_blocks_shani a b c) (eff read write))"
+                              "         (ret r))))\")"
+                              "(def xa-n18-eff (mm) (xa-air-fn-effects (car (xa-air-mod-funcs mm))))"
+                              "(def xa-n18-drv ()"
+                              "  (let* ((pr (xa-air-parse-str (xa-n18-src)))"
+                              "         (m (if (car pr) (cdr pr) (error \"n18 parse\")))"
+                              "         (lr (xa-air-h2l-mod m))"
+                              "         (orl (xa-air-opt-l-mod (if (xa-air-err-p lr) (error \"n18 h2l\") (cdr lr)))))"
+                              "    (list (xa-n18-eff (xa-air-opt-compile-hmod-opts t m t))"
+                              "          (xa-n18-eff (xa-air-opt-compile-hmod-opts nil m t))"
+                              "          (xa-n18-eff (xa-air-opt-compile-hmod-opts nil m nil))"
+                              "          (xa-n18-eff (if (xa-air-err-p orl) (error \"n18 opt-l\") (cdr orl))))))")
+                        "\n"))
+             (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
+             (cdrv (sh/exec-cmd (alien-compile-argv alien comp "elf" nil drv-aln drv-bin) "")))
+        (if (not (fx= (at cdrv 0) 0))
+          (progn
+            (print "FAIL: neon #18 driver compile failed")
+            nil)
+          (let* ((rx (sh/exec-cmd (list drv-bin "--call" "xa-n18-drv") ""))
+                 (ox (s/rstrip-nl (at rx 1))))
+            (if (or (not (fx= (at rx 0) 0)) (not (equal ox "(35 35 35 35)")))
+              (progn
+                (print (cat "FAIL: neon #18 privileged effect masks (fast, opt/no-inline, opt, AIR-L) = " ox
+                            " (expected (35 35 35 35))"))
+                nil)
+              (progn
+                (print "  [PASS] neon-audit-m3 (#17 peephole EFLAGS guards O1/O2, #18 privileged fix-effects, #19 movdqu-mx frameless check)")
+                t))))))))
+
+;; Return a description of the first `(fn args expected)` compiler --call case whose trimmed stdout differs, or nil.
+(def neon-peep-first-bad (comp cases) (!io !exec)
+  (if (null cases)
+    nil
+    (let* ((c (car cases))
+           (r (sh/exec-cmd (list comp "--call" (nth 0 c) "--args" (nth 1 c)) ""))
+           (o (s/trim-right (at r 1))))
+      (if (and (fx= (at r 0) 0) (equal o (nth 2 c)))
+        (neon-peep-first-bad comp (cdr cases))
+        (cat (nth 0 c) " " (nth 1 c) " => " o " (expected " (nth 2 c) ")")))))
+
+;; Run Step 6 (all 15 counted audit regression checks 6a..6m), returning final pass-cnt or -1.
 (def run-m3-phase6 (w comp alien eval-bin pass-cnt) (!io !fs !exec)
   (if (and (check-audit-c2 w comp alien eval-bin)
            (check-audit-h2 w comp alien)
@@ -1163,8 +1246,9 @@
            (check-audit-r3-linearity w comp)
            (check-audit-r3-fbip w comp)
            (check-audit-6k-cgap w comp alien)
-           (check-audit-6l-o2audit w comp alien))
-    (fx+ pass-cnt 14)
+           (check-audit-6l-o2audit w comp alien)
+           (check-audit-6m-neon w comp alien))
+    (fx+ pass-cnt 15)
     -1))
 
 ;; Execute the complete AIR M3 selftest suite inside work-dir w, returning process exit code 0 or 1.

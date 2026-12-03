@@ -4169,7 +4169,7 @@
     ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
     ((symbolp pat)
      (let ((nm (str pat)))
-       (if (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t")
                (xar-adt-zero-field-in-p pat env stbl))
          acc
          (cons (cons pat access) acc))))
@@ -4225,7 +4225,7 @@
     ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
     ((symbolp pat)
      (let ((nm (str pat)))
-       (if (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t")
                (xar-adt-zero-field-in-p pat env stbl))
          acc
          (put acc nm t))))
@@ -4410,7 +4410,7 @@
   (if (null alts)
     (xar-py-match-expr-loop mv rem env stbl is-adt)
     (let* ((pat (car alts))
-           (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+           (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
            (cond-s (if is-wild "True" (xar-pat-expr-cond-in pat mv env stbl)))
            (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat mv env stbl "py" nil))))
            (b-expr (xar-py-wrap-pat-binds bnds body env stbl))
@@ -4437,7 +4437,7 @@
                 (if has-g
                   (xar-py-match-expr-or-alts mv alts guard body rem env stbl is-adt nil)
                   (xar-py-match-expr-loop mv (xar-or-plain-clauses alts body rem) env stbl is-adt)))
-              (let* ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+              (let* ((is-wild (or (eq pat '_) (and is-adt (eq pat t))))
                      (cond-s (if is-wild "True" (xar-pat-expr-cond-in pat mv env stbl)))
                      (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat mv env stbl "py" nil))))
                      (b-expr (xar-py-wrap-pat-binds bnds body env stbl))
@@ -4493,13 +4493,12 @@
         (xar-py-pat-binds-prep (cdr bnds) env2 (cons nm acc-ps) (cons aexpr acc-as))))))
 
 ;; Python 3.10+ native `match` statement pattern compiler
-;; Test whether a pattern symbol is a variable binder rather than `_`, `else`, `nil`, `t`, or a
-;; 0-field ADT variant.
+;; Test whether a pattern symbol is a variable binder rather than `_`, `nil`, `t`, or a 0-field ADT variant (a
+;; top-level `else` head was already normalized to `_`).
 (def xar-py-pat-is-var-in-p (pat env stbl)
   (and (symbolp pat)
        (let ((nm (str pat)))
          (and (not (equal nm "_"))
-              (not (equal nm "else"))
               (not (equal nm "nil"))
               (not (equal nm "t"))
               (not (xar-adt-zero-field-in-p pat env stbl))))))
@@ -4536,7 +4535,7 @@
     ((and (pairp pat) (symbolp (car pat)) (equal (str (car pat)) "list")
           (xar-proper-list-p (cdr pat)))
      (values (xar-append-fast (reverse acc) (cdr pat)) nil t))
-    ((and (symbolp pat) (xar-str-eq2 (str pat) "_" "else"))
+    ((and (symbolp pat) (equal (str pat) "_"))
      (values (reverse acc) '_ t))
     ((xar-py-pat-is-var-in-p pat env stbl)
      (values (reverse acc) pat t))
@@ -4552,7 +4551,7 @@
     ((or (numberp pat) (f64p pat)) nil)
     ((symbolp pat)
      (let ((nm (str pat)))
-       (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+       (or (equal nm "_") (equal nm "nil") (equal nm "t")
            (xar-adt-zero-field-in-p pat env stbl)
            is-last)))
     ((not (pairp pat)) nil)
@@ -4657,7 +4656,7 @@
     ((symbolp pat)
      (let ((nm (str pat)))
        (cond
-         ((xar-str-eq2 nm "_" "else") (values "_" guards stars env gid))
+         ((equal nm "_") (values "_" guards stars env gid))
          ((equal nm "nil") (values "None" guards stars env gid))
          ((equal nm "t") (values "True" guards stars env gid))
          ((xar-adt-zero-field-in-p pat env stbl)
@@ -4735,7 +4734,7 @@
       (if (not (pairp cl))
         (xar-render-py-match-clauses rem mode lvl env stbl is-adt acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
-          (let ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t)))))
+          (let ((is-wild (or (eq pat '_) (and is-adt (eq pat t)))))
             (bind (pstr guards0 stars0 env2 _gid) (if is-wild
                                                    (values "_" nil nil env 0)
                                                    (xar-py-compile-pat pat env stbl nil 0))
@@ -5015,7 +5014,7 @@
   (if (null alts)
     (xar-render-if-match-clauses scrut rem mode lvl env stbl lang first is-adt acc)
     (let* ((pat (car alts))
-           (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+           (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
            (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
            (base-true (xar-str-eq2 cond-base "True" "true"))
            (pad (xar-lang-indent lang lvl))
@@ -5076,7 +5075,7 @@
                 (if has-g
                   (xar-render-if-match-or-guarded scrut alts guard body rem mode lvl env stbl lang first is-adt nil acc)
                   (xar-render-if-match-clauses scrut (xar-or-plain-clauses alts body rem) mode lvl env stbl lang first is-adt acc)))
-              (let* ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+              (let* ((is-wild (or (eq pat '_) (and is-adt (eq pat t))))
                      (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
                      (base-true (xar-str-eq2 cond-base "True" "true"))
                      (is-else (and (not has-g) base-true))
@@ -5135,7 +5134,7 @@
     ((or (null pat) (eq pat t) (numberp pat) (xar-finite-f64-p pat) (stringp pat)) t)
     ((symbolp pat)
      (let ((nm (str pat)))
-       (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+       (or (equal nm "_") (equal nm "nil") (equal nm "t")
            (xar-adt-zero-field-in-p pat env stbl)
            is-last)))
     ((not (pairp pat)) nil)
@@ -5187,7 +5186,7 @@
     ((symbolp pat)
      (let ((nm (str pat)))
        (cond
-         ((xar-str-eq2 nm "_" "else") (values "_" env))
+         ((equal nm "_") (values "_" env))
          ((equal nm "nil") (values "None" env))
          ((equal nm "t") (values "true" env))
          ((xar-adt-zero-field-in-p pat env stbl)
@@ -5253,7 +5252,7 @@
       (if (not (pairp cl))
         (xar-render-rust-match-clauses rem mode lvl env stbl is-adt last-guarded acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
-          (let ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t)))))
+          (let ((is-wild (or (eq pat '_) (and is-adt (eq pat t)))))
             (bind (pstr env2) (if is-wild
                                 (values "_" env)
                                 (xar-rust-compile-pat pat env stbl))
@@ -8426,9 +8425,235 @@
                (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
+;;; Compiler match semantics for the language renderers: a bare top-level `else` clause head is the non-binding
+;;; catch-all (rewritten to `_` here), any other `else` in a pattern is an ordinary binder, and an empty `or` or `or`
+;;; alternatives binding different variables are compile errors (raised here, so no output can read an outer binding).
+
+;; Collects every declared ADT variant name (lowercased), descending into module bodies.
+(def xar-mnorm-variants (forms acc)
+  (cond
+    ((not (pairp forms)) acc)
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (xar-proper-list-p (car forms)))
+     (let* ((f (car forms))
+            (hn (string-downcase (str (car f)))))
+       (xar-mnorm-variants (cdr forms)
+         (cond
+           ((and (equal hn "data") (pairp (cdr f))) (xar-mnorm-variant-names (cddr f) acc))
+           ((and (equal hn "module") (pairp (cdr f))) (xar-mnorm-variants (cddr f) acc))
+           (t acc)))))
+    (t (xar-mnorm-variants (cdr forms) acc))))
+
+;; Adds the names of a `data` form's variant specs (bare symbols or `(Name fields...)`).
+(def xar-mnorm-variant-names (vs acc)
+  (cond
+    ((not (pairp vs)) acc)
+    ((and (symbolp (car vs)) (not (null (car vs))))
+     (xar-mnorm-variant-names (cdr vs) (put acc (string-downcase (str (car vs))) t)))
+    ((and (pairp (car vs)) (symbolp (car (car vs))) (not (null (car (car vs)))))
+     (xar-mnorm-variant-names (cdr vs) (put acc (string-downcase (str (car (car vs)))) t)))
+    (t (xar-mnorm-variant-names (cdr vs) acc))))
+
+;; Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative).
+(def xar-mnorm-alt-vars (pat vars acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (let ((nm (string-downcase (str pat))))
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t") (has vars nm)
+               (fx>= (string-find nm "/" 0) 0))
+         acc
+         (put acc nm t))))
+    ((and (pairp pat) (xar-proper-list-p pat) (symbolp (car pat)))
+     (cond
+       ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
+       ((eq (car pat) 'or) (if (pairp (cdr pat)) (xar-mnorm-alt-vars (cadr pat) vars acc) acc))
+       (t (xar-mnorm-alt-vars-list (cdr pat) vars acc))))
+    (t acc)))
+
+;; Folds `xar-mnorm-alt-vars` over the sub-patterns of a compound pattern.
+(def xar-mnorm-alt-vars-list (pats vars acc)
+  (if (pairp pats) (xar-mnorm-alt-vars-list (cdr pats) vars (xar-mnorm-alt-vars (car pats) vars acc)) acc))
+
+;; Raises the compiler's error for an empty `or` or for `or` alternatives binding different variables, at any depth.
+(def xar-mnorm-check-pat (pat vars)
+  (cond
+    ((not (and (pairp pat) (xar-proper-list-p pat) (symbolp (car pat)))) t)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    ((eq (car pat) 'or)
+     (if (null (cdr pat))
+       (error "Match error: invalid or-pattern")
+       (let ((ref (xar-mnorm-alt-vars (cadr pat) vars (map))))
+         (progn
+           (xar-mnorm-check-alts (cddr pat) vars ref)
+           (xar-mnorm-check-pats (cdr pat) vars)))))
+    (t (xar-mnorm-check-pats (cdr pat) vars))))
+
+;; Checks every sub-pattern of a compound pattern.
+(def xar-mnorm-check-pats (pats vars)
+  (if (pairp pats) (progn (xar-mnorm-check-pat (car pats) vars) (xar-mnorm-check-pats (cdr pats) vars)) t))
+
+;; Compares each remaining `or` alternative's bound-variable set with the first alternative's.
+(def xar-mnorm-check-alts (alts vars ref)
+  (if (null alts)
+    t
+    (let ((vs (xar-mnorm-alt-vars (car alts) vars (map))))
+      (if (and (fx= (len vs) (len ref)) (xar-map-same-keys-loop (map-keys vs) ref))
+        (xar-mnorm-check-alts (cdr alts) vars ref)
+        (error "Match error: or-pattern alternatives must bind identical variables")))))
+
+;; Returns the ADT constructor an alternative requires (a declared variant name), or nil.
+(def xar-mnorm-ctor (pat vars)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (has vars (string-downcase (str pat)))) (string-downcase (str pat)))
+    ((and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (has vars (string-downcase (str (car pat)))))
+     (string-downcase (str (car pat))))
+    (t nil)))
+
+;; Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+;; common position); nil means they may overlap.
+(def xar-mnorm-disjoint-p (p1 p2 vars)
+  (let ((c1 (xar-mnorm-ctor p1 vars))
+        (c2 (xar-mnorm-ctor p2 vars)))
+    (cond
+      ((and (not (null c1)) (not (null c2)))
+       (if (equal c1 c2)
+         (and (pairp p1) (pairp p2) (xar-mnorm-disjoint-list-p (cdr p1) (cdr p2) vars))
+         t))
+      ((and (numberp p1) (numberp p2)) (not (equal p1 p2)))
+      ((and (stringp p1) (stringp p2)) (not (equal p1 p2)))
+      ((or (and (null p1) (eq p2 t)) (and (eq p1 t) (null p2))) t)
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'cons) (eq (car p2) 'cons)
+            (fx= (xar-proper-list-len p1) 3) (fx= (xar-proper-list-len p2) 3))
+       (xar-mnorm-disjoint-list-p (cdr p1) (cdr p2) vars))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'vec) (eq (car p2) 'vec)
+            (xar-proper-list-p p1) (xar-proper-list-p p2))
+       (if (fx= (xar-proper-list-len p1) (xar-proper-list-len p2))
+         (xar-mnorm-disjoint-list-p (cdr p1) (cdr p2) vars)
+         t))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'list) (eq (car p2) 'list)
+            (xar-proper-list-p p1) (xar-proper-list-p p2))
+       (if (fx= (xar-proper-list-len p1) (xar-proper-list-len p2))
+         (xar-mnorm-disjoint-list-p (cdr p1) (cdr p2) vars)
+         t))
+      ((or (and (xar-mnorm-seq-kind-p p1 'list) (xar-mnorm-seq-kind-p p2 'vec))
+           (and (xar-mnorm-seq-kind-p p1 'vec) (xar-mnorm-seq-kind-p p2 'list)))
+       t)
+      (t nil))))
+
+;; Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap.
+(def xar-mnorm-seq-kind-p (p kind)
+  (and (pairp p) (symbolp (car p))
+       (if (eq kind 'vec) (eq (car p) 'vec) (or (eq (car p) 'cons) (eq (car p) 'list)))))
+
+;; Tests whether some pair of corresponding sub-patterns is disjoint.
+(def xar-mnorm-disjoint-list-p (ps1 ps2 vars)
+  (cond
+    ((or (not (pairp ps1)) (not (pairp ps2))) nil)
+    ((xar-mnorm-disjoint-p (car ps1) (car ps2) vars) t)
+    (t (xar-mnorm-disjoint-list-p (cdr ps1) (cdr ps2) vars))))
+
+;; Tests whether the alternatives of an `or` pattern are pairwise disjoint.
+(def xar-mnorm-alts-disjoint-p (alts vars)
+  (cond
+    ((null alts) t)
+    ((xar-mnorm-disjoint-all-p (car alts) (cdr alts) vars) (xar-mnorm-alts-disjoint-p (cdr alts) vars))
+    (t nil)))
+
+;; Tests whether an alternative is disjoint from every alternative in a list.
+(def xar-mnorm-disjoint-all-p (p ps vars)
+  (cond
+    ((null ps) t)
+    ((xar-mnorm-disjoint-p p (car ps) vars) (xar-mnorm-disjoint-all-p p (cdr ps) vars))
+    (t nil)))
+
+;; Finds a variable-binding `or` the target cannot render faithfully: any in Go (its if-chain drops `or` bindings), a
+;; guarded overlapping one in Rust/Erlang (they re-run the guard per alternative, Alien runs it on the first match).
+(def xar-mnorm-bad-or-p (pat vars lang hasg)
+  (cond
+    ((not (and (pairp pat) (xar-proper-list-p pat) (symbolp (car pat)))) nil)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) nil)
+    ((and (eq (car pat) 'or)
+          (fx> (len (xar-mnorm-alt-vars pat vars (map))) 0)
+          (or (equal lang "go")
+              (and hasg (or (equal lang "rust") (equal lang "erl"))
+                   (not (xar-mnorm-alts-disjoint-p (cdr pat) vars)))))
+     t)
+    (t (xar-mnorm-bad-or-list-p (cdr pat) vars lang hasg))))
+
+;; Tests whether any sub-pattern contains an unsupported binding `or`.
+(def xar-mnorm-bad-or-list-p (pats vars lang hasg)
+  (cond
+    ((not (pairp pats)) nil)
+    ((xar-mnorm-bad-or-p (car pats) vars lang hasg) t)
+    (t (xar-mnorm-bad-or-list-p (cdr pats) vars lang hasg))))
+
+;; Normalizes and validates the clause patterns of a `match`/`recv-match` clause list (`:after` arms kept).
+(def xar-mnorm-clauses (cls vars lang racc)
+  (cond
+    ((null cls) (reverse racc))
+    ((not (pairp cls)) (xar-rev-append racc cls))
+    ((not (pairp (car cls))) (xar-mnorm-clauses (cdr cls) vars lang (cons (car cls) racc)))
+    (t
+     (let* ((cl (car cls))
+            (pat (car cl))
+            (hasg (and (pairp (cdr cl)) (symbolp (cadr cl)) (not (null (cadr cl)))
+                       (equal (string-downcase (str (cadr cl))) ":when"))))
+       (cond
+         ((and (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) ":after"))
+          (xar-mnorm-clauses (cdr cls) vars lang (cons cl racc)))
+         ((and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+          (xar-mnorm-clauses (cdr cls) vars lang (cons (cons '_ (cdr cl)) racc)))
+         (t
+          (progn
+            (xar-mnorm-check-pat pat vars)
+            (if (xar-mnorm-bad-or-p pat vars lang hasg)
+              (error (if (equal lang "go")
+                       "Match error: go rendering does not support variable-binding or-patterns"
+                       (cat "Match error: " lang " rendering does not support a guarded variable-binding or-pattern"
+                            " with overlapping alternatives")))
+              nil)
+            (xar-mnorm-clauses (cdr cls) vars lang (cons cl racc)))))))))
+
+;; Normalizes the clause patterns of one `match`/`recv-match` form.
+(def xar-mnorm-match-form (e vars lang)
+  (cond
+    ((eq (car e) 'recv-match) (cons (car e) (xar-mnorm-clauses (cdr e) vars lang nil)))
+    ((pairp (cdr e)) (cons (car e) (cons (cadr e) (xar-mnorm-clauses (cddr e) vars lang nil))))
+    (t e)))
+
+;; Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
+(def xar-mnorm-eval (e vars lang kstk)
+  (cond
+    ((or (not (pairp e)) (not (xar-proper-list-p e))
+         (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
+     (xar-mnorm-cont e vars lang kstk))
+    (t
+     (let ((e2 (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xar-mnorm-match-form e vars lang) e)))
+       (xar-mnorm-eval (car e2) vars lang (cons (vec nil (cdr e2)) kstk))))))
+
+;; Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
+(def xar-mnorm-cont (val vars lang kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (done (cons val (at fr 0)))
+           (todo (at fr 1)))
+      (if (null todo)
+        (xar-mnorm-cont (reverse done) vars lang (cdr kstk))
+        (xar-mnorm-eval (car todo) vars lang (cons (vec done (cdr todo)) (cdr kstk)))))))
+
+;; Normalizes every match clause pattern of a program before rendering it in `lang`.
+(def xar-mnorm-forms (forms lang)
+  (xar-mnorm-eval forms (xar-mnorm-variants forms (map)) lang nil))
+
 ;; Full rendering pipeline: pre-scan, injective mangling, PascalCase collision fix, banner, body,
 ;; minimal `al_*` prelude, and UTF-8 byte escaping.
-(def xar-render-program-with-cases (forms lang annotate cases docmap)
+(def xar-render-program-with-cases (forms0 lang annotate cases docmap)
+  (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms forms0 lang))))
+    (xar-render-program-dispatch forms lang annotate cases docmap)))
+
+;; Dispatches a (normalized) program to the compact, Go, Erlang or shared py/js/ts/rust renderer.
+(def xar-render-program-dispatch (forms lang annotate cases docmap)
   (cond
     ((equal lang "compact")
      (xar-render-compact forms "" (if annotate (put (map) "annotate" t) (map))))
@@ -9706,7 +9931,7 @@
     ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
     ((symbolp pat)
      (let ((nm (str pat)))
-       (if (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t")
                (xar-adt-zero-field-in-p pat env stbl))
          acc
          (cons (cons pat access) acc))))
@@ -9777,7 +10002,7 @@
         (xar-go-render-match-clauses scrut rem mode lvl env stbl first is-adt multi-ret acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
           (let* ((body (if (null raw-body) (list nil) raw-body))
-                 (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+                 (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
                  (cond-base (if is-wild "true" (xar-go-pat-cond pat scrut env stbl)))
                  (base-true (equal cond-base "true"))
                  (is-else (and (not has-g) base-true))
@@ -11771,7 +11996,7 @@
       ((symbolp pat)
        (let ((nm (str pat)))
          (cond
-           ((or (equal nm "_") (equal nm "else")) (values "_" env pvars))
+           ((equal nm "_") (values "_" env pvars))
            ((equal nm "nil") (values "nil" env pvars))
            ((equal nm "t") (values (if is-adt "_" "true") env pvars))
            ((xar-adt-zero-field-in-p pat env stbl)
@@ -15457,6 +15682,78 @@
                              " js_run=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
                              " rs=" (if rs-ok "t" "nil") " ts=" (if ts-ok "t" "nil") " py_txt=" (if py-txt "t" "nil"))))))))))))))
 
+;; Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output.
+(def xar-st-render-raises-p (forms lang) !try
+  (let ((r (xa-try (lambda () (bind (out _d _s _e _l) (xar-render-program forms lang nil) out)))))
+    (not (eq (at r 0) 'ok))))
+
+;; Tests whether rendering fails closed for every language in a list.
+(def xar-st-render-raises-all-p (forms langs) !try
+  (cond
+    ((null langs) t)
+    ((xar-st-render-raises-p forms (car langs)) (xar-st-render-raises-all-p forms (cdr langs)))
+    (t nil)))
+
+;; Neon-audit #5: nested `else` binds and a top-level `else` head stays the catch-all (live py/node values match the
+;; compiler); asymmetric or-patterns and binding ors a target cannot express faithfully fail closed.
+(def xar-st-else-or-patterns (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(data Wrapper (WrapElse (item any)))\n"
+                "(data Pair2 (P2 (a any) (b any)))\n"
+                "(def f ()\n"
+                "  (let ((else 1))\n"
+                "    (list (match (WrapElse 99) ((WrapElse else) else))\n"
+                "          (match (P2 3 4) ((P2 _ else) else))\n"
+                "          (match 7 (else else))\n"
+                "          (match (P2 5 6) ((or (P2 else 0) (P2 else 6)) else) (_ 0))\n"
+                "          (match (WrapElse 8) ((WrapElse else) :when (> else 5) else) (_ 0)))))\n"
+                "(def g (a b) (match (P2 a b) ((or (P2 x _) (P2 _ x)) :when (>= x 1) x) (_ 0)))\n"))
+         (nogo-src (cat
+                     "(data Wrapper (WrapElse (item any)))\n"
+                     "(def f () (let ((else 1)) (list (match (WrapElse 99) ((WrapElse else) else)) (match 7 (else else)))))\n"))
+         (asym-src "(data Color Red Blue)\n(def f () (let ((else 1)) (match (Blue) ((or Red else) else))))\n")
+         (pres (xar-parse-lisp src))
+         (gres (xar-parse-lisp nogo-src))
+         (ares (xar-parse-lisp asym-src)))
+    (if (or (null (car pres)) (null (car gres)) (null (car ares)))
+      (xar-st-report "else-or-pattern-semantics" nil "self-test source parse error")
+      (let ((forms (cdr pres))
+            (gforms (cdr gres))
+            (aforms (cdr ares)))
+        (bind (py _a _b _c _d) (xar-render-program forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
+            (bind (rs _a3 _b3 _c3 _d3) (xar-render-program gforms "rust" nil)
+              (bind (er _a4 _b4 _c4 _d4) (xar-render-program gforms "erl" nil)
+                (bind (go _a5 _b5 _c5 _d5) (xar-render-program gforms "go" nil)
+                  (xar-with-py-js-check td "elsepat" py js py-ok py-err js-ok js-err
+                    (let* ((pyb (xar-which-cached "python3" td))
+                           (nodeb (xar-which-cached "node" td))
+                           (py-want "[99, 4, 1, 5, 8] 0 3 0")
+                           (pr (if (equal pyb "")
+                                 (progn (xar-skip "python3" "else-pattern python execution" (cat td "/x")) (list 0 py-want ""))
+                                 (sys-exec (list pyb "-") (cat py "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))))
+                           (js-want "99,4,1,5,8 0 3 0")
+                           (jr (if (equal nodeb "")
+                                 (progn (xar-skip "node" "else-pattern node execution" (cat td "/x")) (list 0 js-want ""))
+                                 (sys-exec (list nodeb "-")
+                                   (cat js "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"))))
+                           (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
+                           (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
+                           (rs-ok (not (xar-str-contains-p rs "WrapElse(_)")))
+                           (er-ok (not (xar-str-contains-p er "{wrapelse, _} -> Else")))
+                           (go-ok (xar-has-all go "else__2 := __xar_m." ".Item" "return else__2"))
+                           (rej-asym (xar-st-render-raises-all-p aforms (list "py" "js" "ts" "rust" "go" "erl")))
+                           (rej-guard (xar-st-render-raises-all-p forms (list "rust" "erl" "go")))
+                           (ok (and py-ok js-ok py-run js-run rs-ok er-ok go-ok rej-asym rej-guard)))
+                      (xar-st-report "else-or-pattern-semantics" ok
+                        (if ok
+                          "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded/go binding ors fail closed"
+                          (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
+                               " py_run=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                               " js_run=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                               " rs=" (if rs-ok "t" "nil") " erl=" (if er-ok "t" "nil") " go=" (if go-ok "t" "nil")
+                               " rej_asym=" (if rej-asym "t" "nil") " rej_guard=" (if rej-guard "t" "nil")))))))))))))))
+
 ;; R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
 (def xar-st-r4-11-sem (td) (!io !fs !exec)
   (let* ((src (cat
@@ -16119,7 +16416,7 @@
                                            " n23=" (if n23-chk "t" "nil") " n24=" (if n24-chk "t" "nil") " n25=" (if n25-chk "t" "nil")
                                            " errs=" py-err "|" js-err "|" mts-err "|" ts-err "|" mrs-err "|" lrs-err))))))))))))))))))))
 
-;; Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Dispatch one numbered self-test case (1..32) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -16153,6 +16450,7 @@
     (29 (xar-st-wave2-typing td))
     (30 (xar-st-sol-1-shebang-eof td))
     (31 (xar-st-neon-n23-n24-n25 td))
+    (32 (xar-st-else-or-patterns td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -16253,11 +16551,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 6 10 12 16 21 22 28 29 30 31 32 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 31 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 32 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -16417,8 +16715,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 31))
-                (xar-err (cat "invalid --st-case index (expected 1..31): " sidx)))
+               ((or (fx< idx 1) (fx> idx 32))
+                (xar-err (cat "invalid --st-case index (expected 1..32): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

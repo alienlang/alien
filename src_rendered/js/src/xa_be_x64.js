@@ -10050,7 +10050,11 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
   }
 }
 
-/** Detect whether an IR instruction dereferences a negative `[rbp - k]` offset (illegal in frameless leaves). */
+/**
+ * Detect whether an IR instruction dereferences a negative `[rbp - k]` offset (illegal in frameless leaves).
+ * Detect an instruction addressing `[rbp - k]` (k > 0); used for frameless retry and post-emission frame checks, so
+ * its store list must stay in sync with `xa-be-x64-ins-rbp-below-p` (incl. SHA-NI `movdqu-mx`, opcode 151).
+ */
 function xaBeX64ChkNegRbpP(ins) {
   if ((!pairp(ins))) {
     return null;
@@ -12136,8 +12140,9 @@ function xaBeX64Selftest() {
   const zeroDead = xaBeX64PeepRun([[4n, 8n, 0n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]], cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null);
   const removedSink = [[10n, 7n, 0n], [4n, 11n, 0n], [1n, 8n, 9n], [1n, 10n, 12n], [32n, 6n, 0n], [5n, "e", 9n], [4n, 0n, 7n], [0n, 9n], [21n]];
   const zeroThroughO2 = xaPeepholeO2(xaBeX64PeepRun(removedSink, xaBeX64PeepLabelInfo(removedSink, new Map(), new Map()), -1000000000n, null, null, null, null, null, null));
-  const testAfterNop = [[32n, 6n, 0n], [28n, 6n, 6n], [21n]];
+  const testAfterNop = [[32n, 6n, 0n], [28n, 6n, 6n], [5n, "e", 9n], [4n, 0n, 1n], [0n, 9n], [21n]];
   const testThroughO2 = xaPeepholeO2(xaBeX64PeepRun(testAfterNop, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null));
+  const testO2Tail = [[5n, "e", 9n], [4n, 0n, 1n], [0n, 9n], [21n]];
   const leaCopy = xaBeX64PeepRun([[14n, 11n, 2n, 8n], [1n, 2n, 11n], [14n, 11n, 2n, 8n], [21n]], cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null);
   const leaLive = [[14n, 11n, 2n, 8n], [1n, 2n, 11n], [14n, 11n, 11n, 8n], [21n]];
   const pInv = xaBeX64PeepRun([[5n, "e", 10n], [7n, 20n], [51n], [0n, 9n], [0n, 10n], [7n, 11n], [0n, 11n], [0n, 20n]], cons(mapPut(mapPut(mapPut(new Map(), 20n, true), 11n, true), 10n, true), new Map()), -1000000000n, true, null, null, null, null, null);
@@ -12148,7 +12153,7 @@ function xaBeX64Selftest() {
   const sxSpFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, mapPut(new Map(), 0n, -16n), -32n, -48n, -64n, -80n, 96n, 96n, new Map(), null, new Map(), null, 0n, 0n, new Map(), 0n, 0n, new Map()];
   const sxSpSt = reverse(nth(0n, xaBeX64EmitStorex([[sym("imm-type"), "i32"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 4n], [sym("imm-i"), 16n], [sym("var"), "v"]], new Map(), sxSpLm, sxSpVm, sxSpFr, new Map(), [null, null, cmod0])));
   const sxSpLd = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i64"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 8n], [sym("imm-i"), 16n]], "i64", sxSpLm, sxSpVm, sxSpFr, new Map(), [null, null, cmod0])));
-  const advOk = ((!al_truthy(xaAirErrP(bjRes))) ? (al_truthy(xaBeX64IrHasOpP(bjIr, 140n)) ? (al_truthy(biAndOk) ? (al_truthy(biBjOk) ? (al_equal(zeroLive, liveFlags) ? (al_equal(zeroJump, cons([163n, 8n, 8n], tail(jumpDead))) ? (al_equal(zeroDead, [[163n, 8n, 8n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]]) ? (al_truthy(xaBeX64IrHasExactOpP(zeroThroughO2, [4n, 11n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(testThroughO2, [28n, 6n, 6n])) ? (al_equal(leaCopy, [[14n, 2n, 2n, 8n], [14n, 11n, 2n, 8n], [21n]]) ? (al_equal(leaLive, xaBeX64PeepRun(leaLive, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null)) ? (al_truthy(xaBeX64IrHasExactOpP(flPeep, [28n, 0n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(pInv, [5n, "ne", 20n])) ? ((!(al_truthy(xaBeX64IrHasOpP(pInv, 7n)))) ? ((!(al_truthy(xaBeX64IrHasExactOpP(pDmv, [1n, 3n, 11n])))) ? (al_truthy(xaBeX64IrHasExactOpP(pDmv, [163n, 1n, 1n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [11n, 0n, 23n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [2n, 1n, 3n, 11n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [43n, 0n, 11n, 2n, 16n])) ? ((xaListLen(sxSpSt) === 2n) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [44n, 2n, 0n, 11n, 16n])) ? al_bool((xaListLen(sxSpLd) === 2n)) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const advOk = ((!al_truthy(xaAirErrP(bjRes))) ? (al_truthy(xaBeX64IrHasOpP(bjIr, 140n)) ? (al_truthy(biAndOk) ? (al_truthy(biBjOk) ? (al_equal(zeroLive, liveFlags) ? (al_equal(zeroJump, cons([163n, 8n, 8n], tail(jumpDead))) ? (al_equal(zeroDead, [[163n, 8n, 8n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]]) ? (al_truthy(xaBeX64IrHasExactOpP(zeroThroughO2, [32n, 6n, 0n])) ? (al_truthy(al_or(xaBeX64IrHasExactOpP(zeroThroughO2, [4n, 11n, 0n]), () => xaBeX64IrHasExactOpP(zeroThroughO2, [163n, 11n, 11n]))) ? ((al_equal(testThroughO2, cons([32n, 6n, 0n], testO2Tail)) || al_equal(testThroughO2, cons([28n, 6n, 6n], testO2Tail)) || al_equal(testThroughO2, cons([32n, 6n, 0n], cons([28n, 6n, 6n], testO2Tail)))) ? (al_equal(leaCopy, [[14n, 2n, 2n, 8n], [14n, 11n, 2n, 8n], [21n]]) ? (al_equal(leaLive, xaBeX64PeepRun(leaLive, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null)) ? (al_truthy(xaBeX64IrHasExactOpP(flPeep, [28n, 0n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(pInv, [5n, "ne", 20n])) ? ((!(al_truthy(xaBeX64IrHasOpP(pInv, 7n)))) ? ((!(al_truthy(xaBeX64IrHasExactOpP(pDmv, [1n, 3n, 11n])))) ? (al_truthy(xaBeX64IrHasExactOpP(pDmv, [163n, 1n, 1n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [11n, 0n, 23n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [2n, 1n, 3n, 11n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [43n, 0n, 11n, 2n, 16n])) ? ((xaListLen(sxSpSt) === 2n) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [44n, 2n, 0n, 11n, 16n])) ? al_bool((xaListLen(sxSpLd) === 2n)) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const rawOk = (al_truthy(xaBeX64RawStrAlignOkP(24n)) ? xaBeX64BcloAlignOkP() : null);
   const jitRes = xaBeX64JitSelftest(cmod0);
   const jitOk = al_eq(jitRes, true);

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Or-pattern alternatives must bind the same variables, and a nested `else` counts as a variable.
+(data Color Red Blue)
+
+;; Binds `else` in only one alternative.
+(def main () (match (Blue) ((or Red else) else)))

@@ -2387,12 +2387,13 @@
   (fxor (fxshl m 6) (fxor (fxshl reg 3) rm)))
 
 ;; O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+;; It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
 (def xa-peep-emit (ins acc)
   (let ((op2 (car ins)))
     (if (null acc)
       (case op2
         ((1 94) (if (fx= (nth 1 ins) (nth 2 ins)) acc (cons ins acc)))
-        ((11 12 32 33 34 35 36) (if (equal (nth 2 ins) 0) acc (cons ins acc)))
+        ((34 35 36) (if (equal (nth 2 ins) 0) acc (cons ins acc)))
         (else (cons ins acc)))
       (let* ((prev (car acc))
              (op1 (car prev)))
@@ -2423,7 +2424,7 @@
            (if (and (or (fx= op1 4) (fx= op1 1)) (fx= (nth 1 prev) (nth 1 ins)))
              (xa-peep-emit ins (cdr acc))
              (cons ins acc)))
-          ((11 12 32 33 34 35 36)
+          ((34 35 36)
            (if (equal (nth 2 ins) 0) acc (cons ins acc)))
           (19
            (if (fx= op1 18)
@@ -2471,12 +2472,13 @@
 (def xa-peep-fold-storeload (sreg dreg acc)
   (if (fx= sreg dreg) acc (xa-peep-emit (list 1 dreg sreg) acc)))
 
-;; Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
+;; Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+;; are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
 (def xa-peep-nop-p (ins)
   (let ((op (car ins)))
     (case op
       ((1 94) (fx= (nth 1 ins) (nth 2 ins)))
-      ((11 12 32 33 34 35 36) (equal (nth 2 ins) 0))
+      ((34 35 36) (equal (nth 2 ins) 0))
       (else nil))))
 
 ;; Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream.
@@ -2488,8 +2490,12 @@
            (op (car i1)))
       (case op
         ((0 1 2 4 19 79 80 94) (xa-peep-loop r1 (xa-peep-emit i1 acc)))
-        ((11 12 32 33 34 35 36)
+        ((34 35 36)
          (if (equal (nth 2 i1) 0)
+           (xa-peep-loop r1 acc)
+           (xa-peep-loop r1 (cons i1 acc))))
+        ((11 12 32 33)
+         (if (xa-peep-dead-zero-alu-p i1 (xa-peep-next-real-ins r1))
            (xa-peep-loop r1 acc)
            (xa-peep-loop r1 (cons i1 acc))))
         (else (xa-peep-loop r1 (cons i1 acc)))))))
@@ -2673,6 +2679,14 @@
       ((9 10 11 12 13 21 22 23 24 25 26 27 28 31 32 33 59) t)
       (else nil))))
 
+;; Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+;; instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+(def xa-peep-dead-zero-alu-p (ins next-ins)
+  (let ((op (car ins)))
+    (and (or (fx= op 11) (fx= op 12) (fx= op 32) (fx= op 33))
+         (equal (nth 2 ins) 0)
+         (xa-peep-eflags-safe-next-p next-ins))))
+
 ;; Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 (def xa-peep-next-real-ins (xs)
   (cond
@@ -2696,9 +2710,10 @@
       (t (cons ins acc)))))
 
 ;; Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+;; EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
 (def xa-peep-o2-emit (ins acc next-ins)
   (if (null acc)
-    (cons ins acc)
+    (if (xa-peep-dead-zero-alu-p ins next-ins) acc (cons ins acc))
     (let* ((prev (car acc))
            (op1 (car prev))
            (op2 (car ins)))
@@ -2762,7 +2777,7 @@
            (t (cons ins acc))))
         (11
           (cond
-            ((and (equal (nth 2 ins) 0) (xa-peep-eflags-safe-next-p next-ins)) acc)
+            ((xa-peep-dead-zero-alu-p ins next-ins) acc)
             ((and (fx= op1 11) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let ((sum (+ (nth 2 prev) (nth 2 ins))))
                (cond
@@ -2772,7 +2787,7 @@
             (t (cons ins acc))))
         (12
           (cond
-            ((and (equal (nth 2 ins) 0) (xa-peep-eflags-safe-next-p next-ins)) acc)
+            ((xa-peep-dead-zero-alu-p ins next-ins) acc)
             ((and (fx= op1 12) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let ((sum (+ (nth 2 prev) (nth 2 ins))))
                (cond
@@ -2800,7 +2815,7 @@
         (34
           (cond
             ((equal (nth 2 ins) 0) acc)
-            ((and (fx= op1 34) (fx= (nth 1 prev) (nth 1 ins)))
+            ((and (fx= op1 34) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let* ((k1 (nth 2 prev))
                     (k2 (nth 2 ins))
                     (sum (+ k1 k2)))
@@ -2811,7 +2826,7 @@
         (36
           (cond
             ((equal (nth 2 ins) 0) acc)
-            ((and (fx= op1 36) (fx= (nth 1 prev) (nth 1 ins)))
+            ((and (fx= op1 36) (fx= (nth 1 prev) (nth 1 ins)) (xa-peep-eflags-safe-next-p next-ins))
              (let* ((k1 (nth 2 prev))
                     (k2 (nth 2 ins))
                     (sum (+ k1 k2)))
@@ -2819,8 +2834,10 @@
                  (xa-peep-o2-emit (list 36 (nth 1 ins) sum) (cdr acc) next-ins)
                  (cons ins acc))))
             (t (cons ins acc))))
-        ((32 33 35)
+        (35
          (if (equal (nth 2 ins) 0) acc (cons ins acc)))
+        ((32 33)
+         (if (xa-peep-dead-zero-alu-p ins next-ins) acc (cons ins acc)))
         (79
          (if (and (fx= op1 79) (fx= (nth 1 prev) (nth 1 ins)) (fx= (nth 2 prev) (nth 2 ins)))
            acc

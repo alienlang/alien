@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 565 fns, 0 structs | 50 effectful]
+// [Alien pure view (rust) | 566 fns, 0 structs | 50 effectful]
 // effects: sys-exec=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1719,12 +1719,22 @@ pub fn xao_intvars_del_params(params: Vec<Val>, iv: XaoSymAnyMap) -> XaoSymAnyMa
     }
 }
 
-/// Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals.
+/// Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
+/// top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
 pub fn xao_collect_match_pat_vars(pat: Val, acc: Val) -> Val {
+    if al_eq(pat, sym("else")) {
+        acc
+    } else {
+        xao_collect_match_subpat_vars(pat, acc)
+    }
+}
+
+/// Collect variable symbols bound by a (sub-)pattern, where every symbol except `_`, `nil` and `t` binds.
+pub fn xao_collect_match_subpat_vars(pat: Val, acc: Val) -> Val {
     if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
         acc
     } else if symbolp(pat) {
-        if (al_eq(pat, sym("_")) || al_eq(pat, sym("else"))) {
+        if al_eq(pat, sym("_")) {
             acc
         } else {
             cons(pat, acc)
@@ -1745,9 +1755,9 @@ pub fn xao_collect_match_pat_vars_list(pats: Val, acc: Val) -> Val {
     if pats.is_none() {
         acc
     } else if pairp(pats) {
-        xao_collect_match_pat_vars_list(tail(pats), xao_collect_match_pat_vars(head(pats), acc))
+        xao_collect_match_pat_vars_list(tail(pats), xao_collect_match_subpat_vars(head(pats), acc))
     } else {
-        xao_collect_match_pat_vars(pats, acc)
+        xao_collect_match_subpat_vars(pats, acc)
     }
 }
 
@@ -8281,7 +8291,10 @@ pub fn xao_st_test_sprint234(laws: Val) -> Val {
     let sh_gen = xao_collect_top_shadow(vec![vec![sym("struct"), vec![sym("box"), sym("a")], vec![sym("val"), sym("a")]], vec![sym("data"), vec![sym("opt"), sym("a")], vec![sym("n")], vec![sym("s"), vec![sym("v"), sym("a")]]], vec![sym("module"), sym("q"), vec![sym("def"), sym("h"), vec![sym("x")], sym("x")]]], HashMap::new());
     let sh_ok = (sh_gen.contains_key(sym("box")) && (sh_gen.contains_key(sym("make-box")) && (sh_gen.contains_key(sym("box-val")) && (sh_gen.contains_key(sym("opt")) && (sh_gen.contains_key(sym("opt-p")) && (sh_gen.contains_key(sym("s-v")) && sh_gen.contains_key(sym("q/h"))))))));
     let t7 = xao_st_report("sp234-generic-and-mod-shadow", sh_ok, "generic Box/Opt and module shadows collected");
-    (if al_truthy(t1) { (if al_truthy(t2) { (if al_truthy(t3) { (if al_truthy(t4) { (if al_truthy(t5) { (if al_truthy(t6) { (if al_truthy(t6b) { t7 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    let else_src = concat("(data Wrapper (WrapElse (item any)))\n", "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n");
+    let else_exp = vec![vec![sym("data"), sym("wrapper"), vec![sym("wrapelse"), vec![sym("item"), sym("any")]]], vec![sym("def"), sym("f"), vec![vec![sym("else"), sym("i64")]], vec![sym("match"), vec![sym("wrapelse"), "s"], vec![vec![sym("wrapelse"), sym("else")], vec![sym("*"), sym("else"), 0]], vec![sym("else"), sym("else")]]]];
+    let t8 = xao_st_check_prog("sp234-nested-else-pattern-shadow", else_src, else_exp, laws);
+    (if al_truthy(t1) { (if al_truthy(t2) { (if al_truthy(t3) { (if al_truthy(t4) { (if al_truthy(t5) { (if al_truthy(t6) { (if al_truthy(t6b) { (if al_truthy(t7) { t8 } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.

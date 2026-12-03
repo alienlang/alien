@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 565 fns, 0 structs | 50 effectful]
+// [Alien pure view (js) | 566 fns, 0 structs | 50 effectful]
 // effects: sys-exec=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1992,12 +1992,24 @@ function xaoIntvarsDelParams(params, iv) {
   }
 }
 
-/** Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. */
+/**
+ * Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
+ * top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
+ */
 function xaoCollectMatchPatVars(pat, acc) {
+  if (al_eq(pat, sym("else"))) {
+    return acc;
+  } else {
+    return xaoCollectMatchSubpatVars(pat, acc);
+  }
+}
+
+/** Collect variable symbols bound by a (sub-)pattern, where every symbol except `_`, `nil` and `t` binds. */
+function xaoCollectMatchSubpatVars(pat, acc) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return acc;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")))) {
+    if (al_eq(pat, sym("_"))) {
       return acc;
     } else {
       return cons(pat, acc);
@@ -2018,9 +2030,9 @@ function xaoCollectMatchPatVarsList(pats, acc) {
   if ((pats === null)) {
     return acc;
   } else if (pairp(pats)) {
-    return xaoCollectMatchPatVarsList(tail(pats), xaoCollectMatchPatVars(head(pats), acc));
+    return xaoCollectMatchPatVarsList(tail(pats), xaoCollectMatchSubpatVars(head(pats), acc));
   } else {
-    return xaoCollectMatchPatVars(pats, acc);
+    return xaoCollectMatchSubpatVars(pats, acc);
   }
 }
 
@@ -9079,7 +9091,10 @@ function xaoStTestSprint234(laws) {
   const shGen = xaoCollectTopShadow([[sym("struct"), [sym("box"), sym("a")], [sym("val"), sym("a")]], [sym("data"), [sym("opt"), sym("a")], [sym("n")], [sym("s"), [sym("v"), sym("a")]]], [sym("module"), sym("q"), [sym("def"), sym("h"), [sym("x")], sym("x")]]], new Map());
   const shOk = (al_bool(shGen.has(sym("box"))) && (al_bool(shGen.has(sym("make-box"))) && (al_bool(shGen.has(sym("box-val"))) && (al_bool(shGen.has(sym("opt"))) && (al_bool(shGen.has(sym("opt-p"))) && (al_bool(shGen.has(sym("s-v"))) && al_bool(shGen.has(sym("q/h")))))))));
   const t7 = xaoStReport("sp234-generic-and-mod-shadow", shOk, "generic Box/Opt and module shadows collected");
-  return (al_truthy(t1) ? (al_truthy(t2) ? (al_truthy(t3) ? (al_truthy(t4) ? (al_truthy(t5) ? (al_truthy(t6) ? (al_truthy(t6b) ? t7 : null) : null) : null) : null) : null) : null) : null);
+  const elseSrc = ("(data Wrapper (WrapElse (item any)))\n" + "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n");
+  const elseExp = [[sym("data"), sym("wrapper"), [sym("wrapelse"), [sym("item"), sym("any")]]], [sym("def"), sym("f"), [[sym("else"), sym("i64")]], [sym("match"), [sym("wrapelse"), "s"], [[sym("wrapelse"), sym("else")], [sym("*"), sym("else"), 0n]], [sym("else"), sym("else")]]]];
+  const t8 = xaoStCheckProg("sp234-nested-else-pattern-shadow", elseSrc, elseExp, laws);
+  return (al_truthy(t1) ? (al_truthy(t2) ? (al_truthy(t3) ? (al_truthy(t4) ? (al_truthy(t5) ? (al_truthy(t6) ? (al_truthy(t6b) ? (al_truthy(t7) ? t8 : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution. */

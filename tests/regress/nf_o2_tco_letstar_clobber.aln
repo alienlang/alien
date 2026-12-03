@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-Audit-P3Perf P1 (+ the 6-argument variant): an -O2 self-TCO update wrote a new parameter value into a home a
+;; tail let* had reclaimed, then an inlined helper in a later argument bound its parameter into that same register.
+
+;; Small helpers the -O2 inliner expands at the self-tail-call argument sites.
+(def- h1 (x) (car (cdr (list 0 (fx+ x 3)))))
+(def- g1 (x) (fx+ x 3))
+(def- g2 (x y) (fx+ (fx* (fxand x 255) 2) (fxand y 1023)))
+(def- g3 (x) (let* ((a (fxand x 4095)) (b (fx+ a 1))) (fx- b 7)))
+(def- g4 (x y z) (fx+ (fxand x 255) (fx- (fxand y 255) (fxand z 255))))
+
+;; Self-TCO loop whose tail let* makes the p0/p4 homes dead before three parameters are rewritten (-O2 gave (7 10)).
+(def- b6 ((q i64) (p0 i64) (p4 i64) (n i64))
+  (if (fx<= n 0) (list p0 p4)
+    (let* ((x0 (fx- n))) (b6 q x0 (h1 7) (fx- n 1)))))
+
+;; Six data parameters with nested inlined calls in arguments 5 and 6: evaluating argument 6 clobbered the
+;; new p1 (-O2 gave p1 = 4081 instead of 1).
+(def- f8 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (n i64))
+  (if (fx<= n 0) (list p0 p1 p2 p3 p4 p5)
+    (let* ((v0 (fx- p1 (g4 p1 p0 p0))) (v1 (fx- (fx- p1 -4))))
+      (f8 p3 n (fx- p5) p3 (g3 (g1 7)) (g2 (g3 -9) (fx+ v0 p2)) (fx- n 1)))))
+
+(def main () (list (b6 9 267 -5 1) (f8 50 -6 -2 -22 -21 13 1)))

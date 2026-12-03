@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 794 fns, 0 structs | 58 effectful]
+// [Alien pure view (ts) | 821 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -639,7 +639,7 @@ export function xalImpureOpP(sym_2: unknown): unknown {
     return null;
   } else {
     const s = stringDowncase(String(sym_2));
-    return (al_equal(s, "defvar") ? true : (al_equal(s, "setq") ? true : (al_equal(s, "while") ? true : (al_equal(s, "print") ? true : (al_equal(s, "print-err") ? true : (al_equal(s, "write-stdout") ? true : (al_equal(s, "read-file") ? true : (al_equal(s, "write-file") ? true : (al_equal(s, "append-file") ? true : (al_equal(s, "bytes-write-file") ? true : (al_equal(s, "bytes-patch-u32") ? true : (al_equal(s, "read-line") ? true : (al_equal(s, "mmap-file") ? true : (al_equal(s, "cli-args") ? true : (al_equal(s, "spawn") ? true : (al_equal(s, "pmap") ? true : (al_equal(s, "pmap-vec") ? true : (al_equal(s, "pfold") ? true : (al_equal(s, "future") ? true : (al_equal(s, "force") ? true : (al_equal(s, "futurep") ? true : (al_equal(s, "self") ? true : (al_equal(s, "send") ? true : (al_equal(s, "recv") ? true : (al_equal(s, "recv-timeout") ? true : (al_equal(s, "monitor") ? true : (al_equal(s, "make-pid") ? true : (al_equal(s, "xa-write-elf-raw") ? true : (al_equal(s, "xa-try") ? true : (al_equal(s, "error") ? true : (al_equal(s, "return-val") ? true : (al_equal(s, "catch-return") ? true : (al_equal(s, "apply") ? true : (al_equal(s, "funcall") ? true : al_or(xalStrStartsWithP(s, "sys-"), () => al_or(xalStrStartsWithP(s, "proc-"), () => al_or(xalStrStartsWithP(s, "unix-"), () => al_or(xalStrStartsWithP(s, "node-"), () => al_or(xalStrStartsWithP(s, "xa-jit-"), () => al_or(xalStrStartsWithP(s, "f64-vec-"), () => (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum"))))))))))))))))))))))))))))))))))))))))));
+    return (al_equal(s, "defvar") ? true : (al_equal(s, "setq") ? true : (al_equal(s, "while") ? true : (al_equal(s, "print") ? true : (al_equal(s, "print-err") ? true : (al_equal(s, "write-stdout") ? true : (al_equal(s, "read-file") ? true : (al_equal(s, "write-file") ? true : (al_equal(s, "append-file") ? true : (al_equal(s, "bytes-write-file") ? true : (al_equal(s, "bytes-patch-u32") ? true : (al_equal(s, "read-line") ? true : (al_equal(s, "mmap-file") ? true : (al_equal(s, "cli-args") ? true : (al_equal(s, "spawn") ? true : (al_equal(s, "pmap") ? true : (al_equal(s, "pmap-vec") ? true : (al_equal(s, "pfold") ? true : (al_equal(s, "future") ? true : (al_equal(s, "force") ? true : (al_equal(s, "futurep") ? true : (al_equal(s, "self") ? true : (al_equal(s, "send") ? true : (al_equal(s, "recv") ? true : (al_equal(s, "recv-timeout") ? true : (al_equal(s, "monitor") ? true : (al_equal(s, "make-pid") ? true : (al_equal(s, "xa-write-elf-raw") ? true : (al_equal(s, "xa-try") ? true : (al_equal(s, "error") ? true : (al_equal(s, "return-val") ? true : (al_equal(s, "catch-return") ? true : (al_equal(s, "apply") ? true : (al_equal(s, "funcall") ? true : al_or(xalStrStartsWithP(s, "sys-"), () => (al_equal(s, "proc-spawn") ? true : (al_equal(s, "proc-write") ? true : (al_equal(s, "proc-read-line") ? true : (al_equal(s, "proc-wait") ? true : al_or(xalStrStartsWithP(s, "unix-"), () => al_or(xalStrStartsWithP(s, "node-"), () => al_or(xalStrStartsWithP(s, "xa-jit-"), () => al_or(xalStrStartsWithP(s, "f64-vec-"), () => (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum")))))))))))))))))))))))))))))))))))))))))))));
   }
 }
 
@@ -1457,12 +1457,15 @@ export function xalPureAddPatVarsList(pats: unknown, bnd: unknown, vmap: unknown
   }
 }
 
-/** Adds variables bound by a match pattern (excluding wildcards, quotes, and nullary data ctors) to scope. */
+/**
+ * Adds variables bound by a match pattern (excluding wildcards, quotes, and nullary data ctors) to scope; patterns
+ * are pre-normalized by `xal-mnorm-pat`, so any `else` left in a pattern is an ordinary binder.
+ */
 export function xalPureAddPatVars(pat: unknown, bnd: unknown, vmap: unknown): unknown {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return bnd;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return bnd;
     } else {
       return mapPut(bnd, pat, true);
@@ -4586,7 +4589,7 @@ export function xalAvalPatConds(pat: unknown, sv: unknown, vmap: unknown, smap: 
   } else if ((numberp(pat) || stringp(pat))) {
     return cons(("decide (" + sv + " = " + xalEmitDatum(pat) + ")"), acc);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")))) {
+    if (al_eq(pat, sym("_"))) {
       return acc;
     } else if (((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
       const vi = vmap.get(pat);
@@ -4663,12 +4666,15 @@ export function xalAvalPatVecBinds(pats: unknown, sv: unknown, idx: unknown, vma
   }
 }
 
-/** Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern. */
+/**
+ * Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
+ * `xal-mnorm-pat` binds like any variable).
+ */
 export function xalAvalPatBinds(pat: unknown, sv: unknown, vmap: unknown, smap: unknown, bnds: unknown, bvs: unknown): unknown {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(bnds, bvs);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return cons(bnds, bvs);
     } else {
       return cons(cons(cons(xalLeanVar(pat), sv), bnds), cons(pat, bvs));
@@ -4745,9 +4751,12 @@ export function xalMatchHasAdtP(clauses: unknown, vmap: unknown): unknown {
   }
 }
 
-/** Recognizes `t` or case-insensitive `else` default pattern markers. */
-export function xalPatTOrElseP(pat: unknown): unknown {
-  return (al_eq(pat, true) || (symbolp(pat) && al_equal(stringDowncase(String(pat)), "else")));
+/**
+ * Recognizes a bare `t` alternative of an `(or ...)` pattern: a literal `t`, never an ADT wildcard (an `else`
+ * alternative is an ordinary binder).
+ */
+export function xalPatOrLitTP(pat: unknown): unknown {
+  return al_eq(pat, true);
 }
 
 /** Tags each match clause with whether it originated from an expanded `(or ...)` pattern. */
@@ -4803,7 +4812,7 @@ export function xalEmitMatchClauses(clauses: unknown, nf: unknown, intVars: unkn
       } else {
         const vmap = xalTenvVmap(tenv);
         const smap = xalTenvSmap(tenv);
-        const isWild = (al_eq(pat, sym("_")) ? true : ((!al_truthy(fromOr)) ? (al_eq(pat, sym("else")) ? true : (al_eq(pat, true) ? isAdt : null)) : null));
+        const isWild = (al_eq(pat, sym("_")) ? true : ((!al_truthy(fromOr)) ? (al_eq(pat, true) ? isAdt : null) : null));
         const conds = (al_truthy(isWild) ? null : reverse(xalAvalPatConds(pat, "__xal_m", vmap, smap, null)));
         const bres = (al_truthy(isWild) ? cons(null, null) : xalAvalPatBinds(pat, "__xal_m", vmap, smap, null, null));
         const rbnds = head(bres);
@@ -7531,12 +7540,17 @@ export function xalF32ValSafeP(vexpr: unknown, vt: unknown): unknown {
   }
 }
 
-/** Validates that every element in a literal list fits the target typed vector's element domain. */
+/**
+ * Validates that every element in a literal list fits the target typed vector's element domain.
+ * A quoted list is data, never code: its elements must be numeric literals (`(+ 1 2)` there traps at runtime).
+ */
 export function xalVecElemsSafeP(kind: unknown, xs: unknown, vt: unknown, quoted: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else {
-    const ok = (al_eq(kind, sym("i64")) ? (((quoted === null) || numberp(head(xs))) ? xalI64ValSafeP(head(xs), vt) : null) : (al_eq(kind, sym("i32")) ? xalI32ValSafeP(head(xs), vt) : (al_eq(kind, sym("u8")) ? xalU8ValSafeP(head(xs), vt) : xalF32ValSafeP(head(xs), vt))));
+    const x = head(xs);
+    const litOk = (al_bool((quoted === null)) || (numberp(x) || (al_eq(kind, sym("f32")) && f64p(x))));
+    const ok = (al_truthy(litOk) ? (al_eq(kind, sym("i64")) ? xalI64ValSafeP(x, vt) : (al_eq(kind, sym("i32")) ? xalI32ValSafeP(x, vt) : (al_eq(kind, sym("u8")) ? xalU8ValSafeP(x, vt) : xalF32ValSafeP(x, vt)))) : null);
     if (al_truthy(ok)) {
       return xalVecElemsSafeP(kind, tail(xs), vt, quoted);
     } else {
@@ -8260,7 +8274,7 @@ export function xalPatCatchAllLikeP(pat: unknown, tenv: unknown): unknown {
 export function xalPatIrrefutableP(pat: unknown, tenv: unknown): unknown {
   if (((pat === null) || al_eq(pat, true))) {
     return null;
-  } else if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")))) {
+  } else if (al_eq(pat, sym("_"))) {
     return true;
   } else if (symbolp(pat)) {
     const vmap = xalTenvVmap(tenv);
@@ -8315,7 +8329,7 @@ export function xalClausesHaveFallbackP(clauses: unknown, tenv: unknown): unknow
     const sr = xalSplitMatchClause(cl);
     if (((!(al_at(sr, 0n) === null)) && (al_at(sr, 2n) === null))) {
       const p = al_at(sr, 1n);
-      if (((!(al_truthy(fromOr) && al_truthy(xalPatTOrElseP(p)))) && (al_truthy(xalPatIrrefutableP(p, tenv)) || (al_eq(p, true) && pairp(clauses))))) {
+      if (((!(al_truthy(fromOr) && al_truthy(xalPatOrLitTP(p)))) && (al_truthy(xalPatIrrefutableP(p, tenv)) || (al_eq(p, true) && pairp(clauses))))) {
         return true;
       } else {
         return xalClausesHaveFallbackP(tail(clauses), tenv);
@@ -8390,7 +8404,7 @@ export function xalTypedMatchPat(pat: unknown, expectedK: unknown, vt: unknown, 
  * variable pattern binds (the possibly-unvalidated scrutinee kind).
  */
 export function xalTypedMatchPatCore(pat: unknown, expectedK: unknown, bindK: unknown, vt: unknown, tenv: unknown, topP: unknown, isLast: unknown): unknown {
-  if ((al_truthy(topP) && (al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || (al_eq(pat, true) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))))))) {
+  if ((al_truthy(topP) && (al_eq(pat, sym("_")) || (al_eq(pat, true) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))))))) {
     return cons(true, ["_", vt]);
   } else if ((pat === null)) {
     if (al_equal(expectedK, sym("bool"))) {
@@ -8418,7 +8432,7 @@ export function xalTypedMatchPatCore(pat: unknown, expectedK: unknown, bindK: un
     }
   } else if (symbolp(pat)) {
     const vmap = xalTenvVmap(tenv);
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")))) {
+    if (al_eq(pat, sym("_"))) {
       return cons(true, ["_", vt]);
     } else if (((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null) && pairp(expectedK) && al_truthy(xalnTagP(expectedK, sym("data"))) && al_eq(head(tail(expectedK)), al_at(vmap.get(pat), 0n)))) {
       const vi = vmap.get(pat);
@@ -8695,7 +8709,7 @@ export function xalEtaFlatBinders(args: unknown, idx: unknown, vmap: unknown, ac
     const a = head(args);
     if (al_eq(a, sym("_"))) {
       return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(("__xal_rc" + String(idx)), acc));
-    } else if ((symbolp(a) && (!(a === null)) && (!(al_eq(a, true))) && (!(al_eq(a, sym("else")))) && (!((!(vmap === null)) && vmap.has(a) && (al_at(vmap.get(a), 2n) === null))))) {
+    } else if ((symbolp(a) && (!(a === null)) && (!(al_eq(a, true))) && (!((!(vmap === null)) && vmap.has(a) && (al_at(vmap.get(a), 2n) === null))))) {
       return xalEtaFlatBinders(tail(args), al_wrap((idx + 1n)), vmap, cons(xalLeanVar(a), acc));
     } else {
       return cons(null, null);
@@ -8778,7 +8792,7 @@ export function xalTypedMatchClausesWith(clauses: unknown, scrutStr: unknown, sk
           return xalTypedMatchClausesWith(xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(clauses)), scrutStr, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild);
         }
       } else {
-        const isOrTElse = (al_truthy(fromOr) ? xalPatTOrElseP(pat) : null);
+        const isOrTElse = (al_truthy(fromOr) ? xalPatOrLitTP(pat) : null);
         if (((al_truthy(isOrTElse) && pairp(bk) && al_truthy(xalnTagP(bk, sym("data")))) || (al_truthy(xalUtdP(sk)) && pairp(bk) && (al_truthy(xalnTagP(bk, sym("data"))) || al_truthy(xalnTagP(bk, sym("struct")))) && al_truthy(xalPatCatchAllLikeP(pat, tenv))))) {
           return cons(null, null);
         } else {
@@ -11220,6 +11234,83 @@ export function xalCheckDupPvarsOr(arms: unknown, seen: unknown, vmap: unknown, 
   }
 }
 
+/**
+ * Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative), mirroring
+ * the compiler's binder-consistency rule.
+ */
+export function xalOrAltVars(pat: unknown, vmap: unknown, acc: unknown): unknown {
+  if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
+    return acc;
+  } else if (symbolp(pat)) {
+    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      return acc;
+    } else {
+      return mapPut(acc, pat, true);
+    }
+  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)))) {
+    if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+      return acc;
+    } else if (al_eq(head(pat), sym("or"))) {
+      if (pairp(tail(pat))) {
+        return xalOrAltVars(head(tail(pat)), vmap, acc);
+      } else {
+        return acc;
+      }
+    } else {
+      return xalOrAltVarsList(tail(pat), vmap, acc);
+    }
+  } else {
+    return acc;
+  }
+}
+
+/** Folds `xal-or-alt-vars` over the sub-patterns of a compound pattern. */
+export function xalOrAltVarsList(pats: unknown, vmap: unknown, acc: unknown): unknown {
+  if (pairp(pats)) {
+    return xalOrAltVarsList(tail(pats), vmap, xalOrAltVars(head(pats), vmap, acc));
+  } else {
+    return acc;
+  }
+}
+
+/** Tests whether every key of a variable list is present in a variable map. */
+export function xalKeysInP(ks: unknown, m: unknown): unknown {
+  if ((ks === null)) {
+    return true;
+  } else if (m.has(head(ks))) {
+    return xalKeysInP(tail(ks), m);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rejects an empty `(or)` and `or` alternatives that bind different variables (the compiler's compile errors), so
+ * an alternative's body can never silently read an outer binding.
+ */
+export function xalCheckOrAltsSym(arms: unknown, vmap: unknown): unknown {
+  if ((arms === null)) {
+    return cons(null, "Match error: invalid or-pattern");
+  } else {
+    const ref = xalOrAltVars(head(arms), vmap, new Map());
+    return xalCheckOrAltsSymLoop(tail(arms), vmap, ref);
+  }
+}
+
+/** Compares each remaining `or` alternative's bound-variable set with the first alternative's. */
+export function xalCheckOrAltsSymLoop(arms: unknown, vmap: unknown, ref: unknown): unknown {
+  if ((arms === null)) {
+    return cons(true, null);
+  } else {
+    const vs = xalOrAltVars(head(arms), vmap, new Map());
+    if (((al_len(vs) === al_len(ref)) && al_truthy(xalKeysInP(mapKeys(vs), ref)))) {
+      return xalCheckOrAltsSymLoop(tail(arms), vmap, ref);
+    } else {
+      return cons(null, "Match error: or-pattern alternatives must bind identical variables");
+    }
+  }
+}
+
 /** Checks a sequence of sub-patterns for duplicate variable bindings after Lean identifier sanitization. */
 export function xalCheckDupPvarsList(pats: unknown, seen: unknown, vmap: unknown, smap: unknown): unknown {
   if ((pats === null)) {
@@ -11234,7 +11325,7 @@ export function xalCheckDupPvarsPat(pat: unknown, seen: unknown, vmap: unknown, 
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(true, seen);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return cons(true, seen);
     } else {
       const lid = xalLeanIdent(pat);
@@ -11250,7 +11341,7 @@ export function xalCheckDupPvarsPat(pat: unknown, seen: unknown, vmap: unknown, 
     if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
       return cons(true, seen);
     } else if (al_eq(hd, sym("or"))) {
-      return xalCheckDupPvarsOr(args, seen, vmap, smap);
+      return xalLetOk((_sym(xalCheckOrAltsSym(args, vmap)))(), xalCheckDupPvarsOr(args, seen, vmap, smap));
     } else {
       return xalCheckDupPvarsList(args, seen, vmap, smap);
     }
@@ -11332,9 +11423,9 @@ export function xalMatchExhaustStep(cls: unknown, hasAdt: unknown, covWild: unkn
     const pat = al_at(item, 0n);
     const hasg = al_at(item, 1n);
     const fromOr = al_at(item, 2n);
-    const isOrTElse = (al_truthy(fromOr) ? xalPatTOrElseP(pat) : null);
+    const isOrTElse = (al_truthy(fromOr) ? xalPatOrLitTP(pat) : null);
     if ((al_truthy(hasAdt) && al_truthy(isOrTElse))) {
-      return cons(null, "Lean verify error: t/else inside (or ...) is not an ADT wildcard");
+      return cons(null, "Lean verify error: t inside (or ...) is not an ADT wildcard");
     } else {
       const isLast = al_bool((tail(cls) === null));
       const vmap = xalTenvVmap(tenv);
@@ -11366,6 +11457,109 @@ export function xalMatchExhaustStep(cls: unknown, hasAdt: unknown, covWild: unkn
   }
 }
 
+/**
+ * Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+ * common position); nil means they may overlap.
+ */
+export function xalPatsDisjointP(p1: unknown, p2: unknown, vmap: unknown): unknown {
+  const c1 = xalPatCtorName(p1, vmap);
+  const c2 = xalPatCtorName(p2, vmap);
+  if (((!(c1 === null)) && (!(c2 === null)))) {
+    if (al_eq(c1, c2)) {
+      return (pairp(p1) ? (pairp(p2) ? xalPatsDisjointListP(tail(p1), tail(p2), vmap) : null) : null);
+    } else {
+      return true;
+    }
+  } else if ((numberp(p1) && numberp(p2))) {
+    return al_bool((!(al_equal(p1, p2))));
+  } else if ((stringp(p1) && stringp(p2))) {
+    return al_bool((!(al_equal(p1, p2))));
+  } else if ((((p1 === null) && al_eq(p2, true)) || (al_eq(p1, true) && (p2 === null)))) {
+    return true;
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("cons")) && al_eq(head(p2), sym("cons")) && (xalProperListLen(p1) === 3n) && (xalProperListLen(p2) === 3n))) {
+    return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("vec")) && al_eq(head(p2), sym("vec")) && al_truthy(xalProperListP(p1)) && al_truthy(xalProperListP(p2)))) {
+    if ((xalProperListLen(p1) === xalProperListLen(p2))) {
+      return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
+    } else {
+      return true;
+    }
+  } else if ((pairp(p1) && pairp(p2) && al_eq(head(p1), sym("list")) && al_eq(head(p2), sym("list")) && al_truthy(xalProperListP(p1)) && al_truthy(xalProperListP(p2)))) {
+    if ((xalProperListLen(p1) === xalProperListLen(p2))) {
+      return xalPatsDisjointListP(tail(p1), tail(p2), vmap);
+    } else {
+      return true;
+    }
+  } else if (((al_truthy(xalPatSeqKindP(p1, sym("list"))) && al_truthy(xalPatSeqKindP(p2, sym("vec")))) || (al_truthy(xalPatSeqKindP(p1, sym("vec"))) && al_truthy(xalPatSeqKindP(p2, sym("list")))))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap. */
+export function xalPatSeqKindP(p: unknown, kind: unknown): unknown {
+  return (pairp(p) ? (symbolp(head(p)) ? (al_eq(kind, sym("vec")) ? al_eq(head(p), sym("vec")) : (al_eq(head(p), sym("cons")) || al_eq(head(p), sym("list")))) : null) : null);
+}
+
+/** Tests whether some pair of corresponding sub-patterns is disjoint. */
+export function xalPatsDisjointListP(ps1: unknown, ps2: unknown, vmap: unknown): unknown {
+  if (((!pairp(ps1)) || (!pairp(ps2)))) {
+    return null;
+  } else if (al_truthy(xalPatsDisjointP(head(ps1), head(ps2), vmap))) {
+    return true;
+  } else {
+    return xalPatsDisjointListP(tail(ps1), tail(ps2), vmap);
+  }
+}
+
+/** Returns the ADT constructor a pattern requires (nullary symbol or constructor head), or nil. */
+export function xalPatCtorName(pat: unknown, vmap: unknown): unknown {
+  if ((vmap === null)) {
+    return null;
+  } else if ((symbolp(pat) && (!(pat === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
+    return pat;
+  } else if ((pairp(pat) && symbolp(head(pat)) && vmap.has(head(pat)))) {
+    return head(pat);
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether an alternative is disjoint from every alternative in a list. */
+export function xalPatDisjointAllP(p: unknown, ps: unknown, vmap: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (al_truthy(xalPatsDisjointP(p, head(ps), vmap))) {
+    return xalPatDisjointAllP(p, tail(ps), vmap);
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether the alternatives of an `or` pattern are pairwise disjoint. */
+export function xalOrAltsDisjointP(alts: unknown, vmap: unknown): unknown {
+  if ((alts === null)) {
+    return true;
+  } else if (al_truthy(xalPatDisjointAllP(head(alts), tail(alts), vmap))) {
+    return xalOrAltsDisjointP(tail(alts), vmap);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * A guarded `or` arm tests its guard only with the first matching alternative (the per-alternative expansion would
+ * retry later ones), so a variable-binding guarded `or` must have pairwise disjoint alternatives or fail closed.
+ */
+export function xalCheckGuardedOr(pat: unknown, hasg: unknown, vmap: unknown): unknown {
+  if ((al_truthy(hasg) && pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))) && (al_len(xalOrAltVars(pat, vmap, new Map())) > 0n) && (!(al_truthy(xalOrAltsDisjointP(tail(pat), vmap)))))) {
+    return cons(null, "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint");
+  } else {
+    return cons(true, null);
+  }
+}
+
 /** Checks every arm of a `match` for duplicate pattern variables and queues guards and bodies for nested match checks. */
 export function xalCheckMatchDupsClauses(clauses: unknown, vmap: unknown, smap: unknown, stk: unknown, tenv: unknown): unknown {
   if ((clauses === null)) {
@@ -11380,7 +11574,7 @@ export function xalCheckMatchDupsClauses(clauses: unknown, vmap: unknown, smap: 
       const hasg = (al_truthy(al_at(sr, 0n)) ? al_at(sr, 2n) : null);
       const guard = al_at(sr, 3n);
       const body = (al_truthy(al_at(sr, 0n)) ? al_at(sr, 4n) : tail(cl));
-      return xalLetOk((pr(xalCheckDupPvarsPat(pat, new Map(), vmap, smap)))(), (() => {
+      return xalLetOk((pr(xalCheckDupPvarsPat(pat, new Map(), vmap, smap)))(_go(xalCheckGuardedOr(pat, hasg, vmap))), (() => {
   const stk0 = (al_truthy(hasg) ? cons(guard, stk) : stk);
   const stk1 = (al_truthy(xalProperListP(body)) ? xalRevAppend(body, stk0) : stk0);
   return xalCheckMatchDupsClauses(tail(clauses), vmap, smap, stk1, tenv);
@@ -11612,7 +11806,7 @@ export function xalScopeLet(binds: unknown, vars: unknown, sequential: unknown, 
 
 /** Adds non-wildcard, non-nullary-ctor variables bound by a `match` pattern to the lexical variable list. */
 export function xalScopePatternVars(pat: unknown, vars: unknown, vmap: unknown): unknown {
-  if ((symbolp(pat) && (!(al_eq(pat, true))) && (!(al_eq(pat, sym("_")))) && (!(al_eq(pat, sym("else")))) && (!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))))) {
+  if ((symbolp(pat) && (!(pat === null)) && (!(al_eq(pat, true))) && (!(al_eq(pat, sym("_")))) && (!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))))) {
     return cons(pat, vars);
   } else if ((pairp(pat) && (!(al_truthy(xalnTagP(pat, sym("quote"))))) && al_truthy(xalProperListP(pat)))) {
     return xalScopePatternList(tail(pat), vars, vmap);
@@ -11845,7 +12039,7 @@ export function xalCollectPatVars(pat: unknown, vmap: unknown, acc: unknown): un
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return acc;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return acc;
     } else {
       return cons(pat, acc);
@@ -11945,7 +12139,7 @@ export function xalCheckI64vecCond(clauses: unknown, vt: unknown, fnName: unknow
     } else {
       const test = head(cl);
       const body = tail(cl);
-      const isElse = (al_eq(test, true) || al_eq(test, sym("else")));
+      const isElse = al_eq(test, true);
       return xalLetOk((rt((al_truthy(isElse) ? cons(true, null) : xalCheckI64vecExpr(test, vt, fnName, vmap))))(), (() => {
   const vtThen = (al_truthy(isElse) ? vt : xalVtAddNzFromPred(test, vt));
   const rb = xalCheckI64vecList(body, vtThen, fnName, vmap);
@@ -13043,7 +13237,7 @@ export function xalModPatEval(pat: unknown, headp: unknown, env: unknown, pvars:
     return xalModPatCont(cons(true, pat), pvars, env, kstk);
   } else if (symbolp(pat)) {
     const sn = stringDowncase(String(pat));
-    if ((al_equal(sn, "_") || al_equal(sn, "else"))) {
+    if (al_equal(sn, "_")) {
       return xalModPatCont(cons(true, pat), pvars, env, kstk);
     } else if (al_truthy(headp)) {
       return xalModPatCont(xalModRwSym(pat, null, null, env), pvars, env, kstk);
@@ -14110,6 +14304,198 @@ export function xalFailMv4(msg: unknown): unknown {
   return [null, msg, 0n, 0n];
 }
 
+/** Tests whether a pattern contains an `or` sub-pattern outside quoted data. */
+export function xalPatHasOrP(pat: unknown): unknown {
+  if ((!pairp(pat))) {
+    return null;
+  } else if ((!al_truthy(xalProperListP(pat)))) {
+    return null;
+  } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return null;
+  } else if (al_eq(head(pat), sym("or"))) {
+    return true;
+  } else {
+    return xalPatsHaveOrP(tail(pat));
+  }
+}
+
+/** Tests whether any pattern in a list contains an `or` sub-pattern. */
+export function xalPatsHaveOrP(pats: unknown): unknown {
+  if ((!pairp(pats))) {
+    return null;
+  } else if (al_truthy(xalPatHasOrP(head(pats)))) {
+    return true;
+  } else {
+    return xalPatsHaveOrP(tail(pats));
+  }
+}
+
+/** Counts the or-free disjuncts of a pattern, saturating at 129 so huge products are never built. */
+export function xalPatDisjCount(pat: unknown): unknown {
+  if (((!pairp(pat)) || (!al_truthy(xalProperListP(pat))) || al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return 1n;
+  } else if (al_eq(head(pat), sym("or"))) {
+    return xalPatDisjCountSum(tail(pat), 0n);
+  } else {
+    return xalPatDisjCountProd(tail(pat), 1n);
+  }
+}
+
+/** Saturating sum of the disjunct counts of `or` alternatives. */
+export function xalPatDisjCountSum(alts: unknown, acc: unknown): unknown {
+  if ((acc > 128n)) {
+    return 129n;
+  } else if ((alts === null)) {
+    return acc;
+  } else {
+    return xalPatDisjCountSum(tail(alts), al_wrap((acc + xalPatDisjCount(head(alts)))));
+  }
+}
+
+/** Saturating product of the disjunct counts of compound-pattern arguments (0 when an argument is an empty `or`). */
+export function xalPatDisjCountProd(args: unknown, acc: unknown): unknown {
+  if ((acc === 0n)) {
+    return 0n;
+  } else if ((acc > 128n)) {
+    return 129n;
+  } else if ((args === null)) {
+    return acc;
+  } else {
+    return xalPatDisjCountProd(tail(args), al_wrap((acc * xalPatDisjCount(head(args)))));
+  }
+}
+
+/** Lists a pattern's or-free disjuncts, leftmost `or` varying slowest (the compiler's distribution order). */
+export function xalPatDisjuncts(pat: unknown): unknown {
+  if (((!pairp(pat)) || (!al_truthy(xalProperListP(pat))) || al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
+    return [pat];
+  } else if (al_eq(head(pat), sym("or"))) {
+    return xalPatDisjunctsAlts(tail(pat), null);
+  } else {
+    return xalConsEach(head(pat), xalPatCombos(tail(pat)));
+  }
+}
+
+/** Concatenates the disjuncts of each `or` alternative in order. */
+export function xalPatDisjunctsAlts(alts: unknown, racc: unknown): unknown {
+  if ((alts === null)) {
+    return reverse(racc);
+  } else {
+    return xalPatDisjunctsAlts(tail(alts), xalRevAppend(xalPatDisjuncts(head(alts)), racc));
+  }
+}
+
+/** Cartesian product of the arguments' disjunct lists, leftmost argument varying slowest. */
+export function xalPatCombos(args: unknown): unknown {
+  if ((args === null)) {
+    return [null];
+  } else {
+    const rest = xalPatCombos(tail(args));
+    return xalPatCombosEach(xalPatDisjuncts(head(args)), rest, null);
+  }
+}
+
+/** Prefixes every combination in `rest` with each disjunct of the current argument, in order. */
+export function xalPatCombosEach(ds: unknown, rest: unknown, racc: unknown): unknown {
+  if ((ds === null)) {
+    return reverse(racc);
+  } else {
+    return xalPatCombosEach(tail(ds), rest, xalRevAppend(xalConsEach(head(ds), rest), racc));
+  }
+}
+
+/** Conses `x` onto every list in `xss`. */
+export function xalConsEach(x: unknown, xss: unknown): unknown {
+  if ((xss === null)) {
+    return null;
+  } else {
+    return cons(cons(x, head(xss)), xalConsEach(x, tail(xss)));
+  }
+}
+
+/**
+ * Normalizes one match clause pattern: bare `else` -> `_`; nested `or`s distributed (empty `or`s are left for the
+ * validator to reject; more than 128 disjuncts fails closed like the compiler).
+ */
+export function xalMnormPat(pat: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+    return cons(true, sym("_"));
+  } else if ((!al_truthy(xalPatHasOrP(pat)))) {
+    return cons(true, pat);
+  } else {
+    const n = xalPatDisjCount(pat);
+    if ((n === 0n)) {
+      return cons(true, pat);
+    } else if ((n > 128n)) {
+      return cons(null, "Match error: or-pattern expansion exceeds 128 branches");
+    } else {
+      const ds = xalPatDisjuncts(pat);
+      return cons(true, ((tail(ds) === null) ? head(ds) : cons(sym("or"), ds)));
+    }
+  }
+}
+
+/** Normalizes the pattern of every clause in a `match`/`recv-match` clause list (non-pattern entries kept). */
+export function xalMnormClauses(cls: unknown, racc: unknown): unknown {
+  if ((cls === null)) {
+    return cons(true, reverse(racc));
+  } else if ((!pairp(cls))) {
+    return cons(true, xalRevAppend(racc, cls));
+  } else if ((!pairp(head(cls)))) {
+    return xalMnormClauses(tail(cls), cons(head(cls), racc));
+  } else if ((pairp(head(head(cls))) && symbolp(head(head(head(cls)))) && al_equal(stringDowncase(String(head(head(head(cls))))), ":after"))) {
+    return xalMnormClauses(tail(cls), cons(head(cls), racc));
+  } else {
+    return xalLetOk(np(xalMnormPat(head(head(cls))))(), xalMnormClauses(tail(cls), cons(cons(np, tail(head(cls))), racc)));
+  }
+}
+
+/** Normalizes the clause patterns of one `match`/`recv-match` form. */
+export function xalMnormMatchForm(e: unknown): unknown {
+  if (al_eq(head(e), sym("recv-match"))) {
+    return xalLetOk((ncls(xalMnormClauses(tail(e), null)))(), cons(true, cons(head(e), ncls)));
+  } else if (pairp(tail(e))) {
+    return xalLetOk((ncls(xalMnormClauses(tail(tail(e)), null)))(), cons(true, cons(head(e), cons(head(tail(e)), ncls))));
+  } else {
+    return cons(true, e);
+  }
+}
+
+/**
+ * Explicit-stack rewriter applying `xal-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
+ * quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
+ */
+export function xalMnormEval(e: unknown, kstk: unknown): unknown {
+  if (((!pairp(e)) || (!al_truthy(xalProperListP(e))) || al_eq(head(e), sym("quote")) || al_eq(head(e), sym("__xa_vec_lit")) || al_eq(head(e), sym("quasiquote")))) {
+    return xalMnormCont(cons(true, e), kstk);
+  } else {
+    const r = ((al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) ? xalMnormMatchForm(e) : cons(true, e));
+    if ((head(r) === null)) {
+      return r;
+    } else {
+      return xalMnormEval(head(tail(r)), cons([null, tail(tail(r))], kstk));
+    }
+  }
+}
+
+/** Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up. */
+export function xalMnormCont(res: unknown, kstk: unknown): unknown {
+  if ((head(res) === null)) {
+    return res;
+  } else if ((kstk === null)) {
+    return res;
+  } else {
+    const fr = head(kstk);
+    const done = cons(tail(res), al_at(fr, 0n));
+    const todo = al_at(fr, 1n);
+    if ((todo === null)) {
+      return xalMnormCont(cons(true, reverse(done)), tail(kstk));
+    } else {
+      return xalMnormEval(head(todo), cons([done, tail(todo)], tail(kstk)));
+    }
+  }
+}
+
 /** Packs a 4-slot failure vector `(vec nil msg 0 0)` for arena-wrapped translation steps. */
 export function xalFailVec4(msg: unknown): unknown {
   return [null, msg, 0n, 0n];
@@ -14254,7 +14640,7 @@ export function xalTranslateEmit(modName: unknown, defuns: unknown, tdeclsOrd: u
 
 /** End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test). */
 export function xalTranslateProgramOpts(forms0: unknown, modName: unknown, usePre: unknown): unknown {
-  return xalLetOkOr(xalFailMv4, mforms(xalExpandModules(forms0))(forms(xalExpandThreadForms(mforms)), pinfo(xalVerifyPurityAndParse(forms))), (() => {
+  return xalLetOkOr(xalFailMv4, (nforms(xalMnormEval(forms0, null)))(mforms(xalExpandModules(nforms)), forms(xalExpandThreadForms(mforms)), pinfo(xalVerifyPurityAndParse(forms))), (() => {
   const parsed = tail(pinfo);
   const [defuns, tdecls, laws, defMap, tenv, topOther] = xalCollectParsedLoop(parsed, null, null, null, null, new Map(), new Map(), new Map(), new Map(), new Map());
   const vres = xalTranslateValidate(tdecls, defuns, laws, topOther, tenv);
@@ -14879,10 +15265,10 @@ export function xalStPrepHardening(leanBin: unknown, tmpDir: unknown, usePre: un
   if ((leanBin === null)) {
     return [sym("skip")];
   } else {
-    const rejectSrcs = ["(defun bad-ens (x) (ensures (= result x)) x)", "(def bad ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))", "(def bad-req ((x i64)) -> i64 (requires (> x 0)) (car (cons x 0)))", "(def bad-req-untyped (x) (requires (> x 0)) x)", "(def bad-bool-ret ((b bool)) -> bool (ensures (or (eq result t) (eq result nil))) b)", "(def bad-bool-eqt ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1))", "(def bad-bool-eqt2 ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1)) (def bad-bool-g ((x bool)) -> i64 (bad-bool-eqt2 x))", "(struct cfg (flag bool) (n i64)) (def bad-bool-field ((c cfg)) -> i64 (ensures (= result 1)) (if (cfg-flag c) (if (eq (cfg-flag c) t) 1 0) 1))", "(data (Opt a) (Non) (Som (val a))) (def bad-bool-payload ((o (Opt bool))) -> i64 (ensures (= result 1)) (match o ((Non) 1) ((Som b) (if b (if (eq b t) 1 0) 1))))", "(def bad-bool-match ((b bool)) -> i64 (ensures (>= result 0)) (match b (nil 0) (t 1)))", "(def bad-bool-and ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (and a b))", "(def bad-bool-or ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (or a b))", "(struct bcfg (flag bool)) (def bad-bool-structeq ((a bcfg) (b bcfg)) -> bool (ensures (not result)) (equal a b))", "(def need-pos ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) (ensures (>= result 1)) (+ x 1)) (def bad-untyped-caller () (need-pos -5))", "(def div0 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))", "(def mod0 ((x i64)) -> i64 (mod x 0))", "(def fxdiv0 ((x i64)) -> i64 (fx/ x 0))", "(def div-unguarded ((x i64) (y i64)) -> i64 (ensures (= result 0)) (/ x y))", "(def div-shadow ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (ensures (= result 0)) (let ((y 0)) (/ x y)))", "(def bad-rec ((n i64)) -> i64 (ensures (>= result 0)) (if (<= n 0) 0 (bad-rec (- n 1))))", "(def bad-compare ((s str)) -> str (ensures (= result s)) s)", "(def bad-order ((s str)) -> str (requires (<= s s)) s)", "(def bad-measure ((s str)) -> str (decreases s) s)", "(data bad-data (cons (a i64) (b i64)))", "(def bad-truth (t) t)", "(def bad-default () (cond (else 0)))", "(def + ((x i64) (y i64)) -> i64 x)", "(def local-call (+ x) (+ x 1))", "(def local-let (x) (let ((+ x)) (+ x 1)))", "(def local-let-star (x) (let* ((+ x) (y (+ x 1))) y))", "(def local-match (x) (match x ((cons + y) (+ y 1)) (_ 0)))", "(def bad-int-t ((x i64)) -> i64 (ensures (= result 1)) (match x (0 1) (t 2)))", "(defstruct My-Pt (x i64)) (defstruct My_Pt (y i64))", "(data Option (NoneV) (SomeV (x i64))) (data Option-Val (Ov))", "(data Foo (Var-A)) (data Bar (Var_A))", "(defun my-fn (x) x) (defun my_fn (y) y)", "(defun dup-p (a-b a_b) (+ a-b a_b))", "(defun match-dup (e) (match e ((cons x x) x) (_ 0)))", "(defun match-san-dup (e) (match e ((cons a-b a_b) a-b) (_ 0)))", "(def eq-big () -> bool (ensures result) (eq (+ 1152921504606846975 1) (+ 1152921504606846975 1)))", "(def eq-heap () (let ((p (cons 1 2))) (eq p p)))", "(def fx-big () -> i64 (ensures (< result 0)) (fx+ (+ 1152921504606846975 1) 0))", "(def fx-big-lit () -> i64 (ensures (< result 0)) (fx+ 1152921504606846976 0))", "(def bad-iv-set ((v i64-vec) (i i64) (x i64)) -> i64 (ensures (= result (i64-vec-len v))) (i64-vec-len (i64-vec-set v i x)))", "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))", "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))", "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))", "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))", "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))", "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))", "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))", "(def bad-i32-set ((v i32-vec) (i i64) (x i64)) -> i64 (ensures (= result (i32-vec-len v))) (i32-vec-len (i32-vec-set v i x)))", "(def bad-i32-add ((a i32-vec) (b i32-vec)) -> i32-vec (i32-vec-add a b))", "(def bad-i32-dot ((a i32-vec) (b i32-vec)) -> i64 (i32-vec-dot a b))", "(def bad-u8-ref ((v u8-vec)) -> i64 (ensures (= result 0)) (u8-vec-ref v 0))", "(def bad-u8-find ((v u8-vec)) -> i64 (ensures (= result -1)) (u8-vec-find v 65 999))", "(def bad-u8-byte ((v u8-vec)) -> i64 (requires (> (u8-vec-len v) 0)) (u8-vec-find v 300 0))", "(def bad-f32-ref ((v f32-vec)) -> f64 (f32-vec-ref v 0))", "(def bad-f32-add ((a f32-vec) (b f32-vec)) -> f32-vec (f32-vec-add a b))", "(def bad-f32-dot ((a f32-vec) (b f32-vec)) -> f64 (f32-vec-dot a b))", "(def bad-f32-sum ((a f32-vec)) -> f64 (f32-vec-sum a))", "(def bad-f32-div0 (x y) (f32-vec-make 4 (/ x y)))", "(def bad-guard-bool ((b bool) (x i64)) -> i64 (ensures (= result 0)) (match b (nil 0) (t :when (> x 0) 0)))", "(def bad-guard-bool-u (b) (match b (nil 0) (t :when (> 1 0) 1)))", "(data Opt2 (None2) (Some2 (v i64))) (def bad-guard-adt ((o Opt2)) -> i64 (match o (None2 0) ((Some2 n) :when (> n 0) n)))", "(def bad-bool-inc ((b bool)) -> i64 (match b (nil 0)))", "(def bad-parlet1 ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet1b ((v i32-vec) (w i32-vec)) -> i64 (let ((v w) (m (i32-vec-len v))) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet2 ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (if (< 0 m) (i32-vec-ref v 0) 0)))", "(def bad-parlet2b ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet-alias ((v i32-vec)) -> i64 (let ((v (i32-vec-make 5 0)) (a v)) (i32-vec-ref a 0)))", "(def bad-parlet1-par ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (par-let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet-typed ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x str) n)) 0))", "(def bad-parlet-unknown ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x BogusTy) n)) 0))", "(def bad-parlet-dup ((n i64)) -> i64 (par-let ((x 1) (x 2)) x))", "(def bad-let-dup ((n i64)) -> i64 (let ((x 1) (x 2)) x))", "(def bad-parlet-bogus-untyped () (par-let (((x BogusTy) 123)) (+ x 1)))", "(def bad-parlet-bang-i64 ((n i64)) -> i64 (par-let (((x !i64) n)) x))", "(def bad-parlet-bang-i64-c ((n i64)) -> i64 (ensures (= result 1)) (par-let (((y !i64) 1)) y))", "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))", "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-t2 ((x Opt4)) -> i64 (match x ((or None4 t) 1) ((Some4 v) v)))", "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))"];
+    const rejectSrcs = ["(defun bad-ens (x) (ensures (= result x)) x)", "(def bad ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))", "(def bad-req ((x i64)) -> i64 (requires (> x 0)) (car (cons x 0)))", "(def bad-req-untyped (x) (requires (> x 0)) x)", "(def bad-bool-ret ((b bool)) -> bool (ensures (or (eq result t) (eq result nil))) b)", "(def bad-bool-eqt ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1))", "(def bad-bool-eqt2 ((b bool)) -> i64 (ensures (= result 1)) (if b (if (eq b t) 1 0) 1)) (def bad-bool-g ((x bool)) -> i64 (bad-bool-eqt2 x))", "(struct cfg (flag bool) (n i64)) (def bad-bool-field ((c cfg)) -> i64 (ensures (= result 1)) (if (cfg-flag c) (if (eq (cfg-flag c) t) 1 0) 1))", "(data (Opt a) (Non) (Som (val a))) (def bad-bool-payload ((o (Opt bool))) -> i64 (ensures (= result 1)) (match o ((Non) 1) ((Som b) (if b (if (eq b t) 1 0) 1))))", "(def bad-bool-match ((b bool)) -> i64 (ensures (>= result 0)) (match b (nil 0) (t 1)))", "(def bad-bool-and ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (and a b))", "(def bad-bool-or ((a bool) (b bool)) -> bool (ensures (or (eq result t) (eq result nil))) (or a b))", "(struct bcfg (flag bool)) (def bad-bool-structeq ((a bcfg) (b bcfg)) -> bool (ensures (not result)) (equal a b))", "(def need-pos ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) (ensures (>= result 1)) (+ x 1)) (def bad-untyped-caller () (need-pos -5))", "(def div0 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))", "(def mod0 ((x i64)) -> i64 (mod x 0))", "(def fxdiv0 ((x i64)) -> i64 (fx/ x 0))", "(def div-unguarded ((x i64) (y i64)) -> i64 (ensures (= result 0)) (/ x y))", "(def div-shadow ((x i64) (y i64)) -> i64 (requires (not (= y 0))) (ensures (= result 0)) (let ((y 0)) (/ x y)))", "(def bad-rec ((n i64)) -> i64 (ensures (>= result 0)) (if (<= n 0) 0 (bad-rec (- n 1))))", "(def bad-compare ((s str)) -> str (ensures (= result s)) s)", "(def bad-order ((s str)) -> str (requires (<= s s)) s)", "(def bad-measure ((s str)) -> str (decreases s) s)", "(data bad-data (cons (a i64) (b i64)))", "(def bad-truth (t) t)", "(def bad-default () (cond (else 0)))", "(def + ((x i64) (y i64)) -> i64 x)", "(def local-call (+ x) (+ x 1))", "(def local-let (x) (let ((+ x)) (+ x 1)))", "(def local-let-star (x) (let* ((+ x) (y (+ x 1))) y))", "(def local-match (x) (match x ((cons + y) (+ y 1)) (_ 0)))", "(def bad-int-t ((x i64)) -> i64 (ensures (= result 1)) (match x (0 1) (t 2)))", "(defstruct My-Pt (x i64)) (defstruct My_Pt (y i64))", "(data Option (NoneV) (SomeV (x i64))) (data Option-Val (Ov))", "(data Foo (Var-A)) (data Bar (Var_A))", "(defun my-fn (x) x) (defun my_fn (y) y)", "(defun dup-p (a-b a_b) (+ a-b a_b))", "(defun match-dup (e) (match e ((cons x x) x) (_ 0)))", "(defun match-san-dup (e) (match e ((cons a-b a_b) a-b) (_ 0)))", "(def eq-big () -> bool (ensures result) (eq (+ 1152921504606846975 1) (+ 1152921504606846975 1)))", "(def eq-heap () (let ((p (cons 1 2))) (eq p p)))", "(def fx-big () -> i64 (ensures (< result 0)) (fx+ (+ 1152921504606846975 1) 0))", "(def fx-big-lit () -> i64 (ensures (< result 0)) (fx+ 1152921504606846976 0))", "(def bad-iv-set ((v i64-vec) (i i64) (x i64)) -> i64 (ensures (= result (i64-vec-len v))) (i64-vec-len (i64-vec-set v i x)))", "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))", "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))", "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))", "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))", "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))", "(def bad-i32-quoted () -> i64 (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '((+ 1 2)))))", "(def bad-u8-quoted () -> i64 (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '((+ 1 2)))))", "(def bad-f32-quoted () -> i64 (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '((+ 1 2)))))", "(def bad-i32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '(x))))", "(def bad-u8-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '(x))))", "(def bad-f32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '(x))))", "(def proc-wait ((x i64)) -> i64 x) (def use-pw () -> i64 (proc-wait 1))", "(def use-pr ((h i64)) (proc-read-line h))", "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))", "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))", "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))", "(def bad-i32-set ((v i32-vec) (i i64) (x i64)) -> i64 (ensures (= result (i32-vec-len v))) (i32-vec-len (i32-vec-set v i x)))", "(def bad-i32-add ((a i32-vec) (b i32-vec)) -> i32-vec (i32-vec-add a b))", "(def bad-i32-dot ((a i32-vec) (b i32-vec)) -> i64 (i32-vec-dot a b))", "(def bad-u8-ref ((v u8-vec)) -> i64 (ensures (= result 0)) (u8-vec-ref v 0))", "(def bad-u8-find ((v u8-vec)) -> i64 (ensures (= result -1)) (u8-vec-find v 65 999))", "(def bad-u8-byte ((v u8-vec)) -> i64 (requires (> (u8-vec-len v) 0)) (u8-vec-find v 300 0))", "(def bad-f32-ref ((v f32-vec)) -> f64 (f32-vec-ref v 0))", "(def bad-f32-add ((a f32-vec) (b f32-vec)) -> f32-vec (f32-vec-add a b))", "(def bad-f32-dot ((a f32-vec) (b f32-vec)) -> f64 (f32-vec-dot a b))", "(def bad-f32-sum ((a f32-vec)) -> f64 (f32-vec-sum a))", "(def bad-f32-div0 (x y) (f32-vec-make 4 (/ x y)))", "(def bad-guard-bool ((b bool) (x i64)) -> i64 (ensures (= result 0)) (match b (nil 0) (t :when (> x 0) 0)))", "(def bad-guard-bool-u (b) (match b (nil 0) (t :when (> 1 0) 1)))", "(data Opt2 (None2) (Some2 (v i64))) (def bad-guard-adt ((o Opt2)) -> i64 (match o (None2 0) ((Some2 n) :when (> n 0) n)))", "(def bad-bool-inc ((b bool)) -> i64 (match b (nil 0)))", "(def bad-parlet1 ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet1b ((v i32-vec) (w i32-vec)) -> i64 (let ((v w) (m (i32-vec-len v))) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet2 ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (if (< 0 m) (i32-vec-ref v 0) 0)))", "(def bad-parlet2b ((v i32-vec) (w i32-vec)) -> i64 (let ((m (i32-vec-len v)) (v w)) (let ((i 0)) (if (< i m) (i32-vec-ref v i) 0))))", "(def bad-parlet-alias ((v i32-vec)) -> i64 (let ((v (i32-vec-make 5 0)) (a v)) (i32-vec-ref a 0)))", "(def bad-parlet1-par ((v i32-vec) (w i32-vec)) -> i64 (requires (> (i32-vec-len v) 0)) (par-let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))", "(def bad-parlet-typed ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x str) n)) 0))", "(def bad-parlet-unknown ((n i64)) -> i64 (ensures (= result 0)) (par-let (((x BogusTy) n)) 0))", "(def bad-parlet-dup ((n i64)) -> i64 (par-let ((x 1) (x 2)) x))", "(def bad-let-dup ((n i64)) -> i64 (let ((x 1) (x 2)) x))", "(def bad-parlet-bogus-untyped () (par-let (((x BogusTy) 123)) (+ x 1)))", "(def bad-parlet-bang-i64 ((n i64)) -> i64 (par-let (((x !i64) n)) x))", "(def bad-parlet-bang-i64-c ((n i64)) -> i64 (ensures (= result 1)) (par-let (((y !i64) 1)) y))", "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))", "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-t2 ((x Opt4)) -> i64 (match x ((or None4 t) 1) ((Some4 v) v)))", "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))", "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))", "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))", "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((x 1)) (match v ((Wr8c (or (A8 x) (B8 y))) x) (_ 1))))", "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))", "(data Pr9 (Pr9c (a i64) (b i64))) (def bad-guarded-or ((a i64) (b i64)) -> i64 (match (Pr9c a b) ((or (Pr9c x _) (Pr9c _ x)) :when (>= x 1) x) (_ 0)))"];
     const allRej = xalStAllRejectedP(rejectSrcs);
     const rejCnt = xalProperListLen(rejectSrcs);
-    const goodSrc = ("(data Option (NoneV) (SomeV (x i64)))\n" + "(def unwrap-or ((o Option) (d i64)) -> i64\n" + "  (match o (NoneV d) ((SomeV v) v)))\n" + "(def nonrec-inc ((n i64)) -> i64\n" + "  (requires (>= n 0))\n" + "  (ensures (>= result 1))\n" + "  (+ n 1))\n" + "(def call-nonrec ((x i64)) -> i64\n" + "  (if (>= x 0) (nonrec-inc x) 0))\n" + "(def mb ((x i64)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match (< x 1) (nil 0) (t 1)))\n" + "(def mb-aval (b)\n" + "  (match b (t 1) (_ 0)))\n" + "(def match-or ((x i64)) -> i64\n" + "  (ensures (or (= result 10) (= result 0)))\n" + "  (match x ((or 1 2) 10) (_ 0)))\n" + "(def match-or-nested (p)\n" + "  (match p ((cons (or 1 2) y) y) (_ 0)))\n" + "(def hy-temp ((__xal_m i64)) -> i64\n" + "  (match __xal_m (1 (+ __xal_m 10)) (_ __xal_m)))\n" + "(def string-identity ((s str)) -> str (ensures (equal result s)) s)\n" + "(def cond-else ((else bool)) -> i64\n" + "  (ensures (= result (if else 1 0))) (cond (else 1) (t 0)))\n" + "(def hy-local ((x-y i64)) -> i64\n" + "  (ensures (equal result x-y)) (let ((x_y 16)) x-y))\n" + "(def hy-contract ((a-b i64)) -> i64\n" + "  (ensures (let ((a_b 16)) (= result a-b))) a-b)\n" + "(def f-kw ((noncomputable i64) (exists i64) (forall i64)) -> i64\n" + "  (ensures (= result (+ noncomputable (+ exists forall))))\n" + "  (+ noncomputable (+ exists forall)))\n" + "(def res-inc ((result i64)) -> i64\n" + "  (requires (>= result 0))\n" + "  (ensures (>= result 1))\n" + "  (+ result 1))\n");
+    const goodSrc = ("(data Option (NoneV) (SomeV (x i64)))\n" + "(def unwrap-or ((o Option) (d i64)) -> i64\n" + "  (match o (NoneV d) ((SomeV v) v)))\n" + "(def nonrec-inc ((n i64)) -> i64\n" + "  (requires (>= n 0))\n" + "  (ensures (>= result 1))\n" + "  (+ n 1))\n" + "(def call-nonrec ((x i64)) -> i64\n" + "  (if (>= x 0) (nonrec-inc x) 0))\n" + "(def mb ((x i64)) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match (< x 1) (nil 0) (t 1)))\n" + "(def mb-aval (b)\n" + "  (match b (t 1) (_ 0)))\n" + "(def match-or ((x i64)) -> i64\n" + "  (ensures (or (= result 10) (= result 0)))\n" + "  (match x ((or 1 2) 10) (_ 0)))\n" + "(def match-or-nested (p)\n" + "  (match p ((cons (or 1 2) y) y) (_ 0)))\n" + "(def hy-temp ((__xal_m i64)) -> i64\n" + "  (match __xal_m (1 (+ __xal_m 10)) (_ __xal_m)))\n" + "(def string-identity ((s str)) -> str (ensures (equal result s)) s)\n" + "(def cond-else ((else bool)) -> i64\n" + "  (ensures (= result (if else 1 0))) (cond (else 1) (t 0)))\n" + "(data WrapE (WrapElse (item i64)))\n" + "(def else-pat ((w WrapE)) -> i64\n" + "  (let ((else 1)) (match w ((WrapElse else) else))))\n" + "(def else-pat-id ((n i64)) -> i64\n" + "  (ensures (= result n)) (let ((else 1)) (match (WrapElse n) ((WrapElse else) else))))\n" + "(def else-top ((n i64)) -> i64\n" + "  (ensures (= result 7)) (let ((else 7)) (match n (else else))))\n" + "(data W10 (A10 (x i64)) (B10 (x i64)) (C10))\n" + "(data Wr10 (Wr10c (w W10)))\n" + "(def or-nested-bind ((v Wr10)) -> i64\n" + "  (let ((x 1)) (match v ((Wr10c (or (A10 x) (B10 x))) x) (_ 0))))\n" + "(def or-direct-bind ((w W10)) -> i64\n" + "  (let ((x 1)) (match w ((or (A10 x) (B10 x)) x) (C10 0))))\n" + "(def guarded-or-disjoint ((e W10)) -> i64\n" + "  (match e ((or (A10 x) (B10 x)) :when (> x 0) x) (_ 0)))\n" + "(def hy-local ((x-y i64)) -> i64\n" + "  (ensures (equal result x-y)) (let ((x_y 16)) x-y))\n" + "(def hy-contract ((a-b i64)) -> i64\n" + "  (ensures (let ((a_b 16)) (= result a-b))) a-b)\n" + "(def f-kw ((noncomputable i64) (exists i64) (forall i64)) -> i64\n" + "  (ensures (= result (+ noncomputable (+ exists forall))))\n" + "  (+ noncomputable (+ exists forall)))\n" + "(def res-inc ((result i64)) -> i64\n" + "  (requires (>= result 0))\n" + "  (ensures (>= result 1))\n" + "  (+ result 1))\n" + "(def proc-item ((x i64)) -> i64\n" + "  (requires (>= x 0))\n" + "  (ensures (>= result 1))\n" + "  (+ x 1))\n" + "(def call-proc-item ((x i64)) -> i64\n" + "  (if (>= x 0) (proc-item x) 1))\n" + "(def ok-i32-quoted () -> i64\n" + "  (ensures (= result 3)) (i32-vec-len (i32-vec-from-list '(1 2 3))))\n" + "(def ok-u8-quoted () -> i64\n" + "  (ensures (= result 2)) (u8-vec-len (u8-vec-from-list '(7 255))))\n");
     const pres = xalParseLisp(goodSrc);
     if ((head(pres) === null)) {
       return [sym("done"), null, tail(pres)];
@@ -14895,7 +15281,7 @@ export function xalStPrepHardening(leanBin: unknown, tmpDir: unknown, usePre: un
         const hasOpt = xalStrContainsP(leanCode, "inductive OptionVal");
         const hasBoolTrue = xalStrContainsP(leanCode, "| true => 1");
         const hasResBinder = xalStrContainsP(leanCode, "let __xal_result := res_inc_typed __xal_var_result");
-        const extraChecks = ("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n");
+        const extraChecks = ("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by decide\n" + "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by decide\n" + "#print axioms HardTest.else_pat_id_spec\n" + "#print axioms HardTest.else_top_spec\n" + "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by decide\n" + "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by decide\n" + "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n" + "#print axioms HardTest.proc_item_spec\n" + "#print axioms HardTest.ok_i32_quoted_spec\n" + "#print axioms HardTest.ok_u8_quoted_spec\n" + "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by decide\n");
         const fullLean = (leanCode + extraChecks);
         const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(fullLean, "sorry")))));
         writeFile(lpath, fullLean);
