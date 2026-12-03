@@ -25,7 +25,7 @@ pub fn xa_sys_tag_test(nm: Val, imm: Val) -> Val {
 /// the list-copy slow path shared (as text) by reverse and fbip-reverse: cons the elements of rdi onto an accumulator
 /// INIT is the accumulator setup: ((set rax 7)) for rt_rev_slow; rt_frev_copy is entered with rax = nil already
 pub fn xa_sys_rev_copy_routine(nm: Val, group: Val, init: Val) -> Val {
-    vec![nm, None, quasiquote(result(rax)(may_gc(), extern_("rt_sandbox_tick", nogc), prologue(5, 0), store64(rbp, -40, rdi), unquote_splicing(init), store64(rbp, -48, rax), loop_(call("rt_sandbox_tick"), set(r8, load64(rbp, -40)), set(rcx, r8), (if al_truthy(rcx) { 7 } else { None }), break_if(ne(rcx, 1)), set(rdi, load64(r8, 7)), set(rdx, load64(r8, 15)), store64(rbp, -40, rdx), set(rsi, load64(rbp, -48)), call("rt_b_cons"), store64(rbp, -48, rax)), set(rax, load64(rbp, -48)), epilogue())), group]
+    vec![nm, None, vec![vec![sym("result"), sym("rax")], vec![sym("may-gc")], vec![sym("extern"), "rt_sandbox_tick", sym("nogc")], vec![sym("prologue"), 5, 0], vec![sym("store64"), sym("rbp"), -40, sym("rdi")], unquote_splicing(init), vec![sym("store64"), sym("rbp"), -48, sym("rax")], vec![sym("loop"), vec![sym("call"), "rt_sandbox_tick"], vec![sym("set"), sym("r8"), vec![sym("load64"), sym("rbp"), -40]], vec![sym("set"), sym("rcx"), sym("r8")], vec![sym("and"), sym("rcx"), 7], vec![sym("break-if"), vec![sym("ne"), sym("rcx"), 1]], vec![sym("set"), sym("rdi"), vec![sym("load64"), sym("r8"), 7]], vec![sym("set"), sym("rdx"), vec![sym("load64"), sym("r8"), 15]], vec![sym("store64"), sym("rbp"), -40, sym("rdx")], vec![sym("set"), sym("rsi"), vec![sym("load64"), sym("rbp"), -48]], vec![sym("call"), "rt_b_cons"], vec![sym("store64"), sym("rbp"), -48, sym("rax")]], vec![sym("set"), sym("rax"), vec![sym("load64"), sym("rbp"), -48]], vec![sym("epilogue")]], group]
 }
 
 /// Master Alien-S routine registry of (name params body group) entries across pairs, preds, lists, vecs, SHA-256,
@@ -1303,7 +1303,10 @@ fn xa_rt_bclo_steps(specs: Val, acc: Val) -> Val {
 }
 
 /// Macro generating a ->> chain of xa-rt-data-bclo emissions from compact builtin closure specifications.
-defmacro(xa_rt_bclo_chain, acc(_rest, specs), cons(sym("->>"), cons(acc, xa_rt_bclo_steps(specs, None))));
+// macro
+pub fn xa_rt_bclo_chain(acc: Val, specs: Val) -> Val {
+    cons(sym("->>"), cons(acc, xa_rt_bclo_steps(specs, None)))
+}
 
 /// Emits static builtin closure descriptors for packed f32/i32/u8 vectors and parallel/future combinators.
 pub fn xa_rt_emit_builtin_clos_part4_onto(acc: Val) -> Val {
@@ -1353,7 +1356,10 @@ fn xa_rt_jit_exp_list(specs: Val, acc: Val) -> Val {
 }
 
 /// Macro expanding a compact symbol-name and :range specification into a runtime list expression.
-defmacro(xa_rt_jit_sym_list, _rest(specs), xa_rt_jit_exp_list(specs, None));
+// macro
+pub fn xa_rt_jit_sym_list(specs: Val) -> Val {
+    xa_rt_jit_exp_list(specs, None)
+}
 
 /// Macro helper splitting builtin suffix specs into parallel rt_b_* function and rt_clo_* closure symbol lists.
 // local
@@ -1385,13 +1391,11 @@ fn xa_rt_jit_bc_split(specs: Val, bacc: Val, cacc: Val) -> Val {
 }
 
 /// Macro defining a pair of thunks returning rt_b_* and rt_clo_* JIT export symbol lists.
-defmacro(xa_rt_def_jit_bc_group, bname(cname, _rest, specs), {
+// macro
+pub fn xa_rt_def_jit_bc_group(bname: Val, cname: Val, specs: Val) -> Val {
     let bc = xa_rt_jit_bc_split(specs, None, None);
-    quasiquote({
-    def(unquote(bname), None, unquote(head(bc)));
-    def(unquote(cname), None, unquote(tail(bc)))
-})
-});
+    vec![sym("progn"), vec![sym("def"), bname, None, head(bc)], vec![sym("def"), cname, None, tail(bc)]]
+}
 
 /// Macro helper prepending a fixed prefix (rt_b_ or rt_clo_) to each suffix string in a list.
 // local
@@ -1404,11 +1408,12 @@ fn xa_rt_jit_cat_pfx(pfx: Val, sfxs: Val, acc: Val) -> Val {
 }
 
 /// Macro defining a single thunk returning both rt_b_* and rt_clo_* JIT symbol names for a suffix list.
-defmacro(xa_rt_def_jit_bc_cat, name(_rest, sfxs), {
+// macro
+pub fn xa_rt_def_jit_bc_cat(name: Val, sfxs: Val) -> Val {
     let acc1 = xa_rt_jit_cat_pfx("rt_b_", sfxs, None);
     let acc2 = xa_rt_jit_cat_pfx("rt_clo_", sfxs, acc1);
-    quasiquote(def(unquote(name), None, unquote(cons(sym("list"), reverse(acc2)))))
-});
+    vec![sym("def"), name, None, cons(sym("list"), reverse(acc2))]
+}
 
 /// Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 pub fn xa_rt_jit_syms_core() -> Val {

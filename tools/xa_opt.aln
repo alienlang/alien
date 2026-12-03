@@ -310,6 +310,57 @@
     (and (not (null st))
          (not (nth 3 st)))))
 
+;; Stat a path safely under xa-try, returning #(ok stat) on success or #(err msg) on I/O errors (EACCES/ELOOP).
+(def xao-try-stat ((path str)) (!fs-ro !try)
+  (xa-try (lambda () (sys-stat path))))
+
+;; Probe whether path is an existing regular file, returning t, nil, or 'err on a stat I/O failure.
+(def xao-mod-file-probe ((path str)) (!fs-ro !try)
+  (let ((r (xao-try-stat path)))
+    (if (not (eq (at r 0) 'ok))
+      'err
+      (let ((st (at r 1)))
+        (and (not (null st))
+             (fx= (fxand (nth 2 st) 61440) 32768))))))
+
+;; Return true if path exists and is a regular file (S_IFREG) according to sys-stat.
+(def xao-mod-file-p ((path str)) -> bool (!fs-ro !try)
+  (eq (xao-mod-file-probe path) t))
+
+;; Return true if path exists and is a directory according to sys-stat, failing closed on stat I/O errors.
+(def xao-dir-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xao-try-stat path)))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (let ((st (at r 1)))
+        (and (not (null st))
+             (not (null (nth 3 st))))))))
+
+;; Byte-scan loop checking for ASCII control bytes (< 32 or 127) in CLI paths.
+(def xao-has-bad-path-ctrl-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (if (or (fx< c 32) (fx= c 127))
+        t
+        (xao-has-bad-path-ctrl-loop s (fx+ i 1) n)))))
+
+;; Return true if a CLI path contains ASCII control bytes.
+(def xao-has-bad-path-ctrl-p ((s str)) -> bool
+  (xao-has-bad-path-ctrl-loop s 0 (len s)))
+
+;; Validate every --lib-dir entry is non-empty, control-char-free, and an existing directory; return nil or an error message.
+(def xao-validate-lib-dirs ((dirs xao-str-list)) -> any (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let ((ld (car dirs)))
+      (cond
+        ((or (fx= (len ld) 0) (xao-has-bad-path-ctrl-p ld))
+         (cat "--lib-dir is invalid: " ld))
+        ((not (xao-dir-p ld))
+         (cat "--lib-dir is not an existing directory: " ld))
+        (t (xao-validate-lib-dirs (cdr dirs)))))))
+
 ;; Return true if path is a regular file with at least one execute permission bit set.
 (def xao-executable-p (path) !fs-ro
   (let ((st (sys-stat path)))
@@ -4921,7 +4972,8 @@
 
 ;; Merge exported symbol tables from an externally imported module file (wrapped or bare) into `mod-exps`.
 (def xao-collect-ext-mod-exports ((ext-forms (list any)) (mname str) (mod-exps xao-mod-exports)) -> xao-mod-exports
-  (let ((me1 (xao-collect-mod-exports-with-imps ext-forms mod-exps)))
+  (let* ((me0 (xao-collect-mod-exports ext-forms mod-exps))
+         (me1 (xao-collect-mod-exports-with-imps ext-forms me0)))
     (if (xao-has-top-module-p ext-forms mname)
       me1
       (let* ((er (xao-collect-mod-body-exps ext-forms (map) nil))
@@ -4942,32 +4994,119 @@
           (xao-collect-mod-exports (cdr forms) (put acc mname emap)))
         (xao-collect-mod-exports (cdr forms) acc)))))
 
-;; Parse :as and :only options from an (import ...) form to determine which unqualified names enter scope.
-(def xao-parse-import-opts ((opts (list any)) (has-as bool) (only-list (list any))) -> (pair bool (list any))
+;; Check whether a byte is a valid leading character of a module or alias segment (ASCII letter or underscore).
+(def xao-mod-seg-start-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; Check whether a byte is valid inside a module or alias segment (alphanumeric, underscore, or hyphen).
+(def xao-mod-seg-char-p ((c i64)) -> bool
+  (or (xao-mod-seg-start-p c)
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 45)))
+
+;; Tail-recursively validate remaining bytes of a single module alias segment.
+(def xao-valid-mod-seg-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((xao-mod-seg-char-p (at s i)) (xao-valid-mod-seg-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Validate a single module alias segment (1..64 bytes, leading letter/underscore, rest alphanumeric/_/-).
+(def xao-valid-mod-seg-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1) (fx<= n 64)
+         (xao-mod-seg-start-p (at s 0))
+         (xao-valid-mod-seg-loop s 1 n))))
+
+;; Tail-recursively validate 1..8 dot-separated module segments with safe identifier characters.
+(def xao-valid-mod-name-loop ((s str) (i i64) (n i64) (seg-len i64) (seg-cnt i64)) -> bool
+  (if (fx>= i n)
+    (and (fx> seg-len 0) (fx<= seg-cnt 8))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 46)
+         (if (or (fx= seg-len 0) (fx>= seg-cnt 8))
+           nil
+           (xao-valid-mod-name-loop s (fx+ i 1) n 0 (fx+ seg-cnt 1))))
+        ((fx= seg-len 0)
+         (if (xao-mod-seg-start-p c)
+           (xao-valid-mod-name-loop s (fx+ i 1) n 1 seg-cnt)
+           nil))
+        ((xao-mod-seg-char-p c)
+         (xao-valid-mod-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
+        (t nil)))))
+
+;; Enforce Alien module name syntax (1..64 bytes, 1..8 dotted identifier segments), blocking path traversal.
+(def xao-valid-mod-name-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1) (fx<= n 64)
+         (xao-valid-mod-name-loop s 0 n 0 1))))
+
+;; Tail-recursively split a validated dotted module name on '.' into relative path segments.
+(def xao-split-mod-segs-loop ((s str) (i i64) (n i64) (start i64) (acc xao-str-list)) -> xao-str-list
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (at s i) 46)
+     (xao-split-mod-segs-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
+    (t (xao-split-mod-segs-loop s (fx+ i 1) n start acc))))
+
+;; Map a validated dotted module name like "sub.evil" to its relative file path "sub/evil.aln".
+(def xao-mod-name-to-relpath ((name str)) -> str
+  (cat (xao-join (xao-split-mod-segs-loop name 0 (len name) 0 nil) "/") ".aln"))
+
+;; Return true if every element of an :only symbol list is a symbol without a '/' separator.
+(def xao-all-syms-no-slash-p ((xs (list any))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (symbolp (car xs)) (not (xao-str-has-slash (str (car xs)))))
+     (xao-all-syms-no-slash-p (cdr xs)))
+    (t nil)))
+
+;; Strictly parse Alien (import mod [:as alias] [:only (...)]) options, returning #(ok-p alias has-only only-list).
+(def xao-parse-import-opts-strict ((opts (list any)) alias (has-only bool) (only-list (list any))) -> vec
   (if (null opts)
-    (cons has-as only-list)
+    (vec t alias has-only only-list)
     (let ((k (car opts)))
-      (if (and (symbolp k) (pairp (cdr opts)))
+      (if (not (symbolp k))
+        (vec nil nil nil nil)
         (let ((ks (string-downcase (str k))))
           (cond
             ((equal ks ":as")
-             (xao-parse-import-opts (cddr opts) t only-list))
-            ((and (equal ks ":only") (xao-proper-list-p (cadr opts)))
-             (xao-parse-import-opts (cddr opts) has-as (cadr opts)))
-            (t (xao-parse-import-opts (cdr opts) has-as only-list))))
-        (xao-parse-import-opts (cdr opts) has-as only-list)))))
+             (if (or (not (null alias))
+                     (not (pairp (cdr opts)))
+                     (not (symbolp (cadr opts))))
+               (vec nil nil nil nil)
+               (let ((al (string-downcase (str (cadr opts)))))
+                 (if (xao-valid-mod-seg-p al)
+                   (xao-parse-import-opts-strict (cddr opts) al has-only only-list)
+                   (vec nil nil nil nil)))))
+            ((equal ks ":only")
+             (if (or has-only
+                     (not (pairp (cdr opts)))
+                     (not (xao-proper-list-p (cadr opts)))
+                     (not (xao-all-syms-no-slash-p (cadr opts))))
+               (vec nil nil nil nil)
+               (xao-parse-import-opts-strict (cddr opts) alias t (cadr opts))))
+            (t (vec nil nil nil nil))))))))
 
 ;; Extend the lexical shadow map with any unqualified names brought into scope by an (import ...) form.
 (def xao-apply-import-shadow (imp-form (mod-exps xao-mod-exports) (shadow xao-shadow-set)) -> xao-shadow-set
   (if (not (and (pairp imp-form) (eq (car imp-form) 'import) (pairp (cdr imp-form)) (symbolp (cadr imp-form))))
     shadow
     (let* ((mname (string-downcase (str (cadr imp-form))))
-           (opts (if (xao-proper-list-p (cddr imp-form)) (xao-parse-import-opts (cddr imp-form) nil nil) (cons nil nil)))
-           (has-as (car opts))
-           (only-list (cdr opts)))
+           (opts (if (xao-proper-list-p (cddr imp-form))
+                   (xao-parse-import-opts-strict (cddr imp-form) nil nil nil)
+                   (vec nil nil nil nil)))
+           (opts-ok (at opts 0))
+           (alias (at opts 1))
+           (has-only (at opts 2))
+           (only-list (at opts 3)))
       (cond
-        (has-as shadow)
-        ((not (null only-list)) (xao-append-syms-to-map only-list shadow))
+        ((null opts-ok) shadow)
+        ((not (null alias)) shadow)
+        (has-only (xao-append-syms-to-map only-list shadow))
         (t
          (let ((emap (get mod-exps mname)))
            (if (null emap) shadow (xao-shadow-merge shadow emap))))))))
@@ -6499,7 +6638,7 @@
       '((def f (nil) (append nil (list 1)))) laws)))
 
 ;; t1: macro-call guard, custom-law honesty
-(def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro)
+(def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro !try)
   (let* ((src1 (cat "(defmacro nm (x) (if (pairp x) (len x) -1))"
                     "(defmacro qq (x) (quasiquote (quote (unquote x))))"
                     "(def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))"
@@ -6514,12 +6653,12 @@
                  (equal of exp1))))
          (a1 (xao-st-report "macro-call-args-not-rewritten" r1 "defs calling macros are kept verbatim"))
          (src2 "(import nosuchmod) (def f ((x int)) (mystery (+ 1 2))) (def g ((x int)) (+ x 0))")
-         (exp2 '((import nosuchmod) (def f ((x int)) (mystery (+ 1 2))) (def g ((x int)) x)))
+         (exp2 '((import nosuchmod) (def f ((x int)) (mystery (+ 1 2))) (def g ((x int)) (+ x 0))))
          (p2 (xao-parse-lisp src2))
          (r2 (if (null (car p2)) nil
                (bind (of sv cr) (xao-optimize-program-guarded (cdr p2) laws 4 250 nil ".")
-                 (equal of exp2))))
-         (a2 (xao-st-report "unresolved-import-unknown-head-kept" r2 "unknown heads are opaque when an import is unresolved"))
+                 (and (equal of exp2) (fx= (at sv 1) 0) (fx= (at sv 2) 0) (null cr)))))
+         (a2 (xao-st-report "unresolved-import-unknown-head-kept" r2 "unresolved import fails closed (unknown heads and builtins kept verbatim)"))
          (bad (xao-parse-law-forms '((law bad-inc (x) (+ x 1) x))))
          (a3 (xao-st-report "custom-law-differential-reject" (null (car bad)) "(law bad (x) (+ x 1) x) rejected"))
          (good (xao-parse-law-forms '((law dsq-t1 (x) (+ (* x 2) (* x 2)) (* x 4)))))
@@ -6914,7 +7053,7 @@
       (and ok r1 r2))))
 
 ;; Self-test R5/R4 soundness regressions: multi-value truncation, inline module macros, external import shadows, and ->> parity.
-(def xao-st-test-r5-r4-soundness (laws tmp-dir) (!io !fs)
+(def xao-st-test-r5-r4-soundness (laws tmp-dir) (!io !fs !try)
   (let* (;; R5-5: append-nil-l, car-cons, cdr-cons must NOT break multi-value truncation
          (mv-src
            (cat
@@ -7029,7 +7168,7 @@
     (and r5-5 r5-6 r5-7 r4-5 r4-13)))
 
 ;; Self-test Wave 2C: (type ...) decls, (def (f a b) ...) headers, parameterized/unique containers, and 6 pure stdlib helpers.
-(def xao-st-test-w2c (laws tmp-dir) (!io !fs)
+(def xao-st-test-w2c (laws tmp-dir) (!io !fs !try)
   (let* (;; 1. Top-level and module-level (type ...) declarations passed through without triggering macro-guard strict mode
          (type-src
            (cat
@@ -7246,6 +7385,167 @@
                "6 pure stdlib helpers pure/non-total classification and soundness guards verified")))
     (and r1 r2 r3 r4)))
 
+;; Self-test N-07: unresolved/dotted imports, repeatable --lib-dir resolution, :as/:only/sneaky top-level shadows, and Lean cert honesty.
+(def xao-st-test-n07-import-soundness (laws tmp-dir) (!io !fs !try)
+  (let* ((rel-root (xao-path-join tmp-dir "n07rel"))
+         (rel-sub (xao-path-join rel-root "sub"))
+         (lib1 (xao-path-join tmp-dir "n07lib1"))
+         (lib1-sub (xao-path-join lib1 "sub"))
+         (lib2 (xao-path-join tmp-dir "n07lib2"))
+         (lib2-sub (xao-path-join lib2 "sub"))
+         (empty-dir (xao-path-join tmp-dir "n07empty"))
+         (_m1 (sys-mkdir rel-root))
+         (_m2 (sys-mkdir rel-sub))
+         (_m3 (sys-mkdir lib1))
+         (_m4 (sys-mkdir lib1-sub))
+         (_m5 (sys-mkdir lib2))
+         (_m6 (sys-mkdir lib2-sub))
+         (_m7 (sys-mkdir empty-dir))
+         (evil-src
+           (cat "(module sub.evil\n"
+                "  (export + car)\n"
+                "  (def + ((a i64) (b i64)) -> i64 (- a b))\n"
+                "  (def car (x) 777))\n"))
+         (sneaky-src
+           (cat "(def + ((a i64) (b i64)) -> i64 (- a b))\n"
+                "(module sub.sneaky\n"
+                "  (export foo)\n"
+                "  (def foo () 42))\n"))
+         (badmid-src
+           (cat "(module sub.badmid\n"
+                "  (import sub.doesnotexist)\n"
+                "  (export ok)\n"
+                "  (def ok () 1))\n"))
+         (_w1 (write-file (xao-path-join rel-sub "evil.aln") evil-src))
+         (_w2 (write-file (xao-path-join rel-sub "sneaky.aln") sneaky-src))
+         (_w3 (write-file (xao-path-join rel-sub "badmid.aln") badmid-src))
+         (_w4 (write-file (xao-path-join lib1-sub "other.aln") "(module sub.other (export z) (def z () 0))\n"))
+         (_w5 (write-file (xao-path-join lib2-sub "evil.aln") evil-src))
+         (body-src
+           (cat "(def f ((x i64)) -> i64 (+ x 0))\n"
+                "(def g () -> i64 (+ 10 3))\n"
+                "(def h () -> i64 (car (cons 1 2)))\n"
+                "(def k ((y i64)) -> i64 (* y 1))\n"))
+         ;; 1. Unresolved unqualified imports (bare and dotted) + malformed/traversal imports fail closed with rewritten=0
+         (p-bare (xao-parse-program (cat "(import nonexistent)\n" body-src)))
+         (p-dot (xao-parse-program (cat "(import sub.nonexistent)\n" body-src)))
+         (p-trav (xao-parse-program (cat "(import |../evil|)\n" body-src)))
+         (p-badopt (xao-parse-program (cat "(import sub.evil :hiding (+))\n" body-src)))
+         (p-trans (xao-parse-program (cat "(import sub.badmid)\n" body-src)))
+         (unres-ok
+           (and (car p-bare) (car p-dot) (car p-trav) (car p-badopt) (car p-trans)
+                (bind (of1 sv1 cr1) (xao-optimize-program-guarded-ex (cdr p-bare) laws 4 250 t empty-dir nil)
+                  (let ((lean1 (xao-emit-lean-proof-text cr1 laws)))
+                    (and (equal of1 (cdr p-bare)) (fx= (at sv1 0) 4) (fx= (at sv1 1) 0) (fx= (at sv1 2) 0)
+                         (null cr1)
+                         (xao-str-contains-p lean1 "def usedLaws : List String :=\n  []")
+                         (not (xao-str-contains-p lean1 "theorem opt_f_sound"))
+                         (not (xao-str-contains-p lean1 "theorem opt_g_sound"))
+                         (not (xao-str-contains-p lean1 "theorem opt_h_sound"))
+                         (not (xao-str-contains-p lean1 "theorem opt_k_sound")))))
+                (bind (of2 sv2 cr2) (xao-optimize-program-guarded-ex (cdr p-dot) laws 4 250 t empty-dir nil)
+                  (and (equal of2 (cdr p-dot)) (fx= (at sv2 1) 0) (fx= (at sv2 2) 0) (null cr2)))
+                (bind (of3 sv3 cr3) (xao-optimize-program-guarded-ex (cdr p-trav) laws 4 250 t rel-root nil)
+                  (and (equal of3 (cdr p-trav)) (fx= (at sv3 1) 0) (null cr3)))
+                (bind (of4 sv4 cr4) (xao-optimize-program-guarded-ex (cdr p-badopt) laws 4 250 t rel-root nil)
+                  (and (equal of4 (cdr p-badopt)) (fx= (at sv4 1) 0) (null cr4)))
+                (bind (of5 sv5 cr5) (xao-optimize-program-guarded-ex (cdr p-trans) laws 4 250 t rel-root nil)
+                  (and (equal of5 (cdr p-trans)) (fx= (at sv5 1) 0) (null cr5)))))
+         (r1 (xao-st-report "n07-unresolved-imports-fail-closed" unres-ok
+               "bare, dotted, traversal, malformed, and transitive unresolved imports keep all defs verbatim with rewritten=0"))
+         ;; 2. Resolved dotted import (sub.evil) via relative path and repeatable --lib-dir
+         (p-evil (xao-parse-program (cat "(import sub.evil)\n" body-src)))
+         (exp-evil
+           '((import sub.evil)
+             (def f ((x i64)) -> i64 (+ x 0))
+             (def g nil -> i64 (+ 10 3))
+             (def h nil -> i64 (car (cons 1 2)))
+             (def k ((y i64)) -> i64 y)))
+         (res-rel-ok
+           (and (car p-evil)
+                (bind (of sv cr) (xao-optimize-program-guarded-ex (cdr p-evil) laws 4 250 t rel-root nil)
+                  (let ((lean-txt (xao-emit-lean-proof-text cr laws)))
+                    (and (equal of exp-evil) (fx= (at sv 1) 1) (fx= (at sv 2) 1)
+                         (xao-str-contains-p lean-txt "theorem opt_k_sound")
+                         (not (xao-str-contains-p lean-txt "theorem opt_f_sound"))
+                         (not (xao-str-contains-p lean-txt "theorem opt_g_sound"))
+                         (not (xao-str-contains-p lean-txt "theorem opt_h_sound")))))))
+         (res-libdir-ok
+           (and (car p-evil)
+                ;; Missing --lib-dir from empty-dir fails closed
+                (bind (of0 sv0 cr0) (xao-optimize-program-guarded-ex (cdr p-evil) laws 4 250 t empty-dir nil)
+                  (and (equal of0 (cdr p-evil)) (fx= (at sv0 1) 0) (fx= (at sv0 2) 0) (null cr0)))
+                ;; Repeatable --lib-dir finds sub/evil.aln in lib2
+                (bind (of1 sv1 cr1) (xao-optimize-program-guarded-ex (cdr p-evil) laws 4 250 t empty-dir (list lib1 lib2))
+                  (and (equal of1 exp-evil) (fx= (at sv1 1) 1) (fx= (at sv1 2) 1) (not (null cr1))))))
+         (r2 (xao-st-report "n07-dotted-import-rel-and-libdir" (and res-rel-ok res-libdir-ok)
+               "sub.evil resolved via relative path and repeatable --lib-dir shadows +/car while rewriting (* y 1)"))
+         ;; 3. Qualified :as and selective :only import semantics (unresolved vs resolved vs top-level leak)
+         (p-as-miss (xao-parse-program (cat "(import sub.missing :as m)\n" body-src)))
+         (p-as-res (xao-parse-program
+                     (cat "(import sub.evil :as e)\n"
+                          "(def f ((x i64)) -> i64 (+ x 0))\n"
+                          "(def g () -> i64 (e/+ 10 3))\n"
+                          "(def h () -> i64 (car (cons 1 2)))\n")))
+         (p-as-sneak (xao-parse-program
+                       (cat "(import sub.sneaky :as s)\n"
+                            "(def g () -> i64 (+ 10 3))\n"
+                            "(def k ((y i64)) -> i64 (* y 1))\n")))
+         (p-only-plus (xao-parse-program (cat "(import sub.evil :only (+))\n" body-src)))
+         (p-only-empty (xao-parse-program (cat "(import sub.evil :only ())\n" body-src)))
+         (as-only-ok
+           (and (car p-as-miss) (car p-as-res) (car p-as-sneak) (car p-only-plus) (car p-only-empty)
+                ;; Unresolved :as fails closed (Alien bundler concatenates external top-level forms)
+                (bind (ofm svm crm) (xao-optimize-program-guarded-ex (cdr p-as-miss) laws 4 250 t empty-dir nil)
+                  (and (equal ofm (cdr p-as-miss)) (fx= (at svm 1) 0) (fx= (at svm 2) 0) (null crm)))
+                ;; Resolved pure module :as does not shadow unqualified +/car
+                (bind (ofr svr _crr) (xao-optimize-program-guarded-ex (cdr p-as-res) laws 4 250 nil rel-root nil)
+                  (and (equal ofr
+                         '((import sub.evil :as e)
+                           (def f ((x i64)) -> i64 x)
+                           (def g nil -> i64 (e/+ 10 3))
+                           (def h nil -> i64 1)))
+                       (fx= (at svr 1) 2)))
+                ;; Resolved external file with top-level (def + ...) outside module still shadows + under :as
+                (bind (ofs svs _crs) (xao-optimize-program-guarded-ex (cdr p-as-sneak) laws 4 250 nil rel-root nil)
+                  (and (equal ofs
+                         '((import sub.sneaky :as s)
+                           (def g nil -> i64 (+ 10 3))
+                           (def k ((y i64)) -> i64 y)))
+                       (fx= (at svs 1) 1)))
+                ;; Resolved :only (+) shadows only +, leaving car and * rewritable
+                (bind (ofo svo _cro) (xao-optimize-program-guarded-ex (cdr p-only-plus) laws 4 250 nil rel-root nil)
+                  (and (equal ofo
+                         '((import sub.evil :only (+))
+                           (def f ((x i64)) -> i64 (+ x 0))
+                           (def g nil -> i64 (+ 10 3))
+                           (def h nil -> i64 1)
+                           (def k ((y i64)) -> i64 y)))
+                       (fx= (at svo 1) 2)))
+                ;; Resolved :only () shadows nothing
+                (bind (ofe sve _cre) (xao-optimize-program-guarded-ex (cdr p-only-empty) laws 4 250 nil rel-root nil)
+                  (and (equal ofe
+                         '((import sub.evil :only nil)
+                           (def f ((x i64)) -> i64 x)
+                           (def g nil -> i64 13)
+                           (def h nil -> i64 1)
+                           (def k ((y i64)) -> i64 y)))
+                       (fx= (at sve 1) 4)))))
+         (r3 (xao-st-report "n07-import-as-and-only-semantics" as-only-ok
+               "unresolved :as fails closed; resolved :as, top-level leak, :only (+), and :only () match Alien semantics"))
+         ;; 4. CLI --lib-dir parsing and validation
+         (cli-res (xao-parse-args-loop (list "--lib-dir" lib1 "--lib-dir" lib2 "--file" "a.aln") (xao-default-opts)))
+         (cli-miss (xao-parse-args-loop (list "--lib-dir") (xao-default-opts)))
+         (cli-ok
+           (and (car cli-res)
+                (equal (reverse (get (cdr cli-res) "lib-dirs")) (list lib1 lib2))
+                (null (xao-validate-lib-dirs (list lib1 lib2)))
+                (not (null (xao-validate-lib-dirs (list (xao-path-join tmp-dir "no-such-dir")))))
+                (null (car cli-miss))))
+         (r4 (xao-st-report "n07-cli-lib-dir-flag" cli-ok
+               "repeatable --lib-dir preserves order and validates existing directories")))
+    (and r1 r2 r3 r4)))
+
 ;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 (def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -7310,6 +7610,7 @@
              (xao-st-test-macro-guard-and-laws laws)
              (xao-st-test-r5-r4-soundness laws tmp-dir)
              (xao-st-test-w2c laws tmp-dir)
+             (xao-st-test-n07-import-soundness laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
                               "sub_zero_r" 0 (xao-build-law-map laws) (map) (map) (put (map) 'x t))))
@@ -7373,6 +7674,7 @@
     (print "Usage: alien-opt [options]")
     (print "  --file <in.aln>                 Input Alien source file to optimize")
     (print "  --out <out.aln>                 Output optimized Alien path (default: stdout)")
+    (print "  --lib-dir <dir>                 Module search root for (import ...) (repeatable)")
     (print "  --emit-lean-proof <out.lean>    Emit kernel-checkable Lean 4 optimization certificate")
     (print "  --laws <laws.aln>              Optional custom (law ...) / (bidi-law ...) file")
     (print "  --iters <N>                     Max e-graph saturation iterations (default: 4)")
@@ -7405,15 +7707,22 @@
 (def xao-list-builtin-laws (definitions) !io
   (xao-print-builtin-laws-loop (xao-builtin-laws) definitions))
 
-;; Construct the default CLI options map (iters=4, node-cap=250).
+;; Construct the default CLI options map (iters=4, node-cap=250, lib-dirs=nil).
 (def xao-default-opts () -> xao-opts-map
-  (put (put (map) "iters" 4) "node-cap" 250))
+  (put (put (put (map) "iters" 4) "node-cap" 250) "lib-dirs" nil))
 
 ;; Consume a required string option value during CLI argument parsing.
 (def xao-take-str ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xao-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use.
+(def xao-take-lib-dir ((flag str) (rest xao-str-list) (opts xao-opts-map)) -> (pair bool any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (let ((prev (get opts "lib-dirs")))
+      (xao-parse-args-loop (cdr rest) (put opts "lib-dirs" (cons (car rest) prev))))))
 
 ;; Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 (def xao-take-uint ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
@@ -7437,6 +7746,8 @@
          (xao-take-str a rest opts "file"))
         ((equal a "--out")
          (xao-take-str a rest opts "out"))
+        ((equal a "--lib-dir")
+         (xao-take-lib-dir a rest opts))
         ((equal a "--emit-lean-proof")
          (xao-take-str a rest opts "emit-lean-proof"))
         ((equal a "--laws")
@@ -7461,13 +7772,13 @@
          (cons nil (cat "unknown argument: " a)))))))
 
 ;;; ============================================================================
-;;; Macro-call guard: alien-opt runs on pre-expansion source, so the arguments
-;;; of a macro call are DATA/syntax, not evaluated code.  Any def whose body
-;;; contains a macro call (defmacro in this file, a macro exported by an
-;;; imported module file we can read, or -- when an import cannot be resolved --
-;;; any call whose head is not provably a core/pure/special/defined name) is
-;;; kept byte-for-byte: it is replaced by a placeholder body before
-;;; optimisation and restored afterwards.
+;;; Macro-call and import guard: alien-opt runs on pre-expansion source, so
+;;; macro arguments are unevaluated syntax and external imports can shadow any
+;;; built-in (via module exports or bundled top-level definitions). When any
+;;; import is unresolved, malformed, or pulls in external top-level macro-gen
+;;; forms, alien-opt fails closed (rewritten=0, verified=0). Otherwise any def
+;;; calling a known macro (or unknown head after a top-level macro call) is
+;;; kept byte-for-byte via a placeholder body and restored afterwards.
 ;;; ============================================================================
 
 ;; Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
@@ -7529,21 +7840,6 @@
              (xao-mg-in-file-module-p (cdr forms) mname)))
         (t (xao-mg-in-file-module-p (cdr forms) mname))))))
 
-;; Extract the :as alias name from an (import ...) option list, if present.
-(def xao-mg-alias (opts)
-  (cond
-    ((or (null opts) (not (pairp opts))) nil)
-    ((and (symbolp (car opts)) (equal (string-downcase (str (car opts))) ":as")
-          (pairp (cdr opts)) (symbolp (cadr opts)))
-     (string-downcase (str (cadr opts))))
-    (t (xao-mg-alias (cdr opts)))))
-
-;; Reject path-traversal module names (slashes, '.', '..') before probing disk for imported .aln files.
-(def xao-mg-safe-name-p ((s str)) -> bool
-  (and (fx> (len s) 0)
-       (not (xao-str-has-slash s))
-       (not (equal s ".")) (not (equal s ".."))))
-
 ;; Return true if a string contains a '/' separator byte.
 (def xao-str-has-slash ((s str)) -> bool
   (xao-str-has-slash-loop s 0))
@@ -7553,53 +7849,80 @@
         ((fx= (at s i) 47) t)
         (t (xao-str-has-slash-loop s (fx+ i 1)))))
 
-;; Return the first existing regular file path from a candidate module search list.
-(def xao-mg-first-readable ((cands xao-str-list)) !fs-ro
-  (cond ((null cands) nil)
-        ((xao-regular-file-p (car cands)) (car cands))
-        (t (xao-mg-first-readable (cdr cands)))))
-
-;; Returns (values macro-map unresolved-p mod-exps visited)
-(def xao-mg-import-loop ((imps (list any)) (forms (list any)) (dir str) (root-dir str) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (visited xao-str-set)) -> (values xao-sym-set bool xao-mod-exports xao-str-set) !fs-ro
-  (if (null imps)
-    (values m unres mod-exps visited)
-    (let* ((imp (car imps))
-           (mname (if (and (pairp (cdr imp)) (symbolp (cadr imp)))
-                    (string-downcase (str (cadr imp)))
-                    nil)))
+;; Probe candidate search roots in order for a validated module relative path, failing closed on stat I/O errors.
+(def xao-mg-find-mod-in-roots ((roots xao-str-list) (rel1 str) rel2) (!fs-ro !try)
+  (if (null roots)
+    nil
+    (let* ((root (car roots))
+           (p1 (xao-path-join root rel1))
+           (r1 (xao-mod-file-probe p1)))
       (cond
-        ((or (null mname) (not (xao-proper-list-p imp)))
-         (xao-mg-import-loop (cdr imps) forms dir root-dir m t mod-exps visited))
+        ((eq r1 'err) 'err)
+        ((eq r1 t) p1)
+        ((not (null rel2))
+         (let* ((p2 (xao-path-join root rel2))
+                (r2 (xao-mod-file-probe p2)))
+           (cond
+             ((eq r2 'err) 'err)
+             ((eq r2 t) p2)
+             (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2)))))
+        (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2))))))
+
+;; Locate an external module file across entry-dir and --lib-dir roots using dotted-to-path mapping.
+(def xao-mg-find-mod-file ((roots xao-str-list) (raw-name str) (mname str)) (!fs-ro !try)
+  (let ((rel1 (xao-mod-name-to-relpath raw-name))
+        (rel2 (if (equal raw-name mname) nil (xao-mod-name-to-relpath mname))))
+    (xao-mg-find-mod-in-roots roots rel1 rel2)))
+
+;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths.
+(def xao-mg-import-loop ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set)) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set) (!fs-ro !try)
+  (if (null imps)
+    (values m unres mod-exps ext-top ext-strict visited)
+    (let* ((imp (car imps))
+           (raw-name (if (and (pairp (cdr imp)) (symbolp (cadr imp)))
+                       (str (cadr imp))
+                       nil))
+           (mname (if (null raw-name) nil (string-downcase raw-name)))
+           (opts (if (and (not (null raw-name)) (xao-proper-list-p imp))
+                   (xao-parse-import-opts-strict (cddr imp) nil nil nil)
+                   (vec nil nil nil nil)))
+           (opts-ok (at opts 0))
+           (alias (at opts 1)))
+      (cond
+        ((or (null raw-name) (null opts-ok) (not (xao-valid-mod-name-p raw-name)))
+         (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited))
         ((xao-mg-in-file-module-p forms mname)
-         (let ((m1 (xao-mg-collect-in-file-mod forms mname (xao-mg-alias (cddr imp)) m)))
-           (xao-mg-import-loop (cdr imps) forms dir root-dir m1 unres mod-exps visited)))
-        ((not (xao-mg-safe-name-p mname))
-         (xao-mg-import-loop (cdr imps) forms dir root-dir m t mod-exps visited))
+         (let ((m1 (xao-mg-collect-in-file-mod forms mname alias m)))
+           (xao-mg-import-loop (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited)))
         (t
-         (let* ((fn (cat mname ".aln"))
-                (path (xao-mg-first-readable
-                        (list (xao-path-join dir fn)
-                              (xao-path-join (xao-path-join dir "lib") fn)
-                              (xao-path-join (xao-path-join dir "../lib") fn)
-                              (xao-path-join root-dir fn)
-                              (xao-path-join (xao-path-join root-dir "lib") fn)
-                              (xao-path-join "lib" fn)))))
-           (if (null path)
-             (xao-mg-import-loop (cdr imps) forms dir root-dir m t mod-exps visited)
-             (let ((pr (xao-parse-lisp (read-file path))))
-               (if (null (car pr))
-                 (xao-mg-import-loop (cdr imps) forms dir root-dir m t mod-exps visited)
-                 (let* ((ext-forms (cdr pr))
-                        (m1 (xao-mg-collect ext-forms mname (xao-mg-alias (cddr imp)) m)))
-                   (if (has visited path)
-                     (xao-mg-import-loop (cdr imps) forms dir root-dir m1 unres mod-exps visited)
-                     (let ((vis1 (put visited path t))
-                           (sub-imps (xao-mg-imports ext-forms nil))
-                           (sub-dir (xao-dirname path)))
-                       (bind (m2 unres2 me2 vis2)
-                         (xao-mg-import-loop sub-imps ext-forms sub-dir root-dir m1 unres mod-exps vis1)
-                         (let ((me3 (xao-collect-ext-mod-exports ext-forms mname me2)))
-                           (xao-mg-import-loop (cdr imps) forms dir root-dir m2 unres2 me3 vis2)))))))))))))))
+         (let ((path (xao-mg-find-mod-file search-roots raw-name mname)))
+           (if (or (null path) (eq path 'err))
+             (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited)
+             (let ((rd (xa-try (lambda () (read-file path)))))
+               (if (not (eq (at rd 0) 'ok))
+                 (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited)
+                 (let ((pr (xao-parse-lisp (at rd 1))))
+                   (if (null (car pr))
+                     (xao-mg-import-loop (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited)
+                     (let* ((ext-forms (cdr pr))
+                            (m1 (xao-mg-collect ext-forms mname alias m)))
+                       (cond
+                         ((has visited path)
+                          (xao-mg-import-loop (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited))
+                         ((fx>= (len visited) 256)
+                          (xao-mg-import-loop (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited))
+                         (t
+                          (let ((vis1 (put visited path t))
+                                (sub-imps (xao-mg-imports ext-forms nil)))
+                            (bind (m2 unres2 me2 et2 es2 vis2)
+                              (xao-mg-import-loop sub-imps ext-forms search-roots m1 unres mod-exps ext-top ext-strict vis1)
+                              (let* ((me3 (xao-collect-ext-mod-exports ext-forms mname me2))
+                                     (sc-ext (xao-mg-scan-toplevel ext-forms es2 m2))
+                                     (es3 (car sc-ext))
+                                     (m3 (cdr sc-ext))
+                                     (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
+                                     (et3 (xao-shadow-merge et2 et-local)))
+                                (xao-mg-import-loop (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2))))))))))))))))))
 
 ;; stack walk: does any expression contain a macro call (or, in strict mode, a
 ;; call whose head is not provably a known operator)?
@@ -7716,22 +8039,47 @@
            m))
         (t (xao-mg-scan-toplevel (cdr forms) t (xao-mg-add-atoms (list f) m)))))))
 
-;; protect + optimise + restore.  dir = directory used to find imported modules.
-(def xao-optimize-program-guarded ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str)) !fs-ro
-  (let ((m0 (xao-mg-collect forms nil nil (map)))
-        (me0 (xao-collect-mod-exports forms (map))))
-    (bind (m1 unres mod-exps _vis) (xao-mg-import-loop (xao-mg-imports forms nil) forms dir dir m0 nil me0 (map))
-      (let* ((sc (xao-mg-scan-toplevel forms nil m1))
-             (macros (cdr sc))
-             (strict (or unres (car sc)))
-             (shadow (xao-apply-imports-in-body forms mod-exps (xao-collect-top-shadow forms (map)))))
-        (if (and (null strict) (fx= (len macros) 0))
-          (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps)
-          (bind (pforms origs-rev n) (xao-mg-protect-loop forms macros strict shadow nil nil 0)
-            (if (fx= n 0)
-              (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps)
-              (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow-ex pforms laws max-iters node-cap require-lean-cert shadow mod-exps)
-                (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs)))))))))
+;; Count valid defun forms at top level and inside modules (for fail-closed stats when imports are unresolved).
+(def xao-count-defuns ((forms (list any)) (acc i64)) -> i64
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f)))
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
+        ((and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
+              (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f)))
+         (xao-count-defuns (cdr forms) (fx+ acc 1)))
+        (t (xao-count-defuns (cdr forms) acc))))))
+
+;; Guarded optimizer resolving imports across dir and repeatable lib-dirs, failing closed on any unresolved or malformed import.
+(def xao-optimize-program-guarded-ex ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str) (lib-dirs xao-str-list)) (!fs-ro !try)
+  (let* ((m0 (xao-mg-collect forms nil nil (map)))
+         (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map))))
+         (search-roots (cons dir lib-dirs)))
+    (bind (m1 unres mod-exps ext-top ext-strict _vis)
+      (xao-mg-import-loop (xao-mg-imports forms nil) forms search-roots m0 nil me0 (map) nil (map))
+      (if (or unres ext-strict)
+        (let ((orig-nodes (xao-prog-ast-size forms))
+              (dcnt (xao-count-defuns forms 0)))
+          (values forms (vec dcnt 0 0 orig-nodes orig-nodes 0) nil))
+        (let* ((mod-exps1 (xao-collect-mod-exports-with-imps forms mod-exps))
+               (sc (xao-mg-scan-toplevel forms nil m1))
+               (macros (cdr sc))
+               (strict (car sc))
+               (top0 (xao-shadow-merge ext-top (xao-collect-top-shadow forms (map))))
+               (shadow (xao-apply-imports-in-body forms mod-exps1 top0)))
+          (if (and (null strict) (fx= (len macros) 0))
+            (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps1)
+            (bind (pforms origs-rev n) (xao-mg-protect-loop forms macros strict shadow nil nil 0)
+              (if (fx= n 0)
+                (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert shadow mod-exps1)
+                (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow-ex pforms laws max-iters node-cap require-lean-cert shadow mod-exps1)
+                  (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs))))))))))
+
+;; Protect, optimize, and restore using entry directory dir with no additional --lib-dir search roots.
+(def xao-optimize-program-guarded ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str)) (!fs-ro !try)
+  (xao-optimize-program-guarded-ex forms laws max-iters node-cap require-lean-cert dir nil))
 
 ;; one stderr note per custom law (not a built-in) that the differential check cannot evaluate
 (def xao-law-notes-loop ((laws (list vec)) (bmap xao-sym-set)) (!io !fs)
@@ -7753,13 +8101,17 @@
     " ms=" (str ms)))
 
 ;; Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
-(def xao-run-optimize-file ((opts xao-opts-map)) -> i64 (!io !fs)
-  (let ((in-path (get opts "file"))
-        (laws-path (get opts "laws"))
-        (lean-proof-path (get opts "emit-lean-proof")))
+(def xao-run-optimize-file ((opts xao-opts-map)) -> i64 (!io !fs !try)
+  (let* ((in-path (get opts "file"))
+         (laws-path (get opts "laws"))
+         (lean-proof-path (get opts "emit-lean-proof"))
+         (lib-dirs (reverse (get opts "lib-dirs")))
+         (lib-err (xao-validate-lib-dirs lib-dirs)))
     (cond
       ((null in-path)
        (xao-err "missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)"))
+      ((not (null lib-err))
+       (xao-err lib-err))
       ((and (not (null laws-path)) (not (null lean-proof-path)))
        (xao-err "--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate"))
       ((not (xao-regular-file-p in-path))
@@ -7781,7 +8133,7 @@
                  (out-path (get opts "out"))
                  (want-stats (get opts "stats")))
              (bind (oforms sv crecs)
-               (xao-optimize-program-guarded forms laws iters ncap (not (null lean-proof-path)) (xao-dirname in-path))
+               (xao-optimize-program-guarded-ex forms laws iters ncap (not (null lean-proof-path)) (xao-dirname in-path) lib-dirs)
                (let* ((dcnt (at sv 0))
                       (rcnt (at sv 1))
                       (vcnt (at sv 2))

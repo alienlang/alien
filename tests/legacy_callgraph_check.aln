@@ -47,10 +47,10 @@
     "xa-compile-air-m4b-elf"
     "xa-compile-air-a64-to-elf-packed" "xa-compile-air-a64-to-elf-full" "xa-compile-air-a64-to-elf-full-prof"
     "xa-compile-air-a64-to-elf" "xa-compile-air-a64-to-jit" "xa-compile-air-a64-to-jit-sandbox"
-    "xa-compile-xao-air-x64" "xa-compile-xao6-air-x64" "xa-compile-rt-xao-air-x64" "xa-compile-rt-xao6-air-x64"
-    "xa-compile-stdlib-xao-air-x64" "xa-compile-stdlib-xao6-air-x64"
-    "xa-compile-xao-a64" "xa-compile-xao6-a64" "xa-compile-rt-xao-a64" "xa-compile-rt-xao6-a64"
-    "xa-compile-stdlib-xao-a64" "xa-compile-stdlib-xao6-a64"
+    "xa-compile-xao-air-x64" "xa-compile-xao7-air-x64" "xa-compile-rt-xao-air-x64" "xa-compile-rt-xao7-air-x64"
+    "xa-compile-stdlib-xao-air-x64" "xa-compile-stdlib-xao7-air-x64"
+    "xa-compile-xao-a64" "xa-compile-xao7-a64" "xa-compile-rt-xao-a64" "xa-compile-rt-xao7-a64"
+    "xa-compile-stdlib-xao-a64" "xa-compile-stdlib-xao7-a64"
     "xa-xao-expand-unit" "xa-xao-iface" "xa-xao-macro-prelude-srcs"
     "xa-emit-air-text" "xa-emit-air-l-text" "xa-dump-air-m4b-mir-to" "xa-dump-air-mir-to" "xa-dump-air-mir-o2-to"
     "xa-expand-program-source" "xa-expand-program" "xa-check-enc-sizes"
@@ -84,8 +84,8 @@
     "xa-compile-air-to-elf-packed" "xa-compile-air-to-elf-full" "xa-compile-air-to-elf-full-prof"
     "xa-compile-air-m4a-elf-packed" "xa-compile-air-m4a-elf-full-prof"
     ;; legacy x86-64 XAO units (alien-link --backend elf)
-    "xa-compile-xao" "xa-compile-xao6" "xa-compile-rt-xao" "xa-compile-rt-xao6" "xa-compile-stdlib-xao"
-    "xa-compile-stdlib-xao6"
+    "xa-compile-xao" "xa-compile-xao7" "xa-compile-rt-xao" "xa-compile-rt-xao7" "xa-compile-stdlib-xao"
+    "xa-compile-stdlib-xao7"
     ;; legacy IR dataflow / GAS round trip (alien-ir-verify without --air)
     "xa-dump-ir-sexp-to" "xa-dump-ir-sexp-o2-to" "xa-emit-raw-ir-gas-to" "xa-assemble-raw-ir-elf"
     ;; alien-test assertions on legacy internals

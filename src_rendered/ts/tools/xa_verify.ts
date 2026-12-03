@@ -72,24 +72,28 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Hygienic Result short-circuiting binder: (cons t val) continues, (cons nil err) returns early. */
-defmacro(xanLetOk, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return res_;
+// macro
+export function xanLetOk(bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xanLetOk(unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xan-let-ok"), tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /**
  * Discovered pure macro (via alien-fmt --discover-macros)
  * Construct a (cons nil msg) error Result by concatenating two string fragments.
  */
-defmacro(xanErrCat, a(b), quasiquote(cons(null, (unquote(a) + unquote(b)))));
+// macro
+export function xanErrCat(a: unknown, b: unknown): unknown {
+  return [sym("cons"), null, [sym("cat"), a, b]];
+}
 
 /** Type aliases for common native verifier container, result, and predicate shapes. */
 export type XanStrList = readonly string[];

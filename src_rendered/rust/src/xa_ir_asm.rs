@@ -771,7 +771,10 @@ pub fn xa_asm_steps_loop(ops: Val, acc: Val) -> Val {
 }
 
 /// Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>.
-defmacro(xa_asm, acc(_rest, ops), cons(sym("->>"), cons(acc, xa_asm_steps_loop(ops, None))));
+// macro
+pub fn xa_asm(acc: Val, ops: Val) -> Val {
+    cons(sym("->>"), cons(acc, xa_asm_steps_loop(ops, None)))
+}
 
 /// Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper.
 pub fn xa_emit_step(op: Val) -> Val {
@@ -812,7 +815,10 @@ pub fn xa_emit_steps_loop(ops: Val, acc: Val) -> Val {
 }
 
 /// Compile-time macro threading x86-64 IR instructions directly onto a compiler module state via ->>.
-defmacro(xa_emit, al_mod(_rest, ops), cons(sym("->>"), cons(mod_, xa_emit_steps_loop(ops, None))));
+// macro
+pub fn xa_emit(mod_: Val, ops: Val) -> Val {
+    cons(sym("->>"), cons(mod_, xa_emit_steps_loop(ops, None)))
+}
 
 /// (xa-sys-fn-onto NAME PARAMS BODY ACC) lowers a routine body (the registry-gated public entry point; the ungated
 /// emitter xa-sys-emit-routine is for the registry path and the frontend selftest only) to the SAME instruction list `xa-asm` builds (same

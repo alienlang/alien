@@ -10,61 +10,62 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Hygienic Result short-circuiting binders for (cons t val) / (cons nil err)
-defmacro(xal_let_ok, bnds(_rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        res_
+// macro
+pub fn xal_let_ok(bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xal_let_ok(unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], sym("res#"), vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xal-let-ok"), tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Short-circuiting Result binder that maps the first error through err-fn before aborting.
-defmacro(xal_let_ok_or, err_fn(bnds, _rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        unquote(err_fn)(tail(res_))
+// macro
+pub fn xal_let_ok_or(err_fn: Val, bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xal_let_ok_or(unquote(err_fn), unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], vec![err_fn, vec![sym("cdr"), sym("res#")]], vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xal-let-ok-or"), err_fn, tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Short-circuiting Result binder that collapses any error pair into nil for optional parsers.
-defmacro(xal_let_ok_nil, bnds(_rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        None
+// macro
+pub fn xal_let_ok_nil(bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xal_let_ok_nil(unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], None, vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xal-let-ok-nil"), tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Discovered pure macros (via alien-fmt --discover-macros)
 /// Checks whether an AST/IR node pair starts with the given tag symbol.
-defmacro(xaln_tag_p, node(tag), quasiquote(al_eq(head(unquote(node)), unquote(tag))));
+// macro
+pub fn xaln_tag_p(node: Val, tag: Val) -> Val {
+    vec![sym("eq"), vec![sym("car"), node], tag]
+}
 
 /// Emits a typed Lean binary-operator application when both operands match expected scalar types.
-defmacro(xaln_emit_binop, e0(e1, t0, t1, ret_ty, pfx), quasiquote({
-    let v0_ = unquote(e0);
-    let v1_ = unquote(e1);
-    if ((!v0_.is_none()) && (!v1_.is_none()) && al_truthy(xaln_tag_p(v0_, unquote(t0))) && al_truthy(xaln_tag_p(v1_, unquote(t1)))) {
-        cons(unquote(ret_ty), concat(unquote(pfx), tail(v0_), " ", tail(v1_), ")"))
-    } else {
-        None
-    }
-}));
+// macro
+pub fn xaln_emit_binop(e0: Val, e1: Val, t0: Val, t1: Val, ret_ty: Val, pfx: Val) -> Val {
+    vec![sym("let*"), vec![vec![sym("v0#"), e0], vec![sym("v1#"), e1]], vec![sym("if"), vec![sym("and"), vec![sym("not"), vec![sym("null"), sym("v0#")]], vec![sym("not"), vec![sym("null"), sym("v1#")]], vec![sym("xaln-tag-p"), sym("v0#"), t0], vec![sym("xaln-tag-p"), sym("v1#"), t1]], vec![sym("cons"), ret_ty, vec![sym("cat"), pfx, vec![sym("cdr"), sym("v0#")], " ", vec![sym("cdr"), sym("v1#")], ")"]], None]]
+}
 
 /// Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes.
 pub type XalStrList = Vec<String>;

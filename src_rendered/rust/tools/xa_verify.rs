@@ -10,22 +10,26 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Hygienic Result short-circuiting binder: (cons t val) continues, (cons nil err) returns early.
-defmacro(xan_let_ok, bnds(_rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        res_
+// macro
+pub fn xan_let_ok(bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xan_let_ok(unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], sym("res#"), vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xan-let-ok"), tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Discovered pure macro (via alien-fmt --discover-macros)
 /// Construct a (cons nil msg) error Result by concatenating two string fragments.
-defmacro(xan_err_cat, a(b), quasiquote(cons(None, concat(unquote(a), unquote(b)))));
+// macro
+pub fn xan_err_cat(a: Val, b: Val) -> Val {
+    vec![sym("cons"), None, vec![sym("cat"), a, b]]
+}
 
 /// Type aliases for common native verifier container, result, and predicate shapes.
 pub type XanStrList = Vec<String>;

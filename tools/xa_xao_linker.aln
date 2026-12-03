@@ -21,6 +21,7 @@
 (type xal-UniqAnyMap (!map str any))
 (type xal-OwnerMaskMap (map str (pair i64 i64)))
 (type xal-UniqOwnerMaskMap (!map str (pair i64 i64)))
+(type xal-StrPair (pair str str))
 (type xal-StrIntPair (pair str i64))
 (type xal-IntStrPair (pair i64 str))
 (type xal-IntPair (pair i64 i64))
@@ -1118,8 +1119,17 @@
         (cdr syms)
         (cons s (cons (bytes-u32 (len s)) acc))))))
 
-;; Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local.
-(def xal-pack-exports-loop ((exps xal-VecList) (loc-map xal-IntMap) (xclo-map xal-IntMap) (acc xal-StrList)) -> str
+;; Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
+(def xal-parse-cdata-ref ((sym str) (clen i64) (need i64))
+  (if (and (fx>= (len sym) 7) (string-eq-at sym 0 "@cdata+"))
+    (bind (off ok) (xal-parse-int-slice sym 7 (len sym))
+      (if (and ok (fx>= off 0) (fx<= (fx+ off need) clen))
+        off
+        (error (cat "Malformed @cdata offset: " sym))))
+    nil))
+
+;; Pack EXPORT entries, replacing local xclo/cstr symbols (and @cdata+<off> refs) with validated direct .cdata offsets.
+(def xal-pack-exports-loop ((exps xal-VecList) (loc-map xal-IntMap) (xclo-map xal-IntMap) (clen i64) (acc xal-StrList)) -> str
   (if (null exps)
     (bytes-concat (reverse acc))
     (let* ((e (car exps))
@@ -1128,20 +1138,31 @@
            (cstr (at e 2))
            (ar (at e 3))
            (a0 (cons fn (cons (bytes-u32 (len fn)) acc)))
-           (xoff (get xclo-map clo))
-           (a1 (if xoff
-                 (cons (bytes-u32 xoff) a0)
-                 (cons clo (cons (bytes-u32 (len clo))
-                   (cons (bytes-u32 4294967295) a0)))))
-           (lv (get loc-map cstr)))
-      (if (and lv (fx= (fxand (fxshr lv 29) 3) 3))
-        (let ((coff (fxand lv 536870911)))
-          (xal-pack-exports-loop (cdr exps) loc-map xclo-map (cons (bytes-u32 ar) (cons (bytes-u32 coff) a1))))
-        (xal-pack-exports-loop
-          (cdr exps) loc-map xclo-map
-          (cons (bytes-u32 ar)
-            (cons cstr (cons (bytes-u32 (len cstr))
-              (cons (bytes-u32 4294967295) a1)))))))))
+           (xoff0 (xal-parse-cdata-ref clo clen 16))
+           (xoff (if (null xoff0) (get xclo-map clo) xoff0))
+           (a1 (cond
+                 ((null xoff)
+                  (cons clo (cons (bytes-u32 (len clo))
+                    (cons (bytes-u32 4294967295) a0))))
+                 ((and (fx>= xoff 0) (fx<= (fx+ xoff 16) clen))
+                  (cons (bytes-u32 xoff) a0))
+                 (t (error (cat "Malformed EXPORT local closure offset: " clo)))))
+           (coff0 (xal-parse-cdata-ref cstr clen 8))
+           (lv (if (null coff0) (get loc-map cstr) nil)))
+      (cond
+        ((not (null coff0))
+         (xal-pack-exports-loop (cdr exps) loc-map xclo-map clen (cons (bytes-u32 ar) (cons (bytes-u32 coff0) a1))))
+        ((and lv (fx= (fxand (fxshr lv 29) 3) 3))
+         (let ((coff (fxand lv 536870911)))
+           (if (and (fx>= coff 0) (fx<= (fx+ coff 8) clen))
+             (xal-pack-exports-loop (cdr exps) loc-map xclo-map clen (cons (bytes-u32 ar) (cons (bytes-u32 coff) a1)))
+             (error (cat "Malformed EXPORT local cstring offset: " cstr)))))
+        (t
+         (xal-pack-exports-loop
+           (cdr exps) loc-map xclo-map clen
+           (cons (bytes-u32 ar)
+             (cons cstr (cons (bytes-u32 (len cstr))
+               (cons (bytes-u32 4294967295) a1))))))))))
 
 ;; Check whether a .text definition list defines '_start', identifying the runtime object.
 (def xal-has-start-def ((defs (list xal-StrIntPair))) -> bool
@@ -1176,20 +1197,53 @@
 (def xal-unpack-u64-map ((bin str)) -> xal-IntMap
   (if (fx= (len bin) 0) (map) (xal-unpack-u64-map-loop bin 0 (len bin) (map))))
 
-;; Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports.
-(def xal-build-obj-arch ((obj-id str) init-sym (is-rt bool) (text-b str) (text-defs (list xal-StrIntPair)) (text-rel32 (list xal-IntStrPair)) (gdata-b str) (gdata-defs (list xal-StrIntPair)) (mdata-b str) (mdata-defs (list xal-StrIntPair)) (cdata-b str) (cdata-defs (list xal-StrIntPair)) (cdata-rel64 (list xal-IntStrPair)) (exports xal-VecList) (is-a64 bool)) -> vec
+;; Build a lookup map from every .cdata label to its local byte offset for compact XAO7 BTBL packing.
+(def xal-build-cdata-off-map ((defs (list xal-StrIntPair)) (mp xal-IntMap)) -> xal-IntMap
+  (if (null defs)
+    mp
+    (let ((d (car defs)))
+      (xal-build-cdata-off-map (cdr defs) (put mp (car d) (cdr d))))))
+
+;; Pack one BTBL closure or cstring field as a direct .cdata u32 offset (rejecting out-of-bounds local defs) or external symbol name.
+(def xal-pack-btbl-field ((sym str) (cmap xal-IntMap) (clen i64) (need i64) (acc xal-StrList)) -> xal-StrList
+  (if (and (fx>= (len sym) 7) (string-eq-at sym 0 "@cdata+"))
+    (bind (off ok) (xal-parse-int-slice sym 7 (len sym))
+      (if (and ok (fx>= off 0) (fx<= (fx+ off need) clen))
+        (cons (bytes-u32 off) acc)
+        (error (cat "Malformed BTBL @cdata offset: " sym))))
+    (let ((off (get cmap sym)))
+      (if (not (null off))
+        (if (and (fx>= off 0) (fx<= (fx+ off need) clen))
+          (cons (bytes-u32 off) acc)
+          (error (cat "Malformed BTBL local .cdata offset: " sym)))
+        (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 4294967295) acc)))))))
+
+;; Pack BTBL (clo . cstr) pairs into compact XAO7 binary records.
+(def xal-pack-btbl-loop ((btbl (list xal-StrPair)) (cmap xal-IntMap) (clen i64) (acc xal-StrList)) -> str
+  (if (null btbl)
+    (if (null acc) "" (bytes-concat (reverse acc)))
+    (let ((e (car btbl)))
+      (->> acc
+        (xal-pack-btbl-field (car e) cmap clen 16)
+        (xal-pack-btbl-field (cdr e) cmap clen 1)
+        (xal-pack-btbl-loop (cdr btbl) cmap clen)))))
+
+;; Assemble the 25-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs, exports, and BTBL.
+(def xal-build-obj-full ((obj-id str) init-sym (is-rt bool) (text-b str) (text-defs (list xal-StrIntPair)) (text-rel32 (list xal-IntStrPair)) (gdata-b str) (gdata-defs (list xal-StrIntPair)) (mdata-b str) (mdata-defs (list xal-StrIntPair)) (cdata-b str) (cdata-defs (list xal-StrIntPair)) (cdata-rel64 (list xal-IntStrPair)) (exports xal-VecList) (is-a64 bool) (btbl (list xal-StrPair)) user-text-end) -> vec
   (let* ((rt
            (or is-rt
              (equal obj-id "_runtime")
              (equal obj-id "rt")
              (equal obj-id "runtime")
              (xal-has-start-def text-defs)))
-         (has-pfx (and (not rt) (xal-obj-has-local-pfx obj-id))))
+         (has-pfx (and (not rt) (xal-obj-has-local-pfx obj-id)))
+         (clen (len cdata-b))
+         (cmap (if (null btbl) (map) (xal-build-cdata-off-map cdata-defs (map)))))
     (bind (td-bin lm1) (xal-split-defs text-defs obj-id has-pfx 0 (len text-b) (map) (xal-body-name-closures cdata-defs (map)))
       (bind (gd-bin lm2) (xal-split-defs gdata-defs obj-id has-pfx 1 (len gdata-b) lm1 nil)
         (bind (md-bin lm3) (xal-split-defs mdata-defs obj-id has-pfx 2 (len mdata-b) lm2 nil)
           (bind (cd-bin xc-bin lm4 xclo-map)
-                  (xal-split-cdata-defs cdata-defs (vec obj-id has-pfx (len cdata-b)) lm3)
+                  (xal-split-cdata-defs cdata-defs (vec obj-id has-pfx clen) lm3)
             (bind (tr-idx smap1 srev1 cnt1) (xal-intern-rels text-rel32 lm4 (map) nil 0)
               (bind (cr-idx _smap2 srev2 _cnt2) (xal-intern-rels cdata-rel64 lm4 smap1 srev1 cnt1)
                 (vec
@@ -1207,7 +1261,7 @@
                   (if is-a64 (xal-pack-rel-pairs-a64 tr-idx) (xal-pack-rel-pairs tr-idx))
                   (xal-pack-rel-pairs cr-idx)
                   (if (null srev2) "" (xal-pack-syms-loop (reverse srev2) nil))
-                  (if (null exports) "" (xal-pack-exports-loop exports lm4 xclo-map nil))
+                  (if (null exports) "" (xal-pack-exports-loop exports lm4 xclo-map clen nil))
                   xc-bin
                   ""
                   ""
@@ -1215,13 +1269,19 @@
                   ""
                   nil
                   nil
-                  (if is-a64 t nil))))))))))
+                  (if is-a64 t nil)
+                  (if (null btbl) "" (xal-pack-btbl-loop btbl cmap clen nil))
+                  user-text-end)))))))))
+
+;; Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
+(def xal-build-obj-arch ((obj-id str) init-sym (is-rt bool) (text-b str) (text-defs (list xal-StrIntPair)) (text-rel32 (list xal-IntStrPair)) (gdata-b str) (gdata-defs (list xal-StrIntPair)) (mdata-b str) (mdata-defs (list xal-StrIntPair)) (cdata-b str) (cdata-defs (list xal-StrIntPair)) (cdata-rel64 (list xal-IntStrPair)) (exports xal-VecList) (is-a64 bool)) -> vec
+  (xal-build-obj-full obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports is-a64 nil nil))
 
 ;; Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
 (def xal-build-obj ((obj-id str) init-sym (is-rt bool) (text-b str) (text-defs (list xal-StrIntPair)) (text-rel32 (list xal-IntStrPair)) (gdata-b str) (gdata-defs (list xal-StrIntPair)) (mdata-b str) (mdata-defs (list xal-StrIntPair)) (cdata-b str) (cdata-defs (list xal-StrIntPair)) (cdata-rel64 (list xal-IntStrPair)) (exports xal-VecList)) -> vec
-  (xal-build-obj-arch obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports nil))
+  (xal-build-obj-full obj-id init-sym is-rt text-b text-defs text-rel32 gdata-b gdata-defs mdata-b mdata-defs cdata-b cdata-defs cdata-rel64 exports nil nil nil))
 
-;;; XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag)
+;;; XAO2 (wire magic "XAO7" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag, BTBL & user_text_end)
 (def xal-encode-xao2 ((obj vec)) -> str
   (let* ((obj-id (at obj 0))
          (init-sym (at obj 1))
@@ -1248,10 +1308,13 @@
          (ue (at obj 16))
          (uc (at obj 17))
          (ce (at obj 18))
-         (cc (at obj 19)))
+         (cc (at obj 19))
+         (bt (if (fx> (len obj) 23) (at obj 23) ""))
+         (ute (if (fx> (len obj) 24) (at obj 24) nil))
+         (ute-u32 (if (null ute) 4294967295 ute)))
     (bytes-concat
       (list
-        "XAO6"
+        "XAO7"
         (bytes-u32 flags)
         (bytes-u32 (len obj-id))
         (bytes-u32 (len init-s))
@@ -1272,14 +1335,50 @@
         (bytes-u32 (len uc))
         (bytes-u32 (len ce))
         (bytes-u32 (len cc))
-        obj-id init-s tb gb mb cb td gd md cd tr cr rs ex xc ue uc ce cc))))
+        (bytes-u32 (len bt))
+        (bytes-u32 ute-u32)
+        obj-id init-s tb gb mb cb td gd md cd tr cr rs ex xc ue uc ce cc bt))))
 
-;; Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject.
+;; Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+(def xal-validate-btbl-bin ((bin str) (pos i64) (n i64) (clen i64)) -> bool
+  (cond
+    ((fx= pos n) t)
+    ((fx> (fx+ pos 4) n) nil)
+    (t
+     (let ((o1 (xal-read-u32-at bin pos)))
+       (bind (ok1 p1)
+         (cond
+           ((fx= o1 4294967295)
+            (if (fx> (fx+ pos 8) n)
+              (values nil 0)
+              (let* ((sl (xal-read-u32-at bin (fx+ pos 4)))
+                     (np (fx+ pos (fx+ 8 sl))))
+                (if (and (fx>= sl 0) (fx<= np n)) (values t np) (values nil 0)))))
+           ((and (fx>= o1 0) (fx<= (fx+ o1 16) clen)) (values t (fx+ pos 4)))
+           (t (values nil 0)))
+         (if (or (not ok1) (fx> (fx+ p1 4) n))
+           nil
+           (let ((o2 (xal-read-u32-at bin p1)))
+             (cond
+               ((fx= o2 4294967295)
+                (if (fx> (fx+ p1 8) n)
+                  nil
+                  (let* ((sl2 (xal-read-u32-at bin (fx+ p1 4)))
+                         (np2 (fx+ p1 (fx+ 8 sl2))))
+                    (if (and (fx>= sl2 0) (fx<= np2 n))
+                      (xal-validate-btbl-bin bin np2 n clen)
+                      nil))))
+               ((and (fx>= o2 0) (fx<= (fx+ o2 1) clen))
+                (xal-validate-btbl-bin bin (fx+ p1 4) n clen))
+               (t nil)))))))))
+
+;; Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 (def xal-decode-xao2 ((raw str))
   (let ((n (len raw)))
-    (if (or (fx< n 84) (not (string-eq-at raw 0 "XAO6")))
-      (error "Invalid XAO6 magic or truncated header")
+    (if (or (fx< n 92) (not (string-eq-at raw 0 "XAO7")))
+      (error "Invalid XAO7 magic or truncated header")
       (let* ((flags (xal-read-u32-at raw 4))
+             (is-a64 (not (fx= (fxand flags 16) 0)))
              (l-id (xal-check-sec-len (xal-read-u32-at raw 8) "obj_id"))
              (l-in (xal-check-sec-len (xal-read-u32-at raw 12) "init_sym"))
              (l-tb (xal-check-sec-len (xal-read-u32-at raw 16) "text"))
@@ -1299,7 +1398,10 @@
              (l-uc (xal-check-sec-len (xal-read-u32-at raw 72) "uchk"))
              (l-ce (xal-check-sec-len (xal-read-u32-at raw 76) "cexp"))
              (l-cc (xal-check-sec-len (xal-read-u32-at raw 80) "cchk"))
-             (p0 84)
+             (l-bt (xal-check-sec-len (xal-read-u32-at raw 84) "btbl"))
+             (ute-raw (xal-read-u32-at raw 88))
+             (ute (if (fx= ute-raw 4294967295) nil ute-raw))
+             (p0 92)
              (p1 (fx+ p0 l-id))
              (p2 (fx+ p1 l-in))
              (p3 (fx+ p2 l-tb))
@@ -1318,11 +1420,17 @@
              (p16 (fx+ p15 l-ue))
              (p17 (fx+ p16 l-uc))
              (p18 (fx+ p17 l-ce))
-             (p19 (fx+ p18 l-cc)))
+             (p19 (fx+ p18 l-cc))
+             (p20 (fx+ p19 l-bt)))
         (cond
           ((or (not (fx= (fxand l-tr 7) 0)) (not (fx= (fxand l-cr 7) 0)))
-           (error "Malformed XAO6 relocation table length"))
-          ((not (fx= p19 n)) (error "Corrupted XAO6 payload length mismatch"))
+           (error "Malformed XAO7 relocation table length"))
+          ((not (fx= p20 n)) (error "Corrupted XAO7 payload length mismatch"))
+          ((and (not (null ute))
+                (or (fx< ute 0) (fx> ute l-tb) (and is-a64 (not (fx= (fxand ute 3) 0)))))
+           (error "Malformed XAO7 user_text_end"))
+          ((not (xal-validate-btbl-bin raw p19 p20 l-cb))
+           (error "Malformed XAO7 btbl section"))
           (t
            (values
              (vec
@@ -1348,10 +1456,12 @@
                (xal-slice-opt raw p18 p19)
                (not (fx= (fxand flags 4) 0))
                (not (fx= (fxand flags 8) 0))
-               (not (fx= (fxand flags 16) 0)))
+               is-a64
+               (xal-slice-opt raw p19 p20)
+               ute)
              nil)))))))
 
-;; Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload.
+;; Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 (def xal-load-xao2-file ((key str) (path str)) (!fs-ro !try)
   (let ((raw (xal-read-authentic key path)))
     (if (null raw)
@@ -1452,6 +1562,15 @@
                  (ln (bytes-concat (list "EXPORT " (xal-esc fn) " " (xal-esc clo) " " (xal-esc cstr) " " (str ar) "\n"))))
             (xal-ser-exports-loop bin (fx+ p3 4) n (cons ln acc))))))))
 
+;; Serialize packed binary BTBL records into XAO1 'BTBL <clo> <cstr>' lines.
+(def xal-ser-btbl-loop ((bin str) (pos i64) (n i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= pos n)
+    acc
+    (bind (clo p1) (xal-read-exp-field-str bin pos)
+      (bind (cstr p2) (xal-read-exp-field-str bin p1)
+        (let ((ln (bytes-concat (list "BTBL " (xal-esc clo) " " (xal-esc cstr) "\n"))))
+          (xal-ser-btbl-loop bin p2 n (cons ln acc)))))))
+
 ;; Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines.
 (def xal-ser-uniq-lines-loop ((tag str) (bin str) (pos i64) (n i64) (acc xal-StrList)) -> xal-StrList
   (if (fx>= pos n)
@@ -1507,6 +1626,8 @@
          (ee (at obj 20))
          (pi (at obj 21))
          (is-a64 (vec-get-or obj 22 nil))
+         (bt (if (fx> (len obj) 23) (at obj 23) ""))
+         (ute (if (fx> (len obj) 24) (at obj 24) nil))
          (a0 (list (cat "XAO1 " obj-id "\n")))
          (a0a (if is-a64 (cons "ARCH aarch64\n" a0) a0))
          (a1 (cons (cat "INIT " (if init-sym init-sym "NONE") "\n") a0a))
@@ -1532,7 +1653,9 @@
          (a12b (xal-ser-defs-loop "CDATA_DEF" xc 0 (len xc) a12))
          (a13 (xal-ser-rels-loop "CDATA_REL64" cr 0 (len cr) sv a12b))
          (a14 (xal-ser-exports-loop ex 0 (len ex) a13))
-         (a14u (xal-ser-uniq-lines-loop "UNIQ_EXPORT" ue 0 (len ue) a14))
+         (a14b (xal-ser-btbl-loop bt 0 (len bt) a14))
+         (a14t (if (null ute) a14b (cons (cat "USER_TEXT_END " (str ute) "\n") a14b)))
+         (a14u (xal-ser-uniq-lines-loop "UNIQ_EXPORT" ue 0 (len ue) a14t))
          (a14c (xal-ser-uniq-lines-loop "UNIQ_CHECKED" uc 0 (len uc) a14u))
          (a14ce (xal-ser-uniq-lines-loop "CAP_EXPORT" ce 0 (len ce) a14c))
          (a14cc (xal-ser-uniq-lines-loop "CAP_CHECKED" cc 0 (len cc) a14ce))
@@ -1628,6 +1751,57 @@
                             (values (vec n1 n2 n3 ar) t)
                             (values nil nil)))))))))))))))
 
+;; Parse '<clo> <cstr>' arguments from an XAO1 BTBL directive.
+(def xal-parse-btbl-args ((s str) (p0 i64) (end i64))
+  (bind (a0 a1) (xal-next-tok s p0 end)
+    (if (fx< a0 0)
+      (values nil nil)
+      (bind (b0 b1) (xal-next-tok s a1 end)
+        (if (fx< b0 0)
+          (values nil nil)
+          (bind (c0 _c1) (xal-next-tok s b1 end)
+            (if (fx>= c0 0)
+              (values nil nil)
+              (let ((n1 (xal-unesc-slice s a0 a1))
+                    (n2 (xal-unesc-slice s b0 b1)))
+                (if (and (not (null n1)) (not (null n2)))
+                  (values (cons n1 n2) t)
+                  (values nil nil))))))))))
+
+;; Validate '@cdata+<off>' and local CDATA_DEF symbol refs in parsed XAO1 EXPORT or BTBL entries against .cdata length.
+(def xal-check-btbl-field-bounds ((sym str) (cmap xal-IntMap) (clen i64) (need i64) (obj-id str) (tag str))
+  (if (and (fx>= (len sym) 7) (string-eq-at sym 0 "@cdata+"))
+    (bind (off ok) (xal-parse-int-slice sym 7 (len sym))
+      (if (and ok (fx>= off 0) (fx<= (fx+ off need) clen))
+        nil
+        (cat "Object " (cat obj-id (cat ": " (cat tag (cat " @cdata offset out of range: " sym)))))))
+    (let ((off (get cmap sym)))
+      (if (and (not (null off)) (or (fx< off 0) (fx> (fx+ off need) clen)))
+        (cat "Object " (cat obj-id (cat ": " (cat tag (cat " local symbol offset out of range: " sym)))))
+        nil))))
+
+;; Validate all parsed XAO1 EXPORT entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+(def xal-check-exports-bounds ((exps xal-VecList) (cmap xal-IntMap) (clen i64) (obj-id str))
+  (if (null exps)
+    nil
+    (let* ((e (car exps))
+           (e1 (xal-check-btbl-field-bounds (at e 1) cmap clen 16 obj-id "EXPORT")))
+      (if e1
+        e1
+        (let ((e2 (xal-check-btbl-field-bounds (at e 2) cmap clen 8 obj-id "EXPORT")))
+          (if e2 e2 (xal-check-exports-bounds (cdr exps) cmap clen obj-id)))))))
+
+;; Validate all parsed XAO1 BTBL entries for in-bounds '@cdata+<off>' and local CDATA_DEF offsets before packing.
+(def xal-check-btbl-bounds ((btbl (list xal-StrPair)) (cmap xal-IntMap) (clen i64) (obj-id str))
+  (if (null btbl)
+    nil
+    (let* ((e (car btbl))
+           (e1 (xal-check-btbl-field-bounds (car e) cmap clen 16 obj-id "BTBL")))
+      (if e1
+        e1
+        (let ((e2 (xal-check-btbl-field-bounds (cdr e) cmap clen 1 obj-id "BTBL")))
+          (if e2 e2 (xal-check-btbl-bounds (cdr btbl) cmap clen obj-id)))))))
+
 ;; Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives.
 (def xal-parse-uniq-args ((s str) (p0 i64) (end i64))
   (bind (a0 a1) (xal-next-tok s p0 end)
@@ -1655,12 +1829,13 @@
               (values (fx= v 1) t)
               (values nil nil))))))))
 
-;;; Parse state vec (27 slots):
+;;; Parse state vec (30 slots):
 ;;;  0:obj-id 1:init-sym 2:tlen 3:tb 4:tdefs 5:trels
 ;;;  6:glen 7:gb 8:gdefs 9:mlen 10:mb 11:mdefs
 ;;; 12:clen 13:cb 14:cdefs 15:crels 16:exps 17:uexp-map 18:uchk-map
 ;;; 19:cexp-map 20:cchk-map 21:eff-escape 22:pure-ind-call
 ;;; 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
+;;; 27:btbl 28:user-text-end 29:seen-ute
 ;; Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
 (def xal-check-defs-bounds ((defs (list xal-StrIntPair)) (sec-len i64) (disallow-empty bool) (kind str) (obj-id str))
   (if (null defs)
@@ -1694,6 +1869,9 @@
          (gdefs (reverse (at st 8)))
          (mdefs (reverse (at st 11)))
          (cdefs (reverse (at st 14)))
+         (exps (reverse (at st 16)))
+         (btbl (reverse (at st 27)))
+         (ute (at st 28))
          (def-err
            (cond
              ((null obj-id) nil)
@@ -1705,7 +1883,14 @@
                     (if e2
                       e2
                       (let ((e3 (xal-check-defs-bounds mdefs (len mb) t "MDATA_DEF" obj-id)))
-                        (if e3 e3 (xal-check-defs-bounds cdefs (len cb) t "CDATA_DEF" obj-id)))))))))))
+                        (if e3
+                          e3
+                          (let ((e4 (xal-check-defs-bounds cdefs (len cb) t "CDATA_DEF" obj-id)))
+                            (if e4
+                              e4
+                              (let* ((cmap (if (and (null exps) (null btbl)) (map) (xal-build-cdata-off-map cdefs (map))))
+                                     (e5 (xal-check-exports-bounds exps cmap (len cb) obj-id)))
+                                (if e5 e5 (xal-check-btbl-bounds btbl cmap (len cb) obj-id)))))))))))))))
     (cond
       ((null obj-id) (values nil "Missing XAO1 header"))
       ((null saw-end)
@@ -1719,6 +1904,9 @@
        (values nil (cat "Object " obj-id ": TEXT_LEN mismatch")))
       ((and is-a64 (not (fx= (fxand (len tb) 3) 0)))
        (values nil (cat "Object " obj-id ": malformed AArch64 .text length (not a multiple of 4)")))
+      ((and (not (null ute))
+            (or (fx< ute 0) (fx> ute (len tb)) (and is-a64 (not (fx= (fxand ute 3) 0)))))
+       (values nil (cat "Object " obj-id ": malformed USER_TEXT_END")))
       ((and is-a64 saw-x64-rel)
        (values nil (cat "Object " obj-id ": TEXT_REL32 not valid in ARCH aarch64 object")))
       ((and (not is-a64) saw-a64-rel)
@@ -1732,14 +1920,16 @@
       (def-err
        (values nil def-err))
       (t
-       (let* ((obj0 (xal-build-obj-arch
+       (let* ((obj0 (xal-build-obj-full
                       obj-id init-sym nil
                       tb tdefs (reverse (at st 5))
                       gb gdefs
                       mb mdefs
                       cb cdefs (reverse (at st 15))
-                      (reverse (at st 16))
-                      is-a64))
+                      exps
+                      is-a64
+                      btbl
+                      ute))
               (obj1 (put (put (put (put (put (put obj0
                                                   16 (xal-pack-u64-map (at st 17)))
                                              17 (xal-pack-u64-map (at st 18)))
@@ -1765,7 +1955,7 @@
         (values (put st1 24 t) nil nil))
       (values nil nil (cat "Line " (str lineno) ": malformed " tag)))))
 
-;; Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector.
+;; Dispatch and parse a single non-empty XAO1 directive line into the 30-slot parser state vector.
 (def xal-xao1-line ((text str) (l0 i64) (l1 i64) (lineno i64) (st vec))
   (bind (k0 k1) (xal-next-tok text l0 l1)
     (let ((tag (sub text k0 k1))
@@ -1829,6 +2019,24 @@
            (if ok
              (values (put st 16 (cons exp (at st 16))) nil nil)
              (values nil nil (cat "Line " (str lineno) ": malformed EXPORT")))))
+        ((equal tag "BTBL")
+         (bind (bt ok) (xal-parse-btbl-args text r0 l1)
+           (if ok
+             (values (put st 27 (cons bt (at st 27))) nil nil)
+             (values nil nil (cat "Line " (str lineno) ": malformed BTBL")))))
+        ((equal tag "USER_TEXT_END")
+         (if (at st 29)
+           (values nil nil (cat "Line " (str lineno) ": Duplicate USER_TEXT_END directive in XAO1"))
+           (bind (a0 a1) (xal-next-tok text r0 l1)
+             (if (fx< a0 0)
+               (values nil nil (cat "Line " (str lineno) ": missing USER_TEXT_END value"))
+               (bind (b0 _b1) (xal-next-tok text a1 l1)
+                 (if (fx>= b0 0)
+                   (values nil nil (cat "Line " (str lineno) ": malformed USER_TEXT_END"))
+                   (bind (v ok) (xal-parse-int-slice text a0 a1)
+                     (if (xal-xao1-sec-len-ok v ok)
+                       (values (put (put st 28 v) 29 t) nil nil)
+                       (values nil nil (cat "Line " (str lineno) ": bad USER_TEXT_END"))))))))))
         ((equal tag "UNIQ_EXPORT")
          (bind (nm um ok) (xal-parse-uniq-args text r0 l1)
            (if ok
@@ -1934,7 +2142,7 @@
              (bind (obj err)
                  (xal-parse-xao1-loop
                    text 0 (len text) 1
-                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil))
+                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil))
                (vec obj err)))))
     (values (at r 0) (at r 1))))
 
@@ -3187,12 +3395,12 @@
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;;; Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
-;; Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
-(def xal-read-exp-va-or-sym ((bin str) (pos i64) (cdata-va i64) (cdata-len i64))
+;; Decode an EXPORT closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+(def xal-read-exp-va-or-sym ((bin str) (pos i64) (cdata-va i64) (cdata-len i64) (need i64))
   (let ((off (xal-read-u32-at bin pos)))
     (cond
       ((fx= off 4294967295) (xal-read-str-at bin (fx+ pos 4)))
-      ((or (fx< off 0) (fx> off cdata-len) (fx> (fx+ off 8) cdata-len))
+      ((or (fx< off 0) (fx> (fx+ off need) cdata-len))
        (error "export cdata offset out of range"))
       (t (values (fx+ cdata-va off) (fx+ pos 4))))))
 
@@ -3203,8 +3411,8 @@
     (let ((cdata-va (car cinfo))
           (cdata-len (cdr cinfo)))
       (bind (fn p1) (xal-read-str-at bin pos)
-        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len)
-          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len)
+        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len 16)
+          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len 8)
             (let* ((ar (xal-u32-to-i32 (xal-read-u32-at bin p3)))
                    (np (fx+ p3 4))
                    (ext-now (or has-ext (stringp clo-v) (stringp cstr-v))))
@@ -3218,12 +3426,18 @@
                   (xal-collect-exps-obj
                     bin np n cinfo nseen dups ext-now (fx+ n-exps 1) nch))))))))))
 
+;; Build the 24-byte public xa_exports_table terminator (carrying BTBL magic 1112817986 when BTBL follows).
+(def xal-exports-term-bytes ((has-btbl bool)) -> str
+  (if has-btbl
+    (bytes-concat (list (bytes-u64 0) (bytes-u64 1112817986) (bytes-u64 0)))
+    (xal-zeros 24)))
+
 ;; Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-(def xal-collect-exps-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (seen xal-StrSet) (dups xal-VecMap) (has-ext bool) (n-exps i64) (chunks xal-StrList)) -> vec
+(def xal-collect-exps-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool) (seen xal-StrSet) (dups xal-VecMap) (has-ext bool) (n-exps i64) (chunks xal-StrList)) -> vec
   (if (null iobjs)
     (let ((fast-bytes (if (or has-ext (fx> (len dups) 0))
                         nil
-                        (bytes-concat (reverse (cons (xal-zeros 24) chunks))))))
+                        (bytes-concat (reverse (cons (xal-exports-term-bytes has-btbl) chunks))))))
       (vec n-exps dups has-ext fast-bytes))
     (let* ((pair (car iobjs))
            (idx (car pair))
@@ -3231,18 +3445,112 @@
            (ebin (at obj 14))
            (elen (len ebin)))
       (if (fx= elen 0)
-        (xal-collect-exps-all (cdr iobjs) cva-map seen dups has-ext n-exps chunks)
+        (xal-collect-exps-all (cdr iobjs) cva-map has-btbl seen dups has-ext n-exps chunks)
         (let ((r (xal-collect-exps-obj
                    ebin 0 elen (cons (get cva-map idx) (len (at obj 6)))
                    seen dups has-ext n-exps chunks)))
           (xal-collect-exps-all
-            (cdr iobjs) cva-map
+            (cdr iobjs) cva-map has-btbl
             (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))))
 
 ;; Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-(def xal-collect-exps-fast ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap))
-  (let ((r (xal-collect-exps-all iobjs cva-map (map) (map) nil 0 nil)))
+(def xal-collect-exps-fast ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool))
+  (let ((r (xal-collect-exps-all iobjs cva-map has-btbl (map) (map) nil 0 nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
+
+;; Decode a BTBL closure/cstring field into a resolved .cdata VA (requiring at least need bytes) or an external symbol string.
+(def xal-read-btbl-va-or-sym ((bin str) (pos i64) (cdata-va i64) (cdata-len i64) (need i64))
+  (let ((off (xal-read-u32-at bin pos)))
+    (cond
+      ((fx= off 4294967295) (xal-read-str-at bin (fx+ pos 4)))
+      ((or (fx< off 0) (fx> (fx+ off need) cdata-len))
+       (error "btbl cdata offset out of range"))
+      (t (values (fx+ cdata-va off) (fx+ pos 4))))))
+
+;; Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
+(def xal-obj-barrier-va ((obj vec) (idx i64) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists)
+  (let* ((tlen (len (at obj 3)))
+         (vlist (if (and is-a64 obj-vlists) (get obj-vlists idx) nil))
+         (vbytes (if (null vlist) 0 (fx* (xal-list-len vlist) 16)))
+         (tot-tlen (fx+ tlen vbytes))
+         (ute (if (fx> (len obj) 24) (at obj 24) nil))
+         (eff-ute
+           (cond
+             ((not (null ute)) ute)
+             ((at obj 2) 0)
+             ((fx> vbytes 0) tlen)
+             (t nil))))
+    (if (and (not (null eff-ute)) (fx< eff-ute tot-tlen))
+      (fx+ 4194304 (fx+ (get toffs-map idx) eff-ute))
+      nil)))
+
+;; Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
+(def xal-collect-btbl-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
+  (if (fx>= pos n)
+    (vec has-ext n-bt chunks)
+    (let ((cdata-va (car cinfo))
+          (cdata-len (cdr cinfo)))
+      (bind (clo-v p1) (xal-read-btbl-va-or-sym bin pos cdata-va cdata-len 16)
+        (bind (cstr-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 1)
+          (let* ((ext-now (or has-ext (stringp clo-v) (stringp cstr-v)))
+                 (nch (if ext-now
+                        nil
+                        (cons (bytes-u64 0) (cons (bytes-u64 clo-v) (cons (bytes-u64 cstr-v) chunks))))))
+            (xal-collect-btbl-bin bin p2 n cinfo ext-now (fx+ n-bt 1) nch)))))))
+
+;; Scan a legacy non-runtime object's EXPORT table as fallback BTBL entries when the object carries no BTBL section.
+(def xal-collect-btbl-exp-fallback ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
+  (if (fx>= pos n)
+    (vec has-ext n-bt chunks)
+    (let ((cdata-va (car cinfo))
+          (cdata-len (cdr cinfo)))
+      (bind (_fn p1) (xal-read-str-at bin pos)
+        (bind (clo-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 16)
+          (bind (cstr-v p3) (xal-read-btbl-va-or-sym bin p2 cdata-va cdata-len 1)
+            (let* ((_chk (xal-check-range bin p3 4 "btbl fallback arity"))
+                   (ext-now (or has-ext (stringp clo-v) (stringp cstr-v)))
+                   (nch (if ext-now
+                          nil
+                          (cons (bytes-u64 0) (cons (bytes-u64 clo-v) (cons (bytes-u64 cstr-v) chunks))))))
+              (xal-collect-btbl-exp-fallback bin (fx+ p3 4) n cinfo ext-now (fx+ n-bt 1) nch))))))))
+
+;; Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
+(def xal-collect-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
+  (if (null iobjs)
+    (let ((fast-bytes
+            (cond
+              ((fx= n-bt 0) "")
+              (has-ext nil)
+              (t (bytes-concat (reverse (cons (xal-zeros 24) chunks)))))))
+      (vec n-bt has-ext fast-bytes))
+    (let* ((pair (car iobjs))
+           (idx (car pair))
+           (obj (cdr pair))
+           (cinfo (cons (get cva-map idx) (len (at obj 6))))
+           (btbin (if (fx> (len obj) 23) (at obj 23) ""))
+           (btlen (len btbin))
+           (ebin (at obj 14))
+           (elen (len ebin))
+           (r (cond
+                ((fx> btlen 0)
+                 (xal-collect-btbl-bin btbin 0 btlen cinfo has-ext n-bt chunks))
+                ((and (not (at obj 2)) (fx> elen 0))
+                 (xal-collect-btbl-exp-fallback ebin 0 elen cinfo has-ext n-bt chunks))
+                (t (vec has-ext n-bt chunks))))
+           (ext1 (at r 0))
+           (n1 (at r 1))
+           (ch1 (at r 2))
+           (bar-va (xal-obj-barrier-va obj idx toffs-map is-a64 obj-vlists))
+           (n2 (if bar-va (fx+ n1 1) n1))
+           (ch2 (if (or (null bar-va) ext1)
+                  ch1
+                  (cons (bytes-u64 bar-va) (cons (bytes-u64 0) (cons (bytes-u64 1) ch1))))))
+      (xal-collect-btbl-all (cdr iobjs) cva-map toffs-map is-a64 obj-vlists ext1 n2 ch2))))
+
+;; Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
+(def xal-collect-btbl-fast ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists)
+  (let ((r (xal-collect-btbl-all iobjs cva-map toffs-map is-a64 obj-vlists nil 0 nil)))
+    (values (at r 0) (at r 1) (at r 2))))
 
 ;;; Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
 ;; Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
@@ -3302,7 +3610,7 @@
            (sym (xal-read-slice-at xbin s0 slen "xclo def sym"))
            (s1 (fx+ s0 slen)))
       (cond
-        ((or (fx< off 0) (fx> off cdata-len) (fx> (fx+ off 8) cdata-len))
+        ((or (fx< off 0) (fx> (fx+ off 16) cdata-len))
          (error "xclo def offset out of range"))
         ((get need-map sym)
          (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map (put sym-va sym (fx+ cva off))))
@@ -3349,8 +3657,8 @@
     (let ((cdata-va (car cinfo))
           (cdata-len (cdr cinfo)))
       (bind (_fn p1) (xal-read-str-at bin pos)
-        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len)
-          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len)
+        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len 16)
+          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len 8)
             (let* ((_chk (xal-check-range bin p3 4 "export arity"))
                    (mm1 (if (and (stringp clo-v) (not (get sym-va clo-v)) (not (get mm clo-v)))
                           (put mm clo-v t) mm))
@@ -3384,8 +3692,8 @@
     (let ((cdata-va (car cinfo))
           (cdata-len (cdr cinfo)))
       (bind (fn p1) (xal-read-str-at bin pos)
-        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len)
-          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len)
+        (bind (clo-v p2) (xal-read-exp-va-or-sym bin p1 cdata-va cdata-len 16)
+          (bind (cstr-v p3) (xal-read-exp-va-or-sym bin p2 cdata-va cdata-len 8)
             (let* ((ar (xal-u32-to-i32 (xal-read-u32-at bin p3)))
                    (np (fx+ p3 4))
                    (drec (get dups fn)))
@@ -3408,24 +3716,138 @@
                       (xal-build-exps-slow-obj bin np n cinfo dups ndone sym-va mm2 mr2 chunks))))))))))))
 
 ;; Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-(def xal-build-exps-slow-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (dups xal-VecMap) (dup-done xal-StrSet) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+(def xal-build-exps-slow-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool) (dups xal-VecMap) (dup-done xal-StrSet) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
   (if (null iobjs)
-    (vec (if mr "" (bytes-concat (reverse (cons (xal-zeros 24) chunks)))) mm mr)
+    (vec (if mr "" (bytes-concat (reverse (cons (xal-exports-term-bytes has-btbl) chunks)))) mm mr)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
            (ebin (at obj 14))
            (elen (len ebin)))
       (if (fx= elen 0)
-        (xal-build-exps-slow-all (cdr iobjs) cva-map dups dup-done sym-va mm mr chunks)
+        (xal-build-exps-slow-all (cdr iobjs) cva-map has-btbl dups dup-done sym-va mm mr chunks)
         (let ((r (xal-build-exps-slow-obj ebin 0 elen (cons (get cva-map idx) (len (at obj 6))) dups dup-done sym-va mm mr chunks)))
           (xal-build-exps-slow-all
-            (cdr iobjs) cva-map dups
+            (cdr iobjs) cva-map has-btbl dups
             (at r 0) sym-va (at r 1) (at r 2) (at r 3)))))))
 
 ;; Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 (def xal-build-exps-slow ((iobjs (list xal-IdxObjPair)) (cfg vec) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
-  (let ((r (xal-build-exps-slow-all iobjs (at cfg 0) (at cfg 1) (map) sym-va mm mr nil)))
+  (let ((r (xal-build-exps-slow-all iobjs (at cfg 0) (at cfg 2) (at cfg 1) (map) sym-va mm mr nil)))
+    (values (at r 0) (at r 1) (at r 2))))
+
+;; Collect unresolved external closure/cstring symbols from one object's packed BTBL section.
+(def xal-collect-ext-btbl-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList)) -> vec
+  (if (fx>= pos n)
+    (vec mm mr)
+    (let ((cdata-va (car cinfo))
+          (cdata-len (cdr cinfo)))
+      (bind (clo-v p1) (xal-read-btbl-va-or-sym bin pos cdata-va cdata-len 16)
+        (bind (cstr-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 1)
+          (let* ((mm1 (if (and (stringp clo-v) (not (get sym-va clo-v)) (not (get mm clo-v)))
+                        (put mm clo-v t) mm))
+                 (mr1 (if (and (stringp clo-v) (not (get sym-va clo-v)) (not (get mm clo-v)))
+                        (cons clo-v mr) mr))
+                 (mm2 (if (and (stringp cstr-v) (not (get sym-va cstr-v)) (not (get mm1 cstr-v)))
+                        (put mm1 cstr-v t) mm1))
+                 (mr2 (if (and (stringp cstr-v) (not (get sym-va cstr-v)) (not (get mm1 cstr-v)))
+                        (cons cstr-v mr1) mr1)))
+            (xal-collect-ext-btbl-bin bin p2 n cinfo sym-va mm2 mr2)))))))
+
+;; Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
+(def xal-collect-ext-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
+  (if (null iobjs)
+    (values mm mr)
+    (let* ((pair (car iobjs))
+           (idx (car pair))
+           (obj (cdr pair))
+           (cinfo (cons (get cva-map idx) (len (at obj 6))))
+           (btbin (if (fx> (len obj) 23) (at obj 23) ""))
+           (btlen (len btbin))
+           (ebin (at obj 14))
+           (elen (len ebin)))
+      (cond
+        ((fx> btlen 0)
+         (let ((r (xal-collect-ext-btbl-bin btbin 0 btlen cinfo sym-va mm mr)))
+           (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va (at r 0) (at r 1))))
+        ((and (not (at obj 2)) (fx> elen 0))
+         (let ((r (xal-collect-ext-exp-obj ebin 0 elen cinfo sym-va mm mr)))
+           (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va (at r 0) (at r 1))))
+        (t (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va mm mr))))))
+
+;; Resolve and emit one object's packed BTBL records on the slow path (when external symbol refs exist).
+(def xal-build-btbl-slow-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+  (if (fx>= pos n)
+    (vec mm mr chunks)
+    (let ((cdata-va (car cinfo))
+          (cdata-len (cdr cinfo)))
+      (bind (clo-v p1) (xal-read-btbl-va-or-sym bin pos cdata-va cdata-len 16)
+        (bind (cstr-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 1)
+          (let ((clo-va (if (stringp clo-v) (get sym-va clo-v) clo-v))
+                (cstr-va (if (stringp cstr-v) (get sym-va cstr-v) cstr-v)))
+            (if (and clo-va cstr-va)
+              (xal-build-btbl-slow-bin
+                bin p2 n cinfo sym-va mm mr
+                (if mr chunks (cons (bytes-u64 0) (cons (bytes-u64 clo-va) (cons (bytes-u64 cstr-va) chunks)))))
+              (let* ((mm1 (if (or cstr-va (get mm cstr-v)) mm (put mm cstr-v t)))
+                     (mr1 (if (or cstr-va (get mm cstr-v)) mr (cons cstr-v mr)))
+                     (mm2 (if (or clo-va (get mm1 clo-v)) mm1 (put mm1 clo-v t)))
+                     (mr2 (if (or clo-va (get mm1 clo-v)) mr1 (cons clo-v mr1))))
+                (xal-build-btbl-slow-bin bin p2 n cinfo sym-va mm2 mr2 chunks)))))))))
+
+;; Resolve and emit a legacy non-runtime object's EXPORT records as BTBL entries on the slow path.
+(def xal-build-btbl-slow-exp ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+  (if (fx>= pos n)
+    (vec mm mr chunks)
+    (let ((cdata-va (car cinfo))
+          (cdata-len (cdr cinfo)))
+      (bind (_fn p1) (xal-read-str-at bin pos)
+        (bind (clo-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 16)
+          (bind (cstr-v p3) (xal-read-btbl-va-or-sym bin p2 cdata-va cdata-len 1)
+            (let* ((_chk (xal-check-range bin p3 4 "btbl slow fallback arity"))
+                   (np (fx+ p3 4))
+                   (clo-va (if (stringp clo-v) (get sym-va clo-v) clo-v))
+                   (cstr-va (if (stringp cstr-v) (get sym-va cstr-v) cstr-v)))
+              (if (and clo-va cstr-va)
+                (xal-build-btbl-slow-exp
+                  bin np n cinfo sym-va mm mr
+                  (if mr chunks (cons (bytes-u64 0) (cons (bytes-u64 clo-va) (cons (bytes-u64 cstr-va) chunks)))))
+                (let* ((mm1 (if (or cstr-va (get mm cstr-v)) mm (put mm cstr-v t)))
+                       (mr1 (if (or cstr-va (get mm cstr-v)) mr (cons cstr-v mr)))
+                       (mm2 (if (or clo-va (get mm1 clo-v)) mm1 (put mm1 clo-v t)))
+                       (mr2 (if (or clo-va (get mm1 clo-v)) mr1 (cons clo-v mr1))))
+                  (xal-build-btbl-slow-exp bin np n cinfo sym-va mm2 mr2 chunks))))))))))
+
+;; Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
+(def xal-build-btbl-slow-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+  (if (null iobjs)
+    (vec (if mr "" (bytes-concat (reverse (cons (xal-zeros 24) chunks)))) mm mr)
+    (let* ((pair (car iobjs))
+           (idx (car pair))
+           (obj (cdr pair))
+           (cinfo (cons (get cva-map idx) (len (at obj 6))))
+           (btbin (if (fx> (len obj) 23) (at obj 23) ""))
+           (btlen (len btbin))
+           (ebin (at obj 14))
+           (elen (len ebin))
+           (r (cond
+                ((fx> btlen 0)
+                 (xal-build-btbl-slow-bin btbin 0 btlen cinfo sym-va mm mr chunks))
+                ((and (not (at obj 2)) (fx> elen 0))
+                 (xal-build-btbl-slow-exp ebin 0 elen cinfo sym-va mm mr chunks))
+                (t (vec mm mr chunks))))
+           (mm1 (at r 0))
+           (mr1 (at r 1))
+           (ch1 (at r 2))
+           (bar-va (xal-obj-barrier-va obj idx toffs-map is-a64 obj-vlists))
+           (ch2 (if (or (null bar-va) mr1)
+                  ch1
+                  (cons (bytes-u64 bar-va) (cons (bytes-u64 0) (cons (bytes-u64 1) ch1))))))
+      (xal-build-btbl-slow-all (cdr iobjs) cva-map toffs-map is-a64 obj-vlists sym-va mm1 mr1 ch2))))
+
+;; Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
+(def xal-build-btbl-slow ((iobjs (list xal-IdxObjPair)) (cfg vec) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
+  (let ((r (xal-build-btbl-slow-all iobjs (at cfg 0) (at cfg 1) (at cfg 2) (at cfg 3) sym-va mm mr nil)))
     (values (at r 0) (at r 1) (at r 2))))
 
 ;; Take at most the first k elements from a list (used to bound missing-symbol diagnostics).
@@ -4107,57 +4529,75 @@
                                        (xal-p1-cdata nonrt-iobjs d3a datavaddr sv4b cva-map1)
                                        (if err5
                                          (values nil err5)
-                                         ;; 2d. xa_exports_table (single-pass direct builder!)
-                                         (bind (n-exps dups has-ext fast-exp-bytes)
-                                           (xal-collect-exps-fast iobjs cva-map)
-                                           (let* ((d4a (fx+ d4 (xal-align-pad d4 8)))
-                                                  (sv5b (put sym-va5 "xa_exports_table" (fx+ datavaddr d4a)))
-                                                  (d5 (fx+ d4a (fx+ (fx* n-exps 24) 24)))
-                                                  ;; 2e. xa_prof_table if missing
-                                                  (d5a (fx+ d5 (xal-align-pad d5 8)))
-                                                  (need-prof (not (get sv5b "xa_prof_table")))
-                                                  (sv5c (if need-prof (put sv5b "xa_prof_table" (fx+ datavaddr d5a)) sv5b))
-                                                  (datasz (if need-prof (fx+ d5a 8) d5a))
-                                                  (bsspad (xal-align-pad datasz 8))
-                                                  (sym-va0 (put sv5c "xa_bss_base" (fx+ datavaddr (fx+ datasz bsspad))))
-                                                  (dmemsz (fx+ datasz (fx+ bsspad bss-size)))
-                                                  (start-va (get sym-va0 "_start")))
-                                             ;; 3. Validate _start, resolve external reloc syms (+ lazy xclo:*), finalize exports
-                                             (if (null start-va)
-                                               (values nil "Missing entry symbol '_start'")
-                                               (bind (vas-map0 mm1 mr1 miss-iobjs)
-                                                 (xal-resolve-all-objs iobjs sym-va0)
-                                                 (bind (mm1e mr1e)
-                                                   (if has-ext
-                                                     (xal-collect-ext-exp-all iobjs cva-map sym-va0 mm1 mr1)
-                                                     (values mm1 mr1))
-                                                   (let* ((need-lazy (and (not (null mr1e)) (xal-has-xclo-sym mr1e)))
-                                                          (sym-va (if need-lazy
-                                                                    (xal-resolve-lazy-xclo iobjs cva-map mm1e sym-va0)
-                                                                    sym-va0)))
-                                                     (bind (vas-map mm2 mr2)
-                                                       (if need-lazy
-                                                         (xal-reresolve-missed-objs miss-iobjs sym-va vas-map0 (map) nil)
-                                                         (values vas-map0 mm1 mr1))
-                                                       (bind (mm3 mr3)
-                                                         (xal-check-sym-list init-syms sym-va mm2 mr2)
-                                                         (bind (exp-bytes _mm4 mr4)
-                                                           (if fast-exp-bytes
-                                                             (values fast-exp-bytes mm3 mr3)
-                                                             (xal-build-exps-slow iobjs (vec cva-map dups) sym-va mm3 mr3))
-                                                           (if mr4
-                                                             (values nil (xal-format-missing (reverse mr4)))
-                                                             ;; Pass 2: Multicore Parallel Relocation Patching (huge .text split 4-way!)
-                                                             (let ((pjobs (xal-build-patch-jobs iobjs toffs-map gva-map mva-map cva-map vas-map workers a64-cfg nil)))
-                                                               (bind (pmap perr)
-                                                                 (xal-run-patch-jobs pjobs workers)
-                                                                 (if perr
-                                                                   (values nil perr)
-                                                                   (xal-link-emit-elf64
-                                                                     (vec start-va codeend dataoff datavaddr datasz dmemsz
-                                                                          iobjs toffs-map pmap init-off init-syms sym-va
-                                                                          rt-iobjs nonrt-iobjs exp-bytes n-exps need-prof
-                                                                          objs bss-size out-elf is-a64 obj-vlists init-vmap init-vlist veneer-thresh stage-info))))))))))))))))))))))))))))))))))))
+                                         ;; 2d. xa_exports_table + BTBL (single-pass direct builder!)
+                                         (bind (n-btbl has-bt-ext fast-bt-bytes)
+                                           (xal-collect-btbl-fast iobjs cva-map toffs-map is-a64 obj-vlists)
+                                           (let ((has-btbl (fx> n-btbl 0)))
+                                             (bind (n-exps dups has-ext fast-exp-bytes)
+                                               (xal-collect-exps-fast iobjs cva-map has-btbl)
+                                               (let* ((d4a (fx+ d4 (xal-align-pad d4 8)))
+                                                      (sv5b (put sym-va5 "xa_exports_table" (fx+ datavaddr d4a)))
+                                                      (exp-tbl-bytes (fx+ (fx* (fx+ n-exps 1) 24)
+                                                                       (if has-btbl (fx* (fx+ n-btbl 1) 24) 0)))
+                                                      (d5 (fx+ d4a exp-tbl-bytes))
+                                                      ;; 2e. xa_prof_table if missing
+                                                      (d5a (fx+ d5 (xal-align-pad d5 8)))
+                                                      (need-prof (not (get sv5b "xa_prof_table")))
+                                                      (sv5c (if need-prof (put sv5b "xa_prof_table" (fx+ datavaddr d5a)) sv5b))
+                                                      (datasz (if need-prof (fx+ d5a 8) d5a))
+                                                      (bsspad (xal-align-pad datasz 8))
+                                                      (sym-va0 (put sv5c "xa_bss_base" (fx+ datavaddr (fx+ datasz bsspad))))
+                                                      (dmemsz (fx+ datasz (fx+ bsspad bss-size)))
+                                                      (start-va (get sym-va0 "_start")))
+                                                 ;; 3. Validate _start, resolve external reloc syms (+ lazy xclo:*), finalize exports + BTBL
+                                                 (if (null start-va)
+                                                   (values nil "Missing entry symbol '_start'")
+                                                   (bind (vas-map0 mm1 mr1 miss-iobjs)
+                                                     (xal-resolve-all-objs iobjs sym-va0)
+                                                     (bind (mm1e0 mr1e0)
+                                                       (if has-ext
+                                                         (xal-collect-ext-exp-all iobjs cva-map sym-va0 mm1 mr1)
+                                                         (values mm1 mr1))
+                                                       (bind (mm1e mr1e)
+                                                         (if has-bt-ext
+                                                           (xal-collect-ext-btbl-all iobjs cva-map sym-va0 mm1e0 mr1e0)
+                                                           (values mm1e0 mr1e0))
+                                                         (let* ((need-lazy (and (not (null mr1e)) (xal-has-xclo-sym mr1e)))
+                                                                (sym-va (if need-lazy
+                                                                          (xal-resolve-lazy-xclo iobjs cva-map mm1e sym-va0)
+                                                                          sym-va0)))
+                                                           (bind (vas-map mm2 mr2)
+                                                             (if need-lazy
+                                                               (xal-reresolve-missed-objs miss-iobjs sym-va vas-map0 (map) nil)
+                                                               (values vas-map0 mm1 mr1))
+                                                             (bind (mm3 mr3)
+                                                               (xal-check-sym-list init-syms sym-va mm2 mr2)
+                                                               (bind (pub-exp-bytes mm4a mr4a)
+                                                                 (if fast-exp-bytes
+                                                                   (values fast-exp-bytes mm3 mr3)
+                                                                   (xal-build-exps-slow iobjs (vec cva-map dups has-btbl) sym-va mm3 mr3))
+                                                                 (bind (bt-bytes _mm4 mr4)
+                                                                   (cond
+                                                                     ((not has-btbl)
+                                                                      (values "" mm4a mr4a))
+                                                                     (fast-bt-bytes
+                                                                      (values fast-bt-bytes mm4a mr4a))
+                                                                     (t
+                                                                      (xal-build-btbl-slow iobjs (vec cva-map toffs-map is-a64 obj-vlists) sym-va mm4a mr4a)))
+                                                                   (if mr4
+                                                                     (values nil (xal-format-missing (reverse mr4)))
+                                                                     (let* ((exp-bytes (if has-btbl (bytes-concat (list pub-exp-bytes bt-bytes)) pub-exp-bytes))
+                                                                            ;; Pass 2: Multicore Parallel Relocation Patching (huge .text split 4-way!)
+                                                                            (pjobs (xal-build-patch-jobs iobjs toffs-map gva-map mva-map cva-map vas-map workers a64-cfg nil)))
+                                                                       (bind (pmap perr)
+                                                                         (xal-run-patch-jobs pjobs workers)
+                                                                         (if perr
+                                                                           (values nil perr)
+                                                                           (xal-link-emit-elf64
+                                                                             (vec start-va codeend dataoff datavaddr datasz dmemsz
+                                                                                  iobjs toffs-map pmap init-off init-syms sym-va
+                                                                                  rt-iobjs nonrt-iobjs exp-bytes n-exps need-prof
+                                                                                  objs bss-size out-elf is-a64 obj-vlists init-vmap init-vlist veneer-thresh stage-info))))))))))))))))))))))))))))))))))))))))
 
 ;; Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
 (def xal-link-xao-objects-with-thresh (objs out-elf bss-size workers veneer-thresh) (!fs !exec !actors !try)
@@ -4238,7 +4678,7 @@
                             (let* ((ep0 (xal-align-pad dl4 8))
                                    (ch9a (if (fx> ep0 0) (cons (xal-zeros ep0) ch9) ch9))
                                    (ch10 (cons exp-bytes ch9a))
-                                   (dl5 (fx+ dl4 (fx+ ep0 (fx+ (fx* n-exps 24) 24))))
+                                   (dl5 (fx+ dl4 (fx+ ep0 (len exp-bytes))))
                                    (pp1 (xal-align-pad dl5 8))
                                    (ch10a (if (fx> pp1 0) (cons (xal-zeros pp1) ch10) ch10))
                                    (ch11 (if need-prof (cons (bytes-u64 0) ch10a) ch10a))
@@ -4483,18 +4923,18 @@
   (let ((n (len s)))
     (if (fx<= n maxn) s (sub s (fx- n maxn) n))))
 
-;; Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart.
+;; Map a legacy XAO1 compiler entrypoint name to its direct binary XAO7 counterpart.
 (def xal-xao6-entry-name ((fn str))
   (cond
-    ((equal fn "xa-compile-xao") "xa-compile-xao6")
-    ((equal fn "xa-compile-xao-a64") "xa-compile-xao6-a64")
-    ((equal fn "xa-compile-xao-air-x64") "xa-compile-xao6-air-x64")
-    ((equal fn "xa-compile-stdlib-xao") "xa-compile-stdlib-xao6")
-    ((equal fn "xa-compile-stdlib-xao-a64") "xa-compile-stdlib-xao6-a64")
-    ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao6-air-x64")
-    ((equal fn "xa-compile-rt-xao") "xa-compile-rt-xao6")
-    ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao6-a64")
-    ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao6-air-x64")
+    ((equal fn "xa-compile-xao") "xa-compile-xao7")
+    ((equal fn "xa-compile-xao-a64") "xa-compile-xao7-a64")
+    ((equal fn "xa-compile-xao-air-x64") "xa-compile-xao7-air-x64")
+    ((equal fn "xa-compile-stdlib-xao") "xa-compile-stdlib-xao7")
+    ((equal fn "xa-compile-stdlib-xao-a64") "xa-compile-stdlib-xao7-a64")
+    ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao7-air-x64")
+    ((equal fn "xa-compile-rt-xao") "xa-compile-rt-xao7")
+    ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao7-a64")
+    ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
     (t nil)))
 
 ;; Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
@@ -4547,7 +4987,7 @@
             (sys-unlink tmp-xao1)
             (cat "Compiler produced empty .xao for " label))
           (let ((raw (read-file tmp-xao1)))
-            (if (and (fx>= (len raw) 84) (string-eq-at raw 0 "XAO6"))
+            (if (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7"))
               (if (and (sys-rename tmp-xao1 out-xao2)
                        (xal-atomic-write-ts (hmac-sha256 key (xal-mac-msg out-xao2 raw)) (xal-mac-path out-xao2) 384 (cat tag "m") ts))
                 nil
@@ -4873,7 +5313,7 @@
 
 ;; Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 (def xal-compiler-cache-key ((target str) (comp-bytes str)) -> str
-  (xal-hash16-multi (list "private-xao-v6b" target (sha256 comp-bytes))))
+  (xal-hash16-multi (list "private-xao-v7" target (sha256 comp-bytes))))
 
 ;; Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash.
 (def xal-manifest-key-loop ((fstats xal-VecList) (acc xal-StrList)) -> str
@@ -8211,7 +8651,7 @@
                 (xal-parse-cli (cdr rem)
                   (if (fx> (len opts) 9) (put opts 9 be) opts)))
                ((equal be "air")
-                (values nil "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"))
+                (values nil "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
                (t
                 (values nil (cat "Invalid --backend (expected elf or air-m4b): " be)))))))
         ((equal flag "--workers")
@@ -8363,10 +8803,10 @@
         ", load=" (xal-fmt-ms10 (at st 15))
         ", link=" (xal-fmt-ms10 (at st 16)) ")"))))
 
-;; Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO6 round-trips.
+;; Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 (def xal-st-name-escape ()
   (let* ((txt (cat "XAO1 o_esc_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e;\"|#:,é% 0\n"
-                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")))
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT a\\sb xclo:a\\sb @cdata+0 1\nEXPORT \\e xclo: @cdata+0 1\nEND\n")))
     (bind (o1 e1) (xal-parse-xao1 txt)
       (if e1
         (cat "name-escape parse: " e1)
@@ -8731,9 +9171,9 @@
             (cond
               (e2 (cat "a64 XAO6 decode failed: " e2))
               ((fx= (fxand (xal-read-u32-at enc 4) 16) 0)
-               "a64 XAO6 flags bit 4 (16) not set")
-              ((not (and (fx= (len o2) 23) (at o2 22)))
-               "a64 XAO6 decode did not set slot 22 = t")
+               "a64 XAO7 flags bit 4 (16) not set")
+              ((not (and (fx= (len o2) 25) (at o2 22)))
+               "a64 XAO7 decode did not set slot 22 = t")
               (t
                (let ((ser (xal-serialize-xao1 o2)))
                  (cond
@@ -9071,13 +9511,203 @@
        "a64 no-freeze init/top list mismatch")
       (t nil))))
 
-;; Run all AArch64 and init-freeze-top linker self-test suites in sequence.
+;; Verify a linked ELF64's xa_exports_table + BTBL + barrier layout at file offset exp-off for one architecture.
+(def xal-st-check-btbl-elf ((elf str) (exp-off i64) (cva i64) (rt-va i64) (obj-bar-va i64) (tag str))
+  (let ((e0-cstr (xal-read-u64-at elf exp-off))
+        (e0-clo (xal-read-u64-at elf (fx+ exp-off 8)))
+        (e0-ar (xal-read-u64-at elf (fx+ exp-off 16)))
+        (t0-q0 (xal-read-u64-at elf (fx+ exp-off 24)))
+        (t0-q1 (xal-read-u64-at elf (fx+ exp-off 32)))
+        (t0-q2 (xal-read-u64-at elf (fx+ exp-off 40)))
+        (b0-q0 (xal-read-u64-at elf (fx+ exp-off 48)))
+        (b0-q1 (xal-read-u64-at elf (fx+ exp-off 56)))
+        (b0-q2 (xal-read-u64-at elf (fx+ exp-off 64)))
+        (b1-cstr (xal-read-u64-at elf (fx+ exp-off 72)))
+        (b1-clo (xal-read-u64-at elf (fx+ exp-off 80)))
+        (b2-cstr (xal-read-u64-at elf (fx+ exp-off 96)))
+        (b2-clo (xal-read-u64-at elf (fx+ exp-off 104)))
+        (b3-cstr (xal-read-u64-at elf (fx+ exp-off 120)))
+        (b3-clo (xal-read-u64-at elf (fx+ exp-off 128)))
+        (b4-q0 (xal-read-u64-at elf (fx+ exp-off 144)))
+        (b4-q1 (xal-read-u64-at elf (fx+ exp-off 152)))
+        (b4-q2 (xal-read-u64-at elf (fx+ exp-off 160)))
+        (end-q0 (xal-read-u64-at elf (fx+ exp-off 168)))
+        (end-q1 (xal-read-u64-at elf (fx+ exp-off 176)))
+        (end-q2 (xal-read-u64-at elf (fx+ exp-off 184))))
+    (cond
+      ((not (and (fx= e0-cstr (fx+ cva 72)) (fx= e0-clo cva) (fx= e0-ar 1)))
+       (cat tag ": public export entry mismatch"))
+      ((not (and (fx= t0-q0 0) (fx= t0-q1 1112817986) (fx= t0-q2 0)))
+       (cat tag ": BTBL sentinel terminator mismatch"))
+      ((not (and (fx= b0-q0 1) (fx= b0-q1 0) (fx= b0-q2 rt-va)))
+       (cat tag ": runtime barrier entry mismatch"))
+      ((not (and (fx= b1-cstr (fx+ cva 72)) (fx= b1-clo cva)))
+       (cat tag ": BTBL public entry mismatch"))
+      ((not (and (fx= b2-cstr (fx+ cva 80)) (fx= b2-clo (fx+ cva 24))))
+       (cat tag ": BTBL private def- entry mismatch"))
+      ((not (and (fx= b3-cstr (fx+ cva 80)) (fx= b3-clo (fx+ cva 48))))
+       (cat tag ": BTBL lifted-lambda entry mismatch"))
+      ((not (and (fx= b4-q0 1) (fx= b4-q1 0) (fx= b4-q2 obj-bar-va)))
+       (cat tag ": object non-user barrier entry mismatch"))
+      ((not (and (fx= end-q0 0) (fx= end-q1 0) (fx= end-q2 0)))
+       (cat tag ": BTBL trailing zero terminator mismatch"))
+      (t nil))))
+
+;; Verify M1/M2 short-closure (< 16B) guards across XAO1 parse, lazy xclo:* link, binary XAO7 EXPORT, and valid slow BTBL.
+(def xal-st-btbl-short-clo-guards ((rx1 vec)) (!fs !exec !actors !try)
+  (bind (_s1 es1)
+    (xal-parse-xao1 "XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
+    (bind (_s2 es2)
+      (xal-parse-xao1 "XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
+      (bind (_s3 es3)
+        (xal-parse-xao1 "XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
+        (bind (oa-short eoa-s)
+          (xal-parse-xao1 "XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_DEF xclo:short_f 0\nEND\n")
+          (bind (ob-short eob-s)
+            (xal-parse-xao1 "XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:short_f o_b_xen_1\nEND\n")
+            (bind (oa-ok eoa-ok)
+              (xal-parse-xao1 "XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 24\nCDATA_HEX 000000000000000000000000000000000000000000000000\nCDATA_DEF xclo:ext_f 0\nEND\n")
+              (bind (ob-ok eob-ok)
+                (xal-parse-xao1 "XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:ext_f o_b_xen_1\nEND\n")
+                (cond
+                  ((null es1) "short local EXPORT closure (< 16B) was not rejected at parse time")
+                  ((null es2) "short local BTBL xclo closure (< 16B) was not rejected at parse time")
+                  ((null es3) "short local BTBL global closure (< 16B) was not rejected at parse time")
+                  ((or eoa-s eob-s eoa-ok eob-ok)
+                   (cat "cross-object BTBL fixture parse failed: " (or eoa-s eob-s eoa-ok eob-ok)))
+                  (t
+                   (let* ((xshort-res (xa-try (lambda () (xal-link-xao-objects (list rx1 oa-short ob-short) "/dev/null" 65536 1))))
+                          (bad-exp-bin (bytes-concat (list (bytes-u32 1) "f" (bytes-u32 16) (bytes-u32 0) (bytes-u32 0))))
+                          (ok-bt-bin (bytes-concat (list (bytes-u32 0) (bytes-u32 0))))
+                          (ob-bin-base (put (put (put (xal-build-obj-full "o_x_" nil nil (xal-bytes-of '(195)) nil nil "" nil "" nil (xal-zeros 24) nil nil nil nil nil nil)
+                                                      14 bad-exp-bin)
+                                                 23 ok-bt-bin)
+                                            24 1))
+                          (bin-exp-res (xa-try (lambda () (xal-link-xao-objects (list rx1 ob-bin-base) "/dev/null" 65536 1)))))
+                     (cond
+                       ((not (eq (at xshort-res 0) 'err))
+                        "cross-object 8B lazy xclo:* BTBL target was not rejected at link time")
+                       ((not (eq (at bin-exp-res 0) 'err))
+                        "binary XAO7 8B local EXPORT closure alongside BTBL was not rejected at link time")
+                       (t
+                        (bind (td td-err) (xal-mktemp-dir "xa_btbl_slow")
+                          (if td-err
+                            td-err
+                            (let ((elf-p (xal-path-join td "slow_bt.elf")))
+                              (bind (_st sl-err) (xal-link-xao-objects (list rx1 oa-ok ob-ok) elf-p 65536 1)
+                                (xal-rm-temp-dir td)
+                                (if sl-err
+                                  (cat "valid cross-object lazy xclo:* BTBL slow link failed: " sl-err)
+                                  nil))))))))))))))))))
+
+;; Self-test verifying XAO7 BTBL + USER_TEXT_END round-trips, stale XAO6 rejection, and x86-64/AArch64 ELF64 BTBL layouts.
+(def xal-st-btbl-and-xao7 () (!fs !exec !actors !try)
+  (let* ((cdata-hex (xal-hex-encode (bytes-concat (list (xal-zeros 72) "pub" (xal-zeros 5) "prv" (xal-zeros 5)))))
+         (rt-x64-txt "XAO1 _runtime\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n")
+         (o-x64-txt
+           (bytes-concat
+             (list "XAO1 o_bt_\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\n"
+                   "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xlam_0 8\nTEXT_DEF init_bt 12\n"
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX " cdata-hex "\n"
+                   "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n"
+                   "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n"
+                   "EXPORT pub xclo:pub o_bt_xen_1 1\n"
+                   "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n"
+                   "USER_TEXT_END 12\nEND\n")))
+         (rt-a64-txt "XAO1 _runtime\nARCH aarch64\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUSER_TEXT_END 0\nEND\n")
+         (o-a64-txt
+           (bytes-concat
+             (list "XAO1 o_bt_\nARCH aarch64\nINIT init_bt\nTEXT_LEN 16\nTEXT_HEX c0035fd6c0035fd6c0035fd6c0035fd6\n"
+                   "TEXT_DEF xfn:pub 0\nTEXT_DEF o_bt_xfn:prv 4\nTEXT_DEF o_bt_xfn_lam_0 8\nTEXT_DEF init_bt 12\n"
+                   "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 88\nCDATA_HEX " cdata-hex "\n"
+                   "CDATA_DEF xclo:pub 0\nCDATA_DEF o_bt_xclo:prv 24\nCDATA_DEF o_bt_xclo_lam_f2_0 48\n"
+                   "CDATA_DEF o_bt_xen_1 72\nCDATA_DEF o_bt_xen_2 80\n"
+                   "EXPORT pub xclo:pub o_bt_xen_1 1\n"
+                   "BTBL xclo:pub o_bt_xen_1\nBTBL o_bt_xclo:prv o_bt_xen_2\nBTBL o_bt_xclo_lam_f2_0 o_bt_xen_2\n"
+                   "USER_TEXT_END 12\nEND\n")))
+         (stale-xao6 (bytes-concat (list "XAO6" (xal-zeros 88))))
+         (dec-stale (xa-try (lambda () (xal-decode-xao2 stale-xao6))))
+         (trunc-bt (bytes-concat (list "XAO7" (xal-zeros 80) (bytes-u32 4) (bytes-u32 4294967295) (bytes-u32 0))))
+         (dec-trunc-bt (xa-try (lambda () (xal-decode-xao2 trunc-bt)))))
+    (cond
+      ((not (eq (at dec-stale 0) 'err))
+       "stale XAO6 magic was not rejected by XAO7 decoder")
+      ((not (eq (at dec-trunc-bt 0) 'err))
+       "truncated XAO7 btbl section was not rejected by decoder")
+      (t
+       (bind (_bad1 eb1) (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 1\nUSER_TEXT_END 2\nEND\n")
+         (bind (_bad2 eb2) (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nUSER_TEXT_END 8\nEND\n")
+           (bind (_bad3 eb3) (xal-parse-xao1 "XAO1 o_b_\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX c0035fd6\nUSER_TEXT_END 2\nEND\n")
+             (bind (_bad4 eb4) (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n")
+               (bind (_bad5 eb5) (xal-parse-xao1 "XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")
+                 (cond
+                   ((null eb1) "duplicate USER_TEXT_END was not rejected")
+                   ((null eb2) "out-of-bounds USER_TEXT_END was not rejected")
+                   ((null eb3) "unaligned AArch64 USER_TEXT_END was not rejected")
+                   ((null eb4) "out-of-bounds BTBL @cdata offset was not rejected")
+                   ((or (null eb5) (fx< (string-find eb5 "EXPORT @cdata offset out of range" 0) 0))
+                    "out-of-bounds EXPORT @cdata offset was not rejected")
+                   (t
+                    (bind (rx1 er1) (xal-parse-xao1 rt-x64-txt)
+                      (bind (ox1 eo1) (xal-parse-xao1 o-x64-txt)
+                        (bind (ra1 era1) (xal-parse-xao1 rt-a64-txt)
+                          (bind (oa1 eoa1) (xal-parse-xao1 o-a64-txt)
+                            (if (or er1 eo1 era1 eoa1)
+                              (cat "btbl XAO1 parse failed: " (or er1 eo1 era1 eoa1))
+                              (let ((gerr (xal-st-btbl-short-clo-guards rx1)))
+                                (if gerr
+                                  gerr
+                                  (let* ((ex1 (xal-encode-xao2 ox1))
+                                         (ea1 (xal-encode-xao2 oa1)))
+                                    (bind (dx1 edx1) (xal-decode-xao2 ex1)
+                                      (bind (da1 eda1) (xal-decode-xao2 ea1)
+                                        (cond
+                                          ((or edx1 eda1) (cat "btbl XAO7 decode failed: " (or edx1 eda1)))
+                                          ((or (not (string-eq-at ex1 0 "XAO7")) (not (string-eq-at ea1 0 "XAO7")))
+                                           "XAO7 magic missing from encoded object")
+                                          ((or (not (fx= (len dx1) 25)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
+                                           "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch")
+                                          ((or (not (fx= (len da1) 25)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
+                                           "a64 XAO7 BTBL/USER_TEXT_END decode mismatch")
+                                          (t
+                                           (let ((sx1 (xal-serialize-xao1 dx1))
+                                                 (sa1 (xal-serialize-xao1 da1)))
+                                             (if (or (fx< (string-find sx1 "BTBL @cdata+24 @cdata+80\n" 0) 0)
+                                                     (fx< (string-find sx1 "USER_TEXT_END 12\n" 0) 0)
+                                                     (fx< (string-find sa1 "BTBL @cdata+48 @cdata+80\n" 0) 0)
+                                                     (fx< (string-find sa1 "USER_TEXT_END 12\n" 0) 0))
+                                               "XAO1 serializer missing BTBL or USER_TEXT_END lines"
+                                               (bind (rx2 _er2) (xal-parse-xao1 (xal-serialize-xao1 rx1))
+                                                 (bind (ox2 eo2) (xal-parse-xao1 sx1)
+                                                   (bind (ra2 _era2) (xal-parse-xao1 (xal-serialize-xao1 ra1))
+                                                     (bind (oa2 eoa2) (xal-parse-xao1 sa1)
+                                                       (if (or eo2 eoa2)
+                                                         (cat "btbl XAO1 round-trip parse failed: " (or eo2 eoa2))
+                                                         (bind (td td-err) (xal-mktemp-dir "xa_btbl_test")
+                                                           (if td-err
+                                                             td-err
+                                                             (let ((elf-x64 (xal-path-join td "bt_x64.elf"))
+                                                                   (elf-a64 (xal-path-join td "bt_a64.elf")))
+                                                               (bind (_s1 l1) (xal-link-xao-objects (list rx2 ox2) elf-x64 65536 1)
+                                                                 (bind (_s2 l2) (xal-link-xao-objects (list ra2 oa2) elf-a64 65536 1)
+                                                                   (if (or l1 l2)
+                                                                     (progn (xal-rm-temp-dir td) (cat "btbl link failed: " (or l1 l2)))
+                                                                     (let ((bx (read-file elf-x64))
+                                                                           (ba (read-file elf-a64)))
+                                                                       (xal-rm-temp-dir td)
+                                                                       (let ((cx (xal-st-check-btbl-elf bx 4184 4198400 4194480 4194508 "x86-64 btbl")))
+                                                                         (if cx
+                                                                           cx
+                                                                           (xal-st-check-btbl-elf ba 65624 4259840 4194480 4194508 "a64 btbl"))))))))))))))))))))))))))))))))))))))))
+
+;; Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 (def xal-st-a64-tests () (!fs !exec !actors !try)
   (let* ((e0 (xal-st-init-freeze-top-order))
          (e1 (if e0 e0 (xal-st-a64-xao6-and-parse)))
          (e2 (if e1 e1 (xal-st-a64-link-and-relocs)))
-         (e3 (if e2 e2 (xal-st-a64-veneer-and-guards))))
-    (if e3 e3 (xal-st-a64-fwd-veneer-and-guards))))
+         (e3 (if e2 e2 (xal-st-a64-veneer-and-guards)))
+         (e4 (if e3 e3 (xal-st-a64-fwd-veneer-and-guards))))
+    (if e4 e4 (xal-st-btbl-and-xao7))))
 
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all () (!io !fs !exec !actors !try)
@@ -9090,7 +9720,7 @@
       (if (null (xal-rc-corpus-path))
         (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
         nil)
-      (print (cat (if (null rerr) "[PASS] " "[FAIL] ") "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO6/relocs/veneers"
+      (print (cat (if (null rerr) "[PASS] " "[FAIL] ") "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers"
                   (if (null rerr) "" (cat ": " rerr))))
       (if rerr
         (values nil rerr)

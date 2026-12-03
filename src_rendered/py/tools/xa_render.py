@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 952 fns, 0 structs | 77 effectful]
-# effects: sys-exec=37, spawn=1
+# [Alien pure view (python) | 972 fns, 0 structs | 80 effectful]
+# effects: sys-exec=39, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -75,23 +75,45 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Hygienic 3-way language dispatch (evaluates lang once): py | js/ts | rust.
-defmacro(xar_lang_case, lang(py_expr, js_expr, rs_expr), quasiquote((lambda lang_: (unquote(py_expr) if al_equal(lang_, "py") else (unquote(js_expr) if (al_equal(lang_, "js") or al_equal(lang_, "ts")) else unquote(rs_expr))))(unquote(lang))))
+# macro
+def xar_lang_case(lang, py_expr, js_expr, rs_expr):
+    return [sym("let"), [[sym("lang#"), lang]], [sym("if"), [sym("equal"), sym("lang#"), "py"], py_expr, [sym("if"), [sym("or"), [sym("equal"), sym("lang#"), "js"], [sym("equal"), sym("lang#"), "ts"]], js_expr, rs_expr]]]
 
 # Discovered pure macro (via alien-fmt --discover-macros)
 # Two-way string-equality shorthand used across dispatch checks to avoid repeating `equal`.
-defmacro(xar_str_eq2, x(a, b), quasiquote((al_equal(unquote(x), unquote(a)) or al_equal(unquote(x), unquote(b)))))
+# macro
+def xar_str_eq2(x, a, b):
+    return [sym("or"), [sym("equal"), x, a], [sym("equal"), x, b]]
 
 # Hygienic multi-substring assertion helper (evaluates hay once).
-defmacro(xar_has_all_in, h(_rest, needles), (quasiquote(al_bool((not al_truthy(None)))) if (needles is None) else (quasiquote(xar_str_contains_p(unquote(h), unquote(head(needles)))) if (tail(needles) is None) else quasiquote((xar_has_all_in(unquote(h), unquote_splicing(tail(needles))) if al_truthy(xar_str_contains_p(unquote(h), unquote(head(needles)))) else None)))))
+# macro
+def xar_has_all_in(h, *needles):
+    if (needles is None):
+        return [sym("not"), None]
+    elif (tail(needles) is None):
+        return [sym("xar-str-contains-p"), h, head(needles)]
+    else:
+        return [sym("and"), [sym("xar-str-contains-p"), h, head(needles)], [sym("xar-has-all-in"), h, *tail(needles)]]
 
 # Evaluate the haystack once and assert that every listed substring appears in it.
-defmacro(xar_has_all, hay(_rest, needles), (quasiquote((unquote(hay), al_bool((not al_truthy(None))))[-1]) if (needles is None) else quasiquote((lambda h_: xar_has_all_in(h_, unquote_splicing(needles)))(unquote(hay)))))
+# macro
+def xar_has_all(hay, *needles):
+    if (needles is None):
+        return [sym("progn"), hay, [sym("not"), None]]
+    else:
+        return [sym("let"), [[sym("h#"), hay]], [sym("xar-has-all-in"), sym("h#"), *needles]]
 
 # Self-test parse-and-report wrapper (single-eval, 0-body safe).
-defmacro(xar_with_parsed, label(forms_var, src_expr, _rest, body), (lambda bforms: quasiquote((lambda lbl_, pres_: (xar_st_report(lbl_, None, tail(pres_)) if (head(pres_) is None) else (lambda unquote: unquote_splicing(bforms))(tail(pres_))))(unquote(label), xar_parse_lisp(unquote(src_expr)))))(([None] if (body is None) else body)))
+# macro
+def xar_with_parsed(label, forms_var, src_expr, *body):
+    bforms = ([None] if (body is None) else body)
+    return [sym("let"), [[sym("lbl#"), label], [sym("pres#"), [sym("xar-parse-lisp"), src_expr]]], [sym("if"), [sym("null"), [sym("car"), sym("pres#")]], [sym("xar-st-report"), sym("lbl#"), None, [sym("cdr"), sym("pres#")]], [sym("let"), [[forms_var, [sym("cdr"), sym("pres#")]]], *bforms]]]
 
 # Write rendered py/js to temp dir, validate with python3/node, unlink, run body.
-defmacro(xar_with_py_js_check, td(stem, py_out, js_out, py_ok, py_err, js_ok, js_err, _rest, body), (lambda bforms: quasiquote((lambda td_: (lambda stem_: (lambda pyo_: (lambda jso_: (lambda pyp_: (lambda jsp_: (write_file(pyp_, pyo_), write_file(jsp_, jso_), (lambda unquote, unquote_2: (lambda unquote_3, unquote_4: (xar_safe_unlink(pyp_), xar_safe_unlink(jsp_), unquote_splicing(bforms))[-1])(*(xar_validate_js(jsp_))))(*(xar_validate_py(pyp_))))[-1])(xar_path_join(td_, (stem_ + ".js"))))(xar_path_join(td_, (stem_ + ".py"))))(unquote(js_out)))(unquote(py_out)))(unquote(stem)))(unquote(td))))(([None] if (body is None) else body)))
+# macro
+def xar_with_py_js_check(td, stem, py_out, js_out, py_ok, py_err, js_ok, js_err, *body):
+    bforms = ([None] if (body is None) else body)
+    return [sym("let*"), [[sym("td#"), td], [sym("stem#"), stem], [sym("pyo#"), py_out], [sym("jso#"), js_out], [sym("pyp#"), [sym("xar-path-join"), sym("td#"), [sym("cat"), sym("stem#"), ".py"]]], [sym("jsp#"), [sym("xar-path-join"), sym("td#"), [sym("cat"), sym("stem#"), ".js"]]]], [sym("progn"), [sym("write-file"), sym("pyp#"), sym("pyo#")], [sym("write-file"), sym("jsp#"), sym("jso#")], [sym("bind"), [py_ok, py_err], [sym("xar-validate-py"), sym("pyp#")], [sym("bind"), [js_ok, js_err], [sym("xar-validate-js"), sym("jsp#")], [sym("progn"), [sym("xar-safe-unlink"), sym("pyp#")], [sym("xar-safe-unlink"), sym("jsp#")], *bforms]]]]]
 
 # Shared type aliases for common renderer containers and pure higher-order callbacks.
 type XarStrList = list[str]
@@ -1244,6 +1266,8 @@ def xar_user_defs_loop(stk, acc):
         elif ((al_eq(head(f), sym("def")) or al_eq(head(f), sym("defun")) or al_eq(head(f), sym("def-")) or al_eq(head(f), sym("defun-local"))) and pairp(tail(f)) and al_truthy(xar_fn_hdr_p(head(tail(f))))):
             _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
             return xar_user_defs_loop(rest, map_put(acc, fraw, True))
+        elif (al_eq(head(f), sym("defmacro")) and pairp(tail(f)) and symbolp(head(tail(f)))):
+            return xar_user_defs_loop(rest, map_put(acc, str(head(tail(f))), True))
         elif (al_eq(head(f), sym("module")) and pairp(tail(f))):
             return xar_user_defs_loop(xar_append_fast(tail(tail(f)), rest), acc)
         else:
@@ -3069,6 +3093,61 @@ def xar_render_quote(q, lang):
     else:
         return xar_escape_str(format_sexp(q))
 
+# Render a quasiquoted list into host list/vec syntax, expanding top-level splices as `*expr`/`...expr`
+# in Py/JS/TS or `unquote_splicing(expr)` in Rust and improper tails via `cons(...)`.
+def xar_render_qq_list(xs, env, stbl, lang, depth, proper, acc):
+    if (xs is None):
+        inner = string_join(reverse(acc), ", ")
+        if al_equal(lang, "rust"):
+            return ("vec![" + inner + "]")
+        else:
+            return ("[" + inner + "]")
+    elif (pairp(xs) and (not (symbolp(head(xs)) and al_eq(head(xs), sym("__xa_vec_lit"))))):
+        it = head(xs)
+        el = ((lambda es: (("*" + xar_wrap_recv(es)) if al_equal(lang, "py") else (("..." + xar_wrap_recv(es)) if al_truthy(xar_str_eq2(lang, "js", "ts")) else ("unquote_splicing(" + es + ")"))))(xar_render_expr(head(tail(it)), env, stbl, lang)) if (al_num_eq(depth, 1) and al_truthy(proper) and pairp(it) and symbolp(head(it)) and al_eq(head(it), sym("unquote-splicing")) and pairp(tail(it))) else xar_render_qq(it, env, stbl, lang, depth))
+        return xar_render_qq_list(tail(xs), env, stbl, lang, depth, proper, cons(el, acc))
+    else:
+        return xar_fold_cons_pair(acc, xar_render_qq(xs, env, stbl, lang, depth))
+
+# Render a quasiquoted template while tracking nesting depth so `unquote`/`unquote-splicing` evaluate
+# only at depth 1 and quoted data never gets misparsed as host code.
+def xar_render_qq(q, env, stbl, lang, depth):
+    if ((q is None) or al_eq(q, True) or numberp(q) or f64p(q) or stringp(q) or symbolp(q)):
+        return xar_render_quote(q, lang)
+    elif vecp(q):
+        return xar_render_qq_list(xar_vec_to_list(q), env, stbl, lang, depth, True, None)
+    elif pairp(q):
+        if (symbolp(head(q)) and al_eq(head(q), sym("unquote")) and pairp(tail(q))):
+            if al_num_eq(depth, 1):
+                return xar_render_expr(head(tail(q)), env, stbl, lang)
+            else:
+                inner = xar_render_qq(head(tail(q)), env, stbl, lang, al_wrap((depth - 1)))
+                if al_equal(lang, "rust"):
+                    return ("vec![sym(\"unquote\"), " + inner + "]")
+                else:
+                    return ("[sym(\"unquote\"), " + inner + "]")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("unquote-splicing")) and pairp(tail(q))):
+            if al_num_eq(depth, 1):
+                return ("unquote_splicing(" + xar_render_expr(head(tail(q)), env, stbl, lang) + ")")
+            else:
+                inner = xar_render_qq(head(tail(q)), env, stbl, lang, al_wrap((depth - 1)))
+                if al_equal(lang, "rust"):
+                    return ("vec![sym(\"unquote-splicing\"), " + inner + "]")
+                else:
+                    return ("[sym(\"unquote-splicing\"), " + inner + "]")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("quasiquote")) and pairp(tail(q))):
+            inner = xar_render_qq(head(tail(q)), env, stbl, lang, al_wrap((depth + 1)))
+            if al_equal(lang, "rust"):
+                return ("vec![sym(\"quasiquote\"), " + inner + "]")
+            else:
+                return ("[sym(\"quasiquote\"), " + inner + "]")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("__xa_vec_lit"))):
+            return xar_render_qq_list(tail(q), env, stbl, lang, depth, xar_proper_list_p(tail(q)), None)
+        else:
+            return xar_render_qq_list(q, env, stbl, lang, depth, xar_proper_list_p(q), None)
+    else:
+        return xar_escape_str(format_sexp(q))
+
 # Render a list of argument expressions into host syntax strings in evaluation order.
 def xar_render_expr_list(xs, env, stbl, lang, acc):
     if (xs is None):
@@ -3330,20 +3409,31 @@ def xar_py_case_expr_loop(kvar, clauses, env, stbl):
                 rest_s = xar_py_case_expr_loop(kvar, rem, env, stbl)
                 return ("(" + bstr + " if " + cond_s + " else " + rest_s + ")")
 
+# Format untyped lambda parameters with target-native variadic prefixes (`*xs` in Py, `...xs` in JS/TS).
+def xar_fmt_untyped_params(ps, has_rest, lang, acc):
+    if (ps is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        nm = head(ps)
+        is_last = al_bool((tail(ps) is None))
+        entry = (("*" + nm) if (al_truthy(has_rest) and al_truthy(is_last) and al_equal(lang, "py")) else (("..." + nm) if (al_truthy(has_rest) and al_truthy(is_last) and al_truthy(xar_str_eq2(lang, "js", "ts"))) else nm))
+        return xar_fmt_untyped_params(tail(ps), has_rest, lang, cons(entry, acc))
+
 # Render an anonymous `(lambda ...)` as a Python lambda, JS/TS arrow function block, or Rust closure.
 def xar_render_lambda_expr(params, body, env, stbl, lang):
-    ps, env2 = xar_bind_params(params, env, stbl, lang)
+    ps, has_rest, env2 = xar_bind_params(params, env, stbl, lang)
+    pstr = xar_fmt_untyped_params(ps, has_rest, lang, None)
     if al_equal(lang, "py"):
         bstr = xar_render_progn_expr(body, env2, stbl, lang)
-        return ("(lambda " + ("" if (ps is None) else string_join(ps, ", ")) + ": " + bstr + ")")
+        return ("(lambda " + pstr + ": " + bstr + ")")
     elif al_truthy(xar_str_eq2(lang, "js", "ts")):
         b1 = ([None] if (body is None) else body)
         bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, lang, None)
-        return ("((" + string_join(ps, ", ") + ") => {\n" + bstr + "})")
+        return ("((" + pstr + ") => {\n" + bstr + "})")
     else:
         b1 = ([None] if (body is None) else body)
         bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, lang, None)
-        return ("(|" + string_join(ps, ", ") + "| {\n" + bstr + "})")
+        return ("(|" + pstr + "| {\n" + bstr + "})")
 
 # Lower compound special forms (`let`, `let*`, `mv-let`, `case`, `match`, `recv-match`, `progn`,
 # `cond`, `lambda`, `error`, `catch-return`) in expression position.
@@ -3454,7 +3544,7 @@ def xar_wrap_rust_box_args(vals, self_flags, acc):
 
 # Identify core special forms whose heads must never be intercepted as shadowed local calls.
 def xar_special_head_p(hn):
-    return (al_equal(hn, "quote") or (al_equal(hn, "__xa_vec_lit") or (al_equal(hn, "if") or (al_equal(hn, "and") or (al_equal(hn, "or") or (al_equal(hn, "let") or (al_equal(hn, "par-let") or (al_equal(hn, "let*") or (al_equal(hn, "cond") or (al_equal(hn, "case") or (al_equal(hn, "match") or (al_equal(hn, "lambda") or (al_equal(hn, "progn") or (al_equal(hn, "setq") or (al_equal(hn, "while") or (al_equal(hn, "with-arena") or (al_equal(hn, "mv-let") or (al_equal(hn, "bind") or (al_equal(hn, "recv-match") or (al_equal(hn, "future") or al_equal(hn, "->>")))))))))))))))))))))
+    return (al_equal(hn, "quote") or (al_equal(hn, "quasiquote") or (al_equal(hn, "__xa_vec_lit") or (al_equal(hn, "if") or (al_equal(hn, "and") or (al_equal(hn, "or") or (al_equal(hn, "let") or (al_equal(hn, "par-let") or (al_equal(hn, "let*") or (al_equal(hn, "cond") or (al_equal(hn, "case") or (al_equal(hn, "match") or (al_equal(hn, "lambda") or (al_equal(hn, "progn") or (al_equal(hn, "setq") or (al_equal(hn, "while") or (al_equal(hn, "with-arena") or (al_equal(hn, "mv-let") or (al_equal(hn, "bind") or (al_equal(hn, "recv-match") or (al_equal(hn, "future") or al_equal(hn, "->>"))))))))))))))))))))))
 
 # Reject special forms and declarations as `->>` pipeline steps, matching the compiler's thread-last
 # expansion rules.
@@ -3542,6 +3632,15 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return xar_render_quote(head(args), lang)
         else:
             return xar_lit_nil(lang)
+    elif al_equal(hn, "quasiquote"):
+        if pairp(args):
+            return xar_render_qq(head(args), env, stbl, lang, 1)
+        else:
+            return xar_lit_nil(lang)
+    elif (al_equal(hn, "unquote") and al_num_eq(n, 1)):
+        return ("unquote(" + xar_render_expr(head(args), env, stbl, lang) + ")")
+    elif (al_equal(hn, "unquote-splicing") and al_num_eq(n, 1)):
+        return ("unquote_splicing(" + xar_render_expr(head(args), env, stbl, lang) + ")")
     elif al_equal(hn, "->>"):
         return xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
     elif al_equal(hn, "__xa_vec_lit"):
@@ -5149,6 +5248,66 @@ def xar_emit_pass(mode, lvl, lang):
     else:
         return ""
 
+# Unwrap an Alien function type `(fn (P...) R)` (ignoring `!` or `(struct ...)` wrappers) into
+# `(values t param-types ret-type)`, or `(values nil nil nil)` for non-function types.
+def xar_unwrap_fn_type(ty):
+    if (pairp(ty) and symbolp(head(ty))):
+        _isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
+        args = tail(ty)
+        if (al_equal(hn, "struct") and pairp(args) and (tail(args) is None)):
+            return xar_unwrap_fn_type(head(args))
+        elif (al_truthy(xar_str_eq2(hn, "fn", "function")) and pairp(args) and al_truthy(xar_proper_list_p(head(args))) and pairp(tail(args)) and (tail(tail(args)) is None)):
+            return (True, head(args), head(tail(args)))
+        else:
+            return (None, None, None)
+    else:
+        return (None, None, None)
+
+# Format Rust closure parameters with explicit `: Type` annotations (`p0: T0, p1: T1`).
+def xar_fmt_rust_closure_params(ps, ptys, acc):
+    if (ps is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        return xar_fmt_rust_closure_params(tail(ps), tail(ptys), cons((head(ps) + ": " + head(ptys)), acc))
+
+# Render a Rust `(lambda ...)` bound to a local `(fn (P...) R)` type with explicit closure parameter
+# and concrete return types so omitting `: impl Fn(...)` on `let` still guides `rustc` inference.
+def xar_render_rust_typed_lambda(params, body, fn_ptys, fn_rty, env, stbl):
+    ps, has_rest, env2 = xar_bind_params(params, env, stbl, "rust")
+    kw = xar_env_kw(env)
+    stbl_dyn = xar_stbl_rust_dyn(stbl, "rust")
+    rptys = xar_render_type_list_in(fn_ptys, "rust", kw, env, stbl_dyn, None)
+    if ((not al_truthy(has_rest)) and al_num_eq(xar_proper_list_len(ps), xar_proper_list_len(rptys))):
+        r_is_fn, _rp, _rr = xar_unwrap_fn_type(fn_rty)
+        pstr = xar_fmt_rust_closure_params(ps, rptys, None)
+        rstr = ("" if al_truthy(r_is_fn) else (" -> " + xar_render_type_in(fn_rty, "rust", kw, env, stbl_dyn)))
+        b1 = ([None] if (body is None) else body)
+        bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, "rust", None)
+        return ("(|" + pstr + "|" + rstr + " {\n" + bstr + "})")
+    else:
+        return xar_render_lambda_expr(params, body, env, stbl, "rust")
+
+# Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
+# direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+def xar_render_let_rhs(rhs, has_ty, ty, env, stbl, lang):
+    if (al_truthy(has_ty) and al_equal(lang, "rust") and pairp(rhs) and symbolp(head(rhs)) and al_equal(str(head(rhs)), "lambda") and pairp(tail(rhs))):
+        is_fn, ptys, rty = xar_unwrap_fn_type(ty)
+        if al_truthy(is_fn):
+            return xar_render_rust_typed_lambda(head(tail(rhs)), tail(tail(rhs)), ptys, rty, env, stbl)
+        else:
+            return xar_render_expr(rhs, env, stbl, lang)
+    else:
+        return xar_render_expr(rhs, env, stbl, lang)
+
+# Render a local `let`/`let*`/`par-let` type annotation, omitting top-level Rust `impl Fn(...)`
+# types that `rustc` rejects with E0562 while preserving concrete and container types.
+def xar_render_let_type(ty, lang, kw, env, stbl):
+    ts = xar_render_type_in(ty, lang, kw, env, stbl)
+    if (al_equal(lang, "rust") and (al_len(ts) >= 5) and al_equal(al_sub(ts, 0, 5), "impl ")):
+        return None
+    else:
+        return ts
+
 # Flatten `let` bindings into statements (parallel evaluation on outer-env!)
 def xar_let_prep_loop(bnds, outer_env, env, stbl, lang, dedup, acc_bnds):
     if (bnds is None):
@@ -5157,10 +5316,10 @@ def xar_let_prep_loop(bnds, outer_env, env, stbl, lang, dedup, acc_bnds):
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
         rhs = (head(tail(b)) if (pairp(b) and pairp(tail(b))) else None)
-        rstr = xar_render_expr(rhs, outer_env, stbl, lang)
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
+        rstr = xar_render_let_rhs(rhs, has_ty, ty, outer_env, stbl, lang)
         nm, env2 = xar_env_alloc_wild(sym_2, env, lang, dedup)
-        ty_s = (xar_render_type_in(ty, lang, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
+        ty_s = (xar_render_let_type(ty, lang, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
         return xar_let_prep_loop(tail(bnds), outer_env, env2, stbl, lang, dedup, cons([nm, rstr, ty_s, is_u], acc_bnds))
 
@@ -5201,9 +5360,9 @@ def xar_letstar_emit_loop(bnds, lvl, env, stbl, lang, acc):
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
         rhs = (head(tail(b)) if (pairp(b) and pairp(tail(b))) else None)
-        rstr = xar_render_expr(rhs, env, stbl, lang)
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
-        ty_s = (xar_render_type_in(ty, lang, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
+        rstr = xar_render_let_rhs(rhs, has_ty, ty, env, stbl, lang)
+        ty_s = (xar_render_let_type(ty, lang, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
         nm, env2 = xar_env_alloc_wild(sym_2, env, lang, True)
         pad = xar_lang_indent(lang, lvl)
@@ -5740,63 +5899,111 @@ def xar_render_stmts(stmts, mode, lvl, env, stbl, lang, acc):
             estr = xar_render_expr(cur, env, stbl, lang)
             return bytes_concat(reverse(cons(xar_emit_ret_str(estr, mode, lvl, lang), acc)))
 
-# Bind function parameters in lexical scope while collecting rendered types, parameter refinement
-# predicates, and `!unique` notes.
-def xar_bind_typed_params_ex(ps, env, stbl, lang, acc_n, acc_t, acc_p, acc_u):
+# Bind function parameters in lexical scope while collecting rendered types, `&rest`/dotted variadic
+# flags, parameter refinement predicates, and `!unique` notes.
+def xar_bind_typed_params_rest(ps, env, stbl, lang, acc_n, acc_t, acc_p, acc_u):
     kw = xar_env_kw(env)
     if (ps is None):
-        return (reverse(acc_n), reverse(acc_t), reverse(acc_p), reverse(acc_u), env)
+        return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+    elif (pairp(ps) and symbolp(head(ps)) and al_equal(string_downcase(str(head(ps))), "&rest")):
+        if pairp(tail(ps)):
+            sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(tail(ps)))
+            nm, env2 = xar_env_alloc_wild(sym_2, env, lang, True)
+            stbl_r = (xar_stbl_rust_dyn(stbl, lang) if al_equal(lang, "rust") else stbl)
+            tys = (xar_render_type_in(ty, lang, kw, env, stbl_r) if al_truthy(has_ty) else None)
+            nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
+            nacc_u = (cons((nm + ": " + str(ty)), acc_u) if (al_truthy(has_ty) and al_truthy(xar_ty_is_unique_p(ty))) else acc_u)
+            return (reverse(cons(nm, acc_n)), reverse(cons(tys, acc_t)), True, reverse(nacc_p), reverse(nacc_u), env2)
+        else:
+            return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
     elif pairp(ps):
         sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
         nm, env2 = xar_env_alloc_wild(sym_2, env, lang, True)
         tys = (xar_render_type_in(ty, lang, kw, env, stbl) if al_truthy(has_ty) else None)
         nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
         nacc_u = (cons((nm + ": " + str(ty)), acc_u) if (al_truthy(has_ty) and al_truthy(xar_ty_is_unique_p(ty))) else acc_u)
-        return xar_bind_typed_params_ex(tail(ps), env2, stbl, lang, cons(nm, acc_n), cons(tys, acc_t), nacc_p, nacc_u)
+        return xar_bind_typed_params_rest(tail(ps), env2, stbl, lang, cons(nm, acc_n), cons(tys, acc_t), nacc_p, nacc_u)
     elif symbolp(ps):
         nm, env2 = xar_env_alloc_wild(ps, env, lang, True)
-        return (reverse(cons(nm, acc_n)), reverse(cons(None, acc_t)), reverse(acc_p), reverse(acc_u), env2)
+        return (reverse(cons(nm, acc_n)), reverse(cons(None, acc_t)), True, reverse(acc_p), reverse(acc_u), env2)
     else:
-        return (reverse(acc_n), reverse(acc_t), reverse(acc_p), reverse(acc_u), env)
+        return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
 
-# Bind function parameters and return `(values param-names param-types new-env)` without refinement
-# or uniqueness lists.
+# Bind function parameters in lexical scope while collecting rendered types, parameter refinement
+# predicates, and `!unique` notes (discarding the variadic rest flag).
+def xar_bind_typed_params_ex(ps, env, stbl, lang, acc_n, acc_t, acc_p, acc_u):
+    nms, tys, _hr, preqs, uniqs, env2 = xar_bind_typed_params_rest(ps, env, stbl, lang, acc_n, acc_t, acc_p, acc_u)
+    return (nms, tys, preqs, uniqs, env2)
+
+# Bind function parameters and return `(values param-names param-types has-rest new-env)` without
+# refinement or uniqueness lists.
 def xar_bind_typed_params_loop(ps, env, stbl, lang, acc_n, acc_t):
-    nms, tys, _ps, _us, env2 = xar_bind_typed_params_ex(ps, env, stbl, lang, acc_n, acc_t, None, None)
-    return (nms, tys, env2)
+    nms, tys, has_rest, _ps, _us, env2 = xar_bind_typed_params_rest(ps, env, stbl, lang, acc_n, acc_t, None, None)
+    return (nms, tys, has_rest, env2)
 
-# Bind parameter names in lexical scope, discarding type annotations (used for untyped lambdas).
+# Bind parameter names and variadic rest flag in lexical scope, discarding type annotations (used for
+# untyped lambdas).
 def xar_bind_params(ps, env, stbl, lang):
-    nms, _tys, env2 = xar_bind_typed_params_loop(ps, env, stbl, lang, None, None)
-    return (nms, env2)
+    nms, _tys, has_rest, env2 = xar_bind_typed_params_loop(ps, env, stbl, lang, None, None)
+    return (nms, has_rest, env2)
 
-# Format Python function parameters, omitting annotations on untyped parameters and emitting `name:
-# Type` where present.
-def xar_fmt_py_params(pnames, ptypes, acc):
+# Format Python function parameters, emitting `*name` for trailing `&rest` params and `: Type` where
+# annotated.
+def xar_fmt_py_params_ex(pnames, ptypes, has_rest, acc):
     if (pnames is None):
         return string_join(reverse(acc), ", ")
     else:
         nm = head(pnames)
         ty = head(ptypes)
-        return xar_fmt_py_params(tail(pnames), tail(ptypes), cons((nm if (ty is None) else (nm + ": " + ty)), acc))
+        pfx = ("*" if (al_truthy(has_rest) and (tail(pnames) is None)) else "")
+        entry = ((pfx + nm) if (ty is None) else (pfx + nm + ": " + ty))
+        return xar_fmt_py_params_ex(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
+
+# Format Python function parameters without a variadic rest parameter.
+def xar_fmt_py_params(pnames, ptypes, acc):
+    return xar_fmt_py_params_ex(pnames, ptypes, None, acc)
+
+# Format JavaScript function parameters, emitting `...name` for a trailing `&rest` parameter.
+def xar_fmt_js_params(pnames, has_rest, acc):
+    if (pnames is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        nm = head(pnames)
+        entry = (("..." + nm) if (al_truthy(has_rest) and (tail(pnames) is None)) else nm)
+        return xar_fmt_js_params(tail(pnames), has_rest, cons(entry, acc))
+
+# Format TypeScript function parameters, emitting `...name: readonly T[]` for trailing `&rest` params
+# and defaulting untyped params to `unknown`.
+def xar_fmt_ts_params_ex(pnames, ptypes, has_rest, acc):
+    if (pnames is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        nm = head(pnames)
+        ty = head(ptypes)
+        et = ("unknown" if (ty is None) else ty)
+        is_rest = (al_bool((tail(pnames) is None)) if al_truthy(has_rest) else None)
+        entry = ((lambda arr: ("..." + nm + ": " + arr))((("readonly (" + et + ")[]") if (al_truthy(xar_str_contains_p(et, "=>")) or ((al_len(et) >= 9) and al_equal(al_sub(et, 0, 9), "readonly "))) else ("readonly " + et + "[]"))) if al_truthy(is_rest) else (nm + ": " + et))
+        return xar_fmt_ts_params_ex(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
 
 # Format TypeScript function parameters, defaulting untyped parameters to `unknown`.
 def xar_fmt_ts_params(pnames, ptypes, acc):
+    return xar_fmt_ts_params_ex(pnames, ptypes, None, acc)
+
+# Format Rust function parameters, wrapping typed `&rest` params in `Vec<T>` and defaulting untyped
+# parameters to `Val`.
+def xar_fmt_rust_params_ex(pnames, ptypes, has_rest, acc):
     if (pnames is None):
         return string_join(reverse(acc), ", ")
     else:
         nm = head(pnames)
         ty = head(ptypes)
-        return xar_fmt_ts_params(tail(pnames), tail(ptypes), cons((nm + ": " + ("unknown" if (ty is None) else ty)), acc))
+        is_rest = (al_bool((tail(pnames) is None)) if al_truthy(has_rest) else None)
+        rt = ("Val" if (ty is None) else (("Vec<" + ty + ">") if al_truthy(is_rest) else ty))
+        return xar_fmt_rust_params_ex(tail(pnames), tail(ptypes), has_rest, cons((nm + ": " + rt), acc))
 
 # Format Rust function parameters, defaulting untyped parameters to `Val`.
 def xar_fmt_rust_params(pnames, ptypes, acc):
-    if (pnames is None):
-        return string_join(reverse(acc), ", ")
-    else:
-        nm = head(pnames)
-        ty = head(ptypes)
-        return xar_fmt_rust_params(tail(pnames), tail(ptypes), cons((nm + ": " + ("Val" if (ty is None) else ty)), acc))
+    return xar_fmt_rust_params_ex(pnames, ptypes, None, acc)
 
 # Extend a function's lexical scope with `result -> result` so `(ensures ...)` postconditions
 # reference the captured return value.
@@ -5941,13 +6148,13 @@ def xar_render_uniq_comment(uniq_notes, lang):
 def xar_bind_defun_params_keep_used(params, env0, stbl, lang):
     top_used = xar_env_used(env0)
     param_env0 = xar_env_with_used(env0, {})
-    pnames, ptypes, param_reqs, uniq_ps, env1_raw = xar_bind_typed_params_ex(params, param_env0, stbl, lang, None, None, None, None)
+    pnames, ptypes, has_rest, param_reqs, uniq_ps, env1_raw = xar_bind_typed_params_rest(params, param_env0, stbl, lang, None, None, None, None)
     env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(pnames, top_used))
-    return (pnames, ptypes, param_reqs, uniq_ps, env1)
+    return (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1)
 
-# Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
-# types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
-def xar_render_defun_env(form, is_local, env0, stbl, lang):
+# Render a `def`/`defun`/`def-`/`defun-local`/`defmacro` form with optional generic type parameters,
+# gradual types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
     _fn_sym, fn_raw, tparams = xar_split_fn_hdr(head(tail(form)))
     params = head(tail(tail(form)))
     rest = tail(tail(tail(form)))
@@ -5963,7 +6170,7 @@ def xar_render_defun_env(form, is_local, env0, stbl, lang):
     tmpl_acc = (None if (tvars is None) else [("@template " + string_join(tvars, ", "))])
     has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ex(rest)
     ret_ty_expr, has_rpred, rpred = (xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx) if al_truthy(has_ret) else (None, None, None))
-    pnames, ptypes, param_reqs, uniq_ps, env1 = xar_bind_defun_params_keep_used(params, env0, stbl_tp, lang)
+    pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_bind_defun_params_keep_used(params, env0, stbl_tp, lang)
     reqs = xar_append_fast(param_reqs, reqs0)
     ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
     ret_ty = (xar_render_type_in(ret_ty_expr, lang, kw, env1, stbl_tp) if al_truthy(has_ret) else None)
@@ -5973,8 +6180,8 @@ def xar_render_defun_env(form, is_local, env0, stbl, lang):
     uniq_tag = (None if (uniq_all is None) else [("@unique " + xar_sanitize_comment(string_join(uniq_all, ", "), True))])
     ens_env = xar_make_ens_env(env1, lang)
     dec_s = xar_render_decreases_comments(decs, env1, stbl_tp, lang, None)
-    pstr = (xar_fmt_py_params(pnames, ptypes, None) if al_equal(lang, "py") else (xar_fmt_ts_params(pnames, ptypes, None) if al_equal(lang, "ts") else (xar_fmt_rust_params(pnames, ptypes, None) if al_equal(lang, "rust") else string_join(pnames, ", "))))
-    loc_cmt = (("# local\n" if al_equal(lang, "py") else "// local\n") if al_truthy(is_local) else "")
+    pstr = (xar_fmt_py_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "py") else (xar_fmt_ts_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "ts") else (xar_fmt_rust_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "rust") else xar_fmt_js_params(pnames, has_rest, None))))
+    loc_cmt = (("# macro\n" if al_equal(lang, "py") else "// macro\n") if al_truthy(is_macro) else (("# local\n" if al_equal(lang, "py") else "// local\n") if al_truthy(is_local) else ""))
     if al_equal(lang, "py"):
         cap_cmt = xar_render_cap_comment(cap_s, "py")
         uniq_cmt = xar_render_uniq_comment(uniq_all, "py")
@@ -6002,6 +6209,11 @@ def xar_render_defun_env(form, is_local, env0, stbl, lang):
         req_s = xar_render_contract_asserts(reqs, "requires", env1, stbl_tp, "rust", None)
         bstr = (xar_render_stmts(body, "ret", 1, env1, stbl_tp, "rust", None) if (ens is None) else (lambda res_bind: (res_bind + xar_render_contract_asserts(ens, "ensures", ens_env, stbl_tp, "rust", None) + "    result\n"))((("    let result = " + xar_render_expr(head(body), env1, stbl_tp, "rust") + ";\n") if (tail(body) is None) else ("    let result = {\n" + xar_render_stmts(body, "ret", 2, env1, stbl_tp, "rust", None) + "    };\n"))))
         return (loc_cmt + cap_cmt + uniq_cmt + pub + "fn " + fn_name + tgen_br + "(" + pstr + ") -> " + ret_ann + " {\n" + dec_s + req_s + bstr + "}\n\n")
+
+# Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
+# types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+def xar_render_defun_env(form, is_local, env0, stbl, lang):
+    return xar_render_defun_env_ex(form, is_local, None, env0, stbl, lang)
 
 # Render a top-level function definition using a fresh scope environment built from the symbol table.
 def xar_render_defun(form, is_local, stbl, lang):
@@ -6420,7 +6632,7 @@ def xar_collect_mod_flat_defs(forms, lang, kw, mlow, used):
     else:
         f = head(forms)
         rem = tail(forms)
-        if (pairp(f) and symbolp(head(f)) and (al_equal(str(head(f)), "defun") or al_equal(str(head(f)), "defun-local") or al_equal(str(head(f)), "def") or al_equal(str(head(f)), "def-")) and (xar_proper_list_len(f) >= 3) and al_truthy(xar_fn_hdr_p(head(tail(f))))):
+        if (pairp(f) and symbolp(head(f)) and (xar_proper_list_len(f) >= 3) and (((al_equal(str(head(f)), "defun") or al_equal(str(head(f)), "defun-local") or al_equal(str(head(f)), "def") or al_equal(str(head(f)), "def-")) and al_truthy(xar_fn_hdr_p(head(tail(f))))) or (al_equal(str(head(f)), "defmacro") and symbolp(head(tail(f)))))):
             _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
             base_fn = xar_sanitize_ident(fraw, lang, kw)
             flat_fn = xar_fix_ident_head((xar_mod_flat_pfx(mlow, lang, kw) + "__" + base_fn), kw)
@@ -6441,7 +6653,7 @@ def xar_collect_top_defs_loop(forms, lang, kw, curmod, used):
         else:
             hn = str(head(f))
             flen = xar_proper_list_len(f)
-            if ((al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "def") or al_equal(hn, "def-")) and (flen >= 3) and al_truthy(xar_fn_hdr_p(head(tail(f))))):
+            if ((flen >= 3) and (((al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "def") or al_equal(hn, "def-")) and al_truthy(xar_fn_hdr_p(head(tail(f))))) or (al_equal(hn, "defmacro") and symbolp(head(tail(f)))))):
                 _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
                 base_fn = xar_sanitize_ident(fraw, lang, kw)
                 u1 = map_put(used, base_fn, True)
@@ -6461,7 +6673,7 @@ def xar_seed_def_names_loop(forms, rmap, lang, kw, curmod):
         return rmap
     else:
         f = head(forms)
-        if (pairp(f) and symbolp(head(f)) and (al_eq(head(f), sym("def")) or al_eq(head(f), sym("defun")) or al_eq(head(f), sym("def-")) or al_eq(head(f), sym("defun-local"))) and (xar_proper_list_len(f) >= 3) and al_truthy(xar_fn_hdr_p(head(tail(f))))):
+        if (pairp(f) and symbolp(head(f)) and (xar_proper_list_len(f) >= 3) and (((al_eq(head(f), sym("def")) or al_eq(head(f), sym("defun")) or al_eq(head(f), sym("def-")) or al_eq(head(f), sym("defun-local"))) and al_truthy(xar_fn_hdr_p(head(tail(f))))) or (al_eq(head(f), sym("defmacro")) and symbolp(head(tail(f)))))):
             _fsym, raw, _tps = xar_split_fn_hdr(head(tail(f)))
             base = xar_sanitize_ident(raw, lang, kw)
             nm = (xar_fix_ident_head((xar_mod_flat_pfx(curmod, lang, kw) + "__" + base), kw) if ((not (curmod is None)) and (al_equal(lang, "py") or al_equal(lang, "js"))) else base)
@@ -6534,6 +6746,32 @@ def xar_render_docblock_for(f, docmap, doc_pfx, idx, lang):
         else:
             return xar_render_docblock_lines(lines, lang)
 
+# Return true when a form is an external TypeScript `(import ...)` targeting a module not defined
+# inline in the current file (and therefore emitted as a top-level ES `import ... from "..."`).
+def xar_ts_ext_import_p(f, stbl):
+    return (pairp(f) and (symbolp(head(f)) and (al_equal(str(head(f)), "import") and (pairp(tail(f)) and (symbolp(head(tail(f))) and al_bool((not al_truthy(xar_inline_mod_p(string_downcase(str(head(tail(f)))), stbl)))))))))
+
+# Recursively hoist external ES `import` declarations out of a TypeScript `(module ...)` (including
+# nested modules), deduplicating identical imports against `seen`.
+def xar_ts_hoist_mod_imports(forms, stbl, annotate, seen, acc):
+    if (forms is None):
+        return (bytes_concat(reverse(acc)), seen)
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if al_truthy(xar_ts_ext_import_p(f, stbl)):
+            code = xar_render_import_in(tail(f), "ts", stbl)
+            if (al_num_eq(al_len(code), 0) or (code in seen)):
+                return xar_ts_hoist_mod_imports(rem, stbl, annotate, seen, acc)
+            else:
+                ann = (xar_annotate_line(f, "ts") if al_truthy(annotate) else "")
+                return xar_ts_hoist_mod_imports(rem, stbl, annotate, map_put(seen, code, True), cons(code, cons(ann, acc)))
+        elif (pairp(f) and symbolp(head(f)) and al_equal(str(head(f)), "module") and (xar_proper_list_len(f) >= 2) and symbolp(head(tail(f)))):
+            nested, seen2 = xar_ts_hoist_mod_imports(tail(tail(f)), stbl, annotate, seen, None)
+            return xar_ts_hoist_mod_imports(rem, stbl, annotate, seen2, (acc if al_num_eq(al_len(nested), 0) else cons(nested, acc)))
+        else:
+            return xar_ts_hoist_mod_imports(rem, stbl, annotate, seen, acc)
+
 # Render a `(module ...)` block: comment-delimited flattened defs in Py/JS, `export namespace` in TS,
 # nested `pub mod` in Rust.
 def xar_render_module_env(form, env, stbl, lang, annotate, docmap, doc_pfx):
@@ -6552,18 +6790,26 @@ def xar_render_module_env(form, env, stbl, lang, annotate, docmap, doc_pfx):
     else:
         return (xar_wrap_rust_mods(xar_split_dot_loop(mname, 0, al_len(mname), 0, None), bstr, xar_stbl_kw(stbl, "rust")) + "\n")
 
-# Top-level wrapper rendering a `(module ...)` form with an empty scope environment.
+# Top-level wrapper rendering a `(module ...)` form with an empty scope environment (hoisting
+# external TypeScript ES imports above `export namespace`).
 def xar_render_module(form, stbl, lang, annotate):
-    return xar_render_module_env(form, xar_env_empty_s(lang, stbl), stbl, lang, annotate, {}, "")
+    body = xar_render_module_env(form, xar_env_empty_s(lang, stbl), stbl, lang, annotate, {}, "")
+    if al_equal(lang, "ts"):
+        hoisted, _seen = xar_ts_hoist_mod_imports(tail(tail(form)), stbl, annotate, {}, None)
+        return (hoisted + body)
+    else:
+        return body
 
 # Dispatch a single top-level or module-level form
-# (`def`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
+# (`def`/`defmacro`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
 def xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx):
     if (pairp(f) and symbolp(head(f))):
         hn = str(head(f))
         flen = xar_proper_list_len(f)
         if ((al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "def") or al_equal(hn, "def-")) and (flen >= 3) and al_truthy(xar_fn_hdr_p(head(tail(f))))):
             return xar_render_defun_env(f, xar_str_eq2(hn, "defun-local", "def-"), env, stbl, lang)
+        elif (al_equal(hn, "defmacro") and (flen >= 3) and symbolp(head(tail(f)))):
+            return xar_render_defun_env_ex(f, None, True, env, stbl, lang)
         elif (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) and (flen >= 2) and (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return xar_render_defstruct_env(f, env, stbl, lang)
         elif (al_equal(hn, "data") and (flen >= 2) and (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
@@ -6573,7 +6819,10 @@ def xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx):
         elif al_equal(hn, "export"):
             return xar_render_export(tail(f), lang)
         elif al_equal(hn, "import"):
-            return xar_render_import_in(tail(f), lang, stbl)
+            if (al_equal(lang, "ts") and (not (xar_env_curmod(env) is None)) and al_truthy(xar_ts_ext_import_p(f, stbl))):
+                return ""
+            else:
+                return xar_render_import_in(tail(f), lang, stbl)
         elif (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
             cpfx = (("m:" + str(idx) + ":") if al_equal(doc_pfx, "t:") else "")
             return xar_render_module_env(f, env, stbl, lang, annotate, docmap, cpfx)
@@ -6586,22 +6835,37 @@ def xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx):
 def xar_render_top_form(f, stbl, lang):
     return xar_render_top_form_env(f, xar_env_empty_s(lang, stbl), stbl, lang, None, {}, "", 0)
 
-# Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
-# `--annotate` comments.
-def xar_render_top_loop_env(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, acc):
+# Render a sequence of top-level or module forms while threading `(import ...)` scope updates,
+# TypeScript ES import hoisting/deduplication, and optional `--annotate` comments.
+def xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, seen, acc):
     if (forms is None):
         return bytes_concat(reverse(acc))
     else:
         f = head(forms)
         is_imp = (pairp(f) and (symbolp(head(f)) and al_equal(str(head(f)), "import")))
+        is_top_ts = (al_equal(lang, "ts") and al_bool((xar_env_curmod(env) is None)))
+        is_top_ts_mod = ((pairp(f) and (symbolp(head(f)) and (al_equal(str(head(f)), "module") and (al_bool((xar_proper_list_len(f) >= 2)) and symbolp(head(tail(f))))))) if al_truthy(is_top_ts) else None)
         env2 = (xar_env_apply_import(env, f, stbl, lang) if al_truthy(is_imp) else env)
         code = xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx)
         if (al_truthy(is_imp) and al_num_eq(al_len(code), 0)):
-            return xar_render_top_loop_env(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), acc)
+            return xar_render_top_loop_env_seen(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), seen, acc)
+        elif (al_truthy(is_top_ts) and al_truthy(is_imp) and al_truthy(xar_ts_ext_import_p(f, stbl)) and (code in seen)):
+            return xar_render_top_loop_env_seen(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), seen, acc)
+        elif al_truthy(is_top_ts_mod):
+            hoisted, seen2 = xar_ts_hoist_mod_imports(tail(tail(f)), stbl, annotate, seen, None)
+            ann = (xar_annotate_line(f, lang) if al_truthy(annotate) else "")
+            doc = xar_render_docblock_for(f, docmap, doc_pfx, idx, lang)
+            return xar_render_top_loop_env_seen(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), seen2, cons(code, cons(doc, cons(ann, (acc if al_num_eq(al_len(hoisted), 0) else cons(hoisted, acc))))))
         else:
             ann = (xar_annotate_line(f, lang) if al_truthy(annotate) else "")
             doc = xar_render_docblock_for(f, docmap, doc_pfx, idx, lang)
-            return xar_render_top_loop_env(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), cons(code, cons(doc, cons(ann, acc))))
+            seen2 = (map_put(seen, code, True) if (al_truthy(is_top_ts) and al_truthy(is_imp) and al_truthy(xar_ts_ext_import_p(f, stbl))) else seen)
+            return xar_render_top_loop_env_seen(tail(forms), stbl, lang, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), seen2, cons(code, cons(doc, cons(ann, acc))))
+
+# Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
+# `--annotate` comments.
+def xar_render_top_loop_env(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, acc):
+    return xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
 
 # Render a program's top-level forms after seeding top-level definition names into the initial scope.
 def xar_render_top_loop(forms, stbl, lang, annotate, acc):
@@ -12483,14 +12747,17 @@ def xar_preflight_td(td):
     nd = xar_which("node")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
+    rs = xar_which("rustc")
     xar_write_tool_cache(td, "python3", py)
     xar_write_tool_cache(td, "node", nd)
     xar_write_tool_cache(td, "gofmt", gf)
     xar_write_tool_cache(td, "erlc", el)
+    xar_write_tool_cache(td, "rustc", rs)
     print(("  python3: " + ("MISSING" if al_equal(py, "") else py)))
     print(("  node: " + ("MISSING" if al_equal(nd, "") else nd)))
     print(("  gofmt: " + ("MISSING" if al_equal(gf, "") else gf)))
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
+    print(("  rustc: " + ("MISSING" if al_equal(rs, "") else rs)))
     return print("--- end preflight ---")
 
 # Print the startup dependency preflight banner reporting whether optional `python3` and `node` tools
@@ -12530,6 +12797,37 @@ def xar_validate_js(path):
         return (True, "SKIPPED")
     else:
         res = sys_exec([node, "--check", path], "")
+        return (al_bool(al_num_eq(head(res), 0)), nth(2, res))
+
+# Validate rendered TypeScript via Node `stripTypeScriptTypes` plus ESM `--check`, returning
+# `(values t "SKIPPED")` if `node` or `stripTypeScriptTypes` is unavailable.
+# !caps: (!io !fs !exec)
+def xar_validate_ts(path):
+    node = xar_which_cached("node", path)
+    if al_equal(node, ""):
+        xar_skip("node", ("typescript syntax check " + path), path)
+        return (True, "SKIPPED")
+    else:
+        js_cmd = ("const fs=require('fs'), m=require('module'), cp=require('child_process');" + "if(typeof m.stripTypeScriptTypes!=='function'){process.stdout.write('NO_STRIP_TS');process.exit(0);}" + "const out=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8'),{mode:'transform'});" + "const r=cp.spawnSync(process.execPath,['--input-type=module','--check'],{input:out,encoding:'utf8'});" + "if(r.status!==0){process.stderr.write(r.stderr||'esm check failed');process.exit(r.status||1);}")
+        res = sys_exec([node, "-e", js_cmd, path], "")
+        if (al_num_eq(head(res), 0) and al_equal(nth(1, res), "NO_STRIP_TS")):
+            xar_skip("node(stripTypeScriptTypes)", ("typescript syntax check " + path), path)
+            return (True, "SKIPPED")
+        else:
+            return (al_bool(al_num_eq(head(res), 0)), nth(2, res))
+
+# Validate self-contained rendered Rust via `rustc --edition=2021 --crate-type=lib --emit=metadata`,
+# returning `(values t "SKIPPED")` if `rustc` is absent.
+# !caps: (!io !fs !exec)
+def xar_validate_rust(path, td):
+    rs = xar_which_cached("rustc", path)
+    if al_equal(rs, ""):
+        xar_skip("rustc", ("rust syntax check " + path), path)
+        return (True, "SKIPPED")
+    else:
+        rmeta = xar_path_join(td, "check.rmeta")
+        res = sys_exec([rs, "--edition=2021", "--crate-type=lib", "--emit=metadata", "-o", rmeta, path], "")
+        xar_safe_unlink(rmeta)
         return (al_bool(al_num_eq(head(res), 0)), nth(2, res))
 
 # Validate rendered Go output syntax via `gofmt -e`, reporting an explicit `[SKIP]` when `gofmt` is absent.
@@ -13218,7 +13516,31 @@ def xar_st_sol_1_shebang_eof(td):
     ok = (al_bool(al_num_eq(head(r_pipe), 0)) and (al_equal(head(tail(r_pipe)), "#!") and (al_bool(al_num_eq(head(r_file), 0)) and (al_equal(file_bytes, "#!") and (al_bool(al_num_eq(head(r_cmp), 0)) and (al_equal(cmp_bytes, "#!AFTER\n") and (al_bool(al_num_eq(head(r_unlk), 0)) and (al_equal(head(tail(r_unlk)), "#!") and (al_bool((u_entries is None)) and al_bool(al_num_eq(head(r_sock), 0)))))))))))
     return xar_st_report("sol-1-shebang-eof-stdout", ok, ("compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" if al_truthy(ok) else ("pipe=" + format_sexp(head(tail(r_pipe))) + " file=" + format_sexp(file_bytes) + " cmp=" + format_sexp(cmp_bytes) + " unlk=" + format_sexp(head(tail(r_unlk))) + " u-ent=" + format_sexp(u_entries) + " sock-rc=" + str(head(r_sock)))))
 
-# Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
+# Regression check for N-23 (`defmacro` in Py/JS/TS/Rust), N-24 (TS hoisted ES `import` outside
+# `export namespace` with docblock preservation & dedup), and N-25 (Rust typed `let`/`let*` of `fn`).
+# !caps: (!io !fs !exec !try)
+def xar_st_neon_n23_n24_n25(td):
+    src_mac = (";; Top-level addition macro.\n" + "(defmacro add-mac (a b) `(+ ,a ,b))\n" + ";; Module with macros.\n" + "(module m_mac\n" + "  (import result)\n" + "  (export try-it when-mac)\n" + "  ;; Captures thunk error.\n" + "  (defmacro try-it (thunk) `(from-try (xa-try ,thunk)))\n" + "  ;; Conditional sequence macro.\n" + "  (defmacro when-mac (c &rest body)\n" + "    (cond\n" + "      ((null body) `(if ,c nil nil))\n" + "      (t `(if ,c (progn ,@body) nil)))))\n")
+    src_mac_rs = (";; Typed top-level macro.\n" + "(defmacro id-num ((x i64)) -> i64 x)\n" + "(module m_typed\n" + "  ;; Typed module macro.\n" + "  (defmacro inc-num ((x i64)) -> i64 (+ x 1)))\n")
+    src_ts = (";; First module doc.\n" + "(module mod_a\n" + "  (import result)\n" + "  (import exp.str :as s)\n" + "  (import exp.path :only (join))\n" + "  ;; Child doc after imports.\n" + "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n" + ";; Second module doc.\n" + "(module mod_b\n" + "  (import exp.str :as s)\n" + "  (module inner_b\n" + "    (import exp.json :as j)\n" + "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n")
+    src_rs_let = ("(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n" + "  (let (((h (fn (i64) i64)) g)) h))\n" + "(def fb ((g (fn (i64) i64))) -> (fn (i64) i64)\n" + "  (let* (((h (fn (i64) i64)) g) ((k (fn (i64) i64)) h)) k))\n" + "(def fc () -> i64\n" + "  (let (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) (funcall h 41)))\n" + "(def fc-ret () -> (fn (i64) i64)\n" + "  (let* (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) h))\n" + "(def fc-cap ((a i64)) -> i64\n" + "  (par-let (((h (fn (i64) i64)) (lambda (x) (+ x a)))) (funcall h 41)))\n" + "(type F1 (fn (i64) i64))\n" + "(def fc-ho ((cb F1)) -> i64\n" + "  (let (((h (fn ((fn (i64) i64) i64) i64)) (lambda (g x) (funcall g x))))\n" + "    (funcall h cb 41)))\n" + "(def fd1 ((xs (vec (fn (i64) i64)))) -> (vec (fn (i64) i64))\n" + "  (let (((ys (vec (fn (i64) i64))) xs)) ys))\n" + "(def fd2 ((xs (list (fn (i64) i64)))) -> (list (fn (i64) i64))\n" + "  (let* (((ys (list (fn (i64) i64))) xs)) ys))\n" + "(def fd3 ((p (pair (fn (i64) i64) i64))) -> (pair (fn (i64) i64) i64)\n" + "  (let* (((q (pair (fn (i64) i64) i64)) p)) q))\n")
+    p_mac = xar_parse_lisp(src_mac)
+    p_mrs = xar_parse_lisp(src_mac_rs)
+    p_ts = xar_parse_lisp(src_ts)
+    p_let = xar_parse_lisp(src_rs_let)
+    if ((head(p_mac) is None) or (head(p_mrs) is None) or (head(p_ts) is None) or (head(p_let) is None)):
+        return xar_st_report("neon-n23-n24-n25", None, "parse failure in regression test sources")
+    else:
+        m_py, _a1, _b1, _c1, _d1 = xar_render_program_src(src_mac, tail(p_mac), "py", None)
+        m_js, _a2, _b2, _c2, _d2 = xar_render_program_src(src_mac, tail(p_mac), "js", None)
+        m_ts, _a3, _b3, _c3, _d3 = xar_render_program_src(src_mac, tail(p_mac), "ts", None)
+        m_rs, _a4, _b4, _c4, _d4 = xar_render_program_src(src_mac, tail(p_mac), "rust", None)
+        mrs_out, _a5, _b5, _c5, _d5 = xar_render_program_src(src_mac_rs, tail(p_mrs), "rust", None)
+        ts_out, _a6, _b6, _c6, _d6 = xar_render_program_src(src_ts, tail(p_ts), "ts", None)
+        let_rs, _a7, _b7, _c7, _d7 = xar_render_program_src(src_rs_let, tail(p_let), "rust", None)
+        return xar_with_py_js_check(td, "n23m", m_py, m_js, py_ok, py_err, js_ok, js_err, (lambda mts_p: (lambda ts_p: (lambda mrs_p: (lambda lrs_p: (write_file(mts_p, m_ts), write_file(ts_p, ts_out), write_file(mrs_p, mrs_out), write_file(lrs_p, let_rs), (lambda mts_ok, mts_err: (lambda ts_ok, ts_err: (lambda mrs_ok, mrs_err: (lambda lrs_ok, lrs_err: (xar_safe_unlink(mts_p), xar_safe_unlink(ts_p), xar_safe_unlink(mrs_p), xar_safe_unlink(lrs_p), (lambda n23_chk: (lambda imp_s_pos: (lambda imp_s_dup: (lambda ns_a_pos: (lambda imp_j_pos: (lambda ns_b_pos: (lambda n24_chk: (lambda n25_chk: (lambda ok: xar_st_report("neon-n23-n24-n25", ok, ("N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings" if al_truthy(ok) else ("py=" + xar_okstr(py_ok, py_err) + " js=" + xar_okstr(js_ok, js_err) + " mts=" + xar_okstr(mts_ok, mts_err) + " ts=" + xar_okstr(ts_ok, ts_err) + " mrs=" + xar_okstr(mrs_ok, mrs_err) + " lrs=" + xar_okstr(lrs_ok, lrs_err) + " n23=" + ("t" if al_truthy(n23_chk) else "nil") + " n24=" + ("t" if al_truthy(n24_chk) else "nil") + " n25=" + ("t" if al_truthy(n25_chk) else "nil") + " errs=" + py_err + "|" + js_err + "|" + mts_err + "|" + ts_err + "|" + mrs_err + "|" + lrs_err))))(((((((((n25_chk if al_truthy(n24_chk) else None) if al_truthy(n23_chk) else None) if al_truthy(lrs_ok) else None) if al_truthy(mrs_ok) else None) if al_truthy(ts_ok) else None) if al_truthy(mts_ok) else None) if al_truthy(js_ok) else None) if al_truthy(py_ok) else None)))(((xar_has_all(let_rs, "let h = g;", "let k = h;", "let h = (|x: i64| -> i64 {", "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;", "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;") if (not al_truthy(xar_str_contains_p(let_rs, "let k: impl Fn"))) else None) if (not al_truthy(xar_str_contains_p(let_rs, "let h: impl Fn"))) else None)))(((((((((xar_has_all(ts_out, "import * as result from \"./result\";", "import { join } from \"./exp/path\";", "  /** Child doc after imports. */\n  export function fa(") if (not al_truthy(xar_str_contains_p(ts_out, "  import "))) else None) if (imp_j_pos < ns_b_pos) else None) if (ns_b_pos >= 0) else None) if (imp_j_pos >= 0) else None) if (imp_s_pos < ns_a_pos) else None) if (ns_a_pos >= 0) else None) if (imp_s_dup < 0) else None) if (imp_s_pos >= 0) else None)))(string_find(ts_out, "/** Second module doc. */\nexport namespace mod_b", 0)))(string_find(ts_out, "import * as j from \"./exp/json\";", 0)))(string_find(ts_out, "/** First module doc. */\nexport namespace mod_a", 0)))((-1 if (imp_s_pos < 0) else string_find(ts_out, "import * as s from \"./exp/str\";", al_wrap((imp_s_pos + 1))))))(string_find(ts_out, "import * as s from \"./exp/str\";", 0)))((((((((xar_has_all(m_rs, "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val", "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val", "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val") if al_truthy(xar_has_all(m_ts, "import * as result from \"./result\";", "// macro\nexport function addMac(a: unknown, b: unknown): unknown", "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown")) else None) if al_truthy(xar_has_all(m_js, "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)", "// macro\nfunction m_mac__whenMac(c, ...body)")) else None) if al_truthy(xar_has_all(m_py, "# Top-level addition macro.\n# macro\ndef add_mac(a, b):", "# macro\ndef m_mac__try_it(thunk):", "# macro\ndef m_mac__when_mac(c, *body):")) else None) if (not al_truthy(xar_str_contains_p(m_rs, "defmacro("))) else None) if (not al_truthy(xar_str_contains_p(m_ts, "defmacro("))) else None) if (not al_truthy(xar_str_contains_p(m_js, "defmacro("))) else None) if (not al_truthy(xar_str_contains_p(m_py, "defmacro("))) else None)))[-1])(*(xar_validate_rust(lrs_p, td))))(*(xar_validate_rust(mrs_p, td))))(*(xar_validate_ts(ts_p))))(*(xar_validate_ts(mts_p))))[-1])(xar_path_join(td, "n25_let_fn.rs")))(xar_path_join(td, "n23_typed_mac.rs")))(xar_path_join(td, "n24_hoist.ts")))(xar_path_join(td, "n23_mac.ts")))
+
+# Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -13282,6 +13604,8 @@ def xar_st_run_one(idx, td):
         return xar_st_wave2_typing(td)
     elif al_equal(__xar_case_k, 30):
         return xar_st_sol_1_shebang_eof(td)
+    elif al_equal(__xar_case_k, 31):
+        return xar_st_neon_n23_n24_n25(td)
     else:
         return None
 
@@ -13396,11 +13720,11 @@ def xar_run_self_test():
         t0 = sys_time_ns()
         argv0 = head(sys_argv())
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
-        order = [15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11]
+        order = [15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 31, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11]
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 30, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 31, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -13564,8 +13888,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 30)):
-                return xar_err(("invalid --st-case index (expected 1..30): " + sidx))
+            if ((idx < 1) or (idx > 31)):
+                return xar_err(("invalid --st-case index (expected 1..31): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:

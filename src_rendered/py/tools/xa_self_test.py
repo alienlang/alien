@@ -62,10 +62,14 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Discovered pure test-assertion macros (via alien-fmt --discover-macros)
 # Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
-defmacro(xat_call_ok, bin(fn, exp, msg), quasiquote(xat_expect_ok_exact([unquote(bin), "--call", unquote(fn)], unquote(exp), unquote(msg))))
+# macro
+def xat_call_ok(bin, fn, exp, msg):
+    return [sym("xat-expect-ok-exact"), [sym("list"), bin, "--call", fn], exp, msg]
 
 # Invoke a command with two leading flags plus `--call` and assert exact trimmed stdout.
-defmacro(xat_cmd_call_ok, bin(arg1, arg2, fn, exp, msg), quasiquote(xat_expect_ok_exact([unquote(bin), unquote(arg1), unquote(arg2), "--call", unquote(fn)], unquote(exp), unquote(msg))))
+# macro
+def xat_cmd_call_ok(bin, arg1, arg2, fn, exp, msg):
+    return [sym("xat-expect-ok-exact"), [sym("list"), bin, arg1, arg2, "--call", fn], exp, msg]
 
 # Test whether a substring appears anywhere inside a target string.
 def xat_contains(hay, needle):
@@ -8558,10 +8562,21 @@ def xat_main_run(t0, cfg):
                 return xat_cleanup_and_finish_cfg(cfg, td, t0, xat_run_phase_list(xat_selected_phases(cfg), cfg, td, "", 0, None, 0, 0))
 
 # Recursive macro helper chaining sequential phase calls and short-circuiting to cleanup on first error.
-defmacro(xat_run_phases_step, td(t0, _rest, steps), (quasiquote(xat_cleanup_and_finish(unquote(td), unquote(t0), None)) if (steps is None) else (lambda st: (quasiquote((lambda unquote, _v: (xat_cleanup_and_finish(unquote(td), unquote(t0), unquote(head(nth(1, st)))) if (not (unquote(head(nth(1, st))) is None)) else xat_run_phases_step(unquote(td), unquote(t0), unquote_splicing(tail(steps)))))(*(unquote(nth(2, st))))) if (pairp(st) and al_eq(head(st), sym("bind"))) else quasiquote((lambda err_: (xat_cleanup_and_finish(unquote(td), unquote(t0), err_) if (not (err_ is None)) else xat_run_phases_step(unquote(td), unquote(t0), unquote_splicing(tail(steps)))))(unquote(st)))))(head(steps))))
+# macro
+def xat_run_phases_step(td, t0, *steps):
+    if (steps is None):
+        return [sym("xat-cleanup-and-finish"), td, t0, None]
+    else:
+        st = head(steps)
+        if (pairp(st) and al_eq(head(st), sym("bind"))):
+            return [sym("bind"), nth(1, st), nth(2, st), [sym("if"), [sym("not"), [sym("null"), head(nth(1, st))]], [sym("xat-cleanup-and-finish"), td, t0, head(nth(1, st))], [sym("xat-run-phases-step"), td, t0, *tail(steps)]]]
+        else:
+            return [sym("let"), [[sym("err#"), st]], [sym("if"), [sym("not"), [sym("null"), sym("err#")]], [sym("xat-cleanup-and-finish"), td, t0, sym("err#")], [sym("xat-run-phases-step"), td, t0, *tail(steps)]]]
 
 # Macro wrapper sequencing phase steps with shared `td`/`t0` and early exit on failure.
-defmacro(xat_run_phases, td(t0, _rest, steps), quasiquote((lambda td_, t0_: xat_run_phases_step(td_, t0_, unquote_splicing(steps)))(unquote(td), unquote(t0))))
+# macro
+def xat_run_phases(td, t0, *steps):
+    return [sym("let"), [[sym("td#"), td], [sym("t0#"), t0]], [sym("xat-run-phases-step"), sym("td#"), sym("t0#"), *steps]]
 
 # Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown.
 # !caps: !exec

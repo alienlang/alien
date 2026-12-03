@@ -10,52 +10,53 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Short-circuiting Result binder: (t . val) binds val; (nil . err) returns early.
-defmacro(xar_let_ok, bnds(_rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        res_
+// macro
+pub fn xar_let_ok(bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xar_let_ok(unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], sym("res#"), vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xar-let-ok"), tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Result binder invoking custom error handler (evar ebody) on (nil . err).
-defmacro(xar_let_ok_with, err_spec(bnds, _rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    let evar = head(err_spec);
-    let ebody = head(tail(err_spec));
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if head(res_).is_none() {
-        let unquote: Evar = tail(res_);
-        unquote(ebody)
+// macro
+pub fn xar_let_ok_with(err_spec: Val, bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xar_let_ok_with(unquote(err_spec), unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        let evar = head(err_spec);
+        let ebody = head(tail(err_spec));
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("null"), vec![sym("car"), sym("res#")]], vec![sym("let"), vec![vec![evar, vec![sym("cdr"), sym("res#")]]], ebody], vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xar-let-ok-with"), err_spec, tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// Tagged-error binder invoking custom error handler (evar ebody) on ('err . msg).
-defmacro(xar_let_err_with, err_spec(bnds, _rest, body), (if bnds.is_none() { (if tail(body).is_none() { head(body) } else { quasiquote(unquote_splicing(body)) }) } else { {
-    let b = head(bnds);
-    let evar = head(err_spec);
-    let ebody = head(tail(err_spec));
-    quasiquote({
-    let res_ = unquote(nth(1, b));
-    if al_eq(head(res_), sym("err")) {
-        let unquote: Evar = tail(res_);
-        unquote(ebody)
+// macro
+pub fn xar_let_err_with(err_spec: Val, bnds: Val, body: Val) -> Val {
+    if bnds.is_none() {
+        if tail(body).is_none() {
+            head(body)
+        } else {
+            vec![sym("progn"), unquote_splicing(body)]
+        }
     } else {
-        let unquote: Car<B> = tail(res_);
-        xar_let_err_with(unquote(err_spec), unquote(tail(bnds)), unquote_splicing(body))
+        let b = head(bnds);
+        let evar = head(err_spec);
+        let ebody = head(tail(err_spec));
+        vec![sym("let"), vec![vec![sym("res#"), nth(1, b)]], vec![sym("if"), vec![sym("eq"), vec![sym("car"), sym("res#")], vec![sym("quote"), sym("err")]], vec![sym("let"), vec![vec![evar, vec![sym("cdr"), sym("res#")]]], ebody], vec![sym("let"), vec![vec![head(b), vec![sym("cdr"), sym("res#")]]], vec![sym("xar-let-err-with"), err_spec, tail(bnds), unquote_splicing(body)]]]]
     }
-})
-} }));
+}
 
 /// List of strings (CLI arguments, path segments, module names).
 pub type XarStrList = Vec<String>;

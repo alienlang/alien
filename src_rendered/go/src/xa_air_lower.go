@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 492 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 493 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -488,14 +488,8 @@ func xaAirLStAddCap(st any, capBit any) any {
 	return xaAirLStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11), (alVecRef(c, 12) | capBit), alVecRef(c, 13), alVecRef(c, 14), alVecRef(c, 15), alVecRef(c, 16), alVecRef(c, 17), alVecRef(c, 18), alVecRef(c, 19), alVecRef(c, 20), alVecRef(c, 21), alVecRef(c, 22), alVecRef(c, 23), alVecRef(c, 24), alVecRef(c, 25)})
 }
 
-// Clear the verified-pure-closure flag after encountering an impure closure or capability-bearing function ref.
-func xaAirLStClearPureclo(st any) any {
-	c := alVecRef(st, 4)
-	return xaAirLStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11), alVecRef(c, 12), alVecRef(c, 13), alVecRef(c, 14), alVecRef(c, 15), nil, alVecRef(c, 17), alVecRef(c, 18), alVecRef(c, 19), alVecRef(c, 20), alVecRef(c, 21), alVecRef(c, 22), alVecRef(c, 23), alVecRef(c, 24), alVecRef(c, 25)})
-}
-
-// Configure per-function lowering options: pure-closure mode, entry-function flag, `setq` set, and root
-// function name.
+// Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
+// and root function name.
 func xaAirLStSetOpts(st any, pureCloP any, isMainP any, setqNames any, rootFn any) any {
 	c := alVecRef(st, 4)
 	return xaAirLStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11), alVecRef(c, 12), alVecRef(c, 13), alVecRef(c, 14), alVecRef(c, 15), pureCloP, isMainP, alVecRef(c, 18), alVecRef(c, 19), setqNames, alVecRef(c, 21), alVecRef(c, 22), alVecRef(c, 23), rootFn, alVecRef(c, 25)})
@@ -3305,29 +3299,33 @@ func xaAirLEvalArgs(exprs any, env any, tag any, data any, kstk any, st any) any
 	return xaAirLEvalArgsLast(exprs, nil, env, tag, data, kstk, st)
 }
 
-// Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically pure user
-// function or builtin.
-func xaAirLPureCalleeSymP(s any, env any, fnSigs any) any {
-	if (!symbolp(s)) {
+// Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically known user
+// function or non-higher-order builtin whose exact capabilities are verified directly on `h.clo.new`.
+func xaAirLDirectCalleeSymP(s any, env any, fnSigs any) any {
+	if ((!symbolp(s)) || alEq(s, true)) {
 		return nil
 	} else {
 		raw := symbolToString(s)
 		isAlias := xaBiAliasP(raw)
 		nm := func() any { if alTruthy(isAlias) { return xaBiName(raw) }; return raw }()
 		if alTruthy(isAlias) {
-			bi := xaAirLRtBuiltin(nm)
-			return alAnd((xaOpRequiredCap(nm) == nil), func() any { return func() any { if (bi == nil) { return xaAirLBuiltinSymP(nm) }; return (nth(3, bi) == nil) }() })
+			return alAnd(xaAirLBuiltinSymP(nm), func() any { return (xaFncapHoKind(nm) == nil) })
 		} else if alTruthy(xaSbHasP(nm, env)) {
 			return nil
 		} else if alTruthy(xaSbHasP(nm, fnSigs)) {
-			return (nth(2, xaSbGetVal(nm, fnSigs)) == 0)
+			return true
 		} else if alTruthy(xaAirLBuiltinSymP(nm)) {
-			bi := xaAirLRtBuiltin(nm)
-			return alAnd((xaOpRequiredCap(nm) == nil), func() any { return func() any { if (bi == nil) { return true }; return (nth(3, bi) == nil) }() })
+			return (xaFncapHoKind(nm) == nil)
 		} else {
 			return nil
 		}
 	}
+}
+
+// Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
+// `lambda` whose capabilities are checked directly on its `h.clo.new`.
+func xaAirLDirectCalleeP(s any, env any, fnSigs any) any {
+	return alOr(xaAirLDirectCalleeSymP(s, env, fnSigs), func() any { return alAnd(pairp(s), func() any { return alAnd(xaAirProperListP(s), func() any { return alAnd(xaAirLSymEq(alHead(s), "lambda"), func() any { return alAnd(pairp(alTail(s)), func() any { return xaAirLKwFreeP("lambda", env, fnSigs) }) }) }) }) })
 }
 
 // Format a compile-time call arity mismatch error matching legacy compiler wording.
@@ -3430,7 +3428,7 @@ func xaAirLPlanBuiltinOpts(fnName any, argc any, args any, env any, fnSigs any, 
 		mx := nth(1, bi)
 		rtn := nth(2, bi)
 		cap0 := nth(3, bi)
-		cap_2 := func() any { if (alEqual(cap0, "dyn") && (alTruthy(pureCloOk) || (pairp(args) && alTruthy(xaAirLPureCalleeSymP(alHead(args), env, fnSigs))))) { return nil }; return cap0 }()
+		cap_2 := func() any { if (alEqual(cap0, "dyn") && (alTruthy(pureCloOk) || (pairp(args) && alTruthy(xaAirLDirectCalleeP(alHead(args), env, fnSigs))))) { return nil }; return cap0 }()
 		if ((argc < mn) || ((mx >= 0) && (argc > mx))) {
 			return xaAirLArityErr(fnName, mn, mx, argc)
 		} else if (alEqual(rtn, "rt_b_funcall") && (alWrap((argc - 1)) > 1030)) {
@@ -3976,8 +3974,7 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 						nlifted := alCons(lamFn, xaAirLStLifted(stEnd))
 						stBack := xaAirLStRestoreLam(st, stEnd, fnSigs1, nlifted)
 						cattrs := xaAirLCapsAttrs(lamCaps)
-						stCap0 := xaAirLStAddCap(stBack, lamCaps)
-						stCap := func() any { if (lamCaps == 0) { return stCap0 }; return xaAirLStClearPureclo(stCap0) }()
+						stCap := xaAirLStAddCap(stBack, lamCaps)
 						cloArgs := alCons([]any{alSym("imm-sym"), lamName}, xaAirLCapVarsLoop(caps, nil))
 						cr := xaAirLEmit1Attrs("clo", "val", "h.clo.new", cloArgs, cattrs, stCap)
 						return alCons(xaAirOk(alHead(cr)), alTail(cr))
@@ -4650,7 +4647,7 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 						return xaAirLEvalArgs(alTail(args), env, alSym("call-fn"), []any{fnm, nth(1, sig), nth(2, sig), inTail, wantMv, nth(3, sig), nth(4, sig)}, kstk, st)
 					} else if (alEq(tag, alSym("prim-call-rt")) && alEqual(nth(0, data), "rt_b_apply") && alTruthy(inTail) && alTruthy(xaAirLApplySpreadP(args, env, fnSigs))) {
 						return xaAirLEval(alCons(alSym("__xa_b_funcall"), xaAirLApplySpreadArgs(args, nil)), env, inTail, wantMv, kstk, st)
-					} else if (alEq(tag, alSym("prim-call-rt")) && alEqual(hn, "apply") && alTruthy(inTail) && pairp(args) && pairp(alTail(args)) && alTruthy(xaAirProperListP(args)) && (xaListLen(args) <= 7) && (xaAirLStAdepth(st) == 0) && (xaAirLStCstack(st) == nil) && alTruthy(func() any {
+					} else if (alEq(tag, alSym("prim-call-rt")) && alEqual(hn, "apply") && alTruthy(inTail) && pairp(args) && pairp(alTail(args)) && alTruthy(xaAirProperListP(args)) && (xaListLen(args) <= 7) && (xaAirLStAdepth(st) == 0) && (xaAirLStCstack(st) == nil) && (alTruthy(xaAirLPureCloOkP(st)) || (!(nth(1, data) == nil)) || alTruthy(xaAirLDirectCalleeSymP(alHead(args), env, fnSigs))) && alTruthy(func() any {
 	tg := xaAirLTailRetguardKind(st)
 	return ((tg == nil) || stringp(tg))
 }())) {
@@ -4791,7 +4788,7 @@ func xaAirLApplyDispatch(args any, env any, fnSigs any) any {
 	k := alWrap((xaListLen(args) - 2))
 	ps := alTail(reverse(alTail(reverse(args))))
 	lexpr := alHead(reverse(args))
-	direct := alAnd(symbolp(f), func() any { return alAnd((!(f == nil)), func() any { return alAnd((!(alEq(f, true))), func() any { return alAnd((xaSbHasP(symbolToString(f), env) == nil), func() any { return xaSbHasP(symbolToString(f), fnSigs) }) }) }) })
+	direct := xaAirLDirectCalleeSymP(f, env, fnSigs)
 	fsym := alSym("__xa_ap_f")
 	fv := func() any { if alTruthy(direct) { return f }; return fsym }()
 	pnames := xaAirLApNames("__xa_ap_a", 0, k, nil)
@@ -4874,14 +4871,13 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			fcaps := nth(2, fh)
 			attrs := xaAirLCapsAttrs(fcaps)
 			st0 := xaAirLStAddCap(st, fcaps)
-			st1 := func() any { if (fcaps == 0) { return st0 }; return xaAirLStClearPureclo(st0) }()
-			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st1)
+			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
 			bi := xaAirLRtBuiltin(bnm)
 			cap_2 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
 			attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
-			st0 := func() any { if (cap_2 == nil) { return st }; return xaAirLStClearPureclo(xaAirLStAddCap(st, xaAirCapBit(cap_2))) }()
+			st0 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else if alEqual(nm, "t") {
@@ -6734,12 +6730,24 @@ func xaAirLScanCmod(cmod any, topFn any, extSigs any) any {
 	}
 }
 
+// Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
+// recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+func xaAirLCmodPureCloP(cmod any, pureCloVerified any) any {
+	if (pureCloVerified == nil) {
+		return nil
+	} else {
+		globs := xaCmodXcmglobs(cmod)
+		hit := func() any { if (globs == nil) { return nil }; return xaSbGet(" ?xe ", globs) }()
+		return ((!(hit == nil)) && alEqual(alTail(hit), 0))
+	}
+}
+
 // Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 // interprocedural effects.
 func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 	op := xaAirLCmodParseOpts(opts)
 	modName := nth(0, op)
-	pureCloVerified := nth(1, op)
+	pureCloVerified := xaAirLCmodPureCloP(cmod, nth(1, op))
 	extSigs := nth(2, op)
 	mn := func() any {
 	s := xaAirIdentStr(modName)

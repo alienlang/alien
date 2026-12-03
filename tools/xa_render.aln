@@ -1081,6 +1081,8 @@
               (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
          (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
            (xar-user-defs-loop rest (put acc fraw t))))
+        ((and (eq (car f) 'defmacro) (pairp (cdr f)) (symbolp (cadr f)))
+         (xar-user-defs-loop rest (put acc (str (cadr f)) t)))
         ((and (eq (car f) 'module) (pairp (cdr f)))
          (xar-user-defs-loop (xar-append-fast (cddr f) rest) acc))
         (t (xar-user-defs-loop rest acc))))))
@@ -3166,6 +3168,64 @@
        (xar-render-quote-list q lang nil)))
     (t (xar-escape-str (format-sexp q)))))
 
+;; Render a quasiquoted list into host list/vec syntax, expanding top-level splices as `*expr`/`...expr`
+;; in Py/JS/TS or `unquote_splicing(expr)` in Rust and improper tails via `cons(...)`.
+(def xar-render-qq-list (xs env stbl lang depth proper acc)
+  (cond
+    ((null xs)
+     (let ((inner (string-join (reverse acc) ", ")))
+       (if (equal lang "rust")
+         (cat "vec![" inner "]")
+         (cat "[" inner "]"))))
+    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
+     (let* ((it (car xs))
+            (el
+              (if (and (fx= depth 1) proper (pairp it) (symbolp (car it))
+                       (eq (car it) 'unquote-splicing) (pairp (cdr it)))
+                (let ((es (xar-render-expr (cadr it) env stbl lang)))
+                  (cond
+                    ((equal lang "py") (cat "*" (xar-wrap-recv es)))
+                    ((xar-str-eq2 lang "js" "ts") (cat "..." (xar-wrap-recv es)))
+                    (t (cat "unquote_splicing(" es ")"))))
+                (xar-render-qq it env stbl lang depth))))
+       (xar-render-qq-list (cdr xs) env stbl lang depth proper (cons el acc))))
+    (t
+     (xar-fold-cons-pair acc (xar-render-qq xs env stbl lang depth)))))
+
+;; Render a quasiquoted template while tracking nesting depth so `unquote`/`unquote-splicing` evaluate
+;; only at depth 1 and quoted data never gets misparsed as host code.
+(def xar-render-qq (q env stbl lang depth)
+  (cond
+    ((or (null q) (eq q t) (numberp q) (f64p q) (stringp q) (symbolp q))
+     (xar-render-quote q lang))
+    ((vecp q)
+     (xar-render-qq-list (xar-vec-to-list q) env stbl lang depth t nil))
+    ((pairp q)
+     (cond
+       ((and (symbolp (car q)) (eq (car q) 'unquote) (pairp (cdr q)))
+        (if (fx= depth 1)
+          (xar-render-expr (cadr q) env stbl lang)
+          (let ((inner (xar-render-qq (cadr q) env stbl lang (fx- depth 1))))
+            (if (equal lang "rust")
+              (cat "vec![sym(\"unquote\"), " inner "]")
+              (cat "[sym(\"unquote\"), " inner "]")))))
+       ((and (symbolp (car q)) (eq (car q) 'unquote-splicing) (pairp (cdr q)))
+        (if (fx= depth 1)
+          (cat "unquote_splicing(" (xar-render-expr (cadr q) env stbl lang) ")")
+          (let ((inner (xar-render-qq (cadr q) env stbl lang (fx- depth 1))))
+            (if (equal lang "rust")
+              (cat "vec![sym(\"unquote-splicing\"), " inner "]")
+              (cat "[sym(\"unquote-splicing\"), " inner "]")))))
+       ((and (symbolp (car q)) (eq (car q) 'quasiquote) (pairp (cdr q)))
+        (let ((inner (xar-render-qq (cadr q) env stbl lang (fx+ depth 1))))
+          (if (equal lang "rust")
+            (cat "vec![sym(\"quasiquote\"), " inner "]")
+            (cat "[sym(\"quasiquote\"), " inner "]"))))
+       ((and (symbolp (car q)) (eq (car q) '__xa_vec_lit))
+        (xar-render-qq-list (cdr q) env stbl lang depth (xar-proper-list-p (cdr q)) nil))
+       (t (xar-render-qq-list q env stbl lang depth (xar-proper-list-p q) nil))))
+    (t (xar-escape-str (format-sexp q)))))
+
 ;; Render a list of argument expressions into host syntax strings in evaluation order.
 (def xar-render-expr-list (xs env stbl lang acc)
   (cond
@@ -3399,21 +3459,35 @@
                    (rest-s (xar-py-case-expr-loop kvar rem env stbl)))
               (cat "(" bstr " if " cond-s " else " rest-s ")"))))))))
 
+;; Format untyped lambda parameters with target-native variadic prefixes (`*xs` in Py, `...xs` in JS/TS).
+(def xar-fmt-untyped-params (ps has-rest lang acc)
+  (if (null ps)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car ps))
+           (is-last (null (cdr ps)))
+           (entry
+             (cond
+               ((and has-rest is-last (equal lang "py")) (cat "*" nm))
+               ((and has-rest is-last (xar-str-eq2 lang "js" "ts")) (cat "..." nm))
+               (t nm))))
+      (xar-fmt-untyped-params (cdr ps) has-rest lang (cons entry acc)))))
+
 ;; Render an anonymous `(lambda ...)` as a Python lambda, JS/TS arrow function block, or Rust closure.
 (def xar-render-lambda-expr (params body env stbl lang)
-  (bind (ps env2) (xar-bind-params params env stbl lang)
-    (cond
-      ((equal lang "py")
-       (let ((bstr (xar-render-progn-expr body env2 stbl lang)))
-         (cat "(lambda " (if (null ps) "" (string-join ps ", ")) ": " bstr ")")))
-      ((xar-str-eq2 lang "js" "ts")
-       (let* ((b1 (if (null body) (list nil) body))
-              (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
-         (cat "((" (string-join ps ", ") ") => {\n" bstr "})")))
-      (t
-       (let* ((b1 (if (null body) (list nil) body))
-              (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
-         (cat "(|" (string-join ps ", ") "| {\n" bstr "})"))))))
+  (bind (ps has-rest env2) (xar-bind-params params env stbl lang)
+    (let ((pstr (xar-fmt-untyped-params ps has-rest lang nil)))
+      (cond
+        ((equal lang "py")
+         (let ((bstr (xar-render-progn-expr body env2 stbl lang)))
+           (cat "(lambda " pstr ": " bstr ")")))
+        ((xar-str-eq2 lang "js" "ts")
+         (let* ((b1 (if (null body) (list nil) body))
+                (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
+           (cat "((" pstr ") => {\n" bstr "})")))
+        (t
+         (let* ((b1 (if (null body) (list nil) body))
+                (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
+           (cat "(|" pstr "| {\n" bstr "})")))))))
 
 ;; Lower compound special forms (`let`, `let*`, `mv-let`, `case`, `match`, `recv-match`, `progn`,
 ;; `cond`, `lambda`, `error`, `catch-return`) in expression position.
@@ -3523,7 +3597,7 @@
 
 ;; Identify core special forms whose heads must never be intercepted as shadowed local calls.
 (def xar-special-head-p (hn)
-  (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if")
+  (or (equal hn "quote") (equal hn "quasiquote") (equal hn "__xa_vec_lit") (equal hn "if")
       (equal hn "and") (equal hn "or") (equal hn "let") (equal hn "par-let") (equal hn "let*")
       (equal hn "cond") (equal hn "case") (equal hn "match") (equal hn "lambda")
       (equal hn "progn") (equal hn "setq") (equal hn "while") (equal hn "with-arena")
@@ -3617,6 +3691,12 @@
        (cat (xar-env-lookup-in hn env stbl lang) "(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
       ((equal hn "quote")
        (if (pairp args) (xar-render-quote (car args) lang) (xar-lit-nil lang)))
+      ((equal hn "quasiquote")
+       (if (pairp args) (xar-render-qq (car args) env stbl lang 1) (xar-lit-nil lang)))
+      ((and (equal hn "unquote") (fx= n 1))
+       (cat "unquote(" (xar-render-expr (car args) env stbl lang) ")"))
+      ((and (equal hn "unquote-splicing") (fx= n 1))
+       (cat "unquote_splicing(" (xar-render-expr (car args) env stbl lang) ")"))
       ((equal hn "->>")
        (xar-render-expr (xar-desugar-thread args env) env stbl lang))
       ((equal hn "__xa_vec_lit")
@@ -5219,20 +5299,81 @@
       ((equal lang "py") (cat pad "pass\n"))
       (t ""))))
 
+;; Unwrap an Alien function type `(fn (P...) R)` (ignoring `!` or `(struct ...)` wrappers) into
+;; `(values t param-types ret-type)`, or `(values nil nil nil)` for non-function types.
+(def xar-unwrap-fn-type (ty)
+  (if (and (pairp ty) (symbolp (car ty)))
+    (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+      (let ((args (cdr ty)))
+        (cond
+          ((and (equal hn "struct") (pairp args) (null (cdr args)))
+           (xar-unwrap-fn-type (car args)))
+          ((and (xar-str-eq2 hn "fn" "function")
+                (pairp args) (xar-proper-list-p (car args))
+                (pairp (cdr args)) (null (cddr args)))
+           (values t (car args) (cadr args)))
+          (t (values nil nil nil)))))
+    (values nil nil nil)))
+
+;; Format Rust closure parameters with explicit `: Type` annotations (`p0: T0, p1: T1`).
+(def xar-fmt-rust-closure-params (ps ptys acc)
+  (if (null ps)
+    (string-join (reverse acc) ", ")
+    (xar-fmt-rust-closure-params (cdr ps) (cdr ptys)
+      (cons (cat (car ps) ": " (car ptys)) acc))))
+
+;; Render a Rust `(lambda ...)` bound to a local `(fn (P...) R)` type with explicit closure parameter
+;; and concrete return types so omitting `: impl Fn(...)` on `let` still guides `rustc` inference.
+(def xar-render-rust-typed-lambda (params body fn-ptys fn-rty env stbl)
+  (bind (ps has-rest env2) (xar-bind-params params env stbl "rust")
+    (let* ((kw (xar-env-kw env))
+           (stbl-dyn (xar-stbl-rust-dyn stbl "rust"))
+           (rptys (xar-render-type-list-in fn-ptys "rust" kw env stbl-dyn nil)))
+      (if (and (not has-rest) (fx= (xar-proper-list-len ps) (xar-proper-list-len rptys)))
+        (bind (r-is-fn _rp _rr) (xar-unwrap-fn-type fn-rty)
+          (let* ((pstr (xar-fmt-rust-closure-params ps rptys nil))
+                 (rstr (if r-is-fn "" (cat " -> " (xar-render-type-in fn-rty "rust" kw env stbl-dyn))))
+                 (b1 (if (null body) (list nil) body))
+                 (bstr (xar-render-stmts b1 "ret" 1 env2 stbl "rust" nil)))
+            (cat "(|" pstr "|" rstr " {\n" bstr "})")))
+        (xar-render-lambda-expr params body env stbl "rust")))))
+
+;; Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
+;; direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+(def xar-render-let-rhs (rhs has-ty ty env stbl lang)
+  (if (and has-ty (equal lang "rust")
+           (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "lambda")
+           (pairp (cdr rhs)))
+    (bind (is-fn ptys rty) (xar-unwrap-fn-type ty)
+      (if is-fn
+        (xar-render-rust-typed-lambda (cadr rhs) (cddr rhs) ptys rty env stbl)
+        (xar-render-expr rhs env stbl lang)))
+    (xar-render-expr rhs env stbl lang)))
+
+;; Render a local `let`/`let*`/`par-let` type annotation, omitting top-level Rust `impl Fn(...)`
+;; types that `rustc` rejects with E0562 while preserving concrete and container types.
+(def xar-render-let-type (ty lang kw env stbl)
+  (let ((ts (xar-render-type-in ty lang kw env stbl)))
+    (if (and (equal lang "rust")
+             (fx>= (len ts) 5)
+             (equal (sub ts 0 5) "impl "))
+      nil
+      ts)))
+
 ;; Flatten `let` bindings into statements (parallel evaluation on outer-env!)
 (def xar-let-prep-loop (bnds outer-env env stbl lang dedup acc-bnds)
   (if (null bnds)
     (values (reverse acc-bnds) env)
     (let* ((b (car bnds))
            (lhs (if (pairp b) (car b) b))
-           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil))
-           (rstr (xar-render-expr rhs outer-env stbl lang)))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
-        (bind (nm env2) (xar-env-alloc-wild sym env lang dedup)
-          (let* ((ty-s (if has-ty (xar-render-type-in ty lang (xar-env-kw env) outer-env stbl) nil))
-                 (is-u (and has-ty (xar-ty-is-unique-p ty))))
-            (xar-let-prep-loop (cdr bnds) outer-env env2 stbl lang dedup
-              (cons (vec nm rstr ty-s is-u) acc-bnds))))))))
+        (let ((rstr (xar-render-let-rhs rhs has-ty ty outer-env stbl lang)))
+          (bind (nm env2) (xar-env-alloc-wild sym env lang dedup)
+            (let* ((ty-s (if has-ty (xar-render-let-type ty lang (xar-env-kw env) outer-env stbl) nil))
+                   (is-u (and has-ty (xar-ty-is-unique-p ty))))
+              (xar-let-prep-loop (cdr bnds) outer-env env2 stbl lang dedup
+                (cons (vec nm rstr ty-s is-u) acc-bnds)))))))))
 
 ;; Format a single local binding line with optional gradual type annotation and `!unique` trailing
 ;; comment.
@@ -5269,10 +5410,10 @@
     (values env (bytes-concat (reverse acc)))
     (let* ((b (car bnds))
            (lhs (if (pairp b) (car b) b))
-           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil))
-           (rstr (xar-render-expr rhs env stbl lang)))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
-        (let ((ty-s (if has-ty (xar-render-type-in ty lang (xar-env-kw env) env stbl) nil))
+        (let ((rstr (xar-render-let-rhs rhs has-ty ty env stbl lang))
+              (ty-s (if has-ty (xar-render-let-type ty lang (xar-env-kw env) env stbl) nil))
               (is-u (and has-ty (xar-ty-is-unique-p ty))))
           (bind (nm env2) (xar-env-alloc-wild sym env lang t)
             (let* ((pad (xar-lang-indent lang lvl))
@@ -5941,13 +6082,27 @@
 ;;; Section 8: Top-Level Form Renderer (defun, defstruct, defvar, export)
 ;;; ============================================================================
 
-;; Bind function parameters in lexical scope while collecting rendered types, parameter refinement
-;; predicates, and `!unique` notes.
-(def xar-bind-typed-params-ex (ps env stbl lang acc-n acc-t acc-p acc-u)
+;; Bind function parameters in lexical scope while collecting rendered types, `&rest`/dotted variadic
+;; flags, parameter refinement predicates, and `!unique` notes.
+(def xar-bind-typed-params-rest (ps env stbl lang acc-n acc-t acc-p acc-u)
   (let ((kw (xar-env-kw env)))
     (cond
       ((null ps)
-       (values (reverse acc-n) (reverse acc-t) (reverse acc-p) (reverse acc-u) env))
+       (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env))
+      ((and (pairp ps) (symbolp (car ps))
+            (equal (string-downcase (str (car ps))) "&rest"))
+       (if (pairp (cdr ps))
+         (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (cadr ps))
+           (bind (nm env2) (xar-env-alloc-wild sym env lang t)
+             (let* ((stbl-r (if (equal lang "rust") (xar-stbl-rust-dyn stbl lang) stbl))
+                    (tys (if has-ty (xar-render-type-in ty lang kw env stbl-r) nil))
+                    (nacc-p (if has-pred (cons pred acc-p) acc-p))
+                    (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
+                              (cons (cat nm ": " (str ty)) acc-u)
+                              acc-u)))
+               (values (reverse (cons nm acc-n)) (reverse (cons tys acc-t)) t
+                 (reverse nacc-p) (reverse nacc-u) env2))))
+         (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env)))
       ((pairp ps)
        (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
          (bind (nm env2) (xar-env-alloc-wild sym env lang t)
@@ -5956,52 +6111,99 @@
                   (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
                             (cons (cat nm ": " (str ty)) acc-u)
                             acc-u)))
-             (xar-bind-typed-params-ex (cdr ps) env2 stbl lang
+             (xar-bind-typed-params-rest (cdr ps) env2 stbl lang
                (cons nm acc-n) (cons tys acc-t) nacc-p nacc-u)))))
       ((symbolp ps)
        (bind (nm env2) (xar-env-alloc-wild ps env lang t)
-         (values (reverse (cons nm acc-n)) (reverse (cons nil acc-t)) (reverse acc-p) (reverse acc-u) env2)))
+         (values (reverse (cons nm acc-n)) (reverse (cons nil acc-t)) t
+           (reverse acc-p) (reverse acc-u) env2)))
       (t
-       (values (reverse acc-n) (reverse acc-t) (reverse acc-p) (reverse acc-u) env)))))
+       (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env)))))
 
-;; Bind function parameters and return `(values param-names param-types new-env)` without refinement
-;; or uniqueness lists.
+;; Bind function parameters in lexical scope while collecting rendered types, parameter refinement
+;; predicates, and `!unique` notes (discarding the variadic rest flag).
+(def xar-bind-typed-params-ex (ps env stbl lang acc-n acc-t acc-p acc-u)
+  (bind (nms tys _hr preqs uniqs env2)
+      (xar-bind-typed-params-rest ps env stbl lang acc-n acc-t acc-p acc-u)
+    (values nms tys preqs uniqs env2)))
+
+;; Bind function parameters and return `(values param-names param-types has-rest new-env)` without
+;; refinement or uniqueness lists.
 (def xar-bind-typed-params-loop (ps env stbl lang acc-n acc-t)
-  (bind (nms tys _ps _us env2) (xar-bind-typed-params-ex ps env stbl lang acc-n acc-t nil nil)
-    (values nms tys env2)))
+  (bind (nms tys has-rest _ps _us env2)
+      (xar-bind-typed-params-rest ps env stbl lang acc-n acc-t nil nil)
+    (values nms tys has-rest env2)))
 
-;; Bind parameter names in lexical scope, discarding type annotations (used for untyped lambdas).
+;; Bind parameter names and variadic rest flag in lexical scope, discarding type annotations (used for
+;; untyped lambdas).
 (def xar-bind-params (ps env stbl lang)
-  (bind (nms _tys env2) (xar-bind-typed-params-loop ps env stbl lang nil nil)
-    (values nms env2)))
+  (bind (nms _tys has-rest env2) (xar-bind-typed-params-loop ps env stbl lang nil nil)
+    (values nms has-rest env2)))
 
-;; Format Python function parameters, omitting annotations on untyped parameters and emitting `name:
-;; Type` where present.
-(def xar-fmt-py-params (pnames ptypes acc)
+;; Format Python function parameters, emitting `*name` for trailing `&rest` params and `: Type` where
+;; annotated.
+(def xar-fmt-py-params-ex (pnames ptypes has-rest acc)
   (if (null pnames)
     (string-join (reverse acc) ", ")
-    (let ((nm (car pnames))
-          (ty (car ptypes)))
-      (xar-fmt-py-params (cdr pnames) (cdr ptypes)
-        (cons (if (null ty) nm (cat nm ": " ty)) acc)))))
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (pfx (if (and has-rest (null (cdr pnames))) "*" ""))
+           (entry (if (null ty) (cat pfx nm) (cat pfx nm ": " ty))))
+      (xar-fmt-py-params-ex (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
+
+;; Format Python function parameters without a variadic rest parameter.
+(def xar-fmt-py-params (pnames ptypes acc)
+  (xar-fmt-py-params-ex pnames ptypes nil acc))
+
+;; Format JavaScript function parameters, emitting `...name` for a trailing `&rest` parameter.
+(def xar-fmt-js-params (pnames has-rest acc)
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car pnames))
+           (entry (if (and has-rest (null (cdr pnames))) (cat "..." nm) nm)))
+      (xar-fmt-js-params (cdr pnames) has-rest (cons entry acc)))))
+
+;; Format TypeScript function parameters, emitting `...name: readonly T[]` for trailing `&rest` params
+;; and defaulting untyped params to `unknown`.
+(def xar-fmt-ts-params-ex (pnames ptypes has-rest acc)
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (et (if (null ty) "unknown" ty))
+           (is-rest (and has-rest (null (cdr pnames))))
+           (entry
+             (if is-rest
+               (let ((arr (if (or (xar-str-contains-p et "=>")
+                                  (and (fx>= (len et) 9) (equal (sub et 0 9) "readonly ")))
+                            (cat "readonly (" et ")[]")
+                            (cat "readonly " et "[]"))))
+                 (cat "..." nm ": " arr))
+               (cat nm ": " et))))
+      (xar-fmt-ts-params-ex (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
 
 ;; Format TypeScript function parameters, defaulting untyped parameters to `unknown`.
 (def xar-fmt-ts-params (pnames ptypes acc)
+  (xar-fmt-ts-params-ex pnames ptypes nil acc))
+
+;; Format Rust function parameters, wrapping typed `&rest` params in `Vec<T>` and defaulting untyped
+;; parameters to `Val`.
+(def xar-fmt-rust-params-ex (pnames ptypes has-rest acc)
   (if (null pnames)
     (string-join (reverse acc) ", ")
-    (let ((nm (car pnames))
-          (ty (car ptypes)))
-      (xar-fmt-ts-params (cdr pnames) (cdr ptypes)
-        (cons (cat nm ": " (if (null ty) "unknown" ty)) acc)))))
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (is-rest (and has-rest (null (cdr pnames))))
+           (rt (cond
+                 ((null ty) "Val")
+                 (is-rest (cat "Vec<" ty ">"))
+                 (t ty))))
+      (xar-fmt-rust-params-ex (cdr pnames) (cdr ptypes) has-rest
+        (cons (cat nm ": " rt) acc)))))
 
 ;; Format Rust function parameters, defaulting untyped parameters to `Val`.
 (def xar-fmt-rust-params (pnames ptypes acc)
-  (if (null pnames)
-    (string-join (reverse acc) ", ")
-    (let ((nm (car pnames))
-          (ty (car ptypes)))
-      (xar-fmt-rust-params (cdr pnames) (cdr ptypes)
-        (cons (cat nm ": " (if (null ty) "Val" ty)) acc)))))
+  (xar-fmt-rust-params-ex pnames ptypes nil acc))
 
 ;; Extend a function's lexical scope with `result -> result` so `(ensures ...)` postconditions
 ;; reference the captured return value.
@@ -6153,15 +6355,15 @@
 (def xar-bind-defun-params-keep-used (params env0 stbl lang)
   (let* ((top-used (xar-env-used env0))
          (param-env0 (xar-env-with-used env0 (map))))
-    (bind (pnames ptypes param-reqs uniq-ps env1-raw)
-        (xar-bind-typed-params-ex params param-env0 stbl lang nil nil nil nil)
+    (bind (pnames ptypes has-rest param-reqs uniq-ps env1-raw)
+        (xar-bind-typed-params-rest params param-env0 stbl lang nil nil nil nil)
       (let ((env1 (xar-env-with-used env1-raw
                     (xar-merge-used-loop pnames top-used))))
-        (values pnames ptypes param-reqs uniq-ps env1)))))
+        (values pnames ptypes has-rest param-reqs uniq-ps env1)))))
 
-;; Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
-;; types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
-(def xar-render-defun-env (form is-local env0 stbl lang)
+;; Render a `def`/`defun`/`def-`/`defun-local`/`defmacro` form with optional generic type parameters,
+;; gradual types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+(def xar-render-defun-env-ex (form is-local is-macro env0 stbl lang)
   (bind (_fn-sym fn-raw tparams) (xar-split-fn-hdr (cadr form))
     (let* ((params (car (cddr form)))
            (rest (cdr (cddr form)))
@@ -6182,7 +6384,7 @@
             (xar-split-defun-parts-ex rest)
             (bind (ret-ty-expr has-rpred rpred)
               (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
-              (bind (pnames ptypes param-reqs uniq-ps env1)
+              (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
                 (xar-bind-defun-params-keep-used params env0 stbl-tp lang)
                 (let* ((reqs (xar-append-fast param-reqs reqs0))
                        (ens (if has-rpred (cons rpred ens0) ens0))
@@ -6201,12 +6403,15 @@
                        (dec-s (xar-render-decreases-comments decs env1 stbl-tp lang nil))
                        (pstr
                          (cond
-                           ((equal lang "py") (xar-fmt-py-params pnames ptypes nil))
-                           ((equal lang "ts") (xar-fmt-ts-params pnames ptypes nil))
+                           ((equal lang "py") (xar-fmt-py-params-ex pnames ptypes has-rest nil))
+                           ((equal lang "ts") (xar-fmt-ts-params-ex pnames ptypes has-rest nil))
                            ((equal lang "rust")
-                            (xar-fmt-rust-params pnames ptypes nil))
-                           (t (string-join pnames ", "))))
-                       (loc-cmt (if is-local (if (equal lang "py") "# local\n" "// local\n") "")))
+                            (xar-fmt-rust-params-ex pnames ptypes has-rest nil))
+                           (t (xar-fmt-js-params pnames has-rest nil))))
+                       (loc-cmt (cond
+                                  (is-macro (if (equal lang "py") "# macro\n" "// macro\n"))
+                                  (is-local (if (equal lang "py") "# local\n" "// local\n"))
+                                  (t ""))))
                   (cond
                     ((equal lang "py")
                      (let* ((cap-cmt (xar-render-cap-comment cap-s "py"))
@@ -6256,6 +6461,11 @@
                                            (xar-render-contract-asserts ens "ensures" ens-env stbl-tp "rust" nil)
                                            "    result\n")))))
                        (cat loc-cmt cap-cmt uniq-cmt pub "fn " fn-name tgen-br "(" pstr ") -> " ret-ann " {\n" dec-s req-s bstr "}\n\n")))))))))))))
+
+;; Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
+;; types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+(def xar-render-defun-env (form is-local env0 stbl lang)
+  (xar-render-defun-env-ex form is-local nil env0 stbl lang))
 
 ;; Render a top-level function definition using a fresh scope environment built from the symbol table.
 (def xar-render-defun (form is-local stbl lang)
@@ -6689,10 +6899,11 @@
     (let ((f (car forms))
           (rem (cdr forms)))
       (if (and (pairp f) (symbolp (car f))
-               (or (equal (str (car f)) "defun") (equal (str (car f)) "defun-local")
-                   (equal (str (car f)) "def") (equal (str (car f)) "def-"))
                (fx>= (xar-proper-list-len f) 3)
-               (xar-fn-hdr-p (cadr f)))
+               (or (and (or (equal (str (car f)) "defun") (equal (str (car f)) "defun-local")
+                            (equal (str (car f)) "def") (equal (str (car f)) "def-"))
+                        (xar-fn-hdr-p (cadr f)))
+                   (and (equal (str (car f)) "defmacro") (symbolp (cadr f)))))
         (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
           (let* ((base-fn (xar-sanitize-ident fraw lang kw))
                  (flat-fn (xar-fix-ident-head (cat (xar-mod-flat-pfx mlow lang kw) "__" base-fn) kw)))
@@ -6711,10 +6922,11 @@
         (let ((hn (str (car f)))
               (flen (xar-proper-list-len f)))
           (cond
-            ((and (or (equal hn "defun") (equal hn "defun-local")
-                      (equal hn "def") (equal hn "def-"))
-                  (fx>= flen 3)
-                  (xar-fn-hdr-p (cadr f)))
+            ((and (fx>= flen 3)
+                  (or (and (or (equal hn "defun") (equal hn "defun-local")
+                               (equal hn "def") (equal hn "def-"))
+                           (xar-fn-hdr-p (cadr f)))
+                      (and (equal hn "defmacro") (symbolp (cadr f)))))
              (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
                (let* ((base-fn (xar-sanitize-ident fraw lang kw))
                       (u1 (put used base-fn t))
@@ -6740,9 +6952,10 @@
     rmap
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f))
-               (or (eq (car f) 'def) (eq (car f) 'defun) (eq (car f) 'def-) (eq (car f) 'defun-local))
                (fx>= (xar-proper-list-len f) 3)
-               (xar-fn-hdr-p (cadr f)))
+               (or (and (or (eq (car f) 'def) (eq (car f) 'defun) (eq (car f) 'def-) (eq (car f) 'defun-local))
+                        (xar-fn-hdr-p (cadr f)))
+                   (and (eq (car f) 'defmacro) (symbolp (cadr f)))))
         (bind (_fsym raw _tps) (xar-split-fn-hdr (cadr f))
           (let* ((base (xar-sanitize-ident raw lang kw))
                  (nm (if (and (not (null curmod)) (or (equal lang "py") (equal lang "js")))
@@ -6822,6 +7035,36 @@
         ""
         (xar-render-docblock-lines lines lang)))))
 
+;; Return true when a form is an external TypeScript `(import ...)` targeting a module not defined
+;; inline in the current file (and therefore emitted as a top-level ES `import ... from "..."`).
+(def xar-ts-ext-import-p (f stbl)
+  (and (pairp f) (symbolp (car f)) (equal (str (car f)) "import")
+       (pairp (cdr f)) (symbolp (cadr f))
+       (not (xar-inline-mod-p (string-downcase (str (cadr f))) stbl))))
+
+;; Recursively hoist external ES `import` declarations out of a TypeScript `(module ...)` (including
+;; nested modules), deduplicating identical imports against `seen`.
+(def xar-ts-hoist-mod-imports (forms stbl annotate seen acc)
+  (if (null forms)
+    (values (bytes-concat (reverse acc)) seen)
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (cond
+        ((xar-ts-ext-import-p f stbl)
+         (let ((code (xar-render-import-in (cdr f) "ts" stbl)))
+           (if (or (fx= (len code) 0) (has seen code))
+             (xar-ts-hoist-mod-imports rem stbl annotate seen acc)
+             (let ((ann (if annotate (xar-annotate-line f "ts") "")))
+               (xar-ts-hoist-mod-imports rem stbl annotate (put seen code t)
+                 (cons code (cons ann acc)))))))
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module")
+              (fx>= (xar-proper-list-len f) 2) (symbolp (cadr f)))
+         (bind (nested seen2) (xar-ts-hoist-mod-imports (cddr f) stbl annotate seen nil)
+           (xar-ts-hoist-mod-imports rem stbl annotate seen2
+             (if (fx= (len nested) 0) acc (cons nested acc)))))
+        (t
+         (xar-ts-hoist-mod-imports rem stbl annotate seen acc))))))
+
 ;; Render a `(module ...)` block: comment-delimited flattened defs in Py/JS, `export namespace` in TS,
 ;; nested `pub mod` in Rust.
 (def xar-render-module-env (form env stbl lang annotate docmap doc-pfx)
@@ -6842,12 +7085,17 @@
       (t
        (cat (xar-wrap-rust-mods (xar-split-dot-loop mname 0 (len mname) 0 nil) bstr (xar-stbl-kw stbl "rust")) "\n")))))
 
-;; Top-level wrapper rendering a `(module ...)` form with an empty scope environment.
+;; Top-level wrapper rendering a `(module ...)` form with an empty scope environment (hoisting
+;; external TypeScript ES imports above `export namespace`).
 (def xar-render-module (form stbl lang annotate)
-  (xar-render-module-env form (xar-env-empty-s lang stbl) stbl lang annotate (map) ""))
+  (let ((body (xar-render-module-env form (xar-env-empty-s lang stbl) stbl lang annotate (map) "")))
+    (if (equal lang "ts")
+      (bind (hoisted _seen) (xar-ts-hoist-mod-imports (cddr form) stbl annotate (map) nil)
+        (cat hoisted body))
+      body)))
 
 ;; Dispatch a single top-level or module-level form
-;; (`def`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
+;; (`def`/`defmacro`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
 (def xar-render-top-form-env (f env stbl lang annotate docmap doc-pfx idx)
   (if (and (pairp f) (symbolp (car f)))
     (let* ((hn (str (car f)))
@@ -6861,6 +7109,10 @@
            env
            stbl
            lang))
+        ((and (equal hn "defmacro")
+              (fx>= flen 3)
+              (symbolp (cadr f)))
+         (xar-render-defun-env-ex f nil t env stbl lang))
         ((and (xar-str-eq2 hn "defstruct" "struct")
            (fx>= flen 2)
            (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
@@ -6872,7 +7124,12 @@
               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
          (xar-render-type-alias-env f env stbl lang))
         ((equal hn "export") (xar-render-export (cdr f) lang))
-        ((equal hn "import") (xar-render-import-in (cdr f) lang stbl))
+        ((equal hn "import")
+         (if (and (equal lang "ts")
+                  (not (null (xar-env-curmod env)))
+                  (xar-ts-ext-import-p f stbl))
+           ""
+           (xar-render-import-in (cdr f) lang stbl)))
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
          (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
            (xar-render-module-env f env stbl lang annotate docmap cpfx)))
@@ -6883,21 +7140,43 @@
 (def xar-render-top-form (f stbl lang)
   (xar-render-top-form-env f (xar-env-empty-s lang stbl) stbl lang nil (map) "" 0))
 
-;; Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
-;; `--annotate` comments.
-(def xar-render-top-loop-env (forms stbl lang annotate env docmap doc-pfx idx acc)
+;; Render a sequence of top-level or module forms while threading `(import ...)` scope updates,
+;; TypeScript ES import hoisting/deduplication, and optional `--annotate` comments.
+(def xar-render-top-loop-env-seen (forms stbl lang annotate env docmap doc-pfx idx seen acc)
   (if (null forms)
     (bytes-concat (reverse acc))
     (let* ((f (car forms))
            (is-imp (and (pairp f) (symbolp (car f)) (equal (str (car f)) "import")))
+           (is-top-ts (and (equal lang "ts") (null (xar-env-curmod env))))
+           (is-top-ts-mod (and is-top-ts (pairp f) (symbolp (car f))
+                               (equal (str (car f)) "module")
+                               (fx>= (xar-proper-list-len f) 2) (symbolp (cadr f))))
            (env2 (if is-imp (xar-env-apply-import env f stbl lang) env))
            (code (xar-render-top-form-env f env stbl lang annotate docmap doc-pfx idx)))
-      (if (and is-imp (fx= (len code) 0))
-        (xar-render-top-loop-env (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1) acc)
-        (let ((ann (if annotate (xar-annotate-line f lang) ""))
-              (doc (xar-render-docblock-for f docmap doc-pfx idx lang)))
-          (xar-render-top-loop-env (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1)
-            (cons code (cons doc (cons ann acc)))))))))
+      (cond
+        ((and is-imp (fx= (len code) 0))
+         (xar-render-top-loop-env-seen (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1) seen acc))
+        ((and is-top-ts is-imp (xar-ts-ext-import-p f stbl) (has seen code))
+         (xar-render-top-loop-env-seen (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1) seen acc))
+        (is-top-ts-mod
+         (bind (hoisted seen2) (xar-ts-hoist-mod-imports (cddr f) stbl annotate seen nil)
+           (let ((ann (if annotate (xar-annotate-line f lang) ""))
+                 (doc (xar-render-docblock-for f docmap doc-pfx idx lang)))
+             (xar-render-top-loop-env-seen (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1) seen2
+               (cons code (cons doc (cons ann (if (fx= (len hoisted) 0) acc (cons hoisted acc)))))))))
+        (t
+         (let ((ann (if annotate (xar-annotate-line f lang) ""))
+               (doc (xar-render-docblock-for f docmap doc-pfx idx lang))
+               (seen2 (if (and is-top-ts is-imp (xar-ts-ext-import-p f stbl))
+                        (put seen code t)
+                        seen)))
+           (xar-render-top-loop-env-seen (cdr forms) stbl lang annotate env2 docmap doc-pfx (fx+ idx 1) seen2
+             (cons code (cons doc (cons ann acc))))))))))
+
+;; Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
+;; `--annotate` comments.
+(def xar-render-top-loop-env (forms stbl lang annotate env docmap doc-pfx idx acc)
+  (xar-render-top-loop-env-seen forms stbl lang annotate env docmap doc-pfx idx (map) acc))
 
 ;; Render a program's top-level forms after seeding top-level definition names into the initial scope.
 (def xar-render-top-loop (forms stbl lang annotate acc)
@@ -13390,15 +13669,18 @@
   (let ((py (xar-which "python3"))
         (nd (xar-which "node"))
         (gf (xar-which "gofmt"))
-        (el (xar-which "erlc")))
+        (el (xar-which "erlc"))
+        (rs (xar-which "rustc")))
     (xar-write-tool-cache td "python3" py)
     (xar-write-tool-cache td "node" nd)
     (xar-write-tool-cache td "gofmt" gf)
     (xar-write-tool-cache td "erlc" el)
+    (xar-write-tool-cache td "rustc" rs)
     (print (cat "  python3: " (if (equal py "") "MISSING" py)))
     (print (cat "  node: " (if (equal nd "") "MISSING" nd)))
     (print (cat "  gofmt: " (if (equal gf "") "MISSING" gf)))
-    (print (cat "  erlc: " (if (equal el "") "MISSING" el))))
+    (print (cat "  erlc: " (if (equal el "") "MISSING" el)))
+    (print (cat "  rustc: " (if (equal rs "") "MISSING" rs))))
   (print "--- end preflight ---"))
 
 ;; Print the startup dependency preflight banner reporting whether optional `python3` and `node` tools
@@ -13434,6 +13716,33 @@
     (if (equal node "")
       (progn (xar-skip "node" (cat "javascript syntax check " path) path) (values t "SKIPPED"))
       (let ((res (sys-exec (list node "--check" path) "")))
+        (values (fx= (car res) 0) (nth 2 res))))))
+
+;; Validate rendered TypeScript via Node `stripTypeScriptTypes` plus ESM `--check`, returning
+;; `(values t "SKIPPED")` if `node` or `stripTypeScriptTypes` is unavailable.
+(def xar-validate-ts (path) (!io !fs !exec)
+  (let ((node (xar-which-cached "node" path)))
+    (if (equal node "")
+      (progn (xar-skip "node" (cat "typescript syntax check " path) path) (values t "SKIPPED"))
+      (let* ((js-cmd (cat "const fs=require('fs'), m=require('module'), cp=require('child_process');"
+                          "if(typeof m.stripTypeScriptTypes!=='function'){process.stdout.write('NO_STRIP_TS');process.exit(0);}"
+                          "const out=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8'),{mode:'transform'});"
+                          "const r=cp.spawnSync(process.execPath,['--input-type=module','--check'],{input:out,encoding:'utf8'});"
+                          "if(r.status!==0){process.stderr.write(r.stderr||'esm check failed');process.exit(r.status||1);}"))
+             (res (sys-exec (list node "-e" js-cmd path) "")))
+        (if (and (fx= (car res) 0) (equal (nth 1 res) "NO_STRIP_TS"))
+          (progn (xar-skip "node(stripTypeScriptTypes)" (cat "typescript syntax check " path) path) (values t "SKIPPED"))
+          (values (fx= (car res) 0) (nth 2 res)))))))
+
+;; Validate self-contained rendered Rust via `rustc --edition=2021 --crate-type=lib --emit=metadata`,
+;; returning `(values t "SKIPPED")` if `rustc` is absent.
+(def xar-validate-rust (path td) (!io !fs !exec)
+  (let ((rs (xar-which-cached "rustc" path)))
+    (if (equal rs "")
+      (progn (xar-skip "rustc" (cat "rust syntax check " path) path) (values t "SKIPPED"))
+      (let* ((rmeta (xar-path-join td "check.rmeta"))
+             (res (sys-exec (list rs "--edition=2021" "--crate-type=lib" "--emit=metadata" "-o" rmeta path) "")))
+        (xar-safe-unlink rmeta)
         (values (fx= (car res) 0) (nth 2 res))))))
 
 ;; Validate rendered Go output syntax via `gofmt -e`, reporting an explicit `[SKIP]` when `gofmt` is absent.
@@ -15664,7 +15973,153 @@
              " cmp=" (format-sexp cmp-bytes) " unlk=" (format-sexp (cadr r-unlk))
              " u-ent=" (format-sexp u-entries) " sock-rc=" (str (car r-sock)))))))
 
-;; Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Regression check for N-23 (`defmacro` in Py/JS/TS/Rust), N-24 (TS hoisted ES `import` outside
+;; `export namespace` with docblock preservation & dedup), and N-25 (Rust typed `let`/`let*` of `fn`).
+(def xar-st-neon-n23-n24-n25 (td) (!io !fs !exec !try)
+  (let* ((src-mac (cat
+                    ";; Top-level addition macro.\n"
+                    "(defmacro add-mac (a b) `(+ ,a ,b))\n"
+                    ";; Module with macros.\n"
+                    "(module m_mac\n"
+                    "  (import result)\n"
+                    "  (export try-it when-mac)\n"
+                    "  ;; Captures thunk error.\n"
+                    "  (defmacro try-it (thunk) `(from-try (xa-try ,thunk)))\n"
+                    "  ;; Conditional sequence macro.\n"
+                    "  (defmacro when-mac (c &rest body)\n"
+                    "    (cond\n"
+                    "      ((null body) `(if ,c nil nil))\n"
+                    "      (t `(if ,c (progn ,@body) nil)))))\n"))
+         (src-mac-rs (cat
+                       ";; Typed top-level macro.\n"
+                       "(defmacro id-num ((x i64)) -> i64 x)\n"
+                       "(module m_typed\n"
+                       "  ;; Typed module macro.\n"
+                       "  (defmacro inc-num ((x i64)) -> i64 (+ x 1)))\n"))
+         (src-ts (cat
+                   ";; First module doc.\n"
+                   "(module mod_a\n"
+                   "  (import result)\n"
+                   "  (import exp.str :as s)\n"
+                   "  (import exp.path :only (join))\n"
+                   "  ;; Child doc after imports.\n"
+                   "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n"
+                   ";; Second module doc.\n"
+                   "(module mod_b\n"
+                   "  (import exp.str :as s)\n"
+                   "  (module inner_b\n"
+                   "    (import exp.json :as j)\n"
+                   "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n"))
+         (src-rs-let (cat
+                       "(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n"
+                       "  (let (((h (fn (i64) i64)) g)) h))\n"
+                       "(def fb ((g (fn (i64) i64))) -> (fn (i64) i64)\n"
+                       "  (let* (((h (fn (i64) i64)) g) ((k (fn (i64) i64)) h)) k))\n"
+                       "(def fc () -> i64\n"
+                       "  (let (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) (funcall h 41)))\n"
+                       "(def fc-ret () -> (fn (i64) i64)\n"
+                       "  (let* (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) h))\n"
+                       "(def fc-cap ((a i64)) -> i64\n"
+                       "  (par-let (((h (fn (i64) i64)) (lambda (x) (+ x a)))) (funcall h 41)))\n"
+                       "(type F1 (fn (i64) i64))\n"
+                       "(def fc-ho ((cb F1)) -> i64\n"
+                       "  (let (((h (fn ((fn (i64) i64) i64) i64)) (lambda (g x) (funcall g x))))\n"
+                       "    (funcall h cb 41)))\n"
+                       "(def fd1 ((xs (vec (fn (i64) i64)))) -> (vec (fn (i64) i64))\n"
+                       "  (let (((ys (vec (fn (i64) i64))) xs)) ys))\n"
+                       "(def fd2 ((xs (list (fn (i64) i64)))) -> (list (fn (i64) i64))\n"
+                       "  (let* (((ys (list (fn (i64) i64))) xs)) ys))\n"
+                       "(def fd3 ((p (pair (fn (i64) i64) i64))) -> (pair (fn (i64) i64) i64)\n"
+                       "  (let* (((q (pair (fn (i64) i64) i64)) p)) q))\n"))
+         (p-mac (xar-parse-lisp src-mac))
+         (p-mrs (xar-parse-lisp src-mac-rs))
+         (p-ts (xar-parse-lisp src-ts))
+         (p-let (xar-parse-lisp src-rs-let)))
+    (if (or (null (car p-mac)) (null (car p-mrs)) (null (car p-ts)) (null (car p-let)))
+      (xar-st-report "neon-n23-n24-n25" nil "parse failure in regression test sources")
+      (bind (m-py _a1 _b1 _c1 _d1) (xar-render-program-src src-mac (cdr p-mac) "py" nil)
+        (bind (m-js _a2 _b2 _c2 _d2) (xar-render-program-src src-mac (cdr p-mac) "js" nil)
+          (bind (m-ts _a3 _b3 _c3 _d3) (xar-render-program-src src-mac (cdr p-mac) "ts" nil)
+            (bind (m-rs _a4 _b4 _c4 _d4) (xar-render-program-src src-mac (cdr p-mac) "rust" nil)
+              (bind (mrs-out _a5 _b5 _c5 _d5) (xar-render-program-src src-mac-rs (cdr p-mrs) "rust" nil)
+                (bind (ts-out _a6 _b6 _c6 _d6) (xar-render-program-src src-ts (cdr p-ts) "ts" nil)
+                  (bind (let-rs _a7 _b7 _c7 _d7) (xar-render-program-src src-rs-let (cdr p-let) "rust" nil)
+                    (xar-with-py-js-check td "n23m" m-py m-js py-ok py-err js-ok js-err
+                      (let* ((mts-p (xar-path-join td "n23_mac.ts"))
+                             (ts-p (xar-path-join td "n24_hoist.ts"))
+                             (mrs-p (xar-path-join td "n23_typed_mac.rs"))
+                             (lrs-p (xar-path-join td "n25_let_fn.rs")))
+                        (write-file mts-p m-ts)
+                        (write-file ts-p ts-out)
+                        (write-file mrs-p mrs-out)
+                        (write-file lrs-p let-rs)
+                        (bind (mts-ok mts-err) (xar-validate-ts mts-p)
+                          (bind (ts-ok ts-err) (xar-validate-ts ts-p)
+                            (bind (mrs-ok mrs-err) (xar-validate-rust mrs-p td)
+                              (bind (lrs-ok lrs-err) (xar-validate-rust lrs-p td)
+                                (xar-safe-unlink mts-p)
+                                (xar-safe-unlink ts-p)
+                                (xar-safe-unlink mrs-p)
+                                (xar-safe-unlink lrs-p)
+                                (let* ((n23-chk
+                                         (and (not (xar-str-contains-p m-py "defmacro("))
+                                              (not (xar-str-contains-p m-js "defmacro("))
+                                              (not (xar-str-contains-p m-ts "defmacro("))
+                                              (not (xar-str-contains-p m-rs "defmacro("))
+                                              (xar-has-all m-py
+                                                "# Top-level addition macro.\n# macro\ndef add_mac(a, b):"
+                                                "# macro\ndef m_mac__try_it(thunk):"
+                                                "# macro\ndef m_mac__when_mac(c, *body):")
+                                              (xar-has-all m-js
+                                                "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)"
+                                                "// macro\nfunction m_mac__whenMac(c, ...body)")
+                                              (xar-has-all m-ts
+                                                "import * as result from \"./result\";"
+                                                "// macro\nexport function addMac(a: unknown, b: unknown): unknown"
+                                                "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown")
+                                              (xar-has-all m-rs
+                                                "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val"
+                                                "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val"
+                                                "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val")))
+                                       (imp-s-pos (string-find ts-out "import * as s from \"./exp/str\";" 0))
+                                       (imp-s-dup (if (fx< imp-s-pos 0) -1
+                                                    (string-find ts-out "import * as s from \"./exp/str\";" (fx+ imp-s-pos 1))))
+                                       (ns-a-pos (string-find ts-out "/** First module doc. */\nexport namespace mod_a" 0))
+                                       (imp-j-pos (string-find ts-out "import * as j from \"./exp/json\";" 0))
+                                       (ns-b-pos (string-find ts-out "/** Second module doc. */\nexport namespace mod_b" 0))
+                                       (n24-chk
+                                         (and (fx>= imp-s-pos 0)
+                                              (fx< imp-s-dup 0)
+                                              (fx>= ns-a-pos 0)
+                                              (fx< imp-s-pos ns-a-pos)
+                                              (fx>= imp-j-pos 0)
+                                              (fx>= ns-b-pos 0)
+                                              (fx< imp-j-pos ns-b-pos)
+                                              (not (xar-str-contains-p ts-out "  import "))
+                                              (xar-has-all ts-out
+                                                "import * as result from \"./result\";"
+                                                "import { join } from \"./exp/path\";"
+                                                "  /** Child doc after imports. */\n  export function fa(")))
+                                       (n25-chk
+                                         (and (not (xar-str-contains-p let-rs "let h: impl Fn"))
+                                              (not (xar-str-contains-p let-rs "let k: impl Fn"))
+                                              (xar-has-all let-rs
+                                                "let h = g;"
+                                                "let k = h;"
+                                                "let h = (|x: i64| -> i64 {"
+                                                "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;"
+                                                "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;")))
+                                       (ok (and py-ok js-ok mts-ok ts-ok mrs-ok lrs-ok n23-chk n24-chk n25-chk)))
+                                  (xar-st-report "neon-n23-n24-n25" ok
+                                    (if ok
+                                      "N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings"
+                                      (cat "py=" (xar-okstr py-ok py-err) " js=" (xar-okstr js-ok js-err)
+                                           " mts=" (xar-okstr mts-ok mts-err) " ts=" (xar-okstr ts-ok ts-err)
+                                           " mrs=" (xar-okstr mrs-ok mrs-err) " lrs=" (xar-okstr lrs-ok lrs-err)
+                                           " n23=" (if n23-chk "t" "nil") " n24=" (if n24-chk "t" "nil") " n25=" (if n25-chk "t" "nil")
+                                           " errs=" py-err "|" js-err "|" mts-err "|" ts-err "|" mrs-err "|" lrs-err))))))))))))))))))))
+
+;; Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -15697,6 +16152,7 @@
     (28 (xar-st-containers-and-helpers td))
     (29 (xar-st-wave2-typing td))
     (30 (xar-st-sol-1-shebang-eof td))
+    (31 (xar-st-neon-n23-n24-n25 td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -15797,11 +16253,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 28 29 30 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 30 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 31 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -15961,8 +16417,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 30))
-                (xar-err (cat "invalid --st-case index (expected 1..30): " sidx)))
+               ((or (fx< idx 1) (fx> idx 31))
+                (xar-err (cat "invalid --st-case index (expected 1..31): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

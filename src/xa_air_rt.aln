@@ -3138,7 +3138,12 @@
                 (if (and (u< fn_start ret_addr) (u> fn_start best_start))
                   (progn
                     (set! best_start fn_start)
-                    (set! best_name name))))))
+                    (set! best_name name))))
+              (let ((bar_va i64 (load i64 (i64->ptr cur) 16)))
+                (if (and (!= bar_va 0) (u< bar_va ret_addr) (u> bar_va best_start))
+                  (progn
+                    (set! best_start bar_va)
+                    (set! best_name 0))))))
           (set! cur (+ cur 24)))
         (store i64 best 0 best_start)
         (store i64 best 8 best_name)))

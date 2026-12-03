@@ -56,11 +56,22 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Hygienic Result short-circuiting binder: (cons t val) continues, (cons nil err) returns early.
-defmacro(xan_let_ok, bnds(_rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b: quasiquote((lambda res_: (res_ if (head(res_) is None) else (lambda unquote: xan_let_ok(unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds))))
+# macro
+def xan_let_ok(bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xan-let-ok"), tail(bnds), *body]]]]
 
 # Discovered pure macro (via alien-fmt --discover-macros)
 # Construct a (cons nil msg) error Result by concatenating two string fragments.
-defmacro(xan_err_cat, a(b), quasiquote(cons(None, (unquote(a) + unquote(b)))))
+# macro
+def xan_err_cat(a, b):
+    return [sym("cons"), None, [sym("cat"), a, b]]
 
 # Type aliases for common native verifier container, result, and predicate shapes.
 type XanStrList = list[str]

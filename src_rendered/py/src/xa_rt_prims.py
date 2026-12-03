@@ -42,7 +42,7 @@ def xa_sys_tag_test(nm, imm):
 # the list-copy slow path shared (as text) by reverse and fbip-reverse: cons the elements of rdi onto an accumulator
 # INIT is the accumulator setup: ((set rax 7)) for rt_rev_slow; rt_frev_copy is entered with rax = nil already
 def xa_sys_rev_copy_routine(nm, group, init):
-    return [nm, None, quasiquote(result(rax)(may_gc(), extern("rt_sandbox_tick", nogc), prologue(5, 0), store64(rbp, -40, rdi), unquote_splicing(init), store64(rbp, -48, rax), loop(call("rt_sandbox_tick"), set(r8, load64(rbp, -40)), set(rcx, r8), (7 if al_truthy(rcx) else None), break_if(ne(rcx, 1)), set(rdi, load64(r8, 7)), set(rdx, load64(r8, 15)), store64(rbp, -40, rdx), set(rsi, load64(rbp, -48)), call("rt_b_cons"), store64(rbp, -48, rax)), set(rax, load64(rbp, -48)), epilogue())), group]
+    return [nm, None, [[sym("result"), sym("rax")], [sym("may-gc")], [sym("extern"), "rt_sandbox_tick", sym("nogc")], [sym("prologue"), 5, 0], [sym("store64"), sym("rbp"), -40, sym("rdi")], *init, [sym("store64"), sym("rbp"), -48, sym("rax")], [sym("loop"), [sym("call"), "rt_sandbox_tick"], [sym("set"), sym("r8"), [sym("load64"), sym("rbp"), -40]], [sym("set"), sym("rcx"), sym("r8")], [sym("and"), sym("rcx"), 7], [sym("break-if"), [sym("ne"), sym("rcx"), 1]], [sym("set"), sym("rdi"), [sym("load64"), sym("r8"), 7]], [sym("set"), sym("rdx"), [sym("load64"), sym("r8"), 15]], [sym("store64"), sym("rbp"), -40, sym("rdx")], [sym("set"), sym("rsi"), [sym("load64"), sym("rbp"), -48]], [sym("call"), "rt_b_cons"], [sym("store64"), sym("rbp"), -48, sym("rax")]], [sym("set"), sym("rax"), [sym("load64"), sym("rbp"), -48]], [sym("epilogue")]], group]
 
 # Master Alien-S routine registry of (name params body group) entries across pairs, preds, lists, vecs, SHA-256,
 # distributed actor auth/handshake, OS cold paths, Unix sockets, and Eisel-Lemire/Ryu float routines.
@@ -1117,7 +1117,9 @@ def xa_rt_bclo_steps(specs, acc):
         return xa_rt_bclo_steps(tail(specs), cons(xa_rt_bclo_step(head(specs)), acc))
 
 # Macro generating a ->> chain of xa-rt-data-bclo emissions from compact builtin closure specifications.
-defmacro(xa_rt_bclo_chain, acc(_rest, specs), cons(sym("->>"), cons(acc, xa_rt_bclo_steps(specs, None))))
+# macro
+def xa_rt_bclo_chain(acc, *specs):
+    return cons(sym("->>"), cons(acc, xa_rt_bclo_steps(specs, None)))
 
 # Emits static builtin closure descriptors for packed f32/i32/u8 vectors and parallel/future combinators.
 def xa_rt_emit_builtin_clos_part4_onto(acc):
@@ -1158,7 +1160,9 @@ def xa_rt_jit_exp_list(specs, acc):
             raise RuntimeError("xa-rt-jit-sym-list: invalid entry")
 
 # Macro expanding a compact symbol-name and :range specification into a runtime list expression.
-defmacro(xa_rt_jit_sym_list, _rest(specs), xa_rt_jit_exp_list(specs, None))
+# macro
+def xa_rt_jit_sym_list(*specs):
+    return xa_rt_jit_exp_list(specs, None)
 
 # Macro helper splitting builtin suffix specs into parallel rt_b_* function and rt_clo_* closure symbol lists.
 # local
@@ -1186,7 +1190,10 @@ def xa_rt_jit_bc_split(specs, bacc, cacc):
             raise RuntimeError("xa-rt-def-jit-bc-group: invalid entry")
 
 # Macro defining a pair of thunks returning rt_b_* and rt_clo_* JIT export symbol lists.
-defmacro(xa_rt_def_jit_bc_group, bname(cname, _rest, specs), (lambda bc: quasiquote((def_(unquote(bname), None, unquote(head(bc))), def_(unquote(cname), None, unquote(tail(bc))))[-1]))(xa_rt_jit_bc_split(specs, None, None)))
+# macro
+def xa_rt_def_jit_bc_group(bname, cname, *specs):
+    bc = xa_rt_jit_bc_split(specs, None, None)
+    return [sym("progn"), [sym("def"), bname, None, head(bc)], [sym("def"), cname, None, tail(bc)]]
 
 # Macro helper prepending a fixed prefix (rt_b_ or rt_clo_) to each suffix string in a list.
 # local
@@ -1197,7 +1204,11 @@ def xa_rt_jit_cat_pfx(pfx, sfxs, acc):
         return xa_rt_jit_cat_pfx(pfx, tail(sfxs), cons((pfx + head(sfxs)), acc))
 
 # Macro defining a single thunk returning both rt_b_* and rt_clo_* JIT symbol names for a suffix list.
-defmacro(xa_rt_def_jit_bc_cat, name(_rest, sfxs), (lambda acc1: (lambda acc2: quasiquote(def_(unquote(name), None, unquote(cons(sym("list"), reverse(acc2))))))(xa_rt_jit_cat_pfx("rt_clo_", sfxs, acc1)))(xa_rt_jit_cat_pfx("rt_b_", sfxs, None)))
+# macro
+def xa_rt_def_jit_bc_cat(name, *sfxs):
+    acc1 = xa_rt_jit_cat_pfx("rt_b_", sfxs, None)
+    acc2 = xa_rt_jit_cat_pfx("rt_clo_", sfxs, acc1)
+    return [sym("def"), name, None, cons(sym("list"), reverse(acc2))]
 
 # Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 def xa_rt_jit_syms_core():

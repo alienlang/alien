@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 952 fns, 0 structs | 77 effectful]
-// effects: sys-exec=37, spawn=1
+// [Alien pure view (go) | 972 fns, 0 structs | 80 effectful]
+// effects: sys-exec=39, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -1654,6 +1654,8 @@ func xarUserDefsLoop(stk any, acc any) any {
 		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
 			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 			return xarUserDefsLoop(rest, alPut(acc, fraw, true))
+		} else if (alEq(alHead(f), alSym("defmacro")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
+			return xarUserDefsLoop(rest, alPut(acc, alStr(alHead(alTail(f))), true))
 		} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
 			return xarUserDefsLoop(xarAppendFast(alTail(alTail(f)), rest), acc)
 		} else {
@@ -3952,6 +3954,85 @@ func xarRenderQuote(q any, lang any) any {
 	}
 }
 
+// Render a quasiquoted list into host list/vec syntax, expanding top-level splices as `*expr`/`...expr`
+// in Py/JS/TS or `unquote_splicing(expr)` in Rust and improper tails via `cons(...)`.
+func xarRenderQqList(xs any, env any, stbl any, lang any, depth any, proper any, acc any) any {
+	if (xs == nil) {
+		inner := stringJoin(reverse(acc), ", ")
+		if alEqual(lang, "rust") {
+			return alCat("vec![", inner, "]")
+		} else {
+			return alCat("[", inner, "]")
+		}
+	} else if (pairp(xs) && (!(symbolp(alHead(xs)) && alEq(alHead(xs), alSym("__xa_vec_lit"))))) {
+		it := alHead(xs)
+		el := func() any {
+	if ((depth == 1) && alTruthy(proper) && pairp(it) && symbolp(alHead(it)) && alEq(alHead(it), alSym("unquote-splicing")) && pairp(alTail(it))) {
+		es := xarRenderExpr(alHead(alTail(it)), env, stbl, lang)
+		if alEqual(lang, "py") {
+			return alCat("*", xarWrapRecv(es))
+		} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
+			return alCat("...", xarWrapRecv(es))
+		} else {
+			return alCat("unquote_splicing(", es, ")")
+		}
+	} else {
+		return xarRenderQq(it, env, stbl, lang, depth)
+	}
+}()
+		return xarRenderQqList(alTail(xs), env, stbl, lang, depth, proper, alCons(el, acc))
+	} else {
+		return xarFoldConsPair(acc, xarRenderQq(xs, env, stbl, lang, depth))
+	}
+}
+
+// Render a quasiquoted template while tracking nesting depth so `unquote`/`unquote-splicing` evaluate
+// only at depth 1 and quoted data never gets misparsed as host code.
+func xarRenderQq(q any, env any, stbl any, lang any, depth any) any {
+	if ((q == nil) || alEq(q, true) || numberp(q) || f64p(q) || stringp(q) || symbolp(q)) {
+		return xarRenderQuote(q, lang)
+	} else if vecp(q) {
+		return xarRenderQqList(xarVecToList(q), env, stbl, lang, depth, true, nil)
+	} else if pairp(q) {
+		if (symbolp(alHead(q)) && alEq(alHead(q), alSym("unquote")) && pairp(alTail(q))) {
+			if (depth == 1) {
+				return xarRenderExpr(alHead(alTail(q)), env, stbl, lang)
+			} else {
+				inner := xarRenderQq(alHead(alTail(q)), env, stbl, lang, alWrap((depth - 1)))
+				if alEqual(lang, "rust") {
+					return alCat("vec![sym(\"unquote\"), ", inner, "]")
+				} else {
+					return alCat("[sym(\"unquote\"), ", inner, "]")
+				}
+			}
+		} else if (symbolp(alHead(q)) && alEq(alHead(q), alSym("unquote-splicing")) && pairp(alTail(q))) {
+			if (depth == 1) {
+				return alCat("unquote_splicing(", xarRenderExpr(alHead(alTail(q)), env, stbl, lang), ")")
+			} else {
+				inner := xarRenderQq(alHead(alTail(q)), env, stbl, lang, alWrap((depth - 1)))
+				if alEqual(lang, "rust") {
+					return alCat("vec![sym(\"unquote-splicing\"), ", inner, "]")
+				} else {
+					return alCat("[sym(\"unquote-splicing\"), ", inner, "]")
+				}
+			}
+		} else if (symbolp(alHead(q)) && alEq(alHead(q), alSym("quasiquote")) && pairp(alTail(q))) {
+			inner := xarRenderQq(alHead(alTail(q)), env, stbl, lang, alWrap((depth + 1)))
+			if alEqual(lang, "rust") {
+				return alCat("vec![sym(\"quasiquote\"), ", inner, "]")
+			} else {
+				return alCat("[sym(\"quasiquote\"), ", inner, "]")
+			}
+		} else if (symbolp(alHead(q)) && alEq(alHead(q), alSym("__xa_vec_lit"))) {
+			return xarRenderQqList(alTail(q), env, stbl, lang, depth, xarProperListP(alTail(q)), nil)
+		} else {
+			return xarRenderQqList(q, env, stbl, lang, depth, xarProperListP(q), nil)
+		}
+	} else {
+		return xarEscapeStr(formatSexp(q))
+	}
+}
+
 // Render a list of argument expressions into host syntax strings in evaluation order.
 func xarRenderExprList(xs any, env any, stbl any, lang any, acc any) any {
 	if (xs == nil) {
@@ -4273,20 +4354,41 @@ func xarPyCaseExprLoop(kvar any, clauses any, env any, stbl any) any {
 	}
 }
 
+// Format untyped lambda parameters with target-native variadic prefixes (`*xs` in Py, `...xs` in JS/TS).
+func xarFmtUntypedParams(ps any, hasRest any, lang any, acc any) any {
+	if (ps == nil) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		nm := alHead(ps)
+		isLast := (alTail(ps) == nil)
+		entry := func() any {
+	if (alTruthy(hasRest) && alTruthy(isLast) && alEqual(lang, "py")) {
+		return alCat("*", nm)
+	} else if (alTruthy(hasRest) && alTruthy(isLast) && alTruthy(xarStrEq2(lang, "js", "ts"))) {
+		return alCat("...", nm)
+	} else {
+		return nm
+	}
+}()
+		return xarFmtUntypedParams(alTail(ps), hasRest, lang, alCons(entry, acc))
+	}
+}
+
 // Render an anonymous `(lambda ...)` as a Python lambda, JS/TS arrow function block, or Rust closure.
 func xarRenderLambdaExpr(params any, body any, env any, stbl any, lang any) any {
-	ps, env2 := xarBindParams(params, env, stbl, lang)
+	ps, hasRest, env2 := xarBindParams(params, env, stbl, lang)
+	pstr := xarFmtUntypedParams(ps, hasRest, lang, nil)
 	if alEqual(lang, "py") {
 		bstr := xarRenderPrognExpr(body, env2, stbl, lang)
-		return alCat("(lambda ", func() any { if (ps == nil) { return "" }; return stringJoin(ps, ", ") }(), ": ", bstr, ")")
+		return alCat("(lambda ", pstr, ": ", bstr, ")")
 	} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
 		b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
 		bstr := xarRenderStmts(b1, "ret", 1, env2, stbl, lang, nil)
-		return alCat("((", stringJoin(ps, ", "), ") => {\n", bstr, "})")
+		return alCat("((", pstr, ") => {\n", bstr, "})")
 	} else {
 		b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
 		bstr := xarRenderStmts(b1, "ret", 1, env2, stbl, lang, nil)
-		return alCat("(|", stringJoin(ps, ", "), "| {\n", bstr, "})")
+		return alCat("(|", pstr, "| {\n", bstr, "})")
 	}
 }
 
@@ -4414,7 +4516,7 @@ func xarWrapRustBoxArgs(vals any, selfFlags any, acc any) any {
 
 // Identify core special forms whose heads must never be intercepted as shadowed local calls.
 func xarSpecialHeadP(hn any) any {
-	return (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "if") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "lambda") || alEqual(hn, "progn") || alEqual(hn, "setq") || alEqual(hn, "while") || alEqual(hn, "with-arena") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "recv-match") || alEqual(hn, "future") || alEqual(hn, "->>"))
+	return (alEqual(hn, "quote") || alEqual(hn, "quasiquote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "if") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "lambda") || alEqual(hn, "progn") || alEqual(hn, "setq") || alEqual(hn, "while") || alEqual(hn, "with-arena") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "recv-match") || alEqual(hn, "future") || alEqual(hn, "->>"))
 }
 
 // Reject special forms and declarations as `->>` pipeline steps, matching the compiler's thread-last
@@ -4518,6 +4620,16 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		} else {
 			return xarLitNil(lang)
 		}
+	} else if alEqual(hn, "quasiquote") {
+		if pairp(args) {
+			return xarRenderQq(alHead(args), env, stbl, lang, 1)
+		} else {
+			return xarLitNil(lang)
+		}
+	} else if (alEqual(hn, "unquote") && (n == 1)) {
+		return alCat("unquote(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	} else if (alEqual(hn, "unquote-splicing") && (n == 1)) {
+		return alCat("unquote_splicing(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
 	} else if alEqual(hn, "->>") {
 		return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang)
 	} else if alEqual(hn, "__xa_vec_lit") {
@@ -6534,6 +6646,78 @@ func xarEmitPass(mode any, lvl any, lang any) any {
 	}
 }
 
+// Unwrap an Alien function type `(fn (P...) R)` (ignoring `!` or `(struct ...)` wrappers) into
+// `(values t param-types ret-type)`, or `(values nil nil nil)` for non-function types.
+func xarUnwrapFnType(ty any) (any, any, any) {
+	if (pairp(ty) && symbolp(alHead(ty))) {
+		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		args := alTail(ty)
+		if (alEqual(hn, "struct") && pairp(args) && (alTail(args) == nil)) {
+			return xarUnwrapFnType(alHead(args))
+		} else if (alTruthy(xarStrEq2(hn, "fn", "function")) && pairp(args) && alTruthy(xarProperListP(alHead(args))) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+			return true, alHead(args), alHead(alTail(args))
+		} else {
+			return nil, nil, nil
+		}
+	} else {
+		return nil, nil, nil
+	}
+}
+
+// Format Rust closure parameters with explicit `: Type` annotations (`p0: T0, p1: T1`).
+func xarFmtRustClosureParams(ps any, ptys any, acc any) any {
+	if (ps == nil) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		return xarFmtRustClosureParams(alTail(ps), alTail(ptys), alCons(alCat(alHead(ps), ": ", alHead(ptys)), acc))
+	}
+}
+
+// Render a Rust `(lambda ...)` bound to a local `(fn (P...) R)` type with explicit closure parameter
+// and concrete return types so omitting `: impl Fn(...)` on `let` still guides `rustc` inference.
+func xarRenderRustTypedLambda(params any, body any, fnPtys any, fnRty any, env any, stbl any) any {
+	ps, hasRest, env2 := xarBindParams(params, env, stbl, "rust")
+	kw := xarEnvKw(env)
+	stblDyn := xarStblRustDyn(stbl, "rust")
+	rptys := xarRenderTypeListIn(fnPtys, "rust", kw, env, stblDyn, nil)
+	if ((!alTruthy(hasRest)) && (xarProperListLen(ps) == xarProperListLen(rptys))) {
+		rIsFn, _rp, _rr := xarUnwrapFnType(fnRty)
+		pstr := xarFmtRustClosureParams(ps, rptys, nil)
+		rstr := func() any { if alTruthy(rIsFn) { return "" }; return alCat(" -> ", xarRenderTypeIn(fnRty, "rust", kw, env, stblDyn)) }()
+		b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
+		bstr := xarRenderStmts(b1, "ret", 1, env2, stbl, "rust", nil)
+		return alCat("(|", pstr, "|", rstr, " {\n", bstr, "})")
+	} else {
+		return xarRenderLambdaExpr(params, body, env, stbl, "rust")
+	}
+}
+
+// Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
+// direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+func xarRenderLetRhs(rhs any, hasTy any, ty any, env any, stbl any, lang any) any {
+	if (alTruthy(hasTy) && alEqual(lang, "rust") && pairp(rhs) && symbolp(alHead(rhs)) && alEqual(alStr(alHead(rhs)), "lambda") && pairp(alTail(rhs))) {
+		isFn, ptys, rty := xarUnwrapFnType(ty)
+		if alTruthy(isFn) {
+			return xarRenderRustTypedLambda(alHead(alTail(rhs)), alTail(alTail(rhs)), ptys, rty, env, stbl)
+		} else {
+			return xarRenderExpr(rhs, env, stbl, lang)
+		}
+	} else {
+		return xarRenderExpr(rhs, env, stbl, lang)
+	}
+}
+
+// Render a local `let`/`let*`/`par-let` type annotation, omitting top-level Rust `impl Fn(...)`
+// types that `rustc` rejects with E0562 while preserving concrete and container types.
+func xarRenderLetType(ty any, lang any, kw any, env any, stbl any) any {
+	ts := xarRenderTypeIn(ty, lang, kw, env, stbl)
+	if (alEqual(lang, "rust") && (alLen(ts) >= 5) && alEqual(alSub(ts, 0, 5), "impl ")) {
+		return nil
+	} else {
+		return ts
+	}
+}
+
 // Flatten `let` bindings into statements (parallel evaluation on outer-env!)
 func xarLetPrepLoop(bnds any, outerEnv any, env any, stbl any, lang any, dedup any, accBnds any) (any, any) {
 	if (bnds == nil) {
@@ -6542,10 +6726,10 @@ func xarLetPrepLoop(bnds any, outerEnv any, env any, stbl any, lang any, dedup a
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
-		rstr := xarRenderExpr(rhs, outerEnv, stbl, lang)
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
+		rstr := xarRenderLetRhs(rhs, hasTy, ty, outerEnv, stbl, lang)
 		nm, env2 := xarEnvAllocWild(sym, env, lang, dedup)
-		tyS := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, xarEnvKw(env), outerEnv, stbl) }; return nil }()
+		tyS := func() any { if alTruthy(hasTy) { return xarRenderLetType(ty, lang, xarEnvKw(env), outerEnv, stbl) }; return nil }()
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		return xarLetPrepLoop(alTail(bnds), outerEnv, env2, stbl, lang, dedup, alCons([]any{nm, rstr, tyS, isU}, accBnds))
 	}
@@ -6592,9 +6776,9 @@ func xarLetstarEmitLoop(bnds any, lvl any, env any, stbl any, lang any, acc any)
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
-		rstr := xarRenderExpr(rhs, env, stbl, lang)
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
-		tyS := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, xarEnvKw(env), env, stbl) }; return nil }()
+		rstr := xarRenderLetRhs(rhs, hasTy, ty, env, stbl, lang)
+		tyS := func() any { if alTruthy(hasTy) { return xarRenderLetType(ty, lang, xarEnvKw(env), env, stbl) }; return nil }()
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		nm, env2 := xarEnvAllocWild(sym, env, lang, true)
 		pad := xarLangIndent(lang, lvl)
@@ -7307,72 +7491,142 @@ func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, a
 	}
 }
 
-// Bind function parameters in lexical scope while collecting rendered types, parameter refinement
-// predicates, and `!unique` notes.
-func xarBindTypedParamsEx(ps any, env any, stbl any, lang any, accN any, accT any, accP any, accU any) any {
+// Bind function parameters in lexical scope while collecting rendered types, `&rest`/dotted variadic
+// flags, parameter refinement predicates, and `!unique` notes.
+func xarBindTypedParamsRest(ps any, env any, stbl any, lang any, accN any, accT any, accP any, accU any) any {
 	kw := xarEnvKw(env)
 	if (ps == nil) {
-		return alValues(reverse(accN), reverse(accT), reverse(accP), reverse(accU), env)
+		return alValues(reverse(accN), reverse(accT), nil, reverse(accP), reverse(accU), env)
+	} else if (pairp(ps) && symbolp(alHead(ps)) && alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
+		if pairp(alTail(ps)) {
+			sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(alTail(ps)))
+			nm, env2 := xarEnvAllocWild(sym, env, lang, true)
+			stblR := func() any { if alEqual(lang, "rust") { return xarStblRustDyn(stbl, lang) }; return stbl }()
+			tys := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, kw, env, stblR) }; return nil }()
+			naccP := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
+			naccU := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
+			return alValues(reverse(alCons(nm, accN)), reverse(alCons(tys, accT)), true, reverse(naccP), reverse(naccU), env2)
+		} else {
+			return alValues(reverse(accN), reverse(accT), nil, reverse(accP), reverse(accU), env)
+		}
 	} else if pairp(ps) {
 		sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 		nm, env2 := xarEnvAllocWild(sym, env, lang, true)
 		tys := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, kw, env, stbl) }; return nil }()
 		naccP := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
 		naccU := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
-		return xarBindTypedParamsEx(alTail(ps), env2, stbl, lang, alCons(nm, accN), alCons(tys, accT), naccP, naccU)
+		return xarBindTypedParamsRest(alTail(ps), env2, stbl, lang, alCons(nm, accN), alCons(tys, accT), naccP, naccU)
 	} else if symbolp(ps) {
 		nm, env2 := xarEnvAllocWild(ps, env, lang, true)
-		return alValues(reverse(alCons(nm, accN)), reverse(alCons(nil, accT)), reverse(accP), reverse(accU), env2)
+		return alValues(reverse(alCons(nm, accN)), reverse(alCons(nil, accT)), true, reverse(accP), reverse(accU), env2)
 	} else {
-		return alValues(reverse(accN), reverse(accT), reverse(accP), reverse(accU), env)
+		return alValues(reverse(accN), reverse(accT), nil, reverse(accP), reverse(accU), env)
 	}
 }
 
-// Bind function parameters and return `(values param-names param-types new-env)` without refinement
-// or uniqueness lists.
-func xarBindTypedParamsLoop(ps any, env any, stbl any, lang any, accN any, accT any) (any, any, any) {
-	nms, tys, _ps, _us, env2 := xarBindTypedParamsEx(ps, env, stbl, lang, accN, accT, nil, nil)
-	return nms, tys, env2
+// Bind function parameters in lexical scope while collecting rendered types, parameter refinement
+// predicates, and `!unique` notes (discarding the variadic rest flag).
+func xarBindTypedParamsEx(ps any, env any, stbl any, lang any, accN any, accT any, accP any, accU any) (any, any, any, any, any) {
+	nms, tys, _hr, preqs, uniqs, env2 := xarBindTypedParamsRest(ps, env, stbl, lang, accN, accT, accP, accU)
+	return nms, tys, preqs, uniqs, env2
 }
 
-// Bind parameter names in lexical scope, discarding type annotations (used for untyped lambdas).
-func xarBindParams(ps any, env any, stbl any, lang any) (any, any) {
-	nms, _tys, env2 := xarBindTypedParamsLoop(ps, env, stbl, lang, nil, nil)
-	return nms, env2
+// Bind function parameters and return `(values param-names param-types has-rest new-env)` without
+// refinement or uniqueness lists.
+func xarBindTypedParamsLoop(ps any, env any, stbl any, lang any, accN any, accT any) (any, any, any, any) {
+	nms, tys, hasRest, _ps, _us, env2 := xarBindTypedParamsRest(ps, env, stbl, lang, accN, accT, nil, nil)
+	return nms, tys, hasRest, env2
 }
 
-// Format Python function parameters, omitting annotations on untyped parameters and emitting `name:
-// Type` where present.
-func xarFmtPyParams(pnames any, ptypes any, acc any) any {
+// Bind parameter names and variadic rest flag in lexical scope, discarding type annotations (used for
+// untyped lambdas).
+func xarBindParams(ps any, env any, stbl any, lang any) (any, any, any) {
+	nms, _tys, hasRest, env2 := xarBindTypedParamsLoop(ps, env, stbl, lang, nil, nil)
+	return nms, hasRest, env2
+}
+
+// Format Python function parameters, emitting `*name` for trailing `&rest` params and `: Type` where
+// annotated.
+func xarFmtPyParamsEx(pnames any, ptypes any, hasRest any, acc any) any {
 	if (pnames == nil) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
 		nm := alHead(pnames)
 		ty := alHead(ptypes)
-		return xarFmtPyParams(alTail(pnames), alTail(ptypes), alCons(func() any { if (ty == nil) { return nm }; return alCat(nm, ": ", ty) }(), acc))
+		pfx := func() any { if (alTruthy(hasRest) && (alTail(pnames) == nil)) { return "*" }; return "" }()
+		entry := func() any { if (ty == nil) { return alCat(pfx, nm) }; return alCat(pfx, nm, ": ", ty) }()
+		return xarFmtPyParamsEx(alTail(pnames), alTail(ptypes), hasRest, alCons(entry, acc))
+	}
+}
+
+// Format Python function parameters without a variadic rest parameter.
+func xarFmtPyParams(pnames any, ptypes any, acc any) any {
+	return xarFmtPyParamsEx(pnames, ptypes, nil, acc)
+}
+
+// Format JavaScript function parameters, emitting `...name` for a trailing `&rest` parameter.
+func xarFmtJsParams(pnames any, hasRest any, acc any) any {
+	if (pnames == nil) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		nm := alHead(pnames)
+		entry := func() any { if (alTruthy(hasRest) && (alTail(pnames) == nil)) { return alCat("...", nm) }; return nm }()
+		return xarFmtJsParams(alTail(pnames), hasRest, alCons(entry, acc))
+	}
+}
+
+// Format TypeScript function parameters, emitting `...name: readonly T[]` for trailing `&rest` params
+// and defaulting untyped params to `unknown`.
+func xarFmtTsParamsEx(pnames any, ptypes any, hasRest any, acc any) any {
+	if (pnames == nil) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		nm := alHead(pnames)
+		ty := alHead(ptypes)
+		et := func() any { if (ty == nil) { return "unknown" }; return ty }()
+		isRest := alAnd(hasRest, func() any { return (alTail(pnames) == nil) })
+		entry := func() any {
+	if alTruthy(isRest) {
+		arr := func() any { if (alTruthy(xarStrContainsP(et, "=>")) || ((alLen(et) >= 9) && alEqual(alSub(et, 0, 9), "readonly "))) { return alCat("readonly (", et, ")[]") }; return alCat("readonly ", et, "[]") }()
+		return alCat("...", nm, ": ", arr)
+	} else {
+		return alCat(nm, ": ", et)
+	}
+}()
+		return xarFmtTsParamsEx(alTail(pnames), alTail(ptypes), hasRest, alCons(entry, acc))
 	}
 }
 
 // Format TypeScript function parameters, defaulting untyped parameters to `unknown`.
 func xarFmtTsParams(pnames any, ptypes any, acc any) any {
+	return xarFmtTsParamsEx(pnames, ptypes, nil, acc)
+}
+
+// Format Rust function parameters, wrapping typed `&rest` params in `Vec<T>` and defaulting untyped
+// parameters to `Val`.
+func xarFmtRustParamsEx(pnames any, ptypes any, hasRest any, acc any) any {
 	if (pnames == nil) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
 		nm := alHead(pnames)
 		ty := alHead(ptypes)
-		return xarFmtTsParams(alTail(pnames), alTail(ptypes), alCons(alCat(nm, ": ", func() any { if (ty == nil) { return "unknown" }; return ty }()), acc))
+		isRest := alAnd(hasRest, func() any { return (alTail(pnames) == nil) })
+		rt := func() any {
+	if (ty == nil) {
+		return "Val"
+	} else if alTruthy(isRest) {
+		return alCat("Vec<", ty, ">")
+	} else {
+		return ty
+	}
+}()
+		return xarFmtRustParamsEx(alTail(pnames), alTail(ptypes), hasRest, alCons(alCat(nm, ": ", rt), acc))
 	}
 }
 
 // Format Rust function parameters, defaulting untyped parameters to `Val`.
 func xarFmtRustParams(pnames any, ptypes any, acc any) any {
-	if (pnames == nil) {
-		return stringJoin(reverse(acc), ", ")
-	} else {
-		nm := alHead(pnames)
-		ty := alHead(ptypes)
-		return xarFmtRustParams(alTail(pnames), alTail(ptypes), alCons(alCat(nm, ": ", func() any { if (ty == nil) { return "Val" }; return ty }()), acc))
-	}
+	return xarFmtRustParamsEx(pnames, ptypes, nil, acc)
 }
 
 // Extend a function's lexical scope with `result -> result` so `(ensures ...)` postconditions
@@ -7568,17 +7822,17 @@ func xarRenderUniqComment(uniqNotes any, lang any) any {
 
 // Allocate function parameters cleanly without colliding with top-level `used` names, then merge
 // top-level `used` back for the body.
-func xarBindDefunParamsKeepUsed(params any, env0 any, stbl any, lang any) (any, any, any, any, any) {
+func xarBindDefunParamsKeepUsed(params any, env0 any, stbl any, lang any) (any, any, any, any, any, any) {
 	topUsed := xarEnvUsed(env0)
 	paramEnv0 := xarEnvWithUsed(env0, map[any]any{})
-	pnames, ptypes, paramReqs, uniqPs, env1Raw := xarBindTypedParamsEx(params, paramEnv0, stbl, lang, nil, nil, nil, nil)
+	pnames, ptypes, hasRest, paramReqs, uniqPs, env1Raw := xarBindTypedParamsRest(params, paramEnv0, stbl, lang, nil, nil, nil, nil)
 	env1 := xarEnvWithUsed(env1Raw, xarMergeUsedLoop(pnames, topUsed))
-	return pnames, ptypes, paramReqs, uniqPs, env1
+	return pnames, ptypes, hasRest, paramReqs, uniqPs, env1
 }
 
-// Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
-// types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
-func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any {
+// Render a `def`/`defun`/`def-`/`defun-local`/`defmacro` form with optional generic type parameters,
+// gradual types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any, lang any) any {
 	_fnSym, fnRaw, tparams := xarSplitFnHdr(alHead(alTail(form)))
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
@@ -7594,7 +7848,7 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 	tmplAcc := func() any { if (tvars == nil) { return nil }; return []any{alCat("@template ", stringJoin(tvars, ", "))} }()
 	hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEx(rest)
 	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
-	pnames, ptypes, paramReqs, uniqPs, env1 := xarBindDefunParamsKeepUsed(params, env0, stblTp, lang)
+	pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarBindDefunParamsKeepUsed(params, env0, stblTp, lang)
 	reqs := xarAppendFast(paramReqs, reqs0)
 	ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 	retTy := func() any { if alTruthy(hasRet) { return xarRenderTypeIn(retTyExpr, lang, kw, env1, stblTp) }; return nil }()
@@ -7606,16 +7860,32 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 	decS := xarRenderDecreasesComments(decs, env1, stblTp, lang, nil)
 	pstr := func() any {
 	if alEqual(lang, "py") {
-		return xarFmtPyParams(pnames, ptypes, nil)
+		return xarFmtPyParamsEx(pnames, ptypes, hasRest, nil)
 	} else if alEqual(lang, "ts") {
-		return xarFmtTsParams(pnames, ptypes, nil)
+		return xarFmtTsParamsEx(pnames, ptypes, hasRest, nil)
 	} else if alEqual(lang, "rust") {
-		return xarFmtRustParams(pnames, ptypes, nil)
+		return xarFmtRustParamsEx(pnames, ptypes, hasRest, nil)
 	} else {
-		return stringJoin(pnames, ", ")
+		return xarFmtJsParams(pnames, hasRest, nil)
 	}
 }()
-	locCmt := func() any { if alTruthy(isLocal) { return func() any { if alEqual(lang, "py") { return "# local\n" }; return "// local\n" }() }; return "" }()
+	locCmt := func() any {
+	if alTruthy(isMacro) {
+		if alEqual(lang, "py") {
+			return "# macro\n"
+		} else {
+			return "// macro\n"
+		}
+	} else if alTruthy(isLocal) {
+		if alEqual(lang, "py") {
+			return "# local\n"
+		} else {
+			return "// local\n"
+		}
+	} else {
+		return ""
+	}
+}()
 	if alEqual(lang, "py") {
 		capCmt := xarRenderCapComment(capS, "py")
 		uniqCmt := xarRenderUniqComment(uniqAll, "py")
@@ -7651,6 +7921,12 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 }()
 		return alCat(locCmt, capCmt, uniqCmt, pub, "fn ", fnName, tgenBr, "(", pstr, ") -> ", retAnn, " {\n", decS, reqS, bstr, "}\n\n")
 	}
+}
+
+// Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
+// types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
+func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any {
+	return xarRenderDefunEnvEx(form, isLocal, nil, env0, stbl, lang)
 }
 
 // Render a top-level function definition using a fresh scope environment built from the symbol table.
@@ -8139,7 +8415,7 @@ func xarCollectModFlatDefs(forms any, lang any, kw any, mlow any, used any) any 
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "defun-local") || alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "def-")) && (xarProperListLen(f) >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+		if (pairp(f) && symbolp(alHead(f)) && (xarProperListLen(f) >= 3) && (((alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "defun-local") || alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "def-")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(alStr(alHead(f)), "defmacro") && symbolp(alHead(alTail(f)))))) {
 			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 			baseFn := xarSanitizeIdent(fraw, lang, kw)
 			flatFn := xarFixIdentHead(alCat(xarModFlatPfx(mlow, lang, kw), "__", baseFn), kw)
@@ -8163,7 +8439,7 @@ func xarCollectTopDefsLoop(forms any, lang any, kw any, curmod any, used any) an
 		} else {
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
-			if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			if ((flen >= 3) && (((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
 				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 				baseFn := xarSanitizeIdent(fraw, lang, kw)
 				u1 := alPut(used, baseFn, true)
@@ -8187,7 +8463,7 @@ func xarSeedDefNamesLoop(forms any, rmap any, lang any, kw any, curmod any) any 
 		return rmap
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && (xarProperListLen(f) >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+		if (pairp(f) && symbolp(alHead(f)) && (xarProperListLen(f) >= 3) && (((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEq(alHead(f), alSym("defmacro")) && symbolp(alHead(alTail(f)))))) {
 			_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 			base := xarSanitizeIdent(raw, lang, kw)
 			nm := func() any { if ((!(curmod == nil)) && (alEqual(lang, "py") || alEqual(lang, "js"))) { return xarFixIdentHead(alCat(xarModFlatPfx(curmod, lang, kw), "__", base), kw) }; return base }()
@@ -8276,6 +8552,37 @@ func xarRenderDocblockFor(f any, docmap any, docPfx any, idx any, lang any) any 
 	}
 }
 
+// Return true when a form is an external TypeScript `(import ...)` targeting a module not defined
+// inline in the current file (and therefore emitted as a top-level ES `import ... from "..."`).
+func xarTsExtImportP(f any, stbl any) any {
+	return (pairp(f) && symbolp(alHead(f)) && alEqual(alStr(alHead(f)), "import") && pairp(alTail(f)) && symbolp(alHead(alTail(f))) && (!(alTruthy(xarInlineModP(stringDowncase(alStr(alHead(alTail(f)))), stbl)))))
+}
+
+// Recursively hoist external ES `import` declarations out of a TypeScript `(module ...)` (including
+// nested modules), deduplicating identical imports against `seen`.
+func xarTsHoistModImports(forms any, stbl any, annotate any, seen any, acc any) (any, any) {
+	if (forms == nil) {
+		return bytesConcat(reverse(acc)), seen
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		if alTruthy(xarTsExtImportP(f, stbl)) {
+			code := xarRenderImportIn(alTail(f), "ts", stbl)
+			if ((alLen(code) == 0) || alHas(seen, code)) {
+				return xarTsHoistModImports(rem, stbl, annotate, seen, acc)
+			} else {
+				ann := func() any { if alTruthy(annotate) { return xarAnnotateLine(f, "ts") }; return "" }()
+				return xarTsHoistModImports(rem, stbl, annotate, alPut(seen, code, true), alCons(code, alCons(ann, acc)))
+			}
+		} else if (pairp(f) && symbolp(alHead(f)) && alEqual(alStr(alHead(f)), "module") && (xarProperListLen(f) >= 2) && symbolp(alHead(alTail(f)))) {
+			nested, seen2 := xarTsHoistModImports(alTail(alTail(f)), stbl, annotate, seen, nil)
+			return xarTsHoistModImports(rem, stbl, annotate, seen2, func() any { if (alLen(nested) == 0) { return acc }; return alCons(nested, acc) }())
+		} else {
+			return xarTsHoistModImports(rem, stbl, annotate, seen, acc)
+		}
+	}
+}
+
 // Render a `(module ...)` block: comment-delimited flattened defs in Py/JS, `export namespace` in TS,
 // nested `pub mod` in Rust.
 func xarRenderModuleEnv(form any, env any, stbl any, lang any, annotate any, docmap any, docPfx any) any {
@@ -8296,19 +8603,28 @@ func xarRenderModuleEnv(form any, env any, stbl any, lang any, annotate any, doc
 	}
 }
 
-// Top-level wrapper rendering a `(module ...)` form with an empty scope environment.
+// Top-level wrapper rendering a `(module ...)` form with an empty scope environment (hoisting
+// external TypeScript ES imports above `export namespace`).
 func xarRenderModule(form any, stbl any, lang any, annotate any) any {
-	return xarRenderModuleEnv(form, xarEnvEmptyS(lang, stbl), stbl, lang, annotate, map[any]any{}, "")
+	body := xarRenderModuleEnv(form, xarEnvEmptyS(lang, stbl), stbl, lang, annotate, map[any]any{}, "")
+	if alEqual(lang, "ts") {
+		hoisted, _seen := xarTsHoistModImports(alTail(alTail(form)), stbl, annotate, map[any]any{}, nil)
+		return alCat(hoisted, body)
+	} else {
+		return body
+	}
 }
 
 // Dispatch a single top-level or module-level form
-// (`def`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
+// (`def`/`defmacro`/`struct`/`data`/`export`/`import`/`module`/statement) to its renderer.
 func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docmap any, docPfx any, idx any) any {
 	if (pairp(f) && symbolp(alHead(f))) {
 		hn := alStr(alHead(f))
 		flen := xarProperListLen(f)
 		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
 			return xarRenderDefunEnv(f, xarStrEq2(hn, "defun-local", "def-"), env, stbl, lang)
+		} else if (alEqual(hn, "defmacro") && (flen >= 3) && symbolp(alHead(alTail(f)))) {
+			return xarRenderDefunEnvEx(f, nil, true, env, stbl, lang)
 		} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarRenderDefstructEnv(f, env, stbl, lang)
 		} else if (alEqual(hn, "data") && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
@@ -8318,7 +8634,11 @@ func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docma
 		} else if alEqual(hn, "export") {
 			return xarRenderExport(alTail(f), lang)
 		} else if alEqual(hn, "import") {
-			return xarRenderImportIn(alTail(f), lang, stbl)
+			if (alEqual(lang, "ts") && (!(xarEnvCurmod(env) == nil)) && alTruthy(xarTsExtImportP(f, stbl))) {
+				return ""
+			} else {
+				return xarRenderImportIn(alTail(f), lang, stbl)
+			}
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 			cpfx := func() any { if alEqual(docPfx, "t:") { return alCat("m:", alStr(idx), ":") }; return "" }()
 			return xarRenderModuleEnv(f, env, stbl, lang, annotate, docmap, cpfx)
@@ -8335,24 +8655,40 @@ func xarRenderTopForm(f any, stbl any, lang any) any {
 	return xarRenderTopFormEnv(f, xarEnvEmptyS(lang, stbl), stbl, lang, nil, map[any]any{}, "", 0)
 }
 
-// Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
-// `--annotate` comments.
-func xarRenderTopLoopEnv(forms any, stbl any, lang any, annotate any, env any, docmap any, docPfx any, idx any, acc any) any {
+// Render a sequence of top-level or module forms while threading `(import ...)` scope updates,
+// TypeScript ES import hoisting/deduplication, and optional `--annotate` comments.
+func xarRenderTopLoopEnvSeen(forms any, stbl any, lang any, annotate any, env any, docmap any, docPfx any, idx any, seen any, acc any) any {
 	if (forms == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
 		f := alHead(forms)
 		isImp := (pairp(f) && symbolp(alHead(f)) && alEqual(alStr(alHead(f)), "import"))
+		isTopTs := (alEqual(lang, "ts") && (xarEnvCurmod(env) == nil))
+		isTopTsMod := alAnd(isTopTs, func() any { return (pairp(f) && symbolp(alHead(f)) && alEqual(alStr(alHead(f)), "module") && (xarProperListLen(f) >= 2) && symbolp(alHead(alTail(f)))) })
 		env2 := func() any { if alTruthy(isImp) { return xarEnvApplyImport(env, f, stbl, lang) }; return env }()
 		code := xarRenderTopFormEnv(f, env, stbl, lang, annotate, docmap, docPfx, idx)
 		if (alTruthy(isImp) && (alLen(code) == 0)) {
-			return xarRenderTopLoopEnv(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), acc)
+			return xarRenderTopLoopEnvSeen(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), seen, acc)
+		} else if (alTruthy(isTopTs) && alTruthy(isImp) && alTruthy(xarTsExtImportP(f, stbl)) && alHas(seen, code)) {
+			return xarRenderTopLoopEnvSeen(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), seen, acc)
+		} else if alTruthy(isTopTsMod) {
+			hoisted, seen2 := xarTsHoistModImports(alTail(alTail(f)), stbl, annotate, seen, nil)
+			ann := func() any { if alTruthy(annotate) { return xarAnnotateLine(f, lang) }; return "" }()
+			doc := xarRenderDocblockFor(f, docmap, docPfx, idx, lang)
+			return xarRenderTopLoopEnvSeen(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), seen2, alCons(code, alCons(doc, alCons(ann, func() any { if (alLen(hoisted) == 0) { return acc }; return alCons(hoisted, acc) }()))))
 		} else {
 			ann := func() any { if alTruthy(annotate) { return xarAnnotateLine(f, lang) }; return "" }()
 			doc := xarRenderDocblockFor(f, docmap, docPfx, idx, lang)
-			return xarRenderTopLoopEnv(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), alCons(code, alCons(doc, alCons(ann, acc))))
+			seen2 := func() any { if (alTruthy(isTopTs) && alTruthy(isImp) && alTruthy(xarTsExtImportP(f, stbl))) { return alPut(seen, code, true) }; return seen }()
+			return xarRenderTopLoopEnvSeen(alTail(forms), stbl, lang, annotate, env2, docmap, docPfx, alWrap((idx + 1)), seen2, alCons(code, alCons(doc, alCons(ann, acc))))
 		}
 	}
+}
+
+// Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
+// `--annotate` comments.
+func xarRenderTopLoopEnv(forms any, stbl any, lang any, annotate any, env any, docmap any, docPfx any, idx any, acc any) any {
+	return xarRenderTopLoopEnvSeen(forms, stbl, lang, annotate, env, docmap, docPfx, idx, map[any]any{}, acc)
 }
 
 // Render a program's top-level forms after seeding top-level definition names into the initial scope.
@@ -15469,14 +15805,17 @@ func xarPreflightTd(td any) any {
 	nd := xarWhich("node")
 	gf := xarWhich("gofmt")
 	el := xarWhich("erlc")
+	rs := xarWhich("rustc")
 	xarWriteToolCache(td, "python3", py)
 	xarWriteToolCache(td, "node", nd)
 	xarWriteToolCache(td, "gofmt", gf)
 	xarWriteToolCache(td, "erlc", el)
+	xarWriteToolCache(td, "rustc", rs)
 	print(alCat("  python3: ", func() any { if alEqual(py, "") { return "MISSING" }; return py }()))
 	print(alCat("  node: ", func() any { if alEqual(nd, "") { return "MISSING" }; return nd }()))
 	print(alCat("  gofmt: ", func() any { if alEqual(gf, "") { return "MISSING" }; return gf }()))
 	print(alCat("  erlc: ", func() any { if alEqual(el, "") { return "MISSING" }; return el }()))
+	print(alCat("  rustc: ", func() any { if alEqual(rs, "") { return "MISSING" }; return rs }()))
 	return print("--- end preflight ---")
 }
 
@@ -15520,6 +15859,42 @@ func xarValidateJs(path any) (any, any) {
 		return true, "SKIPPED"
 	} else {
 		res := sysExec([]any{node, "--check", path}, "")
+		return (alHead(res) == 0), nth(2, res)
+	}
+}
+
+// Validate rendered TypeScript via Node `stripTypeScriptTypes` plus ESM `--check`, returning
+// `(values t "SKIPPED")` if `node` or `stripTypeScriptTypes` is unavailable.
+// !caps: (!io !fs !exec)
+func xarValidateTs(path any) (any, any) {
+	node := xarWhichCached("node", path)
+	if alEqual(node, "") {
+		xarSkip("node", alCat("typescript syntax check ", path), path)
+		return true, "SKIPPED"
+	} else {
+		jsCmd := alCat("const fs=require('fs'), m=require('module'), cp=require('child_process');", "if(typeof m.stripTypeScriptTypes!=='function'){process.stdout.write('NO_STRIP_TS');process.exit(0);}", "const out=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8'),{mode:'transform'});", "const r=cp.spawnSync(process.execPath,['--input-type=module','--check'],{input:out,encoding:'utf8'});", "if(r.status!==0){process.stderr.write(r.stderr||'esm check failed');process.exit(r.status||1);}")
+		res := sysExec([]any{node, "-e", jsCmd, path}, "")
+		if ((alHead(res) == 0) && alEqual(nth(1, res), "NO_STRIP_TS")) {
+			xarSkip("node(stripTypeScriptTypes)", alCat("typescript syntax check ", path), path)
+			return true, "SKIPPED"
+		} else {
+			return (alHead(res) == 0), nth(2, res)
+		}
+	}
+}
+
+// Validate self-contained rendered Rust via `rustc --edition=2021 --crate-type=lib --emit=metadata`,
+// returning `(values t "SKIPPED")` if `rustc` is absent.
+// !caps: (!io !fs !exec)
+func xarValidateRust(path any, td any) (any, any) {
+	rs := xarWhichCached("rustc", path)
+	if alEqual(rs, "") {
+		xarSkip("rustc", alCat("rust syntax check ", path), path)
+		return true, "SKIPPED"
+	} else {
+		rmeta := xarPathJoin(td, "check.rmeta")
+		res := sysExec([]any{rs, "--edition=2021", "--crate-type=lib", "--emit=metadata", "-o", rmeta, path}, "")
+		xarSafeUnlink(rmeta)
 		return (alHead(res) == 0), nth(2, res)
 	}
 }
@@ -16735,7 +17110,60 @@ func xarStSol1ShebangEof(td any) any {
 	return xarStReport("sol-1-shebang-eof-stdout", ok, func() any { if alTruthy(ok) { return "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" }; return alCat("pipe=", formatSexp(alHead(alTail(rPipe))), " file=", formatSexp(fileBytes), " cmp=", formatSexp(cmpBytes), " unlk=", formatSexp(alHead(alTail(rUnlk))), " u-ent=", formatSexp(uEntries), " sock-rc=", alStr(alHead(rSock))) }())
 }
 
-// Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
+// Regression check for N-23 (`defmacro` in Py/JS/TS/Rust), N-24 (TS hoisted ES `import` outside
+// `export namespace` with docblock preservation & dedup), and N-25 (Rust typed `let`/`let*` of `fn`).
+// !caps: (!io !fs !exec !try)
+func xarStNeonN23N24N25(td any) any {
+	srcMac := alCat(";; Top-level addition macro.\n", "(defmacro add-mac (a b) `(+ ,a ,b))\n", ";; Module with macros.\n", "(module m_mac\n", "  (import result)\n", "  (export try-it when-mac)\n", "  ;; Captures thunk error.\n", "  (defmacro try-it (thunk) `(from-try (xa-try ,thunk)))\n", "  ;; Conditional sequence macro.\n", "  (defmacro when-mac (c &rest body)\n", "    (cond\n", "      ((null body) `(if ,c nil nil))\n", "      (t `(if ,c (progn ,@body) nil)))))\n")
+	srcMacRs := alCat(";; Typed top-level macro.\n", "(defmacro id-num ((x i64)) -> i64 x)\n", "(module m_typed\n", "  ;; Typed module macro.\n", "  (defmacro inc-num ((x i64)) -> i64 (+ x 1)))\n")
+	srcTs := alCat(";; First module doc.\n", "(module mod_a\n", "  (import result)\n", "  (import exp.str :as s)\n", "  (import exp.path :only (join))\n", "  ;; Child doc after imports.\n", "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n", ";; Second module doc.\n", "(module mod_b\n", "  (import exp.str :as s)\n", "  (module inner_b\n", "    (import exp.json :as j)\n", "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n")
+	srcRsLet := alCat("(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n", "  (let (((h (fn (i64) i64)) g)) h))\n", "(def fb ((g (fn (i64) i64))) -> (fn (i64) i64)\n", "  (let* (((h (fn (i64) i64)) g) ((k (fn (i64) i64)) h)) k))\n", "(def fc () -> i64\n", "  (let (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) (funcall h 41)))\n", "(def fc-ret () -> (fn (i64) i64)\n", "  (let* (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) h))\n", "(def fc-cap ((a i64)) -> i64\n", "  (par-let (((h (fn (i64) i64)) (lambda (x) (+ x a)))) (funcall h 41)))\n", "(type F1 (fn (i64) i64))\n", "(def fc-ho ((cb F1)) -> i64\n", "  (let (((h (fn ((fn (i64) i64) i64) i64)) (lambda (g x) (funcall g x))))\n", "    (funcall h cb 41)))\n", "(def fd1 ((xs (vec (fn (i64) i64)))) -> (vec (fn (i64) i64))\n", "  (let (((ys (vec (fn (i64) i64))) xs)) ys))\n", "(def fd2 ((xs (list (fn (i64) i64)))) -> (list (fn (i64) i64))\n", "  (let* (((ys (list (fn (i64) i64))) xs)) ys))\n", "(def fd3 ((p (pair (fn (i64) i64) i64))) -> (pair (fn (i64) i64) i64)\n", "  (let* (((q (pair (fn (i64) i64) i64)) p)) q))\n")
+	pMac := xarParseLisp(srcMac)
+	pMrs := xarParseLisp(srcMacRs)
+	pTs := xarParseLisp(srcTs)
+	pLet := xarParseLisp(srcRsLet)
+	if ((alHead(pMac) == nil) || (alHead(pMrs) == nil) || (alHead(pTs) == nil) || (alHead(pLet) == nil)) {
+		return xarStReport("neon-n23-n24-n25", nil, "parse failure in regression test sources")
+	} else {
+		mPy, _a1, _b1, _c1, _d1 := xarRenderProgramSrc(srcMac, alTail(pMac), "py", nil)
+		mJs, _a2, _b2, _c2, _d2 := xarRenderProgramSrc(srcMac, alTail(pMac), "js", nil)
+		mTs, _a3, _b3, _c3, _d3 := xarRenderProgramSrc(srcMac, alTail(pMac), "ts", nil)
+		mRs, _a4, _b4, _c4, _d4 := xarRenderProgramSrc(srcMac, alTail(pMac), "rust", nil)
+		mrsOut, _a5, _b5, _c5, _d5 := xarRenderProgramSrc(srcMacRs, alTail(pMrs), "rust", nil)
+		tsOut, _a6, _b6, _c6, _d6 := xarRenderProgramSrc(srcTs, alTail(pTs), "ts", nil)
+		letRs, _a7, _b7, _c7, _d7 := xarRenderProgramSrc(srcRsLet, alTail(pLet), "rust", nil)
+		return xarWithPyJsCheck(td, "n23m", mPy, mJs, pyOk, pyErr, jsOk, jsErr, func() any {
+	mtsP := xarPathJoin(td, "n23_mac.ts")
+	tsP := xarPathJoin(td, "n24_hoist.ts")
+	mrsP := xarPathJoin(td, "n23_typed_mac.rs")
+	lrsP := xarPathJoin(td, "n25_let_fn.rs")
+	writeFile(mtsP, mTs)
+	writeFile(tsP, tsOut)
+	writeFile(mrsP, mrsOut)
+	writeFile(lrsP, letRs)
+	mtsOk, mtsErr := xarValidateTs(mtsP)
+	tsOk, tsErr := xarValidateTs(tsP)
+	mrsOk, mrsErr := xarValidateRust(mrsP, td)
+	lrsOk, lrsErr := xarValidateRust(lrsP, td)
+	xarSafeUnlink(mtsP)
+	xarSafeUnlink(tsP)
+	xarSafeUnlink(mrsP)
+	xarSafeUnlink(lrsP)
+	n23Chk := alAnd((!(alTruthy(xarStrContainsP(mPy, "defmacro(")))), func() any { return alAnd((!(alTruthy(xarStrContainsP(mJs, "defmacro(")))), func() any { return alAnd((!(alTruthy(xarStrContainsP(mTs, "defmacro(")))), func() any { return alAnd((!(alTruthy(xarStrContainsP(mRs, "defmacro(")))), func() any { return alAnd(xarHasAll(mPy, "# Top-level addition macro.\n# macro\ndef add_mac(a, b):", "# macro\ndef m_mac__try_it(thunk):", "# macro\ndef m_mac__when_mac(c, *body):"), func() any { return alAnd(xarHasAll(mJs, "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)", "// macro\nfunction m_mac__whenMac(c, ...body)"), func() any { return alAnd(xarHasAll(mTs, "import * as result from \"./result\";", "// macro\nexport function addMac(a: unknown, b: unknown): unknown", "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown"), func() any { return xarHasAll(mRs, "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val", "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val", "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val") }) }) }) }) }) }) })
+	impSPos := stringFind(tsOut, "import * as s from \"./exp/str\";", 0)
+	impSDup := func() any { if (impSPos < 0) { return -1 }; return stringFind(tsOut, "import * as s from \"./exp/str\";", alWrap((impSPos + 1))) }()
+	nsAPos := stringFind(tsOut, "/** First module doc. */\nexport namespace mod_a", 0)
+	impJPos := stringFind(tsOut, "import * as j from \"./exp/json\";", 0)
+	nsBPos := stringFind(tsOut, "/** Second module doc. */\nexport namespace mod_b", 0)
+	n24Chk := alAnd((impSPos >= 0), func() any { return alAnd((impSDup < 0), func() any { return alAnd((nsAPos >= 0), func() any { return alAnd((impSPos < nsAPos), func() any { return alAnd((impJPos >= 0), func() any { return alAnd((nsBPos >= 0), func() any { return alAnd((impJPos < nsBPos), func() any { return alAnd((!(alTruthy(xarStrContainsP(tsOut, "  import ")))), func() any { return xarHasAll(tsOut, "import * as result from \"./result\";", "import { join } from \"./exp/path\";", "  /** Child doc after imports. */\n  export function fa(") }) }) }) }) }) }) }) })
+	n25Chk := alAnd((!(alTruthy(xarStrContainsP(letRs, "let h: impl Fn")))), func() any { return alAnd((!(alTruthy(xarStrContainsP(letRs, "let k: impl Fn")))), func() any { return xarHasAll(letRs, "let h = g;", "let k = h;", "let h = (|x: i64| -> i64 {", "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;", "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;") }) })
+	ok := alAnd(pyOk, func() any { return alAnd(jsOk, func() any { return alAnd(mtsOk, func() any { return alAnd(tsOk, func() any { return alAnd(mrsOk, func() any { return alAnd(lrsOk, func() any { return alAnd(n23Chk, func() any { return alAnd(n24Chk, func() any { return n25Chk }) }) }) }) }) }) }) })
+	return xarStReport("neon-n23-n24-n25", ok, func() any { if alTruthy(ok) { return "N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings" }; return alCat("py=", xarOkstr(pyOk, pyErr), " js=", xarOkstr(jsOk, jsErr), " mts=", xarOkstr(mtsOk, mtsErr), " ts=", xarOkstr(tsOk, tsErr), " mrs=", xarOkstr(mrsOk, mrsErr), " lrs=", xarOkstr(lrsOk, lrsErr), " n23=", func() any { if alTruthy(n23Chk) { return "t" }; return "nil" }(), " n24=", func() any { if alTruthy(n24Chk) { return "t" }; return "nil" }(), " n25=", func() any { if alTruthy(n25Chk) { return "t" }; return "nil" }(), " errs=", pyErr, "|", jsErr, "|", mtsErr, "|", tsErr, "|", mrsErr, "|", lrsErr) }())
+}())
+	}
+}
+
+// Dispatch one numbered self-test case (1..31) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -16800,6 +17228,8 @@ func xarStRunOne(idx any, td any) any {
 		return xarStWave2Typing(td)
 	case 30:
 		return xarStSol1ShebangEof(td)
+	case 31:
+		return xarStNeonN23N24N25(td)
 	default:
 		return nil
 	}
@@ -16937,11 +17367,11 @@ func xarRunSelfTest() any {
 		t0 := sysTimeNs()
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
-		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
+		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 31, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 30, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 31, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
@@ -17130,8 +17560,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 30)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..30): ", sidx))
+			if ((idx < 1) || (idx > 31)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..31): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

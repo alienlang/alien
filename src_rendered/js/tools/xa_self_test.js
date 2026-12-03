@@ -72,10 +72,16 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  * Discovered pure test-assertion macros (via alien-fmt --discover-macros)
  * Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
  */
-defmacro(xatCallOk, bin(fn, exp, msg), quasiquote(xatExpectOkExact([unquote(bin), "--call", unquote(fn)], unquote(exp), unquote(msg))));
+// macro
+function xatCallOk(bin, fn, exp, msg) {
+  return [sym("xat-expect-ok-exact"), [sym("list"), bin, "--call", fn], exp, msg];
+}
 
 /** Invoke a command with two leading flags plus `--call` and assert exact trimmed stdout. */
-defmacro(xatCmdCallOk, bin(arg1, arg2, fn, exp, msg), quasiquote(xatExpectOkExact([unquote(bin), unquote(arg1), unquote(arg2), "--call", unquote(fn)], unquote(exp), unquote(msg))));
+// macro
+function xatCmdCallOk(bin, arg1, arg2, fn, exp, msg) {
+  return [sym("xat-expect-ok-exact"), [sym("list"), bin, arg1, arg2, "--call", fn], exp, msg];
+}
 
 /** Test whether a substring appears anywhere inside a target string. */
 function xatContains(hay, needle) {
@@ -10537,35 +10543,25 @@ function xatMainRun(t0, cfg) {
 }
 
 /** Recursive macro helper chaining sequential phase calls and short-circuiting to cleanup on first error. */
-defmacro(xatRunPhasesStep, td(t0, _rest, steps), ((steps === null) ? quasiquote(xatCleanupAndFinish(unquote(td), unquote(t0), null)) : (() => {
-  const st = head(steps);
-  if ((pairp(st) && al_eq(head(st), sym("bind")))) {
-    return quasiquote((() => {
-  const [unquote, _v] = unquote(nth(2n, st));
-  if ((!(unquote(head(nth(1n, st))) === null))) {
-    return xatCleanupAndFinish(unquote(td), unquote(t0), unquote(head(nth(1n, st))));
+// macro
+function xatRunPhasesStep(td, t0, ...steps) {
+  if ((steps === null)) {
+    return [sym("xat-cleanup-and-finish"), td, t0, null];
   } else {
-    return xatRunPhasesStep(unquote(td), unquote(t0), unquoteSplicing(tail(steps)));
+    const st = head(steps);
+    if ((pairp(st) && al_eq(head(st), sym("bind")))) {
+      return [sym("bind"), nth(1n, st), nth(2n, st), [sym("if"), [sym("not"), [sym("null"), head(nth(1n, st))]], [sym("xat-cleanup-and-finish"), td, t0, head(nth(1n, st))], [sym("xat-run-phases-step"), td, t0, ...tail(steps)]]];
+    } else {
+      return [sym("let"), [[sym("err#"), st]], [sym("if"), [sym("not"), [sym("null"), sym("err#")]], [sym("xat-cleanup-and-finish"), td, t0, sym("err#")], [sym("xat-run-phases-step"), td, t0, ...tail(steps)]]];
+    }
   }
-})());
-  } else {
-    return quasiquote((() => {
-  const err_ = unquote(st);
-  if ((!(err_ === null))) {
-    return xatCleanupAndFinish(unquote(td), unquote(t0), err_);
-  } else {
-    return xatRunPhasesStep(unquote(td), unquote(t0), unquoteSplicing(tail(steps)));
-  }
-})());
-  }
-})()));
+}
 
 /** Macro wrapper sequencing phase steps with shared `td`/`t0` and early exit on failure. */
-defmacro(xatRunPhases, td(t0, _rest, steps), quasiquote((() => {
-  const td_ = unquote(td);
-  const t0_ = unquote(t0);
-  return xatRunPhasesStep(td_, t0_, unquoteSplicing(steps));
-})()));
+// macro
+function xatRunPhases(td, t0, ...steps) {
+  return [sym("let"), [[sym("td#"), td], [sym("t0#"), t0]], [sym("xat-run-phases-step"), sym("td#"), sym("t0#"), ...steps]];
+}
 
 /** Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown. */
 /** @caps !exec */

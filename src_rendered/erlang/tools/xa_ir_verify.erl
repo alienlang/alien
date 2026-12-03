@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 392 fns, 0 structs | 54 effectful]
+% [Alien pure view (erlang) | 403 fns, 0 structs | 57 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
--export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_taint_store_loop/5, xav_taint_store_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_taint_store_loop/5, xav_taint_store_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_fx_guard_edge/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_write_n20_reg/1, xav_write_n22_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_make_edges_fx/8, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_collect_air_reg_n22/5, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_inst_vec/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -1032,7 +1032,7 @@ xav_rt_i64_unbox_p(Tgt) ->
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 % -spec xav_rt_strict_noalloc_set() -> xai_str_set().
 xav_rt_strict_noalloc_set() ->
-    xav_build_set_loop(["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk"], #{}).
+    xav_build_set_loop(["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_tail_guard_chk", "rt_arena_unwind_to", "rt_arena_unwind_to_depth"], #{}).
 
 %% Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
 % -spec xav_rt_rax_only_set() -> xai_str_set().
@@ -3161,55 +3161,167 @@ xav_propagate_edges(Edges, InStates, Wl, FnName) ->
             end
     end.
 
-%% Pair a block's outgoing abstract state with each CFG successor block for edge propagation.
-%% Legacy fixnum guard on block exit:
-%%   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
-%%   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
-%% Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-% -spec xav_legacy_fallthrough_fx_mask(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> integer().
-xav_legacy_fallthrough_fx_mask(Imap, S, E, L2b, FallBlk) ->
-    I0 = al_wrap((E - 1)),
-    case (I0 < al_wrap((S + 1))) of
-        true -> 0;
+%% Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
+% -spec xav_gpr_write_superset(list()) -> integer().
+xav_gpr_write_superset(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 59 -> 65535;
+        AlCase_2 when AlCase_2 =:= 18; AlCase_2 =:= 20 -> 16;
+        19 -> (xav_bit(al_nth(1, Ins)) bor 16);
+        AlCase_3 when AlCase_3 =:= 0; AlCase_3 =:= 3; AlCase_3 =:= 5; AlCase_3 =:= 6; AlCase_3 =:= 7; AlCase_3 =:= 8; AlCase_3 =:= 10; AlCase_3 =:= 13; AlCase_3 =:= 17; AlCase_3 =:= 21; AlCase_3 =:= 22; AlCase_3 =:= 28; AlCase_3 =:= 39; AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 46; AlCase_3 =:= 47; AlCase_3 =:= 48; AlCase_3 =:= 49; AlCase_3 =:= 50; AlCase_3 =:= 51; AlCase_3 =:= 60; AlCase_3 =:= 71; AlCase_3 =:= 75; AlCase_3 =:= 79; AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 85; AlCase_3 =:= 86; AlCase_3 =:= 87; AlCase_3 =:= 88; AlCase_3 =:= 89; AlCase_3 =:= 90; AlCase_3 =:= 91; AlCase_3 =:= 92; AlCase_3 =:= 94; AlCase_3 =:= 95; AlCase_3 =:= 96; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 105; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 114; AlCase_3 =:= 115; AlCase_3 =:= 116; AlCase_3 =:= 117; AlCase_3 =:= 118; AlCase_3 =:= 119; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 136; AlCase_3 =:= 142; AlCase_3 =:= 144; AlCase_3 =:= 150; AlCase_3 =:= 151; AlCase_3 =:= 152; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 161; AlCase_3 =:= 162 -> 0;
+        _ -> {values, _R, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+        case (Wm =:= 0) of
+            true -> 65535;
+            false -> Wm
+        end
+    end.
+
+%% Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`.
+% -spec xav_vid_kill_mask(xai_int_int_map(), integer(), integer(), integer()) -> any().
+xav_vid_kill_mask(Vids, Wmask, R, Nid) ->
+    case (R >= 16) of
+        true -> {values, Vids, Nid};
+        false -> case (not ((Wmask band xav_bit(R)) =:= 0)) of
+            true -> xav_vid_kill_mask(al_put(Vids, R, Nid), Wmask, al_wrap((R + 1)), al_wrap((Nid + 1)));
+            false -> xav_vid_kill_mask(Vids, Wmask, al_wrap((R + 1)), Nid)
+        end
+    end.
+
+%% Forward-simulate intra-block register copy equivalence over `[idx, limit)` where equal IDs guarantee bit-identical 64-bit GPR contents.
+% -spec xav_vid_sim_loop(xai_inst_vec(), integer(), integer(), xai_int_int_map(), integer()) -> xai_int_int_map().
+xav_vid_sim_loop(Imap, Idx, Limit, Vids, Nid) ->
+    case (Idx >= Limit) of
+        true -> Vids;
         false ->
-            Ins0 = al_at(Imap, I0),
-            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
-            case ((al_car(Ins0) =:= 5) andalso (al_nth(1, Ins0) =:= "ne") andalso al_truthy(begin
-    Tgt = al_nth(2, Ins0),
-    case xav_trap_label_p(Tgt) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> begin
-        Tk = xav_lbl_key(Tgt),
-        (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
-    end end
-end) andalso (al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
+            Ins = al_at(Imap, Idx),
+            Op = al_car(Ins),
+            case (Op =:= 1) of
                 true ->
-                    Tr = al_nth(1, Ins1),
-                    M0 = xav_bit(Tr),
-                    case (al_wrap((I0 - 3)) >= S) of
-                        true ->
-                            Ins2 = al_at(Imap, al_wrap((I0 - 2))),
-                            Ins3 = al_at(Imap, al_wrap((I0 - 3))),
-                            case ((al_car(Ins2) =:= 25) andalso (al_nth(1, Ins2) =:= Tr) andalso (al_car(Ins3) =:= 1) andalso (al_nth(1, Ins3) =:= Tr)) of
-                                true -> (M0 bor (xav_bit(al_nth(2, Ins2)) bor xav_bit(al_nth(2, Ins3))));
-                                false -> M0
-                            end;
-                        false -> M0
-                    end;
-                false -> 0
+                    D = al_nth(1, Ins),
+                    S = al_nth(2, Ins),
+                    xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, al_put(Vids, D, al_map_get_or(Vids, S, S)), Nid);
+                false ->
+                    Wm = xav_gpr_write_superset(Ins),
+                    case (Wm =:= 0) of
+                        true -> xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, Vids, Nid);
+                        false -> case (Wm =:= 65535) of
+                            true -> xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, #{}, 16);
+                            false -> {values, V2, Nid2} = xav_vid_kill_mask(Vids, Wm, 0, Nid),
+                            xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, V2, Nid2)
+                        end
+                    end
             end
     end.
 
-%% Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge.
+%% Collect the 16-bit mask of all GPRs whose simulated value ID equals `v1` or `v2`.
+% -spec xav_vid_match_mask_loop(xai_int_int_map(), integer(), integer(), integer(), integer()) -> integer().
+xav_vid_match_mask_loop(Vids, V1, V2, R, Acc) ->
+    case (R >= 16) of
+        true -> Acc;
+        false ->
+            Vr = al_map_get_or(Vids, R, R),
+            xav_vid_match_mask_loop(Vids, V1, V2, al_wrap((R + 1)), case ((Vr =:= V1) orelse (Vr =:= V2)) of
+    true -> (Acc bor xav_bit(R));
+    false -> Acc
+end)
+    end.
+
+%% Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
+%% Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+%% Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
+% -spec xav_fx_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> any().
+xav_fx_guard_edge(Imap, S, E, L2b, FallBlk) ->
+    I0 = al_wrap((E - 1)),
+    case (I0 < al_wrap((S + 1))) of
+        true -> {values, -1, 0};
+        false ->
+            Ins0 = al_at(Imap, I0),
+            Op0 = al_car(Ins0),
+            FxBlk = case (not ((Op0 =:= 5) orelse (Op0 =:= 6))) of
+                true -> -1;
+                false ->
+                    Cc = al_nth(1, Ins0),
+                    Tgt = al_nth(2, Ins0),
+                    case (Cc =:= "ne") of
+                        true -> case (al_truthy(xav_trap_label_p(Tgt)) orelse al_truthy(begin
+    Tk = xav_lbl_key(Tgt),
+    (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
+end)) of
+                            true -> FallBlk;
+                            false -> -1
+                        end;
+                        false -> case (Cc =:= "e") of
+                            true -> Tk_1 = xav_lbl_key(Tgt),
+                            case (maps:is_key(Tk_1, L2b) andalso (not (maps:get(Tk_1, L2b, nil) =:= FallBlk))) of
+                                true -> maps:get(Tk_1, L2b, nil);
+                                false -> -1
+                            end;
+                            false -> -1
+                        end
+                    end
+            end,
+            case (FxBlk < 0) of
+                true -> {values, -1, 0};
+                false ->
+                    Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+                    case ((al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
+                        true -> Tr = al_nth(1, Ins1),
+                        case ((al_wrap((I0 - 2)) >= S) andalso al_truthy(begin
+    Ins2 = al_at(Imap, al_wrap((I0 - 2))),
+    ((al_car(Ins2) =:= 25) andalso (al_nth(1, Ins2) =:= Tr))
+end)) of
+                            true ->
+                                Ins2_1 = al_at(Imap, al_wrap((I0 - 2))),
+                                R2 = al_nth(2, Ins2_1),
+                                Vids = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 2)), #{}, 16),
+                                V1 = al_map_get_or(Vids, Tr, Tr),
+                                V2 = al_map_get_or(Vids, R2, R2),
+                                {values, FxBlk, xav_vid_match_mask_loop(Vids, V1, V2, 0, 0)};
+                            false ->
+                                Vids_1 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 1)), #{}, 16),
+                                V1_1 = al_map_get_or(Vids_1, Tr, Tr),
+                                {values, FxBlk, xav_vid_match_mask_loop(Vids_1, V1_1, V1_1, 0, 0)}
+                        end;
+                        false -> case ((I0 >= al_wrap((S + 2))) andalso (((al_car(Ins1) =:= 28) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) orelse ((al_car(Ins1) =:= 10) andalso (al_nth(2, Ins1) =:= 0))) andalso al_truthy(begin
+    Ins2_2 = al_at(Imap, al_wrap((I0 - 2))),
+    ((al_car(Ins2_2) =:= 31) andalso (al_nth(1, Ins2_2) =:= al_nth(1, Ins1)) andalso (al_nth(2, Ins2_2) =:= 7))
+end)) of
+                            true -> Tmp = al_nth(1, al_at(Imap, al_wrap((I0 - 2)))),
+                            case ((al_wrap((I0 - 3)) >= S) andalso al_truthy(begin
+    Ins3 = al_at(Imap, al_wrap((I0 - 3))),
+    ((al_car(Ins3) =:= 25) andalso (al_nth(1, Ins3) =:= Tmp))
+end)) of
+                                true ->
+                                    Ins3_1 = al_at(Imap, al_wrap((I0 - 3))),
+                                    R2_1 = al_nth(2, Ins3_1),
+                                    Vids_2 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 3)), #{}, 16),
+                                    V1_2 = al_map_get_or(Vids_2, Tmp, Tmp),
+                                    V2_1 = al_map_get_or(Vids_2, R2_1, R2_1),
+                                    {values, FxBlk, xav_vid_match_mask_loop(Vids_2, V1_2, V2_1, 0, 0)};
+                                false ->
+                                    Vids_3 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 2)), #{}, 16),
+                                    V1_3 = al_map_get_or(Vids_3, Tmp, Tmp),
+                                    {values, FxBlk, xav_vid_match_mask_loop(Vids_3, V1_3, V1_3, 0, 0)}
+                            end;
+                            false -> {values, -1, 0}
+                        end
+                    end
+            end
+    end.
+
+%% Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`).
 % -spec xav_pair_succs_fx(xai_int_list(), list(), integer(), integer(), xai_edge_list()) -> xai_edge_list().
-xav_pair_succs_fx(Succs, St, FallBlk, FxClr, Acc) ->
+xav_pair_succs_fx(Succs, St, FxBlk, FxClr, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
         false ->
             Sb = al_car(Succs),
-            Est = case ((not (FxClr =:= 0)) andalso (Sb =:= FallBlk)) of
+            Est = case ((not (FxClr =:= 0)) andalso (Sb =:= FxBlk)) of
                 true -> xav_mk_st(al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), (al_nth(9, St) band ((FxClr bxor 65535) band 65535)));
                 false -> St
             end,
-            xav_pair_succs_fx(al_cdr(Succs), St, FallBlk, FxClr, [[Sb | Est] | Acc])
+            xav_pair_succs_fx(al_cdr(Succs), St, FxBlk, FxClr, [[Sb | Est] | Acc])
     end.
 
 %% Worklist fixed-point loop over CFG blocks
@@ -3234,8 +3346,8 @@ xav_cfg_worklist(Wl, InStates, Nb, Bmap, Imap, Llist, L2b, FnName, RtTbls, FnMvM
                         true -> {values, nil, InStates, FnNoalloc, Err};
                         false ->
                             Na2 = case FnNoalloc of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xav_flag_p(al_nth(2, OutSt), 512) end,
-                            FxClr = xav_legacy_fallthrough_fx_mask(Imap, S, E, L2b, al_wrap((B + 1))),
-                            AllEdges = xav_pair_succs_fx(Succs, OutSt, al_wrap((B + 1)), FxClr, CatchEdges),
+                            {values, FxBlk, FxClr} = xav_fx_guard_edge(Imap, S, E, L2b, al_wrap((B + 1))),
+                            AllEdges = xav_pair_succs_fx(Succs, OutSt, FxBlk, FxClr, CatchEdges),
                             {values, Pok, In2, Wl2, Perr} = xav_propagate_edges(AllEdges, InStates, Rem, FnName),
                             case (Pok =:= nil orelse Pok =:= []) of
                                 true -> {values, nil, In2, Na2, Perr};
@@ -4446,7 +4558,7 @@ xav_run_check_encoder(Comp, Td) ->
 
 %% Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
 xav_negative_tests() ->
-    [xav_neg_case("neg-stack-unbalanced", nil, [0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]), xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]), xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]), xav_neg_case("neg-framed-missing-r14-restore", nil, [0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, [20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, [20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, [20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, [20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, [20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-caller-saved-xmm12-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]), xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]), xav_neg_case("neg-c2-unsaved-rbx-restore", nil, [0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c2-push-before-rbp", nil, [0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c3-pre-prodone-retaddr", nil, [0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, [12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, [92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, [20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, [0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c6-fallthrough-eof", nil, [0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", nil, [0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, [92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]), xav_neg_framed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, [1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", nil, [0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_neg_case("neg-f1-f64-at-call", true, [0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]), xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, [20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, [20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, [20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", nil, [0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]), xav_neg_case("neg-f4-empty-jtbl-spoof", nil, [0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, [20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, [20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, [92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", nil, [0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-8-nslots-smash", nil, [0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, [20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", nil, [0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", nil, [0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, [20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", nil, [0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", nil, [0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", nil, [0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", nil, [0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, [20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, [20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, [20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, [20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", nil, [0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, [20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-uninit", nil, "xfn_neggcd1", 3, [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-stale", nil, "xfn_neggcd2", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, [12, 4, 16], [142, 5, -8, 2]), xav_neg_framed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, [142, 5, -8, 4]), xav_neg_framed("neg-gcd-live-slot-uncounted", nil, "xfn_neggcd5", 3, [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, [12, 4, 16], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-merge-raw-in-scanned-slot", nil, "xfn_neggcd7", 3, [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", ".Lgcd7"], [142, 5, -8, 4], [0, ".Lgcd7"], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-staged-outside-window", nil, "xfn_neggcd8", 3, [12, 4, 16], [142, 5, -40, 7], [142, 5, -48, 7], [14, 6, 5, -48], [4, 7, 2], [9, "rt_b_list"]), xav_neg_framed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, [12, 4, 512], [142, 5, -8, 55]), xav_neg_framed("neg-gcd-count-covers-raw-float", nil, "xfn_neggcd10", 3, [12, 4, 16], [92, 0, 7], [96, 4, 8, 0], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-movss-uninit-read", nil, "xfn_neggcd11", 3, [12, 4, 16], [92, 0, 7], [115, 4, 8, 0], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-unaligned-movsd-uninit-read", nil, "xfn_neggcd12", 3, [12, 4, 16], [92, 0, 7], [96, 5, -44, 0], [2, 0, 5, -48]), xav_neg_framed("neg-gcd-stale-movss-launder", nil, "xfn_neggcd13", 3, [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -48, 0], [2, 1, 5, -48]), xav_neg_framed("neg-gcd-partial-gpr-below-window", nil, "xfn_neggcd14", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 1, 12345], [136, 5, -40, 1], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-unaligned-gpr-below-window", nil, "xfn_neggcd15", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [4, 1, 12345], [3, 5, -44, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"])].
+    [xav_neg_case("neg-stack-unbalanced", nil, [0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]), xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]), xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]), xav_neg_case("neg-framed-missing-r14-restore", nil, [0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, [20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, [20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, [20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, [20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, [20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-caller-saved-xmm12-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]), xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]), xav_neg_case("neg-c2-unsaved-rbx-restore", nil, [0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c2-push-before-rbp", nil, [0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c3-pre-prodone-retaddr", nil, [0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, [12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, [92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, [20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, [0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c6-fallthrough-eof", nil, [0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", nil, [0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, [92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]), xav_neg_framed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, [1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", nil, [0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_neg_case("neg-f1-f64-at-call", true, [0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]), xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, [20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, [20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, [20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", nil, [0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]), xav_neg_case("neg-f4-empty-jtbl-spoof", nil, [0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, [20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, [20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, [92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", nil, [0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-8-nslots-smash", nil, [0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, [20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", nil, [0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", nil, [0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, [20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", nil, [0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", nil, [0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", nil, [0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", nil, [0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, [20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, [20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, [20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, [20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", nil, [0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, [20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-uninit", nil, "xfn_neggcd1", 3, [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-stale", nil, "xfn_neggcd2", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, [12, 4, 16], [142, 5, -8, 2]), xav_neg_framed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, [142, 5, -8, 4]), xav_neg_framed("neg-gcd-live-slot-uncounted", nil, "xfn_neggcd5", 3, [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, [12, 4, 16], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-merge-raw-in-scanned-slot", nil, "xfn_neggcd7", 3, [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", ".Lgcd7"], [142, 5, -8, 4], [0, ".Lgcd7"], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-staged-outside-window", nil, "xfn_neggcd8", 3, [12, 4, 16], [142, 5, -40, 7], [142, 5, -48, 7], [14, 6, 5, -48], [4, 7, 2], [9, "rt_b_list"]), xav_neg_framed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, [12, 4, 512], [142, 5, -8, 55]), xav_neg_framed("neg-gcd-count-covers-raw-float", nil, "xfn_neggcd10", 3, [12, 4, 16], [92, 0, 7], [96, 4, 8, 0], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-movss-uninit-read", nil, "xfn_neggcd11", 3, [12, 4, 16], [92, 0, 7], [115, 4, 8, 0], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-unaligned-movsd-uninit-read", nil, "xfn_neggcd12", 3, [12, 4, 16], [92, 0, 7], [96, 5, -44, 0], [2, 0, 5, -48]), xav_neg_framed("neg-gcd-stale-movss-launder", nil, "xfn_neggcd13", 3, [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -48, 0], [2, 1, 5, -48]), xav_neg_framed("neg-gcd-partial-gpr-below-window", nil, "xfn_neggcd14", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 1, 12345], [136, 5, -40, 1], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-unaligned-gpr-below-window", nil, "xfn_neggcd15", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [4, 1, 12345], [3, 5, -44, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-n20-or-clobbered-alias", nil, "xfn_negn20a", 4, [20, 7], [4, 0, 8], [4, 6, 8], [1, 7, 0], [4, 7, 7], [25, 0, 6], [13, 0, 7], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-n20-add-not-or-guard", nil, "xfn_negn20b", 4, [20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [23, 0, 6], [13, 0, 7], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-n20-wrong-edge-je", nil, "xfn_negn20c", 4, [20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [25, 0, 6], [13, 0, 7], [5, "e", ".Ln20c_ok"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [0, ".Ln20c_ok"], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-n20-test-mask6-incomplete", nil, "xfn_negn20d", 4, [20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [25, 0, 6], [13, 0, 6], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"])].
 
 %% Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 % !caps: !io
@@ -4555,6 +4667,22 @@ xav_run_pos_targets_loop(Targets, Comp, Td, TotFns, TotInsts, Verbose) ->
 xav_write_cmp_i_reg(Td) ->
     Lp = (Td ++ "/reg_cmp_i.aln"),
     _W = write_file(Lp, ("(def leaf-le (a b) (<= a b))\n" ++ "(def leaf-ge (a b) (>= a b))\n" ++ "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" ++ "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n")),
+    Lp.
+
+%% Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path.
+% !caps: !fs
+% -spec xav_write_n20_reg(string()) -> string().
+xav_write_n20_reg(Td) ->
+    Lp = (Td ++ "/reg_n20.aln"),
+    _W = write_file(Lp, ("(def comb ((i i64) (n i64) (acc i64)) -> i64\n" ++ "  (if (>= i n)\n" ++ "    acc\n" ++ "    (let ((xs (list 0 i)))\n" ++ "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n" ++ "(def add-nth ((xs (list i64)) (x i64)) -> i64\n" ++ "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n" ++ "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n")),
+    Lp.
+
+%% Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path.
+% !caps: !fs
+% -spec xav_write_n22_reg(string()) -> string().
+xav_write_n22_reg(Td) ->
+    Lp = (Td ++ "/reg_n22.aln"),
+    _W = write_file(Lp, ("(def throw2 () (return-val (values 10 20)))\n" ++ "(def throw3 () (return-val (values 10 20 30)))\n" ++ "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n" ++ "(def throw-loop ((i i64) (n i64))\n" ++ "  (if (>= i n)\n" ++ "    (return-val (values i (+ i 1) (+ i 2)))\n" ++ "    (if (= i 3)\n" ++ "      (return-val (values 100 200))\n" ++ "      (throw-loop (+ i 1) n))))\n" ++ "(def throw-arena ((x i64))\n" ++ "  (with-arena\n" ++ "    (let ((xs (list x (+ x 1))))\n" ++ "      (return-val (values (car xs) (car (cdr xs)))))))\n" ++ "(def main ()\n" ++ "  (list\n" ++ "    (mv-let (a b) (catch-return (throw2)) (list a b))\n" ++ "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n" ++ "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n" ++ "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n" ++ "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n" ++ "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n")),
     Lp.
 
 %% Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
@@ -6093,7 +6221,10 @@ xav_amir_mem_info(Ins) ->
 %%   1: nslots        (int >= 0 from prologue push-i)
 %%   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
 %%                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
-%%                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
+%%                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd;
+%%                     11=r9-catch-ptr: r9 holds a checked non-null catch-frame pointer from gs:[208];
+%%                     12=mv-marker-ok: gs:[224]==rsp proven; 13=r11-mv-cnt: r11==gs:[216] while bit 12 set;
+%%                     14=mv-regs-clean: rdx/rcx/r8 untouched since user call or catch-handler entry)
 %%   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 %%   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 %%   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -6322,7 +6453,7 @@ xav_amir_st_merge(Old, New, FnName, Blk) ->
                     true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR saved-root slot offsets mismatch at merge")};
                     false -> StructFl = (Fl1 band 1087),
                     DirtyFl = ((Fl1 bor Fl2) band 448),
-                    ProFl = ((Fl1 band Fl2) band 512),
+                    ProFl = ((Fl1 band Fl2) band 31232),
                     Mfl = ((StructFl bor (DirtyFl bor ProFl)) bor al_wrap((case (xav_hi(Fl1) > xav_hi(Fl2)) of
     true -> xav_hi(Fl1);
     false -> xav_hi(Fl2)
@@ -6730,9 +6861,28 @@ end)),
                                                                             false -> F2
                                                                         end
                                                                     end,
-                                                                    F4 = case al_truthy(IsUncountedCsSave) of
-                                                                        true -> xav_flag_set(F3, xav_amir_cs_saved_bit(al_nth(3, Ins)));
+                                                                    F3b = case (not ((Wmask band 512) =:= 0)) of
+                                                                        true -> xav_flag_clr(F3, 2048);
                                                                         false -> F3
+                                                                    end,
+                                                                    MvCmovP = xav_amir_mv_cmov_ok_p(PrevIns, Ins, case al_truthy(xav_flag_p(F3b, 4096)) of true -> case al_truthy(xav_flag_p(F3b, 8192)) of true -> xav_flag_p(F3b, 16384); false -> nil end; false -> nil end, Vk),
+                                                                    F3c = case ((Op =:= 18) orelse (Op =:= 19) orelse (Op =:= 20) orelse (not ((Wmask band 16) =:= 0)) orelse (((Op =:= 71) orelse (Op =:= 150)) andalso ((al_nth(1, Ins) =:= 224) orelse (al_nth(1, Ins) =:= 216)))) of
+                                                                        true -> xav_flag_clr(F3b, 28672);
+                                                                        false -> case ((Op =:= 70) andalso (al_nth(1, Ins) =:= 11) andalso (al_nth(2, Ins) =:= 216) andalso al_truthy(xav_flag_p(F3b, 4096))) of
+                                                                            true -> xav_flag_set(F3b, 8192);
+                                                                            false -> Fc0 = case (not ((Wmask band 2048) =:= 0)) of
+                                                                                true -> xav_flag_clr(F3b, 8192);
+                                                                                false -> F3b
+                                                                            end,
+                                                                            case ((not al_truthy(MvCmovP)) andalso (not ((Wmask band 262) =:= 0))) of
+                                                                                true -> xav_flag_clr(Fc0, 16384);
+                                                                                false -> Fc0
+                                                                            end
+                                                                        end
+                                                                    end,
+                                                                    F4 = case al_truthy(IsUncountedCsSave) of
+                                                                        true -> xav_flag_set(F3c, xav_amir_cs_saved_bit(al_nth(3, Ins)));
+                                                                        false -> F3c
                                                                     end,
                                                                     Soffs1 = case al_truthy(IsUncountedCsSave) of
                                                                         true -> al_put(Soffs, al_nth(3, Ins), Disp);
@@ -6861,7 +7011,7 @@ end)) of
                                                                                                         false -> nil
                                                                                                     end,
                                                                                                     Nfl_2 = case (R_1 =:= 5) of
-                                                                                                        true -> xav_flag_clr(F4, 575);
+                                                                                                        true -> xav_flag_clr(F4, 2623);
                                                                                                         false -> xav_flag_clr(F4, 512)
                                                                                                     end,
                                                                                                     Nsoffs = case (R_1 =:= 5) of
@@ -6894,7 +7044,7 @@ end)) of
                                                                                     false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 5)) of
                                                                                         true -> case (not (al_truthy(Framed) andalso al_truthy(RbpSaved))) of
                                                                                             true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": illegal mov rsp, rbp")};
-                                                                                            false -> {values, true, xav_amir_mk_st(-8, Nslots, xav_flag_clr(F4, 571), Am1, B1, Vk, #{}, #{}, Aux1, Nfx), nil}
+                                                                                            false -> {values, true, xav_amir_mk_st(-8, Nslots, xav_flag_clr(F4, 2619), Am1, B1, Vk, #{}, #{}, Aux1, Nfx), nil}
                                                                                         end;
                                                                                         false -> case ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4)) of
                                                                                             true -> K = al_nth(2, Ins),
@@ -6983,7 +7133,14 @@ end)};
                                                                                                                                 Naux = xav_amir_pack_aux(0, ((Aux1 bsr 16) band 49160), 0),
                                                                                                                                 Nnfx0 = (Nfx band ((Gset bxor 65535) band 65535)),
                                                                                                                                 Nnfx_1 = xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt)),
-                                                                                                                                {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Nam, Nb1, Vk1, case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso al_truthy(xav_flag_p(F4, 1024))) of
+                                                                                                                                NflCall = begin
+                                                                                                                                    Fc = xav_flag_clr(F4, 31232),
+                                                                                                                                    case al_truthy(IsUserCall) of
+                                                                                                                                        true -> xav_flag_set(Fc, 16384);
+                                                                                                                                        false -> Fc
+                                                                                                                                    end
+                                                                                                                                end,
+                                                                                                                                {values, true, xav_amir_mk_st(Rsp, Nslots, NflCall, Nam, Nb1, Vk1, case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso al_truthy(xav_flag_p(F4, 1024))) of
     true -> xav_amir_uninit_below_window(al_wrap((Rsp + 8)), -8, Nslots, Rslots, true);
     false -> Rslots
 end, Soffs1, Naux, Nnfx_1), nil}
@@ -7036,9 +7193,15 @@ end, Soffs1, Naux, Nnfx_1), nil}
                                                                                                                 end;
                                                                                                                 false -> case (not ((Wmask band 16) =:= 0)) of
                                                                                                                     true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to rsp")};
-                                                                                                                    false ->
-                                                                                                                        {values, Nvk, Nrslots_4, Nnfx_2} = xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPushi, Nhi, Amask, Aux, Vk, Rslots, Nfx, CodeLbls),
-                                                                                                                        {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Nvk, Nrslots_4, Soffs1, Aux1, Nnfx_2), nil}
+                                                                                                                    false -> case al_truthy(MvCmovP) of
+                                                                                                                        true -> D = al_nth(2, Ins),
+                                                                                                                        S = al_nth(3, Ins),
+                                                                                                                        Nvk = xav_vk_set(Vk, D, 1),
+                                                                                                                        Nnfx_2 = xav_nfx_put(Nfx, D, case xav_nfx_p(Nfx, D) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xav_nfx_p(Nfx, S) end),
+                                                                                                                        {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Nvk, Rslots, Soffs1, Aux1, Nnfx_2), nil};
+                                                                                                                        false -> {values, Nvk_1, Nrslots_4, Nnfx_3} = xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPushi, Nhi, Amask, Aux, Vk, Rslots, Nfx, CodeLbls),
+                                                                                                                        {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Nvk_1, Nrslots_4, Soffs1, Aux1, Nnfx_3), nil}
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -7080,31 +7243,94 @@ xav_vk_clobber_mask_loop(Vk, Mask, R) ->
             xav_vk_clobber_mask_loop(Vk1, Mask, al_wrap((R + 1)))
     end.
 
+%% Return true when `ins` is a multi-value nil-clamping `cmovle` right after `cmp r11, k`
+%% with proven `gs:[224] == rsp`, `r11 == gs:[216]`, and a tagged fallback operand `src`.
+% -spec xav_amir_mv_cmov_ok_p(any(), list(), boolean(), integer()) -> boolean().
+xav_amir_mv_cmov_ok_p(PrevIns, Ins, MvCntOk, Vk) ->
+    case al_truthy(MvCntOk) of true -> case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 10) of true -> case (al_nth(1, PrevIns) =:= 11) of true -> case (al_car(Ins) =:= 76) of true -> case (al_nth(1, Ins) =:= "le") of true -> case (xav_vk_get(Vk, al_nth(3, Ins)) =:= 1) of true -> begin
+        K = al_nth(2, PrevIns),
+        D = al_nth(2, Ins),
+        (((K =:= 1) andalso (D =:= 2)) orelse ((K =:= 2) andalso (D =:= 1)) orelse ((K =:= 3) andalso (D =:= 8)))
+    end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+
+%% Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
+%% proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
+% -spec xav_amir_fallthrough_mv_marker_p(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> boolean().
+xav_amir_fallthrough_mv_marker_p(Imap, S, E, L2b, FallBlk) ->
+    case (al_wrap((E - S)) >= 3) of true -> begin
+        I2 = al_at(Imap, al_wrap((E - 3))),
+        I1 = al_at(Imap, al_wrap((E - 2))),
+        I0 = al_at(Imap, al_wrap((E - 1))),
+        case (al_car(I2) =:= 70) of true -> case (al_nth(2, I2) =:= 224) of true -> case (al_car(I1) =:= 22) of true -> case (al_nth(1, I1) =:= al_nth(1, I2)) of true -> case (al_nth(2, I1) =:= 4) of true -> case ((al_car(I0) =:= 5) orelse (al_car(I0) =:= 6)) of true -> case (al_nth(1, I0) =:= "ne") of true -> begin
+            Tgt = al_nth(2, I0),
+            case xav_trap_label_p(Tgt) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> begin
+                Tk = xav_lbl_key(Tgt),
+                (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
+            end end
+        end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end
+    end; false -> nil end.
+
+%% Return true when basic block `[s, e)` ends with `(70 9 208) (10 9 0) (5 "e" "rt_unwind_return")`,
+%% proving `r9` holds a valid non-null catch-frame pointer on the fallthrough edge.
+% -spec xav_amir_fallthrough_catch_ptr_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_amir_fallthrough_catch_ptr_p(Imap, S, E) ->
+    ((al_wrap((E - S)) >= 3) andalso (al_at(Imap, al_wrap((E - 3))) =:= [70, 9, 208]) andalso (al_at(Imap, al_wrap((E - 2))) =:= [10, 9, 0]) andalso (al_at(Imap, al_wrap((E - 1))) =:= [5, "e", "rt_unwind_return"])).
+
+%% Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
+%% that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
+% -spec xav_amir_catch_arena_unwind_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_amir_catch_arena_unwind_p(Imap, Idx, End) ->
+    ((al_wrap((Idx + 20)) =:= End) andalso (al_at(Imap, Idx) =:= [18, 7]) andalso (al_at(Imap, al_wrap((Idx + 1))) =:= [18, 2]) andalso (al_at(Imap, al_wrap((Idx + 2))) =:= [18, 1]) andalso (al_at(Imap, al_wrap((Idx + 3))) =:= [18, 8]) andalso (al_at(Imap, al_wrap((Idx + 4))) =:= [18, 9]) andalso (al_at(Imap, al_wrap((Idx + 5))) =:= [1, 10, 4]) andalso (al_at(Imap, al_wrap((Idx + 6))) =:= [31, 4, -16]) andalso (al_at(Imap, al_wrap((Idx + 7))) =:= [18, 10]) andalso (al_at(Imap, al_wrap((Idx + 8))) =:= [12, 4, 8]) andalso (al_at(Imap, al_wrap((Idx + 9))) =:= [2, 7, 9, 8]) andalso (al_at(Imap, al_wrap((Idx + 10))) =:= [1, 6, 9]) andalso (al_at(Imap, al_wrap((Idx + 11))) =:= [9, "rt_arena_unwind_to"]) andalso (al_at(Imap, al_wrap((Idx + 12))) =:= [11, 4, 8]) andalso (al_at(Imap, al_wrap((Idx + 13))) =:= [19, 10]) andalso (al_at(Imap, al_wrap((Idx + 14))) =:= [1, 4, 10]) andalso (al_at(Imap, al_wrap((Idx + 15))) =:= [19, 9]) andalso (al_at(Imap, al_wrap((Idx + 16))) =:= [19, 8]) andalso (al_at(Imap, al_wrap((Idx + 17))) =:= [19, 1]) andalso (al_at(Imap, al_wrap((Idx + 18))) =:= [19, 2]) andalso (al_at(Imap, al_wrap((Idx + 19))) =:= [19, 7])).
+
+%% Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
+%% publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
+% -spec xav_amir_catch_ret_tail_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_amir_catch_ret_tail_p(Imap, Idx, End) ->
+    case (al_wrap((Idx + 11)) =:= End) of true -> case al_truthy(begin
+    I0 = al_at(Imap, Idx),
+    ((is_list(I0) andalso I0 =/= []) andalso (xav_list_len(I0) =:= 3) andalso (al_car(I0) =:= 4) andalso (al_nth(1, I0) =:= 11) andalso is_number(al_nth(2, I0)) andalso (al_nth(2, I0) >= 2) andalso (al_nth(2, I0) =< 8))
+end) of true -> ((al_at(Imap, al_wrap((Idx + 1))) =:= [71, 216, 11]) andalso (al_at(Imap, al_wrap((Idx + 2))) =:= [2, 10, 9, 16]) andalso (al_at(Imap, al_wrap((Idx + 3))) =:= [71, 224, 10]) andalso (al_at(Imap, al_wrap((Idx + 4))) =:= [2, 10, 9, 0]) andalso (al_at(Imap, al_wrap((Idx + 5))) =:= [71, 208, 10]) andalso (al_at(Imap, al_wrap((Idx + 6))) =:= [2, 5, 9, 8]) andalso (al_at(Imap, al_wrap((Idx + 7))) =:= [2, 4, 9, 16]) andalso (al_at(Imap, al_wrap((Idx + 8))) =:= [2, 11, 9, 24]) andalso (al_at(Imap, al_wrap((Idx + 9))) =:= [1, 0, 7]) andalso (al_at(Imap, al_wrap((Idx + 10))) =:= [60, 11])); false -> nil end; false -> nil end.
+
 %% Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
 % -spec xav_amir_exec_blk(integer(), integer(), xai_inst_vec(), list(), string(), any(), boolean(), xai_str_int_map(), list(), xai_str_set(), xai_edge_list(), any(), integer(), integer(), integer()) -> any().
 xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, L2b, RtTbls, CodeLbls, CatchEdges, PrevIns, PrevVk, PrevAux, PrevNfx) ->
     case (Idx >= End) of
         true -> {values, true, St, CatchEdges, nil};
-        false ->
-            Ins = al_at(Imap, Idx),
-            IsLast = (Idx =:= al_wrap((End - 1))),
-            CurVk = al_nth(5, St),
-            CurAux = al_nth(8, St),
-            CurNfx = al_nth(9, St),
-            {values, Ok, Nst, Err} = xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, case al_truthy(IsLast) of true -> IsJtbl; false -> nil end, L2b, RtTbls, CodeLbls),
-            case (Ok =:= nil orelse Ok =:= []) of
-                true -> {values, nil, St, CatchEdges, Err};
-                false ->
-                    Ce2 = case ((al_car(Ins) =:= 15) andalso maps:is_key(xav_lbl_key(al_nth(2, Ins)), L2b)) of
-                        true ->
-                            Hblk = maps:get(xav_lbl_key(al_nth(2, Ins)), L2b, nil),
-                            Hvk = xav_vk_set(xav_vk_clobber_mask_loop(al_nth(5, Nst), 4038, 0), 0, 1),
-                            Hst = xav_amir_mk_st(al_nth(0, Nst), al_nth(1, Nst), xav_flag_clr(al_nth(2, Nst), 512), 4096, 0, Hvk, al_nth(6, Nst), al_nth(7, Nst), xav_amir_pack_aux(0, ((al_nth(8, Nst) bsr 16) band 49160), 0), (al_nth(9, Nst) band 53256)),
-                            [[Hblk | Hst] | CatchEdges];
-                        false -> CatchEdges
-                    end,
-                    xav_amir_exec_blk(al_wrap((Idx + 1)), End, Imap, Nst, FnName, MetaNgc, IsJtbl, L2b, RtTbls, CodeLbls, Ce2, Ins, CurVk, CurAux, CurNfx)
+        false -> case (al_truthy(xav_amir_catch_arena_unwind_p(Imap, Idx, End)) andalso al_truthy(begin
+    Rsp = al_nth(0, St),
+    Fl = al_nth(2, St),
+    Soffs = al_nth(7, St),
+    case al_truthy(xav_flag_p(Fl, 2048)) of true -> case al_truthy(xav_flag_p(Fl, 1)) of true -> case al_truthy(xav_flag_p(Fl, 2)) of true -> ((not al_truthy(xav_flag_p(Fl, 512))) andalso (Rsp =< -16) andalso ((Rsp band 7) =:= 0) andalso (not al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs), Soffs, al_wrap((Rsp - 32)), al_wrap((Rsp + 8)))))); false -> nil end; false -> nil end; false -> nil end
+end)) of
+            true -> Nst = xav_amir_mk_st(al_nth(0, St), al_nth(1, St), xav_flag_clr(al_nth(2, St), 29184), ((al_nth(3, St) band 53256) bor 4096), (al_nth(4, St) band 53256), xav_vk_clobber_mask_loop(al_nth(5, St), 3137, 0), al_nth(6, St), al_nth(7, St), xav_amir_pack_aux(0, ((al_nth(8, St) bsr 16) band 49160), 0), (al_nth(9, St) band 62398)),
+            {values, true, Nst, CatchEdges, nil};
+            false -> case (al_truthy(xav_amir_catch_ret_tail_p(Imap, Idx, End)) andalso al_truthy(begin
+    Rsp_1 = al_nth(0, St),
+    Fl_1 = al_nth(2, St),
+    case al_truthy(xav_flag_p(Fl_1, 2048)) of true -> case al_truthy(xav_flag_p(Fl_1, 1)) of true -> case al_truthy(xav_flag_p(Fl_1, 2)) of true -> ((not al_truthy(xav_flag_p(Fl_1, 512))) andalso (Rsp_1 =< 0) andalso ((Rsp_1 band 7) =:= 0)); false -> nil end; false -> nil end; false -> nil end
+end)) of
+                true -> {values, true, St, CatchEdges, nil};
+                false -> Ins = al_at(Imap, Idx),
+                IsLast = (Idx =:= al_wrap((End - 1))),
+                CurVk = al_nth(5, St),
+                CurAux = al_nth(8, St),
+                CurNfx = al_nth(9, St),
+                {values, Ok, Nst_1, Err} = xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, case al_truthy(IsLast) of true -> IsJtbl; false -> nil end, L2b, RtTbls, CodeLbls),
+                case (Ok =:= nil orelse Ok =:= []) of
+                    true -> {values, nil, St, CatchEdges, Err};
+                    false ->
+                        Ce2 = case ((al_car(Ins) =:= 15) andalso maps:is_key(xav_lbl_key(al_nth(2, Ins)), L2b)) of
+                            true ->
+                                Hblk = maps:get(xav_lbl_key(al_nth(2, Ins)), L2b, nil),
+                                Hvk = xav_vk_set(xav_vk_clobber_mask_loop(al_nth(5, Nst_1), 4038, 0), 0, 1),
+                                Hst = xav_amir_mk_st(al_nth(0, Nst_1), al_nth(1, Nst_1), xav_flag_set(xav_flag_clr(al_nth(2, Nst_1), 14848), 16384), 4096, 0, Hvk, al_nth(6, Nst_1), al_nth(7, Nst_1), xav_amir_pack_aux(0, ((al_nth(8, Nst_1) bsr 16) band 49160), 0), (al_nth(9, Nst_1) band 53256)),
+                                [[Hblk | Hst] | CatchEdges];
+                            false -> CatchEdges
+                        end,
+                        xav_amir_exec_blk(al_wrap((Idx + 1)), End, Imap, Nst_1, FnName, MetaNgc, IsJtbl, L2b, RtTbls, CodeLbls, Ce2, Ins, CurVk, CurAux, CurNfx)
+                end
             end
+        end
     end.
 
 %% Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
@@ -7203,86 +7429,45 @@ xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
         false -> xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName)
     end.
 
-%% Path-sensitive fixnum tag-guard check on block exit -> 16-bit mask of regs proven fixnum on fall-blk:
-%%   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
-%%   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
-%% Requires slow != fall-blk (either a trap label or a distinct local block)!
-% -spec xav_amir_fallthrough_fx_mask(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> integer().
-xav_amir_fallthrough_fx_mask(Imap, S, E, L2b, FallBlk) ->
-    I0 = al_wrap((E - 1)),
-    case (I0 < al_wrap((S + 1))) of
-        true -> 0;
-        false ->
-            Ins0 = al_at(Imap, I0),
-            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
-            JneOk = case (al_car(Ins0) =:= 5) of true -> case (al_nth(1, Ins0) =:= "ne") of true -> begin
-                Tgt = al_nth(2, Ins0),
-                case xav_trap_label_p(Tgt) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> begin
-                    Tk = xav_lbl_key(Tgt),
-                    (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
-                end end
-            end; false -> nil end; false -> nil end,
-            case (not al_truthy(JneOk)) of
-                true -> 0;
-                false -> case ((al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
-                    true -> R = al_nth(1, Ins1),
-                    M0 = xav_bit(R),
-                    case ((al_wrap((I0 - 3)) >= S) andalso al_truthy(begin
-    Ins2 = al_at(Imap, al_wrap((I0 - 2))),
-    Ins3 = al_at(Imap, al_wrap((I0 - 3))),
-    ((al_car(Ins2) =:= 25) andalso (al_nth(1, Ins2) =:= R) andalso (al_car(Ins3) =:= 1) andalso (al_nth(1, Ins3) =:= R))
-end)) of
-                        true -> Ins2_1 = al_at(Imap, al_wrap((I0 - 2))),
-                        Ins3_1 = al_at(Imap, al_wrap((I0 - 3))),
-                        (M0 bor (xav_bit(al_nth(2, Ins2_1)) bor xav_bit(al_nth(2, Ins3_1))));
-                        false -> case ((al_wrap((I0 - 2)) >= S) andalso al_truthy(begin
-    Ins2_2 = al_at(Imap, al_wrap((I0 - 2))),
-    ((al_car(Ins2_2) =:= 1) andalso (al_nth(1, Ins2_2) =:= R))
-end)) of
-                            true -> (M0 bor xav_bit(al_nth(2, al_at(Imap, al_wrap((I0 - 2))))));
-                            false -> M0
-                        end
-                    end;
-                    false -> case ((I0 >= al_wrap((S + 2))) andalso (((al_car(Ins1) =:= 28) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) orelse ((al_car(Ins1) =:= 10) andalso (al_nth(2, Ins1) =:= 0))) andalso al_truthy(begin
-    Ins2_3 = al_at(Imap, al_wrap((I0 - 2))),
-    ((al_car(Ins2_3) =:= 31) andalso (al_nth(1, Ins2_3) =:= al_nth(1, Ins1)) andalso (al_nth(2, Ins2_3) =:= 7))
-end)) of
-                        true -> Tmp = al_nth(1, al_at(Imap, al_wrap((I0 - 2)))),
-                        case (al_wrap((I0 - 3)) >= S) of
-                            true ->
-                                Ins3_2 = al_at(Imap, al_wrap((I0 - 3))),
-                                case ((al_car(Ins3_2) =:= 1) andalso (al_nth(1, Ins3_2) =:= Tmp)) of
-                                    true -> xav_bit(al_nth(2, Ins3_2));
-                                    false -> xav_bit(Tmp)
-                                end;
-                            false -> xav_bit(Tmp)
-                        end;
-                        false -> 0
-                    end
-                end
-            end
-    end.
-
-%% Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge.
-% -spec xav_amir_make_edges_fx(xai_int_list(), list(), integer(), integer(), xai_edge_list()) -> xai_edge_list().
-xav_amir_make_edges_fx(Succs, St, FallBlk, FxMask, Acc) ->
+%% Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
+%% and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
+% -spec xav_amir_make_edges_fx(xai_int_list(), list(), integer(), integer(), integer(), boolean(), boolean(), xai_edge_list()) -> xai_edge_list().
+xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, CatchFallP, MvFallP, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
         false ->
             Sb = al_car(Succs),
-            Est = case ((not (FxMask =:= 0)) andalso (Sb =:= FallBlk)) of
+            DoFx = ((not (FxMask =:= 0)) andalso (Sb =:= FxBlk)),
+            DoCp = case al_truthy(CatchFallP) of true -> (Sb =:= FallBlk); false -> nil end,
+            DoMv = case al_truthy(MvFallP) of true -> (Sb =:= FallBlk); false -> nil end,
+            Est = case (al_truthy(DoFx) orelse al_truthy(DoCp) orelse al_truthy(DoMv)) of
                 true ->
+                    Fl0 = al_nth(2, St),
+                    Fl1 = case al_truthy(DoCp) of
+                        true -> xav_flag_set(Fl0, 2048);
+                        false -> Fl0
+                    end,
+                    Nfl = case al_truthy(DoMv) of
+                        true -> xav_flag_set(Fl1, 4096);
+                        false -> Fl1
+                    end,
                     Aux = al_nth(8, St),
                     Nfxm = ((FxMask bxor 65535) band 65535),
-                    Naux = xav_amir_pack_aux((Aux band 65535), (((Aux bsr 16) band 65535) bor FxMask), (((Aux bsr 32) band 65535) band Nfxm)),
-                    Nnfx = (al_nth(9, St) band Nfxm),
-                    xav_amir_mk_st(al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), Naux, Nnfx);
+                    Naux = case al_truthy(DoFx) of
+                        true -> xav_amir_pack_aux((Aux band 65535), (((Aux bsr 16) band 65535) bor FxMask), (((Aux bsr 32) band 65535) band Nfxm));
+                        false -> Aux
+                    end,
+                    Nnfx = case al_truthy(DoFx) of
+                        true -> (al_nth(9, St) band Nfxm);
+                        false -> al_nth(9, St)
+                    end,
+                    xav_amir_mk_st(al_nth(0, St), al_nth(1, St), Nfl, al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), Naux, Nnfx);
                 false -> St
             end,
-            xav_amir_make_edges_fx(al_cdr(Succs), St, FallBlk, FxMask, [[Sb | Est] | Acc])
+            xav_amir_make_edges_fx(al_cdr(Succs), St, FallBlk, FxBlk, FxMask, CatchFallP, MvFallP, [[Sb | Est] | Acc])
     end.
 
-%% Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
+%% Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
 % -spec xav_amir_wl_loop(xai_int_list(), integer(), xai_int_list_map(), xai_inst_vec(), list(), xai_str_int_map(), xai_state_map(), string(), any(), list(), xai_str_set(), integer()) -> any().
 xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTbls, CodeLbls, Steps) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -7302,8 +7487,10 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                     case (OkB =:= nil orelse OkB =:= []) of
                         true -> {values, nil, ErrB};
                         false ->
-                            FxMask = xav_amir_fallthrough_fx_mask(Imap, S, E, L2b, al_wrap((B + 1))),
-                            AllEdges = xav_append_fast(xav_amir_make_edges_fx(Succs, OutSt, al_wrap((B + 1)), FxMask, nil), Cedges),
+                            {values, FxBlk, FxMask} = xav_fx_guard_edge(Imap, S, E, L2b, al_wrap((B + 1))),
+                            CatchFallP = xav_amir_fallthrough_catch_ptr_p(Imap, S, E),
+                            MvFallP = xav_amir_fallthrough_mv_marker_p(Imap, S, E, L2b, al_wrap((B + 1))),
+                            AllEdges = xav_append_fast(xav_amir_make_edges_fx(Succs, OutSt, al_wrap((B + 1)), FxBlk, FxMask, CatchFallP, MvFallP, nil), Cedges),
                             {values, OkP, Is2, Wl2, ErrP} = xav_amir_prop_edges(AllEdges, InStates, Rem, FnName),
                             case (OkP =:= nil orelse OkP =:= []) of
                                 true -> {values, nil, ErrP};
@@ -7521,7 +7708,7 @@ xav_amir_neg(Name, FnLbl, MetaNgc, Noguard, Insts) ->
 
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 xav_air_negative_tests() ->
-    [["air-neg-missing-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]]], ["air-neg-mid-block-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]]]], ["air-neg-bad-jump-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]]], ["air-neg-bad-br-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]], [block, ok_blk, nil, [ret, x]]]]], ["air-neg-bad-block-arity" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, join, x, x]], [block, join, [[y, val]], [ret, y]]]]], ["air-neg-dup-ssa-def" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]], ['=', [v0, i64], ['l.add', v0, [i, 1]]], [ret, x]]]]], ["air-neg-undef-ssa-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]]]], ["air-neg-non-dom-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, left, right]], [block, left, nil, ['=', [lv, i64], ['l.val.bits', x]], [jump, merge]], [block, right, nil, [jump, merge]], [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]]]], ["air-neg-p1-ptr-across-safepoint" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], ["air-neg-p1-untagged-alloc" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.alloc', [i, 24], [i, 0]]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], [ret, r]]]]], ["air-neg-p1-ptr-passed-to-call" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_print], p]], [ret, r]]]]], ["air-neg-p1-ptr-tailcall" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]]]], ["air-neg-p1-lying-callee-attrs" | ['air-module', m, [func, g, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, val], ['h.cons', x, x]], [ret, c]]], [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], [call, [sym, g], x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4, true, [0, "xfn_aneg43"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4, true, [0, "xfn_aneg44"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4, true, [0, "xfn_aneg45"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4, true, [0, "xfn_aneg46"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4, true, [0, "xfn_aneg47"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4, true, [0, "xfn_aneg48"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", 1], [142, 5, -8, 4], [0, 1], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4, true, [0, "xfn_aneg49"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [14, 6, 5, -40], [4, 7, 1], [9, "rt_b_list"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60, true, [0, "xfn_aneg50"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 512], [142, 5, -8, 55], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4, true, [0, "xfn_aneg51"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -40, 0], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5, true, [0, "xfn_aneg52"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [96, 5, -44, 0], [2, 0, 5, -48], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5, true, [0, "xfn_aneg53"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [142, 5, -8, 4], [4, 1, 12345], [136, 5, -48, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [4, 0, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), ["air-neg-catch-nonhandler" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]], [block, hnd, [[y, val]], [ret, y]]]]], ["air-neg-catch-ptr-param" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]], [block, hnd, [[p, ptr]], [attrs, handler], [ret, x]]]]], xav_amir_neg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2, true, [0, "xfn_aneg55"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 11, 5, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2, true, [0, "xfn_aneg56"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 12345], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2, true, [0, "xfn_aneg57"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 16], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2, true, [0, "xfn_aneg58"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 5], [14, 11, 11, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2, true, [0, "xfn_aneg59"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 13], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])].
+    [["air-neg-missing-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]]], ["air-neg-mid-block-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]]]], ["air-neg-bad-jump-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]]], ["air-neg-bad-br-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]], [block, ok_blk, nil, [ret, x]]]]], ["air-neg-bad-block-arity" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, join, x, x]], [block, join, [[y, val]], [ret, y]]]]], ["air-neg-dup-ssa-def" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]], ['=', [v0, i64], ['l.add', v0, [i, 1]]], [ret, x]]]]], ["air-neg-undef-ssa-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]]]], ["air-neg-non-dom-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, left, right]], [block, left, nil, ['=', [lv, i64], ['l.val.bits', x]], [jump, merge]], [block, right, nil, [jump, merge]], [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]]]], ["air-neg-p1-ptr-across-safepoint" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], ["air-neg-p1-untagged-alloc" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.alloc', [i, 24], [i, 0]]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], [ret, r]]]]], ["air-neg-p1-ptr-passed-to-call" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_print], p]], [ret, r]]]]], ["air-neg-p1-ptr-tailcall" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]]]], ["air-neg-p1-lying-callee-attrs" | ['air-module', m, [func, g, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, val], ['h.cons', x, x]], [ret, c]]], [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], [call, [sym, g], x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4, true, [0, "xfn_aneg43"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4, true, [0, "xfn_aneg44"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4, true, [0, "xfn_aneg45"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4, true, [0, "xfn_aneg46"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4, true, [0, "xfn_aneg47"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4, true, [0, "xfn_aneg48"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", 1], [142, 5, -8, 4], [0, 1], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4, true, [0, "xfn_aneg49"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [14, 6, 5, -40], [4, 7, 1], [9, "rt_b_list"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60, true, [0, "xfn_aneg50"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 512], [142, 5, -8, 55], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-stale-movss-launder", "xfn_aneg51", 4, true, [0, "xfn_aneg51"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -40, 0], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-unaligned-movsd-stale", "xfn_aneg52", 5, true, [0, "xfn_aneg52"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [96, 5, -44, 0], [2, 0, 5, -48], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53", 5, true, [0, "xfn_aneg53"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [142, 5, -8, 4], [4, 1, 12345], [136, 5, -48, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [4, 0, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), ["air-neg-catch-nonhandler" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]], [block, hnd, [[y, val]], [ret, y]]]]], ["air-neg-catch-ptr-param" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]], [block, hnd, [[p, ptr]], [attrs, handler], [ret, x]]]]], xav_amir_neg("air-mir-neg-untag-rbp-launder", "xfn_aneg55", 2, true, [0, "xfn_aneg55"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 11, 5, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-raw-launder", "xfn_aneg56", 2, true, [0, "xfn_aneg56"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 12345], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-fx-launder", "xfn_aneg57", 2, true, [0, "xfn_aneg57"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 16], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-rbp-copy", "xfn_aneg58", 2, true, [0, "xfn_aneg58"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 5], [14, 11, 11, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-untag-r13-copy", "xfn_aneg59", 2, true, [0, "xfn_aneg59"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 13], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-n22-rbp-write-fallthrough", "xfn_aneg60", 3, true, [0, "xfn_aneg60"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [2, 5, 9, 8], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-n22-rbp-write-no-catch-prov", "xfn_aneg61", 3, true, [0, "xfn_aneg61"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 0], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]), xav_amir_neg("air-mir-neg-n22-rbp-write-r9-clobbered", "xfn_aneg62", 3, true, [0, "xfn_aneg62"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [4, 9, 123], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]), xav_amir_neg("air-mir-neg-n22-rbp-write-bad-merge", "xfn_aneg63", 3, true, [0, "xfn_aneg63"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [10, 7, 0], [5, "e", ".Ln22_bad"], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [7, ".Ln22_join"], [0, ".Ln22_bad"], [4, 9, 0], [0, ".Ln22_join"], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]), xav_amir_neg("air-mir-neg-n22-tail-missing-jmp", "xfn_aneg64", 3, true, [0, "xfn_aneg64"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [21]), xav_amir_neg("air-mir-neg-n22-arena-and-rsp-no-prov", "xfn_aneg65", 3, true, [0, "xfn_aneg65"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 0], [18, 7], [18, 2], [18, 1], [18, 8], [18, 9], [1, 10, 4], [31, 4, -16], [18, 10], [12, 4, 8], [2, 7, 9, 8], [1, 6, 9], [9, "rt_arena_unwind_to"], [11, 4, 8], [19, 10], [1, 4, 10], [19, 9], [19, 8], [19, 1], [19, 2], [19, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66", 3, true, [0, "xfn_aneg66"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [18, 7], [18, 2], [18, 1], [18, 8], [18, 9], [1, 10, 4], [31, 4, -16], [18, 10], [12, 4, 8], [2, 7, 9, 8], [1, 6, 9], [9, "rt_b_cons"], [11, 4, 8], [19, 10], [1, 4, 10], [19, 9], [19, 8], [19, 1], [19, 2], [19, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67", 3, true, [0, "xfn_aneg67"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 0, ".Lh58"], [7, ".Lend58"], [0, ".Lh58"], [1, 3, 2], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [0, ".Lend58"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68", 3, true, [0, "xfn_aneg68"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 0, ".Lh59"], [7, ".Lend59"], [0, ".Lh59"], [70, 11, 224], [22, 11, 4], [5, "ne", ".Lend59"], [70, 11, 216], [4, 2, 1], [4, 0, 7], [10, 11, 1], [76, "le", 2, 0], [1, 3, 2], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [0, ".Lend59"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])].
 
 %% Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 %% Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
@@ -7912,28 +8099,68 @@ xav_st_gcd_summary(Rg, Leg, Rest) ->
         end
     end.
 
+%% Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals.
+% !caps: !io
+% -spec xav_collect_air_reg_n22(any(), integer(), integer(), integer(), any()) -> any().
+xav_collect_air_reg_n22(Rmap, Af, Mf, Mi, Verbose) ->
+    R1 = maps:get("air:reg_n22:air", Rmap, nil),
+    R2 = maps:get("air:reg_n22:m4b", Rmap, nil),
+    R3 = maps:get("air:reg_n22:o2", Rmap, nil),
+    case ((R1 =:= nil orelse R1 =:= []) orelse al_null(al_at(R1, 0))) of
+        true -> {values, nil, Af, Mf, Mi, ("reg_n22 (--backend air): " ++ case (R1 =:= nil orelse R1 =:= []) of
+    true -> "missing worker result";
+    false -> al_at(R1, 1)
+end)};
+        false -> case ((R2 =:= nil orelse R2 =:= []) orelse al_null(al_at(R2, 0))) of
+            true -> {values, nil, Af, Mf, Mi, ("reg_n22 (--backend air-m4b): " ++ case (R2 =:= nil orelse R2 =:= []) of
+    true -> "missing worker result";
+    false -> al_at(R2, 1)
+end)};
+            false -> case ((R3 =:= nil orelse R3 =:= []) orelse al_null(al_at(R3, 0))) of
+                true -> {values, nil, Af, Mf, Mi, ("reg_n22 (--backend air -O2): " ++ case (R3 =:= nil orelse R3 =:= []) of
+    true -> "missing worker result";
+    false -> al_at(R3, 1)
+end)};
+                false -> case al_truthy(Verbose) of
+                    true ->
+                        print(("  [OK] reg_n22 --backend air: air_fns=" ++ al_str(al_at(R1, 2)) ++ " mir_fns=" ++ al_str(al_at(R1, 3)) ++ " mir_insts=" ++ al_str(al_at(R1, 4)))),
+                        print(("  [OK] reg_n22 --backend air-m4b: air_fns=" ++ al_str(al_at(R2, 2)) ++ " mir_fns=" ++ al_str(al_at(R2, 3)) ++ " mir_insts=" ++ al_str(al_at(R2, 4)))),
+                        print(("  [OK] reg_n22 --backend air -O2: air_fns=" ++ al_str(al_at(R3, 2)) ++ " mir_fns=" ++ al_str(al_at(R3, 3)) ++ " mir_insts=" ++ al_str(al_at(R3, 4))));
+                    false -> nil
+                end,
+                {values, true, al_wrap((Af + al_wrap((al_at(R1, 2) + al_wrap((al_at(R2, 2) + al_at(R3, 2))))))), al_wrap((Mf + al_wrap((al_at(R1, 3) + al_wrap((al_at(R2, 3) + al_at(R3, 3))))))), al_wrap((Mi + al_wrap((al_at(R1, 4) + al_wrap((al_at(R2, 4) + al_at(R3, 4))))))), nil}
+            end
+        end
+    end.
+
 %% Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_air_suite_jobs(string(), string(), any(), integer()) -> any().
 xav_run_air_suite_jobs(Comp, Td, Verbose, Jobs) ->
     RtTbls = xav_make_rt_tables(),
-    AirJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec(['neg-air', "neg:air"])],
+    N22Lp = xav_write_n22_reg(Td),
+    AirJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec([air, "air:reg_n22:air", N22Lp, "reg_n22_air", nil]), al_vec([air, "air:reg_n22:m4b", N22Lp, "reg_n22_m4b", true]), al_vec(['air-o2', "air:reg_n22:o2", N22Lp, "reg_n22_air_o2"]), al_vec(['neg-air', "neg:air"])],
     Rmap = xav_st_run_pool(AirJobs, Comp, Td, RtTbls, Verbose, Jobs),
-    {values, OkP, Af, Mf, Mi, ErrP} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
-    case (OkP =:= nil orelse OkP =:= []) of
-        true -> {values, nil, ErrP};
+    {values, OkP0, Af0, Mf0, Mi0, ErrP0} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
+    case (OkP0 =:= nil orelse OkP0 =:= []) of
+        true -> {values, nil, ErrP0};
         false ->
-            Rn = maps:get("neg:air", Rmap, nil),
-            case (Rn =:= nil orelse Rn =:= []) of
-                true -> {values, nil, "AIR negative test suite missing worker result"};
+            {values, OkP, Af, Mf, Mi, ErrP} = xav_collect_air_reg_n22(Rmap, Af0, Mf0, Mi0, Verbose),
+            case (OkP =:= nil orelse OkP =:= []) of
+                true -> {values, nil, ErrP};
                 false ->
-                    case al_pairp(al_at(Rn, 3)) of
-                        true -> xav_print_lines(al_at(Rn, 3));
-                        false -> nil
-                    end,
-                    case al_null(al_at(Rn, 0)) of
-                        true -> {values, nil, al_str(al_at(Rn, 4))};
-                        false -> {values, true, ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(Rn, 1)) ++ "/" ++ al_str(al_at(Rn, 2)))}
+                    Rn = maps:get("neg:air", Rmap, nil),
+                    case (Rn =:= nil orelse Rn =:= []) of
+                        true -> {values, nil, "AIR negative test suite missing worker result"};
+                        false ->
+                            case al_pairp(al_at(Rn, 3)) of
+                                true -> xav_print_lines(al_at(Rn, 3));
+                                false -> nil
+                            end,
+                            case al_null(al_at(Rn, 0)) of
+                                true -> {values, nil, al_str(al_at(Rn, 4))};
+                                false -> {values, true, ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(Rn, 1)) ++ "/" ++ al_str(al_at(Rn, 2)))}
+                            end
                     end
             end
     end.
@@ -7973,14 +8200,16 @@ end)
 xav_run_air_suite(Comp, Td, Verbose) ->
     xav_run_air_suite_jobs(Comp, Td, Verbose, 8).
 
-%% Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+%% Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
 %% AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_self_test(string(), string(), any(), integer()) -> any().
 xav_run_self_test(Comp, Td, Verbose, Jobs) ->
     RtTbls = xav_make_rt_tables(),
     CiLp = xav_write_cmp_i_reg(Td),
-    AllJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([enc, "enc"]), al_vec([leg, "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true]), al_vec([leg, "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([leg, "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil]), al_vec([leg, "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil]), al_vec([leg, "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true]), al_vec([leg, "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true]), al_vec([leg, "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil]), al_vec([leg, "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec([leg, "leg:reg_cmp_i:o2", CiLp, "reg_cmp_i_o2", true]), al_vec([leg, "leg:reg_cmp_i:o1", CiLp, "reg_cmp_i_o1", nil]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec([gcd, "gcd"]), al_vec(['neg-leg', "neg:leg"]), al_vec(['neg-air', "neg:air"])],
+    N20Lp = xav_write_n20_reg(Td),
+    N22Lp = xav_write_n22_reg(Td),
+    AllJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([enc, "enc"]), al_vec([leg, "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true]), al_vec([leg, "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([leg, "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil]), al_vec([leg, "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil]), al_vec([leg, "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true]), al_vec([leg, "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true]), al_vec([leg, "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil]), al_vec([leg, "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec([leg, "leg:reg_cmp_i:o2", CiLp, "reg_cmp_i_o2", true]), al_vec([leg, "leg:reg_cmp_i:o1", CiLp, "reg_cmp_i_o1", nil]), al_vec([leg, "leg:reg_n20:o2", N20Lp, "reg_n20_o2", true]), al_vec([leg, "leg:reg_n20:o1", N20Lp, "reg_n20_o1", nil]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec([air, "air:reg_n22:air", N22Lp, "reg_n22_air", nil]), al_vec([air, "air:reg_n22:m4b", N22Lp, "reg_n22_m4b", true]), al_vec(['air-o2', "air:reg_n22:o2", N22Lp, "reg_n22_air_o2"]), al_vec([gcd, "gcd"]), al_vec(['neg-leg', "neg:leg"]), al_vec(['neg-air', "neg:air"])],
     Rmap = xav_st_run_pool(AllJobs, Comp, Td, RtTbls, Verbose, Jobs),
     {values, OkPos, TotFns0, TotInsts0, ErrPos} = xav_collect_leg_pos(xav_self_test_targets(), Rmap, 0, 0, Verbose),
     case (OkPos =:= nil orelse OkPos =:= []) of
@@ -7988,6 +8217,8 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         false ->
             Rci1 = maps:get("leg:reg_cmp_i:o1", Rmap, nil),
             Rci2 = maps:get("leg:reg_cmp_i:o2", Rmap, nil),
+            Rn20a = maps:get("leg:reg_n20:o1", Rmap, nil),
+            Rn20b = maps:get("leg:reg_n20:o2", Rmap, nil),
             case ((Rci1 =:= nil orelse Rci1 =:= []) orelse al_null(al_at(Rci1, 0))) of
                 true -> {values, nil, ("reg_cmp_i -O1: " ++ case (Rci1 =:= nil orelse Rci1 =:= []) of
     true -> "missing worker result";
@@ -7998,51 +8229,68 @@ end)};
     true -> "missing worker result";
     false -> al_at(Rci2, 1)
 end)};
-                    false -> TotFns = al_wrap((TotFns0 + al_wrap((al_at(Rci1, 2) + al_at(Rci2, 2))))),
-                    TotInsts = al_wrap((TotInsts0 + al_wrap((al_at(Rci1, 3) + al_at(Rci2, 3))))),
-                    RnLeg = maps:get("neg:leg", Rmap, nil),
-                    case (RnLeg =:= nil orelse RnLeg =:= []) of
-                        true -> {values, nil, "legacy negative test suite missing worker result"};
-                        false ->
-                            case al_pairp(al_at(RnLeg, 3)) of
-                                true -> xav_print_lines(al_at(RnLeg, 3));
-                                false -> nil
-                            end,
-                            case al_null(al_at(RnLeg, 0)) of
-                                true -> {values, nil, al_str(al_at(RnLeg, 4))};
+                    false -> case ((Rn20a =:= nil orelse Rn20a =:= []) orelse al_null(al_at(Rn20a, 0))) of
+                        true -> {values, nil, ("reg_n20 -O1: " ++ case (Rn20a =:= nil orelse Rn20a =:= []) of
+    true -> "missing worker result";
+    false -> al_at(Rn20a, 1)
+end)};
+                        false -> case ((Rn20b =:= nil orelse Rn20b =:= []) orelse al_null(al_at(Rn20b, 0))) of
+                            true -> {values, nil, ("reg_n20 -O2: " ++ case (Rn20b =:= nil orelse Rn20b =:= []) of
+    true -> "missing worker result";
+    false -> al_at(Rn20b, 1)
+end)};
+                            false -> TotFns = al_wrap((TotFns0 + al_wrap((al_wrap((al_at(Rci1, 2) + al_at(Rci2, 2))) + al_wrap((al_at(Rn20a, 2) + al_at(Rn20b, 2))))))),
+                            TotInsts = al_wrap((TotInsts0 + al_wrap((al_wrap((al_at(Rci1, 3) + al_at(Rci2, 3))) + al_wrap((al_at(Rn20a, 3) + al_at(Rn20b, 3))))))),
+                            RnLeg = maps:get("neg:leg", Rmap, nil),
+                            case (RnLeg =:= nil orelse RnLeg =:= []) of
+                                true -> {values, nil, "legacy negative test suite missing worker result"};
                                 false ->
-                                    {values, OkAp, Af, Mf, Mi, ErrAp} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
-                                    case (OkAp =:= nil orelse OkAp =:= []) of
-                                        true -> {values, nil, ("AIR verification failed: " ++ ErrAp)};
+                                    case al_pairp(al_at(RnLeg, 3)) of
+                                        true -> xav_print_lines(al_at(RnLeg, 3));
+                                        false -> nil
+                                    end,
+                                    case al_null(al_at(RnLeg, 0)) of
+                                        true -> {values, nil, al_str(al_at(RnLeg, 4))};
                                         false ->
-                                            RnAir = maps:get("neg:air", Rmap, nil),
-                                            case (RnAir =:= nil orelse RnAir =:= []) of
-                                                true -> {values, nil, "AIR verification failed: missing negative test worker result"};
+                                            {values, OkAp0, Af0, Mf0, Mi0, ErrAp0} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
+                                            case (OkAp0 =:= nil orelse OkAp0 =:= []) of
+                                                true -> {values, nil, ("AIR verification failed: " ++ ErrAp0)};
                                                 false ->
-                                                    case al_pairp(al_at(RnAir, 3)) of
-                                                        true -> xav_print_lines(al_at(RnAir, 3));
-                                                        false -> nil
-                                                    end,
-                                                    case al_null(al_at(RnAir, 0)) of
-                                                        true -> {values, nil, ("AIR verification failed: " ++ al_str(al_at(RnAir, 4)))};
+                                                    {values, OkAp, Af, Mf, Mi, ErrAp} = xav_collect_air_reg_n22(Rmap, Af0, Mf0, Mi0, Verbose),
+                                                    case (OkAp =:= nil orelse OkAp =:= []) of
+                                                        true -> {values, nil, ("AIR verification failed: " ++ ErrAp)};
                                                         false ->
-                                                            Renc = maps:get("enc", Rmap, nil),
-                                                            case (Renc =:= nil orelse Renc =:= []) of
-                                                                true -> {values, nil, "encoder cross-check failed: missing worker result"};
+                                                            RnAir = maps:get("neg:air", Rmap, nil),
+                                                            case (RnAir =:= nil orelse RnAir =:= []) of
+                                                                true -> {values, nil, "AIR verification failed: missing negative test worker result"};
                                                                 false ->
-                                                                    case is_list(al_at(Renc, 2)) of
-                                                                        true -> print(al_at(Renc, 2));
+                                                                    case al_pairp(al_at(RnAir, 3)) of
+                                                                        true -> xav_print_lines(al_at(RnAir, 3));
                                                                         false -> nil
                                                                     end,
-                                                                    case al_null(al_at(Renc, 0)) of
-                                                                        true -> {values, nil, ("encoder cross-check failed: " ++ al_at(Renc, 1))};
-                                                                        false -> xav_st_gcd_summary(maps:get("gcd", Rmap, nil), ("targets=4x2 fns=" ++ al_str(TotFns) ++ " insts=" ++ al_str(TotInsts) ++ " neg_rejected=" ++ al_str(al_at(RnLeg, 1)) ++ "/" ++ al_str(al_at(RnLeg, 2))), ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " " ++ al_at(Renc, 1)))
+                                                                    case al_null(al_at(RnAir, 0)) of
+                                                                        true -> {values, nil, ("AIR verification failed: " ++ al_str(al_at(RnAir, 4)))};
+                                                                        false ->
+                                                                            Renc = maps:get("enc", Rmap, nil),
+                                                                            case (Renc =:= nil orelse Renc =:= []) of
+                                                                                true -> {values, nil, "encoder cross-check failed: missing worker result"};
+                                                                                false ->
+                                                                                    case is_list(al_at(Renc, 2)) of
+                                                                                        true -> print(al_at(Renc, 2));
+                                                                                        false -> nil
+                                                                                    end,
+                                                                                    case al_null(al_at(Renc, 0)) of
+                                                                                        true -> {values, nil, ("encoder cross-check failed: " ++ al_at(Renc, 1))};
+                                                                                        false -> xav_st_gcd_summary(maps:get("gcd", Rmap, nil), ("targets=4x2 fns=" ++ al_str(TotFns) ++ " insts=" ++ al_str(TotInsts) ++ " neg_rejected=" ++ al_str(al_at(RnLeg, 1)) ++ "/" ++ al_str(al_at(RnLeg, 2))), ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " " ++ al_at(Renc, 1)))
+                                                                                    end
+                                                                            end
                                                                     end
                                                             end
                                                     end
                                             end
                                     end
                             end
+                        end
                     end
                 end
             end
@@ -8061,7 +8309,7 @@ xav_print_help() ->
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file"),
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file"),
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"),
-    print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check"),
+    print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check"),
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
     print("  --verbose, -v       Print per-target verification details"),
@@ -8254,14 +8502,22 @@ xav_run_file_mode(Cfg, Td, T0) ->
     case (not al_truthy(xav_file_exists_p(Lp))) of
         true -> xav_finish(Td, T0, nil, ("source file not found: " ++ Lp));
         false -> case al_truthy(AirP) of
-            true -> {values, Ok1, M1, Af1, Mf1, Mi1} = xav_verify_lisp_air(Comp, Lp, Td, "file_air", nil),
+            true -> RtTbls = xav_make_rt_tables(),
+            {values, Ok1, M1, Af1, Mf1, Mi1} = xav_verify_lisp_air_rt(Comp, Lp, Td, "file_air", nil, RtTbls),
             case (Ok1 =:= nil orelse Ok1 =:= []) of
                 true -> xav_finish(Td, T0, nil, (Lp ++ " (--backend air): " ++ M1));
                 false ->
-                    {values, Ok2, M2, Af2, Mf2, Mi2} = xav_verify_lisp_air(Comp, Lp, Td, "file_m4b", true),
+                    {values, Ok2, M2, Af2, Mf2, Mi2} = xav_verify_lisp_air_rt(Comp, Lp, Td, "file_m4b", true, RtTbls),
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                         true -> xav_finish(Td, T0, nil, (Lp ++ " (--backend air-m4b): " ++ M2));
-                        false -> xav_finish(Td, T0, true, ("air-file=" ++ Lp ++ " air(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " air-m4b(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")"))
+                        false -> case al_truthy(O2Only) of
+                            true -> {values, Ok3, M3, Af3, Mf3, Mi3} = xav_verify_lisp_air_o2_rt(Comp, Lp, Td, "file_air_o2", RtTbls),
+                            case (Ok3 =:= nil orelse Ok3 =:= []) of
+                                true -> xav_finish(Td, T0, nil, (Lp ++ " (--backend air -O2): " ++ M3));
+                                false -> xav_finish(Td, T0, true, ("air-file=" ++ Lp ++ " air(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " air-m4b(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")" ++ " air-o2(air_fns=" ++ al_str(Af3) ++ ",mir_fns=" ++ al_str(Mf3) ++ ",mir_insts=" ++ al_str(Mi3) ++ ")"))
+                            end;
+                            false -> xav_finish(Td, T0, true, ("air-file=" ++ Lp ++ " air(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " air-m4b(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")"))
+                        end
                     end
             end;
             false -> {values, Ok1_1, Msg1, Nf1, Ni1} = case al_truthy(DoO1) of

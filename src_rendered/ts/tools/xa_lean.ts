@@ -78,63 +78,64 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Hygienic Result short-circuiting binders for (cons t val) / (cons nil err) */
-defmacro(xalLetOk, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return res_;
+// macro
+export function xalLetOk(bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xalLetOk(unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok"), tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Short-circuiting Result binder that maps the first error through err-fn before aborting. */
-defmacro(xalLetOkOr, errFn(bnds, _rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return unquote(errFn)(tail(res_));
+// macro
+export function xalLetOkOr(errFn: unknown, bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xalLetOkOr(unquote(errFn), unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], [errFn, [sym("cdr"), sym("res#")]], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok-or"), errFn, tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Short-circuiting Result binder that collapses any error pair into nil for optional parsers. */
-defmacro(xalLetOkNil, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return null;
+// macro
+export function xalLetOkNil(bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xalLetOkNil(unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], null, [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok-nil"), tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /**
  * Discovered pure macros (via alien-fmt --discover-macros)
  * Checks whether an AST/IR node pair starts with the given tag symbol.
  */
-defmacro(xalnTagP, node(tag), quasiquote(al_eq(head(unquote(node)), unquote(tag))));
+// macro
+export function xalnTagP(node: unknown, tag: unknown): unknown {
+  return [sym("eq"), [sym("car"), node], tag];
+}
 
 /** Emits a typed Lean binary-operator application when both operands match expected scalar types. */
-defmacro(xalnEmitBinop, e0(e1, t0, t1, retTy, pfx), quasiquote((() => {
-  const v0_ = unquote(e0);
-  const v1_ = unquote(e1);
-  if (((!(v0_ === null)) && (!(v1_ === null)) && al_truthy(xalnTagP(v0_, unquote(t0))) && al_truthy(xalnTagP(v1_, unquote(t1))))) {
-    return cons(unquote(retTy), (unquote(pfx) + tail(v0_) + " " + tail(v1_) + ")"));
-  } else {
-    return null;
-  }
-})()));
+// macro
+export function xalnEmitBinop(e0: unknown, e1: unknown, t0: unknown, t1: unknown, retTy: unknown, pfx: unknown): unknown {
+  return [sym("let*"), [[sym("v0#"), e0], [sym("v1#"), e1]], [sym("if"), [sym("and"), [sym("not"), [sym("null"), sym("v0#")]], [sym("not"), [sym("null"), sym("v1#")]], [sym("xaln-tag-p"), sym("v0#"), t0], [sym("xaln-tag-p"), sym("v1#"), t1]], [sym("cons"), retTy, [sym("cat"), pfx, [sym("cdr"), sym("v0#")], " ", [sym("cdr"), sym("v1#")], ")"]], null]];
+}
 
 /** Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes. */
 export type XalStrList = readonly string[];

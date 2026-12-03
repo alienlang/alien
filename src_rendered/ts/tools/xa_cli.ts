@@ -72,72 +72,62 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Short-circuiting Result binder: (cons t val) binds val, (cons nil err) returns early. */
-defmacro(xacLetOk, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return res_;
+// macro
+export function xacLetOk(bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xacLetOk(unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xac-let-ok"), tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Result binder with custom error handler (err-var err-expr) on (cons nil err). */
-defmacro(xacLetOkWith, errSpec(bnds, _rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  const evar = head(errSpec);
-  const ebody = head(tail(errSpec));
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    const unquote: Evar = tail(res_);
-    return unquote(ebody);
+// macro
+export function xacLetOkWith(errSpec: unknown, bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xacLetOkWith(unquote(errSpec), unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    const evar = head(errSpec);
+    const ebody = head(tail(errSpec));
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xac-let-ok-with"), errSpec, tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Tagged-error binder with custom error handler (err-var err-expr) on ('err . msg). */
-defmacro(xacLetErrWith, errSpec(bnds, _rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  const evar = head(errSpec);
-  const ebody = head(tail(errSpec));
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if (al_eq(head(res_), sym("err"))) {
-    const unquote: Evar = tail(res_);
-    return unquote(ebody);
+// macro
+export function xacLetErrWith(errSpec: unknown, bnds: unknown, ...body: readonly unknown[]): unknown {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote: Car<B> = tail(res_);
-    return xacLetErrWith(unquote(errSpec), unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    const evar = head(errSpec);
+    const ebody = head(tail(errSpec));
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("eq"), [sym("car"), sym("res#")], [sym("quote"), sym("err")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xac-let-err-with"), errSpec, tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Tagged-pair binder for ('err . msg) | (pair-tag . (pair . val)) | (_ . val). */
-defmacro(xacLetTagged, errSpec(pairTag, valVar, pairVar, expr, _rest, body), (() => {
+// macro
+export function xacLetTagged(errSpec: unknown, pairTag: unknown, valVar: unknown, pairVar: unknown, expr: unknown, ...body: readonly unknown[]): unknown {
   const evar = head(errSpec);
   const ebody = head(tail(errSpec));
   const bforms = ((body === null) ? [null] : body);
-  return quasiquote((() => {
-  const res_ = unquote(expr);
-  if (al_eq(head(res_), sym("err"))) {
-    const unquote: Evar = tail(res_);
-    return unquote(ebody);
-  } else {
-    const ptag_ = unquote(pairTag);
-    const hit_ = al_eq(head(res_), ptag_);
-    const unquote: ValVar = (al_truthy(hit_) ? tail(tail(res_)) : tail(res_));
-    const unquote_2: PairVar = (al_truthy(hit_) ? tail(res_) : null);
-    return unquoteSplicing(bforms);
-  }
-})());
-})());
+  return [sym("let"), [[sym("res#"), expr]], [sym("if"), [sym("eq"), [sym("car"), sym("res#")], [sym("quote"), sym("err")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let*"), [[sym("ptag#"), pairTag], [sym("hit#"), [sym("eq"), [sym("car"), sym("res#")], sym("ptag#")]], [valVar, [sym("if"), sym("hit#"), [sym("cdr"), [sym("cdr"), sym("res#")]], [sym("cdr"), sym("res#")]]], [pairVar, [sym("if"), sym("hit#"), [sym("cdr"), sym("res#")], null]]], ...bforms]]];
+}
 
 /** List of string tokens, paths, or lines. */
 export type XacStrList = readonly string[];

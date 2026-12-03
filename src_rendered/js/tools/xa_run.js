@@ -78,52 +78,53 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Short-circuiting Result binder: (t . val) binds val; (nil . err) returns early. */
-defmacro(xarLetOk, bnds(_rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    return res_;
+// macro
+function xarLetOk(bnds, ...body) {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote = tail(res_);
-    return xarLetOk(unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-ok"), tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Result binder invoking custom error handler (evar ebody) on (nil . err). */
-defmacro(xarLetOkWith, errSpec(bnds, _rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  const evar = head(errSpec);
-  const ebody = head(tail(errSpec));
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if ((head(res_) === null)) {
-    const unquote = tail(res_);
-    return unquote(ebody);
+// macro
+function xarLetOkWith(errSpec, bnds, ...body) {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote = tail(res_);
-    return xarLetOkWith(unquote(errSpec), unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    const evar = head(errSpec);
+    const ebody = head(tail(errSpec));
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-ok-with"), errSpec, tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** Tagged-error binder invoking custom error handler (evar ebody) on ('err . msg). */
-defmacro(xarLetErrWith, errSpec(bnds, _rest, body), ((bnds === null) ? ((tail(body) === null) ? head(body) : quasiquote(unquoteSplicing(body))) : (() => {
-  const b = head(bnds);
-  const evar = head(errSpec);
-  const ebody = head(tail(errSpec));
-  return quasiquote((() => {
-  const res_ = unquote(nth(1n, b));
-  if (al_eq(head(res_), sym("err"))) {
-    const unquote = tail(res_);
-    return unquote(ebody);
+// macro
+function xarLetErrWith(errSpec, bnds, ...body) {
+  if ((bnds === null)) {
+    if ((tail(body) === null)) {
+      return head(body);
+    } else {
+      return [sym("progn"), ...body];
+    }
   } else {
-    const unquote = tail(res_);
-    return xarLetErrWith(unquote(errSpec), unquote(tail(bnds)), unquoteSplicing(body));
+    const b = head(bnds);
+    const evar = head(errSpec);
+    const ebody = head(tail(errSpec));
+    return [sym("let"), [[sym("res#"), nth(1n, b)]], [sym("if"), [sym("eq"), [sym("car"), sym("res#")], [sym("quote"), sym("err")]], [sym("let"), [[evar, [sym("cdr"), sym("res#")]]], ebody], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xar-let-err-with"), errSpec, tail(bnds), ...body]]]];
   }
-})());
-})()));
+}
 
 /** List of strings (CLI arguments, path segments, module names). */
 /** @typedef {readonly string[]} XarStrList */

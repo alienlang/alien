@@ -469,34 +469,30 @@ pub fn xa_fnctx_fields_alist() -> Val {
 }
 
 /// Functional record-update macro for `xa-cmod`; binds non-symbol targets once to avoid duplicate evaluation.
-defmacro(xa_cmod_upd, al_mod(_rest, kvs), {
+// macro
+pub fn xa_cmod_upd(mod_: Val, kvs: Val) -> Val {
     let fields = xa_cmod_fields_alist();
     let kvmap = xa_upd_parse_kvs(kvs, fields, None);
     if symbolp(mod_) {
         cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mod_, kvmap, None))
     } else {
-        let mv = quasiquote(m_);
-        quasiquote({
-    let unquote: Mv = unquote(mod_);
-    unquote(cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mv, kvmap, None)))
-})
+        let mv = sym("m#");
+        vec![sym("let"), vec![vec![mv, mod_]], cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mv, kvmap, None))]
     }
-});
+}
 
 /// Functional record-update macro for `xa-fnctx`; binds non-symbol targets once to avoid duplicate evaluation.
-defmacro(xa_fnctx_upd, ctx(_rest, kvs), {
+// macro
+pub fn xa_fnctx_upd(ctx: Val, kvs: Val) -> Val {
     let fields = xa_fnctx_fields_alist();
     let kvmap = xa_upd_parse_kvs(kvs, fields, None);
     if symbolp(ctx) {
         cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, ctx, kvmap, None))
     } else {
-        let cv = quasiquote(c_);
-        quasiquote({
-    let unquote: Cv = unquote(ctx);
-    unquote(cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, cv, kvmap, None)))
-})
+        let cv = sym("c#");
+        vec![sym("let"), vec![vec![cv, ctx]], cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, cv, kvmap, None))]
     }
-});
+}
 
 /// Expands a list of string keys into `(equal v ...)` test forms for `xa-str-in` and `xa-str-case`.
 // local
@@ -542,28 +538,40 @@ fn xa_str_case_clauses(v: Val, cls: Val, acc: Val) -> Val {
 }
 
 /// Stage-0 string membership macro expanding to `equal` tests while evaluating non-atomic scrutinees once.
-defmacro(xa_str_in, v(_rest, ks), (if ks.is_none() { (if (symbolp(v) || stringp(v) || numberp(v)) { None } else { quasiquote({
-    unquote(v);
-    None
-}) }) } else { (if tail(ks).is_none() { quasiquote((unquote(v) == unquote(head(ks)))) } else { (if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) { cons(sym("or"), xa_str_eq_list(v, ks, None)) } else { {
-    let sv = quasiquote(v_);
-    quasiquote({
-    let unquote: Sv = unquote(v);
-    unquote(cons(sym("or"), xa_str_eq_list(sv, ks, None)))
-})
-} }) }) }));
+// macro
+pub fn xa_str_in(v: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        if (symbolp(v) || stringp(v) || numberp(v)) {
+            None
+        } else {
+            vec![sym("progn"), v, None]
+        }
+    } else if tail(ks).is_none() {
+        vec![sym("equal"), v, head(ks)]
+    } else if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) {
+        cons(sym("or"), xa_str_eq_list(v, ks, None))
+    } else {
+        let sv = sym("v#");
+        vec![sym("let"), vec![vec![sv, v]], cons(sym("or"), xa_str_eq_list(sv, ks, None))]
+    }
+}
 
 /// Stage-0 string dispatch macro expanding to `cond` over `equal` tests with single scrutinee evaluation.
-defmacro(xa_str_case, v(_rest, clauses), (if clauses.is_none() { (if (symbolp(v) || stringp(v) || numberp(v)) { None } else { quasiquote({
-    unquote(v);
-    None
-}) }) } else { (if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) { cons(sym("cond"), xa_str_case_clauses(v, clauses, None)) } else { {
-    let sv = quasiquote(v_);
-    quasiquote({
-    let unquote: Sv = unquote(v);
-    unquote(cons(sym("cond"), xa_str_case_clauses(sv, clauses, None)))
-})
-} }) }));
+// macro
+pub fn xa_str_case(v: Val, clauses: Val) -> Val {
+    if clauses.is_none() {
+        if (symbolp(v) || stringp(v) || numberp(v)) {
+            None
+        } else {
+            vec![sym("progn"), v, None]
+        }
+    } else if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) {
+        cons(sym("cond"), xa_str_case_clauses(v, clauses, None))
+    } else {
+        let sv = sym("v#");
+        vec![sym("let"), vec![vec![sv, v]], cons(sym("cond"), xa_str_case_clauses(sv, clauses, None))]
+    }
+}
 
 /// Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 pub fn xa_cmod_new() -> Val {

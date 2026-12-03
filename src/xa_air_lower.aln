@@ -286,19 +286,8 @@
         (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
         (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
 
-;; Clear the verified-pure-closure flag after encountering an impure closure or capability-bearing function ref.
-(def xa-air-l-st-clear-pureclo (st)
-  (let ((c (vec-ref st 4)))
-    (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        nil (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
-
-;; Configure per-function lowering options: pure-closure mode, entry-function flag, `setq` set, and root
-;; function name.
+;; Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
+;; and root function name.
 (def xa-air-l-st-set-opts (st pure-clo-p is-main-p setq-names root-fn)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
@@ -2673,27 +2662,30 @@
 (def xa-air-l-eval-args (exprs env tag data kstk st)
   (xa-air-l-eval-args-last exprs nil env tag data kstk st))
 
-;; Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically pure user
-;; function or builtin.
-(def xa-air-l-pure-callee-sym-p (s env fn-sigs)
-  (if (not (symbolp s))
+;; Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically known user
+;; function or non-higher-order builtin whose exact capabilities are verified directly on `h.clo.new`.
+(def xa-air-l-direct-callee-sym-p (s env fn-sigs)
+  (if (or (not (symbolp s)) (eq s t))
     nil
     (let* ((raw (symbol-to-string s))
            (is-alias (xa-bi-alias-p raw))
            (nm (if is-alias (xa-bi-name raw) raw)))
       (cond
         (is-alias
-         (let ((bi (xa-air-l-rt-builtin nm)))
-           (and (null (xa-op-required-cap nm))
-                (if (null bi) (xa-air-l-builtin-sym-p nm) (null (nth 3 bi))))))
+         (and (xa-air-l-builtin-sym-p nm)
+              (null (xa-fncap-ho-kind nm))))
         ((xa-sb-has-p nm env) nil)
-        ((xa-sb-has-p nm fn-sigs)
-         (fx= (nth 2 (xa-sb-get-val nm fn-sigs)) 0))
+        ((xa-sb-has-p nm fn-sigs) t)
         ((xa-air-l-builtin-sym-p nm)
-         (let ((bi (xa-air-l-rt-builtin nm)))
-           (and (null (xa-op-required-cap nm))
-                (if (null bi) t (null (nth 3 bi))))))
+         (null (xa-fncap-ho-kind nm)))
         (t nil)))))
+
+;; Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
+;; `lambda` whose capabilities are checked directly on its `h.clo.new`.
+(def xa-air-l-direct-callee-p (s env fn-sigs)
+  (or (xa-air-l-direct-callee-sym-p s env fn-sigs)
+      (and (pairp s) (xa-air-proper-list-p s) (xa-air-l-sym-eq (car s) "lambda")
+           (pairp (cdr s)) (xa-air-l-kw-free-p "lambda" env fn-sigs))))
 
 ;; Format a compile-time call arity mismatch error matching legacy compiler wording.
 (def xa-air-l-arity-err (name lo hi argc)
@@ -2779,7 +2771,7 @@
             (cap0 (nth 3 bi))
             (cap (if (and (equal cap0 "dyn")
                           (or pure-clo-ok
-                              (and (pairp args) (xa-air-l-pure-callee-sym-p (car args) env fn-sigs))))
+                              (and (pairp args) (xa-air-l-direct-callee-p (car args) env fn-sigs))))
                    nil
                    cap0)))
        (cond
@@ -3231,8 +3223,7 @@
                        ;; Restore outer fn state while keeping shared module fields
                        (st-back (xa-air-l-st-restore-lam st st-end fn-sigs1 nlifted))
                        (cattrs (xa-air-l-caps-attrs lam-caps))
-                       (st-cap0 (xa-air-l-st-add-cap st-back lam-caps))
-                       (st-cap (if (fx= lam-caps 0) st-cap0 (xa-air-l-st-clear-pureclo st-cap0)))
+                       (st-cap (xa-air-l-st-add-cap st-back lam-caps))
                        (clo-args (cons (list 'imm-sym lam-name) (xa-air-l-cap-vars-loop caps nil)))
                        (cr (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" clo-args cattrs st-cap)))
                   (cons (xa-air-ok (car cr)) (cdr cr))))))))))))))
@@ -3861,6 +3852,9 @@
                            (pairp args) (pairp (cdr args)) (xa-air-proper-list-p args)
                            (fx<= (xa-list-len args) 7)
                            (fx= (xa-air-l-st-adepth st) 0) (null (xa-air-l-st-cstack st))
+                           (or (xa-air-l-pure-clo-ok-p st)
+                               (not (null (nth 1 data)))
+                               (xa-air-l-direct-callee-sym-p (car args) env fn-sigs))
                            (let ((tg (xa-air-l-tail-retguard-kind st)))
                              (or (null tg) (stringp tg))))
                       ;; tail (apply f p... L) with a runtime list: dispatch on the list shape (0..6 total args ->
@@ -3986,9 +3980,7 @@
          (k (fx- (xa-list-len args) 2))
          (ps (cdr (reverse (cdr (reverse args)))))
          (lexpr (car (reverse args)))
-         (direct (and (symbolp f) (not (null f)) (not (eq f t))
-                      (null (xa-sb-has-p (symbol-to-string f) env))
-                      (xa-sb-has-p (symbol-to-string f) fn-sigs)))
+         (direct (xa-air-l-direct-callee-sym-p f env fn-sigs))
          (fsym (string-to-symbol "__xa_ap_f"))
          (fv (if direct f fsym))
          (pnames (xa-air-l-ap-names "__xa_ap_a" 0 k nil))
@@ -4081,14 +4073,13 @@
           (let* ((fcaps (nth 2 fh))
                  (attrs (xa-air-l-caps-attrs fcaps))
                  (st0 (xa-air-l-st-add-cap st fcaps))
-                 (st1 (if (fx= fcaps 0) st0 (xa-air-l-st-clear-pureclo st0)))
-                 (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st1)))
+                 (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          ((xa-air-l-builtin-sym-p bnm)
           (let* ((bi (xa-air-l-rt-builtin bnm))
                  (cap (if (null bi) (xa-op-required-cap bnm) (nth 3 bi)))
                  (attrs (if (null cap) nil (list (list "cap" cap))))
-                 (st0 (if (null cap) st (xa-air-l-st-clear-pureclo (xa-air-l-st-add-cap st (xa-air-cap-bit cap)))))
+                 (st0 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          ((equal nm "t")
@@ -5863,12 +5854,21 @@
           (xa-air-ok (xa-air-l-resolve-retcnts (reverse defs-rev) fn-sigs0))
           (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))))
 
+;; Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
+;; recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+(def xa-air-l-cmod-pure-clo-p (cmod pure-clo-verified)
+  (if (null pure-clo-verified)
+    nil
+    (let* ((globs (xa-cmod-xcmglobs cmod))
+           (hit (if (null globs) nil (xa-sb-get " ?xe " globs))))
+      (and (not (null hit)) (equal (cdr hit) 0)))))
+
 ;; Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 ;; interprocedural effects.
 (def xa-air-l-lower-mod-cmod-opts (cmod top-fn opts)
   (let* ((op (xa-air-l-cmod-parse-opts opts))
          (mod-name (nth 0 op))
-         (pure-clo-verified (nth 1 op))
+         (pure-clo-verified (xa-air-l-cmod-pure-clo-p cmod (nth 1 op)))
          (ext-sigs (nth 2 op))
          (mn (let ((s (xa-air-ident-str mod-name)))
                (if (stringp s) s "module")))

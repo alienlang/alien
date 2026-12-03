@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 390 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 403 fns, 0 structs | 20 effectful]
 # effects: sys-exec=17, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -66,16 +66,29 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Rebuild CST item replacing its node while preserving lead-triv & eol-cmt (single-eval).
-defmacro(xaf_item_with_node, it(nd), quasiquote((lambda it_: xaf_mk_item(xaf_item_triv(it_), unquote(nd), xaf_item_eol(it_)))(unquote(it))))
+# macro
+def xaf_item_with_node(it, nd):
+    return [sym("let"), [[sym("it#"), it]], [sym("xaf-mk-item"), [sym("xaf-item-triv"), sym("it#")], nd, [sym("xaf-item-eol"), sym("it#")]]]
 
 # Return (values t (xaf-mk-list-node items trail)) if chg, else (values nil orig).
-defmacro(xaf_ret_list_if, chg(items, trail, orig), quasiquote(((al_bool((not al_truthy(None))), xaf_mk_list_node(unquote(items), unquote(trail))) if al_truthy(unquote(chg)) else (None, unquote(orig)))))
+# macro
+def xaf_ret_list_if(chg, items, trail, orig):
+    return [sym("if"), chg, [sym("values"), [sym("not"), None], [sym("xaf-mk-list-node"), items, trail]], [sym("values"), None, orig]]
 
 # Eager self-test runner (runs every form without short-circuiting) + unchanged helper.
-defmacro(xaf_all_pass, _rest(forms), (quasiquote(al_bool((not al_truthy(None)))) if (forms is None) else (head(forms) if (tail(forms) is None) else quasiquote((lambda ok_, rest_: (rest_ if al_truthy(ok_) else None))(unquote(head(forms)), xaf_all_pass(unquote_splicing(tail(forms))))))))
+# macro
+def xaf_all_pass(*forms):
+    if (forms is None):
+        return [sym("not"), None]
+    elif (tail(forms) is None):
+        return head(forms)
+    else:
+        return [sym("let"), [[sym("ok#"), head(forms)], [sym("rest#"), [sym("xaf-all-pass"), *tail(forms)]]], [sym("and"), sym("ok#"), sym("rest#")]]
 
 # Self-test helper asserting that formatting leaves a source snippet byte-identical.
-defmacro(xaf_st_unchanged, name(src, flags), quasiquote((lambda s_: xaf_st_case(unquote(name), s_, s_, unquote(flags)))(unquote(src))))
+# macro
+def xaf_st_unchanged(name, src, flags):
+    return [sym("let"), [[sym("s#"), src]], [sym("xaf-st-case"), name, sym("s#"), sym("s#"), flags]]
 
 # Shared type aliases for common formatter containers and pure higher-order callbacks.
 type XafStrList = list[str]
@@ -402,12 +415,12 @@ def xaf_bar_name_loop(raw, i, n, acc):
 
 # Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
 # (so it keys like it, including |t| / |T| -> "t"), except that names the reader would not read back as a symbol (nil,
-# numbers, `.`, the empty name) or names already starting with "|" get a "|" prefix so the map is bijective and no plain
-# atom or distinct bar symbol can ever alias another.
+# numbers, `.`, `"`-leading names, the empty name) or names already starting with "|" get a "|" prefix so the map is
+# bijective and no plain atom, string literal, or distinct bar symbol can ever alias another.
 def xaf_bar_low(raw):
     name = xaf_bar_name_loop(raw, 1, al_len(raw), None)
     low = string_downcase(name)
-    if (al_equal(low, "nil") or al_equal(name, ".") or al_num_eq(al_len(name), 0) or al_num_eq(al_at(low, 0), 124) or al_truthy(xaf_atom_is_num_p(name))):
+    if (al_equal(low, "nil") or al_equal(name, ".") or al_num_eq(al_len(name), 0) or al_num_eq(al_at(low, 0), 124) or al_num_eq(al_at(low, 0), 34) or al_truthy(xaf_atom_is_num_p(name))):
         return ("|" + low)
     else:
         return low
@@ -793,10 +806,138 @@ def xaf_collect_imports_pass2(items, mmods, bmap):
         else:
             return xaf_collect_imports_pass2(tail(items), mmods, bmap)
 
-# Run both collection passes to build the macro/def map alongside per-module macro and export tables.
+# Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+def xaf_collect_scope_types(items, owner, acc):
+    if (items is None):
+        return acc
+    else:
+        nd = xaf_item_node(head(items))
+        if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
+            xs = al_at(nd, 1)
+            hn = xaf_sym_low(xaf_item_node(head(xs)))
+            if (al_equal(hn, "type") and al_num_eq(xaf_list_len(xs), 3)):
+                hdr_nd = xaf_item_node(head(tail(xs)))
+                tname = xaf_type_hdr_name(hdr_nd)
+                return xaf_collect_scope_types(tail(items), owner, (acc if (tname is None) else map_put(acc, tname, [xaf_type_hdr_tparams(hdr_nd), xaf_item_node(nth(2, xs)), owner, tname])))
+            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) and pairp(tail(xs))):
+                sname = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
+                return xaf_collect_scope_types(tail(items), owner, (acc if ((sname is None) or (sname in acc)) else map_put(acc, sname, sym("nominal"))))
+            else:
+                return xaf_collect_scope_types(tail(items), owner, acc)
+        else:
+            return xaf_collect_scope_types(tail(items), owner, acc)
+
+# Collect raw local type and struct/data tables for every top-level `(module ...)` body in the file.
+def xaf_collect_mod_raw_types(items, acc):
+    if (items is None):
+        return acc
+    else:
+        nd = xaf_item_node(head(items))
+        if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
+            xs = al_at(nd, 1)
+            hn = xaf_sym_low(xaf_item_node(head(xs)))
+            if (al_equal(hn, "module") and pairp(tail(xs))):
+                modn = xaf_sym_low(xaf_item_node(head(tail(xs))))
+                if (modn is None):
+                    return xaf_collect_mod_raw_types(tail(items), acc)
+                else:
+                    mt = xaf_collect_scope_types(tail(tail(xs)), modn, {})
+                    return xaf_collect_mod_raw_types(tail(items), (map_put(acc, modn, mt) if (al_len(mt) > 0) else acc))
+            else:
+                return xaf_collect_mod_raw_types(tail(items), acc)
+        else:
+            return xaf_collect_mod_raw_types(tail(items), acc)
+
+# Overlay all key-value entries from one scope map onto another.
+def xaf_merge_map_keys(ks, src, dst):
+    if (ks is None):
+        return dst
+    else:
+        k = head(ks)
+        return xaf_merge_map_keys(tail(ks), src, map_put(dst, k, src.get(k)))
+
+# Bind exported module type aliases and nominal types into an importing scope map respecting `:as` and `:only`.
+def xaf_bind_imp_types_loop(exps, mt, pfx, alias, onlymap, has_only, tmap):
+    if (exps is None):
+        return tmap
+    else:
+        tn = head(exps)
+        if (not (tn in mt)):
+            return xaf_bind_imp_types_loop(tail(exps), mt, pfx, alias, onlymap, has_only, tmap)
+        else:
+            ent = mt.get(tn)
+            in_only = (al_bool((not al_truthy(has_only))) or al_bool((tn in onlymap)))
+            t1 = (map_put(tmap, (pfx + "/" + tn), ent) if ((alias is None) or al_truthy(in_only)) else tmap)
+            t2 = (map_put(t1, tn, ent) if ((alias is None) and al_truthy(in_only)) else t1)
+            return xaf_bind_imp_types_loop(tail(exps), mt, pfx, alias, onlymap, has_only, t2)
+
+# Apply in-file `(import ...)` clauses in one scope to bring exported module type aliases into view.
+def xaf_apply_type_imports(items, raw_mtypes, mexports, tmap):
+    if (items is None):
+        return tmap
+    else:
+        nd = xaf_item_node(head(items))
+        if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
+            xs = al_at(nd, 1)
+            hn = xaf_sym_low(xaf_item_node(head(xs)))
+            if (al_equal(hn, "import") and pairp(tail(xs))):
+                modn = xaf_sym_low(xaf_item_node(head(tail(xs))))
+                if ((modn is None) or (not (modn in raw_mtypes))):
+                    return xaf_apply_type_imports(tail(items), raw_mtypes, mexports, tmap)
+                else:
+                    ok, alias, onlymap, onlykeys, has_only = xaf_parse_macros_imp_opts(tail(tail(xs)), None, {}, None, None)
+                    if (ok is None):
+                        return xaf_apply_type_imports(tail(items), raw_mtypes, mexports, tmap)
+                    else:
+                        pfx = (modn if (alias is None) else alias)
+                        exps = al_map_get_or(mexports, modn, None)
+                        mt = raw_mtypes.get(modn)
+                        return xaf_apply_type_imports(tail(items), raw_mtypes, mexports, xaf_bind_imp_types_loop(exps, mt, pfx, alias, onlymap, has_only, tmap))
+            else:
+                return xaf_apply_type_imports(tail(items), raw_mtypes, mexports, tmap)
+        else:
+            return xaf_apply_type_imports(tail(items), raw_mtypes, mexports, tmap)
+
+# Build per-module effective type maps combining top-level types, module imports, and local overrides.
+def xaf_build_mod_type_maps(items, top_raw, raw_mtypes, mexports, acc):
+    if (items is None):
+        return acc
+    else:
+        nd = xaf_item_node(head(items))
+        if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
+            xs = al_at(nd, 1)
+            hn = xaf_sym_low(xaf_item_node(head(xs)))
+            if (al_equal(hn, "module") and pairp(tail(xs))):
+                modn = xaf_sym_low(xaf_item_node(head(tail(xs))))
+                if (modn is None):
+                    return xaf_build_mod_type_maps(tail(items), top_raw, raw_mtypes, mexports, acc)
+                else:
+                    m_raw = al_map_get_or(raw_mtypes, modn, {})
+                    m_imp = xaf_apply_type_imports(tail(tail(xs)), raw_mtypes, mexports, top_raw)
+                    m_tmap = xaf_merge_map_keys(map_keys(m_raw), m_raw, m_imp)
+                    return xaf_build_mod_type_maps(tail(items), top_raw, raw_mtypes, mexports, map_put(acc, modn, m_tmap))
+            else:
+                return xaf_build_mod_type_maps(tail(items), top_raw, raw_mtypes, mexports, acc)
+        else:
+            return xaf_build_mod_type_maps(tail(items), top_raw, raw_mtypes, mexports, acc)
+
+# Attach top-level and per-module type-alias maps onto the scope map when any type declarations exist.
+def xaf_attach_type_maps(items, mexports, bmap):
+    top_raw = xaf_collect_scope_types(items, "", {})
+    raw_mtypes = xaf_collect_mod_raw_types(items, {})
+    if (al_num_eq(al_len(top_raw), 0) and al_num_eq(al_len(raw_mtypes), 0)):
+        return bmap
+    else:
+        top_tmap = xaf_apply_type_imports(items, raw_mtypes, mexports, top_raw)
+        all_tmaps = xaf_build_mod_type_maps(items, top_raw, raw_mtypes, mexports, map_put({}, "", top_tmap))
+        return map_put(map_put(bmap, "__xaf_types__", top_tmap), "__xaf_mtypes__", all_tmaps)
+
+# Run both collection passes to build the macro/def/type-alias map alongside per-module macro and export tables.
 def xaf_collect_macros_with_mods(items, acc):
     b1, mmods, mexports = xaf_collect_top_pass1(items, acc, {}, {})
-    return (xaf_collect_imports_pass2(items, mmods, b1), mmods, mexports)
+    b2 = xaf_collect_imports_pass2(items, mmods, b1)
+    b3 = xaf_attach_type_maps(items, mexports, b2)
+    return (b3, mmods, mexports)
 
 # Convenience wrapper returning the collected macro map and per-module macro table.
 def xaf_collect_macros_with_mmods(items, acc):
@@ -937,6 +1078,15 @@ def xaf_has_user_mac_call_loop(stk, bound):
 def xaf_has_user_mac_call_p(nd, bound):
     return xaf_has_user_mac_call_loop([cons(nd, 0)], bound)
 
+# Check whether any item in a list contains an unquoted user or opaque macro call.
+def xaf_items_have_user_mac_call_p(items, bound):
+    if (items is None):
+        return None
+    elif al_truthy(xaf_has_user_mac_call_p(xaf_item_node(head(items)), bound)):
+        return True
+    else:
+        return xaf_items_have_user_mac_call_p(tail(items), bound)
+
 # t if nd contains (anywhere, including inside quotes) a compiler-internal __xa*/__xam* symbol.
 def xaf_has_internal_sym_loop(stk):
     if (stk is None):
@@ -1014,14 +1164,14 @@ def xaf_node_struct_eq_list(xs, ys):
     else:
         return None
 
-# Compare two CST nodes for canonical structural equality (using lowercased symbol keys).
+# Compare two CST nodes for canonical structural equality (using lowercased symbol keys and atom-kind parity).
 def xaf_node_struct_eq(a, b):
     ka = al_at(a, 0)
     kb = al_at(b, 0)
     if (not al_eq(ka, kb)):
         return None
     elif al_eq(ka, sym("atom")):
-        return al_equal(al_at(a, 2), al_at(b, 2))
+        return (al_eq(xaf_is_sym_node(a), xaf_is_sym_node(b)) and al_equal(al_at(a, 2), al_at(b, 2)))
     elif al_eq(ka, sym("quote")):
         return (xaf_node_struct_eq(xaf_item_node(al_at(a, 2)), xaf_item_node(al_at(b, 2))) if al_equal(al_at(a, 1), al_at(b, 1)) else None)
     elif (al_eq(ka, sym("list")) or al_eq(ka, sym("vec"))):
@@ -1091,24 +1241,107 @@ def xaf_par_let_seq_safe_p(bitems, bound):
 def xaf_cap_sym_p(s):
     return (al_equal(s, "!io") or (al_equal(s, "!fs") or (al_equal(s, "!fs-ro") or (al_equal(s, "!fs-rw") or (al_equal(s, "!net") or (al_equal(s, "!exec") or (al_equal(s, "!actors") or (al_equal(s, "!jit") or (al_equal(s, "!try") or (al_equal(s, "!dyn") or al_equal(s, "!pure")))))))))))
 
-# Search a type annotation AST for any non-capability `!Type` unique-ownership marker.
-def xaf_node_has_bang_type_loop(stk):
+# Recognize built-in Alien type names and keywords so unresolved external types can be distinguished.
+def xaf_is_builtin_type_name_p(s):
+    return (al_equal(s, "any") or (al_equal(s, "t") or (al_equal(s, "nil") or (al_equal(s, "_") or (al_equal(s, "i64") or (al_equal(s, "int") or (al_equal(s, "fixnum") or (al_equal(s, "f64") or (al_equal(s, "float") or (al_equal(s, "bool") or (al_equal(s, "boolean") or (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or (al_equal(s, "symbol") or (al_equal(s, "slice") or (al_equal(s, "bytes") or (al_equal(s, "chan") or (al_equal(s, "f64-vec") or (al_equal(s, "i64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or (al_equal(s, "u8-vec") or (al_equal(s, "vec") or (al_equal(s, "vector") or (al_equal(s, "pvec") or (al_equal(s, "map") or (al_equal(s, "pid") or (al_equal(s, "pair") or (al_equal(s, "list") or (al_equal(s, "fn") or (al_equal(s, "function") or (al_equal(s, "values") or (al_equal(s, "struct") or (al_equal(s, "data") or (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import"))))))))))))))))))))))))))))))))))))))
+
+# Test whether a symbol string is a non-capability linear/unique `!Type` marker.
+def xaf_bang_type_sym_p(s):
+    return (al_bool((al_len(s) > 1)) and (al_bool(al_num_eq(al_at(s, 0), 33)) and al_bool((not al_truthy(xaf_cap_sym_p(s))))))
+
+# Push type-argument CST nodes onto the uniqueness-resolution worklist under the caller's scope.
+def xaf_push_type_items(items, tmap, tps, top_p, stk):
+    if (items is None):
+        return stk
+    else:
+        return xaf_push_type_items(tail(items), tmap, tps, top_p, cons([xaf_item_node(head(items)), tmap, tps, top_p], stk))
+
+# Return true when a parameterized type alias body can expose a type argument at top-level position.
+def xaf_type_alias_arg_top_p(ebody, etps, ntmap):
+    if al_truthy(xaf_is_sym_node(ebody)):
+        return al_bool((al_at(ebody, 2) in etps))
+    elif (al_eq(al_at(ebody, 0), sym("list")) and pairp(al_at(ebody, 1))):
+        hd = xaf_item_node(head(al_at(ebody, 1)))
+        if (not al_truthy(xaf_is_sym_node(hd))):
+            return None
+        else:
+            hs = al_at(hd, 2)
+            return (al_bool((not al_truthy(xaf_is_builtin_type_name_p(hs)))) and al_bool((not ((not (ntmap is None)) and al_eq(ntmap.get(hs), sym("nominal"))))))
+    else:
+        return None
+
+# Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
+# with cycle/DAG memoization) for any linear/unique `!Type` ownership marker.
+def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, seen):
     if (stk is None):
         return None
     else:
-        nd = head(stk)
+        fr = head(stk)
         rem = tail(stk)
+        nd = al_at(fr, 0)
+        tmap = al_at(fr, 1)
+        tps = al_at(fr, 2)
+        top_p = al_at(fr, 3)
         k = al_at(nd, 0)
         if al_truthy(xaf_is_sym_node(nd)):
             s = al_at(nd, 2)
-            if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33) and (not al_truthy(xaf_cap_sym_p(s)))):
+            if al_truthy(xaf_bang_type_sym_p(s)):
+                return True
+            elif ((not (tps is None)) and (s in tps)):
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
+            elif ((not (tmap is None)) and (s in tmap)):
+                ent = tmap.get(s)
+                if (al_eq(ent, sym("nominal")) or (al_len(al_at(ent, 0)) > 0)):
+                    return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
+                else:
+                    eowner = al_at(ent, 2)
+                    ckey = (str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3))
+                    if (ckey in seen):
+                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
+                    else:
+                        ntmap = (tmap if (all_tmaps is None) else al_map_get_or(all_tmaps, eowner, tmap))
+                        return xaf_node_has_bang_type_loop(cons([al_at(ent, 1), ntmap, al_at(ent, 0), top_p], rem), all_tmaps, has_ext_imp, map_put(seen, ckey, True))
+            elif (al_truthy(top_p) and al_truthy(has_ext_imp) and (not al_truthy(xaf_is_builtin_type_name_p(s)))):
                 return True
             else:
-                return xaf_node_has_bang_type_loop(rem)
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
         elif al_eq(k, sym("list")):
-            return xaf_node_has_bang_type_loop(xaf_push_item_nodes(al_at(nd, 1), rem))
+            items = al_at(nd, 1)
+            if (items is None):
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
+            else:
+                hd_nd = xaf_item_node(head(items))
+                args = tail(items)
+                if (not al_truthy(xaf_is_sym_node(hd_nd))):
+                    return xaf_node_has_bang_type_loop(xaf_push_type_items(items, tmap, tps, None, rem), all_tmaps, has_ext_imp, seen)
+                else:
+                    hs = al_at(hd_nd, 2)
+                    if al_truthy(xaf_bang_type_sym_p(hs)):
+                        return True
+                    elif (al_equal(hs, "struct") or al_equal(hs, "fn") or al_equal(hs, "function")):
+                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
+                    elif ((not ((not (tps is None)) and (hs in tps))) and (not (tmap is None)) and (hs in tmap)):
+                        ent = tmap.get(hs)
+                        if al_eq(ent, sym("nominal")):
+                            return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, seen)
+                        else:
+                            etps = al_at(ent, 0)
+                            ebody = al_at(ent, 1)
+                            eowner = al_at(ent, 2)
+                            ntmap = (tmap if (all_tmaps is None) else al_map_get_or(all_tmaps, eowner, tmap))
+                            arg_top = (xaf_type_alias_arg_top_p(ebody, etps, ntmap) if al_truthy(top_p) else None)
+                            rem1 = xaf_push_type_items(args, tmap, tps, arg_top, rem)
+                            ckey = (str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3))
+                            if (ckey in seen):
+                                return xaf_node_has_bang_type_loop(rem1, all_tmaps, has_ext_imp, seen)
+                            else:
+                                return xaf_node_has_bang_type_loop(cons([ebody, ntmap, etps, top_p], rem1), all_tmaps, has_ext_imp, map_put(seen, ckey, True))
+                    elif (al_truthy(top_p) and al_truthy(has_ext_imp) and (not ((not (tps is None)) and (hs in tps))) and (not al_truthy(xaf_is_builtin_type_name_p(hs)))):
+                        return True
+                    else:
+                        return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, seen)
         else:
-            return xaf_node_has_bang_type_loop(rem)
+            return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
 
 # Detect `!Type` annotations or `import` forms in a file to conservatively disable unsafe unwrapping.
 def xaf_items_have_uq_or_imp_loop(stk):
@@ -1133,9 +1366,9 @@ def xaf_items_have_uq_or_imp_loop(stk):
         else:
             return xaf_items_have_uq_or_imp_loop(rem)
 
-# Check whether a typed binding or parameter carries a unique `!Type` annotation.
-def xaf_lhs_is_uniq_p(lhs_nd):
-    return (((xaf_node_has_bang_type_loop([xaf_item_node(head(tail(al_at(lhs_nd, 1))))]) if pairp(tail(al_at(lhs_nd, 1))) else None) if pairp(al_at(lhs_nd, 1)) else None) if al_eq(al_at(lhs_nd, 0), sym("list")) else None)
+# Check whether a typed binding or parameter carries (directly or via `(type ...)` aliases) a unique `!Type` annotation.
+def xaf_lhs_is_uniq_p(lhs_nd, bmap):
+    return ((((lambda tmap, all_tmaps, fn_tps, has_ext: xaf_node_has_bang_type_loop([[xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, True]], all_tmaps, has_ext, {}))((None if (bmap is None) else bmap.get("__xaf_types__")), (None if (bmap is None) else bmap.get("__xaf_mtypes__")), (None if (bmap is None) else bmap.get("__xaf_fn_tparams__")), (al_bool((not (bmap is None))) and al_bool(("__xaf_ext_imp__" in bmap)))) if pairp(tail(al_at(lhs_nd, 1))) else None) if pairp(al_at(lhs_nd, 1)) else None) if al_eq(al_at(lhs_nd, 0), sym("list")) else None)
 
 # Record function/lambda/bind parameter names (tagging unique `!Type` params) in the lexical scope map.
 def xaf_bind_params_map(pitems, bmap):
@@ -1144,7 +1377,7 @@ def xaf_bind_params_map(pitems, bmap):
     else:
         pn = xaf_item_node(head(pitems))
         nm = (al_at(pn, 2) if al_truthy(xaf_is_sym_node(pn)) else (al_at(xaf_item_node(head(al_at(pn, 1))), 2) if (al_eq(al_at(pn, 0), sym("list")) and pairp(al_at(pn, 1)) and al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))) else None))
-        tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(pn)) else True)
+        tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) else True)
         return xaf_bind_params_map(tail(pitems), (bmap if (nm is None) else map_put(bmap, nm, tag)))
 
 # Record let-binding LHS names (tagging unique `!Type` bindings) in the lexical scope map.
@@ -1158,7 +1391,7 @@ def xaf_bind_let_bnds_map(bitems, bmap):
             return xaf_bind_let_bnds_map(tail(bitems), bmap)
         else:
             lhs_nd = xaf_item_node(head(al_at(bnd, 1)))
-            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(lhs_nd)) else True)
+            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(lhs_nd, bmap)) else True)
             return xaf_bind_let_bnds_map(tail(bitems), map_put(bmap, nm, tag))
 
 # Record let-binding LHS names as shadowed in the lexical scope map.
@@ -1302,10 +1535,15 @@ def xaf_thread_suffix_loop(rbitems, cur_var, cur_step_items, absorbed, allow_unw
                         new_its = xaf_pairs_to_step_items(st_pairs, lead, xaf_item_eol(rhs_it), True, None)
                         return xaf_thread_suffix_loop(rem_rb, prev_var, xaf_append(new_its, steps_post), al_wrap((absorbed + 1)), allow_unwrap, bound)
 
-# Verify that peeling an initial call leaves a non-unique leaf symbol without reordering side effects or comments.
-def xaf_peel_leaf_safe_sym_p(nd, bound):
+# Return the peelable leaf symbol key if an initial call peels safely to a non-unique symbol
+# without reordering side effects, borrows, or comments; otherwise nil.
+def xaf_peel_leaf_safe_sym(nd, bound):
     if al_truthy(xaf_is_sym_node(nd)):
-        return al_bool((not al_eq(bound.get(al_at(nd, 2)), sym("uniq"))))
+        s = al_at(nd, 2)
+        if al_eq(bound.get(s), sym("uniq")):
+            return None
+        else:
+            return s
     elif (al_eq(al_at(nd, 0), sym("list")) and (xaf_strip_blank_triv(al_at(nd, 2), None) is None) and pairp(al_at(nd, 1)) and pairp(tail(al_at(nd, 1)))):
         items = al_at(nd, 1)
         hd_it = head(items)
@@ -1314,12 +1552,19 @@ def xaf_peel_leaf_safe_sym_p(nd, bound):
             return None
         else:
             mid, last_it = xaf_split_last_loop(tail(items), None)
-            return (((xaf_peel_leaf_safe_sym_p(xaf_item_node(last_it), bound) if (not al_truthy(xaf_item_has_cmts_p(last_it))) else None) if (not al_truthy(xaf_items_have_cmts_p(mid))) else None) if al_truthy(xaf_all_pure_atoms_p(mid)) else None)
+            if (al_truthy(xaf_all_pure_atoms_p(mid)) and (not al_truthy(xaf_items_have_cmts_p(mid))) and (not al_truthy(xaf_item_has_cmts_p(last_it)))):
+                leaf = xaf_peel_leaf_safe_sym(xaf_item_node(last_it), bound)
+                if ((not (leaf is None)) and (not al_truthy(xaf_items_mention_sym(mid, leaf)))):
+                    return leaf
+                else:
+                    return None
+            else:
+                return None
     else:
         return None
 
 # Optionally peel init-item = (fn a1 ... ak init0) -> init0 + (fn a1 ... ak)
-# recursively while evaluation order, comment order, and !T uniqueness are 100% preserved.
+# recursively while evaluation order, borrow/consume order, comment order, and !T uniqueness are preserved.
 def xaf_maybe_peel_init(init_it, steps, bound, allow_nested):
     nd = xaf_item_node(init_it)
     if ((not al_eq(al_at(nd, 0), sym("list"))) or (not (xaf_strip_blank_triv(al_at(nd, 2), None) is None))):
@@ -1337,8 +1582,9 @@ def xaf_maybe_peel_init(init_it, steps, bound, allow_nested):
             else:
                 mid, last_it = xaf_split_last_loop(tail(items), None)
                 last_nd = xaf_item_node(last_it)
-                ok_sym = (al_bool((not al_eq(bound.get(al_at(last_nd, 2)), sym("uniq")))) if al_truthy(xaf_is_sym_node(last_nd)) else None)
-                ok_nest = (((xaf_peel_leaf_safe_sym_p(last_nd, bound) if al_truthy(xaf_all_pure_atoms_p(mid)) else None) if al_eq(al_at(last_nd, 0), sym("list")) else None) if al_truthy(allow_nested) else None)
+                ok_sym = ((al_bool((not al_eq(bound.get(al_at(last_nd, 2)), sym("uniq")))) and (al_bool((not al_truthy(xaf_items_mention_sym(mid, al_at(last_nd, 2))))) and al_bool((not al_truthy(xaf_items_have_user_mac_call_p(mid, bound)))))) if al_truthy(xaf_is_sym_node(last_nd)) else None)
+                nest_leaf = (xaf_peel_leaf_safe_sym(last_nd, bound) if (al_truthy(allow_nested) and al_eq(al_at(last_nd, 0), sym("list")) and al_truthy(xaf_all_pure_atoms_p(mid))) else None)
+                ok_nest = (al_bool((not (nest_leaf is None))) and al_bool((not al_truthy(xaf_items_mention_sym(mid, nest_leaf)))))
                 if ((al_truthy(ok_sym) or al_truthy(ok_nest)) and (not al_truthy(xaf_item_has_cmts_p(last_it))) and (not al_truthy(xaf_items_have_cmts_p(mid)))):
                     init_cmts = xaf_strip_blank_triv(xaf_item_triv(init_it), None)
                     st_nd = (hd_nd if (mid is None) else xaf_mk_list_node(cons(xaf_mk_item(None, hd_nd, ""), mid), None))
@@ -3207,7 +3453,7 @@ def xaf_xform_let_bnds(bitems, eval_bound, cur_bound, seq_p, flags, acc, any_chg
             lhs_it = head(al_at(bnd, 1))
             rhs_it = head(tail(al_at(bnd, 1)))
             nm = xaf_bnd_lhs_sym(bnd)
-            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it))) else True)
+            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it), cur_bound)) else True)
             eb = (cur_bound if al_truthy(seq_p) else eval_bound)
             nb = (cur_bound if (nm is None) else map_put(cur_bound, nm, tag))
             chg, rhs2 = xaf_xform_node(xaf_item_node(rhs_it), eb, flags)
@@ -3381,15 +3627,20 @@ def xaf_xform_node_inner(nd, bound, flags):
             if (al_equal(hn, "quote") or al_equal(hn, "quasiquote") or al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing") or al_equal(hn, "defmacro") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "export") or al_equal(hn, "import") or al_equal(hn, "law") or al_equal(hn, "bidi-law") or al_equal(hn, "verify-theorem") or al_truthy(xaf_is_user_mac_p(hn, bound)) or (al_truthy(al_at(flags, 4)) and (al_equal(hn, "requires") or al_equal(hn, "ensures") or al_equal(hn, "decreases") or al_equal(hn, "invariant") or al_truthy(xaf_is_t1_active_head_p(hn, bound))))):
                 return (None, nd)
             elif (al_truthy(xaf_defun_head_p(hn)) and (xaf_list_len(items) >= 4) and al_eq(al_at(xaf_item_node(nth(2, items)), 0), sym("list"))):
+                hdr_nd = xaf_item_node(head(tail(items)))
                 pitems = al_at(xaf_item_node(nth(2, items)), 1)
-                b2 = xaf_bind_params_map(pitems, bound)
+                b1 = (map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd)) if al_eq(al_at(hdr_nd, 0), sym("list")) else bound)
+                b2 = xaf_bind_params_map(pitems, b1)
                 hdr, rest1 = xaf_skip_defun_header(tail(tail(tail(items))))
                 ctrs, body = xaf_skip_defun_contracts(rest1, None)
                 chg, body2 = xaf_xform_items(body, b2, flags, None, None)
                 return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))), al_at(nd, 2), nd)
             elif (al_equal(hn, "module") and (xaf_list_len(items) >= 3)):
+                modn = xaf_sym_low(xaf_item_node(head(tail(items))))
                 mmacs = xaf_collect_mod_macs(tail(tail(items)), None)
-                mb0 = xaf_add_mac_names(None, mmacs, bound)
+                mtypes = bound.get("__xaf_mtypes__")
+                mb00 = xaf_add_mac_names(None, mmacs, bound)
+                mb0 = (map_put(mb00, "__xaf_types__", mtypes.get(modn)) if ((not (modn is None)) and (not (mtypes is None)) and (modn in mtypes)) else mb00)
                 if al_truthy(al_at(flags, 4)):
                     mmods = bound.get("__xaf_mmods__")
                     mexports = bound.get("__xaf_mexports__")
@@ -4252,7 +4503,7 @@ def xaf_disc_prep_let_bnds(bitems, eval_bound, cur_bound, seq_p, acc):
             lhs_it = head(al_at(bnd, 1))
             rhs_nd = xaf_item_node(head(tail(al_at(bnd, 1))))
             nm = xaf_bnd_lhs_sym(bnd)
-            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it))) else True)
+            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it), cur_bound)) else True)
             eb = (cur_bound if al_truthy(seq_p) else eval_bound)
             nb = (cur_bound if (nm is None) else map_put(cur_bound, nm, tag))
             return xaf_disc_prep_let_bnds(tail(bitems), eval_bound, nb, seq_p, cons(cons(rhs_nd, eb), acc))
@@ -4409,7 +4660,9 @@ def xaf_disc_collect_top_forms(items, bound, fctx, mmods, mexports, aconf, file_
                 b2 = map_put(bound, "__xaf_fold_ctx__", fctx2)
                 return xaf_disc_collect_top_forms(tail(items), b2, fctx2, mmods, mexports, aconf, file_idx, seq, sites_rev, out_map)
             elif (al_truthy(xaf_defun_head_p(hn)) and (xaf_list_len(xs) >= 4) and al_eq(al_at(xaf_item_node(nth(2, xs)), 0), sym("list"))):
-                b2 = xaf_bind_params_map(al_at(xaf_item_node(nth(2, xs)), 1), bound)
+                hdr_nd = xaf_item_node(head(tail(xs)))
+                b1 = (map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd)) if al_eq(al_at(hdr_nd, 0), sym("list")) else bound)
+                b2 = xaf_bind_params_map(al_at(xaf_item_node(nth(2, xs)), 1), b1)
                 fn_has_cmts = xaf_cst_has_cmts_p(nd)
                 fn_has_int = xaf_has_internal_sym_loop([nd])
                 hdr, rest1 = xaf_skip_defun_header(tail(tail(tail(xs))))
@@ -5972,13 +6225,20 @@ def xaf_run_wave2_typing_self_tests():
     dcfg_low = [True, "auto-mac-", 1, 15, None]
     return xaf_all_pass(xaf_st_unchanged("wave2-type-aliases-top-level", ";; Map variable names to integers.\n(type Env (map str i64))\n\n;; Parameterized table alias.\n(type (Table v) (map str v))\n", all), xaf_st_unchanged("wave2-type-aliases-skip-fold", "(defmacro mk-map (k v) `(map ,k ,v))\n(type Env (map str i64))\n(type (Table v) (map str v))\n(type Pred (fn (i64 str) bool))\n", all_fold), (lambda s_disc: (lambda ok, out, top: ((print("  [PASS] wave2-type-aliases-skip-discover"), True)[-1] if (al_truthy(ok) and (top is None)) else (print(("[FAIL] wave2-type-aliases-skip-discover:\n" + out)), None)[-1]))(*(xaf_discover_sources([cons("w2.aln", s_disc)], dcfg_low))))("(type T1 (map str (list i64)))\n(type T2 (map str (list i64)))\n(type T3 (map str (list i64)))\n(type T4 (map str (list i64)))\n"), xaf_st_unchanged("wave2-def-tparams-swap-unchanged", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n", all), xaf_st_case("wave2-def-tparams-swap-letstar", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n", all), xaf_st_unchanged("wave2-def-local-tparams-id-unchanged", "(def- (id a) ((x a)) -> a x)\n", all), xaf_st_case("wave2-def-local-tparams-thread", "(def- (pipe-id a) ((x a)) -> a\n  (let* ((y (f1 x))\n         (z (f2 y)))\n    (f3 z)))\n", "(def- (pipe-id a) ((x a)) -> a\n  (->> x\n    f1\n    f2\n    f3))\n", all), xaf_st_case("wave2-defun-and-defun-local-tparams", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let ((r x))\n    (let ((out r))\n      out)))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (if (null x)\n    (funcall f x)\n    (if (pairp x)\n      (funcall f x)\n      (funcall f x))))\n", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let* ((r x)\n         (out r))\n    out))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (cond\n    ((null x) (funcall f x))\n    ((pairp x) (funcall f x))\n    (t (funcall f x))))\n", all), xaf_st_case("wave2-checked-fn-types-all-positions", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let ((v (funcall f)))\n    (let ((w (+ v 1)))\n      w)))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0))))\n      (let ((ys (map-impl xs f)))\n        ys))))\n", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let* ((v (funcall f))\n         (w (+ v 1)))\n    w))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let* (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0)))\n           (ys (map-impl xs f)))\n      ys)))\n", all), xaf_st_case("wave2-module-types-and-generic-defs", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x))))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x)))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", all), xaf_st_unchanged("wave2-generic-def-shadows-tier1-macro", "(import macros)\n(def (when a) ((x a)) -> a x)\n(def f (c)\n  (if c 1 nil))\n", all_fold), xaf_st_case("wave2-generic-def-registers-local-def", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (let* ((b (step acc))\n         (c (step b)))\n    (step c)))\n", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (->> acc\n    step\n    step\n    step))\n", all), xaf_st_unchanged("wave2-ext-import-type-blocks-letstar", "(import ext)\n(def f (a)\n  (let ((x 1) (y (type a)))\n    (let ((z 3))\n      (list x y z))))\n", all), xaf_st_unchanged("wave2-ext-import-type-blocks-if-let", "(import macros)\n(import ext)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) (type))))\n", all_fold), xaf_st_case("wave2-expr-type-call-formatted-and-folded", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type (let ((a x)) (let ((b (+ a 1))) b)))\n    (type (+ x 1))))\n", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type\n      (let* ((a x)\n             (b (+ a 1)))\n        b))\n    (inc-type x)))\n", all_fold), xaf_st_disc_roundtrip("wave2-expr-type-call-discovered", "(def type (x) (+ x 1))\n(def f (a b c d)\n  (list\n    (type (+ a 1))\n    (type (+ b 1))\n    (type (+ c 1))\n    (type (+ d 1))))\n", [True, "auto-mac-", 1, 15, None], 4, 1, "(defmacro auto-mac-1 (p0)"), xaf_st_case("wave2-multiline-generic-hdr-and-params", "(def (swap a\n           b) ((p (pair a b))\n               (q (pair b a))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x)))))\n", "(def (swap a\n           b)\n  ((p (pair a b))\n   (q (pair b a))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x))))\n", all))
 
+# Self-test suite covering N-08 (->> init peeling borrow/uniqueness order and type alias resolution) and N-09 (bar-quoted symbol vs literal distinction).
+# !caps: (!io !fs !exec)
+def xaf_run_n08_n09_self_tests():
+    all = [True, True, True, True, None, None]
+    all_fold = [True, True, True, True, True, None]
+    return xaf_all_pass(xaf_st_case("n08-no-peel-alias-borrow-order", "(type U (!vec i64))\n(def step1 ((n i64) (v U)) -> U (vec-set v 0 n))\n(def step2 ((n i64) (v (vec i64))) -> (vec i64) (vec-set v 0 (+ (vec-ref v 0) n)))\n(def step3 ((n i64) (v (vec i64))) -> (vec i64) (vec-set v 0 (+ (vec-ref v 0) n)))\n(def good-before-fmt ((v U)) -> (vec i64)\n  (let* ((a (step1 (vec-len v) v))\n         (b (step2 10 a)))\n    (step3 20 b)))\n", "(type U (!vec i64))\n(def step1 ((n i64) (v U)) -> U (vec-set v 0 n))\n(def step2 ((n i64) (v (vec i64))) -> (vec i64) (vec-set v 0 (+ (vec-ref v 0) n)))\n(def step3 ((n i64) (v (vec i64))) -> (vec i64) (vec-set v 0 (+ (vec-ref v 0) n)))\n(def good-before-fmt ((v U)) -> (vec i64)\n  (->> (step1 (vec-len v) v)\n    (step2 10)\n    (step3 20)))\n", all), xaf_st_case("n08-no-peel-untyped-mid-mentions-sym", "(def f (v)\n  (let* ((a (step1 (vec-len v) v))\n         (b (step2 10 a)))\n    (step3 20 b)))\n", "(def f (v)\n  (->> (step1 (vec-len v) v)\n    (step2 10)\n    (step3 20)))\n", all), xaf_st_case("n08-no-peel-imported-alias-borrow-and-consume", "(import ext_types)\n(def step1 ((n i64) (v U)) -> U v)\n(def step2 ((n i64) (v (vec i64))) -> (vec i64) v)\n(def step3 ((n i64) (v (vec i64))) -> (vec i64) v)\n(def- consume ((v U)) -> U v)\n(def f1 ((v U)) -> (vec i64)\n  (let* ((a (step1 (vec-len v) v))\n         (b (step2 10 a)))\n    (step3 20 b)))\n(def- f2 ((v U)) -> (vec i64)\n  (let* ((a (consume v))\n         (b (step2 10 a)))\n    (step3 20 b)))\n", "(import ext_types)\n(def step1 ((n i64) (v U)) -> U v)\n(def step2 ((n i64) (v (vec i64))) -> (vec i64) v)\n(def step3 ((n i64) (v (vec i64))) -> (vec i64) v)\n(def- consume ((v U)) -> U v)\n(def f1 ((v U)) -> (vec i64)\n  (->> (step1 (vec-len v) v)\n    (step2 10)\n    (step3 20)))\n(def- f2 ((v U)) -> (vec i64)\n  (->> (consume v)\n    (step2 10)\n    (step3 20)))\n", all), xaf_st_case("n08-no-peel-transitive-and-param-uniq-aliases", "(type A (!vec i64))\n(type B A)\n(type (U a) (!vec a))\n(def- consume1 ((v B)) -> B v)\n(def- consume2 ((v (U i64))) -> (U i64) v)\n(def- use-b ((v B))\n  (let* ((a (consume1 v))\n         (b (g a)))\n    (h b)))\n(def- use-u ((v (U i64)))\n  (let* ((a (consume2 v))\n         (b (g a)))\n    (h b)))\n(def- use-let ()\n  (let* (((w B) (vec 1 2 3))\n         (a (consume1 w))\n         (b (g a)))\n    (h b)))\n", "(type A (!vec i64))\n(type B A)\n(type (U a) (!vec a))\n(def- consume1 ((v B)) -> B v)\n(def- consume2 ((v (U i64))) -> (U i64) v)\n(def- use-b ((v B))\n  (->> (consume1 v)\n    g\n    h))\n(def- use-u ((v (U i64)))\n  (->> (consume2 v)\n    g\n    h))\n(def- use-let ()\n  (let (((w B) (vec 1 2 3)))\n    (->> (consume1 w)\n      g\n      h)))\n", all), xaf_st_case("n08-no-peel-module-scoped-uniq-aliases", "(module m\n  (export U)\n  (type Priv (!vec i64))\n  (type U Priv)\n  (def- consume ((v U)) -> U v)\n  (def- f1 ((v U))\n    (let* ((a (consume v))\n           (b (g a)))\n      (h b)))\n  (def- f2 ((p Priv))\n    (let* ((a (consume p))\n           (b (g a)))\n      (h b))))\n(import m :as mm)\n(def- consume-top ((v mm/U)) -> mm/U v)\n(def- f3 ((v mm/U))\n  (let* ((a (consume-top v))\n         (b (g a)))\n    (h b)))\n", "(module m\n  (export U)\n  (type Priv (!vec i64))\n  (type U Priv)\n  (def- consume ((v U)) -> U v)\n  (def- f1 ((v U))\n    (->> (consume v)\n      g\n      h))\n  (def- f2 ((p Priv))\n    (->> (consume p)\n      g\n      h)))\n(import m :as mm)\n(def- consume-top ((v mm/U)) -> mm/U v)\n(def- f3 ((v mm/U))\n  (->> (consume-top v)\n    g\n    h))\n", all), xaf_st_case("n08-cyclic-alias-safe-and-tparam-shadows-alias", "(type CycA CycB)\n(type CycB CycA)\n(type a (!vec i64))\n(def f-cyc ((x CycA))\n  (let* ((p (g1 x))\n         (q (g2 p)))\n    (g3 q)))\n(def (f-gen a) ((x a)) -> a\n  (let* ((p (g1 x))\n         (q (g2 p)))\n    (g3 q)))\n", "(type CycA CycB)\n(type CycB CycA)\n(type a (!vec i64))\n(def f-cyc ((x CycA))\n  (->> x\n    g1\n    g2\n    g3))\n(def (f-gen a) ((x a)) -> a\n  (->> x\n    g1\n    g2\n    g3))\n", all), xaf_st_unchanged("n09-no-fold-bar-quoted-str-sym-vs-str", "(def f ((c1 bool) (c2 bool))\n  (let ((|\"foo\"| 999))\n    (if c1\n      (if c2\n        42\n        |\"foo\"|)\n      \"foo\")))\n", all), xaf_st_unchanged("n09-no-fold-bar-num-sym-vs-num", "(def f ((c1 bool) (c2 bool))\n  (let ((|123| 999))\n    (if c1\n      (if c2\n        42\n        |123|)\n      123)))\n", all), xaf_st_unchanged("n09-no-fold-quoted-bar-str-and-bar-nil", "(def f (c1 c2)\n  (list\n    (if c1 (if c2 42 '|\"foo\"|) '\"foo\")\n    (if c1 (if c2 42 '|123|) '123)\n    (if c1 (if c2 42 |nil|) nil)))\n", all), xaf_st_unchanged("n09-no-fold-t2-macro-bar-str-vs-str", "(defmacro dup (x) `(list ,x ,x))\n(def f ()\n  (let ((|\"foo\"| 999))\n    (list \"foo\" |\"foo\"|)))\n", all_fold), xaf_st_case("n09-fold-same-str-and-same-bar-sym-literals", "(def f (c1 c2)\n  (list\n    (if c1\n      (if c2\n        42\n        \"foo\")\n      \"foo\")\n    (if c1\n      (if c2\n        42\n        '|x|)\n      'x)\n    (if c1\n      (if c2\n        42\n        |t|)\n      t)))\n", "(def f (c1 c2)\n  (list\n    (if (and c1 c2)\n      42\n      \"foo\")\n    (if (and c1 c2)\n      42\n      'x)\n    (if (and c1 c2)\n      42\n      t)))\n", all), ((lambda ok, its, _tr: (lambda a0: (lambda a1: (lambda a2: (lambda a3: (lambda a4: (lambda a5: (lambda a6: (lambda a7: (lambda a8: (lambda chk: (print((("  [PASS] " if al_truthy(chk) else "[FAIL] ") + "n09-struct-eq-atom-kinds")), chk)[-1])((((((xaf_node_struct_eq(a7, a8) if (not al_truthy(xaf_node_struct_eq(a5, a6))) else None) if (not al_truthy(xaf_node_struct_eq(a3, a4))) else None) if al_truthy(xaf_node_struct_eq(a1, a2)) else None) if (not al_truthy(xaf_node_struct_eq(a0, a1))) else None) if al_truthy(ok) else None)))(xaf_item_node(nth(8, its))))(xaf_item_node(nth(7, its))))(xaf_item_node(nth(6, its))))(xaf_item_node(nth(5, its))))(xaf_item_node(nth(4, its))))(xaf_item_node(nth(3, its))))(xaf_item_node(nth(2, its))))(xaf_item_node(nth(1, its))))(xaf_item_node(nth(0, its))))(*(xaf_parse_cst("\"foo\" |\"foo\"| |\"FOO\"| 123 |123| nil |nil| x |x|"))) if al_truthy(xaf_st_unchanged("n09-nonliteral-bar-x-if-unchanged", "(def f (c1 c2 x)\n  (if c1\n    (if c2\n      42\n      |x|)\n    x))\n", all)) else None))
+
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
 def xaf_run_self_test():
     all = [True, True, True, True, None, None]
-    ok = xaf_all_pass(xaf_st_case("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xaf_st_case("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xaf_st_case("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xaf_st_case("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xaf_st_case("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xaf_st_case("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xaf_st_unchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xaf_st_unchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xaf_st_case("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xaf_st_unchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xaf_st_case("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xaf_st_case("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xaf_st_case("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xaf_st_unchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xaf_st_unchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xaf_st_cmt_ok("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xaf_st_cmt_ok("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xaf_st_cmt_ok("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xaf_all_pass(xaf_st_cmt_ok("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xaf_st_parse_err("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xaf_st_cmt_ok("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xaf_st_unchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xaf_st_case("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xaf_st_case("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xaf_st_case("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xaf_st_case("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xaf_st_unchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xaf_st_unchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xaf_st_case("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xaf_st_unchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xaf_st_unchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xaf_st_case("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xaf_st_case("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xaf_st_case("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xaf_st_case("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), ((xaf_st_parse_err("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) if al_truthy(xaf_st_parse_err("reject-unterminated-bar", "(def f () |abc)\n", all)) else None) if al_truthy(xaf_st_cmt_ok("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all)) else None), (xaf_st_cmt_ok("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) if al_truthy(xaf_st_case("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all)) else None), (lambda ok: (print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "number-grammar-matches-reader")), ok)[-1])(((((((((al_bool((not al_truthy(xaf_atom_is_num_p("+5")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1.")))) and (al_bool((not al_truthy(xaf_atom_is_num_p(".5")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1abc")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("-")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1e")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1.2.3")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("0x1f")))) and al_bool((not al_truthy(xaf_atom_is_num_p("1e+")))))))))))) if al_truthy(xaf_atom_is_num_p("5")) else None) if al_truthy(xaf_atom_is_num_p("-5")) else None) if al_truthy(xaf_atom_is_num_p("2E-3")) else None) if al_truthy(xaf_atom_is_num_p("1e5")) else None) if al_truthy(xaf_atom_is_num_p("-0.0")) else None) if al_truthy(xaf_atom_is_num_p("+1.5")) else None) if al_truthy(xaf_atom_is_num_p("1.5")) else None)), (lambda ok: (print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "bar-symbol-keys")), ok)[-1])((al_equal(xaf_bar_low("|X|"), "x") and (al_equal(xaf_bar_low("|nil|"), "|nil") and (al_equal(xaf_bar_low("|T|"), "t") and (al_equal(xaf_bar_low("|12|"), "|12") and (al_equal(xaf_bar_low("||"), "|") and (al_equal(xaf_bar_low("|.|"), "|.") and (al_equal(xaf_bar_low("|\\|12|"), "||12") and (al_equal(xaf_bar_low("|\\|nil|"), "||nil") and (al_equal(xaf_bar_low("|\\|.|"), "||.") and (al_equal(xaf_bar_low("|\\||"), "||") and (al_equal(xaf_bar_low("|a\\|b|"), "a|b") and al_equal(xaf_bar_low("|a\\nb|"), "a\nb"))))))))))))), xaf_st_case("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), ((xaf_st_case("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) if al_truthy(xaf_st_case("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) else None) if al_truthy(xaf_st_case("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) else None), (xaf_st_case("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) if al_truthy(xaf_st_case("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) else None), xaf_st_case("param-uniq-containers-no-thread", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", all), xaf_st_case("stdlib-helpers-and-macros-exports", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", all), (((((xaf_st_parse_err("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) if al_truthy(xaf_st_case("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) else None), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests())
+    ok = xaf_all_pass(xaf_st_case("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xaf_st_case("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xaf_st_case("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xaf_st_case("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xaf_st_case("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xaf_st_case("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xaf_st_unchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xaf_st_unchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xaf_st_case("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xaf_st_unchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xaf_st_case("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xaf_st_case("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xaf_st_case("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xaf_st_unchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xaf_st_unchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xaf_st_cmt_ok("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xaf_st_cmt_ok("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xaf_st_cmt_ok("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xaf_all_pass(xaf_st_cmt_ok("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xaf_st_parse_err("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xaf_st_cmt_ok("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xaf_st_unchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xaf_st_case("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xaf_st_case("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xaf_st_case("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xaf_st_case("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xaf_st_unchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xaf_st_unchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xaf_st_case("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xaf_st_unchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xaf_st_unchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xaf_st_case("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xaf_st_case("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xaf_st_case("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xaf_st_case("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), ((xaf_st_parse_err("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) if al_truthy(xaf_st_parse_err("reject-unterminated-bar", "(def f () |abc)\n", all)) else None) if al_truthy(xaf_st_cmt_ok("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all)) else None), (xaf_st_cmt_ok("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) if al_truthy(xaf_st_case("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all)) else None), (lambda ok: (print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "number-grammar-matches-reader")), ok)[-1])(((((((((al_bool((not al_truthy(xaf_atom_is_num_p("+5")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1.")))) and (al_bool((not al_truthy(xaf_atom_is_num_p(".5")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1abc")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("-")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1e")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("1.2.3")))) and (al_bool((not al_truthy(xaf_atom_is_num_p("0x1f")))) and al_bool((not al_truthy(xaf_atom_is_num_p("1e+")))))))))))) if al_truthy(xaf_atom_is_num_p("5")) else None) if al_truthy(xaf_atom_is_num_p("-5")) else None) if al_truthy(xaf_atom_is_num_p("2E-3")) else None) if al_truthy(xaf_atom_is_num_p("1e5")) else None) if al_truthy(xaf_atom_is_num_p("-0.0")) else None) if al_truthy(xaf_atom_is_num_p("+1.5")) else None) if al_truthy(xaf_atom_is_num_p("1.5")) else None)), (lambda ok: (print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "bar-symbol-keys")), ok)[-1])((al_equal(xaf_bar_low("|X|"), "x") and (al_equal(xaf_bar_low("|nil|"), "|nil") and (al_equal(xaf_bar_low("|T|"), "t") and (al_equal(xaf_bar_low("|12|"), "|12") and (al_equal(xaf_bar_low("||"), "|") and (al_equal(xaf_bar_low("|.|"), "|.") and (al_equal(xaf_bar_low("|\\|12|"), "||12") and (al_equal(xaf_bar_low("|\\|nil|"), "||nil") and (al_equal(xaf_bar_low("|\\|.|"), "||.") and (al_equal(xaf_bar_low("|\\||"), "||") and (al_equal(xaf_bar_low("|\"foo\"|"), "|\"foo\"") and (al_equal(xaf_bar_low("|\\|\"foo\"|"), "||\"foo\"") and (al_equal(xaf_bar_low("|\"|"), "|\"") and (al_equal(xaf_bar_low("|a\\|b|"), "a|b") and al_equal(xaf_bar_low("|a\\nb|"), "a\nb")))))))))))))))), xaf_st_case("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), ((xaf_st_case("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) if al_truthy(xaf_st_case("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) else None) if al_truthy(xaf_st_case("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) else None), (xaf_st_case("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) if al_truthy(xaf_st_case("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) else None), xaf_st_case("param-uniq-containers-no-thread", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", all), xaf_st_case("stdlib-helpers-and-macros-exports", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", all), (((((xaf_st_parse_err("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) if al_truthy(xaf_st_case("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) else None) if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) else None), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests())
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 152/152 cases passed")
+        print("[PASS] alien-fmt self-test: 165/165 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")

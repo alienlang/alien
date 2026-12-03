@@ -149,7 +149,7 @@ pub mod macros {
             let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
             let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
             let rest = expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1));
-            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("if"), vec![sym("match"), rsym, vec![vec![sym("or"), vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")], vec![sym("cons"), None, sym("_")], vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]], vec![sym("quote"), true]], vec![sym("_"), None]], rsym, vec![sym("let"), vec![vec![var, vec![sym("match"), rsym, vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![vec![sym("cons"), true, vsym], vsym], vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![sym("_"), quasiquote(panic!("{}", "let-ok: expected ok/err result"))]]]], rest]]]
+            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("if"), vec![sym("match"), rsym, vec![vec![sym("or"), vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")], vec![sym("cons"), None, sym("_")], vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]], vec![sym("quote"), true]], vec![sym("_"), None]], rsym, vec![sym("let"), vec![vec![var, vec![sym("match"), rsym, vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![vec![sym("cons"), true, vsym], vsym], vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym], vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
         }
     }
 
@@ -413,105 +413,127 @@ pub mod macros {
     }
 
     /// Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
-    defmacro(when, None, (if body.is_none() { quasiquote((if al_truthy(unquote(cond)) { None } else { None })) } else { (if tail(body).is_none() { quasiquote((if al_truthy(unquote(cond)) { unquote(head(body)) } else { None })) } else { quasiquote((if al_truthy(unquote(cond)) { unquote_splicing(body) } else { None })) }) }));
+    // macro
+    pub fn when(cond: Val, body: Val) -> Val {
+        if body.is_none() {
+            vec![sym("if"), cond, None, None]
+        } else if tail(body).is_none() {
+            vec![sym("if"), cond, head(body), None]
+        } else {
+            vec![sym("if"), cond, vec![sym("progn"), unquote_splicing(body)], None]
+        }
+    }
 
     /// Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
-    defmacro(unless, None, (if body.is_none() { quasiquote((if al_truthy(unquote(cond)) { None } else { None })) } else { (if tail(body).is_none() { quasiquote((if al_truthy(unquote(cond)) { None } else { unquote(head(body)) })) } else { quasiquote((if al_truthy(unquote(cond)) { None } else { unquote_splicing(body) })) }) }));
+    // macro
+    pub fn unless(cond: Val, body: Val) -> Val {
+        if body.is_none() {
+            vec![sym("if"), cond, None, None]
+        } else if tail(body).is_none() {
+            vec![sym("if"), cond, None, head(body)]
+        } else {
+            vec![sym("if"), cond, None, vec![sym("progn"), unquote_splicing(body)]]
+        }
+    }
 
     /// Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
     /// or evaluates the optional single else expression (default nil) otherwise.
-    defmacro(if_let, bnd(then, _rest, else_), {
+    // macro
+    pub fn if_let(bnd: Val, then: Val, else_: Val) -> Val {
         let _ok = check_binding_pair(bnd, "if-let");
         if (pairp(else_) && pairp(tail(else_))) {
             panic!("{}", "if-let: expected at most 1 else expression");
         } else {
             let else_expr = (if else_.is_none() { None } else { head(else_) });
-            quasiquote({
-        let val_ = unquote(nth(1, bnd));
-        if al_truthy(val_) {
-            let unquote: Car<Bnd> = val_;
-            unquote(then)
-        } else {
-            unquote(else_expr)
+            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), vec![sym("let"), vec![vec![head(bnd), sym("val#")]], then], else_expr]]
         }
-    })
-        }
-    });
+    }
 
     /// Evaluates the binding expression once and runs body with the var bound when truthy, else nil.
-    defmacro(when_let, bnd(_rest, body), {
+    // macro
+    pub fn when_let(bnd: Val, body: Val) -> Val {
         let _ok = check_binding_pair(bnd, "when-let");
         if body.is_none() {
-            quasiquote({
-        let val_ = unquote(nth(1, bnd));
-        if al_truthy(val_) {
-            None
-        } else {
-            None
-        }
-    })
+            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), None, None]]
         } else if tail(body).is_none() {
-            quasiquote({
-        let val_ = unquote(nth(1, bnd));
-        if al_truthy(val_) {
-            let unquote: Car<Bnd> = val_;
-            unquote(head(body))
+            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), vec![sym("let"), vec![vec![head(bnd), sym("val#")]], head(body)], None]]
         } else {
-            None
+            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), vec![sym("let"), vec![vec![head(bnd), sym("val#")]], vec![sym("progn"), unquote_splicing(body)]], None]]
         }
-    })
-        } else {
-            quasiquote({
-        let val_ = unquote(nth(1, bnd));
-        if al_truthy(val_) {
-            let unquote: Car<Bnd> = val_;
-            unquote_splicing(body)
-        } else {
-            None
-        }
-    })
-        }
-    });
+    }
 
     /// Thread-first macro: pipes x as the first argument through each successive step form or symbol.
-    defmacro(_to_, x(_rest, steps), thread_first_loop(x, steps));
+    // macro
+    pub fn _to_(x: Val, steps: Val) -> Val {
+        thread_first_loop(x, steps)
+    }
 
     /// Evaluates expr once, threads it as the first argument into each step, and returns that original value.
-    defmacro(doto, expr(_rest, steps), (if steps.is_none() { expr } else { {
-        let vs = quasiquote(v_);
-        let forms = doto_steps(vs, steps, None);
-        quasiquote({
-        let unquote: Vs = unquote(expr);
-        unquote_splicing(forms);
-        unquote(vs)
-    })
-    } }));
+    // macro
+    pub fn doto(expr: Val, steps: Val) -> Val {
+        if steps.is_none() {
+            expr
+        } else {
+            let vs = sym("v#");
+            let forms = doto_steps(vs, steps, None);
+            vec![sym("let"), vec![vec![vs, expr]], unquote_splicing(forms), vs]
+        }
+    }
 
     /// Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
-    defmacro(let_ok, bnds(_rest, body), (if proper_list_p(bnds).is_none() { panic!("{}", "let-ok: bindings must be a proper list") } else { {
-        let _ok = check_bnds_for(bnds, "let-ok");
-        expand_let_ok(bnds, body, quasiquote(r_), quasiquote(v_), 0)
-    } }));
+    // macro
+    pub fn let_ok(bnds: Val, body: Val) -> Val {
+        if proper_list_p(bnds).is_none() {
+            panic!("{}", "let-ok: bindings must be a proper list");
+        } else {
+            let _ok = check_bnds_for(bnds, "let-ok");
+            expand_let_ok(bnds, body, sym("r#"), sym("v#"), 0)
+        }
+    }
 
     /// Sequential conditional binding form executing the first truthy clause, with optional final (else ...).
-    defmacro(cond_let, _rest(clauses), expand_cond_let(clauses, quasiquote(t_), 0));
+    // macro
+    pub fn cond_let(clauses: Val) -> Val {
+        expand_cond_let(clauses, sym("t#"), 0)
+    }
 
     /// Nil-safe thread-first pipeline that short-circuits and returns nil if x or any step yields nil.
-    defmacro(some_to_, x(_rest, forms), (if proper_list_p(forms).is_none() { panic!("{}", "some->: steps must be a proper list") } else { expand_some_thread(x, forms, quasiquote(s_), 0) }));
+    // macro
+    pub fn some_to_(x: Val, forms: Val) -> Val {
+        if proper_list_p(forms).is_none() {
+            panic!("{}", "some->: steps must be a proper list");
+        } else {
+            expand_some_thread(x, forms, sym("s#"), 0)
+        }
+    }
 
     /// Threads expr through forms by re-binding name in a let*, allowing placement in any argument slot.
-    defmacro(as_to_, expr(name, _rest, forms), (if valid_binder_p(name).is_none() { panic!("{}", concat("as->: invalid binding variable ", format_sexp(name))) } else { (if proper_list_p(forms).is_none() { panic!("{}", "as->: forms must be a proper list") } else { (if forms.is_none() { expr } else { quasiquote({
-        let unquote: Name = unquote(expr);
-        let unquote_splicing = as_thread_bindings(name, forms);
-        unquote(name)
-    }) }) }) }));
+    // macro
+    pub fn as_to_(expr: Val, name: Val, forms: Val) -> Val {
+        if valid_binder_p(name).is_none() {
+            panic!("{}", concat("as->: invalid binding variable ", format_sexp(name)));
+        } else if proper_list_p(forms).is_none() {
+            panic!("{}", "as->: forms must be a proper list");
+        } else if forms.is_none() {
+            expr
+        } else {
+            vec![sym("let*"), vec![vec![name, expr], unquote_splicing(as_thread_bindings(name, forms))], name]
+        }
+    }
 
     /// Threads expr through test/form pairs, applying each step (thread-first) only when its test is truthy.
-    defmacro(cond_to_, expr(_rest, clauses), (if proper_list_p(clauses).is_none() { panic!("{}", "cond->: clauses must be a proper list") } else { (if clauses.is_none() { expr } else { {
-        let vgs = quasiquote(v_);
-        let v0 = string_to_symbol(concat(vgs.to_string(), "_0"));
-        vec![sym("let"), vec![vec![v0, expr]], expand_cond_thread(v0, clauses, vgs, 1)]
-    } }) }));
+    // macro
+    pub fn cond_to_(expr: Val, clauses: Val) -> Val {
+        if proper_list_p(clauses).is_none() {
+            panic!("{}", "cond->: clauses must be a proper list");
+        } else if clauses.is_none() {
+            expr
+        } else {
+            let vgs = sym("v#");
+            let v0 = string_to_symbol(concat(vgs.to_string(), "_0"));
+            vec![sym("let"), vec![vec![v0, expr]], expand_cond_thread(v0, clauses, vgs, 1)]
+        }
+    }
 
     /// SRFI-2 style short-circuiting sequential let*.
     /// Evaluates each (var expr) left-to-right; if any expr is nil, returns nil
@@ -520,28 +542,38 @@ pub mod macros {
     ///   - non-empty body -> evaluates (progn ,@body)
     ///   - empty body, non-empty bindings -> returns the last bound var's value
     ///   - empty bindings and empty body -> returns t
-    defmacro(and_let_star_, bindings(_rest, body), (if proper_list_p(bindings).is_none() { panic!("{}", "and-let*: bindings must be a proper list") } else { (if proper_list_p(body).is_none() { panic!("{}", "and-let*: body must be a proper list") } else { {
-        let _ok = check_bnds_for(bindings, "and-let*");
-        expand_and_let(bindings, body, quasiquote(a_), 0, None)
-    } }) }));
+    // macro
+    pub fn and_let_star_(bindings: Val, body: Val) -> Val {
+        if proper_list_p(bindings).is_none() {
+            panic!("{}", "and-let*: bindings must be a proper list");
+        } else if proper_list_p(body).is_none() {
+            panic!("{}", "and-let*: body must be a proper list");
+        } else {
+            let _ok = check_bnds_for(bindings, "and-let*");
+            expand_and_let(bindings, body, sym("a#"), 0, None)
+        }
+    }
 
     /// Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
     /// or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
-    defmacro(let_result, arg1(_rest, rest), {
+    // macro
+    pub fn let_result(arg1: Val, rest: Val) -> Val {
         let p = parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result");
-        expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), 0, nth(0, p), nth(1, p))
-    });
+        expand_let_result(nth(2, p), nth(3, p), sym("r#"), 0, nth(0, p), nth(1, p))
+    }
 
     /// Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
     /// or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
-    defmacro(let_some, arg1(_rest, rest), {
+    // macro
+    pub fn let_some(arg1: Val, rest: Val) -> Val {
         let p = parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some");
-        expand_let_some(nth(2, p), nth(3, p), quasiquote(o_), 0, nth(0, p), nth(1, p))
-    });
+        expand_let_some(nth(2, p), nth(3, p), sym("o#"), 0, nth(0, p), nth(1, p))
+    }
 
     /// Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
     /// write (struct Name ((field BaseType))) directly since modules expand before user macros).
-    defmacro(newtype, hdr(base_type, _rest, rest), {
+    // macro
+    pub fn newtype(hdr: Val, base_type: Val, rest: Val) -> Val {
         let _h = check_newtype_hdr(hdr);
         let _t = (if (al_truthy(valid_type_sym_p(base_type)) || (pairp(base_type) && al_truthy(proper_list_p(base_type)) && al_truthy(valid_type_sym_p(head(base_type))) && pairp(tail(base_type)))) { true } else { panic!("{}", concat("newtype: invalid base type ", format_sexp(base_type))) });
         let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
@@ -552,22 +584,33 @@ pub mod macros {
             panic!("{}", concat("newtype: invalid field name ", format_sexp(f)));
         }
     } } else { panic!("{}", "newtype: expected (newtype Name BaseType [field-name])") }) });
-        quasiquote(struct_(unquote(hdr), unquote(field)(unquote(base_type))()))
-    });
+        vec![sym("struct"), hdr, vec![vec![field, base_type]]]
+    }
 
     /// Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
     /// direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
-    defmacro(do_with, bind_fn(bindings, _rest, body), (if (!(al_truthy(valid_fn_sym_p(bind_fn)) || (pairp(bind_fn) && al_truthy(proper_list_p(bind_fn))))) { panic!("{}", concat("do-with: invalid bind function ", format_sexp(bind_fn))) } else { (if proper_list_p(bindings).is_none() { panic!("{}", "do-with: bindings must be a proper list") } else { (if proper_list_p(body).is_none() { panic!("{}", "do-with: body must be a proper list") } else { (if body.is_none() { panic!("{}", "do-with: expected body") } else { {
-        let _bs = check_bnds_for(bindings, "do-with");
-        if bindings.is_none() {
-            vec![sym("let"), vec![vec![quasiquote(bf_), bind_fn]], seq_body(body)]
-        } else if (symbolp(bind_fn) && (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
-            expand_do_with(bind_fn, bindings, body, quasiquote(d_), 0)
+    // macro
+    pub fn do_with(bind_fn: Val, bindings: Val, body: Val) -> Val {
+        if (!(al_truthy(valid_fn_sym_p(bind_fn)) || (pairp(bind_fn) && al_truthy(proper_list_p(bind_fn))))) {
+            panic!("{}", concat("do-with: invalid bind function ", format_sexp(bind_fn)));
+        } else if proper_list_p(bindings).is_none() {
+            panic!("{}", "do-with: bindings must be a proper list");
+        } else if proper_list_p(body).is_none() {
+            panic!("{}", "do-with: body must be a proper list");
+        } else if body.is_none() {
+            panic!("{}", "do-with: expected body");
         } else {
-            let bfsym = quasiquote(bf_);
-            vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, bindings, body, quasiquote(d_), 0)]
+            let _bs = check_bnds_for(bindings, "do-with");
+            if bindings.is_none() {
+                vec![sym("let"), vec![vec![sym("bf#"), bind_fn]], seq_body(body)]
+            } else if (symbolp(bind_fn) && (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
+                expand_do_with(bind_fn, bindings, body, sym("d#"), 0)
+            } else {
+                let bfsym = sym("bf#");
+                vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, bindings, body, sym("d#"), 0)]
+            }
         }
-    } }) }) }) }));
+    }
 
 }
 

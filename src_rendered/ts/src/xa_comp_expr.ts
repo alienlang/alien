@@ -72,7 +72,10 @@ export type XaCompExprPairList<A, B> = readonly [A, B][];
  * Discovered pure macro (via alien-fmt --discover-macros)
  * Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
  */
-defmacro(xaCtxRestoreCar, saved(res), quasiquote(xaCtxRestoreSlot(unquote(saved), head(unquote(res)))));
+// macro
+export function xaCtxRestoreCar(saved: unknown, res: unknown): unknown {
+  return [sym("xa-ctx-restore-slot"), saved, [sym("car"), res]];
+}
 
 /** Append a single encoded IR instruction into the current compilation module's code buffer. */
 export function xaEmitSeq(mod: unknown, ins: unknown): unknown {

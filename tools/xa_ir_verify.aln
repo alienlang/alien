@@ -778,7 +778,7 @@
       "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_eq" "rt_str_range_eq"
       "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
       "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap"
-      "rt_tail_guard_chk")
+      "rt_tail_guard_chk" "rt_arena_unwind_to" "rt_arena_unwind_to_depth")
     (map)))
 
 ;; Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
@@ -2864,46 +2864,131 @@
               (t
                (xav-propagate-edges (cdr edges) (put in-states tgt merged) (cons tgt wl) fn-name)))))))))
 
-;; Pair a block's outgoing abstract state with each CFG successor block for edge propagation.
-;; Legacy fixnum guard on block exit:
-;;   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
-;;   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
-;; Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-(def xav-legacy-fallthrough-fx-mask ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
+;; Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
+(def xav-gpr-write-superset ((ins list)) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((9 59) 65535)
+      ((18 20) 16)
+      (19 (fxor (xav-bit (nth 1 ins)) 16))
+      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 46 47 48 49 50 51 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162)
+       0)
+      (else
+       (bind (_r wm _xr _xw) (xav-amir-rw-masks ins)
+         (if (fx= wm 0) 65535 wm))))))
+
+;; Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`.
+(def xav-vid-kill-mask ((vids xai-int-int-map) (wmask i64) (r i64) (nid i64))
+  (cond
+    ((fx>= r 16) (values vids nid))
+    ((not (fx= (fxand wmask (xav-bit r)) 0))
+     (xav-vid-kill-mask (put vids r nid) wmask (fx+ r 1) (fx+ nid 1)))
+    (t (xav-vid-kill-mask vids wmask (fx+ r 1) nid))))
+
+;; Forward-simulate intra-block register copy equivalence over `[idx, limit)` where equal IDs guarantee bit-identical 64-bit GPR contents.
+(def xav-vid-sim-loop ((imap xai-inst-vec) (idx i64) (limit i64) (vids xai-int-int-map) (nid i64)) -> xai-int-int-map
+  (if (fx>= idx limit)
+    vids
+    (let* ((ins (at imap idx))
+           (op (car ins)))
+      (if (fx= op 1)
+        (let ((d (nth 1 ins))
+              (s (nth 2 ins)))
+          (xav-vid-sim-loop imap (fx+ idx 1) limit (put vids d (get-or vids s s)) nid))
+        (let ((wm (xav-gpr-write-superset ins)))
+          (cond
+            ((fx= wm 0) (xav-vid-sim-loop imap (fx+ idx 1) limit vids nid))
+            ((fx= wm 65535) (xav-vid-sim-loop imap (fx+ idx 1) limit (map) 16))
+            (t
+             (bind (v2 nid2) (xav-vid-kill-mask vids wm 0 nid)
+               (xav-vid-sim-loop imap (fx+ idx 1) limit v2 nid2)))))))))
+
+;; Collect the 16-bit mask of all GPRs whose simulated value ID equals `v1` or `v2`.
+(def xav-vid-match-mask-loop ((vids xai-int-int-map) (v1 i64) (v2 i64) (r i64) (acc i64)) -> i64
+  (if (fx>= r 16)
+    acc
+    (let ((vr (get-or vids r r)))
+      (xav-vid-match-mask-loop vids v1 v2 (fx+ r 1)
+        (if (or (fx= vr v1) (fx= vr v2)) (fxor acc (xav-bit r)) acc)))))
+
+;; Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
+;; Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+;; Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
+(def xav-fx-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64))
   (let ((i0 (fx- e 1)))
     (if (fx< i0 (fx+ s 1))
-      0
-      (let ((ins0 (at imap i0))
-            (ins1 (at imap (fx- i0 1))))
-        (if (and (fx= (car ins0) 5) (equal (nth 1 ins0) "ne")
-                 (let ((tgt (nth 2 ins0)))
-                   (or (xav-trap-label-p tgt)
-                       (let ((tk (xav-lbl-key tgt)))
-                         (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))))))
-                 (fx= (car ins1) 13) (fx= (nth 2 ins1) 7))
-          (let* ((tr (nth 1 ins1))
-                 (m0 (xav-bit tr)))
-            (if (fx>= (fx- i0 3) s)
-              (let ((ins2 (at imap (fx- i0 2)))
-                    (ins3 (at imap (fx- i0 3))))
-                (if (and (fx= (car ins2) 25) (fx= (nth 1 ins2) tr)
-                         (fx= (car ins3) 1) (fx= (nth 1 ins3) tr))
-                  (fxor m0 (fxor (xav-bit (nth 2 ins2)) (xav-bit (nth 2 ins3))))
-                  m0))
-              m0))
-          0)))))
+      (values -1 0)
+      (let* ((ins0 (at imap i0))
+             (op0 (car ins0))
+             (fx-blk
+               (if (not (or (fx= op0 5) (fx= op0 6)))
+                 -1
+                 (let ((cc (nth 1 ins0))
+                       (tgt (nth 2 ins0)))
+                   (cond
+                     ((equal cc "ne")
+                      (if (or (xav-trap-label-p tgt)
+                              (let ((tk (xav-lbl-key tgt)))
+                                (and (has l2b tk) (not (fx= (get l2b tk) fall-blk)))))
+                        fall-blk
+                        -1))
+                     ((equal cc "e")
+                      (let ((tk (xav-lbl-key tgt)))
+                        (if (and (has l2b tk) (not (fx= (get l2b tk) fall-blk)))
+                          (get l2b tk)
+                          -1)))
+                     (t -1))))))
+        (if (fx< fx-blk 0)
+          (values -1 0)
+          (let ((ins1 (at imap (fx- i0 1))))
+            (cond
+              ;; Pattern A: [(25 tr r2)] (13 tr 7) (5|6 "ne"|"e" tgt)
+              ((and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7))
+               (let ((tr (nth 1 ins1)))
+                 (if (and (fx>= (fx- i0 2) s)
+                          (let ((ins2 (at imap (fx- i0 2))))
+                            (and (fx= (car ins2) 25) (fx= (nth 1 ins2) tr))))
+                   (let* ((ins2 (at imap (fx- i0 2)))
+                          (r2 (nth 2 ins2))
+                          (vids (xav-vid-sim-loop imap s (fx- i0 2) (map) 16))
+                          (v1 (get-or vids tr tr))
+                          (v2 (get-or vids r2 r2)))
+                     (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
+                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 1) (map) 16))
+                          (v1 (get-or vids tr tr)))
+                     (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
+              ;; Pattern B: [(25 tmp r2)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5|6 "ne"|"e" tgt)
+              ((and (fx>= i0 (fx+ s 2))
+                    (or (and (fx= (car ins1) 28) (fx= (nth 1 ins1) (nth 2 ins1)))
+                        (and (fx= (car ins1) 10) (fx= (nth 2 ins1) 0)))
+                    (let ((ins2 (at imap (fx- i0 2))))
+                      (and (fx= (car ins2) 31) (fx= (nth 1 ins2) (nth 1 ins1)) (fx= (nth 2 ins2) 7))))
+               (let ((tmp (nth 1 (at imap (fx- i0 2)))))
+                 (if (and (fx>= (fx- i0 3) s)
+                          (let ((ins3 (at imap (fx- i0 3))))
+                            (and (fx= (car ins3) 25) (fx= (nth 1 ins3) tmp))))
+                   (let* ((ins3 (at imap (fx- i0 3)))
+                          (r2 (nth 2 ins3))
+                          (vids (xav-vid-sim-loop imap s (fx- i0 3) (map) 16))
+                          (v1 (get-or vids tmp tmp))
+                          (v2 (get-or vids r2 r2)))
+                     (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
+                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 2) (map) 16))
+                          (v1 (get-or vids tmp tmp)))
+                     (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
+              (t (values -1 0)))))))))
 
-;; Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge.
-(def xav-pair-succs-fx ((succs xai-int-list) (st list) (fall-blk i64) (fx-clr i64) (acc xai-edge-list)) -> xai-edge-list
+;; Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`).
+(def xav-pair-succs-fx ((succs xai-int-list) (st list) (fx-blk i64) (fx-clr i64) (acc xai-edge-list)) -> xai-edge-list
   (if (null succs)
     acc
     (let* ((sb (car succs))
-           (est (if (and (not (fx= fx-clr 0)) (fx= sb fall-blk))
+           (est (if (and (not (fx= fx-clr 0)) (fx= sb fx-blk))
                   (xav-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
                              (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st)
                              (fxand (nth 9 st) (fxand (fxxor fx-clr 65535) 65535)))
                   st)))
-      (xav-pair-succs-fx (cdr succs) st fall-blk fx-clr (cons (cons sb est) acc)))))
+      (xav-pair-succs-fx (cdr succs) st fx-blk fx-clr (cons (cons sb est) acc)))))
 
 ;; Worklist fixed-point loop over CFG blocks
 ;; Returns (values ok-p in-states fn-is-noalloc err-msg)
@@ -2923,13 +3008,13 @@
             (xav-exec-block-loop s e imap st0 fn-name is-jtbl l2b rt-tbls fn-mv-min code-lbls nil nil (nth 5 st0) (nth 9 st0))
             (if (null ok)
               (values nil in-states fn-noalloc err)
-              (let* ((na2 (or fn-noalloc (xav-flag-p (nth 2 out-st) 512)))
-                     (fx-clr (xav-legacy-fallthrough-fx-mask imap s e l2b (fx+ b 1)))
-                     (all-edges (xav-pair-succs-fx succs out-st (fx+ b 1) fx-clr catch-edges)))
-                (bind (pok in2 wl2 perr) (xav-propagate-edges all-edges in-states rem fn-name)
-                  (if (null pok)
-                    (values nil in2 na2 perr)
-                    (xav-cfg-worklist wl2 in2 nb bmap imap llist l2b fn-name rt-tbls fn-mv-min code-lbls na2)))))))))))
+              (let ((na2 (or fn-noalloc (xav-flag-p (nth 2 out-st) 512))))
+                (bind (fx-blk fx-clr) (xav-fx-guard-edge imap s e l2b (fx+ b 1))
+                  (let ((all-edges (xav-pair-succs-fx succs out-st fx-blk fx-clr catch-edges)))
+                    (bind (pok in2 wl2 perr) (xav-propagate-edges all-edges in-states rem fn-name)
+                      (if (null pok)
+                        (values nil in2 na2 perr)
+                        (xav-cfg-worklist wl2 in2 nb bmap imap llist l2b fn-name rt-tbls fn-mv-min code-lbls na2)))))))))))))
 
 ;; Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 ;; is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
@@ -4207,7 +4292,32 @@
     ;; 72. F2 (e2): unaligned 8-byte GPR store straddling clean slots below the active GC window must taint before widening
     (xav-neg-framed "neg-gcd-unaligned-gpr-below-window" nil "xfn_neggcd15" 3
       (list 12 4 16) (list 4 0 8) (list 3 5 -40 0) (list 3 5 -48 0) (list 4 1 12345) (list 3 5 -44 1)
-      (list 142 5 -8 5) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
+      (list 142 5 -8 5) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 73. N-20 soundness: alias clobbered with nil (7) before (or; test 7; jne) must keep nfx set
+    (xav-neg-framed "neg-n20-or-clobbered-alias" nil "xfn_negn20a" 4
+      (list 20 7) (list 4 0 8) (list 4 6 8) (list 1 7 0) (list 4 7 7)
+      (list 25 0 6) (list 13 0 7) (list 5 "ne" "rt_err_not_num")
+      (list 1 0 7) (list 23 0 6) (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 74. N-20 soundness: add-rr (23) before test 7 does NOT prove prior alias r7 has low 3 bits == 0
+    (xav-neg-framed "neg-n20-add-not-or-guard" nil "xfn_negn20b" 4
+      (list 20 7) (list 4 0 7) (list 4 6 8) (list 1 7 0)
+      (list 23 0 6) (list 13 0 7) (list 5 "ne" "rt_err_not_num")
+      (list 1 0 7) (list 23 0 6) (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 75. N-20 soundness: je (5 "e" lbl) proves tag-0 on the taken edge only, NEVER on fallthrough
+    (xav-neg-framed "neg-n20-wrong-edge-je" nil "xfn_negn20c" 4
+      (list 20 7) (list 4 0 7) (list 4 6 8) (list 1 7 0)
+      (list 25 0 6) (list 13 0 7) (list 5 "e" ".Ln20c_ok")
+      (list 1 0 7) (list 23 0 6) (list 3 5 -40 0)
+      (list 0 ".Ln20c_ok")
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 76. N-20 soundness: incomplete tag mask (test r, 6) misses bit 0 and must not clear nfx
+    (xav-neg-framed "neg-n20-test-mask6-incomplete" nil "xfn_negn20d" 4
+      (list 20 7) (list 4 0 7) (list 4 6 8) (list 1 7 0)
+      (list 25 0 6) (list 13 0 6) (list 5 "ne" "rt_err_not_num")
+      (list 1 0 7) (list 23 0 6) (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
 
 ;; Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 (def xav-run-neg-cases ((tests xai-neg-case-list) (cnt i64) verbose (fail-pfx str) (check-fn xai-neg-checker)) !io
@@ -4292,6 +4402,47 @@
                     "(def leaf-ge (a b) (>= a b))\n"
                     "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n"
                     "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))))
+    lp))
+
+;; Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path.
+(def xav-write-n20-reg ((td str)) -> str !fs
+  (let* ((lp (cat td "/reg_n20.aln"))
+         (_w (write-file lp
+               (cat "(def comb ((i i64) (n i64) (acc i64)) -> i64\n"
+                    "  (if (>= i n)\n"
+                    "    acc\n"
+                    "    (let ((xs (list 0 i)))\n"
+                    "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n"
+                    "(def add-nth ((xs (list i64)) (x i64)) -> i64\n"
+                    "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n"
+                    "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n"))))
+    lp))
+
+;; Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path.
+(def xav-write-n22-reg ((td str)) -> str !fs
+  (let* ((lp (cat td "/reg_n22.aln"))
+         (_w (write-file lp
+               (cat "(def throw2 () (return-val (values 10 20)))\n"
+                    "(def throw3 () (return-val (values 10 20 30)))\n"
+                    "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n"
+                    "(def throw-loop ((i i64) (n i64))\n"
+                    "  (if (>= i n)\n"
+                    "    (return-val (values i (+ i 1) (+ i 2)))\n"
+                    "    (if (= i 3)\n"
+                    "      (return-val (values 100 200))\n"
+                    "      (throw-loop (+ i 1) n))))\n"
+                    "(def throw-arena ((x i64))\n"
+                    "  (with-arena\n"
+                    "    (let ((xs (list x (+ x 1))))\n"
+                    "      (return-val (values (car xs) (car (cdr xs)))))))\n"
+                    "(def main ()\n"
+                    "  (list\n"
+                    "    (mv-let (a b) (catch-return (throw2)) (list a b))\n"
+                    "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n"
+                    "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n"
+                    "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n"
+                    "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n"
+                    "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"))))
     lp))
 
 ;; Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
@@ -5462,7 +5613,10 @@
 ;;   1: nslots        (int >= 0 from prologue push-i)
 ;;   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
 ;;                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
-;;                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
+;;                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd;
+;;                     11=r9-catch-ptr: r9 holds a checked non-null catch-frame pointer from gs:[208];
+;;                     12=mv-marker-ok: gs:[224]==rsp proven; 13=r11-mv-cnt: r11==gs:[216] while bit 12 set;
+;;                     14=mv-regs-clean: rdx/rcx/r8 untouched since user call or catch-handler entry)
 ;;   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 ;;   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 ;;   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -5661,7 +5815,7 @@
       (t
        (let* ((struct-fl (fxand fl1 1087))
               (dirty-fl (fxand (fxor fl1 fl2) 448))
-              (pro-fl (fxand (fxand fl1 fl2) 512))
+              (pro-fl (fxand (fxand fl1 fl2) 31232))
               (mfl (fxor (fxor struct-fl (fxor dirty-fl pro-fl))
                          (fxshl (if (fx> (xav-hi fl1) (xav-hi fl2)) (xav-hi fl1) (xav-hi fl2)) 16))))
          (values t (xav-amir-mk-st rsp1 (if (fx< ns2 ns1) ns2 ns1) mfl
@@ -5987,9 +6141,28 @@
                         (f3 (cond (is-rest-15 (xav-flag-clr f2 256))
                                   ((not (fx= (fxand wmask 32768) 0)) (xav-flag-set f2 256))
                                   (t f2)))
+                        (f3b (if (not (fx= (fxand wmask 512) 0))
+                               (xav-flag-clr f3 2048)
+                               f3))
+                        (mv-cmov-p (xav-amir-mv-cmov-ok-p prev-ins ins
+                                     (and (xav-flag-p f3b 4096) (xav-flag-p f3b 8192) (xav-flag-p f3b 16384))
+                                     vk))
+                        (f3c (cond
+                               ((or (fx= op 18) (fx= op 19) (fx= op 20)
+                                    (not (fx= (fxand wmask 16) 0))
+                                    (and (or (fx= op 71) (fx= op 150))
+                                         (or (fx= (nth 1 ins) 224) (fx= (nth 1 ins) 216))))
+                                (xav-flag-clr f3b 28672))
+                               ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 216) (xav-flag-p f3b 4096))
+                                (xav-flag-set f3b 8192))
+                               (t
+                                (let ((fc0 (if (not (fx= (fxand wmask 2048) 0)) (xav-flag-clr f3b 8192) f3b)))
+                                  (if (and (not mv-cmov-p) (not (fx= (fxand wmask 262) 0)))
+                                    (xav-flag-clr fc0 16384)
+                                    fc0)))))
                         (f4 (if is-uncounted-cs-save
-                              (xav-flag-set f3 (xav-amir-cs-saved-bit (nth 3 ins)))
-                              f3))
+                              (xav-flag-set f3c (xav-amir-cs-saved-bit (nth 3 ins)))
+                              f3c))
                         (soffs1 (if is-uncounted-cs-save
                                   (put soffs (nth 3 ins) disp)
                                   soffs))
@@ -6104,7 +6277,7 @@
                           (t
                            (let* ((poff (fx+ rsp 8))
                                   (rtag (if (and framed (fx<= poff -16)) (get rslots poff) nil))
-                                  (nfl (if (fx= r 5) (xav-flag-clr f4 575) (xav-flag-clr f4 512)))
+                                  (nfl (if (fx= r 5) (xav-flag-clr f4 2623) (xav-flag-clr f4 512)))
                                   (nsoffs (if (fx= r 5) (map) soffs1))
                                   (nrslots (if (and framed (has rslots poff)) (del rslots poff) rslots))
                                   (pop-vk (cond ((eq rtag 'nfx) 1)
@@ -6120,7 +6293,7 @@
                      ((and (fx= op 1) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) 5))
                       (if (not (and framed rbp-saved))
                         (values nil st (cat fn-name "@" (str idx) ": illegal mov rsp, rbp"))
-                        (values t (xav-amir-mk-st -8 nslots (xav-flag-clr f4 571) am1 b1 vk (map) (map) aux1 nfx) nil)))
+                        (values t (xav-amir-mk-st -8 nslots (xav-flag-clr f4 2619) am1 b1 vk (map) (map) aux1 nfx) nil)))
                      ;; sub rsp, k (12 4 k)
                      ((and (fx= op 12) (fx= (nth 1 ins) 4))
                       (let ((k (nth 2 ins)))
@@ -6197,8 +6370,10 @@
                                     (nb1 (if is-gc-call 0 (fxand b1 53256)))
                                     (naux (xav-amir-pack-aux 0 (fxand (fxshr aux1 16) 49160) 0))
                                     (nnfx0 (fxand nfx (fxand (fxxor gset 65535) 65535)))
-                                    (nnfx (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt))))
-                               (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) nam nb1 vk1
+                                    (nnfx (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt)))
+                                    (nfl-call (let ((fc (xav-flag-clr f4 31232)))
+                                                (if is-user-call (xav-flag-set fc 16384) fc))))
+                               (values t (xav-amir-mk-st rsp nslots nfl-call nam nb1 vk1
                                            (if (and is-gc-call framed (xav-flag-p f4 1024))
                                              (xav-amir-uninit-below-window (fx+ rsp 8) -8 nslots rslots t)
                                              rslots)
@@ -6240,11 +6415,19 @@
                         (t (values t (xav-amir-mk-st rsp nslots f4 am1 b1 vk rslots soffs1 aux1 nfx) nil))))
                      ;; All other instructions: forbid unauthorized rsp writes, update vkind & raw-slots
                      (t
-                      (if (not (fx= (fxand wmask 16) 0))
-                        (values nil st (cat fn-name "@" (str idx) ": unauthorized write to rsp"))
-                        (bind (nvk nrslots nnfx)
-                          (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nhi amask aux vk rslots nfx code-lbls)
-                          (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx) nil)))))))))))))))
+                      (cond
+                        ((not (fx= (fxand wmask 16) 0))
+                         (values nil st (cat fn-name "@" (str idx) ": unauthorized write to rsp")))
+                        (mv-cmov-p
+                         (let* ((d (nth 2 ins))
+                                (s (nth 3 ins))
+                                (nvk (xav-vk-set vk d 1))
+                                (nnfx (xav-nfx-put nfx d (or (xav-nfx-p nfx d) (xav-nfx-p nfx s)))))
+                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk rslots soffs1 aux1 nnfx) nil)))
+                        (t
+                         (bind (nvk nrslots nnfx)
+                           (xav-amir-update-vkind ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nhi amask aux vk rslots nfx code-lbls)
+                           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx) nil))))))))))))))))
 
 ;; Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
 (def xav-vk-clobber-mask-loop ((vk i64) (mask i64) (r i64)) -> i64
@@ -6253,29 +6436,147 @@
     (let ((vk1 (if (not (fx= (fxand mask (xav-bit r)) 0)) (xav-vk-set vk r 2) vk)))
       (xav-vk-clobber-mask-loop vk1 mask (fx+ r 1)))))
 
+;; Return true when `ins` is a multi-value nil-clamping `cmovle` right after `cmp r11, k`
+;; with proven `gs:[224] == rsp`, `r11 == gs:[216]`, and a tagged fallback operand `src`.
+(def xav-amir-mv-cmov-ok-p (prev-ins (ins list) (mv-cnt-ok bool) (vk i64)) -> bool
+  (and mv-cnt-ok
+       (not (null prev-ins))
+       (fx= (car prev-ins) 10)
+       (fx= (nth 1 prev-ins) 11)
+       (fx= (car ins) 76)
+       (equal (nth 1 ins) "le")
+       (fx= (xav-vk-get vk (nth 3 ins)) 1)
+       (let ((k (nth 2 prev-ins))
+             (d (nth 2 ins)))
+         (or (and (fx= k 1) (fx= d 2))
+             (and (fx= k 2) (fx= d 1))
+             (and (fx= k 3) (fx= d 8))))))
+
+;; Return true when basic block `[s, e)` ends with `(70 r 224) (22 r 4) (5|6 "ne" lbl)` (`lbl != fall-blk`),
+;; proving `gs:[224] == rsp` (multi-value return active for this frame) on the fallthrough edge.
+(def xav-amir-fallthrough-mv-marker-p ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> bool
+  (and (fx>= (fx- e s) 3)
+       (let ((i2 (at imap (fx- e 3)))
+             (i1 (at imap (fx- e 2)))
+             (i0 (at imap (fx- e 1))))
+         (and (fx= (car i2) 70) (fx= (nth 2 i2) 224)
+              (fx= (car i1) 22) (fx= (nth 1 i1) (nth 1 i2)) (fx= (nth 2 i1) 4)
+              (or (fx= (car i0) 5) (fx= (car i0) 6))
+              (equal (nth 1 i0) "ne")
+              (let ((tgt (nth 2 i0)))
+                (or (xav-trap-label-p tgt)
+                    (let ((tk (xav-lbl-key tgt)))
+                      (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))))))))))
+
+;; Return true when basic block `[s, e)` ends with `(70 9 208) (10 9 0) (5 "e" "rt_unwind_return")`,
+;; proving `r9` holds a valid non-null catch-frame pointer on the fallthrough edge.
+(def xav-amir-fallthrough-catch-ptr-p ((imap xai-inst-vec) (s i64) (e i64)) -> bool
+  (and (fx>= (fx- e s) 3)
+       (equal (at imap (fx- e 3)) (list 70 9 208))
+       (equal (at imap (fx- e 2)) (list 10 9 0))
+       (equal (at imap (fx- e 1)) (list 5 "e" "rt_unwind_return"))))
+
+;; Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
+;; that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
+(def xav-amir-catch-arena-unwind-p ((imap xai-inst-vec) (idx i64) (end i64)) -> bool
+  (and (fx= (fx+ idx 20) end)
+       (equal (at imap idx) (list 18 7))
+       (equal (at imap (fx+ idx 1)) (list 18 2))
+       (equal (at imap (fx+ idx 2)) (list 18 1))
+       (equal (at imap (fx+ idx 3)) (list 18 8))
+       (equal (at imap (fx+ idx 4)) (list 18 9))
+       (equal (at imap (fx+ idx 5)) (list 1 10 4))
+       (equal (at imap (fx+ idx 6)) (list 31 4 -16))
+       (equal (at imap (fx+ idx 7)) (list 18 10))
+       (equal (at imap (fx+ idx 8)) (list 12 4 8))
+       (equal (at imap (fx+ idx 9)) (list 2 7 9 8))
+       (equal (at imap (fx+ idx 10)) (list 1 6 9))
+       (equal (at imap (fx+ idx 11)) (list 9 "rt_arena_unwind_to"))
+       (equal (at imap (fx+ idx 12)) (list 11 4 8))
+       (equal (at imap (fx+ idx 13)) (list 19 10))
+       (equal (at imap (fx+ idx 14)) (list 1 4 10))
+       (equal (at imap (fx+ idx 15)) (list 19 9))
+       (equal (at imap (fx+ idx 16)) (list 19 8))
+       (equal (at imap (fx+ idx 17)) (list 19 1))
+       (equal (at imap (fx+ idx 18)) (list 19 2))
+       (equal (at imap (fx+ idx 19)) (list 19 7))))
+
+;; Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
+;; publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
+(def xav-amir-catch-ret-tail-p ((imap xai-inst-vec) (idx i64) (end i64)) -> bool
+  (and (fx= (fx+ idx 11) end)
+       (let ((i0 (at imap idx)))
+         (and (pairp i0) (fx= (xav-list-len i0) 3)
+              (fx= (car i0) 4) (fx= (nth 1 i0) 11)
+              (numberp (nth 2 i0)) (fx>= (nth 2 i0) 2) (fx<= (nth 2 i0) 8)))
+       (equal (at imap (fx+ idx 1)) (list 71 216 11))
+       (equal (at imap (fx+ idx 2)) (list 2 10 9 16))
+       (equal (at imap (fx+ idx 3)) (list 71 224 10))
+       (equal (at imap (fx+ idx 4)) (list 2 10 9 0))
+       (equal (at imap (fx+ idx 5)) (list 71 208 10))
+       (equal (at imap (fx+ idx 6)) (list 2 5 9 8))
+       (equal (at imap (fx+ idx 7)) (list 2 4 9 16))
+       (equal (at imap (fx+ idx 8)) (list 2 11 9 24))
+       (equal (at imap (fx+ idx 9)) (list 1 0 7))
+       (equal (at imap (fx+ idx 10)) (list 60 11))))
+
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
 (def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64))
-  (if (fx>= idx end)
-    (values t st catch-edges nil)
-    (let* ((ins (at imap idx))
-           (is-last (fx= idx (fx- end 1)))
-           (cur-vk (nth 5 st))
-           (cur-aux (nth 8 st))
-           (cur-nfx (nth 9 st)))
-      (bind (ok nst err)
-        (xav-amir-step-inst ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b rt-tbls code-lbls)
-        (if (null ok)
-          (values nil st catch-edges err)
-          (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins))))
-                       (let* ((hblk (get l2b (xav-lbl-key (nth 2 ins))))
-                              (hvk (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 nst) 4038 0) 0 1))
-                              (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (xav-flag-clr (nth 2 nst) 512)
-                                     4096 0 hvk (nth 6 nst) (nth 7 nst)
-                                     (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 nst) 16) 49160) 0)
-                                     (fxand (nth 9 nst) 53256))))
-                         (cons (cons hblk hst) catch-edges))
-                       catch-edges)))
-            (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx)))))))
+  (cond
+    ((fx>= idx end)
+     (values t st catch-edges nil))
+    ;; Exact inline multi-value `h.catch-ret` arena-unwind block (requires proven non-null catch pointer in r9).
+    ((and (xav-amir-catch-arena-unwind-p imap idx end)
+          (let ((rsp (nth 0 st))
+                (fl (nth 2 st))
+                (soffs (nth 7 st)))
+            (and (xav-flag-p fl 2048)
+                 (xav-flag-p fl 1)
+                 (xav-flag-p fl 2)
+                 (not (xav-flag-p fl 512))
+                 (fx<= rsp -16)
+                 (fx= (fxand rsp 7) 0)
+                 (not (xav-amir-soffs-overlap-p (map-keys soffs) soffs (fx- rsp 32) (fx+ rsp 8))))))
+     (let ((nst (xav-amir-mk-st (nth 0 st) (nth 1 st) (xav-flag-clr (nth 2 st) 29184)
+                  (fxor (fxand (nth 3 st) 53256) 4096)
+                  (fxand (nth 4 st) 53256)
+                  (xav-vk-clobber-mask-loop (nth 5 st) 3137 0)
+                  (nth 6 st)
+                  (nth 7 st)
+                  (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 st) 16) 49160) 0)
+                  (fxand (nth 9 st) 62398))))
+       (values t nst catch-edges nil)))
+    ;; Exact inline multi-value `h.catch-ret` unwind tail ending in non-returning `(60 11)` (requires proven r9 catch pointer).
+    ((and (xav-amir-catch-ret-tail-p imap idx end)
+          (let ((rsp (nth 0 st))
+                (fl (nth 2 st)))
+            (and (xav-flag-p fl 2048)
+                 (xav-flag-p fl 1)
+                 (xav-flag-p fl 2)
+                 (not (xav-flag-p fl 512))
+                 (fx<= rsp 0)
+                 (fx= (fxand rsp 7) 0))))
+     (values t st catch-edges nil))
+    (t
+     (let* ((ins (at imap idx))
+            (is-last (fx= idx (fx- end 1)))
+            (cur-vk (nth 5 st))
+            (cur-aux (nth 8 st))
+            (cur-nfx (nth 9 st)))
+       (bind (ok nst err)
+         (xav-amir-step-inst ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b rt-tbls code-lbls)
+         (if (null ok)
+           (values nil st catch-edges err)
+           (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins))))
+                        (let* ((hblk (get l2b (xav-lbl-key (nth 2 ins))))
+                               (hvk (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 nst) 4038 0) 0 1))
+                               (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (xav-flag-set (xav-flag-clr (nth 2 nst) 14848) 16384)
+                                      4096 0 hvk (nth 6 nst) (nth 7 nst)
+                                      (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 nst) 16) 49160) 0)
+                                      (fxand (nth 9 nst) 53256))))
+                          (cons (cons hblk hst) catch-edges))
+                        catch-edges)))
+             (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx))))))))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 (def xav-amir-prop-edges ((edges xai-edge-list) (in-states xai-state-map) (wl xai-int-list) (fn-name str))
@@ -6349,74 +6650,33 @@
           (xav-block-succs b nb bmap imap llist l2b fn-name)))
       (xav-block-succs b nb bmap imap llist l2b fn-name))))
 
-;; Path-sensitive fixnum tag-guard check on block exit -> 16-bit mask of regs proven fixnum on fall-blk:
-;;   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
-;;   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
-;; Requires slow != fall-blk (either a trap label or a distinct local block)!
-(def xav-amir-fallthrough-fx-mask ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
-  (let ((i0 (fx- e 1)))
-    (if (fx< i0 (fx+ s 1))
-      0
-      (let* ((ins0 (at imap i0))
-             (ins1 (at imap (fx- i0 1)))
-             (jne-ok (and (fx= (car ins0) 5) (equal (nth 1 ins0) "ne")
-                          (let ((tgt (nth 2 ins0)))
-                            (or (xav-trap-label-p tgt)
-                                (let ((tk (xav-lbl-key tgt)))
-                                  (and (has l2b tk) (not (fx= (get l2b tk) fall-blk)))))))))
-        (cond
-          ((not jne-ok) 0)
-          ;; Pattern A: (13 r 7) (5 "ne" slow)
-          ((and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7))
-           (let* ((r (nth 1 ins1))
-                  (m0 (xav-bit r)))
-             (cond
-               ((and (fx>= (fx- i0 3) s)
-                     (let ((ins2 (at imap (fx- i0 2)))
-                           (ins3 (at imap (fx- i0 3))))
-                       (and (fx= (car ins2) 25) (fx= (nth 1 ins2) r)
-                            (fx= (car ins3) 1) (fx= (nth 1 ins3) r))))
-                (let ((ins2 (at imap (fx- i0 2)))
-                      (ins3 (at imap (fx- i0 3))))
-                  (fxor m0 (fxor (xav-bit (nth 2 ins2)) (xav-bit (nth 2 ins3))))))
-               ((and (fx>= (fx- i0 2) s)
-                     (let ((ins2 (at imap (fx- i0 2))))
-                       (and (fx= (car ins2) 1) (fx= (nth 1 ins2) r))))
-                (fxor m0 (xav-bit (nth 2 (at imap (fx- i0 2))))))
-               (t m0))))
-          ;; Pattern B: [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
-          ((and (fx>= i0 (fx+ s 2))
-                (or (and (fx= (car ins1) 28) (fx= (nth 1 ins1) (nth 2 ins1)))
-                    (and (fx= (car ins1) 10) (fx= (nth 2 ins1) 0)))
-                (let ((ins2 (at imap (fx- i0 2))))
-                  (and (fx= (car ins2) 31) (fx= (nth 1 ins2) (nth 1 ins1)) (fx= (nth 2 ins2) 7))))
-           (let ((tmp (nth 1 (at imap (fx- i0 2)))))
-             (if (fx>= (fx- i0 3) s)
-               (let ((ins3 (at imap (fx- i0 3))))
-                 (if (and (fx= (car ins3) 1) (fx= (nth 1 ins3) tmp))
-                   (xav-bit (nth 2 ins3))
-                   (xav-bit tmp)))
-               (xav-bit tmp))))
-          (t 0))))))
-
-;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge.
-(def xav-amir-make-edges-fx ((succs xai-int-list) (st list) (fall-blk i64) (fx-mask i64) (acc xai-edge-list)) -> xai-edge-list
+;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
+;; and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
+(def xav-amir-make-edges-fx ((succs xai-int-list) (st list) (fall-blk i64) (fx-blk i64) (fx-mask i64) (catch-fall-p bool) (mv-fall-p bool) (acc xai-edge-list)) -> xai-edge-list
   (if (null succs)
     acc
     (let* ((sb (car succs))
-           (est (if (and (not (fx= fx-mask 0)) (fx= sb fall-blk))
-                  (let* ((aux (nth 8 st))
+           (do-fx (and (not (fx= fx-mask 0)) (fx= sb fx-blk)))
+           (do-cp (and catch-fall-p (fx= sb fall-blk)))
+           (do-mv (and mv-fall-p (fx= sb fall-blk)))
+           (est (if (or do-fx do-cp do-mv)
+                  (let* ((fl0 (nth 2 st))
+                         (fl1 (if do-cp (xav-flag-set fl0 2048) fl0))
+                         (nfl (if do-mv (xav-flag-set fl1 4096) fl1))
+                         (aux (nth 8 st))
                          (nfxm (fxand (fxxor fx-mask 65535) 65535))
-                         (naux (xav-amir-pack-aux (fxand aux 65535)
-                                 (fxor (fxand (fxshr aux 16) 65535) fx-mask)
-                                 (fxand (fxand (fxshr aux 32) 65535) nfxm)))
-                         (nnfx (fxand (nth 9 st) nfxm)))
-                    (xav-amir-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)
+                         (naux (if do-fx
+                                 (xav-amir-pack-aux (fxand aux 65535)
+                                   (fxor (fxand (fxshr aux 16) 65535) fx-mask)
+                                   (fxand (fxand (fxshr aux 32) 65535) nfxm))
+                                 aux))
+                         (nnfx (if do-fx (fxand (nth 9 st) nfxm) (nth 9 st))))
+                    (xav-amir-mk-st (nth 0 st) (nth 1 st) nfl (nth 3 st)
                       (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) naux nnfx))
                   st)))
-      (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-mask (cons (cons sb est) acc)))))
+      (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
-;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
+;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
 (def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (steps i64))
   (cond
     ((null wl) (values t "OK"))
@@ -6434,12 +6694,16 @@
              (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls nil nil 0 0 0)
              (if (null ok-b)
                (values nil err-b)
-               (let* ((fx-mask (xav-amir-fallthrough-fx-mask imap s e l2b (fx+ b 1)))
-                      (all-edges (xav-append-fast (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-mask nil) cedges)))
-                 (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
-                   (if (null ok-p)
-                     (values nil err-p)
-                     (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls (fx- steps 1)))))))))))))
+               (bind (fx-blk fx-mask) (xav-fx-guard-edge imap s e l2b (fx+ b 1))
+                 (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
+                        (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
+                        (all-edges (xav-append-fast
+                                     (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask catch-fall-p mv-fall-p nil)
+                                     cedges)))
+                   (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
+                     (if (null ok-p)
+                       (values nil err-p)
+                       (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls (fx- steps 1))))))))))))))
 
 ;; Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
 (def xav-amir-has-guard-p ((insts list)) -> bool
@@ -7031,7 +7295,98 @@
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 11 13) (list 11 11 -5) (list 2 0 11 0) (list 35 0 8) (list 12 0 8) (list 3 5 -24 0)
       (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 60. N-22 soundness: standalone mov rbp, [r9+8] falling through (not full h.catch-ret tail) must be rejected
+    (xav-amir-neg "air-mir-neg-n22-rbp-write-fallthrough" "xfn_aneg60" 3 t
+      (list 0 "xfn_aneg60")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+      (list 2 5 9 8)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 61. N-22 soundness: exact 11-inst h.catch-ret tail without gs:[208] null-checked catch-ptr provenance
+    (xav-amir-neg "air-mir-neg-n22-rbp-write-no-catch-prov" "xfn_aneg61" 3 t
+      (list 0 "xfn_aneg61")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 4 9 0)
+      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
+      (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
+      (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    ;; 62. N-22 soundness: r9 clobbered after gs:[208] check clears catch-ptr provenance before h.catch-ret tail
+    (xav-amir-neg "air-mir-neg-n22-rbp-write-r9-clobbered" "xfn_aneg62" 3 t
+      (list 0 "xfn_aneg62")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+      (list 4 9 123)
+      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
+      (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
+      (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    ;; 63. N-22 soundness: CFG merge where one predecessor lacks catch-ptr provenance must reject h.catch-ret tail
+    (xav-amir-neg "air-mir-neg-n22-rbp-write-bad-merge" "xfn_aneg63" 3 t
+      (list 0 "xfn_aneg63")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 10 7 0) (list 5 "e" ".Ln22_bad")
+      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+      (list 7 ".Ln22_join")
+      (list 0 ".Ln22_bad")
+      (list 4 9 0)
+      (list 0 ".Ln22_join")
+      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
+      (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
+      (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    ;; 64. N-22 soundness: h.catch-ret tail ending in ret (21) instead of jmp r11 (60 11) must be rejected
+    (xav-amir-neg "air-mir-neg-n22-tail-missing-jmp" "xfn_aneg64" 3 t
+      (list 0 "xfn_aneg64")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
+      (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
+      (list 2 11 9 24) (list 1 0 7) (list 21))
+    ;; 65. N-22 soundness: arena-unwind alignment block without catch-ptr provenance must reject and rsp, -16
+    (xav-amir-neg "air-mir-neg-n22-arena-and-rsp-no-prov" "xfn_aneg65" 3 t
+      (list 0 "xfn_aneg65")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 4 9 0)
+      (list 18 7) (list 18 2) (list 18 1) (list 18 8) (list 18 9)
+      (list 1 10 4) (list 31 4 -16) (list 18 10) (list 12 4 8)
+      (list 2 7 9 8) (list 1 6 9) (list 9 "rt_arena_unwind_to")
+      (list 11 4 8) (list 19 10) (list 1 4 10)
+      (list 19 9) (list 19 8) (list 19 1) (list 19 2) (list 19 7)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 66. N-22 soundness: arena-unwind block calling wrong helper (rt_b_cons) must reject and rsp, -16
+    (xav-amir-neg "air-mir-neg-n22-arena-wrong-callee" "xfn_aneg66" 3 t
+      (list 0 "xfn_aneg66")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+      (list 18 7) (list 18 2) (list 18 1) (list 18 8) (list 18 9)
+      (list 1 10 4) (list 31 4 -16) (list 18 10) (list 12 4 8)
+      (list 2 7 9 8) (list 1 6 9) (list 9 "rt_b_cons")
+      (list 11 4 8) (list 19 10) (list 1 4 10)
+      (list 19 9) (list 19 8) (list 19 1) (list 19 2) (list 19 7)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 67. N-22 soundness: catch handler reading rdx without gs:[224]==rsp + cmovle nil-clamp must fail R1
+    (xav-amir-neg "air-mir-neg-n22-mv-recv-unguarded-rdx" "xfn_aneg67" 3 t
+      (list 0 "xfn_aneg67")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 15 0 ".Lh58")
+      (list 7 ".Lend58")
+      (list 0 ".Lh58")
+      (list 1 3 2)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 0 ".Lend58")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 68. N-22 soundness: forging raw rdx=1 before MV cmovle must NOT launder rdx into tagged
+    (xav-amir-neg "air-mir-neg-n22-mv-cmov-raw-launder" "xfn_aneg68" 3 t
+      (list 0 "xfn_aneg68")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
+      (list 15 0 ".Lh59")
+      (list 7 ".Lend59")
+      (list 0 ".Lh59")
+      (list 70 11 224) (list 22 11 4) (list 5 "ne" ".Lend59")
+      (list 70 11 216) (list 4 2 1) (list 4 0 7) (list 10 11 1) (list 76 "le" 2 0)
+      (list 1 3 2)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 0 ".Lend59")
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 ;; Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
@@ -7328,9 +7683,36 @@
          (values nil (str (at rg 4)))
          (values t (cat leg " gcd_units=" (str (at rg 1)) "/" (str (at rg 2)) " " rest)))))))
 
+;; Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals.
+(def xav-collect-air-reg-n22 (rmap (af i64) (mf i64) (mi i64) verbose) !io
+  (let ((r1 (get rmap "air:reg_n22:air"))
+        (r2 (get rmap "air:reg_n22:m4b"))
+        (r3 (get rmap "air:reg_n22:o2")))
+    (cond
+      ((or (null r1) (null (at r1 0)))
+       (values nil af mf mi (cat "reg_n22 (--backend air): " (if (null r1) "missing worker result" (at r1 1)))))
+      ((or (null r2) (null (at r2 0)))
+       (values nil af mf mi (cat "reg_n22 (--backend air-m4b): " (if (null r2) "missing worker result" (at r2 1)))))
+      ((or (null r3) (null (at r3 0)))
+       (values nil af mf mi (cat "reg_n22 (--backend air -O2): " (if (null r3) "missing worker result" (at r3 1)))))
+      (t
+       (progn
+         (if verbose
+           (progn
+             (print (cat "  [OK] reg_n22 --backend air: air_fns=" (str (at r1 2)) " mir_fns=" (str (at r1 3)) " mir_insts=" (str (at r1 4))))
+             (print (cat "  [OK] reg_n22 --backend air-m4b: air_fns=" (str (at r2 2)) " mir_fns=" (str (at r2 3)) " mir_insts=" (str (at r2 4))))
+             (print (cat "  [OK] reg_n22 --backend air -O2: air_fns=" (str (at r3 2)) " mir_fns=" (str (at r3 3)) " mir_insts=" (str (at r3 4)))))
+           nil)
+         (values t
+           (fx+ af (fx+ (at r1 2) (fx+ (at r2 2) (at r3 2))))
+           (fx+ mf (fx+ (at r1 3) (fx+ (at r2 3) (at r3 3))))
+           (fx+ mi (fx+ (at r1 4) (fx+ (at r2 4) (at r3 4))))
+           nil))))))
+
 ;; Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
 (def xav-run-air-suite-jobs ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
+         (n22-lp (xav-write-n22-reg td))
          (air-jobs (list
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
@@ -7343,22 +7725,28 @@
                      (vec 'air-o2 "air:hello_pure:o2" "examples/hello_pure.aln" "hello_pure_air_o2")
                      (vec 'air-o2 "air:multicore_actors:o2" "examples/multicore_actors.aln" "multicore_actors_air_o2")
                      (vec 'air-o2 "air:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_air_o2")
+                     (vec 'air "air:reg_n22:air" n22-lp "reg_n22_air" nil)
+                     (vec 'air "air:reg_n22:m4b" n22-lp "reg_n22_m4b" t)
+                     (vec 'air-o2 "air:reg_n22:o2" n22-lp "reg_n22_air_o2")
                      (vec 'neg-air "neg:air")))
          (rmap (xav-st-run-pool air-jobs comp td rt-tbls verbose jobs)))
-    (bind (ok-p af mf mi err-p) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
-      (if (null ok-p)
-        (values nil err-p)
-        (let ((rn (get rmap "neg:air")))
-          (if (null rn)
-            (values nil "AIR negative test suite missing worker result")
-            (progn
-              (if (pairp (at rn 3)) (xav-print-lines (at rn 3)) nil)
-              (if (null (at rn 0))
-                (values nil (str (at rn 4)))
-                (values t (cat "air_targets=4x2+3xO2 air_fns=" (str af)
-                               " air_mir_fns=" (str mf)
-                               " air_mir_insts=" (str mi)
-                               " air_faults=" (str (at rn 1)) "/" (str (at rn 2))))))))))))
+    (bind (ok-p0 af0 mf0 mi0 err-p0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
+      (if (null ok-p0)
+        (values nil err-p0)
+        (bind (ok-p af mf mi err-p) (xav-collect-air-reg-n22 rmap af0 mf0 mi0 verbose)
+          (if (null ok-p)
+            (values nil err-p)
+            (let ((rn (get rmap "neg:air")))
+              (if (null rn)
+                (values nil "AIR negative test suite missing worker result")
+                (progn
+                  (if (pairp (at rn 3)) (xav-print-lines (at rn 3)) nil)
+                  (if (null (at rn 0))
+                    (values nil (str (at rn 4)))
+                    (values t (cat "air_targets=4x2+3xO2 air_fns=" (str af)
+                                   " air_mir_fns=" (str mf)
+                                   " air_mir_insts=" (str mi)
+                                   " air_faults=" (str (at rn 1)) "/" (str (at rn 2))))))))))))))
 
 ;; Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 ;; --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -7421,11 +7809,13 @@
 (def xav-run-air-suite ((comp str) (td str) verbose) (!io !fs !exec !actors !try)
   (xav-run-air-suite-jobs comp td verbose 8))
 
-;; Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+;; Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
 ;; AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (ci-lp (xav-write-cmp-i-reg td))
+         (n20-lp (xav-write-n20-reg td))
+         (n22-lp (xav-write-n22-reg td))
          (all-jobs (list
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
@@ -7446,9 +7836,14 @@
                      (vec 'air "air:verif_targets:m4b" "bench/verify/verif_targets.aln" "verif_targets_m4b" t)
                      (vec 'leg "leg:reg_cmp_i:o2" ci-lp "reg_cmp_i_o2" t)
                      (vec 'leg "leg:reg_cmp_i:o1" ci-lp "reg_cmp_i_o1" nil)
+                     (vec 'leg "leg:reg_n20:o2" n20-lp "reg_n20_o2" t)
+                     (vec 'leg "leg:reg_n20:o1" n20-lp "reg_n20_o1" nil)
                      (vec 'air-o2 "air:hello_pure:o2" "examples/hello_pure.aln" "hello_pure_air_o2")
                      (vec 'air-o2 "air:multicore_actors:o2" "examples/multicore_actors.aln" "multicore_actors_air_o2")
                      (vec 'air-o2 "air:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_air_o2")
+                     (vec 'air "air:reg_n22:air" n22-lp "reg_n22_air" nil)
+                     (vec 'air "air:reg_n22:m4b" n22-lp "reg_n22_m4b" t)
+                     (vec 'air-o2 "air:reg_n22:o2" n22-lp "reg_n22_air_o2")
                      (vec 'gcd "gcd")
                      (vec 'neg-leg "neg:leg")
                      (vec 'neg-air "neg:air")))
@@ -7457,15 +7852,21 @@
       (if (null ok-pos)
         (values nil err-pos)
         (let ((rci1 (get rmap "leg:reg_cmp_i:o1"))
-              (rci2 (get rmap "leg:reg_cmp_i:o2")))
+              (rci2 (get rmap "leg:reg_cmp_i:o2"))
+              (rn20a (get rmap "leg:reg_n20:o1"))
+              (rn20b (get rmap "leg:reg_n20:o2")))
           (cond
             ((or (null rci1) (null (at rci1 0)))
              (values nil (cat "reg_cmp_i -O1: " (if (null rci1) "missing worker result" (at rci1 1)))))
             ((or (null rci2) (null (at rci2 0)))
              (values nil (cat "reg_cmp_i -O2: " (if (null rci2) "missing worker result" (at rci2 1)))))
+            ((or (null rn20a) (null (at rn20a 0)))
+             (values nil (cat "reg_n20 -O1: " (if (null rn20a) "missing worker result" (at rn20a 1)))))
+            ((or (null rn20b) (null (at rn20b 0)))
+             (values nil (cat "reg_n20 -O2: " (if (null rn20b) "missing worker result" (at rn20b 1)))))
             (t
-             (let* ((tot-fns (fx+ tot-fns0 (fx+ (at rci1 2) (at rci2 2))))
-                    (tot-insts (fx+ tot-insts0 (fx+ (at rci1 3) (at rci2 3))))
+             (let* ((tot-fns (fx+ tot-fns0 (fx+ (fx+ (at rci1 2) (at rci2 2)) (fx+ (at rn20a 2) (at rn20b 2)))))
+                    (tot-insts (fx+ tot-insts0 (fx+ (fx+ (at rci1 3) (at rci2 3)) (fx+ (at rn20a 3) (at rn20b 3)))))
                     (rn-leg (get rmap "neg:leg")))
                (if (null rn-leg)
                  (values nil "legacy negative test suite missing worker result")
@@ -7473,32 +7874,35 @@
                    (if (pairp (at rn-leg 3)) (xav-print-lines (at rn-leg 3)) nil)
                    (if (null (at rn-leg 0))
                      (values nil (str (at rn-leg 4)))
-                     (bind (ok-ap af mf mi err-ap) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
-                       (if (null ok-ap)
-                         (values nil (cat "AIR verification failed: " err-ap))
-                         (let ((rn-air (get rmap "neg:air")))
-                           (if (null rn-air)
-                             (values nil "AIR verification failed: missing negative test worker result")
-                             (progn
-                               (if (pairp (at rn-air 3)) (xav-print-lines (at rn-air 3)) nil)
-                               (if (null (at rn-air 0))
-                                 (values nil (cat "AIR verification failed: " (str (at rn-air 4))))
-                                 (let ((renc (get rmap "enc")))
-                                   (if (null renc)
-                                     (values nil "encoder cross-check failed: missing worker result")
-                                     (progn
-                                       (if (stringp (at renc 2)) (print (at renc 2)) nil)
-                                       (if (null (at renc 0))
-                                         (values nil (cat "encoder cross-check failed: " (at renc 1)))
-                                         (xav-st-gcd-summary (get rmap "gcd")
-                                           (cat "targets=4x2 fns=" (str tot-fns)
-                                                " insts=" (str tot-insts)
-                                                " neg_rejected=" (str (at rn-leg 1)) "/" (str (at rn-leg 2)))
-                                           (cat "air_targets=4x2+3xO2 air_fns=" (str af)
-                                                " air_mir_fns=" (str mf)
-                                                " air_mir_insts=" (str mi)
-                                                " air_faults=" (str (at rn-air 1)) "/" (str (at rn-air 2)) " "
-                                                (at renc 1))))))))))))))))))))))))
+                     (bind (ok-ap0 af0 mf0 mi0 err-ap0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
+                       (if (null ok-ap0)
+                         (values nil (cat "AIR verification failed: " err-ap0))
+                         (bind (ok-ap af mf mi err-ap) (xav-collect-air-reg-n22 rmap af0 mf0 mi0 verbose)
+                           (if (null ok-ap)
+                             (values nil (cat "AIR verification failed: " err-ap))
+                             (let ((rn-air (get rmap "neg:air")))
+                               (if (null rn-air)
+                                 (values nil "AIR verification failed: missing negative test worker result")
+                                 (progn
+                                   (if (pairp (at rn-air 3)) (xav-print-lines (at rn-air 3)) nil)
+                                   (if (null (at rn-air 0))
+                                     (values nil (cat "AIR verification failed: " (str (at rn-air 4))))
+                                     (let ((renc (get rmap "enc")))
+                                       (if (null renc)
+                                         (values nil "encoder cross-check failed: missing worker result")
+                                         (progn
+                                           (if (stringp (at renc 2)) (print (at renc 2)) nil)
+                                           (if (null (at renc 0))
+                                             (values nil (cat "encoder cross-check failed: " (at renc 1)))
+                                             (xav-st-gcd-summary (get rmap "gcd")
+                                               (cat "targets=4x2 fns=" (str tot-fns)
+                                                    " insts=" (str tot-insts)
+                                                    " neg_rejected=" (str (at rn-leg 1)) "/" (str (at rn-leg 2)))
+                                               (cat "air_targets=4x2+3xO2 air_fns=" (str af)
+                                                    " air_mir_fns=" (str mf)
+                                                    " air_mir_insts=" (str mi)
+                                                    " air_faults=" (str (at rn-air 1)) "/" (str (at rn-air 2)) " "
+                                                    (at renc 1))))))))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 14: CLI Argument Parser & Exported Entrypoint (xa-cli-main)
@@ -7517,7 +7921,7 @@
     (print "  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     (print "  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-    (print "  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
+    (print "  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check")
     (print "  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --verbose, -v       Print per-target verification details")
@@ -7654,16 +8058,30 @@
       ((not (xav-file-exists-p lp))
        (xav-finish td t0 nil (cat "source file not found: " lp)))
       (air-p
-       (bind (ok1 m1 af1 mf1 mi1) (xav-verify-lisp-air comp lp td "file_air" nil)
-         (if (null ok1)
-           (xav-finish td t0 nil (cat lp " (--backend air): " m1))
-           (bind (ok2 m2 af2 mf2 mi2) (xav-verify-lisp-air comp lp td "file_m4b" t)
-             (if (null ok2)
-               (xav-finish td t0 nil (cat lp " (--backend air-m4b): " m2))
-               (xav-finish td t0 t
-                 (cat "air-file=" lp
-                      " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
-                      " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")")))))))
+       (let ((rt-tbls (xav-make-rt-tables)))
+         (bind (ok1 m1 af1 mf1 mi1)
+           (xav-verify-lisp-air-rt comp lp td "file_air" nil rt-tbls)
+           (if (null ok1)
+             (xav-finish td t0 nil (cat lp " (--backend air): " m1))
+             (bind (ok2 m2 af2 mf2 mi2)
+               (xav-verify-lisp-air-rt comp lp td "file_m4b" t rt-tbls)
+               (cond
+                 ((null ok2)
+                  (xav-finish td t0 nil (cat lp " (--backend air-m4b): " m2)))
+                 (o2-only
+                  (bind (ok3 m3 af3 mf3 mi3) (xav-verify-lisp-air-o2-rt comp lp td "file_air_o2" rt-tbls)
+                    (if (null ok3)
+                      (xav-finish td t0 nil (cat lp " (--backend air -O2): " m3))
+                      (xav-finish td t0 t
+                        (cat "air-file=" lp
+                             " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
+                             " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"
+                             " air-o2(air_fns=" (str af3) ",mir_fns=" (str mf3) ",mir_insts=" (str mi3) ")")))))
+                 (t
+                  (xav-finish td t0 t
+                    (cat "air-file=" lp
+                         " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
+                         " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")")))))))))
       (t
        (bind (ok1 msg1 nf1 ni1)
          (if do-o1 (xav-verify-lisp-opt comp lp td "file_o1" nil) (values t "OK" 0 0))
