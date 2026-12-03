@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 485 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 525 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4427,6 +4427,868 @@ pub fn xa_peephole_o2(insts: Val) -> Val {
         xa_peep_o2_pass(head(p1))
     } else {
         head(p1)
+    }
+}
+
+/// Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
+pub fn xa_gcd_lowmask(k: Val) -> Val {
+    if (k <= 0) {
+        0
+    } else {
+        al_wrap((al_wrap((1 << (k & 63))) - 1))
+    }
+}
+
+/// Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
+pub fn xa_gcd_hibit(m: Val, i: Val) -> Val {
+    if (m == 0) {
+        i
+    } else {
+        xa_gcd_hibit((m >> 1), al_wrap((i + 1)))
+    }
+}
+
+/// Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+/// 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+pub fn xa_gcd_memop(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        2 | 135 | 143 | 38 => {
+            vec![nth(2, ins), nth(3, ins), {
+    match op {
+        2 => {
+            8
+        }
+        135 => {
+            4
+        }
+        143 => {
+            2
+        }
+        _ => {
+            1
+        }
+    }
+}, 0]
+        }
+        81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
+            vec![nth(2, ins), nth(3, ins), {
+    match op {
+        106 | 121 | 127 => {
+            32
+        }
+        81 | 97 | 134 => {
+            16
+        }
+        114 | 126 => {
+            4
+        }
+        _ => {
+            8
+        }
+    }
+}, 0]
+        }
+        3 => {
+            vec![nth(1, ins), nth(2, ins), 8, 1]
+        }
+        142 => {
+            vec![nth(1, ins), nth(2, ins), 8, (if ((nth(3, ins) == 7) || ((nth(3, ins) & 7) == 0)) { 1 } else { 2 })]
+        }
+        39 | 136 | 144 | 96 | 98 | 107 | 115 | 122 | 128 | 151 => {
+            vec![nth(1, ins), nth(2, ins), {
+    match op {
+        39 => {
+            1
+        }
+        144 => {
+            2
+        }
+        136 | 115 => {
+            4
+        }
+        96 => {
+            8
+        }
+        98 | 151 => {
+            16
+        }
+        _ => {
+            32
+        }
+    }
+}, 2]
+        }
+        72 | 73 | 74 => {
+            vec![nth(1, ins), nth(2, ins), 8, 3]
+        }
+        14 => {
+            vec![nth(2, ins), nth(3, ins), 0, 4]
+        }
+        40 | 42 | 44 | 120 | 148 => {
+            vec![nth(2, ins), None, None, 5]
+        }
+        41 | 43 | 45 => {
+            vec![nth(1, ins), None, None, 5]
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
+pub fn xa_gcd_regpos(op: Val) -> Val {
+    match op {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 => {
+            None
+        }
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
+            vec![1, 2]
+        }
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 138 | 141 => {
+            vec![1]
+        }
+        2 | 14 | 38 | 135 | 143 => {
+            vec![1]
+        }
+        3 | 39 | 136 | 144 | 72 | 73 | 74 => {
+            vec![3]
+        }
+        17 | 71 | 79 | 92 | 140 => {
+            vec![2]
+        }
+        40 | 42 | 44 | 120 | 148 => {
+            vec![1, 3]
+        }
+        41 | 43 | 45 => {
+            vec![2, 3]
+        }
+        76 | 145 => {
+            vec![2, 3]
+        }
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 => {
+            None
+        }
+        _ => {
+            sym("unk")
+        }
+    }
+}
+
+/// True when register r occupies one of the given operand positions of ins.
+pub fn xa_gcd_reg_at_p(ins: Val, poss: Val, r: Val) -> Val {
+    if poss.is_none() {
+        None
+    } else if (nth(head(poss), ins) == r) {
+        true
+    } else {
+        xa_gcd_reg_at_p(ins, tail(poss), r)
+    }
+}
+
+/// Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+/// touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+pub fn xa_gcd_range_mask(lo: Val, w: Val, n: Val) -> Val {
+    let hi = al_wrap((lo + al_wrap(((if (w < 1) { 1 } else { w }) - 1))));
+    let gclo = al_wrap((-8 - al_wrap((8 * n))));
+    if (lo >= 0) {
+        0
+    } else if (hi < gclo) {
+        0
+    } else if (hi >= -8) {
+        -1
+    } else if (lo < gclo) {
+        -1
+    } else {
+        let ihi = (al_wrap((-9 - lo)) >> 3);
+        let ilo = (al_wrap((-9 - hi)) >> 3);
+        (xa_gcd_lowmask(al_wrap((ihi + 1))) & (xa_gcd_lowmask(ilo) ^ -1))
+    }
+}
+
+/// True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+/// neither reads nor overwrites any pending staged-pointer register.
+pub fn xa_gcd_window_ok_p(ins: Val, regs: Val) -> Val {
+    let op = head(ins);
+    match op {
+        4 | 15 | 16 | 70 => {
+            (!(al_truthy(xa_sys_memq(nth(1, ins), regs))))
+        }
+        1 => {
+            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+        }
+        2 | 14 => {
+            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+        }
+        3 => {
+            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(3, ins), regs)))))
+        }
+        142 => {
+            (!(al_truthy(xa_sys_memq(nth(1, ins), regs))))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it.
+pub fn xa_gcd_scratch_reg_p(r: Val) -> Val {
+    xa_sys_memq(r, vec![0, 1, 2, 6, 7, 8, 9, 10, 11])
+}
+
+/// Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order).
+pub fn xa_gcd_jtables(ds: Val, cur: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        acc
+    } else if (head(head(ds)) == 0) {
+        xa_gcd_jtables(tail(ds), nth(1, head(ds)), acc)
+    } else if ((head(head(ds)) == 47) && (!cur.is_none())) {
+        xa_gcd_jtables(tail(ds), cur, map_put(acc, cur, cons(nth(1, head(ds)), (if acc.contains_key(cur) { acc.get(cur) } else { None }))))
+    } else {
+        xa_gcd_jtables(tail(ds), None, acc)
+    }
+}
+
+/// Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order.
+pub fn xa_gcd_new_data(cur: Val, old: Val, acc: Val) -> Val {
+    if (cur.is_none() || al_eq(cur, old)) {
+        acc
+    } else {
+        xa_gcd_new_data(tail(cur), old, cons(head(cur), acc))
+    }
+}
+
+/// Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+/// ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+/// COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+pub fn xa_gcd_label_ids(xs: Val, chunks: Val, k: Val, ids: Val, leas: Val, jr: Val) -> Val {
+    if xs.is_none() {
+        if chunks.is_none() {
+            vec![ids, leas, jr, k]
+        } else {
+            xa_gcd_label_ids(head(chunks), tail(chunks), k, ids, leas, jr)
+        }
+    } else if al_eq(head(head(xs)), 0) {
+        xa_gcd_label_ids(tail(xs), chunks, al_wrap((k + 1)), map_put(ids, head(tail(head(xs))), k), leas, jr)
+    } else if al_eq(head(head(xs)), 15) {
+        xa_gcd_label_ids(tail(xs), chunks, k, ids, cons(head(tail(tail(head(xs)))), leas), jr)
+    } else if al_eq(head(head(xs)), 60) {
+        xa_gcd_label_ids(tail(xs), chunks, k, ids, leas, true)
+    } else {
+        xa_gcd_label_ids(tail(xs), chunks, k, ids, leas, jr)
+    }
+}
+
+/// Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads).
+pub fn xa_gcd_local_ids(ls: Val, ids: Val, acc: Val) -> Val {
+    if ls.is_none() {
+        acc
+    } else if (ids.contains_key(head(ls)) && (!(al_truthy(xa_sys_memq(ids.get(head(ls)), acc))))) {
+        xa_gcd_local_ids(tail(ls), ids, cons(ids.get(head(ls)), acc))
+    } else {
+        xa_gcd_local_ids(tail(ls), ids, acc)
+    }
+}
+
+/// True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+/// an opcode the pass does not model, or any use of rb as a register operand or memory base.
+pub fn xa_gcd_jt_touch_p(ins: Val, rb: Val) -> Val {
+    let op = head(ins);
+    let rp = xa_gcd_regpos(op);
+    let mo = xa_gcd_memop(ins);
+    al_or(xa_sys_memq(op, vec![0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]), || (if al_eq(rp, sym("unk")) { true } else { al_or(xa_gcd_reg_at_p(ins, rp, rb), || ((!mo.is_none()) && (head(mo) == rb))) }))
+}
+
+/// True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
+pub fn xa_gcd_jt_gap_ok_p(xs: Val, jins: Val, rb: Val, k: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_eq(head(xs), jins) {
+        true
+    } else if ((k <= 0) || al_truthy(xa_gcd_jt_touch_p(head(xs), rb))) {
+        None
+    } else {
+        xa_gcd_jt_gap_ok_p(tail(xs), jins, rb, al_wrap((k - 1)))
+    }
+}
+
+/// True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+/// jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+pub fn xa_gcd_jt_match_p(tail_2: Val, jins: Val) -> Val {
+    let lea = head(tail_2);
+    let ld = (if pairp(tail(tail_2)) { head(tail(tail_2)) } else { None });
+    (if pairp(ld) { (if al_eq(head(lea), 15) { (if al_eq(head(ld), 44) { (if (nth(2, ld) == nth(1, lea)) { (if (nth(1, ld) == nth(1, jins)) { xa_gcd_jt_gap_ok_p(tail(tail(tail_2)), jins, nth(1, jins), 2) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// Ids of a jump table's targets, or 'all when a target is not a label of this function.
+pub fn xa_gcd_table_ids(ls: Val, ids: Val, acc: Val) -> Val {
+    if ls.is_none() {
+        acc
+    } else if ids.contains_key(head(ls)) {
+        xa_gcd_table_ids(tail(ls), ids, cons(ids.get(head(ls)), acc))
+    } else {
+        sym("all")
+    }
+}
+
+/// Copy the forward state with field k replaced.
+pub fn xa_gcd_st(st: Val, k: Val, v: Val) -> Val {
+    map_put(st, k, v)
+}
+
+/// Flush the pending GC slot effects as an event.
+pub fn xa_gcd_flush(gen: Val, kill: Val, evs: Val) -> Val {
+    if ((gen == 0) && (kill == 0)) {
+        evs
+    } else {
+        cons(vec![0, gen, kill], evs)
+    }
+}
+
+/// Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
+pub fn xa_gcd_fwd_rbp(ins: Val, i: Val, mo: Val, gen: Val, kill: Val, st: Val) -> Val {
+    let m = xa_gcd_range_mask(nth(1, mo), nth(2, mo), st[2]);
+    let knd = nth(3, mo);
+    let pregs = st[5];
+    if al_truthy(st[4]) {
+        sym("bail")
+    } else if (knd == 5) {
+        sym("bail")
+    } else if (m < 0) {
+        sym("bail")
+    } else if (m == 0) {
+        vec![gen, kill, st]
+    } else if ((!pregs.is_none()) && (!(knd == 4))) {
+        sym("bail")
+    } else if (knd == 0) {
+        vec![(gen | (m & (kill ^ -1))), kill, st]
+    } else if ((knd == 1) && ((nth(1, mo) & 7) == 0) && (m == (m & al_wrap((0 - m))))) {
+        vec![gen, (kill | m), st]
+    } else if ((knd == 4) && al_truthy(xa_gcd_scratch_reg_p(nth(1, ins))) && (!(al_truthy(xa_sys_memq(nth(1, ins), pregs))))) {
+        vec![gen, kill, map_put(map_put((if pregs.is_none() { map_put(st, 11, i) } else { st }), 5, cons(nth(1, ins), pregs)), 6, (st[6] | xa_gcd_lowmask(xa_gcd_hibit(m, 0))))]
+    } else {
+        sym("bail")
+    }
+}
+
+/// Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st).
+pub fn xa_gcd_fwd_mem(ins: Val, i: Val, gen: Val, kill: Val, st: Val) -> Val {
+    let rp = xa_gcd_regpos(head(ins));
+    let pregs = st[5];
+    if al_eq(rp, sym("unk")) {
+        sym("bail")
+    } else if al_truthy(xa_gcd_reg_at_p(ins, rp, 5)) {
+        sym("bail")
+    } else if ((!pregs.is_none()) && (!(al_truthy(xa_gcd_window_ok_p(ins, pregs))))) {
+        sym("bail")
+    } else if al_eq(head(ins), 15) {
+        vec![gen, kill, map_put(st, 7, nth(2, ins))]
+    } else {
+        let mo = xa_gcd_memop(ins);
+        if mo.is_none() {
+            vec![gen, kill, st]
+        } else if al_eq(head(mo), 4) {
+            if ((nth(3, mo) == 4) && al_truthy(st[4])) {
+                vec![gen, kill, st]
+            } else {
+                sym("bail")
+            }
+        } else if al_eq(head(mo), 5) {
+            xa_gcd_fwd_rbp(ins, i, mo, gen, kill, st)
+        } else {
+            vec![gen, kill, st]
+        }
+    }
+}
+
+/// Generic forward step through xa-gcd-fwd-mem.
+pub fn xa_gcd_fwd_gen(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Val {
+    let r = xa_gcd_fwd_mem(head(xs), i, gen, kill, st);
+    if al_eq(r, sym("bail")) {
+        sym("bail")
+    } else if al_eq(head(head(xs)), 15) {
+        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), nth(0, r), nth(1, r), evs, map_put(nth(2, r), 8, xs))
+    } else {
+        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), nth(0, r), nth(1, r), evs, nth(2, r))
+    }
+}
+
+/// Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending).
+pub fn xa_gcd_fwd_exit(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Val {
+    if (!st[5].is_none()) {
+        sym("bail")
+    } else {
+        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![4], xa_gcd_flush(gen, kill, evs)), (if al_truthy(st[4]) { map_put(st, 4, None) } else { st }))
+    }
+}
+
+/// Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+/// branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+/// epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Val {
+    if xs.is_none() {
+        let more = st[9];
+        if (!more.is_none()) {
+            xa_gcd_fwd(head(more), i, gen, kill, evs, map_put(st, 9, tail(more)))
+        } else if ((!st[5].is_none()) || al_truthy(st[4])) {
+            sym("bail")
+        } else {
+            cons(xa_gcd_flush(gen, kill, evs), i)
+        }
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        match op {
+            10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 4 | 61 | 62 | 63 | 64 | 65 | 66 | 57 | 58 | 67 | 18 | 20 | 70 | 137 | 138 => {
+                if (al_eq(head(tail(ins)), 5) || (!st[5].is_none())) {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
+                if (al_eq(head(tail(ins)), 5) || al_eq(head(tail(tail(ins))), 5) || (!st[5].is_none())) {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            2 => {
+                let b = head(tail(tail(ins)));
+                if (al_eq(b, 5) && st[5].is_none() && (!al_truthy(st[4])) && (!(al_eq(head(tail(ins)), 5)))) {
+                    let m = xa_gcd_range_mask(nth(3, ins), 8, st[2]);
+                    if (m == 0) {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                    } else if (m > 0) {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), (gen | (m & (kill ^ -1))), kill, evs, st)
+                    } else {
+                        sym("bail")
+                    }
+                } else if (al_eq(b, 5) || al_eq(b, 4) || al_eq(head(tail(ins)), 5) || (!st[5].is_none())) {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            3 => {
+                let b = head(tail(ins));
+                if (al_eq(b, 5) && st[5].is_none() && (!al_truthy(st[4])) && (!(al_eq(nth(3, ins), 5)))) {
+                    let m = xa_gcd_range_mask(nth(2, ins), 8, st[2]);
+                    if (m == 0) {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                    } else if ((m > 0) && ((nth(2, ins) & 7) == 0)) {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, (kill | m), evs, st)
+                    } else {
+                        sym("bail")
+                    }
+                } else if (al_eq(b, 5) || al_eq(b, 4) || al_eq(nth(3, ins), 5) || (!st[5].is_none())) {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            0 => {
+                if (al_truthy(st[4]) || (!st[5].is_none())) {
+                    sym("bail")
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![1, st[0].get(head(tail(ins))), i], xa_gcd_flush(gen, kill, evs)), st)
+                }
+            }
+            5 | 6 => {
+                let id = st[0].get(nth(2, ins));
+                if (al_truthy(st[4]) || (!st[5].is_none())) {
+                    sym("bail")
+                } else if (!id.is_none()) {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![2, id, i], xa_gcd_flush(gen, kill, evs)), st)
+                } else if al_truthy(st[1]) {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![7, i, 0], xa_gcd_flush(gen, kill, evs)), st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            7 | 8 => {
+                let id = st[0].get(head(tail(ins)));
+                if (!st[5].is_none()) {
+                    sym("bail")
+                } else if (!id.is_none()) {
+                    if al_truthy(st[4]) {
+                        sym("bail")
+                    } else {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![3, id, i], xa_gcd_flush(gen, kill, evs)), st)
+                    }
+                } else if (al_truthy(st[1]) && (!al_truthy(st[4]))) {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![4], cons(vec![7, i, 1], xa_gcd_flush(gen, kill, evs))), st)
+                } else {
+                    xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+                }
+            }
+            60 => {
+                if ((!st[5].is_none()) || al_eq(head(tail(ins)), 5)) {
+                    sym("bail")
+                } else if al_truthy(st[4]) {
+                    xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+                } else {
+                    let tl = st[7];
+                    let jt = st[10];
+                    let tids = (if ((!tl.is_none()) && pairp(st[8]) && jt.contains_key(tl) && al_truthy(xa_gcd_jt_match_p(st[8], ins))) { xa_gcd_table_ids(jt.get(tl), st[0], None) } else { sym("all") });
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![5, tids, i], xa_gcd_flush(gen, kill, evs)), st)
+                }
+            }
+            9 | 59 => {
+                if al_truthy(st[4]) {
+                    sym("bail")
+                } else if (al_eq(op, 59) && al_eq(head(tail(ins)), 5)) {
+                    sym("bail")
+                } else {
+                    let sp = (if (al_eq(op, 9) && st[3].contains_key(head(tail(ins)))) { 2 } else { 1 });
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![6, i, st[6], sp, (if st[5].is_none() { i } else { st[11] })], xa_gcd_flush(gen, kill, evs)), (if st[5].is_none() { st } else { map_put(map_put(st, 5, None), 6, 0) }))
+                }
+            }
+            21 => {
+                if al_truthy(st[4]) {
+                    xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+                } else {
+                    sym("bail")
+                }
+            }
+            46 | 47 | 48 | 49 => {
+                if al_truthy(st[4]) {
+                    sym("bail")
+                } else {
+                    xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+                }
+            }
+            1 => {
+                if (al_eq(head(tail(ins)), 4) && al_eq(head(tail(tail(ins))), 5)) {
+                    if (al_truthy(st[4]) || (!st[5].is_none())) {
+                        sym("bail")
+                    } else {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![4], xa_gcd_flush(gen, kill, evs)), map_put(st, 4, true))
+                    }
+                } else if (al_eq(head(tail(ins)), 5) || al_eq(head(tail(tail(ins))), 5) || (!st[5].is_none())) {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                } else {
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                }
+            }
+            19 => {
+                if al_eq(head(tail(ins)), 5) {
+                    if al_truthy(st[4]) {
+                        xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                    } else {
+                        sym("bail")
+                    }
+                } else {
+                    xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+                }
+            }
+            _ => {
+                xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            }
+        }
+    }
+}
+
+/// Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+/// near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+pub fn xa_gcd_lv(t1: Val, k: Val, cur: Val, old: Val) -> Val {
+    let d = al_wrap((t1 - k));
+    if ((d >= 0) && (d < 48)) {
+        nth(d, cur)
+    } else {
+        al_wrap((-1 - al_vec_ref(old, t1)))
+    }
+}
+
+/// Union of the live-ins of a list of label ids as (mask . stale-p).
+pub fn xa_gcd_lv_union(ts: Val, k: Val, cur: Val, old: Val, acc: Val, stale: Val) -> Val {
+    if ts.is_none() {
+        cons(acc, stale)
+    } else {
+        let v = xa_gcd_lv(head(ts), k, cur, old);
+        if (v < 0) {
+            xa_gcd_lv_union(tail(ts), k, cur, old, (acc | al_wrap((-1 - v))), true)
+        } else {
+            xa_gcd_lv_union(tail(ts), k, cur, old, (acc | v), stale)
+        }
+    }
+}
+
+/// List of label ids 0..n-1.
+pub fn xa_gcd_iota(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_gcd_iota(al_wrap((n - 1)), cons(al_wrap((n - 1)), acc))
+    }
+}
+
+/// Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+/// One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+/// of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+/// (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+pub fn xa_gcd_bwd(evs: Val, live: Val, k: Val, cur: Val, recs: Val, bs: Val) -> Val {
+    if evs.is_none() {
+        vec![cur, live, recs, bs[3], bs[4]]
+    } else {
+        let e = head(evs);
+        let tag = e[0];
+        match tag {
+            0 => {
+                xa_gcd_bwd(tail(evs), (e[1] | (live & (e[2] ^ -1))), k, cur, recs, bs)
+            }
+            1 => {
+                let id = e[1];
+                xa_gcd_bwd(tail(evs), live, id, cons(live, cur), recs, (if (al_truthy(bs[3]) || (live == al_vec_ref(bs[0], id))) { bs } else { map_put(bs, 3, true) }))
+            }
+            2 | 3 => {
+                let v = xa_gcd_lv(e[1], k, cur, bs[0]);
+                xa_gcd_bwd(tail(evs), ((if (tag == 2) { live } else { 0 }) | (if (v < 0) { al_wrap((-1 - v)) } else { v })), k, cur, recs, (if ((v < 0) && (!al_truthy(bs[4]))) { map_put(bs, 4, true) } else { bs }))
+            }
+            4 => {
+                xa_gcd_bwd(tail(evs), 0, k, cur, recs, bs)
+            }
+            5 => {
+                let u = xa_gcd_lv_union((if al_eq(e[1], sym("all")) { xa_gcd_iota(bs[2], None) } else { e[1] }), k, cur, bs[0], 0, None);
+                xa_gcd_bwd(tail(evs), head(u), k, cur, recs, (if (al_truthy(tail(u)) && (!al_truthy(bs[4]))) { map_put(bs, 4, true) } else { bs }))
+            }
+            6 => {
+                let hu = (if bs[1].is_none() { cons(0, None) } else { xa_gcd_lv_union(bs[1], k, cur, bs[0], 0, None) });
+                let la = ((live | e[2]) | head(hu));
+                let bs1 = (if (al_truthy(tail(hu)) && (!al_truthy(bs[4]))) { map_put(bs, 4, true) } else { bs });
+                xa_gcd_bwd(tail(evs), la, k, cur, (if al_eq(e[3], 1) { cons(vec![e[1], la, k, e[4]], recs) } else { recs }), bs1)
+            }
+            7 => {
+                let hu = xa_gcd_lv_union(bs[1], k, cur, bs[0], 0, None);
+                let la = ((if al_eq(e[2], 0) { live } else { 0 }) | head(hu));
+                let bs1 = (if (al_truthy(tail(hu)) && (!al_truthy(bs[4]))) { map_put(bs, 4, true) } else { bs });
+                xa_gcd_bwd(tail(evs), la, k, cur, cons(vec![e[1], la, k, e[1]], recs), bs1)
+            }
+            _ => {
+                xa_gcd_bwd(tail(evs), live, k, cur, recs, bs)
+            }
+        }
+    }
+}
+
+/// Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes.
+pub fn xa_gcd_solve(evs: Val, nl: Val, hids: Val, old: Val, n: Val) -> Val {
+    if (n > 40) {
+        None
+    } else {
+        let r = xa_gcd_bwd(evs, 0, nl, None, None, vec![old, hids, nl, None, None]);
+        if (al_truthy(r[3]) && al_truthy(r[4])) {
+            xa_gcd_solve(evs, nl, hids, apply(vec, r[0]), al_wrap((n + 1)))
+        } else {
+            cons(r[1], r[2])
+        }
+    }
+}
+
+/// List of k zeros.
+pub fn xa_gcd_zeros(k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else {
+        xa_gcd_zeros(al_wrap((k - 1)), cons(0, acc))
+    }
+}
+
+/// Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+/// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+/// count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+/// safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+/// every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+pub fn xa_gcd_decide(recs: Val, l: Val, rg: Val, base: Val, acc: Val) -> Val {
+    if recs.is_none() {
+        reverse(acc)
+    } else {
+        let rc = head(recs);
+        let l1 = (if al_eq(rc[2], rg) { l } else { base });
+        let le = rc[1];
+        let h = xa_gcd_hibit(le, 0);
+        let nd = (if (h > base) { h } else { base });
+        if (l1 >= nd) {
+            xa_gcd_decide(tail(recs), l1, rc[2], base, acc)
+        } else {
+            xa_gcd_decide(tail(recs), nd, rc[2], base, cons(vec![rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(base)) ^ -1)), nd], acc))
+        }
+    }
+}
+
+/// Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
+pub fn xa_gcd_emit_fills(m: Val, i: Val, acc: Val) -> Val {
+    if (m == 0) {
+        acc
+    } else if ((m & 1) == 1) {
+        xa_gcd_emit_fills((m >> 1), al_wrap((i + 1)), cons(vec![142, 5, al_wrap((-16 - al_wrap((8 * i)))), 7], acc))
+    } else {
+        xa_gcd_emit_fills((m >> 1), al_wrap((i + 1)), acc)
+    }
+}
+
+/// Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first).
+pub fn xa_gcd_label_pos(evs: Val, acc: Val) -> Val {
+    if evs.is_none() {
+        acc
+    } else if al_eq(head(evs)[0], 1) {
+        xa_gcd_label_pos(tail(evs), cons(head(evs)[2], acc))
+    } else {
+        xa_gcd_label_pos(tail(evs), acc)
+    }
+}
+
+/// Smallest index among label ids TS whose position is at or before instruction i, or -1.
+pub fn xa_gcd_min_back(ts: Val, pos: Val, i: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        acc
+    } else {
+        let q = al_vec_ref(pos, head(ts));
+        xa_gcd_min_back(tail(ts), pos, i, (if ((q <= i) && ((acc < 0) || (q < acc))) { q } else { acc }))
+    }
+}
+
+/// Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+/// landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+pub fn xa_gcd_back_edges(evs: Val, pos: Val, hids: Val, all: Val, acc: Val) -> Val {
+    if evs.is_none() {
+        acc
+    } else {
+        let e = head(evs);
+        let tag = e[0];
+        let b = {
+    match tag {
+        2 | 3 => {
+            if (al_vec_ref(pos, e[1]) <= e[2]) {
+                al_vec_ref(pos, e[1])
+            } else {
+                -1
+            }
+        }
+        5 => {
+            xa_gcd_min_back((if al_eq(e[1], sym("all")) { all } else { e[1] }), pos, e[2], -1)
+        }
+        6 | 7 => {
+            if hids.is_none() {
+                -1
+            } else {
+                xa_gcd_min_back(hids, pos, e[1], -1)
+            }
+        }
+        _ => {
+            -1
+        }
+    }
+};
+        xa_gcd_back_edges(tail(evs), pos, hids, all, (if (b < 0) { acc } else { cons(cons(b, (if (tag >= 6) { e[1] } else { e[2] })), acc) }))
+    }
+}
+
+/// True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+/// from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+pub fn xa_gcd_loop_head_p(q: Val, ivs: Val, cold: Val) -> Val {
+    if ivs.is_none() {
+        None
+    } else if ((head(head(ivs)) == q) && (tail(head(ivs)) < cold)) {
+        true
+    } else {
+        xa_gcd_loop_head_p(q, tail(ivs), cold)
+    }
+}
+
+/// Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+/// label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+/// Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+/// safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+pub fn xa_gcd_loop_floor(recs: Val, cold: Val, ivs: Val, pos: Val, m: Val) -> Val {
+    if recs.is_none() {
+        m
+    } else {
+        let rc = head(recs);
+        let h = xa_gcd_hibit(rc[1], 0);
+        let k = rc[2];
+        xa_gcd_loop_floor(tail(recs), cold, ivs, pos, (if ((h > m) && (rc[0] < cold) && (k > 0) && al_truthy(xa_gcd_loop_head_p(al_vec_ref(pos, al_wrap((k - 1))), ivs, cold))) { h } else { m }))
+    }
+}
+
+/// True when some GC safepoint record needs more than M slots.
+pub fn xa_gcd_needs_above_p(recs: Val, m: Val) -> Val {
+    if recs.is_none() {
+        None
+    } else if (xa_gcd_hibit(head(recs)[1], 0) > m) {
+        true
+    } else {
+        xa_gcd_needs_above_p(tail(recs), m)
+    }
+}
+
+/// Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+/// safepoint preceded by its nil fills and its count store.
+pub fn xa_gcd_rewrite(xs: Val, chunks: Val, i: Val, plan: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        if chunks.is_none() {
+            acc
+        } else {
+            xa_gcd_rewrite(head(chunks), tail(chunks), i, plan, acc)
+        }
+    } else if plan.is_none() {
+        xa_gcd_rewrite(None, chunks, i, plan, xa_rev_prepend(xs, acc))
+    } else if (i == head(head(plan))) {
+        let p = head(plan);
+        xa_gcd_rewrite(tail(xs), chunks, al_wrap((i + 1)), tail(plan), cons(head(xs), cons(vec![142, 5, -8, nth(2, p)], xa_gcd_emit_fills(nth(1, p), 0, acc))))
+    } else {
+        xa_gcd_rewrite(tail(xs), chunks, al_wrap((i + 1)), plan, cons(head(xs), acc))
+    }
+}
+
+/// Push instruction chunks unchanged onto a reversed accumulator.
+pub fn xa_gcd_push_chunks(chunks: Val, acc: Val) -> Val {
+    if chunks.is_none() {
+        acc
+    } else {
+        xa_gcd_push_chunks(tail(chunks), xa_rev_prepend(head(chunks), acc))
+    }
+}
+
+/// Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+/// (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+/// slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+/// before the function was compiled (its jump tables are the data entries in between, read only when it has an
+/// indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+/// instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+/// xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+/// prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+/// when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+/// raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+/// materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+/// enter every such label.
+pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: Val, cold: Val) -> Val {
+    if ((ns <= base) || (ns > 50) || chunks.is_none()) {
+        None
+    } else {
+        let lp = xa_gcd_label_ids(head(chunks), tail(chunks), 0, HashMap::new(), None, None);
+        let ids = head(lp);
+        let hids = xa_gcd_local_ids(nth(1, lp), ids, None);
+        let jt = (if al_truthy(nth(2, lp)) { xa_gcd_jtables(xa_gcd_new_data(dnew, dold, None), None, HashMap::new()) } else { HashMap::new() });
+        let st0 = vec![ids, (!hids.is_none()), ns, (if nogc.is_none() { HashMap::new() } else { nogc }), None, None, 0, None, None, tail(chunks), jt, 0];
+        let fw = xa_gcd_fwd(head(chunks), 0, 0, 0, None, st0);
+        if (al_eq(fw, sym("bail")) || (!(nth(3, lp) == ids.len()))) {
+            None
+        } else {
+            let nl = ids.len();
+            let sol = xa_gcd_solve(head(fw), nl, hids, apply(vec, xa_gcd_zeros(nl, None)), 0);
+            let fl = (if sol.is_none() { ns } else { (if (!(al_truthy(xa_gcd_needs_above_p(tail(sol), base)))) { base } else { {
+    let pos = apply(vec, xa_gcd_label_pos(head(fw), None));
+    xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
+} }) });
+            if (fl >= ns) {
+                None
+            } else {
+                vec![((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)), xa_gcd_decide(tail(sol), fl, -1, fl, None), fl]
+            }
+        }
     }
 }
 

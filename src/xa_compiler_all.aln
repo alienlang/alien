@@ -2840,6 +2840,552 @@
   (let ((p1 (xa-peep-o2-pass-chg (xa-norm-insts insts))))
     (if (cdr p1) (xa-peep-o2-pass (car p1)) (car p1))))
 
+;;; ============================================================================
+;;; GC-slot liveness pass (gcd): running frame slot counts instead of prologue nil-fill
+;;; ============================================================================
+;;; A counted frame keeps its scanned-slot count at [rbp-8] and GC slot i at [rbp-16-8i]; every GC scans slots
+;;; 0..count-1 of every frame on the rbp chain. Instead of nil-filling all N slots in the prologue, xa-gcd-run turns
+;;; [rbp-8] into a running count: the prologue pushes BASE (the callee-saved slots it always writes) and, before a
+;;; safepoint whose live slots reach past the count known to be in [rbp-8], it stores nil into the slots below the new
+;;; count that may not hold a GC-safe value yet and then stores the new count. Over a CFG that contains every real
+;;; edge (indirect jumps reach every label; every call and external jump may reach a catch landing pad) it keeps:
+;;;  (1) every slot below the count held in [rbp-8] holds a value that is GC-safe right now: it was written (or
+;;;      nil-filled) after the last safepoint that left it unscanned, so a GC at ANY point, including an error path
+;;;      that allocates before unwinding, only scans valid values;
+;;;  (2) at every safepoint, every slot that may be read afterwards (fall-through, landing pad, or by the callee
+;;;      through a staged-argument pointer) is below the count, so the GC sees and updates it.
+;;; Slots that may be read before any write (live at entry) are nil-filled in the prologue exactly as before, which
+;;; also guarantees no live slot is ever nil-filled later. Every slot below the count therefore holds exactly what the
+;;; fully nil-filled frame would hold there, while dead slots are simply not scanned. Anything the pass does not fully
+;;; understand (indexed, partial or SIMD rbp-slot stores, header accesses, rbp copies, slot addresses that do not feed
+;;; the next call, code after the epilogue that is not an exit) makes it return nil: the caller then keeps the full
+;;; nil-filling prologue.
+
+;; Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
+(def xa-gcd-lowmask (k)
+  (if (fx<= k 0) 0 (fx- (fxshl 1 k) 1)))
+
+;; Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
+(def xa-gcd-hibit (m i)
+  (if (fx= m 0) i (xa-gcd-hibit (fxshr m 1) (fx+ i 1))))
+
+;; Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+;; 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+(def xa-gcd-memop (ins)
+  (let ((op (car ins)))
+    (case op
+      ((2 135 143 38) (list (nth 2 ins) (nth 3 ins) (case op (2 8) (135 4) (143 2) (else 1)) 0))
+      ((81 95 97 106 111 114 121 126 127 134)
+       (list (nth 2 ins) (nth 3 ins) (case op ((106 121 127) 32) ((81 97 134) 16) ((114 126) 4) (else 8)) 0))
+      (3 (list (nth 1 ins) (nth 2 ins) 8 1))
+      (142 (list (nth 1 ins) (nth 2 ins) 8 (if (or (equal (nth 3 ins) 7) (fx= (fxand (nth 3 ins) 7) 0)) 1 2)))
+      ((39 136 144 96 98 107 115 122 128 151)
+       (list (nth 1 ins) (nth 2 ins) (case op (39 1) (144 2) ((136 115) 4) (96 8) ((98 151) 16) (else 32)) 2))
+      ((72 73 74) (list (nth 1 ins) (nth 2 ins) 8 3))
+      (14 (list (nth 2 ins) (nth 3 ins) 0 4))
+      ((40 42 44 120 148) (list (nth 2 ins) nil nil 5))
+      ((41 43 45) (list (nth 1 ins) nil nil 5))
+      (else nil))))
+
+;; Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
+(def xa-gcd-regpos (op)
+  (case op
+    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150) nil)
+    ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) '(1 2))
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 138 141)
+     '(1))
+    ((2 14 38 135 143) '(1))
+    ((3 39 136 144 72 73 74) '(3))
+    ((17 71 79 92 140) '(2))
+    ((40 42 44 120 148) '(1 3))
+    ((41 43 45) '(2 3))
+    ((76 145) '(2 3))
+    ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
+      119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162)
+     nil)
+    (else 'unk)))
+
+;; True when register r occupies one of the given operand positions of ins.
+(def xa-gcd-reg-at-p (ins poss r)
+  (cond
+    ((null poss) nil)
+    ((equal (nth (car poss) ins) r) t)
+    (t (xa-gcd-reg-at-p ins (cdr poss) r))))
+
+;; Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+;; touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+(def xa-gcd-range-mask (lo w n)
+  (let ((hi (fx+ lo (fx- (if (fx< w 1) 1 w) 1)))
+        (gclo (fx- -8 (fx* 8 n))))
+    (cond
+      ((fx>= lo 0) 0)
+      ((fx< hi gclo) 0)
+      ((fx>= hi -8) -1)
+      ((fx< lo gclo) -1)
+      (t
+       (let ((ihi (fxshr (fx- -9 lo) 3))
+             (ilo (fxshr (fx- -9 hi) 3)))
+         (fxand (xa-gcd-lowmask (fx+ ihi 1)) (fxxor (xa-gcd-lowmask ilo) -1)))))))
+
+;; True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+;; neither reads nor overwrites any pending staged-pointer register.
+(def xa-gcd-window-ok-p (ins regs)
+  (let ((op (car ins)))
+    (case op
+      ((4 15 16 70) (not (xa-sys-memq (nth 1 ins) regs)))
+      (1 (and (not (xa-sys-memq (nth 1 ins) regs)) (not (xa-sys-memq (nth 2 ins) regs))))
+      ((2 14) (and (not (xa-sys-memq (nth 1 ins) regs)) (not (xa-sys-memq (nth 2 ins) regs))))
+      (3 (and (not (xa-sys-memq (nth 1 ins) regs)) (not (xa-sys-memq (nth 3 ins) regs))))
+      (142 (not (xa-sys-memq (nth 1 ins) regs)))
+      (else nil))))
+
+;; Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it.
+(def xa-gcd-scratch-reg-p (r)
+  (xa-sys-memq r '(0 1 2 6 7 8 9 10 11)))
+
+;; Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order).
+(def xa-gcd-jtables (ds cur acc)
+  (cond
+    ((null ds) acc)
+    ((fx= (car (car ds)) 0) (xa-gcd-jtables (cdr ds) (nth 1 (car ds)) acc))
+    ((and (fx= (car (car ds)) 47) (not (null cur)))
+     (xa-gcd-jtables (cdr ds) cur (put acc cur (cons (nth 1 (car ds)) (if (has acc cur) (get acc cur) nil)))))
+    (t (xa-gcd-jtables (cdr ds) nil acc))))
+
+;; Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order.
+(def xa-gcd-new-data (cur old acc)
+  (if (or (null cur) (eq cur old)) acc (xa-gcd-new-data (cdr cur) old (cons (car cur) acc))))
+
+;; Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+;; ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+;; COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+(def xa-gcd-label-ids (xs chunks k ids leas jr)
+  (cond
+    ((null xs) (if (null chunks) (list ids leas jr k) (xa-gcd-label-ids (car chunks) (cdr chunks) k ids leas jr)))
+    ((eq (car (car xs)) 0) (xa-gcd-label-ids (cdr xs) chunks (fx+ k 1) (put ids (car (cdr (car xs))) k) leas jr))
+    ((eq (car (car xs)) 15) (xa-gcd-label-ids (cdr xs) chunks k ids (cons (car (cdr (cdr (car xs)))) leas) jr))
+    ((eq (car (car xs)) 60) (xa-gcd-label-ids (cdr xs) chunks k ids leas t))
+    (t (xa-gcd-label-ids (cdr xs) chunks k ids leas jr))))
+
+;; Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads).
+(def xa-gcd-local-ids (ls ids acc)
+  (cond
+    ((null ls) acc)
+    ((and (has ids (car ls)) (not (xa-sys-memq (get ids (car ls)) acc))) (xa-gcd-local-ids (cdr ls) ids (cons (get ids (car ls)) acc)))
+    (t (xa-gcd-local-ids (cdr ls) ids acc))))
+
+;; True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+;; an opcode the pass does not model, or any use of rb as a register operand or memory base.
+(def xa-gcd-jt-touch-p (ins rb)
+  (let* ((op (car ins))
+         (rp (xa-gcd-regpos op))
+         (mo (xa-gcd-memop ins)))
+    (or (xa-sys-memq op '(0 5 6 7 8 9 21 46 47 48 49 59 60))
+        (eq rp 'unk)
+        (xa-gcd-reg-at-p ins rp rb)
+        (and (not (null mo)) (equal (car mo) rb)))))
+
+;; True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
+(def xa-gcd-jt-gap-ok-p (xs jins rb k)
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) jins) t)
+    ((or (fx<= k 0) (xa-gcd-jt-touch-p (car xs) rb)) nil)
+    (t (xa-gcd-jt-gap-ok-p (cdr xs) jins rb (fx- k 1)))))
+
+;; True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+;; jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+(def xa-gcd-jt-match-p (tail jins)
+  (let ((lea (car tail))
+        (ld (if (pairp (cdr tail)) (car (cdr tail)) nil)))
+    (and (pairp ld)
+         (eq (car lea) 15)
+         (eq (car ld) 44)
+         (equal (nth 2 ld) (nth 1 lea))
+         (equal (nth 1 ld) (nth 1 jins))
+         (xa-gcd-jt-gap-ok-p (cdr (cdr tail)) jins (nth 1 jins) 2))))
+
+;; Ids of a jump table's targets, or 'all when a target is not a label of this function.
+(def xa-gcd-table-ids (ls ids acc)
+  (cond
+    ((null ls) acc)
+    ((has ids (car ls)) (xa-gcd-table-ids (cdr ls) ids (cons (get ids (car ls)) acc)))
+    (t 'all)))
+
+;; Forward-pass state vector (rebuilt only at epilogues, block exits, lea-rip, escapes and chunk switches):
+;; 0 ids (label -> id), 1 hmode, 2 ns, 3 nogc, 4 fdead (after mov rsp, rbp), 5 pregs (registers holding a staged
+;; slot pointer), 6 pesc (slots those pointers expose), 7 tbl (label of the latest lea-rip), 8 the instruction list
+;; from that lea-rip (for xa-gcd-jt-match-p), 9 remaining chunks, 10 jt (jump tables), 11 index of the first slot lea of
+;; the pending staged-argument window (count stores for its call go before it).
+;; Events (consed in reverse program order): (vec 0 gen kill) GC slots read before written / written since the
+;; previous event; (vec 1 id idx) label; (vec 2 id idx) jcc to a local label; (vec 3 id idx) jmp to a local label;
+;; (vec 4) exit (nothing after it reads a frame slot); (vec 5 ids idx) jmp-r through a jump table (ids, or 'all); (vec 6 idx esc sp)
+;; call at instruction IDX reading staged slots ESC (sp 1 GC safepoint, 2 call that cannot collect), INS the index its
+;; count store goes before (the window's first slot lea when it reads staged slots, else IDX), as (vec 6 idx esc sp ins);
+;; (vec 7 idx k)
+;; external jcc (k 0) / jmp (k 1) in a function with landing pads (it may reach them after a GC).
+
+;; Copy the forward state with field k replaced.
+(def xa-gcd-st (st k v) (put st k v))
+
+;; Flush the pending GC slot effects as an event.
+(def xa-gcd-flush (gen kill evs)
+  (if (and (fx= gen 0) (fx= kill 0)) evs (cons (vec 0 gen kill) evs)))
+
+;; Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
+(def xa-gcd-fwd-rbp (ins i mo gen kill st)
+  (let ((m (xa-gcd-range-mask (nth 1 mo) (nth 2 mo) (vec-ref st 2)))
+        (knd (nth 3 mo))
+        (pregs (vec-ref st 5)))
+    (cond
+      ((vec-ref st 4) 'bail)
+      ((fx= knd 5) 'bail)
+      ((fx< m 0) 'bail)
+      ((fx= m 0) (list gen kill st))
+      ((and (not (null pregs)) (not (fx= knd 4))) 'bail)
+      ((fx= knd 0) (list (fxor gen (fxand m (fxxor kill -1))) kill st))
+      ((and (fx= knd 1) (fx= (fxand (nth 1 mo) 7) 0) (fx= m (fxand m (fx- 0 m)))) (list gen (fxor kill m) st))
+      ((and (fx= knd 4) (xa-gcd-scratch-reg-p (nth 1 ins)) (not (xa-sys-memq (nth 1 ins) pregs)))
+       (list gen kill
+         (put (put (if (null pregs) (put st 11 i) st) 5 (cons (nth 1 ins) pregs)) 6
+           (fxor (vec-ref st 6) (xa-gcd-lowmask (xa-gcd-hibit m 0))))))
+      (t 'bail))))
+
+;; Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st).
+(def xa-gcd-fwd-mem (ins i gen kill st)
+  (let ((rp (xa-gcd-regpos (car ins)))
+        (pregs (vec-ref st 5)))
+    (cond
+      ((eq rp 'unk) 'bail)
+      ((xa-gcd-reg-at-p ins rp 5) 'bail)
+      ((and (not (null pregs)) (not (xa-gcd-window-ok-p ins pregs))) 'bail)
+      ((eq (car ins) 15) (list gen kill (put st 7 (nth 2 ins))))
+      (t
+       (let ((mo (xa-gcd-memop ins)))
+         (cond
+           ((null mo) (list gen kill st))
+           ((eq (car mo) 4) (if (and (fx= (nth 3 mo) 4) (vec-ref st 4)) (list gen kill st) 'bail))
+           ((eq (car mo) 5) (xa-gcd-fwd-rbp ins i mo gen kill st))
+           (t (list gen kill st))))))))
+
+;; Generic forward step through xa-gcd-fwd-mem.
+(def xa-gcd-fwd-gen (xs i gen kill evs st)
+  (let ((r (xa-gcd-fwd-mem (car xs) i gen kill st)))
+    (cond
+      ((eq r 'bail) 'bail)
+      ((eq (car (car xs)) 15) (xa-gcd-fwd (cdr xs) (fx+ i 1) (nth 0 r) (nth 1 r) evs (put (nth 2 r) 8 xs)))
+      (t (xa-gcd-fwd (cdr xs) (fx+ i 1) (nth 0 r) (nth 1 r) evs (nth 2 r))))))
+
+;; Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending).
+(def xa-gcd-fwd-exit (xs i gen kill evs st)
+  (if (not (null (vec-ref st 5)))
+    'bail
+    (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 4) (xa-gcd-flush gen kill evs)) (if (vec-ref st 4) (put st 4 nil) st))))
+
+;; Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+;; branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+;; epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+(def xa-gcd-fwd (xs i gen kill evs st)
+  (if (null xs)
+    (let ((more (vec-ref st 9)))
+      (cond
+        ((not (null more)) (xa-gcd-fwd (car more) i gen kill evs (put st 9 (cdr more))))
+        ((or (not (null (vec-ref st 5))) (vec-ref st 4)) 'bail)
+        (t (cons (xa-gcd-flush gen kill evs) i))))
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (case op
+        ((10 11 12 13 31 32 33 34 35 36 4 61 62 63 64 65 66 57 58 67 18 20 70 137 138)
+         (if (or (eq (car (cdr ins)) 5) (not (null (vec-ref st 5))))
+           (xa-gcd-fwd-gen xs i gen kill evs st)
+           (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))
+        ((22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163)
+         (if (or (eq (car (cdr ins)) 5) (eq (car (cdr (cdr ins))) 5) (not (null (vec-ref st 5))))
+           (xa-gcd-fwd-gen xs i gen kill evs st)
+           (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))
+        (2
+         (let ((b (car (cdr (cdr ins)))))
+           (cond
+             ((and (eq b 5) (null (vec-ref st 5)) (not (vec-ref st 4)) (not (eq (car (cdr ins)) 5)))
+              (let ((m (xa-gcd-range-mask (nth 3 ins) 8 (vec-ref st 2))))
+                (cond
+                  ((fx= m 0) (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st))
+                  ((fx> m 0) (xa-gcd-fwd (cdr xs) (fx+ i 1) (fxor gen (fxand m (fxxor kill -1))) kill evs st))
+                  (t 'bail))))
+             ((or (eq b 5) (eq b 4) (eq (car (cdr ins)) 5) (not (null (vec-ref st 5)))) (xa-gcd-fwd-gen xs i gen kill evs st))
+             (t (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))))
+        (3
+         (let ((b (car (cdr ins))))
+           (cond
+             ((and (eq b 5) (null (vec-ref st 5)) (not (vec-ref st 4)) (not (eq (nth 3 ins) 5)))
+              (let ((m (xa-gcd-range-mask (nth 2 ins) 8 (vec-ref st 2))))
+                (cond
+                  ((fx= m 0) (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st))
+                  ((and (fx> m 0) (fx= (fxand (nth 2 ins) 7) 0)) (xa-gcd-fwd (cdr xs) (fx+ i 1) gen (fxor kill m) evs st))
+                  (t 'bail))))
+             ((or (eq b 5) (eq b 4) (eq (nth 3 ins) 5) (not (null (vec-ref st 5)))) (xa-gcd-fwd-gen xs i gen kill evs st))
+             (t (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))))
+        (0
+         (if (or (vec-ref st 4) (not (null (vec-ref st 5))))
+           'bail
+           (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 1 (get (vec-ref st 0) (car (cdr ins))) i) (xa-gcd-flush gen kill evs)) st)))
+        ((5 6)
+         (let ((id (get (vec-ref st 0) (nth 2 ins))))
+           (cond
+             ((or (vec-ref st 4) (not (null (vec-ref st 5)))) 'bail)
+             ((not (null id)) (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 2 id i) (xa-gcd-flush gen kill evs)) st))
+             ((vec-ref st 1) (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 7 i 0) (xa-gcd-flush gen kill evs)) st))
+             (t (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))))
+        ((7 8)
+         (let ((id (get (vec-ref st 0) (car (cdr ins)))))
+           (cond
+             ((not (null (vec-ref st 5))) 'bail)
+             ((not (null id))
+              (if (vec-ref st 4)
+                'bail
+                (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 3 id i) (xa-gcd-flush gen kill evs)) st)))
+             ((and (vec-ref st 1) (not (vec-ref st 4)))
+              (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 4) (cons (vec 7 i 1) (xa-gcd-flush gen kill evs))) st))
+             (t (xa-gcd-fwd-exit xs i gen kill evs st)))))
+        (60
+         (cond
+           ((or (not (null (vec-ref st 5))) (eq (car (cdr ins)) 5)) 'bail)
+           ((vec-ref st 4) (xa-gcd-fwd-exit xs i gen kill evs st))
+           (t
+            (let* ((tl (vec-ref st 7))
+                   (jt (vec-ref st 10))
+                   (tids (if (and (not (null tl)) (pairp (vec-ref st 8)) (has jt tl) (xa-gcd-jt-match-p (vec-ref st 8) ins))
+                           (xa-gcd-table-ids (get jt tl) (vec-ref st 0) nil)
+                           'all)))
+              (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 5 tids i) (xa-gcd-flush gen kill evs)) st)))))
+        ((9 59)
+         (cond
+           ((vec-ref st 4) 'bail)
+           ((and (eq op 59) (eq (car (cdr ins)) 5)) 'bail)
+           (t
+            (let ((sp (if (and (eq op 9) (has (vec-ref st 3) (car (cdr ins)))) 2 1)))
+              (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0
+                (cons (vec 6 i (vec-ref st 6) sp (if (null (vec-ref st 5)) i (vec-ref st 11))) (xa-gcd-flush gen kill evs))
+                (if (null (vec-ref st 5)) st (put (put st 5 nil) 6 0)))))))
+        (21 (if (vec-ref st 4) (xa-gcd-fwd-exit xs i gen kill evs st) 'bail))
+        ((46 47 48 49) (if (vec-ref st 4) 'bail (xa-gcd-fwd-exit xs i gen kill evs st)))
+        (1
+         (cond
+           ((and (eq (car (cdr ins)) 4) (eq (car (cdr (cdr ins))) 5))
+            (if (or (vec-ref st 4) (not (null (vec-ref st 5))))
+              'bail
+              (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 4) (xa-gcd-flush gen kill evs)) (put st 4 t))))
+           ((or (eq (car (cdr ins)) 5) (eq (car (cdr (cdr ins))) 5) (not (null (vec-ref st 5))))
+            (xa-gcd-fwd-gen xs i gen kill evs st))
+           (t (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st))))
+        (19
+         (if (eq (car (cdr ins)) 5)
+           (if (vec-ref st 4) (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st) 'bail)
+           (xa-gcd-fwd-gen xs i gen kill evs st)))
+        (else (xa-gcd-fwd-gen xs i gen kill evs st))))))
+
+;; Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+;; near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+(def xa-gcd-lv (t1 k cur old)
+  (let ((d (fx- t1 k)))
+    (if (and (fx>= d 0) (fx< d 48)) (nth d cur) (fx- -1 (vec-ref old t1)))))
+
+;; Union of the live-ins of a list of label ids as (mask . stale-p).
+(def xa-gcd-lv-union (ts k cur old acc stale)
+  (if (null ts)
+    (cons acc stale)
+    (let ((v (xa-gcd-lv (car ts) k cur old)))
+      (if (fx< v 0)
+        (xa-gcd-lv-union (cdr ts) k cur old (fxor acc (fx- -1 v)) t)
+        (xa-gcd-lv-union (cdr ts) k cur old (fxor acc v) stale)))))
+
+;; List of label ids 0..n-1.
+(def xa-gcd-iota (n acc)
+  (if (fx<= n 0) acc (xa-gcd-iota (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+;; One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+;; of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+;; (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+(def xa-gcd-bwd (evs live k cur recs bs)
+  (if (null evs)
+    (vec cur live recs (vec-ref bs 3) (vec-ref bs 4))
+    (let* ((e (car evs))
+           (tag (vec-ref e 0)))
+      (case tag
+        (0 (xa-gcd-bwd (cdr evs) (fxor (vec-ref e 1) (fxand live (fxxor (vec-ref e 2) -1))) k cur recs bs))
+        (1
+         (let ((id (vec-ref e 1)))
+           (xa-gcd-bwd (cdr evs) live id (cons live cur) recs
+             (if (or (vec-ref bs 3) (fx= live (vec-ref (vec-ref bs 0) id))) bs (put bs 3 t)))))
+        ((2 3)
+         (let ((v (xa-gcd-lv (vec-ref e 1) k cur (vec-ref bs 0))))
+           (xa-gcd-bwd (cdr evs) (fxor (if (fx= tag 2) live 0) (if (fx< v 0) (fx- -1 v) v)) k cur recs
+             (if (and (fx< v 0) (not (vec-ref bs 4))) (put bs 4 t) bs))))
+        (4 (xa-gcd-bwd (cdr evs) 0 k cur recs bs))
+        (5
+         (let ((u (xa-gcd-lv-union (if (eq (vec-ref e 1) 'all) (xa-gcd-iota (vec-ref bs 2) nil) (vec-ref e 1)) k cur (vec-ref bs 0) 0 nil)))
+           (xa-gcd-bwd (cdr evs) (car u) k cur recs (if (and (cdr u) (not (vec-ref bs 4))) (put bs 4 t) bs))))
+        (6
+         (let* ((hu (if (null (vec-ref bs 1)) (cons 0 nil) (xa-gcd-lv-union (vec-ref bs 1) k cur (vec-ref bs 0) 0 nil)))
+                (la (fxor (fxor live (vec-ref e 2)) (car hu)))
+                (bs1 (if (and (cdr hu) (not (vec-ref bs 4))) (put bs 4 t) bs)))
+           (xa-gcd-bwd (cdr evs) la k cur (if (eq (vec-ref e 3) 1) (cons (vec (vec-ref e 1) la k (vec-ref e 4)) recs) recs) bs1)))
+        (7
+         (let* ((hu (xa-gcd-lv-union (vec-ref bs 1) k cur (vec-ref bs 0) 0 nil))
+                (la (fxor (if (eq (vec-ref e 2) 0) live 0) (car hu)))
+                (bs1 (if (and (cdr hu) (not (vec-ref bs 4))) (put bs 4 t) bs)))
+           (xa-gcd-bwd (cdr evs) la k cur (cons (vec (vec-ref e 1) la k (vec-ref e 1)) recs) bs1)))
+        (else (xa-gcd-bwd (cdr evs) live k cur recs bs))))))
+
+;; Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes.
+(def xa-gcd-solve (evs nl hids old n)
+  (if (fx> n 40)
+    nil
+    (let ((r (xa-gcd-bwd evs 0 nl nil nil (vec old hids nl nil nil))))
+      (if (and (vec-ref r 3) (vec-ref r 4))
+        (xa-gcd-solve evs nl hids (apply vec (vec-ref r 0)) (fx+ n 1))
+        (cons (vec-ref r 1) (vec-ref r 2))))))
+
+;; List of k zeros.
+(def xa-gcd-zeros (k acc)
+  (if (fx<= k 0) acc (xa-gcd-zeros (fx- k 1) (cons 0 acc))))
+
+;; Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+;; count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+;; count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+;; safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+;; every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+(def xa-gcd-decide (recs l rg base acc)
+  (if (null recs)
+    (reverse acc)
+    (let* ((rc (car recs))
+           (l1 (if (eq (vec-ref rc 2) rg) l base))
+           (le (vec-ref rc 1))
+           (h (xa-gcd-hibit le 0))
+           (nd (if (fx> h base) h base)))
+      (if (fx>= l1 nd)
+        (xa-gcd-decide (cdr recs) l1 (vec-ref rc 2) base acc)
+        (xa-gcd-decide (cdr recs) nd (vec-ref rc 2) base
+          (cons (list (vec-ref rc 3) (fxand (xa-gcd-lowmask nd) (fxxor (fxor le (xa-gcd-lowmask base)) -1)) nd) acc))))))
+
+;; Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
+(def xa-gcd-emit-fills (m i acc)
+  (cond
+    ((fx= m 0) acc)
+    ((fx= (fxand m 1) 1) (xa-gcd-emit-fills (fxshr m 1) (fx+ i 1) (cons (list 142 5 (fx- -16 (fx* 8 i)) 7) acc)))
+    (t (xa-gcd-emit-fills (fxshr m 1) (fx+ i 1) acc))))
+
+;; Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first).
+(def xa-gcd-label-pos (evs acc)
+  (cond
+    ((null evs) acc)
+    ((eq (vec-ref (car evs) 0) 1) (xa-gcd-label-pos (cdr evs) (cons (vec-ref (car evs) 2) acc)))
+    (t (xa-gcd-label-pos (cdr evs) acc))))
+
+;; Smallest index among label ids TS whose position is at or before instruction i, or -1.
+(def xa-gcd-min-back (ts pos i acc)
+  (if (null ts)
+    acc
+    (let ((q (vec-ref pos (car ts))))
+      (xa-gcd-min-back (cdr ts) pos i (if (and (fx<= q i) (or (fx< acc 0) (fx< q acc))) q acc)))))
+
+;; Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+;; landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+(def xa-gcd-back-edges (evs pos hids all acc)
+  (if (null evs)
+    acc
+    (let* ((e (car evs))
+           (tag (vec-ref e 0))
+           (b (case tag
+                ((2 3) (if (fx<= (vec-ref pos (vec-ref e 1)) (vec-ref e 2)) (vec-ref pos (vec-ref e 1)) -1))
+                (5 (xa-gcd-min-back (if (eq (vec-ref e 1) 'all) all (vec-ref e 1)) pos (vec-ref e 2) -1))
+                ((6 7) (if (null hids) -1 (xa-gcd-min-back hids pos (vec-ref e 1) -1)))
+                (else -1))))
+      (xa-gcd-back-edges (cdr evs) pos hids all
+        (if (fx< b 0) acc (cons (cons b (if (fx>= tag 6) (vec-ref e 1) (vec-ref e 2))) acc))))))
+
+;; True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+;; from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+(def xa-gcd-loop-head-p (q ivs cold)
+  (cond
+    ((null ivs) nil)
+    ((and (fx= (car (car ivs)) q) (fx< (cdr (car ivs)) cold)) t)
+    (t (xa-gcd-loop-head-p q (cdr ivs) cold))))
+
+;; Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+;; label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+;; Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+;; safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+(def xa-gcd-loop-floor (recs cold ivs pos m)
+  (if (null recs)
+    m
+    (let* ((rc (car recs))
+           (h (xa-gcd-hibit (vec-ref rc 1) 0))
+           (k (vec-ref rc 2)))
+      (xa-gcd-loop-floor (cdr recs) cold ivs pos
+        (if (and (fx> h m) (fx< (vec-ref rc 0) cold) (fx> k 0) (xa-gcd-loop-head-p (vec-ref pos (fx- k 1)) ivs cold)) h m)))))
+
+;; True when some GC safepoint record needs more than M slots.
+(def xa-gcd-needs-above-p (recs m)
+  (cond
+    ((null recs) nil)
+    ((fx> (xa-gcd-hibit (vec-ref (car recs) 1) 0) m) t)
+    (t (xa-gcd-needs-above-p (cdr recs) m))))
+
+;; Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+;; safepoint preceded by its nil fills and its count store.
+(def xa-gcd-rewrite (xs chunks i plan acc)
+  (cond
+    ((null xs) (if (null chunks) acc (xa-gcd-rewrite (car chunks) (cdr chunks) i plan acc)))
+    ((null plan) (xa-gcd-rewrite nil chunks i plan (xa-rev-prepend xs acc)))
+    ((fx= i (car (car plan)))
+     (let ((p (car plan)))
+       (xa-gcd-rewrite (cdr xs) chunks (fx+ i 1) (cdr plan)
+         (cons (car xs) (cons (list 142 5 -8 (nth 2 p)) (xa-gcd-emit-fills (nth 1 p) 0 acc))))))
+    (t (xa-gcd-rewrite (cdr xs) chunks (fx+ i 1) plan (cons (car xs) acc)))))
+
+;; Push instruction chunks unchanged onto a reversed accumulator.
+(def xa-gcd-push-chunks (chunks acc)
+  (if (null chunks) acc (xa-gcd-push-chunks (cdr chunks) (xa-rev-prepend (car chunks) acc))))
+
+;; Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+;; (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+;; slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+;; before the function was compiled (its jump tables are the data entries in between, read only when it has an
+;; indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+;; instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+;; xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+;; prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+;; when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+;; raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+;; materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+;; enter every such label.
+(def xa-gcd-run (chunks ns base dnew dold nogc cold)
+  (if (or (fx<= ns base) (fx> ns 50) (null chunks))
+    nil
+    (let* ((lp (xa-gcd-label-ids (car chunks) (cdr chunks) 0 (map) nil nil))
+           (ids (car lp))
+           (hids (xa-gcd-local-ids (nth 1 lp) ids nil))
+           (jt (if (nth 2 lp) (xa-gcd-jtables (xa-gcd-new-data dnew dold nil) nil (map)) (map)))
+           (st0 (vec ids (not (null hids)) ns (if (null nogc) (map) nogc) nil nil 0 nil nil (cdr chunks) jt 0))
+           (fw (xa-gcd-fwd (car chunks) 0 0 0 nil st0)))
+      (if (or (eq fw 'bail) (not (fx= (nth 3 lp) (len ids))))
+        nil
+        (let* ((nl (len ids))
+               (sol (xa-gcd-solve (car fw) nl hids (apply vec (xa-gcd-zeros nl nil)) 0))
+               (fl (cond
+                     ((null sol) ns)
+                     ((not (xa-gcd-needs-above-p (cdr sol) base)) base)
+                     (t (let ((pos (apply vec (xa-gcd-label-pos (car fw) nil))))
+                          (xa-gcd-loop-floor (cdr sol) cold
+                            (xa-gcd-back-edges (car fw) pos hids (xa-gcd-iota nl nil) nil) pos base))))))
+          (if (fx>= fl ns)
+            nil
+            (list (fxand (fxor (xa-gcd-lowmask fl) (car sol)) (fxxor (xa-gcd-lowmask base) -1))
+                  (xa-gcd-decide (cdr sol) fl -1 fl nil)
+                  fl)))))))
+
 ;; Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
 (def xa-gas-mem ((base i64) (disp i64)) -> str
   (let ((bn (xa-reg-name base)))
@@ -19749,6 +20295,36 @@
     (jcc "a" "rt_sandbox_mem_err")
     (label "rt_n2sb_sbok")))
 
+;; BigInt-to-string scratch (rsi = units*16 + 4096 bytes) on the stack below the frame instead of an mmap when it is
+;; <= 8192 bytes (<= 256 32-bit units), outside the sandbox (quota-charged mmap) and with rsp - size - 4096 above the
+;; stack floor TLS[504]; sets base/end/write pointers like the mmap path, marks [rbp-64] = 0 (no munmap) and jumps to
+;; the limb copy. Falls through to the mmap path otherwise. The buffer is raw (never GC-scanned).
+(def xa-rt-emit-n2sb-stk-onto (acc)
+  (xa-asm acc
+    (cmp-ri 6 8192)
+    (jcc "a" "rt_n2sb_mmap")
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" "rt_n2sb_mmap")
+    (mov-rgs 0 504)
+    (cmp-ri 0 0)
+    (jcc "e" "rt_n2sb_mmap")
+    (mov-rr 2 4)
+    (sub-rr 2 6)
+    (sub-ri 2 4096)
+    (cmp-rr 2 0)
+    (jcc "be" "rt_n2sb_mmap")
+    (sub-rr 4 6)
+    (mov-rr 0 4)
+    (mov-mr 5 -56 0)
+    (add-rr 6 0)
+    (mov-mr 5 -80 6)
+    (mov-mr 5 -88 6)
+    (mov-ri 6 0)
+    (mov-mr 5 -64 6)
+    (jmp "rt_n2sb_cp0")
+    (label "rt_n2sb_mmap")))
+
 ;; Execute scratch mmap syscall and record base/size in TLS[88]/TLS[312] so sandbox unwinds cannot leak it.
 (def xa-rt-emit-n2sb-mmap-rec-onto (acc)
   (xa-asm acc
@@ -19796,6 +20372,7 @@
     (shl-ri 6 4)
     (add-ri 6 4096)
     (mov-mr 5 -64 6)
+    xa-rt-emit-n2sb-stk-onto
     xa-rt-emit-n2sb-sb-chk-onto
     (mov-ri 0 9)
     (mov-ri 7 0)
@@ -19809,6 +20386,7 @@
     (add-rr 6 0)
     (mov-mr 5 -80 6)
     (mov-mr 5 -88 6)
+    (label "rt_n2sb_cp0")
     (mov-rm 7 5 -40)
     (lea-rm 7 7 18)
     (mov-rm 1 5 -72)
@@ -19896,11 +20474,14 @@
     (sub-rr 6 8)
     (call "rt_str_from_buf")
     (mov-mr 5 -40 0)
+    (mov-rm 6 5 -64)
+    (cmp-ri 6 0)
+    (jcc "e" "rt_n2sb_nounmap")
     xa-rt-emit-n2sb-mmap-clr-onto
     (mov-ri 0 11)
     (mov-rm 7 5 -56)
-    (mov-rm 6 5 -64)
     (syscall)
+    (label "rt_n2sb_nounmap")
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
@@ -20025,6 +20606,7 @@
     (label "rt_s2n_big")
     (cmp-ri 8 67108864)
     (jcc "a" "rt_err_not_num")
+    xa-rt-emit-s2n-stk-onto
     (mov-rr 6 8)
     (add-ri 6 4096)
     xa-rt-emit-s2n-sb-chk-onto
@@ -20051,6 +20633,42 @@
     (mov-mr 5 -40 0)
     (mov-mr 5 -48 0)
     xa-rt-emit-str-to-num-bigloop-onto))
+
+;; Copy a short BigInt digit string (<= 2048 bytes, rdi+rcx = its start, r8 = its length) into a 16-byte-aligned
+;; scratch below the frame instead of an mmap, then start the chunk loop. Only outside the sandbox (whose scratch mmap
+;; is charged to its memory quota) and when rsp - 6144 stays above the thread's stack floor TLS[504] (which already
+;; sits a reserve above the true stack end); otherwise falls through to the mmap path. [rbp-80] = 0 marks the stack
+;; copy (no munmap); the buffer is never GC-scanned (below the frame's counted slots) and the epilogue frees it.
+(def xa-rt-emit-s2n-stk-onto (acc)
+  (xa-asm acc
+    (cmp-ri 8 2048)
+    (jcc "a" "rt_s2n_mmap")
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" "rt_s2n_mmap")
+    (mov-rgs 0 504)
+    (cmp-ri 0 0)
+    (jcc "e" "rt_s2n_mmap")
+    (lea-rm 2 4 -6144)
+    (cmp-rr 2 0)
+    (jcc "be" "rt_s2n_mmap")
+    (mov-ri 0 0)
+    (mov-mr 5 -80 0)
+    (mov-mr 5 -64 8)
+    (add-rr 7 1)
+    (mov-rr 6 7)
+    (mov-rr 2 8)
+    (add-ri 2 15)
+    (and-ri 2 -16)
+    (sub-rr 4 2)
+    (mov-rr 7 4)
+    (mov-rr 1 8)
+    (rep-movsb)
+    (mov-mr 5 -56 4)
+    (mov-mr 5 -40 0)
+    (mov-mr 5 -48 0)
+    (jmp "rt_s2n_bloop")
+    (label "rt_s2n_mmap")))
 
 ;; Emit 9-digit chunk accumulation via rt_mul2/rt_add2, scratch munmap, and sign negation for large integer parsing.
 (def xa-rt-emit-str-to-num-bigloop-onto (acc)
@@ -20102,11 +20720,14 @@
     (mov-mr 5 -40 0)
     (jmp "rt_s2n_bloop")
     (label "rt_s2n_bdone")
+    (mov-rm 6 5 -80)
+    (cmp-ri 6 0)
+    (jcc "e" "rt_s2n_nounmap")
     xa-rt-emit-s2n-mmap-clr-onto
     (mov-ri 0 11)
     (mov-rm 7 5 -56)
-    (mov-rm 6 5 -80)
     (syscall)
+    (label "rt_s2n_nounmap")
     (mov-rm 0 5 -40)
     (mov-rm 9 5 -72)
     (cmp-ri 9 0)
@@ -112995,6 +113616,14 @@
            (final-errs (reverse e3)))
       (cons (null final-errs) final-errs))))
 
+;; Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
+;; is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
+(def xa-be-x64-ir-first-pushi (xs)
+  (cond
+    ((null xs) nil)
+    ((fx= (car (car xs)) 20) (nth 1 (car xs)))
+    (t (xa-be-x64-ir-first-pushi (cdr xs)))))
+
 ;; Run post-emission x86-64 IR verification with stack guard enforcement enabled.
 (def xa-be-x64-check-ir (x86-ir-list counted-p n-gc-slots)
   (xa-be-x64-check-ir-opts x86-ir-list counted-p n-gc-slots nil))
@@ -113533,8 +114162,87 @@
          (ir-raw (xa-append-fast (reverse (nth 0 st3)) (reverse (nth 1 st3))))
          (sf (xa-be-x64-fn-has-jtbl-or-fp-p blks 0 (xa-air-v-nblks blks) nil nil))
          (ir-peep (xa-be-x64-peephole ir-raw fr (car sf) (cdr sf)))
-         (ir-list (xa-be-x64-trim-frame ir-peep fr)))
+         (ir-list (xa-be-x64-gcd (xa-be-x64-trim-frame ir-peep fr) fr cmod1 (nth 2 st3) (xa-be-x64-gcd-last (nth 1 st3)))))
     (cons ir-list (nth 2 st3))))
+
+;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
+;; mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
+;; sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
+(def xa-be-x64-gcd-split (xs n-tot roots k phase acc)
+  (if (null xs)
+    nil
+    (let ((ins (car xs)))
+      (case phase
+        (0 (cond
+             ((fx= (car ins) 0) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 0 (cons ins acc)))
+             ((equal ins (list 70 11 504)) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 0 (cons ins acc)))
+             ((equal ins (list 22 4 11)) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 0 (cons ins acc)))
+             ((equal ins (list 5 "be" "rt_sb_stack_err")) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 0 (cons ins acc)))
+             ((equal ins (list 18 5)) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 1 (cons ins acc)))
+             (t nil)))
+        (1 (if (equal ins (list 1 5 4)) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 2 (cons ins acc)) nil))
+        (2 (if (equal ins (list 20 n-tot)) (xa-be-x64-gcd-split (cdr xs) n-tot roots k 3 (cons (list 20 k) acc)) nil))
+        (3 (cond
+             ((not (null roots))
+              (if (equal ins (list 18 (xa-be-x64-gpr-id (car roots))))
+                (xa-be-x64-gcd-split (cdr xs) n-tot (cdr roots) k 3 (cons ins acc))
+                nil))
+             (t (xa-be-x64-gcd-skip-nils xs (fx- n-tot k) acc))))
+        (else nil)))))
+
+;; Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split).
+(def xa-be-x64-gcd-skip-nils (xs n acc)
+  (cond
+    ((fx> n 0)
+     (if (and (not (null xs)) (equal (car xs) (list 20 7))) (xa-be-x64-gcd-skip-nils (cdr xs) (fx- n 1) acc) nil))
+    ((and (not (null xs)) (fx= (car (car xs)) 12) (equal (nth 1 (car xs)) 4) (numberp (nth 2 (car xs))))
+     (list acc (nth 2 (car xs)) (cdr xs)))
+    (t (list acc 0 xs))))
+
+;; Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+;; of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
+;; safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+(def xa-be-x64-gcd (ir fr cmod-in cmod-out cold-first)
+  (if (or (not (xa-be-x64-fr-counted-p fr)) (xa-be-x64-fr-frameless-p fr) (not (xa-cmod-o2-p cmod-out)))
+    ir
+    (let* ((n-tot (xa-be-x64-fr-n-tot fr))
+           (roots (xa-be-x64-fr-saved-roots fr))
+           (k (xa-list-len roots))
+           (sp (if (fx< k n-tot) (xa-be-x64-gcd-split ir n-tot roots k 0 nil) nil))
+           (dyn (if (null sp)
+                  nil
+                  (xa-gcd-run (list (nth 2 sp)) n-tot k (xa-cmod-xcmdata cmod-out) (xa-cmod-xcmdata cmod-in) (map)
+                    (xa-be-x64-gcd-cold-idx (nth 2 sp) cold-first 0)))))
+      (if (null dyn)
+        ir
+        (let* ((sub (fx+ (fx* 8 (fx- n-tot k)) (nth 1 sp)))
+               (pre (xa-be-x64-gcd-set-count (nth 0 sp) k (nth 2 dyn) nil))
+               (acc (if (fx> sub 0) (cons (list 12 4 sub) pre) pre)))
+          (reverse (xa-gcd-rewrite (nth 2 sp) nil 0 (nth 1 dyn) (xa-gcd-emit-fills (car dyn) 0 acc))))))))
+
+;; Last element of a list (the first instruction of a reversed cold-code accumulator), or nil.
+(def xa-be-x64-gcd-last (xs)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (car xs))
+    (t (xa-be-x64-gcd-last (cdr xs)))))
+
+;; Index in XS of the label instruction COLD-FIRST that starts the out-of-line cold code (xa-gcd-run treats safepoints
+;; from there on as slow paths), or a huge index when it is absent or not a label.
+(def xa-be-x64-gcd-cold-idx (xs cold-first i)
+  (cond
+    ((or (null xs) (not (pairp cold-first)) (not (eq (car cold-first) 0))) 1073741824)
+    ((and (eq (car (car xs)) 0) (equal (car xs) cold-first)) i)
+    (t (xa-be-x64-gcd-cold-idx (cdr xs) cold-first (fx+ i 1)))))
+
+;; Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
+;; xa-gcd-run chose (k in running mode, the largest needed count in static mode).
+(def xa-be-x64-gcd-set-count (xs k c acc)
+  (cond
+    ((fx= k c) xs)
+    ((null xs) (reverse acc))
+    ((equal (car xs) (list 20 k)) (xa-rev-prepend acc (cons (list 20 c) (cdr xs))))
+    (t (xa-be-x64-gcd-set-count (cdr xs) k c (cons (car xs) acc)))))
 
 (def xa-be-x64-emit-fn-body (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m emit-ord target clo-self-vids cmod1)
   (xa-be-x64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m nil emit-ord target clo-self-vids cmod1))
@@ -113587,8 +114295,12 @@
              (n-vregs (vec-len (xa-air-ra-mfn-vregs mfn)))
              (n-gc-slots (xa-be-x64-fr-n-tot fr))
              (tot-bytes (xa-be-x64-fr-tot-bytes fr))
+             (pushi0 (xa-be-x64-ir-first-pushi ir-list))
+             (n-gc-min (if (and (numberp pushi0) (fx< pushi0 n-gc-slots) (xa-cmod-o2-p cmod1))
+                         (xa-list-len (xa-be-x64-fr-saved-roots fr))
+                         n-gc-slots))
              (chk (if check-p
-                    (xa-be-x64-check-ir-opts ir-list (xa-be-x64-fr-counted-p fr) n-gc-slots noguard-p)
+                    (xa-be-x64-check-ir-opts ir-list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p)
                     (cons t nil))))
         (if (null (car chk))
           (xa-air-err (cat "Post-emission IR check failed in "
@@ -170953,21 +171665,43 @@
              (null (xa-parlocs-has-kind3-p parlocs))
              (not (xa-trace-matches-p (xa-cmod-trace-fn bmod2) fname))
              (xa-o2-fn-noalloc-p fname bmod2)))
-         (buf (if isnoalloc (xa-rt-pro-noalloc nslots buf) (xa-rt-pro-with nslots profraw (xa-emit-sandbox-stackchk bmod2 nslots buf))))
-         (buf (xa-emit-prologue-stack-guard bmod2 buf))
-         (buf (xa-emit-lam-clo-save islam buf))
-         (buf (if hasu
-                (xa-emit-param-entry parlocs 0 buf)
-                (xa-emit-param-entry-typed parlocs ptypes 0 flbl allowbig bmod2 buf)))
-         (buf (xa-emit-reset-extra arity buf))
-         (buf (xa-emit-prof-entry fname bmod2 buf))
-         (buf (xa-rev-prepend licmcode buf))
-         (buf (xa-emit-opt-label bodylbl buf))
-         (buf (xa-emit-sandbox-fuel bmod2 buf))
-         (buf (xa-rev-prepend bodycode buf))
-         (buf (xa-rev-prepend coldcode buf))
-         (buf (xa-rev-prepend licmcold buf)))
+         (pfx (xa-emit-prologue-stack-guard bmod2 nil))
+         (pfx (xa-emit-lam-clo-save islam pfx))
+         (pfx (if hasu
+                (xa-emit-param-entry parlocs 0 pfx)
+                (xa-emit-param-entry-typed parlocs ptypes 0 flbl allowbig bmod2 pfx)))
+         (pfx (xa-emit-reset-extra arity pfx))
+         (pfx (xa-emit-prof-entry fname bmod2 pfx))
+         (pfx (xa-rev-prepend licmcode pfx))
+         (pfx (xa-emit-opt-label bodylbl pfx))
+         (pfx (xa-emit-sandbox-fuel bmod2 pfx))
+         (chunks (list (reverse pfx) bodycode coldcode licmcold))
+         (dyn (if (or isnoalloc (not (xa-cmod-o2-p bmod2)))
+                nil
+                (xa-gcd-run chunks nslots 3 (xa-cmod-xcmdata bmod2) (xa-cmod-xcmdata mod) (map)
+                  (fx+ (len (car chunks)) (len bodycode)))))
+         (buf (cond
+                (isnoalloc (xa-rt-pro-noalloc nslots buf))
+                ((null dyn) (xa-rt-pro-with nslots profraw (xa-emit-sandbox-stackchk bmod2 nslots buf)))
+                (t (xa-rt-pro-dyn nslots profraw (nth 2 dyn) (car dyn) (xa-emit-sandbox-stackchk bmod2 nslots buf)))))
+         (buf (if (null dyn)
+                (xa-gcd-push-chunks chunks buf)
+                (xa-gcd-rewrite (car chunks) (cdr chunks) 0 (nth 1 dyn) buf))))
     (xa-cmod-upd bmod2 :code buf :cold savedcold :o2 (xa-cmod-xcmo2 mod))))
+
+;; Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
+;; largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
+;; nil-filling them, nil-filling only the slots in INITMASK.
+(def xa-rt-pro-dyn (nslots rawb count initmask acc)
+  (let* ((buf (xa-asm acc (push 5)))
+         (buf (xa-asm buf (mov-rr 5 4)))
+         (buf (xa-asm buf (push-i count)))
+         (buf (xa-asm buf (push 3)))
+         (buf (xa-asm buf (push 14)))
+         (buf (xa-asm buf (push 15)))
+         (sub (+ (* 8 (- nslots 3)) rawb))
+         (buf (if (> sub 0) (xa-asm buf (sub-ri 4 sub)) buf)))
+    (xa-gcd-emit-fills initmask 0 buf)))
 
 ;; Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.
 (def xa-prof-raw-bytes (fname mod)

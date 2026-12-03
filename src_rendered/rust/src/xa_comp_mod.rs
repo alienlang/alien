@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 800 fns, 0 structs | 108 effectful]
+// [Alien pure view (rust) | 801 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1590,19 +1590,34 @@ pub fn xa_compile_fn_body(flbl: Val, fname: Val, bodylbl: Val, params: Val, body
     let buf_2 = (if al_truthy(hasu) { xa_asm(xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod2, buf, arity), label(concat(flbl, "$u"))) } else { buf });
     let buf_3 = (if swres.is_none() { buf_2 } else { xa_asm(xa_rev_prepend(reverse(xa_cmod_xcmcode(bmod2)), buf_2), label(head(swres))) });
     let isnoalloc = (if al_truthy(xa_cmod_o2_p(bmod2)) { (if xa_cmod_xcmprof(bmod2).is_none() { (if xa_cmod_sandbox_p(bmod2).is_none() { (if islam.is_none() { (if boxed.is_none() { (if cset.is_none() { (if xa_parlocs_has_kind3_p(parlocs).is_none() { (if (!(al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(bmod2), fname)))) { xa_o2_fn_noalloc_p(fname, bmod2) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
-    let buf_4 = (if al_truthy(isnoalloc) { xa_rt_pro_noalloc(nslots, buf_3) } else { xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) });
-    let buf_5 = xa_emit_prologue_stack_guard(bmod2, buf_4);
-    let buf_6 = xa_emit_lam_clo_save(islam, buf_5);
-    let buf_7 = (if al_truthy(hasu) { xa_emit_param_entry(parlocs, 0, buf_6) } else { xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, buf_6) });
-    let buf_8 = xa_emit_reset_extra(arity, buf_7);
-    let buf_9 = xa_emit_prof_entry(fname, bmod2, buf_8);
-    let buf_10 = xa_rev_prepend(licmcode, buf_9);
-    let buf_11 = xa_emit_opt_label(bodylbl, buf_10);
-    let buf_12 = xa_emit_sandbox_fuel(bmod2, buf_11);
-    let buf_13 = xa_rev_prepend(bodycode, buf_12);
-    let buf_14 = xa_rev_prepend(coldcode, buf_13);
-    let buf_15 = xa_rev_prepend(licmcold, buf_14);
-    xa_cmod_upd(bmod2, _code, buf_15, _cold, savedcold, _o2, xa_cmod_xcmo2(mod_))
+    let pfx = xa_emit_prologue_stack_guard(bmod2, None);
+    let pfx_2 = xa_emit_lam_clo_save(islam, pfx);
+    let pfx_3 = (if al_truthy(hasu) { xa_emit_param_entry(parlocs, 0, pfx_2) } else { xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, pfx_2) });
+    let pfx_4 = xa_emit_reset_extra(arity, pfx_3);
+    let pfx_5 = xa_emit_prof_entry(fname, bmod2, pfx_4);
+    let pfx_6 = xa_rev_prepend(licmcode, pfx_5);
+    let pfx_7 = xa_emit_opt_label(bodylbl, pfx_6);
+    let pfx_8 = xa_emit_sandbox_fuel(bmod2, pfx_7);
+    let chunks = vec![reverse(pfx_8), bodycode, coldcode, licmcold];
+    let dyn_ = (if (al_truthy(isnoalloc) || (!al_truthy(xa_cmod_o2_p(bmod2)))) { None } else { xa_gcd_run(chunks, nslots, 3, xa_cmod_xcmdata(bmod2), xa_cmod_xcmdata(mod_), HashMap::new(), al_wrap((head(chunks).len() + bodycode.len()))) });
+    let buf_4 = (if al_truthy(isnoalloc) { xa_rt_pro_noalloc(nslots, buf_3) } else { (if dyn_.is_none() { xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) } else { xa_rt_pro_dyn(nslots, profraw, nth(2, dyn_), head(dyn_), xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) }) });
+    let buf_5 = (if dyn_.is_none() { xa_gcd_push_chunks(chunks, buf_4) } else { xa_gcd_rewrite(head(chunks), tail(chunks), 0, nth(1, dyn_), buf_4) });
+    xa_cmod_upd(bmod2, _code, buf_5, _cold, savedcold, _o2, xa_cmod_xcmo2(mod_))
+}
+
+/// Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
+/// largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
+/// nil-filling them, nil-filling only the slots in INITMASK.
+pub fn xa_rt_pro_dyn(nslots: Val, rawb: Val, count: Val, initmask: Val, acc: Val) -> Val {
+    let buf = xa_asm(acc, push(5));
+    let buf_2 = xa_asm(buf, mov_rr(5, 4));
+    let buf_3 = xa_asm(buf_2, push_i(count));
+    let buf_4 = xa_asm(buf_3, push(3));
+    let buf_5 = xa_asm(buf_4, push(14));
+    let buf_6 = xa_asm(buf_5, push(15));
+    let sub = ((8 * (nslots - 3)) + rawb);
+    let buf_7 = (if (sub > 0) { xa_asm(buf_6, sub_ri(4, sub)) } else { buf_6 });
+    xa_gcd_emit_fills(initmask, 0, buf_7)
 }
 
 /// Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.

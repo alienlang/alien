@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 800 fns, 0 structs | 108 effectful]
+# [Alien pure view (python) | 801 fns, 0 structs | 108 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1406,19 +1406,33 @@ def xa_compile_fn_body(flbl, fname, bodylbl, params, body, islam, boxed, cset, m
     buf_2 = (xa_asm(xa_emit_param_guards_pass(ptypes, 0, flbl, allowbig, bmod2, buf, arity), label((flbl + "$u"))) if al_truthy(hasu) else buf)
     buf_3 = (buf_2 if (swres is None) else xa_asm(xa_rev_prepend(reverse(xa_cmod_xcmcode(bmod2)), buf_2), label(head(swres))))
     isnoalloc = ((((((((xa_o2_fn_noalloc_p(fname, bmod2) if (not al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(bmod2), fname))) else None) if (xa_parlocs_has_kind3_p(parlocs) is None) else None) if (cset is None) else None) if (boxed is None) else None) if (islam is None) else None) if (xa_cmod_sandbox_p(bmod2) is None) else None) if (xa_cmod_xcmprof(bmod2) is None) else None) if al_truthy(xa_cmod_o2_p(bmod2)) else None)
-    buf_4 = (xa_rt_pro_noalloc(nslots, buf_3) if al_truthy(isnoalloc) else xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)))
-    buf_5 = xa_emit_prologue_stack_guard(bmod2, buf_4)
-    buf_6 = xa_emit_lam_clo_save(islam, buf_5)
-    buf_7 = (xa_emit_param_entry(parlocs, 0, buf_6) if al_truthy(hasu) else xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, buf_6))
-    buf_8 = xa_emit_reset_extra(arity, buf_7)
-    buf_9 = xa_emit_prof_entry(fname, bmod2, buf_8)
-    buf_10 = xa_rev_prepend(licmcode, buf_9)
-    buf_11 = xa_emit_opt_label(bodylbl, buf_10)
-    buf_12 = xa_emit_sandbox_fuel(bmod2, buf_11)
-    buf_13 = xa_rev_prepend(bodycode, buf_12)
-    buf_14 = xa_rev_prepend(coldcode, buf_13)
-    buf_15 = xa_rev_prepend(licmcold, buf_14)
-    return xa_cmod_upd(bmod2, _code, buf_15, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
+    pfx = xa_emit_prologue_stack_guard(bmod2, None)
+    pfx_2 = xa_emit_lam_clo_save(islam, pfx)
+    pfx_3 = (xa_emit_param_entry(parlocs, 0, pfx_2) if al_truthy(hasu) else xa_emit_param_entry_typed(parlocs, ptypes, 0, flbl, allowbig, bmod2, pfx_2))
+    pfx_4 = xa_emit_reset_extra(arity, pfx_3)
+    pfx_5 = xa_emit_prof_entry(fname, bmod2, pfx_4)
+    pfx_6 = xa_rev_prepend(licmcode, pfx_5)
+    pfx_7 = xa_emit_opt_label(bodylbl, pfx_6)
+    pfx_8 = xa_emit_sandbox_fuel(bmod2, pfx_7)
+    chunks = [reverse(pfx_8), bodycode, coldcode, licmcold]
+    dyn = (None if (al_truthy(isnoalloc) or (not al_truthy(xa_cmod_o2_p(bmod2)))) else xa_gcd_run(chunks, nslots, 3, xa_cmod_xcmdata(bmod2), xa_cmod_xcmdata(mod), {}, al_wrap((al_len(head(chunks)) + al_len(bodycode)))))
+    buf_4 = (xa_rt_pro_noalloc(nslots, buf_3) if al_truthy(isnoalloc) else (xa_rt_pro_with(nslots, profraw, xa_emit_sandbox_stackchk(bmod2, nslots, buf_3)) if (dyn is None) else xa_rt_pro_dyn(nslots, profraw, nth(2, dyn), head(dyn), xa_emit_sandbox_stackchk(bmod2, nslots, buf_3))))
+    buf_5 = (xa_gcd_push_chunks(chunks, buf_4) if (dyn is None) else xa_gcd_rewrite(head(chunks), tail(chunks), 0, nth(1, dyn), buf_4))
+    return xa_cmod_upd(bmod2, _code, buf_5, _cold, savedcold, _o2, xa_cmod_xcmo2(mod))
+
+# Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
+# largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
+# nil-filling them, nil-filling only the slots in INITMASK.
+def xa_rt_pro_dyn(nslots, rawb, count, initmask, acc):
+    buf = xa_asm(acc, push(5))
+    buf_2 = xa_asm(buf, mov_rr(5, 4))
+    buf_3 = xa_asm(buf_2, push_i(count))
+    buf_4 = xa_asm(buf_3, push(3))
+    buf_5 = xa_asm(buf_4, push(14))
+    buf_6 = xa_asm(buf_5, push(15))
+    sub = ((8 * (nslots - 3)) + rawb)
+    buf_7 = (xa_asm(buf_6, sub_ri(4, sub)) if (sub > 0) else buf_6)
+    return xa_gcd_emit_fills(initmask, 0, buf_7)
 
 # Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.
 def xa_prof_raw_bytes(fname, mod):
