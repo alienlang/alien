@@ -3418,7 +3418,7 @@
                     (xa-be-x64-emit (list 3 5 tmp1 11))))
              (st2a (if fill-p
                      (->> st1
-                       (xa-be-x64-load-op-gpr op-fill 11 loc-map vmap fr nil data-map)
+                       (xa-be-x64-load-op-gpr op-fill 11 loc-map vmap fr val-fill-p data-map)
                        (xa-be-x64-emit (list 3 5 fill-slot 11)))
                      st1))
              (st2 (->> st2a
@@ -3487,7 +3487,9 @@
                         (xa-be-x64-emit (list 11 8 8))
                         (xa-be-x64-emit (list 7 lloop))
                         (xa-be-x64-emit (list 0 lfend)))))
-            (if (not val-fill-p)
+            (if (or (not val-fill-p)
+                    (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                         (not (xa-air-v-hdr-kind-has-val-p (mod (xa-air-v-op-arg1 op-hdr) 256)))))
               (xa-be-x64-store-gpr dst-xloc 0 st7)
               ;; When fill is a heap val and obj is old-gen (rt_alloc_large) or in an active arena, record WB slots
               (let* ((lwb-r (xa-be-x64-new-lbl ".Lalwb_" st7))
@@ -3498,6 +3500,10 @@
                      (lwbdn (car lwbdn-r))
                      (lskip-r (xa-be-x64-new-lbl ".Lalwbsk_" (cdr lwbdn-r)))
                      (lskip (car lskip-r))
+                     (wb-start (if (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                                        (= (mod (xa-air-v-op-arg1 op-hdr) 256) 104))
+                                 16
+                                 8))
                      (st8 (->> (cdr lskip-r)
                             (xa-be-x64-emit (list 1 11 2))
                             (xa-be-x64-emit (list 31 11 7))
@@ -3516,7 +3522,7 @@
                             (xa-be-x64-emit (list 7 lskip))
                             (xa-be-x64-emit (list 0 lwb))
                             (xa-be-x64-emit (list 3 5 tmp1 0))
-                            (xa-be-x64-emit (list 14 8 0 8))
+                            (xa-be-x64-emit (list 14 8 0 wb-start))
                             (xa-be-x64-emit (list 3 5 tmp2 8))
                             (xa-be-x64-emit (list 3 5 tmp3 9))
                             (xa-be-x64-emit (list 0 lwbn))
@@ -8520,7 +8526,7 @@
                   (= (c2 i32) (l.trunc (i 2)))
                   (= ((old32 i32) (ok b1)) (l.cas (type i32) p (i 0) c1 c2) (ord sc))
                   (= (cnil val) (h.const nil))
-                  (= (dynp ptr) (l.alloc.fill n (i 6152) cnil))
+                  (= (dynp ptr) (l.alloc.fill (i 24) (i 6152) cnil))
                   (= (dynt val) (l.tag dynp (i 1)))
                   (= (va (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))
                   (= (vb (vec f64 2)) (v.load (type (vec f64 2)) dynp (i 0)))

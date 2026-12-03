@@ -299,6 +299,7 @@
        (block entry ((imm val (kind pair) immutable) (fillv val) (exp i64) (des i64))
          (= (iv val) (l.load.imm val imm (i 7)))
          (= (vp ptr) (l.alloc.fill (i 65536) (i 16777320) nil))
+         (l.store i64 vp (i 8) (i 8190))
          (= (vecv val) (l.tag vp (i 5)))
          (l.store.wb vecv (i 11) iv)
          (= (ap ptr) (l.addr vecv))

@@ -4959,7 +4959,7 @@
                     (xa-be-a64-emit-store-off 'x 16 29 tmp1 17)))
              (st2a (if fill-p
                      (->> st1
-                       (xa-be-a64-load-op-gpr op-fill 16 loc-map vmap fr nil data-map)
+                       (xa-be-a64-load-op-gpr op-fill 16 loc-map vmap fr val-fill-p data-map)
                        (xa-be-a64-emit-store-off 'x 16 29 fill-slot 17))
                      st1))
              (st2 (->> st2a
@@ -5025,7 +5025,9 @@
                         (xa-be-a64-emit (list 'add-i 3 3 8))
                         (xa-be-a64-emit (list 'b lloop))
                         (xa-be-a64-emit (list 'lbl lfend)))))
-            (if (not val-fill-p)
+            (if (or (not val-fill-p)
+                    (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                         (not (xa-air-v-hdr-kind-has-val-p (mod (xa-air-v-op-arg1 op-hdr) 256)))))
               (xa-be-a64-store-gpr dst-xloc 0 st7)
               (let* ((lwb-r (xa-be-a64-new-lbl ".Lalwb_" st7))
                      (lwb (car lwb-r))
@@ -5035,6 +5037,10 @@
                      (lwbdn (car lwbdn-r))
                      (lskip-r (xa-be-a64-new-lbl ".Lalwbsk_" (cdr lwbdn-r)))
                      (lskip (car lskip-r))
+                     (wb-start (if (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                                        (= (mod (xa-air-v-op-arg1 op-hdr) 256) 104))
+                                 16
+                                 8))
                      (st8 (->> (cdr lskip-r)
                             (xa-be-a64-emit (list 'tst-bm 2 0 2))
                             (xa-be-a64-emit (list 'bcond "eq" lskip))
@@ -5051,7 +5057,7 @@
                             (xa-be-a64-emit (list 'b lskip))
                             (xa-be-a64-emit (list 'lbl lwb))
                             (xa-be-a64-emit-store-off 'x 0 29 tmp1 17)
-                            (xa-be-a64-emit (list 'add-i 3 0 8))
+                            (xa-be-a64-emit (list 'add-i 3 0 wb-start))
                             (xa-be-a64-emit-store-off 'x 3 29 tmp2 17)
                             (xa-be-a64-emit-store-off 'x 4 29 tmp3 17)
                             (xa-be-a64-emit (list 'lbl lwbn))
@@ -12356,7 +12362,7 @@
         (= (c2 i32) (l.trunc (i 2)))
         (= ((old32 i32) (ok b1)) (l.cas (type i32) p (i 0) c1 c2) (ord sc))
         (= (cnil val) (h.const nil))
-        (= (dynp ptr) (l.alloc.fill n (i 6152) cnil))
+        (= (dynp ptr) (l.alloc.fill (i 24) (i 6152) cnil))
         (= (dynt val) (l.tag dynp (i 1)))
         (= (va (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))
         (= (vb (vec f64 2)) (v.load (type (vec f64 2)) dynp (i 0)))
