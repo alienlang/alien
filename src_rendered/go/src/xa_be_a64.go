@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 544 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 547 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3820,6 +3820,43 @@ func xaBeA64EmitStaticF64Box(bits any, reg any, st any) any {
 	return xaBeA64Emit([]any{alSym("add-i"), reg, reg, 5}, __th_3)
 }
 
+// Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+// 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+func xaBeA64EmitRawStrData(lbl any, payload any, cm any) any {
+	n := alLen(payload)
+	__th_1 := cm
+	__th_2 := xaCmodEmitData([]any{50}, __th_1)
+	__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
+	__th_4 := xaCmodEmitData([]any{48, payload}, __th_3)
+	return xaCmodEmitData([]any{49, (xaBeA64AlignUp((n + 1), 8) - n)}, __th_4)
+}
+
+// Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+// out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+func xaBeA64RawStrAlignOkP(n any) any {
+	if (n < 0) {
+		return true
+	} else {
+		dm := xaSbPut("rs", []any{"raw", alSub("0123456789abcdefghijklmnopqrstuvwxyz", 0, n)}, map[any]any{})
+		st := xaBeA64LoadConstReg([]any{alSym("imm-data"), "rs"}, 0, nil, dm, []any{nil, nil, xaCmodNew()})
+		forms := xaBeA64X86dataToA64Loop(reverse(xaCmodXcmdata(nth(2, st))), nil)
+		lay := xaBeA64LayoutLoop(forms, 3, 0, nil, map[any]any{})
+		li := nth(1, forms)
+		if (alEq(alHead(li), alSym("lbl")) && (xaBeA64LookupLbl(nth(1, li), alTail(lay), nil) == 8) && (alHead(lay) == (8 + xaBeA64AlignUp((n + 1), 8)))) {
+			return xaBeA64RawStrAlignOkP((n - 1))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+// offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+func xaBeA64BcloAlignOkP() any {
+	lay := xaBeA64LayoutLoop(xaBeA64X86dataToA64Loop(reverse(xaRtDataBclo("c", "f", 1, nil)), nil), 3, 0, nil, map[any]any{})
+	return ((xaBeA64LookupLbl("c", alTail(lay), nil) == 8) && (alHead(lay) == 48))
+}
+
 // Pack a list of bytes little-endian into 64-bit data words in the module data section.
 func xaBeA64EmitByteListData(xs any, cm any) any {
 	if (xs == nil) {
@@ -3985,14 +4022,7 @@ func xaBeA64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 					lp := xaBeA64NewDataLbl("xba_dr_", st)
 					lbl := alHead(lp)
 					st1 := alTail(lp)
-					pad := alWrap((xaBeA64AlignUp(alLen(payload), 8) - alLen(payload)))
-					cm1 := func() any {
-	__th_1 := nth(2, st1)
-	__th_2 := xaCmodEmitData([]any{50}, __th_1)
-	__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
-	__th_4 := xaCmodEmitData([]any{48, payload}, __th_3)
-	return xaCmodEmitData([]any{49, func() any { if (pad > 0) { return pad }; return 1 }()}, __th_4)
-}()
+					cm1 := xaBeA64EmitRawStrData(lbl, payload, nth(2, st1))
 					return xaBeA64Emit([]any{alSym("adr-lbl"), reg, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
 				} else if (pairp(payload) || vecp(payload)) {
 					lp := xaBeA64NewDataLbl("xba_dr_", st)
@@ -13055,6 +13085,7 @@ func xaBeA64Selftest() any {
 	_e4f := func() any { if (alTruthy(xaBeA64IrHasExactOpP(casIr, []any{alSym("stp-pre"), 14, 15, 31, -2})) && alTruthy(xaBeA64IrHasExactOpP(casIr, []any{alSym("ldp-post"), 14, 15, 31, 2})) && (!(alTruthy(xaBeA64IrHasExactOpP(casIr, []any{alSym("stur-x"), 14, 29, -80}))))) { return nil }; return func() any { panic("emit-atomic t2/t3 stack save check failed") }() }()
 	spOffIr := reverse(xaBeA64EmitStoreOffOnto(alSym("x"), 17, 31, -300, 31, nil))
 	_e4g := func() any { if alTruthy(xaBeA64IrHasExactOpP(spOffIr, []any{alSym("sub-i"), 15, 31, 284})) { return nil }; return func() any { panic("emit-store-off-onto rn=31 offset adjust check failed") }() }()
+	_e4h := func() any { if (alTruthy(xaBeA64RawStrAlignOkP(24)) && alTruthy(xaBeA64BcloAlignOkP())) { return nil }; return func() any { panic("raw string / static closure .data 8-byte alignment check failed") }() }()
 	badChk := xaBeA64CheckIrOpts([]any{[]any{alSym("lbl"), "f"}, []any{alSym("ret")}}, nil, 0, nil)
 	badBig := xaBeA64CheckIrOpts([]any{[]any{alSym("lbl"), "f"}, []any{alSym("movz"), 0, alBigInt("184467440737095516160"), 0}, []any{alSym("ret")}}, nil, 0, true)
 	badStl := xaBeA64CheckIrOpts([]any{[]any{alSym("lbl"), "f"}, []any{alSym("stlxr-x"), 8, 8, 9}, []any{alSym("ret")}}, nil, 0, true)
