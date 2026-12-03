@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 368 fns, 0 structs | 146 effectful]
+// [Alien pure view (ts) | 372 fns, 0 structs | 144 effectful]
 // effects: sys-exec=63, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -45,6 +45,15 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_list_head_or(xs: any, d: any): any { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -130,9 +139,42 @@ defmacro(xacLetTagged, errSpec(pairTag, valVar, pairVar, expr, _rest, body), (()
 })());
 })());
 
+/** List of string tokens, paths, or lines. */
+export type XacStrList = readonly string[];
+
+/** CLI options map keyed by option name. */
+export type XacOpts = ReadonlyMap<string, unknown>;
+
+/** String set represented as a map from key to boolean presence. */
+export type XacStrSet = ReadonlyMap<string, boolean>;
+
+/** Symbol set represented as a map from symbol to boolean presence. */
+export type XacSymSet = ReadonlyMap<string, boolean>;
+
+/** String-to-integer map (e.g., declared type arity table). */
+export type XacStrIntMap = ReadonlyMap<string, bigint>;
+
+/** String-to-string map. */
+export type XacStrMap = ReadonlyMap<string, string>;
+
+/** Per-module exported type sets indexed by lowercased module name. */
+export type XacModTypeMap = ReadonlyMap<string, XacStrSet>;
+
+/** Duplicate-definition tracker mapping symbol name to (first-path . public-path-or-nil). */
+export type XacDupSeenMap = ReadonlyMap<string, [string, unknown]>;
+
+/** Pair of strings (e.g., (tmpdir . filepath) or (path . source)). */
+export type XacStrPair = [string, string];
+
+/** Standard (ok-flag . value-or-error) result pair. */
+export type XacResult<A> = [boolean, A];
+
+/** Tagged (tag . payload) result pair (e.g., 'ok/'err/'sec/'direct/'bundled/'expanded). */
+export type XacTagged<A> = [string, A];
+
 /** Write non-empty text to stdout without duplicating a trailing newline. */
 /** @caps !io */
-export function xacWriteStdout(s: unknown): unknown {
+export function xacWriteStdout(s: string): unknown {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
@@ -149,7 +191,7 @@ export function xacWriteStdout(s: unknown): unknown {
  * is emitted exactly once.
  */
 /** @caps !io */
-export function xacPrintErrRaw(s: unknown, n: unknown): unknown {
+export function xacPrintErrRaw(s: string, n: bigint): unknown {
   if ((al_at(s, -1n) === 10n)) {
     return printErr(al_sub(s, 0n, al_wrap((n - 1n))));
   } else {
@@ -159,7 +201,7 @@ export function xacPrintErrRaw(s: unknown, n: unknown): unknown {
 
 /** Write text to stderr when /dev/stderr is present, falling back to stdout otherwise. */
 /** @caps (!io !fs) */
-export function xacWriteStderr(s: unknown): unknown {
+export function xacWriteStderr(s: string): unknown {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
@@ -172,13 +214,13 @@ export function xacWriteStderr(s: unknown): unknown {
 
 /** Print a formatted xa_cli error line to stderr and return exit code 1. */
 /** @caps (!io !fs) */
-export function xacErr(msg: unknown): unknown {
+export function xacErr(msg: string): bigint {
   xacWriteStderr(("xa_cli: error: " + msg + "\n"));
   return 1n;
 }
 
 /** Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes. */
-export function xacNormRc(rc: unknown): unknown {
+export function xacNormRc(rc: bigint): bigint {
   if ((rc < 0n)) {
     return al_wrap((128n + al_wrap((0n - rc))));
   } else {
@@ -188,14 +230,14 @@ export function xacNormRc(rc: unknown): unknown {
 
 /** Relay captured child stdout and stderr verbatim to the CLI's own streams. */
 /** @caps (!io !fs) */
-export function xacForwardIo(out: unknown, err: unknown): unknown {
+export function xacForwardIo(out: string, err: string): unknown {
   xacWriteStdout(out);
   xacWriteStderr(err);
   return null;
 }
 
 /** Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte. */
-export function xacHexNibble(v: unknown): unknown {
+export function xacHexNibble(v: bigint): string {
   if ((v < 10n)) {
     return bytesByte(al_wrap((48n + v)));
   } else {
@@ -204,7 +246,7 @@ export function xacHexNibble(v: unknown): unknown {
 }
 
 /** Escape a single special or invalid byte into its JSON string escape sequence. */
-export function xacJsonEscChar(cc: unknown): unknown {
+export function xacJsonEscChar(cc: bigint): string {
   if ((cc === 92n)) {
     return "\\\\";
   } else if ((cc === 34n)) {
@@ -221,7 +263,7 @@ export function xacJsonEscChar(cc: unknown): unknown {
 }
 
 /** Check whether the byte at index i is in bounds and within the UTF-8 continuation range [lo, hi]. */
-export function xacContAtP(s: unknown, i: unknown, n: unknown, lo: unknown, hi: unknown): unknown {
+export function xacContAtP(s: string, i: bigint, n: bigint, lo: bigint, hi: bigint): boolean {
   return (al_bool((i < n)) && (al_bool((al_at(s, i) >= lo)) && al_bool((al_at(s, i) <= hi))));
 }
 
@@ -230,7 +272,7 @@ export function xacContAtP(s: unknown, i: unknown, n: unknown, lo: unknown, hi: 
  * byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
  * surrogate, > U+10FFFF, truncated, lone continuation).
  */
-export function xacUtf8Len(s: unknown, i: unknown, n: unknown): unknown {
+export function xacUtf8Len(s: string, i: bigint, n: bigint): bigint {
   const c = al_at(s, i);
   if (((c >= 194n) && (c <= 223n))) {
     if (al_truthy(xacContAtP(s, al_wrap((i + 1n)), n, 128n, 191n))) {
@@ -283,7 +325,7 @@ export function xacUtf8Len(s: unknown, i: unknown, n: unknown): unknown {
  * Valid UTF-8 passes through unchanged; every byte of an invalid sequence
  * becomes \u00XX; quote, backslash and controls are escaped.
  */
-export function xacJsonEscLoop(s: unknown, i: unknown, n: unknown, seg: unknown, acc: unknown): unknown {
+export function xacJsonEscLoop(s: string, i: bigint, n: bigint, seg: bigint, acc: XacStrList): string {
   if ((i >= n)) {
     const acc2 = ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc);
     return bytesConcat(reverse(acc2));
@@ -309,7 +351,7 @@ export function xacJsonEscLoop(s: unknown, i: unknown, n: unknown, seg: unknown,
 }
 
 /** Escape an arbitrary byte string for safe inclusion inside a JSON string literal. */
-export function xacJsonEsc(s: unknown): unknown {
+export function xacJsonEsc(s: unknown): string {
   if ((s === null)) {
     return "";
   } else {
@@ -323,17 +365,17 @@ export function xacJsonEsc(s: unknown): unknown {
 }
 
 /** Wrap a JSON-escaped string in double quotes. */
-export function xacJsonStr(s: unknown): unknown {
+export function xacJsonStr(s: unknown): string {
   return ("\"" + xacJsonEsc(s) + "\"");
 }
 
 /** Identify unsafe ASCII control bytes (NUL..US except tab/LF/CR, plus DEL) rejected in IPC/CLI inputs. */
-export function xacBadCtrlByteP(cc: unknown): unknown {
+export function xacBadCtrlByteP(cc: bigint): boolean {
   return (al_bool((cc === 127n)) || (al_bool((cc < 32n)) && al_bool((!((cc === 9n) || (cc === 10n) || (cc === 13n))))));
 }
 
 /** Tail-recursively scan a string for disallowed ASCII control bytes. */
-export function xacHasBadCtrlLoop(s: unknown, i: unknown, n: unknown): unknown {
+export function xacHasBadCtrlLoop(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else if (al_truthy(xacBadCtrlByteP(al_at(s, i)))) {
@@ -344,7 +386,7 @@ export function xacHasBadCtrlLoop(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Return true if a string contains any unsafe control byte that could corrupt IPC or generated code. */
-export function xacHasBadCtrlP(s: unknown): unknown {
+export function xacHasBadCtrlP(s: unknown): boolean {
   if ((s === null)) {
     return null;
   } else {
@@ -353,7 +395,7 @@ export function xacHasBadCtrlP(s: unknown): unknown {
 }
 
 /** Map a special byte to its Alien string literal escape sequence, dropping raw control bytes. */
-export function xacLispEscChar(cc: unknown): unknown {
+export function xacLispEscChar(cc: bigint): string {
   if ((cc === 92n)) {
     return "\\\\";
   } else if ((cc === 34n)) {
@@ -370,7 +412,7 @@ export function xacLispEscChar(cc: unknown): unknown {
 }
 
 /** Tail-recursively accumulate escaped chunks for an Alien string literal. */
-export function xacLispEscLoop(s: unknown, i: unknown, n: unknown, seg: unknown, acc: unknown): unknown {
+export function xacLispEscLoop(s: string, i: bigint, n: bigint, seg: bigint, acc: XacStrList): string {
   if ((i >= n)) {
     const acc2 = ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc);
     return bytesConcat(reverse(acc2));
@@ -388,7 +430,7 @@ export function xacLispEscLoop(s: unknown, i: unknown, n: unknown, seg: unknown,
 }
 
 /** Escape quotes, backslashes, and control bytes for embedding a string inside generated Alien source. */
-export function xacLispEsc(s: unknown): unknown {
+export function xacLispEsc(s: unknown): string {
   if ((s === null)) {
     return "";
   } else {
@@ -402,12 +444,12 @@ export function xacLispEsc(s: unknown): unknown {
 }
 
 /** Format a string as a double-quoted Alien string literal. */
-export function xacLispStr(s: unknown): unknown {
+export function xacLispStr(s: unknown): string {
   return ("\"" + xacLispEsc(s) + "\"");
 }
 
 /** Tail-recursively escape embedded single quotes for POSIX single-quoted shell strings. */
-export function xacShQuoteLoop(s: unknown, i: unknown, n: unknown, seg: unknown, acc: unknown): unknown {
+export function xacShQuoteLoop(s: string, i: bigint, n: bigint, seg: bigint, acc: XacStrList): string {
   if ((i >= n)) {
     const acc2 = ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc);
     return bytesConcat(reverse(acc2));
@@ -420,7 +462,7 @@ export function xacShQuoteLoop(s: unknown, i: unknown, n: unknown, seg: unknown,
 }
 
 /** Safely wrap a string in POSIX single quotes for shell commands and git textconv config. */
-export function xacShQuote(s: unknown): unknown {
+export function xacShQuote(s: unknown): string {
   if ((s === null)) {
     return "''";
   } else {
@@ -429,7 +471,7 @@ export function xacShQuote(s: unknown): unknown {
 }
 
 /** Test list membership by structural equality. */
-export function xacListContainsP(xs: unknown, target: unknown): unknown {
+export function xacListContainsP<A>(xs: readonly A[], target: A): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(head(xs), target)) {
@@ -440,12 +482,12 @@ export function xacListContainsP(xs: unknown, target: unknown): unknown {
 }
 
 /** Check whether a byte code is ASCII whitespace (space, tab, LF, CR). */
-export function xacWsByteP(cc: unknown): unknown {
+export function xacWsByteP(cc: bigint): boolean {
   return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Advance past leading ASCII whitespace to find the first non-blank index. */
-export function xacTrimLeft(s: unknown, i: unknown, n: unknown): unknown {
+export function xacTrimLeft(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return i;
   } else if (al_truthy(xacWsByteP(al_at(s, i)))) {
@@ -456,7 +498,7 @@ export function xacTrimLeft(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Retreat past trailing ASCII whitespace to find the trimmed exclusive end index. */
-export function xacTrimRight(s: unknown, lo: unknown, hi: unknown): unknown {
+export function xacTrimRight(s: string, lo: bigint, hi: bigint): bigint {
   if ((hi <= lo)) {
     return lo;
   } else if (al_truthy(xacWsByteP(al_at(s, al_wrap((hi - 1n)))))) {
@@ -467,7 +509,7 @@ export function xacTrimRight(s: unknown, lo: unknown, hi: unknown): unknown {
 }
 
 /** Strip leading and trailing ASCII whitespace, returning empty string for nil. */
-export function xacTrim(s: unknown): unknown {
+export function xacTrim(s: unknown): string {
   if ((s === null)) {
     return "";
   } else {
@@ -479,7 +521,7 @@ export function xacTrim(s: unknown): unknown {
 }
 
 /** Check whether a string begins with the given prefix. */
-export function xacStartsWithP(s: unknown, pfx: unknown): unknown {
+export function xacStartsWithP(s: unknown, pfx: unknown): boolean {
   if (((s === null) || (pfx === null))) {
     return null;
   } else {
@@ -490,7 +532,7 @@ export function xacStartsWithP(s: unknown, pfx: unknown): unknown {
 }
 
 /** Compare needle bytes against haystack starting at pos. */
-export function xacMatchAtLoop(hay: unknown, pos: unknown, needle: unknown, j: unknown, nlen: unknown): unknown {
+export function xacMatchAtLoop(hay: string, pos: bigint, needle: string, j: bigint, nlen: bigint): boolean {
   if ((j >= nlen)) {
     return true;
   } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
@@ -501,7 +543,7 @@ export function xacMatchAtLoop(hay: unknown, pos: unknown, needle: unknown, j: u
 }
 
 /** Linearly scan haystack positions for the first occurrence of needle. */
-export function xacStrFindLoop(hay: unknown, pos: unknown, maxpos: unknown, needle: unknown, nlen: unknown): unknown {
+export function xacStrFindLoop(hay: string, pos: bigint, maxpos: bigint, needle: string, nlen: bigint): bigint {
   if ((pos > maxpos)) {
     return -1n;
   } else if (al_truthy(xacMatchAtLoop(hay, pos, needle, 0n, nlen))) {
@@ -512,7 +554,7 @@ export function xacStrFindLoop(hay: unknown, pos: unknown, maxpos: unknown, need
 }
 
 /** Find the first index of needle in hay at or after start, returning -1 if absent. */
-export function xacStrFindFrom(hay: unknown, needle: unknown, start: unknown): unknown {
+export function xacStrFindFrom(hay: unknown, needle: unknown, start: bigint): bigint {
   if (((hay === null) || (needle === null))) {
     return -1n;
   } else {
@@ -529,12 +571,12 @@ export function xacStrFindFrom(hay: unknown, needle: unknown, start: unknown): u
 }
 
 /** Return true if needle occurs anywhere in hay. */
-export function xacStrContainsP(hay: unknown, needle: unknown): unknown {
+export function xacStrContainsP(hay: unknown, needle: unknown): boolean {
   return al_bool((xacStrFindFrom(hay, needle, 0n) >= 0n));
 }
 
 /** Scan forward to the next LF or CR line break, or end of string. */
-export function xacFindNl(s: unknown, i: unknown, n: unknown): unknown {
+export function xacFindNl(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return n;
   } else {
@@ -548,7 +590,7 @@ export function xacFindNl(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Advance past leading whitespace and blank lines before extracting an error summary. */
-export function xacSkipWsNl(s: unknown, i: unknown, n: unknown): unknown {
+export function xacSkipWsNl(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return i;
   } else if (al_truthy(xacWsByteP(al_at(s, i)))) {
@@ -559,7 +601,7 @@ export function xacSkipWsNl(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Extract the headline diagnostic line before any Backtrace section, stripping a leading LispError prefix. */
-export function xacFirstErrLine(s: unknown): unknown {
+export function xacFirstErrLine(s: unknown): string {
   if ((s === null)) {
     return "";
   } else {
@@ -580,7 +622,7 @@ export function xacFirstErrLine(s: unknown): unknown {
 }
 
 /** Map a compiler or runtime error message to a structured JSON diagnostic error kind. */
-export function xacClassifyErr(msg: unknown): unknown {
+export function xacClassifyErr(msg: string): string {
   if (al_truthy(xacStrContainsP(msg, "Security error"))) {
     return "security_error";
   } else if (al_truthy(xacStrContainsP(msg, "Module error"))) {
@@ -605,7 +647,7 @@ export function xacClassifyErr(msg: unknown): unknown {
 }
 
 /** Scan forward to the delimiter ending a function name inside an error diagnostic. */
-export function xacFnEndLoop(s: unknown, i: unknown, n: unknown): unknown {
+export function xacFnEndLoop(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return i;
   } else {
@@ -619,7 +661,7 @@ export function xacFnEndLoop(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Parse the failing function name following 'in ' in a compiler or runtime error headline. */
-export function xacExtractErrFn(msg: unknown): unknown {
+export function xacExtractErrFn(msg: unknown): string {
   if ((msg === null)) {
     return "";
   } else {
@@ -640,7 +682,7 @@ export function xacExtractErrFn(msg: unknown): unknown {
 
 /** Print a single-line JSON error envelope with stage, kind, function name, exit code, and elapsed ms. */
 /** @caps !io */
-export function xacEmitJsonErrFn(stage: unknown, msg: unknown, defaultFn: unknown, rc: unknown, t0: unknown): unknown {
+export function xacEmitJsonErrFn(stage: string, msg: string, defaultFn: string, rc: bigint, t0: bigint): bigint {
   const core = xacFirstErrLine(msg);
   const kind = (al_equal(stage, "cli") ? "cli_error" : xacClassifyErr(core));
   const efn = xacExtractErrFn(core);
@@ -652,14 +694,14 @@ export function xacEmitJsonErrFn(stage: unknown, msg: unknown, defaultFn: unknow
 
 /** Emit a JSON error envelope without a default function name. */
 /** @caps !io */
-export function xacEmitJsonErr(stage: unknown, msg: unknown, rc: unknown, t0: unknown): unknown {
+export function xacEmitJsonErr(stage: string, msg: string, rc: bigint, t0: bigint): bigint {
   return xacEmitJsonErrFn(stage, msg, "", rc, t0);
 }
 
 /** Report a CLI error as structured JSON when --json is set, or as a stderr message otherwise. */
 /** @caps (!io !fs) */
-export function xacErrOpts(opts: unknown, stage: unknown, msg: unknown, rc: unknown, t0: unknown): unknown {
-  if (((!(opts === null)) && al_truthy(opts.get("json")))) {
+export function xacErrOpts(opts: XacOpts, stage: string, msg: string, rc: bigint, t0: bigint): bigint {
+  if (al_truthy(opts.get("json"))) {
     return xacEmitJsonErr(stage, msg, rc, t0);
   } else {
     xacWriteStderr(("xa_cli: error: " + msg + "\n"));
@@ -668,13 +710,13 @@ export function xacErrOpts(opts: unknown, stage: unknown, msg: unknown, rc: unkn
 }
 
 /** Choose the best available failure message, preferring non-empty stderr, then stdout, then a fallback. */
-export function xacPickErrMsg(out: unknown, err: unknown, fallback: unknown): unknown {
+export function xacPickErrMsg(out: string, err: string, fallback: string): string {
   const te = xacTrim(err);
   if ((al_len(te) > 0n)) {
     return err;
   } else {
-    const to = xacTrim(out);
-    if ((al_len(to) > 0n)) {
+    const to_2 = xacTrim(out);
+    if ((al_len(to_2) > 0n)) {
       return out;
     } else {
       return fallback;
@@ -683,7 +725,7 @@ export function xacPickErrMsg(out: unknown, err: unknown, fallback: unknown): un
 }
 
 /** Format a nanosecond duration as milliseconds rounded to one decimal place. */
-export function xacFormatMs(dtNs: unknown): unknown {
+export function xacFormatMs(dtNs: bigint): string {
   const safeDt = ((dtNs < 0n) ? 0n : dtNs);
   const tenths = al_div((safeDt + 50000n), 100000n);
   const whole = al_div(tenths, 10n);
@@ -692,7 +734,7 @@ export function xacFormatMs(dtNs: unknown): unknown {
 }
 
 /** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
-export function xacParseUintLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xacParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -707,16 +749,20 @@ export function xacParseUintLoop(s: unknown, i: unknown, n: unknown, acc: unknow
 
 /** Parse a non-empty unsigned decimal integer string for numeric CLI flags and PIDs. */
 export function xacParseUint(s: unknown): unknown {
-  const n = al_len(s);
-  if ((n === 0n)) {
+  if (((s === null) || (!stringp(s)))) {
     return null;
   } else {
-    return xacParseUintLoop(s, 0n, n, 0n);
+    const n = al_len(s);
+    if ((n === 0n)) {
+      return null;
+    } else {
+      return xacParseUintLoop(s, 0n, n, 0n);
+    }
   }
 }
 
 /** Scan backward to find the last '/' separator in a path, or -1 if none. */
-export function xacLastSlash(s: unknown, i: unknown): unknown {
+export function xacLastSlash(s: string, i: bigint): bigint {
   if ((i < 0n)) {
     return -1n;
   } else if ((al_at(s, i) === 47n)) {
@@ -727,7 +773,7 @@ export function xacLastSlash(s: unknown, i: unknown): unknown {
 }
 
 /** Return the parent directory portion of a POSIX path. */
-export function xacDirname(path: unknown): unknown {
+export function xacDirname(path: string): string {
   const n = al_len(path);
   const idx = xacLastSlash(path, al_wrap((n - 1n)));
   if ((idx < 0n)) {
@@ -740,7 +786,7 @@ export function xacDirname(path: unknown): unknown {
 }
 
 /** Join a directory and filename with a single slash separator. */
-export function xacPathJoin(dir: unknown, name: unknown): unknown {
+export function xacPathJoin(dir: string, name: string): string {
   const n = al_len(dir);
   if ((n === 0n)) {
     return name;
@@ -752,43 +798,38 @@ export function xacPathJoin(dir: unknown, name: unknown): unknown {
 }
 
 /** Test whether a CLI token starts with '-', indicating an option flag. */
-export function xacStartsWithDash(s: unknown): unknown {
+export function xacStartsWithDash(s: string): boolean {
   return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 45n)));
 }
 
 /** Check via sys-stat that a path exists and is a regular file (S_IFREG). */
 /** @caps !fs-ro */
-export function xacRegularFileP(path: unknown): unknown {
+export function xacRegularFileP(path: string): boolean {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool(((nth(2n, st) & 61440n) === 32768n))));
 }
 
 /** Check via sys-stat that a non-directory path has at least one execute permission bit. */
 /** @caps !fs-ro */
-export function xacExecutableP(path: unknown): unknown {
+export function xacExecutableP(path: string): boolean {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
 /** Return a file's byte length from sys-stat, or 0 if stat fails. */
 /** @caps !fs-ro */
-export function xacFileSize(path: unknown): unknown {
-  const st = sysStat(path);
-  if ((st === null)) {
-    return 0n;
-  } else {
-    return head(st);
-  }
+export function xacFileSize(path: string): bigint {
+  return al_list_head_or(sysStat(path), 0n);
 }
 
 /** Check whether a path is non-empty and starts with '/'. */
-export function xacAbsPathP(p: unknown): unknown {
+export function xacAbsPathP(p: unknown): boolean {
   return (al_bool((!(p === null))) && (al_bool((al_len(p) > 0n)) && al_bool((al_at(p, 0n) === 47n))));
 }
 
 /** Return the first absolute, regular, executable path from a candidate list. */
 /** @caps !fs-ro */
-export function xacProbeExec(paths: unknown): unknown {
+export function xacProbeExec(paths: XacStrList): unknown {
   if ((paths === null)) {
     return null;
   } else if ((al_truthy(xacAbsPathP(head(paths))) && al_truthy(xacRegularFileP(head(paths))) && al_truthy(xacExecutableP(head(paths))))) {
@@ -803,7 +844,7 @@ export function xacProbeExec(paths: unknown): unknown {
  * CWD-relative hit) can never make the CLI run a repo-planted tool.
  */
 /** @caps (!fs-ro !exec) */
-export function xacWhich(name: unknown): unknown {
+export function xacWhich(name: string): unknown {
   const ex = sysExec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
   const rc = nth(0n, ex);
   const out = xacTrim(nth(1n, ex));
@@ -816,7 +857,7 @@ export function xacWhich(name: unknown): unknown {
 
 /** Canonical absolute path of PATH (symlinks resolved) or nil. */
 /** @caps !exec */
-export function xacRealpath(path: unknown): unknown {
+export function xacRealpath(path: string): unknown {
   const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f -- \"$1\" 2>/dev/null", "_", path], "");
   const out = xacTrim(nth(1n, ex));
   if (((nth(0n, ex) === 0n) && al_truthy(xacAbsPathP(out)))) {
@@ -831,7 +872,7 @@ export function xacRealpath(path: unknown): unknown {
  * helper shell's PPID is this process), never from argv[0]/CWD.  "" when unknown.
  */
 /** @caps !exec */
-export function xacRealSelfDir(argv0: unknown): unknown {
+export function xacRealSelfDir(argv0: string): string {
   const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
   const out = xacTrim(nth(1n, ex));
   if (((nth(0n, ex) === 0n) && (al_len(out) > 1n) && al_truthy(xacAbsPathP(out)))) {
@@ -844,11 +885,20 @@ export function xacRealSelfDir(argv0: unknown): unknown {
 }
 
 /** Join a candidate binary name onto dir only when dir is an absolute path. */
-export function xacAbsJoin(dir: unknown, name: unknown): unknown {
+export function xacAbsJoin(dir: string, name: string): string {
   if (al_truthy(xacAbsPathP(dir))) {
     return xacPathJoin(dir, name);
   } else {
     return "";
+  }
+}
+
+/** Tail-recursively join candidate tool binary names onto an absolute directory path. */
+export function xacJoinAllLoop(dir: string, names: XacStrList, acc: XacStrList): XacStrList {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xacJoinAllLoop(dir, tail(names), cons(xacAbsJoin(dir, head(names)), acc));
   }
 }
 
@@ -857,12 +907,8 @@ export function xacAbsJoin(dir: unknown, name: unknown): unknown {
  * real directory of the running binary is computed lazily via /proc/$PPID/exe.
  * Map candidate tool binary names onto an absolute directory path for sibling probing.
  */
-export function xacJoinAll(dir: unknown, names: unknown): unknown {
-  if ((names === null)) {
-    return null;
-  } else {
-    return cons(xacAbsJoin(dir, head(names)), xacJoinAll(dir, tail(names)));
-  }
+export function xacJoinAll(dir: string, names: XacStrList): XacStrList {
+  return xacJoinAllLoop(dir, names, null);
 }
 
 /**
@@ -870,7 +916,7 @@ export function xacJoinAll(dir: unknown, names: unknown): unknown {
  * argv0 is only a fallback when /proc is unavailable.  Never trust a dir next to a symlink.
  */
 /** @caps (!fs-ro !exec) */
-export function xacFindTool(argv0: unknown, names: unknown): unknown {
+export function xacFindTool(argv0: string, names: XacStrList): unknown {
   const d = xacRealSelfDir(argv0);
   const hit = xacProbeExec(xacJoinAll(d, names));
   if ((!(hit === null))) {
@@ -882,7 +928,7 @@ export function xacFindTool(argv0: unknown, names: unknown): unknown {
 
 /** Resolve the first candidate tool name available via trusted absolute PATH lookup. */
 /** @caps (!fs-ro !exec) */
-export function xacWhichFirst(names: unknown): unknown {
+export function xacWhichFirst(names: XacStrList): unknown {
   if ((names === null)) {
     return null;
   } else {
@@ -897,7 +943,7 @@ export function xacWhichFirst(names: unknown): unknown {
 
 /** Create a mode-0700 private temporary directory under $TMPDIR or /tmp. */
 /** @caps !exec */
-export function xacMktempDir(pfx: unknown): unknown {
+export function xacMktempDir(pfx: string): XacResult<string> {
   const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "");
   const rc = nth(0n, ex);
   const out = xacTrim(nth(1n, ex));
@@ -933,13 +979,13 @@ export function xacExplicitPath(p: unknown): unknown {
 
 /** Verify via shell test -x that the current user actually has execute permission on path. */
 /** @caps !exec */
-export function xacExecOkP(path: unknown): unknown {
+export function xacExecOkP(path: string): boolean {
   return al_bool((nth(0n, sysExec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")) === 0n));
 }
 
 /** Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH. */
 /** @caps (!fs-ro !exec) */
-export function xacResolveTool(opts: unknown, key: unknown, selfDir: unknown, names: unknown, label: unknown, flag: unknown): unknown {
+export function xacResolveTool(opts: XacOpts, key: string, selfDir: string, names: XacStrList, label: string, flag: string): XacResult<string> {
   const explicit = xacExplicitPath(opts.get(key));
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
@@ -963,7 +1009,7 @@ export function xacResolveTool(opts: unknown, key: unknown, selfDir: unknown, na
 
 /** Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH. */
 /** @caps (!fs-ro !exec) */
-export function xacResolveCompiler(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveCompiler(opts: XacOpts, selfDir: string): XacResult<string> {
   const explicit = xacExplicitPath(opts.get("compiler"));
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
@@ -987,42 +1033,42 @@ export function xacResolveCompiler(opts: unknown, selfDir: unknown): unknown {
 
 /** Resolve the native incremental XAO linker binary (alien-link or xa_xao_linker). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveXaoLinker(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveXaoLinker(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "xao-linker", selfDir, ["alien-link", "xa_xao_linker"], "xao linker", "--xao-linker");
 }
 
 /** Resolve the native E-Graph optimizer binary (alien-opt). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveOptBin(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveOptBin(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "opt-bin", selfDir, ["alien-opt"], "optimizer", "--opt-bin");
 }
 
 /** Resolve the native Lean 4 extractor binary (alien-lean). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveLeanBin(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveLeanBin(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "lean-bin", selfDir, ["alien-lean"], "lean extractor", "--lean-bin");
 }
 
 /** Resolve the native zero-dependency certifying verifier binary (alien-verify). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveVerifyBin(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveVerifyBin(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "verify-bin", selfDir, ["alien-verify"], "native verifier", "--verify-bin");
 }
 
 /** Resolve the native Alien source renderer binary (alien-render). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveRenderBin(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveRenderBin(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "render-bin", selfDir, ["alien-render"], "render", "--render-bin");
 }
 
 /** Resolve the native Alien formatter binary (alien-fmt). */
 /** @caps (!fs-ro !exec) */
-export function xacResolveFmtBin(opts: unknown, selfDir: unknown): unknown {
+export function xacResolveFmtBin(opts: XacOpts, selfDir: string): XacResult<string> {
   return xacResolveTool(opts, "fmt-bin", selfDir, ["alien-fmt"], "formatter", "--fmt-bin");
 }
 
 /** Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps. */
-export function xacRevAppend(rxs: unknown, tail_2: unknown): unknown {
+export function xacRevAppend<A>(rxs: readonly A[], tail_2: readonly A[]): readonly A[] {
   if ((rxs === null)) {
     return tail_2;
   } else {
@@ -1042,7 +1088,7 @@ export function xacSafeUnlink(path: unknown): unknown {
 
 /** Print complete CLI usage, mode flags, backend options, and execution flags. */
 /** @caps !io */
-export function xacPrintHelp(): unknown {
+export function xacPrintHelp(): bigint {
   print(" .-- --.   Alien -- Agent Language: Immutable, Effect-safe, Native");
   print("(  \\ /  )  Pure-by-Default Native x86-64 / AArch64 / ELF64 Compiler CLI");
   print(" \\     /");
@@ -1088,6 +1134,8 @@ export function xacPrintHelp(): unknown {
   print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
   print("  --out-s <path>            Keep GAS .s assembly at <path> (with --backend gas)");
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
+  print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration");
+  print("                            (preserves runtime type/memory safety guards and capability checks)");
   print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try");
   print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)");
   print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)");
@@ -1144,12 +1192,12 @@ export function xacPrintHelp(): unknown {
 }
 
 /** Construct the initial CLI options map with backend defaulted to 'elf'. */
-export function xacDefaultOpts(): unknown {
+export function xacDefaultOpts(): XacOpts {
   return mapPut(new Map(), "backend", "elf");
 }
 
 /** Consume a required string flag argument and continue parsing CLI options. */
-export function xacTakeStr(flag: unknown, rest: unknown, opts: unknown, key: unknown): unknown {
+export function xacTakeStr(flag: string, rest: XacStrList, opts: XacOpts, key: string): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, ("missing value for " + flag));
   } else {
@@ -1158,7 +1206,7 @@ export function xacTakeStr(flag: unknown, rest: unknown, opts: unknown, key: unk
 }
 
 /** Consume and validate a non-negative decimal integer flag argument and continue parsing. */
-export function xacTakeUint(flag: unknown, rest: unknown, opts: unknown, key: unknown): unknown {
+export function xacTakeUint(flag: string, rest: XacStrList, opts: XacOpts, key: string): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, ("missing integer value for " + flag));
   } else {
@@ -1173,7 +1221,7 @@ export function xacTakeUint(flag: unknown, rest: unknown, opts: unknown, key: un
 }
 
 /** Consume and validate the --backend flag (elf, gas, air, air-m4a, air-m4b). */
-export function xacTakeBackend(rest: unknown, opts: unknown): unknown {
+export function xacTakeBackend(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, "missing value for --backend (expected elf, gas, air, air-m4a, or air-m4b)");
   } else {
@@ -1187,12 +1235,12 @@ export function xacTakeBackend(rest: unknown, opts: unknown): unknown {
 }
 
 /** Check whether the parsed CLI options target aarch64-linux. */
-export function xacA64TargetP(opts: unknown): unknown {
+export function xacA64TargetP(opts: XacOpts): boolean {
   return al_equal(opts.get("target"), "aarch64-linux");
 }
 
 /** Consume and normalize the --target flag (x86-64-linux or aarch64-linux). */
-export function xacTakeTarget(rest: unknown, opts: unknown): unknown {
+export function xacTakeTarget(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, "missing value for --target (expected x86-64-linux or aarch64-linux)");
   } else {
@@ -1208,13 +1256,13 @@ export function xacTakeTarget(rest: unknown, opts: unknown): unknown {
 }
 
 /** Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien). */
-export function xacValidRenderLangP(raw: unknown): unknown {
+export function xacValidRenderLangP(raw: string): boolean {
   const low = stringDowncase(raw);
   return (al_equal(low, "py") || (al_equal(low, "python") || (al_equal(low, "js") || (al_equal(low, "javascript") || (al_equal(low, "ts") || (al_equal(low, "typescript") || (al_equal(low, "rust") || (al_equal(low, "rs") || (al_equal(low, "go") || (al_equal(low, "golang") || (al_equal(low, "erl") || (al_equal(low, "erlang") || (al_equal(low, "compact") || al_equal(low, "alien"))))))))))))));
 }
 
 /** Consume and validate the --render language option. */
-export function xacTakeRender(rest: unknown, opts: unknown): unknown {
+export function xacTakeRender(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, "missing value for --render (expected py, js, ts, rust, go, erl, or compact)");
   } else {
@@ -1228,7 +1276,7 @@ export function xacTakeRender(rest: unknown, opts: unknown): unknown {
 }
 
 /** Normalize a --setup-git-diff language alias to its canonical short name (py, js, ts, rust, go, erl). */
-export function xacNormalizeGitDiffLang(raw: unknown): unknown {
+export function xacNormalizeGitDiffLang(raw: string): unknown {
   const low = stringDowncase(raw);
   if ((al_equal(low, "py") || al_equal(low, "python"))) {
     return "py";
@@ -1248,7 +1296,7 @@ export function xacNormalizeGitDiffLang(raw: unknown): unknown {
 }
 
 /** Consume and validate the --setup-git-diff language option. */
-export function xacTakeGitDiff(rest: unknown, opts: unknown): unknown {
+export function xacTakeGitDiff(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, "missing value for --setup-git-diff (expected py, js, ts, rust, go, or erl)");
   } else {
@@ -1263,12 +1311,12 @@ export function xacTakeGitDiff(rest: unknown, opts: unknown): unknown {
 }
 
 /** Check whether a single capability token is one of the 9 supported static capability names. */
-export function xacCapsFlagNameOkP(s: unknown): unknown {
+export function xacCapsFlagNameOkP(s: string): boolean {
   return (al_equal(s, "io") || (al_equal(s, "fs-ro") || (al_equal(s, "fs-rw") || (al_equal(s, "fs") || (al_equal(s, "net") || (al_equal(s, "exec") || (al_equal(s, "actors") || (al_equal(s, "jit") || al_equal(s, "try")))))))));
 }
 
 /** Validate each comma-separated capability name in a --caps list. */
-export function xacCapsPartsValidLoop(s: unknown, n: unknown, start: unknown, i: unknown): unknown {
+export function xacCapsPartsValidLoop(s: string, n: bigint, start: bigint, i: bigint): boolean {
   if ((i >= n)) {
     return xacCapsFlagNameOkP(al_sub(s, start, n));
   } else if ((al_at(s, i) === 44n)) {
@@ -1279,12 +1327,12 @@ export function xacCapsPartsValidLoop(s: unknown, n: unknown, start: unknown, i:
 }
 
 /** "none" / "all" / "*" / "" stand alone; otherwise every comma-separated name must be a known capability. */
-export function xacCapsValidP(s: unknown): unknown {
+export function xacCapsValidP(s: string): boolean {
   return (al_equal(s, "") ? true : (al_equal(s, "none") ? true : (al_equal(s, "all") ? true : (al_equal(s, "*") ? true : xacCapsPartsValidLoop(s, al_len(s), 0n, 0n)))));
 }
 
 /** Consume, lowercase, and validate the --caps static capability specification. */
-export function xacTakeCaps(rest: unknown, opts: unknown): unknown {
+export function xacTakeCaps(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
     return cons(null, "missing value for --caps");
   } else {
@@ -1298,7 +1346,7 @@ export function xacTakeCaps(rest: unknown, opts: unknown): unknown {
 }
 
 /** Consume the --assemble flag and its optional directory argument (defaulting to '.'). */
-export function xacTakeAssemble(rest: unknown, opts: unknown): unknown {
+export function xacTakeAssemble(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if (((!(rest === null)) && (!al_truthy(xacStartsWithDash(head(rest)))))) {
     return xacParseArgsLoop(tail(rest), mapPut(opts, "assemble", head(rest)));
   } else {
@@ -1307,7 +1355,7 @@ export function xacTakeAssemble(rest: unknown, opts: unknown): unknown {
 }
 
 /** Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args. */
-export function xacParseArgsLoop(args: unknown, opts: unknown): unknown {
+export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((args === null)) {
     return cons(true, opts);
   } else {
@@ -1375,6 +1423,8 @@ export function xacParseArgsLoop(args: unknown, opts: unknown): unknown {
       return xacParseArgsLoop(rest, mapPut(opts, "dry-run", true));
     } else if (al_equal(a, "--check-contracts")) {
       return xacParseArgsLoop(rest, mapPut(opts, "check-contracts", true));
+    } else if (al_equal(a, "--no-typecheck")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "no-typecheck", true));
     } else if (al_equal(a, "--caps")) {
       return xacTakeCaps(rest, opts);
     } else if (al_equal(a, "--backend")) {
@@ -1484,7 +1534,7 @@ export function xacParseArgsLoop(args: unknown, opts: unknown): unknown {
 }
 
 /** Return true when a numeric option string parses to a strictly positive integer. */
-export function xacPosUintStr(s: unknown): unknown {
+export function xacPosUintStr(s: unknown): boolean {
   if ((s === null)) {
     return null;
   } else {
@@ -1494,7 +1544,7 @@ export function xacPosUintStr(s: unknown): unknown {
 }
 
 /** Prepend a flag/value pair onto a reversed argv accumulator when val is non-nil. */
-export function xacPushOptKv(rev: unknown, flag: unknown, val: unknown): unknown {
+export function xacPushOptKv(rev: XacStrList, flag: string, val: unknown): XacStrList {
   if ((val === null)) {
     return rev;
   } else {
@@ -1503,7 +1553,7 @@ export function xacPushOptKv(rev: unknown, flag: unknown, val: unknown): unknown
 }
 
 /** Prepend a boolean flag onto a reversed argv accumulator when enabled. */
-export function xacPushOptFlag(rev: unknown, flag: unknown, on: unknown): unknown {
+export function xacPushOptFlag(rev: XacStrList, flag: string, on: unknown): XacStrList {
   if ((on === null)) {
     return rev;
   } else {
@@ -1512,7 +1562,7 @@ export function xacPushOptFlag(rev: unknown, flag: unknown, on: unknown): unknow
 }
 
 /** Append execution-time flags (--args, --file-arg, --bench, GC, profiling) to a compiled binary command. */
-export function xacAppendRunFlags(baseCmd: unknown, opts: unknown): unknown {
+export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrList {
   const r0 = reverse(baseCmd);
   const r1 = xacPushOptKv(r0, "--args", opts.get("args"));
   const r2 = xacPushOptKv(r1, "--file-arg", opts.get("file-arg"));
@@ -1529,13 +1579,13 @@ export function xacAppendRunFlags(baseCmd: unknown, opts: unknown): unknown {
 }
 
 /** Return the ordered list of modular compiler .aln source files concatenated by --assemble. */
-export function xacCompilerModules(): unknown {
+export function xacCompilerModules(): XacStrList {
   return ["xa_ir_asm.aln", "xa_rt_gc_io.aln", "xa_rt_num.aln", "xa_rt_prims.aln", "xa_rt_actors.aln", "xa_stdlib.aln", "xa_stdlib_embed.aln", "xa_air.aln", "xa_air_lower.aln", "xa_air_rt.aln", "xa_air_rt_w1_num.aln", "xa_air_rt_w1_data.aln", "xa_air_rt_w1_sys.aln", "xa_air_rt_w2_sb.aln", "xa_air_rt_w2_par.aln", "xa_air_opt.aln", "xa_air_ra.aln", "xa_be_x64.aln", "xa_be_a64.aln", "xa_comp_analysis.aln", "xa_comp_expr.aln", "xa_comp_mod.aln"];
 }
 
 /** Read all compiler module files in order, inserting newline separators and verifying each exists. */
 /** @caps !fs-ro */
-export function xacReadModulesLoop(dir: unknown, mods: unknown, first: unknown, accRev: unknown): unknown {
+export function xacReadModulesLoop(dir: string, mods: XacStrList, first: boolean, accRev: XacStrList): XacResult<unknown> {
   if ((mods === null)) {
     return cons(true, reverse(accRev));
   } else {
@@ -1561,7 +1611,7 @@ export function xacReadModulesLoop(dir: unknown, mods: unknown, first: unknown, 
 
 /** Concatenate modular compiler sources and atomically publish xa_compiler_all.aln via temp-file rename. */
 /** @caps (!io !fs !exec) */
-export function xacDoAssemble(dir: unknown, opts: unknown, emitOk: unknown, t0: unknown): unknown {
+export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "assemble", e, 1n, t0)), (parts(xacReadModulesLoop(dir, xacCompilerModules(), true, null)))(), (() => {
   const prog = bytesConcat(parts);
   const outPath = xacPathJoin(dir, "xa_compiler_all.aln");
@@ -1586,7 +1636,7 @@ export function xacDoAssemble(dir: unknown, opts: unknown, emitOk: unknown, t0: 
 
 /** Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory. */
 /** @caps !exec */
-export function xacResolveDaemonDir(opts: unknown, createP: unknown): unknown {
+export function xacResolveDaemonDir(opts: XacOpts, createP: boolean): XacResult<string> {
   const d = opts.get("daemon-dir");
   if (((!(d === null)) && ((al_len(d) === 0n) || al_truthy(xacHasBadCtrlP(d))))) {
     return cons(null, "invalid --daemon-dir path");
@@ -1611,7 +1661,7 @@ export function xacResolveDaemonDir(opts: unknown, createP: unknown): unknown {
 
 /** Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks. */
 /** @caps !exec */
-export function xacCheckDaemonSock(ddir: unknown, sock: unknown): unknown {
+export function xacCheckDaemonSock(ddir: string, sock: string): string {
   const shCmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1";
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", ddir, sock], "");
   const rc = nth(0n, ex);
@@ -1626,7 +1676,7 @@ export function xacCheckDaemonSock(ddir: unknown, sock: unknown): unknown {
 
 /** Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile. */
 /** @caps !exec */
-export function xacReadTrustedPid(pidfile: unknown): unknown {
+export function xacReadTrustedPid(pidfile: string): string {
   const shCmd = "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"";
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", pidfile], "");
   const rc = nth(0n, ex);
@@ -1641,7 +1691,7 @@ export function xacReadTrustedPid(pidfile: unknown): unknown {
 
 /** Invoke the native compiler's one-shot --compile-daemon mode with optional --daemon-input batch stdin. */
 /** @caps (!io !fs !exec) */
-export function xacDoDaemon(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoDaemon(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "compile-daemon", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
   const dinPath = opts.get("daemon-input");
   if (((!(dinPath === null)) && (!al_truthy(xacRegularFileP(dinPath))))) {
@@ -1652,7 +1702,8 @@ export function xacDoDaemon(opts: unknown, selfDir: unknown, t0: unknown): unkno
     const r1 = xacPushOptFlag(r0, "--gc-stats", opts.get("gc-stats"));
     const gcszS = opts.get("gc-size");
     const r2 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r1, "--gc-size", gcszS) : r1);
-    const cmd = reverse(r2);
+    const r3 = xacPushOptFlag(r2, "--no-typecheck", opts.get("no-typecheck"));
+    const cmd = reverse(r3);
     const ex = sysExec(cmd, inStr);
     const rc = nth(0n, ex);
     const out = nth(1n, ex);
@@ -1681,7 +1732,7 @@ export function xacDoDaemon(opts: unknown, selfDir: unknown, t0: unknown): unkno
  * can block unix-connect even before the bounded read and write operations.
  */
 /** @caps (!io !net) */
-export function xacUxRpcWorker(sock: unknown, waitMs: unknown): unknown {
+export function xacUxRpcWorker(sock: string, waitMs: bigint): bigint {
   const req = readLine();
   const fd = unixConnect(sock);
   if ((fd === null)) {
@@ -1701,7 +1752,7 @@ export function xacUxRpcWorker(sock: unknown, waitMs: unknown): unknown {
 
 /** Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards. */
 /** @caps !exec */
-export function xacUxRpc(sock: unknown, reqStr: unknown, deadline: unknown, waitMs: unknown): unknown {
+export function xacUxRpc(sock: string, reqStr: string, deadline: string, waitMs: string): XacResult<string> {
   if ((al_truthy(xacHasBadCtrlP(reqStr)) || al_truthy(xacStrContainsP(reqStr, "\n")) || al_truthy(xacStrContainsP(reqStr, "\r")))) {
     return cons(null, "unsafe control character in daemon request");
   } else if ((al_len(reqStr) > 65535n)) {
@@ -1724,13 +1775,13 @@ export function xacUxRpc(sock: unknown, reqStr: unknown, deadline: unknown, wait
 
 /** Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit). */
 /** @caps !exec */
-export function xacUxRpcControl(sock: unknown, req: unknown): unknown {
+export function xacUxRpcControl(sock: string, req: string): XacResult<string> {
   return xacUxRpc(sock, req, "0.5s", "500");
 }
 
 /** Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons. */
 /** @caps !exec */
-export function xacCompilerFingerprint(compiler: unknown): unknown {
+export function xacCompilerFingerprint(compiler: string): unknown {
   const ex = sysExec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", compiler], "");
   const fingerprint = xacTrim(head(tail(ex)));
   if (((head(ex) === 0n) && (al_len(fingerprint) > 0n))) {
@@ -1742,14 +1793,14 @@ export function xacCompilerFingerprint(compiler: unknown): unknown {
 
 /** Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint. */
 /** @caps !exec */
-export function xacDaemonMatchesP(sock: unknown, fingerprint: unknown): unknown {
+export function xacDaemonMatchesP(sock: string, fingerprint: string): boolean {
   const r = xacUxRpcControl(sock, "(identity)");
   return (al_truthy(head(r)) ? al_equal(tail(r), ("PONG " + fingerprint)) : null);
 }
 
 /** Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity. */
 /** @caps !exec */
-export function xacWaitDaemonLoop(ddir: unknown, sock: unknown, fingerprint: unknown, tries: unknown): unknown {
+export function xacWaitDaemonLoop(ddir: string, sock: string, fingerprint: string, tries: bigint): boolean {
   const st = xacCheckDaemonSock(ddir, sock);
   if (al_equal(st, "ok")) {
     return al_or(xacDaemonMatchesP(sock, fingerprint), () => (() => {
@@ -1766,7 +1817,7 @@ export function xacWaitDaemonLoop(ddir: unknown, sock: unknown, fingerprint: unk
 
 /** Print the --daemon-start success summary in either JSON or human-readable format. */
 /** @caps !io */
-export function xacEmitDaemonStartOk(opts: unknown, pidVal: unknown, sock: unknown, ddir: unknown, t0: unknown): unknown {
+export function xacEmitDaemonStartOk(opts: XacOpts, pidVal: string, sock: string, ddir: string, t0: bigint): bigint {
   const ms = xacFormatMs((sysTimeNs() - t0));
   if (al_truthy(opts.get("json"))) {
     print(bytesConcat(["{\"ok\":true,\"stage\":\"daemon-start\",\"pid\":", pidVal, ",\"sock\":", xacJsonStr(sock), ",\"dir\":", xacJsonStr(ddir), ",\"ms\":", ms, "}"]));
@@ -1778,7 +1829,7 @@ export function xacEmitDaemonStartOk(opts: unknown, pidVal: unknown, sock: unkno
 
 /** Acquire an atomic mkdir lock directory for daemon start/stop, reaping locks stale for >= 10 seconds. */
 /** @caps !exec */
-export function xacAcquireStartLock(lockdir: unknown, tries: unknown): unknown {
+export function xacAcquireStartLock(lockdir: string, tries: bigint): boolean {
   const ex = sysExec(["/bin/mkdir", lockdir], "");
   const rc = nth(0n, ex);
   if ((rc === 0n)) {
@@ -1795,14 +1846,14 @@ export function xacAcquireStartLock(lockdir: unknown, tries: unknown): unknown {
 
 /** Release the daemon start/stop mkdir lock directory. */
 /** @caps !exec */
-export function xacReleaseStartLock(lockdir: unknown): unknown {
+export function xacReleaseStartLock(lockdir: string): unknown {
   const _ = sysExec(["/bin/rmdir", lockdir], "");
   return null;
 }
 
 /** Start xa-unix-daemon-serve detached in the background, record its PID, and await identity readiness. */
 /** @caps (!fs !exec) */
-export function xacLaunchDaemon(ddir: unknown, sock: unknown, pidfile: unknown, compiler: unknown, fingerprint: unknown): unknown {
+export function xacLaunchDaemon(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string): XacResult<unknown> {
   const shCmd = "\"$1\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"";
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", compiler, sock, pidfile], "");
   if ((!(head(ex) === 0n))) {
@@ -1816,7 +1867,7 @@ export function xacLaunchDaemon(ddir: unknown, sock: unknown, pidfile: unknown, 
 
 /** Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh one. */
 /** @caps (!fs !exec) */
-export function xacDaemonStartLocked(ddir: unknown, sock: unknown, pidfile: unknown, compiler: unknown, fingerprint: unknown): unknown {
+export function xacDaemonStartLocked(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string): XacResult<unknown> {
   const sockSt = xacCheckDaemonSock(ddir, sock);
   if (al_equal(sockSt, "untrusted")) {
     return cons(null, "untrusted daemon socket ownership or symlink");
@@ -1831,7 +1882,7 @@ export function xacDaemonStartLocked(ddir: unknown, sock: unknown, pidfile: unkn
 
 /** Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status. */
 /** @caps (!io !fs !exec) */
-export function xacDoDaemonStart(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoDaemonStart(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "daemon-start", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(ddir(xacResolveDaemonDir(opts, true))), (() => {
   const fingerprint = xacCompilerFingerprint(compiler);
   const sock = xacPathJoin(ddir, "alien.sock");
@@ -1857,7 +1908,7 @@ export function xacDoDaemonStart(opts: unknown, selfDir: unknown, t0: unknown): 
 
 /** Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM. */
 /** @caps !exec */
-export function xacStopManagedDaemon(pidStr: unknown, sock: unknown): unknown {
+export function xacStopManagedDaemon(pidStr: string, sock: string): boolean {
   const pid = xacParseUint(pidStr);
   return (al_truthy(pid) ? ((pid > 1n) ? (() => {
   const shCmd = ("PATH=/usr/bin:/bin; " + "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} " + "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} " + "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; " + "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do " + "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; " + "is_daemon \"$1\" \"$2\" || exit 1; " + "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }");
@@ -1868,7 +1919,7 @@ export function xacStopManagedDaemon(pidStr: unknown, sock: unknown): unknown {
 
 /** Under the start lock, send (quit), stop any managed daemon process, and unlink pidfile and socket. */
 /** @caps (!fs !exec) */
-export function xacDaemonStopLocked(ddir: unknown, sock: unknown, pidfile: unknown): unknown {
+export function xacDaemonStopLocked(ddir: string, sock: string, pidfile: string): XacResult<unknown> {
   const sockSt = xacCheckDaemonSock(ddir, sock);
   if (al_equal(sockSt, "untrusted")) {
     return cons(null, "untrusted daemon socket ownership or symlink");
@@ -1888,7 +1939,7 @@ export function xacDaemonStopLocked(ddir: unknown, sock: unknown, pidfile: unkno
 
 /** Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result. */
 /** @caps (!io !fs !exec) */
-export function xacDoDaemonStop(opts: unknown, t0: unknown): unknown {
+export function xacDoDaemonStop(opts: XacOpts, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "daemon-stop", e, 1n, t0)), (ddir(xacResolveDaemonDir(opts, null)))(), (() => {
   const sock = xacPathJoin(ddir, "alien.sock");
   const pidfile = xacPathJoin(ddir, "daemon.pid");
@@ -1914,7 +1965,7 @@ export function xacDoDaemonStop(opts: unknown, t0: unknown): unknown {
 
 /** Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status. */
 /** @caps (!io !fs !net !exec) */
-export function xacDoDaemonStatus(opts: unknown, t0: unknown): unknown {
+export function xacDoDaemonStatus(opts: XacOpts, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "daemon-status", e, 1n, t0)), (ddir(xacResolveDaemonDir(opts, null)))(), (() => {
   const sock = xacPathJoin(ddir, "alien.sock");
   const sockSt = xacCheckDaemonSock(ddir, sock);
@@ -1940,7 +1991,7 @@ export function xacDoDaemonStatus(opts: unknown, t0: unknown): unknown {
  * modify the target) or is not a regular file.
  */
 /** @caps !exec */
-export function xacGitattributesUnsafeP(): unknown {
+export function xacGitattributesUnsafeP(): boolean {
   const ex = sysExec(["/bin/sh", "-c", "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && [ ! -f .gitattributes ]; then exit 1; fi; exit 0"], "");
   return al_bool((!(nth(0n, ex) === 0n)));
 }
@@ -1952,21 +2003,21 @@ export function xacGitattributesUnsafeP(): unknown {
  * Returns the sys-exec result (rc out err); rc 0 = success.
  */
 /** @caps !exec */
-export function xacEnsureGitattributes(attrLine: unknown): unknown {
+export function xacEnsureGitattributes(attrLine: string): readonly unknown[] {
   const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then chmod --reference=.gitattributes -- \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv -fT -- \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }", "_", attrLine], "");
   return ex;
 }
 
 /** Check whether the current working directory is inside a Git work tree. */
 /** @caps !exec */
-export function xacInGitWorkTreeP(): unknown {
+export function xacInGitWorkTreeP(): boolean {
   const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]"], "");
   return al_bool((nth(0n, ex) === 0n));
 }
 
 /** Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes. */
 /** @caps (!io !fs !exec) */
-export function xacDoSetupGitDiff(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoSetupGitDiff(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "setup-git-diff", e, 1n, t0)), (renderBin0(xacResolveRenderBin(opts, selfDir)))(), (() => {
   const renderBin = xacRealpath(renderBin0);
   const lang = opts.get("setup-git-diff");
@@ -2015,7 +2066,7 @@ export function xacDoSetupGitDiff(opts: unknown, selfDir: unknown, t0: unknown):
 }
 
 /** Reject --caps and --check-contracts when invoked in a mode that does not enforce them. */
-export function xacUnsupportedSecFlagsErr(opts: unknown, mode: unknown): unknown {
+export function xacUnsupportedSecFlagsErr(opts: XacOpts, mode: string): unknown {
   if ((!(opts.get("caps") === null))) {
     return (mode + " does not support --caps");
   } else if (al_truthy(opts.get("check-contracts"))) {
@@ -2026,15 +2077,17 @@ export function xacUnsupportedSecFlagsErr(opts: unknown, mode: unknown): unknown
 }
 
 /** Check whether a backend name selects one of the AIR codegen pipelines (air, air-m4a, air-m4b). */
-export function xacAirBackendP(b: unknown): unknown {
+export function xacAirBackendP(b: unknown): boolean {
   return (al_equal(b, "air") || (al_equal(b, "air-m4a") || al_equal(b, "air-m4b")));
 }
 
-/** Reject compiler flags (--caps, --check-contracts, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode. */
-export function xacUnsupportedXaoFlagsErr(opts: unknown, mode: unknown): unknown {
+/** Reject compiler flags (--caps, --check-contracts, --no-typecheck, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode. */
+export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown {
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
   if ((!(secErr === null))) {
     return secErr;
+  } else if (al_truthy(opts.get("no-typecheck"))) {
+    return (mode + " does not support --no-typecheck");
   } else if (al_truthy(xacAirBackendP(opts.get("backend")))) {
     return (mode + " does not support --backend " + opts.get("backend"));
   } else if (al_truthy(opts.get("o2"))) {
@@ -2051,7 +2104,7 @@ export function xacUnsupportedXaoFlagsErr(opts: unknown, mode: unknown): unknown
 }
 
 /** State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form. */
-export function xacScanSjitArgs(s: unknown, i: unknown, n: unknown, depth: unknown, inStr: unknown, esc: unknown, closed: unknown): unknown {
+export function xacScanSjitArgs(s: string, i: bigint, n: bigint, depth: bigint, inStr: boolean, esc: boolean, closed: boolean): boolean {
   if ((i >= n)) {
     return ((!al_truthy(inStr)) ? ((!al_truthy(esc)) ? ((depth === 0n) ? closed : null) : null) : null);
   } else {
@@ -2102,7 +2155,7 @@ export function xacScanSjitArgs(s: unknown, i: unknown, n: unknown, depth: unkno
 }
 
 /** Validate and trim --args input before embedding it in a sandboxed JIT driver invocation. */
-export function xacValidateSjitArgs(argsRaw: unknown): unknown {
+export function xacValidateSjitArgs(argsRaw: unknown): XacResult<unknown> {
   if ((argsRaw === null)) {
     return cons(true, null);
   } else {
@@ -2123,7 +2176,7 @@ export function xacValidateSjitArgs(argsRaw: unknown): unknown {
 }
 
 /** Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values. */
-export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: unknown): unknown {
+export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: boolean): string {
   const e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
   const e1 = ((fargSnap === null) ? e0 : ("(append " + e0 + " (list (read-file " + xacLispStr(fargSnap) + ")))"));
   const e2 = ((hasLfarg === null) ? e1 : ("(append " + e1 + " (list lfval))"));
@@ -2131,7 +2184,7 @@ export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: unknown): unknown {
 }
 
 /** Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp). */
-export function xacSjitDriverSrc(fargSnap: unknown, hasLfarg: unknown, fnName: unknown, capsStr: unknown, maxBytes: unknown, maxSteps: unknown, timeoutMs: unknown, safeJit: unknown): unknown {
+export function xacSjitDriverSrc(fargSnap: unknown, hasLfarg: boolean, fnName: string, capsStr: string, maxBytes: string, maxSteps: string, timeoutMs: string, safeJit: boolean): string {
   const argsExpr = xacSjitArgsExpr(fargSnap, hasLfarg);
   const progVar = (al_truthy(safeJit) ? "src-str" : "forms");
   const params = (al_truthy(hasLfarg) ? ("(" + progVar + " raw-args lfval)") : ("(" + progVar + " raw-args)"));
@@ -2142,7 +2195,7 @@ export function xacSjitDriverSrc(fargSnap: unknown, hasLfarg: unknown, fnName: u
 
 /** Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output. */
 /** @caps (!io !fs !exec) */
-export function xacSjitRunDriver(opts: unknown, compiler: unknown, jitPath: unknown, ioPack: unknown, fnName: unknown, capsStr: unknown, maxBytes: unknown, maxSteps: unknown, timeoutMs: unknown, safeJit: unknown, t0: unknown): unknown {
+export function xacSjitRunDriver(opts: XacOpts, compiler: string, jitPath: string, ioPack: readonly unknown[], fnName: string, capsStr: string, maxBytes: string, maxSteps: string, timeoutMs: string, safeJit: boolean, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "jit", e, 1n, t0)), tmpDir(xacMktempDir("xa_cli_sjit"))(), (() => {
   const inputPath = xacPathJoin(tmpDir, "input.aln");
   const driverPath = xacPathJoin(tmpDir, "driver.aln");
@@ -2169,7 +2222,8 @@ export function xacSjitRunDriver(opts: unknown, compiler: unknown, jitPath: unkn
   const r3 = xacPushOptFlag(r2, "--gc-stats", opts.get("gc-stats"));
   const gcszS = opts.get("gc-size");
   const r4 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r3, "--gc-size", gcszS) : r3);
-  const cmd = reverse(r4);
+  const r5 = xacPushOptFlag(r4, "--no-typecheck", opts.get("no-typecheck"));
+  const cmd = reverse(r5);
   const ex = sysExec(cmd, "");
   const _rm = xacRmTempDir(tmpDir);
   const rc = nth(0n, ex);
@@ -2193,17 +2247,12 @@ export function xacSjitRunDriver(opts: unknown, compiler: unknown, jitPath: unkn
 
 /** Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver. */
 /** @caps (!io !fs !exec) */
-export function xacDoJitSandboxed(opts: unknown, selfDir: unknown, safeJit: unknown, t0: unknown): unknown {
-  const capsRaw = opts.get("caps");
-  const capsStr = ((capsRaw === null) ? "none" : capsRaw);
-  const mbRaw = opts.get("max-bytes");
-  const maxBytes = ((mbRaw === null) ? "4194304" : mbRaw);
-  const msRaw = opts.get("max-steps");
-  const maxSteps = ((msRaw === null) ? "1000000" : msRaw);
-  const toRaw = opts.get("timeout-ms");
-  const timeoutMs = ((toRaw === null) ? "5000" : toRaw);
-  const runRaw = opts.get("run");
-  const fnName = ((runRaw === null) ? "main" : runRaw);
+export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boolean, t0: bigint): bigint {
+  const capsStr = al_map_get_or(opts, "caps", "none");
+  const maxBytes = al_map_get_or(opts, "max-bytes", "4194304");
+  const maxSteps = al_map_get_or(opts, "max-steps", "1000000");
+  const timeoutMs = al_map_get_or(opts, "timeout-ms", "5000");
+  const fnName = al_map_get_or(opts, "run", "main");
   const jitPath = opts.get("jit-aln");
   const argsRaw = opts.get("args");
   const argsRes = xacValidateSjitArgs(argsRaw);
@@ -2248,8 +2297,8 @@ export function xacDoJitSandboxed(opts: unknown, selfDir: unknown, safeJit: unkn
 }
 
 /** Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT. */
-/** @caps (!io !fs !exec !try) */
-export function xacDoJit(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const safeJit = al_bool((!(opts.get("safe-jit") === null)));
   const sandbox = al_bool((!(opts.get("sandbox") === null)));
   const b = opts.get("backend");
@@ -2273,7 +2322,7 @@ export function xacDoJit(opts: unknown, selfDir: unknown, t0: unknown): unknown 
   return xacErrOpts(opts, "jit", e, 1n, t0);
 })()), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
   const runFn = opts.get("run");
-  const base0 = [compiler, "--jit-aln", workPath];
+  const base0 = (al_truthy(opts.get("no-typecheck")) ? [compiler, "--no-typecheck", "--jit-aln", workPath] : [compiler, "--jit-aln", workPath]);
   const base1 = ((runFn === null) ? base0 : append(base0, ["--call", runFn]));
   const cmd = xacAppendRunFlags(base1, opts);
   const ex = sysExec(cmd, "");
@@ -2300,7 +2349,7 @@ export function xacDoJit(opts: unknown, selfDir: unknown, t0: unknown): unknown 
 }
 
 /** Pick the default compiler ELF entrypoint symbol matching the requested -O2, --shake, and --profile flags. */
-export function xacSelectElfEntry(opts: unknown): unknown {
+export function xacSelectElfEntry(opts: XacOpts): string {
   const shake = opts.get("shake");
   const prof = opts.get("profile");
   const o2 = opts.get("o2");
@@ -2322,7 +2371,7 @@ export function xacSelectElfEntry(opts: unknown): unknown {
 }
 
 /** Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg. */
-export function xacInputFlags(opts: unknown): unknown {
+export function xacInputFlags(opts: XacOpts): XacStrList {
   const man = opts.get("manifest");
   if ((!(man === null))) {
     return ["--aln-manifest", man];
@@ -2333,7 +2382,7 @@ export function xacInputFlags(opts: unknown): unknown {
 
 /** Print the human-readable build summary line with output size, backend/target, and elapsed ms. */
 /** @caps (!io !fs-ro) */
-export function xacBuildSummary(opts: unknown, binPath: unknown, backend: unknown, t0: unknown): unknown {
+export function xacBuildSummary(opts: XacOpts, binPath: string, backend: string, t0: bigint): unknown {
   const t1 = sysTimeNs();
   const sz = xacFileSize(binPath);
   const ms = xacFormatMs((t1 - t0));
@@ -2343,7 +2392,7 @@ export function xacBuildSummary(opts: unknown, binPath: unknown, backend: unknow
 
 /** Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary. */
 /** @caps (!io !fs) */
-export function xacEmitBuildOk(opts: unknown, binPath: unknown, backend: unknown, err: unknown, t0: unknown): unknown {
+export function xacEmitBuildOk(opts: XacOpts, binPath: string, backend: string, err: string, t0: bigint): unknown {
   if (al_truthy(opts.get("json"))) {
     const t1 = sysTimeNs();
     const sz = xacFileSize(binPath);
@@ -2358,7 +2407,7 @@ export function xacEmitBuildOk(opts: unknown, binPath: unknown, backend: unknown
 
 /** Build next to the destination so publication is a same-filesystem rename. */
 /** @caps !exec */
-export function xacBuildStagingDir(destination: unknown): unknown {
+export function xacBuildStagingDir(destination: unknown): XacResult<string> {
   if ((destination === null)) {
     return xacMktempDir("xa_cli_bin");
   } else {
@@ -2375,7 +2424,7 @@ export function xacBuildStagingDir(destination: unknown): unknown {
 
 /** Atomically rename a staged binary into the requested --bin destination and emit build success output. */
 /** @caps (!io !fs) */
-export function xacFinishBuild(opts: unknown, staged: unknown, backend: unknown, err: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacFinishBuild(opts: XacOpts, staged: string, backend: string, err: string, t0: bigint, emitOk: boolean): bigint {
   const destination = opts.get("bin");
   if ((al_truthy(destination) && (!(al_truthy(sysRename(staged, destination)))))) {
     return xacErrOpts(opts, "compile", ("could not publish output: " + destination), 1n, t0);
@@ -2389,7 +2438,7 @@ export function xacFinishBuild(opts: unknown, staged: unknown, backend: unknown,
 
 /** Report a compile-stage failure via structured JSON or forwarded child stdout/stderr. */
 /** @caps (!io !fs) */
-export function xacEmitBuildFail(opts: unknown, out: unknown, err: unknown, rc: unknown, fallback: unknown, t0: unknown): unknown {
+export function xacEmitBuildFail(opts: XacOpts, out: string, err: string, rc: bigint, fallback: string, t0: bigint): bigint {
   const nrc = xacNormRc(rc);
   if (al_truthy(opts.get("json"))) {
     return xacEmitJsonErr("compile", xacPickErrMsg(out, err, fallback), nrc, t0);
@@ -2401,7 +2450,7 @@ export function xacEmitBuildFail(opts: unknown, out: unknown, err: unknown, rc: 
 
 /** Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files. */
 /** @caps (!io !fs !exec) */
-export function xacBuildXao(opts: unknown, compiler: unknown, selfDir: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   const secErr = xacUnsupportedXaoFlagsErr(opts, "--xao-cache");
   if ((!(secErr === null))) {
     return xacErrOpts(opts, "compile", secErr, 1n, t0);
@@ -2447,9 +2496,8 @@ export function xacBuildXao(opts: unknown, compiler: unknown, selfDir: unknown, 
 }
 
 /** Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list. */
-export function xacElfArgsStr(opts: unknown, withProf: unknown): unknown {
-  const capsRaw = opts.get("caps");
-  const capsStr = ((capsRaw === null) ? "all" : capsRaw);
+export function xacElfArgsStr(opts: XacOpts, withProf: boolean): string {
+  const capsStr = al_map_get_or(opts, "caps", "all");
   const traceRaw = opts.get("trace");
   const traceEnc = ((traceRaw === null) ? "nil" : xacLispStr(traceRaw));
   const profPart = (al_truthy(withProf) ? (al_truthy(opts.get("profile")) ? "t " : "nil ") : "");
@@ -2457,22 +2505,22 @@ export function xacElfArgsStr(opts: unknown, withProf: unknown): unknown {
 }
 
 /** Build the full compiler entrypoint argument list without a separate profile boolean. */
-export function xacElfFullArgs(opts: unknown): unknown {
+export function xacElfFullArgs(opts: XacOpts): string {
   return xacElfArgsStr(opts, null);
 }
 
 /** Build the full compiler entrypoint argument list including the instrumentation profile boolean. */
-export function xacElfFullProfArgs(opts: unknown): unknown {
+export function xacElfFullProfArgs(opts: XacOpts): string {
   return xacElfArgsStr(opts, true);
 }
 
 /** Build the argument S-expression for AIR M4a/M4b full compilation (caps, shake, packed, O2). */
-export function xacM4FullArgs(opts: unknown): unknown {
-  return ("(" + xacLispStr(al_or(opts.get("caps"), () => "all")) + " " + (al_truthy(opts.get("shake")) ? "t " : "nil ") + "t " + (al_truthy(opts.get("o2")) ? "t)" : "nil)"));
+export function xacM4FullArgs(opts: XacOpts): string {
+  return ("(" + xacLispStr(al_map_get_or(opts, "caps", "all")) + " " + (al_truthy(opts.get("shake")) ? "t " : "nil ") + "t " + (al_truthy(opts.get("o2")) ? "t)" : "nil)"));
 }
 
 /** Reject --trace, --profile, and --check-contracts when targeting the air-m4a or air-m4b backends. */
-export function xacM4OptionError(opts: unknown): unknown {
+export function xacM4OptionError(opts: XacOpts): unknown {
   const b = opts.get("backend");
   if ((al_equal(b, "air-m4a") || al_equal(b, "air-m4b"))) {
     const flag = (al_truthy(opts.get("trace")) ? "--trace" : (al_truthy(opts.get("profile")) ? "--profile / --profile-json" : (al_truthy(opts.get("check-contracts")) ? "--check-contracts" : null)));
@@ -2488,7 +2536,7 @@ export function xacM4OptionError(opts: unknown): unknown {
 
 /** Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends. */
 /** @caps !exec */
-export function xacRunElfCompile(opts: unknown, compiler: unknown, binPath: unknown): unknown {
+export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: string): readonly unknown[] {
   if ((al_truthy(xacHasBadCtrlP(opts.get("caps"))) || al_truthy(xacHasBadCtrlP(opts.get("trace"))))) {
     return [1n, "", "unsafe control character in compiler option"];
   } else {
@@ -2501,8 +2549,9 @@ export function xacRunElfCompile(opts: unknown, compiler: unknown, binPath: unkn
     const useFull = (al_bool((!(opts.get("caps") === null))) || (al_bool((!(opts.get("check-contracts") === null))) || al_bool((!(opts.get("trace") === null)))));
     const inFlags = xacInputFlags(opts);
     const gcszS = opts.get("gc-size");
-    const tail_2 = (al_truthy(xacPosUintStr(gcszS)) ? ["--out-elf", binPath, "--gc-size", gcszS] : ["--out-elf", binPath]);
-    const cmd = (al_truthy(isA64) ? (((!(opts.get("caps") === null)) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-a64-to-elf-full"], inFlags, ["--args", ("(" + xacLispStr(al_or(opts.get("caps"), () => "all")) + (al_truthy(opts.get("no-shake")) ? " nil t " : " t t ") + (al_truthy(opts.get("o2")) ? "t)" : "nil)"))], tail_2) : append([compiler, "--call", "xa-compile-air-a64-to-elf-packed"], inFlags, tail_2)) : (al_truthy(isAirM4b) ? ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-m4b-elf-full"], inFlags, ["--args", xacM4FullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-m4b-elf-packed"], inFlags, tail_2)) : (al_truthy(isAirM4a) ? ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-m4a-elf-full"], inFlags, ["--args", xacM4FullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-m4a-elf-packed"], inFlags, tail_2)) : (al_truthy(isAir) ? (al_truthy(prof) ? append([compiler, "--call", "xa-compile-air-to-elf-full-prof"], inFlags, ["--args", xacElfFullProfArgs(opts)], tail_2) : ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-to-elf-full"], inFlags, ["--args", xacElfFullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-to-elf-packed"], inFlags, tail_2))) : (al_truthy(prof) ? append([compiler, "--call", "xa-compile-to-elf-full-prof"], inFlags, ["--args", xacElfFullProfArgs(opts)], tail_2) : (al_truthy(useFull) ? append([compiler, "--call", "xa-compile-to-elf-full"], inFlags, ["--args", xacElfFullArgs(opts)], tail_2) : append([compiler, "--call", xacSelectElfEntry(opts)], inFlags, tail_2)))))));
+    const tail0 = (al_truthy(xacPosUintStr(gcszS)) ? ["--out-elf", binPath, "--gc-size", gcszS] : ["--out-elf", binPath]);
+    const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : tail0);
+    const cmd = (al_truthy(isA64) ? (((!(opts.get("caps") === null)) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-a64-to-elf-full"], inFlags, ["--args", ("(" + xacLispStr(al_map_get_or(opts, "caps", "all")) + (al_truthy(opts.get("no-shake")) ? " nil t " : " t t ") + (al_truthy(opts.get("o2")) ? "t)" : "nil)"))], tail_2) : append([compiler, "--call", "xa-compile-air-a64-to-elf-packed"], inFlags, tail_2)) : (al_truthy(isAirM4b) ? ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-m4b-elf-full"], inFlags, ["--args", xacM4FullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-m4b-elf-packed"], inFlags, tail_2)) : (al_truthy(isAirM4a) ? ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-m4a-elf-full"], inFlags, ["--args", xacM4FullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-m4a-elf-packed"], inFlags, tail_2)) : (al_truthy(isAir) ? (al_truthy(prof) ? append([compiler, "--call", "xa-compile-air-to-elf-full-prof"], inFlags, ["--args", xacElfFullProfArgs(opts)], tail_2) : ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append([compiler, "--call", "xa-compile-air-to-elf-full"], inFlags, ["--args", xacElfFullArgs(opts)], tail_2) : append([compiler, "--call", "xa-compile-air-to-elf-packed"], inFlags, tail_2))) : (al_truthy(prof) ? append([compiler, "--call", "xa-compile-to-elf-full-prof"], inFlags, ["--args", xacElfFullProfArgs(opts)], tail_2) : (al_truthy(useFull) ? append([compiler, "--call", "xa-compile-to-elf-full"], inFlags, ["--args", xacElfFullArgs(opts)], tail_2) : append([compiler, "--call", xacSelectElfEntry(opts)], inFlags, tail_2)))))));
     const unsupported = xacM4OptionError(opts);
     if (al_truthy(unsupported)) {
       return [1n, "", unsupported];
@@ -2514,7 +2563,7 @@ export function xacRunElfCompile(opts: unknown, compiler: unknown, binPath: unkn
 
 /** Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label. */
 /** @caps (!io !fs !exec) */
-export function xacBuildElfAs(opts: unknown, compiler: unknown, binPath: unknown, bname: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, bname: string, t0: bigint, emitOk: boolean): bigint {
   const ex = xacRunElfCompile(opts, compiler, binPath);
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
@@ -2535,12 +2584,12 @@ export function xacBuildElfAs(opts: unknown, compiler: unknown, binPath: unknown
 
 /** Compile an Alien source or manifest to an ELF64 binary under the default 'elf' backend label. */
 /** @caps (!io !fs !exec) */
-export function xacBuildElf(opts: unknown, compiler: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildElf(opts: XacOpts, compiler: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   return xacBuildElfAs(opts, compiler, binPath, "elf", t0, emitOk);
 }
 
 /** Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon. */
-export function xacFastEligibleP(opts: unknown): unknown {
+export function xacFastEligibleP(opts: XacOpts): boolean {
   return (al_bool((!(opts.get("fast") === null))) && (al_bool((!al_truthy(xacA64TargetP(opts)))) && (al_equal(opts.get("backend"), "elf") && (al_bool((opts.get("emit-air") === null)) && (al_bool((opts.get("emit-air-l") === null)) && (al_bool((opts.get("xao-cache") === null)) && (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))))))));
 }
 
@@ -2557,7 +2606,7 @@ export function xacCurrentDir(): unknown {
 }
 
 /** Absolutize a relative path against the caller's working directory for daemon IPC requests. */
-export function xacCallerPath(cwd: unknown, path: unknown): unknown {
+export function xacCallerPath(cwd: unknown, path: string): string {
   if (al_truthy(xacAbsPathP(path))) {
     return path;
   } else {
@@ -2567,11 +2616,11 @@ export function xacCallerPath(cwd: unknown, path: unknown): unknown {
 
 /** Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile. */
 /** @caps (!fs !exec) */
-export function xacTryBuildFast(opts: unknown, compiler: unknown, binPath: unknown): unknown {
+export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string): boolean {
   const man = opts.get("manifest");
   const src = (al_truthy(man) ? man : opts.get("file"));
   const cwd = xacCurrentDir();
-  const caps = al_or(opts.get("caps"), () => "all");
+  const caps = al_map_get_or(opts, "caps", "all");
   const trace = opts.get("trace");
   if (((cwd === null) || al_truthy(xacHasBadCtrlP(src)) || al_truthy(xacHasBadCtrlP(cwd)) || al_truthy(xacHasBadCtrlP(binPath)) || al_truthy(xacHasBadCtrlP(caps)) || al_truthy(xacHasBadCtrlP(trace)))) {
     return null;
@@ -2586,7 +2635,8 @@ export function xacTryBuildFast(opts: unknown, compiler: unknown, binPath: unkno
       if (((fingerprint === null) || (!(al_equal(xacCheckDaemonSock(ddir, sock), "ok"))) || (!(al_truthy(xacDaemonMatchesP(sock, fingerprint)))))) {
         return null;
       } else {
-        const req = bytesConcat(["(compile-v2 ", xacLispStr(xacCallerPath(cwd, src)), " ", xacLispStr(xacCallerPath(cwd, binPath)), " ", xacLispStr(caps), " ", (al_truthy(opts.get("shake")) ? "t" : "nil"), " t ", (al_truthy(opts.get("o2")) ? "t" : "nil"), " ", (al_truthy(opts.get("check-contracts")) ? "t" : "nil"), " ", (al_truthy(trace) ? xacLispStr(trace) : "nil"), " ", (al_truthy(man) ? "t" : "nil"), " nil ", xacLispStr(fingerprint), " ", xacLispStr(cwd), ")"]);
+        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : "");
+        const req = bytesConcat(["(compile-v2 ", xacLispStr(xacCallerPath(cwd, src)), " ", xacLispStr(xacCallerPath(cwd, binPath)), " ", xacLispStr(caps), " ", (al_truthy(opts.get("shake")) ? "t" : "nil"), " t ", (al_truthy(opts.get("o2")) ? "t" : "nil"), " ", (al_truthy(opts.get("check-contracts")) ? "t" : "nil"), " ", (al_truthy(trace) ? xacLispStr(trace) : "nil"), " ", (al_truthy(man) ? "t" : "nil"), " nil ", xacLispStr(fingerprint), " ", xacLispStr(cwd), noTcPart, ")"]);
         const res = xacUxRpc(sock, req, "30s", "30000");
         return (al_truthy(head(res)) ? (al_truthy(xacStartsWithP(tail(res), "OK ")) ? xacRegularFileP(binPath) : null) : null);
       }
@@ -2596,7 +2646,7 @@ export function xacTryBuildFast(opts: unknown, compiler: unknown, binPath: unkno
 
 /** Verify GAS/ld outputs, safely rename any requested --out-s assembly file, and publish the final ELF binary. */
 /** @caps (!io !fs) */
-export function xacPublishGas(opts: unknown, sPath: unknown, binPath: unknown, err: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacPublishGas(opts: XacOpts, sPath: string, binPath: string, err: string, t0: bigint, emitOk: boolean): bigint {
   const outS = opts.get("out-s");
   const destination = opts.get("bin");
   if ((!al_truthy(xacRegularFileP(binPath)))) {
@@ -2614,7 +2664,7 @@ export function xacPublishGas(opts: unknown, sPath: unknown, binPath: unknown, e
 
 /** Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin. */
 /** @caps !exec */
-export function xacResolveExtBin(name: unknown): unknown {
+export function xacResolveExtBin(name: string): string {
   const shCmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac";
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", name], "");
   const p = ((head(ex) === 0n) ? head(tail(ex)) : "");
@@ -2627,7 +2677,7 @@ export function xacResolveExtBin(name: unknown): unknown {
 
 /** Link an assembled x86-64 object file into a standalone ELF64 executable using host ld. */
 /** @caps (!io !fs !exec) */
-export function xacBuildGasLd(opts: unknown, sPath: unknown, oPath: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildGasLd(opts: XacOpts, sPath: string, oPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   const ldBin = xacResolveExtBin("ld");
   const ex = sysExec([ldBin, oPath, "-o", binPath], "");
   const rc = head(ex);
@@ -2642,7 +2692,7 @@ export function xacBuildGasLd(opts: unknown, sPath: unknown, oPath: unknown, bin
 
 /** Assemble emitted GNU assembly (.s) into a 64-bit object file using host as, then invoke ld. */
 /** @caps (!io !fs !exec) */
-export function xacBuildGasAs(opts: unknown, sPath: unknown, oPath: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildGasAs(opts: XacOpts, sPath: string, oPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   const asBin = xacResolveExtBin("as");
   const ex = sysExec([asBin, "--64", sPath, "-o", oPath], "");
   const rc = head(ex);
@@ -2660,10 +2710,11 @@ export function xacBuildGasAs(opts: unknown, sPath: unknown, oPath: unknown, bin
 
 /** Invoke xa-compile-to-gas to emit GNU assembly and pass it through the host as + ld pipeline. */
 /** @caps (!io !fs !exec) */
-export function xacCompileGas(opts: unknown, compiler: unknown, sPath: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacCompileGas(opts: XacOpts, compiler: string, sPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   const inFlags = xacInputFlags(opts);
   const gcszS = opts.get("gc-size");
-  const tail_2 = (al_truthy(xacPosUintStr(gcszS)) ? ["--raw", "--out", sPath, "--gc-size", gcszS] : ["--raw", "--out", sPath]);
+  const tail0 = (al_truthy(xacPosUintStr(gcszS)) ? ["--raw", "--out", sPath, "--gc-size", gcszS] : ["--raw", "--out", sPath]);
+  const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : tail0);
   const cmd = append([compiler, "--call", "xa-compile-to-gas"], inFlags, tail_2);
   const ex = sysExec(cmd, "");
   const rc = head(ex);
@@ -2683,7 +2734,7 @@ export function xacCompileGas(opts: unknown, compiler: unknown, sPath: unknown, 
 
 /** Orchestrate --backend gas compilation, staging any --out-s assembly beside its destination for atomic rename. */
 /** @caps (!io !fs !exec) */
-export function xacBuildGas(opts: unknown, compiler: unknown, binPath: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacBuildGas(opts: XacOpts, compiler: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
   const secErr = xacUnsupportedSecFlagsErr(opts, "--backend gas");
   const outS = opts.get("out-s");
   if (al_truthy(secErr)) {
@@ -2701,7 +2752,7 @@ export function xacBuildGas(opts: unknown, compiler: unknown, binPath: unknown, 
 
 /** Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward. */
 /** @caps (!io !fs !exec) */
-export function xacRunBuilt(opts: unknown, binPath: unknown, tmpBin: unknown, usedBackend: unknown, t0: unknown): unknown {
+export function xacRunBuilt(opts: XacOpts, binPath: string, tmpBin: boolean, usedBackend: string, t0: bigint): bigint {
   const runFn = opts.get("run");
   if ((runFn === null)) {
     if (al_truthy(tmpBin)) {
@@ -2733,7 +2784,7 @@ export function xacRunBuilt(opts: unknown, binPath: unknown, tmpBin: unknown, us
 
 /** Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it. */
 /** @caps (!io !fs !net !exec) */
-export function xacDoCompileWith(opts: unknown, compiler: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: string, t0: bigint): bigint {
   const destination = opts.get("bin");
   const xaoDestination = (al_truthy(opts.get("xao-cache")) ? destination : null);
   return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (tmpDir((al_truthy(xaoDestination) ? cons(true, null) : xacBuildStagingDir(destination))))(), (() => {
@@ -2766,7 +2817,7 @@ export function xacCleanupOptPair(optPair: unknown): unknown {
 
 /** Run the proof-carrying E-Graph optimizer (alien-opt) into a private temp file before compilation or extraction. */
 /** @caps (!io !fs !exec) */
-export function xacRunEgraphOpt(opts: unknown, selfDir: unknown, srcPath: unknown): unknown {
+export function xacRunEgraphOpt(opts: XacOpts, selfDir: string, srcPath: string): XacResult<unknown> {
   return xacLetOk((optBin(xacResolveOptBin(opts, selfDir)))(tmpDir(xacMktempDir("xa_cli_opt"))), (() => {
   const tmpOpt = xacPathJoin(tmpDir, "opt.aln");
   const lawsP = opts.get("opt-laws");
@@ -2799,7 +2850,7 @@ export function xacRunEgraphOpt(opts: unknown, selfDir: unknown, srcPath: unknow
 
 /** Invoke alien-lean on a prepared source file with optional --out, --module, and --stats flags. */
 /** @caps (!io !fs !exec) */
-export function xacRunLeanOn(opts: unknown, selfDir: unknown, srcPath: unknown, origPath: unknown, t0: unknown): unknown {
+export function xacRunLeanOn(opts: XacOpts, selfDir: string, srcPath: string, origPath: string, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "lean", e, 1n, t0)), (leanBin(xacResolveLeanBin(opts, selfDir)))(), (() => {
   const outP = opts.get("lean-out");
   const modP = opts.get("lean-module");
@@ -2829,10 +2880,12 @@ export function xacRunLeanOn(opts: unknown, selfDir: unknown, srcPath: unknown, 
 }
 
 /** Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4. */
-/** @caps (!io !fs !exec !try) */
-export function xacDoLean(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacDoLean(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
-  if (al_truthy(xacA64TargetP(opts))) {
+  if (al_truthy(opts.get("no-typecheck"))) {
+    return xacErrOpts(opts, "lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)", 1n, t0);
+  } else if (al_truthy(xacA64TargetP(opts))) {
     return xacErrOpts(opts, "lean", "--lean does not support --target aarch64-linux", 1n, t0);
   } else if ((al_equal(opts.get("backend"), "gas") || al_truthy(xacAirBackendP(opts.get("backend"))))) {
     return xacErrOpts(opts, "lean", ("--lean does not support --backend " + opts.get("backend")), 1n, t0);
@@ -2865,7 +2918,7 @@ export function xacDoLean(opts: unknown, selfDir: unknown, t0: unknown): unknown
 
 /** Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax. */
 /** @caps (!io !fs !exec) */
-export function xacRunRenderOn(opts: unknown, selfDir: unknown, srcPath: unknown, origPath: unknown, t0: unknown): unknown {
+export function xacRunRenderOn(opts: XacOpts, selfDir: string, srcPath: string, origPath: string, t0: bigint): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "render", e, 1n, t0)), (renderBin(xacResolveRenderBin(opts, selfDir)))(), (() => {
   const langP = opts.get("render");
   const outP = opts.get("lean-out");
@@ -2896,8 +2949,8 @@ export function xacRunRenderOn(opts: unknown, selfDir: unknown, srcPath: unknown
 }
 
 /** Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax. */
-/** @caps (!io !fs !exec !try) */
-export function xacDoRender(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacDoRender(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
   if (al_truthy(xacA64TargetP(opts))) {
     return xacErrOpts(opts, "render", "--render does not support --target aarch64-linux", 1n, t0);
@@ -2932,13 +2985,13 @@ export function xacDoRender(opts: unknown, selfDir: unknown, t0: unknown): unkno
 
 /** Return true if a path is a symlink or not a regular file (used to guard --fmt-in-place against symlink overwrites). */
 /** @caps !exec */
-export function xacPathNotRegularP(path: unknown): unknown {
+export function xacPathNotRegularP(path: string): boolean {
   const ex = sysExec(["/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path], "");
   return al_bool((nth(0n, ex) === 0n));
 }
 
 /** Tail-recursively replace every occurrence of needle in text with repl. */
-export function xacReplaceAllLoop(text: unknown, needle: unknown, repl: unknown, pos: unknown, acc: unknown): unknown {
+export function xacReplaceAllLoop(text: string, needle: string, repl: string, pos: bigint, acc: XacStrList): string {
   const hit = stringFind(text, needle, pos);
   if ((hit < 0n)) {
     return bytesConcat(reverse(cons(al_sub(text, pos, al_len(text)), acc)));
@@ -2948,7 +3001,7 @@ export function xacReplaceAllLoop(text: unknown, needle: unknown, repl: unknown,
 }
 
 /** Rewrite temporary snapshot paths back to the user's original filename in formatter diagnostics. */
-export function xacReplaceAll(text: unknown, needle: unknown, repl: unknown): unknown {
+export function xacReplaceAll(text: string, needle: string, repl: string): string {
   if (((al_len(needle) === 0n) || al_equal(needle, repl))) {
     return text;
   } else {
@@ -2958,7 +3011,7 @@ export function xacReplaceAll(text: unknown, needle: unknown, repl: unknown): un
 
 /** Handle --fmt / --fmt-in-place / --fmt-check: validate safety constraints and invoke alien-fmt with requested pass toggles. */
 /** @caps (!io !fs !exec) */
-export function xacDoFmt(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoFmt(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
   const origP = xacOrigLabel(opts, "file");
   const inPlace = opts.get("fmt-in-place");
@@ -3009,7 +3062,7 @@ export function xacDoFmt(opts: unknown, selfDir: unknown, t0: unknown): unknown 
 
 /** Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle. */
 /** @caps !exec */
-export function xacEnsureBundleCached(xaoDir: unknown, bundleSrc: unknown): unknown {
+export function xacEnsureBundleCached(xaoDir: unknown, bundleSrc: string): XacResult<string> {
   if (((xaoDir === null) || (al_len(xaoDir) === 0n) || al_truthy(xacHasBadCtrlP(xaoDir)))) {
     return cons(null, "invalid --xao-cache path");
   } else if (al_truthy(xacPathSymlinkHit(xaoDir))) {
@@ -3026,8 +3079,8 @@ export function xacEnsureBundleCached(xaoDir: unknown, bundleSrc: unknown): unkn
 }
 
 /** Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes. */
-/** @caps (!io !fs !net !exec !try) */
-export function xacDoCompileFile(opts: unknown, fileP: unknown, compiler: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !net !exec) */
+export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string, selfDir: string, t0: bigint): bigint {
   const effOpts = ((al_truthy(opts.get("auto-xao")) && (opts.get("xao-cache") === null)) ? mapPut(opts, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache")) : opts);
   const xaoDir = effOpts.get("xao-cache");
   const useXao = (al_bool((!(xaoDir === null))) && al_bool((effOpts.get("opt") === null)));
@@ -3075,13 +3128,13 @@ export function xacDoCompileFile(opts: unknown, fileP: unknown, compiler: unknow
 
 /** Check via shell test -ef whether two paths refer to the same inode/device to prevent clobbering compiler inputs. */
 /** @caps !exec */
-export function xacOutputAliasP(output: unknown, input: unknown): unknown {
+export function xacOutputAliasP(output: unknown, input: unknown): boolean {
   return (al_truthy(output) ? (al_truthy(input) ? al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) === 0n)) : null) : null);
 }
 
 /** Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file. */
 /** @caps (!exec !fs-ro) */
-export function xacManifestOutputAliasLoop(text: unknown, pos: unknown, output: unknown, manDir: unknown): unknown {
+export function xacManifestOutputAliasLoop(text: string, pos: bigint, output: string, manDir: unknown): boolean {
   if ((pos >= al_len(text))) {
     return null;
   } else {
@@ -3097,20 +3150,20 @@ export function xacManifestOutputAliasLoop(text: unknown, pos: unknown, output: 
 }
 
 /** Return the effective --out-s path only when GAS assembly will actually be written there. */
-export function xacGasAssemblyDestination(opts: unknown): unknown {
+export function xacGasAssemblyDestination(opts: XacOpts): unknown {
   return (al_equal(opts.get("backend"), "gas") ? ((opts.get("xao-cache") === null) ? ((!(al_truthy(opts.get("auto-xao")) && al_truthy(opts.get("file")))) ? opts.get("out-s") : null) : null) : null);
 }
 
 /** Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member. */
 /** @caps (!exec !fs-ro) */
-export function xacBuildOutputAliasP(opts: unknown, output: unknown, compiler: unknown): unknown {
+export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: string): boolean {
   const manifest = opts.get("manifest");
   return (al_truthy(output) ? al_or(xacOutputAliasP(output, compiler), () => al_or(xacOutputAliasP(output, opts.get("file")), () => al_or(xacOutputAliasP(output, manifest), () => (al_truthy(manifest) ? xacManifestOutputAliasLoop(readFile(manifest), 0n, output, (al_truthy(opts.get("xao-cache")) ? xacDirname(manifest) : null)) : null)))) : null);
 }
 
 /** Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path. */
 /** @caps !exec */
-export function xacSameOutputPathP(a: unknown, b: unknown): unknown {
+export function xacSameOutputPathP(a: unknown, b: unknown): boolean {
   return (al_truthy(a) ? (al_truthy(b) ? al_or(xacOutputAliasP(a, b), () => al_bool((head(sysExec(["/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b], "")) === 0n))) : null) : null);
 }
 
@@ -3132,7 +3185,7 @@ export function xacDupDefName(f: unknown): unknown {
 }
 
 /** Scan one file's top-level forms for cross-file duplicate definitions under strict or public-only rules. */
-export function xacDupScanForms(forms: unknown, path: unknown, seen: unknown, strict: unknown): unknown {
+export function xacDupScanForms(forms: readonly unknown[], path: string, seen: XacDupSeenMap, strict: boolean): unknown {
   if ((forms === null)) {
     return seen;
   } else {
@@ -3153,8 +3206,8 @@ export function xacDupScanForms(forms: unknown, path: unknown, seen: unknown, st
 }
 
 /** Parse and check a list of manifest files for duplicate top-level definitions across files. */
-/** @caps (!fs-ro !try) */
-export function xacDupScanFiles(paths: unknown, seen: unknown, strict: unknown): unknown {
+/** @caps !fs-ro */
+export function xacDupScanFiles(paths: XacStrList, seen: XacDupSeenMap, strict: boolean): unknown {
   if ((paths === null)) {
     return null;
   } else {
@@ -3169,8 +3222,8 @@ export function xacDupScanFiles(paths: unknown, seen: unknown, strict: unknown):
 }
 
 /** Resolve non-comment regular file paths listed in a manifest for cross-file duplicate checking. */
-/** @caps (!fs-ro) */
-export function xacManifestDupPaths(text: unknown, pos: unknown, manDir: unknown, acc: unknown): unknown {
+/** @caps !fs-ro */
+export function xacManifestDupPaths(text: string, pos: bigint, manDir: string, acc: XacStrList): XacStrList {
   if ((pos >= al_len(text))) {
     return reverse(acc);
   } else {
@@ -3183,14 +3236,14 @@ export function xacManifestDupPaths(text: unknown, pos: unknown, manDir: unknown
 }
 
 /** Run cross-file duplicate definition validation over all files referenced by a manifest. */
-/** @caps (!fs-ro !try) */
-export function xacManifestDupErr(manifest: unknown, strict: unknown): unknown {
+/** @caps !fs-ro */
+export function xacManifestDupErr(manifest: string, strict: boolean): unknown {
   return xacDupScanFiles(xacManifestDupPaths(readFile(manifest), 0n, xacDirname(manifest), null), new Map(), strict);
 }
 
 /** Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building. */
-/** @caps (!io !fs !net !exec !try) */
-export function xacDoCompile(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !net !exec) */
+export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
   const manP = opts.get("manifest");
   if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
@@ -3226,26 +3279,22 @@ export function xacDoCompile(opts: unknown, selfDir: unknown, t0: unknown): unkn
 }
 
 /** The limits are spliced unquoted into the daemon request: digits only, positive, no bignums. */
-export function xacEvalLimitOkP(s: unknown): unknown {
+export function xacEvalLimitOkP(s: unknown): boolean {
   return (al_truthy(xacPosUintStr(s)) ? al_bool((al_len(s) <= 18n)) : null);
 }
 
 /** Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX. */
-/** @caps (!io !fs !net !exec !try) */
-export function xacDoEvalFast(opts: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !net !exec) */
+export function xacDoEvalFast(opts: XacOpts, t0: bigint): bigint {
   const fnName = opts.get("run");
   if ((fnName === null)) {
     return xacErrOpts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1n, t0);
   } else {
     const codeStr = opts.get("eval-fast");
-    const argsRaw = opts.get("args");
-    const argsStr = ((argsRaw === null) ? "()" : argsRaw);
-    const capsRaw = opts.get("caps");
-    const capsStr = ((capsRaw === null) ? "none" : capsRaw);
-    const mbRaw = opts.get("max-bytes");
-    const maxBytes = ((mbRaw === null) ? "1048576" : mbRaw);
-    const msRaw = opts.get("max-steps");
-    const maxSteps = ((msRaw === null) ? "1000000" : msRaw);
+    const argsStr = al_map_get_or(opts, "args", "()");
+    const capsStr = al_map_get_or(opts, "caps", "none");
+    const maxBytes = al_map_get_or(opts, "max-bytes", "1048576");
+    const maxSteps = al_map_get_or(opts, "max-steps", "1000000");
     if ((al_len(codeStr) > 1048576n)) {
       return xacErrOpts(opts, "eval-fast", "eval-fast expression exceeds 1048576 byte limit", 1n, t0);
     } else if ((al_len(argsStr) > 1048576n)) {
@@ -3263,7 +3312,8 @@ export function xacDoEvalFast(opts: unknown, t0: unknown): unknown {
   } else if (al_equal(sockSt, "missing")) {
     return xacErrOpts(opts, "eval-fast", "eval-fast requires a running daemon (run --daemon-start first)", 1n, t0);
   } else {
-    const req = bytesConcat(["(eval ", xacLispStr(codeStr), " ", xacLispStr(fnName), " ", xacLispStr(argsStr), " ", xacLispStr(capsStr), " ", maxBytes, " ", maxSteps, ")"]);
+    const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : "");
+    const req = bytesConcat(["(eval ", xacLispStr(codeStr), " ", xacLispStr(fnName), " ", xacLispStr(argsStr), " ", xacLispStr(capsStr), " ", maxBytes, " ", maxSteps, noTcPart, ")"]);
     return xacLetOkWith(e(xacErrOpts(opts, "eval-fast", (al_equal(e, "daemon not running") ? "eval-fast requires a running daemon (run --daemon-start first)" : e), 1n, t0)), (rep(xacUxRpc(sock, req, "7s", "7000")))(), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
   const valS = al_sub(rep, 3n, al_len(rep));
   const ms = xacFormatMs((sysTimeNs() - t0));
@@ -3312,7 +3362,7 @@ export function xacCountByteLoop(text: string, b: bigint, pos: bigint, acc: bigi
 }
 
 /** Tail-recursively count non-overlapping occurrences of a multi-byte substring. */
-export function xacCountSubstrLoop(text: unknown, needle: unknown, pos: unknown, nlen: unknown, acc: unknown): unknown {
+export function xacCountSubstrLoop(text: string, needle: string, pos: bigint, nlen: bigint, acc: bigint): bigint {
   const hit = stringFind(text, needle, pos);
   if ((hit < 0n)) {
     return acc;
@@ -3322,7 +3372,7 @@ export function xacCountSubstrLoop(text: unknown, needle: unknown, pos: unknown,
 }
 
 /** Count occurrences of needle in text, dispatching single-byte needles to the fast byte scanner. */
-export function xacCountSubstr(text: unknown, needle: unknown): unknown {
+export function xacCountSubstr(text: unknown, needle: unknown): bigint {
   if (((text === null) || (needle === null) || (al_len(needle) === 0n))) {
     return 0n;
   } else if ((al_len(needle) === 1n)) {
@@ -3333,7 +3383,7 @@ export function xacCountSubstr(text: unknown, needle: unknown): unknown {
 }
 
 /** Count lines in a text buffer for verification summary metrics. */
-export function xacCountLines(text: unknown): unknown {
+export function xacCountLines(text: unknown): bigint {
   if (((text === null) || (al_len(text) === 0n))) {
     return 0n;
   } else {
@@ -3347,17 +3397,17 @@ export function xacCountLines(text: unknown): unknown {
 }
 
 /** Check whether a byte can start a Lean 4 identifier (ASCII letter or underscore). */
-export function xacLeanIdentStartP(c: unknown): unknown {
+export function xacLeanIdentStartP(c: bigint): boolean {
   return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || al_bool((c === 95n))));
 }
 
 /** Check whether a byte can continue a Lean 4 identifier (alphanumeric, underscore, or prime). */
-export function xacLeanIdentCharP(c: unknown): unknown {
+export function xacLeanIdentCharP(c: bigint): boolean {
   return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || (al_bool((c === 95n)) || al_bool((c === 39n))))));
 }
 
 /** Advance past a Lean 4 character literal (including escapes and UTF-8 code points) when scanning Lean source. */
-export function xacLeanSkipChar(s: unknown, i: unknown, n: unknown): unknown {
+export function xacLeanSkipChar(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return i;
   } else {
@@ -3389,12 +3439,12 @@ export function xacLeanSkipChar(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide). */
-export function xacLeanForbiddenTokP(tok: unknown): unknown {
+export function xacLeanForbiddenTokP(tok: string): boolean {
   return (al_equal(tok, "sorry") || (al_equal(tok, "admit") || (al_equal(tok, "sorryAx") || (al_equal(tok, "axiom") || (al_equal(tok, "unsafe") || (al_equal(tok, "implemented_by") || (al_equal(tok, "extern") || (al_equal(tok, "partial") || al_equal(tok, "native_decide")))))))));
 }
 
 /** Scan Lean 4 output lines for any case-insensitive 'warning:' diagnostic. */
-export function xacHasLeanWarningLoop(text: unknown, i: unknown, n: unknown): unknown {
+export function xacHasLeanWarningLoop(text: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else {
@@ -3410,7 +3460,7 @@ export function xacHasLeanWarningLoop(text: unknown, i: unknown, n: unknown): un
 }
 
 /** Return true if Lean 4 kernel output contains any warning line. */
-export function xacHasLeanWarningP(text: unknown): unknown {
+export function xacHasLeanWarningP(text: unknown): boolean {
   if ((text === null)) {
     return null;
   } else {
@@ -3419,7 +3469,7 @@ export function xacHasLeanWarningP(text: unknown): unknown {
 }
 
 /** Skip from '--' through the end of the current line in Lean 4 source. */
-export function xacLeanSkipLineComment(s: unknown, i: unknown, n: unknown): unknown {
+export function xacLeanSkipLineComment(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return n;
   } else if ((al_at(s, i) === 10n)) {
@@ -3430,7 +3480,7 @@ export function xacLeanSkipLineComment(s: unknown, i: unknown, n: unknown): unkn
 }
 
 /** Skip nested Lean 4 '/- ... -/' block comments while tracking nesting depth. */
-export function xacLeanSkipBlockComment(s: unknown, i: unknown, n: unknown, depth: unknown): unknown {
+export function xacLeanSkipBlockComment(s: string, i: bigint, n: bigint, depth: bigint): bigint {
   if (((i >= n) || (depth <= 0n))) {
     return i;
   } else {
@@ -3446,7 +3496,7 @@ export function xacLeanSkipBlockComment(s: unknown, i: unknown, n: unknown, dept
 }
 
 /** Skip a double-quoted Lean 4 string literal, respecting backslash escapes. */
-export function xacLeanSkipStr(s: unknown, i: unknown, n: unknown): unknown {
+export function xacLeanSkipStr(s: string, i: bigint, n: bigint): bigint {
   if ((i >= n)) {
     return n;
   } else {
@@ -3462,7 +3512,7 @@ export function xacLeanSkipStr(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Scan inside an interpolated Lean 4 s!"..." string until closing quote or an embedded '{' expression. */
-export function xacLeanSkipInterpStr(s: unknown, i: unknown, n: unknown): unknown {
+export function xacLeanSkipInterpStr(s: string, i: bigint, n: bigint): [boolean, bigint] {
   if ((i >= n)) {
     return cons(null, n);
   } else {
@@ -3480,7 +3530,7 @@ export function xacLeanSkipInterpStr(s: unknown, i: unknown, n: unknown): unknow
 }
 
 /** Count leading '#' delimiters of a Lean 4 raw string literal r#"..."#. */
-export function xacLeanCountHashes(s: unknown, i: unknown, n: unknown, cnt: unknown): unknown {
+export function xacLeanCountHashes(s: string, i: bigint, n: bigint, cnt: bigint): [bigint, bigint] {
   if (((i < n) && (al_at(s, i) === 35n))) {
     return xacLeanCountHashes(s, al_wrap((i + 1n)), n, al_wrap((cnt + 1n)));
   } else {
@@ -3489,7 +3539,7 @@ export function xacLeanCountHashes(s: unknown, i: unknown, n: unknown, cnt: unkn
 }
 
 /** Check whether the exact closing count of '#' characters immediately follows a raw string quote. */
-export function xacLeanMatchHashesP(s: unknown, i: unknown, n: unknown, rem: unknown): unknown {
+export function xacLeanMatchHashesP(s: string, i: bigint, n: bigint, rem: bigint): boolean {
   if ((rem <= 0n)) {
     return true;
   } else if ((i >= n)) {
@@ -3502,7 +3552,7 @@ export function xacLeanMatchHashesP(s: unknown, i: unknown, n: unknown, rem: unk
 }
 
 /** Advance past a Lean 4 raw string literal matching its opening '#' count. */
-export function xacLeanSkipRawStr(s: unknown, i: unknown, n: unknown, hashes: unknown): unknown {
+export function xacLeanSkipRawStr(s: string, i: bigint, n: bigint, hashes: bigint): bigint {
   if ((i >= n)) {
     return n;
   } else if (((al_at(s, i) === 34n) && al_truthy(xacLeanMatchHashesP(s, al_wrap((i + 1n)), n, hashes)))) {
@@ -3513,7 +3563,7 @@ export function xacLeanSkipRawStr(s: unknown, i: unknown, n: unknown, hashes: un
 }
 
 /** Scan to the end of a Lean 4 identifier token starting at index i. */
-export function xacLeanScanIdentEnd(s: unknown, i: unknown, n: unknown): unknown {
+export function xacLeanScanIdentEnd(s: string, i: bigint, n: bigint): bigint {
   if (((i < n) && al_truthy(xacLeanIdentCharP(al_at(s, i))))) {
     return xacLeanScanIdentEnd(s, al_wrap((i + 1n)), n);
   } else {
@@ -3522,8 +3572,8 @@ export function xacLeanScanIdentEnd(s: unknown, i: unknown, n: unknown): unknown
 }
 
 /**
- * Source reader: the compiler's own builtin parse-lisp (authoritative; same code every mode compiles with), adapted to the
- * (ok-flag . forms-or-message) convention used here.
+ * Source reader: the compiler's own pure try-parse-lisp (authoritative; same grammar every mode compiles with), adapted
+ * to the (ok-flag . forms-or-message) convention used here.
  * the compiler's error messages start with a capital letter; this tool reports them lower-cased (its historical wording)
  */
 export function xacLcFirst(msg: unknown): unknown {
@@ -3534,12 +3584,9 @@ export function xacLcFirst(msg: unknown): unknown {
   }
 }
 
-/** Parse Alien source via the authoritative builtin parse-lisp under xa-try, normalizing errors to (nil . msg). */
-/** @caps !try */
-export function xacParseLisp(src: unknown): unknown {
-  const r = xaTry((() => {
-  return parseLisp(src);
-}));
+/** Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg) without requiring !try. */
+export function xacParseLisp(src: string): XacResult<unknown> {
+  const r = tryParseLisp(src);
   if (al_eq(al_at(r, 0n), sym("ok"))) {
     return cons(true, al_at(r, 1n));
   } else {
@@ -3548,17 +3595,17 @@ export function xacParseLisp(src: unknown): unknown {
 }
 
 /** Check whether a byte is Alien Lisp whitespace (space, tab, LF, CR). */
-export function xacIsWs(cc: unknown): unknown {
+export function xacIsWs(cc: bigint): boolean {
   return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote). */
-export function xacIsDelim(cc: unknown): unknown {
+export function xacIsDelim(cc: bigint): boolean {
   return al_or(xacIsWs(cc), () => (al_bool((cc === 40n)) || (al_bool((cc === 41n)) || (al_bool((cc === 59n)) || (al_bool((cc === 34n)) || (al_bool((cc === 39n)) || (al_bool((cc === 44n)) || al_bool((cc === 96n)))))))));
 }
 
 /** Skip an Alien ';' line comment up to the next LF byte or end of buffer. */
-export function xacSkipComment(s: unknown, idx: unknown, n: unknown): unknown {
+export function xacSkipComment(s: string, idx: bigint, n: bigint): bigint {
   const nl = bytesFindByte(s, idx, 10n);
   if ((nl < 0n)) {
     return n;
@@ -3568,7 +3615,7 @@ export function xacSkipComment(s: unknown, idx: unknown, n: unknown): unknown {
 }
 
 /** Skip an Alien double-quoted string literal, honoring backslash escapes. */
-export function xacSkipStrBytes(s: unknown, idx: unknown, n: unknown): unknown {
+export function xacSkipStrBytes(s: string, idx: bigint, n: bigint): bigint {
   if ((idx >= n)) {
     return n;
   } else {
@@ -3584,7 +3631,7 @@ export function xacSkipStrBytes(s: unknown, idx: unknown, n: unknown): unknown {
 }
 
 /** Fold an ASCII uppercase byte (A-Z) to lowercase (a-z). */
-export function xacAsciiTolower(c: unknown): unknown {
+export function xacAsciiTolower(c: bigint): bigint {
   if (((c >= 65n) && (c <= 90n))) {
     return al_wrap((c + 32n));
   } else {
@@ -3598,12 +3645,12 @@ export function xacAsciiTolower(c: unknown): unknown {
  * Never misses an import form, whatever the lexical context.
  * Test whether the 6 bytes at index i spell 'import' case-insensitively.
  */
-export function xacImportAtP(s: unknown, i: unknown, n: unknown): unknown {
+export function xacImportAtP(s: string, i: bigint, n: bigint): boolean {
   return (al_bool((al_wrap((i + 6n)) <= n)) && (al_bool((xacAsciiTolower(al_at(s, i)) === 105n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 1n)))) === 109n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 2n)))) === 112n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 3n)))) === 111n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 4n)))) === 114n)) && al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 5n)))) === 116n))))))));
 }
 
 /** Scan source text for any potential import form or '|'/'\' escape that requires full parsing. */
-export function xacMayHaveImportLoop(s: unknown, i: unknown, n: unknown): unknown {
+export function xacMayHaveImportLoop(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else if (al_truthy(xacImportAtP(s, i, n))) {
@@ -3618,12 +3665,12 @@ export function xacMayHaveImportLoop(s: unknown, i: unknown, n: unknown): unknow
 }
 
 /** Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token. */
-export function xacMatchDefmacroAtP(s: unknown, i: unknown, n: unknown): unknown {
+export function xacMatchDefmacroAtP(s: string, i: bigint, n: bigint): boolean {
   return ((al_wrap((i + 8n)) <= n) ? ((xacAsciiTolower(al_at(s, i)) === 100n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 1n)))) === 101n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 2n)))) === 102n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 3n)))) === 109n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 4n)))) === 97n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 5n)))) === 99n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 6n)))) === 114n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 7n)))) === 111n) ? ((al_wrap((i + 8n)) === n) ? true : xacIsDelim(al_at(s, al_wrap((i + 8n))))) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Decode a backslash escape character inside a '|...|' escaped Alien symbol. */
-export function xacBarUnescChar(c: unknown): unknown {
+export function xacBarUnescChar(c: bigint): bigint {
   if ((c === 110n)) {
     return 10n;
   } else if ((c === 116n)) {
@@ -3640,7 +3687,7 @@ export function xacBarUnescChar(c: unknown): unknown {
 }
 
 /** Return the expected lowercase ASCII byte at position pos of the keyword 'defmacro'. */
-export function xacDefmacroByte(pos: unknown): unknown {
+export function xacDefmacroByte(pos: bigint): bigint {
   if ((pos === 0n)) {
     return 100n;
   } else if ((pos === 1n)) {
@@ -3663,7 +3710,7 @@ export function xacDefmacroByte(pos: unknown): unknown {
 }
 
 /** Scan a '|...|' escaped symbol to check whether its unescaped spelling is 'defmacro'. */
-export function xacScanBarDefmacro(s: unknown, idx: unknown, n: unknown, pos: unknown, ok: unknown): unknown {
+export function xacScanBarDefmacro(s: string, idx: bigint, n: bigint, pos: bigint, ok: boolean): [boolean, bigint] {
   if ((idx >= n)) {
     return cons(null, n);
   } else {
@@ -3686,7 +3733,7 @@ export function xacScanBarDefmacro(s: unknown, idx: unknown, n: unknown, pos: un
 }
 
 /** Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro token. */
-export function xacMayHaveDefmacroLoop(s: unknown, i: unknown, n: unknown, prevDelim: unknown): unknown {
+export function xacMayHaveDefmacroLoop(s: string, i: bigint, n: bigint, prevDelim: boolean): boolean {
   if ((i >= n)) {
     return null;
   } else {
@@ -3713,7 +3760,7 @@ export function xacMayHaveDefmacroLoop(s: unknown, i: unknown, n: unknown, prevD
 }
 
 /** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
-export function xacSkipShebang(s: unknown, n: unknown): unknown {
+export function xacSkipShebang(s: string, n: bigint): bigint {
   if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
     const nl = bytesFindByte(s, 2n, 10n);
     if ((nl < 0n)) {
@@ -3727,7 +3774,7 @@ export function xacSkipShebang(s: unknown, n: unknown): unknown {
 }
 
 /** Conservative fast check determining whether a source file may contain a defmacro form needing expansion. */
-export function xacMayHaveDefmacroP(s: unknown): unknown {
+export function xacMayHaveDefmacroP(s: unknown): boolean {
   if ((s === null)) {
     return null;
   } else {
@@ -3752,7 +3799,7 @@ export function xacCleanupMac(mpair: unknown): unknown {
  *   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
  */
 /** @caps (!fs !exec) */
-export function xacMaybeExpandMacros(opts: unknown, selfDir: unknown, srcPath: unknown): unknown {
+export function xacMaybeExpandMacros(opts: XacOpts, selfDir: string, srcPath: string): XacTagged<unknown> {
   const src = readFile(srcPath);
   if ((xacMayHaveDefmacroP(src) === null)) {
     return cons(sym("direct"), srcPath);
@@ -3773,27 +3820,32 @@ export function xacMaybeExpandMacros(opts: unknown, selfDir: unknown, srcPath: u
   }
 }
 
-/** Whitelist option keys permitted alongside --expand-macros. */
-export function xacExpandMacrosAllowedKeyP(k: unknown): unknown {
-  return (al_equal(k, "lean-out-flag") || (al_equal(k, "expand-macros") || (al_equal(k, "file") || (al_equal(k, "orig-file") || (al_equal(k, "lean-out") || (al_equal(k, "compiler") || (al_equal(k, "lib-dir") || (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble"))))))))));
-}
-
-/** Find the first active CLI option key incompatible with --expand-macros. */
-export function xacExpandMacrosBadKey(ks: unknown, opts: unknown): unknown {
+/** Find the first active CLI option key in ks rejected by a mode's allowed-key predicate. */
+export function xacFindBadOptKey(ks: XacStrList, opts: XacOpts, allowedP: ((a0: string) => boolean)): unknown {
   if ((ks === null)) {
     return null;
   } else {
     const k = head(ks);
-    if (((!(opts.get(k) === null)) && (!al_truthy(xacExpandMacrosAllowedKeyP(k))))) {
+    if (((!(opts.get(k) === null)) && (!al_truthy(allowedP(k))))) {
       return k;
     } else {
-      return xacExpandMacrosBadKey(tail(ks), opts);
+      return xacFindBadOptKey(tail(ks), opts, allowedP);
     }
   }
 }
 
+/** Whitelist option keys permitted alongside --expand-macros. */
+export function xacExpandMacrosAllowedKeyP(k: string): boolean {
+  return (al_equal(k, "lean-out-flag") || (al_equal(k, "expand-macros") || (al_equal(k, "file") || (al_equal(k, "orig-file") || (al_equal(k, "lean-out") || (al_equal(k, "compiler") || (al_equal(k, "lib-dir") || (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble"))))))))));
+}
+
+/** Find the first active CLI option key incompatible with --expand-macros. */
+export function xacExpandMacrosBadKey(ks: XacStrList, opts: XacOpts): unknown {
+  return xacFindBadOptKey(ks, opts, xacExpandMacrosAllowedKeyP);
+}
+
 /** Validate that --expand-macros is not combined with unsupported backends or conflicting flags. */
-export function xacExpandMacrosConflictErr(opts: unknown): unknown {
+export function xacExpandMacrosConflictErr(opts: XacOpts): unknown {
   if (al_equal(opts.get("backend"), "gas")) {
     return "--expand-macros does not support --backend gas";
   } else if (al_truthy(xacAirBackendP(opts.get("backend")))) {
@@ -3810,7 +3862,7 @@ export function xacExpandMacrosConflictErr(opts: unknown): unknown {
 
 /** Guard --out for --expand-macros/--emit-air against control chars, symlinks, input aliasing, and directories. */
 /** @caps (!fs-ro !exec) */
-export function xacValidateExpandOut(opts: unknown, outP: unknown, compiler: unknown): unknown {
+export function xacValidateExpandOut(opts: XacOpts, outP: unknown, compiler: string): unknown {
   if ((outP === null)) {
     return null;
   } else if (((al_len(outP) === 0n) || al_truthy(xacHasBadCtrlP(outP)))) {
@@ -3831,7 +3883,7 @@ export function xacValidateExpandOut(opts: unknown, outP: unknown, compiler: unk
 
 /** Handle --expand-macros: bundle imports, run xa-expand-program-source in the compiler, and emit to stdout or --out. */
 /** @caps (!io !fs !exec !try) */
-export function xacDoExpandMacros(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoExpandMacros(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
   const confErr = xacExpandMacrosConflictErr(opts);
   if ((!(confErr === null))) {
@@ -3887,26 +3939,17 @@ export function xacDoExpandMacros(opts: unknown, selfDir: unknown, t0: unknown):
 }
 
 /** Whitelist option keys permitted alongside --emit-air / --emit-air-l. */
-export function xacEmitAirAllowedKeyP(k: unknown): unknown {
+export function xacEmitAirAllowedKeyP(k: string): boolean {
   return (al_equal(k, "lean-out-flag") || (al_equal(k, "lean-out") || (al_equal(k, "emit-air") || (al_equal(k, "emit-air-l") || (al_equal(k, "file") || (al_equal(k, "orig-file") || (al_equal(k, "compiler") || (al_equal(k, "lib-dir") || (al_equal(k, "caps") || (al_equal(k, "shake") || (al_equal(k, "no-shake") || (al_equal(k, "o2") || (al_equal(k, "o1-set") || (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble"))))))))))))))));
 }
 
 /** Find the first active CLI option key incompatible with --emit-air / --emit-air-l. */
-export function xacEmitAirBadKey(ks: unknown, opts: unknown): unknown {
-  if ((ks === null)) {
-    return null;
-  } else {
-    const k = head(ks);
-    if (((!(opts.get(k) === null)) && (!al_truthy(xacEmitAirAllowedKeyP(k))))) {
-      return k;
-    } else {
-      return xacEmitAirBadKey(tail(ks), opts);
-    }
-  }
+export function xacEmitAirBadKey(ks: XacStrList, opts: XacOpts): unknown {
+  return xacFindBadOptKey(ks, opts, xacEmitAirAllowedKeyP);
 }
 
 /** Reject mutually exclusive or unsupported flag combinations with --emit-air / --emit-air-l. */
-export function xacEmitAirConflictErr(opts: unknown): unknown {
+export function xacEmitAirConflictErr(opts: XacOpts): unknown {
   if ((al_truthy(opts.get("emit-air")) && al_truthy(opts.get("emit-air-l")))) {
     return "--emit-air and --emit-air-l are mutually exclusive";
   } else if (al_truthy(opts.get("backend-set"))) {
@@ -3928,15 +3971,14 @@ export function xacEmitAirConflictErr(opts: unknown): unknown {
 }
 
 /** Serialize caps, shake, and O2 options into the S-expression arg list for AIR text emission. */
-export function xacEmitAirArgsStr(opts: unknown): unknown {
-  const capsRaw = opts.get("caps");
-  const capsStr = ((capsRaw === null) ? "all" : capsRaw);
+export function xacEmitAirArgsStr(opts: XacOpts): string {
+  const capsStr = al_map_get_or(opts, "caps", "all");
   return ("(" + xacLispStr(capsStr) + " " + (al_truthy(opts.get("shake")) ? "t " : "nil ") + (al_truthy(opts.get("o2")) ? "t)" : "nil)"));
 }
 
 /** Handle --emit-air and --emit-air-l: bundle imports, invoke the compiler's AIR text emitter, and write stdout or --out. */
 /** @caps (!io !fs !exec !try) */
-export function xacDoEmitAir(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDoEmitAir(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const isL = opts.get("emit-air-l");
   const stage = (al_truthy(isL) ? "emit-air-l" : "emit-air");
   const fileP = opts.get("file");
@@ -3995,7 +4037,7 @@ export function xacDoEmitAir(opts: unknown, selfDir: unknown, t0: unknown): unkn
 }
 
 /** Return true if source text could contain an (import ...) form and therefore requires AST import scanning. */
-export function xacMayHaveImportP(s: unknown): unknown {
+export function xacMayHaveImportP(s: unknown): boolean {
   if ((s === null)) {
     return null;
   } else {
@@ -4004,17 +4046,17 @@ export function xacMayHaveImportP(s: unknown): unknown {
 }
 
 /** Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore). */
-export function xacModSegStartP(c: unknown): unknown {
+export function xacModSegStartP(c: bigint): boolean {
   return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || al_bool((c === 95n))));
 }
 
 /** Check whether a byte is valid inside a module path segment (alphanumeric, underscore, or hyphen). */
-export function xacModSegCharP(c: unknown): unknown {
+export function xacModSegCharP(c: bigint): boolean {
   return al_or(xacModSegStartP(c), () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n))));
 }
 
 /** Validate dot-separated module segments (at most 8 segments, no empty segments, safe identifier charset). */
-export function xacValidModNameLoop(s: unknown, i: unknown, n: unknown, segLen: unknown, segCnt: unknown): unknown {
+export function xacValidModNameLoop(s: string, i: bigint, n: bigint, segLen: bigint, segCnt: bigint): boolean {
   if ((i >= n)) {
     return (al_bool((segLen > 0n)) && al_bool((segCnt <= 8n)));
   } else {
@@ -4040,7 +4082,7 @@ export function xacValidModNameLoop(s: unknown, i: unknown, n: unknown, segLen: 
 }
 
 /** Enforce module name syntax (1..64 bytes, safe dotted segments) to block path traversal in (import ...). */
-export function xacValidModNameP(name: unknown): unknown {
+export function xacValidModNameP(name: unknown): boolean {
   if (((name === null) || (!stringp(name)))) {
     return null;
   } else {
@@ -4054,7 +4096,7 @@ export function xacValidModNameP(name: unknown): unknown {
 }
 
 /** Tail-recursively split a validated dotted module name on '.' into path segments. */
-export function xacSplitModSegsLoop(s: unknown, i: unknown, n: unknown, start: unknown, acc: unknown): unknown {
+export function xacSplitModSegsLoop(s: string, i: bigint, n: bigint, start: bigint, acc: XacStrList): XacStrList {
   if ((i >= n)) {
     return reverse(cons(al_sub(s, start, n), acc));
   } else if ((al_at(s, i) === 46n)) {
@@ -4065,13 +4107,13 @@ export function xacSplitModSegsLoop(s: unknown, i: unknown, n: unknown, start: u
 }
 
 /** Split a module name like 'a.b.c' into relative directory/file segments. */
-export function xacSplitModSegs(name: unknown): unknown {
+export function xacSplitModSegs(name: string): XacStrList {
   return xacSplitModSegsLoop(name, 0n, al_len(name), 0n, null);
 }
 
 /** Test whether a path (with trailing slashes stripped) is itself a symbolic link. */
 /** @caps !exec */
-export function xacSymlinkP(path: unknown): unknown {
+export function xacSymlinkP(path: unknown): boolean {
   if (((path === null) || (al_len(path) === 0n) || al_truthy(xacHasBadCtrlP(path)))) {
     return null;
   } else {
@@ -4101,7 +4143,7 @@ export function xacPathSymlinkHit(path: unknown): unknown {
 
 /** Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory. */
 /** @caps (!fs-ro !exec) */
-export function xacValidateLibDir(opts: unknown): unknown {
+export function xacValidateLibDir(opts: XacOpts): unknown {
   const ld = opts.get("lib-dir");
   if ((ld === null)) {
     return null;
@@ -4123,7 +4165,7 @@ export function xacValidateLibDir(opts: unknown): unknown {
 }
 
 /** Convert module path segments into shell arguments, appending '.aln' to the final filename segment. */
-export function xacModProbeArgsLoop(segs: unknown, acc: unknown): unknown {
+export function xacModProbeArgsLoop(segs: XacStrList, acc: XacStrList): XacStrList {
   if ((segs === null)) {
     return reverse(acc);
   } else if ((tail(segs) === null)) {
@@ -4135,7 +4177,7 @@ export function xacModProbeArgsLoop(segs: unknown, acc: unknown): unknown {
 
 /** Safely resolve a module under a trusted root, refusing symlinks at any ancestor or leaf and requiring a regular file. */
 /** @caps !exec */
-export function xacProbeModInRoot(root: unknown, segs: unknown): unknown {
+export function xacProbeModInRoot(root: string, segs: XacStrList): XacTagged<unknown> {
   if (al_truthy(xacHasBadCtrlP(root))) {
     return cons(sym("sec"), ("Security error: invalid search root: " + root));
   } else {
@@ -4159,7 +4201,7 @@ export function xacProbeModInRoot(root: unknown, segs: unknown): unknown {
 
 /** Locate an imported module file by probing the entry directory first and optional --lib-dir second. */
 /** @caps !exec */
-export function xacFindModFile(modName: unknown, entryDir: unknown, libDir: unknown): unknown {
+export function xacFindModFile(modName: string, entryDir: string, libDir: unknown): XacTagged<string> {
   if ((!al_truthy(xacValidModNameP(modName)))) {
     return cons(sym("err"), ("Security error: invalid module name: " + modName));
   } else {
@@ -4185,7 +4227,7 @@ export function xacFindModFile(modName: unknown, entryDir: unknown, libDir: unkn
 }
 
 /** Format a non-symbol (import ...) argument for security error reporting. */
-export function xacFormatBadModArg(arg: unknown): unknown {
+export function xacFormatBadModArg(arg: unknown): string {
   if (stringp(arg)) {
     return arg;
   } else if ((arg === null)) {
@@ -4200,7 +4242,7 @@ export function xacFormatBadModArg(arg: unknown): unknown {
 }
 
 /** Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports. */
-export function xacCheckImportForm(form: unknown, curMod: unknown, seenImps: unknown, impsRev: unknown): unknown {
+export function xacCheckImportForm(form: [unknown, unknown], curMod: unknown, seenImps: XacStrSet, impsRev: XacStrList): XacResult<unknown> {
   if ((!pairp(tail(form)))) {
     return cons(null, "Security error: invalid module name: ");
   } else {
@@ -4223,7 +4265,7 @@ export function xacCheckImportForm(form: unknown, curMod: unknown, seenImps: unk
 }
 
 /** Scan direct child forms inside a (module ...) block to collect and validate its (import ...) declarations. */
-export function xacScanModChildren(forms: unknown, curMod: unknown, seenImps: unknown, impsRev: unknown): unknown {
+export function xacScanModChildren(forms: unknown, curMod: unknown, seenImps: XacStrSet, impsRev: XacStrList): XacResult<unknown> {
   if ((!pairp(forms))) {
     return cons(true, cons(seenImps, impsRev));
   } else {
@@ -4237,7 +4279,7 @@ export function xacScanModChildren(forms: unknown, curMod: unknown, seenImps: un
 }
 
 /** Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) dependencies. */
-export function xacScanAstModsLoop(forms: unknown, inlines: unknown, seenImps: unknown, impsRev: unknown): unknown {
+export function xacScanAstModsLoop(forms: unknown, inlines: XacStrSet, seenImps: XacStrSet, impsRev: XacStrList): XacResult<unknown> {
   if ((!pairp(forms))) {
     return cons(true, [inlines, reverse(impsRev)]);
   } else {
@@ -4255,12 +4297,12 @@ export function xacScanAstModsLoop(forms: unknown, inlines: unknown, seenImps: u
 }
 
 /** Scan a parsed file's top-level forms for inline module declarations and imported module names. */
-export function xacScanAstModsImports(forms: unknown): unknown {
+export function xacScanAstModsImports(forms: unknown): XacResult<unknown> {
   return xacScanAstModsLoop(forms, new Map(), new Map(), null);
 }
 
 /** Filter out inline-defined modules from an import list, retaining only external file dependencies. */
-export function xacFilterExtImportsLoop(imps: unknown, inlines: unknown, acc: unknown): unknown {
+export function xacFilterExtImportsLoop(imps: XacStrList, inlines: XacStrSet, acc: XacStrList): XacStrList {
   if ((imps === null)) {
     return reverse(acc);
   } else {
@@ -4274,7 +4316,7 @@ export function xacFilterExtImportsLoop(imps: unknown, inlines: unknown, acc: un
 }
 
 /** Format a circular (import ...) chain from the active DFS stack for module error diagnostics. */
-export function xacFormatCycleLoop(active: unknown, target: unknown, acc: unknown): unknown {
+export function xacFormatCycleLoop(active: XacStrList, target: string, acc: XacStrList): string {
   if ((active === null)) {
     return stringJoin(cons(target, acc), " -> ");
   } else {
@@ -4288,7 +4330,7 @@ export function xacFormatCycleLoop(active: unknown, target: unknown, acc: unknow
 }
 
 /** Push pending ('visit mod depth) frames onto the explicit iterative DFS stack. */
-export function xacPushVisitFrames(imps: unknown, depth: unknown, stack: unknown): unknown {
+export function xacPushVisitFrames(imps: XacStrList, depth: bigint, stack: readonly unknown[]): readonly unknown[] {
   if ((imps === null)) {
     return stack;
   } else {
@@ -4297,14 +4339,13 @@ export function xacPushVisitFrames(imps: unknown, depth: unknown, stack: unknown
 }
 
 /** Parse an Alien source file and extract its inline module names and external import list. */
-/** @caps !try */
-export function xacScanFileImports(path: unknown, txt: unknown): unknown {
+export function xacScanFileImports(path: string, txt: string): XacResult<unknown> {
   return xacLetOkWith(e(cons(null, ("parse error in " + path + ": " + e))), forms(xacParseLisp(txt))(), xacScanAstModsImports(forms));
 }
 
 /** Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards. */
-/** @caps (!fs-ro !exec !try) */
-export function xacResolveDfsLoop(stack: unknown, visiting: unknown, active: unknown, visited: unknown, cnt: unknown, orderedRev: unknown, entryDir: unknown, libDir: unknown): unknown {
+/** @caps (!fs-ro !exec) */
+export function xacResolveDfsLoop(stack: readonly unknown[], visiting: XacStrSet, active: XacStrList, visited: XacStrSet, cnt: bigint, orderedRev: readonly XacStrPair[], entryDir: string, libDir: unknown): XacResult<unknown> {
   if ((stack === null)) {
     return cons(true, reverse(orderedRev));
   } else {
@@ -4351,7 +4392,7 @@ export function xacResolveDfsLoop(stack: unknown, visiting: unknown, active: unk
 
 /** Check whether a build output path aliases any resolved imported module file. */
 /** @caps !exec */
-export function xacModuleOutputAliasP(output: unknown, modules: unknown): unknown {
+export function xacModuleOutputAliasP(output: unknown, modules: readonly XacStrPair[]): boolean {
   if (((output === null) || (modules === null))) {
     return null;
   } else {
@@ -4360,8 +4401,8 @@ export function xacModuleOutputAliasP(output: unknown, modules: unknown): unknow
 }
 
 /** Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing. */
-/** @caps (!fs-ro !exec !try) */
-export function xacResolveEntryDeps(opts: unknown, entryPath: unknown): unknown {
+/** @caps (!fs-ro !exec) */
+export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged<unknown> {
   const libErr = xacValidateLibDir(opts);
   if ((!(libErr === null))) {
     return cons(sym("err"), libErr);
@@ -4391,7 +4432,7 @@ export function xacResolveEntryDeps(opts: unknown, entryPath: unknown): unknown 
  * Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
  * stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
  */
-export function xacConcatPairContentsLoop(pairs: unknown, acc: unknown): unknown {
+export function xacConcatPairContentsLoop(pairs: readonly XacStrPair[], acc: XacStrList): string {
   if ((pairs === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -4407,8 +4448,8 @@ export function xacConcatPairContentsLoop(pairs: unknown, acc: unknown): unknown
 }
 
 /** Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports. */
-/** @caps (!fs !exec !try) */
-export function xacPrepareBundledFile(opts: unknown, entryPath: unknown): unknown {
+/** @caps (!fs !exec) */
+export function xacPrepareBundledFile(opts: XacOpts, entryPath: string): XacTagged<unknown> {
   const dres = xacResolveEntryDeps(opts, entryPath);
   if (al_eq(head(dres), sym("err"))) {
     return dres;
@@ -4435,7 +4476,7 @@ export function xacCleanupBundle(bpair: unknown): unknown {
 }
 
 /** Return the length of a proper list, or -1 if the list is dotted/improper. */
-export function xacProperListLenLoop(xs: unknown, acc: unknown): unknown {
+export function xacProperListLenLoop(xs: unknown, acc: bigint): bigint {
   if ((xs === null)) {
     return acc;
   } else if (pairp(xs)) {
@@ -4446,7 +4487,7 @@ export function xacProperListLenLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Test whether an AST node is a symbol beginning with '!' (capability annotation). */
-export function xacBangSymP(x: unknown): unknown {
+export function xacBangSymP(x: unknown): boolean {
   return (symbolp(x) ? (() => {
   const s = String(x);
   return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
@@ -4454,7 +4495,7 @@ export function xacBangSymP(x: unknown): unknown {
 }
 
 /** Lowercase a symbol name and strip a leading '!' if present. */
-export function xacUnbangStr(sym_2: unknown): unknown {
+export function xacUnbangStr(sym_2: string): string {
   const s = stringDowncase(String(sym_2));
   if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
     return al_sub(s, 1n, al_len(s));
@@ -4464,22 +4505,22 @@ export function xacUnbangStr(sym_2: unknown): unknown {
 }
 
 /** Test whether an AST node is the return-type arrow symbol '->'. */
-export function xacArrowSymP(x: unknown): unknown {
+export function xacArrowSymP(x: unknown): boolean {
   return (symbolp(x) && al_equal(stringDowncase(String(x)), "->"));
 }
 
 /** Check whether a lowercased capability name (including 'dyn') is recognized in function signatures. */
-export function xacValidCapNameP(low: unknown): unknown {
+export function xacValidCapNameP(low: string): boolean {
   return (al_equal(low, "io") || (al_equal(low, "fs-ro") || (al_equal(low, "fs-rw") || (al_equal(low, "fs") || (al_equal(low, "net") || (al_equal(low, "exec") || (al_equal(low, "actors") || (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn"))))))))));
 }
 
 /** Check whether an AST node is a valid '!cap' capability symbol. */
-export function xacValidCapSymP(x: unknown): unknown {
+export function xacValidCapSymP(x: unknown): boolean {
   return (al_truthy(xacBangSymP(x)) ? xacValidCapNameP(xacUnbangStr(x)) : null);
 }
 
 /** Check whether an AST node is a non-empty proper list of valid '!cap' capability symbols. */
-export function xacValidCapListP(xs: unknown): unknown {
+export function xacValidCapListP(xs: unknown): boolean {
   if (((xs === null) || (!pairp(xs)))) {
     return null;
   } else if ((tail(xs) === null)) {
@@ -4490,7 +4531,7 @@ export function xacValidCapListP(xs: unknown): unknown {
 }
 
 /** Test whether an AST node is a valid capability annotation (single '!cap' or list of them). */
-export function xacCapFormP(x: unknown): unknown {
+export function xacCapFormP(x: unknown): boolean {
   return al_or(xacValidCapSymP(x), () => xacValidCapListP(x));
 }
 
@@ -4504,7 +4545,7 @@ export function xacSkipCapSpec(forms: unknown): unknown {
 }
 
 /** Check whether a symbol names a built-in primitive or container type in contract/refinement scanning. */
-export function xacKnownPrimTypeP(sym_2: unknown): unknown {
+export function xacKnownPrimTypeP(sym_2: unknown): boolean {
   if ((!symbolp(sym_2))) {
     return null;
   } else {
@@ -4514,7 +4555,7 @@ export function xacKnownPrimTypeP(sym_2: unknown): unknown {
 }
 
 /** Count the number of type parameters declared on a struct or ADT header form. */
-export function xacTparamCnt(hdr: unknown): unknown {
+export function xacTparamCnt(hdr: unknown): bigint {
   if (symbolp(hdr)) {
     return 0n;
   } else if ((pairp(hdr) && symbolp(head(hdr)) && pairp(tail(hdr)))) {
@@ -4541,7 +4582,7 @@ export function xacTypeHdrName(hdr: unknown): unknown {
 }
 
 /** Find the index of the final '/' byte in a string, scanning forward. */
-export function xacLastSlashIdx(s: unknown, i: unknown, last: unknown): unknown {
+export function xacLastSlashIdx(s: string, i: bigint, last: bigint): bigint {
   if ((i >= al_len(s))) {
     return last;
   } else {
@@ -4550,7 +4591,7 @@ export function xacLastSlashIdx(s: unknown, i: unknown, last: unknown): unknown 
 }
 
 /** Parse optional :as alias and :only symbol-list clauses from an (import ...) form. */
-export function xacParseImpAliasOnly(opts: unknown, alias: unknown, onlys: unknown, hasOnly: unknown): unknown {
+export function xacParseImpAliasOnly(opts: unknown, alias: unknown, onlys: readonly unknown[], hasOnly: boolean): readonly unknown[] {
   if ((opts === null)) {
     return [alias, onlys, hasOnly];
   } else if ((!pairp(opts))) {
@@ -4575,7 +4616,7 @@ export function xacParseImpAliasOnly(opts: unknown, alias: unknown, onlys: unkno
 }
 
 /** Bind imported module type arities into the active type map under qualified and/or unqualified names. */
-export function xacBindImportedTkeys(keys: unknown, tm: unknown, pfx: unknown, unqual: unknown, tmap: unknown): unknown {
+export function xacBindImportedTkeys(keys: XacStrList, tm: string, pfx: unknown, unqual: boolean, tmap: XacStrIntMap): XacStrIntMap {
   if ((keys === null)) {
     return tmap;
   } else {
@@ -4592,7 +4633,7 @@ export function xacBindImportedTkeys(keys: unknown, tm: unknown, pfx: unknown, u
 }
 
 /** Collect lowercased string names from a list of symbol AST nodes. */
-export function xacSymNamesLoop(xs: unknown, acc: unknown): unknown {
+export function xacSymNamesLoop(xs: readonly unknown[], acc: XacStrList): XacStrList {
   if ((xs === null)) {
     return reverse(acc);
   } else if (symbolp(head(xs))) {
@@ -4603,7 +4644,7 @@ export function xacSymNamesLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Apply an (import ...) form's exported type declarations into the current scope's type map. */
-export function xacApplyImpTypes(f: unknown, curMod: unknown, tmap: unknown, mexps: unknown, mtyps: unknown): unknown {
+export function xacApplyImpTypes(f: [unknown, unknown], curMod: unknown, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): XacStrIntMap {
   if ((!(pairp(tail(f)) && symbolp(head(tail(f)))))) {
     return tmap;
   } else {
@@ -4632,7 +4673,7 @@ export function xacApplyImpTypes(f: unknown, curMod: unknown, tmap: unknown, mex
 }
 
 /** Collect struct/data type arities and imported type bindings across top-level and module forms. */
-export function xacCollectTdeclsLoop(forms: unknown, curMod: unknown, tmap: unknown, mexps: unknown, mtyps: unknown): unknown {
+export function xacCollectTdeclsLoop(forms: readonly unknown[], curMod: unknown, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): XacStrIntMap {
   if ((forms === null)) {
     return tmap;
   } else {
@@ -4653,10 +4694,7 @@ export function xacCollectTdeclsLoop(forms: unknown, curMod: unknown, tmap: unkn
         } else {
           const ar = xacTparamCnt(head(tail(f)));
           const t1 = ((curMod === null) ? mapPut(tmap, nm, ar) : mapPut(tmap, (curMod + "/" + nm), ar));
-          const mt1 = ((curMod === null) ? mtyps : (() => {
-  const prev = mtyps.get(curMod);
-  return mapPut(mtyps, curMod, mapPut(((prev === null) ? new Map() : prev), nm, true));
-})());
+          const mt1 = ((curMod === null) ? mtyps : mapPut(mtyps, curMod, mapPut(al_map_get_or(mtyps, curMod, new Map()), nm, true)));
           return xacCollectTdeclsLoop(rem, curMod, t1, mexps, mt1);
         }
       } else if (al_equal(hn, "import")) {
@@ -4669,7 +4707,7 @@ export function xacCollectTdeclsLoop(forms: unknown, curMod: unknown, tmap: unkn
 }
 
 /** Apply top-level (import ...) type bindings to build the effective type map for a scope. */
-export function xacResolveImpTmapLoop(forms: unknown, curMod: unknown, tmap: unknown, mexps: unknown, mtyps: unknown): unknown {
+export function xacResolveImpTmapLoop(forms: readonly unknown[], curMod: unknown, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): XacStrIntMap {
   if ((forms === null)) {
     return tmap;
   } else {
@@ -4695,7 +4733,7 @@ export function xacResolveImpTmapLoop(forms: unknown, curMod: unknown, tmap: unk
 }
 
 /** Check whether every element of a list is a well-formed Alien type expression under tmap. */
-export function xacTypeExprListP(xs: unknown, tmap: unknown): unknown {
+export function xacTypeExprListP(xs: unknown, tmap: XacStrIntMap): boolean {
   if ((xs === null)) {
     return true;
   } else if ((pairp(xs) && al_truthy(xacTypeExprP(head(xs), tmap)))) {
@@ -4706,10 +4744,10 @@ export function xacTypeExprListP(xs: unknown, tmap: unknown): unknown {
 }
 
 /** Validate whether an AST form is a recognized primitive, compound, or declared user type expression. */
-export function xacTypeExprP(expr: unknown, tmap: unknown): unknown {
+export function xacTypeExprP(expr: unknown, tmap: XacStrIntMap): boolean {
   if (symbolp(expr)) {
     const ls = stringDowncase(String(expr));
-    return al_or(xacKnownPrimTypeP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(ls)) && al_bool((tmap.get(ls) === 0n)))));
+    return al_or(xacKnownPrimTypeP(expr), () => al_bool((al_map_get_or(tmap, ls, -1n) === 0n)));
   } else if ((pairp(expr) && (xacProperListLenLoop(expr, 0n) >= 0n) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_eq(head(expr), true))))) {
     const hd = head(expr);
     const args = tail(expr);
@@ -4727,7 +4765,7 @@ export function xacTypeExprP(expr: unknown, tmap: unknown): unknown {
       return ((n === 2n) ? ((xacProperListLenLoop(head(args), 0n) >= 0n) ? (al_truthy(xacTypeExprListP(head(args), tmap)) ? xacTypeExprP(head(tail(args)), tmap) : null) : null) : null);
     } else {
       const hs = stringDowncase(String(hd));
-      const nt = (((!(tmap === null)) && tmap.has(hs)) ? tmap.get(hs) : 0n);
+      const nt = al_map_get_or(tmap, hs, 0n);
       return ((nt > 0n) ? ((n === nt) ? xacTypeExprListP(args, tmap) : null) : null);
     }
   } else {
@@ -4736,7 +4774,7 @@ export function xacTypeExprP(expr: unknown, tmap: unknown): unknown {
 }
 
 /** Detect whether a function's return type carries a refinement predicate rather than a plain parameterized type. */
-export function xacRetHasRefinementP(rawret: unknown, tmap: unknown): unknown {
+export function xacRetHasRefinementP(rawret: unknown, tmap: XacStrIntMap): boolean {
   if ((pairp(rawret) && (xacProperListLenLoop(rawret, 0n) === 2n))) {
     const p0 = head(tail(rawret));
     if (al_eq(p0, sym("result"))) {
@@ -4752,7 +4790,7 @@ export function xacRetHasRefinementP(rawret: unknown, tmap: unknown): unknown {
 }
 
 /** Scan leading requires/ensures/decreases contract clauses to check if any non-empty ensures clause is present. */
-export function xacSplitContractsHasEnsP(forms: unknown, hasEns: unknown): unknown {
+export function xacSplitContractsHasEnsP(forms: unknown, hasEns: boolean): boolean {
   if ((pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms))))) {
     const hd = stringDowncase(String(head(head(forms))));
     if (al_equal(hd, "ensures")) {
@@ -4768,7 +4806,7 @@ export function xacSplitContractsHasEnsP(forms: unknown, hasEns: unknown): unkno
 }
 
 /** Determine whether a top-level function definition declares a return refinement or ensures postcondition. */
-export function xacDefunHasEnsuresWith(f: unknown, tmap: unknown): unknown {
+export function xacDefunHasEnsuresWith(f: unknown, tmap: XacStrIntMap): boolean {
   if ((pairp(f) && (al_eq(head(f), sym("defun")) || al_eq(head(f), sym("defun-local")) || al_eq(head(f), sym("def")) || al_eq(head(f), sym("def-"))) && (xacProperListLenLoop(f, 0n) >= 4n) && symbolp(head(tail(f))))) {
     const after = tail(tail(tail(f)));
     if ((pairp(after) && al_truthy(xacArrowSymP(head(after))))) {
@@ -4791,12 +4829,12 @@ export function xacDefunHasEnsuresWith(f: unknown, tmap: unknown): unknown {
 }
 
 /** Check whether a function definition declares an ensures contract using no extra user type map. */
-export function xacDefunHasEnsuresP(f: unknown): unknown {
-  return xacDefunHasEnsuresWith(f, null);
+export function xacDefunHasEnsuresP(f: unknown): boolean {
+  return xacDefunHasEnsuresWith(f, new Map());
 }
 
 /** Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping. */
-export function xacCountContractsLoop(forms: unknown, acc: unknown, curMod: unknown, baseTmap: unknown, tmap: unknown, mexps: unknown, mtyps: unknown): unknown {
+export function xacCountContractsLoop(forms: readonly unknown[], acc: bigint, curMod: unknown, baseTmap: XacStrIntMap, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): bigint {
   if ((forms === null)) {
     return acc;
   } else {
@@ -4818,7 +4856,7 @@ export function xacCountContractsLoop(forms: unknown, acc: unknown, curMod: unkn
 }
 
 /** Collect all declared struct/data type arities and per-module type sets across a parsed program. */
-export function xacCollectModTdeclsState(forms: unknown, curMod: unknown, tmap: unknown, mtyps: unknown): unknown {
+export function xacCollectModTdeclsState(forms: readonly unknown[], curMod: unknown, tmap: XacStrIntMap, mtyps: XacModTypeMap): [XacStrIntMap, XacModTypeMap] {
   if ((forms === null)) {
     return cons(tmap, mtyps);
   } else {
@@ -4839,10 +4877,7 @@ export function xacCollectModTdeclsState(forms: unknown, curMod: unknown, tmap: 
         } else {
           const ar = xacTparamCnt(head(tail(f)));
           const t1 = ((curMod === null) ? mapPut(tmap, nm, ar) : mapPut(tmap, (curMod + "/" + nm), ar));
-          const mt1 = ((curMod === null) ? mtyps : (() => {
-  const prev = mtyps.get(curMod);
-  return mapPut(mtyps, curMod, mapPut(((prev === null) ? new Map() : prev), nm, true));
-})());
+          const mt1 = ((curMod === null) ? mtyps : mapPut(mtyps, curMod, mapPut(al_map_get_or(mtyps, curMod, new Map()), nm, true)));
           return xacCollectModTdeclsState(rem, curMod, t1, mt1);
         }
       } else {
@@ -4853,8 +4888,8 @@ export function xacCollectModTdeclsState(forms: unknown, curMod: unknown, tmap: 
 }
 
 /** Parse a source file and count its declared postcondition contracts for --verify completeness checking. */
-/** @caps (!fs-ro !try) */
-export function xacCountContractsFile(path: unknown): unknown {
+/** @caps !fs-ro */
+export function xacCountContractsFile(path: string): XacResult<unknown> {
   return xacLetOkWith(e(cons(null, ("parse error in " + path + ": " + e))), forms(xacParseLisp(readFile(path)))(), (() => {
   const st = xacCollectModTdeclsState(forms, null, new Map(), new Map());
   const baseT = head(st);
@@ -4864,7 +4899,7 @@ export function xacCountContractsFile(path: unknown): unknown {
 }
 
 /** Check whether any parameter binding in a function signature carries a refinement predicate. */
-export function xacParamsHaveRefinementP(params: unknown): unknown {
+export function xacParamsHaveRefinementP(params: unknown): boolean {
   if ((!pairp(params))) {
     return null;
   } else {
@@ -4878,7 +4913,7 @@ export function xacParamsHaveRefinementP(params: unknown): unknown {
 }
 
 /** Scan leading contract clauses to check if any requires, ensures, or decreases specification is present. */
-export function xacSplitContractsHasAnyP(forms: unknown, hasC: unknown): unknown {
+export function xacSplitContractsHasAnyP(forms: unknown, hasC: boolean): boolean {
   if ((pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms))))) {
     const hd = stringDowncase(String(head(head(forms))));
     if ((al_equal(hd, "ensures") || al_equal(hd, "requires") || al_equal(hd, "decreases"))) {
@@ -4892,7 +4927,7 @@ export function xacSplitContractsHasAnyP(forms: unknown, hasC: unknown): unknown
 }
 
 /** Determine whether a function definition carries any parameter/return refinement or contract clause. */
-export function xacDefunHasAnyContractWith(f: unknown, tmap: unknown): unknown {
+export function xacDefunHasAnyContractWith(f: unknown, tmap: XacStrIntMap): boolean {
   if ((pairp(f) && (al_eq(head(f), sym("defun")) || al_eq(head(f), sym("defun-local")) || al_eq(head(f), sym("def")) || al_eq(head(f), sym("def-"))) && (xacProperListLenLoop(f, 0n) >= 4n) && symbolp(head(tail(f))))) {
     const params = nth(2n, f);
     const after = tail(tail(tail(f)));
@@ -4918,12 +4953,12 @@ export function xacDefunHasAnyContractWith(f: unknown, tmap: unknown): unknown {
 }
 
 /** Test whether an AST form is a proof law declaration (law, bidi-law, or verify-theorem). */
-export function xacIsLawFormP(f: unknown): unknown {
+export function xacIsLawFormP(f: unknown): boolean {
   return (pairp(f) && (symbolp(head(f)) && (al_eq(head(f), sym("law")) || (al_eq(head(f), sym("bidi-law")) || al_eq(head(f), sym("verify-theorem"))))));
 }
 
 /** Validate that a law declaration's bound variable list consists of distinct non-boolean symbols. */
-export function xacLawBindersValidP(vars: unknown, seen: unknown): unknown {
+export function xacLawBindersValidP(vars: unknown, seen: XacSymSet): boolean {
   if ((vars === null)) {
     return true;
   } else {
@@ -4935,7 +4970,7 @@ export function xacLawBindersValidP(vars: unknown, seen: unknown): unknown {
 }
 
 /** Validate the 5-element shape, name, and distinct binder list of a law/bidi-law/verify-theorem form. */
-export function xacLawFormValidP(f: unknown): unknown {
+export function xacLawFormValidP(f: unknown): boolean {
   return ((xacProperListLenLoop(f, 0n) === 5n) ? (symbolp(head(tail(f))) ? ((!(head(tail(f)) === null)) ? ((!(al_eq(head(tail(f)), true))) ? xacLawBindersValidP(nth(2n, f), new Map()) : null) : null) : null) : null);
 }
 
@@ -4943,7 +4978,7 @@ export function xacLawFormValidP(f: unknown): unknown {
  * Only verification treats top-level laws as proof declarations. Keep the
  * original source for the extractor, optimizer and source fingerprint.
  */
-export function xacVerifyProjectForms(forms: unknown, acc: unknown, laws: unknown, seen: unknown): unknown {
+export function xacVerifyProjectForms(forms: readonly unknown[], acc: readonly unknown[], laws: bigint, seen: XacSymSet): XacResult<unknown> {
   if ((forms === null)) {
     return cons(true, cons(reverse(acc), laws));
   } else {
@@ -4966,8 +5001,8 @@ export function xacVerifyProjectForms(forms: unknown, acc: unknown, laws: unknow
 }
 
 /** Strip top-level proof law declarations into a verified round-trippable runtime source file for pure compilation. */
-/** @caps (!fs !try) */
-export function xacVerifyRuntimeSource(source: unknown, dir: unknown): unknown {
+/** @caps !fs */
+export function xacVerifyRuntimeSource(source: string, dir: string): XacResult<unknown> {
   return xacLetOkWith(e(cons(null, ("parse error in " + source + ": " + e))), forms(xacParseLisp(readFile(source)))(), xacLetOk((projected(xacVerifyProjectForms(forms, null, 0n, new Map())))(), (() => {
   const laws = tail(projected);
   if ((laws === 0n)) {
@@ -4985,7 +5020,7 @@ export function xacVerifyRuntimeSource(source: unknown, dir: unknown): unknown {
 }
 
 /** Count functions with any contract/refinement and top-level law declarations across a parsed program. */
-export function xacCountNativeLoop(forms: unknown, sAcc: unknown, lAcc: unknown, curMod: unknown, baseTmap: unknown, tmap: unknown, mexps: unknown, mtyps: unknown): unknown {
+export function xacCountNativeLoop(forms: readonly unknown[], sAcc: bigint, lAcc: bigint, curMod: unknown, baseTmap: XacStrIntMap, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): [bigint, bigint] {
   if ((forms === null)) {
     return cons(sAcc, lAcc);
   } else {
@@ -5010,8 +5045,8 @@ export function xacCountNativeLoop(forms: unknown, sAcc: unknown, lAcc: unknown,
 }
 
 /** Parse a source file and count declared specs and laws for --verify-native completeness checks. */
-/** @caps (!fs-ro !try) */
-export function xacCountNativeSpecsAndLawsFile(path: unknown): unknown {
+/** @caps !fs-ro */
+export function xacCountNativeSpecsAndLawsFile(path: string): XacResult<unknown> {
   return xacLetOkWith(e(cons(null, ("parse error in " + path + ": " + e))), forms(xacParseLisp(readFile(path)))(), (() => {
   const st = xacCollectModTdeclsState(forms, null, new Map(), new Map());
   const baseT = head(st);
@@ -5022,7 +5057,7 @@ export function xacCountNativeSpecsAndLawsFile(path: unknown): unknown {
 }
 
 /** Advance past consecutive ASCII decimal digits starting at index i. */
-export function xacScanDigitsEnd(s: unknown, i: unknown, n: unknown): unknown {
+export function xacScanDigitsEnd(s: string, i: bigint, n: bigint): bigint {
   if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
     return xacScanDigitsEnd(s, al_wrap((i + 1n)), n);
   } else {
@@ -5031,7 +5066,7 @@ export function xacScanDigitsEnd(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Find the first whitespace-delimited key=<uint> metric in tool output. */
-export function xacExtractStatUintLoop(text: unknown, key: unknown, klen: unknown, start: unknown): unknown {
+export function xacExtractStatUintLoop(text: string, key: string, klen: bigint, start: bigint): unknown {
   const hit = xacStrFindFrom(text, key, start);
   if ((hit < 0n)) {
     return null;
@@ -5053,12 +5088,12 @@ export function xacExtractStatUintLoop(text: unknown, key: unknown, klen: unknow
 }
 
 /** Extract the first unsigned integer metric matching key from verifier or optimizer stats output. */
-export function xacExtractStatUint(text: unknown, key: unknown): unknown {
+export function xacExtractStatUint(text: string, key: string): unknown {
   return xacExtractStatUintLoop(text, key, al_len(key), 0n);
 }
 
 /** Scan tool output for the last whitespace-delimited key=<uint> metric to resist forged earlier lines. */
-export function xacExtractStatUintLastLoop(text: unknown, key: unknown, klen: unknown, start: unknown, lastV: unknown): unknown {
+export function xacExtractStatUintLastLoop(text: string, key: string, klen: bigint, start: bigint, lastV: unknown): unknown {
   const hit = xacStrFindFrom(text, key, start);
   if ((hit < 0n)) {
     return lastV;
@@ -5077,13 +5112,13 @@ export function xacExtractStatUintLastLoop(text: unknown, key: unknown, klen: un
 }
 
 /** Extract the final unsigned integer metric matching key from verifier or optimizer stats output. */
-export function xacExtractStatUintLast(text: unknown, key: unknown): unknown {
+export function xacExtractStatUintLast(text: string, key: string): unknown {
   return xacExtractStatUintLastLoop(text, key, al_len(key), 0n, null);
 }
 
 /** Return the first existing regular file path from a candidate list. */
 /** @caps !fs-ro */
-export function xacProbeRegular(paths: unknown): unknown {
+export function xacProbeRegular(paths: XacStrList): unknown {
   if ((paths === null)) {
     return null;
   } else if (al_truthy(xacRegularFileP(head(paths)))) {
@@ -5095,7 +5130,7 @@ export function xacProbeRegular(paths: unknown): unknown {
 
 /** Locate bench/verify/alien_opt_rules.lean relative to the running binary for --verify --opt certification. */
 /** @caps (!fs-ro !exec) */
-export function xacResolveOptRulesLean(selfDir: unknown): unknown {
+export function xacResolveOptRulesLean(selfDir: string): unknown {
   const d = xacRealSelfDir(selfDir);
   if (al_truthy(xacAbsPathP(d))) {
     return xacProbeRegular([xacPathJoin(d, "../bench/verify/alien_opt_rules.lean"), xacPathJoin(d, "bench/verify/alien_opt_rules.lean")]);
@@ -5105,43 +5140,43 @@ export function xacResolveOptRulesLean(selfDir: unknown): unknown {
 }
 
 /** Check whether a list of strings contains an exact match for needle. */
-export function xacStrListContainsP(xs: unknown, needle: unknown): unknown {
-  if ((xs === null)) {
-    return null;
-  } else if (al_equal(head(xs), needle)) {
-    return true;
-  } else {
-    return xacStrListContainsP(tail(xs), needle);
-  }
+export function xacStrListContainsP(xs: XacStrList, needle: string): boolean {
+  return xacListContainsP(xs, needle);
 }
 
 /** Check whether string s ends with suffix suf. */
-export function xacStrEndsWithP(s: unknown, suf: unknown): unknown {
+export function xacStrEndsWithP(s: string, suf: string): boolean {
   const slen = al_len(s);
   const suflen = al_len(suf);
   return (al_bool((slen >= suflen)) && al_equal(al_sub(s, al_wrap((slen - suflen)), slen), suf));
 }
 
 /** Check whether string s starts with prefix pfx. */
-export function xacStrStartsWithP(s: unknown, pfx: unknown): unknown {
+export function xacStrStartsWithP(s: string, pfx: string): boolean {
   const slen = al_len(s);
   const plen = al_len(pfx);
   return (al_bool((slen >= plen)) && al_equal(al_sub(s, 0n, plen), pfx));
 }
 
-/** Count optimizer soundness theorems matching the opt_*_sound naming convention. */
-export function xacCountOptSoundThms(thmNames: unknown, acc: unknown): unknown {
-  if ((thmNames === null)) {
+/** Tail-recursively count elements of a list matching a pure predicate. */
+export function xacListCountP<A>(xs: readonly A[], pred: ((a0: A) => boolean), acc: bigint): bigint {
+  if ((xs === null)) {
     return acc;
   } else {
-    const nm = head(thmNames);
-    return xacCountOptSoundThms(tail(thmNames), ((al_truthy(xacStrStartsWithP(nm, "opt_")) && al_truthy(xacStrEndsWithP(nm, "_sound"))) ? (acc + 1n) : acc));
+    return xacListCountP(tail(xs), pred, (al_truthy(pred(head(xs))) ? (acc + 1n) : acc));
   }
+}
+
+/** Count optimizer soundness theorems matching the opt_*_sound naming convention. */
+export function xacCountOptSoundThms(thmNames: XacStrList, acc: bigint): bigint {
+  return xacListCountP(thmNames, ((nm) => {
+  return (al_truthy(xacStrStartsWithP(nm, "opt_")) ? xacStrEndsWithP(nm, "_sound") : null);
+}), acc);
 }
 
 /** Run alien-opt with --emit-lean-proof for --verify --opt, asserting rewritten == verified and disallowing --opt-laws. */
 /** @caps (!io !fs !exec) */
-export function xacRunOptForVerify(opts: unknown, selfDir: unknown, srcPath: unknown): unknown {
+export function xacRunOptForVerify(opts: XacOpts, selfDir: string, srcPath: string): XacResult<unknown> {
   if ((!(opts.get("opt-laws") === null))) {
     return cons(null, "--verify --opt does not allow --opt-laws (custom uncertified rewrite laws cannot be kernel-certified)");
   } else {
@@ -5182,7 +5217,7 @@ export function xacRunOptForVerify(opts: unknown, selfDir: unknown, srcPath: unk
 }
 
 /** Lex Lean 4 source (handling comments, raw/interpolated strings, and guillemets) to collect public theorems, namespace, and forbidden tokens. */
-export function xacLeanScanLoop(s: unknown, i: unknown, n: unknown, thm: unknown, thmNames: unknown, forb: unknown, modName: unknown, expect: unknown, istk: unknown): unknown {
+export function xacLeanScanLoop(s: string, i: bigint, n: bigint, thm: bigint, thmNames: XacStrList, forb: XacStrList, modName: string, expect: bigint, istk: readonly bigint[]): readonly unknown[] {
   if ((i >= n)) {
     return [thm, reverse(thmNames), reverse(forb), ((al_len(modName) === 0n) ? "AlienExtracted" : modName)];
   } else {
@@ -5265,45 +5300,37 @@ export function xacLeanScanLoop(s: unknown, i: unknown, n: unknown, thm: unknown
 }
 
 /** Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts. */
-export function xacPreludeThmP(tname: unknown): unknown {
-  return (al_equal(tname, "aTruth_aBool") || (al_equal(tname, "aMapGetList_remove_ne") || (al_equal(tname, "aMapHasList_put_eq") || (al_equal(tname, "aMapHasList_put_ne") || (al_equal(tname, "aMapHasList_remove_eq") || (al_equal(tname, "aMapHasList_remove_ne") || (al_equal(tname, "aI64VecLenTyped_set") || (al_equal(tname, "aI32VecLenTyped_set") || (al_equal(tname, "aU8VecLenTyped_set") || (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale")))))))))));
+export function xacPreludeThmP(tname: string): boolean {
+  return (al_equal(tname, "aTruth_aBool") || (al_equal(tname, "aMapGetList_remove_ne") || (al_equal(tname, "aMapGetOrList_remove_ne") || (al_equal(tname, "aMapHasList_put_eq") || (al_equal(tname, "aMapHasList_put_ne") || (al_equal(tname, "aMapHasList_remove_eq") || (al_equal(tname, "aMapHasList_remove_ne") || (al_equal(tname, "aI64VecLenTyped_set") || (al_equal(tname, "aI32VecLenTyped_set") || (al_equal(tname, "aU8VecLenTyped_set") || (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))))))))))));
 }
 
 /** Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'. */
-export function xacSpecThmP(tname: unknown): unknown {
+export function xacSpecThmP(tname: string): boolean {
   const n = al_len(tname);
   return (al_bool((n >= 6n)) && (al_bool((!al_truthy(xacPreludeThmP(tname)))) && al_equal(al_sub(tname, al_wrap((n - 5n)), n), "_spec")));
 }
 
 /** Count extracted user *_spec contract theorems in a scanned Lean 4 file. */
-export function xacCountSpecThms(thmNames: unknown, acc: unknown): unknown {
-  if ((thmNames === null)) {
-    return acc;
-  } else {
-    return xacCountSpecThms(tail(thmNames), (al_truthy(xacSpecThmP(head(thmNames))) ? (acc + 1n) : acc));
-  }
+export function xacCountSpecThms(thmNames: XacStrList, acc: bigint): bigint {
+  return xacListCountP(thmNames, xacSpecThmP, acc);
 }
 
 /** Count non-prelude theorems in a scanned Lean 4 file. */
-export function xacCountUserThms(thmNames: unknown, acc: unknown): unknown {
-  if ((thmNames === null)) {
-    return acc;
-  } else {
-    return xacCountUserThms(tail(thmNames), (al_truthy(xacPreludeThmP(head(thmNames))) ? acc : (acc + 1n)));
-  }
+export function xacCountUserThms(thmNames: XacStrList, acc: bigint): bigint {
+  return xacListCountP(thmNames, ((nm) => {
+  return al_bool((!al_truthy(xacPreludeThmP(nm))));
+}), acc);
 }
 
 /** Count extracted law_* theorems in a scanned Lean 4 file. */
-export function xacCountLawThms(thmNames: unknown, acc: unknown): unknown {
-  if ((thmNames === null)) {
-    return acc;
-  } else {
-    return xacCountLawThms(tail(thmNames), (al_truthy(xacStrStartsWithP(head(thmNames), "law_")) ? (acc + 1n) : acc));
-  }
+export function xacCountLawThms(thmNames: XacStrList, acc: bigint): bigint {
+  return xacListCountP(thmNames, ((nm) => {
+  return xacStrStartsWithP(nm, "law_");
+}), acc);
 }
 
 /** Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace. */
-export function xacLeanScanTokens(s: unknown): unknown {
+export function xacLeanScanTokens(s: unknown): readonly unknown[] {
   if ((s === null)) {
     return [0n, null, null, "AlienExtracted"];
   } else {
@@ -5315,7 +5342,7 @@ export function xacLeanScanTokens(s: unknown): unknown {
 }
 
 /** Generate '#print axioms <mod>.<thm>' lines for every theorem to be checked by the Lean 4 kernel. */
-export function xacBuildPrintAxiomsLoop(modName: unknown, thmNames: unknown, acc: unknown): unknown {
+export function xacBuildPrintAxiomsLoop(modName: string, thmNames: XacStrList, acc: XacStrList): string {
   if ((thmNames === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -5324,12 +5351,12 @@ export function xacBuildPrintAxiomsLoop(modName: unknown, thmNames: unknown, acc
 }
 
 /** Whitelist the three standard Lean 4 kernel axioms (propext, Classical.choice, Quot.sound). */
-export function xacAllowedAxiomP(ax: unknown): unknown {
+export function xacAllowedAxiomP(ax: string): boolean {
   return (al_equal(ax, "propext") || (al_equal(ax, "Classical.choice") || al_equal(ax, "Quot.sound")));
 }
 
 /** Parse and validate a comma-separated Lean 4 axiom list against the allowed axiom whitelist. */
-export function xacSplitCheckAxiomsLoop(s: unknown, i: unknown, n: unknown, accOk: unknown): unknown {
+export function xacSplitCheckAxiomsLoop(s: string, i: bigint, n: bigint, accOk: boolean): unknown {
   if ((i > n)) {
     return accOk;
   } else {
@@ -5348,7 +5375,7 @@ export function xacSplitCheckAxiomsLoop(s: unknown, i: unknown, n: unknown, accO
 }
 
 /** Extract the single-quoted theorem name from a Lean 4 '#print axioms' output line. */
-export function xacExtractQuotedThm(line: unknown, pos: unknown): unknown {
+export function xacExtractQuotedThm(line: string, pos: bigint): unknown {
   const q1 = xacStrFindFrom(line, "'", 0n);
   if (((q1 < 0n) || (q1 >= pos))) {
     return null;
@@ -5363,7 +5390,7 @@ export function xacExtractQuotedThm(line: unknown, pos: unknown): unknown {
 }
 
 /** Parse all '#print axioms' lines from Lean 4 output, rejecting malformed reports or forbidden axioms. */
-export function xacScanAxiomLines(text: unknown, i: unknown, n: unknown, reported: unknown): unknown {
+export function xacScanAxiomLines(text: string, i: bigint, n: bigint, reported: XacStrSet): XacResult<unknown> {
   if ((i >= n)) {
     return cons(true, reported);
   } else {
@@ -5401,7 +5428,7 @@ export function xacScanAxiomLines(text: unknown, i: unknown, n: unknown, reporte
 }
 
 /** Verify that every expected theorem in mod-name appeared in Lean 4's '#print axioms' output. */
-export function xacCheckAllThmsReported(modName: unknown, thmNames: unknown, reported: unknown): unknown {
+export function xacCheckAllThmsReported(modName: string, thmNames: XacStrList, reported: XacStrSet): XacResult<unknown> {
   if ((thmNames === null)) {
     return cons(true, null);
   } else {
@@ -5415,13 +5442,13 @@ export function xacCheckAllThmsReported(modName: unknown, thmNames: unknown, rep
 }
 
 /** Confirm Lean 4 reported axioms for every theorem and depended only on whitelisted kernel axioms. */
-export function xacVerifyAxiomsOutput(fullK: unknown, modName: unknown, thmNames: unknown): unknown {
+export function xacVerifyAxiomsOutput(fullK: string, modName: string, thmNames: XacStrList): XacResult<unknown> {
   return xacLetOk((reported(xacScanAxiomLines(fullK, 0n, al_len(fullK), new Map())))(), xacCheckAllThmsReported(modName, thmNames, reported));
 }
 
 /** Kernel-check alien_opt_rules.lean and the emitted AlienOptCert Lean certificate with zero sorry/warnings/forbidden axioms. */
 /** @caps (!fs-ro !exec) */
-export function xacVerifyOptCert(leanExe: unknown, optDir: unknown, selfDir: unknown, expectedRw: unknown): unknown {
+export function xacVerifyOptCert(leanExe: string, optDir: string, selfDir: string, expectedRw: bigint): XacResult<unknown> {
   const certPath = xacPathJoin(optDir, "opt_cert.lean");
   if ((!al_truthy(xacRegularFileP(certPath)))) {
     return cons(null, "alien-opt did not emit Lean proof certificate");
@@ -5495,7 +5522,7 @@ export function xacVerifyOptCert(leanExe: unknown, optDir: unknown, selfDir: unk
 
 /** Fingerprint the verified source with SHA-256 and print the --verify success report in JSON or text format. */
 /** @caps (!io !fs !exec) */
-export function xacEmitVerifyOk(opts: unknown, path: unknown, source: unknown, contracts: unknown, theorems: unknown, optThms: unknown, leanLines: unknown, t0: unknown): unknown {
+export function xacEmitVerifyOk(opts: XacOpts, path: string, source: string, contracts: bigint, theorems: bigint, optThms: bigint, leanLines: bigint, t0: bigint): bigint {
   const hashRun = sysExec(["/usr/bin/sha256sum"], readFile(source));
   const hashLine = head(tail(hashRun));
   const ms = xacFormatMs((sysTimeNs() - t0));
@@ -5514,7 +5541,7 @@ export function xacEmitVerifyOk(opts: unknown, path: unknown, source: unknown, c
 
 /** Extract source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel. */
 /** @caps (!io !fs !exec) */
-export function xacVerifyLeanKernel(opts: unknown, fileP: unknown, leanBin: unknown, leanExe: unknown, workSrc: unknown, contractsCnt: unknown, lawsCnt: unknown, optThms: unknown, t0: unknown, emitOk: unknown): unknown {
+export function xacVerifyLeanKernel(opts: XacOpts, fileP: string, leanBin: string, leanExe: string, workSrc: string, contractsCnt: bigint, lawsCnt: bigint, optThms: bigint, t0: bigint, emitOk: boolean): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1n, t0)), leanDir(xacMktempDir("xa_ver_lean"))(), (() => {
   const tmpLean = xacPathJoin(leanDir, "verify.lean");
   const exGen = sysExec([leanBin, "--file", workSrc, "--out", tmpLean, "--stats"], "");
@@ -5572,8 +5599,8 @@ export function xacVerifyLeanKernel(opts: unknown, fileP: unknown, leanBin: unkn
 }
 
 /** Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot. */
-/** @caps (!io !fs !exec !try) */
-export function xacVerifyFile(opts: unknown, compiler: unknown, leanBin: unknown, leanExe: unknown, source: unknown, label: unknown, dir: unknown, contractsCnt: unknown, optThms: unknown, t0: unknown, emitOk: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacVerifyFile(opts: XacOpts, compiler: string, leanBin: string, leanExe: string, source: string, label: string, dir: string, contractsCnt: bigint, optThms: bigint, t0: bigint, emitOk: boolean): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1n, t0)), (runtimeSource(xacVerifyRuntimeSource(source, dir)))(), (() => {
   const tmpBin = xacPathJoin(dir, "verify_bin");
   const optsPure = mapDel(mapPut(mapPut(opts, "caps", "none"), "file", head(runtimeSource)), "manifest");
@@ -5589,8 +5616,8 @@ export function xacVerifyFile(opts: unknown, compiler: unknown, leanBin: unknown
 }
 
 /** Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt). */
-/** @caps (!io !fs !exec !try) */
-export function xacVerifySnapshot(opts: unknown, selfDir: unknown, compiler: unknown, leanBin: unknown, leanExe: unknown, srcFile: unknown, origLabel: unknown, dir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacVerifySnapshot(opts: XacOpts, selfDir: string, compiler: string, leanBin: string, leanExe: string, srcFile: string, origLabel: string, dir: string, t0: bigint): bigint {
   const source = xacPathJoin(dir, "source.aln");
   const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1n, t0)), contractsCnt(xacCountContractsFile(source))(), ((opts.get("opt") === null) ? xacVerifyFile(opts, compiler, leanBin, leanExe, source, origLabel, dir, contractsCnt, 0n, t0, true) : xacLetOkWith(e(xacErrOpts(opts, "verify", e, 1n, t0)), (optInfo(xacRunOptForVerify(opts, selfDir, source)))(), (() => {
@@ -5612,8 +5639,8 @@ export function xacVerifySnapshot(opts: unknown, selfDir: unknown, compiler: unk
 }
 
 /** Run alien-opt for --verify-native --opt and independently prove equivalence via alien-verify --equiv-orig. */
-/** @caps (!io !fs !exec !try) */
-export function xacRunOptForVerifyNative(opts: unknown, selfDir: unknown, verifyBin: unknown, srcPath: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacRunOptForVerifyNative(opts: XacOpts, selfDir: string, verifyBin: string, srcPath: string): XacResult<unknown> {
   if ((!(opts.get("opt-laws") === null))) {
     return cons(null, "--verify-native --opt does not allow --opt-laws (custom uncertified rewrite laws are disallowed)");
   } else {
@@ -5673,7 +5700,7 @@ export function xacRunOptForVerifyNative(opts: unknown, selfDir: unknown, verify
 
 /** Fingerprint the verified source with SHA-256 and print the --verify-native success report in JSON or text format. */
 /** @caps (!io !fs !exec) */
-export function xacEmitVerifyNativeOk(opts: unknown, path: unknown, source: unknown, contracts: unknown, specs: unknown, laws: unknown, vcs: unknown, certs: unknown, optRw: unknown, optCerts: unknown, t0: unknown): unknown {
+export function xacEmitVerifyNativeOk(opts: XacOpts, path: string, source: string, contracts: bigint, specs: bigint, laws: bigint, vcs: bigint, certs: bigint, optRw: bigint, optCerts: bigint, t0: bigint): bigint {
   const hashRun = sysExec(["/usr/bin/sha256sum"], readFile(source));
   const hashLine = head(tail(hashRun));
   const ms = xacFormatMs((sysTimeNs() - t0));
@@ -5691,8 +5718,8 @@ export function xacEmitVerifyNativeOk(opts: unknown, path: unknown, source: unkn
 }
 
 /** Pure-compile projected runtime source with --caps none and invoke alien-verify, checking spec/law/VC/cert counts. */
-/** @caps (!io !fs !exec !try) */
-export function xacVerifyNativeFile(opts: unknown, compiler: unknown, verifyBin: unknown, source: unknown, label: unknown, dir: unknown, contractsCnt: unknown, lawsCnt: unknown, optRw: unknown, optCerts: unknown, t0: unknown, emitOk: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacVerifyNativeFile(opts: XacOpts, compiler: string, verifyBin: string, source: string, label: string, dir: string, contractsCnt: bigint, lawsCnt: bigint, optRw: bigint, optCerts: bigint, t0: bigint, emitOk: boolean): bigint {
   return xacLetOkWith(e(xacErrOpts(opts, "verify-native", e, 1n, t0)), (runtimeSource(xacVerifyRuntimeSource(source, dir)))(), (() => {
   const tmpBin = xacPathJoin(dir, "verify_native_bin");
   const optsPure = mapDel(mapPut(mapPut(opts, "caps", "none"), "file", head(runtimeSource)), "manifest");
@@ -5731,8 +5758,8 @@ export function xacVerifyNativeFile(opts: unknown, compiler: unknown, verifyBin:
 }
 
 /** Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set). */
-/** @caps (!io !fs !exec !try) */
-export function xacVerifyNativeSnapshot(opts: unknown, selfDir: unknown, compiler: unknown, verifyBin: unknown, srcFile: unknown, origLabel: unknown, dir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacVerifyNativeSnapshot(opts: XacOpts, selfDir: string, compiler: string, verifyBin: string, srcFile: string, origLabel: string, dir: string, t0: bigint): bigint {
   const source = xacPathJoin(dir, "source.aln");
   const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(e(xacErrOpts(opts, "verify-native", e, 1n, t0)), counts(xacCountNativeSpecsAndLawsFile(source))(), (() => {
@@ -5758,27 +5785,20 @@ export function xacVerifyNativeSnapshot(opts: unknown, selfDir: unknown, compile
 }
 
 /** Whitelist option keys permitted alongside --verify-native. */
-export function xacVerifyNativeAllowedKeyP(k: unknown): unknown {
+export function xacVerifyNativeAllowedKeyP(k: string): boolean {
   return (al_equal(k, "lean-out-flag") || (al_equal(k, "verify-native") || (al_equal(k, "verify") || (al_equal(k, "native") || (al_equal(k, "file") || (al_equal(k, "orig-file") || (al_equal(k, "backend") || (al_equal(k, "backend-set") || (al_equal(k, "caps") || (al_equal(k, "opt") || (al_equal(k, "opt-bin") || (al_equal(k, "opt-stats") || (al_equal(k, "verify-bin") || (al_equal(k, "compiler") || (al_equal(k, "lib-dir") || (al_equal(k, "json") || (al_equal(k, "o2") || al_equal(k, "o1-set"))))))))))))))))));
 }
 
 /** Find the first active CLI option key incompatible with --verify-native. */
-export function xacVerifyNativeBadKey(ks: unknown, opts: unknown): unknown {
-  if ((ks === null)) {
-    return null;
-  } else {
-    const k = head(ks);
-    if (((!(opts.get(k) === null)) && (!al_truthy(xacVerifyNativeAllowedKeyP(k))))) {
-      return k;
-    } else {
-      return xacVerifyNativeBadKey(tail(ks), opts);
-    }
-  }
+export function xacVerifyNativeBadKey(ks: XacStrList, opts: XacOpts): unknown {
+  return xacFindBadOptKey(ks, opts, xacVerifyNativeAllowedKeyP);
 }
 
 /** Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, backends, or flags. */
-export function xacVerifyNativeConflictErr(opts: unknown): unknown {
-  if (al_truthy(opts.get("opt-laws"))) {
+export function xacVerifyNativeConflictErr(opts: XacOpts): unknown {
+  if (al_truthy(opts.get("no-typecheck"))) {
+    return "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)";
+  } else if (al_truthy(opts.get("opt-laws"))) {
     return "--verify-native requires built-in optimizer laws";
   } else if ((!(opts.get("manifest") === null))) {
     return "--verify-native does not support --aln-manifest (use --file <path>)";
@@ -5801,8 +5821,8 @@ export function xacVerifyNativeConflictErr(opts: unknown): unknown {
 }
 
 /** Handle --verify-native / --verify --native: bundle imports, expand macros, resolve tools, and verify in a temp dir. */
-/** @caps (!io !fs !exec !try) */
-export function xacDoVerifyNative(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacDoVerifyNative(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
   const confErr = xacVerifyNativeConflictErr(opts);
   if ((!(confErr === null))) {
@@ -5830,13 +5850,15 @@ export function xacDoVerifyNative(opts: unknown, selfDir: unknown, t0: unknown):
 }
 
 /** Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification. */
-/** @caps (!io !fs !exec !try) */
-export function xacDoVerify(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+/** @caps (!io !fs !exec) */
+export function xacDoVerify(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   if (al_truthy(opts.get("native"))) {
     return xacDoVerifyNative(opts, selfDir, t0);
   } else {
     const fileP = opts.get("file");
-    if ((!(opts.get("manifest") === null))) {
+    if (al_truthy(opts.get("no-typecheck"))) {
+      return xacErrOpts(opts, "verify", "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)", 1n, t0);
+    } else if ((!(opts.get("manifest") === null))) {
       return xacErrOpts(opts, "verify", "--verify does not support --aln-manifest (use --file <path>)", 1n, t0);
     } else if ((fileP === null)) {
       return xacErrOpts(opts, "verify", "--verify requires --file <path>", 1n, t0);
@@ -5883,17 +5905,17 @@ export function xacDoVerify(opts: unknown, selfDir: unknown, t0: unknown): unkno
 }
 
 /** Return the 16 MiB cap enforced when snapshotting non-regular stream inputs (pipes, FIFOs, /dev/fd). */
-export function xacInputCap(): unknown {
+export function xacInputCap(): bigint {
   return 16777216n;
 }
 
 /** Check whether a string is a 1..9-digit ASCII decimal file descriptor number. */
-export function xacAllDigitsP(s: unknown): unknown {
+export function xacAllDigitsP(s: string): boolean {
   return ((al_len(s) > 0n) ? ((al_len(s) <= 9n) ? xacAllDigitsLoop(s, 0n, al_len(s)) : null) : null);
 }
 
 /** Tail-recursively verify every byte in a string is an ASCII digit ('0'..'9'). */
-export function xacAllDigitsLoop(s: unknown, i: unknown, n: unknown): unknown {
+export function xacAllDigitsLoop(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return true;
   } else if (((al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
@@ -5904,7 +5926,7 @@ export function xacAllDigitsLoop(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Test whether string s starts with literal prefix pfx. */
-export function xacHasPrefixP(s: unknown, pfx: unknown): unknown {
+export function xacHasPrefixP(s: string, pfx: string): boolean {
   return (al_bool((al_len(s) >= al_len(pfx))) && al_equal(al_sub(s, 0n, al_len(pfx)), pfx));
 }
 
@@ -5913,7 +5935,7 @@ export function xacHasPrefixP(s: unknown, pfx: unknown): unknown {
  * paths (FIFO, char device, socket), nil for ordinary paths.
  */
 /** @caps !fs-ro */
-export function xacStreamFd(p: unknown): unknown {
+export function xacStreamFd(p: string): unknown {
   if (al_equal(p, "/dev/stdin")) {
     return "0";
   } else if ((al_truthy(xacHasPrefixP(p, "/dev/fd/")) && al_truthy(xacAllDigitsP(al_sub(p, 8n, al_len(p)))))) {
@@ -5938,7 +5960,7 @@ export function xacStreamFd(p: unknown): unknown {
  * on /dev/fd), everything is capped with head -c.
  */
 /** @caps !exec */
-export function xacReadStream(p: unknown, fdn: unknown): unknown {
+export function xacReadStream(p: string, fdn: string): XacResult<string> {
   const cap = xacInputCap();
   const script = ((al_len(fdn) > 0n) ? "exec /usr/bin/head -c \"$1\" \"/proc/$PPID/fd/$2\"" : "exec /usr/bin/head -c \"$1\" -- \"$2\"");
   const ex = sysExec(["/bin/sh", "-c", script, "_", String(al_wrap((cap + 1n))), ((al_len(fdn) > 0n) ? fdn : p)], "");
@@ -5957,16 +5979,16 @@ export function xacReadStream(p: unknown, fdn: unknown): unknown {
  * Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files.
  */
 /** @caps (!fs !exec !try) */
-export function xacMatKeys(keys: unknown, opts: unknown, td: unknown): unknown {
-  return xacMatKeysSeen(keys, opts, td, null);
+export function xacMatKeys(keys: XacStrList, opts: XacOpts, td: unknown): XacResult<unknown> {
+  return xacMatKeysSeen(keys, opts, td, new Map());
 }
 
 /**
- * seen: ((orig-path . snapshot) ...) so each distinct stream path is read once
+ * seen: map from normalized stream key to snapshot path so each distinct stream is read once
  * and shared by every option that names it (a pipe cannot be read twice).
  */
 /** @caps (!fs !exec !try) */
-export function xacMatKeysSeen(keys: unknown, opts: unknown, td: unknown, seen: unknown): unknown {
+export function xacMatKeysSeen(keys: XacStrList, opts: XacOpts, td: unknown, seen: XacStrMap): XacResult<unknown> {
   if ((keys === null)) {
     return cons(true, cons(opts, td));
   } else {
@@ -5975,8 +5997,8 @@ export function xacMatKeysSeen(keys: unknown, opts: unknown, td: unknown, seen: 
     const fdn = (((!(p === null)) && stringp(p) && (al_len(p) > 0n)) ? xacStreamFd(p) : null);
     if ((fdn === null)) {
       return xacMatKeysSeen(tail(keys), opts, td, seen);
-    } else if ((!(assoc(xacSeenKey(p, fdn), seen) === null))) {
-      return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, tail(assoc(xacSeenKey(p, fdn), seen)))), td, seen);
+    } else if (seen.has(xacSeenKey(p, fdn))) {
+      return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, seen.get(xacSeenKey(p, fdn)))), td, seen);
     } else {
       return xacLetOkWith(e(cons(null, cons(e, td))), (bytes(xacReadStream(p, fdn)))(dir(((td === null) ? xacMktempDir("xa_cli_in") : cons(true, td)))), (() => {
   const dest = xacPathJoin(dir, (k + ".in"));
@@ -5984,7 +6006,7 @@ export function xacMatKeysSeen(keys: unknown, opts: unknown, td: unknown, seen: 
   return bytesWriteFile(bytes, dest, 384n);
 }));
   if (al_eq(al_at(w, 0n), sym("ok"))) {
-    return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, dest)), dir, cons(cons(xacSeenKey(p, fdn), dest), seen));
+    return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, dest)), dir, mapPut(seen, xacSeenKey(p, fdn), dest));
   } else {
     return cons(null, cons(("cannot snapshot input " + p), dir));
   }
@@ -5997,7 +6019,7 @@ export function xacMatKeysSeen(keys: unknown, opts: unknown, td: unknown, seen: 
  * Remember the path the user typed (snapshot paths are temp files).
  * Normalize a stream path or numeric fd into a deduplication key so pipes are never read twice.
  */
-export function xacSeenKey(p: unknown, fdn: unknown): unknown {
+export function xacSeenKey(p: string, fdn: string): string {
   if ((al_len(fdn) > 0n)) {
     return ("fd:" + fdn);
   } else {
@@ -6006,29 +6028,24 @@ export function xacSeenKey(p: unknown, fdn: unknown): unknown {
 }
 
 /** Record the original user-supplied path under 'orig-<key>' before replacing it with a temp snapshot path. */
-export function xacMatNote(k: unknown, p: unknown, opts: unknown): unknown {
+export function xacMatNote(k: string, p: string, opts: XacOpts): XacOpts {
   return mapPut(opts, ("orig-" + k), p);
 }
 
 /** Return the user's original path label for an option key, falling back to its current value. */
-export function xacOrigLabel(opts: unknown, k: unknown): unknown {
-  const o = opts.get(("orig-" + k));
-  if ((o === null)) {
-    return opts.get(k);
-  } else {
-    return o;
-  }
+export function xacOrigLabel(opts: XacOpts, k: string): unknown {
+  return al_map_get_or(opts, ("orig-" + k), opts.get(k));
 }
 
 /** Whitelist option keys permitted alongside --fmt / --fmt-in-place / --fmt-check. */
-export function xacFmtAllowedKeyP(k: unknown): unknown {
+export function xacFmtAllowedKeyP(k: string): boolean {
   return (al_equal(k, "lean-out-flag") || (al_equal(k, "fmt") || (al_equal(k, "fmt-in-place") || (al_equal(k, "fmt-check") || (al_equal(k, "fmt-bin") || (al_equal(k, "no-letstar") || (al_equal(k, "no-thread") || (al_equal(k, "no-cond") || (al_equal(k, "no-and") || (al_equal(k, "file") || (al_equal(k, "orig-file") || (al_equal(k, "json") || al_equal(k, "backend")))))))))))));
 }
 
 /** Convert an internal options map key back into its user-facing '--flag' spelling for error messages. */
-export function xacFlagForKey(opts: unknown, k: unknown): unknown {
-  if ((al_equal(k, "lean-out") && (!(opts.get("lean-out-flag") === null)))) {
-    return opts.get("lean-out-flag");
+export function xacFlagForKey(opts: XacOpts, k: string): string {
+  if (al_equal(k, "lean-out")) {
+    return al_map_get_or(opts, "lean-out-flag", "--lean-out");
   } else if (al_equal(k, "aln-manifest")) {
     return "--aln-manifest";
   } else {
@@ -6037,21 +6054,12 @@ export function xacFlagForKey(opts: unknown, k: unknown): unknown {
 }
 
 /** Find the first active CLI option key incompatible with --fmt mode. */
-export function xacFmtBadKey(ks: unknown, opts: unknown): unknown {
-  if ((ks === null)) {
-    return null;
-  } else {
-    const k = head(ks);
-    if (((!(opts.get(k) === null)) && (!al_truthy(xacFmtAllowedKeyP(k))))) {
-      return k;
-    } else {
-      return xacFmtBadKey(tail(ks), opts);
-    }
-  }
+export function xacFmtBadKey(ks: XacStrList, opts: XacOpts): unknown {
+  return xacFindBadOptKey(ks, opts, xacFmtAllowedKeyP);
 }
 
 /** Reject formatter-only flags (--fmt-bin, --no-letstar/thread/cond/and) when --fmt is not enabled. */
-export function xacFmtOnlyOptErr(opts: unknown): unknown {
+export function xacFmtOnlyOptErr(opts: XacOpts): unknown {
   if (al_truthy(opts.get("fmt"))) {
     return null;
   } else if ((!(opts.get("fmt-bin") === null))) {
@@ -6070,7 +6078,7 @@ export function xacFmtOnlyOptErr(opts: unknown): unknown {
 }
 
 /** Reject mutually exclusive or incompatible flag combinations with --fmt mode. */
-export function xacFmtConflictErr(opts: unknown): unknown {
+export function xacFmtConflictErr(opts: XacOpts): unknown {
   if ((al_truthy(opts.get("fmt-in-place")) && al_truthy(opts.get("fmt-check")))) {
     return "--fmt-in-place and --fmt-check are mutually exclusive";
   } else if (al_truthy(opts.get("backend-set"))) {
@@ -6092,13 +6100,13 @@ export function xacFmtConflictErr(opts: unknown): unknown {
 }
 
 /** Check whether another CLI mode or input follows --assemble so assembly can chain into it. */
-export function xacHasActionAfterAssemble(opts: unknown): unknown {
+export function xacHasActionAfterAssemble(opts: XacOpts): boolean {
   return (al_bool((!(opts.get("compile-daemon") === null))) || (al_bool((!(opts.get("daemon-start") === null))) || (al_bool((!(opts.get("daemon-stop") === null))) || (al_bool((!(opts.get("daemon-status") === null))) || (al_bool((!(opts.get("eval-fast") === null))) || (al_bool((!(opts.get("verify") === null))) || (al_bool((!(opts.get("verify-native") === null))) || (al_bool((!(opts.get("setup-git-diff") === null))) || (al_bool((!(opts.get("jit-aln") === null))) || (al_bool((!(opts.get("lean") === null))) || (al_bool((!(opts.get("render") === null))) || (al_bool((!(opts.get("expand-macros") === null))) || (al_bool((!(opts.get("emit-air") === null))) || (al_bool((!(opts.get("emit-air-l") === null))) || (al_bool((!(opts.get("file") === null))) || al_bool((!(opts.get("manifest") === null))))))))))))))))));
 }
 
 /** Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes. */
 /** @caps (!io !fs !net !exec !try) */
-export function xacDispatch(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDispatch(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   if (al_truthy(opts.get("help"))) {
     return xacPrintHelp();
   } else if ((al_truthy(opts.get("native")) && (opts.get("verify") === null) && (opts.get("verify-native") === null))) {
@@ -6124,7 +6132,7 @@ export function xacDispatch(opts: unknown, selfDir: unknown, t0: unknown): unkno
 
 /** Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler. */
 /** @caps (!io !fs !net !exec !try) */
-export function xacDispatchBuild(opts: unknown, selfDir: unknown, t0: unknown): unknown {
+export function xacDispatchBuild(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   if (al_truthy(opts.get("reader-self-test"))) {
     return xacReaderSelfTest();
   } else if ((al_truthy(opts.get("native")) && (opts.get("verify") === null) && (opts.get("verify-native") === null))) {
@@ -6163,7 +6171,7 @@ export function xacDispatchBuild(opts: unknown, selfDir: unknown, t0: unknown): 
 }
 
 /** Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test. */
-export function xacRcSnippets(): unknown {
+export function xacRcSnippets(): XacStrList {
   return ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c " + bytesByte(194n) + bytesByte(160n) + "d " + bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "e)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)"), ("(a) ; c" + bytesByte(12n) + "(b)" + bytesByte(11n) + "(c)" + bytesByte(10n) + "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"];
 }
 
@@ -6173,13 +6181,13 @@ export function xacRcSnippets(): unknown {
  * `#!` at byte offset 0 skips to `\n` or EOF.
  */
 /** @caps !try */
-export function xacRcMustParseP(): unknown {
+export function xacRcMustParseP(): boolean {
   return xacRcMustParseLoop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", ("(a" + bytesByte(12n) + "b" + bytesByte(11n) + "c)"), ("(" + bytesByte(194n) + bytesByte(160n) + "d)"), (bytesByte(239n) + bytesByte(187n) + bytesByte(191n) + "(a) (b)"), ("(a) ; c" + bytesByte(13n) + "(b)" + bytesByte(10n) + "(d)")]);
 }
 
 /** Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp. */
 /** @caps !try */
-export function xacRcMustParseLoop(items: unknown): unknown {
+export function xacRcMustParseLoop(items: XacStrList): boolean {
   if ((items === null)) {
     return true;
   } else if (al_eq(al_at(xaTry((() => {
@@ -6193,7 +6201,7 @@ export function xacRcMustParseLoop(items: unknown): unknown {
 
 /** Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases. */
 /** @caps !try */
-export function xacRcFormCountOkP(): unknown {
+export function xacRcFormCountOkP(): boolean {
   const a = xaTry((() => {
   return parseLisp(("(a" + bytesByte(12n) + "b)"));
 }));
@@ -6228,13 +6236,13 @@ export function xacRcFormCountOkP(): unknown {
 }
 
 /** Check that two parsed ASTs are structurally equal and format identically via format-program. */
-export function xacRcSame(a: unknown, b: unknown): unknown {
+export function xacRcSame(a: unknown, b: unknown): boolean {
   return (al_equal(a, b) && al_equal(formatProgram(a), formatProgram(b)));
 }
 
 /** Compare xac-parse-lisp against builtin parse-lisp on one input, requiring matching accept/reject and AST. */
 /** @caps !try */
-export function xacRcCheck(txt: unknown): unknown {
+export function xacRcCheck(txt: string): unknown {
   const b = xaTry((() => {
   return parseLisp(txt);
 }));
@@ -6256,7 +6264,7 @@ export function xacRcCheck(txt: unknown): unknown {
 
 /** Run reader-parity checks over every embedded snippet, returning the first failure message or nil. */
 /** @caps !try */
-export function xacRcCheckAll(items: unknown, i: unknown): unknown {
+export function xacRcCheckAll(items: XacStrList, i: bigint): unknown {
   if ((items === null)) {
     return null;
   } else {
@@ -6283,7 +6291,7 @@ export function xacRcCorpusPath(): unknown {
 
 /** Handle --reader-self-test: verify CLI reader parity and import prescan against the compiler's builtin reader. */
 /** @caps (!io !fs-ro !try) */
-export function xacReaderSelfTest(): unknown {
+export function xacReaderSelfTest(): bigint {
   const e1 = xacRcCheckAll(xacRcSnippets(), 0n);
   const impOk = (al_truthy(xacMayHaveImportP("(def a () '|\"|) (import m)")) ? (al_truthy(xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) ? al_bool((!(al_truthy(xacMayHaveImportP("(def a () 1)"))))) : null) : null);
   const cp = xacRcCorpusPath();
@@ -6316,12 +6324,39 @@ export function xacReaderSelfTest(): unknown {
   }
 }
 
+/** Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes. */
+export function xacNoTypecheckConflictErr(opts: XacOpts): unknown {
+  if ((opts.get("no-typecheck") === null)) {
+    return null;
+  } else if (al_truthy(opts.get("verify"))) {
+    return cons("verify", "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)");
+  } else if (al_truthy(opts.get("lean"))) {
+    return cons("lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)");
+  } else if ((!(opts.get("render") === null))) {
+    return cons("render", "--render cannot be combined with --no-typecheck");
+  } else if (al_truthy(opts.get("daemon-start"))) {
+    return cons("daemon-start", "--daemon-start cannot be combined with --no-typecheck (pass --no-typecheck per request on --fast or --eval-fast)");
+  } else if (al_truthy(opts.get("daemon-stop"))) {
+    return cons("daemon-stop", "--daemon-stop cannot be combined with --no-typecheck");
+  } else if (al_truthy(opts.get("daemon-status"))) {
+    return cons("daemon-status", "--daemon-status cannot be combined with --no-typecheck");
+  } else if ((!(opts.get("setup-git-diff") === null))) {
+    return cons("setup-git-diff", "--setup-git-diff cannot be combined with --no-typecheck");
+  } else if (al_truthy(opts.get("reader-self-test"))) {
+    return cons("cli", "--reader-self-test cannot be combined with --no-typecheck");
+  } else if (((!(opts.get("assemble") === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
+    return cons("assemble", "--assemble cannot be combined with --no-typecheck");
+  } else {
+    return null;
+  }
+}
+
 /** Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch. */
 /** @caps (!io !fs !net !exec !try) */
-export function xaCliMain(): unknown {
+export function xaCliMain(): bigint {
   const t0 = sysTimeNs();
   const argv = sysArgv();
-  const argv0 = ((argv === null) ? "" : head(argv));
+  const argv0 = al_list_head_or(argv, "");
   const args = ((argv === null) ? null : tail(argv));
   const selfDir = argv0;
   if (al_equal(head(args), "--internal-daemon-rpc")) {
@@ -6342,7 +6377,7 @@ export function xaCliMain(): unknown {
   } else {
     return cons("verify-native", ce);
   }
-})() : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
+})() : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
   const ce = xacFmtConflictErr(opts0);
   if ((ce === null)) {
     return null;
@@ -6363,7 +6398,7 @@ export function xaCliMain(): unknown {
   } else {
     return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
   }
-})() : null)))))));
+})() : null))))))));
   if ((!(preErr === null))) {
     return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
   } else {

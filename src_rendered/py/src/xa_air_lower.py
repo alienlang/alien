@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 462 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -47,12 +48,30 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# List of SSA variable names, diagnostic messages, or reserved identifier strings.
+type XaAirLStrList = list[str]
+
+# List of generated or parameter symbol names in AST lowering.
+type XaAirLSymList = list[str]
+
+# Pair of AIR-H opcode strings for compound accessor expansions (`cadr`/`cddr`/etc.).
+type XaAirLStrPair = tuple[str, str]
+
+# String-to-string lookup map used by lowering environments and kind maps.
+type XaAirLStrMap = dict[str, str]
+
+# String membership set used by Tarjan SCC and f64 box-elision analyses.
+type XaAirLStrSet = dict[str, bool]
+
+# Function-name to effect-bitmask map used by interprocedural effect summarization.
+type XaAirLEffMap = dict[str, int]
+
 # Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
-def xa_air_l_fixnum_fits(n):
+def xa_air_l_fixnum_fits(n) -> bool:
     return (al_bool((n >= -1152921504606846976)) and al_bool((n <= 1152921504606846975)))
 
 # Test whether a value is a symbol whose print name equals the target string.
-def xa_air_l_sym_eq(s, target):
+def xa_air_l_sym_eq(s, target: str) -> bool:
     return (symbolp(s) and al_equal(symbol_to_string(s), target))
 
 # Extract the leading symbol name of a list form as a string, or nil for non-symbol heads.
@@ -63,7 +82,7 @@ def xa_air_l_head_name(expr):
         return None
 
 # Concatenate verifier error entries into a single `; `-delimited diagnostic string.
-def xa_air_l_join_errs(errs, acc):
+def xa_air_l_join_errs(errs, acc: str) -> str:
     if (errs is None):
         return acc
     elif pairp(errs):
@@ -79,14 +98,14 @@ def xa_air_l_join_errs(errs, acc):
             return xa_cat3(acc, "; ", s)
 
 # Build an AIR return-type list containing the requested count of `val` entries.
-def xa_air_l_n_vals(n, acc):
+def xa_air_l_n_vals(n: int, acc: XaAirLStrList) -> XaAirLStrList:
     if (n <= 0):
         return acc
     else:
         return xa_air_l_n_vals(al_wrap((n - 1)), cons("val", acc))
 
 # Take the first N elements of a list, padding missing tail slots with nil.
-def xa_air_l_take_n(xs, n, acc):
+def xa_air_l_take_n(xs: list[Any], n: int, acc: list[Any]) -> list[Any]:
     if (n <= 0):
         return reverse(acc)
     elif (xs is None):
@@ -95,18 +114,18 @@ def xa_air_l_take_n(xs, n, acc):
         return xa_air_l_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
 
 # Wrap SSA variable names into `(var <name>)` AIR instruction operands.
-def xa_air_l_map_vars(vnames, acc):
+def xa_air_l_map_vars(vnames: XaAirLStrList, acc: list[Any]) -> list[Any]:
     if (vnames is None):
         return reverse(acc)
     else:
         return xa_air_l_map_vars(tail(vnames), cons([sym("var"), head(vnames)], acc))
 
 # Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
-def xa_air_l_bang_sym_p(x):
+def xa_air_l_bang_sym_p(x) -> bool:
     return ((lambda s: (al_bool((al_len(s) > 1)) and al_bool(al_num_eq(al_at(s, 0), 33))))(symbol_to_string(x)) if symbolp(x) else None)
 
 # Check that a syntactic keyword is not shadowed by a lexical binding or user function.
-def xa_air_l_kw_free_p(nm, env, fn_sigs):
+def xa_air_l_kw_free_p(nm: str, env, fn_sigs) -> bool:
     return (al_bool((xa_sb_has_p(nm, env) is None)) and al_bool((xa_sb_has_p(nm, fn_sigs) is None)))
 
 # State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 25-slot cold
@@ -596,9 +615,11 @@ def xa_air_l_guard_kind(typ):
         hs = string_downcase(symbol_to_string(head(typ)))
         if al_equal(hs, "pair"):
             return "pair"
-        elif (al_equal(hs, "vec") or al_equal(hs, "vector")):
+        elif al_equal(hs, "list"):
+            return "list"
+        elif (al_equal(hs, "vec") or al_equal(hs, "vector") or al_equal(hs, "!vec")):
             return "vec"
-        elif al_equal(hs, "map"):
+        elif (al_equal(hs, "map") or al_equal(hs, "!map")):
             return "map"
         else:
             return None
@@ -1472,7 +1493,7 @@ def xa_air_l_pred_kind(hn):
         return None
 
 # Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
-def xa_air_l_cmp_op(hn):
+def xa_air_l_cmp_op(hn: str):
     if al_equal(hn, "<"):
         return "h.lt"
     elif al_equal(hn, "<="):
@@ -1501,7 +1522,7 @@ def xa_air_l_cmp_op(hn):
         return None
 
 # Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode.
-def xa_air_l_unary_h_op(hn):
+def xa_air_l_unary_h_op(hn: str):
     if al_equal(hn, "car"):
         return "h.car"
     elif al_equal(hn, "cdr"):
@@ -1514,7 +1535,7 @@ def xa_air_l_unary_h_op(hn):
         return None
 
 # Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes.
-def xa_air_l_compound_pair_ops(hn):
+def xa_air_l_compound_pair_ops(hn: str):
     if al_equal(hn, "cadr"):
         return cons("h.cdr", "h.car")
     elif al_equal(hn, "cddr"):
@@ -1527,7 +1548,7 @@ def xa_air_l_compound_pair_ops(hn):
         return None
 
 # Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode.
-def xa_air_l_binary_h_op(hn):
+def xa_air_l_binary_h_op(hn: str):
     if al_equal(hn, "fx+"):
         return "h.fx.add"
     elif al_equal(hn, "fx*"):
@@ -4682,7 +4703,7 @@ def xa_air_l_build_leff_adj(infos, leff_m, adj_m):
         return xa_air_l_build_leff_adj(tail(infos), xa_sb_put(nth(0, info), nth(1, info), leff_m), xa_sb_put(nth(0, info), nth(2, info), adj_m))
 
 # Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
-def xa_air_l_has_str_p(xs, target):
+def xa_air_l_has_str_p(xs: XaAirLStrList, target: str) -> bool:
     if (xs is None):
         return None
     elif al_equal(head(xs), target):
@@ -4691,7 +4712,7 @@ def xa_air_l_has_str_p(xs, target):
         return xa_air_l_has_str_p(tail(xs), target)
 
 # Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-def xa_air_l_tarjan_pop_scc(scc_stk, on_scc, root, scc_acc):
+def xa_air_l_tarjan_pop_scc(scc_stk: XaAirLStrList, on_scc: XaAirLStrSet, root: str, scc_acc: XaAirLStrList) -> list[Any]:
     if (scc_stk is None):
         return [scc_acc, None, on_scc]
     else:
@@ -4705,7 +4726,7 @@ def xa_air_l_tarjan_pop_scc(scc_stk, on_scc, root, scc_acc):
             return xa_air_l_tarjan_pop_scc(rem_stk, on1, root, acc1)
 
 # Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-def xa_air_l_scc_callees_eff(callees, eff_m, acc):
+def xa_air_l_scc_callees_eff(callees: XaAirLStrList, eff_m: XaAirLEffMap, acc: int) -> int:
     if (callees is None):
         return acc
     else:
@@ -4840,7 +4861,7 @@ def xa_air_l_lower_mod_forms_opts(mod_name, forms, top_fn_name, pure_clo_verifie
     return xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, None)
 
 # Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
-def xa_air_l_cmod_in_str_list_p(s, xs):
+def xa_air_l_cmod_in_str_list_p(s: str, xs: XaAirLStrList) -> bool:
     if (xs is None):
         return None
     elif al_equal(s, head(xs)):
@@ -4849,7 +4870,7 @@ def xa_air_l_cmod_in_str_list_p(s, xs):
         return xa_air_l_cmod_in_str_list_p(s, tail(xs))
 
 # Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-def xa_air_l_cmod_tag_sym_name(pt):
+def xa_air_l_cmod_tag_sym_name(pt: str) -> str:
     low = string_downcase(pt)
     if ((al_len(low) >= 7) and al_equal(al_sub(low, 0, 7), "struct:")):
         return ("__struct_" + al_sub(low, 7, al_len(low)))
@@ -4857,7 +4878,7 @@ def xa_air_l_cmod_tag_sym_name(pt):
         return ("__struct_" + low)
 
 # Collapse a function body expression list into a single expression (wrapping multi-form bodies in `progn`).
-def xa_air_l_cmod_body_expr(body):
+def xa_air_l_cmod_body_expr(body: list[Any]):
     if (body is None):
         return None
     elif (tail(body) is None):
@@ -4870,6 +4891,8 @@ def xa_air_l_cmod_body_expr(body):
 def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
+    elif al_equal(pt, "pvec"):
+        return [sym("and"), [sym("__xa_b_vecp"), var_sym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], 5], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), sym("__pvec")]]]
     else:
         nf = xa_typ_struct_nf(pt, cmod)
         if numberp(nf):
@@ -4913,7 +4936,7 @@ def xa_air_l_cmod_has_struct_param_p(ptypes, cmod):
             return xa_air_l_cmod_has_struct_param_p(tail(ptypes), cmod)
 
 # Zip parameter symbols with their declared types in reverse order for inside-out guard wrapping.
-def xa_air_l_cmod_rev_param_types(params, ptypes, pacc, tacc):
+def xa_air_l_cmod_rev_param_types(params: list[Any], ptypes: list[Any], pacc: list[Any], tacc: list[Any]) -> tuple[list[Any], list[Any]]:
     if (params is None):
         return cons(pacc, tacc)
     else:
@@ -4922,7 +4945,7 @@ def xa_air_l_cmod_rev_param_types(params, ptypes, pacc, tacc):
         return xa_air_l_cmod_rev_param_types(tail(params), npt, cons(head(params), pacc), cons(pt, tacc))
 
 # Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order.
-def xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod):
+def xa_air_l_cmod_wrap_param_guards_rev(rparams: list[Any], rptypes: list[Any], body: list[Any], cmod) -> list[Any]:
     if ((rparams is None) or (rptypes is None)):
         return body
     else:
@@ -4935,12 +4958,12 @@ def xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod):
 # The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
 # `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 # are alpha-renamed first.
-def xa_air_l_cmod_guard_reserved_names():
+def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
     return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
 
 # Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 # struct/ADT guards.
-def xa_air_l_cmod_any_reserved_param_p(params):
+def xa_air_l_cmod_any_reserved_param_p(params: list[Any]) -> bool:
     if (params is None):
         return None
     elif (symbolp(head(params)) and al_truthy(xa_air_l_cmod_in_str_list_p(str(head(params)), xa_air_l_cmod_guard_reserved_names()))):
@@ -4950,7 +4973,7 @@ def xa_air_l_cmod_any_reserved_param_p(params):
 
 # Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 # by user parameters.
-def xa_air_l_cmod_guard_fresh_params(params, idx, acc):
+def xa_air_l_cmod_guard_fresh_params(params: list[Any], idx: int, acc: XaAirLSymList) -> XaAirLSymList:
     if (params is None):
         return reverse(acc)
     else:
@@ -4958,7 +4981,7 @@ def xa_air_l_cmod_guard_fresh_params(params, idx, acc):
 
 # Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
 # skipping a fixnum-only return guard).
-def xa_air_l_cmod_raw_i64_ref_p(body):
+def xa_air_l_cmod_raw_i64_ref_p(body: list[Any]) -> bool:
     if (pairp(body) and (tail(body) is None)):
         e = head(body)
         return (pairp(e) and (symbolp(head(e)) and al_equal(str(head(e)), "__xa_raw_i64_ref")))
@@ -4990,7 +5013,7 @@ def xa_air_l_cmod_raw_i64_ctor_p(rtype, body, cmod):
 def xa_air_l_cmod_type_sym_name(tc, allowbig):
     if (al_truthy(allowbig) and al_equal(tc, 1)):
         return None
-    elif ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool")):
+    elif ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool") or al_equal(tc, "pvec")):
         return None
     elif al_equal(tc, 1):
         return "i64"
@@ -6121,7 +6144,7 @@ def xa_air_h2l_known_vec_new_p(opnd, valtbl):
     return ((lambda ve: (al_bool((not (ve is None))) and al_equal(str(nth(5, ve)), "h.vec.new")))(xa_air_v_val_entry(xa_air_v_op_arg1(opnd), valtbl)) if al_eq(xa_air_v_op_tag(opnd), sym("var")) else None)
 
 # Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1.
-def xa_air_h2l_pow2_exp_loop(n, k):
+def xa_air_h2l_pow2_exp_loop(n, k: int) -> int:
     if (k > 59):
         return -1
     elif al_num_eq(n, 1):
@@ -6132,14 +6155,14 @@ def xa_air_h2l_pow2_exp_loop(n, k):
         return xa_air_h2l_pow2_exp_loop(al_div(n, 2), al_wrap((k + 1)))
 
 # Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise.
-def xa_air_h2l_pow2_exp(n):
+def xa_air_h2l_pow2_exp(n) -> int:
     if ((not numberp(n)) or f64p(n) or (n <= 1)):
         return -1
     else:
         return xa_air_h2l_pow2_exp_loop(n, 0)
 
 # Compute `2^k` iteratively for building power-of-two modulo bitmasks.
-def xa_air_h2l_pow2_val_loop(k, acc):
+def xa_air_h2l_pow2_val_loop(k: int, acc):
     if (k <= 0):
         return acc
     else:
@@ -7467,16 +7490,16 @@ def xa_air_h2l_scan_f64_uses_blks(blocks, b, nb, valtbl, subst, def_blk, kmap, m
         return xa_air_h2l_scan_f64_uses_blks(blocks, al_wrap((b + 1)), nb, valtbl, subst, def_blk, kmap, mb2)
 
 # Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
-def xa_air_h2l_build_elide_set(cands, must_box, acc):
+def xa_air_h2l_build_elide_set(cands: XaAirLStrList, must_box: XaAirLStrSet, acc: XaAirLStrSet) -> XaAirLStrSet:
     if (cands is None):
         return acc
     else:
         v = head(cands)
-        return xa_air_h2l_build_elide_set(tail(cands), must_box, (acc if al_truthy(xa_sb_has_p(v, must_box)) else xa_sb_put(v, True, acc)))
+        return xa_air_h2l_build_elide_set(tail(cands), must_box, (acc if (v in must_box) else map_put(acc, v, True)))
 
 # Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
 # so their heap boxing can be skipped.
-def xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst, kmap):
+def xa_air_h2l_f64_elide_set(blocks: list[Any], nb: int, valtbl, subst, kmap) -> XaAirLStrSet:
     dr = xa_air_h2l_scan_f64_defs_blks(blocks, 0, nb, valtbl, subst, kmap, {}, None)
     cands = tail(dr)
     if (cands is None):
@@ -7510,7 +7533,7 @@ def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, st):
         return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, xa_air_h2l_close_blk(nterm, st2))
 
 # Check whether a block contains any arena or catch region enter/exit instruction.
-def xa_air_h2l_insts_has_region_p(insts, i, n):
+def xa_air_h2l_insts_has_region_p(insts: list[Any], i: int, n: int) -> bool:
     if (i >= n):
         return None
     else:
@@ -7522,7 +7545,7 @@ def xa_air_h2l_insts_has_region_p(insts, i, n):
 
 # Check whether a function contains any region or handler block (which disables shared trap blocks
 # across region boundaries).
-def xa_air_h2l_fn_has_region_p(blocks, b, nb):
+def xa_air_h2l_fn_has_region_p(blocks: list[Any], b: int, nb: int) -> bool:
     if (b >= nb):
         return None
     else:

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,10 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -483,7 +487,7 @@ def xa_std_scan_run(s, idx, n, term):
         else:
             return xa_std_scan_run(s, (idx + 1), n, term)
 
-# Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+# Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 def xa_std_scan_str(s, idx, n, acc, term):
     e = xa_std_scan_run(s, idx, n, term)
     acc2 = (cons(al_sub(s, idx, e), acc) if (e > idx) else acc)
@@ -491,7 +495,7 @@ def xa_std_scan_str(s, idx, n, acc, term):
         if ((e < n) and al_equal(al_at(s, e), term)):
             return cons((e + 1), xa_std_join_rev(acc2))
         else:
-            raise RuntimeError(("Unterminated string literal" if al_equal(term, 34) else "Unterminated |symbol|"))
+            return cons(None, ("Unterminated string literal" if al_equal(term, 34) else "Unterminated |symbol|"))
     elif al_equal(al_at(s, e), term):
         return cons((e + 1), xa_std_join_rev(acc2))
     else:
@@ -503,10 +507,10 @@ def xa_std_scan_str_esc(s, idx, n, acc, term):
     rep = xa_std_unesc(nxtch)
     return xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
 
-# Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+# Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 def xa_std_tok_loop(s, idx, n, acc):
     if (idx >= n):
-        return reverse(acc)
+        return cons(True, reverse(acc))
     else:
         cc = char_code(string_ref(s, idx))
         if al_truthy(xa_std_is_ws(cc)):
@@ -547,14 +551,20 @@ def xa_std_tok_str(s, idx, n, acc):
     res = xa_std_scan_str(s, idx, n, None, 34)
     nidx = head(res)
     sv = tail(res)
-    return xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
+    if (nidx is None):
+        return cons(None, sv)
+    else:
+        return xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
 
 # |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
 def xa_std_tok_bar(s, idx, n, acc):
     res = xa_std_scan_str(s, idx, n, None, 124)
     nidx = head(res)
     sv = tail(res)
-    return xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
+    if (nidx is None):
+        return cons(None, sv)
+    else:
+        return xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
 
 # Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 def xa_std_all_digits(s, idx, n):
@@ -680,19 +690,19 @@ def xa_std_close_list(ritems):
     else:
         return xa_std_fix_dots(ritems, None)
 
-# Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+# Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
 def xa_std_close_vec(ritems):
     if al_truthy(xa_std_dot_penult_p(ritems)):
-        raise RuntimeError("Dotted pair syntax not allowed inside vector literal")
+        return cons(None, "Dotted pair syntax not allowed inside vector literal")
     else:
-        return vec(*(xa_std_fix_dots(ritems, None)))
+        return cons(True, vec(*(xa_std_fix_dots(ritems, None))))
 
-# Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+# Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
 def xa_std_close_frame(fkind, ritems):
     if al_equal(fkind, 2):
         return xa_std_close_vec(ritems)
     else:
-        return xa_std_close_list(ritems)
+        return cons(True, xa_std_close_list(ritems))
 
 # Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
 def xa_std_attach(val, stk, kstk, qstk, toks):
@@ -702,12 +712,12 @@ def xa_std_attach(val, stk, kstk, qstk, toks):
     nqstk = cons(None, tail(qstk))
     return xa_std_parse_loop(toks, nstk, kstk, nqstk)
 
-# Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+# Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
 def xa_std_parse_end(stk, qstk):
     if (pairp(tail(stk)) or (not (head(qstk) is None))):
-        raise RuntimeError("Unclosed '(' or '#(' or dangling quote")
+        return [sym("err"), "Unclosed '(' or '#(' or dangling quote"]
     else:
-        return xa_std_fix_dots(head(stk), None)
+        return [sym("ok"), xa_std_fix_dots(head(stk), None)]
 
 # Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
 def xa_std_parse_loop(toks, stk, kstk, qstk):
@@ -734,22 +744,36 @@ def xa_std_parse_loop(toks, stk, kstk, qstk):
             atom = xa_std_parse_atom(val)
             return xa_std_attach(atom, stk, kstk, qstk, rem)
 
-# Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+# Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
 def xa_std_parse_rparen(rem, stk, kstk, qstk):
     if (tail(stk) is None):
-        raise RuntimeError("Unexpected ')'")
+        return [sym("err"), "Unexpected ')'"]
     elif (not (head(qstk) is None)):
-        raise RuntimeError("Dangling quote before ')'")
+        return [sym("err"), "Dangling quote before ')'"]
     else:
         closed = xa_std_close_frame(head(kstk), head(stk))
-        return xa_std_attach(closed, tail(stk), tail(kstk), tail(qstk), rem)
+        if (head(closed) is None):
+            return [sym("err"), tail(closed)]
+        else:
+            return xa_std_attach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem)
+
+# Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+def xa_std_parse_lisp_try(src):
+    n = al_len(src)
+    start = ((lambda nl: ((nl + 1) if (nl < n) else n))(xa_std_skip_comment(src, 2, n)) if ((n >= 2) and al_equal(char_code(string_ref(src, 0)), 35) and al_equal(char_code(string_ref(src, 1)), 33)) else 0)
+    tres = xa_std_tok_loop(src, start, n, None)
+    if (head(tres) is None):
+        return [sym("err"), tail(tres)]
+    else:
+        return xa_std_parse_loop(tail(tres), [None], [0], [None])
 
 # Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 def xa_std_parse_lisp(src):
-    n = al_len(src)
-    start = ((lambda nl: ((nl + 1) if (nl < n) else n))(xa_std_skip_comment(src, 2, n)) if ((n >= 2) and al_equal(char_code(string_ref(src, 0)), 35) and al_equal(char_code(string_ref(src, 1)), 33)) else 0)
-    toks = xa_std_tok_loop(src, start, n, None)
-    return xa_std_parse_loop(toks, [None], [0], [None])
+    r = xa_std_parse_lisp_try(src)
+    if al_eq(r[0], sym("ok")):
+        return r[1]
+    else:
+        raise RuntimeError(r[1])
 
 # ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
 # A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",

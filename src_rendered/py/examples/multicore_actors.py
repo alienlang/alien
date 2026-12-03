@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 7 fns, 1 structs | 5 effectful]
-# effects: spawn=6
+# [Alien pure view (python) | 8 fns, 1 structs | 6 effectful]
+# effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -19,9 +19,15 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 
+type WorkerId = int
+
+type WorkerPids = list[Pid]
+
+type EchoTuple = list[Any]
+
 @dataclass(frozen=True)
 class WorkResult:
-    id: int
+    id: WorkerId
     val: int
 
 @dataclass(frozen=True)
@@ -61,8 +67,17 @@ def dbl_str(s: str, k: int) -> str:
 # Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 # local
 # !caps: !actors
-def worker(parent: Pid, id: int, n: int):
+def worker(parent: Pid, id: WorkerId, n: int):
     return send(parent, WorkResult(id, fib(n, 0, 1)))
+
+# Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+# local
+# !caps: !actors
+def spawn_fib_workers(parent: Pid, ids: list[WorkerId], n: int, acc: WorkerPids) -> WorkerPids:
+    if (ids is None):
+        return reverse(acc)
+    else:
+        return spawn_fib_workers(parent, tail(ids), n, cons(spawn(worker, [parent, head(ids), n]), acc))
 
 # Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
 # local
@@ -96,7 +111,7 @@ def echo_bin(parent: Pid):
 # Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
 # local
 # !caps: !actors
-def recv_echo():
+def recv_echo() -> EchoTuple:
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         raise RuntimeError("Timed out waiting for EchoReply")
@@ -110,10 +125,7 @@ def recv_echo():
 # !caps: !actors
 def demo():
     me = self()
-    _p1 = spawn(worker, [me, 1, 30])
-    _p2 = spawn(worker, [me, 2, 30])
-    _p3 = spawn(worker, [me, 3, 30])
-    _p4 = spawn(worker, [me, 4, 30])
+    _workers = spawn_fib_workers(me, [1, 2, 3, 4], 30, None)
     total = collect_results(4, 0)
     big = dbl_str("ALIEN001", 17)
     _p = send(me, big)

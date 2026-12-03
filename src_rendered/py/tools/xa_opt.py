@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 525 fns, 0 structs | 43 effectful]
+# [Alien pure view (python) | 546 fns, 0 structs | 42 effectful]
 # effects: sys-exec=12
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -45,6 +46,18 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
+def al_list_head_or(xs, d):  # head of list or default when empty
+    if xs is None: return d
+    if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
+    return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Hygienic Result short-circuiting binders for (cons t val) / (cons nil err).
@@ -57,7 +70,7 @@ defmacro(xao_let_ok_or, err_fn(bnds, _rest, body), ((None if (body is None) else
 defmacro(xao_fold_fx_bin, op(a, b), quasiquote((lambda a_, b_: (xao_fold_fixnum_result(unquote(op)(a_, b_)) if (al_truthy(xao_fixnum_fits(a_)) and al_truthy(xao_fixnum_fits(b_))) else cons(None, None)))(unquote(a), unquote(b))))
 
 # Concise law builder: quotes name, vars, lhs, rhs, fwd-pure, bwd-pure.
-defmacro(xao_def_law, name(is_bidi, vars, lhs, rhs, _rest, opts), (lambda fp, bp, fr, br: quasiquote(xao_make_law_ex([sym("unquote"), sym("name")], unquote(is_bidi), [sym("unquote"), sym("vars")], [sym("unquote"), sym("lhs")], [sym("unquote"), sym("rhs")], [sym("unquote"), sym("fp")], [sym("unquote"), sym("bp")], unquote(fr), unquote(br))))((head(opts) if pairp(opts) else None), (head(tail(opts)) if (pairp(opts) and pairp(tail(opts))) else None), (nth(2, opts) if (pairp(opts) and pairp(tail(opts)) and pairp(tail(tail(opts)))) else None), (nth(3, opts) if (pairp(opts) and pairp(tail(opts)) and pairp(tail(tail(opts))) and pairp(tail(tail(tail(opts))))) else None)))
+defmacro(xao_def_law, name(is_bidi, vars, lhs, rhs, _rest, opts), (lambda fp, bp, fr, br: quasiquote(xao_make_law_ex([sym("unquote"), sym("name")], unquote(is_bidi), [sym("unquote"), sym("vars")], [sym("unquote"), sym("lhs")], [sym("unquote"), sym("rhs")], [sym("unquote"), sym("fp")], [sym("unquote"), sym("bp")], unquote(fr), unquote(br))))(al_list_head_or(opts, None), (head(tail(opts)) if (pairp(opts) and pairp(tail(opts))) else None), (nth(2, opts) if (pairp(opts) and pairp(tail(opts)) and pairp(tail(tail(opts)))) else None), (nth(3, opts) if (pairp(opts) and pairp(tail(opts)) and pairp(tail(tail(opts))) and pairp(tail(tail(tail(opts))))) else None)))
 
 # Eager self-test runner (runs every form without short-circuiting) + kept check.
 defmacro(xao_all_pass, _rest(forms), (quasiquote(al_bool((not al_truthy(None)))) if (forms is None) else (head(forms) if (tail(forms) is None) else quasiquote((lambda ok_, rest_: (rest_ if al_truthy(ok_) else None))(unquote(head(forms)), xao_all_pass(unquote_splicing(tail(forms))))))))
@@ -69,9 +82,117 @@ defmacro(xao_st_kept, name(expr, laws), quasiquote((lambda e_: xao_st_check_opt(
 # Check that a form is a proper list of an exact length.
 defmacro(xao_list_len_eq, xs(n), quasiquote(al_bool(al_num_eq(xao_proper_list_len(unquote(xs)), unquote(n)))))
 
+# List of strings.
+type XaoStrList = list[str]
+
+# List of symbols.
+type XaoSymList = list[str]
+
+# List of integer e-node / e-class IDs.
+type XaoIntList = list[int]
+
+# List of rewrite guard requirements ((var . kind) pairs).
+type XaoReqList = list[tuple[str, str]]
+
+# Set of string keys (type parameter scopes, seen theorem/binder names, visited module paths).
+type XaoStrSet = dict[str, bool]
+
+# Unique linear builder for string sets.
+type XaoUniqStrSet = dict[str, bool]
+
+# Set of symbol keys (built-in law names, relevant ops, impure functions, macro names).
+type XaoSymSet = dict[str, bool]
+
+# Unique linear builder for symbol sets.
+type XaoUniqSymSet = dict[str, bool]
+
+# Lexical/top-level shadow set holding symbols including `t` (statically `bool`).
+type XaoShadowSet = dict[Any, bool]
+
+# Unique linear builder for lexical/top-level shadow sets.
+type XaoUniqShadowSet = dict[Any, bool]
+
+# Set of integer node/class IDs (reduced markers, visited extraction classes).
+type XaoIntSet = dict[int, bool]
+
+# Unique linear builder for integer ID sets.
+type XaoUniqIntSet = dict[int, bool]
+
+# Union-find parent table mapping e-node/e-class IDs to parent IDs.
+type XaoIntMap = dict[int, int]
+
+# Unique linear builder for union-find parent tables.
+type XaoUniqIntMap = dict[int, int]
+
+# Substitution environment mapping pattern variable symbols to e-class/e-node IDs.
+type XaoSymIntMap = dict[str, int]
+
+# Unique linear builder for pattern-variable-to-ID environments.
+type XaoUniqSymIntMap = dict[str, int]
+
+# Symbol-keyed map to strings (Lean 4 certificate variable-to-term environment).
+type XaoSymStrMap = dict[str, str]
+
+# Symbol-keyed map to arbitrary values (known int/fix/list var info, sexp substitution envs, pred envs).
+type XaoSymAnyMap = dict[str, Any]
+
+# Name-indexed map of compiled rewrite law vectors.
+type XaoLawMap = dict[str, list[Any]]
+
+# Unique linear builder for name-indexed law maps.
+type XaoUniqLawMap = dict[str, list[Any]]
+
+# E-graph raw node table mapping e-node IDs to node-data vectors.
+type XaoRawTable = dict[int, list[Any]]
+
+# E-graph hash-cons table mapping canonical e-nodes to canonical e-node IDs.
+type XaoHconsMap = dict[Any, int]
+
+# Unique linear builder for e-graph hash-cons tables.
+type XaoUniqHconsMap = dict[Any, int]
+
+# E-graph class membership table mapping root class IDs to member node ID lists.
+type XaoClassMap = dict[int, XaoIntList]
+
+# Unique linear builder for e-graph class membership tables.
+type XaoUniqClassMap = dict[int, XaoIntList]
+
+# Operator index mapping operator symbols to lists of canonical e-node IDs.
+type XaoOpnidsMap = dict[str, XaoIntList]
+
+# Unique linear builder for operator-to-node-ID indices.
+type XaoUniqOpnidsMap = dict[str, XaoIntList]
+
+# Operator index mapping operator symbols to lists of directed rewrite rule vectors.
+type XaoOpRulesMap = dict[str, list[list[Any]]]
+
+# Bellman-Ford extraction cost table mapping root class IDs to (cost . best-nid) pairs.
+type XaoCostMap = dict[int, tuple[int, int]]
+
+# Unique linear builder for extraction cost tables.
+type XaoUniqCostMap = dict[int, tuple[int, int]]
+
+# Proof-graph adjacency table mapping e-node IDs to incident edge records.
+type XaoAdjMap = dict[int, list[list[Any]]]
+
+# Unique linear builder for proof-graph adjacency tables.
+type XaoUniqAdjMap = dict[int, list[list[Any]]]
+
+# BFS parent table mapping visited e-node IDs to (parent-nid . (fwd-p . edge)) records.
+type XaoBfsParMap = dict[int, tuple[int, tuple[bool, list[Any]]]]
+
+# Unique linear builder for BFS parent tables.
+type XaoUniqBfsParMap = dict[int, tuple[int, tuple[bool, list[Any]]]]
+
+# Module export table mapping lowercased module names to exported shadow symbol sets.
+type XaoModExports = dict[str, XaoShadowSet]
+
+# CLI options map keyed by option name strings.
+type XaoOptsMap = dict[str, Any]
+
 # Write text to stdout without duplicating a trailing newline.
 # !caps: !io
-def xao_write_stdout(s):
+def xao_write_stdout(s: str):
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
@@ -82,7 +203,7 @@ def xao_write_stdout(s):
 
 # Write text to stderr, falling back to stdout if /dev/stderr is absent.
 # !caps: (!io !fs)
-def xao_write_stderr(s):
+def xao_write_stderr(s: str):
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
@@ -96,23 +217,32 @@ def xao_write_stderr(s):
 
 # Report a fatal xa_opt CLI error to stderr and return exit code 1.
 # !caps: (!io !fs)
-def xao_err(msg):
+def xao_err(msg: str) -> int:
     xao_write_stderr(("xa_opt: error: " + msg + "\n"))
     return 1
 
-# Tail-recursively prepend reversed list elements onto a tail without stack growth.
+# Tail-recursively prepend reversed list elements onto a tail (proper list or dotted atom) without stack growth.
 def xao_rev_append(rxs, tail_2):
     if (rxs is None):
         return tail_2
     else:
         return xao_rev_append(tail(rxs), cons(head(rxs), tail_2))
 
-# Concatenate two lists in O(n) via tail-recursive reverse-append.
-def xao_append_fast(a, b):
-    return xao_rev_append(reverse(a), b)
+# Concatenate two proper lists in O(n) via tail-recursive reverse-append.
+def xao_append_fast[A](xs: list[A], ys: list[A]) -> list[A]:
+    return xao_rev_append(reverse(xs), ys)
+
+# Check that a value is a proper list whose every element satisfies a checked predicate.
+def xao_proper_list_all_p(xs, pred: Callable[[Any], bool]) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and al_truthy(pred(head(xs)))):
+        return xao_proper_list_all_p(tail(xs), pred)
+    else:
+        return None
 
 # Tail-recursive proper-list length counter returning -1 on dotted lists.
-def xao_proper_list_len_loop(xs, acc):
+def xao_proper_list_len_loop(xs, acc: int) -> int:
     if (xs is None):
         return acc
     elif pairp(xs):
@@ -121,24 +251,56 @@ def xao_proper_list_len_loop(xs, acc):
         return -1
 
 # Return the length of a proper list, or -1 if the value is improper/dotted.
-def xao_proper_list_len(xs):
+def xao_proper_list_len(xs) -> int:
     return xao_proper_list_len_loop(xs, 0)
 
+# Return true if a value is a non-nil symbol.
+def xao_non_nil_sym_p(x) -> bool:
+    return (symbolp(x) and al_bool((not (x is None))))
+
 # Verify that every element of a proper list is a symbol (used for law variable lists).
-def xao_all_symbols_p(xs):
-    if (xs is None):
+def xao_all_symbols_p(xs) -> bool:
+    return xao_proper_list_all_p(xs, symbolp)
+
+# Verify that every element of a proper list is a non-nil symbol (for function and type parameter headers).
+def xao_all_non_nil_syms_p(xs) -> bool:
+    return xao_proper_list_all_p(xs, xao_non_nil_sym_p)
+
+# Validate a def/def-/defun/defun-local header: a non-nil symbol or a proper list (name tp1 ...) of non-nil symbols.
+def xao_fn_hdr_valid_p(hdr):
+    if (symbolp(hdr) and (not (hdr is None))):
         return True
-    elif (pairp(xs) and symbolp(head(xs))):
-        return xao_all_symbols_p(tail(xs))
+    elif (pairp(hdr) and al_truthy(xao_proper_list_p(hdr)) and symbolp(head(hdr)) and (not (head(hdr) is None)) and pairp(tail(hdr)) and al_truthy(xao_all_non_nil_syms_p(tail(hdr)))):
+        return True
     else:
         return None
 
-# Prepend a symbol onto a list only if not already present.
-def xao_add_uniq_sym(sym_2, xs):
-    if al_truthy(member(sym_2, xs)):
+# Extract the function name symbol from a plain or parameterized (name tp1 ...) function header, or nil if invalid.
+def xao_fn_hdr_name(hdr):
+    if (symbolp(hdr) and (not (hdr is None))):
+        return hdr
+    elif (pairp(hdr) and al_truthy(xao_proper_list_p(hdr)) and symbolp(head(hdr)) and (not (head(hdr) is None)) and pairp(tail(hdr)) and al_truthy(xao_all_non_nil_syms_p(tail(hdr)))):
+        return head(hdr)
+    else:
+        return None
+
+# Extract the explicit type parameter list from a parameterized (name tp1 ...) function header, or nil.
+def xao_fn_hdr_tparams(hdr):
+    if (pairp(hdr) and al_truthy(xao_proper_list_p(hdr)) and symbolp(head(hdr)) and (not (head(hdr) is None)) and pairp(tail(hdr)) and al_truthy(xao_all_non_nil_syms_p(tail(hdr)))):
+        return tail(hdr)
+    else:
+        return None
+
+# Prepend an element onto a list only if not already present (preserving membership uniqueness).
+def xao_add_uniq_elem[A](x: A, xs: list[A]) -> list[A]:
+    if al_truthy(member(x, xs)):
         return xs
     else:
-        return cons(sym_2, xs)
+        return cons(x, xs)
+
+# Prepend a symbol onto a list only if not already present.
+def xao_add_uniq_sym(s: str, xs: XaoSymList) -> XaoSymList:
+    return xao_add_uniq_elem(s, xs)
 
 # Check whether an integer falls within Alien's signed 61-bit tagged fixnum range.
 def xao_fixnum_fits(n):
@@ -223,7 +385,7 @@ def xao_executable_p(path):
     return (al_bool((not (st is None))) and (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0)))))
 
 # Push vector elements in reverse index order onto an explicit traversal stack.
-def xao_push_vec_elems(v, idx, stk):
+def xao_push_vec_elems[A](v: list[A], idx: int, stk: list[A]) -> list[A]:
     if (idx < 0):
         return stk
     else:
@@ -395,7 +557,8 @@ def xao_fl_dec(x):
 def xao_tok_delim_p(c):
     return (al_bool(al_num_eq(c, 32)) or (al_bool(al_num_eq(c, 9)) or (al_bool(al_num_eq(c, 10)) or (al_bool(al_num_eq(c, 13)) or (al_bool(al_num_eq(c, 40)) or (al_bool(al_num_eq(c, 41)) or (al_bool(al_num_eq(c, 59)) or (al_bool(al_num_eq(c, 34)) or (al_bool(al_num_eq(c, 39)) or (al_bool(al_num_eq(c, 44)) or al_bool(al_num_eq(c, 96))))))))))))
 
-def xao_skip_comment(s, i, n):
+# Advance past a line comment up to the terminating newline or end of text.
+def xao_skip_comment(s: str, i: int, n: int) -> int:
     if (i >= n):
         return n
     elif al_num_eq(al_at(s, i), 10):
@@ -615,19 +778,19 @@ def xao_lc_first(msg):
     else:
         return msg
 
-# Parse Alien source via builtin parse-lisp under xa-try and encode f64 leaves for the e-graph.
-# !caps: !try
-def xao_parse_lisp(src):
-    r = xa_try((lambda : parse_lisp(src)))
+# Parse Alien source via pure builtin try-parse-lisp and encode f64 leaves for the e-graph.
+def xao_parse_lisp(src: str) -> tuple[bool, Any]:
+    r = try_parse_lisp(src)
     if al_eq(al_at(r, 0), sym("ok")):
         return cons(True, xao_enc_with_hint(al_at(r, 1), al_bool((bytes_find_byte(src, 0, 37) >= 0))))
     else:
         return cons(None, xao_lc_first(al_at(r, 1)))
 
 # Thread-last (->>) shape validation matching alien-compiler / alien-lean / alien-verify (One Reader parity).
-def xao_thread_bad_head_p(hn):
+def xao_thread_bad_head_p(hn: str) -> bool:
     return (al_equal(hn, "quote") or (al_equal(hn, "__xa_vec_lit") or (al_equal(hn, "if") or (al_equal(hn, "cond") or (al_equal(hn, "case") or (al_equal(hn, "match") or (al_equal(hn, "recv-match") or (al_equal(hn, "let") or (al_equal(hn, "let*") or (al_equal(hn, "par-let") or (al_equal(hn, "mv-let") or (al_equal(hn, "bind") or (al_equal(hn, "lambda") or (al_equal(hn, "progn") or (al_equal(hn, "and") or (al_equal(hn, "or") or (al_equal(hn, "def") or (al_equal(hn, "defun") or (al_equal(hn, "def-") or (al_equal(hn, "defun-local") or (al_equal(hn, "struct") or (al_equal(hn, "defstruct") or (al_equal(hn, "data") or (al_equal(hn, "module") or (al_equal(hn, "import") or (al_equal(hn, "export") or (al_equal(hn, "setq") or (al_equal(hn, "defvar") or (al_equal(hn, "while") or (al_equal(hn, "with-arena") or (al_equal(hn, "catch-return") or (al_equal(hn, "return-val") or (al_equal(hn, "values") or (al_equal(hn, "future") or (al_equal(hn, "map") or (al_equal(hn, "->>") or (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or (al_equal(hn, "unquote-splicing") or (al_equal(hn, "defmacro") or (al_equal(hn, "nil") or al_equal(hn, "t"))))))))))))))))))))))))))))))))))))))))))
 
+# Validate ->> steps across a list of expressions, returning the first error string or nil.
 def xao_check_thread_list(xs):
     if (xs is None):
         return None
@@ -638,7 +801,8 @@ def xao_check_thread_list(xs):
         else:
             return err
 
-def xao_check_thread_qq_vec(v, i, n, depth):
+# Validate ->> steps inside unquoted expressions nested within a quasiquoted vector literal.
+def xao_check_thread_qq_vec(v, i: int, n: int, depth: int):
     if (i >= n):
         return None
     else:
@@ -648,7 +812,8 @@ def xao_check_thread_qq_vec(v, i, n, depth):
         else:
             return err
 
-def xao_check_thread_qq_list(xs, depth):
+# Validate ->> steps inside unquoted expressions nested within a quasiquoted list.
+def xao_check_thread_qq_list(xs, depth: int):
     if (xs is None):
         return None
     else:
@@ -658,7 +823,8 @@ def xao_check_thread_qq_list(xs, depth):
         else:
             return err
 
-def xao_check_thread_qq(e, depth):
+# Track quasiquote nesting depth and validate ->> forms only when unquoted back to depth 0.
+def xao_check_thread_qq(e, depth: int):
     if vecp(e):
         return xao_check_thread_qq_vec(e, 0, al_len(e), depth)
     elif (not pairp(e)):
@@ -685,6 +851,7 @@ def xao_check_thread_qq(e, depth):
         else:
             return err
 
+# Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes.
 def xao_check_thread_steps(steps):
     if (steps is None):
         return None
@@ -708,6 +875,7 @@ def xao_check_thread_steps(steps):
         else:
             return ("Invalid ->> step: " + format_sexp(xao_fl_dec(st)))
 
+# Validate ->> steps in the RHS expressions of let/let*/par-let bindings.
 def xao_check_thread_bnds(bnds):
     if (bnds is None):
         return None
@@ -722,6 +890,7 @@ def xao_check_thread_bnds(bnds):
         else:
             return xao_check_thread_bnds(tail(bnds))
 
+# Validate ->> steps across all clauses of a cond form.
 def xao_check_thread_cond(cls):
     if (cls is None):
         return None
@@ -736,6 +905,7 @@ def xao_check_thread_cond(cls):
         else:
             return xao_check_thread_cond(tail(cls))
 
+# Validate ->> steps across case branch bodies while skipping match key lists.
 def xao_check_thread_case(cls):
     if (cls is None):
         return None
@@ -750,6 +920,7 @@ def xao_check_thread_case(cls):
         else:
             return xao_check_thread_case(tail(cls))
 
+# Validate ->> steps across match :when guards and clause bodies while skipping patterns.
 def xao_check_thread_match(cls):
     if (cls is None):
         return None
@@ -776,6 +947,7 @@ def xao_check_thread_match(cls):
         else:
             return xao_check_thread_match(tail(cls))
 
+# Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies.
 def xao_check_thread_recv(cls):
     if (cls is None):
         return None
@@ -800,6 +972,7 @@ def xao_check_thread_recv(cls):
             else:
                 return err
 
+# Validate ->> forms recursively within an expression, respecting quoting and special binding forms.
 def xao_check_thread_expr(expr):
     if (not pairp(expr)):
         return None
@@ -863,6 +1036,7 @@ def xao_check_thread_expr(expr):
             else:
                 return xao_check_thread_list(args)
 
+# Validate ->> steps inside inline parameter refinement predicates.
 def xao_check_thread_params(ps):
     if (ps is None):
         return None
@@ -877,35 +1051,41 @@ def xao_check_thread_params(ps):
         else:
             return xao_check_thread_params(tail(ps))
 
-def xao_check_thread_def_rest(rest):
+# Validate ->> steps in a defun tail (return refinement, caps, contracts, body) with in-scope type parameters.
+def xao_check_thread_def_rest_with(rest, tpset):
     if (pairp(rest) and symbolp(head(rest)) and al_equal(string_downcase(str(head(rest))), "->") and pairp(tail(rest)) and pairp(tail(tail(rest)))):
         rt = head(tail(rest))
-        err0 = (xao_check_thread_expr(head(tail(rt))) if (pairp(rt) and al_truthy(xao_proper_list_p(rt)) and al_num_eq(xao_proper_list_len(rt), 2) and pairp(head(tail(rt)))) else None)
+        pred = tail(xao_split_ret_refinement_with(rt, tpset))
+        err0 = (xao_check_thread_expr(pred) if (not (pred is None)) else None)
         if (err0 is None):
-            return xao_check_thread_def_rest(tail(tail(rest)))
+            return xao_check_thread_def_rest_with(tail(tail(rest)), tpset)
         else:
             return err0
     elif (pairp(rest) and symbolp(head(rest)) and (al_len(str(head(rest))) > 0) and al_num_eq(al_at(str(head(rest)), 0), 33) and pairp(tail(rest))):
-        return xao_check_thread_def_rest(tail(rest))
+        return xao_check_thread_def_rest_with(tail(rest), tpset)
     elif (pairp(rest) and pairp(head(rest)) and symbolp(head(head(rest))) and (al_len(str(head(head(rest)))) > 0) and al_num_eq(al_at(str(head(head(rest))), 0), 33) and pairp(tail(rest))):
-        return xao_check_thread_def_rest(tail(rest))
+        return xao_check_thread_def_rest_with(tail(rest), tpset)
     else:
         return xao_check_thread_list(rest)
 
+# Validate ->> steps in a defun tail without enclosing function type parameters.
+def xao_check_thread_def_rest(rest):
+    return xao_check_thread_def_rest_with(rest, None)
+
+# Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations.
 def xao_check_thread_top(forms):
     if (forms is None):
         return None
     else:
         f = head(forms)
-        err = (xao_check_thread_expr(f) if ((not pairp(f)) or (not al_truthy(xao_proper_list_p(f))) or (not symbolp(head(f)))) else (lambda hn: (None if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "import") or al_equal(hn, "export")) else (xao_check_thread_top(tail(tail(f))) if (al_equal(hn, "module") and pairp(tail(f))) else ((lambda pe: (xao_check_thread_def_rest(tail(tail(tail(f)))) if (pe is None) else pe))(xao_check_thread_params(nth(2, f))) if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_proper_list_p(nth(2, f)))) else (xao_check_thread_list(tail(tail(tail(f)))) if (al_equal(hn, "defmacro") and (xao_proper_list_len(f) >= 4)) else (xao_check_thread_list(tail(tail(tail(f)))) if ((al_equal(hn, "law") or al_equal(hn, "bidi-law") or al_equal(hn, "verify-theorem")) and (xao_proper_list_len(f) >= 5)) else (xao_check_thread_expr(nth(2, f)) if (al_equal(hn, "defvar") and al_num_eq(xao_proper_list_len(f), 3)) else xao_check_thread_expr(f))))))))(string_downcase(str(head(f)))))
+        err = (xao_check_thread_expr(f) if ((not pairp(f)) or (not al_truthy(xao_proper_list_p(f))) or (not symbolp(head(f)))) else (lambda hn: (None if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data") or al_equal(hn, "type") or al_equal(hn, "import") or al_equal(hn, "export")) else (xao_check_thread_top(tail(tail(f))) if (al_equal(hn, "module") and pairp(tail(f))) else ((lambda tpset: (lambda pe: (xao_check_thread_def_rest_with(tail(tail(tail(f))), tpset) if (pe is None) else pe))(xao_check_thread_params(nth(2, f))))(xao_tparams_set(xao_fn_hdr_tparams(head(tail(f))), {})) if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) and al_truthy(xao_proper_list_p(nth(2, f)))) else (xao_check_thread_list(tail(tail(tail(f)))) if (al_equal(hn, "defmacro") and (xao_proper_list_len(f) >= 4)) else (xao_check_thread_list(tail(tail(tail(f)))) if ((al_equal(hn, "law") or al_equal(hn, "bidi-law") or al_equal(hn, "verify-theorem")) and (xao_proper_list_len(f) >= 5)) else (xao_check_thread_expr(nth(2, f)) if (al_equal(hn, "defvar") and al_num_eq(xao_proper_list_len(f), 3)) else xao_check_thread_expr(f))))))))(string_downcase(str(head(f)))))
         if (err is None):
             return xao_check_thread_top(tail(forms))
         else:
             return err
 
 # Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors.
-# !caps: !try
-def xao_parse_program(src):
+def xao_parse_program(src: str) -> tuple[bool, Any]:
     r = xao_parse_lisp(src)
     if (head(r) is None):
         return r
@@ -925,10 +1105,10 @@ def xao_parse_program(src):
         else:
             return cons(None, ("improper (dotted) list outside quote: " + format_sexp(xao_fl_dec(bad))))
 
-# Conservative pure-total allowlist: ops that have no side effects, do not
-# perform I/O/actor/JIT/mutation, and do not trap on valid typed inputs
-# (note: /, mod, fx/, fxmod, vec-ref, string-ref, nth, elt, at, error, etc.
-# are intentionally excluded from the unconditional allowlist).
+# Conservative pure (non-effectful) allowlist: ops with no side effects,
+# I/O, actor, JIT, or mutation. Totality / trap-freedom is tracked separately
+# by xao-total-expr-p so partial pure ops (car, f32-vec-ref, *-get-or,
+# list-head-or, try-parse-lisp, etc.) are never dropped or reordered across traps.
 def xao_pure_op_p(sym_2):
     __xar_case_k = sym_2
     if al_equal(__xar_case_k, sym("+")):
@@ -1012,6 +1192,18 @@ def xao_pure_op_p(sym_2):
     elif al_equal(__xar_case_k, sym("vec-len")):
         return True
     elif al_equal(__xar_case_k, sym("map-len")):
+        return True
+    elif al_equal(__xar_case_k, sym("map-get-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("get-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-get-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("pvec-get-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("list-head-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("try-parse-lisp")):
         return True
     elif al_equal(__xar_case_k, sym("f64")):
         return True
@@ -1144,7 +1336,7 @@ def xao_param_type(p):
         return None
 
 # Record all parameter names from a parameter list into the lexical shadow map.
-def xao_shadow_add_params(params, shadow):
+def xao_shadow_add_params(params: list[Any], shadow: XaoShadowSet) -> XaoShadowSet:
     if (params is None):
         return shadow
     else:
@@ -1155,7 +1347,7 @@ def xao_shadow_add_params(params, shadow):
             return xao_shadow_add_params(tail(params), map_put(shadow, ps, True))
 
 # Record a list of bound variable symbols (including nil sentinel) into the lexical shadow map.
-def xao_shadow_add_syms(syms, shadow):
+def xao_shadow_add_syms(syms: list[Any], shadow: XaoShadowSet) -> XaoShadowSet:
     if (syms is None):
         return shadow
     else:
@@ -1168,7 +1360,7 @@ def xao_shadow_add_syms(syms, shadow):
             return xao_shadow_add_syms(tail(syms), shadow)
 
 # Remove shadowed or setq-mutated symbols from the known integer/list type environment.
-def xao_intvars_del_syms(syms, iv):
+def xao_intvars_del_syms(syms: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
     if (syms is None):
         return iv
     else:
@@ -1179,7 +1371,7 @@ def xao_intvars_del_syms(syms, iv):
             return xao_intvars_del_syms(tail(syms), iv)
 
 # Remove parameter names from the known integer/list type environment on inner binder entry.
-def xao_intvars_del_params(params, iv):
+def xao_intvars_del_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
     if (params is None):
         return iv
     else:
@@ -1254,9 +1446,127 @@ def xao_collect_setq_vars_list(exprs, acc):
 def xao_builtin_type_name_p(s):
     return (al_equal(s, "any") or (al_equal(s, "val") or (al_equal(s, "t") or (al_equal(s, "nil") or (al_equal(s, "i64") or (al_equal(s, "int") or (al_equal(s, "fixnum") or (al_equal(s, "f64") or (al_equal(s, "float") or (al_equal(s, "bool") or (al_equal(s, "boolean") or (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or (al_equal(s, "symbol") or (al_equal(s, "slice") or (al_equal(s, "f64-vec") or (al_equal(s, "i64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or (al_equal(s, "u8-vec") or (al_equal(s, "vec") or (al_equal(s, "vector") or (al_equal(s, "pvec") or (al_equal(s, "map") or (al_equal(s, "pid") or (al_equal(s, "pair") or (al_equal(s, "list") or (al_equal(s, "fn") or (al_equal(s, "function") or (al_equal(s, "values") or al_equal(s, "struct"))))))))))))))))))))))))))))))))
 
-# Recognize built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
+# Recognize container base types eligible for the ! uniqueness prefix.
+def xao_type_fbip_base_p(s):
+    return (al_equal(s, "vec") or (al_equal(s, "map") or (al_equal(s, "i64-vec") or (al_equal(s, "f64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))))))
+
+# Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct).
 def xao_builtin_type_ctor_p(s):
-    return (al_equal(s, "vec") or (al_equal(s, "list") or (al_equal(s, "map") or (al_equal(s, "pair") or (al_equal(s, "values") or (al_equal(s, "fn") or al_equal(s, "struct")))))))
+    return (al_equal(s, "vec") or (al_equal(s, "!vec") or (al_equal(s, "list") or (al_equal(s, "pvec") or (al_equal(s, "map") or (al_equal(s, "!map") or (al_equal(s, "pair") or (al_equal(s, "values") or (al_equal(s, "fn") or al_equal(s, "struct"))))))))))
+
+# Push type arguments onto an explicit validation worklist tagged with inner-argument context.
+def xao_push_targs_tag[A, B](xs: list[A], tag: B, stk: list[tuple[A, B]]) -> list[tuple[A, B]]:
+    if (xs is None):
+        return stk
+    else:
+        return xao_push_targs_tag(tail(xs), tag, cons(cons(head(xs), tag), stk))
+
+# Explicit-stack validator checking syntactic well-formedness and arity of surface type expressions.
+def xao_type_expr_loop(stk, tpset, allow_user):
+    if (stk is None):
+        return True
+    else:
+        item = head(stk)
+        expr = head(item)
+        intarg = tail(item)
+        rem = tail(stk)
+        if (symbolp(expr) and (not (expr is None))):
+            s = string_downcase(str(expr))
+            if ((al_len(s) >= 1) and al_num_eq(al_at(s, 0), 33)):
+                if ((intarg is None) and (al_len(s) > 1) and al_truthy(xao_type_fbip_base_p(al_sub(s, 1, al_len(s))))):
+                    return xao_type_expr_loop(rem, tpset, allow_user)
+                else:
+                    return None
+            elif al_truthy(xao_builtin_type_name_p(s)):
+                if (al_equal(s, "values") or al_equal(s, "struct") or al_equal(s, "t") or al_equal(s, "nil")):
+                    return None
+                else:
+                    return xao_type_expr_loop(rem, tpset, allow_user)
+            elif ((not (tpset is None)) and (s in tpset)):
+                return xao_type_expr_loop(rem, tpset, allow_user)
+            elif (al_truthy(allow_user) and (al_len(s) > 0) and (not al_equal(s, "_")) and (not al_equal(s, "data")) and (not al_equal(s, "module")) and (not al_equal(s, "import")) and (not al_equal(s, "type"))):
+                return xao_type_expr_loop(rem, tpset, allow_user)
+            else:
+                return None
+        elif (pairp(expr) and al_truthy(xao_proper_list_p(expr)) and symbolp(head(expr)) and (not (head(expr) is None))):
+            hd = head(expr)
+            s = string_downcase(str(hd))
+            args = tail(expr)
+            argc = xao_proper_list_len(args)
+            if al_equal(s, "!vec"):
+                if ((intarg is None) and al_num_eq(argc, 1)):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+                else:
+                    return None
+            elif al_equal(s, "!map"):
+                if ((intarg is None) and al_num_eq(argc, 2)):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+                else:
+                    return None
+            elif (al_equal(s, "vec") or al_equal(s, "list") or al_equal(s, "pvec")):
+                if al_num_eq(argc, 1):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+                else:
+                    return None
+            elif (al_equal(s, "map") or al_equal(s, "pair")):
+                if al_num_eq(argc, 2):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+                else:
+                    return None
+            elif al_equal(s, "values"):
+                if (argc >= 1):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+                else:
+                    return None
+            elif al_equal(s, "struct"):
+                if (al_num_eq(argc, 1) and symbolp(head(args)) and (not (head(args) is None))):
+                    return xao_type_expr_loop(rem, tpset, allow_user)
+                else:
+                    return None
+            elif al_equal(s, "fn"):
+                if (al_num_eq(argc, 2) and al_truthy(xao_proper_list_p(head(args)))):
+                    return xao_type_expr_loop(xao_push_targs_tag(reverse(head(args)), True, cons(cons(head(tail(args)), True), rem)), tpset, allow_user)
+                else:
+                    return None
+            elif (al_truthy(allow_user) and (argc >= 1) and (al_len(s) > 0) and (not al_num_eq(al_at(s, 0), 33)) and (not al_truthy(xao_builtin_type_name_p(s))) and (not al_equal(s, "_")) and (not al_equal(s, "data")) and (not al_equal(s, "module")) and (not al_equal(s, "import")) and (not al_equal(s, "type")) and (not al_truthy(xao_ret_pred_head_p(expr))) and (not al_truthy(xao_pure_op_p(hd))) and (not al_truthy(xao_special_opaque_head_p(hd))) and (not al_truthy(xao_defun_head_p(hd))) and (not al_eq(hd, sym("if"))) and (not al_truthy(xao_ret_mentions_result_p(expr)))):
+                return xao_type_expr_loop(xao_push_targs_tag(reverse(args), True, rem), tpset, allow_user)
+            else:
+                return None
+        else:
+            return None
+
+# Check whether an expression is a well-formed built-in/parameterized type within type-parameter scope `tpset`.
+def xao_type_expr_p_with(expr, tpset, allow_user):
+    return xao_type_expr_loop([cons(expr, None)], tpset, allow_user)
+
+# Explicit-stack walk checking whether an expression contains an unquoted reference to `result`.
+def xao_ret_mentions_result_loop(stk):
+    if (stk is None):
+        return None
+    else:
+        expr = head(stk)
+        rem = tail(stk)
+        if (symbolp(expr) and (not (expr is None))):
+            if al_equal(string_downcase(str(expr)), "result"):
+                return True
+            else:
+                return xao_ret_mentions_result_loop(rem)
+        elif pairp(expr):
+            hd = head(expr)
+            if (symbolp(hd) and (not (hd is None)) and al_truthy((lambda hs: (al_equal(hs, "quote") or (al_equal(hs, "__xa_vec_lit") or al_equal(hs, "%f64"))))(string_downcase(str(hd))))):
+                return xao_ret_mentions_result_loop(rem)
+            else:
+                return xao_ret_mentions_result_loop(cons(head(expr), cons(tail(expr), rem)))
+        else:
+            return xao_ret_mentions_result_loop(rem)
+
+# Return true when a return-annotation subform mentions `result` unquoted (indicating a refinement predicate).
+def xao_ret_mentions_result_p(expr):
+    return xao_ret_mentions_result_loop([expr])
+
+# Recognize known refinement predicate heads to distinguish refinements from nested parameterized types.
+def xao_ret_pred_head_p(p0):
+    return ((((lambda s: (al_equal(s, "=") or (al_equal(s, "<") or (al_equal(s, ">") or (al_equal(s, "<=") or (al_equal(s, ">=") or (al_equal(s, "fx=") or (al_equal(s, "fx<") or (al_equal(s, "fx>") or (al_equal(s, "fx<=") or (al_equal(s, "fx>=") or (al_equal(s, "f64=") or (al_equal(s, "f64<") or (al_equal(s, "f64>") or (al_equal(s, "and") or (al_equal(s, "or") or (al_equal(s, "not") or (al_equal(s, "eq") or (al_equal(s, "equal") or (al_equal(s, "null") or (al_equal(s, "pairp") or (al_equal(s, "vecp") or (al_equal(s, "pvecp") or (al_equal(s, "mapp") or (al_equal(s, "numberp") or (al_equal(s, "stringp") or (al_equal(s, "symbolp") or al_equal(s, "->>"))))))))))))))))))))))))))))(string_downcase(str(head(p0)))) if (not (head(p0) is None)) else None) if symbolp(head(p0)) else None) if pairp(p0) else None)
 
 # Extract the type name symbol from a plain or generic struct/data header.
 def xao_type_hdr_name(hdr):
@@ -1274,25 +1584,44 @@ def xao_type_hdr_tparams(hdr):
     else:
         return None
 
-# Strip a refinement predicate from a return-type spec to obtain its underlying base type.
-def xao_split_ret_base_type(rawret):
+# Split a return spec into (base-type . pred-or-nil), respecting parameterized containers and in-scope type params.
+def xao_split_ret_refinement_with(rawret, tpset):
     if (pairp(rawret) and al_truthy(xao_list_len_eq(rawret, 2)) and pairp(head(tail(rawret)))):
         t0 = head(rawret)
         p0 = head(tail(rawret))
-        if symbolp(t0):
+        if (symbolp(t0) and (not (t0 is None))):
             ts = string_downcase(str(t0))
-            if (al_equal(ts, "values") or al_equal(ts, "fn") or al_equal(ts, "struct") or (al_truthy(xao_builtin_type_ctor_p(ts)) and (al_truthy(xao_known_field_type_p(p0)) or symbolp(p0)))):
-                return rawret
+            if (al_equal(ts, "values") or al_equal(ts, "fn") or al_equal(ts, "struct")):
+                return cons(rawret, None)
+            elif (al_equal(ts, "list") or al_equal(ts, "vec") or al_equal(ts, "pvec") or al_equal(ts, "!vec")):
+                if (al_truthy(xao_ret_mentions_result_p(p0)) or al_truthy(xao_ret_pred_head_p(p0))):
+                    return cons(t0, p0)
+                else:
+                    return cons(rawret, None)
+            elif (al_truthy(xao_sym_bang_p(t0)) or al_truthy(xao_builtin_type_name_p(ts)) or ((not (tpset is None)) and (ts in tpset))):
+                return cons(t0, p0)
+            elif (al_truthy(xao_ret_mentions_result_p(p0)) or al_truthy(xao_ret_pred_head_p(p0))):
+                return cons(t0, p0)
+            elif al_truthy(xao_type_expr_loop([cons(p0, True)], tpset, True)):
+                return cons(rawret, None)
             else:
-                return t0
+                return cons(t0, p0)
         else:
-            return t0
+            return cons(t0, p0)
     else:
-        return rawret
+        return cons(rawret, None)
 
-# Detect user-defined struct return types whose i64 params may carry BigInts rather than 61-bit fixnums.
-def xao_user_struct_ret_p(ret_ty):
-    base = xao_split_ret_base_type(ret_ty)
+# Strip a refinement predicate from a return-type spec within type-parameter scope `tpset`.
+def xao_split_ret_base_type_with(rawret, tpset):
+    return head(xao_split_ret_refinement_with(rawret, tpset))
+
+# Strip a refinement predicate from a return-type spec to obtain its underlying base type.
+def xao_split_ret_base_type(rawret):
+    return head(xao_split_ret_refinement_with(rawret, None))
+
+# Detect user-defined struct (or unresolved type-param) return types whose i64 params may carry BigInts.
+def xao_user_struct_ret_p_with(ret_ty, tpset):
+    base = xao_split_ret_base_type_with(ret_ty, tpset)
     if (base is None):
         return None
     elif al_truthy(xao_sym_bang_p(base)):
@@ -1304,6 +1633,10 @@ def xao_user_struct_ret_p(ret_ty):
         return (al_equal(hs, "struct") or al_bool((not al_truthy(xao_builtin_type_ctor_p(hs)))))
     else:
         return None
+
+# Detect user-defined struct return types without enclosing function type parameters.
+def xao_user_struct_ret_p(ret_ty):
+    return xao_user_struct_ret_p_with(ret_ty, None)
 
 # Extract the declared return type after '->' from a parsed def/defun header prefix.
 def xao_prefix_ret_type(prefix):
@@ -1347,17 +1680,12 @@ def xao_cap_name_valid_p(low):
     return (al_equal(low, "io") or (al_equal(low, "fs-ro") or (al_equal(low, "fs-rw") or (al_equal(low, "fs") or (al_equal(low, "net") or (al_equal(low, "exec") or (al_equal(low, "actors") or (al_equal(low, "jit") or (al_equal(low, "try") or al_equal(low, "dyn"))))))))))
 
 # Validate a single capability symbol such as !io, !fs-ro, or !dyn.
-def xao_valid_cap_sym_p(sym_2):
+def xao_valid_cap_sym_p(sym_2) -> bool:
     return ((lambda raw: (lambda low: xao_cap_name_valid_p(low))(string_downcase(al_sub(raw, 1, al_len(raw)))))(str(sym_2)) if al_truthy(xao_sym_bang_p(sym_2)) else None)
 
 # Validate that every element in a parenthesized capability list is a valid capability symbol.
-def xao_valid_cap_list_p(xs):
-    if (xs is None):
-        return True
-    elif (pairp(xs) and al_truthy(xao_valid_cap_sym_p(head(xs)))):
-        return xao_valid_cap_list_p(tail(xs))
-    else:
-        return None
+def xao_valid_cap_list_p(xs) -> bool:
+    return xao_proper_list_all_p(xs, xao_valid_cap_sym_p)
 
 # Recognize a valid single capability symbol or list of capability symbols in a def header.
 def xao_valid_cap_spec_p(c0):
@@ -1407,7 +1735,7 @@ def xao_push_letstar_sh(binds, sh, body, stk):
         return xao_push_letstar_sh(tail(binds), sh1, body, stk1)
 
 # Push a list of expressions paired with a shared shadow map onto the purity worklist.
-def xao_push_exprs_sh(exprs, sh, stk):
+def xao_push_exprs_sh[A, B](exprs: list[A], sh: B, stk: list[tuple[A, B]]) -> list[tuple[A, B]]:
     if (exprs is None):
         return stk
     else:
@@ -1520,7 +1848,7 @@ def xao_push_match_clauses_sh(clauses, sh, stk):
         stk2 = (cons(cons(guard, csh), stk1) if al_truthy(has_g) else stk1)
         return xao_push_match_clauses_sh(tail(clauses), sh, stk2)
 
-# Iterative shadow- and impurity-aware purity analyzer certifying expressions safe to drop or duplicate.
+# Iterative shadow- and impurity-aware classifier certifying expressions are non-effectful (totality is checked separately by xao-total-expr-p).
 def xao_pure_expr_loop(stk, impure_fns):
     if (stk is None):
         return True
@@ -1615,7 +1943,7 @@ def xao_pure_expr_p(expr):
     return xao_pure_expr_loop([cons(expr, {})], None)
 
 # Inter-procedural impurity fixpoint across top-level def/defun forms in a program
-def xao_scan_defuns_impure_pass_mod(forms, mod_pfx, imp, chg):
+def xao_scan_defuns_impure_pass_mod(forms: list[Any], mod_pfx, imp: XaoSymSet, chg: bool) -> tuple[bool, XaoSymSet]:
     if (forms is None):
         return cons(chg, imp)
     else:
@@ -1624,8 +1952,8 @@ def xao_scan_defuns_impure_pass_mod(forms, mod_pfx, imp, chg):
             mpfx = string_downcase(str(head(tail(f))))
             sub = xao_scan_defuns_impure_pass_mod(tail(tail(f)), mpfx, imp, chg)
             return xao_scan_defuns_impure_pass_mod(tail(forms), mod_pfx, tail(sub), (chg if al_truthy(chg) else head(sub)))
-        elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and (xao_proper_list_len(f) >= 4) and symbolp(head(tail(f)))):
-            fname = head(tail(f))
+        elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_fn_hdr_valid_p(head(tail(f))))):
+            fname = xao_fn_hdr_name(head(tail(f)))
             qsym = (fname if (mod_pfx is None) else string_to_symbol((mod_pfx + "/" + string_downcase(str(fname)))))
             params = nth(2, f)
             if ((fname in imp) and (qsym in imp)):
@@ -1641,11 +1969,11 @@ def xao_scan_defuns_impure_pass_mod(forms, mod_pfx, imp, chg):
             return xao_scan_defuns_impure_pass_mod(tail(forms), mod_pfx, imp, chg)
 
 # Run one top-level pass marking functions with impure bodies in the interprocedural impurity map.
-def xao_scan_defuns_impure_pass(forms, imp, chg):
+def xao_scan_defuns_impure_pass(forms: list[Any], imp: XaoSymSet, chg: bool) -> tuple[bool, XaoSymSet]:
     return xao_scan_defuns_impure_pass_mod(forms, None, imp, chg)
 
 # Iterate the interprocedural impurity scan until fixed point or pass cap.
-def xao_find_impure_defuns_loop(forms, imp, lim):
+def xao_find_impure_defuns_loop(forms: list[Any], imp: XaoSymSet, lim: int) -> XaoSymSet:
     if (lim <= 0):
         return imp
     else:
@@ -1656,7 +1984,7 @@ def xao_find_impure_defuns_loop(forms, imp, lim):
             return xao_find_impure_defuns_loop(forms, tail(res), al_wrap((lim - 1)))
 
 # Compute the set of top-level and module-qualified functions that may have side effects.
-def xao_find_impure_defuns(forms):
+def xao_find_impure_defuns(forms: list[Any]) -> XaoSymSet:
     return xao_find_impure_defuns_loop(forms, {}, 16)
 
 # Recursively compile each argument pattern of an operator application pattern.
@@ -1715,14 +2043,14 @@ def xao_pat_size(pat):
     return xao_pat_size_loop([pat], 0)
 
 # Deduplicate a list of symbols while preserving first-occurrence order.
-def xao_uniq_syms_loop(xs, acc):
+def xao_uniq_syms_loop(xs: XaoSymList, acc: XaoSymList) -> XaoSymList:
     if (xs is None):
         return reverse(acc)
     else:
         return xao_uniq_syms_loop(tail(xs), xao_add_uniq_sym(head(xs), acc))
 
-# Check that every required symbol appears in a list of bound symbols.
-def xao_all_in_list_p(need, have):
+# Check that every required element appears in a list of available elements.
+def xao_all_in_list_p[A](need: list[A], have: list[A]) -> bool:
     if (need is None):
         return True
     elif al_truthy(member(head(need), have)):
@@ -1731,7 +2059,7 @@ def xao_all_in_list_p(need, have):
         return None
 
 # Construct a compiled 11-slot rewrite law vector with explicit purity and type/totality guards.
-def xao_make_law_ex(name, is_bidi, vars, lhs_sexp, rhs_sexp, fpure, bpure, fwd_reqs, bwd_reqs):
+def xao_make_law_ex(name: str, is_bidi: bool, vars: XaoSymList, lhs_sexp, rhs_sexp, fpure: XaoSymList, bpure: XaoSymList, fwd_reqs: XaoReqList, bwd_reqs: XaoReqList) -> list[Any]:
     plhs = xao_compile_pat(lhs_sexp, vars)
     prhs = xao_compile_pat(rhs_sexp, vars)
     lseq = xao_pat_var_seq(plhs)
@@ -1743,8 +2071,15 @@ def xao_make_law_ex(name, is_bidi, vars, lhs_sexp, rhs_sexp, fpure, bpure, fwd_r
     rsz = xao_pat_size(prhs)
     return [name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, fwd_reqs, bwd_reqs]
 
-# Construct a custom rewrite law vector, automatically requiring purity for any variable reordered, dropped, or duplicated.
-def xao_make_law(name, is_bidi, vars, lhs_sexp, rhs_sexp):
+# Build (var . total) guard requirements for every variable in `vars`.
+def xao_total_reqs_for_vars(vars: XaoSymList, acc: XaoReqList) -> XaoReqList:
+    if (vars is None):
+        return reverse(acc)
+    else:
+        return xao_total_reqs_for_vars(tail(vars), cons(cons(head(vars), sym("total")), acc))
+
+# Construct a custom rewrite law vector, requiring purity and totality for any variable reordered, dropped, or duplicated.
+def xao_make_law(name: str, is_bidi: bool, vars: XaoSymList, lhs_sexp, rhs_sexp) -> list[Any]:
     plhs = xao_compile_pat(lhs_sexp, vars)
     prhs = xao_compile_pat(rhs_sexp, vars)
     lseq = xao_pat_var_seq(plhs)
@@ -1755,62 +2090,60 @@ def xao_make_law(name, is_bidi, vars, lhs_sexp, rhs_sexp):
     same_seq = al_equal(lseq, rseq)
     fpure = (None if al_truthy(same_seq) else allv)
     bpure = (None if al_truthy(same_seq) else allv)
+    treqs = (None if al_truthy(same_seq) else xao_total_reqs_for_vars(allv, None))
     lsz = xao_pat_size(plhs)
     rsz = xao_pat_size(prhs)
-    return [name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, None, None]
+    return [name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, treqs, treqs]
 
 # Return the symbol name of a compiled rewrite law.
-def xao_law_name(law):
+def xao_law_name(law: list[Any]) -> str:
     return al_at(law, 0)
 
 # Return true if a compiled rewrite law is bidirectional.
-def xao_law_bidi(law):
+def xao_law_bidi(law: list[Any]) -> bool:
     return al_at(law, 1)
 
 # Return the deduplicated pattern variable list of a compiled law.
-def xao_law_vars(law):
+def xao_law_vars(law: list[Any]) -> XaoSymList:
     return al_at(law, 2)
 
 # Return the compiled LHS pattern of a rewrite law.
-def xao_law_lhs(law):
+def xao_law_lhs(law: list[Any]):
     return al_at(law, 3)
 
 # Return the compiled RHS pattern of a rewrite law.
-def xao_law_rhs(law):
+def xao_law_rhs(law: list[Any]):
     return al_at(law, 4)
 
 # Return the list of pattern variables that must be pure for forward (LHS->RHS) application.
-def xao_law_fwd_pure(law):
+def xao_law_fwd_pure(law: list[Any]) -> XaoSymList:
     return al_at(law, 5)
 
 # Return the list of pattern variables that must be pure for backward (RHS->LHS) application.
-def xao_law_bwd_pure(law):
+def xao_law_bwd_pure(law: list[Any]) -> XaoSymList:
     return al_at(law, 6)
 
 # Return the compiled LHS pattern node size.
-def xao_law_lhs_sz(law):
+def xao_law_lhs_sz(law: list[Any]) -> int:
     return al_at(law, 7)
 
 # Return the compiled RHS pattern node size.
-def xao_law_rhs_sz(law):
+def xao_law_rhs_sz(law: list[Any]) -> int:
     return al_at(law, 8)
 
 # Return type/totality guard requirements for forward (LHS->RHS) law application.
-def xao_law_fwd_reqs(law):
+def xao_law_fwd_reqs(law: list[Any]) -> XaoReqList:
     if (al_len(law) >= 11):
         return al_at(law, 9)
     else:
         return None
 
 # Return type/totality guard requirements for backward (RHS->LHS) law application.
-def xao_law_bwd_reqs(law):
-    if (al_len(law) >= 11):
-        return al_at(law, 10)
-    else:
-        return None
+def xao_law_bwd_reqs(law: list[Any]) -> XaoReqList:
+    return al_vec_get_or(law, 10, None)
 
 # Reject unsafe rewrite directions with bare-variable LHS or unbound RHS variables.
-def xao_dir_safe_p(pat, repl):
+def xao_dir_safe_p(pat, repl) -> bool:
     if al_eq(head(pat), sym("pvar")):
         return None
     else:
@@ -1819,8 +2152,7 @@ def xao_dir_safe_p(pat, repl):
         return xao_all_in_list_p(rv, lv)
 
 # Insert compiled laws into a linear HAMT map keyed by law name.
-# !unique: m: !map, -> !map
-def xao_build_law_map_loop(laws, m: dict[Any, Any]) -> dict[Any, Any]:
+def xao_build_law_map_loop(laws: list[list[Any]], m: XaoUniqLawMap) -> XaoUniqLawMap:
     if (laws is None):
         return m
     else:
@@ -1828,7 +2160,7 @@ def xao_build_law_map_loop(laws, m: dict[Any, Any]) -> dict[Any, Any]:
         return xao_build_law_map_loop(tail(laws), map_put(m, xao_law_name(law), law))
 
 # Build a name-indexed lookup map of compiled rewrite laws for the proof verifier and cert emitter.
-def xao_build_law_map(laws):
+def xao_build_law_map(laws: list[list[Any]]) -> XaoLawMap:
     return xao_build_law_map_loop(laws, {})
 
 # Parse and structurally validate one custom (law ...) or (bidi-law ...) S-expression.
@@ -2083,19 +2415,19 @@ def xao_law_unchecked_note(law):
         return xao_write_stderr(("custom law " + str(xao_law_name(law)) + ": not checked (uses unsupported operator " + u + "); trusted\n"))
 
 # Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
-def xao_parse_law_forms_loop(forms, bmap, acc):
+def xao_parse_law_forms_loop(forms: list[Any], bmap: XaoSymSet, acc: list[list[Any]]) -> tuple[bool, Any]:
     if (forms is None):
         return cons(True, reverse(acc))
     else:
         return xao_let_ok(law(xao_parse_law_form(head(forms)))(), (lambda lname: (cons(None, ("custom law name collides with built-in law: " + str(lname))) if (al_eq(lname, sym("const-fold")) or (lname in bmap)) else (lambda bad: (xao_parse_law_forms_loop(tail(forms), bmap, cons(law, acc)) if (bad is None) else cons(None, bad)))(xao_law_sanity(law))))(xao_law_name(law)))
 
 # Parse and sanity-check a list of custom law forms against the built-in law name table.
-def xao_parse_law_forms(forms):
+def xao_parse_law_forms(forms: list[Any]) -> tuple[bool, Any]:
     return xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
 
 # Read, parse, and sanity-check a custom --laws file.
-# !caps: (!fs-ro !try)
-def xao_load_laws_file(path):
+# !caps: !fs-ro
+def xao_load_laws_file(path: str) -> tuple[bool, Any]:
     if (not al_truthy(xao_regular_file_p(path))):
         return cons(None, ("laws file not found: " + path))
     else:
@@ -2233,21 +2565,21 @@ def xao_int_lit_p(expr):
     return (numberp(expr) and al_bool((not f64p(expr))))
 
 # Return true if a variable is statically known to hold a 61-bit fixnum.
-def xao_var_is_fix_p(sym_2, int_vars):
-    k = int_vars.get(sym_2)
+def xao_var_is_fix_p(s: str, int_vars: XaoSymAnyMap) -> bool:
+    k = al_map_get_or(int_vars, s, None)
     return (al_eq(k, sym("fix")) or al_eq(k, True))
 
 # Return true if a variable is statically known to hold an exact integer (fixnum or BigInt).
-def xao_var_is_int_p(sym_2, int_vars):
-    k = int_vars.get(sym_2)
+def xao_var_is_int_p(s: str, int_vars: XaoSymAnyMap) -> bool:
+    k = al_map_get_or(int_vars, s, None)
     return (al_eq(k, sym("int")) or (al_eq(k, sym("fix")) or al_eq(k, True)))
 
 # Return true if a variable is statically known to hold a proper list.
-def xao_var_is_list_p(sym_2, int_vars):
-    return al_eq(int_vars.get(sym_2), sym("list"))
+def xao_var_is_list_p(s: str, int_vars: XaoSymAnyMap) -> bool:
+    return al_eq(al_map_get_or(int_vars, s, None), sym("list"))
 
 # Return the final element of a non-empty proper list.
-def xao_last_elem(xs):
+def xao_last_elem[A](xs: list[A]) -> A:
     if (tail(xs) is None):
         return head(xs)
     else:
@@ -3035,63 +3367,63 @@ def xao_eg_empty():
     return [0, {}, {}, {}, {}, None, {}, {}]
 
 # Return the next fresh e-node ID counter from an e-graph.
-def xao_eg_next(eg):
+def xao_eg_next(eg: list[Any]) -> int:
     return al_at(eg, 0)
 
 # Return the union-find parent HAMT from an e-graph.
-def xao_eg_uf(eg):
+def xao_eg_uf(eg: list[Any]) -> XaoIntMap:
     return al_at(eg, 1)
 
 # Return the node-ID to node-data HAMT from an e-graph.
-def xao_eg_raw(eg):
+def xao_eg_raw(eg: list[Any]) -> XaoRawTable:
     return al_at(eg, 2)
 
 # Return the canonical e-node hash-consing HAMT from an e-graph.
-def xao_eg_hcons(eg):
+def xao_eg_hcons(eg: list[Any]) -> XaoHconsMap:
     return al_at(eg, 3)
 
 # Return the root class-ID to member node-ID list HAMT from an e-graph.
-def xao_eg_classes(eg):
+def xao_eg_classes(eg: list[Any]) -> XaoClassMap:
     return al_at(eg, 4)
 
 # Return the accumulated proof-edge list recording every union and congruence merge.
-def xao_eg_pedges(eg):
+def xao_eg_pedges(eg: list[Any]) -> list[list[Any]]:
     return al_at(eg, 5)
 
 # Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-def xao_eg_reduced(eg):
+def xao_eg_reduced(eg: list[Any]) -> XaoIntSet:
     return al_at(eg, 6)
 
 # Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
-def xao_eg_opnids(eg):
+def xao_eg_opnids(eg: list[Any]) -> XaoOpnidsMap:
     return al_at(eg, 7)
 
 # Return the (leaf ...) or (app op args) e-node shape from a node-data record.
-def xao_nd_enode(nd):
+def xao_nd_enode(nd: list[Any]):
     return al_at(nd, 0)
 
 # Return the concrete representative S-expression stored in a node-data record.
-def xao_nd_expr(nd):
+def xao_nd_expr(nd: list[Any]):
     return al_at(nd, 1)
 
 # Return the cached AST size stored in a node-data record.
-def xao_nd_size(nd):
+def xao_nd_size(nd: list[Any]) -> int:
     return al_at(nd, 2)
 
 # Return the cached purity flag stored in a node-data record.
-def xao_nd_pure(nd):
+def xao_nd_pure(nd: list[Any]):
     return al_at(nd, 3)
 
 # Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-def xao_find(cid, uf):
-    par = uf.get(cid)
-    if (par is None):
+def xao_find(cid: int, uf: XaoIntMap) -> int:
+    par = al_map_get_or(uf, cid, -1)
+    if (par < 0):
         return cid
     else:
         return xao_find(par, uf)
 
 # Inline fast-path exact list-length check for arities 0..3 (falling back to `xao-list-len-eq`) used heavily during e-matching.
-def xao_list_len_eq_fast(xs, n):
+def xao_list_len_eq_fast(xs, n: int) -> bool:
     if al_num_eq(n, 2):
         return (pairp(xs) and (pairp(tail(xs)) and al_bool((tail(tail(xs)) is None))))
     elif al_num_eq(n, 1):
@@ -3104,23 +3436,23 @@ def xao_list_len_eq_fast(xs, n):
         return xao_list_len_eq(xs, n)
 
 # Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-def xao_canon_args_same_p(args, uf):
+def xao_canon_args_same_p(args: XaoIntList, uf: XaoIntMap) -> bool:
     if (args is None):
         return True
-    elif (uf.get(head(args)) is None):
+    elif (not (head(args) in uf)):
         return xao_canon_args_same_p(tail(args), uf)
     else:
         return None
 
 # Canonicalize a list of child e-node IDs via union-find lookup.
-def xao_canon_args_loop(args, uf, acc):
+def xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> XaoIntList:
     if (args is None):
         return reverse(acc)
     else:
         return xao_canon_args_loop(tail(args), uf, cons(xao_find(head(args), uf), acc))
 
 # Canonicalize an e-node's child IDs for hash-cons lookup.
-def xao_canon_enode(enode, uf):
+def xao_canon_enode(enode, uf: XaoIntMap):
     if al_eq(head(enode), sym("leaf")):
         return enode
     else:
@@ -3131,7 +3463,7 @@ def xao_canon_enode(enode, uf):
             return [sym("app"), nth(1, enode), xao_canon_args_loop(args, uf, None)]
 
 # Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-def xao_build_expr_args(cids, rawtbl, acc_exprs, acc_sz, all_pure):
+def xao_build_expr_args(cids: XaoIntList, rawtbl: XaoRawTable, acc_exprs: list[Any], acc_sz: int, all_pure) -> tuple[list[Any], int, Any]:
     if (cids is None):
         return (reverse(acc_exprs), acc_sz, all_pure)
     else:
@@ -3143,7 +3475,7 @@ def xao_build_expr_args(cids, rawtbl, acc_exprs, acc_sz, all_pure):
         return xao_build_expr_args(tail(cids), rawtbl, cons(xao_nd_expr(nd), acc_exprs), next_sz, next_p)
 
 # Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-def xao_enode_to_ndata(enode, rawtbl, impure_fns, shadow):
+def xao_enode_to_ndata(enode, rawtbl: XaoRawTable, impure_fns, shadow: XaoShadowSet) -> list[Any]:
     if al_eq(head(enode), sym("leaf")):
         v = tail(enode)
         if (not pairp(v)):
@@ -3160,18 +3492,17 @@ def xao_enode_to_ndata(enode, rawtbl, impure_fns, shadow):
         return [enode, expr, asz, pure]
 
 # Register a newly interned operator application node ID in the op-indexed HAMT.
-def xao_add_opnid(op, nid, op_nids):
-    old = op_nids.get(op)
+def xao_add_opnid(op: str, nid: int, op_nids: XaoOpnidsMap) -> XaoOpnidsMap:
+    old = al_map_get_or(op_nids, op, None)
     return map_put(op_nids, op, cons(nid, old))
 
 # Linear-map variant registering an operator node ID during congruence-closure rebuild.
-# !unique: op_nids: !map, -> !map
-def xao_add_opnid_lin(op, nid, op_nids: dict[Any, Any]) -> dict[Any, Any]:
-    old = op_nids.get(op)
+def xao_add_opnid_lin(op: str, nid: int, op_nids: XaoUniqOpnidsMap) -> XaoUniqOpnidsMap:
+    old = al_map_get_or(op_nids, op, None)
     return map_put(op_nids, op, cons(nid, old))
 
 # Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
-def xao_intern_fresh(enode, cn, eg, impure_fns, shadow):
+def xao_intern_fresh(enode, cn, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     nid = xao_eg_next(eg)
     nd = xao_enode_to_ndata(enode, xao_eg_raw(eg), impure_fns, shadow)
     nraw = map_put(xao_eg_raw(eg), nid, nd)
@@ -3182,7 +3513,7 @@ def xao_intern_fresh(enode, cn, eg, impure_fns, shadow):
     return (nid, neg)
 
 # Reuse an existing hash-consed node ID, or link a congruent concrete term with a 'cong proof edge.
-def xao_intern_existing(enode, oldnid, eg, impure_fns, shadow):
+def xao_intern_existing(enode, oldnid: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     if al_eq(head(enode), sym("leaf")):
         return (oldnid, eg)
     else:
@@ -3206,10 +3537,10 @@ def xao_intern_existing(enode, oldnid, eg, impure_fns, shadow):
                 return (nid, neg)
 
 # Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
-def xao_intern_raw(enode, eg, impure_fns, shadow):
+def xao_intern_raw(enode, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     cn = xao_canon_enode(enode, xao_eg_uf(eg))
-    hit = xao_eg_hcons(eg).get(cn)
-    if (not (hit is None)):
+    hit = al_map_get_or(xao_eg_hcons(eg), cn, -1)
+    if (hit >= 0):
         return xao_intern_existing(enode, hit, eg, impure_fns, shadow)
     else:
         return xao_intern_fresh(enode, cn, eg, impure_fns, shadow)
@@ -3302,8 +3633,7 @@ def xao_union(u, v, edge, eg):
 
 # Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
 # Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-# !unique: acc: !map, -> !map
-def xao_flatten_uf_loop(keys, uf, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_flatten_uf_loop(keys: XaoIntList, uf: XaoIntMap, acc: XaoUniqIntMap) -> XaoUniqIntMap:
     if (keys is None):
         return acc
     else:
@@ -3315,7 +3645,7 @@ def xao_flatten_uf_loop(keys, uf, acc: dict[Any, Any]) -> dict[Any, Any]:
             return xao_flatten_uf_loop(tail(keys), uf, map_put(acc, k, r))
 
 # Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-def xao_maybe_queue_merge(kept, dup, uf, merges):
+def xao_maybe_queue_merge(kept: int, dup: int, uf: XaoIntMap, merges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     r1 = xao_find(kept, uf)
     r2 = xao_find(dup, uf)
     if al_num_eq(r1, r2):
@@ -3324,8 +3654,7 @@ def xao_maybe_queue_merge(kept, dup, uf, merges):
         return cons(cons(kept, dup), merges)
 
 # Re-canonicalize hash-cons entries, propagating reduced flags and collecting congruence collisions.
-# !unique: newhc: !map
-def xao_rebuild_scan_loop(keys, oldhc, uf, rawtbl, newhc: dict[Any, Any], merges, red):
+def xao_rebuild_scan_loop(keys: list[Any], oldhc: XaoHconsMap, uf: XaoIntMap, rawtbl: XaoRawTable, newhc: XaoUniqHconsMap, merges: list[tuple[int, int]], red: XaoIntSet) -> tuple[XaoHconsMap, list[tuple[int, int]], XaoIntSet]:
     if (keys is None):
         return (newhc, merges, red)
     else:
@@ -3334,11 +3663,11 @@ def xao_rebuild_scan_loop(keys, oldhc, uf, rawtbl, newhc: dict[Any, Any], merges
         nd = rawtbl.get(nid)
         en = xao_nd_enode(nd)
         cn = (en if al_eq(head(en), sym("leaf")) else xao_canon_enode(en, uf))
-        hit = newhc.get(cn)
-        if (hit is None):
+        hit = al_map_get_or(newhc, cn, -1)
+        if (hit < 0):
             return xao_rebuild_scan_loop(tail(keys), oldhc, uf, rawtbl, map_put(newhc, cn, nid), merges, red)
         elif (nid < hit):
-            newhc2: dict[Any, Any] = map_put(newhc, cn, nid)  # !unique
+            newhc2: XaoUniqHconsMap = map_put(newhc, cn, nid)
             nred = (map_put(red, nid, True) if (hit in red) else red)
             nmerges = xao_maybe_queue_merge(nid, hit, uf, merges)
             return xao_rebuild_scan_loop(tail(keys), oldhc, uf, rawtbl, newhc2, nmerges, nred)
@@ -3348,7 +3677,7 @@ def xao_rebuild_scan_loop(keys, oldhc, uf, rawtbl, newhc: dict[Any, Any], merges
             return xao_rebuild_scan_loop(tail(keys), oldhc, uf, rawtbl, newhc, nmerges, nred)
 
 # Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-def xao_apply_cong_merges(merges, eg):
+def xao_apply_cong_merges(merges: list[tuple[int, int]], eg: list[Any]) -> list[Any]:
     if (merges is None):
         return eg
     else:
@@ -3360,22 +3689,21 @@ def xao_apply_cong_merges(merges, eg):
         return xao_apply_cong_merges(tail(merges), eg1)
 
 # Rebuild the root-to-members class table and operator index from the deduplicated hash-cons map.
-# !unique: cls: !map, opnids: !map
-def xao_build_classes_loop(keys, hc, uf, rawtbl, cls: dict[Any, Any], opnids: dict[Any, Any]):
+def xao_build_classes_loop(keys: list[Any], hc: XaoHconsMap, uf: XaoIntMap, rawtbl: XaoRawTable, cls: XaoUniqClassMap, opnids: XaoUniqOpnidsMap) -> tuple[XaoClassMap, XaoOpnidsMap]:
     if (keys is None):
         return (cls, opnids)
     else:
         k = head(keys)
         nid = hc.get(k)
         cid = xao_find(nid, uf)
-        old_c = cls.get(cid)
-        ncls: dict[Any, Any] = map_put(cls, cid, cons(nid, old_c))  # !unique
+        old_c = al_map_get_or(cls, cid, None)
+        ncls: XaoUniqClassMap = map_put(cls, cid, cons(nid, old_c))
         enode = xao_nd_enode(rawtbl.get(nid))
-        nop: dict[Any, Any] = (xao_add_opnid_lin(nth(1, enode), nid, opnids) if al_eq(head(enode), sym("app")) else opnids)  # !unique
+        nop: XaoUniqOpnidsMap = (xao_add_opnid_lin(nth(1, enode), nid, opnids) if al_eq(head(enode), sym("app")) else opnids)
         return xao_build_classes_loop(tail(keys), hc, uf, rawtbl, ncls, nop)
 
 # Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
-def xao_rebuild(eg):
+def xao_rebuild(eg: list[Any]) -> list[Any]:
     uf = xao_eg_uf(eg)
     hc = xao_eg_hcons(eg)
     rawtbl = xao_eg_raw(eg)
@@ -3390,9 +3718,9 @@ def xao_rebuild(eg):
 
 # E-matching (op-indexed via HAMT op-nids!)
 # Bind or unify a pattern variable against an e-class ID during e-matching.
-def xao_ematch_pvar(v, cid, env):
-    hit = env.get(v)
-    if (hit is None):
+def xao_ematch_pvar(v: str, cid: int, env: XaoSymIntMap) -> list[XaoSymIntMap]:
+    hit = al_map_get_or(env, v, -1)
+    if (hit < 0):
         return [map_put(env, v, cid)]
     elif al_num_eq(hit, cid):
         return [env]
@@ -3400,9 +3728,9 @@ def xao_ematch_pvar(v, cid, env):
         return None
 
 # Match a literal leaf pattern against an e-class via hash-cons lookup.
-def xao_ematch_plit(val, cid, env, eg):
-    hit = xao_eg_hcons(eg).get(cons(sym("leaf"), val))
-    if (hit is None):
+def xao_ematch_plit(val, cid: int, env: XaoSymIntMap, eg: list[Any]) -> list[XaoSymIntMap]:
+    hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), val), -1)
+    if (hit < 0):
         return None
     elif al_num_eq(xao_find(hit, xao_eg_uf(eg)), cid):
         return [env]
@@ -3410,7 +3738,7 @@ def xao_ematch_plit(val, cid, env, eg):
         return None
 
 # Extend a list of partial match environments against one argument pattern and child e-class.
-def xao_ematch_arg_envs(pat, cid, envs, eg, acc):
+def xao_ematch_arg_envs(pat, cid: int, envs: list[XaoSymIntMap], eg: list[Any], acc: list[XaoSymIntMap]) -> list[XaoSymIntMap]:
     if (envs is None):
         return acc
     else:
@@ -3418,7 +3746,7 @@ def xao_ematch_arg_envs(pat, cid, envs, eg, acc):
         return xao_ematch_arg_envs(pat, cid, tail(envs), eg, xao_rev_append(hits, acc))
 
 # E-match a sequence of argument patterns against an e-node's child e-classes.
-def xao_ematch_args(pats, cids, envs, eg):
+def xao_ematch_args(pats: list[Any], cids: XaoIntList, envs: list[XaoSymIntMap], eg: list[Any]) -> list[XaoSymIntMap]:
     if ((pats is None) and (cids is None)):
         return envs
     elif ((pats is None) or (cids is None) or (envs is None)):
@@ -3431,16 +3759,16 @@ def xao_ematch_args(pats, cids, envs, eg):
         rc = xao_find(head(cids), uf)
         if al_eq(tag, sym("pvar")):
             v = tail(pat)
-            hit = env.get(v)
-            if (hit is None):
+            hit = al_map_get_or(env, v, -1)
+            if (hit < 0):
                 return xao_ematch_args(tail(pats), tail(cids), [map_put(env, v, rc)], eg)
             elif al_num_eq(hit, rc):
                 return xao_ematch_args(tail(pats), tail(cids), envs, eg)
             else:
                 return None
         elif al_eq(tag, sym("plit")):
-            hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(pat)))
-            if ((not (hit is None)) and al_num_eq(xao_find(hit, uf), rc)):
+            hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(pat)), -1)
+            if ((hit >= 0) and al_num_eq(xao_find(hit, uf), rc)):
                 return xao_ematch_args(tail(pats), tail(cids), envs, eg)
             else:
                 return None
@@ -3453,7 +3781,7 @@ def xao_ematch_args(pats, cids, envs, eg):
         return xao_ematch_args(tail(pats), tail(cids), nenvs, eg)
 
 # Scan member e-nodes of an e-class matching a nested operator application pattern.
-def xao_ematch_app_nids(op, pargs, parglen, nids, env, eg, acc):
+def xao_ematch_app_nids(op: str, pargs: list[Any], parglen: int, nids: XaoIntList, env: XaoSymIntMap, eg: list[Any], acc: list[XaoSymIntMap]) -> list[XaoSymIntMap]:
     if (nids is None):
         return acc
     else:
@@ -3466,7 +3794,7 @@ def xao_ematch_app_nids(op, pargs, parglen, nids, env, eg, acc):
             return xao_ematch_app_nids(op, pargs, parglen, tail(nids), env, eg, acc)
 
 # E-match a compiled pattern node against an e-class, returning all consistent variable bindings.
-def xao_ematch_pat(pat, cid, env, eg):
+def xao_ematch_pat(pat, cid: int, env: XaoSymIntMap, eg: list[Any]) -> list[XaoSymIntMap]:
     tag = head(pat)
     if al_eq(tag, sym("pvar")):
         return xao_ematch_pvar(tail(pat), cid, env)
@@ -3475,13 +3803,13 @@ def xao_ematch_pat(pat, cid, env, eg):
     elif al_eq(tag, sym("papp")):
         op = nth(1, pat)
         pargs = nth(2, pat)
-        nids = xao_eg_classes(eg).get(cid)
+        nids = al_map_get_or(xao_eg_classes(eg), cid, None)
         return xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
     else:
         return None
 
 # Look up existing canonical e-class IDs for every argument of a candidate RHS pattern.
-def xao_rhs_resolve_args(pats, env, eg, acc):
+def xao_rhs_resolve_args(pats: list[Any], env: XaoSymIntMap, eg: list[Any], acc: XaoIntList) -> tuple[bool, XaoIntList]:
     if (pats is None):
         return cons(True, reverse(acc))
     else:
@@ -3492,17 +3820,17 @@ def xao_rhs_resolve_args(pats, env, eg, acc):
             return xao_rhs_resolve_args(tail(pats), env, eg, cons(rc, acc))
 
 # Check whether a matched rewrite's RHS already exists in the e-graph so redundant matches are skipped.
-def xao_rhs_resolve(repl, env, eg):
+def xao_rhs_resolve(repl, env: XaoSymIntMap, eg: list[Any]):
     tag = head(repl)
     if al_eq(tag, sym("pvar")):
-        c = env.get(tail(repl))
-        if (c is None):
+        c = al_map_get_or(env, tail(repl), -1)
+        if (c < 0):
             return None
         else:
             return xao_find(c, xao_eg_uf(eg))
     elif al_eq(tag, sym("plit")):
-        hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(repl)))
-        if (hit is None):
+        hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(repl)), -1)
+        if (hit < 0):
             return None
         else:
             return xao_find(hit, xao_eg_uf(eg))
@@ -3511,8 +3839,8 @@ def xao_rhs_resolve(repl, env, eg):
         if (head(ra) is None):
             return None
         else:
-            hit = xao_eg_hcons(eg).get([sym("app"), nth(1, repl), tail(ra)])
-            if (hit is None):
+            hit = al_map_get_or(xao_eg_hcons(eg), [sym("app"), nth(1, repl), tail(ra)], -1)
+            if (hit < 0):
                 return None
             else:
                 return xao_find(hit, xao_eg_uf(eg))
@@ -3548,19 +3876,19 @@ def xao_ematch_root_nids(nids, pargs, parglen, pat, repl, rname, dir, is_bidi, p
             return xao_ematch_root_nids(tail(nids), pargs, parglen, pat, repl, rname, dir, is_bidi, pure_vars, reqs, empty_env, eg, acc)
 
 # Collect all non-redundant e-graph matches for one direction of a law, respecting lexical shadowing.
-def xao_ematch_rule_dir(pat, repl, rname, dir, is_bidi, pure_vars, reqs, parglen, empty_env, eg, shadow):
+def xao_ematch_rule_dir(pat, repl, rname: str, dir: str, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList, parglen: int, empty_env: XaoSymIntMap, eg: list[Any], shadow: XaoShadowSet) -> list[list[Any]]:
     tag = head(pat)
     if al_eq(tag, sym("papp")):
         op = nth(1, pat)
-        nids = xao_eg_opnids(eg).get(op)
+        nids = al_map_get_or(xao_eg_opnids(eg), op, None)
         if ((nids is None) or al_truthy(xao_pat_uses_shadow_p(pat, shadow)) or al_truthy(xao_pat_uses_shadow_p(repl, shadow))):
             return None
         else:
             pargs = nth(2, pat)
             return xao_ematch_root_nids(nids, pargs, parglen, pat, repl, rname, dir, is_bidi, pure_vars, reqs, empty_env, eg, None)
     elif al_eq(tag, sym("plit")):
-        hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(pat)))
-        if ((hit is None) or al_truthy(xao_pat_uses_shadow_p(pat, shadow)) or al_truthy(xao_pat_uses_shadow_p(repl, shadow))):
+        hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(pat)), -1)
+        if ((hit < 0) or al_truthy(xao_pat_uses_shadow_p(pat, shadow)) or al_truthy(xao_pat_uses_shadow_p(repl, shadow))):
             return None
         else:
             cid = xao_find(hit, xao_eg_uf(eg))
@@ -3569,7 +3897,7 @@ def xao_ematch_rule_dir(pat, repl, rname, dir, is_bidi, pure_vars, reqs, parglen
         return None
 
 # Detect symmetric binary commutativity laws (op x y) <-> (op y x) to avoid redundant backward matching.
-def xao_comm_swap_p(lhs, rhs):
+def xao_comm_swap_p(lhs, rhs) -> bool:
     if (not (al_eq(head(lhs), sym("papp")) and al_eq(head(rhs), sym("papp")) and al_eq(nth(1, lhs), nth(1, rhs)))):
         return None
     else:
@@ -3579,7 +3907,7 @@ def xao_comm_swap_p(lhs, rhs):
 
 # Pre-indexed law bundle (vec 'law-idx op-rules lit-rules rel-ops law-map empty-map):
 # eliminates O(|laws|) scans per saturation iteration while preserving exact rule order.
-def xao_rule_tier(is_bidi, lsz, rsz):
+def xao_rule_tier(is_bidi: bool, lsz: int, rsz: int) -> int:
     if (not al_truthy(is_bidi)):
         return 1
     elif (rsz <= lsz):
@@ -3588,17 +3916,17 @@ def xao_rule_tier(is_bidi, lsz, rsz):
         return 3
 
 # Pack one directed rewrite rule with its priority tier, precomputed pattern arity, purity constraints, and preconditions into a rule vector.
-def xao_make_dir_rule(ridx, tier, pat, repl, rname, dir, is_bidi, pure_vars, reqs):
+def xao_make_dir_rule(ridx: int, tier: int, pat, repl, rname: str, dir: str, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList) -> list[Any]:
     parglen = (xao_proper_list_len(nth(2, pat)) if al_eq(head(pat), sym("papp")) else 0)
     return [ridx, tier, pat, repl, rname, dir, is_bidi, pure_vars, reqs, parglen]
 
 # Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant.
-def xao_index_add_dr(dr, op_rules, lit_rules, rel_ops):
+def xao_index_add_dr(dr: list[Any], op_rules: XaoOpRulesMap, lit_rules: list[list[Any]], rel_ops: XaoSymSet) -> tuple[XaoOpRulesMap, list[list[Any]], XaoSymSet]:
     pat = al_at(dr, 2)
     tag = head(pat)
     if al_eq(tag, sym("papp")):
         op = nth(1, pat)
-        old = op_rules.get(op)
+        old = al_map_get_or(op_rules, op, None)
         return (map_put(op_rules, op, cons(dr, old)), lit_rules, map_put(rel_ops, op, True))
     elif al_eq(tag, sym("plit")):
         return (op_rules, cons(dr, lit_rules), rel_ops)
@@ -3606,21 +3934,20 @@ def xao_index_add_dr(dr, op_rules, lit_rules, rel_ops):
         return (op_rules, lit_rules, rel_ops)
 
 # Reverse every bucket list in `src` into `dst` so indexed rules stay in original declaration order.
-# !unique: dst: !map, -> !map
-def xao_reverse_map_lists(ks, src, dst: dict[Any, Any]) -> dict[Any, Any]:
+# !unique: dst: (!map k (list v)), -> (!map k (list v))
+def xao_reverse_map_lists[K, V](ks: list[K], src: dict[K, list[V]], dst: dict[K, list[V]]) -> dict[K, list[V]]:
     if (ks is None):
         return dst
     else:
-        k = head(ks)
-        return xao_reverse_map_lists(tail(ks), src, map_put(dst, k, reverse(src.get(k))))
+        key = head(ks)
+        return xao_reverse_map_lists(tail(ks), src, map_put(dst, key, reverse(al_map_get_or(src, key, None))))
 
 # Seed the relevant-operator map with constant-foldable arithmetic ops (`+`, `-`, `*`, `fx+`, `fx-`, `fx*`) so pure arithmetic expressions always enter the e-graph.
-def xao_add_cf_ops(m):
+def xao_add_cf_ops(m: XaoSymSet) -> XaoSymSet:
     return map_put(map_put(map_put(map_put(map_put(map_put(m, sym("+"), True), sym("-"), True), sym("*"), True), sym("fx+"), True), sym("fx-"), True), sym("fx*"), True)
 
 # Compile parsed laws into forward and (for non-swap bidirectional laws) backward directed rules indexed by head operator and law name.
-# !unique: law_map: !map
-def xao_build_law_index_loop(laws, ridx, op_rules, lit_rules, rel_ops, law_map: dict[Any, Any]):
+def xao_build_law_index_loop(laws: list[list[Any]], ridx: int, op_rules: XaoOpRulesMap, lit_rules: list[list[Any]], rel_ops: XaoSymSet, law_map: XaoUniqLawMap) -> list[Any]:
     if (laws is None):
         rev_op = xao_reverse_map_lists(map_keys(op_rules), op_rules, {})
         return [sym("law-idx"), rev_op, reverse(lit_rules), xao_add_cf_ops(rel_ops), law_map, {}]
@@ -3632,7 +3959,7 @@ def xao_build_law_index_loop(laws, ridx, op_rules, lit_rules, rel_ops, law_map: 
         rhs = xao_law_rhs(law)
         lsz = xao_law_lhs_sz(law)
         rsz = xao_law_rhs_sz(law)
-        lm1: dict[Any, Any] = map_put(law_map, rname, law)  # !unique
+        lm1: XaoUniqLawMap = map_put(law_map, rname, law)
         dr_fwd = xao_make_dir_rule(ridx, xao_rule_tier(is_bidi, lsz, rsz), lhs, rhs, rname, sym("fwd"), is_bidi, xao_law_fwd_pure(law), xao_law_fwd_reqs(law))
         or1, lr1, ro1 = xao_index_add_dr(dr_fwd, op_rules, lit_rules, rel_ops)
         if (al_truthy(is_bidi) and (not al_truthy(xao_comm_swap_p(lhs, rhs)))):
@@ -3643,18 +3970,18 @@ def xao_build_law_index_loop(laws, ridx, op_rules, lit_rules, rel_ops, law_map: 
             return xao_build_law_index_loop(tail(laws), al_wrap((ridx + 2)), or1, lr1, ro1, lm1)
 
 # Build the `'law-idx` dispatch structure indexing all active laws by head operator, literal patterns, relevant ops, and name.
-def xao_build_law_index(laws):
+def xao_build_law_index(laws: list[list[Any]]) -> list[Any]:
     return xao_build_law_index_loop(laws, 0, {}, None, {}, {})
 
 # Return `laws` unchanged if already indexed as a `'law-idx` vector, otherwise build the index on demand.
-def xao_ensure_law_index(laws):
+def xao_ensure_law_index(laws) -> list[Any]:
     if (vecp(laws) and al_eq(al_at(laws, 0), sym("law-idx"))):
         return laws
     else:
         return xao_build_law_index(laws)
 
 # Merge two rule-index-sorted directed-rule lists while preserving deterministic declaration order across operators.
-def xao_merge_two_dr(a, b, acc):
+def xao_merge_two_dr(a: list[list[Any]], b: list[list[Any]], acc: list[list[Any]]) -> list[list[Any]]:
     if (a is None):
         return xao_rev_append(acc, b)
     elif (b is None):
@@ -3665,14 +3992,14 @@ def xao_merge_two_dr(a, b, acc):
         return xao_merge_two_dr(a, tail(b), cons(head(b), acc))
 
 # K-way fold that merges active per-operator directed-rule lists into one index-ordered stream.
-def xao_merge_dr_lists(lists, acc):
+def xao_merge_dr_lists(lists: list[list[list[Any]]], acc: list[list[Any]]) -> list[list[Any]]:
     if (lists is None):
         return acc
     else:
         return xao_merge_dr_lists(tail(lists), xao_merge_two_dr(acc, head(lists), None))
 
 # Gather directed-rule buckets for unshadowed operators actually present in the current e-graph.
-def xao_collect_active_dr_lists(ops, op_rules, shadow, acc):
+def xao_collect_active_dr_lists(ops: XaoSymList, op_rules: XaoOpRulesMap, shadow: XaoShadowSet, acc: list[list[list[Any]]]) -> list[list[list[Any]]]:
     if (ops is None):
         return acc
     else:
@@ -3680,7 +4007,7 @@ def xao_collect_active_dr_lists(ops, op_rules, shadow, acc):
         if (op in shadow):
             return xao_collect_active_dr_lists(tail(ops), op_rules, shadow, acc)
         else:
-            rs = op_rules.get(op)
+            rs = al_map_get_or(op_rules, op, None)
             if (rs is None):
                 return xao_collect_active_dr_lists(tail(ops), op_rules, shadow, acc)
             else:
@@ -3730,7 +4057,7 @@ def xao_nd_size_eval(nd):
         return xao_ast_size(xao_nd_expr(nd))
 
 # Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-def xao_scan_min_nid(nids, bnid, bsz, rawtbl):
+def xao_scan_min_nid(nids: XaoIntList, bnid: int, bsz: int, rawtbl: XaoRawTable) -> int:
     if (nids is None):
         return bnid
     else:
@@ -3742,9 +4069,9 @@ def xao_scan_min_nid(nids, bnid, bsz, rawtbl):
             return xao_scan_min_nid(tail(nids), bnid, bsz, rawtbl)
 
 # Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
-def xao_pick_min_nid(cid, eg):
+def xao_pick_min_nid(cid: int, eg: list[Any]) -> int:
     rcid = xao_find(cid, xao_eg_uf(eg))
-    nids = xao_eg_classes(eg).get(rcid)
+    nids = al_map_get_or(xao_eg_classes(eg), rcid, None)
     if (nids is None):
         return rcid
     elif (tail(nids) is None):
@@ -3755,8 +4082,7 @@ def xao_pick_min_nid(cid, eg):
         return xao_scan_min_nid(tail(nids), n0, xao_nd_size_eval(rawtbl.get(n0)), rawtbl)
 
 # Map every matched pattern variable from its e-class ID to a minimal concrete node ID.
-# !unique: acc: !map, -> !map
-def xao_concretize_env_loop(keys, env, eg, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_concretize_env_loop(keys: XaoSymList, env: XaoSymIntMap, eg: list[Any], acc: XaoUniqSymIntMap) -> XaoUniqSymIntMap:
     if (keys is None):
         return acc
     else:
@@ -3766,13 +4092,13 @@ def xao_concretize_env_loop(keys, env, eg, acc: dict[Any, Any]) -> dict[Any, Any
         return xao_concretize_env_loop(tail(keys), env, eg, map_put(acc, v, nid))
 
 # Verify cached purity of all concretized pattern variables required pure by a rewrite rule.
-def xao_check_cenv_pure(pvars, cenv, rawtbl, shadow, impure_fns):
+def xao_check_cenv_pure(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, impure_fns) -> bool:
     if (pvars is None):
         return True
     else:
         v = head(pvars)
-        nid = cenv.get(v)
-        if (nid is None):
+        nid = al_map_get_or(cenv, v, -1)
+        if (nid < 0):
             return None
         else:
             nd = rawtbl.get(nid)
@@ -3787,15 +4113,15 @@ def xao_check_cenv_pure(pvars, cenv, rawtbl, shadow, impure_fns):
                 return None
 
 # Verify type and totality guards on the concrete expressions chosen for a matched rewrite.
-def xao_check_cenv_reqs(reqs, cenv, rawtbl, shadow, int_vars):
+def xao_check_cenv_reqs(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap) -> bool:
     if (reqs is None):
         return True
     else:
         rq = head(reqs)
         v = head(rq)
         kind = tail(rq)
-        nid = cenv.get(v)
-        if (nid is None):
+        nid = al_map_get_or(cenv, v, -1)
+        if (nid < 0):
             return None
         else:
             nd = rawtbl.get(nid)
@@ -3807,7 +4133,7 @@ def xao_check_cenv_reqs(reqs, cenv, rawtbl, shadow, int_vars):
                 return None
 
 # Recursively intern substituted argument patterns into the e-graph.
-def xao_intern_subst_list(pats, cenv, eg, impure_fns, shadow, acc):
+def xao_intern_subst_list(pats: list[Any], cenv: XaoSymIntMap, eg: list[Any], impure_fns, shadow: XaoShadowSet, acc: XaoIntList) -> tuple[XaoIntList, list[Any]]:
     if (pats is None):
         return (reverse(acc), eg)
     else:
@@ -3815,7 +4141,7 @@ def xao_intern_subst_list(pats, cenv, eg, impure_fns, shadow, acc):
         return xao_intern_subst_list(tail(pats), cenv, eg1, impure_fns, shadow, cons(cid, acc))
 
 # Instantiate and intern a compiled pattern under a concrete node-ID substitution.
-def xao_intern_subst(pat, cenv, eg, impure_fns, shadow):
+def xao_intern_subst(pat, cenv: XaoSymIntMap, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     tag = head(pat)
     if al_eq(tag, sym("pvar")):
         return (cenv.get(tail(pat)), eg)
@@ -3828,11 +4154,10 @@ def xao_intern_subst(pat, cenv, eg, impure_fns, shadow):
         return (0, eg)
 
 # Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
-def xao_mark_reduced(nid, eg):
+def xao_mark_reduced(nid: int, eg: list[Any]) -> list[Any]:
     nd = xao_eg_raw(eg).get(nid)
     cn = xao_canon_enode(xao_nd_enode(nd), xao_eg_uf(eg))
-    hit = xao_eg_hcons(eg).get(cn)
-    target = (nid if (hit is None) else hit)
+    target = al_map_get_or(xao_eg_hcons(eg), cn, nid)
     return [xao_eg_next(eg), xao_eg_uf(eg), xao_eg_raw(eg), xao_eg_hcons(eg), xao_eg_classes(eg), xao_eg_pedges(eg), map_put(xao_eg_reduced(eg), target, True), xao_eg_opnids(eg)]
 
 # Guard-check, concretize, intern, and union one e-match under the node cap, recording its rule proof edge.
@@ -3881,7 +4206,7 @@ def xao_apply_matches_loop(matches, node_cap, eg, impure_fns, shadow, int_vars, 
 
 # Safe constant folding pass inside e-graph saturation
 # Find an exact integer literal leaf node inside an e-class for constant folding.
-def xao_find_num_nid(nids, rawtbl):
+def xao_find_num_nid(nids: XaoIntList, rawtbl: XaoRawTable):
     if (nids is None):
         return None
     else:
@@ -3893,7 +4218,7 @@ def xao_find_num_nid(nids, rawtbl):
             return xao_find_num_nid(tail(nids), rawtbl)
 
 # Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
-def xao_try_fold_nid(op, nid, node_cap, eg, impure_fns, shadow):
+def xao_try_fold_nid(op: str, nid: int, node_cap: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[bool, list[Any]]:
     if ((node_cap <= 0) or (op in shadow) or (xao_eg_next(eg) >= al_wrap((node_cap * 4)))):
         return (None, eg)
     else:
@@ -3907,8 +4232,8 @@ def xao_try_fold_nid(op, nid, node_cap, eg, impure_fns, shadow):
             rawtbl = xao_eg_raw(eg)
             c1 = xao_find(nth(0, args), uf)
             c2 = xao_find(nth(1, args), uf)
-            n1 = xao_find_num_nid(cls.get(c1), rawtbl)
-            n2 = xao_find_num_nid(cls.get(c2), rawtbl)
+            n1 = xao_find_num_nid(al_map_get_or(cls, c1, None), rawtbl)
+            n2 = xao_find_num_nid(al_map_get_or(cls, c2, None), rawtbl)
             if ((n1 is None) or (n2 is None)):
                 return (None, eg)
             else:
@@ -3920,10 +4245,10 @@ def xao_try_fold_nid(op, nid, node_cap, eg, impure_fns, shadow):
                 else:
                     res = tail(ev)
                     rcid = xao_find(nid, uf)
-                    hit = xao_eg_hcons(eg).get(cons(sym("leaf"), res))
-                    if ((not (hit is None)) and al_num_eq(xao_find(hit, uf), rcid)):
+                    hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), res), -1)
+                    if ((hit >= 0) and al_num_eq(xao_find(hit, uf), rcid)):
                         return (None, eg)
-                    elif ((hit is None) and (al_len(xao_eg_hcons(eg)) >= node_cap)):
+                    elif ((hit < 0) and (al_len(xao_eg_hcons(eg)) >= node_cap)):
                         return (None, eg)
                     else:
                         nidl, eg1 = xao_intern_raw([sym("app"), op, [n1, n2]], eg, impure_fns, shadow)
@@ -3938,7 +4263,7 @@ def xao_try_fold_nid(op, nid, node_cap, eg, impure_fns, shadow):
                             return (True, xao_union(nidl, nidr, edge, eg3))
 
 # Attempt constant folding across all e-nodes indexed under one arithmetic operator.
-def xao_fold_op_nids(op, nids, node_cap, eg, impure_fns, shadow, chg):
+def xao_fold_op_nids(op: str, nids: XaoIntList, node_cap: int, eg: list[Any], impure_fns, shadow: XaoShadowSet, chg: bool) -> tuple[bool, list[Any]]:
     if (nids is None):
         return (chg, eg)
     else:
@@ -3946,12 +4271,12 @@ def xao_fold_op_nids(op, nids, node_cap, eg, impure_fns, shadow, chg):
         return xao_fold_op_nids(op, tail(nids), node_cap, eg1, impure_fns, shadow, (chg if al_truthy(chg) else schg))
 
 # Run constant folding across all foldable unshadowed arithmetic operators.
-def xao_const_fold_ops_loop(ops, node_cap, eg, impure_fns, shadow, chg):
+def xao_const_fold_ops_loop(ops: XaoSymList, node_cap: int, eg: list[Any], impure_fns, shadow: XaoShadowSet, chg: bool) -> tuple[bool, list[Any]]:
     if (ops is None):
         return (chg, eg)
     else:
         op = head(ops)
-        nids = (None if (op in shadow) else xao_eg_opnids(eg).get(op))
+        nids = (None if (op in shadow) else al_map_get_or(xao_eg_opnids(eg), op, None))
         if (nids is None):
             return xao_const_fold_ops_loop(tail(ops), node_cap, eg, impure_fns, shadow, chg)
         else:
@@ -3959,11 +4284,11 @@ def xao_const_fold_ops_loop(ops, node_cap, eg, impure_fns, shadow, chg):
             return xao_const_fold_ops_loop(tail(ops), node_cap, eg1, impure_fns, shadow, (chg if al_truthy(chg) else schg))
 
 # Execute one saturation constant-folding pass over +, -, *, fx+, fx-, and fx*.
-def xao_const_fold_pass(node_cap, eg, impure_fns, shadow):
+def xao_const_fold_pass(node_cap: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[bool, list[Any]]:
     return xao_const_fold_ops_loop([sym("+"), sym("-"), sym("*"), sym("fx+"), sym("fx-"), sym("fx*")], node_cap, eg, impure_fns, shadow, None)
 
 # Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-def xao_root_const_opt_loop(nids, rawtbl, red):
+def xao_root_const_opt_loop(nids: XaoIntList, rawtbl: XaoRawTable, red: XaoIntSet) -> bool:
     if (nids is None):
         return None
     else:
@@ -3975,9 +4300,9 @@ def xao_root_const_opt_loop(nids, rawtbl, red):
             return xao_root_const_opt_loop(tail(nids), rawtbl, red)
 
 # Short-circuit saturation early once the root e-class contains an irreducible leaf.
-def xao_root_optimal_p(root_nid, eg):
+def xao_root_optimal_p(root_nid: int, eg: list[Any]) -> bool:
     rcid = xao_find(root_nid, xao_eg_uf(eg))
-    nids = xao_eg_classes(eg).get(rcid)
+    nids = al_map_get_or(xao_eg_classes(eg), rcid, None)
     return xao_root_const_opt_loop(nids, xao_eg_raw(eg), xao_eg_reduced(eg))
 
 # Drive equality saturation (e-match, constant fold, apply, rebuild) until fixed point, leaf optimality, or cap.
@@ -4048,7 +4373,7 @@ def xao_op_cost(op):
         return 30
 
 # Sum the current Bellman-Ford extraction costs of an e-node's child e-classes.
-def xao_sum_child_costs(args, costs, uf, acc):
+def xao_sum_child_costs(args: XaoIntList, costs: XaoCostMap, uf: XaoIntMap, acc: int):
     if (args is None):
         return acc
     else:
@@ -4060,7 +4385,7 @@ def xao_sum_child_costs(args, costs, uf, acc):
             return xao_sum_child_costs(tail(args), costs, uf, al_wrap((acc + head(entry))))
 
 # Compute one e-node's total cost (operator cost + reduced tie-break penalty + child costs).
-def xao_node_cost(nid, costs, uf, rawtbl, red):
+def xao_node_cost(nid: int, costs: XaoCostMap, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet):
     enode = xao_nd_enode(rawtbl.get(nid))
     pen = (1 if (nid in red) else 0)
     if al_eq(head(enode), sym("leaf")):
@@ -4071,8 +4396,7 @@ def xao_node_cost(nid, costs, uf, rawtbl, red):
         return tot
 
 # Single tail-recursive Bellman-Ford relaxation loop that computes minimum-cost e-node choices per e-class with deterministic lowest-node-ID tie-breaking.
-# !unique: costs: !map, -> !map
-def xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, cur_args, cur_acc, cls, costs: dict[Any, Any], uf, rawtbl, red, chg, lim) -> dict[Any, Any]:
+def xao_cost_relax_all(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: int, cur_nid: int, cur_args: XaoIntList, cur_acc: int, cls: XaoClassMap, costs: XaoUniqCostMap, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet, chg: bool, lim: int) -> XaoUniqCostMap:
     if (not (cur_args is None)):
         rc = xao_find(head(cur_args), uf)
         entry = costs.get(rc)
@@ -4097,14 +4421,14 @@ def xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, cur_args, cur_acc, 
             return xao_cost_relax_all(all_ckeys, ckeys, tail(nids), cid, nid, nth(2, enode), base, cls, costs, uf, rawtbl, red, chg, lim)
     elif (not (ckeys is None)):
         ncid = head(ckeys)
-        return xao_cost_relax_all(all_ckeys, tail(ckeys), cls.get(ncid), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
+        return xao_cost_relax_all(all_ckeys, tail(ckeys), al_map_get_or(cls, ncid, None), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
     elif ((chg is None) or (lim <= 1)):
         return costs
     else:
         return xao_cost_relax_all(all_ckeys, all_ckeys, None, 0, 0, None, -1, cls, costs, uf, rawtbl, red, None, al_wrap((lim - 1)))
 
 # Compute minimum extraction cost and optimal e-node for every e-class in a saturated e-graph.
-def xao_compute_costs(eg):
+def xao_compute_costs(eg: list[Any]) -> XaoCostMap:
     cls = xao_eg_classes(eg)
     ckeys = map_keys(cls)
     lim = al_wrap((al_len(cls) + 2))
@@ -4115,7 +4439,7 @@ def xao_compute_costs(eg):
 
 # Cycle-safe recursive extraction (interns best concrete node into eg for explanation)
 # Recursively extract optimal concrete child node IDs for an extracted operator application.
-def xao_extract_args_loop(args, costs, eg, vis, impure_fns, shadow, acc):
+def xao_extract_args_loop(args: XaoIntList, costs: XaoCostMap, eg: list[Any], vis: XaoIntSet, impure_fns, shadow: XaoShadowSet, acc: XaoIntList) -> tuple[XaoIntList, list[Any]]:
     if (args is None):
         return (reverse(acc), eg)
     else:
@@ -4123,7 +4447,7 @@ def xao_extract_args_loop(args, costs, eg, vis, impure_fns, shadow, acc):
         return xao_extract_args_loop(tail(args), costs, eg1, vis, impure_fns, shadow, cons(bcid, acc))
 
 # Extract a cycle-safe minimum-cost concrete node from an e-class and intern it for proof explanation.
-def xao_extract_best(cid, costs, eg, vis, impure_fns, shadow):
+def xao_extract_best(cid: int, costs: XaoCostMap, eg: list[Any], vis: XaoIntSet, impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     rcid = xao_find(cid, xao_eg_uf(eg))
     best = costs.get(rcid)
     if ((best is None) or (rcid in vis)):
@@ -4144,38 +4468,36 @@ def xao_extract_best(cid, costs, eg, vis, impure_fns, shadow):
 
 # Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
 # Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
-def xao_flip_dir(dir):
+def xao_flip_dir(dir: str) -> str:
     if al_eq(dir, sym("fwd")):
         return sym("bwd")
     else:
         return sym("fwd")
 
 # Add a directed edge entry to the proof-graph adjacency map.
-def xao_add_adj(u, v, fwd_p, edge, adj):
-    old = adj.get(u)
+def xao_add_adj(u: int, v: int, fwd_p: bool, edge: list[Any], adj: XaoAdjMap) -> XaoAdjMap:
+    old = al_map_get_or(adj, u, None)
     return map_put(adj, u, cons([v, fwd_p, edge], old))
 
 # Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-# !unique: adj: !map, -> !map
-def xao_add_adj_lin(u, v, fwd_p, edge, adj: dict[Any, Any]) -> dict[Any, Any]:
-    old = adj.get(u)
+def xao_add_adj_lin(u: int, v: int, fwd_p: bool, edge: list[Any], adj: XaoUniqAdjMap) -> XaoUniqAdjMap:
+    old = al_map_get_or(adj, u, None)
     return map_put(adj, u, cons([v, fwd_p, edge], old))
 
 # Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-# !unique: adj: !map, -> !map
-def xao_build_adj_loop(pf, adj: dict[Any, Any]) -> dict[Any, Any]:
+def xao_build_adj_loop(pf: list[list[Any]], adj: XaoUniqAdjMap) -> XaoUniqAdjMap:
     if (pf is None):
         return adj
     else:
         edge = head(pf)
         u = al_at(edge, 0)
         v = al_at(edge, 1)
-        adj1: dict[Any, Any] = xao_add_adj_lin(u, v, True, edge, adj)  # !unique
-        adj2: dict[Any, Any] = xao_add_adj_lin(v, u, None, edge, adj1)  # !unique
+        adj1: XaoUniqAdjMap = xao_add_adj_lin(u, v, True, edge, adj)
+        adj2: XaoUniqAdjMap = xao_add_adj_lin(v, u, None, edge, adj1)
         return xao_build_adj_loop(tail(pf), adj2)
 
 # Reconstruct the shortest proof-edge path from BFS parent pointers.
-def xao_trace_bfs(node, par, acc):
+def xao_trace_bfs(node: int, par: XaoBfsParMap, acc: list[tuple[bool, list[Any]]]) -> list[tuple[bool, list[Any]]]:
     hit = par.get(node)
     if (hit is None):
         return acc
@@ -4183,37 +4505,36 @@ def xao_trace_bfs(node, par, acc):
         return xao_trace_bfs(head(hit), par, cons(tail(hit), acc))
 
 # Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-# !unique: vis: !map, par: !map
-def xao_bfs_step(nbrs, cur, qfront, qback, dst, adj, vis: dict[Any, Any], par: dict[Any, Any]):
+def xao_bfs_step(nbrs: list[list[Any]], cur: int, qfront: XaoIntList, qback: XaoIntList, dst: int, adj: XaoAdjMap, vis: XaoUniqIntSet, par: XaoUniqBfsParMap) -> list[tuple[bool, list[Any]]]:
     if (not (nbrs is None)):
         rec = head(nbrs)
         nb = al_at(rec, 0)
         if (nb in vis):
             return xao_bfs_step(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
         else:
-            nvis: dict[Any, Any] = map_put(vis, nb, True)  # !unique
+            nvis: XaoUniqIntSet = map_put(vis, nb, True)
             steprec = cons(cur, cons(al_at(rec, 1), al_at(rec, 2)))
-            npar: dict[Any, Any] = map_put(par, nb, steprec)  # !unique
+            npar: XaoUniqBfsParMap = map_put(par, nb, steprec)
             if al_num_eq(nb, dst):
                 return xao_trace_bfs(dst, npar, None)
             else:
                 return xao_bfs_step(tail(nbrs), cur, qfront, cons(nb, qback), dst, adj, nvis, npar)
     elif (not (qfront is None)):
         ncur = head(qfront)
-        return xao_bfs_step(adj.get(ncur), ncur, tail(qfront), qback, dst, adj, vis, par)
+        return xao_bfs_step(al_map_get_or(adj, ncur, None), ncur, tail(qfront), qback, dst, adj, vis, par)
     elif (not (qback is None)):
         nf = reverse(qback)
-        return xao_bfs_step(adj.get(head(nf)), head(nf), tail(nf), None, dst, adj, vis, par)
+        return xao_bfs_step(al_map_get_or(adj, head(nf), None), head(nf), tail(nf), None, dst, adj, vis, par)
     else:
         return None
 
 # Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-def xao_bfs_path(src, dst, adj):
+def xao_bfs_path(src: int, dst: int, adj: XaoAdjMap) -> list[tuple[bool, list[Any]]]:
     if al_num_eq(src, dst):
         return None
     else:
-        v0: dict[Any, Any] = map_put({}, src, True)  # !unique
-        return xao_bfs_step(adj.get(src), src, None, None, dst, adj, v0, {})
+        v0: XaoUniqIntSet = map_put({}, src, True)
+        return xao_bfs_step(al_map_get_or(adj, src, None), src, None, None, dst, adj, v0, {})
 
 # Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
 def xao_exprs_of_nids(nids, rawtbl, acc):
@@ -4689,8 +5010,7 @@ def xao_optimize_expr(expr, laws, max_iters, node_cap):
     return (opt, steps, ok)
 
 # Insert both a symbol and its lowercased form into a linear top-level shadow map.
-# !unique: acc: !map, -> !map
-def xao_put_sym_both(acc: dict[Any, Any], s) -> dict[Any, Any]:
+def xao_put_sym_both(acc: XaoUniqShadowSet, s) -> XaoUniqShadowSet:
     if (not symbolp(s)):
         return acc
     else:
@@ -4699,8 +5019,7 @@ def xao_put_sym_both(acc: dict[Any, Any], s) -> dict[Any, Any]:
         return map_put(map_put(acc, s, True), string_to_symbol(low), True)
 
 # Add auto-generated struct accessor (S-field) and updater (S-with-field) names to the top-level shadow map.
-# !unique: acc: !map, -> !map
-def xao_shadow_struct_fields(sn, fields, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_shadow_struct_fields(sn: str, fields: list[Any], acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (fields is None):
         return acc
     else:
@@ -4710,13 +5029,12 @@ def xao_shadow_struct_fields(sn, fields, acc: dict[Any, Any]) -> dict[Any, Any]:
             return xao_shadow_struct_fields(sn, tail(fields), acc)
         else:
             fstr = str(fsym)
-            m1: dict[Any, Any] = xao_put_sym_both(acc, string_to_symbol((sn + "-" + fstr)))  # !unique
-            m2: dict[Any, Any] = xao_put_sym_both(m1, string_to_symbol((sn + "-with-" + fstr)))  # !unique
+            m1: XaoUniqShadowSet = xao_put_sym_both(acc, string_to_symbol((sn + "-" + fstr)))
+            m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol((sn + "-with-" + fstr)))
             return xao_shadow_struct_fields(sn, tail(fields), m2)
 
 # Add auto-generated ADT variant field accessor (V-field) names to the top-level shadow map.
-# !unique: acc: !map, -> !map
-def xao_shadow_data_var_fields(vn, fields, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_shadow_data_var_fields(vn: str, fields: list[Any], acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (fields is None):
         return acc
     else:
@@ -4728,33 +5046,31 @@ def xao_shadow_data_var_fields(vn, fields, acc: dict[Any, Any]) -> dict[Any, Any
             return xao_shadow_data_var_fields(vn, tail(fields), xao_put_sym_both(acc, string_to_symbol((vn + "-" + str(fsym)))))
 
 # Add ADT variant constructors, predicates (V-p), and field accessors to the top-level shadow map.
-# !unique: acc: !map, -> !map
-def xao_shadow_data_variants(vs, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_shadow_data_variants(vs: list[Any], acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (vs is None):
         return acc
     else:
         v = head(vs)
         if symbolp(v):
             vstr = str(v)
-            m1: dict[Any, Any] = xao_put_sym_both(acc, v)  # !unique
-            m2: dict[Any, Any] = xao_put_sym_both(m1, string_to_symbol((vstr + "-p")))  # !unique
+            m1: XaoUniqShadowSet = xao_put_sym_both(acc, v)
+            m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol((vstr + "-p")))
             return xao_shadow_data_variants(tail(vs), m2)
         elif (pairp(v) and symbolp(head(v))):
             vstr = str(head(v))
-            m1: dict[Any, Any] = xao_put_sym_both(acc, head(v))  # !unique
-            m2: dict[Any, Any] = xao_put_sym_both(m1, string_to_symbol((vstr + "-p")))  # !unique
-            m3: dict[Any, Any] = (xao_shadow_data_var_fields(vstr, tail(v), m2) if al_truthy(xao_proper_list_p(tail(v))) else m2)  # !unique
+            m1: XaoUniqShadowSet = xao_put_sym_both(acc, head(v))
+            m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol((vstr + "-p")))
+            m3: XaoUniqShadowSet = (xao_shadow_data_var_fields(vstr, tail(v), m2) if al_truthy(xao_proper_list_p(tail(v))) else m2)
             return xao_shadow_data_variants(tail(vs), m3)
         else:
             return xao_shadow_data_variants(tail(vs), acc)
 
 # Recognize built-in field type annotations to disambiguate single-field vs parenthesized struct definitions.
-def xao_known_field_type_p(x):
-    return al_or(xao_int_type_p(x), lambda: al_or(xao_list_type_p(x), lambda: al_or(xao_sym_bang_p(x), lambda: al_or(((lambda s: (al_equal(s, "f64") or (al_equal(s, "float") or (al_equal(s, "bool") or (al_equal(s, "boolean") or (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or (al_equal(s, "symbol") or (al_equal(s, "any") or (al_equal(s, "val") or (al_equal(s, "map") or (al_equal(s, "vec") or (al_equal(s, "vector") or (al_equal(s, "pvec") or (al_equal(s, "i64-vec") or (al_equal(s, "f64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or (al_equal(s, "u8-vec") or (al_equal(s, "pid") or (al_equal(s, "slice") or al_equal(s, "pair")))))))))))))))))))))))(string_downcase(str(x))) if symbolp(x) else None), lambda: pairp(x)))))
+def xao_known_field_type_p(x) -> bool:
+    return al_or(xao_int_type_p(x), lambda: al_or(xao_list_type_p(x), lambda: al_or(xao_sym_bang_p(x), lambda: al_or(((lambda s: (al_equal(s, "f64") or (al_equal(s, "float") or (al_equal(s, "bool") or (al_equal(s, "boolean") or (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or (al_equal(s, "symbol") or (al_equal(s, "any") or (al_equal(s, "val") or (al_equal(s, "map") or (al_equal(s, "vec") or (al_equal(s, "vector") or (al_equal(s, "pvec") or (al_equal(s, "i64-vec") or (al_equal(s, "f64-vec") or (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or (al_equal(s, "u8-vec") or (al_equal(s, "pid") or (al_equal(s, "slice") or (al_equal(s, "pair") or (al_equal(s, "fn") or al_equal(s, "function")))))))))))))))))))))))))(string_downcase(str(x))) if symbolp(x) else None), lambda: (((symbolp(head(x)) and al_bool((not (head(x) is None)))) if al_truthy(xao_proper_list_p(x)) else None) if pairp(x) else None)))))
 
 # Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
-# !unique: acc: !map, -> !map
-def xao_tparams_set(tps, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_tparams_set(tps: list[Any], acc: XaoUniqStrSet) -> XaoUniqStrSet:
     if (tps is None):
         return acc
     elif symbolp(head(tps)):
@@ -4763,7 +5079,7 @@ def xao_tparams_set(tps, acc: dict[Any, Any]) -> dict[Any, Any]:
         return xao_tparams_set(tail(tps), acc)
 
 # Extract the field specification list from either flat or parenthesized struct/defstruct syntax.
-def xao_extract_struct_fields_with(r2, tpset):
+def xao_extract_struct_fields_with(r2, tpset: XaoStrSet):
     if (r2 is None):
         return None
     elif ((tail(r2) is None) and pairp(head(r2))):
@@ -4782,8 +5098,7 @@ def xao_extract_struct_fields(r2):
     return xao_extract_struct_fields_with(r2, {})
 
 # Collect all top-level definitions (defuns, defvars, structs, ADTs, and module-qualified names) that shadow builtins.
-# !unique: acc: !map, -> !map
-def xao_collect_top_shadow(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (forms is None):
         return acc
     else:
@@ -4792,7 +5107,9 @@ def xao_collect_top_shadow(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
             return xao_collect_top_shadow(tail(forms), acc)
         else:
             hd = head(f)
-            if ((al_truthy(xao_defun_head_p(hd)) or al_eq(hd, sym("defvar"))) and symbolp(head(tail(f)))):
+            if (al_truthy(xao_defun_head_p(hd)) and al_truthy(xao_fn_hdr_valid_p(head(tail(f))))):
+                return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, xao_fn_hdr_name(head(tail(f)))))
+            elif (al_eq(hd, sym("defvar")) and symbolp(head(tail(f)))):
                 return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             elif (al_eq(hd, sym("defstruct")) or al_eq(hd, sym("struct"))):
                 sn_sym = xao_type_hdr_name(head(tail(f)))
@@ -4802,10 +5119,10 @@ def xao_collect_top_shadow(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
                     sn = str(sn_sym)
                     tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), {})
                     fields = xao_extract_struct_fields_with(tail(tail(f)), tpset)
-                    m1: dict[Any, Any] = xao_put_sym_both(acc, sn_sym)  # !unique
-                    m2: dict[Any, Any] = xao_put_sym_both(m1, string_to_symbol(("make-" + sn)))  # !unique
-                    m3: dict[Any, Any] = xao_put_sym_both(m2, string_to_symbol((sn + "-p")))  # !unique
-                    m4: dict[Any, Any] = xao_shadow_struct_fields(sn, fields, m3)  # !unique
+                    m1: XaoUniqShadowSet = xao_put_sym_both(acc, sn_sym)
+                    m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(("make-" + sn)))
+                    m3: XaoUniqShadowSet = xao_put_sym_both(m2, string_to_symbol((sn + "-p")))
+                    m4: XaoUniqShadowSet = xao_shadow_struct_fields(sn, fields, m3)
                     return xao_collect_top_shadow(tail(forms), m4)
             elif al_eq(hd, sym("data")):
                 tn_sym = xao_type_hdr_name(head(tail(f)))
@@ -4813,21 +5130,20 @@ def xao_collect_top_shadow(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
                     return xao_collect_top_shadow(tail(forms), acc)
                 else:
                     tn = str(tn_sym)
-                    m1: dict[Any, Any] = xao_put_sym_both(acc, tn_sym)  # !unique
-                    m2: dict[Any, Any] = xao_put_sym_both(m1, string_to_symbol((tn + "-p")))  # !unique
-                    m3: dict[Any, Any] = (xao_shadow_data_variants(tail(tail(f)), m2) if al_truthy(xao_proper_list_p(tail(tail(f)))) else m2)  # !unique
+                    m1: XaoUniqShadowSet = xao_put_sym_both(acc, tn_sym)
+                    m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol((tn + "-p")))
+                    m3: XaoUniqShadowSet = (xao_shadow_data_variants(tail(tail(f)), m2) if al_truthy(xao_proper_list_p(tail(tail(f)))) else m2)
                     return xao_collect_top_shadow(tail(forms), m3)
             elif (al_eq(hd, sym("module")) and symbolp(head(tail(f)))):
                 mpfx = string_downcase(str(head(tail(f))))
                 sub = xao_collect_top_shadow(tail(tail(f)), {})
-                acc1: dict[Any, Any] = xao_shadow_prefix_all(map_keys(sub), mpfx, acc)  # !unique
+                acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), mpfx, acc)
                 return xao_collect_top_shadow(tail(forms), acc1)
             else:
                 return xao_collect_top_shadow(tail(forms), acc)
 
 # Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-# !unique: acc: !map, -> !map
-def xao_shadow_prefix_all(ks, mpfx, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_shadow_prefix_all(ks: list[Any], mpfx: str, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (ks is None):
         return acc
     else:
@@ -4835,15 +5151,15 @@ def xao_shadow_prefix_all(ks, mpfx, acc: dict[Any, Any]) -> dict[Any, Any]:
         q = string_to_symbol((mpfx + "/" + string_downcase(str(s))))
         return xao_shadow_prefix_all(tail(ks), mpfx, map_put(acc, q, True))
 
-# Copy all entries from one shadow map into another.
-def xao_shadow_merge_loop(ks, src, dst):
+# Copy all entries from one map into another over an explicit key list.
+def xao_shadow_merge_loop[K, V](ks: list[K], src: dict[K, V], dst: dict[K, V]) -> dict[K, V]:
     if (ks is None):
         return dst
     else:
         return xao_shadow_merge_loop(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
 
-# Merge two lexical/module shadow maps without mutating either input.
-def xao_shadow_merge(a, b):
+# Merge two maps without mutating either input (entries in `b` override `a`).
+def xao_shadow_merge[K, V](a: dict[K, V], b: dict[K, V]) -> dict[K, V]:
     return xao_shadow_merge_loop(map_keys(b), b, a)
 
 # Check whether a rewritten defun can emit a complete Lean 4 soundness theorem
@@ -4861,7 +5177,7 @@ def xao_defun_certifiable_p(params, allow_big, orig_body, opt_body, body_certs, 
             return (xao_cert_pcert_ok_p(e_orig, e_opt, pc, vmap, psh, bmap) if (not al_equal(e_orig, e_opt)) else None)
 
 # Gather explicitly exported symbol names from (export ...) forms inside a module body.
-def xao_collect_mod_body_exps(body, exps, has_exp):
+def xao_collect_mod_body_exps(body: list[Any], exps: XaoShadowSet, has_exp: bool) -> tuple[bool, XaoShadowSet]:
     if (body is None):
         return cons(has_exp, exps)
     else:
@@ -4872,7 +5188,7 @@ def xao_collect_mod_body_exps(body, exps, has_exp):
             return xao_collect_mod_body_exps(tail(body), exps, has_exp)
 
 # Shared-map variant inserting both a symbol and its lowercased spelling into a shadow/export map.
-def xao_put_sym_both_shared(acc, s):
+def xao_put_sym_both_shared(acc: XaoShadowSet, s) -> XaoShadowSet:
     if (not symbolp(s)):
         return acc
     else:
@@ -4881,7 +5197,7 @@ def xao_put_sym_both_shared(acc, s):
         return map_put(map_put(acc, s, True), string_to_symbol(low), True)
 
 # Insert a list of symbol names (both exact and lowercased) into a shared shadow/export map.
-def xao_append_syms_to_map(xs, acc):
+def xao_append_syms_to_map(xs: list[Any], acc: XaoShadowSet) -> XaoShadowSet:
     if (xs is None):
         return acc
     elif symbolp(head(xs)):
@@ -4889,7 +5205,8 @@ def xao_append_syms_to_map(xs, acc):
     else:
         return xao_append_syms_to_map(tail(xs), acc)
 
-def xao_collect_mod_exports_with_imps(forms, acc):
+# Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+def xao_collect_mod_exports_with_imps(forms: list[Any], acc: XaoModExports) -> XaoModExports:
     if (forms is None):
         return acc
     else:
@@ -4902,7 +5219,8 @@ def xao_collect_mod_exports_with_imps(forms, acc):
         else:
             return xao_collect_mod_exports_with_imps(tail(forms), acc)
 
-def xao_has_top_module_p(forms, mname):
+# Return true if `forms` contains a top-level `(module <mname> ...)` matching `mname` case-insensitively.
+def xao_has_top_module_p(forms: list[Any], mname: str) -> bool:
     if (forms is None):
         return None
     elif (pairp(head(forms)) and al_eq(head(head(forms)), sym("module")) and (xao_proper_list_len(head(forms)) >= 2) and symbolp(head(tail(head(forms)))) and al_equal(string_downcase(str(head(tail(head(forms))))), mname)):
@@ -4910,7 +5228,8 @@ def xao_has_top_module_p(forms, mname):
     else:
         return xao_has_top_module_p(tail(forms), mname)
 
-def xao_collect_ext_mod_exports(ext_forms, mname, mod_exps):
+# Merge exported symbol tables from an externally imported module file (wrapped or bare) into `mod-exps`.
+def xao_collect_ext_mod_exports(ext_forms: list[Any], mname: str, mod_exps: XaoModExports) -> XaoModExports:
     me1 = xao_collect_mod_exports_with_imps(ext_forms, mod_exps)
     if al_truthy(xao_has_top_module_p(ext_forms, mname)):
         return me1
@@ -4920,7 +5239,7 @@ def xao_collect_ext_mod_exports(ext_forms, mname, mod_exps):
         return map_put(me1, mname, emap)
 
 # Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
-def xao_collect_mod_exports(forms, acc):
+def xao_collect_mod_exports(forms: list[Any], acc: XaoModExports) -> XaoModExports:
     if (forms is None):
         return acc
     else:
@@ -4934,7 +5253,7 @@ def xao_collect_mod_exports(forms, acc):
             return xao_collect_mod_exports(tail(forms), acc)
 
 # Parse :as and :only options from an (import ...) form to determine which unqualified names enter scope.
-def xao_parse_import_opts(opts, has_as, only_list):
+def xao_parse_import_opts(opts: list[Any], has_as: bool, only_list: list[Any]) -> tuple[bool, list[Any]]:
     if (opts is None):
         return cons(has_as, only_list)
     else:
@@ -4951,7 +5270,7 @@ def xao_parse_import_opts(opts, has_as, only_list):
             return xao_parse_import_opts(tail(opts), has_as, only_list)
 
 # Extend the lexical shadow map with any unqualified names brought into scope by an (import ...) form.
-def xao_apply_import_shadow(imp_form, mod_exps, shadow):
+def xao_apply_import_shadow(imp_form, mod_exps: XaoModExports, shadow: XaoShadowSet) -> XaoShadowSet:
     if (not (pairp(imp_form) and al_eq(head(imp_form), sym("import")) and pairp(tail(imp_form)) and symbolp(head(tail(imp_form))))):
         return shadow
     else:
@@ -4971,7 +5290,7 @@ def xao_apply_import_shadow(imp_form, mod_exps, shadow):
                 return xao_shadow_merge(shadow, emap)
 
 # Apply all (import ...) forms inside a module body to build its effective shadow map.
-def xao_apply_imports_in_body(body, mod_exps, shadow):
+def xao_apply_imports_in_body(body: list[Any], mod_exps: XaoModExports, shadow: XaoShadowSet) -> XaoShadowSet:
     if (body is None):
         return shadow
     else:
@@ -4983,7 +5302,7 @@ def xao_apply_imports_in_body(body, mod_exps, shadow):
 
 # True when some used step names a law that is not a built-in (user-supplied, unchecked).
 # Verified counts carry custom-law defuns as 1000000 each; decoded in xao-optimize-program-cert-ex.
-def xao_any_custom_name_p(names, bmap):
+def xao_any_custom_name_p(names: XaoStrList, bmap: XaoSymSet) -> bool:
     if (names is None):
         return None
     elif (not (string_to_symbol(head(names)) in bmap)):
@@ -4992,19 +5311,18 @@ def xao_any_custom_name_p(names, bmap):
         return xao_any_custom_name_p(tail(names), bmap)
 
 # Return true if any proof certificate in a function's body used a non-built-in custom law.
-def xao_certs_use_custom_p(certs, bmap):
+def xao_certs_use_custom_p(certs: list[Any], bmap: XaoSymSet) -> bool:
     lnames, _snames = xao_pcert_list_collect_rules(certs, None, None)
     return xao_any_custom_name_p(lnames, bmap)
 
 # Filter a shadow map to ONLY symbols that Lean cert validation/proof emission can ever consult
 # (the 34 ops in xao-cert-op-info plus list/let/let*/t/__xa_nil_sym and any builtin/law ops).
 # Avoids copying O(N_defuns) top-shadow entries inside every cert record across pmap-vec workers!
-def xao_cert_shadow_keys():
+def xao_cert_shadow_keys() -> list[Any]:
     return [sym("+"), sym("-"), sym("*"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("equal"), sym("not"), sym("null"), sym("pairp"), sym("numberp"), sym("car"), sym("cdr"), sym("reverse"), sym("cons"), sym("append"), sym("and"), sym("or"), sym("if"), sym("list"), sym("let"), sym("let*"), True, sym("__xa_nil_sym"), sym("/"), sym("mod"), sym("eq"), sym("stringp"), sym("symbolp"), sym("vecp"), sym("mapp"), sym("f64p"), sym("f32-vecp"), sym("f64-vecp"), sym("i32-vecp"), sym("u8-vecp"), sym("len"), sym("length"), sym("string-length"), sym("vec-len"), sym("map-len"), sym("char-code"), sym("vec"), sym("quote"), sym("lambda"), sym("progn")]
 
 # Retain only keys from `ks` that appear in shadow map `sh` when building a minimal certificate shadow map.
-# !unique: acc: !map, -> !map
-def xao_narrow_cert_shadow_loop(ks, sh, acc: dict[Any, Any]) -> dict[Any, Any]:
+def xao_narrow_cert_shadow_loop(ks: list[Any], sh: XaoShadowSet, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (ks is None):
         return acc
     else:
@@ -5015,7 +5333,7 @@ def xao_narrow_cert_shadow_loop(ks, sh, acc: dict[Any, Any]) -> dict[Any, Any]:
             return xao_narrow_cert_shadow_loop(tail(ks), sh, acc)
 
 # Project a scope's shadow map onto the fixed set of certificate-relevant operator names so Lean proof certificates stay compact.
-def xao_narrow_cert_shadow(sh):
+def xao_narrow_cert_shadow(sh) -> XaoShadowSet:
     if ((sh is None) or al_num_eq(al_len(sh), 0)):
         return {}
     else:
@@ -5024,11 +5342,13 @@ def xao_narrow_cert_shadow(sh):
 # Pure per-defun optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
 def xao_opt_one_defun_form(f, laws, max_iters, node_cap, impure_fns, top_shadow, require_lean_cert, bmap):
     kw = nth(0, f)
-    fname = nth(1, f)
+    fhdr = nth(1, f)
+    fname = xao_fn_hdr_name(fhdr)
+    tpset = xao_tparams_set(xao_fn_hdr_tparams(fhdr), {})
     params = nth(2, f)
     rest = tail(tail(tail(f)))
     prefix, body = xao_split_def_parts(rest)
-    allow_big = xao_user_struct_ret_p(xao_prefix_ret_type(prefix))
+    allow_big = xao_user_struct_ret_p_with(xao_prefix_ret_type(prefix), tpset)
     psh, piv0 = xao_split_param_info(params, top_shadow, {}, allow_big)
     setq_vars = xao_collect_setq_vars_list(body, None)
     has_setq = al_bool((not (setq_vars is None)))
@@ -5040,7 +5360,7 @@ def xao_opt_one_defun_form(f, laws, max_iters, node_cap, impure_fns, top_shadow,
     use_certs = (None if al_truthy(revert_p) else body_certs)
     use_chg = (None if al_truthy(revert_p) else chg)
     use_ok = (True if al_truthy(revert_p) else ok)
-    nf = (f if (al_truthy(revert_p) or (chg is None)) else cons(kw, cons(fname, cons(params, xao_append_fast(prefix, use_obody)))))
+    nf = (f if (al_truthy(revert_p) or (chg is None)) else cons(kw, cons(fhdr, cons(params, xao_append_fast(prefix, use_obody)))))
     nrcnt = (1 if al_truthy(use_chg) else 0)
     custom_p = ((xao_certs_use_custom_p(body_certs, bmap) if al_truthy(use_ok) else None) if al_truthy(use_chg) else None)
     nvcnt = (0 if (not (al_truthy(use_chg) and al_truthy(use_ok))) else (1000000 if al_truthy(custom_p) else 1))
@@ -5054,7 +5374,7 @@ def xao_opt_one_top_form(f, laws, max_iters, node_cap, impure_fns, top_shadow, m
         mod_shadow = xao_apply_imports_in_body(tail(tail(f)), mod_exps, mod_shadow0)
         mobody, mcnts, mcrecs = xao_opt_program_loop_ex(tail(tail(f)), laws, max_iters, node_cap, impure_fns, mod_shadow, mod_exps, require_lean_cert, bmap, allow_par)
         return (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
-    elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_proper_list_p(nth(2, f)))):
+    elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) and al_truthy(xao_proper_list_p(nth(2, f)))):
         return xao_opt_one_defun_form(f, laws, max_iters, node_cap, impure_fns, top_shadow, require_lean_cert, bmap)
     else:
         return (f, 0, 0, 0, None)
@@ -5111,30 +5431,30 @@ def xao_opt_program_chunk(pforms, laws, max_iters, node_cap, impure_fns, mod_exp
 
 # AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
 # Estimate optimization work weight for a top-level form using its AST size (defuns and modules weighted, others 1).
-def xao_form_opt_weight(f):
+def xao_form_opt_weight(f) -> int:
     if (pairp(f) and (al_truthy(xao_defun_head_p(head(f))) or al_eq(head(f), sym("module")))):
         return al_wrap((xao_ast_size(f) + 1))
     else:
         return 1
 
-# Annotate each shadow-tagged top-level form with its AST optimization weight and compute total weight.
-def xao_weigh_forms_loop(pforms, tot, acc):
-    if (pforms is None):
+# Annotate each item with its integer optimization weight using a checked weight function and sum the total weight.
+def xao_weigh_items_loop[A](items: list[A], weight_fn: Callable[[A], int], tot: int, acc: list[tuple[int, A]]) -> tuple[int, list[tuple[int, A]]]:
+    if (items is None):
         return (tot, reverse(acc))
     else:
-        pf = head(pforms)
-        w = xao_form_opt_weight(tail(pf))
-        return xao_weigh_forms_loop(tail(pforms), al_wrap((tot + w)), cons(cons(w, pf), acc))
+        it = head(items)
+        w = weight_fn(it)
+        return xao_weigh_items_loop(tail(items), weight_fn, al_wrap((tot + w)), cons(cons(w, it), acc))
 
-# Strip weight prefixes from the final chunk of weighted top-level forms.
-def xao_unwrap_wforms_loop(wforms, acc):
+# Strip weight prefixes from a list of weighted items.
+def xao_unwrap_wforms_loop[A, B](wforms: list[tuple[A, B]], acc: list[B]) -> list[B]:
     if (wforms is None):
         return reverse(acc)
     else:
         return xao_unwrap_wforms_loop(tail(wforms), cons(tail(head(wforms)), acc))
 
-# Greedily slice a prefix of weighted forms closest to a target weight budget.
-def xao_take_weight_chunk(wforms, target, cur_w, acc):
+# Greedily slice a prefix of weighted items closest to a target weight budget.
+def xao_take_weight_chunk[A](wforms: list[tuple[int, A]], target: int, cur_w: int, acc: list[A]) -> tuple[list[A], list[tuple[int, A]], int]:
     if (wforms is None):
         return (reverse(acc), None, cur_w)
     else:
@@ -5147,9 +5467,9 @@ def xao_take_weight_chunk(wforms, target, cur_w, acc):
         else:
             return xao_take_weight_chunk(tail(wforms), target, nw, cons(f, acc))
 
-# Partition top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
-def xao_split_4_chunks(pforms):
-    tot, wforms0 = xao_weigh_forms_loop(pforms, 0, None)
+# Partition items into 4 weight-balanced deterministic chunks using a checked weight function.
+def xao_split_4_chunks_by[A](items: list[A], weight_fn: Callable[[A], int]) -> list[list[A]]:
+    tot, wforms0 = xao_weigh_items_loop(items, weight_fn, 0, None)
     t0 = al_div(tot, 4)
     ch0, rem1, w0 = xao_take_weight_chunk(wforms0, t0, 0, None)
     remw1 = al_wrap((tot - w0))
@@ -5161,8 +5481,16 @@ def xao_split_4_chunks(pforms):
     ch3 = xao_unwrap_wforms_loop(rem3, None)
     return [ch0, ch1, ch2, ch3]
 
+# Partition shadow-tagged top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
+def xao_split_4_chunks(pforms: list[tuple[XaoShadowSet, Any]]) -> list[list[tuple[XaoShadowSet, Any]]]:
+    return xao_split_4_chunks_by(pforms, (lambda pf: xao_form_opt_weight(tail(pf))))
+
+# Run a checked worker function across a vector of work chunks in parallel via pmap-vec.
+def xao_pmap_chunks[A, B](worker: Callable[[A], B], chunks: list[A]) -> list[B]:
+    return pmap_vec(worker, chunks)
+
 # Reassemble optimized forms, rewrite/verification counts, and Lean cert records from 4 parallel chunks in exact order.
-def xao_merge_chunk_results(res):
+def xao_merge_chunk_results(res: list[list[Any]]) -> tuple[list[Any], list[Any], list[list[Any]]]:
     r0 = al_at(res, 0)
     r1 = al_at(res, 1)
     r2 = al_at(res, 2)
@@ -5179,7 +5507,7 @@ def xao_merge_chunk_results(res):
     return (oforms, [dcnt, rcnt, vcnt], crecs)
 
 # Detect whether a program contains any top-level `import` form so parallel chunking knows whether per-form import shadowing must be precomputed.
-def xao_has_top_import_p(forms):
+def xao_has_top_import_p(forms: list[Any]) -> bool:
     if (forms is None):
         return None
     elif (pairp(head(forms)) and al_eq(head(head(forms)), sym("import"))):
@@ -5188,55 +5516,36 @@ def xao_has_top_import_p(forms):
         return xao_has_top_import_p(tail(forms))
 
 # Optimize one chunk of top-level forms sharing a uniform `top-shadow` map (used when no top-level `import` alters shadowing mid-file).
-def xao_opt_forms_chunk_uniform(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap):
+def xao_opt_forms_chunk_uniform(forms: list[Any], laws, max_iters: int, node_cap: int, impure_fns, top_shadow: XaoShadowSet, mod_exps: XaoModExports, require_lean_cert: bool, bmap: XaoSymSet) -> list[Any]:
     oforms, cnts, crecs = xao_opt_program_seq_loop_m(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, None, None, None, 0, 0, 0)
     return [oforms, cnts, crecs]
 
-# Compute each top-level form's AST optimization weight and total weight to balance parallel work chunks.
-def xao_weigh_plain_forms_loop(forms, tot, acc):
-    if (forms is None):
-        return (tot, reverse(acc))
-    else:
-        f = head(forms)
-        w = xao_form_opt_weight(f)
-        return xao_weigh_plain_forms_loop(tail(forms), al_wrap((tot + w)), cons(cons(w, f), acc))
-
 # Partition plain top-level forms into 4 weight-balanced chunks for parallel optimization via `pmap-vec`.
-def xao_split_4_chunks_plain(forms):
-    tot, wforms0 = xao_weigh_plain_forms_loop(forms, 0, None)
-    t0 = al_div(tot, 4)
-    ch0, rem1, w0 = xao_take_weight_chunk(wforms0, t0, 0, None)
-    remw1 = al_wrap((tot - w0))
-    t1 = al_div(remw1, 3)
-    ch1, rem2, w1 = xao_take_weight_chunk(rem1, t1, 0, None)
-    remw2 = al_wrap((remw1 - w1))
-    t2 = al_div(remw2, 2)
-    ch2, rem3, _w2 = xao_take_weight_chunk(rem2, t2, 0, None)
-    ch3 = xao_unwrap_wforms_loop(rem3, None)
-    return [ch0, ch1, ch2, ch3]
+def xao_split_4_chunks_plain(forms: list[Any]) -> list[list[Any]]:
+    return xao_split_4_chunks_by(forms, xao_form_opt_weight)
 
 # Whole-program optimizer returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
-def xao_opt_program_loop_ex(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, allow_par):
+def xao_opt_program_loop_ex(forms: list[Any], laws, max_iters: int, node_cap: int, impure_fns, top_shadow: XaoShadowSet, mod_exps: XaoModExports, require_lean_cert: bool, bmap: XaoSymSet, allow_par: bool):
     if ((allow_par is None) or (xao_proper_list_len(forms) < 8)):
         return xao_opt_program_seq_loop_m(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, allow_par, None, None, 0, 0, 0)
     elif al_truthy(xao_has_top_import_p(forms)):
         __th_1 = None
         __th_2 = xao_pair_forms_with_shadow(forms, top_shadow, mod_exps, __th_1)
         __th_3 = xao_split_4_chunks(__th_2)
-        __th_4 = pmap_vec((lambda ch: xao_opt_program_chunk(ch, laws, max_iters, node_cap, impure_fns, mod_exps, require_lean_cert, bmap)), __th_3)
+        __th_4 = xao_pmap_chunks((lambda ch: xao_opt_program_chunk(ch, laws, max_iters, node_cap, impure_fns, mod_exps, require_lean_cert, bmap)), __th_3)
         return xao_merge_chunk_results(__th_4)
     else:
         __th_1 = forms
         __th_2 = xao_split_4_chunks_plain(__th_1)
-        __th_3 = pmap_vec((lambda ch: xao_opt_forms_chunk_uniform(ch, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap)), __th_2)
+        __th_3 = xao_pmap_chunks((lambda ch: xao_opt_forms_chunk_uniform(ch, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap)), __th_2)
         return xao_merge_chunk_results(__th_3)
 
 # Top-level program optimization loop with module-export resolution and parallel dispatch enabled.
-def xao_opt_program_loop(forms, laws, max_iters, node_cap, impure_fns, top_shadow, require_lean_cert, bmap):
+def xao_opt_program_loop(forms: list[Any], laws, max_iters: int, node_cap: int, impure_fns, top_shadow: XaoShadowSet, require_lean_cert: bool, bmap: XaoSymSet):
     return xao_opt_program_loop_ex(forms, laws, max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, {}), require_lean_cert, bmap, True)
 
 # Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records.
-def xao_optimize_program_cert_with_shadow_ex(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow, mod_exps):
+def xao_optimize_program_cert_with_shadow_ex(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports):
     orig_nodes = xao_prog_ast_size(forms)
     impure_fns = xao_find_impure_defuns(forms)
     law_idx = xao_ensure_law_index(laws)
@@ -5246,7 +5555,8 @@ def xao_optimize_program_cert_with_shadow_ex(forms, laws, max_iters, node_cap, r
     opt_nodes = (orig_nodes if al_num_eq(rcnt, 0) else xao_prog_ast_size(oforms))
     return (oforms, [al_at(cnts, 0), rcnt, (al_at(cnts, 2) % 1000000), orig_nodes, opt_nodes, al_div(al_at(cnts, 2), 1000000)], crecs)
 
-def xao_optimize_program_cert_with_shadow(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow):
+# Optimize a whole program under a given `top-shadow` map while computing in-file module exports on demand.
+def xao_optimize_program_cert_with_shadow(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, top_shadow: XaoShadowSet):
     return xao_optimize_program_cert_with_shadow_ex(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow, xao_collect_mod_exports(forms, {}))
 
 # Run whole-program optimization with impurity/shadow analysis, decoding verified vs unverified-custom rewrite counts.
@@ -5301,7 +5611,7 @@ def xao_str_starts_with_p(s, pfx):
         return xao_match_at_loop(s, 0, pfx, 0, plen)
 
 # Accumulate strings interleaved with a separator into a byte buffer.
-def xao_join_loop(items, sep, first, acc):
+def xao_join_loop(items: XaoStrList, sep: str, first: bool, acc: XaoStrList) -> str:
     if (items is None):
         return bytes_concat(reverse(acc))
     else:
@@ -5309,7 +5619,7 @@ def xao_join_loop(items, sep, first, acc):
         return xao_join_loop(tail(items), sep, None, cons(head(items), acc1))
 
 # Concatenate a list of strings with a separator.
-def xao_join(items, sep):
+def xao_join(items: XaoStrList, sep: str) -> str:
     if (items is None):
         return ""
     else:
@@ -5409,11 +5719,8 @@ def xao_lean_str(s):
     return ("\"" + xao_lean_esc_loop(s, 0, al_len(s), 0, None) + "\"")
 
 # Prepend a string to a list only if not already present (preserving manifest uniqueness).
-def xao_add_uniq_str(s, xs):
-    if al_truthy(member(s, xs)):
-        return xs
-    else:
-        return cons(s, xs)
+def xao_add_uniq_str(s: str, xs: XaoStrList) -> XaoStrList:
+    return xao_add_uniq_elem(s, xs)
 
 # Collect distinct law names and step rule names referenced in a rewrite step chain.
 def xao_collect_steps_rules(steps, laws_acc, steps_acc):
@@ -5476,15 +5783,14 @@ def xao_collect_crecs_rules(crecs, laws_acc, steps_acc):
         return xao_collect_crecs_rules(tail(crecs), l1, s1)
 
 # Insert built-in law names into a linear lookup map.
-# !unique: m: !map, -> !map
-def xao_builtin_law_names_map_loop(laws, m: dict[Any, Any]) -> dict[Any, Any]:
+def xao_builtin_law_names_map_loop(laws: list[list[Any]], m: XaoUniqSymSet) -> XaoUniqSymSet:
     if (laws is None):
         return m
     else:
         return xao_builtin_law_names_map_loop(tail(laws), map_put(m, xao_law_name(head(laws)), True))
 
 # Build the membership map of kernel-certified built-in law names.
-def xao_builtin_law_names_map():
+def xao_builtin_law_names_map() -> XaoSymSet:
     return xao_builtin_law_names_map_loop(xao_builtin_laws(), {})
 
 # Map each Alien operator supported by AlienOptRules to its arity and Lean 4 evaluator function name.
@@ -5729,7 +6035,7 @@ def xao_cert_all_total_p(args, pmap, shadow):
         return None
 
 # Infer the strongest AlienOptRules result predicate (tfix/fix/tint/int/tlist/list/total) for let-binding proof hygiene.
-def xao_cert_infer_pred(expr, pmap, shadow):
+def xao_cert_infer_pred(expr, pmap: XaoSymAnyMap, shadow: XaoShadowSet):
     if (expr is None):
         if (sym("__xa_nil_sym") in shadow):
             return None
@@ -5746,7 +6052,7 @@ def xao_cert_infer_pred(expr, pmap, shadow):
         else:
             return sym("tint")
     elif symbolp(expr):
-        return pmap.get(expr)
+        return al_map_get_or(pmap, expr, None)
     elif (not (pairp(expr) and al_truthy(xao_proper_list_p(expr)) and symbolp(head(expr)))):
         return None
     else:
@@ -5848,7 +6154,7 @@ def xao_cert_pred_lean_name(pk):
         return None
 
 # Emit Lean 4 AlienOptRules evaluation terms for a list of call arguments.
-def xao_emit_cert_args(args, vmap, ctr, acc):
+def xao_emit_cert_args(args: list[Any], vmap: XaoSymStrMap, ctr: int, acc: XaoStrList) -> tuple[XaoStrList, int]:
     if (args is None):
         return (reverse(acc), ctr)
     else:
@@ -5856,7 +6162,7 @@ def xao_emit_cert_args(args, vmap, ctr, acc):
         return xao_emit_cert_args(tail(args), vmap, c1, cons(s, acc))
 
 # Emit nested evalCons / (.ok .nil) Lean 4 terms for a (list ...) expression.
-def xao_emit_cert_list_elems(elems, vmap, ctr):
+def xao_emit_cert_list_elems(elems: list[Any], vmap: XaoSymStrMap, ctr: int) -> tuple[str, int]:
     if (elems is None):
         return ("(.ok .nil)", ctr)
     else:
@@ -5865,7 +6171,7 @@ def xao_emit_cert_list_elems(elems, vmap, ctr):
         return (("(evalCons " + sh + " " + st + ")"), c2)
 
 # Emit nested evalLet Lean 4 terms for sequential let* bindings with fresh _lv_ binders.
-def xao_emit_cert_letstar(binds, body, vmap, ctr):
+def xao_emit_cert_letstar(binds: list[Any], body, vmap: XaoSymStrMap, ctr: int) -> tuple[str, int]:
     if (binds is None):
         return xao_emit_cert_expr(body, vmap, ctr)
     else:
@@ -5877,7 +6183,7 @@ def xao_emit_cert_letstar(binds, body, vmap, ctr):
         return (("(evalLet " + rs + " (fun " + lid + " => " + bs + "))"), c2)
 
 # Emit nested evalLet Lean 4 terms for parallel let bindings evaluating all RHSes in the outer env.
-def xao_emit_cert_let(binds, body, eval_vmap, body_vmap, ctr):
+def xao_emit_cert_let(binds: list[Any], body, eval_vmap: XaoSymStrMap, body_vmap: XaoSymStrMap, ctr: int) -> tuple[str, int]:
     if (binds is None):
         return xao_emit_cert_expr(body, body_vmap, ctr)
     else:
@@ -5889,7 +6195,7 @@ def xao_emit_cert_let(binds, body, eval_vmap, body_vmap, ctr):
         return (("(evalLet " + rs + " (fun " + lid + " => " + bs + "))"), c2)
 
 # Translate a certificateable Alien expression into its AlienOptRules Lean 4 evaluation term.
-def xao_emit_cert_expr(expr, vmap, ctr):
+def xao_emit_cert_expr(expr, vmap: XaoSymStrMap, ctr: int) -> tuple[str, int]:
     if (expr is None):
         return ("(.ok .nil)", ctr)
     elif al_eq(expr, True):
@@ -5918,7 +6224,7 @@ def xao_emit_cert_expr(expr, vmap, ctr):
         return ("(.ok .nil)", ctr)
 
 # Emit the Lean 4 tactic proving one root rewrite step (decide for const-fold, or apply law_*_sound).
-def xao_emit_cert_root_step(srule, sdir, law_map):
+def xao_emit_cert_root_step(srule: str, sdir: str, law_map: XaoLawMap) -> str:
     if al_eq(srule, sym("const-fold")):
         return "decide"
     else:
@@ -5931,8 +6237,8 @@ def xao_emit_cert_root_step(srule, sdir, law_map):
         else:
             return (pfx + thm + " <;> opt_guard")
 
-# Return the 0-based index of the first differing argument between two call lists, or -1 if identical.
-def xao_find_diff_idx_loop(xs, ys, idx):
+# Return the 0-based index of the first differing element between two lists, or -1 if identical.
+def xao_find_diff_idx_loop[A](xs: list[A], ys: list[A], idx: int) -> int:
     if ((xs is None) or (ys is None)):
         return -1
     elif al_equal(head(xs), head(ys)):
@@ -6006,7 +6312,7 @@ def xao_emit_cert_step_chain(steps, vmap, shadow, int_vars, law_map, ctr):
         return (("exact Eq.trans (b := " + mid_s + ") (by " + t1 + ") (by " + trest + ")"), c3)
 
 # Replace the nth element of a list (used to step arguments one by one during app congruence proof emission).
-def xao_replace_nth_loop(xs, idx, val, cur, acc):
+def xao_replace_nth_loop[A](xs: list[A], idx: int, val: A, cur: int, acc: list[A]) -> list[A]:
     if (xs is None):
         return reverse(acc)
     else:
@@ -6123,7 +6429,7 @@ def xao_emit_cert_proof(orig, opt, pcert, vmap, pmap, shadow, int_vars, law_map,
             return ("rfl", ctr)
 
 # Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun.
-def xao_build_param_cert_envs(params, allow_big, seen_lids, binders, vmap, pmap):
+def xao_build_param_cert_envs(params: list[Any], allow_big: bool, seen_lids: XaoStrSet, binders: XaoStrList, vmap: XaoSymStrMap, pmap: XaoSymAnyMap) -> tuple[bool, XaoStrList, XaoSymStrMap, XaoSymAnyMap]:
     if (params is None):
         return (True, reverse(binders), vmap, pmap)
     else:
@@ -6144,7 +6450,7 @@ def xao_build_param_cert_envs(params, allow_big, seen_lids, binders, vmap, pmap)
                 return xao_build_param_cert_envs(tail(params), allow_big, map_put(seen_lids, lid, True), cons(bstr, binders), map_put(vmap, ps, vexpr), map_put(pmap, ps, pk))
 
 # Disambiguate colliding Lean 4 theorem names by appending a numeric suffix.
-def xao_pick_unique_thm_name_loop(base, idx, seen):
+def xao_pick_unique_thm_name_loop(base: str, idx: int, seen: XaoStrSet) -> str:
     cand = (base if al_num_eq(idx, 0) else (base + "_" + str(idx)))
     if (cand in seen):
         return xao_pick_unique_thm_name_loop(base, al_wrap((idx + 1)), seen)
@@ -6152,7 +6458,7 @@ def xao_pick_unique_thm_name_loop(base, idx, seen):
         return cand
 
 # Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded.
-def xao_emit_defun_cert_body(tname, bstr, e_orig, e_opt, pc, vmap, pmap, psh, piv, law_map):
+def xao_emit_defun_cert_body(tname: str, bstr: str, e_orig, e_opt, pc, vmap: XaoSymStrMap, pmap: XaoSymAnyMap, psh: XaoShadowSet, piv: XaoSymAnyMap, law_map: XaoLawMap) -> str:
     # with-arena
     s_orig, _c1 = xao_emit_cert_expr(e_orig, vmap, 0)
     s_opt, _c2 = xao_emit_cert_expr(e_opt, vmap, 0)
@@ -6160,7 +6466,7 @@ def xao_emit_defun_cert_body(tname, bstr, e_orig, e_opt, pc, vmap, pmap, psh, pi
     return ("theorem " + tname + bstr + " :\n" + "    " + s_orig + " =\n" + "    " + s_opt + " := by\n" + "  " + s_proof + "\n" + "#print axioms " + tname + "\n\n")
 
 # Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun.
-def xao_emit_defun_cert(rec, law_map, bmap, seen_thms):
+def xao_emit_defun_cert(rec: list[Any], law_map: XaoLawMap, bmap: XaoSymSet, seen_thms: XaoStrSet) -> tuple[str, XaoStrSet]:
     fname = al_at(rec, 0)
     params = al_at(rec, 1)
     allow_big = al_at(rec, 2)
@@ -6190,7 +6496,7 @@ def xao_emit_defun_cert(rec, law_map, bmap, seen_thms):
                 return (xao_emit_defun_cert_body(tname, bstr, e_orig, e_opt, pc, vmap, pmap, psh, piv, law_map), map_put(seen_thms, tname, True))
 
 # Emit Lean 4 soundness theorems for all certified defun records in a program.
-def xao_emit_defun_certs_loop(crecs, law_map, bmap, seen_thms, acc):
+def xao_emit_defun_certs_loop(crecs: list[list[Any]], law_map: XaoLawMap, bmap: XaoSymSet, seen_thms: XaoStrSet, acc: XaoStrList) -> str:
     if (crecs is None):
         return bytes_concat(reverse(acc))
     else:
@@ -6198,7 +6504,7 @@ def xao_emit_defun_certs_loop(crecs, law_map, bmap, seen_thms, acc):
         return xao_emit_defun_certs_loop(tail(crecs), law_map, bmap, seen2, (acc if al_num_eq(al_len(txt), 0) else cons(txt, acc)))
 
 # Format a list of strings as a Lean 4 list literal for the usedLaws / usedSteps manifest.
-def xao_lean_str_list(xs, acc):
+def xao_lean_str_list(xs: XaoStrList, acc: XaoStrList) -> str:
     if (xs is None):
         return ("[" + xao_join(reverse(acc), ", ") + "]")
     else:
@@ -6231,7 +6537,7 @@ def xao_st_check_opt(name, expr, expected, laws):
     return xao_st_report(name, pass_, (format_sexp(expr) + " => " + format_sexp(opt) + " (expected " + format_sexp(expected) + ", steps=" + str(xao_proper_list_len(steps)) + ", verified=" + ("t" if al_truthy(ok) else "nil") + ")"))
 
 # Self-test custom --laws file loading, directional/bidi rewrites, and built-in name collision rejection.
-# !caps: (!io !fs !try)
+# !caps: (!io !fs)
 def xao_st_test_custom_laws(base_laws, tmp_dir):
     lpath = xao_path_join(tmp_dir, "custom-laws.aln")
     lsrc = ("(law double-sq (x) (+ (sq x) (sq x)) (fxshl (sq x) 1))\n" + "(bidi-law comb-assoc (x y z) (comb (comb x y) z) (comb x (comb y z)))\n" + "(law comb-zero (x) (comb x zero) x)\n")
@@ -6273,7 +6579,7 @@ def xao_resolve_compiler():
         return None
 
 # Compile and execute original vs optimized programs with alien-compiler to confirm exact runtime and BigInt eq parity.
-# !caps: (!io !fs !exec !try)
+# !caps: (!io !fs !exec)
 def xao_st_e2e_parity(laws, tmp_dir):
     comp = xao_resolve_compiler()
     if (comp is None):
@@ -6311,7 +6617,7 @@ def xao_st_e2e_parity(laws, tmp_dir):
                 return xao_st_report("e2e-compile-parity", pass_, ("defuns=" + str(dcnt) + " rewritten=" + str(rcnt) + " verified=" + str(vcnt) + " nodes=" + str(onodes) + "->" + str(nnodes) + " parity=" + ("EXACT" if al_equal(out1, out2) else "MISMATCH")))
 
 # Self-test assertion checking whole-program AST optimization equality and 100% proof verification.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_check_prog(name, src, expected_forms, laws):
     pres = xao_parse_lisp(src)
     if (head(pres) is None):
@@ -6322,7 +6628,7 @@ def xao_st_check_prog(name, src, expected_forms, laws):
         return xao_st_report(name, pass_, (format_program(oforms) + " (expected " + format_program(expected_forms) + ")"))
 
 # Self-test assertion checking whole-program optimization and print-back text formatting.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_check_text(name, src, expected_text, laws):
     pres = xao_parse_lisp(src)
     if (head(pres) is None):
@@ -6335,7 +6641,7 @@ def xao_st_check_text(name, src, expected_text, laws):
 
 # f64 literals: every arithmetic law needs a proven fixnum/integer operand, so none may fire on a float operand;
 # 0.0 / -0.0 must stay distinct leaves; NaN-producing / sign-sensitive shapes must survive untouched.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_test_float_literals(laws):
     f1 = xao_st_check_text("float-add-zero-kept", "(def f (u) (+ 1.5 0))", "(def f (u) (+ 1.5 0))\n", laws)
     f2 = xao_st_check_text("float-add-zero-neg0-kept", "(def f (u) (+ -0.0 0))", "(def f (u) (+ -0.0 0))\n", laws)
@@ -6348,12 +6654,12 @@ def xao_st_test_float_literals(laws):
     return (((((((f8 if al_truthy(f7) else None) if al_truthy(f6) else None) if al_truthy(f5) else None) if al_truthy(f4) else None) if al_truthy(f3) else None) if al_truthy(f2) else None) if al_truthy(f1) else None)
 
 # Comprehensive soundness regression suite covering typing, shadowing, trap-order, identity, and binder edge cases.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_test_soundness(laws):
     return xao_all_pass(xao_st_kept("unsound-not-not-kept", [sym("not"), [sym("not"), sym("x")]], laws), xao_st_kept("unsound-and-x-t-kept", [sym("and"), sym("x"), True], laws), xao_st_kept("unsound-or-x-nil-kept", [sym("or"), sym("x"), None], laws), xao_st_kept("untyped-mul-zero-kept", [sym("*"), sym("x"), 0], laws), xao_st_kept("untyped-sub-self-kept", [sym("-"), sym("x"), sym("x")], laws), xao_st_kept("untyped-add-zero-kept", [sym("+"), sym("x"), 0], laws), xao_st_kept("untyped-mul-one-kept", [sym("*"), sym("x"), 1], laws), xao_st_kept("untyped-cancel-kept", [sym("-"), [sym("+"), sym("x"), sym("y")], sym("y")], laws), xao_st_kept("partial-vec-ref-if-same", [sym("if"), sym("c"), [sym("vec-ref"), sym("v"), 0], [sym("vec-ref"), sym("v"), 0]], laws), xao_st_kept("shadow-op-let", [sym("let"), [[sym("fx*"), [sym("lambda"), [sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]]]], [sym("fx*"), sym("x"), 8]], laws), xao_st_kept("shadow-rhs-op-let", [sym("let"), [[sym("fxshl"), [sym("lambda"), [sym("a"), sym("b")], 0]]], [sym("fx*"), sym("x"), 8]], laws), xao_st_check_prog("def-typed-int-laws", "(def f1 ((x i64)) -> i64 (requires (>= x 0)) (* x 0))\n(def- f2 ((x i64)) -> i64 (+ x 0))", [[sym("def"), sym("f1"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("requires"), [sym(">="), sym("x"), 0]], 0], [sym("def-"), sym("f2"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), (lambda opt, _st, ok: xao_st_report("zero-cap-cutoff-safe", (al_equal(opt, [sym("fx*"), sym("x"), 8]) if al_truthy(ok) else None), "cutoff preserved expr"))(*(xao_optimize_expr([sym("fx*"), sym("x"), 8], laws, 0, 0))), xao_st_kept("untyped-rev-rev-kept", [sym("reverse"), [sym("reverse"), sym("x")]], laws), xao_st_kept("untyped-append-nil-r-kept", [sym("append"), sym("x"), None], laws), xao_st_kept("improper-list-rev-rev-kept", [sym("reverse"), [sym("reverse"), [sym("quote"), cons(1, 2)]]], laws), xao_st_kept("improper-list-append-nil-r-kept", [sym("append"), [sym("quote"), cons(1, 2)], None], laws), xao_st_kept("proper-list-rev-rev-keeps-copy", [sym("reverse"), [sym("reverse"), [sym("list"), sym("a"), sym("b")]]], laws), xao_st_kept("proper-list-append-keeps-copy", [sym("append"), [sym("cons"), sym("a"), None], None], laws), xao_st_check_prog("list-copy-identity", "(def f (a b) (let ((xs (list a b))) (list (eq xs (append xs nil)) (eq xs (reverse (reverse xs))))))", [[sym("def"), sym("f"), [sym("a"), sym("b")], [sym("let"), [[sym("xs"), [sym("list"), sym("a"), sym("b")]]], [sym("list"), [sym("eq"), sym("xs"), [sym("append"), sym("xs"), None]], [sym("eq"), sym("xs"), [sym("reverse"), [sym("reverse"), sym("xs")]]]]]]], laws), xao_st_kept("trapping-cond-if-same-kept", [sym("if"), [sym("car"), 42], 1, 1], laws), xao_st_kept("trapping-cdr-car-cons-kept", [sym("car"), [sym("cons"), 1, [sym("car"), 42]]], laws), xao_st_kept("trapping-car-cdr-cons-kept", [sym("cdr"), [sym("cons"), [sym("car"), 42], 1]], laws), xao_st_kept("impure-fxadd-assoc-kept", [sym("fx+"), [sym("fx+"), sym("a"), sym("b")], [sym("print"), 1]], laws), xao_st_check_prog("bignum-fxmul-zero-kept", "(def f ((x i64) (y i64)) (fx* (+ x y) 0))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], [sym("fx*"), [sym("+"), sym("x"), sym("y")], 0]]], laws), xao_st_check_prog("typed-fxmul-distrib-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (fx+ (fx* a b) (fx* a c)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("b"), sym("i64")], [sym("c"), sym("i64")]], sym("->"), sym("i64"), [sym("fx*"), sym("a"), [sym("fx+"), sym("b"), sym("c")]]]], laws), xao_st_check_prog("bind-shadows-intvar", "(def f ((x i64)) (bind (x y) (values \"a\" 1) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], [sym("bind"), [sym("x"), sym("y")], [sym("values"), "a", 1], [sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("bind-preserves-outer-intvar", "(def f ((x i64)) -> i64 (bind (a b) (values 1 2) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("bind"), [sym("a"), sym("b")], [sym("values"), 1, 2], sym("x")]]], laws), xao_st_check_prog("match-pat-shadows-intvar", "(def f ((x i64) (p any)) (match p ((cons x y) (+ x 0)) (_ 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("p"), sym("any")]], [sym("match"), sym("p"), [[sym("cons"), sym("x"), sym("y")], [sym("+"), sym("x"), 0]], [sym("_"), 0]]]], laws), xao_st_check_prog("let-shadow-kills-intvar", "(def f ((x i64)) (let ((x \"str\")) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], [sym("let"), [[sym("x"), "str"]], [sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("recv-match-pat-kills-intvar", "(def f ((x i64)) !actors (recv-match (x (+ x 0))))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("!actors"), [sym("recv-match"), [sym("x"), [sym("+"), sym("x"), 0]]]]], laws), xao_all_pass(xao_st_check_prog("fix-result-exact-arity-3arg-kept", "(def f ((a i64)) (let ((y (fx+ a 1 2))) (fx* y 0)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")]], [sym("let"), [[sym("y"), [sym("fx+"), sym("a"), 1, 2]]], [sym("fx*"), sym("y"), 0]]]], laws), xao_st_check_prog("fix-result-exact-arity-2arg-opt", "(def f ((a i64)) (let ((y (fx+ a 1))) (fx* y 0)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")]], [sym("let"), [[sym("y"), [sym("fx+"), sym("a"), 1]]], 0]]], laws)), xao_st_check_prog("data-variant-top-shadow", "(data Foo (car (x i64))) (def f (a) (car (cons a 1)))", [[sym("data"), sym("foo"), [sym("car"), [sym("x"), sym("i64")]]], [sym("def"), sym("f"), [sym("a")], [sym("car"), [sym("cons"), sym("a"), 1]]]], laws), xao_st_check_prog("letstar-bind-verify-int", "(def f ((x i64)) -> i64 (let* ((a (+ x 0)) (b (* a 1))) b))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("let*"), [[sym("a"), sym("x")], [sym("b"), sym("a")]], sym("b")]]], laws), xao_st_check_prog("list-param-rev-rev-kept", "(def f ((xs list)) (reverse (reverse xs)))", [[sym("def"), sym("f"), [[sym("xs"), sym("list")]], [sym("reverse"), [sym("reverse"), sym("xs")]]]], laws), xao_st_check_prog("list-param-append-nil-kept", "(def f ((xs list)) (append xs nil))", [[sym("def"), sym("f"), [[sym("xs"), sym("list")]], [sym("append"), sym("xs"), None]]], laws), xao_st_check_prog("unchecked-let-ann-kept", "(def f () (let (((x i64) \"boom\")) (* x 0)))", [[sym("def"), sym("f"), None, [sym("let"), [[[sym("x"), sym("i64")], "boom"]], [sym("*"), sym("x"), 0]]]], laws), xao_st_check_prog("unchecked-letstar-ann-kept", "(def f () (let* (((x i64) \"boom\")) (+ x 0)))", [[sym("def"), sym("f"), None, [sym("let*"), [[[sym("x"), sym("i64")], "boom"]], [sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("unchecked-lambda-ann-kept", "(def f () (lambda ((x i64)) (* x 0)))", [[sym("def"), sym("f"), None, [sym("lambda"), [[sym("x"), sym("i64")]], [sym("*"), sym("x"), 0]]]], laws), xao_st_check_prog("lambda-param-kills-intvar", "(def f ((x i64)) (funcall (lambda (x) (+ x 0)) \"s\"))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], [sym("funcall"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 0]], "s"]]], laws), xao_st_check_prog("letstar-shadow-kills-outer-intvar", "(def f () (let* ((x 1) (x \"s\")) (+ x 0)))", [[sym("def"), sym("f"), None, [sym("let*"), [[sym("x"), 1], [sym("x"), "s"]], [sym("+"), sym("x"), 0]]]], laws), (lambda t1: (lambda t2: (lambda ok: xao_st_report("comm-trap-order-guarded", ok, "fxadd-comm and add-comm reject trapping operands"))((al_bool((t1 is None)) and al_bool((t2 is None)))))(xao_verify_rewrite([sym("+"), [sym("len"), 5], [sym("car"), 5]], [sym("+"), [sym("car"), 5], [sym("len"), 5]], [[[sym("+"), [sym("len"), 5], [sym("car"), 5]], [sym("+"), [sym("car"), 5], [sym("len"), 5]], sym("add-comm"), sym("fwd")]], laws)))(xao_verify_rewrite([sym("fx+"), [sym("fx/"), 1, 0], [sym("car"), 5]], [sym("fx+"), [sym("car"), 5], [sym("fx/"), 1, 0]], [[[sym("fx+"), [sym("fx/"), 1, 0], [sym("car"), 5]], [sym("fx+"), [sym("car"), 5], [sym("fx/"), 1, 0]], sym("fxadd-comm"), sym("fwd")]], laws)), xao_st_check_prog("allowbig-struct-ret-int-not-fix", "(defstruct pair2 (a i64) (b i64)) (def mk ((x i64) (y i64)) -> pair2 (make-pair2 (+ x 0) (fx* y 0)))", [[sym("defstruct"), sym("pair2"), [sym("a"), sym("i64")], [sym("b"), sym("i64")]], [sym("def"), sym("mk"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("pair2"), [sym("make-pair2"), [sym("+"), sym("x"), 0], [sym("fx*"), sym("y"), 0]]]], laws), xao_st_check_prog("int-result-exact-arity-len-kept", "(def f (x) (let ((y (len x 1))) (+ y 0)))", [[sym("def"), sym("f"), [sym("x")], [sym("let"), [[sym("y"), [sym("len"), sym("x"), 1]]], [sym("+"), sym("y"), 0]]]], laws), (lambda imp_let: xao_st_report("improper-let-impure", al_bool((xao_pure_expr_p(imp_let) is None)), "improper let rejected as impure"))(cons(sym("let"), cons(cons([sym("x"), [sym("print"), 1]], sym("bad")), [1]))), xao_st_check_prog("match-pattern-preserved", "(def f (p) (match p ((cons (+ 1 0) y) (+ 2 3)) (_ 0)))", [[sym("def"), sym("f"), [sym("p")], [sym("match"), sym("p"), [[sym("cons"), [sym("+"), 1, 0], sym("y")], 5], [sym("_"), 0]]]], laws), (lambda sh: (lambda ok: xao_st_report("struct-top-shadow-complete", ok, "struct ctor/pred/accessor/updater shadowed"))((al_bool((sym("mybox") in sh)) and (al_bool((sym("make-mybox") in sh)) and (al_bool((sym("mybox-p") in sh)) and (al_bool((sym("mybox-val") in sh)) and al_bool((sym("mybox-with-val") in sh))))))))(xao_collect_top_shadow([[sym("defstruct"), sym("mybox"), [sym("val"), sym("i64")]]], {})), xao_st_check_prog("shadow-t-if-true-kept", "(def f (t) (if t 1 2))", [[sym("def"), sym("f"), [True], [sym("if"), True, 1, 2]]], laws), xao_st_check_prog("shadow-nil-append-kept", "(def f (nil) (append nil (list 1)))", [[sym("def"), sym("f"), [None], [sym("append"), None, [sym("list"), 1]]]], laws))
 
 # t1: macro-call guard, custom-law honesty
-# !caps: (!io !fs-ro !try)
+# !caps: (!io !fs-ro)
 def xao_st_test_macro_guard_and_laws(laws):
     src1 = ("(defmacro nm (x) (if (pairp x) (len x) -1))" + "(defmacro qq (x) (quasiquote (quote (unquote x))))" + "(def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))" + "(def g ((x int)) (+ x 0))")
     exp1 = [[sym("defmacro"), sym("nm"), [sym("x")], [sym("if"), [sym("pairp"), sym("x")], [sym("len"), sym("x")], -1]], [sym("defmacro"), sym("qq"), [sym("x")], [sym("quasiquote"), [sym("quote"), [sym("unquote"), sym("x")]]]], [sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("list"), [sym("nm"), [sym("+"), 1, 2]], [sym("qq"), [sym("+"), sym("x"), 0]], [sym("+"), sym("x"), 0]]], [sym("def"), sym("g"), [[sym("x"), sym("int")]], sym("x")]]
@@ -6386,7 +6692,7 @@ def xao_st_test_macro_guard_and_laws(laws):
     return (((((((((xao_st_check_prog("quasiquote-template-kept", "(def f ((x int)) (list (quasiquote (a (unquote (+ x 0)) (+ 1 2))) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("list"), [sym("quasiquote"), [sym("a"), [sym("unquote"), [sym("+"), sym("x"), 0]], [sym("+"), 1, 2]]], sym("x")]]], laws) if al_truthy(a9) else None) if al_truthy(a8) else None) if al_truthy(a7) else None) if al_truthy(a6) else None) if al_truthy(a5) else None) if al_truthy(a4) else None) if al_truthy(a3) else None) if al_truthy(a2) else None) if al_truthy(a1) else None)
 
 # Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_test_emit_lean_proof(laws):
     src = ("(def calc ((a i64) (b i64) (c i64)) -> i64\n" + "  (let* ((p (+ (* a b) (* a c)))\n" + "         (q (- (+ p b) p))\n" + "         (s (fx* a 8))\n" + "         (k (fx+ (fx* 3 4) (fx- 10 5)))\n" + "         (d (if (fx> a 0) (fx+ s k) (fx+ s k))))\n" + "    (+ p (+ q d))))\n" + "(def dead-br ((x i64) (y i64)) -> i64 (if t (+ x 0) y))\n" + "(def app-id (xs) (append nil xs))\n" + "(def strict-let (x) (let ((a (car x))) (if a 1 1)))\n" + "(def hy-param ((evalAdd i64) (ofFix i64)) -> i64 (+ evalAdd (* ofFix 0)))\n")
     pres = xao_parse_lisp(src)
@@ -6416,7 +6722,7 @@ def xao_st_test_emit_lean_proof(laws):
         return xao_st_report("emit-lean-proof-cert", pass_, (("emitted AlienOptCert (5/5 defuns + strict evalLet + param hygiene + cond revert + manifest, 0 sorry, " + str(al_len(lean_txt)) + " B)") if al_truthy(pass_) else "FAILED Lean 4 certificate generation checks"))
 
 # Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_test_sprint234(laws):
     vec_ops_ok = (((((((((((((((((((((((((((((((((((((((((al_bool((xao_valid_cap_spec_p(sym("!pure")) is None)) and al_bool((xao_valid_cap_spec_p([sym("!pure"), sym("!io")]) is None))) if al_truthy(xao_valid_cap_spec_p([sym("!io"), sym("!dyn")])) else None) if al_truthy(xao_valid_cap_spec_p(sym("!dyn"))) else None) if (xao_pure_expr_p([sym("while"), None, 1]) is None) else None) if (xao_pure_expr_p([sym("setq"), sym("x"), 1]) is None) else None) if (xao_pure_expr_p([sym("defvar"), sym("g"), 1]) is None) else None) if (xao_pure_expr_p([sym("import"), sym("m")]) is None) else None) if (xao_pure_expr_p([sym("module"), sym("m")]) is None) else None) if (xao_pure_expr_p([sym("recv-match"), [sym("_"), 1]]) is None) else None) if (xao_pure_expr_p([sym("with-arena"), [sym("print"), 1]]) is None) else None) if al_truthy(xao_pure_expr_p([sym("with-arena"), [sym("+"), sym("x"), 0]])) else None) if al_truthy(xao_pure_expr_p([sym("u8-vec-find"), sym("buf"), 65, 0])) else None) if al_truthy(xao_pure_expr_p([sym("i32-vec-sum"), sym("v")])) else None) if al_truthy(xao_pure_expr_p([sym("f32-vec-dot"), sym("a"), sym("b")])) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-sum"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-find"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-set"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-ref"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-len"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vecp"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-from-list"))) else None) if al_truthy(xao_pure_op_p(sym("u8-vec-make"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-sum"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-dot"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-add"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-set"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-ref"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-len"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vecp"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-from-list"))) else None) if al_truthy(xao_pure_op_p(sym("i32-vec-make"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-sum"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-scale"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-add"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-dot"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-set"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-ref"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-len"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vecp"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-from-list"))) else None) if al_truthy(xao_pure_op_p(sym("f32-vec-make"))) else None)
     t1 = xao_st_report("sp234-27vecs-and-purity", vec_ops_ok, "27 packed vecs + with-arena/recv-match/module/cap purity checks ok")
@@ -6438,7 +6744,7 @@ def xao_st_test_sprint234(laws):
     return (((((((t7 if al_truthy(t6b) else None) if al_truthy(t6) else None) if al_truthy(t5) else None) if al_truthy(t4) else None) if al_truthy(t3) else None) if al_truthy(t2) else None) if al_truthy(t1) else None)
 
 # Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.
-# !caps: (!io !try)
+# !caps: !io
 def xao_st_test_parallel_parity(laws):
     top_src = ("(struct (Pair2 a) (fst a) (snd a))\n" + "(def p0 ((x i64)) -> i64 (+ x 0))\n" + "(def- p1 ((x i64)) -> i64 (* x 1))\n" + "(def p2 ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n" + "(def p3 ((x i64)) -> i64 (fx* x 8))\n" + "(def p4 (xs) (car (cons (append nil xs) (list 1))))\n" + "(def p5 ((x i64)) -> i64 (cond ((> x 0) (+ x 0)) (t x)))\n" + "(def p6 ((x i64)) -> i64 (if t (+ x 0) 9))\n" + "(def p7 ((x i64)) -> i64 (- (+ x 3) 3))\n" + "(module SubMod\n" + "  (export m0 m1)\n" + "  (def m0 ((x i64)) -> i64 (+ x 0))\n" + "  (def m1 ((x i64)) -> i64 (fx* x 4))\n" + "  (def m2 ((x i64)) -> i64 (- x x))\n" + "  (def m3 ((x i64)) -> i64 (* x 0))\n" + "  (def m4 ((x i64)) -> i64 (+ 1 2))\n" + "  (def m5 ((x i64)) -> i64 (fx+ (fx* 2 3) 4))\n" + "  (def m6 ((x i64)) -> i64 (if nil 1 (+ x 0)))\n" + "  (def m7 ((x i64)) -> i64 (fx* 2 x)))\n" + "(def p8 (x) !io (progn (* (print x) 0) (+ x 0)))\n")
     mod_src = ("(module BigMod\n" + "  (export b0 b1)\n" + "  (def b0 ((x i64)) -> i64 (+ x 0))\n" + "  (def b1 ((x i64)) -> i64 (* x 1))\n" + "  (def b2 ((x i64)) -> i64 (fx* x 8))\n" + "  (def b3 ((x i64)) -> i64 (- x x))\n" + "  (def b4 ((x i64)) -> i64 (if t (+ x 0) 0))\n" + "  (def b5 ((a i64) (b i64)) -> i64 (- (+ a b) b))\n" + "  (def b6 ((x i64)) -> i64 (fx+ 4 (fx* 2 5)))\n" + "  (def b7 ((x i64)) -> i64 (* x 0)))\n")
@@ -6469,7 +6775,7 @@ def xao_st_test_parallel_parity(laws):
 
 # Encoding robustness: user data that looks like the internal float encoding must survive untouched, dotted tails and
 # vectors round-trip exactly, +-inf print back as readable literals, and unquoted dotted code is a clean error.
-# !caps: (!io !try !fs !exec)
+# !caps: (!io !fs !exec)
 def xao_st_test_encoding(laws):
     e1 = xao_st_check_text("enc-user-f64-form-quoted", "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)", "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)\n", laws)
     e2 = xao_st_check_text("enc-dotted-float-tail", "(def m (u) (print '(a . 1.5)) (print '(a b . -0.0)) (print '(1.5 . 2.5)) 0)", "(def m (u) (print '(a . 1.5)) (print '(a b . -0.0)) (print '(1.5 . 2.5)) 0)\n", laws)
@@ -6556,7 +6862,8 @@ def xao_st_test_reader_parity(laws):
     print((("[PASS] " if (e1 is None) else "[FAIL] ") + "reader-snippets" + ("" if (e1 is None) else (": " + e1))))
     return ((r2 if al_truthy(r1) else None) if al_truthy(ok) else None)
 
-# !caps: (!io !fs !try)
+# Self-test R5/R4 soundness regressions: multi-value truncation, inline module macros, external import shadows, and ->> parity.
+# !caps: (!io !fs)
 def xao_st_test_r5_r4_soundness(laws, tmp_dir):
     mv_src = ("(def ret2 () (values 10 20))\n" + "(def mv-append () (bind (a b) (append nil (ret2)) (list a b)))\n" + "(def mv-car-cons () (bind (a b) (car (cons (ret2) 1)) (list a b)))\n" + "(def mv-cdr-cons () (bind (a b) (cdr (cons 1 (ret2))) (list a b)))\n" + "(def f-tail () (append nil (ret2)))\n" + "(def mv-vals () (append nil (values 1 2)))\n" + "(def sv-ok (xs) (car (cons (append nil xs) 1)))\n")
     mv_exp = [[sym("def"), sym("ret2"), None, [sym("values"), 10, 20]], [sym("def"), sym("mv-append"), None, [sym("bind"), [sym("a"), sym("b")], [sym("append"), None, [sym("ret2")]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("mv-car-cons"), None, [sym("bind"), [sym("a"), sym("b")], [sym("car"), [sym("cons"), [sym("ret2")], 1]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("mv-cdr-cons"), None, [sym("bind"), [sym("a"), sym("b")], [sym("cdr"), [sym("cons"), 1, [sym("ret2")]]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("f-tail"), None, [sym("append"), None, [sym("ret2")]]], [sym("def"), sym("mv-vals"), None, [sym("append"), None, [sym("values"), 1, 2]]], [sym("def"), sym("sv-ok"), [sym("xs")], sym("xs")]]
@@ -6586,12 +6893,57 @@ def xao_st_test_r5_r4_soundness(laws, tmp_dir):
     r4_13 = xao_st_report("r4-13-thread-shape-parity", (t_good if al_truthy(t_bad) else None), ("malformed ->> rejected (13/13), valid/quoted/nested-qq ->> accepted (8/8)" if (al_truthy(t_bad) and al_truthy(t_good)) else ("t-bad=" + ("ok" if al_truthy(t_bad) else "FAIL") + " t-good=" + ("ok" if al_truthy(t_good) else "FAIL"))))
     return ((((r4_13 if al_truthy(r4_5) else None) if al_truthy(r5_7) else None) if al_truthy(r5_6) else None) if al_truthy(r5_5) else None)
 
+# Self-test Wave 2C: (type ...) decls, (def (f a b) ...) headers, parameterized/unique containers, and 6 pure stdlib helpers.
+# !caps: (!io !fs)
+def xao_st_test_w2c(laws, tmp_dir):
+    type_src = ("(type IntVec (vec i64))\n" + "(type (PairOf a b) (pair a b))\n" + "(def use-type ((x i64)) -> i64 (+ x 0))\n" + "(module TM\n" + "  (type LocalPV (pvec i64))\n" + "  (type (Res ok err) (pair ok err))\n" + "  (def inner ((n i64)) -> i64 (* n 1)))\n")
+    type_exp = [[sym("type"), sym("intvec"), [sym("vec"), sym("i64")]], [sym("type"), [sym("pairof"), sym("a"), sym("b")], [sym("pair"), sym("a"), sym("b")]], [sym("def"), sym("use-type"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")], [sym("module"), sym("tm"), [sym("type"), sym("localpv"), [sym("pvec"), sym("i64")]], [sym("type"), [sym("res"), sym("ok"), sym("err")], [sym("pair"), sym("ok"), sym("err")]], [sym("def"), sym("inner"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), sym("n")]]]
+    pt = xao_parse_program(type_src)
+    t_type_ok = ((al_bool((not (head(xao_parse_program("(type (Alias a) (fn (a) a))\n(def f (x) (->> x (+ 1)))\n")) is None))) if al_truthy((lambda of, _sv, _cr: al_equal(of, type_exp))(*(xao_optimize_program_guarded(tail(pt), laws, 4, 250, None, tmp_dir)))) else None) if al_truthy(head(pt)) else None)
+    r1 = xao_st_report("w2c-type-decls-passthrough", t_type_ok, ("top-level and module (type ...) passed through without strict-mode fallback" if al_truthy(t_type_ok) else "type decl passthrough or strict-mode check failed"))
+    gen_src = ("(def (swap a b) ((x a) (y b)) -> (pair b a) (cons y (if t x y)))\n" + "(def- (id a) ((x a)) -> (a (not (null result))) (if t x x))\n" + "(def (keep-big a) ((n i64) (x a)) -> a (+ n 0))\n" + "(def (opt-i64 a) ((n i64) (x a)) -> i64 (+ n 0))\n" + "(defun-local (loc-id a) ((n i64) (x a)) -> i64 (* n 1))\n" + "(module GM\n" + "  (def (m-opt a) ((n i64) (x a)) -> i64 (+ n 0)))\n")
+    gen_exp = [[sym("def"), [sym("swap"), sym("a"), sym("b")], [[sym("x"), sym("a")], [sym("y"), sym("b")]], sym("->"), [sym("pair"), sym("b"), sym("a")], [sym("cons"), sym("y"), sym("x")]], [sym("def-"), [sym("id"), sym("a")], [[sym("x"), sym("a")]], sym("->"), [sym("a"), [sym("not"), [sym("null"), sym("result")]]], sym("x")], [sym("def"), [sym("keep-big"), sym("a")], [[sym("n"), sym("i64")], [sym("x"), sym("a")]], sym("->"), sym("a"), [sym("+"), sym("n"), 0]], [sym("def"), [sym("opt-i64"), sym("a")], [[sym("n"), sym("i64")], [sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")], [sym("defun-local"), [sym("loc-id"), sym("a")], [[sym("n"), sym("i64")], [sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")], [sym("module"), sym("gm"), [sym("def"), [sym("m-opt"), sym("a")], [[sym("n"), sym("i64")], [sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")]]]
+    pg = xao_parse_program(gen_src)
+    gen_opt_ok = ((lambda of, _sv, _cr: al_equal(of, gen_exp))(*(xao_optimize_program_guarded(tail(pg), laws, 4, 250, None, tmp_dir))) if al_truthy(head(pg)) else None)
+    gen_sh_src = "(def (car a) ((x a)) -> a x)\n(def f (x) (car (cons x 1)))\n"
+    gen_sh_ok = xao_st_check_prog("w2c-gen-fn-shadow", gen_sh_src, [[sym("def"), [sym("car"), sym("a")], [[sym("x"), sym("a")]], sym("->"), sym("a"), sym("x")], [sym("def"), sym("f"), [sym("x")], [sym("car"), [sym("cons"), sym("x"), 1]]]], laws)
+    gen_imp_forms = tail(xao_parse_program("(def (imp a) ((x a)) -> a !io (print x) x)\n(def (ok a) ((x a)) -> a x)\n"))
+    gen_imp_map = xao_find_impure_defuns(gen_imp_forms)
+    gen_imp_ok = (al_bool((sym("imp") in gen_imp_map)) and al_bool((not (sym("ok") in gen_imp_map))))
+    gen_mac_src = "(defmacro mym (x) x)\n(def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0)))\n"
+    gen_mac_p = xao_parse_program(gen_mac_src)
+    gen_mac_ok = ((lambda of, _sv, _cr: al_equal(of, [[sym("defmacro"), sym("mym"), [sym("x")], sym("x")], [sym("def"), [sym("use-m"), sym("a")], [[sym("n"), sym("i64")], [sym("x"), sym("a")]], sym("->"), sym("i64"), [sym("mym"), [sym("+"), sym("n"), 0]]]]))(*(xao_optimize_program_guarded(tail(gen_mac_p), laws, 4, 250, None, tmp_dir))) if al_truthy(head(gen_mac_p)) else None)
+    gen_cert_p = xao_parse_program("(def (id-lean a) ((x i64) (y a)) -> i64 (+ x 0))")
+    gen_cert_ok = ((lambda of, _sv, cr: (xao_str_contains_p(xao_emit_lean_proof_text(cr, laws), "theorem opt_id_lean_sound") if al_equal(of, [[sym("def"), [sym("id-lean"), sym("a")], [[sym("x"), sym("i64")], [sym("y"), sym("a")]], sym("->"), sym("i64"), sym("x")]]) else None))(*(xao_optimize_program_cert_ex(tail(gen_cert_p), laws, 4, 250, True))) if al_truthy(head(gen_cert_p)) else None)
+    gen_bad_p = xao_parse_program("(def (bad) (x) (+ x 0))\n(def (bad2 1) (x) (+ x 0))\n")
+    gen_bad_ok = ((lambda of, _sv, _cr: al_equal(of, [[sym("def"), [sym("bad")], [sym("x")], [sym("+"), sym("x"), 0]], [sym("def"), [sym("bad2"), 1], [sym("x")], [sym("+"), sym("x"), 0]]]))(*(xao_optimize_program_guarded(tail(gen_bad_p), laws, 4, 250, None, tmp_dir))) if al_truthy(head(gen_bad_p)) else None)
+    gen_thr_ok = (al_bool((head(xao_parse_program("(def (f a) ((x a)) -> (a (->>)) x)")) is None)) and al_bool((not (head(xao_parse_program("(def (f a) ((x a)) -> (a (->> result)) x)")) is None))))
+    r2 = xao_st_report("w2c-gen-fn-headers", ((((((gen_thr_ok if al_truthy(gen_bad_ok) else None) if al_truthy(gen_cert_ok) else None) if al_truthy(gen_mac_ok) else None) if al_truthy(gen_imp_ok) else None) if al_truthy(gen_sh_ok) else None) if al_truthy(gen_opt_ok) else None), "generic fn headers preserved, optimized, shadowed, impurity/macro/cert/refinement checked")
+    tp_a = map_put({}, "a", True)
+    ctors_ok = ((((((((((((((((((((((((((((((((((((((((((((((((al_bool((head(xao_parse_program("(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)")) is None)) and al_bool((not (head(xao_parse_program("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))")) is None)))) if al_truthy(xao_user_struct_ret_p([sym("struct"), sym("foo")])) else None) if al_truthy(xao_user_struct_ret_p([sym("option"), sym("i64")])) else None) if al_truthy(xao_user_struct_ret_p_with(sym("a"), tp_a)) else None) if (xao_user_struct_ret_p([[sym("fn"), [sym("i64")], sym("i64")], [sym("not"), [sym("null"), sym("result")]]]) is None) else None) if (xao_user_struct_ret_p([[sym("pvec"), sym("i64")], [sym(">"), [sym("pvec-len"), sym("result")], 0]]) is None) else None) if (xao_user_struct_ret_p([[sym("!vec"), sym("i64")], [sym(">"), [sym("vec-len"), sym("result")], 0]]) is None) else None) if (xao_user_struct_ret_p([sym("!vec"), [sym("list"), sym("i64")]]) is None) else None) if (xao_user_struct_ret_p([sym("pvec"), [sym("vec"), sym("i64")]]) is None) else None) if (xao_user_struct_ret_p([sym("fn"), [sym("i64")], sym("i64")]) is None) else None) if (xao_user_struct_ret_p([sym("!map"), sym("str"), sym("i64")]) is None) else None) if (xao_user_struct_ret_p([sym("!vec"), sym("i64")]) is None) else None) if (xao_user_struct_ret_p([sym("pvec"), sym("i64")]) is None) else None) if (xao_type_expr_p_with(sym("!"), None, True) is None) else None) if (xao_type_expr_loop([cons([sym("!vec"), sym("i64")], True)], None, True) is None) else None) if al_equal(xao_split_ret_refinement_with([sym("mybox"), [sym("!vec"), sym("i64")]], None), cons(sym("mybox"), [sym("!vec"), sym("i64")])) else None) if al_equal(xao_split_ret_refinement_with([sym("option"), [sym(">"), sym("result"), 0]], None), cons(sym("option"), [sym(">"), sym("result"), 0])) else None) if al_equal(xao_split_ret_refinement_with([sym("option"), [sym("pairof"), sym("i64"), sym("str")]], None), cons([sym("option"), [sym("pairof"), sym("i64"), sym("str")]], None)) else None) if al_equal(xao_split_ret_refinement_with([sym("option"), [sym("box"), sym("i64")]], None), cons([sym("option"), [sym("box"), sym("i64")]], None)) else None) if al_equal(xao_split_ret_base_type_with([sym("a"), [sym(">"), sym("result"), 0]], tp_a), sym("a")) else None) if al_equal(xao_split_ret_base_type([sym("!vec"), [sym(">"), [sym("vec-len"), sym("result")], 0]]), sym("!vec")) else None) if al_equal(xao_split_ret_base_type([sym("pvec"), [sym(">"), [sym("pvec-len"), sym("result")], 0]]), sym("pvec")) else None) if al_equal(xao_split_ret_base_type([[sym("fn"), [sym("i64")], sym("i64")], [sym("not"), [sym("null"), sym("result")]]]), [sym("fn"), [sym("i64")], sym("i64")]) else None) if al_equal(xao_split_ret_base_type([[sym("!map"), sym("str"), sym("i64")], [sym(">"), [sym("map-len"), sym("result")], 0]]), [sym("!map"), sym("str"), sym("i64")]) else None) if al_equal(xao_split_ret_base_type([[sym("pvec"), sym("i64")], [sym(">"), [sym("pvec-len"), sym("result")], 0]]), [sym("pvec"), sym("i64")]) else None) if al_equal(xao_split_ret_base_type([[sym("!vec"), sym("i64")], [sym(">"), [sym("vec-len"), sym("result")], 0]]), [sym("!vec"), sym("i64")]) else None) if al_equal(xao_split_ret_base_type([sym("!map"), sym("str"), [sym("pvec"), sym("i64")]]), [sym("!map"), sym("str"), [sym("pvec"), sym("i64")]]) else None) if al_equal(xao_split_ret_base_type([sym("!vec"), [sym("list"), sym("i64")]]), [sym("!vec"), [sym("list"), sym("i64")]]) else None) if al_equal(xao_split_ret_base_type([sym("pvec"), [sym("vec"), sym("i64")]]), [sym("pvec"), [sym("vec"), sym("i64")]]) else None) if (xao_type_expr_p_with([sym("!vec"), sym("i64"), sym("str")], None, None) is None) else None) if (xao_type_expr_p_with([sym("vec"), [sym("!vec"), sym("i64")]], None, None) is None) else None) if al_truthy(xao_type_expr_p_with([sym("fn"), [[sym("pvec"), sym("a")], sym("i64")], [sym("pair"), sym("a"), sym("bool")]], tp_a, None)) else None) if al_truthy(xao_type_expr_p_with([sym("!map"), sym("str"), [sym("pvec"), sym("i64")]], None, None)) else None) if al_truthy(xao_type_expr_p_with([sym("!vec"), [sym("list"), sym("i64")]], None, None)) else None) if al_truthy(xao_type_expr_p_with([sym("pvec"), [sym("vec"), sym("i64")]], None, None)) else None) if al_truthy(xao_type_expr_p_with([sym("!map"), sym("str"), sym("i64")], None, None)) else None) if al_truthy(xao_type_expr_p_with([sym("!vec"), sym("i64")], None, None)) else None) if al_truthy(xao_type_expr_p_with([sym("pvec"), sym("i64")], None, None)) else None) if al_truthy(xao_known_field_type_p([sym("fn"), [sym("i64")], sym("i64")])) else None) if al_truthy(xao_known_field_type_p([sym("!map"), sym("str"), [sym("pvec"), sym("i64")]])) else None) if al_truthy(xao_known_field_type_p([sym("pvec"), [sym("vec"), sym("i64")]])) else None) if al_truthy(xao_known_field_type_p([sym("!vec"), sym("i64")])) else None) if al_truthy(xao_known_field_type_p(sym("fn"))) else None) if al_truthy(xao_known_field_type_p(sym("pvec"))) else None) if al_truthy(xao_builtin_type_ctor_p("fn")) else None) if al_truthy(xao_builtin_type_ctor_p("!map")) else None) if al_truthy(xao_builtin_type_ctor_p("!vec")) else None) if al_truthy(xao_builtin_type_ctor_p("pvec")) else None)
+    cont_src = ("(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (+ n 0)))\n" + "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (+ n 0)))\n" + "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (+ n 0)))\n" + "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (+ n 0))))\n" + "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (+ n 0))))\n" + "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (+ n 0))))\n")
+    cont_exp = [[sym("def"), sym("c1"), [[sym("v"), [sym("!vec"), sym("i64")]], [sym("n"), sym("i64")]], sym("->"), [[sym("!vec"), sym("i64")], [sym(">"), [sym("vec-len"), sym("result")], 0]], [sym("vec-set"), sym("v"), 0, sym("n")]], [sym("def"), sym("c2"), [[sym("pv"), [sym("pvec"), sym("i64")]], [sym("n"), sym("i64")]], sym("->"), [[sym("pvec"), sym("i64")], [sym(">"), [sym("pvec-len"), sym("result")], 0]], [sym("pvec-push"), sym("pv"), sym("n")]], [sym("def"), sym("c3"), [[sym("m"), [sym("!map"), sym("str"), sym("i64")]], [sym("n"), sym("i64")]], sym("->"), [sym("!map"), sym("str"), sym("i64")], [sym("map-put"), sym("m"), "k", sym("n")]], [sym("def"), sym("c4"), [[sym("n"), sym("i64")]], sym("->"), [[sym("fn"), [sym("i64")], sym("i64")], [sym("not"), [sym("null"), sym("result")]]], [sym("lambda"), [[sym("y"), sym("i64")]], [sym("+"), sym("y"), sym("n")]]], [sym("def"), sym("c5"), [[sym("n"), sym("i64")]], sym("->"), [sym("pvec"), [sym("vec"), sym("i64")]], [sym("pvec-push"), [sym("pvec-empty")], [sym("vec"), sym("n")]]], [sym("def"), sym("c6"), [[sym("n"), sym("i64")]], sym("->"), [sym("!vec"), [sym("list"), sym("i64")]], [sym("vec"), [sym("list"), sym("n")]]]]
+    cont_prog_ok = xao_st_check_prog("w2c-containers-prog", cont_src, cont_exp, laws)
+    r3 = xao_st_report("w2c-param-unique-containers", (cont_prog_ok if al_truthy(ctors_ok) else None), "(!vec T), (pvec T), (!map K V), (fn ...), nested types and refinements handled")
+    helpers_pure_ok = (((((((((((((al_bool((xao_total_expr_p([sym("map-get-or"), sym("m"), sym("k"), 0], {}, {}) is None)) and (al_bool((xao_total_expr_p([sym("get-or"), sym("m"), sym("k"), 0], {}, {}) is None)) and (al_bool((xao_total_expr_p([sym("vec-get-or"), sym("v"), 0, 0], {}, {}) is None)) and (al_bool((xao_total_expr_p([sym("pvec-get-or"), sym("pv"), 0, 0], {}, {}) is None)) and (al_bool((xao_total_expr_p([sym("list-head-or"), sym("xs"), 0], {}, {}) is None)) and al_bool((xao_total_expr_p([sym("try-parse-lisp"), sym("s")], {}, {}) is None))))))) if al_truthy(xao_pure_expr_p([sym("try-parse-lisp"), sym("s")])) else None) if al_truthy(xao_pure_expr_p([sym("list-head-or"), sym("xs"), 0])) else None) if al_truthy(xao_pure_expr_p([sym("pvec-get-or"), sym("pv"), 0, 0])) else None) if al_truthy(xao_pure_expr_p([sym("vec-get-or"), sym("v"), 0, 0])) else None) if al_truthy(xao_pure_expr_p([sym("get-or"), sym("m"), sym("k"), 0])) else None) if al_truthy(xao_pure_expr_p([sym("map-get-or"), sym("m"), sym("k"), 0])) else None) if al_truthy(xao_pure_op_p(sym("try-parse-lisp"))) else None) if al_truthy(xao_pure_op_p(sym("list-head-or"))) else None) if al_truthy(xao_pure_op_p(sym("pvec-get-or"))) else None) if al_truthy(xao_pure_op_p(sym("vec-get-or"))) else None) if al_truthy(xao_pure_op_p(sym("get-or"))) else None) if al_truthy(xao_pure_op_p(sym("map-get-or"))) else None)
+    helpers_sound_ok = ((((((((((((((xao_st_check_prog("w2c-shadow-map-get-or", "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))", [[sym("def"), sym("map-get-or"), [sym("m"), sym("k"), sym("d")], sym("!io"), [sym("print"), sym("k")], sym("d")], [sym("def"), sym("f"), [sym("c"), sym("m"), sym("k")], [sym("if"), sym("c"), [sym("map-get-or"), sym("m"), sym("k"), 0], [sym("map-get-or"), sym("m"), sym("k"), 0]]]], laws) if al_truthy(xao_st_kept("w2c-map-get-or-impure-arg", [sym("if"), sym("c"), [sym("map-get-or"), [sym("print"), 1], sym("k"), 0], [sym("map-get-or"), [sym("print"), 1], sym("k"), 0]], laws)) else None) if al_truthy(xao_st_check_opt("w2c-try-parse-lisp-ifsame", [sym("if"), sym("c"), [sym("try-parse-lisp"), sym("s")], [sym("try-parse-lisp"), sym("s")]], [sym("try-parse-lisp"), sym("s")], laws)) else None) if al_truthy(xao_st_check_opt("w2c-list-head-or-ifsame", [sym("if"), sym("c"), [sym("list-head-or"), sym("xs"), 0], [sym("list-head-or"), sym("xs"), 0]], [sym("list-head-or"), sym("xs"), 0], laws)) else None) if al_truthy(xao_st_check_opt("w2c-pvec-get-or-ifsame", [sym("if"), sym("c"), [sym("pvec-get-or"), sym("pv"), sym("i"), 0], [sym("pvec-get-or"), sym("pv"), sym("i"), 0]], [sym("pvec-get-or"), sym("pv"), sym("i"), 0], laws)) else None) if al_truthy(xao_st_check_opt("w2c-vec-get-or-ifsame", [sym("if"), sym("c"), [sym("vec-get-or"), sym("v"), sym("i"), 0], [sym("vec-get-or"), sym("v"), sym("i"), 0]], [sym("vec-get-or"), sym("v"), sym("i"), 0], laws)) else None) if al_truthy(xao_st_check_opt("w2c-get-or-ifsame", [sym("if"), sym("c"), [sym("get-or"), sym("m"), sym("k"), 0], [sym("get-or"), sym("m"), sym("k"), 0]], [sym("get-or"), sym("m"), sym("k"), 0], laws)) else None) if al_truthy(xao_st_check_opt("w2c-map-get-or-ifsame", [sym("if"), sym("c"), [sym("map-get-or"), sym("m"), sym("k"), 0], [sym("map-get-or"), sym("m"), sym("k"), 0]], [sym("map-get-or"), sym("m"), sym("k"), 0], laws)) else None) if al_truthy(xao_st_kept("w2c-try-parse-lisp-carcons-kept", [sym("car"), [sym("cons"), 1, [sym("try-parse-lisp"), sym("s")]]], laws)) else None) if al_truthy(xao_st_kept("w2c-try-parse-lisp-cond-kept", [sym("if"), [sym("try-parse-lisp"), sym("s")], 1, 1], laws)) else None) if al_truthy(xao_st_kept("w2c-list-head-or-cond-kept", [sym("if"), [sym("list-head-or"), sym("xs"), 0], 1, 1], laws)) else None) if al_truthy(xao_st_kept("w2c-pvec-get-or-mul0-kept", [sym("*"), [sym("pvec-get-or"), sym("pv"), 0, 0], 0], laws)) else None) if al_truthy(xao_st_kept("w2c-vec-get-or-cdrcons-kept", [sym("cdr"), [sym("cons"), [sym("vec-get-or"), sym("v"), 0, 0], 1]], laws)) else None) if al_truthy(xao_st_kept("w2c-get-or-carcons-kept", [sym("car"), [sym("cons"), 1, [sym("get-or"), sym("m"), sym("k"), 0]]], laws)) else None) if al_truthy(xao_st_kept("w2c-map-get-or-cond-kept", [sym("if"), [sym("map-get-or"), sym("m"), sym("k"), 0], 1, 1], laws)) else None)
+    helpers_imp_forms = tail(xao_parse_program("(def lk (m k) (map-get-or m k 0))\n(def tp (s) (try-parse-lisp s))\n"))
+    helpers_imp_map = xao_find_impure_defuns(helpers_imp_forms)
+    helpers_imp_ok = (al_bool((not (sym("lk") in helpers_imp_map))) and al_bool((not (sym("tp") in helpers_imp_map))))
+    drop_lres = xao_parse_law_forms([[sym("law"), sym("drop-snd"), [sym("x"), sym("y")], [sym("keep-first"), sym("x"), sym("y")], sym("x")]])
+    drop_laws = (xao_append_fast(laws, tail(drop_lres)) if al_truthy(head(drop_lres)) else laws)
+    m1_add_p = xao_parse_program("(def f ((a i64) (x any)) (keep-first x (+ a 1)))")
+    m1_add_ok = ((lambda of, sv, _cr: (al_equal(of, [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("x"), sym("any")]], sym("x")]]) and (al_bool(al_num_eq(al_at(sv, 1), 1)) and (al_bool(al_num_eq(al_at(sv, 2), 0)) and al_bool(al_num_eq(al_at(sv, 5), 1))))))(*(xao_optimize_program_guarded(tail(m1_add_p), drop_laws, 4, 250, None, tmp_dir))) if al_truthy(head(m1_add_p)) else None)
+    m1_custom_ok = ((((xao_st_report("w2c-m1-custom-drop-total-add-ok", m1_add_ok, "custom dropping law drops provably total (+ a 1) on i64 param") if al_truthy(xao_st_check_opt("w2c-m1-custom-drop-lit-ok", [sym("keep-first"), sym("x"), 42], sym("x"), drop_laws)) else None) if al_truthy(xao_st_kept("w2c-m1-custom-drop-try-parse-kept", [sym("keep-first"), sym("x"), [sym("try-parse-lisp"), sym("s")]], drop_laws)) else None) if al_truthy(xao_st_kept("w2c-m1-custom-drop-map-get-or-kept", [sym("keep-first"), sym("x"), [sym("map-get-or"), sym("m"), "k", 0]], drop_laws)) else None) if al_truthy(head(drop_lres)) else None)
+    r4 = xao_st_report("w2c-pure-stdlib-helpers", (((m1_custom_ok if al_truthy(helpers_imp_ok) else None) if al_truthy(helpers_sound_ok) else None) if al_truthy(helpers_pure_ok) else None), "6 pure stdlib helpers pure/non-total classification and soundness guards verified")
+    return (((r4 if al_truthy(r3) else None) if al_truthy(r2) else None) if al_truthy(r1) else None)
+
 # Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 # !caps: (!io !fs !exec !try)
 def xao_run_self_test_in(tmp_dir):
     t0 = sys_time_ns()
     laws = xao_builtin_laws()
-    all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("b"), sym("i64")], [sym("c"), sym("i64")]], sym("->"), sym("i64"), [sym("*"), sym("a"), [sym("+"), sym("b"), sym("c")]]]], laws), xao_st_check_prog("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xao_st_check_prog("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xao_st_check_opt("strength-reduce-8", [sym("fx*"), sym("x"), 8], [sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", [sym("fx*"), 4, sym("x")], [sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]], [sym("+"), sym("a"), sym("b")], laws), xao_st_check_opt("dead-branch-const", [sym("if"), True, sym("a"), [sym("if"), None, sym("b"), sym("c")]], sym("a"), laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [[sym("def"), sym("f"), [sym("a"), sym("b")], [sym("reverse"), [sym("reverse"), [sym("list"), sym("a"), sym("b")]]]]], laws), xao_st_check_opt("stream-fusion-car-cons", [sym("car"), [sym("cons"), [sym("append"), None, sym("xs")], sym("ys")]], sym("xs"), laws), xao_st_check_opt("const-fold-fx", [sym("fx+"), [sym("fx*"), 3, 4], [sym("fx-"), 10, 5]], 17, laws), xao_st_kept("side-effect-mul-zero", [sym("*"), [sym("print"), 1], 0], laws), xao_st_kept("side-effect-if-same", [sym("if"), [sym("print"), 1], sym("a"), sym("a")], laws), xao_st_kept("side-effect-distrib", [sym("+"), [sym("*"), [sym("print"), 1], sym("b")], [sym("*"), [sym("print"), 1], sym("c")]], laws), xao_st_test_custom_laws(laws, tmp_dir), xao_st_test_tampered(laws), xao_st_e2e_parity(laws, tmp_dir), xao_st_test_soundness(laws), xao_st_test_emit_lean_proof(laws), xao_st_test_sprint234(laws), xao_st_test_parallel_parity(laws), xao_st_check_prog("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", [[sym("def"), sym("f"), None, [sym("par-let"), [[sym("car"), [sym("cons"), 1, 2]]], [sym("let"), [[sym("y"), 1]], sym("y")]]]], laws), xao_st_check_prog("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("par-let"), [[sym("x"), "str"]], [sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", [[sym("def"), sym("f"), None, [sym("par-let"), [[sym("+"), [sym("lambda"), [sym("a"), sym("b")], 99]]], [sym("+"), 1, 2]]]], laws), xao_st_check_prog("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("let"), [[sym("a"), [sym("future"), [sym("/"), 1, 0]]], [sym("b"), [sym("future"), sym("x")]]], [sym("force"), sym("b")]]]], laws), xao_st_test_float_literals(laws), xao_st_test_reader_parity(laws), xao_st_test_encoding(laws), xao_st_check_prog("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("->>"), sym("x"), [sym("+"), 1], [sym("*"), 2]]]], laws), xao_st_check_prog("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", [[sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("+"), 1, [sym("->>"), sym("x"), [sym("+"), 2, 0]]]], [sym("def"), sym("g"), [[sym("x"), sym("int")]], [sym("+"), 1, [sym("->>"), 5, [sym("-"), sym("x"), 0]]]]], laws), xao_st_check_prog("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", [[sym("def"), sym("s1"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("case"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]], [sym("else"), 0]]], [sym("def"), sym("s2"), [[sym("x"), sym("i64")]], [sym("let"), [[sym("quote"), [sym("setq"), sym("x"), "boom"]]], [sym("+"), sym("x"), 0]]], [sym("def"), sym("s3"), [[sym("x"), sym("i64")]], [sym("cond"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]], [True, 0]]], [sym("def"), sym("s4"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]]]]], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), (lambda bad_ver: (print(("  [" + ("PASS" if (bad_ver is None) else "FAIL") + "] thread-last-verify-reject")), al_bool((bad_ver is None)))[-1])(xao_verify_one_step_ctx([sym("->>"), 5, [sym("-"), sym("x"), 0]], [sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), {}, {}, map_put({}, sym("x"), True))))
+    all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("b"), sym("i64")], [sym("c"), sym("i64")]], sym("->"), sym("i64"), [sym("*"), sym("a"), [sym("+"), sym("b"), sym("c")]]]], laws), xao_st_check_prog("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xao_st_check_prog("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xao_st_check_opt("strength-reduce-8", [sym("fx*"), sym("x"), 8], [sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", [sym("fx*"), 4, sym("x")], [sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]], [sym("+"), sym("a"), sym("b")], laws), xao_st_check_opt("dead-branch-const", [sym("if"), True, sym("a"), [sym("if"), None, sym("b"), sym("c")]], sym("a"), laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [[sym("def"), sym("f"), [sym("a"), sym("b")], [sym("reverse"), [sym("reverse"), [sym("list"), sym("a"), sym("b")]]]]], laws), xao_st_check_opt("stream-fusion-car-cons", [sym("car"), [sym("cons"), [sym("append"), None, sym("xs")], sym("ys")]], sym("xs"), laws), xao_st_check_opt("const-fold-fx", [sym("fx+"), [sym("fx*"), 3, 4], [sym("fx-"), 10, 5]], 17, laws), xao_st_kept("side-effect-mul-zero", [sym("*"), [sym("print"), 1], 0], laws), xao_st_kept("side-effect-if-same", [sym("if"), [sym("print"), 1], sym("a"), sym("a")], laws), xao_st_kept("side-effect-distrib", [sym("+"), [sym("*"), [sym("print"), 1], sym("b")], [sym("*"), [sym("print"), 1], sym("c")]], laws), xao_st_test_custom_laws(laws, tmp_dir), xao_st_test_tampered(laws), xao_st_e2e_parity(laws, tmp_dir), xao_st_test_soundness(laws), xao_st_test_emit_lean_proof(laws), xao_st_test_sprint234(laws), xao_st_test_parallel_parity(laws), xao_st_check_prog("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", [[sym("def"), sym("f"), None, [sym("par-let"), [[sym("car"), [sym("cons"), 1, 2]]], [sym("let"), [[sym("y"), 1]], sym("y")]]]], laws), xao_st_check_prog("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("par-let"), [[sym("x"), "str"]], [sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", [[sym("def"), sym("f"), None, [sym("par-let"), [[sym("+"), [sym("lambda"), [sym("a"), sym("b")], 99]]], [sym("+"), 1, 2]]]], laws), xao_st_check_prog("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("let"), [[sym("a"), [sym("future"), [sym("/"), 1, 0]]], [sym("b"), [sym("future"), sym("x")]]], [sym("force"), sym("b")]]]], laws), xao_st_test_float_literals(laws), xao_st_test_reader_parity(laws), xao_st_test_encoding(laws), xao_st_check_prog("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("->>"), sym("x"), [sym("+"), 1], [sym("*"), 2]]]], laws), xao_st_check_prog("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", [[sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("+"), 1, [sym("->>"), sym("x"), [sym("+"), 2, 0]]]], [sym("def"), sym("g"), [[sym("x"), sym("int")]], [sym("+"), 1, [sym("->>"), 5, [sym("-"), sym("x"), 0]]]]], laws), xao_st_check_prog("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", [[sym("def"), sym("s1"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("case"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]], [sym("else"), 0]]], [sym("def"), sym("s2"), [[sym("x"), sym("i64")]], [sym("let"), [[sym("quote"), [sym("setq"), sym("x"), "boom"]]], [sym("+"), sym("x"), 0]]], [sym("def"), sym("s3"), [[sym("x"), sym("i64")]], [sym("cond"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]], [True, 0]]], [sym("def"), sym("s4"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]]]]], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), (lambda bad_ver: (print(("  [" + ("PASS" if (bad_ver is None) else "FAIL") + "] thread-last-verify-reject")), al_bool((bad_ver is None)))[-1])(xao_verify_one_step_ctx([sym("->>"), 5, [sym("-"), sym("x"), 0]], [sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), {}, {}, map_put({}, sym("x"), True))))
     ms = xao_format_ms((sys_time_ns() - t0))
     print(("SELF-TEST " + ("ALL PASSED" if al_truthy(all_ok) else "FAILED") + " in " + ms + " ms"))
     if al_truthy(all_ok):
@@ -6602,13 +6954,13 @@ def xao_run_self_test_in(tmp_dir):
 # --self-test-in is a hidden entry for the --self-test parent but is reachable by users, and the suite writes fixed file
 # names into <dir>. Refuse unless <dir> is a real directory (not a symlink, no trailing-slash trick), owned by the
 # invoking user, mode 0700 and empty; fail closed if the checking tools are unavailable. Contents are removed afterwards.
-# !caps: (!io !fs !exec !try)
-def xao_self_test_dir_ok_p(dir):
+# !caps: !exec
+def xao_self_test_dir_ok_p(dir: str) -> bool:
     return (stringp(dir) and (al_bool((al_len(dir) > 0)) and al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "d=$1; case $d in */) exit 1;; esac; [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ \"$(/usr/bin/stat -c '%u %a' -- \"$d\")\" = \"$(/usr/bin/id -u) 700\" ] && [ -z \"$(/bin/ls -A -- \"$d\")\" ]", "_", dir], "")), 0))))
 
 # Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents.
 # !caps: (!io !fs !exec !try)
-def xao_run_self_test_in_guarded(dir):
+def xao_run_self_test_in_guarded(dir: str) -> int:
     if al_truthy(xao_self_test_dir_ok_p(dir)):
         rc = xao_run_self_test_in(dir)
         cl = sys_exec(["/usr/bin/find", dir, "-mindepth", "1", "-delete"], "")
@@ -6617,8 +6969,8 @@ def xao_run_self_test_in_guarded(dir):
         return xao_err("--self-test-in requires a fresh empty directory owned by you with mode 0700 (and not a symlink); use --self-test")
 
 # Spawn an isolated child --self-test-in process with a private mktemp -d directory and always clean up.
-# !caps: (!io !fs !exec !try)
-def xao_run_self_test():
+# !caps: (!io !fs !exec)
+def xao_run_self_test() -> int:
     ex = sys_exec(["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d \"$1\"", "_", "/tmp/alien-opt-test.XXXXXXXX"], "")
     out = nth(1, ex)
     if ((not al_num_eq(head(ex), 0)) or al_num_eq(al_len(out), 0)):
@@ -6677,18 +7029,18 @@ def xao_list_builtin_laws(definitions):
     return xao_print_builtin_laws_loop(xao_builtin_laws(), definitions)
 
 # Construct the default CLI options map (iters=4, node-cap=250).
-def xao_default_opts():
+def xao_default_opts() -> XaoOptsMap:
     return map_put(map_put({}, "iters", 4), "node-cap", 250)
 
 # Consume a required string option value during CLI argument parsing.
-def xao_take_str(flag, rest, opts, key):
+def xao_take_str(flag: str, rest: XaoStrList, opts: XaoOptsMap, key: str) -> tuple[bool, Any]:
     if (rest is None):
         return cons(None, ("missing value for " + flag))
     else:
         return xao_parse_args_loop(tail(rest), map_put(opts, key, head(rest)))
 
 # Consume and parse a required non-negative integer option value during CLI argument parsing.
-def xao_take_uint(flag, rest, opts, key):
+def xao_take_uint(flag: str, rest: XaoStrList, opts: XaoOptsMap, key: str) -> tuple[bool, Any]:
     if (rest is None):
         return cons(None, ("missing integer value for " + flag))
     else:
@@ -6699,7 +7051,7 @@ def xao_take_uint(flag, rest, opts, key):
             return xao_parse_args_loop(tail(rest), map_put(opts, key, val))
 
 # Parse alien-opt CLI flags and option arguments into an options map.
-def xao_parse_args_loop(args, opts):
+def xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> tuple[bool, Any]:
     if (args is None):
         return cons(True, opts)
     else:
@@ -6735,7 +7087,7 @@ def xao_parse_args_loop(args, opts):
             return cons(None, ("unknown argument: " + a))
 
 # Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
-def xao_mg_add_macro(name, mname, alias, m):
+def xao_mg_add_macro(name: str, mname, alias, m: XaoSymSet) -> XaoSymSet:
     m1 = map_put(m, name, True)
     m2 = (m1 if (mname is None) else map_put(m1, string_to_symbol((mname + "/" + str(name))), True))
     if (alias is None):
@@ -6744,7 +7096,7 @@ def xao_mg_add_macro(name, mname, alias, m):
         return map_put(m2, string_to_symbol((alias + "/" + str(name))), True)
 
 # Collect all defmacro names defined directly or inside nested (module ...) forms.
-def xao_mg_collect(forms, mname, alias, m):
+def xao_mg_collect(forms: list[Any], mname, alias, m: XaoSymSet) -> XaoSymSet:
     if (forms is None):
         return m
     else:
@@ -6758,7 +7110,8 @@ def xao_mg_collect(forms, mname, alias, m):
         else:
             return xao_mg_collect(tail(forms), mname, alias, m)
 
-def xao_mg_collect_in_file_mod(forms, target_mname, alias, m):
+# Collect defmacro names from an in-file `(module <target-mname> ...)` definition under both module and `:as` alias prefixes.
+def xao_mg_collect_in_file_mod(forms: list[Any], target_mname: str, alias, m: XaoSymSet) -> XaoSymSet:
     if (forms is None):
         return m
     else:
@@ -6771,7 +7124,7 @@ def xao_mg_collect_in_file_mod(forms, target_mname, alias, m):
             return xao_mg_collect_in_file_mod(tail(forms), target_mname, alias, m)
 
 # all (import ...) forms, recursing into (module ...) bodies
-def xao_mg_imports(forms, acc):
+def xao_mg_imports(forms: list[Any], acc: list[Any]) -> list[Any]:
     if (forms is None):
         return acc
     else:
@@ -6784,7 +7137,7 @@ def xao_mg_imports(forms, acc):
             return xao_mg_imports(tail(forms), acc)
 
 # Check whether an imported module name is already defined inside the current source file.
-def xao_mg_in_file_module_p(forms, mname):
+def xao_mg_in_file_module_p(forms: list[Any], mname: str) -> bool:
     if (forms is None):
         return None
     else:
@@ -6804,15 +7157,15 @@ def xao_mg_alias(opts):
         return xao_mg_alias(tail(opts))
 
 # Reject path-traversal module names (slashes, '.', '..') before probing disk for imported .aln files.
-def xao_mg_safe_name_p(s):
+def xao_mg_safe_name_p(s: str) -> bool:
     return (al_bool((al_len(s) > 0)) and (al_bool((not al_truthy(xao_str_has_slash(s)))) and (al_bool((not al_equal(s, "."))) and al_bool((not al_equal(s, ".."))))))
 
 # Return true if a string contains a '/' separator byte.
-def xao_str_has_slash(s):
+def xao_str_has_slash(s: str) -> bool:
     return xao_str_has_slash_loop(s, 0)
 
 # Byte-scan loop testing whether a string contains '/'.
-def xao_str_has_slash_loop(s, i):
+def xao_str_has_slash_loop(s: str, i: int) -> bool:
     if (i >= al_len(s)):
         return None
     elif al_num_eq(al_at(s, i), 47):
@@ -6822,7 +7175,7 @@ def xao_str_has_slash_loop(s, i):
 
 # Return the first existing regular file path from a candidate module search list.
 # !caps: !fs-ro
-def xao_mg_first_readable(cands):
+def xao_mg_first_readable(cands: XaoStrList):
     if (cands is None):
         return None
     elif al_truthy(xao_regular_file_p(head(cands))):
@@ -6831,8 +7184,8 @@ def xao_mg_first_readable(cands):
         return xao_mg_first_readable(tail(cands))
 
 # Returns (values macro-map unresolved-p mod-exps visited)
-# !caps: (!fs-ro !try)
-def xao_mg_import_loop(imps, forms, dir, root_dir, m, unres, mod_exps, visited):
+# !caps: !fs-ro
+def xao_mg_import_loop(imps: list[Any], forms: list[Any], dir: str, root_dir: str, m: XaoSymSet, unres: bool, mod_exps: XaoModExports, visited: XaoStrSet) -> tuple[XaoSymSet, bool, XaoModExports, XaoStrSet]:
     if (imps is None):
         return (m, unres, mod_exps, visited)
     else:
@@ -6870,11 +7223,11 @@ def xao_mg_import_loop(imps, forms, dir, root_dir, m, unres, mod_exps, visited):
 # stack walk: does any expression contain a macro call (or, in strict mode, a
 # call whose head is not provably a known operator)?
 # Return true if a call head is provably a built-in pure/special op or locally defined symbol (not an unknown macro).
-def xao_mg_known_head_p(hd, shadow):
+def xao_mg_known_head_p(hd: str, shadow: XaoShadowSet) -> bool:
     return al_or(xao_pure_op_p(hd), lambda: al_or(xao_special_opaque_head_p(hd), lambda: (al_eq(hd, sym("if")) or (al_eq(hd, sym("and")) or (al_eq(hd, sym("or")) or al_bool((hd in shadow)))))))
 
 # Stack-walk an expression to detect calls to known macros or, in strict mode, any unknown call head.
-def xao_mg_walk(stk, macros, strict, shadow):
+def xao_mg_walk(stk: list[Any], macros: XaoSymSet, strict: bool, shadow: XaoShadowSet) -> bool:
     if (stk is None):
         return None
     else:
@@ -6891,18 +7244,18 @@ def xao_mg_walk(stk, macros, strict, shadow):
             return xao_mg_walk(xao_mg_push_elems(e, tail(stk)), macros, strict, shadow)
 
 # Push proper list elements onto the macro-guard traversal stack.
-def xao_mg_push_elems(l, stk):
+def xao_mg_push_elems(l, stk: list[Any]) -> list[Any]:
     if pairp(l):
         return xao_mg_push_elems(tail(l), cons(head(l), stk))
     else:
         return stk
 
 # Return the internal placeholder symbol (__xao-kept) substituted for macro-calling defun bodies.
-def xao_mg_keep_sym():
+def xao_mg_keep_sym() -> str:
     return sym("__xao-kept")
 
 # replace guarded defuns' bodies by (__xao-kept N); returns (values forms origs-rev n)
-def xao_mg_protect_loop(forms, macros, strict, shadow, acc, origs, n):
+def xao_mg_protect_loop(forms: list[Any], macros: XaoSymSet, strict: bool, shadow: XaoShadowSet, acc: list[Any], origs: list[Any], n: int) -> tuple[list[Any], list[Any], int]:
     if (forms is None):
         return (reverse(acc), origs, n)
     else:
@@ -6910,7 +7263,7 @@ def xao_mg_protect_loop(forms, macros, strict, shadow, acc, origs, n):
         if (pairp(f) and al_eq(head(f), sym("module")) and al_truthy(xao_proper_list_p(f)) and symbolp(head(tail(f)))):
             sub, o2, n2 = xao_mg_protect_loop(tail(tail(f)), macros, strict, shadow, None, origs, n)
             return xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons(cons(sym("module"), cons(head(tail(f)), sub)), acc), o2, n2)
-        elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and al_truthy(xao_proper_list_p(f)) and (xao_proper_list_len(f) >= 4) and symbolp(head(tail(f))) and al_truthy(xao_proper_list_p(nth(2, f))) and al_truthy(xao_mg_walk(tail(tail(tail(f))), macros, strict, shadow))):
+        elif (pairp(f) and al_truthy(xao_defun_head_p(head(f))) and al_truthy(xao_proper_list_p(f)) and (xao_proper_list_len(f) >= 4) and al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) and al_truthy(xao_proper_list_p(nth(2, f))) and al_truthy(xao_mg_walk(tail(tail(tail(f))), macros, strict, shadow))):
             return xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons([head(f), head(tail(f)), nth(2, f), [xao_mg_keep_sym(), n]], acc), cons(f, origs), al_wrap((n + 1)))
         else:
             return xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons(f, acc), origs, n)
@@ -6927,7 +7280,7 @@ def xao_mg_kept_index(f):
         return None
 
 # Restore verbatim original defun forms in place of (__xao-kept N) placeholders after optimization.
-def xao_mg_restore_loop(forms, origv, acc):
+def xao_mg_restore_loop(forms: list[Any], origv: list[Any], acc: list[Any]) -> list[Any]:
     if (forms is None):
         return reverse(acc)
     else:
@@ -6943,11 +7296,11 @@ def xao_mg_restore_loop(forms, origv, acc):
 # Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
 # macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
 # then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
-def xao_mg_decl_head_p(hd):
-    return al_or(xao_defun_head_p(hd), lambda: (al_eq(hd, sym("defmacro")) or (al_eq(hd, sym("defstruct")) or (al_eq(hd, sym("struct")) or (al_eq(hd, sym("data")) or (al_eq(hd, sym("module")) or (al_eq(hd, sym("import")) or al_eq(hd, sym("export")))))))))
+def xao_mg_decl_head_p(hd: str) -> bool:
+    return al_or(xao_defun_head_p(hd), lambda: (al_eq(hd, sym("defmacro")) or (al_eq(hd, sym("defstruct")) or (al_eq(hd, sym("struct")) or (al_eq(hd, sym("data")) or (al_eq(hd, sym("type")) or (al_eq(hd, sym("module")) or (al_eq(hd, sym("import")) or al_eq(hd, sym("export"))))))))))
 
 # Test whether a form mentions a given symbol anywhere in its tree (used to spot macro-generating macros).
-def xao_mg_mentions_p(stk, sym_2):
+def xao_mg_mentions_p(stk: list[Any], sym_2: str) -> bool:
     if (stk is None):
         return None
     else:
@@ -6960,7 +7313,7 @@ def xao_mg_mentions_p(stk, sym_2):
             return xao_mg_mentions_p(tail(stk), sym_2)
 
 # every symbol atom under e is a possible generated macro name
-def xao_mg_add_atoms(stk, m):
+def xao_mg_add_atoms(stk: list[Any], m: XaoSymSet) -> XaoSymSet:
     if (stk is None):
         return m
     else:
@@ -6973,7 +7326,7 @@ def xao_mg_add_atoms(stk, m):
             return xao_mg_add_atoms(tail(stk), m)
 
 # returns (cons strict-p macro-map)
-def xao_mg_scan_toplevel(forms, strict, m):
+def xao_mg_scan_toplevel(forms: list[Any], strict: bool, m: XaoSymSet) -> tuple[bool, XaoSymSet]:
     if (forms is None):
         return cons(strict, m)
     else:
@@ -6989,8 +7342,8 @@ def xao_mg_scan_toplevel(forms, strict, m):
             return xao_mg_scan_toplevel(tail(forms), True, xao_mg_add_atoms([f], m))
 
 # protect + optimise + restore.  dir = directory used to find imported modules.
-# !caps: (!fs-ro !try)
-def xao_optimize_program_guarded(forms, laws, max_iters, node_cap, require_lean_cert, dir):
+# !caps: !fs-ro
+def xao_optimize_program_guarded(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, dir: str):
     m0 = xao_mg_collect(forms, None, None, {})
     me0 = xao_collect_mod_exports(forms, {})
     m1, unres, mod_exps, _vis = xao_mg_import_loop(xao_mg_imports(forms, None), forms, dir, dir, m0, None, me0, {})
@@ -7010,7 +7363,7 @@ def xao_optimize_program_guarded(forms, laws, max_iters, node_cap, require_lean_
 
 # one stderr note per custom law (not a built-in) that the differential check cannot evaluate
 # !caps: (!io !fs)
-def xao_law_notes_loop(laws, bmap):
+def xao_law_notes_loop(laws: list[list[Any]], bmap: XaoSymSet):
     if (laws is None):
         return None
     else:
@@ -7021,12 +7374,12 @@ def xao_law_notes_loop(laws, bmap):
         return xao_law_notes_loop(tail(laws), bmap)
 
 # Format the single-line OPT summary showing defun, rewrite, verified, custom, AST-node, and timing stats.
-def xao_format_stats(dcnt, rcnt, vcnt, ucnt, custom, onodes, nnodes, ms):
+def xao_format_stats(dcnt: int, rcnt: int, vcnt: int, ucnt: int, custom: bool, onodes: int, nnodes: int, ms: int) -> str:
     return ("OPT defuns=" + str(dcnt) + " rewritten=" + str(rcnt) + " verified=" + str(vcnt) + ((" unverified_custom=" + str(ucnt)) if al_truthy(custom) else "") + " orig_nodes=" + str(onodes) + " opt_nodes=" + str(nnodes) + " ms=" + str(ms))
 
 # Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
-# !caps: (!io !fs !try)
-def xao_run_optimize_file(opts):
+# !caps: (!io !fs)
+def xao_run_optimize_file(opts: XaoOptsMap) -> int:
     in_path = opts.get("file")
     laws_path = opts.get("laws")
     lean_proof_path = opts.get("emit-lean-proof")

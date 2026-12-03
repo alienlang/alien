@@ -3,8 +3,22 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+pub type XaBeX64StrList = Vec<String>;
+
+pub type XaBeX64I64List = Vec<i64>;
+
+pub type XaBeX64I64Pair = (i64, i64);
+
+pub type XaBeX64SlotMap = HashMap<i64, i64>;
+
+pub type XaBeX64RegOffList = Vec<(String, i64)>;
+
+pub type XaBeX64Alist<K, V> = Vec<(K, V)>;
 
 /// Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 /// ([-2^60, 2^60 - 1]) so immediate constants can avoid heap bigint boxing.
@@ -20,7 +34,7 @@ pub fn xa_be_x64_i32_fits(n: Val) -> Val {
 
 /// Round a non-negative byte size up to the next multiple of the alignment
 /// boundary for stack frames, SIMD spill slots, and static data objects.
-pub fn xa_be_x64_align_up(n: Val, align: Val) -> Val {
+pub fn xa_be_x64_align_up(n: i64, align: i64) -> i64 {
     if ((align <= 1) || (n <= 0)) {
         if (n < 0) {
             0
@@ -38,7 +52,7 @@ pub fn xa_be_x64_align_up(n: Val, align: Val) -> Val {
 }
 
 /// Return the larger of two fixnums; used when sizing per-function staging slots.
-pub fn xa_be_x64_max2(a: Val, b: Val) -> Val {
+pub fn xa_be_x64_max2(a: i64, b: i64) -> i64 {
     if (a >= b) {
         a
     } else {
@@ -48,7 +62,7 @@ pub fn xa_be_x64_max2(a: Val, b: Val) -> Val {
 
 /// Structural membership predicate over a list; used to avoid forbidden scratch
 /// registers when picking temporary GPRs or XMM registers.
-pub fn xa_be_x64_in_list_p(x: Val, xs: Val) -> Val {
+pub fn xa_be_x64_in_list_p<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (x == head(xs)) {
@@ -80,7 +94,7 @@ pub fn xa_be_x64_join_errs(errs: Val) -> Val {
 }
 
 /// Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1.
-pub fn xa_be_x64_hex_digit(cc: Val) -> Val {
+pub fn xa_be_x64_hex_digit(cc: i64) -> i64 {
     if ((cc >= 48) && (cc <= 57)) {
         al_wrap((cc - 48))
     } else if ((cc >= 97) && (cc <= 102)) {
@@ -145,7 +159,7 @@ pub fn xa_be_x64_norm_qval_push_vec(v: Val, i: Val, n: Val, stk: Val) -> Val {
 }
 
 /// Convert a compile-time map literal into an association list for quote serialization.
-pub fn xa_be_x64_norm_qval_map_alist(ks: Val, m: Val, acc: Val) -> Val {
+pub fn xa_be_x64_norm_qval_map_alist<Tk, Tv>(ks: Vec<Tk>, m: HashMap<Tk, Tv>, acc: XaBeX64Alist<Tk, Tv>) -> XaBeX64Alist<Tk, Tv> {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -255,19 +269,19 @@ pub fn xa_be_x64_fn_arity(fname: Val, fn_lbl_map: Val) -> Val {
 
 /// Return all 25 caller-saved x86-64 registers (9 GPRs + 16 XMMs) clobbered
 /// across C/runtime ABI calls.
-pub fn xa_be_x64_c_clobbers() -> Val {
+pub fn xa_be_x64_c_clobbers() -> XaBeX64StrList {
     vec!["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"]
 }
 
 /// Identify runtime entry points that use the variadic (argc, argv_ptr) ABI
 /// instead of fixed SysV argument registers.
-pub fn xa_be_x64_rt_variadic_p(rt_name: Val) -> Val {
+pub fn xa_be_x64_rt_variadic_p(rt_name: String) -> bool {
     ((rt_name == "rt_b_vec") || ((rt_name == "rt_b_list") || ((rt_name == "rt_b_append") || ((rt_name == "rt_b_string_append") || ((rt_name == "rt_b_print") || ((rt_name == "rt_b_print_err") || ((rt_name == "rt_b_funcall") || ((rt_name == "rt_b_apply") || ((rt_name == "rt_b_error") || ((rt_name == "rt_b_add") || ((rt_name == "rt_b_sub") || ((rt_name == "rt_b_mul") || ((rt_name == "rt_b_fx_sub_v") || ((rt_name == "rt_b_xa_jit_sandbox") || ((rt_name == "rt_b_xa_jit_sandbox_stats") || (rt_name == "rt_b_xa_jit_sandbox_isolated"))))))))))))))))
 }
 
 /// Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 /// safepoint flags and avoid forcing a counted GC frame.
-pub fn xa_be_x64_rt_nogc_p(rt_name: Val) -> Val {
+pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
     ((rt_name == "rt_b_fx_add") || ((rt_name == "rt_b_fx_sub") || ((rt_name == "rt_b_fx_mul") || ((rt_name == "rt_b_fx_div") || ((rt_name == "rt_b_fx_mod") || ((rt_name == "rt_b_fx_lt") || ((rt_name == "rt_b_fx_gt") || ((rt_name == "rt_b_fx_le") || ((rt_name == "rt_b_fx_ge") || ((rt_name == "rt_b_fx_eq") || ((rt_name == "rt_b_fxand") || ((rt_name == "rt_b_fxor") || ((rt_name == "rt_b_fxxor") || ((rt_name == "rt_b_fxshl") || ((rt_name == "rt_b_fxshr") || ((rt_name == "rt_b_fx_sub_v") || ((rt_name == "rt_b_null") || ((rt_name == "rt_b_not") || ((rt_name == "rt_b_pairp") || ((rt_name == "rt_b_symbolp") || ((rt_name == "rt_b_stringp") || ((rt_name == "rt_b_numberp") || ((rt_name == "rt_b_functionp") || ((rt_name == "rt_b_vecp") || ((rt_name == "rt_b_mapp") || ((rt_name == "rt_b_pidp") || ((rt_name == "rt_b_slicep") || ((rt_name == "rt_b_futurep") || ((rt_name == "rt_b_f64p") || ((rt_name == "rt_b_f64_vecp") || ((rt_name == "rt_b_i64_vecp") || ((rt_name == "rt_b_f32_vecp") || ((rt_name == "rt_b_i32_vecp") || ((rt_name == "rt_b_u8_vecp") || ((rt_name == "rt_b_eq") || ((rt_name == "rt_b_equal") || ((rt_name == "rt_equal_bool") || ((rt_name == "rt_cmp") || ((rt_name == "rt_cmp_i") || ((rt_name == "rt_b_len") || ((rt_name == "rt_b_length") || ((rt_name == "rt_b_vec_len") || ((rt_name == "rt_b_string_length") || ((rt_name == "rt_b_slice_len") || ((rt_name == "rt_b_map_len") || ((rt_name == "rt_b_f64_vec_len") || ((rt_name == "rt_b_i64_vec_len") || ((rt_name == "rt_b_f32_vec_len") || ((rt_name == "rt_b_i32_vec_len") || ((rt_name == "rt_b_u8_vec_len") || ((rt_name == "rt_b_char_code") || ((rt_name == "rt_b_char_code_at") || ((rt_name == "rt_b_string_eq_at") || ((rt_name == "rt_b_string_find") || ((rt_name == "rt_b_f64_lt") || ((rt_name == "rt_b_f64_gt") || ((rt_name == "rt_b_f64_eq") || ((rt_name == "rt_b_i32_vec_ref") || ((rt_name == "rt_b_u8_vec_ref") || ((rt_name == "rt_b_u8_vec_find") || ((rt_name == "rt_b_u8_vec_sum") || ((rt_name == "rt_b_slice_ref") || ((rt_name == "rt_b_slice_eq") || ((rt_name == "rt_slice_chk") || ((rt_name == "rt_map_get_str_range") || ((rt_name == "rt_str_range_eq") || ((rt_name == "rt_b_map_has") || ((rt_name == "rt_b_map_get") || ((rt_name == "rt_b_map_get_raw") || ((rt_name == "rt_b_map_has_raw") || ((rt_name == "rt_b_map_get_sym_raw") || ((rt_name == "rt_b_map_has_sym_raw") || ((rt_name == "rt_b_bytes_byte") || ((rt_name == "rt_b_bytes_u32_at") || ((rt_name == "rt_b_bytes_find_byte") || ((rt_name == "rt_b_bytes_skip_ws") || ((rt_name == "rt_b_unix_close") || ((rt_name == "rt_rem_slot") || ((rt_name == "rt_arena_enter") || ((rt_name == "rt_arena_exit_mv") || ((rt_name == "rt_arena_unwind_to") || ((rt_name == "rt_arena_unwind_to_depth") || ((rt_name == "rt_f64_unbox") || ((rt_name == "rt_val_to_i64") || ((rt_name == "rt_b_recv_stash_take") || ((rt_name == "rt_b_recv_stash_put") || ((rt_name == "rt_b_recv_deadline") || ((rt_name == "rt_b_lt") || ((rt_name == "rt_b_gt") || ((rt_name == "rt_b_le") || ((rt_name == "rt_b_ge") || ((rt_name == "rt_b_num_eq") || ((rt_name == "rt_b_nth") || ((rt_name == "rt_f64_both") || ((rt_name == "rt_big_cmp_abs") || ((rt_name == "rt_el_core") || ((rt_name == "rt_ryu_ent_mv") || (rt_name == "rt_sha256_blocks_shani"))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 }
 
@@ -645,7 +659,7 @@ pub fn xa_be_x64_vregs_has_simd_p(vregs: Val, i: Val, n: Val) -> Val {
 }
 
 /// Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-pub fn xa_be_x64_split_raw_slots(i: Val, max_idx: Val, simd_m: Val, s16_acc: Val, s8_acc: Val) -> Val {
+pub fn xa_be_x64_split_raw_slots(i: i64, max_idx: i64, simd_m: Val, s16_acc: XaBeX64I64List, s8_acc: XaBeX64I64List) -> (XaBeX64I64List, XaBeX64I64List) {
     if (i > max_idx) {
         cons(reverse(s16_acc), reverse(s8_acc))
     } else if al_truthy(xa_sb_has_p(i, simd_m)) {
@@ -656,7 +670,7 @@ pub fn xa_be_x64_split_raw_slots(i: Val, max_idx: Val, simd_m: Val, s16_acc: Val
 }
 
 /// Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-pub fn xa_be_x64_map_16b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
+pub fn xa_be_x64_map_16b_slots(slots: XaBeX64I64List, base_pos: i64, m: XaBeX64SlotMap) -> XaBeX64SlotMap {
     if slots.is_none() {
         m
     } else {
@@ -666,7 +680,7 @@ pub fn xa_be_x64_map_16b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
 }
 
 /// Assign 8-byte negative rbp offsets to each scalar raw spill slot.
-pub fn xa_be_x64_map_8b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
+pub fn xa_be_x64_map_8b_slots(slots: XaBeX64I64List, base_pos: i64, m: XaBeX64SlotMap) -> XaBeX64SlotMap {
     if slots.is_none() {
         m
     } else {
@@ -676,7 +690,7 @@ pub fn xa_be_x64_map_8b_slots(slots: Val, base_pos: Val, m: Val) -> Val {
 }
 
 /// Unwrap RA saved-root entries into a plain list of callee-saved GPR names.
-pub fn xa_be_x64_extract_root_regs(saved_roots: Val, acc: Val) -> Val {
+pub fn xa_be_x64_extract_root_regs(saved_roots: Val, acc: XaBeX64StrList) -> XaBeX64StrList {
     if saved_roots.is_none() {
         reverse(acc)
     } else {
@@ -687,7 +701,7 @@ pub fn xa_be_x64_extract_root_regs(saved_roots: Val, acc: Val) -> Val {
 }
 
 /// Assign 8-byte negative rbp save offsets for callee-saved roots in uncounted frames.
-pub fn xa_be_x64_map_saved_regs(regs: Val, base_pos: Val, acc: Val) -> Val {
+pub fn xa_be_x64_map_saved_regs(regs: XaBeX64StrList, base_pos: i64, acc: XaBeX64RegOffList) -> XaBeX64RegOffList {
     if regs.is_none() {
         reverse(acc)
     } else {
@@ -697,7 +711,7 @@ pub fn xa_be_x64_map_saved_regs(regs: Val, base_pos: Val, acc: Val) -> Val {
 }
 
 /// Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
-pub fn xa_be_x64_count_params_kinds(params: Val, gcnt: Val, fcnt: Val) -> Val {
+pub fn xa_be_x64_count_params_kinds(params: Val, gcnt: i64, fcnt: i64) -> XaBeX64I64Pair {
     if params.is_none() {
         cons(gcnt, fcnt)
     } else {
@@ -712,7 +726,7 @@ pub fn xa_be_x64_count_params_kinds(params: Val, gcnt: Val, fcnt: Val) -> Val {
 }
 
 /// Count GPR versus FP/SIMD call arguments to detect extra-arg staging needs.
-pub fn xa_be_x64_count_args_kinds(args: Val, gcnt: Val, fcnt: Val, valtbl: Val) -> Val {
+pub fn xa_be_x64_count_args_kinds(args: Val, gcnt: i64, fcnt: i64, valtbl: Val) -> XaBeX64I64Pair {
     if args.is_none() {
         cons(gcnt, fcnt)
     } else {
@@ -1195,7 +1209,7 @@ pub fn xa_be_x64_op_xmm_id(xloc: Val) -> Val {
 }
 
 /// Return the first candidate register id not present in the forbidden set.
-pub fn xa_be_x64_pick_temp_loop(cands: Val, forbid: Val) -> Val {
+pub fn xa_be_x64_pick_temp_loop(cands: XaBeX64I64List, forbid: XaBeX64I64List) -> i64 {
     if cands.is_none() {
         0
     } else if al_truthy(xa_be_x64_in_list_p(head(cands), forbid)) {
@@ -1206,12 +1220,12 @@ pub fn xa_be_x64_pick_temp_loop(cands: Val, forbid: Val) -> Val {
 }
 
 /// Pick a temporary GPR outside the forbidden list (preferring caller-saved regs) for save/restore use.
-pub fn xa_be_x64_pick_gpr_temp(forbid: Val) -> Val {
+pub fn xa_be_x64_pick_gpr_temp(forbid: XaBeX64I64List) -> i64 {
     xa_be_x64_pick_temp_loop(vec![0, 1, 2, 6, 7, 8, 9, 10], forbid)
 }
 
 /// Pick a temporary XMM register outside the forbidden list (preferring xmm15/xmm14 first).
-pub fn xa_be_x64_pick_xmm_temp(forbid: Val) -> Val {
+pub fn xa_be_x64_pick_xmm_temp(forbid: XaBeX64I64List) -> i64 {
     xa_be_x64_pick_temp_loop(vec![15, 14, 0, 1, 2, 3], forbid)
 }
 
@@ -1436,7 +1450,7 @@ pub fn xa_be_x64_emit_i32_list_data(xs: Val, cm: Val) -> Val {
 }
 
 /// Tail-recursively convert a vector slice to a list.
-pub fn xa_be_x64_vec_to_list_loop(v: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xa_be_x64_vec_to_list_loop<A>(v: Vec<A>, i: i64, n: i64, acc: Vec<A>) -> Vec<A> {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -8227,34 +8241,32 @@ pub fn xa_be_x64_bool_join_info(blk: Val, bid: Val, use_cnt_m: Val) -> Val {
                         let a0s = xa_air_inst_args(ins0);
                         if (!(pairp(d0s) && tail(d0s).is_none() && (xa_air_v_dst_name(head(d0s)) == cname) && (xa_sb_get_val(cname, use_cnt_m) == 1))) {
                             None
-                        } else {
-                            if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
+                        } else if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 0)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 0)))))
 })) {
-                                if (op0 == "l.eq") {
-                                    vec![fbref, tbref]
-                                } else {
-                                    vec![tbref, fbref]
-                                }
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
+                            if (op0 == "l.eq") {
+                                vec![fbref, tbref]
+                            } else {
+                                vec![tbref, fbref]
+                            }
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 1)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 1)))))
 })) {
+                            vec![tbref, fbref]
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
+                            let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
+                            let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
+                            if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
                                 vec![tbref, fbref]
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
-                                let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
-                                let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
-                                if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
-                                    vec![tbref, fbref]
-                                } else {
-                                    None
-                                }
                             } else {
                                 None
                             }
+                        } else {
+                            None
                         }
                     } else {
                         None

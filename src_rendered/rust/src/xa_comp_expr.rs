@@ -3,12 +3,20 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// Expression-codegen type aliases (Wave 1+2 parameterized containers).
+pub type XaCompExprRegList = Vec<i64>;
+
+pub type XaCompExprStrList = Vec<String>;
+
+pub type XaCompExprPairList<A, B> = Vec<(A, B)>;
+
 /// Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-pub fn xa_slot_off(slot: Val) -> Val {
+pub fn xa_slot_off(slot: i64) -> i64 {
     let s8 = (slot * 8);
     (-40 - s8)
 }
@@ -1514,7 +1522,7 @@ pub fn xa_bce_apply_cmp(hn: Val, args: Val, wt: Val, fix: Val, ctx: Val, mod_: V
 }
 
 /// Push a list of sub-conditions with a shared truth polarity onto the flow-narrowing worklist.
-pub fn xa_bce_push_list(xs: Val, wt: Val, wl: Val) -> Val {
+pub fn xa_bce_push_list<A, B>(xs: Vec<A>, wt: B, wl: XaCompExprPairList<A, B>) -> XaCompExprPairList<A, B> {
     if xs.is_none() {
         wl
     } else {
@@ -2724,7 +2732,7 @@ pub fn xa_fix_flag(isbox: Val, ismut: Val, rhs: Val, ctx: Val, mod_: Val) -> Val
 }
 
 /// Map callee-saved register ids (`rbx`=3, `r14`=14, `r15`=15) to their 3-bit liveness bitmask positions.
-pub fn xa_o2_reg_bit(r: Val) -> Val {
+pub fn xa_o2_reg_bit(r: i64) -> i64 {
     if (r == 3) {
         1
     } else if (r == 14) {
@@ -2737,7 +2745,7 @@ pub fn xa_o2_reg_bit(r: Val) -> Val {
 }
 
 /// Membership test for an integer register id in a list.
-pub fn xa_int_in_list_p(x: Val, xs: Val) -> Val {
+pub fn xa_int_in_list_p(x: i64, xs: XaCompExprRegList) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == x) {
@@ -2776,7 +2784,7 @@ pub fn xa_o2_live_reg_mask(env: Val, remexprs: Val, seen: Val, mask: Val) -> Val
 }
 
 /// Append callee-saved registers not present in the live bitmask to the available free-register pool.
-pub fn xa_o2_add_dead_regs(cands: Val, mask: Val, freeregs: Val, acc: Val) -> Val {
+pub fn xa_o2_add_dead_regs(cands: XaCompExprRegList, mask: i64, freeregs: XaCompExprRegList, acc: XaCompExprRegList) -> XaCompExprRegList {
     if cands.is_none() {
         xa_append_fast(freeregs, reverse(acc))
     } else {
@@ -3226,7 +3234,7 @@ pub fn xa_o2_cf_loop_ext_regs(fname: Val, body: Val, ctx: Val, mod_: Val) -> Val
 }
 
 /// Push expressions with a shared context onto the basic call-free analysis worklist.
-pub fn xa_o2_cf_push_list(es: Val, ctx: Val, wl: Val) -> Val {
+pub fn xa_o2_cf_push_list<A, B>(es: Vec<A>, ctx: B, wl: XaCompExprPairList<A, B>) -> XaCompExprPairList<A, B> {
     if es.is_none() {
         wl
     } else {
@@ -4433,7 +4441,7 @@ pub fn xa_cg_eval_args_rev_slots(args: Val, topslot: Val, ctx: Val, mod_: Val) -
 }
 
 /// Map 0-based call argument index (0..5) to the System V x86-64 register id (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
-pub fn xa_arg_reg(idx: Val) -> Val {
+pub fn xa_arg_reg(idx: i64) -> i64 {
     if (idx == 0) {
         7
     } else if (idx == 1) {

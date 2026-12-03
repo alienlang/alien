@@ -1,11 +1,12 @@
-// [Alien pure view (rust) | 17 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
 pub mod macros {
-    // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*
+    // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
 
     /// Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
     // local
@@ -135,17 +136,6 @@ pub mod macros {
         }
     }
 
-    /// Pre-validates every (var expr) entry in a let-ok binding list before expansion.
-    // local
-    fn check_let_ok_bnds(bnds: Val) -> Val {
-        if bnds.is_none() {
-            true
-        } else {
-            let _b = check_binding_pair(head(bnds), "let-ok");
-            check_let_ok_bnds(tail(bnds))
-        }
-    }
-
     /// Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
     /// and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
     // local
@@ -244,14 +234,79 @@ pub mod macros {
         }
     }
 
-    /// Pre-validates every (var expr) entry in an and-let* binding list before expansion.
+    /// Pre-validates every (var expr) entry in a binding list for a named macro before expansion.
     // local
-    fn check_and_let_bnds(bnds: Val) -> Val {
+    fn check_bnds_for(bnds: Val, who: Val) -> Val {
         if bnds.is_none() {
             true
         } else {
-            let _b = check_binding_pair(head(bnds), "and-let*");
-            check_and_let_bnds(tail(bnds))
+            let _b = check_binding_pair(head(bnds), who);
+            check_bnds_for(tail(bnds), who)
+        }
+    }
+
+    /// Permits callable non-special, non-macro symbols (excluding _) for bind-fn and ADT constructors.
+    // local
+    fn valid_fn_sym_p(s: Val) -> Val {
+        if valid_sym_p(s).is_none() {
+            None
+        } else {
+            let low = string_downcase(s.to_string());
+            ((!(low == "_")) && ((string_find(low, "|", 0) >= 0) || (string_find("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", concat("|", concat(low, "|")), 0) < 0)))
+        }
+    }
+
+    /// Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
+    /// validating constructor symbols, proper-list bindings, and non-empty body.
+    // local
+    fn parse_adt_let(arg1: Val, rest: Val, def_c1: Val, def_c2: Val, who: Val) -> Val {
+        let hc = (pairp(arg1) && (symbolp(head(arg1)) && (pairp(tail(arg1)) && (symbolp(nth(1, arg1)) && tail(tail(arg1)).is_none()))));
+        let c1 = (if al_truthy(hc) { head(arg1) } else { string_to_symbol(def_c1) });
+        let c2 = (if al_truthy(hc) { nth(1, arg1) } else { string_to_symbol(def_c2) });
+        let bnds = (if al_truthy(hc) { (if pairp(rest) { head(rest) } else { panic!("{}", concat(who, ": expected bindings and body")) }) } else { arg1 });
+        let body = (if al_truthy(hc) { tail(rest) } else { rest });
+        if (al_truthy(hc) && (!(al_truthy(valid_fn_sym_p(c1)) && al_truthy(valid_fn_sym_p(c2))))) {
+            panic!("{}", concat(who, ": invalid constructor pair ", format_sexp(arg1)));
+        } else if proper_list_p(bnds).is_none() {
+            panic!("{}", concat(who, ": bindings must be a proper list"));
+        } else if proper_list_p(body).is_none() {
+            panic!("{}", concat(who, ": body must be a proper list"));
+        } else if body.is_none() {
+            panic!("{}", concat(who, ": expected body"));
+        } else {
+            let _ok = check_bnds_for(bnds, who);
+            vec![c1, c2, bnds, body]
+        }
+    }
+
+    /// Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+    // local
+    fn expand_let_result(bnds: Val, body: Val, rgs: Val, egs: Val, idx: Val, ok_ctor: Val, err_ctor: Val) -> Val {
+        if bnds.is_none() {
+            seq_body(body)
+        } else {
+            let b = head(bnds);
+            let var = head(b);
+            let expr = nth(1, b);
+            let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
+            let esym = string_to_symbol(concat(egs.to_string(), concat("_", idx.to_string())));
+            let rest = expand_let_result(tail(bnds), body, rgs, egs, (idx + 1), ok_ctor, err_ctor);
+            vec![sym("let"), vec![vec![rsym, expr]], vec![sym("match"), rsym, vec![vec![err_ctor, esym], vec![err_ctor, esym]], vec![vec![ok_ctor, var], rest]]]
+        }
+    }
+
+    /// Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+    // local
+    fn expand_let_some(bnds: Val, body: Val, ogs: Val, idx: Val, some_ctor: Val, none_ctor: Val) -> Val {
+        if bnds.is_none() {
+            seq_body(body)
+        } else {
+            let b = head(bnds);
+            let var = head(b);
+            let expr = nth(1, b);
+            let osym = string_to_symbol(concat(ogs.to_string(), concat("_", idx.to_string())));
+            let rest = expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor);
+            vec![sym("let"), vec![vec![osym, expr]], vec![sym("match"), osym, vec![vec![none_ctor], vec![none_ctor]], vec![vec![some_ctor, var], rest]]]
         }
     }
 
@@ -276,6 +331,89 @@ pub mod macros {
             let rest = expand_and_let(rem, body, vgs, (idx + 1), vsym);
             let then_expr = (if (rem.is_none() && body.is_none()) { vsym } else { vec![sym("let"), vec![vec![var, vsym]], rest] });
             vec![sym("let"), vec![vec![vsym, expr]], vec![sym("if"), vsym, then_expr, None]]
+        }
+    }
+
+    /// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
+    // local
+    fn valid_type_ident_p(s: Val) -> Val {
+        (if al_truthy(valid_binder_p(s)) { {
+        let low = string_downcase(s.to_string());
+        ((string_find(low, "|", 0) >= 0) || (string_find("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", concat("|", concat(low, "|")), 0) < 0))
+    } } else { None })
+    }
+
+    /// Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
+    // local
+    fn check_newtype_tparams(ps: Val, seen: Val) -> Val {
+        if ps.is_none() {
+            true
+        } else {
+            let tp = head(ps);
+            let low = (if al_truthy(valid_type_ident_p(tp)) { string_downcase(tp.to_string()) } else { panic!("{}", concat("newtype: invalid type parameter ", format_sexp(tp))) });
+            if al_truthy(member(low, seen)) {
+                panic!("{}", concat("newtype: duplicate type parameter ", format_sexp(tp)));
+            } else {
+                check_newtype_tparams(tail(ps), cons(low, seen))
+            }
+        }
+    }
+
+    /// Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
+    // local
+    fn check_newtype_hdr(hdr: Val) -> Val {
+        if symbolp(hdr) {
+            if al_truthy(valid_type_ident_p(hdr)) {
+                true
+            } else {
+                panic!("{}", concat("newtype: invalid type name ", format_sexp(hdr)));
+            }
+        } else if (pairp(hdr) && al_truthy(proper_list_p(hdr)) && al_truthy(valid_type_ident_p(head(hdr)))) {
+            if pairp(tail(hdr)) {
+                check_newtype_tparams(tail(hdr), vec![string_downcase(head(hdr).to_string())])
+            } else {
+                panic!("{}", concat("newtype: generic type header expects at least 1 type parameter ", format_sexp(hdr)));
+            }
+        } else {
+            panic!("{}", concat("newtype: invalid type header ", format_sexp(hdr)));
+        }
+    }
+
+    /// Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
+    // local
+    fn valid_type_sym_p(s: Val) -> Val {
+        (if symbolp(s) { {
+        let low = string_downcase(s.to_string());
+        let n = low.len();
+        (if (n > 0) { (if (!(low == "_")) { (if (!(al_at(low, 0) == 47)) { (if (!(al_at(low, (n - 1)) == 47)) { (if (al_at(low, 0) == 33) { (n > 1) } else { valid_sym_p(s) }) } else { None }) } else { None }) } else { None }) } else { None })
+    } } else { None })
+    }
+
+    /// Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
+    // local
+    fn do_with_shadowed_p(bf_low: Val, bnds: Val) -> Val {
+        if (bnds.is_none() || tail(bnds).is_none()) {
+            None
+        } else {
+            (if (string_downcase(head(head(bnds)).to_string()) == bf_low) { true } else { do_with_shadowed_p(bf_low, tail(bnds)) })
+        }
+    }
+
+    /// Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+    // local
+    fn expand_do_with(bf: Val, dir: Val, bnds: Val, body: Val, dgs: Val, idx: Val) -> Val {
+        if bnds.is_none() {
+            seq_body(body)
+        } else {
+            let b = head(bnds);
+            let var = head(b);
+            let p = (if (var.to_string() == "_") { string_to_symbol(concat(dgs.to_string(), concat("_", idx.to_string()))) } else { var });
+            let k = vec![sym("lambda"), vec![p], expand_do_with(bf, dir, tail(bnds), body, dgs, (idx + 1))];
+            if al_truthy(dir) {
+                vec![bf, nth(1, b), k]
+            } else {
+                vec![sym("funcall"), bf, nth(1, b), k]
+            }
         }
     }
 
@@ -356,7 +494,7 @@ pub mod macros {
 
     /// Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
     defmacro(let_ok, bnds(_rest, body), (if proper_list_p(bnds).is_none() { panic!("{}", "let-ok: bindings must be a proper list") } else { {
-        let _ok = check_let_ok_bnds(bnds);
+        let _ok = check_bnds_for(bnds, "let-ok");
         expand_let_ok(bnds, body, quasiquote(r_), quasiquote(v_), 0)
     } }));
 
@@ -388,9 +526,53 @@ pub mod macros {
     ///   - empty body, non-empty bindings -> returns the last bound var's value
     ///   - empty bindings and empty body -> returns t
     defmacro(and_let_star_, bindings(_rest, body), (if proper_list_p(bindings).is_none() { panic!("{}", "and-let*: bindings must be a proper list") } else { (if proper_list_p(body).is_none() { panic!("{}", "and-let*: body must be a proper list") } else { {
-        let _ok = check_and_let_bnds(bindings);
+        let _ok = check_bnds_for(bindings, "and-let*");
         expand_and_let(bindings, body, quasiquote(a_), 0, None)
     } }) }));
+
+    /// Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
+    /// or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
+    defmacro(let_result, arg1(_rest, rest), {
+        let p = parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result");
+        expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), quasiquote(e_), 0, nth(0, p), nth(1, p))
+    });
+
+    /// Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
+    /// or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
+    defmacro(let_some, arg1(_rest, rest), {
+        let p = parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some");
+        expand_let_some(nth(2, p), nth(3, p), quasiquote(o_), 0, nth(0, p), nth(1, p))
+    });
+
+    /// Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
+    /// write (struct Name ((field BaseType))) directly since modules expand before user macros).
+    defmacro(newtype, hdr(base_type, _rest, rest), {
+        let _h = check_newtype_hdr(hdr);
+        let _t = (if (al_truthy(valid_type_sym_p(base_type)) || (pairp(base_type) && al_truthy(proper_list_p(base_type)) && al_truthy(valid_type_sym_p(head(base_type))) && pairp(tail(base_type)))) { true } else { panic!("{}", concat("newtype: invalid base type ", format_sexp(base_type))) });
+        let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
+        let f = head(rest);
+        if (al_truthy(valid_binder_p(f)) && (!(f.to_string() == "_")) && (!(string_downcase(f.to_string()) == "p"))) {
+            f
+        } else {
+            panic!("{}", concat("newtype: invalid field name ", format_sexp(f)));
+        }
+    } } else { panic!("{}", "newtype: expected (newtype Name BaseType [field-name])") }) });
+        quasiquote(struct_(unquote(hdr), unquote(field)(unquote(base_type))()))
+    });
+
+    /// Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
+    /// direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
+    defmacro(do_with, bind_fn(bindings, _rest, body), (if (!(al_truthy(valid_fn_sym_p(bind_fn)) || (pairp(bind_fn) && al_truthy(proper_list_p(bind_fn))))) { panic!("{}", concat("do-with: invalid bind function ", format_sexp(bind_fn))) } else { (if proper_list_p(bindings).is_none() { panic!("{}", "do-with: bindings must be a proper list") } else { (if proper_list_p(body).is_none() { panic!("{}", "do-with: body must be a proper list") } else { (if body.is_none() { panic!("{}", "do-with: expected body") } else { {
+        let _bs = check_bnds_for(bindings, "do-with");
+        if bindings.is_none() {
+            vec![sym("let"), vec![vec![quasiquote(bf_), bind_fn]], seq_body(body)]
+        } else if (symbolp(bind_fn) && (do_with_shadowed_p(string_downcase(bind_fn.to_string()), bindings)).is_none()) {
+            expand_do_with(bind_fn, true, bindings, body, quasiquote(d_), 0)
+        } else {
+            let bfsym = quasiquote(bf_);
+            vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, None, bindings, body, quasiquote(d_), 0)]
+        }
+    } }) }) }) }));
 
 }
 

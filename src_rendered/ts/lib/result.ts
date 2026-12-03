@@ -1,0 +1,245 @@
+// [Alien pure view (ts) | 16 fns, 2 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+
+export namespace result {
+  // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+
+  export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
+  export function None<A>(): Option<A> { return { tag: "None" }; }
+  export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
+
+  export type Result<Ok, Err> = { tag: "Ok"; val: Ok } | { tag: "Err"; err: Err };
+  export function Ok<Ok, Err>(val: Ok): Result<Ok, Err> { return { tag: "Ok", val }; }
+  export function Err<Ok, Err>(err: Err): Result<Ok, Err> { return { tag: "Err", err }; }
+
+  /** Extracts the payload from Some or yields the fallback on None without raising. */
+  export function optionUnwrapOr<A>(o: Option<A>, default_: A): A {
+    const __xar_m = o;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+      return default_;
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      const v = __xar_m.val;
+      return v;
+    } else {
+      return null;
+    }
+  }
+
+  /** Transforms a Some payload with a pure unary function while preserving None. */
+  export function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B> {
+    const __xar_m = o;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+      return None();
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      const v = __xar_m.val;
+      return Some(f(v));
+    } else {
+      return null;
+    }
+  }
+
+  /** Chains a fallible Option-returning step over Some, short-circuiting on None. */
+  export function optionAndThen<A, B>(o: Option<A>, f: ((a0: A) => Option<B>)): Option<B> {
+    const __xar_m = o;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+      return None();
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      const v = __xar_m.val;
+      return f(v);
+    } else {
+      return null;
+    }
+  }
+
+  /** Returns the primary Option when present, falling back to an alternative Option on None. */
+  export function optionOr<A>(o: Option<A>, alt: Option<A>): Option<A> {
+    const __xar_m = o;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+      return alt;
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      return o;
+    } else {
+      return null;
+    }
+  }
+
+  /** Extracts the payload from Ok or yields the fallback on Err without raising. */
+  export function resultUnwrapOr<Ok, Err>(r: Result<Ok, Err>, default_: Ok): Ok {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return v;
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const _e = __xar_m.err;
+      return default_;
+    } else {
+      return null;
+    }
+  }
+
+  /** Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged. */
+  export function resultMap<Ok, Ok2, Err>(r: Result<Ok, Err>, f: ((a0: Ok) => Ok2)): Result<Ok2, Err> {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return Ok(f(v));
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const e = __xar_m.err;
+      return Err(e);
+    } else {
+      return null;
+    }
+  }
+
+  /** Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged. */
+  export function resultMapErr<Ok, Err, Err2>(r: Result<Ok, Err>, f: ((a0: Err) => Err2)): Result<Ok, Err2> {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return Ok(v);
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const e = __xar_m.err;
+      return Err(f(e));
+    } else {
+      return null;
+    }
+  }
+
+  /** Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err. */
+  export function resultAndThen<Ok, Ok2, Err>(r: Result<Ok, Err>, f: ((a0: Ok) => Result<Ok2, Err>)): Result<Ok2, Err> {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return f(v);
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const e = __xar_m.err;
+      return Err(e);
+    } else {
+      return null;
+    }
+  }
+
+  /** Converts Ok to Some and discards any Err payload as None. */
+  export function resultToOption<Ok, Err>(r: Result<Ok, Err>): Option<Ok> {
+    const __xar_m = r;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
+      const v = __xar_m.val;
+      return Some(v);
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Err")) {
+      const _e = __xar_m.err;
+      return None();
+    } else {
+      return null;
+    }
+  }
+
+  /** Promotes an Option into a Result, supplying the given error value when absent. */
+  export function optionToResult<A, Err>(o: Option<A>, e: Err): Result<A, Err> {
+    const __xar_m = o;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
+      return Err(e);
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Some")) {
+      const v = __xar_m.val;
+      return Ok(v);
+    } else {
+      return null;
+    }
+  }
+
+  /** Safe map lookup returning Some even when the stored value is nil, or None if absent. */
+  export function mapGetOpt<K, V>(m: ReadonlyMap<K, V>, key: K): Option<V> {
+    if (m.has(key)) {
+      return Some(m.get(key));
+    } else {
+      return None();
+    }
+  }
+
+  /** Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index. */
+  export function vecGetOpt<A>(v: readonly A[], i: unknown): Option<A> {
+    if ((numberp(i) === null)) {
+      throw new Error("vec-get-opt: expected integer index");
+    } else {
+      const n = al_len(v);
+      const idx = ((i < 0n) ? (i + n) : i);
+      if (((idx < 0n) || (idx >= n))) {
+        return None();
+      } else {
+        return Some(al_vec_ref(v, idx));
+      }
+    }
+  }
+
+  /** Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index. */
+  export function pvecGetOpt<A>(pv: readonly A[], i: unknown): Option<A> {
+    if ((numberp(i) === null)) {
+      throw new Error("pvec-get-opt: expected integer index");
+    } else {
+      const n = pvecLen(pv);
+      const idx = ((i < 0n) ? (i + n) : i);
+      if (((idx < 0n) || (idx >= n))) {
+        return None();
+      } else {
+        return Some(pvecRef(pv, idx));
+      }
+    }
+  }
+
+  /** Safe list head extraction returning Some on pairs (including nil car) and None on nil. */
+  export function listHeadOpt<A>(xs: readonly A[]): Option<A> {
+    if (pairp(xs)) {
+      return Some(head(xs));
+    } else {
+      return None();
+    }
+  }
+
+  /** Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs. */
+  export function fromTry(r: unknown): Result<unknown, string> {
+    if ((vecp(r) && (al_len(r) === 2n))) {
+      const tag = al_vec_ref(r, 0n);
+      const payload = al_vec_ref(r, 1n);
+      if (al_eq(tag, sym("ok"))) {
+        return Ok(payload);
+      } else if (al_eq(tag, sym("err"))) {
+        return Err((stringp(payload) ? payload : formatSexp(payload)));
+      } else {
+        return Err("from-try: invalid try result");
+      }
+    } else {
+      return Err("from-try: invalid try result");
+    }
+  }
+
+  /** Pure S-expression parser returning Ok forms or Err message without requiring !try. */
+  export function parseLispResult(src: string): Result<unknown, string> {
+    return fromTry(tryParseLisp(src));
+  }
+
+}
+

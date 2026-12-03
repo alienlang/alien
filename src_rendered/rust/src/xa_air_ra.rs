@@ -1,14 +1,48 @@
-// [Alien pure view (rust) | 383 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 391 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// List of physical register names for target register descriptors and ABI pools.
+pub type XaAirRaRegList = Vec<String>;
+
+/// Canonical sorted ascending deduplicated integer set used by liveness and CFG passes.
+pub type XaAirRaIset = Vec<i64>;
+
+/// Sorted integer position vector used for safepoint, call, and clobber binary searches.
+pub type XaAirRaIntVec = Vec<i64>;
+
+/// Register-name to 0-based index map used by target descriptors.
+pub type XaAirRaRegIdxMap = HashMap<String, i64>;
+
+/// Integer membership set used by worklists and handler must-spill maps.
+pub type XaAirRaIntSet = HashMap<i64, bool>;
+
+/// String/register membership set used for physical register tracking.
+pub type XaAirRaStrSet = HashMap<String, bool>;
+
+/// Integer-to-integer map alias (e.g. block order positions, raw slot sizes).
+pub type XaAirRaIntMap = HashMap<i64, i64>;
+
+/// Pair of fixnum integers (e.g. `[start . end]` live spans and slot tallies).
+pub type XaAirRaIntPair = (i64, i64);
+
+/// Map from vreg ID to its `[start . end]` linear live-interval span pair.
+pub type XaAirRaSpanMap = HashMap<i64, XaAirRaIntPair>;
+
+/// Amortized-O(1) two-list FIFO queue `(cons front back)` parameterized by element type.
+pub type XaAirRaQueue<A> = (Vec<A>, Vec<A>);
+
+/// Checked strict-less-than comparator function type for polymorphic sorting.
+pub type XaAirRaCmp<A> = Box<dyn Fn(A, A) -> bool>;
+
 /// Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
-pub fn xa_air_ra_to_vec(xs: Val) -> Val {
+pub fn xa_air_ra_to_vec(xs: Val) -> Vec<Val> {
     if vecp(xs) {
         xs
     } else {
@@ -17,7 +51,7 @@ pub fn xa_air_ra_to_vec(xs: Val) -> Val {
 }
 
 /// Returns the element count of either a vector or a plain list.
-pub fn xa_air_ra_vlen(v: Val) -> Val {
+pub fn xa_air_ra_vlen(v: Val) -> i64 {
     if vecp(v) {
         v.len()
     } else {
@@ -26,7 +60,7 @@ pub fn xa_air_ra_vlen(v: Val) -> Val {
 }
 
 /// Indexed element lookup that works uniformly over vectors and lists.
-pub fn xa_air_ra_vref(v: Val, i: Val) -> Val {
+pub fn xa_air_ra_vref(v: Val, i: i64) -> Val {
     if vecp(v) {
         al_vec_ref(v, i)
     } else {
@@ -35,7 +69,7 @@ pub fn xa_air_ra_vref(v: Val, i: Val) -> Val {
 }
 
 /// Structural membership predicate over a list using `equal`.
-pub fn xa_air_ra_in_list_p(x: Val, xs: Val) -> Val {
+pub fn xa_air_ra_in_list_p<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (x == head(xs)) {
@@ -46,7 +80,7 @@ pub fn xa_air_ra_in_list_p(x: Val, xs: Val) -> Val {
 }
 
 /// Prepends an element to a list only if an `equal` entry is not already present.
-pub fn xa_air_ra_add_unique(x: Val, xs: Val) -> Val {
+pub fn xa_air_ra_add_unique<A>(x: A, xs: Vec<A>) -> Vec<A> {
     if al_truthy(xa_air_ra_in_list_p(x, xs)) {
         xs
     } else {
@@ -55,7 +89,7 @@ pub fn xa_air_ra_add_unique(x: Val, xs: Val) -> Val {
 }
 
 /// Tail-recursively drops all elements `equal` to the target while preserving order.
-pub fn xa_air_ra_filter_neq(x: Val, xs: Val, acc: Val) -> Val {
+pub fn xa_air_ra_filter_neq<A>(x: A, xs: Vec<A>, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         reverse(acc)
     } else if (x == head(xs)) {
@@ -66,30 +100,30 @@ pub fn xa_air_ra_filter_neq(x: Val, xs: Val, acc: Val) -> Val {
 }
 
 /// Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
-pub fn xa_air_ra_map_from_list_loop(xs: Val, idx: Val, m: Val) -> Val {
+pub fn xa_air_ra_map_from_list_loop<A>(xs: Vec<A>, idx: i64, m: HashMap<A, i64>) -> HashMap<A, i64> {
     if xs.is_none() {
         m
     } else {
-        xa_air_ra_map_from_list_loop(tail(xs), al_wrap((idx + 1)), xa_sb_put(head(xs), idx, m))
+        xa_air_ra_map_from_list_loop(tail(xs), al_wrap((idx + 1)), map_put(m, head(xs), idx))
     }
 }
 
 /// Builds an element-to-index map from a register or symbol list for fast membership tests.
-pub fn xa_air_ra_map_from_list(xs: Val) -> Val {
+pub fn xa_air_ra_map_from_list<A>(xs: Vec<A>) -> HashMap<A, i64> {
     xa_air_ra_map_from_list_loop(xs, 0, HashMap::new())
 }
 
 /// Inserts every item of a list into a boolean set map used by worklists and checks.
-pub fn xa_air_ra_wl_set_loop(xs: Val, m: Val) -> Val {
+pub fn xa_air_ra_wl_set_loop<A>(xs: Vec<A>, m: HashMap<A, bool>) -> HashMap<A, bool> {
     if xs.is_none() {
         m
     } else {
-        xa_air_ra_wl_set_loop(tail(xs), xa_sb_put(head(xs), true, m))
+        xa_air_ra_wl_set_loop(tail(xs), map_put(m, head(xs), true))
     }
 }
 
 /// Rounds a byte size up to the next multiple of the required stack alignment boundary.
-pub fn xa_air_ra_align_up(n: Val, align: Val) -> Val {
+pub fn xa_air_ra_align_up(n: i64, align: i64) -> i64 {
     if ((align <= 1) || (n <= 0)) {
         if (n < 0) {
             0
@@ -107,7 +141,7 @@ pub fn xa_air_ra_align_up(n: Val, align: Val) -> Val {
 }
 
 /// Fixnum maximum used for extending live-interval endpoints and frame alignment.
-pub fn xa_air_ra_max2(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_max2(a: i64, b: i64) -> i64 {
     if (a >= b) {
         a
     } else {
@@ -116,7 +150,7 @@ pub fn xa_air_ra_max2(a: Val, b: Val) -> Val {
 }
 
 /// Fixnum minimum used for tracking earliest live-interval start positions.
-pub fn xa_air_ra_min2(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_min2(a: i64, b: i64) -> i64 {
     if (a <= b) {
         a
     } else {
@@ -126,17 +160,17 @@ pub fn xa_air_ra_min2(a: Val, b: Val) -> Val {
 
 /// Two-list FIFO queue: (cons front back)
 /// Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
-pub fn xa_air_ra_q_empty_p(q: Val) -> Val {
+pub fn xa_air_ra_q_empty_p<A>(q: XaAirRaQueue<A>) -> bool {
     (head(q).is_none() && tail(q).is_none())
 }
 
 /// Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
-pub fn xa_air_ra_q_push(x: Val, q: Val) -> Val {
+pub fn xa_air_ra_q_push<A>(x: A, q: XaAirRaQueue<A>) -> XaAirRaQueue<A> {
     cons(head(q), cons(x, tail(q)))
 }
 
 /// Enqueues every element of a list in order onto the FIFO worklist queue.
-pub fn xa_air_ra_q_push_list(xs: Val, q: Val) -> Val {
+pub fn xa_air_ra_q_push_list<A>(xs: Vec<A>, q: XaAirRaQueue<A>) -> XaAirRaQueue<A> {
     if xs.is_none() {
         q
     } else {
@@ -145,20 +179,20 @@ pub fn xa_air_ra_q_push_list(xs: Val, q: Val) -> Val {
 }
 
 /// Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
-pub fn xa_air_ra_q_pop(q: Val) -> Val {
+pub fn xa_air_ra_q_pop<A>(q: XaAirRaQueue<A>) -> (A, XaAirRaQueue<A>) {
     let front = head(q);
     let back = tail(q);
     if (!front.is_none()) {
         cons(head(front), cons(tail(front), back))
     } else {
         let nf = reverse(back);
-        cons(head(nf), cons(tail(nf), None))
+        cons(head(nf), cons(tail(nf), front))
     }
 }
 
 /// Sorted ascending integer lists (deduplicated)
 /// Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
-pub fn xa_air_ra_iset_union_loop(a: Val, b: Val, acc: Val) -> Val {
+pub fn xa_air_ra_iset_union_loop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset) -> XaAirRaIset {
     if a.is_none() {
         xa_rev_prepend(acc, b)
     } else if b.is_none() {
@@ -177,7 +211,7 @@ pub fn xa_air_ra_iset_union_loop(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
-pub fn xa_air_ra_iset_union(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_iset_union(a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset {
     if a.is_none() {
         b
     } else if b.is_none() {
@@ -188,7 +222,7 @@ pub fn xa_air_ra_iset_union(a: Val, b: Val) -> Val {
 }
 
 /// Two-pointer merge loop subtracting sorted integer set `b` from `a`.
-pub fn xa_air_ra_iset_diff_loop(a: Val, b: Val, acc: Val) -> Val {
+pub fn xa_air_ra_iset_diff_loop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset) -> XaAirRaIset {
     if a.is_none() {
         reverse(acc)
     } else if b.is_none() {
@@ -207,7 +241,7 @@ pub fn xa_air_ra_iset_diff_loop(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
-pub fn xa_air_ra_iset_diff(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_iset_diff(a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset {
     if a.is_none() {
         None
     } else if b.is_none() {
@@ -218,7 +252,7 @@ pub fn xa_air_ra_iset_diff(a: Val, b: Val) -> Val {
 }
 
 /// Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
-pub fn xa_air_ra_iset_eq_p(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_iset_eq_p(a: XaAirRaIset, b: XaAirRaIset) -> bool {
     if (a.is_none() && b.is_none()) {
         true
     } else if (a.is_none() || b.is_none()) {
@@ -231,7 +265,7 @@ pub fn xa_air_ra_iset_eq_p(a: Val, b: Val) -> Val {
 }
 
 /// Early-exit membership test on a sorted ascending integer set.
-pub fn xa_air_ra_iset_has_p(a: Val, x: Val) -> Val {
+pub fn xa_air_ra_iset_has_p(a: XaAirRaIset, x: i64) -> bool {
     if a.is_none() {
         None
     } else if (head(a) == x) {
@@ -245,12 +279,12 @@ pub fn xa_air_ra_iset_has_p(a: Val, x: Val) -> Val {
 
 /// 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
 /// Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
-pub fn xa_air_ra_bm_andnot(a: Val, b: Val) -> Val {
+pub fn xa_air_ra_bm_andnot(a: i64, b: i64) -> i64 {
     (a ^ (a & b))
 }
 
 /// Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
-pub fn xa_air_ra_bm_from_list_loop(xs: Val, acc: Val) -> Val {
+pub fn xa_air_ra_bm_from_list_loop(xs: Vec<Val>, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else {
@@ -264,7 +298,7 @@ pub fn xa_air_ra_bm_from_list_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Extracts set bit indices from a bitmask into an ascending integer list.
-pub fn xa_air_ra_bm_to_list_loop(m: Val, v: Val, acc: Val) -> Val {
+pub fn xa_air_ra_bm_to_list_loop(m: i64, v: i64, acc: XaAirRaIset) -> XaAirRaIset {
     if (m == 0) {
         reverse(acc)
     } else {
@@ -274,7 +308,7 @@ pub fn xa_air_ra_bm_to_list_loop(m: Val, v: Val, acc: Val) -> Val {
 }
 
 /// Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
-pub fn xa_air_ra_bm_to_list(m: Val) -> Val {
+pub fn xa_air_ra_bm_to_list(m: Val) -> XaAirRaIset {
     if (m.is_none() || (m == 0)) {
         None
     } else {
@@ -283,29 +317,62 @@ pub fn xa_air_ra_bm_to_list(m: Val) -> Val {
 }
 
 /// Tail-recursive bottom-up merge sort
+/// Strict-less-than comparator for ascending integer sorting.
+pub fn xa_air_ra_cmp_int_lt(a: i64, b: i64) -> bool {
+    (a < b)
+}
+
+/// Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID.
+pub fn xa_air_ra_cmp_iv_start_lt(a: Vec<Val>, b: Vec<Val>) -> bool {
+    let sa = nth(2, a);
+    let sb = nth(2, b);
+    if (sa == sb) {
+        (nth(0, a) < nth(0, b))
+    } else {
+        (sa < sb)
+    }
+}
+
+/// Strict-less-than comparator ordering pairs by their integer `car`.
+pub fn xa_air_ra_cmp_pair_car_lt(a: (Val, Val), b: (Val, Val)) -> bool {
+    (head(a) < head(b))
+}
+
+/// Strict-less-than comparator ordering strings via fast length-first reverse-byte order.
+pub fn xa_air_ra_cmp_str_lt(a: String, b: String) -> bool {
+    (xa_str_cmp(a, b) < 0)
+}
+
 /// Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
-pub fn xa_air_ra_cmp_lt(cmp_kind: Val, a: Val, b: Val) -> Val {
+pub fn xa_air_ra_cmp_lt(cmp_kind: Val, a: Val, b: Val) -> bool {
     if al_eq(cmp_kind, sym("int")) {
-        (a < b)
+        xa_air_ra_cmp_int_lt(a, b)
     } else if al_eq(cmp_kind, sym("iv-start")) {
-        let sa = nth(2, a);
-        let sb = nth(2, b);
-        if (sa == sb) {
-            (nth(0, a) < nth(0, b))
-        } else {
-            (sa < sb)
-        }
+        xa_air_ra_cmp_iv_start_lt(a, b)
     } else if al_eq(cmp_kind, sym("pair-car-int")) {
-        (head(a) < head(b))
+        xa_air_ra_cmp_pair_car_lt(a, b)
     } else if al_eq(cmp_kind, sym("str")) {
-        (xa_str_cmp(a, b) < 0)
+        xa_air_ra_cmp_str_lt(a, b)
     } else {
         None
     }
 }
 
-/// Tail-recursive stable merge of two sorted runs under the selected comparator.
-pub fn xa_air_ra_msort_merge(a: Val, b: Val, cmp_kind: Val, acc: Val) -> Val {
+/// Tail-recursive stable merge of two sorted runs under a checked comparator function.
+pub fn xa_air_ra_msort_merge_by<A>(xs: Vec<A>, ys: Vec<A>, lt: XaAirRaCmp<A>, acc: Vec<A>) -> Vec<A> {
+    if xs.is_none() {
+        xa_rev_prepend(acc, ys)
+    } else if ys.is_none() {
+        xa_rev_prepend(acc, xs)
+    } else if al_truthy(lt(head(ys), head(xs))) {
+        xa_air_ra_msort_merge_by(xs, tail(ys), lt, cons(head(ys), acc))
+    } else {
+        xa_air_ra_msort_merge_by(tail(xs), ys, lt, cons(head(xs), acc))
+    }
+}
+
+/// Tail-recursive stable merge of two sorted runs under the selected comparator kind.
+pub fn xa_air_ra_msort_merge(a: Vec<Val>, b: Vec<Val>, cmp_kind: Val, acc: Vec<Val>) -> Vec<Val> {
     if a.is_none() {
         xa_rev_prepend(acc, b)
     } else if b.is_none() {
@@ -318,7 +385,7 @@ pub fn xa_air_ra_msort_merge(a: Val, b: Val, cmp_kind: Val, acc: Val) -> Val {
 }
 
 /// Wraps each input element into a singleton run to seed bottom-up merge sort.
-pub fn xa_air_ra_msort_wrap(xs: Val, acc: Val) -> Val {
+pub fn xa_air_ra_msort_wrap<A>(xs: Vec<A>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -326,8 +393,39 @@ pub fn xa_air_ra_msort_wrap(xs: Val, acc: Val) -> Val {
     }
 }
 
+/// Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator.
+pub fn xa_air_ra_msort_pass_by<A>(runs: Vec<Vec<A>>, lt: XaAirRaCmp<A>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xa_air_ra_msort_pass_by(tail(tail(runs)), lt, cons(xa_air_ra_msort_merge_by(head(runs), head(tail(runs)), lt, None), acc))
+    }
+}
+
+/// Repeatedly merges runs until a single fully sorted list remains under a checked comparator.
+pub fn xa_air_ra_msort_outer_by<A>(runs: Vec<Vec<A>>, lt: XaAirRaCmp<A>) -> Vec<A> {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xa_air_ra_msort_outer_by(xa_air_ra_msort_pass_by(runs, lt, None), lt)
+    }
+}
+
+/// Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator.
+pub fn xa_air_ra_sort_by<A>(xs: Vec<A>, lt: XaAirRaCmp<A>) -> Vec<A> {
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        xa_air_ra_msort_outer_by(xa_air_ra_msort_wrap(xs, None), lt)
+    }
+}
+
 /// Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
-pub fn xa_air_ra_msort_pass(runs: Val, cmp_kind: Val, acc: Val) -> Val {
+pub fn xa_air_ra_msort_pass(runs: Vec<Val>, cmp_kind: Val, acc: Vec<Val>) -> Vec<Val> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -338,7 +436,7 @@ pub fn xa_air_ra_msort_pass(runs: Val, cmp_kind: Val, acc: Val) -> Val {
 }
 
 /// Repeatedly merges runs until a single fully sorted list remains.
-pub fn xa_air_ra_msort_outer(runs: Val, cmp_kind: Val) -> Val {
+pub fn xa_air_ra_msort_outer(runs: Vec<Val>, cmp_kind: Val) -> Vec<Val> {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -349,16 +447,24 @@ pub fn xa_air_ra_msort_outer(runs: Val, cmp_kind: Val) -> Val {
 }
 
 /// Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
-pub fn xa_air_ra_sort(xs: Val, cmp_kind: Val) -> Val {
+pub fn xa_air_ra_sort(xs: Vec<Val>, cmp_kind: Val) -> Vec<Val> {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
+    } else if al_eq(cmp_kind, sym("int")) {
+        xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt)
+    } else if al_eq(cmp_kind, sym("iv-start")) {
+        xa_air_ra_sort_by(xs, xa_air_ra_cmp_iv_start_lt)
+    } else if al_eq(cmp_kind, sym("pair-car-int")) {
+        xa_air_ra_sort_by(xs, xa_air_ra_cmp_pair_car_lt)
+    } else if al_eq(cmp_kind, sym("str")) {
+        xa_air_ra_sort_by(xs, xa_air_ra_cmp_str_lt)
     } else {
         xa_air_ra_msort_outer(xa_air_ra_msort_wrap(xs, None), cmp_kind)
     }
 }
 
 /// Collapses adjacent duplicate integers in an already-sorted list.
-pub fn xa_air_ra_dedup_sorted_int_loop(xs: Val, prev: Val, has_prev: Val, acc: Val) -> Val {
+pub fn xa_air_ra_dedup_sorted_int_loop(xs: XaAirRaIset, prev: i64, has_prev: bool, acc: XaAirRaIset) -> XaAirRaIset {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -372,17 +478,17 @@ pub fn xa_air_ra_dedup_sorted_int_loop(xs: Val, prev: Val, has_prev: Val, acc: V
 }
 
 /// Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
-pub fn xa_air_ra_iset_from_list(xs: Val) -> Val {
+pub fn xa_air_ra_iset_from_list(xs: XaAirRaIset) -> XaAirRaIset {
     if xs.is_none() {
         None
     } else {
-        xa_air_ra_dedup_sorted_int_loop(xa_air_ra_sort(xs, sym("int")), 0, None, None)
+        xa_air_ra_dedup_sorted_int_loop(xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt), 0, None, None)
     }
 }
 
 /// Iterative tail-recursive skew min-heap: node = (list key val left right)
 /// Min-heap ordering comparator breaking key ties deterministically on numeric values.
-pub fn xa_air_ra_heap_lt(k1: Val, v1: Val, k2: Val, v2: Val) -> Val {
+pub fn xa_air_ra_heap_lt(k1: i64, v1: Val, k2: i64, v2: Val) -> bool {
     if (k1 == k2) {
         if (numberp(v1) && numberp(v2)) {
             (v1 < v2)
@@ -395,7 +501,7 @@ pub fn xa_air_ra_heap_lt(k1: Val, v1: Val, k2: Val, v2: Val) -> Val {
 }
 
 /// Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
-pub fn xa_air_ra_heap_up(acc: Val, stk: Val) -> Val {
+pub fn xa_air_ra_heap_up(acc: Vec<Val>, stk: Vec<Val>) -> Vec<Val> {
     if stk.is_none() {
         acc
     } else {
@@ -405,7 +511,7 @@ pub fn xa_air_ra_heap_up(acc: Val, stk: Val) -> Val {
 }
 
 /// Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
-pub fn xa_air_ra_heap_down(h1: Val, h2: Val, stk: Val) -> Val {
+pub fn xa_air_ra_heap_down(h1: Vec<Val>, h2: Vec<Val>, stk: Vec<Val>) -> Vec<Val> {
     if h1.is_none() {
         xa_air_ra_heap_up(h2, stk)
     } else if h2.is_none() {
@@ -418,7 +524,7 @@ pub fn xa_air_ra_heap_down(h1: Val, h2: Val, stk: Val) -> Val {
 }
 
 /// Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
-pub fn xa_air_ra_heap_merge(h1: Val, h2: Val) -> Val {
+pub fn xa_air_ra_heap_merge(h1: Vec<Val>, h2: Vec<Val>) -> Vec<Val> {
     if h1.is_none() {
         h2
     } else if h2.is_none() {
@@ -429,27 +535,27 @@ pub fn xa_air_ra_heap_merge(h1: Val, h2: Val) -> Val {
 }
 
 /// Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
-pub fn xa_air_ra_heap_push(h: Val, k: Val, v: Val) -> Val {
+pub fn xa_air_ra_heap_push(h: Vec<Val>, k: i64, v: Val) -> Vec<Val> {
     xa_air_ra_heap_merge(h, vec![k, v, None, None])
 }
 
 /// Reads the minimum key at the root of a non-empty skew min-heap.
-pub fn xa_air_ra_heap_min_key(h: Val) -> Val {
+pub fn xa_air_ra_heap_min_key(h: Vec<Val>) -> i64 {
     nth(0, h)
 }
 
 /// Reads the payload value associated with the root of a non-empty skew min-heap.
-pub fn xa_air_ra_heap_min_val(h: Val) -> Val {
+pub fn xa_air_ra_heap_min_val(h: Vec<Val>) -> Val {
     nth(1, h)
 }
 
 /// Removes the minimum root node by merging its left and right sub-heaps.
-pub fn xa_air_ra_heap_pop(h: Val) -> Val {
+pub fn xa_air_ra_heap_pop(h: Vec<Val>) -> Vec<Val> {
     xa_air_ra_heap_merge(nth(2, h), nth(3, h))
 }
 
 /// Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
-pub fn xa_air_ra_vec_any_between_loop(v: Val, lo: Val, hi: Val, l: Val, r: Val) -> Val {
+pub fn xa_air_ra_vec_any_between_loop(v: XaAirRaIntVec, lo: i64, hi: i64, l: i64, r: i64) -> bool {
     if (l > r) {
         None
     } else {
@@ -467,7 +573,7 @@ pub fn xa_air_ra_vec_any_between_loop(v: Val, lo: Val, hi: Val, l: Val, r: Val) 
 
 /// Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
 /// Used to detect safepoint, call, and register-clobber crossings over a live interval.
-pub fn xa_air_ra_vec_any_between_p(v: Val, lo: Val, hi: Val) -> Val {
+pub fn xa_air_ra_vec_any_between_p(v: Val, lo: i64, hi: i64) -> bool {
     if (v.is_none() || (v.len() == 0) || (al_wrap((lo + 1)) >= hi)) {
         None
     } else {
@@ -476,121 +582,122 @@ pub fn xa_air_ra_vec_any_between_p(v: Val, lo: Val, hi: Val) -> Val {
 }
 
 /// Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
-pub fn xa_air_ra_mk_target(name: Val, root: Val, rawsave: Val, scratch: Val, fp: Val, fpsave: Val, pinned: Val, reserved: Val, stack_align: Val, args: Val, rets: Val) -> Val {
+pub fn xa_air_ra_mk_target(name: String, root: XaAirRaRegList, rawsave: XaAirRaRegList, scratch: XaAirRaRegList, fp: XaAirRaRegList, fpsave: XaAirRaRegList, pinned: XaAirRaRegList, reserved: XaAirRaRegList, stack_align: i64, args: XaAirRaRegList, rets: XaAirRaRegList) -> Vec<Val> {
     vec![sym("ra-target"), name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stack_align, args, rets, xa_air_ra_map_from_list(root), xa_air_ra_map_from_list(rawsave), xa_air_ra_map_from_list(scratch), xa_air_ra_map_from_list(fp), xa_air_ra_map_from_list(fpsave), xa_air_ra_map_from_list(pinned), xa_air_ra_map_from_list(reserved), xa_append_fast(scratch, root), xa_append_fast(scratch, rawsave), xa_append_fast(fp, fpsave), xa_append_fast(scratch, fp)]
 }
 
 /// Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
-pub fn xa_air_ra_tgt_name(t: Val) -> Val {
-    nth(1, true)
+pub fn xa_air_ra_tgt_name(tgt: Vec<Val>) -> String {
+    nth(1, tgt)
 }
 
 /// Accessor for callee-saved GPRs scanned as GC roots across safepoints.
-pub fn xa_air_ra_tgt_root(t: Val) -> Val {
-    nth(2, true)
+pub fn xa_air_ra_tgt_root(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(2, tgt)
 }
 
 /// Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
-pub fn xa_air_ra_tgt_rawsave(t: Val) -> Val {
-    nth(3, true)
+pub fn xa_air_ra_tgt_rawsave(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(3, tgt)
 }
 
 /// Accessor for caller-saved GPRs clobbered across calls and safepoints.
-pub fn xa_air_ra_tgt_scratch(t: Val) -> Val {
-    nth(4, true)
+pub fn xa_air_ra_tgt_scratch(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(4, tgt)
 }
 
 /// Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
-pub fn xa_air_ra_tgt_fp(t: Val) -> Val {
-    nth(5, true)
+pub fn xa_air_ra_tgt_fp(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(5, tgt)
 }
 
 /// Accessor for callee-saved FP registers preserved across calls and safepoints.
-pub fn xa_air_ra_tgt_fpsave(t: Val) -> Val {
-    nth(6, true)
+pub fn xa_air_ra_tgt_fpsave(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(6, tgt)
 }
 
 /// Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
-pub fn xa_air_ra_tgt_pinned(t: Val) -> Val {
-    nth(7, true)
+pub fn xa_air_ra_tgt_pinned(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(7, tgt)
 }
 
 /// Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
-pub fn xa_air_ra_tgt_reserved(t: Val) -> Val {
-    nth(8, true)
+pub fn xa_air_ra_tgt_reserved(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(8, tgt)
 }
 
 /// Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
-pub fn xa_air_ra_tgt_stack_align(t: Val) -> Val {
-    nth(9, true)
+pub fn xa_air_ra_tgt_stack_align(tgt: Vec<Val>) -> i64 {
+    nth(9, tgt)
 }
 
 /// Accessor for the ordered integer ABI argument registers used when lowering call uses.
-pub fn xa_air_ra_tgt_args(t: Val) -> Val {
-    nth(10, true)
+pub fn xa_air_ra_tgt_args(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(10, tgt)
 }
 
 /// Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
-pub fn xa_air_ra_tgt_rets(t: Val) -> Val {
-    nth(11, true)
+pub fn xa_air_ra_tgt_rets(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(11, tgt)
 }
 
 /// Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
-pub fn xa_air_ra_tgt_val_unprot(t: Val) -> Val {
-    nth(19, true)
+pub fn xa_air_ra_tgt_val_unprot(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(19, tgt)
 }
 
 /// Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
-pub fn xa_air_ra_tgt_raw_unprot(t: Val) -> Val {
-    nth(20, true)
+pub fn xa_air_ra_tgt_raw_unprot(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(20, tgt)
 }
 
 /// Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
-pub fn xa_air_ra_tgt_fp_unprot(t: Val) -> Val {
-    nth(21, true)
+pub fn xa_air_ra_tgt_fp_unprot(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(21, tgt)
 }
 
-pub fn xa_air_ra_tgt_all_caller(t: Val) -> Val {
-    nth(22, true)
+/// Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+pub fn xa_air_ra_tgt_all_caller(tgt: Vec<Val>) -> XaAirRaRegList {
+    nth(22, tgt)
 }
 
 /// O(1) predicate testing whether a physical register belongs to the target's GC root class.
-pub fn xa_air_ra_tgt_is_root_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_root_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(12, tgt))
 }
 
 /// O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
-pub fn xa_air_ra_tgt_is_rawsave_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_rawsave_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(13, tgt))
 }
 
 /// O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
-pub fn xa_air_ra_tgt_is_scratch_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_scratch_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(14, tgt))
 }
 
 /// O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
-pub fn xa_air_ra_tgt_is_fp_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_fp_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(15, tgt))
 }
 
 /// O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
-pub fn xa_air_ra_tgt_is_fpsave_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_fpsave_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(16, tgt))
 }
 
 /// O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
-pub fn xa_air_ra_tgt_is_pinned_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_pinned_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(17, tgt))
 }
 
 /// O(1) predicate testing whether a physical register is reserved for lowering temporaries.
-pub fn xa_air_ra_tgt_is_reserved_p(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_is_reserved_p(tgt: Vec<Val>, r: Val) -> bool {
     xa_sb_has_p(r, nth(18, tgt))
 }
 
 /// Classifies a physical register name into its target register class symbol for legality checks.
-pub fn xa_air_ra_tgt_reg_class(tgt: Val, r: Val) -> Val {
+pub fn xa_air_ra_tgt_reg_class(tgt: Vec<Val>, r: Val) -> Symbol {
     if al_truthy(xa_air_ra_tgt_is_root_p(tgt, r)) {
         sym("root")
     } else if al_truthy(xa_air_ra_tgt_is_rawsave_p(tgt, r)) {
@@ -2028,37 +2135,39 @@ pub fn xa_air_ra_compute_must_spill_loop(blks: Val, ord: Val, live_in: Val, m: V
 }
 
 /// Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
-pub fn xa_air_ra_iv_extend_span(vid: Val, pos: Val, spans: Val) -> Val {
-    let sp = xa_sb_get_val(vid, spans);
+pub fn xa_air_ra_iv_extend_span(vid: i64, pos: i64, spans: XaAirRaSpanMap) -> XaAirRaSpanMap {
+    let sp = spans.get(vid);
     if sp.is_none() {
-        xa_sb_put(vid, cons(pos, pos), spans)
+        map_put(spans, vid, cons(pos, pos))
     } else {
         let s0 = head(sp);
         let e0 = tail(sp);
         if ((pos >= s0) && (pos <= e0)) {
             spans
         } else {
-            xa_sb_put(vid, cons(xa_air_ra_min2(s0, pos), xa_air_ra_max2(e0, pos)), spans)
+            map_put(spans, vid, cons(xa_air_ra_min2(s0, pos), xa_air_ra_max2(e0, pos)))
         }
     }
 }
 
-pub fn xa_air_ra_iv_extend_range(vid: Val, lo: Val, hi: Val, spans: Val) -> Val {
-    let sp = xa_sb_get_val(vid, spans);
+/// Widens a vreg's `[start, end]` linear span to cover `[lo, hi]`, initializing it if first seen.
+pub fn xa_air_ra_iv_extend_range(vid: i64, lo: i64, hi: i64, spans: XaAirRaSpanMap) -> XaAirRaSpanMap {
+    let sp = spans.get(vid);
     if sp.is_none() {
-        xa_sb_put(vid, cons(lo, hi), spans)
+        map_put(spans, vid, cons(lo, hi))
     } else {
         let s0 = head(sp);
         let e0 = tail(sp);
         if ((s0 <= lo) && (e0 >= hi)) {
             spans
         } else {
-            xa_sb_put(vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)), spans)
+            map_put(spans, vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)))
         }
     }
 }
 
-pub fn xa_air_ra_iv_extend_vids_range(vids: Val, lo: Val, hi: Val, spans: Val) -> Val {
+/// Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+pub fn xa_air_ra_iv_extend_vids_range(vids: XaAirRaIset, lo: i64, hi: i64, spans: XaAirRaSpanMap) -> XaAirRaSpanMap {
     if vids.is_none() {
         spans
     } else {
@@ -2068,11 +2177,11 @@ pub fn xa_air_ra_iv_extend_vids_range(vids: Val, lo: Val, hi: Val, spans: Val) -
 
 /// Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
 /// order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
-pub fn xa_air_ra_iv_note_start(vid: Val, pos: Val, starts: Val) -> Val {
-    if al_truthy(xa_sb_has_p(vid, starts)) {
+pub fn xa_air_ra_iv_note_start(vid: i64, pos: i64, starts: XaAirRaIntMap) -> XaAirRaIntMap {
+    if starts.contains_key(vid) {
         starts
     } else {
-        xa_sb_put(vid, pos, starts)
+        map_put(starts, vid, pos)
     }
 }
 
@@ -2088,7 +2197,7 @@ pub fn xa_air_ra_iv_note_start_min(vid: Val, pos: Val, starts: Val) -> Val {
 }
 
 /// Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
-pub fn xa_air_ra_iv_note_start_vids(vids: Val, pos: Val, starts: Val) -> Val {
+pub fn xa_air_ra_iv_note_start_vids(vids: XaAirRaIset, pos: i64, starts: XaAirRaIntMap) -> XaAirRaIntMap {
     if vids.is_none() {
         starts
     } else {
@@ -3266,9 +3375,10 @@ pub fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
         wm
     } else {
         let mi = al_vec_ref(minsts, i);
-        let wm1 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, wm);
-        let wm2 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, wm1);
-        xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, wm2)
+        let __th_1 = wm;
+        let __th_2 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, __th_1);
+        let __th_3 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, __th_2);
+        xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, __th_3)
     }
 }
 
@@ -3293,9 +3403,10 @@ pub fn xa_air_ra_w_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m
         let params = xa_air_ra_mblk_params(blk);
         let wm0 = (if (pairp(params) && al_truthy(xa_sb_has_p(bid, hdr_m))) { xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm) } else { xa_air_ra_w_vids(params, bw, wm) });
         let minsts = xa_air_ra_mblk_minsts(blk);
-        let wm1 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, wm0);
-        let wm2 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, wm1);
-        xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, wm2)
+        let __th_1 = wm0;
+        let __th_2 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, __th_1);
+        let __th_3 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, __th_2);
+        xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, __th_3)
     }
 }
 
@@ -3522,14 +3633,14 @@ pub fn xa_air_ra_ls_loop(sorted_ivs: Val, target: Val, clob_map: Val, allow_gc_p
 }
 
 /// Collects the set of all physical registers actually assigned to at least one vreg.
-pub fn xa_air_ra_collect_used_regs_map(vregs: Val, i: Val, n: Val, loc_map: Val, used_m: Val) -> Val {
+pub fn xa_air_ra_collect_used_regs_map(vregs: Vec<Val>, i: i64, n: i64, loc_map: HashMap<Val, Val>, used_m: XaAirRaStrSet) -> XaAirRaStrSet {
     if (i >= n) {
         used_m
     } else {
         let vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i));
-        let loc = xa_sb_get_val(vid, loc_map);
+        let loc = loc_map.get(vid);
         if stringp(loc) {
-            xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, xa_sb_put(loc, true, used_m))
+            xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, map_put(used_m, loc, true))
         } else {
             xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, used_m)
         }
@@ -3537,12 +3648,12 @@ pub fn xa_air_ra_collect_used_regs_map(vregs: Val, i: Val, n: Val, loc_map: Val,
 }
 
 /// Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-pub fn xa_air_ra_filter_ordered_used(regs: Val, used_m: Val, acc: Val) -> Val {
+pub fn xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet, acc: XaAirRaRegList) -> XaAirRaRegList {
     if regs.is_none() {
         reverse(acc)
     } else {
         let r = head(regs);
-        if al_truthy(xa_sb_has_p(r, used_m)) {
+        if used_m.contains_key(r) {
             xa_air_ra_filter_ordered_used(tail(regs), used_m, cons(r, acc))
         } else {
             xa_air_ra_filter_ordered_used(tail(regs), used_m, acc)
@@ -4735,11 +4846,11 @@ pub fn xa_air_ra_chk_parcopies(pcs: Val, errs: Val) -> Val {
 }
 
 /// Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
-pub fn xa_air_ra_chk_sum_raw_sizes(keys: Val, raw_sizes: Val, n16: Val, n8: Val) -> Val {
+pub fn xa_air_ra_chk_sum_raw_sizes(keys: XaAirRaIset, raw_sizes: XaAirRaIntMap, n16: i64, n8: i64) -> XaAirRaIntPair {
     if keys.is_none() {
         cons(n16, n8)
     } else {
-        let sz = xa_sb_get_val(head(keys), raw_sizes);
+        let sz = raw_sizes.get(head(keys));
         if (sz > 8) {
             xa_air_ra_chk_sum_raw_sizes(tail(keys), raw_sizes, al_wrap((n16 + 1)), n8)
         } else {
@@ -4865,7 +4976,7 @@ pub fn xa_air_ra_gen_blk_insts(vids: Val, live_val: Val, live_i64: Val, live_f64
 }
 
 /// Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
-pub fn xa_air_ra_gen_vid_list(start: Val, cnt: Val, acc: Val) -> Val {
+pub fn xa_air_ra_gen_vid_list(start: i64, cnt: i64, acc: XaAirRaIset) -> XaAirRaIset {
     if (cnt <= 0) {
         reverse(acc)
     } else {

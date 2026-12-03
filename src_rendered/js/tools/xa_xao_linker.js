@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 475 fns, 0 structs | 123 effectful]
+// [Alien pure view (js) | 475 fns, 0 structs | 110 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,21 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -62,7 +77,54 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** @typedef {readonly string[]} XalStrList */
+
+/** @typedef {readonly bigint[]} XalIntList */
+
+/** @typedef {readonly (readonly unknown[])[]} XalVecList */
+
+/** @typedef {ReadonlyMap<string, bigint>} XalIntMap */
+
+/** @typedef {ReadonlyMap<string, boolean>} XalStrSet */
+
+/** @typedef {ReadonlyMap<string, readonly unknown[]>} XalVecMap */
+
+/** @typedef {ReadonlyMap<bigint, bigint>} XalIdxIntMap */
+
+/** @typedef {ReadonlyMap<bigint, boolean>} XalIdxSet */
+
+/** @typedef {ReadonlyMap<bigint, string>} XalIdxStrMap */
+
+/** @typedef {ReadonlyMap<bigint, readonly unknown[]>} XalIdxVecMap */
+
+/** @typedef {ReadonlyMap<string, boolean>} XalUniqStrSet */
+
+/** @typedef {ReadonlyMap<string, bigint>} XalUniqIntMap */
+
+/** @typedef {ReadonlyMap<string, readonly unknown[]>} XalUniqVecMap */
+
+/** @typedef {ReadonlyMap<string, unknown>} XalUniqAnyMap */
+
+/** @typedef {ReadonlyMap<string, [bigint, bigint]>} XalOwnerMaskMap */
+
+/** @typedef {ReadonlyMap<string, [bigint, bigint]>} XalUniqOwnerMaskMap */
+
+/** @typedef {[string, bigint]} XalStrIntPair */
+
+/** @typedef {[bigint, string]} XalIntStrPair */
+
+/** @typedef {[bigint, bigint]} XalIntPair */
+
+/** @typedef {[bigint, readonly unknown[]]} XalIdxObjPair */
+
+/** @typedef {[string, unknown]} XalStrAnyPair */
+
+/** @typedef {readonly (readonly string[])[]} XalStrV256 */
+
+/** @typedef {readonly (readonly bigint[])[]} XalIntV256 */
+
 /** Return the smaller of two fixnum integers. */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
 function xalMin2(a, b) {
   if ((a < b)) {
     return a;
@@ -72,6 +134,7 @@ function xalMin2(a, b) {
 }
 
 /** Return the larger of two fixnum integers. */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
 function xalMax2(a, b) {
   if ((a > b)) {
     return a;
@@ -81,6 +144,7 @@ function xalMax2(a, b) {
 }
 
 /** Tail-recursive accumulator helper counting elements in a list. */
+/** @template A @param {readonly A[]} xs @param {bigint} acc @returns {bigint} */
 function xalListLenAcc(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -90,11 +154,13 @@ function xalListLenAcc(xs, acc) {
 }
 
 /** Compute list length in O(1) stack space. */
+/** @template A @param {readonly A[]} xs @returns {bigint} */
 function xalListLen(xs) {
   return xalListLenAcc(xs, 0n);
 }
 
 /** Reverse-append a list onto an accumulator in O(n) tail-recursive steps. */
+/** @template A @param {readonly A[]} xs @param {readonly A[]} acc @returns {readonly A[]} */
 function xalRevAppend(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -104,6 +170,7 @@ function xalRevAppend(xs, acc) {
 }
 
 /** Compute the byte padding needed to round offset n up to a multiple of align. */
+/** @param {bigint} n @param {bigint} align @returns {bigint} */
 function xalAlignPad(n, align) {
   const rem = al_mod(n, align);
   if ((rem === 0n)) {
@@ -114,11 +181,13 @@ function xalAlignPad(n, align) {
 }
 
 /** Round a byte offset or size up to the next 4 KiB ELF page boundary. */
+/** @param {bigint} n @returns {bigint} */
 function xalPageAlign4096(n) {
   return (al_wrap((n + 4095n)) & -4096n);
 }
 
 /** Slice bytes [p0, p1) from a binary string, returning empty string when p0 >= p1. */
+/** @param {string} s @param {bigint} p0 @param {bigint} p1 @returns {string} */
 function xalSliceOpt(s, p0, p1) {
   if ((p0 >= p1)) {
     return "";
@@ -128,6 +197,7 @@ function xalSliceOpt(s, p0, p1) {
 }
 
 /** Repeat a byte chunk cnt times via exponentiation-by-squaring for fast padding generation. */
+/** @param {string} chunk @param {bigint} cnt @param {XalStrList} acc @returns {string} */
 function xalRepeatChunk(chunk, cnt, acc) {
   if ((cnt <= 0n)) {
     return bytesConcat(acc);
@@ -143,6 +213,7 @@ function xalRepeatChunk(chunk, cnt, acc) {
 }
 
 /** Allocate a zero-filled binary string of n bytes using 8-byte word chunks plus tail bytes. */
+/** @param {bigint} n @returns {string} */
 function xalZeros(n) {
   if ((n <= 0n)) {
     return "";
@@ -162,6 +233,7 @@ function xalZeros(n) {
 }
 
 /** Generate n bytes of x86-64 single-byte NOP (0x90) instructions for .text alignment padding. */
+/** @param {bigint} n @returns {string} */
 function xalNops(n) {
   if ((n <= 0n)) {
     return "";
@@ -171,6 +243,7 @@ function xalNops(n) {
 }
 
 /** Generate n bytes of 4-byte AArch64 NOP (0xD503201F) instructions for .text alignment padding. */
+/** @param {bigint} n @returns {string} */
 function xalA64Nops(n) {
   if ((n <= 0n)) {
     return "";
@@ -182,6 +255,7 @@ function xalA64Nops(n) {
 }
 
 /** Tail-recursively convert a list of byte values into a binary string. */
+/** @param {XalIntList} bs @param {XalStrList} acc @returns {string} */
 function xalBytesOfLoop(bs, acc) {
   if ((bs === null)) {
     return bytesConcat(reverse(acc));
@@ -191,11 +265,13 @@ function xalBytesOfLoop(bs, acc) {
 }
 
 /** Pack a list of unsigned byte integers into a binary string. */
+/** @param {XalIntList} bs @returns {string} */
 function xalBytesOf(bs) {
   return xalBytesOfLoop(bs, null);
 }
 
 /** Sign-extend a 32-bit unsigned integer into a signed fixnum. */
+/** @param {bigint} u @returns {bigint} */
 function xalU32ToI32(u) {
   if ((u >= 2147483648n)) {
     return al_wrap((u - 4294967296n));
@@ -205,6 +281,7 @@ function xalU32ToI32(u) {
 }
 
 /** Bounds-check a binary slice [pos, pos+rlen) against buffer length and the 256 MiB section cap. */
+/** @param {string} buf @param {bigint} pos @param {bigint} rlen @param {string} what */
 function xalCheckRange(buf, pos, rlen, what) {
   const n = al_len(buf);
   if (((pos < 0n) || (pos > n) || (rlen < 0n) || (rlen > 268435456n) || (rlen > al_wrap((n - pos))))) {
@@ -215,6 +292,7 @@ function xalCheckRange(buf, pos, rlen, what) {
 }
 
 /** Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap. */
+/** @param {bigint} v @param {string} what @returns {bigint} */
 function xalCheckSecLen(v, what) {
   if (((v < 0n) || (v > 268435456n))) {
     throw new Error(("Invalid or oversized section length: " + what));
@@ -224,24 +302,28 @@ function xalCheckSecLen(v, what) {
 }
 
 /** Bounds-check and read a little-endian u32 from a binary buffer at pos. */
+/** @param {string} buf @param {bigint} pos @returns {bigint} */
 function xalReadU32At(buf, pos) {
   xalCheckRange(buf, pos, 4n, "u32");
   return bytesU32At(buf, pos);
 }
 
 /** Bounds-check and read a little-endian u64 from a binary buffer at pos. */
+/** @param {string} buf @param {bigint} pos @returns {bigint} */
 function xalReadU64At(buf, pos) {
   xalCheckRange(buf, pos, 8n, "u64");
   return bytesU64At(buf, pos);
 }
 
 /** Bounds-check and extract a binary slice of length rlen starting at pos. */
+/** @param {string} buf @param {bigint} pos @param {bigint} rlen @param {string} what @returns {string} */
 function xalReadSliceAt(buf, pos, rlen, what) {
   xalCheckRange(buf, pos, rlen, what);
   return xalSliceOpt(buf, pos, al_wrap((pos + rlen)));
 }
 
 /** Read a u32-length-prefixed string at pos and return the string plus the next byte offset. */
+/** @param {string} buf @param {bigint} pos */
 function xalReadStrAt(buf, pos) {
   const slen = xalReadU32At(buf, pos);
   const s0 = al_wrap((pos + 4n));
@@ -252,6 +334,7 @@ function xalReadStrAt(buf, pos) {
  * 2-level 256-way vector (O(1) lookup, <= 2KB stack for any size!)
  * Split up to remaining elements off the front of a list for 256-way vector chunking.
  */
+/** @template A @param {readonly A[]} xs @param {bigint} remaining @param {readonly A[]} acc */
 function xalSplitPrefix(xs, remaining, acc) {
   if (((xs === null) || (remaining <= 0n))) {
     return [reverse(acc), xs];
@@ -261,6 +344,7 @@ function xalSplitPrefix(xs, remaining, acc) {
 }
 
 /** Partition a flat list into 256-element vector blocks to build a bounded-stack 2-level vector. */
+/** @template A @param {readonly A[]} xs @param {readonly (readonly A[])[]} acc @returns {readonly (readonly A[])[]} */
 function xalV256Chunks(xs, acc) {
   if ((xs === null)) {
     return vec(...reverse(acc));
@@ -271,6 +355,7 @@ function xalV256Chunks(xs, acc) {
 }
 
 /** Convert a list into a 2-level 256-way vector for O(1) indexed relocation lookup. */
+/** @template A @param {readonly A[]} xs @returns {readonly (readonly A[])[]} */
 function xalListToV256(xs) {
   if ((xs === null)) {
     return [];
@@ -280,6 +365,7 @@ function xalListToV256(xs) {
 }
 
 /** Bounds-checked O(1) lookup into a 2-level 256-way vector by flat index. */
+/** @template A @param {readonly (readonly A[])[]} v @param {bigint} idx @returns {A} */
 function xalV256Ref(v, idx) {
   const hi = (idx >> 8n);
   const lo = (idx & 255n);
@@ -296,6 +382,7 @@ function xalV256Ref(v, idx) {
 }
 
 /** Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntList} acc @returns {XalIntV256} */
 function xalU64binToV256Loop(bin, pos, n, acc) {
   if ((pos >= n)) {
     return xalListToV256(reverse(acc));
@@ -305,6 +392,7 @@ function xalU64binToV256Loop(bin, pos, n, acc) {
 }
 
 /** Unpack a packed u64 address table binary into an O(1) 256-way vector. */
+/** @param {string} bin @returns {XalIntV256} */
 function xalU64binToV256(bin) {
   const n = al_len(bin);
   if ((!((n & 7n) === 0n))) {
@@ -320,6 +408,7 @@ function xalU64binToV256(bin) {
  * String comparison & 100% tail-recursive natural bottom-up merge sort
  * Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
  */
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} lim @returns {bigint} */
 function xalStrCmpLoop(a, b, i, lim) {
   if ((i >= lim)) {
     return 0n;
@@ -337,6 +426,7 @@ function xalStrCmpLoop(a, b, i, lim) {
 }
 
 /** Return true if string a is lexicographically less than string b. */
+/** @param {string} a @param {string} b @returns {boolean} */
 function xalStrLt(a, b) {
   const la = al_len(a);
   const lb = al_len(b);
@@ -350,6 +440,7 @@ function xalStrLt(a, b) {
 }
 
 /** Merge two sorted lists of (string . value) pairs in ascending car order. */
+/** @template V @param {readonly [string, V][]} a @param {readonly [string, V][]} b @param {readonly [string, V][]} acc @returns {readonly [string, V][]} */
 function xalMergeStrCar(a, b, acc) {
   if ((a === null)) {
     return xalRevAppend(acc, b);
@@ -363,6 +454,7 @@ function xalMergeStrCar(a, b, acc) {
 }
 
 /** Pairwise-merge adjacent sorted runs of (string . value) pairs. */
+/** @template V @param {readonly (readonly [string, V][])[]} runs @param {readonly (readonly [string, V][])[]} acc @returns {readonly (readonly [string, V][])[]} */
 function xalMergeStrPass(runs, acc) {
   if ((runs === null)) {
     return reverse(acc);
@@ -374,6 +466,7 @@ function xalMergeStrPass(runs, acc) {
 }
 
 /** Extract ascending natural runs from a list of (string . value) pairs for bottom-up merge sort. */
+/** @template V @param {readonly [string, V][]} xs @param {readonly [string, V][]} curRev @param {readonly (readonly [string, V][])[]} runs @returns {readonly (readonly [string, V][])[]} */
 function xalRunsStrCar(xs, curRev, runs) {
   if ((xs === null)) {
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
@@ -388,6 +481,7 @@ function xalRunsStrCar(xs, curRev, runs) {
 }
 
 /** Repeatedly merge sorted (string . value) runs until a single sorted list remains. */
+/** @template V @param {readonly (readonly [string, V][])[]} runs @returns {readonly [string, V][]} */
 function xalMsortStrRuns(runs) {
   if ((runs === null)) {
     return null;
@@ -399,6 +493,7 @@ function xalMsortStrRuns(runs) {
 }
 
 /** Tail-recursively sort an association list by ascending string key for deterministic output. */
+/** @template V @param {readonly [string, V][]} xs @returns {readonly [string, V][]} */
 function xalSortByCarStr(xs) {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
@@ -408,6 +503,7 @@ function xalSortByCarStr(xs) {
 }
 
 /** Merge two sorted lists of strings in ascending lexicographical order. */
+/** @param {XalStrList} a @param {XalStrList} b @param {XalStrList} acc @returns {XalStrList} */
 function xalMergeStrList(a, b, acc) {
   if ((a === null)) {
     return xalRevAppend(acc, b);
@@ -421,6 +517,7 @@ function xalMergeStrList(a, b, acc) {
 }
 
 /** Pairwise-merge adjacent sorted runs of strings. */
+/** @param {readonly XalStrList[]} runs @param {readonly XalStrList[]} acc @returns {readonly XalStrList[]} */
 function xalMergeStrListPass(runs, acc) {
   if ((runs === null)) {
     return reverse(acc);
@@ -432,6 +529,7 @@ function xalMergeStrListPass(runs, acc) {
 }
 
 /** Extract ascending natural runs from a string list for bottom-up merge sort. */
+/** @param {XalStrList} xs @param {XalStrList} curRev @param {readonly XalStrList[]} runs @returns {readonly XalStrList[]} */
 function xalRunsStrList(xs, curRev, runs) {
   if ((xs === null)) {
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
@@ -446,6 +544,7 @@ function xalRunsStrList(xs, curRev, runs) {
 }
 
 /** Repeatedly merge sorted string runs until one sorted list remains. */
+/** @param {readonly XalStrList[]} runs @returns {XalStrList} */
 function xalMsortStrListRuns(runs) {
   if ((runs === null)) {
     return null;
@@ -457,6 +556,7 @@ function xalMsortStrListRuns(runs) {
 }
 
 /** Tail-recursively sort a list of strings lexicographically for canonical cache/table hashing. */
+/** @param {XalStrList} xs @returns {XalStrList} */
 function xalSortStrList(xs) {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
@@ -466,6 +566,7 @@ function xalSortStrList(xs) {
 }
 
 /** Merge two sorted lists of (fixnum . value) pairs in ascending car order. */
+/** @template V @param {readonly [bigint, V][]} a @param {readonly [bigint, V][]} b @param {readonly [bigint, V][]} acc @returns {readonly [bigint, V][]} */
 function xalMergeFxCar(a, b, acc) {
   if ((a === null)) {
     return xalRevAppend(acc, b);
@@ -479,6 +580,7 @@ function xalMergeFxCar(a, b, acc) {
 }
 
 /** Pairwise-merge adjacent sorted runs of (fixnum . value) pairs. */
+/** @template V @param {readonly (readonly [bigint, V][])[]} runs @param {readonly (readonly [bigint, V][])[]} acc @returns {readonly (readonly [bigint, V][])[]} */
 function xalMergeFxPass(runs, acc) {
   if ((runs === null)) {
     return reverse(acc);
@@ -490,6 +592,7 @@ function xalMergeFxPass(runs, acc) {
 }
 
 /** Extract ascending natural runs from a list of (fixnum . value) pairs. */
+/** @template V @param {readonly [bigint, V][]} xs @param {readonly [bigint, V][]} curRev @param {readonly (readonly [bigint, V][])[]} runs @returns {readonly (readonly [bigint, V][])[]} */
 function xalRunsFxCar(xs, curRev, runs) {
   if ((xs === null)) {
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
@@ -504,6 +607,7 @@ function xalRunsFxCar(xs, curRev, runs) {
 }
 
 /** Repeatedly merge sorted (fixnum . value) runs until one sorted list remains. */
+/** @template V @param {readonly (readonly [bigint, V][])[]} runs @returns {readonly [bigint, V][]} */
 function xalMsortFxRuns(runs) {
   if ((runs === null)) {
     return null;
@@ -515,6 +619,7 @@ function xalMsortFxRuns(runs) {
 }
 
 /** Sort relocation or offset pairs in ascending fixnum order for single-pass binary patching. */
+/** @template V @param {readonly [bigint, V][]} xs @returns {readonly [bigint, V][]} */
 function xalSortByCarFx(xs) {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
@@ -527,6 +632,7 @@ function xalSortByCarFx(xs) {
  * Sort job vectors descending by slot `slot` (for LPT scheduling)
  * Merge two descending-sorted lists of vectors keyed by fixnum element at slot.
  */
+/** @param {XalVecList} a @param {XalVecList} b @param {bigint} slot @param {XalVecList} acc @returns {XalVecList} */
 function xalMergeVdesc(a, b, slot, acc) {
   if ((a === null)) {
     return xalRevAppend(acc, b);
@@ -540,6 +646,7 @@ function xalMergeVdesc(a, b, slot, acc) {
 }
 
 /** Pairwise-merge adjacent descending-sorted vector runs by slot. */
+/** @param {readonly XalVecList[]} runs @param {bigint} slot @param {readonly XalVecList[]} acc @returns {readonly XalVecList[]} */
 function xalMergeVdescPass(runs, slot, acc) {
   if ((runs === null)) {
     return reverse(acc);
@@ -551,6 +658,7 @@ function xalMergeVdescPass(runs, slot, acc) {
 }
 
 /** Extract descending natural runs of job vectors by slot for Longest-Processing-Time scheduling. */
+/** @param {XalVecList} xs @param {bigint} slot @param {XalVecList} curRev @param {readonly XalVecList[]} runs @returns {readonly XalVecList[]} */
 function xalRunsVdesc(xs, slot, curRev, runs) {
   if ((xs === null)) {
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
@@ -565,6 +673,7 @@ function xalRunsVdesc(xs, slot, curRev, runs) {
 }
 
 /** Repeatedly merge descending vector runs until a single sorted list remains. */
+/** @param {readonly XalVecList[]} runs @param {bigint} slot @returns {XalVecList} */
 function xalMsortVdescRuns(runs, slot) {
   if ((runs === null)) {
     return null;
@@ -576,6 +685,7 @@ function xalMsortVdescRuns(runs, slot) {
 }
 
 /** Sort parallel compile job vectors descending by estimated cost (size) for LPT load balancing. */
+/** @param {XalVecList} xs @param {bigint} slot @returns {XalVecList} */
 function xalSortVdesc(xs, slot) {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
@@ -588,6 +698,7 @@ function xalSortVdesc(xs, slot) {
  * Path Helpers
  * Scan backward from index i to find the last occurrence of byte b, or -1 if absent.
  */
+/** @param {string} s @param {bigint} b @param {bigint} i @returns {bigint} */
 function xalRfindByte(s, b, i) {
   if ((i < 0n)) {
     return -1n;
@@ -599,6 +710,7 @@ function xalRfindByte(s, b, i) {
 }
 
 /** Return the parent directory portion of a POSIX path. */
+/** @param {string} p @returns {string} */
 function xalPathDirname(p) {
   const n = al_len(p);
   const idx = xalRfindByte(p, 47n, al_wrap((n - 1n)));
@@ -612,6 +724,7 @@ function xalPathDirname(p) {
 }
 
 /** Return the final filename component of a POSIX path. */
+/** @param {string} p @returns {string} */
 function xalPathBasename(p) {
   const n = al_len(p);
   const idx = xalRfindByte(p, 47n, al_wrap((n - 1n)));
@@ -623,6 +736,7 @@ function xalPathBasename(p) {
 }
 
 /** Join two path components with a single slash, omitting empty or '.' prefixes. */
+/** @param {string} a @param {string} b @returns {string} */
 function xalPathJoin(a, b) {
   const la = al_len(a);
   if (((la === 0n) || al_equal(a, "."))) {
@@ -635,6 +749,7 @@ function xalPathJoin(a, b) {
 }
 
 /** Strip the trailing '.ext' suffix from a filename when a dot appears after index 0. */
+/** @param {string} name @returns {string} */
 function xalStripExt(name) {
   const n = al_len(name);
   const idx = xalRfindByte(name, 46n, al_wrap((n - 1n)));
@@ -646,11 +761,13 @@ function xalStripExt(name) {
 }
 
 /** Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.'). */
+/** @param {bigint} c @returns {boolean} */
 function xalIsStemOk(c) {
   return ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || (al_bool((c === 95n)) || (al_bool((c === 45n)) || al_bool((c === 46n)))))));
 }
 
 /** Collapse runs of unsafe path characters into single underscores to form a safe cache stem. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {boolean} inBad @param {XalStrList} acc @returns {string} */
 function xalSafeStemLoop(s, i, n, inBad, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -667,6 +784,7 @@ function xalSafeStemLoop(s, i, n, inBad, acc) {
 }
 
 /** Sanitize a source filename stem for cache artifact naming, using fallback if empty. */
+/** @param {string} raw @param {string} fallback @returns {string} */
 function xalSafeStem(raw, fallback) {
   const res = xalSafeStemLoop(raw, 0n, al_len(raw), null, null);
   if ((al_len(res) === 0n)) {
@@ -677,7 +795,7 @@ function xalSafeStem(raw, fallback) {
 }
 
 /** Create each missing directory prefix along dir using sys-mkdir. */
-/** @caps !fs-rw */
+/** @param {string} dir @param {bigint} pos @param {bigint} n @caps !fs-rw @returns {boolean} */
 function xalMkdirPLoop(dir, pos, n) {
   if ((pos >= n)) {
     return sysMkdir(dir);
@@ -695,7 +813,7 @@ function xalMkdirPLoop(dir, pos, n) {
 }
 
 /** Ensure a directory and all its parents exist on disk. */
-/** @caps !fs */
+/** @param {string} dir @caps !fs @returns {boolean} */
 function xalMkdirP(dir) {
   if ((al_equal(dir, "") || al_equal(dir, ".") || al_equal(dir, "/"))) {
     return true;
@@ -710,7 +828,7 @@ function xalMkdirP(dir) {
 }
 
 /** Write bytes to a timestamped temp file beside path and atomically rename into place. */
-/** @caps (!io !fs) */
+/** @param {string} data @param {string} path @param {bigint} mode @param {string} tag @param {string} ts @caps (!io !fs) @returns {boolean} */
 function xalAtomicWriteTs(data, path, mode, tag, ts) {
   const dir = xalPathDirname(path);
   const base = xalPathBasename(path);
@@ -726,24 +844,26 @@ function xalAtomicWriteTs(data, path, mode, tag, ts) {
 }
 
 /** Atomically write a file using the current nanosecond clock to disambiguate temp names. */
-/** @caps (!io !fs) */
+/** @param {string} data @param {string} path @param {bigint} mode @param {string} tag @caps (!io !fs) @returns {boolean} */
 function xalAtomicWrite(data, path, mode, tag) {
   return xalAtomicWriteTs(data, path, mode, tag, String(sysTimeNs()));
 }
 
 /** Construct the domain-separated HMAC-SHA256 input binding an artifact's basename and exact bytes. */
+/** @param {string} path @param {string} data @returns {string} */
 function xalMacMsg(path, data) {
   const base = xalPathBasename(path);
   return bytesConcat(["alien-xao-cache-v1\n", String(al_len(base)), ":", base, "\n", data]);
 }
 
 /** Derive the sidecar HMAC-SHA256 tag path ('<path>.mac') for a cached artifact. */
+/** @param {string} path @returns {string} */
 function xalMacPath(path) {
   return (path + ".mac");
 }
 
 /** Read a non-directory file under xa-try, returning nil if missing or unreadable. */
-/** @caps (!fs-ro !try) */
+/** @param {string} path @caps (!fs-ro !try) */
 function xalReadRegular(path) {
   const st = sysStat(path);
   if (((st === null) || al_truthy(nth(3n, st)))) {
@@ -754,7 +874,7 @@ function xalReadRegular(path) {
 }
 
 /** Read a non-directory file directly without !try for !actors worker contexts. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro */
 function xalReadRegularNotry(path) {
   const st = sysStat(path);
   if (((st === null) || al_truthy(nth(3n, st)))) {
@@ -765,7 +885,7 @@ function xalReadRegularNotry(path) {
 }
 
 /** Returns the file bytes only if a valid tag for exactly these bytes exists; else nil. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {string} path @caps (!fs-ro !try) */
 function xalReadAuthentic(key, path) {
   const data = xalReadRegular(path);
   const mac = xalReadRegular(xalMacPath(path));
@@ -777,7 +897,7 @@ function xalReadAuthentic(key, path) {
 }
 
 /** Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch. */
-/** @caps !fs-ro */
+/** @param {string} key @param {string} path @caps !fs-ro */
 function xalReadAuthenticNotry(key, path) {
   const data = xalReadRegularNotry(path);
   const mac = xalReadRegularNotry(xalMacPath(path));
@@ -789,13 +909,13 @@ function xalReadAuthenticNotry(key, path) {
 }
 
 /** Return true if a cached file exists and passes HMAC-SHA256 authentication under key. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xalAuthenticP(key, path) {
   return al_bool((!(xalReadAuthentic(key, path) === null)));
 }
 
 /** Keep the authenticated object bytes for decoding after the entire plan has passed validation. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {XalStrList} paths @param {XalStrList} acc @caps (!fs-ro !try) */
 function xalReadPlanObjects(key, paths, acc) {
   if ((paths === null)) {
     return [reverse(acc), true];
@@ -810,7 +930,7 @@ function xalReadPlanObjects(key, paths, acc) {
 }
 
 /** Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag. */
-/** @caps (!io !fs) */
+/** @param {string} key @param {string} data @param {string} path @param {bigint} mode @param {string} tag @param {string} ts @caps (!io !fs) @returns {boolean} */
 function xalAtomicWriteAuthTs(key, data, path, mode, tag, ts) {
   if (al_truthy(xalAtomicWriteTs(data, path, mode, tag, ts))) {
     return xalAtomicWriteTs(hmacSha256(key, xalMacMsg(path, data)), xalMacPath(path), 384n, (tag + "m"), ts);
@@ -820,17 +940,19 @@ function xalAtomicWriteAuthTs(key, data, path, mode, tag, ts) {
 }
 
 /** Atomically write an authenticated cache artifact and sidecar tag using a fresh timestamp. */
-/** @caps (!io !fs) */
+/** @param {string} key @param {string} data @param {string} path @param {bigint} mode @param {string} tag @caps (!io !fs) @returns {boolean} */
 function xalAtomicWriteAuth(key, data, path, mode, tag) {
   return xalAtomicWriteAuthTs(key, data, path, mode, tag, String(sysTimeNs()));
 }
 
 /** Return the POSIX shell guard validating ancestor ownership and non-world/group-writable permissions (with UPG check). */
+/** @returns {string} */
 function xalCheckAncestorsScript() {
   return ("pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; " + "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; " + "parent=$directory; while :; do " + "if [ -e \"$parent\" ]; then " + "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; " + "mode=$(/usr/bin/stat -c %a -- \"$parent\"); " + "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; " + "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ");
 }
 
 /** Return the shell script that verifies/generates the per-user 0600 XAO HMAC key outside the cache directory. */
+/** @returns {string} */
 function xalCacheSecretScript() {
   return ("set -eu; PATH=/usr/bin:/bin; umask 077; me=$(id -u); " + "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; kd=$(dirname -- \"$kf\"); " + "else kd=${XDG_CONFIG_HOME:-${HOME:?HOME not set}/.config}/alien; kf=$kd/xao-cache.key; fi; " + "case $kf in /*) ;; *) exit 1;; esac; [ ! -L \"$kd\" ]; directory=$(realpath -m -- \"$kd\"); " + xalCheckAncestorsScript() + "if [ -z \"${ALIEN_XAO_KEY_FILE:-}\" ]; then mkdir -p -- \"$directory\"; fi; kd=$directory; kf=$kd/$(basename -- \"$kf\"); " + "[ -d \"$kd\" ] && [ ! -L \"$kd\" ]; [ \"$(stat -c %u -- \"$kd\")\" = \"$me\" ]; " + "m=$(stat -c %a -- \"$kd\"); [ $((0$m & 022)) -eq 0 ]; " + "if [ ! -e \"$kf\" ] && [ ! -L \"$kf\" ]; then t=$(mktemp -- \"$kd/.key.XXXXXX\"); " + "head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > \"$t\"; { mv -n -- \"$t\" \"$kf\" || true; }; rm -f -- \"$t\"; fi; " + "[ -f \"$kf\" ] && [ ! -L \"$kf\" ]; [ \"$(stat -c %u -- \"$kf\")\" = \"$me\" ]; " + "m=$(stat -c %a -- \"$kf\"); [ $((0$m & 077)) -eq 0 ]; [ \"$(stat -c %h -- \"$kf\")\" = 1 ]; " + "k=$(cat -- \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\"");
 }
@@ -862,7 +984,7 @@ function xalResolveCacheSecret() {
 }
 
 /** Verify output ancestor permissions and create a private 0700 staging directory beside the final ELF path. */
-/** @caps (!fs !exec) */
+/** @param {string} path @caps (!fs !exec) */
 function xalOutputStaging(path) {
   const dir = xalPathDirname(path);
   const check = ("set -eu; umask 077; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); " + xalCheckAncestorsScript() + "/usr/bin/mkdir -p -- \"$directory\"; " + "exec /usr/bin/mktemp -d -- \"$directory/.alien-xao.XXXXXXXX\"");
@@ -876,7 +998,7 @@ function xalOutputStaging(path) {
 }
 
 /** Write the linked ELF64 executable (mode 0755) into a trusted staging dir and atomically rename it into place. */
-/** @caps (!fs !exec !try) */
+/** @param {string} data @param {string} path @caps (!fs !exec !try) @returns {boolean} */
 function xalPublishElf(data, path) {
   const [staging, err] = xalOutputStaging(path);
   if (al_truthy(err)) {
@@ -894,6 +1016,7 @@ function xalPublishElf(data, path) {
 }
 
 /** Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string. */
+/** @param {bigint} n @returns {string} */
 function xalHexCh(n) {
   switch (n) {
     case 0n:
@@ -964,11 +1087,13 @@ function xalHexCh(n) {
 }
 
 /** Format a 32-bit unsigned integer as an 8-character lowercase hexadecimal string. */
+/** @param {bigint} u @returns {string} */
 function xalU32Hex8(u) {
   return bytesConcat([xalHexCh(((u >> 28n) & 15n)), xalHexCh(((u >> 24n) & 15n)), xalHexCh(((u >> 20n) & 15n)), xalHexCh(((u >> 16n) & 15n)), xalHexCh(((u >> 12n) & 15n)), xalHexCh(((u >> 8n) & 15n)), xalHexCh(((u >> 4n) & 15n)), xalHexCh((u & 15n))]);
 }
 
 /** Tail-recursively hex-encode a raw byte string into lowercase ASCII hex. */
+/** @param {string} d @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
 function xalHexBytesLoop(d, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -979,16 +1104,19 @@ function xalHexBytesLoop(d, i, n, acc) {
 }
 
 /** Compute the full 64-character lowercase SHA-256 hex digest of a byte string. */
+/** @param {string} s @returns {string} */
 function xalHash16(s) {
   return xalHexBytesLoop(sha256(s), 0n, 32n, null);
 }
 
 /** Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming. */
+/** @param {string} s @returns {string} */
 function xalHash8(s) {
   return al_sub(xalHash16(s), 0n, 8n);
 }
 
 /** SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts. */
+/** @param {XalStrList} xs @param {XalStrList} acc @returns {string} */
 function xalHash16MultiLoop(xs, acc) {
   if ((xs === null)) {
     return xalHash16(bytesConcat(reverse(acc)));
@@ -998,11 +1126,13 @@ function xalHash16MultiLoop(xs, acc) {
 }
 
 /** Compute a length-prefixed SHA-256 content identity over a list of byte strings. */
+/** @param {XalStrList} xs @returns {string} */
 function xalHash16Multi(xs) {
   return xalHash16MultiLoop(xs, null);
 }
 
 /** Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters. */
+/** @param {string} b @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
 function xalBytesHexLoop(b, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -1013,12 +1143,14 @@ function xalBytesHexLoop(b, i, n, acc) {
 }
 
 /** Hash a string with SHA-256 and return its lowercase hex digest. */
+/** @param {string} s @returns {string} */
 function xalSha256Hex(s) {
   const d = sha256(s);
   return xalBytesHexLoop(d, 0n, al_len(d), null);
 }
 
 /** Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing. */
+/** @param {XalStrList} xs @param {XalStrList} acc @returns {string} */
 function xalFramePartsLoop(xs, acc) {
   if ((xs === null)) {
     return bytesConcat(reverse(acc));
@@ -1029,11 +1161,13 @@ function xalFramePartsLoop(xs, acc) {
 }
 
 /** Compute an unambiguous SHA-256 hex digest over framed multi-part inputs. */
+/** @param {XalStrList} xs @returns {string} */
 function xalSha256MultiHex(xs) {
   return xalSha256Hex(xalFramePartsLoop(xs, null));
 }
 
 /** Decode one ASCII hex digit byte to 0..15, or -1 if invalid. */
+/** @param {bigint} c @returns {bigint} */
 function xalHexNib(c) {
   if (((c >= 48n) && (c <= 57n))) {
     return al_wrap((c - 48n));
@@ -1047,6 +1181,7 @@ function xalHexNib(c) {
 }
 
 /** Decode the remaining (<8 hex chars) byte pairs at the end of a hex-encoded XAO1 section. */
+/** @param {string} s @param {bigint} i @param {bigint} end @param {XalStrList} acc */
 function xalHexDecTail(s, i, end, acc) {
   if ((i >= end)) {
     return [bytesConcat(reverse(acc)), null];
@@ -1062,6 +1197,7 @@ function xalHexDecTail(s, i, end, acc) {
 }
 
 /** Fast-path decode 8 hex digits (4 bytes) per iteration into little-endian u32 chunks. */
+/** @param {string} s @param {bigint} i @param {bigint} lim @param {bigint} end @param {XalStrList} acc */
 function xalHexDecU32(s, i, lim, end, acc) {
   if ((i > lim)) {
     return xalHexDecTail(s, i, end, acc);
@@ -1088,6 +1224,7 @@ function xalHexDecU32(s, i, lim, end, acc) {
 }
 
 /** Decode an even-length hex slice [start, end) into raw section bytes. */
+/** @param {string} s @param {bigint} start @param {bigint} end */
 function xalHexDecode(s, start, end) {
   const len_2 = al_wrap((end - start));
   if ((len_2 === 0n)) {
@@ -1100,6 +1237,7 @@ function xalHexDecode(s, start, end) {
 }
 
 /** Tail-recursively encode raw section bytes into lowercase hexadecimal. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
 function xalHexEncLoop(s, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
@@ -1110,11 +1248,13 @@ function xalHexEncLoop(s, i, n, acc) {
 }
 
 /** Encode a binary string into lowercase hexadecimal for XAO1 ASCII serialization. */
+/** @param {string} s @returns {string} */
 function xalHexEncode(s) {
   return xalHexEncLoop(s, 0n, al_len(s), null);
 }
 
 /** Parse unsigned decimal digits within a slice, guarding against fixnum overflow. */
+/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc */
 function xalParseIntDigits(s, i, end, acc) {
   if ((i >= end)) {
     return [acc, true];
@@ -1133,6 +1273,7 @@ function xalParseIntDigits(s, i, end, acc) {
 }
 
 /** Parse an optional-sign decimal integer directly from a string slice without allocating substrings. */
+/** @param {string} s @param {bigint} start @param {bigint} end */
 function xalParseIntSlice(s, start, end) {
   if ((start >= end)) {
     return [0n, null];
@@ -1153,6 +1294,7 @@ function xalParseIntSlice(s, start, end) {
 }
 
 /** Check that every byte in [i, end) is an ASCII decimal digit. */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
 function xalAllDigitsSlice(s, i, end) {
   if ((i >= end)) {
     return true;
@@ -1167,6 +1309,7 @@ function xalAllDigitsSlice(s, i, end) {
 }
 
 /** Test whether slice [start, end) syntactically represents an optional-sign decimal integer. */
+/** @param {string} s @param {bigint} start @param {bigint} end @returns {boolean} */
 function xalIsIntSlice(s, start, end) {
   if ((start >= end)) {
     return null;
@@ -1178,6 +1321,7 @@ function xalIsIntSlice(s, start, end) {
 }
 
 /** Parse unsigned decimal digits up to the signed 61-bit fixnum maximum for capability/uniqueness masks. */
+/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc */
 function xalParseU60Digits(s, i, end, acc) {
   if ((i >= end)) {
     return [acc, true];
@@ -1197,6 +1341,7 @@ function xalParseU60Digits(s, i, end, acc) {
 }
 
 /** Parse a non-negative 60-bit mask integer directly from a string slice. */
+/** @param {string} s @param {bigint} start @param {bigint} end */
 function xalParseU60Slice(s, start, end) {
   if ((start >= end)) {
     return [0n, null];
@@ -1206,12 +1351,14 @@ function xalParseU60Slice(s, start, end) {
 }
 
 /** Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals. */
+/** @param {string} objId @returns {boolean} */
 function xalObjHasLocalPfx(objId) {
   const n = al_len(objId);
   return (al_bool((n >= 3n)) && (al_bool((!(al_equal(objId, "_runtime")))) && (al_bool((al_at(objId, 0n) === 111n)) && al_bool((al_at(objId, al_wrap((n - 1n))) === 95n)))));
 }
 
 /** Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels). */
+/** @param {string} sym_2 @returns {boolean} */
 function xalBodySuffixP(sym_2) {
   const n = al_len(sym_2);
   return ((n >= 5n) ? stringEqAt(sym_2, al_wrap((n - 5n)), "_body") : null);
@@ -1221,6 +1368,7 @@ function xalBodySuffixP(sym_2) {
  * Every compiler-emitted public function has a corresponding closure.
  * Older XAO1 compilers also emitted tail entries under xfn:*_body.
  */
+/** @param {readonly XalStrIntPair[]} defs @param {XalStrSet} acc @returns {XalStrSet} */
 function xalBodyNameClosures(defs, acc) {
   if ((defs === null)) {
     return acc;
@@ -1231,16 +1379,19 @@ function xalBodyNameClosures(defs, acc) {
 }
 
 /** Test whether a symbol belongs exclusively to this object unit via its obj-id prefix. */
+/** @param {string} sym_2 @param {string} objId @param {boolean} hasPfx @returns {boolean} */
 function xalIsPrivateSym(sym_2, objId, hasPfx) {
   return (al_truthy(hasPfx) ? stringEqAt(sym_2, 0n, objId) : null);
 }
 
 /** Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries). */
+/** @param {string} sym_2 @param {XalStrSet} bodyClosures @returns {boolean} */
 function xalIsPrivateTextSym(sym_2, bodyClosures) {
   return al_or(stringEqAt(sym_2, 0n, "xbody:"), () => (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? (al_truthy(xalBodySuffixP(sym_2)) ? al_bool((!(bodyClosures.has(("xclo:" + xalSliceOpt(sym_2, 4n, al_len(sym_2))))))) : null) : null));
 }
 
 /** Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off */
+/** @param {readonly XalStrIntPair[]} defs @param {string} objId @param {boolean} hasPfx @param {bigint} sec @param {bigint} secLen @param {XalIntMap} locMap @param {XalStrList} gacc @returns {readonly unknown[]} */
 function xalSplitDefsLoop(defs, objId, hasPfx, sec, secLen, locMap, bodyClosures, gacc) {
   if ((defs === null)) {
     return [((gacc === null) ? "" : bytesConcat(reverse(gacc))), locMap];
@@ -1260,12 +1411,14 @@ function xalSplitDefsLoop(defs, objId, hasPfx, sec, secLen, locMap, bodyClosures
 }
 
 /** Partition section definitions into packed global defs binary and a local target-code map. */
+/** @param {readonly XalStrIntPair[]} defs @param {string} objId @param {boolean} hasPfx @param {bigint} sec @param {bigint} secLen @param {XalIntMap} locMap */
 function xalSplitDefs(defs, objId, hasPfx, sec, secLen, locMap, bodyClosures) {
   const r = xalSplitDefsLoop(defs, objId, hasPfx, sec, secLen, locMap, bodyClosures, null);
   return [al_at(r, 0n), al_at(r, 1n)];
 }
 
 /** Split cdata defs into (other-global-defs-bin, xclo-defs-bin, updated-loc-map, local-xclo-map) */
+/** @param {readonly XalStrIntPair[]} defs @param {string} objId @param {boolean} hasPfx @param {bigint} clen @param {XalIntMap} locMap @param {XalIntMap} xcloMap @param {XalStrList} gacc @param {XalStrList} xacc @returns {readonly unknown[]} */
 function xalSplitCdataDefsLoop(defs, objId, hasPfx, clen, locMap, xcloMap, gacc, xacc) {
   if ((defs === null)) {
     return [((gacc === null) ? "" : bytesConcat(reverse(gacc))), ((xacc === null) ? "" : bytesConcat(reverse(xacc))), locMap, xcloMap];
@@ -1287,12 +1440,14 @@ function xalSplitCdataDefsLoop(defs, objId, hasPfx, clen, locMap, xcloMap, gacc,
 }
 
 /** Partition .cdata defs into global defs, deferred xclo:* closure defs, and unit-local offset maps. */
+/** @param {readonly XalStrIntPair[]} defs @param {readonly unknown[]} meta @param {XalIntMap} locMap */
 function xalSplitCdataDefs(defs, meta, locMap) {
   const r = xalSplitCdataDefsLoop(defs, al_at(meta, 0n), al_at(meta, 1n), al_at(meta, 2n), locMap, new Map(), null, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Resolve relocations against local target codes or intern external symbol names into dense indices. */
+/** @param {readonly XalIntStrPair[]} rels @param {XalIntMap} locMap @param {XalIntMap} smap @param {XalStrList} srev @param {bigint} cnt @param {readonly XalIntPair[]} out @returns {readonly unknown[]} */
 function xalInternRelsLoop(rels, locMap, smap, srev, cnt, out) {
   if ((rels === null)) {
     return [reverse(out), smap, srev, cnt];
@@ -1315,12 +1470,14 @@ function xalInternRelsLoop(rels, locMap, smap, srev, cnt, out) {
 }
 
 /** Intern a section's relocations into local target codes and external symbol table indices. */
+/** @param {readonly XalIntStrPair[]} rels @param {XalIntMap} locMap @param {XalIntMap} smap @param {XalStrList} srev @param {bigint} cnt */
 function xalInternRels(rels, locMap, smap, srev, cnt) {
   const r = xalInternRelsLoop(rels, locMap, smap, srev, cnt, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Serialize sorted (offset . target_code) relocation pairs into packed 8-byte binary records. */
+/** @param {readonly XalIntPair[]} rps @param {XalStrList} acc @returns {string} */
 function xalPackRelPairsLoop(rps, acc) {
   if ((rps === null)) {
     return bytesConcat(reverse(acc));
@@ -1331,6 +1488,7 @@ function xalPackRelPairsLoop(rps, acc) {
 }
 
 /** Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table. */
+/** @param {readonly XalIntPair[]} rps @returns {string} */
 function xalPackRelPairs(rps) {
   if ((rps === null)) {
     return "";
@@ -1340,6 +1498,7 @@ function xalPackRelPairs(rps) {
 }
 
 /** Pair each AArch64 relocation with its low 29-bit byte offset so sorting ignores the 3-bit kind tag. */
+/** @template V @param {readonly [bigint, V][]} rps @param {readonly [bigint, [bigint, V]][]} acc @returns {readonly [bigint, [bigint, V]][]} */
 function xalTagOff29(rps, acc) {
   if ((rps === null)) {
     return reverse(acc);
@@ -1350,6 +1509,7 @@ function xalTagOff29(rps, acc) {
 }
 
 /** Strip temporary 29-bit sort keys after ordering AArch64 relocations by byte offset. */
+/** @template V @param {readonly [bigint, V][]} tagged @param {readonly V[]} acc @returns {readonly V[]} */
 function xalUntagRelPairs(tagged, acc) {
   if ((tagged === null)) {
     return reverse(acc);
@@ -1359,6 +1519,7 @@ function xalUntagRelPairs(tagged, acc) {
 }
 
 /** Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table. */
+/** @param {readonly XalIntPair[]} rps @returns {string} */
 function xalPackRelPairsA64(rps) {
   if ((rps === null)) {
     return "";
@@ -1368,6 +1529,7 @@ function xalPackRelPairsA64(rps) {
 }
 
 /** Serialize interned external symbol names into u32-length-prefixed binary records. */
+/** @param {XalStrList} syms @param {XalStrList} acc @returns {string} */
 function xalPackSymsLoop(syms, acc) {
   if ((syms === null)) {
     return bytesConcat(reverse(acc));
@@ -1378,6 +1540,7 @@ function xalPackSymsLoop(syms, acc) {
 }
 
 /** Pack EXPORT entries, replacing local xclo/cstr symbols with direct .cdata offsets when unit-local. */
+/** @param {XalVecList} exps @param {XalIntMap} locMap @param {XalIntMap} xcloMap @param {XalStrList} acc @returns {string} */
 function xalPackExportsLoop(exps, locMap, xcloMap, acc) {
   if ((exps === null)) {
     return bytesConcat(reverse(acc));
@@ -1401,6 +1564,7 @@ function xalPackExportsLoop(exps, locMap, xcloMap, acc) {
 }
 
 /** Check whether a .text definition list defines '_start', identifying the runtime object. */
+/** @param {readonly XalStrIntPair[]} defs @returns {boolean} */
 function xalHasStartDef(defs) {
   if ((defs === null)) {
     return null;
@@ -1412,6 +1576,7 @@ function xalHasStartDef(defs) {
 }
 
 /** Serialize a sorted string->u64 map into packed binary [u32 slen, name, u64 val] entries. */
+/** @param {XalStrList} keys @param {XalIntMap} mp @param {XalStrList} acc @returns {string} */
 function xalPackU64MapLoop(keys, mp, acc) {
   if ((keys === null)) {
     if ((acc === null)) {
@@ -1421,11 +1586,12 @@ function xalPackU64MapLoop(keys, mp, acc) {
     }
   } else {
     const k = head(keys);
-    return xalPackU64MapLoop(tail(keys), mp, cons(bytesU64(mp.get(k)), cons(k, cons(bytesU32(al_len(k)), acc))));
+    return xalPackU64MapLoop(tail(keys), mp, cons(bytesU64(al_map_get_or(mp, k, 0n)), cons(k, cons(bytesU32(al_len(k)), acc))));
   }
 }
 
 /** Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form. */
+/** @param {XalIntMap} mp @returns {string} */
 function xalPackU64Map(mp) {
   const keys = mapKeys(mp);
   if ((keys === null)) {
@@ -1436,6 +1602,7 @@ function xalPackU64Map(mp) {
 }
 
 /** Tail-recursively unpack [u32 slen, name, u64 val] entries into a HAMT map. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntMap} mp @returns {XalIntMap} */
 function xalUnpackU64MapLoop(bin, pos, n, mp) {
   if ((pos >= n)) {
     return mp;
@@ -1447,6 +1614,7 @@ function xalUnpackU64MapLoop(bin, pos, n, mp) {
 }
 
 /** Unpack a binary uniqueness or capability bitmask table from an XAO6 object. */
+/** @param {string} bin @returns {XalIntMap} */
 function xalUnpackU64Map(bin) {
   if ((al_len(bin) === 0n)) {
     return new Map();
@@ -1456,6 +1624,7 @@ function xalUnpackU64Map(bin) {
 }
 
 /** Assemble the 23-slot packed XaoObject vector from raw parsed sections, pre-resolving local relocs and exports. */
+/** @param {string} objId @param {boolean} isRt @param {string} textB @param {readonly XalStrIntPair[]} textDefs @param {readonly XalIntStrPair[]} textRel32 @param {string} gdataB @param {readonly XalStrIntPair[]} gdataDefs @param {string} mdataB @param {readonly XalStrIntPair[]} mdataDefs @param {string} cdataB @param {readonly XalStrIntPair[]} cdataDefs @param {readonly XalIntStrPair[]} cdataRel64 @param {XalVecList} exports @param {boolean} isA64 @returns {readonly unknown[]} */
 function xalBuildObjArch(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, isA64) {
   const rt = (al_truthy(isRt) ? isRt : (al_equal(objId, "_runtime") ? true : (al_equal(objId, "rt") ? true : (al_equal(objId, "runtime") ? true : xalHasStartDef(textDefs)))));
   const hasPfx = ((!al_truthy(rt)) ? xalObjHasLocalPfx(objId) : null);
@@ -1469,16 +1638,18 @@ function xalBuildObjArch(objId, initSym, isRt, textB, textDefs, textRel32, gdata
 }
 
 /** Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections. */
+/** @param {string} objId @param {boolean} isRt @param {string} textB @param {readonly XalStrIntPair[]} textDefs @param {readonly XalIntStrPair[]} textRel32 @param {string} gdataB @param {readonly XalStrIntPair[]} gdataDefs @param {string} mdataB @param {readonly XalStrIntPair[]} mdataDefs @param {string} cdataB @param {readonly XalStrIntPair[]} cdataDefs @param {readonly XalIntStrPair[]} cdataRel64 @param {XalVecList} exports @returns {readonly unknown[]} */
 function xalBuildObj(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports) {
   return xalBuildObjArch(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, null);
 }
 
 /** XAO2 (wire magic "XAO6" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag) */
+/** @param {readonly unknown[]} obj @returns {string} */
 function xalEncodeXao2(obj) {
   const objId = al_at(obj, 0n);
   const initSym = al_at(obj, 1n);
   const initS = (al_truthy(initSym) ? initSym : "");
-  const isA64 = ((al_len(obj) > 22n) ? al_at(obj, 22n) : null);
+  const isA64 = al_vec_get_or(obj, 22n, null);
   const flags = ((al_truthy(al_at(obj, 2n)) ? 1n : 0n) | ((al_truthy(initSym) ? 2n : 0n) | ((al_truthy(al_at(obj, 20n)) ? 4n : 0n) | ((al_truthy(al_at(obj, 21n)) ? 8n : 0n) | (al_truthy(isA64) ? 16n : 0n)))));
   const tb = al_at(obj, 3n);
   const gb = al_at(obj, 4n);
@@ -1501,6 +1672,7 @@ function xalEncodeXao2(obj) {
 }
 
 /** Validate XAO6 magic, section lengths, and alignment, and slice a cached binary into a 23-slot XaoObject. */
+/** @param {string} raw */
 function xalDecodeXao2(raw) {
   const n = al_len(raw);
   if (((n < 84n) || (!(al_truthy(stringEqAt(raw, 0n, "XAO6")))))) {
@@ -1557,7 +1729,7 @@ function xalDecodeXao2(raw) {
 }
 
 /** Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO6 payload. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {string} path @caps (!fs-ro !try) */
 function xalLoadXao2File(key, path) {
   const raw = xalReadAuthentic(key, path);
   if ((raw === null)) {
@@ -1571,6 +1743,7 @@ function xalLoadXao2File(key, path) {
  * XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
  * Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
  */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrList} acc @returns {XalStrV256} */
 function xalUnpackSymsV256Loop(bin, pos, n, acc) {
   if ((pos >= n)) {
     return xalListToV256(reverse(acc));
@@ -1581,6 +1754,7 @@ function xalUnpackSymsV256Loop(bin, pos, n, acc) {
 }
 
 /** Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary. */
+/** @param {string} bin @returns {XalStrV256} */
 function xalUnpackSymsV256(bin) {
   return xalUnpackSymsV256Loop(bin, 0n, al_len(bin), null);
 }
@@ -1589,6 +1763,7 @@ function xalUnpackSymsV256(bin) {
  * XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
  * Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
  */
+/** @param {bigint} c */
 function xalEscRep(c) {
   if ((c === 92n)) {
     return "\\\\";
@@ -1606,6 +1781,7 @@ function xalEscRep(c) {
 }
 
 /** Tail-recursively escape special characters in a symbol name for XAO1 ASCII serialization. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} start @param {XalStrList} acc @returns {string} */
 function xalEscLoop(s, i, n, start, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(cons(al_sub(s, start, n), acc)));
@@ -1620,6 +1796,7 @@ function xalEscLoop(s, i, n, start, acc) {
 }
 
 /** Escape an arbitrary symbol name into a single whitespace-free XAO1 ASCII token (empty -> \e). */
+/** @param {string} s @returns {string} */
 function xalEsc(s) {
   if ((al_len(s) === 0n)) {
     return "\\e";
@@ -1629,6 +1806,7 @@ function xalEsc(s) {
 }
 
 /** Reverse of xal-esc on text[a,b): returns the name, or nil when the token holds a malformed escape. */
+/** @param {string} s @param {bigint} i @param {bigint} b @param {bigint} start @param {XalStrList} acc */
 function xalUnescLoop(s, i, b, start, acc) {
   if ((i >= b)) {
     return bytesConcat(reverse(cons(al_sub(s, start, b), acc)));
@@ -1648,6 +1826,7 @@ function xalUnescLoop(s, i, b, start, acc) {
 }
 
 /** Unescape an XAO1 symbol token slice (decoding \e to empty string), returning nil on malformed escapes. */
+/** @param {string} s @param {bigint} a @param {bigint} b */
 function xalUnescSlice(s, a, b) {
   if (((al_wrap((b - a)) === 2n) && (al_at(s, a) === 92n) && (al_at(s, al_wrap((a + 1n))) === 101n))) {
     return "";
@@ -1657,6 +1836,7 @@ function xalUnescSlice(s, a, b) {
 }
 
 /** Serialize packed binary section definitions into XAO1 '<TAG> <sym> <off>' lines. */
+/** @param {string} tag @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrList} acc @returns {XalStrList} */
 function xalSerDefsLoop(tag, bin, pos, n, acc) {
   if ((pos >= n)) {
     return acc;
@@ -1672,6 +1852,7 @@ function xalSerDefsLoop(tag, bin, pos, n, acc) {
 }
 
 /** Serialize packed x86-64 relocations into XAO1 '<TAG> <off> <sym>' lines. */
+/** @param {string} tag @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrV256} sv256 @param {XalStrList} acc @returns {XalStrList} */
 function xalSerRelsLoop(tag, bin, pos, n, sv256, acc) {
   if ((pos >= n)) {
     return acc;
@@ -1685,6 +1866,7 @@ function xalSerRelsLoop(tag, bin, pos, n, sv256, acc) {
 }
 
 /** Read an EXPORT closure/cstring field as either an external symbol name or '@cdata+<off>'. */
+/** @param {string} bin @param {bigint} pos */
 function xalReadExpFieldStr(bin, pos) {
   const off = xalReadU32At(bin, pos);
   if ((off === 4294967295n)) {
@@ -1695,6 +1877,7 @@ function xalReadExpFieldStr(bin, pos) {
 }
 
 /** Serialize packed binary EXPORT records into XAO1 ASCII lines. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrList} acc @returns {XalStrList} */
 function xalSerExportsLoop(bin, pos, n, acc) {
   if ((pos >= n)) {
     return acc;
@@ -1709,6 +1892,7 @@ function xalSerExportsLoop(bin, pos, n, acc) {
 }
 
 /** Serialize packed uniqueness/capability u64 mask tables into XAO1 ASCII lines. */
+/** @param {string} tag @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrList} acc @returns {XalStrList} */
 function xalSerUniqLinesLoop(tag, bin, pos, n, acc) {
   if ((pos >= n)) {
     return acc;
@@ -1721,6 +1905,7 @@ function xalSerUniqLinesLoop(tag, bin, pos, n, acc) {
 }
 
 /** Map an AArch64 3-bit relocation kind (0..3) to its XAO1 directive name. */
+/** @param {bigint} kind @returns {string} */
 function xalA64RelTag(kind) {
   switch (kind) {
     case 0n:
@@ -1747,6 +1932,7 @@ function xalA64RelTag(kind) {
 }
 
 /** Serialize packed AArch64 relocations (unpacking kind and 29-bit offset) into XAO1 ASCII lines. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalStrV256} sv256 @param {XalStrList} acc @returns {XalStrList} */
 function xalSerA64RelsLoop(bin, pos, n, sv256, acc) {
   if ((pos >= n)) {
     return acc;
@@ -1763,6 +1949,7 @@ function xalSerA64RelsLoop(bin, pos, n, sv256, acc) {
 }
 
 /** Serialize an in-memory XaoObject back into canonical XAO1 ASCII format. */
+/** @param {readonly unknown[]} obj @returns {string} */
 function xalSerializeXao1(obj) {
   const objId = al_at(obj, 0n);
   const initSym = al_at(obj, 1n);
@@ -1785,7 +1972,7 @@ function xalSerializeXao1(obj) {
   const cc = al_at(obj, 19n);
   const ee = al_at(obj, 20n);
   const pi = al_at(obj, 21n);
-  const isA64 = ((al_len(obj) > 22n) ? al_at(obj, 22n) : null);
+  const isA64 = al_vec_get_or(obj, 22n, null);
   const a0 = [("XAO1 " + objId + "\n")];
   const a0a = (al_truthy(isA64) ? cons("ARCH aarch64\n", a0) : a0);
   const a1 = cons(("INIT " + (al_truthy(initSym) ? initSym : "NONE") + "\n"), a0a);
@@ -1823,11 +2010,13 @@ function xalSerializeXao1(obj) {
  * XAO1 ASCII Parser (zero-line-copy fast path using string-find)
  * Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
  */
+/** @param {bigint} c @returns {boolean} */
 function xalIsLineWs(c) {
   return (al_bool((c === 32n)) || (al_bool((c === 9n)) || al_bool((c === 13n))));
 }
 
 /** Advance past leading horizontal whitespace within an XAO1 line slice. */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {bigint} */
 function xalSkipWsL(s, i, end) {
   if (((i < end) && al_truthy(xalIsLineWs(al_at(s, i))))) {
     return xalSkipWsL(s, al_wrap((i + 1n)), end);
@@ -1837,6 +2026,7 @@ function xalSkipWsL(s, i, end) {
 }
 
 /** Retreat past trailing horizontal whitespace within an XAO1 line slice. */
+/** @param {string} s @param {bigint} start @param {bigint} i @returns {bigint} */
 function xalTrimWsR(s, start, i) {
   if (((i > start) && al_truthy(xalIsLineWs(al_at(s, al_wrap((i - 1n))))))) {
     return xalTrimWsR(s, start, al_wrap((i - 1n)));
@@ -1846,6 +2036,7 @@ function xalTrimWsR(s, start, i) {
 }
 
 /** Scan forward to the next whitespace byte or line end to delimit an XAO1 token. */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {bigint} */
 function xalScanNonws(s, i, end) {
   if (((i < end) && (!(al_truthy(xalIsLineWs(al_at(s, i))))))) {
     return xalScanNonws(s, al_wrap((i + 1n)), end);
@@ -1855,6 +2046,7 @@ function xalScanNonws(s, i, end) {
 }
 
 /** Return the [start, end) bounds of the next whitespace-separated token in an XAO1 line. */
+/** @param {string} s @param {bigint} i @param {bigint} end */
 function xalNextTok(s, i, end) {
   const t0 = xalSkipWsL(s, i, end);
   if ((t0 >= end)) {
@@ -1865,6 +2057,7 @@ function xalNextTok(s, i, end) {
 }
 
 /** Parse '<sym> <offset>' arguments from an XAO1 *_DEF directive. */
+/** @param {string} s @param {bigint} p0 @param {bigint} end */
 function xalParseDefArgs(s, p0, end) {
   const [a0, a1] = xalNextTok(s, p0, end);
   if ((a0 < 0n)) {
@@ -1891,6 +2084,7 @@ function xalParseDefArgs(s, p0, end) {
 }
 
 /** Parse '<offset> <sym>' arguments from an XAO1 *_REL* directive. */
+/** @param {string} s @param {bigint} p0 @param {bigint} end */
 function xalParseRelArgs(s, p0, end) {
   const [a0, a1] = xalNextTok(s, p0, end);
   if ((a0 < 0n)) {
@@ -1917,6 +2111,7 @@ function xalParseRelArgs(s, p0, end) {
 }
 
 /** Parse '<fn> <clo> <cstr> <arity>' arguments from an XAO1 EXPORT directive. */
+/** @param {string} s @param {bigint} p0 @param {bigint} end */
 function xalParseExpArgs(s, p0, end) {
   const [a0, a1] = xalNextTok(s, p0, end);
   if ((a0 < 0n)) {
@@ -1955,6 +2150,7 @@ function xalParseExpArgs(s, p0, end) {
 }
 
 /** Parse '<name> <u60-mask>' arguments from XAO1 UNIQ_* or CAP_* directives. */
+/** @param {string} s @param {bigint} p0 @param {bigint} end */
 function xalParseUniqArgs(s, p0, end) {
   const [a0, a1] = xalNextTok(s, p0, end);
   if ((a0 < 0n)) {
@@ -1981,6 +2177,7 @@ function xalParseUniqArgs(s, p0, end) {
 }
 
 /** Parse a strict 0/1 boolean flag argument from EFF_ESCAPE or PURE_IND_CALL directives. */
+/** @param {string} s @param {bigint} p0 @param {bigint} end */
 function xalParseFlagArg(s, p0, end) {
   const [a0, a1] = xalNextTok(s, p0, end);
   if ((a0 < 0n)) {
@@ -2009,6 +2206,7 @@ function xalParseFlagArg(s, p0, end) {
  * 23:is-a64 24:saw-a64-rel 25:saw-x64-rel 26:seen-arch
  * Verify every section definition offset is within [0, sec-len] and below the 29-bit local-reloc limit.
  */
+/** @param {readonly XalStrIntPair[]} defs @param {bigint} secLen @param {boolean} disallowEmpty @param {string} kind @param {string} objId */
 function xalCheckDefsBounds(defs, secLen, disallowEmpty, kind, objId) {
   if ((defs === null)) {
     return null;
@@ -2025,6 +2223,7 @@ function xalCheckDefsBounds(defs, secLen, disallowEmpty, kind, objId) {
 }
 
 /** Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject. */
+/** @param {readonly unknown[]} st @param {boolean} sawEnd */
 function xalXao1Finish(st, sawEnd) {
   const objId = al_at(st, 0n);
   const initSym = al_at(st, 1n);
@@ -2091,11 +2290,13 @@ function xalXao1Finish(st, sawEnd) {
 }
 
 /** Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB]. */
+/** @param {bigint} v @param {boolean} ok @returns {boolean} */
 function xalXao1SecLenOk(v, ok) {
   return (al_truthy(ok) ? (al_bool((v >= 0n)) && al_bool((v <= 268435456n))) : null);
 }
 
 /** Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state. */
+/** @param {string} text @param {bigint} r0 @param {bigint} l1 @param {bigint} lineno @param {readonly unknown[]} st @param {bigint} kind @param {string} tag */
 function xalParseA64RelLine(text, r0, l1, lineno, st, kind, tag) {
   const [off, sym_2, ok] = xalParseRelArgs(text, r0, l1);
   if ((al_truthy(ok) && (off >= 0n) && (off < 536870912n) && ((kind === 3n) || ((off & 3n) === 0n)))) {
@@ -2108,6 +2309,7 @@ function xalParseA64RelLine(text, r0, l1, lineno, st, kind, tag) {
 }
 
 /** Dispatch and parse a single non-empty XAO1 directive line into the 27-slot parser state vector. */
+/** @param {string} text @param {bigint} l0 @param {bigint} l1 @param {bigint} lineno @param {readonly unknown[]} st */
 function xalXao1Line(text, l0, l1, lineno, st) {
   const [k0, k1] = xalNextTok(text, l0, l1);
   const tag = al_sub(text, k0, k1);
@@ -2324,6 +2526,7 @@ function xalXao1Line(text, l0, l1, lineno, st) {
 }
 
 /** Stream through XAO1 text line by line without copying lines until END or EOF. */
+/** @param {string} text @param {bigint} pos @param {bigint} n @param {bigint} lineno @param {readonly unknown[]} st */
 function xalParseXao1Loop(text, pos, n, lineno, st) {
   if ((pos >= n)) {
     return xalXao1Finish(st, null);
@@ -2349,6 +2552,7 @@ function xalParseXao1Loop(text, pos, n, lineno, st) {
 }
 
 /** Parse XAO1 ASCII compiler output inside a temporary arena into a packed XaoObject. */
+/** @param {string} text */
 function xalParseXao1(text) {
   const r = (() => {
   const [obj, err] = xalParseXao1Loop(text, 0n, al_len(text), 1n, [null, null, -1n, "", null, null, -1n, "", null, -1n, "", null, -1n, "", null, null, null, new Map(), new Map(), new Map(), new Map(), null, null, null, null, null, null]);
@@ -2358,16 +2562,19 @@ function xalParseXao1(text) {
 }
 
 /** Check whether a byte is Lisp whitespace recognized by the signature scanner. */
+/** @param {bigint} c @returns {boolean} */
 function xalIsLispWs(c) {
   return (al_bool((c === 32n)) || (al_bool((c === 10n)) || (al_bool((c === 9n)) || (al_bool((c === 13n)) || (al_bool((c === 12n)) || (al_bool((c === 11n)) || (al_bool((c >= 28n)) && al_bool((c <= 31n)))))))));
 }
 
 /** Check whether a byte delimits a Lisp atom token in the signature scanner. */
+/** @param {bigint} c @returns {boolean} */
 function xalIsLispDelim(c) {
   return al_or(xalIsLispWs(c), () => (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 59n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip a double-quoted Lisp string literal while respecting backslash escapes. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xalSkipLispStr(s, i, n) {
   if ((i >= n)) {
     return n;
@@ -2387,6 +2594,7 @@ function xalSkipLispStr(s, i, n) {
  * |...| symbol token (only at a token start, like the compiler's reader): runs to the matching unescaped `|`
  * (backslash escapes the next byte); an unterminated one runs to the end of the text.
  */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xalSkipBarSym(s, i, n) {
   if ((i >= n)) {
     return n;
@@ -2406,11 +2614,9 @@ function xalSkipBarSym(s, i, n) {
  * Symbol name of a |...| token, decoded by the compiler's own reader (case folding and escapes included).
  * An unreadable token (unterminated) keeps its raw text.
  */
-/** @caps !try */
+/** @param {string} raw @returns {string} */
 function xalBarName(raw) {
-  const r = xaTry((() => {
-  return parseLisp(raw);
-}));
+  const r = tryParseLisp(raw);
   if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)) && symbolp(head(al_at(r, 1n))))) {
     return String(head(al_at(r, 1n)));
   } else {
@@ -2419,6 +2625,7 @@ function xalBarName(raw) {
 }
 
 /** Scan to the end of a Lisp atom and track whether any uppercase ASCII letter requires downcasing. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {boolean} hasUp */
 function xalScanLispAtom(s, i, n, hasUp) {
   if ((i >= n)) {
     return [i, hasUp];
@@ -2433,6 +2640,7 @@ function xalScanLispAtom(s, i, n, hasUp) {
 }
 
 /** Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask. */
+/** @param {string} c @returns {bigint} */
 function xalCapNameMask(c) {
   if (al_equal(c, "io")) {
     return 1n;
@@ -2460,6 +2668,7 @@ function xalCapNameMask(c) {
 }
 
 /** Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation. */
+/** @param {string} tok @returns {bigint} */
 function xalCapTokMask(tok) {
   const n = al_len(tok);
   if (((n >= 2n) && (al_at(tok, 0n) === 33n))) {
@@ -2470,6 +2679,7 @@ function xalCapTokMask(tok) {
 }
 
 /** Store a positive uniqueness/capability bitmask for name, deleting any stale zero entry. */
+/** @param {XalIntMap} mp @param {string} nm @param {bigint} mask @returns {XalIntMap} */
 function xalPutNonzeroMask(mp, nm, mask) {
   if ((mask > 0n)) {
     return mapPut(mp, nm, mask);
@@ -2481,6 +2691,7 @@ function xalPutNonzeroMask(mp, nm, mask) {
 }
 
 /** Record a top-level public or private defun signature and its uniqueness/capability masks. */
+/** @param {readonly unknown[]} meta @param {bigint} umask @param {bigint} cmask @param {XalIntMap} defuns @param {XalIntMap} ldefuns @param {readonly XalStrIntPair[]} topOrd @param {readonly unknown[]} mst */
 function xalRecDefun(meta, umask, cmask, defuns, ldefuns, topOrd, mst) {
   const kind = al_at(meta, 0n);
   const name = al_at(meta, 1n);
@@ -2495,6 +2706,7 @@ function xalRecDefun(meta, umask, cmask, defuns, ldefuns, topOrd, mst) {
 }
 
 /** Qualify module-local definitions as '<mod>/<name>' and promote exported defs to public signatures. */
+/** @param {string} curMod @param {XalStrSet} mexp @param {XalVecList} mdefs @param {XalIntMap} defuns @param {XalIntMap} ldefuns @param {readonly XalStrIntPair[]} topOrd @param {XalIntMap} uniqs @param {XalIntMap} caps */
 function xalFinalizeModDefsLoop(curMod, mexp, mdefs, defuns, ldefuns, topOrd, uniqs, caps) {
   if ((mdefs === null)) {
     return [defuns, ldefuns, topOrd, uniqs, caps];
@@ -2516,7 +2728,7 @@ function xalFinalizeModDefsLoop(curMod, mexp, mdefs, defuns, ldefuns, topOrd, un
 }
 
 /** Build a set of raw unqualified function names defined inside the current (module ...) block. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {XalVecList} mdefs @param {XalUniqStrSet} acc @returns {XalUniqStrSet} */
 function xalMdefsRawMap(mdefs, acc) {
   if ((mdefs === null)) {
     return acc;
@@ -2526,6 +2738,7 @@ function xalMdefsRawMap(mdefs, acc) {
 }
 
 /** Propagate unresolved module-body symbol references to top-level refs after excluding module-local defs. */
+/** @param {XalStrList} ks @param {XalStrSet} mraw @param {XalStrSet} tr @returns {XalStrSet} */
 function xalFlushModRefsLoop(ks, mraw, tr) {
   if ((ks === null)) {
     return tr;
@@ -2536,6 +2749,7 @@ function xalFlushModRefsLoop(ks, mraw, tr) {
 }
 
 /** Flush deferred symbol references recorded inside a closed (module ...) block into unit-level references. */
+/** @param {readonly unknown[]} mst @returns {XalStrSet} */
 function xalFlushModRefs(mst) {
   const mrefs = al_at(mst, 13n);
   if ((al_len(mrefs) === 0n)) {
@@ -2546,6 +2760,7 @@ function xalFlushModRefs(mst) {
 }
 
 /** Record a parsed defun signature either at file scope or inside the active (module ...) accumulator. */
+/** @param {bigint} kind @param {string} name @param {bigint} pc @param {bigint} umask @param {bigint} cmask @param {readonly unknown[]} mst @param {XalIntMap} defuns @param {XalIntMap} ldefuns @param {readonly XalStrIntPair[]} topOrd */
 function xalRecFormDef(kind, name, pc, umask, cmask, mst, defuns, ldefuns, topOrd) {
   const curMod = al_at(mst, 0n);
   const mst0 = mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n);
@@ -2558,29 +2773,33 @@ function xalRecFormDef(kind, name, pc, umask, cmask, mst, defuns, ldefuns, topOr
 }
 
 /** Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation. */
+/** @param {readonly unknown[]} mst @param {string} tok @returns {readonly unknown[]} */
 function xalPushDeclTok(mst, tok) {
   const acc = al_at(mst, 6n);
   return mapPut(mst, 6n, cons(tok, cons(bytesU32(al_len(tok)), acc)));
 }
 
 /** Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches. */
+/** @param {string} pfx @param {XalStrList} keys @param {XalIntMap} mp @param {XalStrList} acc @returns {XalStrList} */
 function xalPushMaskDeclsLoop(pfx, keys, mp, acc) {
   if ((keys === null)) {
     return acc;
   } else {
     const k = head(keys);
-    const tok = (pfx + k + ":" + String(mp.get(k)));
+    const tok = (pfx + k + ":" + String(al_map_get_or(mp, k, 0n)));
     return xalPushMaskDeclsLoop(pfx, tail(keys), mp, cons(tok, cons(bytesU32(al_len(tok)), acc)));
   }
 }
 
 /** Mark the start of a structural top-level declaration (macro/struct/data/import/export) in the fingerprint stream. */
+/** @param {readonly unknown[]} mst @param {string} kind @returns {readonly unknown[]} */
 function xalDeclStart(mst, kind) {
   const curMod = al_at(mst, 0n);
   return xalPushDeclTok(xalPushDeclTok(mst, ("@" + curMod)), ("(" + kind));
 }
 
 /** Append sorted uniqueness and capability mask tokens to the declaration stream and return its SHA-256 hash. */
+/** @param {XalIntMap} u2 @param {XalIntMap} c2 @param {readonly unknown[]} mst @returns {string} */
 function xalFinishScanDecls(u2, c2, mst) {
   const ukeys = mapKeys(u2);
   const drev1 = ((ukeys === null) ? al_at(mst, 6n) : xalPushMaskDeclsLoop("!u:", xalSortStrList(ukeys), u2, al_at(mst, 6n)));
@@ -2594,12 +2813,13 @@ function xalFinishScanDecls(u2, c2, mst) {
 }
 
 /** Check whether the signature scanner state is currently inspecting a defun's return-type or capability header. */
+/** @param {bigint} hst @returns {boolean} */
 function xalScanInHdrP(hst) {
   return (al_bool((hst === 9n)) || (al_bool((hst === 10n)) || (al_bool((hst === 12n)) || (al_bool((hst === 13n)) || al_bool((hst === 14n))))));
 }
 
 /** Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks. */
-/** @param {ReadonlyMap<unknown, unknown>} refs @caps !try @unique refs: !map */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} depth @param {boolean} tq @param {bigint} hst @param {bigint} hkind @param {string} hname @param {bigint} pc @param {XalIntMap} defuns @param {XalIntMap} ldefuns @param {readonly XalStrIntPair[]} topOrd @param {XalUniqStrSet} refs @param {readonly unknown[]} mst @returns {readonly unknown[]} */
 function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst) {
   const curMod = al_at(mst, 0n);
   const inMod = al_bool((!(al_len(curMod) === 0n)));
@@ -2649,7 +2869,7 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
     } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
       const isSpl = (al_bool((c === 44n)) && (al_bool((al_wrap((i + 1n)) < n)) && al_bool((al_at(s, al_wrap((i + 1n))) === 64n))));
       const ni = (al_truthy(isSpl) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
-      const nrefs = (al_truthy(isSpl) ? mapPut(refs, "xa-std-proper-list-p", true) : refs); // !unique
+      const nrefs = (al_truthy(isSpl) ? mapPut(refs, "xa-std-proper-list-p", true) : refs);
       const mstS = (al_truthy(isSpl) ? (al_truthy(inMod) ? mapPut(mst, 13n, mapPut(al_at(mst, 13n), "xa-std-proper-list-p", true)) : mapPut(mst, 12n, mapPut(al_at(mst, 12n), "xa-std-proper-list-p", true))) : mst);
       if ((depth === bdepth)) {
         return xalScanLoop(s, ni, n, depth, (al_bool((c === 39n)) || al_bool((c === 96n))), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstS);
@@ -2718,8 +2938,8 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
       const rawTok = ((al_truthy(isSym) || (!(hst === 0n))) ? ((c === 124n) ? xalBarName(al_sub(s, i, e)) : al_sub(s, i, e)) : "");
       const tok = (al_truthy(hasUp) ? stringDowncase(rawTok) : rawTok);
       const isUspl = (al_truthy(isSym) ? al_equal(tok, "unquote-splicing") : null);
-      const nrefs0 = (al_truthy(isSym) ? mapPut(refs, tok, true) : refs); // !unique
-      const nrefs = (al_truthy(isUspl) ? mapPut(nrefs0, "xa-std-proper-list-p", true) : nrefs0); // !unique
+      const nrefs0 = (al_truthy(isSym) ? mapPut(refs, tok, true) : refs);
+      const nrefs = (al_truthy(isUspl) ? mapPut(nrefs0, "xa-std-proper-list-p", true) : nrefs0);
       const mstTr0 = (al_truthy(isSym) ? (al_truthy(inMod) ? mapPut(mst, 13n, mapPut(al_at(mst, 13n), tok, true)) : mapPut(mst, 12n, mapPut(al_at(mst, 12n), tok, true))) : mst);
       const mstTr = (al_truthy(isUspl) ? (al_truthy(inMod) ? mapPut(mstTr0, 13n, mapPut(al_at(mstTr0, 13n), "xa-std-proper-list-p", true)) : mapPut(mstTr0, 12n, mapPut(al_at(mstTr0, 12n), "xa-std-proper-list-p", true))) : mstTr0);
       if ((depth === bdepth)) {
@@ -2824,6 +3044,7 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
 }
 
 /** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+/** @param {string} s @param {bigint} n @returns {bigint} */
 function xalSkipShebang(s, n) {
   if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
     const nl = bytesFindByte(s, 2n, 10n);
@@ -2838,13 +3059,14 @@ function xalSkipShebang(s, n) {
 }
 
 /** Run the single-pass signature scanner over a source string to produce module/signature metadata. */
-/** @caps !try */
+/** @param {string} src @returns {readonly unknown[]} */
 function xalScanSigs(src) {
   const n = al_len(src);
   return xalScanLoop(src, xalSkipShebang(src, n), n, 0n, null, 0n, 0n, "", 0n, new Map(), new Map(), null, new Map(), ["", new Map(), null, new Map(), new Map(), new Map(), null, 0n, 0n, new Map(), 0n, new Map(), new Map(), new Map()]);
 }
 
 /** Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records. */
+/** @param {readonly XalStrIntPair[]} xs @param {XalStrList} acc @returns {string} */
 function xalPackTopOrdLoop(xs, acc) {
   if ((xs === null)) {
     if ((acc === null)) {
@@ -2861,6 +3083,7 @@ function xalPackTopOrdLoop(xs, acc) {
 }
 
 /** Pack candidate external symbol references (excluding locally defined functions) for dependency resolution. */
+/** @param {XalStrList} keys @param {XalIntMap} defuns @param {XalIntMap} ldefuns @param {XalStrSet} modRaw @param {XalStrSet} topRefs @param {XalStrList} acc @returns {string} */
 function xalPackExtCandsLoop(keys, defuns, ldefuns, modRaw, topRefs, acc) {
   if ((keys === null)) {
     if ((acc === null)) {
@@ -2879,6 +3102,7 @@ function xalPackExtCandsLoop(keys, defuns, ldefuns, modRaw, topRefs, acc) {
 }
 
 /** Pack external module import names (excluding inline-defined modules) into binary records. */
+/** @param {XalStrList} keys @param {XalStrSet} selfMods @param {XalStrList} acc @returns {string} */
 function xalPackImportsLoop(keys, selfMods, acc) {
   if ((keys === null)) {
     if ((acc === null)) {
@@ -2901,7 +3125,7 @@ function xalPackImportsLoop(keys, selfMods, acc) {
  * 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
  * Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
  */
-/** @caps !try */
+/** @param {string} src @param {bigint} sz @param {bigint} mt @param {string} hash16 @returns {readonly unknown[]} */
 function xalScanSummary(src, sz, mt, hash16) {
   {
     // with-arena
@@ -2928,6 +3152,7 @@ function xalScanSummary(src, sz, mt, hash16) {
  * Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
  * Serialize sorted signature cache map entries into the XSG7 binary blob.
  */
+/** @param {XalStrList} keys @param {XalVecMap} cmap @param {XalStrList} acc @returns {string} */
 function xalEncSigEntries(keys, cmap, acc) {
   if ((keys === null)) {
     return bytesConcat(reverse(acc));
@@ -2963,7 +3188,7 @@ function xalEncSigEntries(keys, cmap, acc) {
 }
 
 /** Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file. */
-/** @caps (!io !fs) */
+/** @param {string} key @param {string} cachePath @param {XalVecMap} cmap @caps (!io !fs) @returns {boolean} */
 function xalSaveSigCache(key, cachePath, cmap) {
   const keys = xalSortStrList(mapKeys(cmap));
   const hdr = [bytesU32(xalListLen(keys)), "XSG7"];
@@ -2972,7 +3197,7 @@ function xalSaveSigCache(key, cachePath, cmap) {
 }
 
 /** Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking. */
-/** @param {ReadonlyMap<unknown, unknown>} cmap @unique cmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} buf @param {bigint} pos @param {bigint} n @param {bigint} rem @param {XalUniqVecMap} cmap @returns {XalUniqVecMap} */
 function xalDecSigEntries(buf, pos, n, rem, cmap) {
   if ((rem <= 0n)) {
     if ((pos === n)) {
@@ -3017,7 +3242,7 @@ function xalDecSigEntries(buf, pos, n, rem, cmap) {
 }
 
 /** Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {string} cachePath @caps (!fs-ro !try) @returns {XalVecMap} */
 function xalLoadSigCache(key, cachePath) {
   const buf = xalReadAuthentic(key, cachePath);
   if ((buf === null)) {
@@ -3040,6 +3265,7 @@ function xalLoadSigCache(key, cachePath) {
  * Format externs alist
  * Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
  */
+/** @param {readonly XalStrAnyPair[]} xs @param {XalStrList} acc @returns {XalStrList} */
 function xalFmtExternItems(xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -3061,6 +3287,7 @@ function xalFmtExternItems(xs, acc) {
 }
 
 /** Render the externs signature list written to temporary compiler externs files. */
+/** @param {readonly XalStrAnyPair[]} externs @returns {string} */
 function xalFormatExterns(externs) {
   if ((externs === null)) {
     return "()\n";
@@ -3070,7 +3297,7 @@ function xalFormatExterns(externs) {
 }
 
 /** Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory. */
-/** @caps !fs-ro */
+/** @param {string} text @param {bigint} pos @param {bigint} n @param {string} manDir @param {XalStrList} acc @caps !fs-ro */
 function xalReadManifestLoop(text, pos, n, manDir, acc) {
   if ((pos >= n)) {
     return [reverse(acc), null];
@@ -3116,6 +3343,7 @@ function xalDupDefName(f) {
 }
 
 /** Scan one parsed file's top-level forms for cross-file duplicate definitions under strict or public-only rules. */
+/** @param {readonly unknown[]} forms @param {string} path @param {ReadonlyMap<string, [string, unknown]>} seen @param {boolean} strict */
 function xalDupScanForms(forms, path, seen, strict) {
   if ((forms === null)) {
     return seen;
@@ -3137,7 +3365,7 @@ function xalDupScanForms(forms, path, seen, strict) {
 }
 
 /** Parse and check a list of manifest source files for cross-file duplicate definitions. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} paths @param {ReadonlyMap<string, [string, unknown]>} seen @param {boolean} strict @caps !fs-ro */
 function xalDupScanFiles(paths, seen, strict) {
   if ((paths === null)) {
     return null;
@@ -3152,12 +3380,10 @@ function xalDupScanFiles(paths, seen, strict) {
   }
 }
 
-/** Parse Alien source under xa-try for duplicate-definition checking, returning (nil . nil) on parse error. */
-/** @caps !try */
+/** Parse Alien source via pure try-parse-lisp for duplicate-definition checking, returning (nil . nil) on parse error. */
+/** @param {string} src @returns {[boolean, readonly unknown[]]} */
 function xalDupParse(src) {
-  const r = xaTry((() => {
-  return parseLisp(src);
-}));
+  const r = tryParseLisp(src);
   if (al_eq(al_at(r, 0n), sym("ok"))) {
     return cons(true, al_at(r, 1n));
   } else {
@@ -3166,13 +3392,13 @@ function xalDupParse(src) {
 }
 
 /** Check manifest source files for cross-file duplicate public definitions (private helpers are unit-scoped in XAO). */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} paths @caps !fs-ro */
 function xalManifestDupErr(paths) {
   return xalDupScanFiles(paths, new Map(), null);
 }
 
 /** Read and resolve all source file paths from an Alien manifest file. */
-/** @caps !fs-ro */
+/** @param {string} manifestPath @caps !fs-ro */
 function xalReadManifest(manifestPath) {
   if ((sysStat(manifestPath) === null)) {
     return [null, ("Manifest file not found: " + manifestPath)];
@@ -3183,26 +3409,31 @@ function xalReadManifest(manifestPath) {
 }
 
 /** Construct the 64-byte ELF64 ET_EXEC header for x86-64 (EM_X86_64) or AArch64 (EM_AARCH64). */
+/** @param {bigint} entryVa @param {boolean} isA64 @returns {string} */
 function xalPackEhdrArch(entryVa, isA64) {
   return bytesConcat([bytesByte(127n), "ELF", bytesByte(2n), bytesByte(1n), bytesByte(1n), bytesByte(0n), bytesU64(0n), bytesU32((al_truthy(isA64) ? 11993090n : 4063234n)), bytesU32(1n), bytesU64(entryVa), bytesU64(64n), bytesU64(0n), bytesU32(0n), bytesU32(3670080n), bytesU32(2n), bytesU32(0n)]);
 }
 
 /** Construct the default x86-64 64-byte ELF64 executable header. */
+/** @param {bigint} entryVa @returns {string} */
 function xalPackEhdr(entryVa) {
   return xalPackEhdrArch(entryVa, null);
 }
 
 /** Construct a 56-byte PT_LOAD ELF64 program header with explicit alignment (4 KiB x86-64, 64 KiB AArch64). */
+/** @param {bigint} flags @param {bigint} off @param {bigint} vaddr @param {bigint} filesz @param {bigint} memsz @param {bigint} palign @returns {string} */
 function xalPackPhdrAlign(flags, off, vaddr, filesz, memsz, palign) {
   return bytesConcat([bytesU32(1n), bytesU32(flags), bytesU64(off), bytesU64(vaddr), bytesU64(vaddr), bytesU64(filesz), bytesU64(memsz), bytesU64(palign)]);
 }
 
 /** Construct a 4 KiB-aligned PT_LOAD ELF64 program header. */
+/** @param {bigint} flags @param {bigint} off @param {bigint} vaddr @param {bigint} filesz @param {bigint} memsz @returns {string} */
 function xalPackPhdr(flags, off, vaddr, filesz, memsz) {
   return xalPackPhdrAlign(flags, off, vaddr, filesz, memsz, 4096n);
 }
 
 /** Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds */
+/** @param {string} defsBin @param {bigint} pos @param {bigint} n @param {bigint} baseVa @param {bigint} secLen @param {string} objId @param {string} kind @param {XalIntMap} symVa @returns {readonly unknown[]} */
 function xalRegDefsLoop(defsBin, pos, n, baseVa, secLen, objId, kind, symVa) {
   if ((pos >= n)) {
     return [symVa, null];
@@ -3221,12 +3452,14 @@ function xalRegDefsLoop(defsBin, pos, n, baseVa, secLen, objId, kind, symVa) {
 }
 
 /** Register a section's packed global definitions into the global symbol-to-VA map. */
+/** @param {string} defsBin @param {bigint} baseVa @param {bigint} secLen @param {readonly unknown[]} meta @param {XalIntMap} symVa */
 function xalRegDefs(defsBin, baseVa, secLen, meta, symVa) {
   const r = xalRegDefsLoop(defsBin, 0n, al_len(defsBin), baseVa, secLen, al_at(meta, 0n), al_at(meta, 1n), symVa);
   return [al_at(r, 0n), al_at(r, 1n)];
 }
 
 /** Index objects as (idx . obj) */
+/** @template A @param {readonly A[]} xs @param {bigint} idx @param {readonly [bigint, A][]} acc @returns {readonly [bigint, A][]} */
 function xalIdxList(xs, idx, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -3236,6 +3469,7 @@ function xalIdxList(xs, idx, acc) {
 }
 
 /** Detect and validate homogeneous target architecture across input objects */
+/** @param {XalVecList} objs @param {boolean} seenX64 @param {boolean} seenA64 */
 function xalDetectArchLoop(objs, seenX64, seenA64) {
   if ((objs === null)) {
     if ((al_truthy(seenX64) && al_truthy(seenA64))) {
@@ -3245,7 +3479,7 @@ function xalDetectArchLoop(objs, seenX64, seenA64) {
     }
   } else {
     const obj = head(objs);
-    const a64 = ((al_len(obj) > 22n) ? al_at(obj, 22n) : null);
+    const a64 = al_vec_get_or(obj, 22n, null);
     const nx64 = (al_truthy(seenX64) ? seenX64 : al_bool((!al_truthy(a64))));
     const na64 = (al_truthy(seenA64) ? seenA64 : a64);
     if ((al_truthy(nx64) && al_truthy(na64))) {
@@ -3257,11 +3491,13 @@ function xalDetectArchLoop(objs, seenX64, seenA64) {
 }
 
 /** Verify all input XaoObjects share one target architecture (x86-64 or aarch64), rejecting mixed links. */
+/** @param {XalVecList} objs */
 function xalDetectArch(objs) {
   return xalDetectArchLoop(objs, null, null);
 }
 
 /** Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} curOff @param {XalIntMap} symVa @param {XalIdxIntMap} toffsMap @param {XalStrList} initSymsRev @param {readonly XalIdxObjPair[]} rtRev @param {readonly XalIdxObjPair[]} nonrtRev @param {boolean} isA64 @returns {readonly unknown[]} */
 function xalP1Text(iobjs, curOff, symVa, toffsMap, initSymsRev, rtRev, nonrtRev, isA64, venCounts) {
   if ((iobjs === null)) {
     const pad = xalAlignPad(curOff, 16n);
@@ -3270,14 +3506,7 @@ function xalP1Text(iobjs, curOff, symVa, toffsMap, initSymsRev, rtRev, nonrtRev,
     const nInit = xalListLen(initSyms);
     const symVa2 = mapPut(symVa, "xa_init_program", al_wrap((4194304n + initOff)));
     const initEnd = (al_truthy(isA64) ? al_wrap((initOff + al_wrap((28n + al_wrap((nInit * 4n)))))) : al_wrap((initOff + al_wrap((10n + al_wrap((nInit * 5n)))))));
-    const nInitVen = ((al_truthy(isA64) && al_truthy(venCounts)) ? (() => {
-  const c = venCounts.get(-1n);
-  if (al_truthy(c)) {
-    return c;
-  } else {
-    return 0n;
-  }
-})() : 0n);
+    const nInitVen = ((al_truthy(isA64) && al_truthy(venCounts)) ? al_map_get_or(venCounts, -1n, 0n) : 0n);
     const codeend = al_wrap((initEnd + al_wrap((nInitVen * 16n))));
     if ((al_truthy(isA64) && (al_wrap((codeend - initOff)) > 134217724n))) {
       return [null, null, 0n, 0n, null, null, null, "xa_init_program: AArch64 .text + veneers exceeds 134217724 bytes", 0n];
@@ -3293,14 +3522,7 @@ function xalP1Text(iobjs, curOff, symVa, toffsMap, initSymsRev, rtRev, nonrtRev,
     const isRt = al_at(obj, 2n);
     const tlen = al_len(al_at(obj, 3n));
     const tdefs = al_at(obj, 7n);
-    const nVen = ((al_truthy(isA64) && al_truthy(venCounts)) ? (() => {
-  const c = venCounts.get(idx);
-  if (al_truthy(c)) {
-    return c;
-  } else {
-    return 0n;
-  }
-})() : 0n);
+    const nVen = ((al_truthy(isA64) && al_truthy(venCounts)) ? al_map_get_or(venCounts, idx, 0n) : 0n);
     const vbytes = al_wrap((nVen * 16n));
     if ((al_truthy(isA64) && (!((tlen & 3n) === 0n)))) {
       return [null, null, 0n, 0n, null, null, null, ("Object " + objId + ": malformed AArch64 .text length (not a multiple of 4)"), 0n];
@@ -3323,6 +3545,7 @@ function xalP1Text(iobjs, curOff, symVa, toffsMap, initSymsRev, rtRev, nonrtRev,
 }
 
 /** Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {boolean} isA64 @returns {readonly unknown[]} */
 function xalP1TextStart(iobjs, isA64, venCounts) {
   return xalP1Text(iobjs, 176n, new Map(), new Map(), null, null, null, isA64, venCounts);
 }
@@ -3331,6 +3554,7 @@ function xalP1TextStart(iobjs, isA64, venCounts) {
  * AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
  * Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
  */
+/** @param {bigint} tva @param {bigint} pc @param {bigint} thresh @param {XalIdxIntMap} vmap @param {XalIntList} vlistRev @param {bigint} nextVoff */
 function xalA64AddVeneer(tva, pc, thresh, vmap, vlistRev, nextVoff) {
   const delta = al_wrap((tva - pc));
   const absD = ((delta < 0n) ? al_wrap((0n - delta)) : delta);
@@ -3343,6 +3567,7 @@ function xalA64AddVeneer(tva, pc, thresh, vmap, vlistRev, nextVoff) {
 }
 
 /** Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots. */
+/** @param {string} tr @param {bigint} pos @param {bigint} rlen @param {bigint} objOff @param {XalStrV256} symV256 @param {XalIntMap} symVa @param {bigint} thresh @param {XalIdxIntMap} vmap @param {XalIntList} vlistRev @param {bigint} nextVoff */
 function xalA64ScanObjRels(tr, pos, rlen, objOff, symV256, symVa, thresh, vmap, vlistRev, nextVoff) {
   if ((pos >= rlen)) {
     return [vmap, vlistRev, nextVoff];
@@ -3367,6 +3592,7 @@ function xalA64ScanObjRels(tr, pos, rlen, objOff, symV256, symVa, thresh, vmap, 
 }
 
 /** Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {ReadonlyMap<bigint, XalStrV256>} acc @returns {ReadonlyMap<bigint, XalStrV256>} */
 function xalBuildSymV256Map(iobjs, acc) {
   if ((iobjs === null)) {
     return acc;
@@ -3383,6 +3609,7 @@ function xalBuildSymV256Map(iobjs, acc) {
 }
 
 /** Compute per-object AArch64 veneer tables and slot counts across all linked objects. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} toffsMap @param {ReadonlyMap<bigint, XalStrV256>} symV256Map @param {XalIntMap} symVa @param {bigint} thresh @param {ReadonlyMap<bigint, XalIdxIntMap>} objVmaps @param {ReadonlyMap<bigint, XalIntList>} objVlists @param {XalIdxIntMap} venCounts */
 function xalA64ScanObjs(iobjs, toffsMap, symV256Map, symVa, thresh, objVmaps, objVlists, venCounts) {
   if ((iobjs === null)) {
     return [objVmaps, objVlists, venCounts];
@@ -3410,6 +3637,7 @@ function xalA64ScanObjs(iobjs, toffsMap, symV256Map, symVa, thresh, objVmaps, ob
 }
 
 /** Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets. */
+/** @param {XalStrList} initSyms @param {bigint} curOff @param {XalIntMap} symVa @param {bigint} thresh @param {XalIdxIntMap} vmap @param {XalIntList} vlistRev @param {bigint} nextVoff */
 function xalA64ScanInits(initSyms, curOff, symVa, thresh, vmap, vlistRev, nextVoff) {
   if ((initSyms === null)) {
     return [vmap, vlistRev, nextVoff];
@@ -3426,6 +3654,7 @@ function xalA64ScanInits(initSyms, curOff, symVa, thresh, vmap, vlistRev, nextVo
 }
 
 /** Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} toffsMap @param {ReadonlyMap<bigint, XalStrV256>} symV256Map @param {XalIntMap} symVa @param {bigint} initOff @param {XalStrList} initSyms @param {bigint} initEnd @param {bigint} thresh @returns {readonly unknown[]} */
 function xalCollectA64Veneers(iobjs, toffsMap, symV256Map, symVa, initOff, initSyms, initEnd, thresh) {
   const [objVmaps, objVlists, vc1] = xalA64ScanObjs(iobjs, toffsMap, symV256Map, symVa, thresh, new Map(), new Map(), new Map());
   const [initVmap, initVlRev, codeend] = xalA64ScanInits(initSyms, al_wrap((initOff + 16n)), symVa, thresh, new Map(), null, initEnd);
@@ -3435,6 +3664,7 @@ function xalCollectA64Veneers(iobjs, toffsMap, symV256Map, symVa, initOff, initS
 }
 
 /** Check whether two fixnum-keyed maps hold equal values for every listed key. */
+/** @param {XalIntList} ks @param {XalIdxIntMap} m1 @param {XalIdxIntMap} m2 @returns {boolean} */
 function xalMapFxKeysEq(ks, m1, m2) {
   if ((ks === null)) {
     return true;
@@ -3449,11 +3679,13 @@ function xalMapFxKeysEq(ks, m1, m2) {
 }
 
 /** Test structural equality of two per-object veneer-count maps for fixed-point convergence. */
+/** @param {XalIdxIntMap} m1 @param {XalIdxIntMap} m2 @returns {boolean} */
 function xalMapFxEq(m1, m2) {
   return ((al_len(m1) === al_len(m2)) ? xalMapFxKeysEq(mapKeys(m1), m1, m2) : null);
 }
 
 /** Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {ReadonlyMap<bigint, XalStrV256>} symV256Map @param {bigint} thresh @param {XalIdxIntMap} venCounts @param {bigint} iter @returns {readonly unknown[]} */
 function xalP1LayoutA64Loop(iobjs, symV256Map, thresh, venCounts, iter) {
   if ((iter >= 64n)) {
     return [null, null, 0n, 0n, null, null, null, null, null, null, null, 0n, "AArch64 veneer layout failed to converge"];
@@ -3483,6 +3715,7 @@ function xalP1LayoutA64Loop(iobjs, symV256Map, thresh, venCounts, iter) {
 }
 
 /** Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {boolean} isA64 @param {bigint} veneerThresh @returns {readonly unknown[]} */
 function xalP1LayoutText(iobjs, isA64, veneerThresh) {
   if (al_truthy(isA64)) {
     const symV256Map = xalBuildSymV256Map(iobjs, new Map());
@@ -3494,6 +3727,7 @@ function xalP1LayoutText(iobjs, isA64, veneerThresh) {
 }
 
 /** Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!) */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} curDlen @param {bigint} datavaddr @param {XalIntMap} symVa @param {XalIdxIntMap} cvaMap @returns {readonly unknown[]} */
 function xalP1CdataLoop(iobjs, curDlen, datavaddr, symVa, cvaMap) {
   if ((iobjs === null)) {
     return [curDlen, symVa, cvaMap, null];
@@ -3522,12 +3756,14 @@ function xalP1CdataLoop(iobjs, curDlen, datavaddr, symVa, cvaMap) {
 }
 
 /** Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} curDlen @param {bigint} datavaddr @param {XalIntMap} symVa @param {XalIdxIntMap} cvaMap */
 function xalP1Cdata(iobjs, curDlen, datavaddr, symVa, cvaMap) {
   const r = xalP1CdataLoop(iobjs, curDlen, datavaddr, symVa, cvaMap);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} byteSlot @param {bigint} defSlot @param {string} kind @param {bigint} curDlen @param {bigint} datavaddr @param {XalIntMap} symVa @param {XalIdxIntMap} vaMap @returns {readonly unknown[]} */
 function xalP1GmdataLoop(iobjs, byteSlot, defSlot, kind, curDlen, datavaddr, symVa, vaMap) {
   if ((iobjs === null)) {
     return [curDlen, symVa, vaMap, null];
@@ -3554,6 +3790,7 @@ function xalP1GmdataLoop(iobjs, byteSlot, defSlot, kind, curDlen, datavaddr, sym
 }
 
 /** Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {readonly unknown[]} spec @param {bigint} curDlen @param {bigint} datavaddr @param {XalIntMap} symVa */
 function xalP1GmdataStart(iobjs, spec, curDlen, datavaddr, symVa) {
   const r = xalP1GmdataLoop(iobjs, al_at(spec, 0n), al_at(spec, 1n), al_at(spec, 2n), curDlen, datavaddr, symVa, new Map());
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
@@ -3563,6 +3800,7 @@ function xalP1GmdataStart(iobjs, spec, curDlen, datavaddr, symVa) {
  * Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
  * Decode an EXPORT closure/cstring field into a resolved .cdata VA (when local) or an external symbol string.
  */
+/** @param {string} bin @param {bigint} pos @param {bigint} cdataVa @param {bigint} cdataLen */
 function xalReadExpVaOrSym(bin, pos, cdataVa, cdataLen) {
   const off = xalReadU32At(bin, pos);
   if ((off === 4294967295n)) {
@@ -3575,6 +3813,7 @@ function xalReadExpVaOrSym(bin, pos, cdataVa, cdataLen) {
 }
 
 /** Scan one object's packed EXPORT table, emitting fast-path 24-byte entries unless duplicates or external refs appear. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntPair} cinfo @param {XalStrSet} seen @param {XalVecMap} dups @param {boolean} hasExt @param {bigint} nExps @param {XalStrList} chunks @returns {readonly unknown[]} */
 function xalCollectExpsObj(bin, pos, n, cinfo, seen, dups, hasExt, nExps, chunks) {
   if ((pos >= n)) {
     return [seen, dups, hasExt, nExps, chunks];
@@ -3598,6 +3837,7 @@ function xalCollectExpsObj(bin, pos, n, cinfo, seen, dups, hasExt, nExps, chunks
 }
 
 /** Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} cvaMap @param {XalStrSet} seen @param {XalVecMap} dups @param {boolean} hasExt @param {bigint} nExps @param {XalStrList} chunks @returns {readonly unknown[]} */
 function xalCollectExpsAll(iobjs, cvaMap, seen, dups, hasExt, nExps, chunks) {
   if ((iobjs === null)) {
     const fastBytes = ((al_truthy(hasExt) || (al_len(dups) > 0n)) ? null : bytesConcat(reverse(cons(xalZeros(24n), chunks))));
@@ -3618,6 +3858,7 @@ function xalCollectExpsAll(iobjs, cvaMap, seen, dups, hasExt, nExps, chunks) {
 }
 
 /** Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} cvaMap */
 function xalCollectExpsFast(iobjs, cvaMap) {
   const r = xalCollectExpsAll(iobjs, cvaMap, new Map(), new Map(), null, 0n, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
@@ -3627,6 +3868,7 @@ function xalCollectExpsFast(iobjs, cvaMap) {
  * Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
  * Resolve one object's interned external symbols into a packed u64 VA table, recording any missing symbols.
  */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntMap} symVa @param {XalStrSet} missMap @param {XalStrList} missRev @param {XalStrList} vasRev @param {boolean} hadMiss @returns {readonly unknown[]} */
 function xalResolveObjSymsLoop(bin, pos, n, symVa, missMap, missRev, vasRev, hadMiss) {
   if ((pos >= n)) {
     return [((vasRev === null) ? "" : bytesConcat(reverse(vasRev))), missMap, missRev, hadMiss];
@@ -3644,12 +3886,14 @@ function xalResolveObjSymsLoop(bin, pos, n, symVa, missMap, missRev, vasRev, had
 }
 
 /** Resolve an object's rel-syms binary against global sym-va and accumulate unresolved symbol names. */
+/** @param {string} rbin @param {XalIntMap} symVa @param {XalStrSet} missMap @param {XalStrList} missRev */
 function xalResolveObj(rbin, symVa, missMap, missRev) {
   const r = xalResolveObjSymsLoop(rbin, 0n, al_len(rbin), symVa, missMap, missRev, null, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIntMap} symVa @param {XalStrSet} missMap @param {XalStrList} missRev @param {XalIdxStrMap} vasMap @param {readonly XalIdxObjPair[]} missIobjs @returns {readonly unknown[]} */
 function xalResolveAllObjsLoop(iobjs, symVa, missMap, missRev, vasMap, missIobjs) {
   if ((iobjs === null)) {
     return [vasMap, missMap, missRev, reverse(missIobjs)];
@@ -3667,12 +3911,14 @@ function xalResolveAllObjsLoop(iobjs, symVa, missMap, missRev, vasMap, missIobjs
 }
 
 /** Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIntMap} symVa */
 function xalResolveAllObjs(iobjs, symVa) {
   const r = xalResolveAllObjsLoop(iobjs, symVa, new Map(), null, new Map(), null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration. */
+/** @param {XalStrList} syms @returns {boolean} */
 function xalHasXcloSym(syms) {
   if ((syms === null)) {
     return null;
@@ -3687,6 +3933,7 @@ function xalHasXcloSym(syms) {
 }
 
 /** Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map! */
+/** @param {string} xbin @param {bigint} pos @param {bigint} n @param {bigint} cva @param {bigint} cdataLen @param {XalStrSet} needMap @param {XalIntMap} symVa @returns {XalIntMap} */
 function xalScanXcloDefsLoop(xbin, pos, n, cva, cdataLen, needMap, symVa) {
   if ((pos >= n)) {
     return symVa;
@@ -3707,6 +3954,7 @@ function xalScanXcloDefsLoop(xbin, pos, n, cva, cdataLen, needMap, symVa) {
 }
 
 /** Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} cvaMap @param {XalStrSet} needMap @param {XalIntMap} symVa @returns {XalIntMap} */
 function xalResolveLazyXclo(iobjs, cvaMap, needMap, symVa) {
   if ((iobjs === null)) {
     return symVa;
@@ -3725,6 +3973,7 @@ function xalResolveLazyXclo(iobjs, cvaMap, needMap, symVa) {
 }
 
 /** Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va. */
+/** @param {readonly XalIdxObjPair[]} missIobjs @param {XalIntMap} symVa @param {XalIdxStrMap} vasMap @param {XalStrSet} mm @param {XalStrList} mr */
 function xalReresolveMissedObjs(missIobjs, symVa, vasMap, mm, mr) {
   if ((missIobjs === null)) {
     return [vasMap, mm, mr];
@@ -3738,6 +3987,7 @@ function xalReresolveMissedObjs(missIobjs, symVa, vasMap, mm, mr) {
 }
 
 /** Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries. */
+/** @param {XalStrList} syms @param {XalIntMap} symVa @param {XalStrSet} missMap @param {XalStrList} missRev */
 function xalCheckSymList(syms, symVa, missMap, missRev) {
   if ((syms === null)) {
     return [missMap, missRev];
@@ -3752,6 +4002,7 @@ function xalCheckSymList(syms, symVa, missMap, missRev) {
 }
 
 /** Collect any external string symbols referenced by exports (only called when has-ext=t) */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntPair} cinfo @param {XalIntMap} symVa @param {XalStrSet} mm @param {XalStrList} mr @returns {readonly unknown[]} */
 function xalCollectExtExpObj(bin, pos, n, cinfo, symVa, mm, mr) {
   if ((pos >= n)) {
     return [mm, mr];
@@ -3771,6 +4022,7 @@ function xalCollectExtExpObj(bin, pos, n, cinfo, symVa, mm, mr) {
 }
 
 /** Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} cvaMap @param {XalIntMap} symVa @param {XalStrSet} mm @param {XalStrList} mr */
 function xalCollectExtExpAll(iobjs, cvaMap, symVa, mm, mr) {
   if ((iobjs === null)) {
     return [mm, mr];
@@ -3793,6 +4045,7 @@ function xalCollectExtExpAll(iobjs, cvaMap, symVa, mm, mr) {
  * Slow-path export table builder (only used when duplicate exports OR external export syms exist!)
  * Preserves EXACT first-seen insertion order with last-defun-wins via tiny dups & dup-done maps!
  */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntPair} cinfo @param {XalVecMap} dups @param {XalStrSet} dupDone @param {XalIntMap} symVa @param {XalStrSet} mm @param {XalStrList} mr @param {XalStrList} chunks @returns {readonly unknown[]} */
 function xalBuildExpsSlowObj(bin, pos, n, cinfo, dups, dupDone, symVa, mm, mr, chunks) {
   if ((pos >= n)) {
     return [dupDone, mm, mr, chunks];
@@ -3828,6 +4081,7 @@ function xalBuildExpsSlowObj(bin, pos, n, cinfo, dups, dupDone, symVa, mm, mr, c
 }
 
 /** Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} cvaMap @param {XalVecMap} dups @param {XalStrSet} dupDone @param {XalIntMap} symVa @param {XalStrSet} mm @param {XalStrList} mr @param {XalStrList} chunks @returns {readonly unknown[]} */
 function xalBuildExpsSlowAll(iobjs, cvaMap, dups, dupDone, symVa, mm, mr, chunks) {
   if ((iobjs === null)) {
     return [(al_truthy(mr) ? "" : bytesConcat(reverse(cons(xalZeros(24n), chunks)))), mm, mr];
@@ -3847,12 +4101,14 @@ function xalBuildExpsSlowAll(iobjs, cvaMap, dups, dupDone, symVa, mm, mr, chunks
 }
 
 /** Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {readonly unknown[]} cfg @param {XalIntMap} symVa @param {XalStrSet} mm @param {XalStrList} mr */
 function xalBuildExpsSlow(iobjs, cfg, symVa, mm, mr) {
   const r = xalBuildExpsSlowAll(iobjs, al_at(cfg, 0n), al_at(cfg, 1n), new Map(), symVa, mm, mr, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n)];
 }
 
 /** Take at most the first k elements from a list (used to bound missing-symbol diagnostics). */
+/** @template A @param {readonly A[]} xs @param {bigint} k @param {readonly A[]} acc @returns {readonly A[]} */
 function xalTakeN(xs, k, acc) {
   if (((xs === null) || (k <= 0n))) {
     return reverse(acc);
@@ -3862,6 +4118,7 @@ function xalTakeN(xs, k, acc) {
 }
 
 /** Format up to 20 unresolved symbol names (plus remaining count) into a link error message. */
+/** @param {XalStrList} missList @returns {string} */
 function xalFormatMissing(missList) {
   const tot = xalListLen(missList);
   const prev = stringJoin(xalTakeN(missList, 20n, null), ", ");
@@ -3873,6 +4130,7 @@ function xalFormatMissing(missList) {
  * Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
  * Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
  */
+/** @param {bigint} tc @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 */
 function xalResolveTarget(tc, baseVas, vasV256) {
   if ((tc >= 2147483648n)) {
     const bva = al_at(baseVas, ((tc >> 29n) & 3n));
@@ -3887,6 +4145,7 @@ function xalResolveTarget(tc, baseVas, vasV256) {
 }
 
 /** Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks. */
+/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
 function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV256, prev, chunks, objId) {
   if ((pos >= rend)) {
     const c2 = ((prev < tlim) ? cons(al_sub(tbytes, prev, tlim), chunks) : chunks);
@@ -3917,6 +4176,7 @@ function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV
 }
 
 /** Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice. */
+/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {readonly unknown[]} a64Cfg @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
 function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV256, a64Cfg, prev, chunks, objId) {
   if ((pos >= rend)) {
     const c2 = ((prev < tlim) ? cons(al_sub(tbytes, prev, tlim), chunks) : chunks);
@@ -3992,6 +4252,7 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
 }
 
 /** Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer. */
+/** @param {string} cbytes @param {bigint} clen @param {string} relBin @param {bigint} pos @param {bigint} rlen @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
 function xalPatchCdataLoop(cbytes, clen, relBin, pos, rlen, baseVas, vasV256, prev, chunks, objId) {
   if ((pos >= rlen)) {
     const c2 = ((prev < clen) ? cons(al_sub(cbytes, prev, clen), chunks) : chunks);
@@ -4023,6 +4284,7 @@ function xalPatchCdataLoop(cbytes, clen, relBin, pos, rlen, baseVas, vasV256, pr
  * kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
  * Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
  */
+/** @param {readonly unknown[]} job @returns {readonly unknown[]} */
 function xalExecPatchJob(job) {
   {
     // with-arena
@@ -4031,7 +4293,7 @@ function xalExecPatchJob(job) {
     const bvas = al_at(job, 6n);
     const vasV256 = xalU64binToV256(al_at(job, 7n));
     const oid = al_at(job, 8n);
-    const a64Cfg = ((al_len(job) > 10n) ? al_at(job, 10n) : null);
+    const a64Cfg = al_vec_get_or(job, 10n, null);
     if ((kind === 0n)) {
       const tb = al_at(job, 2n);
       const tr = al_at(job, 3n);
@@ -4072,7 +4334,7 @@ function xalExecPatchJob(job) {
 }
 
 /** Actor worker loop receiving relocation patch jobs and returning tagged patched byte chunks until nil shutdown. */
-/** @caps !actors */
+/** @param {Pid} parent @caps !actors */
 function xalPatchWorkerLoop(parent) {
   const cont = (() => {
   const __xar_msg = recv(); // recv-match
@@ -4092,7 +4354,7 @@ function xalPatchWorkerLoop(parent) {
 }
 
 /** Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error. */
-/** @caps !actors */
+/** @param {XalVecList} remJobs @param {bigint} pending @param {ReadonlyMap<bigint, unknown>} pmap @caps !actors */
 function xalPatchPoolLoop(remJobs, pending, pmap, firstErr) {
   if ((pending <= 0n)) {
     return [pmap, firstErr];
@@ -4115,6 +4377,7 @@ function xalPatchPoolLoop(remJobs, pending, pmap, firstErr) {
 }
 
 /** Run relocation patch jobs sequentially when workers <= 1 or only one job exists. */
+/** @param {XalVecList} jobs @param {ReadonlyMap<bigint, unknown>} pmap */
 function xalPatchSeqLoop(jobs, pmap) {
   if ((jobs === null)) {
     return [pmap, null];
@@ -4129,7 +4392,7 @@ function xalPatchSeqLoop(jobs, pmap) {
 }
 
 /** Spawn n actor workers for parallel relocation patching. */
-/** @caps !actors */
+/** @param {Pid} parent @param {bigint} n @param {readonly Pid[]} acc @caps !actors @returns {readonly Pid[]} */
 function xalSpawnPatchWorkers(parent, n, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -4139,7 +4402,7 @@ function xalSpawnPatchWorkers(parent, n, acc) {
 }
 
 /** Execute relocation patch jobs either sequentially or across a work-stealing LPT actor pool. */
-/** @caps !actors */
+/** @param {XalVecList} jobs @param {bigint} workers @caps !actors */
 function xalRunPatchJobs(jobs, workers) {
   if ((jobs === null)) {
     return [new Map(), null];
@@ -4155,6 +4418,7 @@ function xalRunPatchJobs(jobs, workers) {
 }
 
 /** Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers! */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} toffsMap @param {XalIdxIntMap} gvaMap @param {XalIdxIntMap} mvaMap @param {XalIdxIntMap} cvaMap @param {XalIdxStrMap} vasMap @param {bigint} workers @param {XalVecList} acc @returns {XalVecList} */
 function xalBuildPatchJobs(iobjs, toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, acc) {
   if ((iobjs === null)) {
     return reverse(acc);
@@ -4212,6 +4476,7 @@ function xalBuildPatchJobs(iobjs, toffsMap, gvaMap, mvaMap, cvaMap, vasMap, work
  * Final chunk assembly helpers (only ~250 whole-section chunks!)
  * Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
  */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalIdxIntMap} toffsMap @param {bigint} curOff @param {ReadonlyMap<bigint, unknown>} pmap @param {boolean} isA64 @param {XalStrList} chunks */
 function xalEmitTextsPatched(iobjs, toffsMap, curOff, pmap, isA64, objVlists, chunks) {
   if ((iobjs === null)) {
     return [curOff, chunks];
@@ -4251,6 +4516,7 @@ function xalEmitTextsPatched(iobjs, toffsMap, curOff, pmap, isA64, objVlists, ch
 }
 
 /** Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program. */
+/** @param {XalStrList} initSyms @param {bigint} curOff @param {XalIntMap} symVa @param {XalStrList} chunks */
 function xalEmitInitCalls(initSyms, curOff, symVa, chunks) {
   if ((initSyms === null)) {
     return [al_wrap((curOff + 2n)), cons(xalBytesOf([201n, 195n]), chunks), null];
@@ -4267,6 +4533,7 @@ function xalEmitInitCalls(initSyms, curOff, symVa, chunks) {
 }
 
 /** Emit AArch64 BL calls (via veneers when out of range) for each unit init routine plus epilogue in xa_init_program. */
+/** @param {XalStrList} initSyms @param {bigint} curOff @param {XalIntMap} symVa @param {bigint} veneerThresh @param {XalStrList} chunks */
 function xalEmitInitCallsA64(initSyms, curOff, symVa, veneerMap, veneerThresh, chunks) {
   if ((initSyms === null)) {
     const c1 = cons(bytesU32(3596551104n), cons(bytesU32(2831252477n), cons(bytesU32(2432697279n), chunks)));
@@ -4294,6 +4561,7 @@ function xalEmitInitCallsA64(initSyms, curOff, symVa, veneerMap, veneerThresh, c
 }
 
 /** Emit 16-byte AArch64 x16 absolute-branch veneer trampolines (movz/movk/movk/br x16) for each target VA. */
+/** @param {XalIntList} tvas @param {bigint} curOff @param {XalStrList} chunks */
 function xalEmitA64Veneers(tvas, curOff, chunks) {
   if ((tvas === null)) {
     return [curOff, chunks];
@@ -4309,6 +4577,7 @@ function xalEmitA64Veneers(tvas, curOff, chunks) {
 }
 
 /** Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} curDlen @param {ReadonlyMap<bigint, unknown>} pmap @param {XalStrList} chunks */
 function xalEmitCdatasPatched(iobjs, curDlen, pmap, chunks) {
   if ((iobjs === null)) {
     return [curDlen, chunks];
@@ -4336,6 +4605,7 @@ function xalEmitCdatasPatched(iobjs, curDlen, pmap, chunks) {
 }
 
 /** Assemble 8-byte-aligned .gdata or .mdata sections into the ELF data segment chunk list. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {bigint} byteSlot @param {bigint} defSlot @param {bigint} curDlen @param {XalStrList} chunks */
 function xalEmitGmdatas(iobjs, byteSlot, defSlot, curDlen, chunks) {
   if ((iobjs === null)) {
     return [curDlen, chunks];
@@ -4356,6 +4626,7 @@ function xalEmitGmdatas(iobjs, byteSlot, defSlot, curDlen, chunks) {
 }
 
 /** Sum total packed 8-byte relocation entries across all objects for link statistics. */
+/** @param {XalVecList} objs @param {bigint} slot @param {bigint} acc @returns {bigint} */
 function xalCountRelsLoop(objs, slot, acc) {
   if ((objs === null)) {
     return acc;
@@ -4365,7 +4636,7 @@ function xalCountRelsLoop(objs, slot, acc) {
 }
 
 /** Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map. */
-/** @param {ReadonlyMap<unknown, unknown>} mp @unique mp: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {XalUniqOwnerMaskMap} mp @returns {XalUniqOwnerMaskMap} */
 function xalCollectAllUexpBin(bin, pos, n, oi, mp) {
   if ((pos >= n)) {
     return mp;
@@ -4377,7 +4648,7 @@ function xalCollectAllUexpBin(bin, pos, n, oi, mp) {
 }
 
 /** Collect all exported !unique parameter bitmasks across all linked objects. */
-/** @param {ReadonlyMap<unknown, unknown>} mp @unique mp: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalUniqOwnerMaskMap} mp @returns {XalUniqOwnerMaskMap} */
 function xalCollectAllUexp(iobjs, mp) {
   if ((iobjs === null)) {
     return mp;
@@ -4391,6 +4662,7 @@ function xalCollectAllUexp(iobjs, mp) {
 }
 
 /** Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent. */
+/** @param {string} s */
 function xalOptStripU(s) {
   const n = al_len(s);
   if (((n >= 3n) && al_truthy(stringEqAt(s, al_wrap((n - 2n)), "$u")))) {
@@ -4401,6 +4673,7 @@ function xalOptStripU(s) {
 }
 
 /** Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks. */
+/** @param {string} sym_2 */
 function xalParseRelSym(sym_2) {
   const n = al_len(sym_2);
   if (((n >= 5n) && al_truthy(stringEqAt(sym_2, 0n, "xfn:")))) {
@@ -4419,6 +4692,7 @@ function xalParseRelSym(sym_2) {
 }
 
 /** Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set. */
+/** @param {string} kind @param {string} fn @param {bigint} oi @param {XalIntMap} objUchk @param {XalOwnerMaskMap} allUexp */
 function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp) {
   const exp = allUexp.get(fn);
   if ((exp === null)) {
@@ -4439,6 +4713,7 @@ function xalCheckOneUniq(kind, fn, oi, objUchk, allUexp) {
 }
 
 /** Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT. */
+/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {XalIntMap} objUchk @param {XalOwnerMaskMap} allUexp */
 function xalCheckObjUniqRels(rbin, pos, n, oi, objUchk, allUexp) {
   if ((pos >= n)) {
     return null;
@@ -4467,6 +4742,7 @@ function xalCheckObjUniqRels(rbin, pos, n, oi, objUchk, allUexp) {
 }
 
 /** Verify !unique contract consistency for every object's external relocations. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalOwnerMaskMap} allUexp */
 function xalVerifyUniqLinksLoop(iobjs, allUexp) {
   if ((iobjs === null)) {
     return null;
@@ -4491,6 +4767,7 @@ function xalVerifyUniqLinksLoop(iobjs, allUexp) {
 }
 
 /** Run cross-unit !unique contract and non-escaping closure verification across all linked XaoObjects. */
+/** @param {readonly XalIdxObjPair[]} iobjs */
 function xalVerifyUniqLinks(iobjs) {
   {
     // with-arena
@@ -4504,7 +4781,7 @@ function xalVerifyUniqLinks(iobjs) {
 }
 
 /** Aggregate all CAP_EXPORT masks plus global EFF_ESCAPE and PURE_IND_CALL flags across all linked objects. */
-/** @param {ReadonlyMap<unknown, unknown>} allCexp @unique allCexp: !map */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalUniqOwnerMaskMap} allCexp @param {boolean} anyEe @param {boolean} anyPic @returns {readonly unknown[]} */
 function xalCollectCapInfo(iobjs, allCexp, anyEe, anyPic) {
   if ((iobjs === null)) {
     return [allCexp, anyEe, anyPic];
@@ -4514,7 +4791,7 @@ function xalCollectCapInfo(iobjs, allCexp, anyEe, anyPic) {
     const obj = tail(pair);
     const ce = al_at(obj, 18n);
     const clen = al_len(ce);
-    const nce = ((clen === 0n) ? allCexp : xalCollectAllUexpBin(ce, 0n, clen, oi, allCexp)); // !unique
+    const nce = ((clen === 0n) ? allCexp : xalCollectAllUexpBin(ce, 0n, clen, oi, allCexp));
     const nee = (al_truthy(anyEe) ? anyEe : al_at(obj, 20n));
     const npic = (al_truthy(anyPic) ? anyPic : al_at(obj, 21n));
     return xalCollectCapInfo(tail(iobjs), nce, nee, npic);
@@ -4522,6 +4799,7 @@ function xalCollectCapInfo(iobjs, allCexp, anyEe, anyPic) {
 }
 
 /** Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules. */
+/** @param {string} kind @param {string} fn @param {bigint} oi @param {boolean} objEe @param {XalIntMap} objCchk @param {XalOwnerMaskMap} allCexp */
 function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp) {
   const exp = allCexp.get(fn);
   if ((exp === null)) {
@@ -4563,6 +4841,7 @@ function xalCheckOneCap(kind, fn, oi, objEe, objCchk, allCexp) {
 }
 
 /** Verify cross-unit capability masks and reject effectful closure escapes without !dyn. */
+/** @param {string} rbin @param {bigint} pos @param {bigint} n @param {bigint} oi @param {boolean} objEe @param {XalIntMap} objCchk @param {XalOwnerMaskMap} allCexp */
 function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp) {
   if ((pos >= n)) {
     return null;
@@ -4591,6 +4870,7 @@ function xalCheckObjCapRels(rbin, pos, n, oi, objEe, objCchk, allCexp) {
 }
 
 /** Verify capability contract consistency for every object's external relocations. */
+/** @param {readonly XalIdxObjPair[]} iobjs @param {XalOwnerMaskMap} allCexp */
 function xalVerifyCapLinksLoop(iobjs, allCexp) {
   if ((iobjs === null)) {
     return null;
@@ -4616,6 +4896,7 @@ function xalVerifyCapLinksLoop(iobjs, allCexp) {
 }
 
 /** Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures. */
+/** @param {readonly XalIdxObjPair[]} iobjs */
 function xalVerifyCapLinks(iobjs) {
   {
     // with-arena
@@ -4638,7 +4919,7 @@ function xalVerifyCapLinks(iobjs) {
  * stats-vec: #(out-elf elf-bytes code-bytes data-bytes bss-bytes symbols exports rel32 rel64)
  * Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
  */
-/** @caps (!fs !exec !actors !try) */
+/** @param {XalVecList} objs @param {string} outElf @param {bigint} bssSize @param {bigint} workers @param {bigint} veneerThresh @caps (!fs !exec !actors !try) */
 function xalLinkXaoObjectsWithThresh(objs, outElf, bssSize, workers, veneerThresh) {
   if ((objs === null)) {
     return [null, "Cannot link empty object list"];
@@ -4746,13 +5027,13 @@ function xalLinkXaoObjectsWithThresh(objs, outElf, bssSize, workers, veneerThres
 }
 
 /** Link XaoObjects into an ELF64 executable using the default 128 MiB AArch64 veneer threshold. */
-/** @caps (!fs !exec !actors !try) */
+/** @param {XalVecList} objs @param {string} outElf @param {bigint} bssSize @param {bigint} workers @caps (!fs !exec !actors !try) */
 function xalLinkXaoObjects(objs, outElf, bssSize, workers) {
   return xalLinkXaoObjectsWithThresh(objs, outElf, bssSize, workers, 134217728n);
 }
 
 /** Concatenate ELF64 headers, patched .text, synthesized xa_init_program, .data segments, and atomically publish the binary. */
-/** @caps (!fs !exec !try) */
+/** @param {readonly unknown[]} st @caps (!fs !exec !try) */
 function xalLinkEmitElf64(st) {
   const startVa = al_at(st, 0n);
   const codeend = al_at(st, 1n);
@@ -4826,7 +5107,7 @@ function xalLinkEmitElf64(st) {
 }
 
 /** Send one initial job to each spawned actor worker and return remaining queued jobs plus active count. */
-/** @caps !actors */
+/** @template A @param {readonly Pid[]} pids @param {readonly A[]} jobs @param {bigint} pending @caps !actors */
 function xalDispatchInit(pids, jobs, pending) {
   if (((pids === null) || (jobs === null))) {
     return [jobs, pending];
@@ -4840,7 +5121,7 @@ function xalDispatchInit(pids, jobs, pending) {
  * 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
  * Read a source file under xa-try, returning nil on I/O error.
  */
-/** @caps (!fs-ro !try) */
+/** @param {string} path @caps (!fs-ro !try) */
 function xalReadInput(path) {
   const result = xaTry((() => {
   return readFile(path);
@@ -4853,7 +5134,7 @@ function xalReadInput(path) {
 }
 
 /** Stat and read a non-directory file without !try for worker actor contexts. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro */
 function xalReadInputNotry(path) {
   const st = sysStat(path);
   if (((st === null) || al_truthy(nth(3n, st)))) {
@@ -4864,7 +5145,7 @@ function xalReadInputNotry(path) {
 }
 
 /** Stat, read, and SHA-256 hash a worker's assigned batch of source files off the main heap. */
-/** @caps (!fs-ro !try) */
+/** @param {readonly XalIntStrPair[]} items @param {XalVecList} acc @caps (!fs-ro !try) @returns {readonly unknown[]} */
 function xalHashBatchLoop(items, acc) {
   if ((items === null)) {
     return [sym("ok"), reverse(acc)];
@@ -4889,17 +5170,19 @@ function xalHashBatchLoop(items, acc) {
 }
 
 /** Actor worker entrypoint that hashes a batch of source files and replies to the coordinator. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {Pid} parent @param {readonly XalIntStrPair[]} batch @caps (!fs-ro !actors !try) */
 function xalHashWorkerFn(parent, batch) {
   return send(parent, xalHashBatchLoop(batch, null));
 }
 
 /** Prepend an item into bucket bi of a round-robin worker batch vector. */
+/** @template A @param {readonly (readonly A[])[]} bvec @param {bigint} bi @param {A} item @returns {readonly (readonly A[])[]} */
 function xalBucketAdd(bvec, bi, item) {
   return mapPut(bvec, bi, cons(item, al_at(bvec, bi)));
 }
 
 /** Partition manifest paths round-robin across nw worker buckets for parallel content hashing. */
+/** @param {XalStrList} paths @param {bigint} idx @param {bigint} nw @param {readonly (readonly XalIntStrPair[])[]} bvec @returns {readonly (readonly XalIntStrPair[])[]} */
 function xalSplitBatchesLoop(paths, idx, nw, bvec) {
   if ((paths === null)) {
     return bvec;
@@ -4910,6 +5193,7 @@ function xalSplitBatchesLoop(paths, idx, nw, bvec) {
 }
 
 /** Allocate a vector of n nil slots to hold worker job buckets. */
+/** @param {bigint} n @param {readonly (readonly XalIntStrPair[])[]} acc @returns {readonly (readonly XalIntStrPair[])[]} */
 function xalMakeNilVecLoop(n, acc) {
   if ((n <= 0n)) {
     return vec(...acc);
@@ -4919,7 +5203,7 @@ function xalMakeNilVecLoop(n, acc) {
 }
 
 /** Spawn one content-hashing actor per populated bucket. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {readonly (readonly XalIntStrPair[])[]} bvec @param {bigint} i @param {bigint} nw @param {Pid} parent @caps (!fs-ro !actors !try) */
 function xalSpawnHashBatches(bvec, i, nw, parent) {
   if ((i >= nw)) {
     return null;
@@ -4930,6 +5214,7 @@ function xalSpawnHashBatches(bvec, i, nw, parent) {
 }
 
 /** Merge a worker's returned (idx, path, size, mtime, hash16) records into the index map. */
+/** @param {XalVecList} ents @param {XalIdxVecMap} hmap @returns {XalIdxVecMap} */
 function xalInsertHashBatch(ents, hmap) {
   if ((ents === null)) {
     return hmap;
@@ -4940,7 +5225,7 @@ function xalInsertHashBatch(ents, hmap) {
 }
 
 /** Collect results from all spawned hashing workers, preserving the first I/O error if any. */
-/** @caps !actors */
+/** @param {bigint} rem @param {XalIdxVecMap} hmap @caps !actors */
 function xalRecvHashBatches(rem, hmap, firstErr) {
   if ((rem <= 0n)) {
     return [hmap, firstErr];
@@ -4966,6 +5251,7 @@ function xalRecvHashBatches(rem, hmap, firstErr) {
 }
 
 /** Reconstruct the manifest-ordered fstats list from the index-keyed hash result map. */
+/** @param {XalIdxVecMap} hmap @param {bigint} i @param {bigint} n @param {XalVecList} acc @returns {XalVecList} */
 function xalCollectOrderedFstats(hmap, i, n, acc) {
   if ((i >= n)) {
     return reverse(acc);
@@ -4975,7 +5261,7 @@ function xalCollectOrderedFstats(hmap, i, n, acc) {
 }
 
 /** Stat, read, and SHA-256 hash manifest source files sequentially when workers <= 1 or < 8 files. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} paths @param {bigint} idx @param {XalVecList} acc @caps (!fs-ro !try) */
 function xalHashSeqFstats(paths, idx, acc) {
   if ((paths === null)) {
     return [reverse(acc), null];
@@ -4998,7 +5284,7 @@ function xalHashSeqFstats(paths, idx, acc) {
 }
 
 /** Content-hash all manifest source files (in parallel via actors for >= 8 files) to drive plan and sig caching. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {XalStrList} paths @param {bigint} workers @caps (!fs-ro !actors !try) */
 function xalHashAllSources(paths, workers) {
   const n = xalListLen(paths);
   if (((workers <= 1n) || (n < 8n))) {
@@ -5020,7 +5306,7 @@ function xalHashAllSources(paths, workers) {
  * 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
  * Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
  */
-/** @caps (!fs-ro !try) */
+/** @param {string} path @param {string} expected @caps (!fs-ro !try) */
 function xalReadMatchingSource(path, expected) {
   const source = xalReadInput(path);
   if ((al_truthy(source) && al_equal(xalHash16(source), expected))) {
@@ -5031,7 +5317,7 @@ function xalReadMatchingSource(path, expected) {
 }
 
 /** Re-read a source file without !try and verify its SHA-256 matches the expected digest (TOCTOU guard). */
-/** @caps !fs-ro */
+/** @param {string} path @param {string} expected @caps !fs-ro */
 function xalReadMatchingSourceNotry(path, expected) {
   const source = xalReadInputNotry(path);
   if ((al_truthy(source) && al_equal(xalHash16(source), expected))) {
@@ -5042,7 +5328,7 @@ function xalReadMatchingSourceNotry(path, expected) {
 }
 
 /** Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary. */
-/** @caps (!fs-ro !try) */
+/** @param {readonly unknown[]} job @caps (!fs-ro !try) */
 function xalScanMatchingSource(job) {
   const source = xalReadMatchingSource(al_at(job, 1n), al_at(job, 4n));
   if ((source === null)) {
@@ -5053,7 +5339,7 @@ function xalScanMatchingSource(job) {
 }
 
 /** Actor worker loop receiving signature-scan jobs and replying with scanned summaries until nil shutdown. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {Pid} parent @caps (!fs-ro !actors !try) */
 function xalScanWorkerLoop(parent) {
   const cont = (() => {
   const __xar_msg = recv(); // recv-match
@@ -5073,7 +5359,7 @@ function xalScanWorkerLoop(parent) {
 }
 
 /** Coordinator loop feeding signature-scan misses to workers and collecting indexed scan results. */
-/** @caps !actors */
+/** @param {XalVecList} remJobs @param {bigint} pending @param {ReadonlyMap<bigint, unknown>} resMap @caps !actors @returns {ReadonlyMap<bigint, unknown>} */
 function xalScanPoolLoop(remJobs, pending, resMap) {
   if ((pending <= 0n)) {
     return resMap;
@@ -5104,7 +5390,7 @@ function xalScanPoolLoop(remJobs, pending, resMap) {
 }
 
 /** Scan signature-cache misses sequentially when workers <= 1 or only one miss exists. */
-/** @caps (!fs-ro !try) */
+/** @param {XalVecList} misses @param {ReadonlyMap<bigint, unknown>} acc @caps (!fs-ro !try) @returns {ReadonlyMap<bigint, unknown>} */
 function xalRunScanSeq(misses, acc) {
   if ((misses === null)) {
     return acc;
@@ -5116,7 +5402,7 @@ function xalRunScanSeq(misses, acc) {
 }
 
 /** Spawn n actor workers for parallel Lisp signature scanning. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {Pid} parent @param {bigint} n @param {readonly Pid[]} acc @caps (!fs-ro !actors !try) @returns {readonly Pid[]} */
 function xalSpawnScanWorkers(parent, n, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -5126,7 +5412,7 @@ function xalSpawnScanWorkers(parent, n, acc) {
 }
 
 /** Scan all signature-cache misses either sequentially or via an LPT-sorted actor pool. */
-/** @caps (!fs-ro !actors !try) */
+/** @param {XalVecList} misses @param {bigint} workers @caps (!fs-ro !actors !try) @returns {ReadonlyMap<bigint, unknown>} */
 function xalRunScanMisses(misses, workers) {
   if ((misses === null)) {
     return new Map();
@@ -5145,6 +5431,7 @@ function xalRunScanMisses(misses, workers) {
  * 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
  * Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
  */
+/** @param {string} s @param {bigint} maxn @returns {string} */
 function xalTailStr(s, maxn) {
   const n = al_len(s);
   if ((n <= maxn)) {
@@ -5155,6 +5442,7 @@ function xalTailStr(s, maxn) {
 }
 
 /** Map a legacy XAO1 compiler entrypoint name to its direct binary XAO6 counterpart. */
+/** @param {string} fn */
 function xalXao6EntryName(fn) {
   if (al_equal(fn, "xa-compile-xao")) {
     return "xa-compile-xao6";
@@ -5174,6 +5462,7 @@ function xalXao6EntryName(fn) {
 }
 
 /** Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available. */
+/** @param {XalStrList} cmd @returns {XalStrList} */
 function xalXao6Cmd(cmd) {
   if ((pairp(cmd) && pairp(tail(cmd)) && pairp(tail(tail(cmd))) && al_equal(head(tail(cmd)), "--call"))) {
     const x6 = xalXao6EntryName(nth(2n, cmd));
@@ -5188,12 +5477,13 @@ function xalXao6Cmd(cmd) {
 }
 
 /** Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints. */
+/** @param {string} outS @param {string} errS @returns {boolean} */
 function xalXao6MissingErrP(outS, errS) {
   return (al_bool((stringFind(errS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(outS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(errS, "Unknown --call function", 0n) >= 0n)) || al_bool((stringFind(outS, "Unknown --call function", 0n) >= 0n)))));
 }
 
 /** Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1. */
-/** @caps (!io !fs !exec) */
+/** @param {XalStrList} cmd @param {string} tmpXao1 @caps (!io !fs !exec) */
 function xalCompileOneXaoExec(cmd, tmpXao1) {
   const x6Cmd = xalXao6Cmd(cmd);
   if ((x6Cmd === null)) {
@@ -5213,7 +5503,7 @@ function xalCompileOneXaoExec(cmd, tmpXao1) {
 }
 
 /** Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2. */
-/** @caps (!io !fs !exec) */
+/** @param {XalStrList} cmd @param {string} outXao2 @param {string} label @param {string} cacheDir @param {string} tag @param {string} key @param {string} ts @caps (!io !fs !exec) */
 function xalCompileOneXaoNt(cmd, outXao2, label, cacheDir, tag, key, ts) {
   const tmpXao1 = xalPathJoin(cacheDir, (".tmp_x1_" + tag + "_" + ts + ".xao"));
   const res = xalCompileOneXaoExec(cmd, tmpXao1);
@@ -5255,7 +5545,7 @@ function xalCompileOneXaoNt(cmd, outXao2, label, cacheDir, tag, key, ts) {
 }
 
 /** Compile one XAO object with a fresh nanosecond timestamp tag. */
-/** @caps (!io !fs !exec) */
+/** @param {XalStrList} cmd @param {string} outXao2 @param {string} label @param {string} cacheDir @param {string} tag @param {string} key @caps (!io !fs !exec) */
 function xalCompileOneXao(cmd, outXao2, label, cacheDir, tag, key) {
   return xalCompileOneXaoNt(cmd, outXao2, label, cacheDir, tag, key, String(sysTimeNs()));
 }
@@ -5264,7 +5554,7 @@ function xalCompileOneXao(cmd, outXao2, label, cacheDir, tag, key) {
  * Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
  * Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
  */
-/** @caps (!io !fs !exec) */
+/** @param {readonly unknown[]} job @param {string} ts @caps (!io !fs !exec) */
 function xalExecIfaceJobNt(job, ts) {
   const comp = al_at(job, 1n);
   const srcPath = al_at(job, 2n);
@@ -5272,7 +5562,7 @@ function xalExecIfaceJobNt(job, ts) {
   const out = al_at(job, 5n);
   const cdir = al_at(meta, 0n);
   const idx = al_at(meta, 1n);
-  const origPath = ((al_len(meta) > 3n) ? al_at(meta, 3n) : srcPath);
+  const origPath = al_vec_get_or(meta, 3n, srcPath);
   const source = xalReadMatchingSourceNotry(srcPath, al_at(meta, 2n));
   const suffix = ("i" + String(idx) + "_" + ts + ".aln");
   const srcTmp = xalPathJoin(cdir, (".tmp_isrc_" + suffix));
@@ -5306,7 +5596,7 @@ function xalExecIfaceJobNt(job, ts) {
 }
 
 /** Execute an 'mexp' job: verify source and HMAC-authenticated macro prelude, run xa-xao-expand-unit, and cache .xme. */
-/** @caps (!io !fs !exec) */
+/** @param {readonly unknown[]} job @param {string} ts @caps (!io !fs !exec) */
 function xalExecMexpJobNt(job, ts) {
   const comp = al_at(job, 1n);
   const srcPath = al_at(job, 2n);
@@ -5359,7 +5649,7 @@ function xalExecMexpJobNt(job, ts) {
 }
 
 /** Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs. */
-/** @caps (!io !fs !exec) */
+/** @param {readonly unknown[]} job @param {string} ts @caps (!io !fs !exec) */
 function xalExecCompileJobXaoNt(job, ts) {
   const kind = al_at(job, 0n);
   const comp = al_at(job, 1n);
@@ -5377,8 +5667,8 @@ function xalExecCompileJobXaoNt(job, ts) {
     const extB = al_at(meta, 1n);
     const cdir = al_at(meta, 2n);
     const idx = al_at(meta, 3n);
-    const origPath = ((al_len(meta) > 5n) ? al_at(meta, 5n) : srcPath);
-    const isA64 = ((al_len(meta) > 6n) ? al_at(meta, 6n) : null);
+    const origPath = al_vec_get_or(meta, 5n, srcPath);
+    const isA64 = al_vec_get_or(meta, 6n, null);
     const callFn = (al_truthy(isA64) ? "xa-compile-xao-a64" : "xa-compile-xao");
     const source = xalReadMatchingSourceNotry(srcPath, al_at(meta, 4n));
     const tag = ("u" + String(idx));
@@ -5399,7 +5689,7 @@ function xalExecCompileJobXaoNt(job, ts) {
 }
 
 /** Unlink any leftover temporary data or .mac sidecar files from an aborted atomic cache write. */
-/** @caps !fs */
+/** @param {string} outPath @param {string} tag @param {string} ts @caps !fs */
 function xalCleanupAtomicTmps(outPath, tag, ts) {
   const dir = xalPathDirname(outPath);
   const base = xalPathBasename(outPath);
@@ -5412,7 +5702,7 @@ function xalCleanupAtomicTmps(outPath, tag, ts) {
 }
 
 /** Clean up all temporary input/output/atomic files created by a failed or aborted compile/iface/mexp job. */
-/** @caps !fs */
+/** @param {readonly unknown[]} job @param {string} ts @caps !fs */
 function xalCleanupJobTmps(job, ts) {
   const kind = al_at(job, 0n);
   const out = al_at(job, 5n);
@@ -5454,7 +5744,7 @@ function xalCleanupJobTmps(job, ts) {
 }
 
 /** Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try. */
-/** @caps (!io !fs !exec) */
+/** @param {readonly unknown[]} job @param {string} ts @caps (!io !fs !exec) */
 function xalExecCompileJobNt(job, ts) {
   if (al_eq(al_at(job, 0n), sym("iface"))) {
     return xalExecIfaceJobNt(job, ts);
@@ -5466,7 +5756,7 @@ function xalExecCompileJobNt(job, ts) {
 }
 
 /** Run a compile job under xa-try, cleaning up all temporary files if an exception occurs. */
-/** @caps (!io !fs !exec !try) */
+/** @param {readonly unknown[]} job @caps (!io !fs !exec !try) */
 function xalExecCompileJob(job) {
   const ts = String(sysTimeNs());
   const tr = xaTry((() => {
@@ -5481,7 +5771,7 @@ function xalExecCompileJob(job) {
 }
 
 /** Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {Pid} parent @caps (!io !fs !exec !actors !try) */
 function xalCompWorkerLoop(parent) {
   const cont = (() => {
   const __xar_msg = recv(); // recv-match
@@ -5513,7 +5803,7 @@ function xalCompWorkerLoop(parent) {
 }
 
 /** Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs. */
-/** @caps !actors */
+/** @param {XalVecList} remJobs @param {bigint} pending @caps !actors */
 function xalCompPoolLoop(remJobs, pending, firstErr) {
   if ((pending <= 0n)) {
     return firstErr;
@@ -5545,7 +5835,7 @@ function xalCompPoolLoop(remJobs, pending, firstErr) {
 }
 
 /** Execute compile jobs sequentially, stopping on the first error. */
-/** @caps (!io !fs !exec !try) */
+/** @param {XalVecList} jobs @caps (!io !fs !exec !try) */
 function xalRunCompileSeq(jobs) {
   if ((jobs === null)) {
     return null;
@@ -5560,7 +5850,7 @@ function xalRunCompileSeq(jobs) {
 }
 
 /** Spawn n actor workers for parallel XAO/interface/macro-expansion compilation. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {Pid} parent @param {bigint} n @param {readonly Pid[]} acc @caps (!io !fs !exec !actors !try) @returns {readonly Pid[]} */
 function xalSpawnCompWorkers(parent, n, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -5570,7 +5860,7 @@ function xalSpawnCompWorkers(parent, n, acc) {
 }
 
 /** Run compile jobs sequentially or across an LPT-sorted multicore actor pool. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {XalVecList} jobs @param {bigint} workers @caps (!io !fs !exec !actors !try) */
 function xalRunCompileJobs(jobs, workers) {
   if ((jobs === null)) {
     return null;
@@ -5589,7 +5879,7 @@ function xalRunCompileJobs(jobs, workers) {
  * 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
  * Decode cached objects in manifest order, reusing the authenticated bytes when a plan hit supplied them.
  */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {XalStrList} paths @param {XalStrList} verifiedRaws @param {XalVecList} acc @caps (!fs-ro !try) */
 function xalLoadXao2Seq(key, paths, verifiedRaws, acc) {
   if ((paths === null)) {
     return [reverse(acc), null];
@@ -5607,16 +5897,19 @@ function xalLoadXao2Seq(key, paths, verifiedRaws, acc) {
  * Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
  * Return the default x86-64 binary plan cache filename (_plan_v2.bin).
  */
+/** @returns {string} */
 function xalPlanFileName() {
   return "_plan_v2.bin";
 }
 
 /** Return the default x86-64 binary signature cache filename (_sigs_v7.bin). */
+/** @returns {string} */
 function xalSigFileName() {
   return "_sigs_v7.bin";
 }
 
 /** Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated. */
+/** @returns {string} */
 function xalPlanFileNameFor(target) {
   if (((target === null) || al_equal(target, "x86_64-linux"))) {
     return "_plan_v2.bin";
@@ -5626,6 +5919,7 @@ function xalPlanFileNameFor(target) {
 }
 
 /** Return the target-qualified binary signature cache filename for the active target architecture. */
+/** @returns {string} */
 function xalSigFileNameFor(target) {
   if (((target === null) || al_equal(target, "x86_64-linux"))) {
     return "_sigs_v7.bin";
@@ -5635,11 +5929,13 @@ function xalSigFileNameFor(target) {
 }
 
 /** Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes. */
+/** @param {string} target @param {string} compBytes @returns {string} */
 function xalCompilerCacheKey(target, compBytes) {
   return xalHash16Multi(["private-xao-v6", target, compBytes]);
 }
 
 /** Accumulate (path, src-hash16) pairs from fstats into a multi-part manifest content hash. */
+/** @param {XalVecList} fstats @param {XalStrList} acc @returns {string} */
 function xalManifestKeyLoop(fstats, acc) {
   if ((fstats === null)) {
     return xalHash16Multi(reverse(acc));
@@ -5650,6 +5946,7 @@ function xalManifestKeyLoop(fstats, acc) {
 }
 
 /** Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash. */
+/** @param {string} compKey @param {XalVecList} fstats @returns {string} */
 function xalManifestKey(compKey, fstats) {
   return xalManifestKeyLoop(fstats, ["xpl2", compKey]);
 }
@@ -5658,6 +5955,7 @@ function xalManifestKey(compKey, fstats) {
  * Binary Plan Cache (_plan_v2.bin, magic "XPL2")
  * Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
  */
+/** @param {XalStrList} xs @param {XalStrList} acc @returns {string} */
 function xalPackStrList(xs, acc) {
   if ((xs === null)) {
     return bytesConcat(reverse(acc));
@@ -5668,7 +5966,7 @@ function xalPackStrList(xs, acc) {
 }
 
 /** Atomically write and HMAC-sign the XPL2 manifest plan cache (_plan_v2*.bin). */
-/** @caps (!io !fs) */
+/** @param {string} key @param {string} planPath @param {string} mkey @param {boolean} includeStdlib @param {XalStrList} allX2Paths @caps (!io !fs) @returns {boolean} */
 function xalSavePlan(key, planPath, mkey, includeStdlib, allX2Paths) {
   const hdr = [bytesU32(xalListLen(allX2Paths)), bytesU32((al_truthy(includeStdlib) ? 1n : 0n)), mkey, "XPL2"];
   const blob = xalPackStrList(allX2Paths, hdr);
@@ -5676,6 +5974,7 @@ function xalSavePlan(key, planPath, mkey, includeStdlib, allX2Paths) {
 }
 
 /** Check whether a decoded cache path string contains an embedded NUL byte. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
 function xalHasNulP(s, i, n) {
   if ((i >= n)) {
     return null;
@@ -5687,6 +5986,7 @@ function xalHasNulP(s, i, n) {
 }
 
 /** Reject empty, '.', or '..' path segments when validating paths stored in the plan cache. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} segStart @returns {boolean} */
 function xalBadRelSegsP(s, i, n, segStart) {
   if ((i >= n)) {
     const seg = al_sub(s, segStart, n);
@@ -5704,6 +6004,7 @@ function xalBadRelSegsP(s, i, n, segStart) {
 }
 
 /** Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes. */
+/** @param {string} p @param {string} cacheDir @returns {boolean} */
 function xalValidPlanPathP(p, cacheDir) {
   const pn = al_len(p);
   if (((pn === 0n) || al_truthy(xalHasNulP(p, 0n, pn)))) {
@@ -5724,7 +6025,7 @@ function xalValidPlanPathP(p, cacheDir) {
 }
 
 /** Decode and path-validate all .xao2 paths from an XPL2 plan blob, reporting a miss if any file is absent. */
-/** @caps !fs-ro */
+/** @param {string} buf @param {bigint} pos @param {bigint} n @param {bigint} rem @param {string} cacheDir @param {XalStrList} acc @caps !fs-ro */
 function xalDecPlanPaths(buf, pos, n, rem, cacheDir, acc) {
   if ((rem <= 0n)) {
     if ((pos === n)) {
@@ -5747,7 +6048,7 @@ function xalDecPlanPaths(buf, pos, n, rem, cacheDir, acc) {
 }
 
 /** Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification. */
-/** @caps (!fs-ro !try) */
+/** @param {string} key @param {string} planPath @param {string} mkey @param {string} cacheDir @caps (!fs-ro !try) */
 function xalTryLoadPlan(key, planPath, mkey, cacheDir) {
   const buf = xalReadAuthentic(key, planPath);
   if ((buf === null)) {
@@ -5783,6 +6084,7 @@ function xalTryLoadPlan(key, planPath, mkey, cacheDir) {
 }
 
 /** Stage 1 helper: check precomputed (idx, read-path, sz, mt, h16) against sig cache keyed by orig-path */
+/** @param {XalStrList} origPaths @param {XalVecList} fstats @param {XalVecMap} sigCache @param {XalStrList} hashesRev @param {XalIntList} sizesRev @param {XalIdxVecMap} hitsMap @param {XalVecList} missesRev @returns {readonly unknown[]} */
 function xalPrepSources(origPaths, fstats, sigCache, hashesRev, sizesRev, hitsMap, missesRev) {
   if ((fstats === null)) {
     return [reverse(hashesRev), reverse(sizesRev), hitsMap, reverse(missesRev)];
@@ -5804,12 +6106,14 @@ function xalPrepSources(origPaths, fstats, sigCache, hashesRev, sizesRev, hitsMa
 }
 
 /** Split manifest sources into signature-cache hits and scan misses using size, mtime, and SHA-256 hash16. */
+/** @param {XalStrList} origPaths @param {XalVecList} fstats @param {XalVecMap} sigCache */
 function xalPrepAllSources(origPaths, fstats, sigCache) {
   const r = xalPrepSources(origPaths, fstats, sigCache, null, null, new Map(), null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
 }
 
 /** Combine signature-cache hits and newly scanned summaries in manifest order, updating the sig cache and stdlib flag. */
+/** @param {XalStrList} paths @param {bigint} idx @param {XalIdxVecMap} hitMap @param {ReadonlyMap<bigint, unknown>} missMap @param {XalVecMap} sigCache @param {XalVecList} sumsRev @param {boolean} hasStd @returns {readonly unknown[]} */
 function xalMergeSummaries(paths, idx, hitMap, missMap, sigCache, sumsRev, hasStd) {
   if ((paths === null)) {
     return [reverse(sumsRev), sigCache, hasStd];
@@ -5824,12 +6128,14 @@ function xalMergeSummaries(paths, idx, hitMap, missMap, sigCache, sumsRev, hasSt
 }
 
 /** Merge all unit signature summaries and detect whether any user file defines xa-std-parse-lisp. */
+/** @param {XalStrList} paths @param {XalIdxVecMap} hitMap @param {ReadonlyMap<bigint, unknown>} missMap @param {XalVecMap} sigCache */
 function xalMergeAllSummaries(paths, hitMap, missMap, sigCache) {
   const r = xalMergeSummaries(paths, 0n, hitMap, missMap, sigCache, null, null);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n)];
 }
 
 /** Return the first source path whose parallel signature scan failed (e.g., source modified mid-build), or nil. */
+/** @param {XalVecList} jobs @param {ReadonlyMap<bigint, unknown>} scans */
 function xalFirstMissingScan(jobs, scans) {
   if ((jobs === null)) {
     return null;
@@ -5837,15 +6143,14 @@ function xalFirstMissingScan(jobs, scans) {
     const job = head(jobs);
     if (al_truthy(scans.get(al_at(job, 0n)))) {
       return xalFirstMissingScan(tail(jobs), scans);
-    } else if ((al_len(job) > 5n)) {
-      return al_at(job, 5n);
     } else {
-      return al_at(job, 1n);
+      return al_vec_get_or(job, 5n, al_at(job, 1n));
     }
   }
 }
 
 /** Advance past one packed EXPORT closure or cstring field (either local u32 offset or length-prefixed symbol). */
+/** @param {string} ebin @param {bigint} pos @returns {bigint} */
 function xalSkipExpField(ebin, pos) {
   const off = xalReadU32At(ebin, pos);
   if ((off === 4294967295n)) {
@@ -5858,7 +6163,7 @@ function xalSkipExpField(ebin, pos) {
 }
 
 /** Seed the global function-arity map from the compiled _stdlib .xao2 object's packed EXPORT table. */
-/** @param {ReadonlyMap<unknown, unknown>} gmap @unique gmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} ebin @param {bigint} pos @param {bigint} n @param {XalUniqIntMap} gmap @returns {XalUniqIntMap} */
 function xalSeedStdlibSigs(ebin, pos, n, gmap) {
   if ((pos >= n)) {
     return gmap;
@@ -5872,6 +6177,7 @@ function xalSeedStdlibSigs(ebin, pos, n, gmap) {
 }
 
 /** Merge one unit's ordered public definitions into global arity, uniqueness, and capability maps (last-def-wins). */
+/** @param {string} tbin @param {bigint} pos @param {bigint} n @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap */
 function xalMergeTopOrdBin(tbin, pos, n, gmap, umap, cmap) {
   if ((pos >= n)) {
     return [gmap, umap, cmap];
@@ -5883,6 +6189,7 @@ function xalMergeTopOrdBin(tbin, pos, n, gmap, umap, cmap) {
 }
 
 /** Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. */
+/** @param {XalVecList} sums @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap */
 function xalMergeAllSigsLoop(sums, gmap, umap, cmap) {
   if ((sums === null)) {
     return [gmap, umap, cmap];
@@ -5899,23 +6206,25 @@ function xalMergeAllSigsLoop(sums, gmap, umap, cmap) {
 }
 
 /** Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries. */
+/** @param {XalVecList} sums @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap */
 function xalMergeAllSigs(sums, gmap, umap, cmap) {
   return xalMergeAllSigsLoop(sums, gmap, umap, cmap);
 }
 
 /** Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks. */
+/** @param {string} sym_2 @param {bigint} ar @param {XalIntMap} umap @param {XalIntMap} cmap */
 function xalExtSigVal(sym_2, ar, umap, cmap) {
   const um = (() => {
-  const u = umap.get(sym_2);
-  if ((al_truthy(u) && (u > 0n))) {
+  const u = al_map_get_or(umap, sym_2, 0n);
+  if ((u > 0n)) {
     return u;
   } else {
     return 0n;
   }
 })();
   const cm = (() => {
-  const c = cmap.get(sym_2);
-  if ((al_truthy(c) && (c > 0n))) {
+  const c = al_map_get_or(cmap, sym_2, 0n);
+  if ((c > 0n)) {
     return c;
   } else {
     return 0n;
@@ -5931,6 +6240,7 @@ function xalExtSigVal(sym_2, ar, umap, cmap) {
 }
 
 /** Resolve a unit's external candidate symbols against global signature maps into an externs alist. */
+/** @param {string} cbin @param {bigint} pos @param {bigint} n @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap @param {readonly XalStrAnyPair[]} acc @returns {readonly XalStrAnyPair[]} */
 function xalCollectExternsBin(cbin, pos, n, gmap, umap, cmap, acc) {
   if ((pos >= n)) {
     return acc;
@@ -5946,6 +6256,7 @@ function xalCollectExternsBin(cbin, pos, n, gmap, umap, cmap, acc) {
 }
 
 /** Check whether any manifest unit declares external (import ...) dependencies. */
+/** @param {XalVecList} sums @returns {boolean} */
 function xalAnyImportsP(sums) {
   if ((sums === null)) {
     return null;
@@ -5957,6 +6268,7 @@ function xalAnyImportsP(sums) {
 }
 
 /** Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion. */
+/** @param {XalStrList} keys @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap @param {ReadonlyMap<string, readonly XalStrAnyPair[]>} msm @returns {ReadonlyMap<string, readonly XalStrAnyPair[]>} */
 function xalBuildModSigMapLoop(keys, gmap, umap, cmap, msm) {
   if ((keys === null)) {
     return msm;
@@ -5967,14 +6279,15 @@ function xalBuildModSigMapLoop(keys, gmap, umap, cmap, msm) {
       return xalBuildModSigMapLoop(tail(keys), gmap, umap, cmap, msm);
     } else {
       const mname = al_sub(k, 0n, sl);
-      const ent = cons(k, xalExtSigVal(k, gmap.get(k), umap, cmap));
-      const cur = msm.get(mname);
+      const ent = cons(k, xalExtSigVal(k, al_map_get_or(gmap, k, 0n), umap, cmap));
+      const cur = al_map_get_or(msm, mname, null);
       return xalBuildModSigMapLoop(tail(keys), gmap, umap, cmap, mapPut(msm, mname, cons(ent, cur)));
     }
   }
 }
 
 /** Build the module->signatures index when at least one unit uses (import ...). */
+/** @param {XalVecList} sums @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap @returns {ReadonlyMap<string, readonly XalStrAnyPair[]>} */
 function xalBuildModSigMap(sums, gmap, umap, cmap) {
   if (al_truthy(xalAnyImportsP(sums))) {
     return xalBuildModSigMapLoop(mapKeys(gmap), gmap, umap, cmap, new Map());
@@ -5984,7 +6297,7 @@ function xalBuildModSigMap(sums, gmap, umap, cmap) {
 }
 
 /** Build a set of a unit's own public definition names so imported module signatures never shadow self definitions. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} tbin @param {bigint} pos @param {bigint} n @param {XalUniqStrSet} acc @returns {XalUniqStrSet} */
 function xalCollectTbinSet(tbin, pos, n, acc) {
   if ((pos >= n)) {
     return acc;
@@ -5995,7 +6308,7 @@ function xalCollectTbinSet(tbin, pos, n, acc) {
 }
 
 /** Resolve a unit's candidate symbol references into a deduplicated externs HAMT map. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} cbin @param {bigint} pos @param {bigint} n @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap @param {XalUniqAnyMap} acc @returns {XalUniqAnyMap} */
 function xalCollectExternsMap(cbin, pos, n, gmap, umap, cmap, acc) {
   if ((pos >= n)) {
     return acc;
@@ -6011,7 +6324,7 @@ function xalCollectExternsMap(cbin, pos, n, gmap, umap, cmap, acc) {
 }
 
 /** Add an imported module's exported signatures to a unit's externs map, skipping names defined by the unit itself. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly XalStrAnyPair[]} ents @param {XalStrSet} selfSigs @param {XalUniqAnyMap} acc @returns {XalUniqAnyMap} */
 function xalAddModSigs(ents, selfSigs, acc) {
   if ((ents === null)) {
     return acc;
@@ -6027,24 +6340,25 @@ function xalAddModSigs(ents, selfSigs, acc) {
 }
 
 /** Expand all (import <mod>) declarations in a unit into its externs map. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} ibin @param {bigint} pos @param {bigint} n @param {ReadonlyMap<string, readonly XalStrAnyPair[]>} modSigMap @param {XalStrSet} selfSigs @param {XalUniqAnyMap} acc @returns {XalUniqAnyMap} */
 function xalCollectImportExterns(ibin, pos, n, modSigMap, selfSigs, acc) {
   if ((pos >= n)) {
     return acc;
   } else {
     const [impMod, npos] = xalReadStrAt(ibin, pos);
-    const ents = modSigMap.get(impMod);
+    const ents = al_map_get_or(modSigMap, impMod, null);
     return xalCollectImportExterns(ibin, npos, n, modSigMap, selfSigs, xalAddModSigs(ents, selfSigs, acc));
   }
 }
 
 /** Convert a HAMT map into an association list over the given key list. */
+/** @template K, V @param {readonly K[]} keys @param {ReadonlyMap<K, V>} mp @param {readonly [K, V][]} acc @returns {readonly [K, V][]} */
 function xalMapToAlist(keys, mp, acc) {
   if ((keys === null)) {
     return acc;
   } else {
-    const k = head(keys);
-    return xalMapToAlist(tail(keys), mp, cons(cons(k, mp.get(k)), acc));
+    const key = head(keys);
+    return xalMapToAlist(tail(keys), mp, cons(cons(key, mp.get(key)), acc));
   }
 }
 
@@ -6057,6 +6371,7 @@ function xalMapToAlist(keys, mp, acc) {
  * changed interface recompiles precisely the dependents that use it.
  * Find the offset of the next LF byte or end-of-text in an XIF1 interface buffer.
  */
+/** @param {string} text @param {bigint} pos @param {bigint} n @returns {bigint} */
 function xalXifLineEnd(text, pos, n) {
   const nl = stringFind(text, "\n", pos);
   if ((nl < 0n)) {
@@ -6067,6 +6382,7 @@ function xalXifLineEnd(text, pos, n) {
 }
 
 /** Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} start @param {XalStrList} acc */
 function xalXifSplitSp(s, i, n, start, acc) {
   if ((i >= n)) {
     if ((start < n)) {
@@ -6096,6 +6412,7 @@ function xalXifSplitSp(s, i, n, start, acc) {
 }
 
 /** Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF. */
+/** @param {string} s @param {bigint} i @param {bigint} b @param {bigint} start @param {XalStrList} acc */
 function xalXifUnescLineLoop(s, i, b, start, acc) {
   if ((i >= b)) {
     return bytesConcat(reverse(cons(al_sub(s, start, b), acc)));
@@ -6117,6 +6434,7 @@ function xalXifUnescLineLoop(s, i, b, start, acc) {
 }
 
 /** Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed. */
+/** @param {string} s @param {bigint} a @param {bigint} b */
 function xalXifUnescLine(s, a, b) {
   if ((a >= b)) {
     return null;
@@ -6126,11 +6444,9 @@ function xalXifUnescLine(s, a, b) {
 }
 
 /** Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form. */
-/** @caps !try */
+/** @param {string} m @returns {boolean} */
 function xalXifValidMetaP(m) {
-  const r = xaTry((() => {
-  return parseLisp(m);
-}));
+  const r = tryParseLisp(m);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return null;
   } else {
@@ -6146,11 +6462,9 @@ function xalXifValidMetaP(m) {
 }
 
 /** Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name. */
-/** @caps !try */
+/** @param {string} name @param {string} stub @returns {boolean} */
 function xalXifValidStubP(name, stub) {
-  const r = xaTry((() => {
-  return parseLisp(stub);
-}));
+  const r = tryParseLisp(stub);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return null;
   } else {
@@ -6166,7 +6480,7 @@ function xalXifValidStubP(name, stub) {
 }
 
 /** S line body "name arity stub": returns (vec name arity stub-text) or nil */
-/** @caps !try */
+/** @param {string} body */
 function xalXifParseSig(body) {
   const n = al_len(body);
   const s1 = stringFind(body, " ", 0n);
@@ -6196,7 +6510,7 @@ function xalXifParseSig(body) {
 }
 
 /** Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order. */
-/** @caps !try */
+/** @param {string} text @param {bigint} pos @param {bigint} n @param {XalStrList} trigs @param {XalStrList} metas @param {XalVecList} sigs */
 function xalXifParseLoop(text, pos, n, trigs, metas, sigs) {
   if ((pos >= n)) {
     return [[trigs, reverse(metas), reverse(sigs)], null];
@@ -6242,7 +6556,7 @@ function xalXifParseLoop(text, pos, n, trigs, metas, sigs) {
 }
 
 /** Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures. */
-/** @caps !try */
+/** @param {string} text */
 function xalXifParse(text) {
   if ((!(al_truthy(stringEqAt(text, 0n, "XIF1\n"))))) {
     return [null, "Invalid interface header"];
@@ -6252,12 +6566,13 @@ function xalXifParse(text) {
 }
 
 /** Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file. */
+/** @param {string} cacheDir @param {string} compKey @param {string} h16 @returns {string} */
 function xalXifPath(cacheDir, compKey, h16) {
   return xalPathJoin(cacheDir, ("xif_" + xalHash16Multi([compKey, "xif3", h16]) + ".xif"));
 }
 
 /** Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {bigint} idx @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalVecList} jobsRev @param {XalStrList} outRev @caps (!fs-ro !try) */
 function xalXifCollectLoop(origPaths, paths, hashes, sizes, idx, compKey, cacheDir, compilerBin, secret, jobsRev, outRev) {
   if ((paths === null)) {
     return [reverse(jobsRev), reverse(outRev)];
@@ -6271,7 +6586,7 @@ function xalXifCollectLoop(origPaths, paths, hashes, sizes, idx, compKey, cacheD
 }
 
 /** Authenticate and parse every unit's .xif interface file into an index->interface map. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} xps @param {string} secret @param {bigint} idx @param {XalIdxVecMap} acc @caps (!fs-ro !try) */
 function xalXifLoadAll(xps, secret, idx, acc) {
   if ((xps === null)) {
     return [acc, null];
@@ -6291,7 +6606,7 @@ function xalXifLoadAll(xps, secret, idx, acc) {
 }
 
 /** Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err) */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} workers @caps (!io !fs !exec !actors !try) */
 function xalEnsureIfaces(origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, workers) {
   const [jobs, xps] = xalXifCollectLoop(origPaths, paths, hashes, sizes, 0n, compKey, cacheDir, compilerBin, secret, null, null);
   const jerr = xalRunCompileJobs(jobs, workers);
@@ -6319,6 +6634,7 @@ function xalEnsureIfaces(origPaths, paths, hashes, sizes, compKey, cacheDir, com
  * carry no meta for it, so they are unaffected.
  * Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
  */
+/** @param {string} m @param {bigint} i @param {bigint} n @param {bigint} start @param {XalStrList} acc */
 function xalXifMetaNameLoop(m, i, n, start, acc) {
   if ((i >= n)) {
     return null;
@@ -6338,6 +6654,7 @@ function xalXifMetaNameLoop(m, i, n, start, acc) {
 }
 
 /** Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression. */
+/** @param {string} m */
 function xalXifMetaName(m) {
   const q1 = stringFind(m, "\"", 0n);
   if ((q1 >= 0n)) {
@@ -6348,6 +6665,7 @@ function xalXifMetaName(m) {
 }
 
 /** Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions. */
+/** @param {XalStrList} ms @param {bigint} idx @param {XalStrList} paths @param {XalIntMap} seen @returns {[unknown, XalIntMap]} */
 function xalXifDupMetas(ms, idx, paths, seen) {
   if ((ms === null)) {
     return cons(null, seen);
@@ -6367,6 +6685,7 @@ function xalXifDupMetas(ms, idx, paths, seen) {
 }
 
 /** Enforce that every struct/data type name across the manifest is defined by at most one module. */
+/** @param {bigint} i @param {bigint} n @param {XalIdxVecMap} imap @param {XalStrList} paths @param {XalIntMap} seen */
 function xalXifDupCheck(i, n, imap, paths, seen) {
   if ((i >= n)) {
     return null;
@@ -6381,15 +6700,17 @@ function xalXifDupCheck(i, n, imap, paths, seen) {
 }
 
 /** Index XIF1 trigger tokens to the list of unit indices that provide matching struct/data metadata. */
+/** @param {XalStrList} trigs @param {bigint} idx @param {ReadonlyMap<string, XalIntList>} tmap @returns {ReadonlyMap<string, XalIntList>} */
 function xalXifIndexTrigs(trigs, idx, tmap) {
   if ((trigs === null)) {
     return tmap;
   } else {
-    return xalXifIndexTrigs(tail(trigs), idx, mapPut(tmap, head(trigs), cons(idx, tmap.get(head(trigs)))));
+    return xalXifIndexTrigs(tail(trigs), idx, mapPut(tmap, head(trigs), cons(idx, al_map_get_or(tmap, head(trigs), null))));
   }
 }
 
 /** Index XIF1 typed/unique function signatures by full name and by module prefix. */
+/** @param {XalVecList} sigs @param {bigint} idx @param {XalVecMap} smap @param {ReadonlyMap<string, XalStrList>} msmap @returns {readonly unknown[]} */
 function xalXifIndexSigs(sigs, idx, smap, msmap) {
   if ((sigs === null)) {
     return [smap, msmap];
@@ -6397,12 +6718,13 @@ function xalXifIndexSigs(sigs, idx, smap, msmap) {
     const sg = head(sigs);
     const nm = al_at(sg, 0n);
     const sl = stringFind(nm, "/", 0n);
-    const nms = ((sl > 0n) ? mapPut(msmap, al_sub(nm, 0n, sl), cons(nm, msmap.get(al_sub(nm, 0n, sl)))) : msmap);
+    const nms = ((sl > 0n) ? mapPut(msmap, al_sub(nm, 0n, sl), cons(nm, al_map_get_or(msmap, al_sub(nm, 0n, sl), null))) : msmap);
     return xalXifIndexSigs(tail(sigs), idx, mapPut(smap, nm, [idx, al_at(sg, 1n), al_at(sg, 2n)]), nms);
   }
 }
 
 /** Build the cross-module trigger, signature, and module-prefix maps across all loaded XIF1 interfaces. */
+/** @param {bigint} i @param {bigint} n @param {XalIdxVecMap} imap @param {ReadonlyMap<string, XalIntList>} tmap @param {XalVecMap} smap @param {ReadonlyMap<string, XalStrList>} msmap @returns {readonly unknown[]} */
 function xalXifIndexLoop(i, n, imap, tmap, smap, msmap) {
   if ((i >= n)) {
     return [tmap, smap, msmap];
@@ -6415,12 +6737,14 @@ function xalXifIndexLoop(i, n, imap, tmap, smap, msmap) {
 }
 
 /** Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map */
+/** @param {XalIdxVecMap} imap @param {bigint} n @returns {readonly unknown[]} */
 function xalXifContext(imap, n) {
   const ix = xalXifIndexLoop(0n, n, imap, new Map(), new Map(), new Map());
   return [imap, al_at(ix, 0n), al_at(ix, 1n), al_at(ix, 2n)];
 }
 
 /** Arity map of generated/typed names so unqualified siblings resolve as externs */
+/** @param {XalStrList} names @param {XalVecMap} smap @param {XalIntMap} gmap @returns {XalIntMap} */
 function xalXifSeedGmap(names, smap, gmap) {
   if ((names === null)) {
     return gmap;
@@ -6431,6 +6755,7 @@ function xalXifSeedGmap(names, smap, gmap) {
 }
 
 /** Collect the set of signature names defined by the current unit so it never imports its own XIF stubs. */
+/** @param {XalVecList} sigs @param {XalStrSet} acc @returns {XalStrSet} */
 function xalXifSelfNames(sigs, acc) {
   if ((sigs === null)) {
     return acc;
@@ -6440,6 +6765,7 @@ function xalXifSelfNames(sigs, acc) {
 }
 
 /** Record all sibling unit indices (excluding self) triggered by a referenced symbol. */
+/** @param {XalIntList} idxs @param {bigint} self @param {XalIdxSet} mods @returns {XalIdxSet} */
 function xalXifAddIdxs(idxs, self, mods) {
   if ((idxs === null)) {
     return mods;
@@ -6449,6 +6775,7 @@ function xalXifAddIdxs(idxs, self, mods) {
 }
 
 /** Record a referenced sibling XIF1 signature name when owned by a different unit. */
+/** @param {string} nm @param {bigint} self @param {XalVecMap} smap @param {XalStrSet} sigs @returns {XalStrSet} */
 function xalXifAddSig(nm, self, smap, sigs) {
   const rec = smap.get(nm);
   if ((al_truthy(rec) && (!(al_at(rec, 0n) === self)))) {
@@ -6459,6 +6786,7 @@ function xalXifAddSig(nm, self, smap, sigs) {
 }
 
 /** Record all sibling XIF1 signature names exported by an imported module. */
+/** @param {XalStrList} names @param {bigint} self @param {XalVecMap} smap @param {XalStrSet} sigs @returns {XalStrSet} */
 function xalXifAddSigNames(names, self, smap, sigs) {
   if ((names === null)) {
     return sigs;
@@ -6468,26 +6796,29 @@ function xalXifAddSigNames(names, self, smap, sigs) {
 }
 
 /** Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on. */
+/** @param {string} cbin @param {bigint} pos @param {bigint} n @param {bigint} self @param {readonly unknown[]} ictx @param {XalIdxSet} mods @param {XalStrSet} sigs @returns {readonly unknown[]} */
 function xalXifScanCands(cbin, pos, n, self, ictx, mods, sigs) {
   if ((pos >= n)) {
     return [mods, sigs];
   } else {
     const [tok, np] = xalReadStrAt(cbin, pos);
-    return xalXifScanCands(cbin, np, n, self, ictx, xalXifAddIdxs((al_at(ictx, 1n)).get(tok), self, mods), xalXifAddSig(tok, self, al_at(ictx, 2n), sigs));
+    return xalXifScanCands(cbin, np, n, self, ictx, xalXifAddIdxs(al_map_get_or(al_at(ictx, 1n), tok, null), self, mods), xalXifAddSig(tok, self, al_at(ictx, 2n), sigs));
   }
 }
 
 /** Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures. */
+/** @param {string} ibin @param {bigint} pos @param {bigint} n @param {bigint} self @param {readonly unknown[]} ictx @param {XalIdxSet} mods @param {XalStrSet} sigs @returns {readonly unknown[]} */
 function xalXifScanImports(ibin, pos, n, self, ictx, mods, sigs) {
   if ((pos >= n)) {
     return [mods, sigs];
   } else {
     const [m, np] = xalReadStrAt(ibin, pos);
-    return xalXifScanImports(ibin, np, n, self, ictx, xalXifAddIdxs((al_at(ictx, 1n)).get(("mod:" + m)), self, mods), xalXifAddSigNames((al_at(ictx, 3n)).get(m), self, al_at(ictx, 2n), sigs));
+    return xalXifScanImports(ibin, np, n, self, ictx, xalXifAddIdxs(al_map_get_or(al_at(ictx, 1n), ("mod:" + m), null), self, mods), xalXifAddSigNames(al_map_get_or(al_at(ictx, 3n), m, null), self, al_at(ictx, 2n), sigs));
   }
 }
 
 /** Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries. */
+/** @param {XalIntList} idxs @param {XalIdxVecMap} imap @param {XalStrList} acc @returns {XalStrList} */
 function xalXifMetaItems(idxs, imap, acc) {
   if ((idxs === null)) {
     return acc;
@@ -6497,6 +6828,7 @@ function xalXifMetaItems(idxs, imap, acc) {
 }
 
 /** Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form. */
+/** @param {XalStrList} metas @param {XalStrList} acc @returns {XalStrList} */
 function xalXifMetaItemsOne(metas, acc) {
   if ((metas === null)) {
     return acc;
@@ -6506,6 +6838,7 @@ function xalXifMetaItemsOne(metas, acc) {
 }
 
 /** Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals. */
+/** @param {XalStrList} names @param {XalVecMap} smap @param {XalStrList} acc @returns {XalStrList} */
 function xalXifSigItems(names, smap, acc) {
   if ((names === null)) {
     return acc;
@@ -6516,6 +6849,7 @@ function xalXifSigItems(names, smap, acc) {
 }
 
 /** Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices. */
+/** @param {XalIntList} xs @param {readonly XalIntPair[]} acc @returns {readonly XalIntPair[]} */
 function xalXifPairs(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -6525,6 +6859,7 @@ function xalXifPairs(xs, acc) {
 }
 
 /** Extract the sorted fixnum unit indices back out of dummy-paired tuples. */
+/** @template A, B @param {readonly [A, B][]} xs @param {readonly A[]} acc @returns {readonly A[]} */
 function xalXifCars(xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -6534,11 +6869,13 @@ function xalXifCars(xs, acc) {
 }
 
 /** Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys. */
+/** @param {XalIntList} xs @returns {XalIntList} */
 function xalXifSortFx(xs) {
   return xalXifCars(xalSortByCarFx(xalXifPairs(xs, null)), null);
 }
 
 /** Interface item text for module `self` (or "" when it references no sibling interface names) */
+/** @param {bigint} self @param {string} cbin @param {string} ibin @param {readonly unknown[]} ictx @returns {string} */
 function xalXifTextFor(self, cbin, ibin, ictx) {
   const r1 = xalXifScanCands(cbin, 0n, al_len(cbin), self, ictx, new Map(), new Map());
   const r2 = ((al_len(ibin) === 0n) ? r1 : xalXifScanImports(ibin, 0n, al_len(ibin), self, ictx, al_at(r1, 0n), al_at(r1, 1n)));
@@ -6556,6 +6893,7 @@ function xalXifTextFor(self, cbin, ibin, ictx) {
 }
 
 /** Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions. */
+/** @template V @param {readonly [string, V][]} exts @param {XalStrSet} selfNames @param {readonly [string, V][]} acc @returns {readonly [string, V][]} */
 function xalXifDropSelf(exts, selfNames, acc) {
   if ((exts === null)) {
     return reverse(acc);
@@ -6565,6 +6903,7 @@ function xalXifDropSelf(exts, selfNames, acc) {
 }
 
 /** Combine per-unit structural declaration hashes into one manifest-wide hash for cache coherence. */
+/** @param {XalVecList} sums @param {boolean} hasAny @param {XalStrList} acc @returns {string} */
 function xalCollectGlobalDeclsH16(sums, hasAny, acc) {
   if ((sums === null)) {
     if (al_truthy(hasAny)) {
@@ -6579,6 +6918,7 @@ function xalCollectGlobalDeclsH16(sums, hasAny, acc) {
 }
 
 /** Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning. */
+/** @param {bigint} c @returns {bigint} */
 function xalMacTolower(c) {
   if (((c >= 65n) && (c <= 90n))) {
     return al_wrap((c + 32n));
@@ -6588,11 +6928,13 @@ function xalMacTolower(c) {
 }
 
 /** Check whether a byte terminates a Lisp symbol token during defmacro prescanning. */
+/** @param {bigint} c @returns {boolean} */
 function xalMacDelimP(c) {
   return (al_bool((c <= 32n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 59n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip from ';' to the end of the line during defmacro prescanning. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xalMacSkipCmt(s, i, n) {
   if (((i >= n) || (al_at(s, i) === 10n))) {
     return i;
@@ -6602,6 +6944,7 @@ function xalMacSkipCmt(s, i, n) {
 }
 
 /** Skip a double-quoted string literal (respecting backslash escapes) during defmacro prescanning. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xalMacSkipStr(s, i, n) {
   if ((i >= n)) {
     return n;
@@ -6618,11 +6961,13 @@ function xalMacSkipStr(s, i, n) {
 }
 
 /** Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
 function xalMacMatchAtP(s, i, n) {
   return ((al_wrap((i + 8n)) <= n) ? ((xalMacTolower(al_at(s, i)) === 100n) ? ((xalMacTolower(al_at(s, al_wrap((i + 1n)))) === 101n) ? ((xalMacTolower(al_at(s, al_wrap((i + 2n)))) === 102n) ? ((xalMacTolower(al_at(s, al_wrap((i + 3n)))) === 109n) ? ((xalMacTolower(al_at(s, al_wrap((i + 4n)))) === 97n) ? ((xalMacTolower(al_at(s, al_wrap((i + 5n)))) === 99n) ? ((xalMacTolower(al_at(s, al_wrap((i + 6n)))) === 114n) ? ((xalMacTolower(al_at(s, al_wrap((i + 7n)))) === 111n) ? ((al_wrap((i + 8n)) === n) ? true : xalMacDelimP(al_at(s, al_wrap((i + 8n))))) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning. */
+/** @param {bigint} c @returns {bigint} */
 function xalMacBarUnesc(c) {
   if ((c === 110n)) {
     return 10n;
@@ -6640,6 +6985,7 @@ function xalMacBarUnesc(c) {
 }
 
 /** Return the expected lowercase ASCII byte at offset pos of 'defmacro'. */
+/** @param {bigint} pos @returns {bigint} */
 function xalMacDefmacroByte(pos) {
   if ((pos === 0n)) {
     return 100n;
@@ -6663,6 +7009,7 @@ function xalMacDefmacroByte(pos) {
 }
 
 /** Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'. */
+/** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} pos @param {boolean} ok @returns {[boolean, bigint]} */
 function xalMacScanBar(s, idx, n, pos, ok) {
   if ((idx >= n)) {
     return cons(null, n);
@@ -6686,6 +7033,7 @@ function xalMacScanBar(s, idx, n, pos, ok) {
 }
 
 /** Lexically scan source text (skipping comments and strings) for any plain or '|...|'-escaped defmacro. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {boolean} prevDelim @returns {boolean} */
 function xalMayHaveDefmacroLoop(s, i, n, prevDelim) {
   if ((i >= n)) {
     return null;
@@ -6713,6 +7061,7 @@ function xalMayHaveDefmacroLoop(s, i, n, prevDelim) {
 }
 
 /** Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion. */
+/** @returns {boolean} */
 function xalMayHaveDefmacroP(s) {
   if ((s === null)) {
     return null;
@@ -6723,7 +7072,7 @@ function xalMayHaveDefmacroP(s) {
 }
 
 /** Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro. */
-/** @caps (!fs-ro !try) */
+/** @param {XalVecList} fstats @caps (!fs-ro !try) */
 function xalAnyHasDefmacroLoop(fstats) {
   if ((fstats === null)) {
     return [null, null];
@@ -6743,7 +7092,7 @@ function xalAnyHasDefmacroLoop(fstats) {
 }
 
 /** Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction. */
-/** @caps (!fs-ro !try) */
+/** @param {XalVecList} fstats @param {XalStrList} acc @param {XalStrList} shasRev @caps (!fs-ro !try) */
 function xalPackageUnitSrcsLoop(fstats, acc, shasRev) {
   if ((fstats === null)) {
     return [bytesConcat(reverse(acc)), reverse(shasRev), null];
@@ -6761,12 +7110,13 @@ function xalPackageUnitSrcsLoop(fstats, acc, shasRev) {
 }
 
 /** Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit. */
+/** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {string} preSha @returns {string} */
 function xalXmePath(cacheDir, compKey, idx, srcSha, preSha) {
   return xalPathJoin(cacheDir, ("xme_" + xalSha256MultiHex([compKey, "xme2", String(idx), srcSha, preSha]) + ".xme"));
 }
 
 /** Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses. */
-/** @caps (!fs-ro !try) */
+/** @param {XalVecList} fstats @param {XalStrList} srcShas @param {string} prePath @param {string} preSha @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrSet} queued @param {XalVecList} jobsRev @param {XalStrList} pathsRev @caps (!fs-ro !try) */
 function xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, pathsRev) {
   if ((fstats === null)) {
     return [reverse(jobsRev), reverse(pathsRev)];
@@ -6786,7 +7136,7 @@ function xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, 
 }
 
 /** Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} xps @param {string} secret @param {bigint} idx @param {XalVecList} fstatsRev @caps (!fs-ro !try) */
 function xalXmeLoadFstats(xps, secret, idx, fstatsRev) {
   if ((xps === null)) {
     return [reverse(fstatsRev), null];
@@ -6802,7 +7152,7 @@ function xalXmeLoadFstats(xps, secret, idx, fstatsRev) {
 }
 
 /** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme). */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {XalStrList} userPaths @param {XalVecList} fstats @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} nw @caps (!io !fs !exec !actors !try) */
 function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw) {
   const [hasMac, herr] = xalAnyHasDefmacroLoop(fstats);
   if (al_truthy(herr)) {
@@ -6882,7 +7232,7 @@ function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin
 }
 
 /** Compute each unit's obj-id, externs + XIF1 slice, and content cache key, queuing parallel 'user' compile jobs for HMAC cache misses. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {XalVecList} sums @param {bigint} idx @param {string} compilerBin @param {string} compilerKey @param {string} cacheDir @param {string} secret @param {XalIntMap} gmap @param {XalIntMap} umap @param {XalIntMap} cmap @param {ReadonlyMap<string, readonly XalStrAnyPair[]>} modSigMap @param {string} globalDeclsH16 @param {readonly unknown[]} ictx @param {boolean} isA64 @param {XalStrSet} usedIds @param {XalStrList} x2pathsRev @param {XalVecList} jobsRev @param {bigint} uhits @param {bigint} umisses @caps (!fs-ro !try) @returns {readonly unknown[]} */
 function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, isA64, usedIds, x2pathsRev, jobsRev, uhits, umisses) {
   if ((paths === null)) {
     return [reverse(x2pathsRev), reverse(jobsRev), uhits, umisses];
@@ -6899,7 +7249,7 @@ function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin
     const ibin = al_at(sum_2, 6n);
     const extsRaw = ((al_len(ibin) === 0n) ? xalCollectExternsBin(cbin, 0n, al_len(cbin), gmap, umap, cmap, null) : (() => {
   const selfSigs = xalCollectTbinSet(al_at(sum_2, 4n), 0n, al_len(al_at(sum_2, 4n)), new Map());
-  const em0 = xalCollectExternsMap(cbin, 0n, al_len(cbin), gmap, umap, cmap, new Map()); // !unique
+  const em0 = xalCollectExternsMap(cbin, 0n, al_len(cbin), gmap, umap, cmap, new Map());
   const em1 = xalCollectImportExterns(ibin, 0n, al_len(ibin), modSigMap, selfSigs, em0);
   return xalMapToAlist(mapKeys(em1), em1, null);
 })());
@@ -6921,12 +7271,12 @@ function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin
 }
 
 /** Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context. */
-/** @caps (!fs-ro !try) */
+/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {XalVecList} sums @param {readonly unknown[]} cfg @caps (!fs-ro !try) */
 function xalPlanAllObjs(origPaths, paths, hashes, sizes, sums, cfg) {
   const gmap = al_at(cfg, 3n);
   const umap = al_at(cfg, 4n);
   const cmap = al_at(cfg, 5n);
-  const isA64 = ((al_len(cfg) > 8n) ? al_at(cfg, 8n) : null);
+  const isA64 = al_vec_get_or(cfg, 8n, null);
   const modSigMap = xalBuildModSigMap(sums, gmap, umap, cmap);
   const gdecls = xalCollectGlobalDeclsH16(sums, null, null);
   const r = xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, 0n, al_at(cfg, 0n), al_at(cfg, 1n), al_at(cfg, 2n), al_at(cfg, 6n), gmap, umap, cmap, modSigMap, gdecls, al_at(cfg, 7n), isA64, new Map(), null, null, 0n, 0n);
@@ -6934,17 +7284,19 @@ function xalPlanAllObjs(origPaths, paths, hashes, sizes, sums, cfg) {
 }
 
 /** Convert nanoseconds to rounded tenths of a millisecond for build timing summaries. */
+/** @param {bigint} ns @returns {bigint} */
 function xalNsToMs10(ns) {
   return al_wrap(al_div(al_wrap((ns + 50000n)), 100000n));
 }
 
 /** Format tenths of a millisecond as '<whole>.<frac>'. */
+/** @param {bigint} ms10 @returns {string} */
 function xalFmtMs10(ms10) {
   return (String(al_wrap(al_div(ms10, 10n))) + "." + String(al_mod(ms10, 10n)));
 }
 
 /** Shared load+link tail for both plan-hit fast path and full incremental build path */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {XalStrList} allX2s @param {XalStrList} verifiedRaws @param {readonly unknown[]} meta @param {bigint} tTot0 @param {bigint} scanNs @param {bigint} compNs @caps (!io !fs !exec !actors !try) */
 function xalFinishBuild(allX2s, verifiedRaws, meta, tTot0, scanNs, compNs) {
   const outElf = al_at(meta, 0n);
   const manifestPath = al_at(meta, 1n);
@@ -6986,6 +7338,7 @@ function xalFinishBuild(allX2s, verifiedRaws, meta, tTot0, scanNs, compNs) {
  * `.tmp_*` directly inside the validated cache dir and older than ALIEN_XAO_TMP_AGE_MIN minutes
  * (default 60; a non-numeric value falls back to 60). Live links keep their temps younger than that.
  */
+/** @returns {string} */
 function xalReapStaleTmpsScript() {
   return ("age=${ALIEN_XAO_TMP_AGE_MIN:-60}; case \"$age\" in ''|*[!0-9]*) age=60;; esac; " + "/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" " + "-name '.tmp_*' -mmin \"+$age\" -delete 2>/dev/null || true; ");
 }
@@ -6999,12 +7352,13 @@ function xalReapStaleTmpsScript() {
  * without a sidecar stay), and an old-format sidecar whose data file is gone is removed as an orphan.
  * Regular, user-owned, non-symlink files directly inside the validated cache dir only.
  */
+/** @returns {string} */
 function xalReapOldFormatScript() {
   return ("/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user \"$me\" " + "-regextype posix-extended -regex '.*/(_sigs_v[1-5][.]bin|_plan_v1[.]bin|[^/]+_[0-9a-f]{16}[.]xao2|xif_[0-9a-f]{16}[.]xif|xme_[0-9a-f]{16}[.]xme)([.]mac)?' " + "-exec /bin/sh -c 'for f; do case \"$f\" in " + "*.mac) d=${f%.mac}; if [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then /bin/rm -f -- \"$f\"; fi;; " + "*) m=\"$f.mac\"; if [ -f \"$m\" ] && [ ! -L \"$m\" ] && [ -O \"$m\" ]; then /bin/rm -f -- \"$f\" \"$m\"; fi;; " + "esac; done' _ {} + 2>/dev/null || true; ");
 }
 
 /** Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files. */
-/** @caps !exec */
+/** @param {string} path @caps !exec */
 function xalPrepareCacheDir(path) {
   const check = ("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); me=$(/usr/bin/id -u); " + xalCheckAncestorsScript() + "/usr/bin/mkdir -p -- \"$directory\"; [ \"$(/usr/bin/stat -c %u -- \"$directory\")\" = \"$me\" ]; " + "mode=$(/usr/bin/stat -c %a -- \"$directory\"); [ \"$mode\" = 700 ]; " + "bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 " + "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); " + "[ -z \"$bad\" ]; " + xalReapStaleTmpsScript() + xalReapOldFormatScript() + "printf %s \"$directory\"");
   const res = sysExec(["/bin/sh", "-c", check, "_", path], "");
@@ -7016,11 +7370,13 @@ function xalPrepareCacheDir(path) {
 }
 
 /** Return the POSIX shell snippet canonicalizing --out-elf into target realpath (out_r), parent realpath (out_p), and symlink-preserving path (out_d). */
+/** @returns {string} */
 function xalShResolveOutScript() {
   return ("[ -n \"$out\" ] || exit 2; " + "out_r=$(/usr/bin/realpath -m -- \"$out\") || exit 2; " + "t=$out; while [ \"${t%/}\" != \"$t\" ] && [ \"$t\" != \"/\" ]; do t=${t%/}; done; " + "case \"$t\" in " + "/) out_p=/; out_d=/ ;; " + "*/*) d=${t%/*}; d=${d:-/}; b=${t##*/}; " + "out_p=$(/usr/bin/realpath -m -- \"$d\") || exit 2; " + "case \"$b\" in ''|.) out_d=$out_p ;; ..) out_d=$(/usr/bin/realpath -m -- \"$out_p/..\") || exit 2 ;; *) out_d=${out_p%/}/$b ;; esac ;; " + ".|..) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=$out_r ;; " + "*) out_p=$(/usr/bin/realpath -m -- .) || exit 2; out_d=${out_p%/}/$t ;; " + "esac; ");
 }
 
 /** Turn a tagged cache-alias probe result (key:/plan:/cache:/stage:) into a clear error message. */
+/** @param {string} raw @returns {string} */
 function xalFormatCacheAlias(raw) {
   if (((al_len(raw) >= 4n) && al_equal(al_sub(raw, 0n, 4n), "key:"))) {
     return ("XAO output aliases the XAO cache key file: " + al_sub(raw, 4n, al_len(raw)));
@@ -7039,7 +7395,7 @@ function xalFormatCacheAlias(raw) {
  * Refuse --out-elf aliasing the cache key file, plan file, cache dir (or any path inside it),
  * or the private staging dir — even when --out-elf does not exist yet or is a dangling symlink.
  */
-/** @caps !exec */
+/** @param {string} output @caps !exec */
 function xalOutputCacheAlias(output, cacheDir, keyPath, planPath, stagingDir) {
   const check = ("out=$1; cdir=$2; kf=$3; pf=$4; sdir=$5; " + xalShResolveOutScript() + "in_dir() { [ \"$1\" = \"$2\" ] && return 0; case \"$2\" in /) return 0;; *) case \"$1\" in \"$2\"/*) return 0;; esac;; esac; return 1; }; " + "same_p() { [ \"$out\" -ef \"$1\" ] && return 0; r=$(/usr/bin/realpath -m -- \"$1\") || exit 2; [ \"$out_r\" = \"$r\" ] || [ \"$out_d\" = \"$r\" ]; }; " + "if [ -z \"$kf\" ]; then " + "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; " + "elif [ -n \"${XDG_CONFIG_HOME:-}\" ]; then kf=$XDG_CONFIG_HOME/alien/xao-cache.key; " + "elif [ -n \"${HOME:-}\" ]; then kf=$HOME/.config/alien/xao-cache.key; fi; fi; " + "if [ -n \"$kf\" ] && same_p \"$kf\"; then printf 'key:%s' \"$kf\" || exit 2; exit 0; fi; " + "if [ -n \"$pf\" ] && same_p \"$pf\"; then printf 'plan:%s' \"$pf\" || exit 2; exit 0; fi; " + "if [ -n \"$cdir\" ]; then cr=$(/usr/bin/realpath -m -- \"$cdir\") || exit 2; " + "if [ \"$out\" -ef \"$cdir\" ] || in_dir \"$out_r\" \"$cr\" || in_dir \"$out_d\" \"$cr\" || in_dir \"$out_p\" \"$cr\"; then printf 'cache:%s' \"$cr\" || exit 2; exit 0; fi; fi; " + "if [ -n \"$sdir\" ]; then sr=$(/usr/bin/realpath -m -- \"$sdir\") || exit 2; " + "if [ \"$out\" -ef \"$sdir\" ] || in_dir \"$out_r\" \"$sr\" || in_dir \"$out_d\" \"$sr\" || in_dir \"$out_p\" \"$sr\"; then printf 'stage:%s' \"$sr\" || exit 2; exit 0; fi; fi; " + "exit 1");
   const res = sysExec(["/bin/sh", "-c", check, "_", output, ((cacheDir === null) ? "" : cacheDir), ((keyPath === null) ? "" : keyPath), ((planPath === null) ? "" : planPath), ((stagingDir === null) ? "" : stagingDir)], "");
@@ -7053,7 +7409,7 @@ function xalOutputCacheAlias(output, cacheDir, keyPath, planPath, stagingDir) {
 }
 
 /** Check in bounded argv batches (falling back to size 1 on E2BIG) whether --out-elf aliases any build input file. */
-/** @caps !exec */
+/** @param {string} output @param {XalStrList} inputs @param {bigint} batchSize @caps !exec */
 function xalOutputInputAliasLoop(output, inputs, batchSize) {
   if ((inputs === null)) {
     return [null, null];
@@ -7074,12 +7430,13 @@ function xalOutputInputAliasLoop(output, inputs, batchSize) {
 }
 
 /** Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file. */
-/** @caps !exec */
+/** @param {string} output @param {XalStrList} inputs @caps !exec */
 function xalOutputInputAlias(output, inputs) {
   return xalOutputInputAliasLoop(output, inputs, 16n);
 }
 
 /** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets. */
+/** @param {string} tgt */
 function xalNormTarget(tgt) {
   if ((al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux"))) {
     return "x86_64-linux";
@@ -7091,7 +7448,7 @@ function xalNormTarget(tgt) {
 }
 
 /** Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {string} manifestPath @param {string} outElf @param {string} compilerBin @param {string} cacheDir @param {XalIntPair} wbPair @caps (!io !fs !exec !actors !try) */
 function xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbPair, target) {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
   if ((ntgt === null)) {
@@ -7142,13 +7499,13 @@ function xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbP
 }
 
 /** Incremental manifest builder entrypoint defaulting to x86_64-linux. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {string} manifestPath @param {string} outElf @param {string} compilerBin @param {string} cacheDir @param {XalIntPair} wbPair @caps (!io !fs !exec !actors !try) */
 function xalBuildManifest(manifestPath, outElf, compilerBin, cacheDir, wbPair) {
   return xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbPair, "x86_64-linux");
 }
 
 /** Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {Pid} parent @param {readonly unknown[]} job @caps (!io !fs !exec !actors !try) */
 function xalRtCompileWorker(parent, job) {
   const err = xalExecCompileJob(job);
   return send(parent, [sym("rt-done"), self(), err]);
@@ -7172,7 +7529,7 @@ function xalJoinRtActor(rtPid) {
 }
 
 /** Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, _stdlib, XIF1 interfaces, and parallel user .xao2 builds. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {XalStrList} userPaths @param {XalVecList} fstats @param {string} rtX2 @param {boolean} rtHit @param {string} manifestPath @param {string} outElf @param {string} compilerBin @param {string} compKey @param {string} compilerLabel @param {string} secret @param {string} target @param {boolean} isA64 @param {string} cacheDir @param {bigint} nw @param {bigint} bssSize @param {bigint} tScan0 @caps (!io !fs !exec !actors !try) @returns {readonly unknown[]} */
 function xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0) {
   const nUser = xalListLen(userPaths);
   const [effPaths, effFstats, macErr] = xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw);
@@ -7239,7 +7596,7 @@ function xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath,
 }
 
 /** Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {string} manifestPath @param {string} outElf @param {readonly unknown[]} compiler @param {string} cacheDir @param {XalIntPair} wbPair @caps (!io !fs !exec !actors !try) */
 function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPair) {
   const workers = head(wbPair);
   const bssSize = tail(wbPair);
@@ -7248,9 +7605,9 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
   const compKey = al_at(compiler, 1n);
   const compilerLabel = al_at(compiler, 2n);
   const secret = al_at(compiler, 3n);
-  const rawTarget = ((al_len(compiler) > 4n) ? al_at(compiler, 4n) : "x86_64-linux");
-  const keyPath = ((al_len(compiler) > 5n) ? al_at(compiler, 5n) : null);
-  const stagingDir = ((al_len(compiler) > 6n) ? al_at(compiler, 6n) : null);
+  const rawTarget = al_vec_get_or(compiler, 4n, "x86_64-linux");
+  const keyPath = al_vec_get_or(compiler, 5n, null);
+  const stagingDir = al_vec_get_or(compiler, 6n, null);
   const target = xalNormTarget((((rawTarget === null) || al_equal(rawTarget, "")) ? "x86_64-linux" : rawTarget));
   const isA64 = al_equal(target, "aarch64-linux");
   if ((target === null)) {
@@ -7323,6 +7680,7 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
 }
 
 /** Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record. */
+/** @param {XalStrList} codeRev @param {readonly XalIntStrPair[]} relsRev @param {bigint} curLen @param {string} pfxBytes @param {string} sym_2 */
 function xalEmitRip(codeRev, relsRev, curLen, pfxBytes, sym_2) {
   const plen = al_len(pfxBytes);
   const relOff = al_wrap((curLen + plen));
@@ -7332,11 +7690,13 @@ function xalEmitRip(codeRev, relsRev, curLen, pfxBytes, sym_2) {
 }
 
 /** Self-test helper appending literal machine code bytes to the synthetic object code buffer. */
+/** @param {XalStrList} codeRev @param {bigint} curLen @param {string} b */
 function xalEmitRaw(codeRev, curLen, b) {
   return [cons(b, codeRev), al_wrap((curLen + al_len(b)))];
 }
 
 /** Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42). */
+/** @returns {readonly unknown[]} */
 function xalSelfTestBuildObj2() {
   const [c1, r1, l1] = xalEmitRip(null, null, 0n, xalBytesOf([72n, 141n, 5n]), "xg_const_val");
   const [c2, l2] = xalEmitRaw(c1, l1, xalBytesOf([72n, 199n, 0n, 10n, 0n, 0n, 0n]));
@@ -7364,14 +7724,17 @@ function xalSelfTestBuildObj2() {
 }
 
 /** Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds. */
-/** @caps !try */
 function xalRunSelfTestSigs() {
   const sample = bytesConcat(["; comment (def fake (x) x)\n", "(def g-str () \"(def in-str (a) a)\")\n", "'(def quoted-fn (q) q)\n", "'\"str-clears-quote\" (def after-str (s) s)\n", "(defun add-two ; inline comment\n", "  (a b) (+ a b *ext-g* (ext-fn a)))\n", "(def- helper () nil)\n", "(def zero-nil nil 7)\n"]);
   const sig = xalScanSigs(sample);
   const df = al_at(sig, 0n);
   const ldf = al_at(sig, 1n);
   const refs = al_at(sig, 3n);
-  const extStr = xalFormatExterns([cons("ext-fn", 1n), cons("mut", cons(1n, 1n)), cons("log1", cons(1n, cons(0n, 1n))), cons("um", cons(2n, cons(1n, 257n)))]);
+  const extE0 = cons("ext-fn", 1n);
+  const extE1 = cons("mut", cons(1n, 1n));
+  const extE2 = cons("log1", cons(1n, cons(0n, 1n)));
+  const extE3 = cons("um", cons(2n, cons(1n, 257n)));
+  const extStr = xalFormatExterns([extE0, extE1, extE2, extE3]);
   if ((!((al_len(df) === 4n) && (df.get("g-str") === 0n) && (df.get("after-str") === 1n) && (df.get("add-two") === 2n) && (df.get("zero-nil") === 0n)))) {
     return "Self-test failed: bad defuns map";
   } else if ((!((al_len(ldf) === 1n) && (ldf.get("helper") === 0n)))) {
@@ -7485,7 +7848,6 @@ function xalRunSelfTestSigs() {
 }
 
 /** Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected */
-/** @caps !try */
 function xalRunSelfTestXif() {
   const txt = bytesConcat(["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"]);
   const [rec, err] = xalXifParse(txt);
@@ -7636,6 +7998,7 @@ function xalStDollarUChecks() {
 }
 
 /** Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode. */
+/** @param {string} raw */
 function xalStCapRoundtrip(raw) {
   const [o, pe] = xalParseXao1(raw);
   if (al_truthy(pe)) {
@@ -7727,7 +8090,7 @@ function xalStCapLinkChecks() {
 }
 
 /** Create a mode-0700 private temporary directory for linker self-tests. */
-/** @caps !exec */
+/** @param {string} pfx @caps !exec */
 function xalMktempDir(pfx) {
   const ex = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "");
   const rc = head(ex);
@@ -7758,6 +8121,7 @@ function xalRmTempDir(dir) {
  * that follows tokens such as '|;| '|"| '|)|, and never leak comment/string/bar-token text into the symbol references.
  * Extract the expected public (name . arity) map from builtin parse-lisp output for reader-parity testing.
  */
+/** @param {readonly unknown[]} forms @param {XalIntMap} acc @returns {XalIntMap} */
 function xalRcExpectedDefs(forms, acc) {
   if ((forms === null)) {
     return acc;
@@ -7769,10 +8133,11 @@ function xalRcExpectedDefs(forms, acc) {
 }
 
 /** Check that two defun arity maps agree on every key in ks. */
+/** @param {XalIntMap} a @param {XalIntMap} b @param {XalStrList} ks @returns {boolean} */
 function xalRcMapSame(a, b, ks) {
   if ((ks === null)) {
     return true;
-  } else if ((!(b.has(head(ks)) && (a.get(head(ks)) === b.get(head(ks)))))) {
+  } else if ((!(b.has(head(ks)) && (al_map_get_or(a, head(ks), -1n) === al_map_get_or(b, head(ks), -2n))))) {
     return null;
   } else {
     return xalRcMapSame(a, b, tail(ks));
@@ -7780,11 +8145,9 @@ function xalRcMapSame(a, b, ks) {
 }
 
 /** Assert that xal-scan-sigs extracts the exact same public defun arities as builtin parse-lisp on a sample. */
-/** @caps !try */
+/** @param {string} label @param {string} txt */
 function xalRcCheckText(label, txt) {
-  const r = xaTry((() => {
-  return parseLisp(txt);
-}));
+  const r = tryParseLisp(txt);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return (label + ": compiler reader rejects the sample: " + al_at(r, 1n));
   } else {
@@ -7812,7 +8175,7 @@ function xalRcCorpusPath() {
 }
 
 /** Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln. */
-/** @caps (!fs-ro !try) */
+/** @caps !fs-ro */
 function xalStReaderParity() {
   const s1 = bytesConcat(["(def f1 (x) (+ x 1) '|;| (+ x 1000))\n", "(def |g h| (a b) '|\"| (zz a))\n", "(def f3 () '|)| (def-not 1))\n", "(def f4 (q) (ref-after |a b| |;| q))\n", "(def f5 () \"(def in-str (a) a) |\" ; (def in-comment () 1) |\n", "  (def |f 6| () 1))\n"]);
   const e1 = xalRcCheckText("sample", s1);
@@ -7923,6 +8286,7 @@ function xalRunSelfTest() {
  * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target
  * Parse alien-link CLI flags into the 9-slot options vector, validating target, worker count (0..64), and BSS size.
  */
+/** @param {XalStrList} args @param {readonly unknown[]} opts */
 function xalParseCli(args, opts) {
   if ((args === null)) {
     return [opts, null];
@@ -7997,6 +8361,7 @@ function xalParseCli(args, opts) {
 }
 
 /** Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping. */
+/** @param {bigint} v @returns {string} */
 function xaljHexNibble(v) {
   if ((v < 10n)) {
     return bytesByte(al_wrap((48n + v)));
@@ -8006,6 +8371,7 @@ function xaljHexNibble(v) {
 }
 
 /** Escape a special or invalid byte into its JSON string escape sequence. */
+/** @param {bigint} cc @returns {string} */
 function xaljJsonEscChar(cc) {
   if ((cc === 92n)) {
     return "\\\\";
@@ -8023,6 +8389,7 @@ function xaljJsonEscChar(cc) {
 }
 
 /** Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi]. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} lo @param {bigint} hi @returns {boolean} */
 function xaljContAtP(s, i, n, lo, hi) {
   return (al_bool((i < n)) && (al_bool((al_at(s, i) >= lo)) && al_bool((al_at(s, i) <= hi))));
 }
@@ -8032,6 +8399,7 @@ function xaljContAtP(s, i, n, lo, hi) {
  * byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
  * surrogate, > U+10FFFF, truncated, lone continuation).
  */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xaljUtf8Len(s, i, n) {
   const c = al_at(s, i);
   if (((c >= 194n) && (c <= 223n))) {
@@ -8085,6 +8453,7 @@ function xaljUtf8Len(s, i, n) {
  * Valid UTF-8 passes through unchanged; every byte of an invalid sequence
  * becomes \u00XX; quote, backslash and controls are escaped.
  */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} seg @param {XalStrList} acc @returns {string} */
 function xaljJsonEscLoop(s, i, n, seg, acc) {
   if ((i >= n)) {
     const acc2 = ((i > seg) ? cons(al_sub(s, seg, i), acc) : acc);
@@ -8111,16 +8480,19 @@ function xaljJsonEscLoop(s, i, n, seg, acc) {
 }
 
 /** Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
 function xalJsonEscLoop(s, i, n, acc) {
   return xaljJsonEscLoop(s, i, n, i, acc);
 }
 
 /** Format a string as a double-quoted JSON string literal. */
+/** @param {string} s @returns {string} */
 function xalJsonStr(s) {
   return bytesConcat(["\"", xalJsonEscLoop(s, 0n, al_len(s), null), "\""]);
 }
 
 /** Format a Lisp boolean as JSON 'true' or 'false'. */
+/** @param {boolean} b @returns {string} */
 function xalJsonBool(b) {
   if (al_truthy(b)) {
     return "true";
@@ -8130,13 +8502,13 @@ function xalJsonBool(b) {
 }
 
 /** Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts). */
-/** @caps !io */
+/** @param {readonly unknown[]} st @caps !io */
 function xalPrintBuildJson(st) {
   return print(bytesConcat(["{\n", "  \"out_elf\": ", xalJsonStr(al_at(st, 0n)), ",\n", "  \"manifest\": ", xalJsonStr(al_at(st, 1n)), ",\n", "  \"compiler\": ", xalJsonStr(al_at(st, 2n)), ",\n", "  \"cache_dir\": ", xalJsonStr(al_at(st, 3n)), ",\n", "  \"total_objects\": ", String(al_at(st, 4n)), ",\n", "  \"user_objects\": ", String(al_at(st, 5n)), ",\n", "  \"include_stdlib\": ", xalJsonBool(al_at(st, 6n)), ",\n", "  \"hits\": ", String(al_at(st, 7n)), ",\n", "  \"misses\": ", String(al_at(st, 8n)), ",\n", "  \"user_hits\": ", String(al_at(st, 9n)), ",\n", "  \"user_misses\": ", String(al_at(st, 10n)), ",\n", "  \"rt_hit\": ", xalJsonBool(al_at(st, 11n)), ",\n", "  \"stdlib_hit\": ", xalJsonBool(al_at(st, 12n)), ",\n", "  \"scan_ms\": ", xalFmtMs10(al_at(st, 13n)), ",\n", "  \"compile_ms\": ", xalFmtMs10(al_at(st, 14n)), ",\n", "  \"load_ms\": ", xalFmtMs10(al_at(st, 15n)), ",\n", "  \"link_ms\": ", xalFmtMs10(al_at(st, 16n)), ",\n", "  \"total_ms\": ", xalFmtMs10(al_at(st, 17n)), ",\n", "  \"elf_bytes\": ", String(al_at(st, 18n)), ",\n", "  \"code_bytes\": ", String(al_at(st, 19n)), ",\n", "  \"data_bytes\": ", String(al_at(st, 20n)), ",\n", "  \"symbols\": ", String(al_at(st, 21n)), ",\n", "  \"exports\": ", String(al_at(st, 22n)), ",\n", "  \"rel32\": ", String(al_at(st, 23n)), ",\n", "  \"rel64\": ", String(al_at(st, 24n)), "\n", "}"]));
 }
 
 /** Print a concise single-line human-readable build summary with size, cache hits, and stage timings. */
-/** @caps !io */
+/** @param {readonly unknown[]} st @caps !io */
 function xalPrintBuildText(st) {
   return print(bytesConcat(["Built ", al_at(st, 0n), " (", String(al_at(st, 18n)), " B, ", String(al_at(st, 5n)), " engines, cache ", String(al_at(st, 7n)), "/", String(al_at(st, 4n)), " hits) in ", xalFmtMs10(al_at(st, 17n)), " ms (scan=", xalFmtMs10(al_at(st, 13n)), ", compile=", xalFmtMs10(al_at(st, 14n)), ", load=", xalFmtMs10(al_at(st, 15n)), ", link=", xalFmtMs10(al_at(st, 16n)), ")"]));
 }
@@ -8179,6 +8551,7 @@ function xalStNameEscape() {
  * Cache identity self-tests: SHA-256 keys, key sensitivity, old-format caches ignored, stale temp reaping
  * Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
  */
+/** @param {string} h @returns {boolean} */
 function xalStHexOkP(h) {
   return (al_bool((al_len(h) === 64n)) && al_equal(h, stringDowncase(h)));
 }
@@ -8212,7 +8585,7 @@ function xalStCacheChecks1() {
 }
 
 /** Self-test verifying private cache dir validation, stale .tmp_ reaping, legacy-format cleanup, and preservation of user files. */
-/** @caps (!fs !exec !try) */
+/** @param {string} td @caps (!fs !exec !try) */
 function xalStCacheDirChecks(td) {
   const oldT = xalPathJoin(td, ".tmp_mall_123.aln");
   const newT = xalPathJoin(td, ".tmp_mall_456.aln");
@@ -8319,7 +8692,7 @@ function xalStCacheDirChecks(td) {
 }
 
 /** A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files. */
-/** @caps (!fs !exec !try) */
+/** @param {string} td @caps (!fs !exec !try) */
 function xalStRefusedDirCheck(td) {
   const bad = xalPathJoin(td, "refused");
   const t1 = xalPathJoin(bad, ".tmp_old_1.aln");
@@ -8347,7 +8720,7 @@ function xalStRefusedDirCheck(td) {
 }
 
 /** Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic. */
-/** @caps !exec */
+/** @param {string} label @param {string} out @param {string} wantSub @caps !exec */
 function xalStAliasExpectHit(label, out, cdir, kfile, pfile, sdir, wantSub) {
   const [hit, err] = xalOutputCacheAlias(out, cdir, kfile, pfile, sdir);
   if (al_truthy(err)) {
@@ -8362,7 +8735,7 @@ function xalStAliasExpectHit(label, out, cdir, kfile, pfile, sdir, wantSub) {
 }
 
 /** Self-test assertion requiring xal-output-cache-alias to accept a valid non-aliasing output path. */
-/** @caps !exec */
+/** @param {string} label @param {string} out @caps !exec */
 function xalStAliasExpectOk(label, out, cdir, kfile, pfile, sdir) {
   const [hit, err] = xalOutputCacheAlias(out, cdir, kfile, pfile, sdir);
   if (al_truthy(err)) {
@@ -8375,7 +8748,7 @@ function xalStAliasExpectOk(label, out, cdir, kfile, pfile, sdir) {
 }
 
 /** End-to-end CLI self-test asserting that alien-link rejects an aliased --out-elf before writing or staging. */
-/** @caps !exec */
+/** @param {string} label @param {string} exe @param {string} man @param {string} comp @param {string} cdir @param {string} out @param {string} wantSub @caps !exec */
 function xalStCliAliasReject(label, exe, kf, man, comp, cdir, out, wantSub) {
   const cmd = (al_truthy(kf) ? ["/usr/bin/env", ("ALIEN_XAO_KEY_FILE=" + kf), exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir] : [exe, "--manifest", man, "--out-elf", out, "--compiler", comp, "--cache-dir", cdir]);
   const r = sysExec(cmd, "");
@@ -8390,7 +8763,7 @@ function xalStCliAliasReject(label, exe, kf, man, comp, cdir, out, wantSub) {
 }
 
 /** Comprehensive self-test covering cache-dir, key-file, plan-file, staging-dir, symlink, and input aliasing guards. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {string} td @caps (!io !fs !exec !actors !try) */
 function xalStCacheAliasChecks(td) {
   const exe = head(sysArgv());
   const cdir = xalPathJoin(td, "acache");
@@ -8813,17 +9186,20 @@ function xalRunSelfTestAll() {
 }
 
 /** Return the single-line CLI usage string for alien-link. */
+/** @returns {string} */
 function xalUsageLine() {
   return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
+/** @param {XalStrList} cliArgs @returns {boolean} */
 function xalHelpArgP(cliArgs) {
-  return (pairp(cliArgs) && (al_equal(head(cliArgs), "--help") || al_equal(head(cliArgs), "-h")));
+  const arg0 = al_list_head_or(cliArgs, "");
+  return (al_equal(arg0, "--help") || al_equal(arg0, "-h"));
 }
 
 /** Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @caps (!io !fs !exec !actors !try) @returns {bigint} */
 function xaCliMain() {
   const argv = sysArgv();
   const cliArgs = ((argv === null) ? null : tail(argv));

@@ -1,11 +1,16 @@
-// [Alien pure view (go) | 7 fns, 1 structs | 5 effectful]
-// effects: spawn=6
+// [Alien pure view (go) | 8 fns, 1 structs | 6 effectful]
+// effects: spawn=3
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
 type AlPid any
+
+type AlPair struct {
+	Head any
+	Tail any
+}
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alEq(a, b any) (eq bool) {
@@ -45,14 +50,23 @@ func alLen(v any) int64 {
 	}
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+
+type WorkerId = int64
+
+type WorkerPids = []AlPid
+
+type EchoTuple = []any
 
 type ActorMsg interface {
 	isActorMsg()
 }
 
 type WorkResult struct {
-	Id int64
+	Id WorkerId
 	Val int64
 }
 
@@ -101,8 +115,19 @@ func dblStr(s string, k int64) string {
 // Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-func worker(parent AlPid, id int64, n int64) any {
+func worker(parent AlPid, id WorkerId, n int64) any {
 	return send(parent, WorkResult{Id: id, Val: fib(n, 0, 1)})
+}
+
+// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+// local
+// !caps: !actors
+func spawnFibWorkers(parent AlPid, ids []WorkerId, n int64, acc WorkerPids) WorkerPids {
+	if (ids == nil) {
+		return reverse(acc)
+	} else {
+		return spawnFibWorkers(parent, alTail(ids), n, alCons(spawn(worker, []any{parent, alHead(ids), n}), acc))
+	}
 }
 
 // Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
@@ -151,7 +176,7 @@ func echoBin(parent AlPid) any {
 // Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
 // local
 // !caps: !actors
-func recvEcho() any {
+func recvEcho() EchoTuple {
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		panic("Timed out waiting for EchoReply")
@@ -174,10 +199,7 @@ func recvEcho() any {
 // !caps: !actors
 func demo() any {
 	me := self()
-	_p1 := spawn(worker, []any{me, 1, 30})
-	_p2 := spawn(worker, []any{me, 2, 30})
-	_p3 := spawn(worker, []any{me, 3, 30})
-	_p4 := spawn(worker, []any{me, 4, 30})
+	_workers := spawnFibWorkers(me, []any{1, 2, 3, 4}, 30, nil)
 	total := collectResults(4, 0)
 	big := dblStr("ALIEN001", 17)
 	_p := send(me, big)

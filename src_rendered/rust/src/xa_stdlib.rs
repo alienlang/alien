@@ -1,8 +1,9 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -514,7 +515,7 @@ pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
     }
 }
 
-/// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+/// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
     let e = xa_std_scan_run(s, idx, n, term);
     let acc2 = (if (e > idx) { cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
@@ -522,7 +523,7 @@ pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
         if ((e < n) && (al_at(s, e) == term)) {
             cons((e + 1), xa_std_join_rev(acc2))
         } else {
-            panic!("{}", (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }));
+            cons(None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
         }
     } else if (al_at(s, e) == term) {
         cons((e + 1), xa_std_join_rev(acc2))
@@ -538,10 +539,10 @@ pub fn xa_std_scan_str_esc(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val
     xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
 }
 
-/// Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+/// Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, acc: Val) -> Val {
     if (idx >= n) {
-        reverse(acc)
+        cons(true, reverse(acc))
     } else {
         let cc = char_code(string_ref(s, idx));
         if al_truthy(xa_std_is_ws(cc)) {
@@ -587,7 +588,11 @@ pub fn xa_std_tok_str(s: Val, idx: Val, n: Val, acc: Val) -> Val {
     let res = xa_std_scan_str(s, idx, n, None, 34);
     let nidx = head(res);
     let sv = tail(res);
-    xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
+    if nidx.is_none() {
+        cons(None, sv)
+    } else {
+        xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
+    }
 }
 
 /// |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
@@ -595,7 +600,11 @@ pub fn xa_std_tok_bar(s: Val, idx: Val, n: Val, acc: Val) -> Val {
     let res = xa_std_scan_str(s, idx, n, None, 124);
     let nidx = head(res);
     let sv = tail(res);
-    xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
+    if nidx.is_none() {
+        cons(None, sv)
+    } else {
+        xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
+    }
 }
 
 /// Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
@@ -750,21 +759,21 @@ pub fn xa_std_close_list(ritems: Val) -> Val {
     }
 }
 
-/// Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+/// Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
 pub fn xa_std_close_vec(ritems: Val) -> Val {
     if al_truthy(xa_std_dot_penult_p(ritems)) {
-        panic!("{}", "Dotted pair syntax not allowed inside vector literal");
+        cons(None, "Dotted pair syntax not allowed inside vector literal")
     } else {
-        apply(vec, xa_std_fix_dots(ritems, None))
+        cons(true, apply(vec, xa_std_fix_dots(ritems, None)))
     }
 }
 
-/// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+/// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
 pub fn xa_std_close_frame(fkind: Val, ritems: Val) -> Val {
     if (fkind == 2) {
         xa_std_close_vec(ritems)
     } else {
-        xa_std_close_list(ritems)
+        cons(true, xa_std_close_list(ritems))
     }
 }
 
@@ -777,12 +786,12 @@ pub fn xa_std_attach(val: Val, stk: Val, kstk: Val, qstk: Val, toks: Val) -> Val
     xa_std_parse_loop(toks, nstk, kstk, nqstk)
 }
 
-/// Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+/// Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
 pub fn xa_std_parse_end(stk: Val, qstk: Val) -> Val {
     if (pairp(tail(stk)) || (!head(qstk).is_none())) {
-        panic!("{}", "Unclosed '(' or '#(' or dangling quote");
+        vec![sym("err"), "Unclosed '(' or '#(' or dangling quote"]
     } else {
-        xa_std_fix_dots(head(stk), None)
+        vec![sym("ok"), xa_std_fix_dots(head(stk), None)]
     }
 }
 
@@ -814,20 +823,24 @@ pub fn xa_std_parse_loop(toks: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
     }
 }
 
-/// Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+/// Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
 pub fn xa_std_parse_rparen(rem: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
     if tail(stk).is_none() {
-        panic!("{}", "Unexpected ')'");
+        vec![sym("err"), "Unexpected ')'"]
     } else if (!head(qstk).is_none()) {
-        panic!("{}", "Dangling quote before ')'");
+        vec![sym("err"), "Dangling quote before ')'"]
     } else {
         let closed = xa_std_close_frame(head(kstk), head(stk));
-        xa_std_attach(closed, tail(stk), tail(kstk), tail(qstk), rem)
+        if head(closed).is_none() {
+            vec![sym("err"), tail(closed)]
+        } else {
+            xa_std_attach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem)
+        }
     }
 }
 
-/// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
-pub fn xa_std_parse_lisp(src: Val) -> Val {
+/// Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+pub fn xa_std_parse_lisp_try(src: Val) -> Val {
     let n = src.len();
     let start = (if ((n >= 2) && (char_code(string_ref(src, 0)) == 35) && (char_code(string_ref(src, 1)) == 33)) { {
     let nl = xa_std_skip_comment(src, 2, n);
@@ -837,8 +850,22 @@ pub fn xa_std_parse_lisp(src: Val) -> Val {
         n
     }
 } } else { 0 });
-    let toks = xa_std_tok_loop(src, start, n, None);
-    xa_std_parse_loop(toks, vec![None], vec![0], vec![None])
+    let tres = xa_std_tok_loop(src, start, n, None);
+    if head(tres).is_none() {
+        vec![sym("err"), tail(tres)]
+    } else {
+        xa_std_parse_loop(tail(tres), vec![None], vec![0], vec![None])
+    }
+}
+
+/// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+pub fn xa_std_parse_lisp(src: Val) -> Val {
+    let r = xa_std_parse_lisp_try(src);
+    if al_eq(r[0], sym("ok")) {
+        r[1]
+    } else {
+        panic!("{}", r[1]);
+    }
 }
 
 /// ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----

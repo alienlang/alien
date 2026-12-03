@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 525 fns, 0 structs | 43 effectful]
+// [Alien pure view (rust) | 546 fns, 0 structs | 42 effectful]
 // effects: sys-exec=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -49,7 +50,7 @@ defmacro(xao_fold_fx_bin, op(a, b), quasiquote({
 
 /// Concise law builder: quotes name, vars, lhs, rhs, fwd-pure, bwd-pure.
 defmacro(xao_def_law, name(is_bidi, vars, lhs, rhs, _rest, opts), {
-    let fp = (if pairp(opts) { head(opts) } else { None });
+    let fp = al_list_head_or(opts, None);
     let bp = (if (pairp(opts) && pairp(tail(opts))) { head(tail(opts)) } else { None });
     let fr = (if (pairp(opts) && pairp(tail(opts)) && pairp(tail(tail(opts)))) { nth(2, opts) } else { None });
     let br = (if (pairp(opts) && pairp(tail(opts)) && pairp(tail(tail(opts))) && pairp(tail(tail(tail(opts))))) { nth(3, opts) } else { None });
@@ -73,9 +74,117 @@ defmacro(xao_st_kept, name(expr, laws), quasiquote({
 /// Check that a form is a proper list of an exact length.
 defmacro(xao_list_len_eq, xs(n), quasiquote((xao_proper_list_len(unquote(xs)) == unquote(n))));
 
+/// List of strings.
+pub type XaoStrList = Vec<String>;
+
+/// List of symbols.
+pub type XaoSymList = Vec<Symbol>;
+
+/// List of integer e-node / e-class IDs.
+pub type XaoIntList = Vec<i64>;
+
+/// List of rewrite guard requirements ((var . kind) pairs).
+pub type XaoReqList = Vec<(Symbol, Symbol)>;
+
+/// Set of string keys (type parameter scopes, seen theorem/binder names, visited module paths).
+pub type XaoStrSet = HashMap<String, bool>;
+
+/// Unique linear builder for string sets.
+pub type XaoUniqStrSet = HashMap<String, bool>;
+
+/// Set of symbol keys (built-in law names, relevant ops, impure functions, macro names).
+pub type XaoSymSet = HashMap<Symbol, bool>;
+
+/// Unique linear builder for symbol sets.
+pub type XaoUniqSymSet = HashMap<Symbol, bool>;
+
+/// Lexical/top-level shadow set holding symbols including `t` (statically `bool`).
+pub type XaoShadowSet = HashMap<Val, bool>;
+
+/// Unique linear builder for lexical/top-level shadow sets.
+pub type XaoUniqShadowSet = HashMap<Val, bool>;
+
+/// Set of integer node/class IDs (reduced markers, visited extraction classes).
+pub type XaoIntSet = HashMap<i64, bool>;
+
+/// Unique linear builder for integer ID sets.
+pub type XaoUniqIntSet = HashMap<i64, bool>;
+
+/// Union-find parent table mapping e-node/e-class IDs to parent IDs.
+pub type XaoIntMap = HashMap<i64, i64>;
+
+/// Unique linear builder for union-find parent tables.
+pub type XaoUniqIntMap = HashMap<i64, i64>;
+
+/// Substitution environment mapping pattern variable symbols to e-class/e-node IDs.
+pub type XaoSymIntMap = HashMap<Symbol, i64>;
+
+/// Unique linear builder for pattern-variable-to-ID environments.
+pub type XaoUniqSymIntMap = HashMap<Symbol, i64>;
+
+/// Symbol-keyed map to strings (Lean 4 certificate variable-to-term environment).
+pub type XaoSymStrMap = HashMap<Symbol, String>;
+
+/// Symbol-keyed map to arbitrary values (known int/fix/list var info, sexp substitution envs, pred envs).
+pub type XaoSymAnyMap = HashMap<Symbol, Val>;
+
+/// Name-indexed map of compiled rewrite law vectors.
+pub type XaoLawMap = HashMap<Symbol, Vec<Val>>;
+
+/// Unique linear builder for name-indexed law maps.
+pub type XaoUniqLawMap = HashMap<Symbol, Vec<Val>>;
+
+/// E-graph raw node table mapping e-node IDs to node-data vectors.
+pub type XaoRawTable = HashMap<i64, Vec<Val>>;
+
+/// E-graph hash-cons table mapping canonical e-nodes to canonical e-node IDs.
+pub type XaoHconsMap = HashMap<Val, i64>;
+
+/// Unique linear builder for e-graph hash-cons tables.
+pub type XaoUniqHconsMap = HashMap<Val, i64>;
+
+/// E-graph class membership table mapping root class IDs to member node ID lists.
+pub type XaoClassMap = HashMap<i64, XaoIntList>;
+
+/// Unique linear builder for e-graph class membership tables.
+pub type XaoUniqClassMap = HashMap<i64, XaoIntList>;
+
+/// Operator index mapping operator symbols to lists of canonical e-node IDs.
+pub type XaoOpnidsMap = HashMap<Symbol, XaoIntList>;
+
+/// Unique linear builder for operator-to-node-ID indices.
+pub type XaoUniqOpnidsMap = HashMap<Symbol, XaoIntList>;
+
+/// Operator index mapping operator symbols to lists of directed rewrite rule vectors.
+pub type XaoOpRulesMap = HashMap<Symbol, Vec<Vec<Val>>>;
+
+/// Bellman-Ford extraction cost table mapping root class IDs to (cost . best-nid) pairs.
+pub type XaoCostMap = HashMap<i64, (i64, i64)>;
+
+/// Unique linear builder for extraction cost tables.
+pub type XaoUniqCostMap = HashMap<i64, (i64, i64)>;
+
+/// Proof-graph adjacency table mapping e-node IDs to incident edge records.
+pub type XaoAdjMap = HashMap<i64, Vec<Vec<Val>>>;
+
+/// Unique linear builder for proof-graph adjacency tables.
+pub type XaoUniqAdjMap = HashMap<i64, Vec<Vec<Val>>>;
+
+/// BFS parent table mapping visited e-node IDs to (parent-nid . (fwd-p . edge)) records.
+pub type XaoBfsParMap = HashMap<i64, (i64, (bool, Vec<Val>))>;
+
+/// Unique linear builder for BFS parent tables.
+pub type XaoUniqBfsParMap = HashMap<i64, (i64, (bool, Vec<Val>))>;
+
+/// Module export table mapping lowercased module names to exported shadow symbol sets.
+pub type XaoModExports = HashMap<String, XaoShadowSet>;
+
+/// CLI options map keyed by option name strings.
+pub type XaoOptsMap = HashMap<String, Val>;
+
 /// Write text to stdout without duplicating a trailing newline.
 // !caps: !io
-pub fn xao_write_stdout(s: Val) -> Val {
+pub fn xao_write_stdout(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -88,7 +197,7 @@ pub fn xao_write_stdout(s: Val) -> Val {
 
 /// Write text to stderr, falling back to stdout if /dev/stderr is absent.
 // !caps: (!io !fs)
-pub fn xao_write_stderr(s: Val) -> Val {
+pub fn xao_write_stderr(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -105,12 +214,12 @@ pub fn xao_write_stderr(s: Val) -> Val {
 
 /// Report a fatal xa_opt CLI error to stderr and return exit code 1.
 // !caps: (!io !fs)
-pub fn xao_err(msg: Val) -> Val {
+pub fn xao_err(msg: String) -> i64 {
     xao_write_stderr(concat("xa_opt: error: ", msg, "\n"));
     1
 }
 
-/// Tail-recursively prepend reversed list elements onto a tail without stack growth.
+/// Tail-recursively prepend reversed list elements onto a tail (proper list or dotted atom) without stack growth.
 pub fn xao_rev_append(rxs: Val, tail_2: Val) -> Val {
     if rxs.is_none() {
         tail_2
@@ -119,13 +228,24 @@ pub fn xao_rev_append(rxs: Val, tail_2: Val) -> Val {
     }
 }
 
-/// Concatenate two lists in O(n) via tail-recursive reverse-append.
-pub fn xao_append_fast(a: Val, b: Val) -> Val {
-    xao_rev_append(reverse(a), b)
+/// Concatenate two proper lists in O(n) via tail-recursive reverse-append.
+pub fn xao_append_fast<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
+    xao_rev_append(reverse(xs), ys)
+}
+
+/// Check that a value is a proper list whose every element satisfies a checked predicate.
+pub fn xao_proper_list_all_p(xs: Val, pred: impl Fn(Val) -> bool) -> bool {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && al_truthy(pred(head(xs)))) {
+        xao_proper_list_all_p(tail(xs), pred)
+    } else {
+        None
+    }
 }
 
 /// Tail-recursive proper-list length counter returning -1 on dotted lists.
-pub fn xao_proper_list_len_loop(xs: Val, acc: Val) -> Val {
+pub fn xao_proper_list_len_loop(xs: Val, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else if pairp(xs) {
@@ -136,28 +256,68 @@ pub fn xao_proper_list_len_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Return the length of a proper list, or -1 if the value is improper/dotted.
-pub fn xao_proper_list_len(xs: Val) -> Val {
+pub fn xao_proper_list_len(xs: Val) -> i64 {
     xao_proper_list_len_loop(xs, 0)
 }
 
+/// Return true if a value is a non-nil symbol.
+pub fn xao_non_nil_sym_p(x: Val) -> bool {
+    (symbolp(x) && (!x.is_none()))
+}
+
 /// Verify that every element of a proper list is a symbol (used for law variable lists).
-pub fn xao_all_symbols_p(xs: Val) -> Val {
-    if xs.is_none() {
+pub fn xao_all_symbols_p(xs: Val) -> bool {
+    xao_proper_list_all_p(xs, symbolp)
+}
+
+/// Verify that every element of a proper list is a non-nil symbol (for function and type parameter headers).
+pub fn xao_all_non_nil_syms_p(xs: Val) -> bool {
+    xao_proper_list_all_p(xs, xao_non_nil_sym_p)
+}
+
+/// Validate a def/def-/defun/defun-local header: a non-nil symbol or a proper list (name tp1 ...) of non-nil symbols.
+pub fn xao_fn_hdr_valid_p(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
         true
-    } else if (pairp(xs) && symbolp(head(xs))) {
-        xao_all_symbols_p(tail(xs))
+    } else if (pairp(hdr) && al_truthy(xao_proper_list_p(hdr)) && symbolp(head(hdr)) && (!head(hdr).is_none()) && pairp(tail(hdr)) && al_truthy(xao_all_non_nil_syms_p(tail(hdr)))) {
+        true
     } else {
         None
     }
 }
 
-/// Prepend a symbol onto a list only if not already present.
-pub fn xao_add_uniq_sym(sym_2: Val, xs: Val) -> Val {
-    if al_truthy(member(sym_2, xs)) {
+/// Extract the function name symbol from a plain or parameterized (name tp1 ...) function header, or nil if invalid.
+pub fn xao_fn_hdr_name(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
+        hdr
+    } else if (pairp(hdr) && al_truthy(xao_proper_list_p(hdr)) && symbolp(head(hdr)) && (!head(hdr).is_none()) && pairp(tail(hdr)) && al_truthy(xao_all_non_nil_syms_p(tail(hdr)))) {
+        head(hdr)
+    } else {
+        None
+    }
+}
+
+/// Extract the explicit type parameter list from a parameterized (name tp1 ...) function header, or nil.
+pub fn xao_fn_hdr_tparams(hdr: Val) -> Val {
+    if (pairp(hdr) && al_truthy(xao_proper_list_p(hdr)) && symbolp(head(hdr)) && (!head(hdr).is_none()) && pairp(tail(hdr)) && al_truthy(xao_all_non_nil_syms_p(tail(hdr)))) {
+        tail(hdr)
+    } else {
+        None
+    }
+}
+
+/// Prepend an element onto a list only if not already present (preserving membership uniqueness).
+pub fn xao_add_uniq_elem<A>(x: A, xs: Vec<A>) -> Vec<A> {
+    if al_truthy(member(x, xs)) {
         xs
     } else {
-        cons(sym_2, xs)
+        cons(x, xs)
     }
+}
+
+/// Prepend a symbol onto a list only if not already present.
+pub fn xao_add_uniq_sym(s: Symbol, xs: XaoSymList) -> XaoSymList {
+    xao_add_uniq_elem(s, xs)
 }
 
 /// Check whether an integer falls within Alien's signed 61-bit tagged fixnum range.
@@ -260,7 +420,7 @@ pub fn xao_executable_p(path: Val) -> Val {
 }
 
 /// Push vector elements in reverse index order onto an explicit traversal stack.
-pub fn xao_push_vec_elems(v: Val, idx: Val, stk: Val) -> Val {
+pub fn xao_push_vec_elems<A>(v: Vec<A>, idx: i64, stk: Vec<A>) -> Vec<A> {
     if (idx < 0) {
         stk
     } else {
@@ -470,7 +630,8 @@ pub fn xao_tok_delim_p(c: Val) -> Val {
     ((c == 32) || ((c == 9) || ((c == 10) || ((c == 13) || ((c == 40) || ((c == 41) || ((c == 59) || ((c == 34) || ((c == 39) || ((c == 44) || (c == 96)))))))))))
 }
 
-pub fn xao_skip_comment(s: Val, i: Val, n: Val) -> Val {
+/// Advance past a line comment up to the terminating newline or end of text.
+pub fn xao_skip_comment(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         n
     } else if (al_at(s, i) == 10) {
@@ -737,12 +898,9 @@ pub fn xao_lc_first(msg: Val) -> Val {
     }
 }
 
-/// Parse Alien source via builtin parse-lisp under xa-try and encode f64 leaves for the e-graph.
-// !caps: !try
-pub fn xao_parse_lisp(src: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(src)
-}));
+/// Parse Alien source via pure builtin try-parse-lisp and encode f64 leaves for the e-graph.
+pub fn xao_parse_lisp(src: String) -> (bool, Val) {
+    let r = try_parse_lisp(src);
     if al_eq(al_at(r, 0), sym("ok")) {
         cons(true, xao_enc_with_hint(al_at(r, 1), (bytes_find_byte(src, 0, 37) >= 0)))
     } else {
@@ -751,10 +909,11 @@ pub fn xao_parse_lisp(src: Val) -> Val {
 }
 
 /// Thread-last (->>) shape validation matching alien-compiler / alien-lean / alien-verify (One Reader parity).
-pub fn xao_thread_bad_head_p(hn: Val) -> Val {
+pub fn xao_thread_bad_head_p(hn: String) -> bool {
     ((hn == "quote") || ((hn == "__xa_vec_lit") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "nil") || (hn == "t"))))))))))))))))))))))))))))))))))))))))))
 }
 
+/// Validate ->> steps across a list of expressions, returning the first error string or nil.
 pub fn xao_check_thread_list(xs: Val) -> Val {
     if xs.is_none() {
         None
@@ -768,7 +927,8 @@ pub fn xao_check_thread_list(xs: Val) -> Val {
     }
 }
 
-pub fn xao_check_thread_qq_vec(v: Val, i: Val, n: Val, depth: Val) -> Val {
+/// Validate ->> steps inside unquoted expressions nested within a quasiquoted vector literal.
+pub fn xao_check_thread_qq_vec(v: Val, i: i64, n: i64, depth: i64) -> Val {
     if (i >= n) {
         None
     } else {
@@ -781,7 +941,8 @@ pub fn xao_check_thread_qq_vec(v: Val, i: Val, n: Val, depth: Val) -> Val {
     }
 }
 
-pub fn xao_check_thread_qq_list(xs: Val, depth: Val) -> Val {
+/// Validate ->> steps inside unquoted expressions nested within a quasiquoted list.
+pub fn xao_check_thread_qq_list(xs: Val, depth: i64) -> Val {
     if xs.is_none() {
         None
     } else {
@@ -794,7 +955,8 @@ pub fn xao_check_thread_qq_list(xs: Val, depth: Val) -> Val {
     }
 }
 
-pub fn xao_check_thread_qq(e: Val, depth: Val) -> Val {
+/// Track quasiquote nesting depth and validate ->> forms only when unquoted back to depth 0.
+pub fn xao_check_thread_qq(e: Val, depth: i64) -> Val {
     if vecp(e) {
         xao_check_thread_qq_vec(e, 0, e.len(), depth)
     } else if (!pairp(e)) {
@@ -827,6 +989,7 @@ pub fn xao_check_thread_qq(e: Val, depth: Val) -> Val {
     }
 }
 
+/// Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes.
 pub fn xao_check_thread_steps(steps: Val) -> Val {
     if steps.is_none() {
         None
@@ -856,6 +1019,7 @@ pub fn xao_check_thread_steps(steps: Val) -> Val {
     }
 }
 
+/// Validate ->> steps in the RHS expressions of let/let*/par-let bindings.
 pub fn xao_check_thread_bnds(bnds: Val) -> Val {
     if bnds.is_none() {
         None
@@ -874,6 +1038,7 @@ pub fn xao_check_thread_bnds(bnds: Val) -> Val {
     }
 }
 
+/// Validate ->> steps across all clauses of a cond form.
 pub fn xao_check_thread_cond(cls: Val) -> Val {
     if cls.is_none() {
         None
@@ -892,6 +1057,7 @@ pub fn xao_check_thread_cond(cls: Val) -> Val {
     }
 }
 
+/// Validate ->> steps across case branch bodies while skipping match key lists.
 pub fn xao_check_thread_case(cls: Val) -> Val {
     if cls.is_none() {
         None
@@ -910,6 +1076,7 @@ pub fn xao_check_thread_case(cls: Val) -> Val {
     }
 }
 
+/// Validate ->> steps across match :when guards and clause bodies while skipping patterns.
 pub fn xao_check_thread_match(cls: Val) -> Val {
     if cls.is_none() {
         None
@@ -943,6 +1110,7 @@ pub fn xao_check_thread_match(cls: Val) -> Val {
     }
 }
 
+/// Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies.
 pub fn xao_check_thread_recv(cls: Val) -> Val {
     if cls.is_none() {
         None
@@ -976,6 +1144,7 @@ pub fn xao_check_thread_recv(cls: Val) -> Val {
     }
 }
 
+/// Validate ->> forms recursively within an expression, respecting quoting and special binding forms.
 pub fn xao_check_thread_expr(expr: Val) -> Val {
     if (!pairp(expr)) {
         None
@@ -1050,6 +1219,7 @@ pub fn xao_check_thread_expr(expr: Val) -> Val {
     }
 }
 
+/// Validate ->> steps inside inline parameter refinement predicates.
 pub fn xao_check_thread_params(ps: Val) -> Val {
     if ps.is_none() {
         None
@@ -1068,24 +1238,32 @@ pub fn xao_check_thread_params(ps: Val) -> Val {
     }
 }
 
-pub fn xao_check_thread_def_rest(rest: Val) -> Val {
+/// Validate ->> steps in a defun tail (return refinement, caps, contracts, body) with in-scope type parameters.
+pub fn xao_check_thread_def_rest_with(rest: Val, tpset: Val) -> Val {
     if (pairp(rest) && symbolp(head(rest)) && (string_downcase(head(rest).to_string()) == "->") && pairp(tail(rest)) && pairp(tail(tail(rest)))) {
         let rt = head(tail(rest));
-        let err0 = (if (pairp(rt) && al_truthy(xao_proper_list_p(rt)) && (xao_proper_list_len(rt) == 2) && pairp(head(tail(rt)))) { xao_check_thread_expr(head(tail(rt))) } else { None });
+        let pred = tail(xao_split_ret_refinement_with(rt, tpset));
+        let err0 = (if (!pred.is_none()) { xao_check_thread_expr(pred) } else { None });
         if err0.is_none() {
-            xao_check_thread_def_rest(tail(tail(rest)))
+            xao_check_thread_def_rest_with(tail(tail(rest)), tpset)
         } else {
             err0
         }
     } else if (pairp(rest) && symbolp(head(rest)) && (head(rest).to_string().len() > 0) && (al_at(head(rest).to_string(), 0) == 33) && pairp(tail(rest))) {
-        xao_check_thread_def_rest(tail(rest))
+        xao_check_thread_def_rest_with(tail(rest), tpset)
     } else if (pairp(rest) && pairp(head(rest)) && symbolp(head(head(rest))) && (head(head(rest)).to_string().len() > 0) && (al_at(head(head(rest)).to_string(), 0) == 33) && pairp(tail(rest))) {
-        xao_check_thread_def_rest(tail(rest))
+        xao_check_thread_def_rest_with(tail(rest), tpset)
     } else {
         xao_check_thread_list(rest)
     }
 }
 
+/// Validate ->> steps in a defun tail without enclosing function type parameters.
+pub fn xao_check_thread_def_rest(rest: Val) -> Val {
+    xao_check_thread_def_rest_with(rest, None)
+}
+
+/// Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations.
 pub fn xao_check_thread_top(forms: Val) -> Val {
     if forms.is_none() {
         None
@@ -1093,14 +1271,15 @@ pub fn xao_check_thread_top(forms: Val) -> Val {
         let f = head(forms);
         let err = (if ((!pairp(f)) || (!al_truthy(xao_proper_list_p(f))) || (!symbolp(head(f)))) { xao_check_thread_expr(f) } else { {
     let hn = string_downcase(head(f).to_string());
-    if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "import") || (hn == "export")) {
+    if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type") || (hn == "import") || (hn == "export")) {
         None
     } else if ((hn == "module") && pairp(tail(f))) {
         xao_check_thread_top(tail(tail(f)))
-    } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_proper_list_p(nth(2, f)))) {
+    } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) && al_truthy(xao_proper_list_p(nth(2, f)))) {
+        let tpset = xao_tparams_set(xao_fn_hdr_tparams(head(tail(f))), HashMap::new());
         let pe = xao_check_thread_params(nth(2, f));
         if pe.is_none() {
-            xao_check_thread_def_rest(tail(tail(tail(f))))
+            xao_check_thread_def_rest_with(tail(tail(tail(f))), tpset)
         } else {
             pe
         }
@@ -1123,8 +1302,7 @@ pub fn xao_check_thread_top(forms: Val) -> Val {
 }
 
 /// Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors.
-// !caps: !try
-pub fn xao_parse_program(src: Val) -> Val {
+pub fn xao_parse_program(src: String) -> (bool, Val) {
     let r = xao_parse_lisp(src);
     if head(r).is_none() {
         r
@@ -1149,10 +1327,10 @@ pub fn xao_parse_program(src: Val) -> Val {
     }
 }
 
-/// Conservative pure-total allowlist: ops that have no side effects, do not
-/// perform I/O/actor/JIT/mutation, and do not trap on valid typed inputs
-/// (note: /, mod, fx/, fxmod, vec-ref, string-ref, nth, elt, at, error, etc.
-/// are intentionally excluded from the unconditional allowlist).
+/// Conservative pure (non-effectful) allowlist: ops with no side effects,
+/// I/O, actor, JIT, or mutation. Totality / trap-freedom is tracked separately
+/// by xao-total-expr-p so partial pure ops (car, f32-vec-ref, *-get-or,
+/// list-head-or, try-parse-lisp, etc.) are never dropped or reordered across traps.
 pub fn xao_pure_op_p(sym_2: Val) -> Val {
     let __xar_case_k = sym_2;
     if __xar_case_k == sym("+") {
@@ -1236,6 +1414,18 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
     } else if __xar_case_k == sym("vec-len") {
         true
     } else if __xar_case_k == sym("map-len") {
+        true
+    } else if __xar_case_k == sym("map-get-or") {
+        true
+    } else if __xar_case_k == sym("get-or") {
+        true
+    } else if __xar_case_k == sym("vec-get-or") {
+        true
+    } else if __xar_case_k == sym("pvec-get-or") {
+        true
+    } else if __xar_case_k == sym("list-head-or") {
+        true
+    } else if __xar_case_k == sym("try-parse-lisp") {
         true
     } else if __xar_case_k == sym("f64") {
         true
@@ -1388,7 +1578,7 @@ pub fn xao_param_type(p: Val) -> Val {
 }
 
 /// Record all parameter names from a parameter list into the lexical shadow map.
-pub fn xao_shadow_add_params(params: Val, shadow: Val) -> Val {
+pub fn xao_shadow_add_params(params: Vec<Val>, shadow: XaoShadowSet) -> XaoShadowSet {
     if params.is_none() {
         shadow
     } else {
@@ -1402,7 +1592,7 @@ pub fn xao_shadow_add_params(params: Val, shadow: Val) -> Val {
 }
 
 /// Record a list of bound variable symbols (including nil sentinel) into the lexical shadow map.
-pub fn xao_shadow_add_syms(syms: Val, shadow: Val) -> Val {
+pub fn xao_shadow_add_syms(syms: Vec<Val>, shadow: XaoShadowSet) -> XaoShadowSet {
     if syms.is_none() {
         shadow
     } else {
@@ -1418,7 +1608,7 @@ pub fn xao_shadow_add_syms(syms: Val, shadow: Val) -> Val {
 }
 
 /// Remove shadowed or setq-mutated symbols from the known integer/list type environment.
-pub fn xao_intvars_del_syms(syms: Val, iv: Val) -> Val {
+pub fn xao_intvars_del_syms(syms: Vec<Val>, iv: XaoSymAnyMap) -> XaoSymAnyMap {
     if syms.is_none() {
         iv
     } else {
@@ -1432,7 +1622,7 @@ pub fn xao_intvars_del_syms(syms: Val, iv: Val) -> Val {
 }
 
 /// Remove parameter names from the known integer/list type environment on inner binder entry.
-pub fn xao_intvars_del_params(params: Val, iv: Val) -> Val {
+pub fn xao_intvars_del_params(params: Vec<Val>, iv: XaoSymAnyMap) -> XaoSymAnyMap {
     if params.is_none() {
         iv
     } else {
@@ -1525,9 +1715,158 @@ pub fn xao_builtin_type_name_p(s: Val) -> Val {
     ((s == "any") || ((s == "val") || ((s == "t") || ((s == "nil") || ((s == "i64") || ((s == "int") || ((s == "fixnum") || ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "slice") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "vec") || ((s == "vector") || ((s == "pvec") || ((s == "map") || ((s == "pid") || ((s == "pair") || ((s == "list") || ((s == "fn") || ((s == "function") || ((s == "values") || (s == "struct"))))))))))))))))))))))))))))))))
 }
 
-/// Recognize built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
+/// Recognize container base types eligible for the ! uniqueness prefix.
+pub fn xao_type_fbip_base_p(s: Val) -> Val {
+    ((s == "vec") || ((s == "map") || ((s == "i64-vec") || ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec")))))))
+}
+
+/// Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct).
 pub fn xao_builtin_type_ctor_p(s: Val) -> Val {
-    ((s == "vec") || ((s == "list") || ((s == "map") || ((s == "pair") || ((s == "values") || ((s == "fn") || (s == "struct")))))))
+    ((s == "vec") || ((s == "!vec") || ((s == "list") || ((s == "pvec") || ((s == "map") || ((s == "!map") || ((s == "pair") || ((s == "values") || ((s == "fn") || (s == "struct"))))))))))
+}
+
+/// Push type arguments onto an explicit validation worklist tagged with inner-argument context.
+pub fn xao_push_targs_tag<A, B>(xs: Vec<A>, tag: B, stk: Vec<(A, B)>) -> Vec<(A, B)> {
+    if xs.is_none() {
+        stk
+    } else {
+        xao_push_targs_tag(tail(xs), tag, cons(cons(head(xs), tag), stk))
+    }
+}
+
+/// Explicit-stack validator checking syntactic well-formedness and arity of surface type expressions.
+pub fn xao_type_expr_loop(stk: Val, tpset: Val, allow_user: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let item = head(stk);
+        let expr = head(item);
+        let intarg = tail(item);
+        let rem = tail(stk);
+        if (symbolp(expr) && (!expr.is_none())) {
+            let s = string_downcase(expr.to_string());
+            if ((s.len() >= 1) && (al_at(s, 0) == 33)) {
+                if (intarg.is_none() && (s.len() > 1) && al_truthy(xao_type_fbip_base_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
+                    xao_type_expr_loop(rem, tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if al_truthy(xao_builtin_type_name_p(s)) {
+                if ((s == "values") || (s == "struct") || (s == "t") || (s == "nil")) {
+                    None
+                } else {
+                    xao_type_expr_loop(rem, tpset, allow_user)
+                }
+            } else if ((!tpset.is_none()) && tpset.contains_key(s)) {
+                xao_type_expr_loop(rem, tpset, allow_user)
+            } else if (al_truthy(allow_user) && (s.len() > 0) && (!(s == "_")) && (!(s == "data")) && (!(s == "module")) && (!(s == "import")) && (!(s == "type"))) {
+                xao_type_expr_loop(rem, tpset, allow_user)
+            } else {
+                None
+            }
+        } else if (pairp(expr) && al_truthy(xao_proper_list_p(expr)) && symbolp(head(expr)) && (!head(expr).is_none())) {
+            let hd = head(expr);
+            let s = string_downcase(hd.to_string());
+            let args = tail(expr);
+            let argc = xao_proper_list_len(args);
+            if (s == "!vec") {
+                if (intarg.is_none() && (argc == 1)) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if (s == "!map") {
+                if (intarg.is_none() && (argc == 2)) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if ((s == "vec") || (s == "list") || (s == "pvec")) {
+                if (argc == 1) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if ((s == "map") || (s == "pair")) {
+                if (argc == 2) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if (s == "values") {
+                if (argc >= 1) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if (s == "struct") {
+                if ((argc == 1) && symbolp(head(args)) && (!head(args).is_none())) {
+                    xao_type_expr_loop(rem, tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if (s == "fn") {
+                if ((argc == 2) && al_truthy(xao_proper_list_p(head(args)))) {
+                    xao_type_expr_loop(xao_push_targs_tag(reverse(head(args)), true, cons(cons(head(tail(args)), true), rem)), tpset, allow_user)
+                } else {
+                    None
+                }
+            } else if (al_truthy(allow_user) && (argc >= 1) && (s.len() > 0) && (!(al_at(s, 0) == 33)) && (!al_truthy(xao_builtin_type_name_p(s))) && (!(s == "_")) && (!(s == "data")) && (!(s == "module")) && (!(s == "import")) && (!(s == "type")) && (!al_truthy(xao_ret_pred_head_p(expr))) && (!al_truthy(xao_pure_op_p(hd))) && (!al_truthy(xao_special_opaque_head_p(hd))) && (!al_truthy(xao_defun_head_p(hd))) && (!(al_eq(hd, sym("if")))) && (!al_truthy(xao_ret_mentions_result_p(expr)))) {
+                xao_type_expr_loop(xao_push_targs_tag(reverse(args), true, rem), tpset, allow_user)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check whether an expression is a well-formed built-in/parameterized type within type-parameter scope `tpset`.
+pub fn xao_type_expr_p_with(expr: Val, tpset: Val, allow_user: Val) -> Val {
+    xao_type_expr_loop(vec![cons(expr, None)], tpset, allow_user)
+}
+
+/// Explicit-stack walk checking whether an expression contains an unquoted reference to `result`.
+pub fn xao_ret_mentions_result_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let expr = head(stk);
+        let rem = tail(stk);
+        if (symbolp(expr) && (!expr.is_none())) {
+            if (string_downcase(expr.to_string()) == "result") {
+                true
+            } else {
+                xao_ret_mentions_result_loop(rem)
+            }
+        } else if pairp(expr) {
+            let hd = head(expr);
+            if (symbolp(hd) && (!hd.is_none()) && al_truthy({
+    let hs = string_downcase(hd.to_string());
+    ((hs == "quote") || ((hs == "__xa_vec_lit") || (hs == "%f64")))
+})) {
+                xao_ret_mentions_result_loop(rem)
+            } else {
+                xao_ret_mentions_result_loop(cons(head(expr), cons(tail(expr), rem)))
+            }
+        } else {
+            xao_ret_mentions_result_loop(rem)
+        }
+    }
+}
+
+/// Return true when a return-annotation subform mentions `result` unquoted (indicating a refinement predicate).
+pub fn xao_ret_mentions_result_p(expr: Val) -> Val {
+    xao_ret_mentions_result_loop(vec![expr])
+}
+
+/// Recognize known refinement predicate heads to distinguish refinements from nested parameterized types.
+pub fn xao_ret_pred_head_p(p0: Val) -> Val {
+    (if pairp(p0) { (if symbolp(head(p0)) { (if (!head(p0).is_none()) { {
+    let s = string_downcase(head(p0).to_string());
+    ((s == "=") || ((s == "<") || ((s == ">") || ((s == "<=") || ((s == ">=") || ((s == "fx=") || ((s == "fx<") || ((s == "fx>") || ((s == "fx<=") || ((s == "fx>=") || ((s == "f64=") || ((s == "f64<") || ((s == "f64>") || ((s == "and") || ((s == "or") || ((s == "not") || ((s == "eq") || ((s == "equal") || ((s == "null") || ((s == "pairp") || ((s == "vecp") || ((s == "pvecp") || ((s == "mapp") || ((s == "numberp") || ((s == "stringp") || ((s == "symbolp") || (s == "->>")))))))))))))))))))))))))))
+} } else { None }) } else { None }) } else { None })
 }
 
 /// Extract the type name symbol from a plain or generic struct/data header.
@@ -1550,29 +1889,51 @@ pub fn xao_type_hdr_tparams(hdr: Val) -> Val {
     }
 }
 
-/// Strip a refinement predicate from a return-type spec to obtain its underlying base type.
-pub fn xao_split_ret_base_type(rawret: Val) -> Val {
+/// Split a return spec into (base-type . pred-or-nil), respecting parameterized containers and in-scope type params.
+pub fn xao_split_ret_refinement_with(rawret: Val, tpset: Val) -> Val {
     if (pairp(rawret) && al_truthy(xao_list_len_eq(rawret, 2)) && pairp(head(tail(rawret)))) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
-        if symbolp(t0) {
+        if (symbolp(t0) && (!t0.is_none())) {
             let ts = string_downcase(t0.to_string());
-            if ((ts == "values") || (ts == "fn") || (ts == "struct") || (al_truthy(xao_builtin_type_ctor_p(ts)) && (al_truthy(xao_known_field_type_p(p0)) || symbolp(p0)))) {
-                rawret
+            if ((ts == "values") || (ts == "fn") || (ts == "struct")) {
+                cons(rawret, None)
+            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec")) {
+                if (al_truthy(xao_ret_mentions_result_p(p0)) || al_truthy(xao_ret_pred_head_p(p0))) {
+                    cons(t0, p0)
+                } else {
+                    cons(rawret, None)
+                }
+            } else if (al_truthy(xao_sym_bang_p(t0)) || al_truthy(xao_builtin_type_name_p(ts)) || ((!tpset.is_none()) && tpset.contains_key(ts))) {
+                cons(t0, p0)
+            } else if (al_truthy(xao_ret_mentions_result_p(p0)) || al_truthy(xao_ret_pred_head_p(p0))) {
+                cons(t0, p0)
+            } else if al_truthy(xao_type_expr_loop(vec![cons(p0, true)], tpset, true)) {
+                cons(rawret, None)
             } else {
-                t0
+                cons(t0, p0)
             }
         } else {
-            t0
+            cons(t0, p0)
         }
     } else {
-        rawret
+        cons(rawret, None)
     }
 }
 
-/// Detect user-defined struct return types whose i64 params may carry BigInts rather than 61-bit fixnums.
-pub fn xao_user_struct_ret_p(ret_ty: Val) -> Val {
-    let base = xao_split_ret_base_type(ret_ty);
+/// Strip a refinement predicate from a return-type spec within type-parameter scope `tpset`.
+pub fn xao_split_ret_base_type_with(rawret: Val, tpset: Val) -> Val {
+    head(xao_split_ret_refinement_with(rawret, tpset))
+}
+
+/// Strip a refinement predicate from a return-type spec to obtain its underlying base type.
+pub fn xao_split_ret_base_type(rawret: Val) -> Val {
+    head(xao_split_ret_refinement_with(rawret, None))
+}
+
+/// Detect user-defined struct (or unresolved type-param) return types whose i64 params may carry BigInts.
+pub fn xao_user_struct_ret_p_with(ret_ty: Val, tpset: Val) -> Val {
+    let base = xao_split_ret_base_type_with(ret_ty, tpset);
     if base.is_none() {
         None
     } else if al_truthy(xao_sym_bang_p(base)) {
@@ -1585,6 +1946,11 @@ pub fn xao_user_struct_ret_p(ret_ty: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Detect user-defined struct return types without enclosing function type parameters.
+pub fn xao_user_struct_ret_p(ret_ty: Val) -> Val {
+    xao_user_struct_ret_p_with(ret_ty, None)
 }
 
 /// Extract the declared return type after '->' from a parsed def/defun header prefix.
@@ -1639,7 +2005,7 @@ pub fn xao_cap_name_valid_p(low: Val) -> Val {
 }
 
 /// Validate a single capability symbol such as !io, !fs-ro, or !dyn.
-pub fn xao_valid_cap_sym_p(sym_2: Val) -> Val {
+pub fn xao_valid_cap_sym_p(sym_2: Val) -> bool {
     (if al_truthy(xao_sym_bang_p(sym_2)) { {
     let raw = sym_2.to_string();
     let low = string_downcase((&raw[1..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
@@ -1648,14 +2014,8 @@ pub fn xao_valid_cap_sym_p(sym_2: Val) -> Val {
 }
 
 /// Validate that every element in a parenthesized capability list is a valid capability symbol.
-pub fn xao_valid_cap_list_p(xs: Val) -> Val {
-    if xs.is_none() {
-        true
-    } else if (pairp(xs) && al_truthy(xao_valid_cap_sym_p(head(xs)))) {
-        xao_valid_cap_list_p(tail(xs))
-    } else {
-        None
-    }
+pub fn xao_valid_cap_list_p(xs: Val) -> bool {
+    xao_proper_list_all_p(xs, xao_valid_cap_sym_p)
 }
 
 /// Recognize a valid single capability symbol or list of capability symbols in a def header.
@@ -1716,7 +2076,7 @@ pub fn xao_push_letstar_sh(binds: Val, sh: Val, body: Val, stk: Val) -> Val {
 }
 
 /// Push a list of expressions paired with a shared shadow map onto the purity worklist.
-pub fn xao_push_exprs_sh(exprs: Val, sh: Val, stk: Val) -> Val {
+pub fn xao_push_exprs_sh<A, B>(exprs: Vec<A>, sh: B, stk: Vec<(A, B)>) -> Vec<(A, B)> {
     if exprs.is_none() {
         stk
     } else {
@@ -1856,7 +2216,7 @@ pub fn xao_push_match_clauses_sh(clauses: Val, sh: Val, stk: Val) -> Val {
     }
 }
 
-/// Iterative shadow- and impurity-aware purity analyzer certifying expressions safe to drop or duplicate.
+/// Iterative shadow- and impurity-aware classifier certifying expressions are non-effectful (totality is checked separately by xao-total-expr-p).
 pub fn xao_pure_expr_loop(stk: Val, impure_fns: Val) -> Val {
     if stk.is_none() {
         true
@@ -1966,7 +2326,7 @@ pub fn xao_pure_expr_p(expr: Val) -> Val {
 }
 
 /// Inter-procedural impurity fixpoint across top-level def/defun forms in a program
-pub fn xao_scan_defuns_impure_pass_mod(forms: Val, mod_pfx: Val, imp: Val, chg: Val) -> Val {
+pub fn xao_scan_defuns_impure_pass_mod(forms: Vec<Val>, mod_pfx: Val, imp: XaoSymSet, chg: bool) -> (bool, XaoSymSet) {
     if forms.is_none() {
         cons(chg, imp)
     } else {
@@ -1975,8 +2335,8 @@ pub fn xao_scan_defuns_impure_pass_mod(forms: Val, mod_pfx: Val, imp: Val, chg: 
             let mpfx = string_downcase(head(tail(f)).to_string());
             let sub = xao_scan_defuns_impure_pass_mod(tail(tail(f)), mpfx, imp, chg);
             xao_scan_defuns_impure_pass_mod(tail(forms), mod_pfx, tail(sub), (if al_truthy(chg) { chg } else { head(sub) }))
-        } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && (xao_proper_list_len(f) >= 4) && symbolp(head(tail(f)))) {
-            let fname = head(tail(f));
+        } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_fn_hdr_valid_p(head(tail(f))))) {
+            let fname = xao_fn_hdr_name(head(tail(f)));
             let qsym = (if mod_pfx.is_none() { fname } else { string_to_symbol(concat(mod_pfx, "/", string_downcase(fname.to_string()))) });
             let params = nth(2, f);
             if (imp.contains_key(fname) && imp.contains_key(qsym)) {
@@ -1997,12 +2357,12 @@ pub fn xao_scan_defuns_impure_pass_mod(forms: Val, mod_pfx: Val, imp: Val, chg: 
 }
 
 /// Run one top-level pass marking functions with impure bodies in the interprocedural impurity map.
-pub fn xao_scan_defuns_impure_pass(forms: Val, imp: Val, chg: Val) -> Val {
+pub fn xao_scan_defuns_impure_pass(forms: Vec<Val>, imp: XaoSymSet, chg: bool) -> (bool, XaoSymSet) {
     xao_scan_defuns_impure_pass_mod(forms, None, imp, chg)
 }
 
 /// Iterate the interprocedural impurity scan until fixed point or pass cap.
-pub fn xao_find_impure_defuns_loop(forms: Val, imp: Val, lim: Val) -> Val {
+pub fn xao_find_impure_defuns_loop(forms: Vec<Val>, imp: XaoSymSet, lim: i64) -> XaoSymSet {
     if (lim <= 0) {
         imp
     } else {
@@ -2016,7 +2376,7 @@ pub fn xao_find_impure_defuns_loop(forms: Val, imp: Val, lim: Val) -> Val {
 }
 
 /// Compute the set of top-level and module-qualified functions that may have side effects.
-pub fn xao_find_impure_defuns(forms: Val) -> Val {
+pub fn xao_find_impure_defuns(forms: Vec<Val>) -> XaoSymSet {
     xao_find_impure_defuns_loop(forms, HashMap::new(), 16)
 }
 
@@ -2088,7 +2448,7 @@ pub fn xao_pat_size(pat: Val) -> Val {
 }
 
 /// Deduplicate a list of symbols while preserving first-occurrence order.
-pub fn xao_uniq_syms_loop(xs: Val, acc: Val) -> Val {
+pub fn xao_uniq_syms_loop(xs: XaoSymList, acc: XaoSymList) -> XaoSymList {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2096,8 +2456,8 @@ pub fn xao_uniq_syms_loop(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Check that every required symbol appears in a list of bound symbols.
-pub fn xao_all_in_list_p(need: Val, have: Val) -> Val {
+/// Check that every required element appears in a list of available elements.
+pub fn xao_all_in_list_p<A>(need: Vec<A>, have: Vec<A>) -> bool {
     if need.is_none() {
         true
     } else if al_truthy(member(head(need), have)) {
@@ -2108,7 +2468,7 @@ pub fn xao_all_in_list_p(need: Val, have: Val) -> Val {
 }
 
 /// Construct a compiled 11-slot rewrite law vector with explicit purity and type/totality guards.
-pub fn xao_make_law_ex(name: Val, is_bidi: Val, vars: Val, lhs_sexp: Val, rhs_sexp: Val, fpure: Val, bpure: Val, fwd_reqs: Val, bwd_reqs: Val) -> Val {
+pub fn xao_make_law_ex(name: Symbol, is_bidi: bool, vars: XaoSymList, lhs_sexp: Val, rhs_sexp: Val, fpure: XaoSymList, bpure: XaoSymList, fwd_reqs: XaoReqList, bwd_reqs: XaoReqList) -> Vec<Val> {
     let plhs = xao_compile_pat(lhs_sexp, vars);
     let prhs = xao_compile_pat(rhs_sexp, vars);
     let lseq = xao_pat_var_seq(plhs);
@@ -2121,8 +2481,17 @@ pub fn xao_make_law_ex(name: Val, is_bidi: Val, vars: Val, lhs_sexp: Val, rhs_se
     vec![name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, fwd_reqs, bwd_reqs]
 }
 
-/// Construct a custom rewrite law vector, automatically requiring purity for any variable reordered, dropped, or duplicated.
-pub fn xao_make_law(name: Val, is_bidi: Val, vars: Val, lhs_sexp: Val, rhs_sexp: Val) -> Val {
+/// Build (var . total) guard requirements for every variable in `vars`.
+pub fn xao_total_reqs_for_vars(vars: XaoSymList, acc: XaoReqList) -> XaoReqList {
+    if vars.is_none() {
+        reverse(acc)
+    } else {
+        xao_total_reqs_for_vars(tail(vars), cons(cons(head(vars), sym("total")), acc))
+    }
+}
+
+/// Construct a custom rewrite law vector, requiring purity and totality for any variable reordered, dropped, or duplicated.
+pub fn xao_make_law(name: Symbol, is_bidi: bool, vars: XaoSymList, lhs_sexp: Val, rhs_sexp: Val) -> Vec<Val> {
     let plhs = xao_compile_pat(lhs_sexp, vars);
     let prhs = xao_compile_pat(rhs_sexp, vars);
     let lseq = xao_pat_var_seq(plhs);
@@ -2133,58 +2502,59 @@ pub fn xao_make_law(name: Val, is_bidi: Val, vars: Val, lhs_sexp: Val, rhs_sexp:
     let same_seq = (lseq == rseq);
     let fpure = (if al_truthy(same_seq) { None } else { allv });
     let bpure = (if al_truthy(same_seq) { None } else { allv });
+    let treqs = (if al_truthy(same_seq) { None } else { xao_total_reqs_for_vars(allv, None) });
     let lsz = xao_pat_size(plhs);
     let rsz = xao_pat_size(prhs);
-    vec![name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, None, None]
+    vec![name, is_bidi, allv, plhs, prhs, fpure, bpure, lsz, rsz, treqs, treqs]
 }
 
 /// Return the symbol name of a compiled rewrite law.
-pub fn xao_law_name(law: Val) -> Val {
+pub fn xao_law_name(law: Vec<Val>) -> Symbol {
     al_at(law, 0)
 }
 
 /// Return true if a compiled rewrite law is bidirectional.
-pub fn xao_law_bidi(law: Val) -> Val {
+pub fn xao_law_bidi(law: Vec<Val>) -> bool {
     al_at(law, 1)
 }
 
 /// Return the deduplicated pattern variable list of a compiled law.
-pub fn xao_law_vars(law: Val) -> Val {
+pub fn xao_law_vars(law: Vec<Val>) -> XaoSymList {
     al_at(law, 2)
 }
 
 /// Return the compiled LHS pattern of a rewrite law.
-pub fn xao_law_lhs(law: Val) -> Val {
+pub fn xao_law_lhs(law: Vec<Val>) -> Val {
     al_at(law, 3)
 }
 
 /// Return the compiled RHS pattern of a rewrite law.
-pub fn xao_law_rhs(law: Val) -> Val {
+pub fn xao_law_rhs(law: Vec<Val>) -> Val {
     al_at(law, 4)
 }
 
 /// Return the list of pattern variables that must be pure for forward (LHS->RHS) application.
-pub fn xao_law_fwd_pure(law: Val) -> Val {
+pub fn xao_law_fwd_pure(law: Vec<Val>) -> XaoSymList {
     al_at(law, 5)
 }
 
 /// Return the list of pattern variables that must be pure for backward (RHS->LHS) application.
-pub fn xao_law_bwd_pure(law: Val) -> Val {
+pub fn xao_law_bwd_pure(law: Vec<Val>) -> XaoSymList {
     al_at(law, 6)
 }
 
 /// Return the compiled LHS pattern node size.
-pub fn xao_law_lhs_sz(law: Val) -> Val {
+pub fn xao_law_lhs_sz(law: Vec<Val>) -> i64 {
     al_at(law, 7)
 }
 
 /// Return the compiled RHS pattern node size.
-pub fn xao_law_rhs_sz(law: Val) -> Val {
+pub fn xao_law_rhs_sz(law: Vec<Val>) -> i64 {
     al_at(law, 8)
 }
 
 /// Return type/totality guard requirements for forward (LHS->RHS) law application.
-pub fn xao_law_fwd_reqs(law: Val) -> Val {
+pub fn xao_law_fwd_reqs(law: Vec<Val>) -> XaoReqList {
     if (law.len() >= 11) {
         al_at(law, 9)
     } else {
@@ -2193,16 +2563,12 @@ pub fn xao_law_fwd_reqs(law: Val) -> Val {
 }
 
 /// Return type/totality guard requirements for backward (RHS->LHS) law application.
-pub fn xao_law_bwd_reqs(law: Val) -> Val {
-    if (law.len() >= 11) {
-        al_at(law, 10)
-    } else {
-        None
-    }
+pub fn xao_law_bwd_reqs(law: Vec<Val>) -> XaoReqList {
+    al_vec_get_or(law, 10, None)
 }
 
 /// Reject unsafe rewrite directions with bare-variable LHS or unbound RHS variables.
-pub fn xao_dir_safe_p(pat: Val, repl: Val) -> Val {
+pub fn xao_dir_safe_p(pat: Val, repl: Val) -> bool {
     if al_eq(head(pat), sym("pvar")) {
         None
     } else {
@@ -2213,8 +2579,7 @@ pub fn xao_dir_safe_p(pat: Val, repl: Val) -> Val {
 }
 
 /// Insert compiled laws into a linear HAMT map keyed by law name.
-// !unique: m: !map, -> !map
-pub fn xao_build_law_map_loop(laws: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_build_law_map_loop(laws: Vec<Vec<Val>>, m: XaoUniqLawMap) -> XaoUniqLawMap {
     if laws.is_none() {
         m
     } else {
@@ -2224,7 +2589,7 @@ pub fn xao_build_law_map_loop(laws: Val, m: HashMap<Val, Val>) -> HashMap<Val, V
 }
 
 /// Build a name-indexed lookup map of compiled rewrite laws for the proof verifier and cert emitter.
-pub fn xao_build_law_map(laws: Val) -> Val {
+pub fn xao_build_law_map(laws: Vec<Vec<Val>>) -> XaoLawMap {
     xao_build_law_map_loop(laws, HashMap::new())
 }
 
@@ -2531,7 +2896,7 @@ pub fn xao_law_unchecked_note(law: Val) -> Val {
 }
 
 /// Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
-pub fn xao_parse_law_forms_loop(forms: Val, bmap: Val, acc: Val) -> Val {
+pub fn xao_parse_law_forms_loop(forms: Vec<Val>, bmap: XaoSymSet, acc: Vec<Vec<Val>>) -> (bool, Val) {
     if forms.is_none() {
         cons(true, reverse(acc))
     } else {
@@ -2552,13 +2917,13 @@ pub fn xao_parse_law_forms_loop(forms: Val, bmap: Val, acc: Val) -> Val {
 }
 
 /// Parse and sanity-check a list of custom law forms against the built-in law name table.
-pub fn xao_parse_law_forms(forms: Val) -> Val {
+pub fn xao_parse_law_forms(forms: Vec<Val>) -> (bool, Val) {
     xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
 }
 
 /// Read, parse, and sanity-check a custom --laws file.
-// !caps: (!fs-ro !try)
-pub fn xao_load_laws_file(path: Val) -> Val {
+// !caps: !fs-ro
+pub fn xao_load_laws_file(path: String) -> (bool, Val) {
     if (!al_truthy(xao_regular_file_p(path))) {
         cons(None, concat("laws file not found: ", path))
     } else {
@@ -2722,24 +3087,24 @@ pub fn xao_int_lit_p(expr: Val) -> Val {
 }
 
 /// Return true if a variable is statically known to hold a 61-bit fixnum.
-pub fn xao_var_is_fix_p(sym_2: Val, int_vars: Val) -> Val {
-    let k = int_vars.get(sym_2);
+pub fn xao_var_is_fix_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
     (al_eq(k, sym("fix")) || al_eq(k, true))
 }
 
 /// Return true if a variable is statically known to hold an exact integer (fixnum or BigInt).
-pub fn xao_var_is_int_p(sym_2: Val, int_vars: Val) -> Val {
-    let k = int_vars.get(sym_2);
+pub fn xao_var_is_int_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    let k = al_map_get_or(int_vars, s, None);
     (al_eq(k, sym("int")) || (al_eq(k, sym("fix")) || al_eq(k, true)))
 }
 
 /// Return true if a variable is statically known to hold a proper list.
-pub fn xao_var_is_list_p(sym_2: Val, int_vars: Val) -> Val {
-    al_eq(int_vars.get(sym_2), sym("list"))
+pub fn xao_var_is_list_p(s: Symbol, int_vars: XaoSymAnyMap) -> bool {
+    al_eq(al_map_get_or(int_vars, s, None), sym("list"))
 }
 
 /// Return the final element of a non-empty proper list.
-pub fn xao_last_elem(xs: Val) -> Val {
+pub fn xao_last_elem<A>(xs: Vec<A>) -> A {
     if tail(xs).is_none() {
         head(xs)
     } else {
@@ -3679,69 +4044,69 @@ pub fn xao_eg_empty() -> Val {
 }
 
 /// Return the next fresh e-node ID counter from an e-graph.
-pub fn xao_eg_next(eg: Val) -> Val {
+pub fn xao_eg_next(eg: Vec<Val>) -> i64 {
     al_at(eg, 0)
 }
 
 /// Return the union-find parent HAMT from an e-graph.
-pub fn xao_eg_uf(eg: Val) -> Val {
+pub fn xao_eg_uf(eg: Vec<Val>) -> XaoIntMap {
     al_at(eg, 1)
 }
 
 /// Return the node-ID to node-data HAMT from an e-graph.
-pub fn xao_eg_raw(eg: Val) -> Val {
+pub fn xao_eg_raw(eg: Vec<Val>) -> XaoRawTable {
     al_at(eg, 2)
 }
 
 /// Return the canonical e-node hash-consing HAMT from an e-graph.
-pub fn xao_eg_hcons(eg: Val) -> Val {
+pub fn xao_eg_hcons(eg: Vec<Val>) -> XaoHconsMap {
     al_at(eg, 3)
 }
 
 /// Return the root class-ID to member node-ID list HAMT from an e-graph.
-pub fn xao_eg_classes(eg: Val) -> Val {
+pub fn xao_eg_classes(eg: Vec<Val>) -> XaoClassMap {
     al_at(eg, 4)
 }
 
 /// Return the accumulated proof-edge list recording every union and congruence merge.
-pub fn xao_eg_pedges(eg: Val) -> Val {
+pub fn xao_eg_pedges(eg: Vec<Val>) -> Vec<Vec<Val>> {
     al_at(eg, 5)
 }
 
 /// Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-pub fn xao_eg_reduced(eg: Val) -> Val {
+pub fn xao_eg_reduced(eg: Vec<Val>) -> XaoIntSet {
     al_at(eg, 6)
 }
 
 /// Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
-pub fn xao_eg_opnids(eg: Val) -> Val {
+pub fn xao_eg_opnids(eg: Vec<Val>) -> XaoOpnidsMap {
     al_at(eg, 7)
 }
 
 /// Return the (leaf ...) or (app op args) e-node shape from a node-data record.
-pub fn xao_nd_enode(nd: Val) -> Val {
+pub fn xao_nd_enode(nd: Vec<Val>) -> Val {
     al_at(nd, 0)
 }
 
 /// Return the concrete representative S-expression stored in a node-data record.
-pub fn xao_nd_expr(nd: Val) -> Val {
+pub fn xao_nd_expr(nd: Vec<Val>) -> Val {
     al_at(nd, 1)
 }
 
 /// Return the cached AST size stored in a node-data record.
-pub fn xao_nd_size(nd: Val) -> Val {
+pub fn xao_nd_size(nd: Vec<Val>) -> i64 {
     al_at(nd, 2)
 }
 
 /// Return the cached purity flag stored in a node-data record.
-pub fn xao_nd_pure(nd: Val) -> Val {
+pub fn xao_nd_pure(nd: Vec<Val>) -> Val {
     al_at(nd, 3)
 }
 
 /// Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-pub fn xao_find(cid: Val, uf: Val) -> Val {
-    let par = uf.get(cid);
-    if par.is_none() {
+pub fn xao_find(cid: i64, uf: XaoIntMap) -> i64 {
+    let par = al_map_get_or(uf, cid, -1);
+    if (par < 0) {
         cid
     } else {
         xao_find(par, uf)
@@ -3749,7 +4114,7 @@ pub fn xao_find(cid: Val, uf: Val) -> Val {
 }
 
 /// Inline fast-path exact list-length check for arities 0..3 (falling back to `xao-list-len-eq`) used heavily during e-matching.
-pub fn xao_list_len_eq_fast(xs: Val, n: Val) -> Val {
+pub fn xao_list_len_eq_fast(xs: Val, n: i64) -> bool {
     if (n == 2) {
         (pairp(xs) && (pairp(tail(xs)) && tail(tail(xs)).is_none()))
     } else if (n == 1) {
@@ -3764,10 +4129,10 @@ pub fn xao_list_len_eq_fast(xs: Val, n: Val) -> Val {
 }
 
 /// Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-pub fn xao_canon_args_same_p(args: Val, uf: Val) -> Val {
+pub fn xao_canon_args_same_p(args: XaoIntList, uf: XaoIntMap) -> bool {
     if args.is_none() {
         true
-    } else if uf.get(head(args)).is_none() {
+    } else if (!uf.contains_key(head(args))) {
         xao_canon_args_same_p(tail(args), uf)
     } else {
         None
@@ -3775,7 +4140,7 @@ pub fn xao_canon_args_same_p(args: Val, uf: Val) -> Val {
 }
 
 /// Canonicalize a list of child e-node IDs via union-find lookup.
-pub fn xao_canon_args_loop(args: Val, uf: Val, acc: Val) -> Val {
+pub fn xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> XaoIntList {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -3784,7 +4149,7 @@ pub fn xao_canon_args_loop(args: Val, uf: Val, acc: Val) -> Val {
 }
 
 /// Canonicalize an e-node's child IDs for hash-cons lookup.
-pub fn xao_canon_enode(enode: Val, uf: Val) -> Val {
+pub fn xao_canon_enode(enode: Val, uf: XaoIntMap) -> Val {
     if al_eq(head(enode), sym("leaf")) {
         enode
     } else {
@@ -3798,7 +4163,7 @@ pub fn xao_canon_enode(enode: Val, uf: Val) -> Val {
 }
 
 /// Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-pub fn xao_build_expr_args(cids: Val, rawtbl: Val, acc_exprs: Val, acc_sz: Val, all_pure: Val) -> Val {
+pub fn xao_build_expr_args(cids: XaoIntList, rawtbl: XaoRawTable, acc_exprs: Vec<Val>, acc_sz: i64, all_pure: Val) -> (Vec<Val>, i64, Val) {
     if cids.is_none() {
         (reverse(acc_exprs), acc_sz, all_pure)
     } else {
@@ -3812,7 +4177,7 @@ pub fn xao_build_expr_args(cids: Val, rawtbl: Val, acc_exprs: Val, acc_sz: Val, 
 }
 
 /// Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-pub fn xao_enode_to_ndata(enode: Val, rawtbl: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_enode_to_ndata(enode: Val, rawtbl: XaoRawTable, impure_fns: Val, shadow: XaoShadowSet) -> Vec<Val> {
     if al_eq(head(enode), sym("leaf")) {
         let v = tail(enode);
         if (!pairp(v)) {
@@ -3832,20 +4197,19 @@ pub fn xao_enode_to_ndata(enode: Val, rawtbl: Val, impure_fns: Val, shadow: Val)
 }
 
 /// Register a newly interned operator application node ID in the op-indexed HAMT.
-pub fn xao_add_opnid(op: Val, nid: Val, op_nids: Val) -> Val {
-    let old = op_nids.get(op);
+pub fn xao_add_opnid(op: Symbol, nid: i64, op_nids: XaoOpnidsMap) -> XaoOpnidsMap {
+    let old = al_map_get_or(op_nids, op, None);
     map_put(op_nids, op, cons(nid, old))
 }
 
 /// Linear-map variant registering an operator node ID during congruence-closure rebuild.
-// !unique: op_nids: !map, -> !map
-pub fn xao_add_opnid_lin(op: Val, nid: Val, op_nids: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    let old = op_nids.get(op);
+pub fn xao_add_opnid_lin(op: Symbol, nid: i64, op_nids: XaoUniqOpnidsMap) -> XaoUniqOpnidsMap {
+    let old = al_map_get_or(op_nids, op, None);
     map_put(op_nids, op, cons(nid, old))
 }
 
 /// Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
-pub fn xao_intern_fresh(enode: Val, cn: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_intern_fresh(enode: Val, cn: Val, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     let nid = xao_eg_next(eg);
     let nd = xao_enode_to_ndata(enode, xao_eg_raw(eg), impure_fns, shadow);
     let nraw = map_put(xao_eg_raw(eg), nid, nd);
@@ -3857,7 +4221,7 @@ pub fn xao_intern_fresh(enode: Val, cn: Val, eg: Val, impure_fns: Val, shadow: V
 }
 
 /// Reuse an existing hash-consed node ID, or link a congruent concrete term with a 'cong proof edge.
-pub fn xao_intern_existing(enode: Val, oldnid: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_intern_existing(enode: Val, oldnid: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     if al_eq(head(enode), sym("leaf")) {
         (oldnid, eg)
     } else {
@@ -3885,10 +4249,10 @@ pub fn xao_intern_existing(enode: Val, oldnid: Val, eg: Val, impure_fns: Val, sh
 }
 
 /// Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
-pub fn xao_intern_raw(enode: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_intern_raw(enode: Val, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     let cn = xao_canon_enode(enode, xao_eg_uf(eg));
-    let hit = xao_eg_hcons(eg).get(cn);
-    if (!hit.is_none()) {
+    let hit = al_map_get_or(xao_eg_hcons(eg), cn, -1);
+    if (hit >= 0) {
         xao_intern_existing(enode, hit, eg, impure_fns, shadow)
     } else {
         xao_intern_fresh(enode, cn, eg, impure_fns, shadow)
@@ -3991,8 +4355,7 @@ pub fn xao_union(u: Val, v: Val, edge: Val, eg: Val) -> Val {
 
 /// Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
 /// Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-// !unique: acc: !map, -> !map
-pub fn xao_flatten_uf_loop(keys: Val, uf: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_flatten_uf_loop(keys: XaoIntList, uf: XaoIntMap, acc: XaoUniqIntMap) -> XaoUniqIntMap {
     if keys.is_none() {
         acc
     } else {
@@ -4007,7 +4370,7 @@ pub fn xao_flatten_uf_loop(keys: Val, uf: Val, acc: HashMap<Val, Val>) -> HashMa
 }
 
 /// Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-pub fn xao_maybe_queue_merge(kept: Val, dup: Val, uf: Val, merges: Val) -> Val {
+pub fn xao_maybe_queue_merge(kept: i64, dup: i64, uf: XaoIntMap, merges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     let r1 = xao_find(kept, uf);
     let r2 = xao_find(dup, uf);
     if (r1 == r2) {
@@ -4018,8 +4381,7 @@ pub fn xao_maybe_queue_merge(kept: Val, dup: Val, uf: Val, merges: Val) -> Val {
 }
 
 /// Re-canonicalize hash-cons entries, propagating reduced flags and collecting congruence collisions.
-// !unique: newhc: !map
-pub fn xao_rebuild_scan_loop(keys: Val, oldhc: Val, uf: Val, rawtbl: Val, newhc: HashMap<Val, Val>, merges: Val, red: Val) -> Val {
+pub fn xao_rebuild_scan_loop(keys: Vec<Val>, oldhc: XaoHconsMap, uf: XaoIntMap, rawtbl: XaoRawTable, newhc: XaoUniqHconsMap, merges: Vec<(i64, i64)>, red: XaoIntSet) -> (XaoHconsMap, Vec<(i64, i64)>, XaoIntSet) {
     if keys.is_none() {
         (newhc, merges, red)
     } else {
@@ -4028,11 +4390,11 @@ pub fn xao_rebuild_scan_loop(keys: Val, oldhc: Val, uf: Val, rawtbl: Val, newhc:
         let nd = rawtbl.get(nid);
         let en = xao_nd_enode(nd);
         let cn = (if al_eq(head(en), sym("leaf")) { en } else { xao_canon_enode(en, uf) });
-        let hit = newhc.get(cn);
-        if hit.is_none() {
+        let hit = al_map_get_or(newhc, cn, -1);
+        if (hit < 0) {
             xao_rebuild_scan_loop(tail(keys), oldhc, uf, rawtbl, map_put(newhc, cn, nid), merges, red)
         } else if (nid < hit) {
-            let newhc2: HashMap<Val, Val> = map_put(newhc, cn, nid); // !unique
+            let newhc2: XaoUniqHconsMap = map_put(newhc, cn, nid);
             let nred = (if red.contains_key(hit) { map_put(red, nid, true) } else { red });
             let nmerges = xao_maybe_queue_merge(nid, hit, uf, merges);
             xao_rebuild_scan_loop(tail(keys), oldhc, uf, rawtbl, newhc2, nmerges, nred)
@@ -4045,7 +4407,7 @@ pub fn xao_rebuild_scan_loop(keys: Val, oldhc: Val, uf: Val, rawtbl: Val, newhc:
 }
 
 /// Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-pub fn xao_apply_cong_merges(merges: Val, eg: Val) -> Val {
+pub fn xao_apply_cong_merges(merges: Vec<(i64, i64)>, eg: Vec<Val>) -> Vec<Val> {
     if merges.is_none() {
         eg
     } else {
@@ -4059,24 +4421,23 @@ pub fn xao_apply_cong_merges(merges: Val, eg: Val) -> Val {
 }
 
 /// Rebuild the root-to-members class table and operator index from the deduplicated hash-cons map.
-// !unique: cls: !map, opnids: !map
-pub fn xao_build_classes_loop(keys: Val, hc: Val, uf: Val, rawtbl: Val, cls: HashMap<Val, Val>, opnids: HashMap<Val, Val>) -> Val {
+pub fn xao_build_classes_loop(keys: Vec<Val>, hc: XaoHconsMap, uf: XaoIntMap, rawtbl: XaoRawTable, cls: XaoUniqClassMap, opnids: XaoUniqOpnidsMap) -> (XaoClassMap, XaoOpnidsMap) {
     if keys.is_none() {
         (cls, opnids)
     } else {
         let k = head(keys);
         let nid = hc.get(k);
         let cid = xao_find(nid, uf);
-        let old_c = cls.get(cid);
-        let ncls: HashMap<Val, Val> = map_put(cls, cid, cons(nid, old_c)); // !unique
+        let old_c = al_map_get_or(cls, cid, None);
+        let ncls: XaoUniqClassMap = map_put(cls, cid, cons(nid, old_c));
         let enode = xao_nd_enode(rawtbl.get(nid));
-        let nop: HashMap<Val, Val> = (if al_eq(head(enode), sym("app")) { xao_add_opnid_lin(nth(1, enode), nid, opnids) } else { opnids }); // !unique
+        let nop: XaoUniqOpnidsMap = (if al_eq(head(enode), sym("app")) { xao_add_opnid_lin(nth(1, enode), nid, opnids) } else { opnids });
         xao_build_classes_loop(tail(keys), hc, uf, rawtbl, ncls, nop)
     }
 }
 
 /// Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
-pub fn xao_rebuild(eg: Val) -> Val {
+pub fn xao_rebuild(eg: Vec<Val>) -> Vec<Val> {
     let uf = xao_eg_uf(eg);
     let hc = xao_eg_hcons(eg);
     let rawtbl = xao_eg_raw(eg);
@@ -4093,9 +4454,9 @@ pub fn xao_rebuild(eg: Val) -> Val {
 
 /// E-matching (op-indexed via HAMT op-nids!)
 /// Bind or unify a pattern variable against an e-class ID during e-matching.
-pub fn xao_ematch_pvar(v: Val, cid: Val, env: Val) -> Val {
-    let hit = env.get(v);
-    if hit.is_none() {
+pub fn xao_ematch_pvar(v: Symbol, cid: i64, env: XaoSymIntMap) -> Vec<XaoSymIntMap> {
+    let hit = al_map_get_or(env, v, -1);
+    if (hit < 0) {
         vec![map_put(env, v, cid)]
     } else if (hit == cid) {
         vec![env]
@@ -4105,9 +4466,9 @@ pub fn xao_ematch_pvar(v: Val, cid: Val, env: Val) -> Val {
 }
 
 /// Match a literal leaf pattern against an e-class via hash-cons lookup.
-pub fn xao_ematch_plit(val: Val, cid: Val, env: Val, eg: Val) -> Val {
-    let hit = xao_eg_hcons(eg).get(cons(sym("leaf"), val));
-    if hit.is_none() {
+pub fn xao_ematch_plit(val: Val, cid: i64, env: XaoSymIntMap, eg: Vec<Val>) -> Vec<XaoSymIntMap> {
+    let hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), val), -1);
+    if (hit < 0) {
         None
     } else if (xao_find(hit, xao_eg_uf(eg)) == cid) {
         vec![env]
@@ -4117,7 +4478,7 @@ pub fn xao_ematch_plit(val: Val, cid: Val, env: Val, eg: Val) -> Val {
 }
 
 /// Extend a list of partial match environments against one argument pattern and child e-class.
-pub fn xao_ematch_arg_envs(pat: Val, cid: Val, envs: Val, eg: Val, acc: Val) -> Val {
+pub fn xao_ematch_arg_envs(pat: Val, cid: i64, envs: Vec<XaoSymIntMap>, eg: Vec<Val>, acc: Vec<XaoSymIntMap>) -> Vec<XaoSymIntMap> {
     if envs.is_none() {
         acc
     } else {
@@ -4127,7 +4488,7 @@ pub fn xao_ematch_arg_envs(pat: Val, cid: Val, envs: Val, eg: Val, acc: Val) -> 
 }
 
 /// E-match a sequence of argument patterns against an e-node's child e-classes.
-pub fn xao_ematch_args(pats: Val, cids: Val, envs: Val, eg: Val) -> Val {
+pub fn xao_ematch_args(pats: Vec<Val>, cids: XaoIntList, envs: Vec<XaoSymIntMap>, eg: Vec<Val>) -> Vec<XaoSymIntMap> {
     if (pats.is_none() && cids.is_none()) {
         envs
     } else if (pats.is_none() || cids.is_none() || envs.is_none()) {
@@ -4140,8 +4501,8 @@ pub fn xao_ematch_args(pats: Val, cids: Val, envs: Val, eg: Val) -> Val {
         let rc = xao_find(head(cids), uf);
         if al_eq(tag, sym("pvar")) {
             let v = tail(pat);
-            let hit = env.get(v);
-            if hit.is_none() {
+            let hit = al_map_get_or(env, v, -1);
+            if (hit < 0) {
                 xao_ematch_args(tail(pats), tail(cids), vec![map_put(env, v, rc)], eg)
             } else if (hit == rc) {
                 xao_ematch_args(tail(pats), tail(cids), envs, eg)
@@ -4149,8 +4510,8 @@ pub fn xao_ematch_args(pats: Val, cids: Val, envs: Val, eg: Val) -> Val {
                 None
             }
         } else if al_eq(tag, sym("plit")) {
-            let hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(pat)));
-            if ((!hit.is_none()) && (xao_find(hit, uf) == rc)) {
+            let hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(pat)), -1);
+            if ((hit >= 0) && (xao_find(hit, uf) == rc)) {
                 xao_ematch_args(tail(pats), tail(cids), envs, eg)
             } else {
                 None
@@ -4167,7 +4528,7 @@ pub fn xao_ematch_args(pats: Val, cids: Val, envs: Val, eg: Val) -> Val {
 }
 
 /// Scan member e-nodes of an e-class matching a nested operator application pattern.
-pub fn xao_ematch_app_nids(op: Val, pargs: Val, parglen: Val, nids: Val, env: Val, eg: Val, acc: Val) -> Val {
+pub fn xao_ematch_app_nids(op: Symbol, pargs: Vec<Val>, parglen: i64, nids: XaoIntList, env: XaoSymIntMap, eg: Vec<Val>, acc: Vec<XaoSymIntMap>) -> Vec<XaoSymIntMap> {
     if nids.is_none() {
         acc
     } else {
@@ -4183,7 +4544,7 @@ pub fn xao_ematch_app_nids(op: Val, pargs: Val, parglen: Val, nids: Val, env: Va
 }
 
 /// E-match a compiled pattern node against an e-class, returning all consistent variable bindings.
-pub fn xao_ematch_pat(pat: Val, cid: Val, env: Val, eg: Val) -> Val {
+pub fn xao_ematch_pat(pat: Val, cid: i64, env: XaoSymIntMap, eg: Vec<Val>) -> Vec<XaoSymIntMap> {
     let tag = head(pat);
     if al_eq(tag, sym("pvar")) {
         xao_ematch_pvar(tail(pat), cid, env)
@@ -4192,7 +4553,7 @@ pub fn xao_ematch_pat(pat: Val, cid: Val, env: Val, eg: Val) -> Val {
     } else if al_eq(tag, sym("papp")) {
         let op = nth(1, pat);
         let pargs = nth(2, pat);
-        let nids = xao_eg_classes(eg).get(cid);
+        let nids = al_map_get_or(xao_eg_classes(eg), cid, None);
         xao_ematch_app_nids(op, pargs, xao_proper_list_len(pargs), nids, env, eg, None)
     } else {
         None
@@ -4200,7 +4561,7 @@ pub fn xao_ematch_pat(pat: Val, cid: Val, env: Val, eg: Val) -> Val {
 }
 
 /// Look up existing canonical e-class IDs for every argument of a candidate RHS pattern.
-pub fn xao_rhs_resolve_args(pats: Val, env: Val, eg: Val, acc: Val) -> Val {
+pub fn xao_rhs_resolve_args(pats: Vec<Val>, env: XaoSymIntMap, eg: Vec<Val>, acc: XaoIntList) -> (bool, XaoIntList) {
     if pats.is_none() {
         cons(true, reverse(acc))
     } else {
@@ -4214,18 +4575,18 @@ pub fn xao_rhs_resolve_args(pats: Val, env: Val, eg: Val, acc: Val) -> Val {
 }
 
 /// Check whether a matched rewrite's RHS already exists in the e-graph so redundant matches are skipped.
-pub fn xao_rhs_resolve(repl: Val, env: Val, eg: Val) -> Val {
+pub fn xao_rhs_resolve(repl: Val, env: XaoSymIntMap, eg: Vec<Val>) -> Val {
     let tag = head(repl);
     if al_eq(tag, sym("pvar")) {
-        let c = env.get(tail(repl));
-        if c.is_none() {
+        let c = al_map_get_or(env, tail(repl), -1);
+        if (c < 0) {
             None
         } else {
             xao_find(c, xao_eg_uf(eg))
         }
     } else if al_eq(tag, sym("plit")) {
-        let hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(repl)));
-        if hit.is_none() {
+        let hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(repl)), -1);
+        if (hit < 0) {
             None
         } else {
             xao_find(hit, xao_eg_uf(eg))
@@ -4235,8 +4596,8 @@ pub fn xao_rhs_resolve(repl: Val, env: Val, eg: Val) -> Val {
         if head(ra).is_none() {
             None
         } else {
-            let hit = xao_eg_hcons(eg).get(vec![sym("app"), nth(1, repl), tail(ra)]);
-            if hit.is_none() {
+            let hit = al_map_get_or(xao_eg_hcons(eg), vec![sym("app"), nth(1, repl), tail(ra)], -1);
+            if (hit < 0) {
                 None
             } else {
                 xao_find(hit, xao_eg_uf(eg))
@@ -4282,11 +4643,11 @@ pub fn xao_ematch_root_nids(nids: Val, pargs: Val, parglen: Val, pat: Val, repl:
 }
 
 /// Collect all non-redundant e-graph matches for one direction of a law, respecting lexical shadowing.
-pub fn xao_ematch_rule_dir(pat: Val, repl: Val, rname: Val, dir: Val, is_bidi: Val, pure_vars: Val, reqs: Val, parglen: Val, empty_env: Val, eg: Val, shadow: Val) -> Val {
+pub fn xao_ematch_rule_dir(pat: Val, repl: Val, rname: Symbol, dir: Symbol, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList, parglen: i64, empty_env: XaoSymIntMap, eg: Vec<Val>, shadow: XaoShadowSet) -> Vec<Vec<Val>> {
     let tag = head(pat);
     if al_eq(tag, sym("papp")) {
         let op = nth(1, pat);
-        let nids = xao_eg_opnids(eg).get(op);
+        let nids = al_map_get_or(xao_eg_opnids(eg), op, None);
         if (nids.is_none() || al_truthy(xao_pat_uses_shadow_p(pat, shadow)) || al_truthy(xao_pat_uses_shadow_p(repl, shadow))) {
             None
         } else {
@@ -4294,8 +4655,8 @@ pub fn xao_ematch_rule_dir(pat: Val, repl: Val, rname: Val, dir: Val, is_bidi: V
             xao_ematch_root_nids(nids, pargs, parglen, pat, repl, rname, dir, is_bidi, pure_vars, reqs, empty_env, eg, None)
         }
     } else if al_eq(tag, sym("plit")) {
-        let hit = xao_eg_hcons(eg).get(cons(sym("leaf"), tail(pat)));
-        if (hit.is_none() || al_truthy(xao_pat_uses_shadow_p(pat, shadow)) || al_truthy(xao_pat_uses_shadow_p(repl, shadow))) {
+        let hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), tail(pat)), -1);
+        if ((hit < 0) || al_truthy(xao_pat_uses_shadow_p(pat, shadow)) || al_truthy(xao_pat_uses_shadow_p(repl, shadow))) {
             None
         } else {
             let cid = xao_find(hit, xao_eg_uf(eg));
@@ -4307,7 +4668,7 @@ pub fn xao_ematch_rule_dir(pat: Val, repl: Val, rname: Val, dir: Val, is_bidi: V
 }
 
 /// Detect symmetric binary commutativity laws (op x y) <-> (op y x) to avoid redundant backward matching.
-pub fn xao_comm_swap_p(lhs: Val, rhs: Val) -> Val {
+pub fn xao_comm_swap_p(lhs: Val, rhs: Val) -> bool {
     if (!(al_eq(head(lhs), sym("papp")) && al_eq(head(rhs), sym("papp")) && al_eq(nth(1, lhs), nth(1, rhs)))) {
         None
     } else {
@@ -4319,7 +4680,7 @@ pub fn xao_comm_swap_p(lhs: Val, rhs: Val) -> Val {
 
 /// Pre-indexed law bundle (vec 'law-idx op-rules lit-rules rel-ops law-map empty-map):
 /// eliminates O(|laws|) scans per saturation iteration while preserving exact rule order.
-pub fn xao_rule_tier(is_bidi: Val, lsz: Val, rsz: Val) -> Val {
+pub fn xao_rule_tier(is_bidi: bool, lsz: i64, rsz: i64) -> i64 {
     if (!al_truthy(is_bidi)) {
         1
     } else if (rsz <= lsz) {
@@ -4330,18 +4691,18 @@ pub fn xao_rule_tier(is_bidi: Val, lsz: Val, rsz: Val) -> Val {
 }
 
 /// Pack one directed rewrite rule with its priority tier, precomputed pattern arity, purity constraints, and preconditions into a rule vector.
-pub fn xao_make_dir_rule(ridx: Val, tier: Val, pat: Val, repl: Val, rname: Val, dir: Val, is_bidi: Val, pure_vars: Val, reqs: Val) -> Val {
+pub fn xao_make_dir_rule(ridx: i64, tier: i64, pat: Val, repl: Val, rname: Symbol, dir: Symbol, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList) -> Vec<Val> {
     let parglen = (if al_eq(head(pat), sym("papp")) { xao_proper_list_len(nth(2, pat)) } else { 0 });
     vec![ridx, tier, pat, repl, rname, dir, is_bidi, pure_vars, reqs, parglen]
 }
 
 /// Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant.
-pub fn xao_index_add_dr(dr: Val, op_rules: Val, lit_rules: Val, rel_ops: Val) -> Val {
+pub fn xao_index_add_dr(dr: Vec<Val>, op_rules: XaoOpRulesMap, lit_rules: Vec<Vec<Val>>, rel_ops: XaoSymSet) -> (XaoOpRulesMap, Vec<Vec<Val>>, XaoSymSet) {
     let pat = al_at(dr, 2);
     let tag = head(pat);
     if al_eq(tag, sym("papp")) {
         let op = nth(1, pat);
-        let old = op_rules.get(op);
+        let old = al_map_get_or(op_rules, op, None);
         (map_put(op_rules, op, cons(dr, old)), lit_rules, map_put(rel_ops, op, true))
     } else if al_eq(tag, sym("plit")) {
         (op_rules, cons(dr, lit_rules), rel_ops)
@@ -4351,24 +4712,23 @@ pub fn xao_index_add_dr(dr: Val, op_rules: Val, lit_rules: Val, rel_ops: Val) ->
 }
 
 /// Reverse every bucket list in `src` into `dst` so indexed rules stay in original declaration order.
-// !unique: dst: !map, -> !map
-pub fn xao_reverse_map_lists(ks: Val, src: Val, dst: HashMap<Val, Val>) -> HashMap<Val, Val> {
+// !unique: dst: (!map k (list v)), -> (!map k (list v))
+pub fn xao_reverse_map_lists<K, V>(ks: Vec<K>, src: HashMap<K, Vec<V>>, dst: HashMap<K, Vec<V>>) -> HashMap<K, Vec<V>> {
     if ks.is_none() {
         dst
     } else {
-        let k = head(ks);
-        xao_reverse_map_lists(tail(ks), src, map_put(dst, k, reverse(src.get(k))))
+        let key = head(ks);
+        xao_reverse_map_lists(tail(ks), src, map_put(dst, key, reverse(al_map_get_or(src, key, None))))
     }
 }
 
 /// Seed the relevant-operator map with constant-foldable arithmetic ops (`+`, `-`, `*`, `fx+`, `fx-`, `fx*`) so pure arithmetic expressions always enter the e-graph.
-pub fn xao_add_cf_ops(m: Val) -> Val {
+pub fn xao_add_cf_ops(m: XaoSymSet) -> XaoSymSet {
     map_put(map_put(map_put(map_put(map_put(map_put(m, sym("+"), true), sym("-"), true), sym("*"), true), sym("fx+"), true), sym("fx-"), true), sym("fx*"), true)
 }
 
 /// Compile parsed laws into forward and (for non-swap bidirectional laws) backward directed rules indexed by head operator and law name.
-// !unique: law_map: !map
-pub fn xao_build_law_index_loop(laws: Val, ridx: Val, op_rules: Val, lit_rules: Val, rel_ops: Val, law_map: HashMap<Val, Val>) -> Val {
+pub fn xao_build_law_index_loop(laws: Vec<Vec<Val>>, ridx: i64, op_rules: XaoOpRulesMap, lit_rules: Vec<Vec<Val>>, rel_ops: XaoSymSet, law_map: XaoUniqLawMap) -> Vec<Val> {
     if laws.is_none() {
         let rev_op = xao_reverse_map_lists(map_keys(op_rules), op_rules, HashMap::new());
         vec![sym("law-idx"), rev_op, reverse(lit_rules), xao_add_cf_ops(rel_ops), law_map, HashMap::new()]
@@ -4380,7 +4740,7 @@ pub fn xao_build_law_index_loop(laws: Val, ridx: Val, op_rules: Val, lit_rules: 
         let rhs = xao_law_rhs(law);
         let lsz = xao_law_lhs_sz(law);
         let rsz = xao_law_rhs_sz(law);
-        let lm1: HashMap<Val, Val> = map_put(law_map, rname, law); // !unique
+        let lm1: XaoUniqLawMap = map_put(law_map, rname, law);
         let dr_fwd = xao_make_dir_rule(ridx, xao_rule_tier(is_bidi, lsz, rsz), lhs, rhs, rname, sym("fwd"), is_bidi, xao_law_fwd_pure(law), xao_law_fwd_reqs(law));
         let (or1, lr1, ro1) = xao_index_add_dr(dr_fwd, op_rules, lit_rules, rel_ops);
         if (al_truthy(is_bidi) && (!(al_truthy(xao_comm_swap_p(lhs, rhs))))) {
@@ -4394,12 +4754,12 @@ pub fn xao_build_law_index_loop(laws: Val, ridx: Val, op_rules: Val, lit_rules: 
 }
 
 /// Build the `'law-idx` dispatch structure indexing all active laws by head operator, literal patterns, relevant ops, and name.
-pub fn xao_build_law_index(laws: Val) -> Val {
+pub fn xao_build_law_index(laws: Vec<Vec<Val>>) -> Vec<Val> {
     xao_build_law_index_loop(laws, 0, HashMap::new(), None, HashMap::new(), HashMap::new())
 }
 
 /// Return `laws` unchanged if already indexed as a `'law-idx` vector, otherwise build the index on demand.
-pub fn xao_ensure_law_index(laws: Val) -> Val {
+pub fn xao_ensure_law_index(laws: Val) -> Vec<Val> {
     if (vecp(laws) && al_eq(al_at(laws, 0), sym("law-idx"))) {
         laws
     } else {
@@ -4408,7 +4768,7 @@ pub fn xao_ensure_law_index(laws: Val) -> Val {
 }
 
 /// Merge two rule-index-sorted directed-rule lists while preserving deterministic declaration order across operators.
-pub fn xao_merge_two_dr(a: Val, b: Val, acc: Val) -> Val {
+pub fn xao_merge_two_dr(a: Vec<Vec<Val>>, b: Vec<Vec<Val>>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if a.is_none() {
         xao_rev_append(acc, b)
     } else if b.is_none() {
@@ -4421,7 +4781,7 @@ pub fn xao_merge_two_dr(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// K-way fold that merges active per-operator directed-rule lists into one index-ordered stream.
-pub fn xao_merge_dr_lists(lists: Val, acc: Val) -> Val {
+pub fn xao_merge_dr_lists(lists: Vec<Vec<Vec<Val>>>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if lists.is_none() {
         acc
     } else {
@@ -4430,7 +4790,7 @@ pub fn xao_merge_dr_lists(lists: Val, acc: Val) -> Val {
 }
 
 /// Gather directed-rule buckets for unshadowed operators actually present in the current e-graph.
-pub fn xao_collect_active_dr_lists(ops: Val, op_rules: Val, shadow: Val, acc: Val) -> Val {
+pub fn xao_collect_active_dr_lists(ops: XaoSymList, op_rules: XaoOpRulesMap, shadow: XaoShadowSet, acc: Vec<Vec<Vec<Val>>>) -> Vec<Vec<Vec<Val>>> {
     if ops.is_none() {
         acc
     } else {
@@ -4438,7 +4798,7 @@ pub fn xao_collect_active_dr_lists(ops: Val, op_rules: Val, shadow: Val, acc: Va
         if shadow.contains_key(op) {
             xao_collect_active_dr_lists(tail(ops), op_rules, shadow, acc)
         } else {
-            let rs = op_rules.get(op);
+            let rs = al_map_get_or(op_rules, op, None);
             if rs.is_none() {
                 xao_collect_active_dr_lists(tail(ops), op_rules, shadow, acc)
             } else {
@@ -4500,7 +4860,7 @@ pub fn xao_nd_size_eval(nd: Val) -> Val {
 }
 
 /// Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-pub fn xao_scan_min_nid(nids: Val, bnid: Val, bsz: Val, rawtbl: Val) -> Val {
+pub fn xao_scan_min_nid(nids: XaoIntList, bnid: i64, bsz: i64, rawtbl: XaoRawTable) -> i64 {
     if nids.is_none() {
         bnid
     } else {
@@ -4515,9 +4875,9 @@ pub fn xao_scan_min_nid(nids: Val, bnid: Val, bsz: Val, rawtbl: Val) -> Val {
 }
 
 /// Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
-pub fn xao_pick_min_nid(cid: Val, eg: Val) -> Val {
+pub fn xao_pick_min_nid(cid: i64, eg: Vec<Val>) -> i64 {
     let rcid = xao_find(cid, xao_eg_uf(eg));
-    let nids = xao_eg_classes(eg).get(rcid);
+    let nids = al_map_get_or(xao_eg_classes(eg), rcid, None);
     if nids.is_none() {
         rcid
     } else if tail(nids).is_none() {
@@ -4530,8 +4890,7 @@ pub fn xao_pick_min_nid(cid: Val, eg: Val) -> Val {
 }
 
 /// Map every matched pattern variable from its e-class ID to a minimal concrete node ID.
-// !unique: acc: !map, -> !map
-pub fn xao_concretize_env_loop(keys: Val, env: Val, eg: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_concretize_env_loop(keys: XaoSymList, env: XaoSymIntMap, eg: Vec<Val>, acc: XaoUniqSymIntMap) -> XaoUniqSymIntMap {
     if keys.is_none() {
         acc
     } else {
@@ -4543,13 +4902,13 @@ pub fn xao_concretize_env_loop(keys: Val, env: Val, eg: Val, acc: HashMap<Val, V
 }
 
 /// Verify cached purity of all concretized pattern variables required pure by a rewrite rule.
-pub fn xao_check_cenv_pure(pvars: Val, cenv: Val, rawtbl: Val, shadow: Val, impure_fns: Val) -> Val {
+pub fn xao_check_cenv_pure(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, impure_fns: Val) -> bool {
     if pvars.is_none() {
         true
     } else {
         let v = head(pvars);
-        let nid = cenv.get(v);
-        if nid.is_none() {
+        let nid = al_map_get_or(cenv, v, -1);
+        if (nid < 0) {
             None
         } else {
             let nd = rawtbl.get(nid);
@@ -4568,15 +4927,15 @@ pub fn xao_check_cenv_pure(pvars: Val, cenv: Val, rawtbl: Val, shadow: Val, impu
 }
 
 /// Verify type and totality guards on the concrete expressions chosen for a matched rewrite.
-pub fn xao_check_cenv_reqs(reqs: Val, cenv: Val, rawtbl: Val, shadow: Val, int_vars: Val) -> Val {
+pub fn xao_check_cenv_reqs(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap) -> bool {
     if reqs.is_none() {
         true
     } else {
         let rq = head(reqs);
         let v = head(rq);
         let kind = tail(rq);
-        let nid = cenv.get(v);
-        if nid.is_none() {
+        let nid = al_map_get_or(cenv, v, -1);
+        if (nid < 0) {
             None
         } else {
             let nd = rawtbl.get(nid);
@@ -4592,7 +4951,7 @@ pub fn xao_check_cenv_reqs(reqs: Val, cenv: Val, rawtbl: Val, shadow: Val, int_v
 }
 
 /// Recursively intern substituted argument patterns into the e-graph.
-pub fn xao_intern_subst_list(pats: Val, cenv: Val, eg: Val, impure_fns: Val, shadow: Val, acc: Val) -> Val {
+pub fn xao_intern_subst_list(pats: Vec<Val>, cenv: XaoSymIntMap, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet, acc: XaoIntList) -> (XaoIntList, Vec<Val>) {
     if pats.is_none() {
         (reverse(acc), eg)
     } else {
@@ -4602,7 +4961,7 @@ pub fn xao_intern_subst_list(pats: Val, cenv: Val, eg: Val, impure_fns: Val, sha
 }
 
 /// Instantiate and intern a compiled pattern under a concrete node-ID substitution.
-pub fn xao_intern_subst(pat: Val, cenv: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_intern_subst(pat: Val, cenv: XaoSymIntMap, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     let tag = head(pat);
     if al_eq(tag, sym("pvar")) {
         (cenv.get(tail(pat)), eg)
@@ -4617,11 +4976,10 @@ pub fn xao_intern_subst(pat: Val, cenv: Val, eg: Val, impure_fns: Val, shadow: V
 }
 
 /// Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
-pub fn xao_mark_reduced(nid: Val, eg: Val) -> Val {
+pub fn xao_mark_reduced(nid: i64, eg: Vec<Val>) -> Vec<Val> {
     let nd = xao_eg_raw(eg).get(nid);
     let cn = xao_canon_enode(xao_nd_enode(nd), xao_eg_uf(eg));
-    let hit = xao_eg_hcons(eg).get(cn);
-    let target = (if hit.is_none() { nid } else { hit });
+    let target = al_map_get_or(xao_eg_hcons(eg), cn, nid);
     vec![xao_eg_next(eg), xao_eg_uf(eg), xao_eg_raw(eg), xao_eg_hcons(eg), xao_eg_classes(eg), xao_eg_pedges(eg), map_put(xao_eg_reduced(eg), target, true), xao_eg_opnids(eg)]
 }
 
@@ -4678,7 +5036,7 @@ pub fn xao_apply_matches_loop(matches: Val, node_cap: Val, eg: Val, impure_fns: 
 
 /// Safe constant folding pass inside e-graph saturation
 /// Find an exact integer literal leaf node inside an e-class for constant folding.
-pub fn xao_find_num_nid(nids: Val, rawtbl: Val) -> Val {
+pub fn xao_find_num_nid(nids: XaoIntList, rawtbl: XaoRawTable) -> Val {
     if nids.is_none() {
         None
     } else {
@@ -4693,7 +5051,7 @@ pub fn xao_find_num_nid(nids: Val, rawtbl: Val) -> Val {
 }
 
 /// Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
-pub fn xao_try_fold_nid(op: Val, nid: Val, node_cap: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_try_fold_nid(op: Symbol, nid: i64, node_cap: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (bool, Vec<Val>) {
     if ((node_cap <= 0) || shadow.contains_key(op) || (xao_eg_next(eg) >= al_wrap((node_cap * 4)))) {
         (None, eg)
     } else {
@@ -4707,8 +5065,8 @@ pub fn xao_try_fold_nid(op: Val, nid: Val, node_cap: Val, eg: Val, impure_fns: V
             let rawtbl = xao_eg_raw(eg);
             let c1 = xao_find(nth(0, args), uf);
             let c2 = xao_find(nth(1, args), uf);
-            let n1 = xao_find_num_nid(cls.get(c1), rawtbl);
-            let n2 = xao_find_num_nid(cls.get(c2), rawtbl);
+            let n1 = xao_find_num_nid(al_map_get_or(cls, c1, None), rawtbl);
+            let n2 = xao_find_num_nid(al_map_get_or(cls, c2, None), rawtbl);
             if (n1.is_none() || n2.is_none()) {
                 (None, eg)
             } else {
@@ -4720,10 +5078,10 @@ pub fn xao_try_fold_nid(op: Val, nid: Val, node_cap: Val, eg: Val, impure_fns: V
                 } else {
                     let res = tail(ev);
                     let rcid = xao_find(nid, uf);
-                    let hit = xao_eg_hcons(eg).get(cons(sym("leaf"), res));
-                    if ((!hit.is_none()) && (xao_find(hit, uf) == rcid)) {
+                    let hit = al_map_get_or(xao_eg_hcons(eg), cons(sym("leaf"), res), -1);
+                    if ((hit >= 0) && (xao_find(hit, uf) == rcid)) {
                         (None, eg)
-                    } else if (hit.is_none() && (xao_eg_hcons(eg).len() >= node_cap)) {
+                    } else if ((hit < 0) && (xao_eg_hcons(eg).len() >= node_cap)) {
                         (None, eg)
                     } else {
                         let (nidl, eg1) = xao_intern_raw(vec![sym("app"), op, vec![n1, n2]], eg, impure_fns, shadow);
@@ -4745,7 +5103,7 @@ pub fn xao_try_fold_nid(op: Val, nid: Val, node_cap: Val, eg: Val, impure_fns: V
 }
 
 /// Attempt constant folding across all e-nodes indexed under one arithmetic operator.
-pub fn xao_fold_op_nids(op: Val, nids: Val, node_cap: Val, eg: Val, impure_fns: Val, shadow: Val, chg: Val) -> Val {
+pub fn xao_fold_op_nids(op: Symbol, nids: XaoIntList, node_cap: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet, chg: bool) -> (bool, Vec<Val>) {
     if nids.is_none() {
         (chg, eg)
     } else {
@@ -4755,12 +5113,12 @@ pub fn xao_fold_op_nids(op: Val, nids: Val, node_cap: Val, eg: Val, impure_fns: 
 }
 
 /// Run constant folding across all foldable unshadowed arithmetic operators.
-pub fn xao_const_fold_ops_loop(ops: Val, node_cap: Val, eg: Val, impure_fns: Val, shadow: Val, chg: Val) -> Val {
+pub fn xao_const_fold_ops_loop(ops: XaoSymList, node_cap: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet, chg: bool) -> (bool, Vec<Val>) {
     if ops.is_none() {
         (chg, eg)
     } else {
         let op = head(ops);
-        let nids = (if shadow.contains_key(op) { None } else { xao_eg_opnids(eg).get(op) });
+        let nids = (if shadow.contains_key(op) { None } else { al_map_get_or(xao_eg_opnids(eg), op, None) });
         if nids.is_none() {
             xao_const_fold_ops_loop(tail(ops), node_cap, eg, impure_fns, shadow, chg)
         } else {
@@ -4771,12 +5129,12 @@ pub fn xao_const_fold_ops_loop(ops: Val, node_cap: Val, eg: Val, impure_fns: Val
 }
 
 /// Execute one saturation constant-folding pass over +, -, *, fx+, fx-, and fx*.
-pub fn xao_const_fold_pass(node_cap: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_const_fold_pass(node_cap: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (bool, Vec<Val>) {
     xao_const_fold_ops_loop(vec![sym("+"), sym("-"), sym("*"), sym("fx+"), sym("fx-"), sym("fx*")], node_cap, eg, impure_fns, shadow, None)
 }
 
 /// Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-pub fn xao_root_const_opt_loop(nids: Val, rawtbl: Val, red: Val) -> Val {
+pub fn xao_root_const_opt_loop(nids: XaoIntList, rawtbl: XaoRawTable, red: XaoIntSet) -> bool {
     if nids.is_none() {
         None
     } else {
@@ -4791,9 +5149,9 @@ pub fn xao_root_const_opt_loop(nids: Val, rawtbl: Val, red: Val) -> Val {
 }
 
 /// Short-circuit saturation early once the root e-class contains an irreducible leaf.
-pub fn xao_root_optimal_p(root_nid: Val, eg: Val) -> Val {
+pub fn xao_root_optimal_p(root_nid: i64, eg: Vec<Val>) -> bool {
     let rcid = xao_find(root_nid, xao_eg_uf(eg));
-    let nids = xao_eg_classes(eg).get(rcid);
+    let nids = al_map_get_or(xao_eg_classes(eg), rcid, None);
     xao_root_const_opt_loop(nids, xao_eg_raw(eg), xao_eg_reduced(eg))
 }
 
@@ -4870,7 +5228,7 @@ pub fn xao_op_cost(op: Val) -> Val {
 }
 
 /// Sum the current Bellman-Ford extraction costs of an e-node's child e-classes.
-pub fn xao_sum_child_costs(args: Val, costs: Val, uf: Val, acc: Val) -> Val {
+pub fn xao_sum_child_costs(args: XaoIntList, costs: XaoCostMap, uf: XaoIntMap, acc: i64) -> Val {
     if args.is_none() {
         acc
     } else {
@@ -4885,7 +5243,7 @@ pub fn xao_sum_child_costs(args: Val, costs: Val, uf: Val, acc: Val) -> Val {
 }
 
 /// Compute one e-node's total cost (operator cost + reduced tie-break penalty + child costs).
-pub fn xao_node_cost(nid: Val, costs: Val, uf: Val, rawtbl: Val, red: Val) -> Val {
+pub fn xao_node_cost(nid: i64, costs: XaoCostMap, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet) -> Val {
     let enode = xao_nd_enode(rawtbl.get(nid));
     let pen = (if red.contains_key(nid) { 1 } else { 0 });
     if al_eq(head(enode), sym("leaf")) {
@@ -4898,8 +5256,7 @@ pub fn xao_node_cost(nid: Val, costs: Val, uf: Val, rawtbl: Val, red: Val) -> Va
 }
 
 /// Single tail-recursive Bellman-Ford relaxation loop that computes minimum-cost e-node choices per e-class with deterministic lowest-node-ID tie-breaking.
-// !unique: costs: !map, -> !map
-pub fn xao_cost_relax_all(all_ckeys: Val, ckeys: Val, nids: Val, cid: Val, cur_nid: Val, cur_args: Val, cur_acc: Val, cls: Val, costs: HashMap<Val, Val>, uf: Val, rawtbl: Val, red: Val, chg: Val, lim: Val) -> HashMap<Val, Val> {
+pub fn xao_cost_relax_all(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: i64, cur_nid: i64, cur_args: XaoIntList, cur_acc: i64, cls: XaoClassMap, costs: XaoUniqCostMap, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet, chg: bool, lim: i64) -> XaoUniqCostMap {
     if (!cur_args.is_none()) {
         let rc = xao_find(head(cur_args), uf);
         let entry = costs.get(rc);
@@ -4927,7 +5284,7 @@ pub fn xao_cost_relax_all(all_ckeys: Val, ckeys: Val, nids: Val, cid: Val, cur_n
         }
     } else if (!ckeys.is_none()) {
         let ncid = head(ckeys);
-        xao_cost_relax_all(all_ckeys, tail(ckeys), cls.get(ncid), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
+        xao_cost_relax_all(all_ckeys, tail(ckeys), al_map_get_or(cls, ncid, None), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
     } else if (chg.is_none() || (lim <= 1)) {
         costs
     } else {
@@ -4936,7 +5293,7 @@ pub fn xao_cost_relax_all(all_ckeys: Val, ckeys: Val, nids: Val, cid: Val, cur_n
 }
 
 /// Compute minimum extraction cost and optimal e-node for every e-class in a saturated e-graph.
-pub fn xao_compute_costs(eg: Val) -> Val {
+pub fn xao_compute_costs(eg: Vec<Val>) -> XaoCostMap {
     let cls = xao_eg_classes(eg);
     let ckeys = map_keys(cls);
     let lim = al_wrap((cls.len() + 2));
@@ -4949,7 +5306,7 @@ pub fn xao_compute_costs(eg: Val) -> Val {
 
 /// Cycle-safe recursive extraction (interns best concrete node into eg for explanation)
 /// Recursively extract optimal concrete child node IDs for an extracted operator application.
-pub fn xao_extract_args_loop(args: Val, costs: Val, eg: Val, vis: Val, impure_fns: Val, shadow: Val, acc: Val) -> Val {
+pub fn xao_extract_args_loop(args: XaoIntList, costs: XaoCostMap, eg: Vec<Val>, vis: XaoIntSet, impure_fns: Val, shadow: XaoShadowSet, acc: XaoIntList) -> (XaoIntList, Vec<Val>) {
     if args.is_none() {
         (reverse(acc), eg)
     } else {
@@ -4959,7 +5316,7 @@ pub fn xao_extract_args_loop(args: Val, costs: Val, eg: Val, vis: Val, impure_fn
 }
 
 /// Extract a cycle-safe minimum-cost concrete node from an e-class and intern it for proof explanation.
-pub fn xao_extract_best(cid: Val, costs: Val, eg: Val, vis: Val, impure_fns: Val, shadow: Val) -> Val {
+pub fn xao_extract_best(cid: i64, costs: XaoCostMap, eg: Vec<Val>, vis: XaoIntSet, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     let rcid = xao_find(cid, xao_eg_uf(eg));
     let best = costs.get(rcid);
     if (best.is_none() || vis.contains_key(rcid)) {
@@ -4984,7 +5341,7 @@ pub fn xao_extract_best(cid: Val, costs: Val, eg: Val, vis: Val, impure_fns: Val
 
 /// Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
 /// Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
-pub fn xao_flip_dir(dir: Val) -> Val {
+pub fn xao_flip_dir(dir: Symbol) -> Symbol {
     if al_eq(dir, sym("fwd")) {
         sym("bwd")
     } else {
@@ -4993,35 +5350,33 @@ pub fn xao_flip_dir(dir: Val) -> Val {
 }
 
 /// Add a directed edge entry to the proof-graph adjacency map.
-pub fn xao_add_adj(u: Val, v: Val, fwd_p: Val, edge: Val, adj: Val) -> Val {
-    let old = adj.get(u);
+pub fn xao_add_adj(u: i64, v: i64, fwd_p: bool, edge: Vec<Val>, adj: XaoAdjMap) -> XaoAdjMap {
+    let old = al_map_get_or(adj, u, None);
     map_put(adj, u, cons(vec![v, fwd_p, edge], old))
 }
 
 /// Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-// !unique: adj: !map, -> !map
-pub fn xao_add_adj_lin(u: Val, v: Val, fwd_p: Val, edge: Val, adj: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    let old = adj.get(u);
+pub fn xao_add_adj_lin(u: i64, v: i64, fwd_p: bool, edge: Vec<Val>, adj: XaoUniqAdjMap) -> XaoUniqAdjMap {
+    let old = al_map_get_or(adj, u, None);
     map_put(adj, u, cons(vec![v, fwd_p, edge], old))
 }
 
 /// Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-// !unique: adj: !map, -> !map
-pub fn xao_build_adj_loop(pf: Val, adj: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_build_adj_loop(pf: Vec<Vec<Val>>, adj: XaoUniqAdjMap) -> XaoUniqAdjMap {
     if pf.is_none() {
         adj
     } else {
         let edge = head(pf);
         let u = al_at(edge, 0);
         let v = al_at(edge, 1);
-        let adj1: HashMap<Val, Val> = xao_add_adj_lin(u, v, true, edge, adj); // !unique
-        let adj2: HashMap<Val, Val> = xao_add_adj_lin(v, u, None, edge, adj1); // !unique
+        let adj1: XaoUniqAdjMap = xao_add_adj_lin(u, v, true, edge, adj);
+        let adj2: XaoUniqAdjMap = xao_add_adj_lin(v, u, None, edge, adj1);
         xao_build_adj_loop(tail(pf), adj2)
     }
 }
 
 /// Reconstruct the shortest proof-edge path from BFS parent pointers.
-pub fn xao_trace_bfs(node: Val, par: Val, acc: Val) -> Val {
+pub fn xao_trace_bfs(node: i64, par: XaoBfsParMap, acc: Vec<(bool, Vec<Val>)>) -> Vec<(bool, Vec<Val>)> {
     let hit = par.get(node);
     if hit.is_none() {
         acc
@@ -5031,17 +5386,16 @@ pub fn xao_trace_bfs(node: Val, par: Val, acc: Val) -> Val {
 }
 
 /// Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-// !unique: vis: !map, par: !map
-pub fn xao_bfs_step(nbrs: Val, cur: Val, qfront: Val, qback: Val, dst: Val, adj: Val, vis: HashMap<Val, Val>, par: HashMap<Val, Val>) -> Val {
+pub fn xao_bfs_step(nbrs: Vec<Vec<Val>>, cur: i64, qfront: XaoIntList, qback: XaoIntList, dst: i64, adj: XaoAdjMap, vis: XaoUniqIntSet, par: XaoUniqBfsParMap) -> Vec<(bool, Vec<Val>)> {
     if (!nbrs.is_none()) {
         let rec = head(nbrs);
         let nb = al_at(rec, 0);
         if vis.contains_key(nb) {
             xao_bfs_step(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
         } else {
-            let nvis: HashMap<Val, Val> = map_put(vis, nb, true); // !unique
+            let nvis: XaoUniqIntSet = map_put(vis, nb, true);
             let steprec = cons(cur, cons(al_at(rec, 1), al_at(rec, 2)));
-            let npar: HashMap<Val, Val> = map_put(par, nb, steprec); // !unique
+            let npar: XaoUniqBfsParMap = map_put(par, nb, steprec);
             if (nb == dst) {
                 xao_trace_bfs(dst, npar, None)
             } else {
@@ -5050,22 +5404,22 @@ pub fn xao_bfs_step(nbrs: Val, cur: Val, qfront: Val, qback: Val, dst: Val, adj:
         }
     } else if (!qfront.is_none()) {
         let ncur = head(qfront);
-        xao_bfs_step(adj.get(ncur), ncur, tail(qfront), qback, dst, adj, vis, par)
+        xao_bfs_step(al_map_get_or(adj, ncur, None), ncur, tail(qfront), qback, dst, adj, vis, par)
     } else if (!qback.is_none()) {
         let nf = reverse(qback);
-        xao_bfs_step(adj.get(head(nf)), head(nf), tail(nf), None, dst, adj, vis, par)
+        xao_bfs_step(al_map_get_or(adj, head(nf), None), head(nf), tail(nf), None, dst, adj, vis, par)
     } else {
         None
     }
 }
 
 /// Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-pub fn xao_bfs_path(src: Val, dst: Val, adj: Val) -> Val {
+pub fn xao_bfs_path(src: i64, dst: i64, adj: XaoAdjMap) -> Vec<(bool, Vec<Val>)> {
     if (src == dst) {
         None
     } else {
-        let v0: HashMap<Val, Val> = map_put(HashMap::new(), src, true); // !unique
-        xao_bfs_step(adj.get(src), src, None, None, dst, adj, v0, HashMap::new())
+        let v0: XaoUniqIntSet = map_put(HashMap::new(), src, true);
+        xao_bfs_step(al_map_get_or(adj, src, None), src, None, None, dst, adj, v0, HashMap::new())
     }
 }
 
@@ -5648,8 +6002,7 @@ pub fn xao_optimize_expr(expr: Val, laws: Val, max_iters: Val, node_cap: Val) ->
 }
 
 /// Insert both a symbol and its lowercased form into a linear top-level shadow map.
-// !unique: acc: !map, -> !map
-pub fn xao_put_sym_both(acc: HashMap<Val, Val>, s: Val) -> HashMap<Val, Val> {
+pub fn xao_put_sym_both(acc: XaoUniqShadowSet, s: Val) -> XaoUniqShadowSet {
     if (!symbolp(s)) {
         acc
     } else {
@@ -5660,8 +6013,7 @@ pub fn xao_put_sym_both(acc: HashMap<Val, Val>, s: Val) -> HashMap<Val, Val> {
 }
 
 /// Add auto-generated struct accessor (S-field) and updater (S-with-field) names to the top-level shadow map.
-// !unique: acc: !map, -> !map
-pub fn xao_shadow_struct_fields(sn: Val, fields: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_shadow_struct_fields(sn: String, fields: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if fields.is_none() {
         acc
     } else {
@@ -5671,16 +6023,15 @@ pub fn xao_shadow_struct_fields(sn: Val, fields: Val, acc: HashMap<Val, Val>) ->
             xao_shadow_struct_fields(sn, tail(fields), acc)
         } else {
             let fstr = fsym.to_string();
-            let m1: HashMap<Val, Val> = xao_put_sym_both(acc, string_to_symbol(concat(sn, "-", fstr))); // !unique
-            let m2: HashMap<Val, Val> = xao_put_sym_both(m1, string_to_symbol(concat(sn, "-with-", fstr))); // !unique
+            let m1: XaoUniqShadowSet = xao_put_sym_both(acc, string_to_symbol(concat(sn, "-", fstr)));
+            let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat(sn, "-with-", fstr)));
             xao_shadow_struct_fields(sn, tail(fields), m2)
         }
     }
 }
 
 /// Add auto-generated ADT variant field accessor (V-field) names to the top-level shadow map.
-// !unique: acc: !map, -> !map
-pub fn xao_shadow_data_var_fields(vn: Val, fields: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_shadow_data_var_fields(vn: String, fields: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if fields.is_none() {
         acc
     } else {
@@ -5695,22 +6046,21 @@ pub fn xao_shadow_data_var_fields(vn: Val, fields: Val, acc: HashMap<Val, Val>) 
 }
 
 /// Add ADT variant constructors, predicates (V-p), and field accessors to the top-level shadow map.
-// !unique: acc: !map, -> !map
-pub fn xao_shadow_data_variants(vs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_shadow_data_variants(vs: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if vs.is_none() {
         acc
     } else {
         let v = head(vs);
         if symbolp(v) {
             let vstr = v.to_string();
-            let m1: HashMap<Val, Val> = xao_put_sym_both(acc, v); // !unique
-            let m2: HashMap<Val, Val> = xao_put_sym_both(m1, string_to_symbol(concat(vstr, "-p"))); // !unique
+            let m1: XaoUniqShadowSet = xao_put_sym_both(acc, v);
+            let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat(vstr, "-p")));
             xao_shadow_data_variants(tail(vs), m2)
         } else if (pairp(v) && symbolp(head(v))) {
             let vstr = head(v).to_string();
-            let m1: HashMap<Val, Val> = xao_put_sym_both(acc, head(v)); // !unique
-            let m2: HashMap<Val, Val> = xao_put_sym_both(m1, string_to_symbol(concat(vstr, "-p"))); // !unique
-            let m3: HashMap<Val, Val> = (if al_truthy(xao_proper_list_p(tail(v))) { xao_shadow_data_var_fields(vstr, tail(v), m2) } else { m2 }); // !unique
+            let m1: XaoUniqShadowSet = xao_put_sym_both(acc, head(v));
+            let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat(vstr, "-p")));
+            let m3: XaoUniqShadowSet = (if al_truthy(xao_proper_list_p(tail(v))) { xao_shadow_data_var_fields(vstr, tail(v), m2) } else { m2 });
             xao_shadow_data_variants(tail(vs), m3)
         } else {
             xao_shadow_data_variants(tail(vs), acc)
@@ -5719,16 +6069,15 @@ pub fn xao_shadow_data_variants(vs: Val, acc: HashMap<Val, Val>) -> HashMap<Val,
 }
 
 /// Recognize built-in field type annotations to disambiguate single-field vs parenthesized struct definitions.
-pub fn xao_known_field_type_p(x: Val) -> Val {
+pub fn xao_known_field_type_p(x: Val) -> bool {
     al_or(xao_int_type_p(x), || al_or(xao_list_type_p(x), || al_or(xao_sym_bang_p(x), || al_or((if symbolp(x) { {
     let s = string_downcase(x.to_string());
-    ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "any") || ((s == "val") || ((s == "map") || ((s == "vec") || ((s == "vector") || ((s == "pvec") || ((s == "i64-vec") || ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "pid") || ((s == "slice") || (s == "pair"))))))))))))))))))))))
-} } else { None }), || pairp(x)))))
+    ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "any") || ((s == "val") || ((s == "map") || ((s == "vec") || ((s == "vector") || ((s == "pvec") || ((s == "i64-vec") || ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "pid") || ((s == "slice") || ((s == "pair") || ((s == "fn") || (s == "function"))))))))))))))))))))))))
+} } else { None }), || (if pairp(x) { (if al_truthy(xao_proper_list_p(x)) { (symbolp(head(x)) && (!head(x).is_none())) } else { None }) } else { None })))))
 }
 
 /// Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
-// !unique: acc: !map, -> !map
-pub fn xao_tparams_set(tps: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_tparams_set(tps: Vec<Val>, acc: XaoUniqStrSet) -> XaoUniqStrSet {
     if tps.is_none() {
         acc
     } else if symbolp(head(tps)) {
@@ -5739,7 +6088,7 @@ pub fn xao_tparams_set(tps: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
 }
 
 /// Extract the field specification list from either flat or parenthesized struct/defstruct syntax.
-pub fn xao_extract_struct_fields_with(r2: Val, tpset: Val) -> Val {
+pub fn xao_extract_struct_fields_with(r2: Val, tpset: XaoStrSet) -> Val {
     if r2.is_none() {
         None
     } else if (tail(r2).is_none() && pairp(head(r2))) {
@@ -5762,8 +6111,7 @@ pub fn xao_extract_struct_fields(r2: Val) -> Val {
 }
 
 /// Collect all top-level definitions (defuns, defvars, structs, ADTs, and module-qualified names) that shadow builtins.
-// !unique: acc: !map, -> !map
-pub fn xao_collect_top_shadow(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if forms.is_none() {
         acc
     } else {
@@ -5772,7 +6120,9 @@ pub fn xao_collect_top_shadow(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val
             xao_collect_top_shadow(tail(forms), acc)
         } else {
             let hd = head(f);
-            if ((al_truthy(xao_defun_head_p(hd)) || al_eq(hd, sym("defvar"))) && symbolp(head(tail(f)))) {
+            if (al_truthy(xao_defun_head_p(hd)) && al_truthy(xao_fn_hdr_valid_p(head(tail(f))))) {
+                xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, xao_fn_hdr_name(head(tail(f)))))
+            } else if (al_eq(hd, sym("defvar")) && symbolp(head(tail(f)))) {
                 xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             } else if (al_eq(hd, sym("defstruct")) || al_eq(hd, sym("struct"))) {
                 let sn_sym = xao_type_hdr_name(head(tail(f)));
@@ -5782,10 +6132,10 @@ pub fn xao_collect_top_shadow(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val
                     let sn = sn_sym.to_string();
                     let tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), HashMap::new());
                     let fields = xao_extract_struct_fields_with(tail(tail(f)), tpset);
-                    let m1: HashMap<Val, Val> = xao_put_sym_both(acc, sn_sym); // !unique
-                    let m2: HashMap<Val, Val> = xao_put_sym_both(m1, string_to_symbol(concat("make-", sn))); // !unique
-                    let m3: HashMap<Val, Val> = xao_put_sym_both(m2, string_to_symbol(concat(sn, "-p"))); // !unique
-                    let m4: HashMap<Val, Val> = xao_shadow_struct_fields(sn, fields, m3); // !unique
+                    let m1: XaoUniqShadowSet = xao_put_sym_both(acc, sn_sym);
+                    let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat("make-", sn)));
+                    let m3: XaoUniqShadowSet = xao_put_sym_both(m2, string_to_symbol(concat(sn, "-p")));
+                    let m4: XaoUniqShadowSet = xao_shadow_struct_fields(sn, fields, m3);
                     xao_collect_top_shadow(tail(forms), m4)
                 }
             } else if al_eq(hd, sym("data")) {
@@ -5794,15 +6144,15 @@ pub fn xao_collect_top_shadow(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val
                     xao_collect_top_shadow(tail(forms), acc)
                 } else {
                     let tn = tn_sym.to_string();
-                    let m1: HashMap<Val, Val> = xao_put_sym_both(acc, tn_sym); // !unique
-                    let m2: HashMap<Val, Val> = xao_put_sym_both(m1, string_to_symbol(concat(tn, "-p"))); // !unique
-                    let m3: HashMap<Val, Val> = (if al_truthy(xao_proper_list_p(tail(tail(f)))) { xao_shadow_data_variants(tail(tail(f)), m2) } else { m2 }); // !unique
+                    let m1: XaoUniqShadowSet = xao_put_sym_both(acc, tn_sym);
+                    let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat(tn, "-p")));
+                    let m3: XaoUniqShadowSet = (if al_truthy(xao_proper_list_p(tail(tail(f)))) { xao_shadow_data_variants(tail(tail(f)), m2) } else { m2 });
                     xao_collect_top_shadow(tail(forms), m3)
                 }
             } else if (al_eq(hd, sym("module")) && symbolp(head(tail(f)))) {
                 let mpfx = string_downcase(head(tail(f)).to_string());
                 let sub = xao_collect_top_shadow(tail(tail(f)), HashMap::new());
-                let acc1: HashMap<Val, Val> = xao_shadow_prefix_all(map_keys(sub), mpfx, acc); // !unique
+                let acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), mpfx, acc);
                 xao_collect_top_shadow(tail(forms), acc1)
             } else {
                 xao_collect_top_shadow(tail(forms), acc)
@@ -5812,8 +6162,7 @@ pub fn xao_collect_top_shadow(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val
 }
 
 /// Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-// !unique: acc: !map, -> !map
-pub fn xao_shadow_prefix_all(ks: Val, mpfx: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_shadow_prefix_all(ks: Vec<Val>, mpfx: String, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if ks.is_none() {
         acc
     } else {
@@ -5823,8 +6172,8 @@ pub fn xao_shadow_prefix_all(ks: Val, mpfx: Val, acc: HashMap<Val, Val>) -> Hash
     }
 }
 
-/// Copy all entries from one shadow map into another.
-pub fn xao_shadow_merge_loop(ks: Val, src: Val, dst: Val) -> Val {
+/// Copy all entries from one map into another over an explicit key list.
+pub fn xao_shadow_merge_loop<K, V>(ks: Vec<K>, src: HashMap<K, V>, dst: HashMap<K, V>) -> HashMap<K, V> {
     if ks.is_none() {
         dst
     } else {
@@ -5832,8 +6181,8 @@ pub fn xao_shadow_merge_loop(ks: Val, src: Val, dst: Val) -> Val {
     }
 }
 
-/// Merge two lexical/module shadow maps without mutating either input.
-pub fn xao_shadow_merge(a: Val, b: Val) -> Val {
+/// Merge two maps without mutating either input (entries in `b` override `a`).
+pub fn xao_shadow_merge<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, V> {
     xao_shadow_merge_loop(map_keys(b), b, a)
 }
 
@@ -5855,7 +6204,7 @@ pub fn xao_defun_certifiable_p(params: Val, allow_big: Val, orig_body: Val, opt_
 }
 
 /// Gather explicitly exported symbol names from (export ...) forms inside a module body.
-pub fn xao_collect_mod_body_exps(body: Val, exps: Val, has_exp: Val) -> Val {
+pub fn xao_collect_mod_body_exps(body: Vec<Val>, exps: XaoShadowSet, has_exp: bool) -> (bool, XaoShadowSet) {
     if body.is_none() {
         cons(has_exp, exps)
     } else {
@@ -5869,7 +6218,7 @@ pub fn xao_collect_mod_body_exps(body: Val, exps: Val, has_exp: Val) -> Val {
 }
 
 /// Shared-map variant inserting both a symbol and its lowercased spelling into a shadow/export map.
-pub fn xao_put_sym_both_shared(acc: Val, s: Val) -> Val {
+pub fn xao_put_sym_both_shared(acc: XaoShadowSet, s: Val) -> XaoShadowSet {
     if (!symbolp(s)) {
         acc
     } else {
@@ -5880,7 +6229,7 @@ pub fn xao_put_sym_both_shared(acc: Val, s: Val) -> Val {
 }
 
 /// Insert a list of symbol names (both exact and lowercased) into a shared shadow/export map.
-pub fn xao_append_syms_to_map(xs: Val, acc: Val) -> Val {
+pub fn xao_append_syms_to_map(xs: Vec<Val>, acc: XaoShadowSet) -> XaoShadowSet {
     if xs.is_none() {
         acc
     } else if symbolp(head(xs)) {
@@ -5890,7 +6239,8 @@ pub fn xao_append_syms_to_map(xs: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xao_collect_mod_exports_with_imps(forms: Val, acc: Val) -> Val {
+/// Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+pub fn xao_collect_mod_exports_with_imps(forms: Vec<Val>, acc: XaoModExports) -> XaoModExports {
     if forms.is_none() {
         acc
     } else {
@@ -5906,7 +6256,8 @@ pub fn xao_collect_mod_exports_with_imps(forms: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xao_has_top_module_p(forms: Val, mname: Val) -> Val {
+/// Return true if `forms` contains a top-level `(module <mname> ...)` matching `mname` case-insensitively.
+pub fn xao_has_top_module_p(forms: Vec<Val>, mname: String) -> bool {
     if forms.is_none() {
         None
     } else if (pairp(head(forms)) && al_eq(head(head(forms)), sym("module")) && (xao_proper_list_len(head(forms)) >= 2) && symbolp(head(tail(head(forms)))) && (string_downcase(head(tail(head(forms))).to_string()) == mname)) {
@@ -5916,7 +6267,8 @@ pub fn xao_has_top_module_p(forms: Val, mname: Val) -> Val {
     }
 }
 
-pub fn xao_collect_ext_mod_exports(ext_forms: Val, mname: Val, mod_exps: Val) -> Val {
+/// Merge exported symbol tables from an externally imported module file (wrapped or bare) into `mod-exps`.
+pub fn xao_collect_ext_mod_exports(ext_forms: Vec<Val>, mname: String, mod_exps: XaoModExports) -> XaoModExports {
     let me1 = xao_collect_mod_exports_with_imps(ext_forms, mod_exps);
     if al_truthy(xao_has_top_module_p(ext_forms, mname)) {
         me1
@@ -5928,7 +6280,7 @@ pub fn xao_collect_ext_mod_exports(ext_forms: Val, mname: Val, mod_exps: Val) ->
 }
 
 /// Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
-pub fn xao_collect_mod_exports(forms: Val, acc: Val) -> Val {
+pub fn xao_collect_mod_exports(forms: Vec<Val>, acc: XaoModExports) -> XaoModExports {
     if forms.is_none() {
         acc
     } else {
@@ -5945,7 +6297,7 @@ pub fn xao_collect_mod_exports(forms: Val, acc: Val) -> Val {
 }
 
 /// Parse :as and :only options from an (import ...) form to determine which unqualified names enter scope.
-pub fn xao_parse_import_opts(opts: Val, has_as: Val, only_list: Val) -> Val {
+pub fn xao_parse_import_opts(opts: Vec<Val>, has_as: bool, only_list: Vec<Val>) -> (bool, Vec<Val>) {
     if opts.is_none() {
         cons(has_as, only_list)
     } else {
@@ -5966,7 +6318,7 @@ pub fn xao_parse_import_opts(opts: Val, has_as: Val, only_list: Val) -> Val {
 }
 
 /// Extend the lexical shadow map with any unqualified names brought into scope by an (import ...) form.
-pub fn xao_apply_import_shadow(imp_form: Val, mod_exps: Val, shadow: Val) -> Val {
+pub fn xao_apply_import_shadow(imp_form: Val, mod_exps: XaoModExports, shadow: XaoShadowSet) -> XaoShadowSet {
     if (!(pairp(imp_form) && al_eq(head(imp_form), sym("import")) && pairp(tail(imp_form)) && symbolp(head(tail(imp_form))))) {
         shadow
     } else {
@@ -5990,7 +6342,7 @@ pub fn xao_apply_import_shadow(imp_form: Val, mod_exps: Val, shadow: Val) -> Val
 }
 
 /// Apply all (import ...) forms inside a module body to build its effective shadow map.
-pub fn xao_apply_imports_in_body(body: Val, mod_exps: Val, shadow: Val) -> Val {
+pub fn xao_apply_imports_in_body(body: Vec<Val>, mod_exps: XaoModExports, shadow: XaoShadowSet) -> XaoShadowSet {
     if body.is_none() {
         shadow
     } else {
@@ -6005,7 +6357,7 @@ pub fn xao_apply_imports_in_body(body: Val, mod_exps: Val, shadow: Val) -> Val {
 
 /// True when some used step names a law that is not a built-in (user-supplied, unchecked).
 /// Verified counts carry custom-law defuns as 1000000 each; decoded in xao-optimize-program-cert-ex.
-pub fn xao_any_custom_name_p(names: Val, bmap: Val) -> Val {
+pub fn xao_any_custom_name_p(names: XaoStrList, bmap: XaoSymSet) -> bool {
     if names.is_none() {
         None
     } else if (!bmap.contains_key(string_to_symbol(head(names)))) {
@@ -6016,7 +6368,7 @@ pub fn xao_any_custom_name_p(names: Val, bmap: Val) -> Val {
 }
 
 /// Return true if any proof certificate in a function's body used a non-built-in custom law.
-pub fn xao_certs_use_custom_p(certs: Val, bmap: Val) -> Val {
+pub fn xao_certs_use_custom_p(certs: Vec<Val>, bmap: XaoSymSet) -> bool {
     let (lnames, _snames) = xao_pcert_list_collect_rules(certs, None, None);
     xao_any_custom_name_p(lnames, bmap)
 }
@@ -6024,13 +6376,12 @@ pub fn xao_certs_use_custom_p(certs: Val, bmap: Val) -> Val {
 /// Filter a shadow map to ONLY symbols that Lean cert validation/proof emission can ever consult
 /// (the 34 ops in xao-cert-op-info plus list/let/let*/t/__xa_nil_sym and any builtin/law ops).
 /// Avoids copying O(N_defuns) top-shadow entries inside every cert record across pmap-vec workers!
-pub fn xao_cert_shadow_keys() -> Val {
+pub fn xao_cert_shadow_keys() -> Vec<Val> {
     vec![sym("+"), sym("-"), sym("*"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("equal"), sym("not"), sym("null"), sym("pairp"), sym("numberp"), sym("car"), sym("cdr"), sym("reverse"), sym("cons"), sym("append"), sym("and"), sym("or"), sym("if"), sym("list"), sym("let"), sym("let*"), true, sym("__xa_nil_sym"), sym("/"), sym("mod"), sym("eq"), sym("stringp"), sym("symbolp"), sym("vecp"), sym("mapp"), sym("f64p"), sym("f32-vecp"), sym("f64-vecp"), sym("i32-vecp"), sym("u8-vecp"), sym("len"), sym("length"), sym("string-length"), sym("vec-len"), sym("map-len"), sym("char-code"), sym("vec"), sym("quote"), sym("lambda"), sym("progn")]
 }
 
 /// Retain only keys from `ks` that appear in shadow map `sh` when building a minimal certificate shadow map.
-// !unique: acc: !map, -> !map
-pub fn xao_narrow_cert_shadow_loop(ks: Val, sh: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_narrow_cert_shadow_loop(ks: Vec<Val>, sh: XaoShadowSet, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
     if ks.is_none() {
         acc
     } else {
@@ -6044,7 +6395,7 @@ pub fn xao_narrow_cert_shadow_loop(ks: Val, sh: Val, acc: HashMap<Val, Val>) -> 
 }
 
 /// Project a scope's shadow map onto the fixed set of certificate-relevant operator names so Lean proof certificates stay compact.
-pub fn xao_narrow_cert_shadow(sh: Val) -> Val {
+pub fn xao_narrow_cert_shadow(sh: Val) -> XaoShadowSet {
     if (sh.is_none() || (sh.len() == 0)) {
         HashMap::new()
     } else {
@@ -6055,11 +6406,13 @@ pub fn xao_narrow_cert_shadow(sh: Val) -> Val {
 /// Pure per-defun optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
 pub fn xao_opt_one_defun_form(f: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, top_shadow: Val, require_lean_cert: Val, bmap: Val) -> Val {
     let kw = nth(0, f);
-    let fname = nth(1, f);
+    let fhdr = nth(1, f);
+    let fname = xao_fn_hdr_name(fhdr);
+    let tpset = xao_tparams_set(xao_fn_hdr_tparams(fhdr), HashMap::new());
     let params = nth(2, f);
     let rest = tail(tail(tail(f)));
     let (prefix, body) = xao_split_def_parts(rest);
-    let allow_big = xao_user_struct_ret_p(xao_prefix_ret_type(prefix));
+    let allow_big = xao_user_struct_ret_p_with(xao_prefix_ret_type(prefix), tpset);
     let (psh, piv0) = xao_split_param_info(params, top_shadow, HashMap::new(), allow_big);
     let setq_vars = xao_collect_setq_vars_list(body, None);
     let has_setq = (!setq_vars.is_none());
@@ -6071,7 +6424,7 @@ pub fn xao_opt_one_defun_form(f: Val, laws: Val, max_iters: Val, node_cap: Val, 
     let use_certs = (if al_truthy(revert_p) { None } else { body_certs });
     let use_chg = (if al_truthy(revert_p) { None } else { chg });
     let use_ok = (if al_truthy(revert_p) { true } else { ok });
-    let nf = (if (al_truthy(revert_p) || chg.is_none()) { f } else { cons(kw, cons(fname, cons(params, xao_append_fast(prefix, use_obody)))) });
+    let nf = (if (al_truthy(revert_p) || chg.is_none()) { f } else { cons(kw, cons(fhdr, cons(params, xao_append_fast(prefix, use_obody)))) });
     let nrcnt = (if al_truthy(use_chg) { 1 } else { 0 });
     let custom_p = (if al_truthy(use_chg) { (if al_truthy(use_ok) { xao_certs_use_custom_p(body_certs, bmap) } else { None }) } else { None });
     let nvcnt = (if (!(al_truthy(use_chg) && al_truthy(use_ok))) { 0 } else { (if al_truthy(custom_p) { 1000000 } else { 1 }) });
@@ -6086,7 +6439,7 @@ pub fn xao_opt_one_top_form(f: Val, laws: Val, max_iters: Val, node_cap: Val, im
         let mod_shadow = xao_apply_imports_in_body(tail(tail(f)), mod_exps, mod_shadow0);
         let (mobody, mcnts, mcrecs) = xao_opt_program_loop_ex(tail(tail(f)), laws, max_iters, node_cap, impure_fns, mod_shadow, mod_exps, require_lean_cert, bmap, allow_par);
         (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
-    } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_proper_list_p(nth(2, f)))) {
+    } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) && al_truthy(xao_proper_list_p(nth(2, f)))) {
         xao_opt_one_defun_form(f, laws, max_iters, node_cap, impure_fns, top_shadow, require_lean_cert, bmap)
     } else {
         (f, 0, 0, 0, None)
@@ -6156,7 +6509,7 @@ pub fn xao_opt_program_chunk(pforms: Val, laws: Val, max_iters: Val, node_cap: V
 
 /// AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
 /// Estimate optimization work weight for a top-level form using its AST size (defuns and modules weighted, others 1).
-pub fn xao_form_opt_weight(f: Val) -> Val {
+pub fn xao_form_opt_weight(f: Val) -> i64 {
     if (pairp(f) && (al_truthy(xao_defun_head_p(head(f))) || al_eq(head(f), sym("module")))) {
         al_wrap((xao_ast_size(f) + 1))
     } else {
@@ -6164,19 +6517,19 @@ pub fn xao_form_opt_weight(f: Val) -> Val {
     }
 }
 
-/// Annotate each shadow-tagged top-level form with its AST optimization weight and compute total weight.
-pub fn xao_weigh_forms_loop(pforms: Val, tot: Val, acc: Val) -> Val {
-    if pforms.is_none() {
+/// Annotate each item with its integer optimization weight using a checked weight function and sum the total weight.
+pub fn xao_weigh_items_loop<A>(items: Vec<A>, weight_fn: impl Fn(A) -> i64, tot: i64, acc: Vec<(i64, A)>) -> (i64, Vec<(i64, A)>) {
+    if items.is_none() {
         (tot, reverse(acc))
     } else {
-        let pf = head(pforms);
-        let w = xao_form_opt_weight(tail(pf));
-        xao_weigh_forms_loop(tail(pforms), al_wrap((tot + w)), cons(cons(w, pf), acc))
+        let it = head(items);
+        let w = weight_fn(it);
+        xao_weigh_items_loop(tail(items), weight_fn, al_wrap((tot + w)), cons(cons(w, it), acc))
     }
 }
 
-/// Strip weight prefixes from the final chunk of weighted top-level forms.
-pub fn xao_unwrap_wforms_loop(wforms: Val, acc: Val) -> Val {
+/// Strip weight prefixes from a list of weighted items.
+pub fn xao_unwrap_wforms_loop<A, B>(wforms: Vec<(A, B)>, acc: Vec<B>) -> Vec<B> {
     if wforms.is_none() {
         reverse(acc)
     } else {
@@ -6184,8 +6537,8 @@ pub fn xao_unwrap_wforms_loop(wforms: Val, acc: Val) -> Val {
     }
 }
 
-/// Greedily slice a prefix of weighted forms closest to a target weight budget.
-pub fn xao_take_weight_chunk(wforms: Val, target: Val, cur_w: Val, acc: Val) -> Val {
+/// Greedily slice a prefix of weighted items closest to a target weight budget.
+pub fn xao_take_weight_chunk<A>(wforms: Vec<(i64, A)>, target: i64, cur_w: i64, acc: Vec<A>) -> (Vec<A>, Vec<(i64, A)>, i64) {
     if wforms.is_none() {
         (reverse(acc), None, cur_w)
     } else {
@@ -6201,9 +6554,9 @@ pub fn xao_take_weight_chunk(wforms: Val, target: Val, cur_w: Val, acc: Val) -> 
     }
 }
 
-/// Partition top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
-pub fn xao_split_4_chunks(pforms: Val) -> Val {
-    let (tot, wforms0) = xao_weigh_forms_loop(pforms, 0, None);
+/// Partition items into 4 weight-balanced deterministic chunks using a checked weight function.
+pub fn xao_split_4_chunks_by<A>(items: Vec<A>, weight_fn: impl Fn(A) -> i64) -> Vec<Vec<A>> {
+    let (tot, wforms0) = xao_weigh_items_loop(items, weight_fn, 0, None);
     let t0 = al_div(tot, 4);
     let (ch0, rem1, w0) = xao_take_weight_chunk(wforms0, t0, 0, None);
     let remw1 = al_wrap((tot - w0));
@@ -6216,8 +6569,20 @@ pub fn xao_split_4_chunks(pforms: Val) -> Val {
     vec![ch0, ch1, ch2, ch3]
 }
 
+/// Partition shadow-tagged top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
+pub fn xao_split_4_chunks(pforms: Vec<(XaoShadowSet, Val)>) -> Vec<Vec<(XaoShadowSet, Val)>> {
+    xao_split_4_chunks_by(pforms, (|pf| {
+    xao_form_opt_weight(tail(pf))
+}))
+}
+
+/// Run a checked worker function across a vector of work chunks in parallel via pmap-vec.
+pub fn xao_pmap_chunks<A, B>(worker: impl Fn(A) -> B, chunks: Vec<A>) -> Vec<B> {
+    pmap_vec(worker, chunks)
+}
+
 /// Reassemble optimized forms, rewrite/verification counts, and Lean cert records from 4 parallel chunks in exact order.
-pub fn xao_merge_chunk_results(res: Val) -> Val {
+pub fn xao_merge_chunk_results(res: Vec<Vec<Val>>) -> (Vec<Val>, Vec<Val>, Vec<Vec<Val>>) {
     let r0 = al_at(res, 0);
     let r1 = al_at(res, 1);
     let r2 = al_at(res, 2);
@@ -6235,7 +6600,7 @@ pub fn xao_merge_chunk_results(res: Val) -> Val {
 }
 
 /// Detect whether a program contains any top-level `import` form so parallel chunking knows whether per-form import shadowing must be precomputed.
-pub fn xao_has_top_import_p(forms: Val) -> Val {
+pub fn xao_has_top_import_p(forms: Vec<Val>) -> bool {
     if forms.is_none() {
         None
     } else if (pairp(head(forms)) && al_eq(head(head(forms)), sym("import"))) {
@@ -6246,53 +6611,32 @@ pub fn xao_has_top_import_p(forms: Val) -> Val {
 }
 
 /// Optimize one chunk of top-level forms sharing a uniform `top-shadow` map (used when no top-level `import` alters shadowing mid-file).
-pub fn xao_opt_forms_chunk_uniform(forms: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, top_shadow: Val, mod_exps: Val, require_lean_cert: Val, bmap: Val) -> Val {
+pub fn xao_opt_forms_chunk_uniform(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, top_shadow: XaoShadowSet, mod_exps: XaoModExports, require_lean_cert: bool, bmap: XaoSymSet) -> Vec<Val> {
     let (oforms, cnts, crecs) = xao_opt_program_seq_loop_m(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, None, None, None, 0, 0, 0);
     vec![oforms, cnts, crecs]
 }
 
-/// Compute each top-level form's AST optimization weight and total weight to balance parallel work chunks.
-pub fn xao_weigh_plain_forms_loop(forms: Val, tot: Val, acc: Val) -> Val {
-    if forms.is_none() {
-        (tot, reverse(acc))
-    } else {
-        let f = head(forms);
-        let w = xao_form_opt_weight(f);
-        xao_weigh_plain_forms_loop(tail(forms), al_wrap((tot + w)), cons(cons(w, f), acc))
-    }
-}
-
 /// Partition plain top-level forms into 4 weight-balanced chunks for parallel optimization via `pmap-vec`.
-pub fn xao_split_4_chunks_plain(forms: Val) -> Val {
-    let (tot, wforms0) = xao_weigh_plain_forms_loop(forms, 0, None);
-    let t0 = al_div(tot, 4);
-    let (ch0, rem1, w0) = xao_take_weight_chunk(wforms0, t0, 0, None);
-    let remw1 = al_wrap((tot - w0));
-    let t1 = al_div(remw1, 3);
-    let (ch1, rem2, w1) = xao_take_weight_chunk(rem1, t1, 0, None);
-    let remw2 = al_wrap((remw1 - w1));
-    let t2 = al_div(remw2, 2);
-    let (ch2, rem3, _w2) = xao_take_weight_chunk(rem2, t2, 0, None);
-    let ch3 = xao_unwrap_wforms_loop(rem3, None);
-    vec![ch0, ch1, ch2, ch3]
+pub fn xao_split_4_chunks_plain(forms: Vec<Val>) -> Vec<Vec<Val>> {
+    xao_split_4_chunks_by(forms, xao_form_opt_weight)
 }
 
 /// Whole-program optimizer returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
-pub fn xao_opt_program_loop_ex(forms: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, top_shadow: Val, mod_exps: Val, require_lean_cert: Val, bmap: Val, allow_par: Val) -> Val {
+pub fn xao_opt_program_loop_ex(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, top_shadow: XaoShadowSet, mod_exps: XaoModExports, require_lean_cert: bool, bmap: XaoSymSet, allow_par: bool) -> Val {
     if (allow_par.is_none() || (xao_proper_list_len(forms) < 8)) {
         xao_opt_program_seq_loop_m(forms, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, allow_par, None, None, 0, 0, 0)
     } else if al_truthy(xao_has_top_import_p(forms)) {
         let __th_1 = None;
         let __th_2 = xao_pair_forms_with_shadow(forms, top_shadow, mod_exps, __th_1);
         let __th_3 = xao_split_4_chunks(__th_2);
-        let __th_4 = pmap_vec((|ch| {
+        let __th_4 = xao_pmap_chunks((|ch| {
     xao_opt_program_chunk(ch, laws, max_iters, node_cap, impure_fns, mod_exps, require_lean_cert, bmap)
 }), __th_3);
         xao_merge_chunk_results(__th_4)
     } else {
         let __th_1 = forms;
         let __th_2 = xao_split_4_chunks_plain(__th_1);
-        let __th_3 = pmap_vec((|ch| {
+        let __th_3 = xao_pmap_chunks((|ch| {
     xao_opt_forms_chunk_uniform(ch, laws, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap)
 }), __th_2);
         xao_merge_chunk_results(__th_3)
@@ -6300,12 +6644,12 @@ pub fn xao_opt_program_loop_ex(forms: Val, laws: Val, max_iters: Val, node_cap: 
 }
 
 /// Top-level program optimization loop with module-export resolution and parallel dispatch enabled.
-pub fn xao_opt_program_loop(forms: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, top_shadow: Val, require_lean_cert: Val, bmap: Val) -> Val {
+pub fn xao_opt_program_loop(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, top_shadow: XaoShadowSet, require_lean_cert: bool, bmap: XaoSymSet) -> Val {
     xao_opt_program_loop_ex(forms, laws, max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, HashMap::new()), require_lean_cert, bmap, true)
 }
 
 /// Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records.
-pub fn xao_optimize_program_cert_with_shadow_ex(forms: Val, laws: Val, max_iters: Val, node_cap: Val, require_lean_cert: Val, top_shadow: Val, mod_exps: Val) -> Val {
+pub fn xao_optimize_program_cert_with_shadow_ex(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports) -> Val {
     let orig_nodes = xao_prog_ast_size(forms);
     let impure_fns = xao_find_impure_defuns(forms);
     let law_idx = xao_ensure_law_index(laws);
@@ -6316,7 +6660,8 @@ pub fn xao_optimize_program_cert_with_shadow_ex(forms: Val, laws: Val, max_iters
     (oforms, vec![al_at(cnts, 0), rcnt, al_mod(al_at(cnts, 2), 1000000), orig_nodes, opt_nodes, al_div(al_at(cnts, 2), 1000000)], crecs)
 }
 
-pub fn xao_optimize_program_cert_with_shadow(forms: Val, laws: Val, max_iters: Val, node_cap: Val, require_lean_cert: Val, top_shadow: Val) -> Val {
+/// Optimize a whole program under a given `top-shadow` map while computing in-file module exports on demand.
+pub fn xao_optimize_program_cert_with_shadow(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, top_shadow: XaoShadowSet) -> Val {
     xao_optimize_program_cert_with_shadow_ex(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow, xao_collect_mod_exports(forms, HashMap::new()))
 }
 
@@ -6383,7 +6728,7 @@ pub fn xao_str_starts_with_p(s: Val, pfx: Val) -> Val {
 }
 
 /// Accumulate strings interleaved with a separator into a byte buffer.
-pub fn xao_join_loop(items: Val, sep: Val, first: Val, acc: Val) -> Val {
+pub fn xao_join_loop(items: XaoStrList, sep: String, first: bool, acc: XaoStrList) -> String {
     if items.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -6393,7 +6738,7 @@ pub fn xao_join_loop(items: Val, sep: Val, first: Val, acc: Val) -> Val {
 }
 
 /// Concatenate a list of strings with a separator.
-pub fn xao_join(items: Val, sep: Val) -> Val {
+pub fn xao_join(items: XaoStrList, sep: String) -> String {
     if items.is_none() {
         ""
     } else {
@@ -6534,12 +6879,8 @@ pub fn xao_lean_str(s: Val) -> Val {
 }
 
 /// Prepend a string to a list only if not already present (preserving manifest uniqueness).
-pub fn xao_add_uniq_str(s: Val, xs: Val) -> Val {
-    if al_truthy(member(s, xs)) {
-        xs
-    } else {
-        cons(s, xs)
-    }
+pub fn xao_add_uniq_str(s: String, xs: XaoStrList) -> XaoStrList {
+    xao_add_uniq_elem(s, xs)
 }
 
 /// Collect distinct law names and step rule names referenced in a rewrite step chain.
@@ -6615,8 +6956,7 @@ pub fn xao_collect_crecs_rules(crecs: Val, laws_acc: Val, steps_acc: Val) -> Val
 }
 
 /// Insert built-in law names into a linear lookup map.
-// !unique: m: !map, -> !map
-pub fn xao_builtin_law_names_map_loop(laws: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xao_builtin_law_names_map_loop(laws: Vec<Vec<Val>>, m: XaoUniqSymSet) -> XaoUniqSymSet {
     if laws.is_none() {
         m
     } else {
@@ -6625,7 +6965,7 @@ pub fn xao_builtin_law_names_map_loop(laws: Val, m: HashMap<Val, Val>) -> HashMa
 }
 
 /// Build the membership map of kernel-certified built-in law names.
-pub fn xao_builtin_law_names_map() -> Val {
+pub fn xao_builtin_law_names_map() -> XaoSymSet {
     xao_builtin_law_names_map_loop(xao_builtin_laws(), HashMap::new())
 }
 
@@ -6909,7 +7249,7 @@ pub fn xao_cert_all_total_p(args: Val, pmap: Val, shadow: Val) -> Val {
 }
 
 /// Infer the strongest AlienOptRules result predicate (tfix/fix/tint/int/tlist/list/total) for let-binding proof hygiene.
-pub fn xao_cert_infer_pred(expr: Val, pmap: Val, shadow: Val) -> Val {
+pub fn xao_cert_infer_pred(expr: Val, pmap: XaoSymAnyMap, shadow: XaoShadowSet) -> Val {
     if expr.is_none() {
         if shadow.contains_key(sym("__xa_nil_sym")) {
             None
@@ -6929,7 +7269,7 @@ pub fn xao_cert_infer_pred(expr: Val, pmap: Val, shadow: Val) -> Val {
             sym("tint")
         }
     } else if symbolp(expr) {
-        pmap.get(expr)
+        al_map_get_or(pmap, expr, None)
     } else if (!(pairp(expr) && al_truthy(xao_proper_list_p(expr)) && symbolp(head(expr)))) {
         None
     } else {
@@ -7048,7 +7388,7 @@ pub fn xao_cert_pred_lean_name(pk: Val) -> Val {
 }
 
 /// Emit Lean 4 AlienOptRules evaluation terms for a list of call arguments.
-pub fn xao_emit_cert_args(args: Val, vmap: Val, ctr: Val, acc: Val) -> Val {
+pub fn xao_emit_cert_args(args: Vec<Val>, vmap: XaoSymStrMap, ctr: i64, acc: XaoStrList) -> (XaoStrList, i64) {
     if args.is_none() {
         (reverse(acc), ctr)
     } else {
@@ -7058,7 +7398,7 @@ pub fn xao_emit_cert_args(args: Val, vmap: Val, ctr: Val, acc: Val) -> Val {
 }
 
 /// Emit nested evalCons / (.ok .nil) Lean 4 terms for a (list ...) expression.
-pub fn xao_emit_cert_list_elems(elems: Val, vmap: Val, ctr: Val) -> Val {
+pub fn xao_emit_cert_list_elems(elems: Vec<Val>, vmap: XaoSymStrMap, ctr: i64) -> (String, i64) {
     if elems.is_none() {
         ("(.ok .nil)", ctr)
     } else {
@@ -7069,7 +7409,7 @@ pub fn xao_emit_cert_list_elems(elems: Val, vmap: Val, ctr: Val) -> Val {
 }
 
 /// Emit nested evalLet Lean 4 terms for sequential let* bindings with fresh _lv_ binders.
-pub fn xao_emit_cert_letstar(binds: Val, body: Val, vmap: Val, ctr: Val) -> Val {
+pub fn xao_emit_cert_letstar(binds: Vec<Val>, body: Val, vmap: XaoSymStrMap, ctr: i64) -> (String, i64) {
     if binds.is_none() {
         xao_emit_cert_expr(body, vmap, ctr)
     } else {
@@ -7083,7 +7423,7 @@ pub fn xao_emit_cert_letstar(binds: Val, body: Val, vmap: Val, ctr: Val) -> Val 
 }
 
 /// Emit nested evalLet Lean 4 terms for parallel let bindings evaluating all RHSes in the outer env.
-pub fn xao_emit_cert_let(binds: Val, body: Val, eval_vmap: Val, body_vmap: Val, ctr: Val) -> Val {
+pub fn xao_emit_cert_let(binds: Vec<Val>, body: Val, eval_vmap: XaoSymStrMap, body_vmap: XaoSymStrMap, ctr: i64) -> (String, i64) {
     if binds.is_none() {
         xao_emit_cert_expr(body, body_vmap, ctr)
     } else {
@@ -7097,7 +7437,7 @@ pub fn xao_emit_cert_let(binds: Val, body: Val, eval_vmap: Val, body_vmap: Val, 
 }
 
 /// Translate a certificateable Alien expression into its AlienOptRules Lean 4 evaluation term.
-pub fn xao_emit_cert_expr(expr: Val, vmap: Val, ctr: Val) -> Val {
+pub fn xao_emit_cert_expr(expr: Val, vmap: XaoSymStrMap, ctr: i64) -> (String, i64) {
     if expr.is_none() {
         ("(.ok .nil)", ctr)
     } else if al_eq(expr, true) {
@@ -7130,7 +7470,7 @@ pub fn xao_emit_cert_expr(expr: Val, vmap: Val, ctr: Val) -> Val {
 }
 
 /// Emit the Lean 4 tactic proving one root rewrite step (decide for const-fold, or apply law_*_sound).
-pub fn xao_emit_cert_root_step(srule: Val, sdir: Val, law_map: Val) -> Val {
+pub fn xao_emit_cert_root_step(srule: Symbol, sdir: Symbol, law_map: XaoLawMap) -> String {
     if al_eq(srule, sym("const-fold")) {
         "decide"
     } else {
@@ -7146,8 +7486,8 @@ pub fn xao_emit_cert_root_step(srule: Val, sdir: Val, law_map: Val) -> Val {
     }
 }
 
-/// Return the 0-based index of the first differing argument between two call lists, or -1 if identical.
-pub fn xao_find_diff_idx_loop(xs: Val, ys: Val, idx: Val) -> Val {
+/// Return the 0-based index of the first differing element between two lists, or -1 if identical.
+pub fn xao_find_diff_idx_loop<A>(xs: Vec<A>, ys: Vec<A>, idx: i64) -> i64 {
     if (xs.is_none() || ys.is_none()) {
         -1
     } else if (head(xs) == head(ys)) {
@@ -7234,7 +7574,7 @@ pub fn xao_emit_cert_step_chain(steps: Val, vmap: Val, shadow: Val, int_vars: Va
 }
 
 /// Replace the nth element of a list (used to step arguments one by one during app congruence proof emission).
-pub fn xao_replace_nth_loop(xs: Val, idx: Val, val: Val, cur: Val, acc: Val) -> Val {
+pub fn xao_replace_nth_loop<A>(xs: Vec<A>, idx: i64, val: A, cur: i64, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -7369,7 +7709,7 @@ pub fn xao_emit_cert_proof(orig: Val, opt: Val, pcert: Val, vmap: Val, pmap: Val
 }
 
 /// Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun.
-pub fn xao_build_param_cert_envs(params: Val, allow_big: Val, seen_lids: Val, binders: Val, vmap: Val, pmap: Val) -> Val {
+pub fn xao_build_param_cert_envs(params: Vec<Val>, allow_big: bool, seen_lids: XaoStrSet, binders: XaoStrList, vmap: XaoSymStrMap, pmap: XaoSymAnyMap) -> (bool, XaoStrList, XaoSymStrMap, XaoSymAnyMap) {
     if params.is_none() {
         (true, reverse(binders), vmap, pmap)
     } else {
@@ -7394,7 +7734,7 @@ pub fn xao_build_param_cert_envs(params: Val, allow_big: Val, seen_lids: Val, bi
 }
 
 /// Disambiguate colliding Lean 4 theorem names by appending a numeric suffix.
-pub fn xao_pick_unique_thm_name_loop(base: Val, idx: Val, seen: Val) -> Val {
+pub fn xao_pick_unique_thm_name_loop(base: String, idx: i64, seen: XaoStrSet) -> String {
     let cand = (if (idx == 0) { base } else { concat(base, "_", idx.to_string()) });
     if seen.contains_key(cand) {
         xao_pick_unique_thm_name_loop(base, al_wrap((idx + 1)), seen)
@@ -7404,7 +7744,7 @@ pub fn xao_pick_unique_thm_name_loop(base: Val, idx: Val, seen: Val) -> Val {
 }
 
 /// Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded.
-pub fn xao_emit_defun_cert_body(tname: Val, bstr: Val, e_orig: Val, e_opt: Val, pc: Val, vmap: Val, pmap: Val, psh: Val, piv: Val, law_map: Val) -> Val {
+pub fn xao_emit_defun_cert_body(tname: String, bstr: String, e_orig: Val, e_opt: Val, pc: Val, vmap: XaoSymStrMap, pmap: XaoSymAnyMap, psh: XaoShadowSet, piv: XaoSymAnyMap, law_map: XaoLawMap) -> String {
     {
         // with-arena
         let (s_orig, _c1) = xao_emit_cert_expr(e_orig, vmap, 0);
@@ -7415,7 +7755,7 @@ pub fn xao_emit_defun_cert_body(tname: Val, bstr: Val, e_orig: Val, e_opt: Val, 
 }
 
 /// Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun.
-pub fn xao_emit_defun_cert(rec: Val, law_map: Val, bmap: Val, seen_thms: Val) -> Val {
+pub fn xao_emit_defun_cert(rec: Vec<Val>, law_map: XaoLawMap, bmap: XaoSymSet, seen_thms: XaoStrSet) -> (String, XaoStrSet) {
     let fname = al_at(rec, 0);
     let params = al_at(rec, 1);
     let allow_big = al_at(rec, 2);
@@ -7449,7 +7789,7 @@ pub fn xao_emit_defun_cert(rec: Val, law_map: Val, bmap: Val, seen_thms: Val) ->
 }
 
 /// Emit Lean 4 soundness theorems for all certified defun records in a program.
-pub fn xao_emit_defun_certs_loop(crecs: Val, law_map: Val, bmap: Val, seen_thms: Val, acc: Val) -> Val {
+pub fn xao_emit_defun_certs_loop(crecs: Vec<Vec<Val>>, law_map: XaoLawMap, bmap: XaoSymSet, seen_thms: XaoStrSet, acc: XaoStrList) -> String {
     if crecs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -7459,7 +7799,7 @@ pub fn xao_emit_defun_certs_loop(crecs: Val, law_map: Val, bmap: Val, seen_thms:
 }
 
 /// Format a list of strings as a Lean 4 list literal for the usedLaws / usedSteps manifest.
-pub fn xao_lean_str_list(xs: Val, acc: Val) -> Val {
+pub fn xao_lean_str_list(xs: XaoStrList, acc: XaoStrList) -> String {
     if xs.is_none() {
         concat("[", xao_join(reverse(acc), ", "), "]")
     } else {
@@ -7498,7 +7838,7 @@ pub fn xao_st_check_opt(name: Val, expr: Val, expected: Val, laws: Val) -> Val {
 }
 
 /// Self-test custom --laws file loading, directional/bidi rewrites, and built-in name collision rejection.
-// !caps: (!io !fs !try)
+// !caps: (!io !fs)
 pub fn xao_st_test_custom_laws(base_laws: Val, tmp_dir: Val) -> Val {
     let lpath = xao_path_join(tmp_dir, "custom-laws.aln");
     let lsrc = concat("(law double-sq (x) (+ (sq x) (sq x)) (fxshl (sq x) 1))\n", "(bidi-law comb-assoc (x y z) (comb (comb x y) z) (comb x (comb y z)))\n", "(law comb-zero (x) (comb x zero) x)\n");
@@ -7545,7 +7885,7 @@ pub fn xao_resolve_compiler() -> Val {
 }
 
 /// Compile and execute original vs optimized programs with alien-compiler to confirm exact runtime and BigInt eq parity.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 pub fn xao_st_e2e_parity(laws: Val, tmp_dir: Val) -> Val {
     let comp = xao_resolve_compiler();
     if comp.is_none() {
@@ -7587,7 +7927,7 @@ pub fn xao_st_e2e_parity(laws: Val, tmp_dir: Val) -> Val {
 }
 
 /// Self-test assertion checking whole-program AST optimization equality and 100% proof verification.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_check_prog(name: Val, src: Val, expected_forms: Val, laws: Val) -> Val {
     let pres = xao_parse_lisp(src);
     if head(pres).is_none() {
@@ -7600,7 +7940,7 @@ pub fn xao_st_check_prog(name: Val, src: Val, expected_forms: Val, laws: Val) ->
 }
 
 /// Self-test assertion checking whole-program optimization and print-back text formatting.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_check_text(name: Val, src: Val, expected_text: Val, laws: Val) -> Val {
     let pres = xao_parse_lisp(src);
     if head(pres).is_none() {
@@ -7615,7 +7955,7 @@ pub fn xao_st_check_text(name: Val, src: Val, expected_text: Val, laws: Val) -> 
 
 /// f64 literals: every arithmetic law needs a proven fixnum/integer operand, so none may fire on a float operand;
 /// 0.0 / -0.0 must stay distinct leaves; NaN-producing / sign-sensitive shapes must survive untouched.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_test_float_literals(laws: Val) -> Val {
     let f1 = xao_st_check_text("float-add-zero-kept", "(def f (u) (+ 1.5 0))", "(def f (u) (+ 1.5 0))\n", laws);
     let f2 = xao_st_check_text("float-add-zero-neg0-kept", "(def f (u) (+ -0.0 0))", "(def f (u) (+ -0.0 0))\n", laws);
@@ -7629,7 +7969,7 @@ pub fn xao_st_test_float_literals(laws: Val) -> Val {
 }
 
 /// Comprehensive soundness regression suite covering typing, shadowing, trap-order, identity, and binder edge cases.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_test_soundness(laws: Val) -> Val {
     xao_all_pass(xao_st_kept("unsound-not-not-kept", vec![sym("not"), vec![sym("not"), sym("x")]], laws), xao_st_kept("unsound-and-x-t-kept", vec![sym("and"), sym("x"), true], laws), xao_st_kept("unsound-or-x-nil-kept", vec![sym("or"), sym("x"), None], laws), xao_st_kept("untyped-mul-zero-kept", vec![sym("*"), sym("x"), 0], laws), xao_st_kept("untyped-sub-self-kept", vec![sym("-"), sym("x"), sym("x")], laws), xao_st_kept("untyped-add-zero-kept", vec![sym("+"), sym("x"), 0], laws), xao_st_kept("untyped-mul-one-kept", vec![sym("*"), sym("x"), 1], laws), xao_st_kept("untyped-cancel-kept", vec![sym("-"), vec![sym("+"), sym("x"), sym("y")], sym("y")], laws), xao_st_kept("partial-vec-ref-if-same", vec![sym("if"), sym("c"), vec![sym("vec-ref"), sym("v"), 0], vec![sym("vec-ref"), sym("v"), 0]], laws), xao_st_kept("shadow-op-let", vec![sym("let"), vec![vec![sym("fx*"), vec![sym("lambda"), vec![sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]]]], vec![sym("fx*"), sym("x"), 8]], laws), xao_st_kept("shadow-rhs-op-let", vec![sym("let"), vec![vec![sym("fxshl"), vec![sym("lambda"), vec![sym("a"), sym("b")], 0]]], vec![sym("fx*"), sym("x"), 8]], laws), xao_st_check_prog("def-typed-int-laws", "(def f1 ((x i64)) -> i64 (requires (>= x 0)) (* x 0))\n(def- f2 ((x i64)) -> i64 (+ x 0))", vec![vec![sym("def"), sym("f1"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("requires"), vec![sym(">="), sym("x"), 0]], 0], vec![sym("def-"), sym("f2"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), {
     let (opt, _st, ok) = xao_optimize_expr(vec![sym("fx*"), sym("x"), 8], laws, 0, 0);
@@ -7650,7 +7990,7 @@ pub fn xao_st_test_soundness(laws: Val) -> Val {
 }
 
 /// t1: macro-call guard, custom-law honesty
-// !caps: (!io !fs-ro !try)
+// !caps: (!io !fs-ro)
 pub fn xao_st_test_macro_guard_and_laws(laws: Val) -> Val {
     let src1 = concat("(defmacro nm (x) (if (pairp x) (len x) -1))", "(defmacro qq (x) (quasiquote (quote (unquote x))))", "(def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))", "(def g ((x int)) (+ x 0))");
     let exp1 = vec![vec![sym("defmacro"), sym("nm"), vec![sym("x")], vec![sym("if"), vec![sym("pairp"), sym("x")], vec![sym("len"), sym("x")], -1]], vec![sym("defmacro"), sym("qq"), vec![sym("x")], vec![sym("quasiquote"), vec![sym("quote"), vec![sym("unquote"), sym("x")]]]], vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("int")]], vec![sym("list"), vec![sym("nm"), vec![sym("+"), 1, 2]], vec![sym("qq"), vec![sym("+"), sym("x"), 0]], vec![sym("+"), sym("x"), 0]]], vec![sym("def"), sym("g"), vec![vec![sym("x"), sym("int")]], sym("x")]];
@@ -7697,7 +8037,7 @@ pub fn xao_st_test_macro_guard_and_laws(laws: Val) -> Val {
 }
 
 /// Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_test_emit_lean_proof(laws: Val) -> Val {
     let src = concat("(def calc ((a i64) (b i64) (c i64)) -> i64\n", "  (let* ((p (+ (* a b) (* a c)))\n", "         (q (- (+ p b) p))\n", "         (s (fx* a 8))\n", "         (k (fx+ (fx* 3 4) (fx- 10 5)))\n", "         (d (if (fx> a 0) (fx+ s k) (fx+ s k))))\n", "    (+ p (+ q d))))\n", "(def dead-br ((x i64) (y i64)) -> i64 (if t (+ x 0) y))\n", "(def app-id (xs) (append nil xs))\n", "(def strict-let (x) (let ((a (car x))) (if a 1 1)))\n", "(def hy-param ((evalAdd i64) (ofFix i64)) -> i64 (+ evalAdd (* ofFix 0)))\n");
     let pres = xao_parse_lisp(src);
@@ -7729,7 +8069,7 @@ pub fn xao_st_test_emit_lean_proof(laws: Val) -> Val {
 }
 
 /// Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_test_sprint234(laws: Val) -> Val {
     let vec_ops_ok = (if al_truthy(xao_pure_op_p(sym("f32-vec-make"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-from-list"))) { (if al_truthy(xao_pure_op_p(sym("f32-vecp"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-len"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-ref"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-set"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-dot"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-add"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-scale"))) { (if al_truthy(xao_pure_op_p(sym("f32-vec-sum"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-make"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-from-list"))) { (if al_truthy(xao_pure_op_p(sym("i32-vecp"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-len"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-ref"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-set"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-add"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-dot"))) { (if al_truthy(xao_pure_op_p(sym("i32-vec-sum"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-make"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-from-list"))) { (if al_truthy(xao_pure_op_p(sym("u8-vecp"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-len"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-ref"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-set"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-find"))) { (if al_truthy(xao_pure_op_p(sym("u8-vec-sum"))) { (if al_truthy(xao_pure_expr_p(vec![sym("f32-vec-dot"), sym("a"), sym("b")])) { (if al_truthy(xao_pure_expr_p(vec![sym("i32-vec-sum"), sym("v")])) { (if al_truthy(xao_pure_expr_p(vec![sym("u8-vec-find"), sym("buf"), 65, 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("with-arena"), vec![sym("+"), sym("x"), 0]])) { (if (xao_pure_expr_p(vec![sym("with-arena"), vec![sym("print"), 1]])).is_none() { (if (xao_pure_expr_p(vec![sym("recv-match"), vec![sym("_"), 1]])).is_none() { (if (xao_pure_expr_p(vec![sym("module"), sym("m")])).is_none() { (if (xao_pure_expr_p(vec![sym("import"), sym("m")])).is_none() { (if (xao_pure_expr_p(vec![sym("defvar"), sym("g"), 1])).is_none() { (if (xao_pure_expr_p(vec![sym("setq"), sym("x"), 1])).is_none() { (if (xao_pure_expr_p(vec![sym("while"), None, 1])).is_none() { (if al_truthy(xao_valid_cap_spec_p(sym("!dyn"))) { (if al_truthy(xao_valid_cap_spec_p(vec![sym("!io"), sym("!dyn")])) { (xao_valid_cap_spec_p(sym("!pure")).is_none() && (xao_valid_cap_spec_p(vec![sym("!pure"), sym("!io")])).is_none()) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let t1 = xao_st_report("sp234-27vecs-and-purity", vec_ops_ok, "27 packed vecs + with-arena/recv-match/module/cap purity checks ok");
@@ -7752,7 +8092,7 @@ pub fn xao_st_test_sprint234(laws: Val) -> Val {
 }
 
 /// Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xao_st_test_parallel_parity(laws: Val) -> Val {
     let top_src = concat("(struct (Pair2 a) (fst a) (snd a))\n", "(def p0 ((x i64)) -> i64 (+ x 0))\n", "(def- p1 ((x i64)) -> i64 (* x 1))\n", "(def p2 ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n", "(def p3 ((x i64)) -> i64 (fx* x 8))\n", "(def p4 (xs) (car (cons (append nil xs) (list 1))))\n", "(def p5 ((x i64)) -> i64 (cond ((> x 0) (+ x 0)) (t x)))\n", "(def p6 ((x i64)) -> i64 (if t (+ x 0) 9))\n", "(def p7 ((x i64)) -> i64 (- (+ x 3) 3))\n", "(module SubMod\n", "  (export m0 m1)\n", "  (def m0 ((x i64)) -> i64 (+ x 0))\n", "  (def m1 ((x i64)) -> i64 (fx* x 4))\n", "  (def m2 ((x i64)) -> i64 (- x x))\n", "  (def m3 ((x i64)) -> i64 (* x 0))\n", "  (def m4 ((x i64)) -> i64 (+ 1 2))\n", "  (def m5 ((x i64)) -> i64 (fx+ (fx* 2 3) 4))\n", "  (def m6 ((x i64)) -> i64 (if nil 1 (+ x 0)))\n", "  (def m7 ((x i64)) -> i64 (fx* 2 x)))\n", "(def p8 (x) !io (progn (* (print x) 0) (+ x 0)))\n");
     let mod_src = concat("(module BigMod\n", "  (export b0 b1)\n", "  (def b0 ((x i64)) -> i64 (+ x 0))\n", "  (def b1 ((x i64)) -> i64 (* x 1))\n", "  (def b2 ((x i64)) -> i64 (fx* x 8))\n", "  (def b3 ((x i64)) -> i64 (- x x))\n", "  (def b4 ((x i64)) -> i64 (if t (+ x 0) 0))\n", "  (def b5 ((a i64) (b i64)) -> i64 (- (+ a b) b))\n", "  (def b6 ((x i64)) -> i64 (fx+ 4 (fx* 2 5)))\n", "  (def b7 ((x i64)) -> i64 (* x 0)))\n");
@@ -7785,7 +8125,7 @@ pub fn xao_st_test_parallel_parity(laws: Val) -> Val {
 
 /// Encoding robustness: user data that looks like the internal float encoding must survive untouched, dotted tails and
 /// vectors round-trip exactly, +-inf print back as readable literals, and unquoted dotted code is a clean error.
-// !caps: (!io !try !fs !exec)
+// !caps: (!io !fs !exec)
 pub fn xao_st_test_encoding(laws: Val) -> Val {
     let e1 = xao_st_check_text("enc-user-f64-form-quoted", "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)", "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)\n", laws);
     let e2 = xao_st_check_text("enc-dotted-float-tail", "(def m (u) (print '(a . 1.5)) (print '(a b . -0.0)) (print '(1.5 . 2.5)) 0)", "(def m (u) (print '(a . 1.5)) (print '(a b . -0.0)) (print '(1.5 . 2.5)) 0)\n", laws);
@@ -7887,7 +8227,8 @@ pub fn xao_st_test_reader_parity(laws: Val) -> Val {
     (if al_truthy(ok) { (if al_truthy(r1) { r2 } else { None }) } else { None })
 }
 
-// !caps: (!io !fs !try)
+/// Self-test R5/R4 soundness regressions: multi-value truncation, inline module macros, external import shadows, and ->> parity.
+// !caps: (!io !fs)
 pub fn xao_st_test_r5_r4_soundness(laws: Val, tmp_dir: Val) -> Val {
     let mv_src = concat("(def ret2 () (values 10 20))\n", "(def mv-append () (bind (a b) (append nil (ret2)) (list a b)))\n", "(def mv-car-cons () (bind (a b) (car (cons (ret2) 1)) (list a b)))\n", "(def mv-cdr-cons () (bind (a b) (cdr (cons 1 (ret2))) (list a b)))\n", "(def f-tail () (append nil (ret2)))\n", "(def mv-vals () (append nil (values 1 2)))\n", "(def sv-ok (xs) (car (cons (append nil xs) 1)))\n");
     let mv_exp = vec![vec![sym("def"), sym("ret2"), None, vec![sym("values"), 10, 20]], vec![sym("def"), sym("mv-append"), None, vec![sym("bind"), vec![sym("a"), sym("b")], vec![sym("append"), None, vec![sym("ret2")]], vec![sym("list"), sym("a"), sym("b")]]], vec![sym("def"), sym("mv-car-cons"), None, vec![sym("bind"), vec![sym("a"), sym("b")], vec![sym("car"), vec![sym("cons"), vec![sym("ret2")], 1]], vec![sym("list"), sym("a"), sym("b")]]], vec![sym("def"), sym("mv-cdr-cons"), None, vec![sym("bind"), vec![sym("a"), sym("b")], vec![sym("cdr"), vec![sym("cons"), 1, vec![sym("ret2")]]], vec![sym("list"), sym("a"), sym("b")]]], vec![sym("def"), sym("f-tail"), None, vec![sym("append"), None, vec![sym("ret2")]]], vec![sym("def"), sym("mv-vals"), None, vec![sym("append"), None, vec![sym("values"), 1, 2]]], vec![sym("def"), sym("sv-ok"), vec![sym("xs")], sym("xs")]];
@@ -7931,12 +8272,76 @@ pub fn xao_st_test_r5_r4_soundness(laws: Val, tmp_dir: Val) -> Val {
     (if al_truthy(r5_5) { (if al_truthy(r5_6) { (if al_truthy(r5_7) { (if al_truthy(r4_5) { r4_13 } else { None }) } else { None }) } else { None }) } else { None })
 }
 
+/// Self-test Wave 2C: (type ...) decls, (def (f a b) ...) headers, parameterized/unique containers, and 6 pure stdlib helpers.
+// !caps: (!io !fs)
+pub fn xao_st_test_w2c(laws: Val, tmp_dir: Val) -> Val {
+    let type_src = concat("(type IntVec (vec i64))\n", "(type (PairOf a b) (pair a b))\n", "(def use-type ((x i64)) -> i64 (+ x 0))\n", "(module TM\n", "  (type LocalPV (pvec i64))\n", "  (type (Res ok err) (pair ok err))\n", "  (def inner ((n i64)) -> i64 (* n 1)))\n");
+    let type_exp = vec![vec![sym("type"), sym("intvec"), vec![sym("vec"), sym("i64")]], vec![sym("type"), vec![sym("pairof"), sym("a"), sym("b")], vec![sym("pair"), sym("a"), sym("b")]], vec![sym("def"), sym("use-type"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")], vec![sym("module"), sym("tm"), vec![sym("type"), sym("localpv"), vec![sym("pvec"), sym("i64")]], vec![sym("type"), vec![sym("res"), sym("ok"), sym("err")], vec![sym("pair"), sym("ok"), sym("err")]], vec![sym("def"), sym("inner"), vec![vec![sym("n"), sym("i64")]], sym("->"), sym("i64"), sym("n")]]];
+    let pt = xao_parse_program(type_src);
+    let t_type_ok = (if al_truthy(head(pt)) { (if al_truthy({
+    let (of, _sv, _cr) = xao_optimize_program_guarded(tail(pt), laws, 4, 250, None, tmp_dir);
+    (of == type_exp)
+}) { (!(head(xao_parse_program("(type (Alias a) (fn (a) a))\n(def f (x) (->> x (+ 1)))\n"))).is_none()) } else { None }) } else { None });
+    let r1 = xao_st_report("w2c-type-decls-passthrough", t_type_ok, (if al_truthy(t_type_ok) { "top-level and module (type ...) passed through without strict-mode fallback" } else { "type decl passthrough or strict-mode check failed" }));
+    let gen_src = concat("(def (swap a b) ((x a) (y b)) -> (pair b a) (cons y (if t x y)))\n", "(def- (id a) ((x a)) -> (a (not (null result))) (if t x x))\n", "(def (keep-big a) ((n i64) (x a)) -> a (+ n 0))\n", "(def (opt-i64 a) ((n i64) (x a)) -> i64 (+ n 0))\n", "(defun-local (loc-id a) ((n i64) (x a)) -> i64 (* n 1))\n", "(module GM\n", "  (def (m-opt a) ((n i64) (x a)) -> i64 (+ n 0)))\n");
+    let gen_exp = vec![vec![sym("def"), vec![sym("swap"), sym("a"), sym("b")], vec![vec![sym("x"), sym("a")], vec![sym("y"), sym("b")]], sym("->"), vec![sym("pair"), sym("b"), sym("a")], vec![sym("cons"), sym("y"), sym("x")]], vec![sym("def-"), vec![sym("id"), sym("a")], vec![vec![sym("x"), sym("a")]], sym("->"), vec![sym("a"), vec![sym("not"), vec![sym("null"), sym("result")]]], sym("x")], vec![sym("def"), vec![sym("keep-big"), sym("a")], vec![vec![sym("n"), sym("i64")], vec![sym("x"), sym("a")]], sym("->"), sym("a"), vec![sym("+"), sym("n"), 0]], vec![sym("def"), vec![sym("opt-i64"), sym("a")], vec![vec![sym("n"), sym("i64")], vec![sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")], vec![sym("defun-local"), vec![sym("loc-id"), sym("a")], vec![vec![sym("n"), sym("i64")], vec![sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")], vec![sym("module"), sym("gm"), vec![sym("def"), vec![sym("m-opt"), sym("a")], vec![vec![sym("n"), sym("i64")], vec![sym("x"), sym("a")]], sym("->"), sym("i64"), sym("n")]]];
+    let pg = xao_parse_program(gen_src);
+    let gen_opt_ok = (if al_truthy(head(pg)) { {
+    let (of, _sv, _cr) = xao_optimize_program_guarded(tail(pg), laws, 4, 250, None, tmp_dir);
+    (of == gen_exp)
+} } else { None });
+    let gen_sh_src = "(def (car a) ((x a)) -> a x)\n(def f (x) (car (cons x 1)))\n";
+    let gen_sh_ok = xao_st_check_prog("w2c-gen-fn-shadow", gen_sh_src, vec![vec![sym("def"), vec![sym("car"), sym("a")], vec![vec![sym("x"), sym("a")]], sym("->"), sym("a"), sym("x")], vec![sym("def"), sym("f"), vec![sym("x")], vec![sym("car"), vec![sym("cons"), sym("x"), 1]]]], laws);
+    let gen_imp_forms = tail(xao_parse_program("(def (imp a) ((x a)) -> a !io (print x) x)\n(def (ok a) ((x a)) -> a x)\n"));
+    let gen_imp_map = xao_find_impure_defuns(gen_imp_forms);
+    let gen_imp_ok = (gen_imp_map.contains_key(sym("imp")) && (!gen_imp_map.contains_key(sym("ok"))));
+    let gen_mac_src = "(defmacro mym (x) x)\n(def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0)))\n";
+    let gen_mac_p = xao_parse_program(gen_mac_src);
+    let gen_mac_ok = (if al_truthy(head(gen_mac_p)) { {
+    let (of, _sv, _cr) = xao_optimize_program_guarded(tail(gen_mac_p), laws, 4, 250, None, tmp_dir);
+    (of == vec![vec![sym("defmacro"), sym("mym"), vec![sym("x")], sym("x")], vec![sym("def"), vec![sym("use-m"), sym("a")], vec![vec![sym("n"), sym("i64")], vec![sym("x"), sym("a")]], sym("->"), sym("i64"), vec![sym("mym"), vec![sym("+"), sym("n"), 0]]]])
+} } else { None });
+    let gen_cert_p = xao_parse_program("(def (id-lean a) ((x i64) (y a)) -> i64 (+ x 0))");
+    let gen_cert_ok = (if al_truthy(head(gen_cert_p)) { {
+    let (of, _sv, cr) = xao_optimize_program_cert_ex(tail(gen_cert_p), laws, 4, 250, true);
+    (if (of == vec![vec![sym("def"), vec![sym("id-lean"), sym("a")], vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("a")]], sym("->"), sym("i64"), sym("x")]]) { xao_str_contains_p(xao_emit_lean_proof_text(cr, laws), "theorem opt_id_lean_sound") } else { None })
+} } else { None });
+    let gen_bad_p = xao_parse_program("(def (bad) (x) (+ x 0))\n(def (bad2 1) (x) (+ x 0))\n");
+    let gen_bad_ok = (if al_truthy(head(gen_bad_p)) { {
+    let (of, _sv, _cr) = xao_optimize_program_guarded(tail(gen_bad_p), laws, 4, 250, None, tmp_dir);
+    (of == vec![vec![sym("def"), vec![sym("bad")], vec![sym("x")], vec![sym("+"), sym("x"), 0]], vec![sym("def"), vec![sym("bad2"), 1], vec![sym("x")], vec![sym("+"), sym("x"), 0]]])
+} } else { None });
+    let gen_thr_ok = ((head(xao_parse_program("(def (f a) ((x a)) -> (a (->>)) x)"))).is_none() && (!(head(xao_parse_program("(def (f a) ((x a)) -> (a (->> result)) x)"))).is_none()));
+    let r2 = xao_st_report("w2c-gen-fn-headers", (if al_truthy(gen_opt_ok) { (if al_truthy(gen_sh_ok) { (if al_truthy(gen_imp_ok) { (if al_truthy(gen_mac_ok) { (if al_truthy(gen_cert_ok) { (if al_truthy(gen_bad_ok) { gen_thr_ok } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }), "generic fn headers preserved, optimized, shadowed, impurity/macro/cert/refinement checked");
+    let tp_a = map_put(HashMap::new(), "a", true);
+    let ctors_ok = (if al_truthy(xao_builtin_type_ctor_p("pvec")) { (if al_truthy(xao_builtin_type_ctor_p("!vec")) { (if al_truthy(xao_builtin_type_ctor_p("!map")) { (if al_truthy(xao_builtin_type_ctor_p("fn")) { (if al_truthy(xao_known_field_type_p(sym("pvec"))) { (if al_truthy(xao_known_field_type_p(sym("fn"))) { (if al_truthy(xao_known_field_type_p(vec![sym("!vec"), sym("i64")])) { (if al_truthy(xao_known_field_type_p(vec![sym("pvec"), vec![sym("vec"), sym("i64")]])) { (if al_truthy(xao_known_field_type_p(vec![sym("!map"), sym("str"), vec![sym("pvec"), sym("i64")]])) { (if al_truthy(xao_known_field_type_p(vec![sym("fn"), vec![sym("i64")], sym("i64")])) { (if al_truthy(xao_type_expr_p_with(vec![sym("pvec"), sym("i64")], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("!vec"), sym("i64")], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("!map"), sym("str"), sym("i64")], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("pvec"), vec![sym("vec"), sym("i64")]], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("!vec"), vec![sym("list"), sym("i64")]], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("!map"), sym("str"), vec![sym("pvec"), sym("i64")]], None, None)) { (if al_truthy(xao_type_expr_p_with(vec![sym("fn"), vec![vec![sym("pvec"), sym("a")], sym("i64")], vec![sym("pair"), sym("a"), sym("bool")]], tp_a, None)) { (if (xao_type_expr_p_with(vec![sym("vec"), vec![sym("!vec"), sym("i64")]], None, None)).is_none() { (if (xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), sym("str")], None, None)).is_none() { (if (xao_split_ret_base_type(vec![sym("pvec"), vec![sym("vec"), sym("i64")]]) == vec![sym("pvec"), vec![sym("vec"), sym("i64")]]) { (if (xao_split_ret_base_type(vec![sym("!vec"), vec![sym("list"), sym("i64")]]) == vec![sym("!vec"), vec![sym("list"), sym("i64")]]) { (if (xao_split_ret_base_type(vec![sym("!map"), sym("str"), vec![sym("pvec"), sym("i64")]]) == vec![sym("!map"), sym("str"), vec![sym("pvec"), sym("i64")]]) { (if (xao_split_ret_base_type(vec![vec![sym("!vec"), sym("i64")], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]]) == vec![sym("!vec"), sym("i64")]) { (if (xao_split_ret_base_type(vec![vec![sym("pvec"), sym("i64")], vec![sym(">"), vec![sym("pvec-len"), sym("result")], 0]]) == vec![sym("pvec"), sym("i64")]) { (if (xao_split_ret_base_type(vec![vec![sym("!map"), sym("str"), sym("i64")], vec![sym(">"), vec![sym("map-len"), sym("result")], 0]]) == vec![sym("!map"), sym("str"), sym("i64")]) { (if (xao_split_ret_base_type(vec![vec![sym("fn"), vec![sym("i64")], sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]]]) == vec![sym("fn"), vec![sym("i64")], sym("i64")]) { (if (xao_split_ret_base_type(vec![sym("pvec"), vec![sym(">"), vec![sym("pvec-len"), sym("result")], 0]]) == sym("pvec")) { (if (xao_split_ret_base_type(vec![sym("!vec"), vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]]) == sym("!vec")) { (if (xao_split_ret_base_type_with(vec![sym("a"), vec![sym(">"), sym("result"), 0]], tp_a) == sym("a")) { (if (xao_split_ret_refinement_with(vec![sym("option"), vec![sym("box"), sym("i64")]], None) == cons(vec![sym("option"), vec![sym("box"), sym("i64")]], None)) { (if (xao_split_ret_refinement_with(vec![sym("option"), vec![sym("pairof"), sym("i64"), sym("str")]], None) == cons(vec![sym("option"), vec![sym("pairof"), sym("i64"), sym("str")]], None)) { (if (xao_split_ret_refinement_with(vec![sym("option"), vec![sym(">"), sym("result"), 0]], None) == cons(sym("option"), vec![sym(">"), sym("result"), 0])) { (if (xao_split_ret_refinement_with(vec![sym("mybox"), vec![sym("!vec"), sym("i64")]], None) == cons(sym("mybox"), vec![sym("!vec"), sym("i64")])) { (if (xao_type_expr_loop(vec![cons(vec![sym("!vec"), sym("i64")], true)], None, true)).is_none() { (if (xao_type_expr_p_with(sym("!"), None, true)).is_none() { (if (xao_user_struct_ret_p(vec![sym("pvec"), sym("i64")])).is_none() { (if (xao_user_struct_ret_p(vec![sym("!vec"), sym("i64")])).is_none() { (if (xao_user_struct_ret_p(vec![sym("!map"), sym("str"), sym("i64")])).is_none() { (if (xao_user_struct_ret_p(vec![sym("fn"), vec![sym("i64")], sym("i64")])).is_none() { (if (xao_user_struct_ret_p(vec![sym("pvec"), vec![sym("vec"), sym("i64")]])).is_none() { (if (xao_user_struct_ret_p(vec![sym("!vec"), vec![sym("list"), sym("i64")]])).is_none() { (if (xao_user_struct_ret_p(vec![vec![sym("!vec"), sym("i64")], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]])).is_none() { (if (xao_user_struct_ret_p(vec![vec![sym("pvec"), sym("i64")], vec![sym(">"), vec![sym("pvec-len"), sym("result")], 0]])).is_none() { (if (xao_user_struct_ret_p(vec![vec![sym("fn"), vec![sym("i64")], sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]]])).is_none() { (if al_truthy(xao_user_struct_ret_p_with(sym("a"), tp_a)) { (if al_truthy(xao_user_struct_ret_p(vec![sym("option"), sym("i64")])) { (if al_truthy(xao_user_struct_ret_p(vec![sym("struct"), sym("foo")])) { ((head(xao_parse_program("(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)"))).is_none() && (!(head(xao_parse_program("(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))"))).is_none())) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let cont_src = concat("(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (+ n 0)))\n", "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (+ n 0)))\n", "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (+ n 0)))\n", "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (+ n 0))))\n", "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (+ n 0))))\n", "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (+ n 0))))\n");
+    let cont_exp = vec![vec![sym("def"), sym("c1"), vec![vec![sym("v"), vec![sym("!vec"), sym("i64")]], vec![sym("n"), sym("i64")]], sym("->"), vec![vec![sym("!vec"), sym("i64")], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]], vec![sym("vec-set"), sym("v"), 0, sym("n")]], vec![sym("def"), sym("c2"), vec![vec![sym("pv"), vec![sym("pvec"), sym("i64")]], vec![sym("n"), sym("i64")]], sym("->"), vec![vec![sym("pvec"), sym("i64")], vec![sym(">"), vec![sym("pvec-len"), sym("result")], 0]], vec![sym("pvec-push"), sym("pv"), sym("n")]], vec![sym("def"), sym("c3"), vec![vec![sym("m"), vec![sym("!map"), sym("str"), sym("i64")]], vec![sym("n"), sym("i64")]], sym("->"), vec![sym("!map"), sym("str"), sym("i64")], vec![sym("map-put"), sym("m"), "k", sym("n")]], vec![sym("def"), sym("c4"), vec![vec![sym("n"), sym("i64")]], sym("->"), vec![vec![sym("fn"), vec![sym("i64")], sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]]], vec![sym("lambda"), vec![vec![sym("y"), sym("i64")]], vec![sym("+"), sym("y"), sym("n")]]], vec![sym("def"), sym("c5"), vec![vec![sym("n"), sym("i64")]], sym("->"), vec![sym("pvec"), vec![sym("vec"), sym("i64")]], vec![sym("pvec-push"), vec![sym("pvec-empty")], vec![sym("vec"), sym("n")]]], vec![sym("def"), sym("c6"), vec![vec![sym("n"), sym("i64")]], sym("->"), vec![sym("!vec"), vec![sym("list"), sym("i64")]], vec![sym("vec"), vec![sym("list"), sym("n")]]]];
+    let cont_prog_ok = xao_st_check_prog("w2c-containers-prog", cont_src, cont_exp, laws);
+    let r3 = xao_st_report("w2c-param-unique-containers", (if al_truthy(ctors_ok) { cont_prog_ok } else { None }), "(!vec T), (pvec T), (!map K V), (fn ...), nested types and refinements handled");
+    let helpers_pure_ok = (if al_truthy(xao_pure_op_p(sym("map-get-or"))) { (if al_truthy(xao_pure_op_p(sym("get-or"))) { (if al_truthy(xao_pure_op_p(sym("vec-get-or"))) { (if al_truthy(xao_pure_op_p(sym("pvec-get-or"))) { (if al_truthy(xao_pure_op_p(sym("list-head-or"))) { (if al_truthy(xao_pure_op_p(sym("try-parse-lisp"))) { (if al_truthy(xao_pure_expr_p(vec![sym("map-get-or"), sym("m"), sym("k"), 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("get-or"), sym("m"), sym("k"), 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("vec-get-or"), sym("v"), 0, 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("pvec-get-or"), sym("pv"), 0, 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("list-head-or"), sym("xs"), 0])) { (if al_truthy(xao_pure_expr_p(vec![sym("try-parse-lisp"), sym("s")])) { ((xao_total_expr_p(vec![sym("map-get-or"), sym("m"), sym("k"), 0], HashMap::new(), HashMap::new())).is_none() && ((xao_total_expr_p(vec![sym("get-or"), sym("m"), sym("k"), 0], HashMap::new(), HashMap::new())).is_none() && ((xao_total_expr_p(vec![sym("vec-get-or"), sym("v"), 0, 0], HashMap::new(), HashMap::new())).is_none() && ((xao_total_expr_p(vec![sym("pvec-get-or"), sym("pv"), 0, 0], HashMap::new(), HashMap::new())).is_none() && ((xao_total_expr_p(vec![sym("list-head-or"), sym("xs"), 0], HashMap::new(), HashMap::new())).is_none() && (xao_total_expr_p(vec![sym("try-parse-lisp"), sym("s")], HashMap::new(), HashMap::new())).is_none()))))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let helpers_sound_ok = (if al_truthy(xao_st_kept("w2c-map-get-or-cond-kept", vec![sym("if"), vec![sym("map-get-or"), sym("m"), sym("k"), 0], 1, 1], laws)) { (if al_truthy(xao_st_kept("w2c-get-or-carcons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("get-or"), sym("m"), sym("k"), 0]]], laws)) { (if al_truthy(xao_st_kept("w2c-vec-get-or-cdrcons-kept", vec![sym("cdr"), vec![sym("cons"), vec![sym("vec-get-or"), sym("v"), 0, 0], 1]], laws)) { (if al_truthy(xao_st_kept("w2c-pvec-get-or-mul0-kept", vec![sym("*"), vec![sym("pvec-get-or"), sym("pv"), 0, 0], 0], laws)) { (if al_truthy(xao_st_kept("w2c-list-head-or-cond-kept", vec![sym("if"), vec![sym("list-head-or"), sym("xs"), 0], 1, 1], laws)) { (if al_truthy(xao_st_kept("w2c-try-parse-lisp-cond-kept", vec![sym("if"), vec![sym("try-parse-lisp"), sym("s")], 1, 1], laws)) { (if al_truthy(xao_st_kept("w2c-try-parse-lisp-carcons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("try-parse-lisp"), sym("s")]]], laws)) { (if al_truthy(xao_st_check_opt("w2c-map-get-or-ifsame", vec![sym("if"), sym("c"), vec![sym("map-get-or"), sym("m"), sym("k"), 0], vec![sym("map-get-or"), sym("m"), sym("k"), 0]], vec![sym("map-get-or"), sym("m"), sym("k"), 0], laws)) { (if al_truthy(xao_st_check_opt("w2c-get-or-ifsame", vec![sym("if"), sym("c"), vec![sym("get-or"), sym("m"), sym("k"), 0], vec![sym("get-or"), sym("m"), sym("k"), 0]], vec![sym("get-or"), sym("m"), sym("k"), 0], laws)) { (if al_truthy(xao_st_check_opt("w2c-vec-get-or-ifsame", vec![sym("if"), sym("c"), vec![sym("vec-get-or"), sym("v"), sym("i"), 0], vec![sym("vec-get-or"), sym("v"), sym("i"), 0]], vec![sym("vec-get-or"), sym("v"), sym("i"), 0], laws)) { (if al_truthy(xao_st_check_opt("w2c-pvec-get-or-ifsame", vec![sym("if"), sym("c"), vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0], vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0]], vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0], laws)) { (if al_truthy(xao_st_check_opt("w2c-list-head-or-ifsame", vec![sym("if"), sym("c"), vec![sym("list-head-or"), sym("xs"), 0], vec![sym("list-head-or"), sym("xs"), 0]], vec![sym("list-head-or"), sym("xs"), 0], laws)) { (if al_truthy(xao_st_check_opt("w2c-try-parse-lisp-ifsame", vec![sym("if"), sym("c"), vec![sym("try-parse-lisp"), sym("s")], vec![sym("try-parse-lisp"), sym("s")]], vec![sym("try-parse-lisp"), sym("s")], laws)) { (if al_truthy(xao_st_kept("w2c-map-get-or-impure-arg", vec![sym("if"), sym("c"), vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0], vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0]], laws)) { xao_st_check_prog("w2c-shadow-map-get-or", "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))", vec![vec![sym("def"), sym("map-get-or"), vec![sym("m"), sym("k"), sym("d")], sym("!io"), vec![sym("print"), sym("k")], sym("d")], vec![sym("def"), sym("f"), vec![sym("c"), sym("m"), sym("k")], vec![sym("if"), sym("c"), vec![sym("map-get-or"), sym("m"), sym("k"), 0], vec![sym("map-get-or"), sym("m"), sym("k"), 0]]]], laws) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let helpers_imp_forms = tail(xao_parse_program("(def lk (m k) (map-get-or m k 0))\n(def tp (s) (try-parse-lisp s))\n"));
+    let helpers_imp_map = xao_find_impure_defuns(helpers_imp_forms);
+    let helpers_imp_ok = ((!helpers_imp_map.contains_key(sym("lk"))) && (!helpers_imp_map.contains_key(sym("tp"))));
+    let drop_lres = xao_parse_law_forms(vec![vec![sym("law"), sym("drop-snd"), vec![sym("x"), sym("y")], vec![sym("keep-first"), sym("x"), sym("y")], sym("x")]]);
+    let drop_laws = (if al_truthy(head(drop_lres)) { xao_append_fast(laws, tail(drop_lres)) } else { laws });
+    let m1_add_p = xao_parse_program("(def f ((a i64) (x any)) (keep-first x (+ a 1)))");
+    let m1_add_ok = (if al_truthy(head(m1_add_p)) { {
+    let (of, sv, _cr) = xao_optimize_program_guarded(tail(m1_add_p), drop_laws, 4, 250, None, tmp_dir);
+    ((of == vec![vec![sym("def"), sym("f"), vec![vec![sym("a"), sym("i64")], vec![sym("x"), sym("any")]], sym("x")]]) && ((al_at(sv, 1) == 1) && ((al_at(sv, 2) == 0) && (al_at(sv, 5) == 1))))
+} } else { None });
+    let m1_custom_ok = (if al_truthy(head(drop_lres)) { (if al_truthy(xao_st_kept("w2c-m1-custom-drop-map-get-or-kept", vec![sym("keep-first"), sym("x"), vec![sym("map-get-or"), sym("m"), "k", 0]], drop_laws)) { (if al_truthy(xao_st_kept("w2c-m1-custom-drop-try-parse-kept", vec![sym("keep-first"), sym("x"), vec![sym("try-parse-lisp"), sym("s")]], drop_laws)) { (if al_truthy(xao_st_check_opt("w2c-m1-custom-drop-lit-ok", vec![sym("keep-first"), sym("x"), 42], sym("x"), drop_laws)) { xao_st_report("w2c-m1-custom-drop-total-add-ok", m1_add_ok, "custom dropping law drops provably total (+ a 1) on i64 param") } else { None }) } else { None }) } else { None }) } else { None });
+    let r4 = xao_st_report("w2c-pure-stdlib-helpers", (if al_truthy(helpers_pure_ok) { (if al_truthy(helpers_sound_ok) { (if al_truthy(helpers_imp_ok) { m1_custom_ok } else { None }) } else { None }) } else { None }), "6 pure stdlib helpers pure/non-total classification and soundness guards verified");
+    (if al_truthy(r1) { (if al_truthy(r2) { (if al_truthy(r3) { r4 } else { None }) } else { None }) } else { None })
+}
+
 /// Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 // !caps: (!io !fs !exec !try)
 pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
     let t0 = sys_time_ns();
     let laws = xao_builtin_laws();
-    let all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("a"), sym("i64")], vec![sym("b"), sym("i64")], vec![sym("c"), sym("i64")]], sym("->"), sym("i64"), vec![sym("*"), sym("a"), vec![sym("+"), sym("b"), sym("c")]]]], laws), xao_st_check_prog("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xao_st_check_prog("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xao_st_check_opt("strength-reduce-8", vec![sym("fx*"), sym("x"), 8], vec![sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", vec![sym("fx*"), 4, sym("x")], vec![sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", vec![sym("if"), sym("c"), vec![sym("+"), sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]], vec![sym("+"), sym("a"), sym("b")], laws), xao_st_check_opt("dead-branch-const", vec![sym("if"), true, sym("a"), vec![sym("if"), None, sym("b"), sym("c")]], sym("a"), laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", vec![vec![sym("def"), sym("f"), vec![sym("a"), sym("b")], vec![sym("reverse"), vec![sym("reverse"), vec![sym("list"), sym("a"), sym("b")]]]]], laws), xao_st_check_opt("stream-fusion-car-cons", vec![sym("car"), vec![sym("cons"), vec![sym("append"), None, sym("xs")], sym("ys")]], sym("xs"), laws), xao_st_check_opt("const-fold-fx", vec![sym("fx+"), vec![sym("fx*"), 3, 4], vec![sym("fx-"), 10, 5]], 17, laws), xao_st_kept("side-effect-mul-zero", vec![sym("*"), vec![sym("print"), 1], 0], laws), xao_st_kept("side-effect-if-same", vec![sym("if"), vec![sym("print"), 1], sym("a"), sym("a")], laws), xao_st_kept("side-effect-distrib", vec![sym("+"), vec![sym("*"), vec![sym("print"), 1], sym("b")], vec![sym("*"), vec![sym("print"), 1], sym("c")]], laws), xao_st_test_custom_laws(laws, tmp_dir), xao_st_test_tampered(laws), xao_st_e2e_parity(laws, tmp_dir), xao_st_test_soundness(laws), xao_st_test_emit_lean_proof(laws), xao_st_test_sprint234(laws), xao_st_test_parallel_parity(laws), xao_st_check_prog("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", vec![vec![sym("def"), sym("f"), None, vec![sym("par-let"), vec![vec![sym("car"), vec![sym("cons"), 1, 2]]], vec![sym("let"), vec![vec![sym("y"), 1]], sym("y")]]]], laws), xao_st_check_prog("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("par-let"), vec![vec![sym("x"), "str"]], vec![sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", vec![vec![sym("def"), sym("f"), None, vec![sym("par-let"), vec![vec![sym("+"), vec![sym("lambda"), vec![sym("a"), sym("b")], 99]]], vec![sym("+"), 1, 2]]]], laws), xao_st_check_prog("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("let"), vec![vec![sym("a"), vec![sym("future"), vec![sym("/"), 1, 0]]], vec![sym("b"), vec![sym("future"), sym("x")]]], vec![sym("force"), sym("b")]]]], laws), xao_st_test_float_literals(laws), xao_st_test_reader_parity(laws), xao_st_test_encoding(laws), xao_st_check_prog("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("->>"), sym("x"), vec![sym("+"), 1], vec![sym("*"), 2]]]], laws), xao_st_check_prog("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("int")]], vec![sym("+"), 1, vec![sym("->>"), sym("x"), vec![sym("+"), 2, 0]]]], vec![sym("def"), sym("g"), vec![vec![sym("x"), sym("int")]], vec![sym("+"), 1, vec![sym("->>"), 5, vec![sym("-"), sym("x"), 0]]]]], laws), xao_st_check_prog("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", vec![vec![sym("def"), sym("s1"), vec![vec![sym("x"), sym("i64")], vec![sym("k"), sym("symbol")]], vec![sym("case"), sym("k"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]], vec![sym("else"), 0]]], vec![sym("def"), sym("s2"), vec![vec![sym("x"), sym("i64")]], vec![sym("let"), vec![vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"]]], vec![sym("+"), sym("x"), 0]]], vec![sym("def"), sym("s3"), vec![vec![sym("x"), sym("i64")]], vec![sym("cond"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]], vec![true, 0]]], vec![sym("def"), sym("s4"), vec![vec![sym("x"), sym("i64")], vec![sym("k"), sym("symbol")]], vec![sym("match"), sym("k"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]]]]], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), {
+    let all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("a"), sym("i64")], vec![sym("b"), sym("i64")], vec![sym("c"), sym("i64")]], sym("->"), sym("i64"), vec![sym("*"), sym("a"), vec![sym("+"), sym("b"), sym("c")]]]], laws), xao_st_check_prog("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xao_st_check_prog("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xao_st_check_opt("strength-reduce-8", vec![sym("fx*"), sym("x"), 8], vec![sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", vec![sym("fx*"), 4, sym("x")], vec![sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", vec![sym("if"), sym("c"), vec![sym("+"), sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]], vec![sym("+"), sym("a"), sym("b")], laws), xao_st_check_opt("dead-branch-const", vec![sym("if"), true, sym("a"), vec![sym("if"), None, sym("b"), sym("c")]], sym("a"), laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", vec![vec![sym("def"), sym("f"), vec![sym("a"), sym("b")], vec![sym("reverse"), vec![sym("reverse"), vec![sym("list"), sym("a"), sym("b")]]]]], laws), xao_st_check_opt("stream-fusion-car-cons", vec![sym("car"), vec![sym("cons"), vec![sym("append"), None, sym("xs")], sym("ys")]], sym("xs"), laws), xao_st_check_opt("const-fold-fx", vec![sym("fx+"), vec![sym("fx*"), 3, 4], vec![sym("fx-"), 10, 5]], 17, laws), xao_st_kept("side-effect-mul-zero", vec![sym("*"), vec![sym("print"), 1], 0], laws), xao_st_kept("side-effect-if-same", vec![sym("if"), vec![sym("print"), 1], sym("a"), sym("a")], laws), xao_st_kept("side-effect-distrib", vec![sym("+"), vec![sym("*"), vec![sym("print"), 1], sym("b")], vec![sym("*"), vec![sym("print"), 1], sym("c")]], laws), xao_st_test_custom_laws(laws, tmp_dir), xao_st_test_tampered(laws), xao_st_e2e_parity(laws, tmp_dir), xao_st_test_soundness(laws), xao_st_test_emit_lean_proof(laws), xao_st_test_sprint234(laws), xao_st_test_parallel_parity(laws), xao_st_check_prog("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", vec![vec![sym("def"), sym("f"), None, vec![sym("par-let"), vec![vec![sym("car"), vec![sym("cons"), 1, 2]]], vec![sym("let"), vec![vec![sym("y"), 1]], sym("y")]]]], laws), xao_st_check_prog("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("par-let"), vec![vec![sym("x"), "str"]], vec![sym("+"), sym("x"), 0]]]], laws), xao_st_check_prog("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", vec![vec![sym("def"), sym("f"), None, vec![sym("par-let"), vec![vec![sym("+"), vec![sym("lambda"), vec![sym("a"), sym("b")], 99]]], vec![sym("+"), 1, 2]]]], laws), xao_st_check_prog("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("let"), vec![vec![sym("a"), vec![sym("future"), vec![sym("/"), 1, 0]]], vec![sym("b"), vec![sym("future"), sym("x")]]], vec![sym("force"), sym("b")]]]], laws), xao_st_test_float_literals(laws), xao_st_test_reader_parity(laws), xao_st_test_encoding(laws), xao_st_check_prog("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("i64"), vec![sym("->>"), sym("x"), vec![sym("+"), 1], vec![sym("*"), 2]]]], laws), xao_st_check_prog("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", vec![vec![sym("def"), sym("f"), vec![vec![sym("x"), sym("int")]], vec![sym("+"), 1, vec![sym("->>"), sym("x"), vec![sym("+"), 2, 0]]]], vec![sym("def"), sym("g"), vec![vec![sym("x"), sym("int")]], vec![sym("+"), 1, vec![sym("->>"), 5, vec![sym("-"), sym("x"), 0]]]]], laws), xao_st_check_prog("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", vec![vec![sym("def"), sym("s1"), vec![vec![sym("x"), sym("i64")], vec![sym("k"), sym("symbol")]], vec![sym("case"), sym("k"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]], vec![sym("else"), 0]]], vec![sym("def"), sym("s2"), vec![vec![sym("x"), sym("i64")]], vec![sym("let"), vec![vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"]]], vec![sym("+"), sym("x"), 0]]], vec![sym("def"), sym("s3"), vec![vec![sym("x"), sym("i64")]], vec![sym("cond"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]], vec![true, 0]]], vec![sym("def"), sym("s4"), vec![vec![sym("x"), sym("i64")], vec![sym("k"), sym("symbol")]], vec![sym("match"), sym("k"), vec![sym("quote"), vec![sym("setq"), sym("x"), "boom"], vec![sym("+"), sym("x"), 0]]]]], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), {
     let bad_ver = xao_verify_one_step_ctx(vec![sym("->>"), 5, vec![sym("-"), sym("x"), 0]], vec![sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), HashMap::new(), HashMap::new(), map_put(HashMap::new(), sym("x"), true));
     print(concat("  [", (if bad_ver.is_none() { "PASS" } else { "FAIL" }), "] thread-last-verify-reject"));
     bad_ver.is_none()
@@ -7953,14 +8358,14 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
 /// --self-test-in is a hidden entry for the --self-test parent but is reachable by users, and the suite writes fixed file
 /// names into <dir>. Refuse unless <dir> is a real directory (not a symlink, no trailing-slash trick), owned by the
 /// invoking user, mode 0700 and empty; fail closed if the checking tools are unavailable. Contents are removed afterwards.
-// !caps: (!io !fs !exec !try)
-pub fn xao_self_test_dir_ok_p(dir: Val) -> Val {
+// !caps: !exec
+pub fn xao_self_test_dir_ok_p(dir: String) -> bool {
     (stringp(dir) && ((dir.len() > 0) && (head(sys_exec(vec!["/bin/sh", "-c", "d=$1; case $d in */) exit 1;; esac; [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ \"$(/usr/bin/stat -c '%u %a' -- \"$d\")\" = \"$(/usr/bin/id -u) 700\" ] && [ -z \"$(/bin/ls -A -- \"$d\")\" ]", "_", dir], "")) == 0)))
 }
 
 /// Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents.
 // !caps: (!io !fs !exec !try)
-pub fn xao_run_self_test_in_guarded(dir: Val) -> Val {
+pub fn xao_run_self_test_in_guarded(dir: String) -> i64 {
     if al_truthy(xao_self_test_dir_ok_p(dir)) {
         let rc = xao_run_self_test_in(dir);
         let cl = sys_exec(vec!["/usr/bin/find", dir, "-mindepth", "1", "-delete"], "");
@@ -7971,8 +8376,8 @@ pub fn xao_run_self_test_in_guarded(dir: Val) -> Val {
 }
 
 /// Spawn an isolated child --self-test-in process with a private mktemp -d directory and always clean up.
-// !caps: (!io !fs !exec !try)
-pub fn xao_run_self_test() -> Val {
+// !caps: (!io !fs !exec)
+pub fn xao_run_self_test() -> i64 {
     let ex = sys_exec(vec!["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d \"$1\"", "_", "/tmp/alien-opt-test.XXXXXXXX"], "");
     let out = nth(1, ex);
     if ((!(head(ex) == 0)) || (out.len() == 0)) {
@@ -8041,12 +8446,12 @@ pub fn xao_list_builtin_laws(definitions: Val) -> Val {
 }
 
 /// Construct the default CLI options map (iters=4, node-cap=250).
-pub fn xao_default_opts() -> Val {
+pub fn xao_default_opts() -> XaoOptsMap {
     map_put(map_put(HashMap::new(), "iters", 4), "node-cap", 250)
 }
 
 /// Consume a required string option value during CLI argument parsing.
-pub fn xao_take_str(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
+pub fn xao_take_str(flag: String, rest: XaoStrList, opts: XaoOptsMap, key: String) -> (bool, Val) {
     if rest.is_none() {
         cons(None, concat("missing value for ", flag))
     } else {
@@ -8055,7 +8460,7 @@ pub fn xao_take_str(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
 }
 
 /// Consume and parse a required non-negative integer option value during CLI argument parsing.
-pub fn xao_take_uint(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
+pub fn xao_take_uint(flag: String, rest: XaoStrList, opts: XaoOptsMap, key: String) -> (bool, Val) {
     if rest.is_none() {
         cons(None, concat("missing integer value for ", flag))
     } else {
@@ -8069,7 +8474,7 @@ pub fn xao_take_uint(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
 }
 
 /// Parse alien-opt CLI flags and option arguments into an options map.
-pub fn xao_parse_args_loop(args: Val, opts: Val) -> Val {
+pub fn xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> (bool, Val) {
     if args.is_none() {
         cons(true, opts)
     } else {
@@ -8108,7 +8513,7 @@ pub fn xao_parse_args_loop(args: Val, opts: Val) -> Val {
 }
 
 /// Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
-pub fn xao_mg_add_macro(name: Val, mname: Val, alias: Val, m: Val) -> Val {
+pub fn xao_mg_add_macro(name: Symbol, mname: Val, alias: Val, m: XaoSymSet) -> XaoSymSet {
     let m1 = map_put(m, name, true);
     let m2 = (if mname.is_none() { m1 } else { map_put(m1, string_to_symbol(concat(mname, "/", name.to_string())), true) });
     if alias.is_none() {
@@ -8119,7 +8524,7 @@ pub fn xao_mg_add_macro(name: Val, mname: Val, alias: Val, m: Val) -> Val {
 }
 
 /// Collect all defmacro names defined directly or inside nested (module ...) forms.
-pub fn xao_mg_collect(forms: Val, mname: Val, alias: Val, m: Val) -> Val {
+pub fn xao_mg_collect(forms: Vec<Val>, mname: Val, alias: Val, m: XaoSymSet) -> XaoSymSet {
     if forms.is_none() {
         m
     } else {
@@ -8136,7 +8541,8 @@ pub fn xao_mg_collect(forms: Val, mname: Val, alias: Val, m: Val) -> Val {
     }
 }
 
-pub fn xao_mg_collect_in_file_mod(forms: Val, target_mname: Val, alias: Val, m: Val) -> Val {
+/// Collect defmacro names from an in-file `(module <target-mname> ...)` definition under both module and `:as` alias prefixes.
+pub fn xao_mg_collect_in_file_mod(forms: Vec<Val>, target_mname: String, alias: Val, m: XaoSymSet) -> XaoSymSet {
     if forms.is_none() {
         m
     } else {
@@ -8152,7 +8558,7 @@ pub fn xao_mg_collect_in_file_mod(forms: Val, target_mname: Val, alias: Val, m: 
 }
 
 /// all (import ...) forms, recursing into (module ...) bodies
-pub fn xao_mg_imports(forms: Val, acc: Val) -> Val {
+pub fn xao_mg_imports(forms: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if forms.is_none() {
         acc
     } else {
@@ -8168,7 +8574,7 @@ pub fn xao_mg_imports(forms: Val, acc: Val) -> Val {
 }
 
 /// Check whether an imported module name is already defined inside the current source file.
-pub fn xao_mg_in_file_module_p(forms: Val, mname: Val) -> Val {
+pub fn xao_mg_in_file_module_p(forms: Vec<Val>, mname: String) -> bool {
     if forms.is_none() {
         None
     } else {
@@ -8193,17 +8599,17 @@ pub fn xao_mg_alias(opts: Val) -> Val {
 }
 
 /// Reject path-traversal module names (slashes, '.', '..') before probing disk for imported .aln files.
-pub fn xao_mg_safe_name_p(s: Val) -> Val {
+pub fn xao_mg_safe_name_p(s: String) -> bool {
     ((s.len() > 0) && ((!al_truthy(xao_str_has_slash(s))) && ((!(s == ".")) && (!(s == "..")))))
 }
 
 /// Return true if a string contains a '/' separator byte.
-pub fn xao_str_has_slash(s: Val) -> Val {
+pub fn xao_str_has_slash(s: String) -> bool {
     xao_str_has_slash_loop(s, 0)
 }
 
 /// Byte-scan loop testing whether a string contains '/'.
-pub fn xao_str_has_slash_loop(s: Val, i: Val) -> Val {
+pub fn xao_str_has_slash_loop(s: String, i: i64) -> bool {
     if (i >= s.len()) {
         None
     } else if (al_at(s, i) == 47) {
@@ -8215,7 +8621,7 @@ pub fn xao_str_has_slash_loop(s: Val, i: Val) -> Val {
 
 /// Return the first existing regular file path from a candidate module search list.
 // !caps: !fs-ro
-pub fn xao_mg_first_readable(cands: Val) -> Val {
+pub fn xao_mg_first_readable(cands: XaoStrList) -> Val {
     if cands.is_none() {
         None
     } else if al_truthy(xao_regular_file_p(head(cands))) {
@@ -8226,8 +8632,8 @@ pub fn xao_mg_first_readable(cands: Val) -> Val {
 }
 
 /// Returns (values macro-map unresolved-p mod-exps visited)
-// !caps: (!fs-ro !try)
-pub fn xao_mg_import_loop(imps: Val, forms: Val, dir: Val, root_dir: Val, m: Val, unres: Val, mod_exps: Val, visited: Val) -> Val {
+// !caps: !fs-ro
+pub fn xao_mg_import_loop(imps: Vec<Val>, forms: Vec<Val>, dir: String, root_dir: String, m: XaoSymSet, unres: bool, mod_exps: XaoModExports, visited: XaoStrSet) -> (XaoSymSet, bool, XaoModExports, XaoStrSet) {
     if imps.is_none() {
         (m, unres, mod_exps, visited)
     } else {
@@ -8271,12 +8677,12 @@ pub fn xao_mg_import_loop(imps: Val, forms: Val, dir: Val, root_dir: Val, m: Val
 /// stack walk: does any expression contain a macro call (or, in strict mode, a
 /// call whose head is not provably a known operator)?
 /// Return true if a call head is provably a built-in pure/special op or locally defined symbol (not an unknown macro).
-pub fn xao_mg_known_head_p(hd: Val, shadow: Val) -> Val {
+pub fn xao_mg_known_head_p(hd: Symbol, shadow: XaoShadowSet) -> bool {
     al_or(xao_pure_op_p(hd), || al_or(xao_special_opaque_head_p(hd), || (al_eq(hd, sym("if")) || (al_eq(hd, sym("and")) || (al_eq(hd, sym("or")) || shadow.contains_key(hd))))))
 }
 
 /// Stack-walk an expression to detect calls to known macros or, in strict mode, any unknown call head.
-pub fn xao_mg_walk(stk: Val, macros: Val, strict: Val, shadow: Val) -> Val {
+pub fn xao_mg_walk(stk: Vec<Val>, macros: XaoSymSet, strict: bool, shadow: XaoShadowSet) -> bool {
     if stk.is_none() {
         None
     } else {
@@ -8296,7 +8702,7 @@ pub fn xao_mg_walk(stk: Val, macros: Val, strict: Val, shadow: Val) -> Val {
 }
 
 /// Push proper list elements onto the macro-guard traversal stack.
-pub fn xao_mg_push_elems(l: Val, stk: Val) -> Val {
+pub fn xao_mg_push_elems(l: Val, stk: Vec<Val>) -> Vec<Val> {
     if pairp(l) {
         xao_mg_push_elems(tail(l), cons(head(l), stk))
     } else {
@@ -8305,12 +8711,12 @@ pub fn xao_mg_push_elems(l: Val, stk: Val) -> Val {
 }
 
 /// Return the internal placeholder symbol (__xao-kept) substituted for macro-calling defun bodies.
-pub fn xao_mg_keep_sym() -> Val {
+pub fn xao_mg_keep_sym() -> Symbol {
     sym("__xao-kept")
 }
 
 /// replace guarded defuns' bodies by (__xao-kept N); returns (values forms origs-rev n)
-pub fn xao_mg_protect_loop(forms: Val, macros: Val, strict: Val, shadow: Val, acc: Val, origs: Val, n: Val) -> Val {
+pub fn xao_mg_protect_loop(forms: Vec<Val>, macros: XaoSymSet, strict: bool, shadow: XaoShadowSet, acc: Vec<Val>, origs: Vec<Val>, n: i64) -> (Vec<Val>, Vec<Val>, i64) {
     if forms.is_none() {
         (reverse(acc), origs, n)
     } else {
@@ -8318,7 +8724,7 @@ pub fn xao_mg_protect_loop(forms: Val, macros: Val, strict: Val, shadow: Val, ac
         if (pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xao_proper_list_p(f)) && symbolp(head(tail(f)))) {
             let (sub, o2, n2) = xao_mg_protect_loop(tail(tail(f)), macros, strict, shadow, None, origs, n);
             xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons(cons(sym("module"), cons(head(tail(f)), sub)), acc), o2, n2)
-        } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && al_truthy(xao_proper_list_p(f)) && (xao_proper_list_len(f) >= 4) && symbolp(head(tail(f))) && al_truthy(xao_proper_list_p(nth(2, f))) && al_truthy(xao_mg_walk(tail(tail(tail(f))), macros, strict, shadow))) {
+        } else if (pairp(f) && al_truthy(xao_defun_head_p(head(f))) && al_truthy(xao_proper_list_p(f)) && (xao_proper_list_len(f) >= 4) && al_truthy(xao_fn_hdr_valid_p(head(tail(f)))) && al_truthy(xao_proper_list_p(nth(2, f))) && al_truthy(xao_mg_walk(tail(tail(tail(f))), macros, strict, shadow))) {
             xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons(vec![head(f), head(tail(f)), nth(2, f), vec![xao_mg_keep_sym(), n]], acc), cons(f, origs), al_wrap((n + 1)))
         } else {
             xao_mg_protect_loop(tail(forms), macros, strict, shadow, cons(f, acc), origs, n)
@@ -8341,7 +8747,7 @@ pub fn xao_mg_kept_index(f: Val) -> Val {
 }
 
 /// Restore verbatim original defun forms in place of (__xao-kept N) placeholders after optimization.
-pub fn xao_mg_restore_loop(forms: Val, origv: Val, acc: Val) -> Val {
+pub fn xao_mg_restore_loop(forms: Vec<Val>, origv: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -8360,12 +8766,12 @@ pub fn xao_mg_restore_loop(forms: Val, origv: Val, acc: Val) -> Val {
 /// Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
 /// macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
 /// then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
-pub fn xao_mg_decl_head_p(hd: Val) -> Val {
-    al_or(xao_defun_head_p(hd), || (al_eq(hd, sym("defmacro")) || (al_eq(hd, sym("defstruct")) || (al_eq(hd, sym("struct")) || (al_eq(hd, sym("data")) || (al_eq(hd, sym("module")) || (al_eq(hd, sym("import")) || al_eq(hd, sym("export")))))))))
+pub fn xao_mg_decl_head_p(hd: Symbol) -> bool {
+    al_or(xao_defun_head_p(hd), || (al_eq(hd, sym("defmacro")) || (al_eq(hd, sym("defstruct")) || (al_eq(hd, sym("struct")) || (al_eq(hd, sym("data")) || (al_eq(hd, sym("type")) || (al_eq(hd, sym("module")) || (al_eq(hd, sym("import")) || al_eq(hd, sym("export"))))))))))
 }
 
 /// Test whether a form mentions a given symbol anywhere in its tree (used to spot macro-generating macros).
-pub fn xao_mg_mentions_p(stk: Val, sym_2: Val) -> Val {
+pub fn xao_mg_mentions_p(stk: Vec<Val>, sym_2: Symbol) -> bool {
     if stk.is_none() {
         None
     } else {
@@ -8381,7 +8787,7 @@ pub fn xao_mg_mentions_p(stk: Val, sym_2: Val) -> Val {
 }
 
 /// every symbol atom under e is a possible generated macro name
-pub fn xao_mg_add_atoms(stk: Val, m: Val) -> Val {
+pub fn xao_mg_add_atoms(stk: Vec<Val>, m: XaoSymSet) -> XaoSymSet {
     if stk.is_none() {
         m
     } else {
@@ -8397,7 +8803,7 @@ pub fn xao_mg_add_atoms(stk: Val, m: Val) -> Val {
 }
 
 /// returns (cons strict-p macro-map)
-pub fn xao_mg_scan_toplevel(forms: Val, strict: Val, m: Val) -> Val {
+pub fn xao_mg_scan_toplevel(forms: Vec<Val>, strict: bool, m: XaoSymSet) -> (bool, XaoSymSet) {
     if forms.is_none() {
         cons(strict, m)
     } else {
@@ -8416,8 +8822,8 @@ pub fn xao_mg_scan_toplevel(forms: Val, strict: Val, m: Val) -> Val {
 }
 
 /// protect + optimise + restore.  dir = directory used to find imported modules.
-// !caps: (!fs-ro !try)
-pub fn xao_optimize_program_guarded(forms: Val, laws: Val, max_iters: Val, node_cap: Val, require_lean_cert: Val, dir: Val) -> Val {
+// !caps: !fs-ro
+pub fn xao_optimize_program_guarded(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, dir: String) -> Val {
     let m0 = xao_mg_collect(forms, None, None, HashMap::new());
     let me0 = xao_collect_mod_exports(forms, HashMap::new());
     let (m1, unres, mod_exps, _vis) = xao_mg_import_loop(xao_mg_imports(forms, None), forms, dir, dir, m0, None, me0, HashMap::new());
@@ -8440,7 +8846,7 @@ pub fn xao_optimize_program_guarded(forms: Val, laws: Val, max_iters: Val, node_
 
 /// one stderr note per custom law (not a built-in) that the differential check cannot evaluate
 // !caps: (!io !fs)
-pub fn xao_law_notes_loop(laws: Val, bmap: Val) -> Val {
+pub fn xao_law_notes_loop(laws: Vec<Vec<Val>>, bmap: XaoSymSet) -> Val {
     if laws.is_none() {
         None
     } else {
@@ -8454,13 +8860,13 @@ pub fn xao_law_notes_loop(laws: Val, bmap: Val) -> Val {
 }
 
 /// Format the single-line OPT summary showing defun, rewrite, verified, custom, AST-node, and timing stats.
-pub fn xao_format_stats(dcnt: Val, rcnt: Val, vcnt: Val, ucnt: Val, custom: Val, onodes: Val, nnodes: Val, ms: Val) -> Val {
+pub fn xao_format_stats(dcnt: i64, rcnt: i64, vcnt: i64, ucnt: i64, custom: bool, onodes: i64, nnodes: i64, ms: i64) -> String {
     concat("OPT defuns=", dcnt.to_string(), " rewritten=", rcnt.to_string(), " verified=", vcnt.to_string(), (if al_truthy(custom) { concat(" unverified_custom=", ucnt.to_string()) } else { "" }), " orig_nodes=", onodes.to_string(), " opt_nodes=", nnodes.to_string(), " ms=", ms.to_string())
 }
 
 /// Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
-// !caps: (!io !fs !try)
-pub fn xao_run_optimize_file(opts: Val) -> Val {
+// !caps: (!io !fs)
+pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
     let in_path = opts.get("file");
     let laws_path = opts.get("laws");
     let lean_proof_path = opts.get("emit-lean-proof");

@@ -1,11 +1,54 @@
-// [Alien pure view (rust) | 357 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 354 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Homogeneous list of strings (formatted tokens, function order, CLI args).
+pub type XaaeStrList = Vec<String>;
+
+/// Homogeneous list of fixnum integers (0..255 byte lists, kind metadata, unpacked float parts).
+pub type XaaeIntList = Vec<i64>;
+
+/// Set of exited/dead arena generation ids (`gen -> bool`).
+pub type XaaeGenSet = HashMap<i64, bool>;
+
+/// Map from virtual addresses to fixnum metadata (arena generation ids or allocation byte sizes).
+pub type XaaeIntMap = HashMap<i64, i64>;
+
+/// Sparse word-addressed virtual memory and Thread Context slot map (`addr/offset -> word/val`).
+pub type XaaeMemMap = HashMap<i64, Val>;
+
+/// String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
+pub type XaaeStrMap = HashMap<String, Val>;
+
+/// Runtime SSA environment mapping string var names and symbol MV-count tags to values.
+pub type XaaeEnvMap = HashMap<Val, Val>;
+
+/// Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
+pub type XaaeArenaStack = Vec<(i64, i64)>;
+
+/// Explicit tail-recursive formatter stack of `(0 . literal-str)` and `(1 . runtime-val)` entries.
+pub type XaaeFmtStk = Vec<(i64, Val)>;
+
+/// Parser result pair `(t . value)` on success or `(nil . error-msg)` on failure.
+pub type XaaeParseRes = (bool, Val);
+
+/// Homogeneous list of key-value or element pairs.
+pub type XaaePairList<A, B> = Vec<(A, B)>;
+
+/// Unary predicate function type.
+pub type XaaePred<A> = Box<dyn Fn(A) -> bool>;
+
+/// Homogeneous list of arbitrary runtime or AST values.
+pub type XaaeAnyList = Vec<Val>;
+
+/// Homogeneous flat vector of arbitrary runtime or AST values.
+pub type XaaeAnyVec = Vec<Val>;
 
 /// Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 pub fn xaire_fx_min() -> Val {
@@ -53,7 +96,7 @@ pub fn xaire_u32_mod() -> Val {
 }
 
 /// Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
-pub fn xaire_fixnum_p(v: Val) -> Val {
+pub fn xaire_fixnum_p(v: Val) -> bool {
     (numberp(v) && ((!f64p(v)) && ((v >= xaire_fx_min()) && (v <= xaire_fx_max()))))
 }
 
@@ -100,7 +143,7 @@ pub fn xaire_pow2(k: Val) -> Val {
 }
 
 /// Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
-pub fn xaire_type_bits(ty: Val) -> Val {
+pub fn xaire_type_bits(ty: Val) -> i64 {
     if (ty == "i8") {
         8
     } else if (ty == "i16") {
@@ -125,7 +168,7 @@ pub fn xaire_type_bits(ty: Val) -> Val {
 }
 
 /// Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
-pub fn xaire_type_bytes(ty: Val) -> Val {
+pub fn xaire_type_bytes(ty: Val) -> i64 {
     if stringp(ty) {
         if (ty == "i8") {
             1
@@ -338,7 +381,7 @@ pub fn xaire_trunc_rem(a: Val, b: Val) -> Val {
 }
 
 /// Tail-recursive counter for computing proper-list length without host stack growth.
-pub fn xaire_list_len_loop(xs: Val, n: Val) -> Val {
+pub fn xaire_list_len_loop<A>(xs: Vec<A>, n: i64) -> i64 {
     if xs.is_none() {
         n
     } else {
@@ -347,12 +390,12 @@ pub fn xaire_list_len_loop(xs: Val, n: Val) -> Val {
 }
 
 /// Computes the length of a proper list in O(n) tail-recursively.
-pub fn xaire_list_len(xs: Val) -> Val {
+pub fn xaire_list_len<A>(xs: Vec<A>) -> i64 {
     xaire_list_len_loop(xs, 0)
 }
 
 /// Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs).
-pub fn xaire_proper_list_p(xs: Val) -> Val {
+pub fn xaire_proper_list_p(xs: Val) -> bool {
     if xs.is_none() {
         true
     } else if pairp(xs) {
@@ -363,7 +406,7 @@ pub fn xaire_proper_list_p(xs: Val) -> Val {
 }
 
 /// Tail-recursively reverses a prefix list onto a tail list.
-pub fn xaire_rev_append(rxs: Val, tail_2: Val) -> Val {
+pub fn xaire_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if rxs.is_none() {
         tail_2
     } else {
@@ -372,12 +415,12 @@ pub fn xaire_rev_append(rxs: Val, tail_2: Val) -> Val {
 }
 
 /// Tail-recursive list concatenation built on reverse and xaire-rev-append.
-pub fn xaire_append(a: Val, b: Val) -> Val {
-    xaire_rev_append(reverse(a), b)
+pub fn xaire_append<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
+    xaire_rev_append(reverse(xs), ys)
 }
 
 /// Tail-recursive loop rebuilding a list with one indexed element replaced.
-pub fn xaire_list_set_loop(xs: Val, idx: Val, v: Val, i: Val, acc: Val) -> Val {
+pub fn xaire_list_set_loop<A>(xs: Vec<A>, idx: i64, v: A, i: i64, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -386,12 +429,32 @@ pub fn xaire_list_set_loop(xs: Val, idx: Val, v: Val, i: Val, acc: Val) -> Val {
 }
 
 /// Functional indexed update for struct field lists without mutating host state.
-pub fn xaire_list_set(xs: Val, idx: Val, v: Val) -> Val {
+pub fn xaire_list_set<A>(xs: Vec<A>, idx: i64, v: A) -> Vec<A> {
     xaire_list_set_loop(xs, idx, v, 0, None)
 }
 
+/// Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
+pub fn xaire_list_every<A>(pred: XaaePred<A>, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        true
+    } else if al_truthy(pred(head(xs))) {
+        xaire_list_every(pred, tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively maps a checked unary function over a list, preserving element order.
+pub fn xaire_list_map_loop<A, B>(f: impl Fn(A) -> B, xs: Vec<A>, acc: Vec<B>) -> Vec<B> {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xaire_list_map_loop(f, tail(xs), cons(f(head(xs)), acc))
+    }
+}
+
 /// Tail-recursive loop interspersing single spaces between string fragments.
-pub fn xaire_join_sp_loop(xs: Val, acc: Val) -> Val {
+pub fn xaire_join_sp_loop(xs: XaaeStrList, acc: XaaeStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -405,7 +468,7 @@ pub fn xaire_join_sp_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Joins a list of formatted strings with spaces for multi-value and trap output.
-pub fn xaire_join_sp(xs: Val) -> Val {
+pub fn xaire_join_sp(xs: XaaeStrList) -> String {
     if xs.is_none() {
         ""
     } else {
@@ -414,7 +477,7 @@ pub fn xaire_join_sp(xs: Val) -> Val {
 }
 
 /// Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters.
-pub fn xaire_hex_val(cc: Val) -> Val {
+pub fn xaire_hex_val(cc: i64) -> i64 {
     if ((cc >= 48) && (cc <= 57)) {
         al_wrap((cc - 48))
     } else if ((cc >= 97) && (cc <= 102)) {
@@ -427,7 +490,7 @@ pub fn xaire_hex_val(cc: Val) -> Val {
 }
 
 /// Tail-recursive hex accumulator returning nil if any character is non-hexadecimal.
-pub fn xaire_parse_hex_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_parse_hex_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -441,7 +504,7 @@ pub fn xaire_parse_hex_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
-pub fn xaire_parse_hex(s: Val) -> Val {
+pub fn xaire_parse_hex(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -451,7 +514,7 @@ pub fn xaire_parse_hex(s: Val) -> Val {
 }
 
 /// Checks that every character in a string slice is an ASCII decimal digit.
-pub fn xaire_all_digits_p(s: Val, i: Val, n: Val) -> Val {
+pub fn xaire_all_digits_p(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         true
     } else {
@@ -465,7 +528,7 @@ pub fn xaire_all_digits_p(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
-pub fn xaire_parse_int_str(s: Val) -> Val {
+pub fn xaire_parse_int_str(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -479,7 +542,7 @@ pub fn xaire_parse_int_str(s: Val) -> Val {
 }
 
 /// Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string.
-pub fn xaire_hex_digit_ch(d: Val) -> Val {
+pub fn xaire_hex_digit_ch(d: i64) -> String {
     if (d < 10) {
         bytes_byte(al_wrap((48 + d)))
     } else {
@@ -488,7 +551,7 @@ pub fn xaire_hex_digit_ch(d: Val) -> Val {
 }
 
 /// Tail-recursive unsigned integer to lowercase hex digit accumulator.
-pub fn xaire_to_hex_loop(u: Val, acc: Val) -> Val {
+pub fn xaire_to_hex_loop(u: Val, acc: XaaeStrList) -> String {
     if (u == 0) {
         if acc.is_none() {
             "0"
@@ -501,7 +564,7 @@ pub fn xaire_to_hex_loop(u: Val, acc: Val) -> Val {
 }
 
 /// Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
-pub fn xaire_to_hex(u: Val) -> Val {
+pub fn xaire_to_hex(u: Val) -> String {
     xaire_to_hex_loop(xaire_uwrap(u, 64), None)
 }
 
@@ -536,7 +599,7 @@ pub fn xaire_val_ident_str(x: Val) -> Val {
 }
 
 /// Converts a host list to a host vector, handling the empty-list case cleanly.
-pub fn xaire_list_to_vec(xs: Val) -> Val {
+pub fn xaire_list_to_vec<A>(xs: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         vec![]
     } else {
@@ -545,7 +608,7 @@ pub fn xaire_list_to_vec(xs: Val) -> Val {
 }
 
 /// Tail-recursive reverse-index traversal converting a host vector into a list.
-pub fn xaire_vec_to_list_loop(v: Val, i: Val, acc: Val) -> Val {
+pub fn xaire_vec_to_list_loop<A>(v: Vec<A>, i: i64, acc: Vec<A>) -> Vec<A> {
     if (i < 0) {
         acc
     } else {
@@ -554,47 +617,47 @@ pub fn xaire_vec_to_list_loop(v: Val, i: Val, acc: Val) -> Val {
 }
 
 /// Materializes a host vector's elements as a list for uniform traversal and formatting.
-pub fn xaire_vec_to_list(v: Val) -> Val {
+pub fn xaire_vec_to_list<A>(v: Vec<A>) -> Vec<A> {
     xaire_vec_to_list_loop(v, al_wrap((v.len() - 1)), None)
 }
 
 /// Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
-pub fn xaire_f64_two64() -> Val {
+pub fn xaire_f64_two64() -> f64 {
     (f64(4294967296) * f64(4294967296))
 }
 
 /// Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules.
-pub fn xaire_f64_neg_zero() -> Val {
+pub fn xaire_f64_neg_zero() -> f64 {
     (f64(0) * f64(-1))
 }
 
 /// Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
-pub fn xaire_f64_nan() -> Val {
+pub fn xaire_f64_nan() -> f64 {
     (f64(0) / f64(0))
 }
 
 /// Constructs IEEE-754 positive infinity (+inf).
-pub fn xaire_f64_inf() -> Val {
+pub fn xaire_f64_inf() -> f64 {
     f64("inf")
 }
 
 /// Constructs IEEE-754 negative infinity (-inf).
-pub fn xaire_f64_ninf() -> Val {
+pub fn xaire_f64_ninf() -> f64 {
     f64("-inf")
 }
 
 /// Tests IEEE-754 NaN via reflexivity failure (x != x).
-pub fn xaire_f64_nan_p(x: Val) -> Val {
+pub fn xaire_f64_nan_p(x: f64) -> bool {
     (!(x == x))
 }
 
 /// Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
-pub fn xaire_f64_neg_zero_p(x: Val) -> Val {
+pub fn xaire_f64_neg_zero_p(x: f64) -> bool {
     ((x == f64(0)) && ((f64(1) / x) < f64(0)))
 }
 
 /// Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
-pub fn xaire_f64_ldexp(x: Val, k: Val) -> Val {
+pub fn xaire_f64_ldexp(x: f64, k: i64) -> f64 {
     if (k == 0) {
         x
     } else if (k >= 64) {
@@ -609,7 +672,7 @@ pub fn xaire_f64_ldexp(x: Val, k: Val) -> Val {
 }
 
 /// Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
-pub fn xaire_bits_to_f64(u64: Val) -> Val {
+pub fn xaire_bits_to_f64(u64: Val) -> f64 {
     let u = xaire_uwrap(u64, 64);
     let sign = al_div(u, xaire_i64_half());
     let rem1 = al_mod(u, xaire_i64_half());
@@ -627,7 +690,7 @@ pub fn xaire_bits_to_f64(u64: Val) -> Val {
 }
 
 /// Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-pub fn xaire_f64_scale_step(ax: Val, e: Val, lo: Val, hi: Val) -> Val {
+pub fn xaire_f64_scale_step(ax: f64, e: i64, lo: f64, hi: f64) -> (f64, i64) {
     if (ax < lo) {
         xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
     } else if (!(ax < hi)) {
@@ -638,7 +701,7 @@ pub fn xaire_f64_scale_step(ax: Val, e: Val, lo: Val, hi: Val) -> Val {
 }
 
 /// Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
-pub fn xaire_f64_to_bits(x: Val) -> Val {
+pub fn xaire_f64_to_bits(x: f64) -> Val {
     if al_truthy(xaire_f64_nan_p(x)) {
         9221120237041090560
     } else if (x == xaire_f64_inf()) {
@@ -673,7 +736,7 @@ pub fn xaire_f64_to_bits(x: Val) -> Val {
 }
 
 /// Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
-pub fn xaire_bits32_to_f64(u32: Val) -> Val {
+pub fn xaire_bits32_to_f64(u32: Val) -> f64 {
     let u = xaire_uwrap(u32, 32);
     let p31 = 2147483648;
     let p23 = 8388608;
@@ -692,7 +755,7 @@ pub fn xaire_bits32_to_f64(u32: Val) -> Val {
 }
 
 /// Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
-pub fn xaire_f64_to_bits32(x: Val) -> Val {
+pub fn xaire_f64_to_bits32(x: f64) -> i64 {
     if al_truthy(xaire_f64_nan_p(x)) {
         2143289344
     } else if (x == xaire_f64_inf()) {
@@ -746,12 +809,12 @@ pub fn xaire_f64_to_bits32(x: Val) -> Val {
 }
 
 /// Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
-pub fn xaire_round_f32(x: Val) -> Val {
+pub fn xaire_round_f32(x: f64) -> f64 {
     xaire_bits32_to_f64(xaire_f64_to_bits32(x))
 }
 
 /// Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
-pub fn xaire_cvt_f64_to_i64(x: Val) -> Val {
+pub fn xaire_cvt_f64_to_i64(x: f64) -> Val {
     let u = xaire_f64_to_bits(x);
     let p52 = 4503599627370496;
     let sign = al_div(u, xaire_i64_half());
@@ -779,7 +842,7 @@ pub fn xaire_cvt_f64_to_i64(x: Val) -> Val {
 }
 
 /// Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
-pub fn xaire_round_dyadic_f64(mag: Val, exp: Val, sign: Val) -> Val {
+pub fn xaire_round_dyadic_f64(mag: Val, exp: i64, sign: i64) -> f64 {
     if (mag == 0) {
         if (sign == 1) {
             xaire_f64_neg_zero()
@@ -839,7 +902,7 @@ pub fn xaire_round_dyadic_f64(mag: Val, exp: Val, sign: Val) -> Val {
 }
 
 /// Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
-pub fn xaire_round_dyadic_f32(mag: Val, exp: Val, sign: Val) -> Val {
+pub fn xaire_round_dyadic_f32(mag: Val, exp: i64, sign: i64) -> f64 {
     if (mag == 0) {
         if (sign == 1) {
             xaire_f64_neg_zero()
@@ -899,7 +962,7 @@ pub fn xaire_round_dyadic_f32(mag: Val, exp: Val, sign: Val) -> Val {
 }
 
 /// Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA.
-pub fn xaire_f64_unpack_fin(x: Val) -> Val {
+pub fn xaire_f64_unpack_fin(x: f64) -> XaaeIntList {
     let u = xaire_f64_to_bits(x);
     let p52 = 4503599627370496;
     let sign = al_div(u, xaire_i64_half());
@@ -916,7 +979,7 @@ pub fn xaire_f64_unpack_fin(x: Val) -> Val {
 }
 
 /// Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
-pub fn xaire_fma_core(a: Val, b: Val, c: Val, is_f32: Val) -> Val {
+pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
     if (al_truthy(xaire_f64_nan_p(a)) || al_truthy(xaire_f64_nan_p(b)) || al_truthy(xaire_f64_nan_p(c))) {
         xaire_f64_nan()
     } else if ((a == xaire_f64_inf()) || (a == xaire_f64_ninf()) || (b == xaire_f64_inf()) || (b == xaire_f64_ninf())) {
@@ -1027,17 +1090,17 @@ pub fn xaire_fma_core(a: Val, b: Val, c: Val, is_f32: Val) -> Val {
 }
 
 /// Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma.
-pub fn xaire_f64_fma(a: Val, b: Val, c: Val) -> Val {
+pub fn xaire_f64_fma(a: f64, b: f64, c: f64) -> f64 {
     xaire_fma_core(a, b, c, None)
 }
 
 /// Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
-pub fn xaire_f32_fma(a: Val, b: Val, c: Val) -> Val {
+pub fn xaire_f32_fma(a: f64, b: f64, c: f64) -> f64 {
     xaire_fma_core(a, b, c, true)
 }
 
 /// Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
-pub fn xaire_fcmp(pred: Val, a: Val, b: Val) -> Val {
+pub fn xaire_fcmp(pred: String, a: f64, b: f64) -> bool {
     let ord = ((a == a) && (b == b));
     if ((pred == "eq") || (pred == "oeq") || (pred == "==")) {
         (if al_truthy(ord) { (a == b) } else { None })
@@ -1123,17 +1186,17 @@ pub fn xaire_mk_aobj(gen: Val, payload: Val) -> Val {
 }
 
 /// Checks whether a runtime value is an internal tagged record with a specific symbol head.
-pub fn xaire_tag_head_p(v: Val, tag: Val) -> Val {
+pub fn xaire_tag_head_p(v: Val, tag: Symbol) -> bool {
     (pairp(v) && al_eq(head(v), tag))
 }
 
 /// Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects.
-pub fn xaire_raw_p(v: Val) -> Val {
+pub fn xaire_raw_p(v: Val) -> bool {
     (pairp(v) && (al_eq(head(v), sym("xaire-i64")) || (al_eq(head(v), sym("xaire-f64")) || (al_eq(head(v), sym("xaire-ptr")) || (al_eq(head(v), sym("xaire-b1")) || al_eq(head(v), sym("xaire-vec")))))))
 }
 
 /// Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
-pub fn xaire_special_val_p(v: Val) -> Val {
+pub fn xaire_special_val_p(v: Val) -> bool {
     (pairp(v) && (al_eq(head(v), sym("xaire-href")) || (al_eq(head(v), sym("xaire-clo")) || (al_eq(head(v), sym("xaire-struct")) || (al_eq(head(v), sym("xaire-aobj")) || al_eq(head(v), sym("xaire-hamt-fallback")))))))
 }
 
@@ -1179,7 +1242,7 @@ pub fn xaire_unwrap_f64(v: Val) -> Val {
 }
 
 /// Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
-pub fn xaire_b1_true_p(v: Val) -> Val {
+pub fn xaire_b1_true_p(v: Val) -> bool {
     if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))) {
         (!(nth(1, v)).is_none())
     } else if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
@@ -1190,7 +1253,7 @@ pub fn xaire_b1_true_p(v: Val) -> Val {
 }
 
 /// Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-pub fn xaire_deref(v: Val, dead_gens: Val) -> Val {
+pub fn xaire_deref(v: Val, dead_gens: XaaeGenSet) -> Val {
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
         let gen = nth(1, v);
         let payload = nth(2, v);
@@ -1205,7 +1268,7 @@ pub fn xaire_deref(v: Val, dead_gens: Val) -> Val {
 }
 
 /// Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas.
-pub fn xaire_wrap_arena(v: Val, arena_stack: Val) -> Val {
+pub fn xaire_wrap_arena(v: Val, arena_stack: XaaeArenaStack) -> Val {
     if arena_stack.is_none() {
         v
     } else {
@@ -1215,7 +1278,7 @@ pub fn xaire_wrap_arena(v: Val, arena_stack: Val) -> Val {
 
 /// Tail-recursive deep check ensuring no nested dead arena objects exist
 /// Prepends a list of values onto the dead-arena traversal worklist.
-pub fn xaire_push_all_wl(xs: Val, wl: Val) -> Val {
+pub fn xaire_push_all_wl<A>(xs: Vec<A>, wl: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         wl
     } else {
@@ -1224,7 +1287,7 @@ pub fn xaire_push_all_wl(xs: Val, wl: Val) -> Val {
 }
 
 /// Pushes all keys and values of a map onto the dead-arena traversal worklist.
-pub fn xaire_push_map_wl(ks: Val, m: Val, wl: Val) -> Val {
+pub fn xaire_push_map_wl<Kt, Vt>(ks: Vec<Kt>, m: HashMap<Kt, Vt>, wl: XaaeAnyList) -> XaaeAnyList {
     if ks.is_none() {
         wl
     } else {
@@ -1234,7 +1297,7 @@ pub fn xaire_push_map_wl(ks: Val, m: Val, wl: Val) -> Val {
 }
 
 /// Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-pub fn xaire_check_no_dead_wl(wl: Val, dead_gens: Val, agen: Val) -> Val {
+pub fn xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap) -> Val {
     if wl.is_none() {
         (true, None)
     } else {
@@ -1271,7 +1334,7 @@ pub fn xaire_check_no_dead_wl(wl: Val, dead_gens: Val, agen: Val) -> Val {
 
 /// Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
 /// Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
-pub fn xaire_push_zip_wl(xs: Val, ys: Val, wl: Val) -> Val {
+pub fn xaire_push_zip_wl<A, B>(xs: Vec<A>, ys: Vec<B>, wl: XaaePairList<A, B>) -> XaaePairList<A, B> {
     if (xs.is_none() || ys.is_none()) {
         wl
     } else {
@@ -1280,7 +1343,7 @@ pub fn xaire_push_zip_wl(xs: Val, ys: Val, wl: Val) -> Val {
 }
 
 /// Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-pub fn xaire_push_map_cmp_wl(ks: Val, m1: Val, m2: Val, wl: Val) -> Val {
+pub fn xaire_push_map_cmp_wl<Kt, Vt>(ks: Vec<Kt>, m1: HashMap<Kt, Vt>, m2: HashMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>) -> Val {
     if ks.is_none() {
         (true, wl)
     } else {
@@ -1294,7 +1357,7 @@ pub fn xaire_push_map_cmp_wl(ks: Val, m1: Val, m2: Val, wl: Val) -> Val {
 }
 
 /// Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory.
-pub fn xaire_deref_mem(v: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_deref_mem(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     let (ok, dv) = xaire_deref(v, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -1322,7 +1385,7 @@ pub fn xaire_deref_mem(v: Val, dead_gens: Val, mem: Val) -> Val {
 }
 
 /// Recursively materializes href-backed keys and values inside a map when returning top-level results.
-pub fn xaire_reify_map_kvs(ks: Val, m: Val, mem: Val, dgen: Val, depth: Val, acc: Val) -> Val {
+pub fn xaire_reify_map_kvs(ks: XaaeAnyList, m: XaaeEnvMap, mem: XaaeMemMap, dgen: XaaeGenSet, depth: i64, acc: XaaePairList<Val, Val>) -> XaaeEnvMap {
     if ks.is_none() {
         map_from_pairs(reverse(acc))
     } else {
@@ -1334,7 +1397,7 @@ pub fn xaire_reify_map_kvs(ks: Val, m: Val, mem: Val, dgen: Val, depth: Val, acc
 }
 
 /// Materializes each element of a list through xaire-reify-mem-val for final result formatting.
-pub fn xaire_reify_list_items(xs: Val, mem: Val, dgen: Val, depth: Val, acc: Val) -> Val {
+pub fn xaire_reify_list_items(xs: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, depth: i64, acc: XaaeAnyList) -> XaaeAnyList {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -1343,7 +1406,7 @@ pub fn xaire_reify_list_items(xs: Val, mem: Val, dgen: Val, depth: Val, acc: Val
 }
 
 /// Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128).
-pub fn xaire_reify_mem_val(v: Val, mem: Val, dgen: Val, depth: Val) -> Val {
+pub fn xaire_reify_mem_val(v: Val, mem: XaaeMemMap, dgen: XaaeGenSet, depth: i64) -> Val {
     if (depth > 128) {
         v
     } else if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
@@ -1378,7 +1441,7 @@ pub fn xaire_reify_mem_val(v: Val, mem: Val, dgen: Val, depth: Val) -> Val {
 }
 
 /// Reifies a list of return values from virtual memory before finalizing interpreter output.
-pub fn xaire_reify_mem_list(vals: Val, mem: Val, dgen: Val, acc: Val) -> Val {
+pub fn xaire_reify_mem_list(vals: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, acc: XaaeAnyList) -> XaaeAnyList {
     if vals.is_none() {
         reverse(acc)
     } else {
@@ -1387,7 +1450,7 @@ pub fn xaire_reify_mem_list(vals: Val, mem: Val, dgen: Val, acc: Val) -> Val {
 }
 
 /// Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
-pub fn xaire_href_raw_payload_eq(a1: Val, a2: Val, off: Val, totb: Val, is_f64: Val, mem: Val) -> Val {
+pub fn xaire_href_raw_payload_eq(a1: Val, a2: Val, off: i64, totb: i64, is_f64: bool, mem: XaaeMemMap) -> bool {
     if (off >= totb) {
         true
     } else if al_truthy(is_f64) {
@@ -1410,7 +1473,7 @@ pub fn xaire_href_raw_payload_eq(a1: Val, a2: Val, off: Val, totb: Val, is_f64: 
 }
 
 /// Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist.
-pub fn xaire_href_vec_push_wl(a1: Val, a2: Val, i: Val, n: Val, wl: Val, mem: Val) -> Val {
+pub fn xaire_href_vec_push_wl(a1: Val, a2: Val, i: i64, n: i64, wl: XaaePairList<Val, Val>, mem: XaaeMemMap) -> XaaePairList<Val, Val> {
     if (i >= n) {
         wl
     } else {
@@ -1421,7 +1484,7 @@ pub fn xaire_href_vec_push_wl(a1: Val, a2: Val, i: Val, n: Val, wl: Val, mem: Va
 }
 
 /// Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements.
-pub fn xaire_href_raw_vs_vec_eq(a1: Val, v2: Val, i: Val, k: Val, is_f64: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_href_raw_vs_vec_eq(a1: Val, v2: XaaeAnyVec, i: i64, k: i64, is_f64: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     if (i > k) {
         (true, true)
     } else {
@@ -1449,7 +1512,7 @@ pub fn xaire_href_raw_vs_vec_eq(a1: Val, v2: Val, i: Val, k: Val, is_f64: Val, d
 }
 
 /// Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq.
-pub fn xaire_deep_equal_wl(wl: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     if wl.is_none() {
         (true, true)
     } else {
@@ -1559,7 +1622,7 @@ pub fn xaire_deep_equal_wl(wl: Val, dead_gens: Val, mem: Val) -> Val {
 }
 
 /// Computes proper-list length while dereferencing each cons link against dead-arena generations.
-pub fn xaire_list_len_deref(xs: Val, dead_gens: Val, n: Val) -> Val {
+pub fn xaire_list_len_deref(xs: Val, dead_gens: XaaeGenSet, n: i64) -> Val {
     let (ok, dv) = xaire_deref(xs, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -1573,7 +1636,7 @@ pub fn xaire_list_len_deref(xs: Val, dead_gens: Val, n: Val) -> Val {
 }
 
 /// Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length.
-pub fn xaire_rt_list_length(xs: Val, dead_gens: Val, mem: Val, n: Val) -> Val {
+pub fn xaire_rt_list_length(xs: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap, n: i64) -> Val {
     let (ok, dv) = xaire_deref(xs, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -1587,7 +1650,7 @@ pub fn xaire_rt_list_length(xs: Val, dead_gens: Val, mem: Val, n: Val) -> Val {
 }
 
 /// Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists.
-pub fn xaire_rev_append_deref(xs: Val, tail_2: Val, dead_gens: Val) -> Val {
+pub fn xaire_rev_append_deref(xs: Val, tail_2: XaaeAnyList, dead_gens: XaaeGenSet) -> Val {
     let (ok, dv) = xaire_deref(xs, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -1601,7 +1664,7 @@ pub fn xaire_rev_append_deref(xs: Val, tail_2: Val, dead_gens: Val) -> Val {
 }
 
 /// Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
-pub fn xaire_record_alloc_gen(agen: Val, base: Val, off: Val, limit: Val, gen: Val) -> Val {
+pub fn xaire_record_alloc_gen(agen: XaaeIntMap, base: Val, off: i64, limit: i64, gen: i64) -> XaaeIntMap {
     if (off >= limit) {
         agen
     } else {
@@ -1611,7 +1674,7 @@ pub fn xaire_record_alloc_gen(agen: Val, base: Val, off: Val, limit: Val, gen: V
 
 /// Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
 /// evst = (list mem hp agen asize)
-pub fn xaire_evac_href_step(src_addr: Val, dst_base: Val, off: Val, limit: Val, tag: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+pub fn xaire_evac_href_step(src_addr: Val, dst_base: Val, off: i64, limit: i64, tag: i64, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: i64, evst: XaaeAnyList) -> Val {
     if (off >= limit) {
         xaire_evac_finish(xaire_mk_href(dst_base, tag), stk, dead_gens, outer_gen, evst)
     } else {
@@ -1629,7 +1692,7 @@ pub fn xaire_evac_href_step(src_addr: Val, dst_base: Val, off: Val, limit: Val, 
 }
 
 /// Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation.
-pub fn xaire_evac_finish(val: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+pub fn xaire_evac_finish(val: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: i64, evst: XaaeAnyList) -> Val {
     if stk.is_none() {
         (true, cons(val, evst))
     } else {
@@ -1695,7 +1758,7 @@ pub fn xaire_evac_finish(val: Val, stk: Val, dead_gens: Val, outer_gen: Val, evs
 }
 
 /// Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting.
-pub fn xaire_evac_map_pairs(ks: Val, m: Val, acc: Val) -> Val {
+pub fn xaire_evac_map_pairs<Kt, Vt>(ks: Vec<Kt>, m: HashMap<Kt, Vt>, acc: XaaePairList<Kt, Vt>) -> XaaePairList<Kt, Vt> {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -1705,7 +1768,7 @@ pub fn xaire_evac_map_pairs(ks: Val, m: Val, acc: Val) -> Val {
 }
 
 /// Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
-pub fn xaire_evac_push(v: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: Val) -> Val {
+pub fn xaire_evac_push(v: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: i64, evst: XaaeAnyList) -> Val {
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
         let gen = nth(1, v);
         let pl = nth(2, v);
@@ -1727,8 +1790,7 @@ pub fn xaire_evac_push(v: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: V
             (None, vec![sym("trap"), "arena-use-after-free", concat("evacuate dead arena href 0x", xaire_to_hex(addr))])
         } else if (numberp(g) && (g > outer_gen)) {
             let asize = nth(3, evst);
-            let asz0 = asize.get(addr);
-            let asz = (if numberp(asz0) { asz0 } else { 8 });
+            let asz = al_map_get_or(asize, addr, 8);
             let hp = nth(1, evst);
             let nhp = (hp + asz);
             let agen1 = (if (outer_gen > 0) { xaire_record_alloc_gen(agen, hp, 0, asz, outer_gen) } else { agen });
@@ -1776,7 +1838,7 @@ pub fn xaire_evac_push(v: Val, stk: Val, dead_gens: Val, outer_gen: Val, evst: V
 }
 
 /// Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations.
-pub fn xaire_evacuate_list(vals: Val, dead_gens: Val, outer_gen: Val, evst: Val, acc: Val) -> Val {
+pub fn xaire_evacuate_list(vals: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: i64, evst: XaaeAnyList, acc: XaaeAnyList) -> Val {
     if vals.is_none() {
         (true, cons(reverse(acc), evst))
     } else {
@@ -1791,7 +1853,7 @@ pub fn xaire_evacuate_list(vals: Val, dead_gens: Val, outer_gen: Val, evst: Val,
 
 /// Canonical formatter (tail-recursive explicit stack)
 /// Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
-pub fn xaire_fmt_f64(x: Val) -> Val {
+pub fn xaire_fmt_f64(x: f64) -> String {
     if al_truthy(xaire_f64_nan_p(x)) {
         "nan"
     } else if (x == xaire_f64_inf()) {
@@ -1804,7 +1866,7 @@ pub fn xaire_fmt_f64(x: Val) -> Val {
 }
 
 /// Joins a list of strings with a separator string using tail-recursive accumulation.
-pub fn xaire_fmt_list_join(xs: Val, sep: Val, acc: Val) -> Val {
+pub fn xaire_fmt_list_join(xs: XaaeStrList, sep: String, acc: XaaeStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -1818,7 +1880,7 @@ pub fn xaire_fmt_list_join(xs: Val, sep: Val, acc: Val) -> Val {
 }
 
 /// Schedules reversed map key:value entries onto the explicit formatter stack.
-pub fn xaire_push_map_fmt_rev(rkvs: Val, stk: Val) -> Val {
+pub fn xaire_push_map_fmt_rev(rkvs: XaaePairList<Val, Val>, stk: XaaeFmtStk) -> XaaeFmtStk {
     if rkvs.is_none() {
         stk
     } else {
@@ -1834,7 +1896,7 @@ pub fn xaire_push_map_fmt_rev(rkvs: Val, stk: Val) -> Val {
 }
 
 /// Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting.
-pub fn xaire_fmt_vec_elems(ety: Val, elems: Val, acc: Val) -> Val {
+pub fn xaire_fmt_vec_elems(ety: String, elems: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if elems.is_none() {
         reverse(acc)
     } else {
@@ -1844,7 +1906,7 @@ pub fn xaire_fmt_vec_elems(ety: Val, elems: Val, acc: Val) -> Val {
 }
 
 /// Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
-pub fn xaire_fmt_loop(stk: Val, out: Val) -> Val {
+pub fn xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> String {
     if stk.is_none() {
         bytes_concat(reverse(out))
     } else {
@@ -1899,7 +1961,7 @@ pub fn xaire_fmt_loop(stk: Val, out: Val) -> Val {
 }
 
 /// Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
-pub fn xaire_collect_pair(p: Val, acc: Val) -> Val {
+pub fn xaire_collect_pair(p: Val, acc: XaaeAnyList) -> (XaaeAnyList, Val) {
     if al_truthy(xaire_tag_head_p(p, sym("xaire-aobj"))) {
         xaire_collect_pair(nth(2, p), acc)
     } else if (pairp(p) && (!al_truthy(xaire_raw_p(p))) && (!al_truthy(xaire_special_val_p(p)))) {
@@ -1910,7 +1972,7 @@ pub fn xaire_collect_pair(p: Val, acc: Val) -> Val {
 }
 
 /// Pushes reversed items separated by space tokens onto the explicit formatter stack.
-pub fn xaire_push_sep_items_rev(ritems: Val, stk: Val) -> Val {
+pub fn xaire_push_sep_items_rev(ritems: XaaeAnyList, stk: XaaeFmtStk) -> XaaeFmtStk {
     if ritems.is_none() {
         stk
     } else {
@@ -1926,17 +1988,17 @@ pub fn xaire_push_sep_items_rev(ritems: Val, stk: Val) -> Val {
 }
 
 /// Schedules a sequence of values onto the formatter stack in forward order with space separators.
-pub fn xaire_push_sep_items(items: Val, stk: Val) -> Val {
+pub fn xaire_push_sep_items(items: XaaeAnyList, stk: XaaeFmtStk) -> XaaeFmtStk {
     xaire_push_sep_items_rev(reverse(items), stk)
 }
 
 /// Formats any interpreter runtime value into its canonical printable string representation.
-pub fn xaire_format_val(v: Val) -> Val {
+pub fn xaire_format_val(v: Val) -> String {
     xaire_fmt_loop(vec![cons(1, v)], None)
 }
 
 /// Kind info: (list kind-num tag)
-pub fn xaire_kind_info(name: Val) -> Val {
+pub fn xaire_kind_info(name: String) -> XaaeIntList {
     if (name == "pair") {
         vec![8, 1]
     } else if (name == "string") {
@@ -1983,7 +2045,7 @@ pub fn xaire_kind_info(name: Val) -> Val {
 }
 
 /// Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
-pub fn xaire_tc_slot_info(name: Val) -> Val {
+pub fn xaire_tc_slot_info(name: String) -> XaaeAnyList {
     if (name == "base") {
         vec![0, None]
     } else if (name == "thread-kind") {
@@ -2076,7 +2138,7 @@ pub fn xaire_tc_slot_info(name: Val) -> Val {
 }
 
 /// Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
-pub fn xaire_tc_slot_qwords(name: Val) -> Val {
+pub fn xaire_tc_slot_qwords(name: String) -> i64 {
     if (name == "mv-roots") {
         4
     } else if (name == "extra-args") {
@@ -2101,7 +2163,7 @@ pub fn xaire_tc_slot_qwords(name: Val) -> Val {
 }
 
 /// Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks.
-pub fn xaire_val_tag(v: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_val_tag(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     let (ok, dv) = xaire_deref(v, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -2111,7 +2173,7 @@ pub fn xaire_val_tag(v: Val, dead_gens: Val, mem: Val) -> Val {
 }
 
 /// Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address.
-pub fn xaire_href_hdr_kind(addr: Val, mem: Val) -> Val {
+pub fn xaire_href_hdr_kind(addr: Val, mem: XaaeMemMap) -> Val {
     let w = mem.get(addr);
     if w.is_none() {
         None
@@ -2125,7 +2187,7 @@ pub fn xaire_href_hdr_kind(addr: Val, mem: Val) -> Val {
 }
 
 /// Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.).
-pub fn xaire_val_is_kind_p(v: Val, kname: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     let (ok, dv) = xaire_deref(v, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -2151,7 +2213,7 @@ pub fn xaire_val_is_kind_p(v: Val, kname: Val, dead_gens: Val, mem: Val) -> Val 
 }
 
 /// Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
-pub fn xaire_val_len(v: Val, dead_gens: Val) -> Val {
+pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet) -> Val {
     let (ok, dv) = xaire_deref(v, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -2185,7 +2247,7 @@ pub fn xaire_val_len(v: Val, dead_gens: Val) -> Val {
 }
 
 /// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
-pub fn xaire_check_fact(v: Val, fact: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     let (ok0, dv) = xaire_deref(v, dead_gens);
     if ok0.is_none() {
         (None, dv)
@@ -2273,7 +2335,7 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: Val, dead_gens: Val, mem: Val, c
 }
 
 /// Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
-pub fn xaire_check_facts_list(v: Val, facts: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+pub fn xaire_check_facts_list(v: Val, facts: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     if facts.is_none() {
         (true, None)
     } else {
@@ -2287,12 +2349,12 @@ pub fn xaire_check_facts_list(v: Val, facts: Val, env: Val, dead_gens: Val, mem:
 }
 
 /// Initial virtual heap bump pointer (0x10000000) above the raw data segment.
-pub fn xaire_hp_init() -> Val {
+pub fn xaire_hp_init() -> i64 {
     268435456
 }
 
 /// Initializes the simulated Thread Context map with nursery bounds, caps-mask, and virtual stack pointer.
-pub fn xaire_tc_init() -> Val {
+pub fn xaire_tc_init() -> XaaeMemMap {
     let tc = HashMap::new();
     let tc_2 = map_put(tc, 0, 0);
     let tc_3 = map_put(tc_2, 16, 268435456);
@@ -2382,7 +2444,7 @@ pub fn xaire_word_as_val(w: Val) -> Val {
 }
 
 /// Reads a single byte from an arbitrary byte address inside the 8-byte-aligned word memory map.
-pub fn xaire_read_byte(mem: Val, addr: Val) -> Val {
+pub fn xaire_read_byte(mem: XaaeMemMap, addr: Val) -> i64 {
     let off = al_mod(addr, 8);
     let waddr = (addr - off);
     let u = xaire_word_as_u64(mem.get(waddr));
@@ -2390,7 +2452,7 @@ pub fn xaire_read_byte(mem: Val, addr: Val) -> Val {
 }
 
 /// Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits.
-pub fn xaire_write_byte(mem: Val, addr: Val, b: Val) -> Val {
+pub fn xaire_write_byte(mem: XaaeMemMap, addr: Val, b: Val) -> XaaeMemMap {
     let off = al_mod(addr, 8);
     let waddr = (addr - off);
     let u = xaire_word_as_u64(mem.get(waddr));
@@ -2401,7 +2463,7 @@ pub fn xaire_write_byte(mem: Val, addr: Val, b: Val) -> Val {
 }
 
 /// Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer.
-pub fn xaire_read_bytes_le_loop(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_read_bytes_le_loop(mem: XaaeMemMap, addr: Val, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2411,7 +2473,7 @@ pub fn xaire_read_bytes_le_loop(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -
 }
 
 /// Tail-recursively writes the low n little-endian bytes of an unsigned integer into virtual memory.
-pub fn xaire_write_bytes_le_loop(mem: Val, addr: Val, u: Val, i: Val, n: Val) -> Val {
+pub fn xaire_write_bytes_le_loop(mem: XaaeMemMap, addr: Val, u: Val, i: i64, n: i64) -> XaaeMemMap {
     if (i >= n) {
         mem
     } else {
@@ -2420,7 +2482,7 @@ pub fn xaire_write_bytes_le_loop(mem: Val, addr: Val, u: Val, i: Val, n: Val) ->
 }
 
 /// Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads.
-pub fn xaire_mem_load(mem: Val, addr: Val, ty: Val) -> Val {
+pub fn xaire_mem_load(mem: XaaeMemMap, addr: Val, ty: Val) -> Val {
     if ((ty == "val") && (al_mod(addr, 8) == 0)) {
         xaire_word_as_val(mem.get(addr))
     } else if (ty == "val") {
@@ -2451,7 +2513,7 @@ pub fn xaire_mem_load(mem: Val, addr: Val, ty: Val) -> Val {
 }
 
 /// Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
-pub fn xaire_mem_store(mem: Val, addr: Val, ty: Val, v: Val) -> Val {
+pub fn xaire_mem_store(mem: XaaeMemMap, addr: Val, ty: Val, v: Val) -> XaaeMemMap {
     if ((ty == "val") && (al_mod(addr, 8) == 0)) {
         map_put(mem, addr, vec![sym("wval"), v])
     } else if (ty == "val") {
@@ -2493,7 +2555,7 @@ pub fn xaire_mem_store(mem: Val, addr: Val, ty: Val, v: Val) -> Val {
 }
 
 /// Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store.
-pub fn xaire_mem_store_safe(mem: Val, addr: Val, ty: Val, v: Val, op: Val) -> Val {
+pub fn xaire_mem_store_safe(mem: XaaeMemMap, addr: Val, ty: Val, v: Val, op: String) -> Val {
     if ((ty == "f64") || (ty == "f32")) {
         let fv = xaire_unwrap_f64(v);
         if f64p(fv) {
@@ -2514,7 +2576,7 @@ pub fn xaire_mem_store_safe(mem: Val, addr: Val, ty: Val, v: Val, op: Val) -> Va
 }
 
 /// Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF.
-pub fn xaire_check_addr_live(addr: Val, dead_gens: Val, alloc_gens: Val) -> Val {
+pub fn xaire_check_addr_live(addr: Val, dead_gens: XaaeGenSet, alloc_gens: XaaeIntMap) -> Val {
     let aligned = (addr - al_mod(addr, 8));
     let agen = alloc_gens.get(aligned);
     if (numberp(agen) && dead_gens.contains_key(agen)) {
@@ -2525,7 +2587,7 @@ pub fn xaire_check_addr_live(addr: Val, dead_gens: Val, alloc_gens: Val) -> Val 
 }
 
 /// Extracts an effective base address from a ptr, tag-folded href (base + tag), or int and verifies arena liveness.
-pub fn xaire_base_addr(base: Val, dead_gens: Val, alloc_gens: Val) -> Val {
+pub fn xaire_base_addr(base: Val, dead_gens: XaaeGenSet, alloc_gens: XaaeIntMap) -> Val {
     let (ok, dv) = xaire_deref(base, dead_gens);
     if ok.is_none() {
         (None, dv)
@@ -2540,7 +2602,7 @@ pub fn xaire_base_addr(base: Val, dead_gens: Val, alloc_gens: Val) -> Val {
 }
 
 /// Forward word-granularity copy loop preserving wval boxed entries when src, dst, and length are 8-byte aligned.
-pub fn xaire_memcpy_words_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> Val {
+pub fn xaire_memcpy_words_loop(mem: XaaeMemMap, dst: Val, src: Val, i: Val, n: Val) -> XaaeMemMap {
     if (i >= n) {
         mem
     } else {
@@ -2551,7 +2613,7 @@ pub fn xaire_memcpy_words_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> 
 }
 
 /// Zero-initializes 8-byte words across an allocated stack buffer for l.alloca.
-pub fn xaire_zero_mem_loop(mem: Val, base: Val, off: Val, limit: Val) -> Val {
+pub fn xaire_zero_mem_loop(mem: XaaeMemMap, base: Val, off: i64, limit: i64) -> XaaeMemMap {
     if (off >= limit) {
         mem
     } else {
@@ -2560,7 +2622,7 @@ pub fn xaire_zero_mem_loop(mem: Val, base: Val, off: Val, limit: Val) -> Val {
 }
 
 /// Backward word-granularity copy loop preserving wval entries for overlapping aligned regions.
-pub fn xaire_memcpy_words_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val {
+pub fn xaire_memcpy_words_rev_loop(mem: XaaeMemMap, dst: Val, src: Val, i: Val) -> XaaeMemMap {
     if (i < 0) {
         mem
     } else {
@@ -2571,7 +2633,7 @@ pub fn xaire_memcpy_words_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val 
 }
 
 /// Forward byte-by-byte memory copy loop for unaligned transfers.
-pub fn xaire_memcpy_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> Val {
+pub fn xaire_memcpy_loop(mem: XaaeMemMap, dst: Val, src: Val, i: Val, n: Val) -> XaaeMemMap {
     if (i >= n) {
         mem
     } else {
@@ -2581,7 +2643,7 @@ pub fn xaire_memcpy_loop(mem: Val, dst: Val, src: Val, i: Val, n: Val) -> Val {
 }
 
 /// Backward byte-by-byte memory copy loop handling overlapping unaligned transfers safely.
-pub fn xaire_memcpy_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val {
+pub fn xaire_memcpy_rev_loop(mem: XaaeMemMap, dst: Val, src: Val, i: Val) -> XaaeMemMap {
     if (i < 0) {
         mem
     } else {
@@ -2591,7 +2653,7 @@ pub fn xaire_memcpy_rev_loop(mem: Val, dst: Val, src: Val, i: Val) -> Val {
 }
 
 /// Copies n bytes in virtual memory, preserving wval objects on aligned copies and handling overlap safely.
-pub fn xaire_memcpy(mem: Val, dst: Val, src: Val, n: Val) -> Val {
+pub fn xaire_memcpy(mem: XaaeMemMap, dst: Val, src: Val, n: Val) -> XaaeMemMap {
     if (n <= 0) {
         mem
     } else if ((al_mod(dst, 8) == 0) && (al_mod(src, 8) == 0) && (al_mod(n, 8) == 0)) {
@@ -2608,7 +2670,7 @@ pub fn xaire_memcpy(mem: Val, dst: Val, src: Val, n: Val) -> Val {
 }
 
 /// Tail-recursive byte fill loop implementing AIR-L l.memset.
-pub fn xaire_memset_loop(mem: Val, dst: Val, bytev: Val, i: Val, n: Val) -> Val {
+pub fn xaire_memset_loop(mem: XaaeMemMap, dst: Val, bytev: Val, i: Val, n: Val) -> XaaeMemMap {
     if (i >= n) {
         mem
     } else {
@@ -2617,159 +2679,57 @@ pub fn xaire_memset_loop(mem: Val, dst: Val, bytev: Val, i: Val, n: Val) -> Val 
 }
 
 /// Wraps a successful parser result as (t . value).
-pub fn xaire_ok(v: Val) -> Val {
+pub fn xaire_ok(v: Val) -> XaaeParseRes {
     cons(true, v)
 }
 
 /// Wraps a parser failure diagnostic as (nil . message).
-pub fn xaire_err(msg: Val) -> Val {
+pub fn xaire_err(msg: String) -> XaaeParseRes {
     cons(None, msg)
 }
 
 /// Tests whether a parser result pair represents an error.
-pub fn xaire_err_p(r: Val) -> Val {
+pub fn xaire_err_p(r: XaaeParseRes) -> bool {
     head(r).is_none()
 }
 
-/// Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
-/// Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
-pub fn xaire_scan_str_bal(s: Val, i: Val, n: Val) -> Val {
-    if (i >= n) {
-        None
+/// Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+pub fn xaire_parse_map_loop<A>(parse_fn: impl Fn(A) -> XaaeParseRes, xs: Vec<A>, acc: XaaeAnyList) -> XaaeParseRes {
+    if xs.is_none() {
+        xaire_ok(reverse(acc))
     } else {
-        let cc = al_at(s, i);
-        if (cc == 34) {
-            al_wrap((i + 1))
-        } else if (cc == 92) {
-            if (al_wrap((i + 1)) < n) {
-                xaire_scan_str_bal(s, al_wrap((i + 2)), n)
-            } else {
-                None
-            }
+        let r = parse_fn(head(xs));
+        if al_truthy(xaire_err_p(r)) {
+            r
         } else {
-            xaire_scan_str_bal(s, al_wrap((i + 1)), n)
+            xaire_parse_map_loop(parse_fn, tail(xs), cons(tail(r), acc))
         }
     }
 }
 
-/// Scans past a pipe-delimited |symbol| literal (respecting backslash escapes), returning nil if unterminated.
-pub fn xaire_scan_bar_bal(s: Val, i: Val, n: Val) -> Val {
-    if (i >= n) {
-        None
+/// Parses S-expressions non-trappingly via `try-parse-lisp` (skipping an optional `#!` shebang),
+/// returning `(t . forms)` on success or `(nil . msg)` on syntax error.
+pub fn xaire_safe_parse_lisp(src: String) -> XaaeParseRes {
+    let r = try_parse_lisp(src);
+    if al_eq(r[0], sym("ok")) {
+        xaire_ok(r[1])
     } else {
-        let cc = al_at(s, i);
-        if (cc == 124) {
-            al_wrap((i + 1))
-        } else if (cc == 92) {
-            if (al_wrap((i + 1)) < n) {
-                xaire_scan_bar_bal(s, al_wrap((i + 2)), n)
-            } else {
-                None
-            }
-        } else {
-            xaire_scan_bar_bal(s, al_wrap((i + 1)), n)
-        }
-    }
-}
-
-/// Advances past a `;` line comment to the next newline during delimiter pre-checking.
-pub fn xaire_skip_cmt_bal(s: Val, i: Val, n: Val) -> Val {
-    if (i >= n) {
-        n
-    } else if (al_at(s, i) == 10) {
-        al_wrap((i + 1))
-    } else {
-        xaire_skip_cmt_bal(s, al_wrap((i + 1)), n)
-    }
-}
-
-/// Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR).
-pub fn xaire_ws_p(cc: Val) -> Val {
-    ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
-}
-
-/// Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
-/// fails with a clean parse trap instead of crashing host parse-lisp.
-pub fn xaire_check_bal_loop(s: Val, i: Val, n: Val, depth: Val, qpend: Val) -> Val {
-    if (i >= n) {
-        if (!(depth == 0)) {
-            xaire_err("unclosed '(' in input")
-        } else if al_truthy(qpend) {
-            xaire_err("dangling quote at end of input")
-        } else {
-            xaire_ok(true)
-        }
-    } else {
-        let cc = al_at(s, i);
-        if al_truthy(xaire_ws_p(cc)) {
-            xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, qpend)
-        } else if (cc == 59) {
-            xaire_check_bal_loop(s, xaire_skip_cmt_bal(s, al_wrap((i + 1)), n), n, depth, qpend)
-        } else if (cc == 34) {
-            let ni = xaire_scan_str_bal(s, al_wrap((i + 1)), n);
-            if ni.is_none() {
-                xaire_err("unterminated string literal")
-            } else {
-                xaire_check_bal_loop(s, ni, n, depth, None)
-            }
-        } else if (cc == 124) {
-            let ni = xaire_scan_bar_bal(s, al_wrap((i + 1)), n);
-            if ni.is_none() {
-                xaire_err("unterminated |symbol|")
-            } else {
-                xaire_check_bal_loop(s, ni, n, depth, None)
-            }
-        } else if ((cc == 39) || (cc == 96) || (cc == 44)) {
-            let ni = (if ((cc == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
-            xaire_check_bal_loop(s, ni, n, depth, true)
-        } else if (cc == 40) {
-            xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None)
-        } else if (cc == 41) {
-            if al_truthy(qpend) {
-                xaire_err("dangling quote before ')'")
-            } else if (depth <= 0) {
-                xaire_err("unexpected ')' in input")
-            } else {
-                xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None)
-            }
-        } else {
-            xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, None)
-        }
-    }
-}
-
-/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-pub fn xaire_skip_shebang(s: Val, n: Val) -> Val {
-    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
-        xaire_skip_cmt_bal(s, 2, n)
-    } else {
-        0
-    }
-}
-
-/// Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair.
-pub fn xaire_safe_parse_lisp(src: Val) -> Val {
-    let n = src.len();
-    let chk = xaire_check_bal_loop(src, xaire_skip_shebang(src, n), n, 0, None);
-    if al_truthy(xaire_err_p(chk)) {
-        chk
-    } else {
-        xaire_ok(parse_lisp(src))
+        xaire_err(r[1])
     }
 }
 
 /// Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).
-pub fn xaire_scalar_type_p(ty: Val) -> Val {
+pub fn xaire_scalar_type_p(ty: Val) -> bool {
     ((ty == "val") || ((ty == "i64") || ((ty == "i32") || ((ty == "i16") || ((ty == "i8") || ((ty == "f64") || ((ty == "f32") || ((ty == "ptr") || (ty == "b1")))))))))
 }
 
 /// Recognizes valid SIMD vector lane element types (i64..i8, f64, f32).
-pub fn xaire_vec_elem_p(ty: Val) -> Val {
+pub fn xaire_vec_elem_p(ty: Val) -> bool {
     ((ty == "i64") || ((ty == "i32") || ((ty == "i16") || ((ty == "i8") || ((ty == "f64") || (ty == "f32"))))))
 }
 
 /// Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
-pub fn xaire_parse_type(form: Val) -> Val {
+pub fn xaire_parse_type(form: Val) -> XaaeParseRes {
     if symbolp(form) {
         let s = symbol_to_string(form);
         if al_truthy(xaire_scalar_type_p(s)) {
@@ -2798,12 +2758,12 @@ pub fn xaire_parse_type(form: Val) -> Val {
 }
 
 /// Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape).
-pub fn xaire_fact_valid_str_p(s: Val) -> Val {
+pub fn xaire_fact_valid_str_p(s: Val) -> bool {
     ((s == "fix") || ((s == "nonzero") || ((s == "immutable") || ((s == "unique") || ((s == "young") || (s == "noescape"))))))
 }
 
 /// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
-pub fn xaire_parse_fact(form: Val) -> Val {
+pub fn xaire_parse_fact(form: Val) -> XaaeParseRes {
     if symbolp(form) {
         let s = symbol_to_string(form);
         if al_truthy(xaire_fact_valid_str_p(s)) {
@@ -2858,21 +2818,12 @@ pub fn xaire_parse_fact(form: Val) -> Val {
 }
 
 /// Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
-pub fn xaire_parse_facts_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let fr = xaire_parse_fact(head(xs));
-        if al_truthy(xaire_err_p(fr)) {
-            fr
-        } else {
-            xaire_parse_facts_loop(tail(xs), cons(tail(fr), acc))
-        }
-    }
+pub fn xaire_parse_facts_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_fact, xs, acc)
 }
 
 /// Parses a function or block parameter as bare `name` (default val) or `(name type [facts...])`.
-pub fn xaire_parse_param(form: Val) -> Val {
+pub fn xaire_parse_param(form: Val) -> XaaeParseRes {
     if symbolp(form) {
         let nm = xaire_val_ident_str(form);
         if nm.is_none() {
@@ -2927,35 +2878,17 @@ pub fn xaire_parse_param(form: Val) -> Val {
 }
 
 /// Parses a parameter list into `(name type facts)` triples.
-pub fn xaire_parse_params_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let pr = xaire_parse_param(head(xs));
-        if al_truthy(xaire_err_p(pr)) {
-            pr
-        } else {
-            xaire_parse_params_loop(tail(xs), cons(tail(pr), acc))
-        }
-    }
+pub fn xaire_parse_params_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_param, xs, acc)
 }
 
 /// Parses the return type list following `->` in a function signature.
-pub fn xaire_parse_rets_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let tr = xaire_parse_type(head(xs));
-        if al_truthy(xaire_err_p(tr)) {
-            tr
-        } else {
-            xaire_parse_rets_loop(tail(xs), cons(tail(tr), acc))
-        }
-    }
+pub fn xaire_parse_rets_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_type, xs, acc)
 }
 
 /// Checks whether a string uses the `#x...` / `#X...` 64-bit IEEE-754 hex float literal prefix.
-pub fn xaire_hex_imm_p(s: Val) -> Val {
+pub fn xaire_hex_imm_p(s: String) -> bool {
     let n = s.len();
     if ((n < 3) || (n > 18)) {
         None
@@ -2965,7 +2898,7 @@ pub fn xaire_hex_imm_p(s: Val) -> Val {
 }
 
 /// Advances an index past contiguous ASCII decimal digits for float literal validation.
-pub fn xaire_scan_digits(s: Val, i: Val, n: Val) -> Val {
+pub fn xaire_scan_digits(s: String, i: i64, n: i64) -> i64 {
     if ((i >= n) || (al_at(s, i) < 48) || (al_at(s, i) > 57)) {
         i
     } else {
@@ -2974,7 +2907,7 @@ pub fn xaire_scan_digits(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Validates decimal/scientific float literal syntax so invalid text traps cleanly before calling host `f64`.
-pub fn xaire_fl_lit_valid_p(s: Val) -> Val {
+pub fn xaire_fl_lit_valid_p(s: String) -> bool {
     let n = s.len();
     let c0 = (if (n > 0) { al_at(s, 0) } else { 0 });
     let i1 = (if ((c0 == 45) || (c0 == 43)) { 1 } else { 0 });
@@ -3002,7 +2935,7 @@ pub fn xaire_fl_lit_valid_p(s: Val) -> Val {
 }
 
 /// Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals.
-pub fn xaire_parse_f64_str(s: Val) -> Val {
+pub fn xaire_parse_f64_str(s: String) -> Val {
     let low = string_downcase(s);
     if al_truthy(xaire_hex_imm_p(s)) {
         let u = xaire_parse_hex((&s[2..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
@@ -3025,7 +2958,7 @@ pub fn xaire_parse_f64_str(s: Val) -> Val {
 }
 
 /// Parses the argument of an `(f ...)` immediate float operand into an `imm-f` AST node.
-pub fn xaire_parse_f_operand(v: Val) -> Val {
+pub fn xaire_parse_f_operand(v: Val) -> XaaeParseRes {
     if f64p(v) {
         xaire_ok(vec![sym("imm-f"), v])
     } else if numberp(v) {
@@ -3044,7 +2977,7 @@ pub fn xaire_parse_f_operand(v: Val) -> Val {
 }
 
 /// Parses a non-block AIR operand: variable, literal, or tagged form (quote, i, f, sym, str, data, type, kind, fact, vec).
-pub fn xaire_parse_simple_op(form: Val) -> Val {
+pub fn xaire_parse_simple_op(form: Val) -> XaaeParseRes {
     if form.is_none() {
         xaire_ok(vec![sym("imm-nil")])
     } else if (form == true) {
@@ -3124,21 +3057,12 @@ pub fn xaire_parse_simple_op(form: Val) -> Val {
 }
 
 /// Parses the edge-argument operand list of a block target reference.
-pub fn xaire_parse_blk_ref_args(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let or1 = xaire_parse_simple_op(head(xs));
-        if al_truthy(xaire_err_p(or1)) {
-            or1
-        } else {
-            xaire_parse_blk_ref_args(tail(xs), cons(tail(or1), acc))
-        }
-    }
+pub fn xaire_parse_blk_ref_args(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_simple_op, xs, acc)
 }
 
 /// Parses a block target reference `bname` or `(bname arg...)` into a `blk-ref` AST node.
-pub fn xaire_parse_blk_ref(form: Val) -> Val {
+pub fn xaire_parse_blk_ref(form: Val) -> XaaeParseRes {
     if (symbolp(form) || stringp(form)) {
         let bn = xaire_ident_str(form);
         if bn.is_none() {
@@ -3164,7 +3088,7 @@ pub fn xaire_parse_blk_ref(form: Val) -> Val {
 }
 
 /// Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
-pub fn xaire_parse_operand(form: Val) -> Val {
+pub fn xaire_parse_operand(form: Val) -> XaaeParseRes {
     if (pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 2) && (xaire_ident_str(head(form)) == "blk")) {
         xaire_parse_blk_ref(tail(form))
     } else {
@@ -3173,36 +3097,27 @@ pub fn xaire_parse_operand(form: Val) -> Val {
 }
 
 /// Tail-recursively parses a sequence of general AIR operands.
-pub fn xaire_parse_op_list(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let or1 = xaire_parse_operand(head(xs));
-        if al_truthy(xaire_err_p(or1)) {
-            or1
-        } else {
-            xaire_parse_op_list(tail(xs), cons(tail(or1), acc))
-        }
-    }
+pub fn xaire_parse_op_list(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_operand, xs, acc)
 }
 
 /// Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
-pub fn xaire_op_takes_type0_p(op: Val) -> Val {
+pub fn xaire_op_takes_type0_p(op: String) -> bool {
     ((op == "l.load") || ((op == "l.load.imm") || ((op == "l.load.vol") || ((op == "l.store") || ((op == "l.loadx") || ((op == "l.storex") || ((op == "l.load.acq") || ((op == "l.load.sc") || ((op == "l.store.rel") || ((op == "l.store.sc") || ((op == "l.cas") || ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store")))))))))))))))
 }
 
 /// Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
-pub fn xaire_op_takes_sym0_p(op: Val) -> Val {
+pub fn xaire_op_takes_sym0_p(op: String) -> bool {
     ((op == "call") || ((op == "call.u") || ((op == "call.rt") || ((op == "tailcall") || ((op == "tailcall.u") || ((op == "tailcall.rt") || ((op == "h.clo.new") || ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap")))))))))))
 }
 
 /// Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
-pub fn xaire_type_form_p(x: Val) -> Val {
+pub fn xaire_type_form_p(x: Val) -> bool {
     al_or((if pairp(x) { (if al_truthy(xaire_proper_list_p(x)) { (xaire_ident_str(head(x)) == "type") } else { None }) } else { None }), || (!al_truthy(xaire_err_p(xaire_parse_type(x)))))
 }
 
 /// Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
-pub fn xaire_parse_type_arg0(a0: Val) -> Val {
+pub fn xaire_parse_type_arg0(a0: Val) -> XaaeParseRes {
     if (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "type")) {
         xaire_parse_simple_op(a0)
     } else {
@@ -3216,7 +3131,7 @@ pub fn xaire_parse_type_arg0(a0: Val) -> Val {
 }
 
 /// Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
-pub fn xaire_parse_sym_arg0(a0: Val) -> Val {
+pub fn xaire_parse_sym_arg0(a0: Val) -> XaaeParseRes {
     if (symbolp(a0) && (!(a0 == true))) {
         let s = symbol_to_string(a0);
         if (s.len() > 0) {
@@ -3236,7 +3151,7 @@ pub fn xaire_parse_sym_arg0(a0: Val) -> Val {
 }
 
 /// Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
-pub fn xaire_parse_kind_arg0(a0: Val) -> Val {
+pub fn xaire_parse_kind_arg0(a0: Val) -> XaaeParseRes {
     if (pairp(a0) && al_truthy(xaire_proper_list_p(a0)) && (xaire_ident_str(head(a0)) == "kind")) {
         xaire_parse_simple_op(a0)
     } else {
@@ -3250,7 +3165,7 @@ pub fn xaire_parse_kind_arg0(a0: Val) -> Val {
 }
 
 /// Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node.
-pub fn xaire_parse_fact_arg(a1: Val) -> Val {
+pub fn xaire_parse_fact_arg(a1: Val) -> XaaeParseRes {
     if (pairp(a1) && al_truthy(xaire_proper_list_p(a1)) && (xaire_ident_str(head(a1)) == "fact")) {
         xaire_parse_simple_op(a1)
     } else {
@@ -3264,7 +3179,7 @@ pub fn xaire_parse_fact_arg(a1: Val) -> Val {
 }
 
 /// Parses a `switch` / `h.case` dispatch key (nil, t, int, symbol, string, or tagged `(i|sym|str ...)`).
-pub fn xaire_parse_sw_key(k: Val) -> Val {
+pub fn xaire_parse_sw_key(k: Val) -> XaaeParseRes {
     if k.is_none() {
         xaire_ok(vec![sym("k-nil")])
     } else if al_eq(k, true) {
@@ -3297,7 +3212,7 @@ pub fn xaire_parse_sw_key(k: Val) -> Val {
 }
 
 /// Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
-pub fn xaire_sw_key_tag_list_p(k: Val) -> Val {
+pub fn xaire_sw_key_tag_list_p(k: Val) -> bool {
     (if pairp(k) { (if al_truthy(xaire_proper_list_p(k)) { (if (xaire_list_len(k) == 2) { {
     let hd = xaire_ident_str(head(k));
     ((hd == "i") || ((hd == "sym") || (hd == "str")))
@@ -3305,7 +3220,7 @@ pub fn xaire_sw_key_tag_list_p(k: Val) -> Val {
 }
 
 /// Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
-pub fn xaire_parse_sw_key_group(ks: Val, bref: Val, acc: Val) -> Val {
+pub fn xaire_parse_sw_key_group(ks: XaaeAnyList, bref: Val, acc: XaaeAnyList) -> XaaeParseRes {
     if ks.is_none() {
         xaire_ok(reverse(acc))
     } else {
@@ -3319,7 +3234,7 @@ pub fn xaire_parse_sw_key_group(ks: Val, bref: Val, acc: Val) -> Val {
 }
 
 /// Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch.
-pub fn xaire_parse_sw_arm(arm: Val) -> Val {
+pub fn xaire_parse_sw_arm(arm: Val) -> XaaeParseRes {
     if (!(pairp(arm) && al_truthy(xaire_proper_list_p(arm)) && (xaire_list_len(arm) == 2))) {
         xaire_err("malformed switch arm")
     } else {
@@ -3341,7 +3256,7 @@ pub fn xaire_parse_sw_arm(arm: Val) -> Val {
 }
 
 /// Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
-pub fn xaire_parse_sw_arms(xs: Val, acc: Val) -> Val {
+pub fn xaire_parse_sw_arms(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_ok(acc)
     } else {
@@ -3355,18 +3270,14 @@ pub fn xaire_parse_sw_arms(xs: Val, acc: Val) -> Val {
 }
 
 /// Checks whether every element of a list has the 2-element shape of a switch arm.
-pub fn xaire_all_sw_arms_p(xs: Val) -> Val {
-    if xs.is_none() {
-        true
-    } else if (pairp(head(xs)) && al_truthy(xaire_proper_list_p(head(xs))) && (xaire_list_len(head(xs)) == 2)) {
-        xaire_all_sw_arms_p(tail(xs))
-    } else {
-        None
-    }
+pub fn xaire_all_sw_arms_p(xs: XaaeAnyList) -> bool {
+    xaire_list_every((|x| {
+    (if pairp(x) { (if al_truthy(xaire_proper_list_p(x)) { (xaire_list_len(x) == 2) } else { None }) } else { None })
+}), xs)
 }
 
 /// Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand.
-pub fn xaire_grouped_sw_arms_p(r1: Val) -> Val {
+pub fn xaire_grouped_sw_arms_p(r1: Val) -> bool {
     if r1.is_none() {
         true
     } else if (pairp(r1) && al_truthy(xaire_proper_list_p(r1)) && al_truthy(xaire_all_sw_arms_p(r1))) {
@@ -3379,17 +3290,17 @@ pub fn xaire_grouped_sw_arms_p(r1: Val) -> Val {
 }
 
 /// Recognizes a `(default target)` clause in `switch` and `h.case`.
-pub fn xaire_default_clause_p(x: Val) -> Val {
+pub fn xaire_default_clause_p(x: Val) -> bool {
     (if pairp(x) { (if al_truthy(xaire_proper_list_p(x)) { ((xaire_list_len(x) == 2) && (xaire_ident_str(head(x)) == "default")) } else { None }) } else { None })
 }
 
 /// Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
-pub fn xaire_op_tag_hd_p(hd: Val) -> Val {
+pub fn xaire_op_tag_hd_p(hd: Val) -> bool {
     ((hd == "i") || ((hd == "f") || ((hd == "sym") || ((hd == "str") || ((hd == "data") || ((hd == "type") || ((hd == "kind") || ((hd == "fact") || (hd == "blk")))))))))
 }
 
 /// Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets.
-pub fn xaire_parse_hcase_flat(xs: Val, acc: Val) -> Val {
+pub fn xaire_parse_hcase_flat(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_ok(acc)
     } else {
@@ -3439,7 +3350,7 @@ pub fn xaire_parse_hcase_flat(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses the arm list and optional `(default ...)` clause of an `h.case` instruction or terminator.
-pub fn xaire_parse_hcase_tail(rest: Val) -> Val {
+pub fn xaire_parse_hcase_tail(rest: XaaeAnyList) -> XaaeParseRes {
     if rest.is_none() {
         xaire_ok(None)
     } else {
@@ -3469,7 +3380,7 @@ pub fn xaire_parse_hcase_tail(rest: Val) -> Val {
 }
 
 /// Parses a leading type operand followed by ordinary operands for typed AIR-L instructions.
-pub fn xaire_parse_typed0_rest(a0: Val, rest: Val) -> Val {
+pub fn xaire_parse_typed0_rest(a0: Val, rest: XaaeAnyList) -> XaaeParseRes {
     let r0 = xaire_parse_type_arg0(a0);
     if al_truthy(xaire_err_p(r0)) {
         r0
@@ -3484,7 +3395,7 @@ pub fn xaire_parse_typed0_rest(a0: Val, rest: Val) -> Val {
 }
 
 /// Parses a leading symbol operand followed by ordinary operands for named-target instructions.
-pub fn xaire_parse_sym0_rest(a0: Val, rest: Val) -> Val {
+pub fn xaire_parse_sym0_rest(a0: Val, rest: XaaeAnyList) -> XaaeParseRes {
     let r0 = xaire_parse_sym_arg0(a0);
     if al_truthy(xaire_err_p(r0)) {
         r0
@@ -3499,7 +3410,7 @@ pub fn xaire_parse_sym0_rest(a0: Val, rest: Val) -> Val {
 }
 
 /// Dispatches op-specific argument parsing rules (types, symbols, kinds, facts, TC slots, predicates, and `h.case`).
-pub fn xaire_parse_op_args(op: Val, raw_args: Val) -> Val {
+pub fn xaire_parse_op_args(op: String, raw_args: XaaeAnyList) -> XaaeParseRes {
     if raw_args.is_none() {
         xaire_ok(None)
     } else {
@@ -3597,7 +3508,7 @@ pub fn xaire_parse_op_args(op: Val, raw_args: Val) -> Val {
 }
 
 /// Identifies trailing instruction metadata clauses: `facts`, `src`, `ord`, `reuse`, `cap`, `eff`, `attr`.
-pub fn xaire_clause_head_p(x: Val) -> Val {
+pub fn xaire_clause_head_p(x: Val) -> bool {
     if (pairp(x) && al_truthy(xaire_proper_list_p(x))) {
         let hd = xaire_ident_str(head(x));
         ((hd == "facts") || ((hd == "src") || ((hd == "ord") || ((hd == "reuse") || ((hd == "cap") || ((hd == "eff") || (hd == "attr")))))))
@@ -3607,7 +3518,7 @@ pub fn xaire_clause_head_p(x: Val) -> Val {
 }
 
 /// Peels recognized trailing metadata clauses off a reversed argument list, preserving operand order.
-pub fn xaire_split_tail_clauses(rev_xs: Val, clauses: Val) -> Val {
+pub fn xaire_split_tail_clauses(rev_xs: XaaeAnyList, clauses: XaaeAnyList) -> (XaaeAnyList, XaaeAnyList) {
     if (pairp(rev_xs) && al_truthy(xaire_clause_head_p(head(rev_xs)))) {
         xaire_split_tail_clauses(tail(rev_xs), cons(head(rev_xs), clauses))
     } else {
@@ -3616,7 +3527,7 @@ pub fn xaire_split_tail_clauses(rev_xs: Val, clauses: Val) -> Val {
 }
 
 /// Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators.
-pub fn xaire_parse_clauses(xs: Val, facts: Val, src: Val, attrs: Val) -> Val {
+pub fn xaire_parse_clauses(xs: XaaeAnyList, facts: XaaeAnyList, src: Val, attrs: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_ok(vec![facts, src, reverse(attrs)])
     } else {
@@ -3649,7 +3560,7 @@ pub fn xaire_parse_clauses(xs: Val, facts: Val, src: Val, attrs: Val) -> Val {
 }
 
 /// Parses one SSA destination binding as `name` (default val) or `(name type)`.
-pub fn xaire_parse_dst_spec(spec: Val) -> Val {
+pub fn xaire_parse_dst_spec(spec: Val) -> XaaeParseRes {
     if (symbolp(spec) || stringp(spec)) {
         let nm = xaire_val_ident_str(spec);
         if nm.is_none() {
@@ -3673,26 +3584,17 @@ pub fn xaire_parse_dst_spec(spec: Val) -> Val {
 }
 
 /// Parses a list of SSA destination specifications for multi-result instructions.
-pub fn xaire_parse_dsts_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xaire_ok(reverse(acc))
-    } else {
-        let dr = xaire_parse_dst_spec(head(xs));
-        if al_truthy(xaire_err_p(dr)) {
-            dr
-        } else {
-            xaire_parse_dsts_loop(tail(xs), cons(tail(dr), acc))
-        }
-    }
+pub fn xaire_parse_dsts_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
+    xaire_parse_map_loop(xaire_parse_dst_spec, xs, acc)
 }
 
 /// Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
-pub fn xaire_single_typed_dst_p(dst_form: Val) -> Val {
+pub fn xaire_single_typed_dst_p(dst_form: Val) -> bool {
     (if pairp(dst_form) { (if al_truthy(xaire_proper_list_p(dst_form)) { ((xaire_list_len(dst_form) == 2) && ((!xaire_val_ident_str(head(dst_form)).is_none()) && (!(al_truthy(xaire_err_p(xaire_parse_type(nth(1, dst_form)))))))) } else { None }) } else { None })
 }
 
 /// Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).
-pub fn xaire_parse_dsts(dst_form: Val) -> Val {
+pub fn xaire_parse_dsts(dst_form: Val) -> XaaeParseRes {
     if dst_form.is_none() {
         xaire_ok(None)
     } else if symbolp(dst_form) {
@@ -3713,7 +3615,7 @@ pub fn xaire_parse_dsts(dst_form: Val) -> Val {
 }
 
 /// Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
-pub fn xaire_parse_inst(form: Val) -> Val {
+pub fn xaire_parse_inst(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)))) {
         xaire_err("malformed instruction")
     } else {
@@ -3762,7 +3664,7 @@ pub fn xaire_parse_inst(form: Val) -> Val {
 }
 
 /// Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
-pub fn xaire_split_switch_flat(xs: Val, acc: Val) -> Val {
+pub fn xaire_split_switch_flat(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_err("switch missing (default ...)")
     } else if al_truthy(xaire_default_clause_p(head(xs))) {
@@ -3773,7 +3675,7 @@ pub fn xaire_split_switch_flat(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a block terminator (`br`, `jump`, `switch`, `ret`, `tailcall*`, `h.catch-ret`, `trap`, `h.case`, `unreachable`).
-pub fn xaire_parse_term(form: Val) -> Val {
+pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)))) {
         xaire_err("malformed terminator")
     } else {
@@ -3884,7 +3786,7 @@ pub fn xaire_parse_term(form: Val) -> Val {
 }
 
 /// Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator.
-pub fn xaire_parse_blk_body(xs: Val, acc: Val) -> Val {
+pub fn xaire_parse_blk_body(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_err("block missing terminator")
     } else if tail(xs).is_none() {
@@ -3905,7 +3807,7 @@ pub fn xaire_parse_blk_body(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses `(block name (params...) [(attrs ...)] insts... term)` into a `blk` record with a vector of instructions.
-pub fn xaire_parse_block(form: Val) -> Val {
+pub fn xaire_parse_block(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 4))) {
         xaire_err("malformed block")
     } else {
@@ -3938,7 +3840,7 @@ pub fn xaire_parse_block(form: Val) -> Val {
 }
 
 /// Records declared parameter types into a function's `valtypes` map for width-sensitive AIR-L ops.
-pub fn xaire_reg_params_types(params: Val, valtypes: Val) -> Val {
+pub fn xaire_reg_params_types(params: XaaeAnyList, valtypes: XaaeStrMap) -> XaaeStrMap {
     if params.is_none() {
         valtypes
     } else {
@@ -3948,7 +3850,7 @@ pub fn xaire_reg_params_types(params: Val, valtypes: Val) -> Val {
 }
 
 /// Records declared SSA destination types into a function's `valtypes` map.
-pub fn xaire_reg_dsts_types(dsts: Val, op: Val, args: Val, valtypes: Val) -> Val {
+pub fn xaire_reg_dsts_types(dsts: XaaeAnyList, op: String, args: XaaeAnyList, valtypes: XaaeStrMap) -> XaaeStrMap {
     if dsts.is_none() {
         valtypes
     } else {
@@ -3962,7 +3864,7 @@ pub fn xaire_reg_dsts_types(dsts: Val, op: Val, args: Val, valtypes: Val) -> Val
 }
 
 /// Walks a block's instruction vector to register all SSA destination types in `valtypes`.
-pub fn xaire_reg_insts_types(insts: Val, i: Val, n: Val, valtypes: Val) -> Val {
+pub fn xaire_reg_insts_types(insts: XaaeAnyVec, i: i64, n: i64, valtypes: XaaeStrMap) -> XaaeStrMap {
     if (i >= n) {
         valtypes
     } else {
@@ -3972,7 +3874,7 @@ pub fn xaire_reg_insts_types(insts: Val, i: Val, n: Val, valtypes: Val) -> Val {
 }
 
 /// Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-pub fn xaire_parse_blocks_loop(bforms: Val, blk_map: Val, first_blk: Val, valtypes: Val) -> Val {
+pub fn xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_blk: Val, valtypes: XaaeStrMap) -> XaaeParseRes {
     if bforms.is_none() {
         xaire_ok(vec![blk_map, first_blk, valtypes])
     } else {
@@ -3992,7 +3894,7 @@ pub fn xaire_parse_blocks_loop(bforms: Val, blk_map: Val, first_blk: Val, valtyp
 }
 
 /// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
-pub fn xaire_parse_func(form: Val) -> Val {
+pub fn xaire_parse_func(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(xaire_proper_list_p(form)) && (xaire_list_len(form) >= 4))) {
         xaire_err("malformed func")
     } else {
@@ -4037,12 +3939,12 @@ pub fn xaire_parse_func(form: Val) -> Val {
 }
 
 /// Checks that a data payload element is an integer byte in 0..255.
-pub fn xaire_byte_int_p(x: Val) -> Val {
+pub fn xaire_byte_int_p(x: Val) -> bool {
     (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= 255))))
 }
 
 /// Validates that a list contains only integer byte values 0..255.
-pub fn xaire_byte_list_ok_p(xs: Val) -> Val {
+pub fn xaire_byte_list_ok_p(xs: Val) -> bool {
     if xs.is_none() {
         true
     } else if pairp(xs) {
@@ -4057,7 +3959,7 @@ pub fn xaire_byte_list_ok_p(xs: Val) -> Val {
 }
 
 /// Validates and extracts byte elements 0..255 from a vector data payload.
-pub fn xaire_byte_vec_to_list(v: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_byte_vec_to_list(v: XaaeAnyVec, i: i64, n: i64, acc: XaaeIntList) -> Val {
     if (i >= n) {
         (true, reverse(acc))
     } else {
@@ -4082,7 +3984,7 @@ pub fn xaire_extract_byte_list(payload: Val) -> Val {
 }
 
 /// Converts a list of byte integers into a host byte-string.
-pub fn xaire_byte_list_to_str_loop(bs: Val, acc: Val) -> Val {
+pub fn xaire_byte_list_to_str_loop(bs: XaaeIntList, acc: XaaeStrList) -> String {
     if bs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -4091,7 +3993,7 @@ pub fn xaire_byte_list_to_str_loop(bs: Val, acc: Val) -> Val {
 }
 
 /// Encodes a host string as a NUL-terminated list of byte integers for `raw` data materialization.
-pub fn xaire_str_to_cbytes_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_str_to_cbytes_loop(s: String, i: i64, n: i64, acc: XaaeIntList) -> XaaeIntList {
     if (i >= n) {
         reverse(cons(0, acc))
     } else {
@@ -4100,7 +4002,7 @@ pub fn xaire_str_to_cbytes_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
-pub fn xaire_resolve_data_val(kind: Val, payload: Val) -> Val {
+pub fn xaire_resolve_data_val(kind: String, payload: Val) -> Val {
     if (kind == "string") {
         (true, (if stringp(payload) { payload } else { payload.to_string() }))
     } else if (kind == "bytes") {
@@ -4150,7 +4052,7 @@ pub fn xaire_resolve_data_val(kind: Val, payload: Val) -> Val {
 }
 
 /// Parses top-level `(air-module ...)` items (`attrs`, `data`, `func`) into data/function maps and declaration order.
-pub fn xaire_parse_mod_items(items: Val, data_map: Val, fn_map: Val, fn_order: Val) -> Val {
+pub fn xaire_parse_mod_items(items: XaaeAnyList, data_map: XaaeStrMap, fn_map: XaaeStrMap, fn_order: XaaeStrList) -> XaaeParseRes {
     if items.is_none() {
         xaire_ok(vec![data_map, fn_map, reverse(fn_order)])
     } else {
@@ -4195,7 +4097,7 @@ pub fn xaire_parse_mod_items(items: Val, data_map: Val, fn_map: Val, fn_order: V
 }
 
 /// Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing.
-pub fn xaire_parse_module(src: Val) -> Val {
+pub fn xaire_parse_module(src: Val) -> XaaeParseRes {
     if (!stringp(src)) {
         xaire_err("expected string AIR source")
     } else {
@@ -4227,127 +4129,127 @@ pub fn xaire_parse_module(src: Val) -> Val {
 }
 
 /// Reads slot 0 of engine state: the currently executing function record.
-pub fn xaire_st_fn(st: Val) -> Val {
+pub fn xaire_st_fn(st: XaaeAnyList) -> XaaeAnyList {
     nth(0, st)
 }
 
 /// Reads slot 1 of engine state: the currently executing basic block record.
-pub fn xaire_st_blk(st: Val) -> Val {
+pub fn xaire_st_blk(st: XaaeAnyList) -> XaaeAnyList {
     nth(1, st)
 }
 
 /// Reads slot 2 of engine state: the instruction index within the current block.
-pub fn xaire_st_pc(st: Val) -> Val {
+pub fn xaire_st_pc(st: XaaeAnyList) -> i64 {
     nth(2, st)
 }
 
 /// Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-pub fn xaire_st_env(st: Val) -> Val {
+pub fn xaire_st_env(st: XaaeAnyList) -> XaaeEnvMap {
     nth(3, st)
 }
 
 /// Reads slot 4 of engine state: the explicit call-return frame stack.
-pub fn xaire_st_cstk(st: Val) -> Val {
+pub fn xaire_st_cstk(st: XaaeAnyList) -> XaaeAnyList {
     nth(4, st)
 }
 
 /// Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-pub fn xaire_st_kstk(st: Val) -> Val {
+pub fn xaire_st_kstk(st: XaaeAnyList) -> XaaeAnyList {
     nth(5, st)
 }
 
 /// Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-pub fn xaire_st_astk(st: Val) -> Val {
+pub fn xaire_st_astk(st: XaaeAnyList) -> XaaeArenaStack {
     nth(6, st)
 }
 
 /// Reads slot 7 of engine state: the next monotonic arena generation counter.
-pub fn xaire_st_ngen(st: Val) -> Val {
+pub fn xaire_st_ngen(st: XaaeAnyList) -> i64 {
     nth(7, st)
 }
 
 /// Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-pub fn xaire_st_dgen(st: Val) -> Val {
+pub fn xaire_st_dgen(st: XaaeAnyList) -> XaaeGenSet {
     nth(8, st)
 }
 
 /// Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-pub fn xaire_st_agen(st: Val) -> Val {
+pub fn xaire_st_agen(st: XaaeAnyList) -> XaaeIntMap {
     nth(9, st)
 }
 
 /// Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-pub fn xaire_st_mem(st: Val) -> Val {
+pub fn xaire_st_mem(st: XaaeAnyList) -> XaaeMemMap {
     nth(10, st)
 }
 
 /// Reads slot 11 of engine state: the virtual heap bump pointer.
-pub fn xaire_st_hp(st: Val) -> Val {
+pub fn xaire_st_hp(st: XaaeAnyList) -> Val {
     nth(11, st)
 }
 
 /// Reads slot 12 of engine state: the simulated Thread Context slot map.
-pub fn xaire_st_tc(st: Val) -> Val {
+pub fn xaire_st_tc(st: XaaeAnyList) -> XaaeMemMap {
     nth(12, st)
 }
 
 /// Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-pub fn xaire_st_fuel(st: Val) -> Val {
+pub fn xaire_st_fuel(st: XaaeAnyList) -> Val {
     nth(13, st)
 }
 
 /// Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-pub fn xaire_st_cyc(st: Val) -> Val {
+pub fn xaire_st_cyc(st: XaaeAnyList) -> Val {
     nth(14, st)
 }
 
 /// Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-pub fn xaire_st_data(st: Val) -> Val {
+pub fn xaire_st_data(st: XaaeAnyList) -> XaaeStrMap {
     nth(15, st)
 }
 
 /// Reads slot 16 of engine state: the module function-name-to-record map.
-pub fn xaire_st_fmap(st: Val) -> Val {
+pub fn xaire_st_fmap(st: XaaeAnyList) -> XaaeStrMap {
     nth(16, st)
 }
 
 /// Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-pub fn xaire_st_chkf(st: Val) -> Val {
+pub fn xaire_st_chkf(st: XaaeAnyList) -> bool {
     nth(17, st)
 }
 
 /// Reads slot 18 of engine state: the next monotonic call frame id counter.
-pub fn xaire_st_nfid(st: Val) -> Val {
+pub fn xaire_st_nfid(st: XaaeAnyList) -> i64 {
     nth(18, st)
 }
 
 /// Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-pub fn xaire_st_cfid(st: Val) -> Val {
+pub fn xaire_st_cfid(st: XaaeAnyList) -> i64 {
     nth(19, st)
 }
 
 /// Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-pub fn xaire_st_asize(st: Val) -> Val {
+pub fn xaire_st_asize(st: XaaeAnyList) -> XaaeIntMap {
     nth(20, st)
 }
 
 /// Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-pub fn xaire_st_cur_clo(st: Val) -> Val {
+pub fn xaire_st_cur_clo(st: XaaeAnyList) -> Val {
     nth(21, st)
 }
 
 /// Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-pub fn xaire_st_with_pc(st: Val, fn_: Val, blk: Val, pc: Val, env: Val) -> Val {
+pub fn xaire_st_with_pc(st: XaaeAnyList, fn_: XaaeAnyList, blk: XaaeAnyList, pc: i64, env: XaaeEnvMap) -> XaaeAnyList {
     vec![fn_, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
 }
 
 /// Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-pub fn xaire_st_with_mem(st: Val, pc: Val, env: Val, agen: Val, mem: Val, hp: Val, tc: Val, fuel_cost: Val, asize: Val) -> Val {
+pub fn xaire_st_with_mem(st: XaaeAnyList, pc: i64, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Val, tc: XaaeMemMap, fuel_cost: Val, asize: XaaeIntMap) -> XaaeAnyList {
     vec![nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuel_cost), (nth(14, st) + fuel_cost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)]
 }
 
 /// Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
-pub fn xaire_req_int(v: Val, op: Val) -> Val {
+pub fn xaire_req_int(v: Val, op: String) -> Val {
     let n = xaire_unwrap_int(v);
     if numberp(n) {
         (true, n)
@@ -4357,7 +4259,7 @@ pub fn xaire_req_int(v: Val, op: Val) -> Val {
 }
 
 /// Unwraps an f64 operand or returns a `type` trap naming the instruction.
-pub fn xaire_req_f64(v: Val, op: Val) -> Val {
+pub fn xaire_req_f64(v: Val, op: String) -> Val {
     let x = xaire_unwrap_f64(v);
     if f64p(x) {
         (true, x)
@@ -4367,7 +4269,7 @@ pub fn xaire_req_f64(v: Val, op: Val) -> Val {
 }
 
 /// Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
-pub fn xaire_eval_op(op: Val, env: Val, mod_data: Val, valtypes: Val) -> Val {
+pub fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
     let tag = head(op);
     if al_eq(tag, sym("var")) {
         let nm = nth(1, op);
@@ -4403,7 +4305,7 @@ pub fn xaire_eval_op(op: Val, env: Val, mod_data: Val, valtypes: Val) -> Val {
 }
 
 /// Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
-pub fn xaire_eval_ops_loop(ops: Val, env: Val, mod_data: Val, valtypes: Val, acc: Val) -> Val {
+pub fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList) -> Val {
     if ops.is_none() {
         (true, reverse(acc))
     } else {
@@ -4417,15 +4319,10 @@ pub fn xaire_eval_ops_loop(ops: Val, env: Val, mod_data: Val, valtypes: Val, acc
 }
 
 /// Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`.
-pub fn xaire_op_val_type(op: Val, valtypes: Val) -> Val {
+pub fn xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap) -> Val {
     let tag = head(op);
     if al_eq(tag, sym("var")) {
-        let t1 = valtypes.get(nth(1, op));
-        if t1.is_none() {
-            "val"
-        } else {
-            t1
-        }
+        al_map_get_or(valtypes, nth(1, op), "val")
     } else if al_eq(tag, sym("imm-i")) {
         "i64"
     } else if al_eq(tag, sym("imm-f")) {
@@ -4436,7 +4333,7 @@ pub fn xaire_op_val_type(op: Val, valtypes: Val) -> Val {
 }
 
 /// Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
-pub fn xaire_bind_params_env(params: Val, vals: Val, env: Val, ctx: Val) -> Val {
+pub fn xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: String) -> Val {
     if (params.is_none() && vals.is_none()) {
         (true, env)
     } else if (params.is_none() || vals.is_none()) {
@@ -4447,7 +4344,7 @@ pub fn xaire_bind_params_env(params: Val, vals: Val, env: Val, ctx: Val) -> Val 
 }
 
 /// Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
-pub fn xaire_check_params_facts(params: Val, env: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+pub fn xaire_check_params_facts(params: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     if params.is_none() {
         (true, None)
     } else {
@@ -4468,7 +4365,7 @@ pub fn xaire_check_params_facts(params: Val, env: Val, dead_gens: Val, mem: Val,
 }
 
 /// Binds function or block parameters with arity checking and optional `--check-facts` verification.
-pub fn xaire_bind_params_loop(params: Val, vals: Val, env: Val, chk_facts: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+pub fn xaire_bind_params_loop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     let (ok, nenv) = xaire_bind_params_env(params, vals, env, ctx);
     if ok.is_none() {
         (None, nenv)
@@ -4485,7 +4382,7 @@ pub fn xaire_bind_params_loop(params: Val, vals: Val, env: Val, chk_facts: Val, 
 }
 
 /// Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
-pub fn xaire_bind_dsts_loop(dsts: Val, vals: Val, env: Val, facts: Val, chk_facts: Val, dead_gens: Val, mem: Val, ctx: Val) -> Val {
+pub fn xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     if dsts.is_none() {
         (true, env)
     } else if vals.is_none() {
@@ -4509,7 +4406,7 @@ pub fn xaire_bind_dsts_loop(dsts: Val, vals: Val, env: Val, facts: Val, chk_fact
 }
 
 /// Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-pub fn xaire_jump_to_blk(st: Val, fn_: Val, bname: Val, edge_arg_ops: Val) -> Val {
+pub fn xaire_jump_to_blk(st: XaaeAnyList, fn_: XaaeAnyList, bname: String, edge_arg_ops: XaaeAnyList) -> Val {
     let blk_map = nth(4, fn_);
     let tblk = blk_map.get(bname);
     if tblk.is_none() {
@@ -4533,7 +4430,7 @@ pub fn xaire_jump_to_blk(st: Val, fn_: Val, bname: Val, edge_arg_ops: Val) -> Va
 }
 
 /// Pops any stale `h.catch.enter` entries owned by frames deeper than the returning frame id.
-pub fn xaire_drop_catches_for_frame(kstk: Val, rfid: Val) -> Val {
+pub fn xaire_drop_catches_for_frame(kstk: XaaeAnyList, rfid: i64) -> XaaeAnyList {
     if kstk.is_none() {
         None
     } else if (nth(0, head(kstk)) > rfid) {
@@ -4544,7 +4441,7 @@ pub fn xaire_drop_catches_for_frame(kstk: Val, rfid: Val) -> Val {
 }
 
 /// Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
-pub fn xaire_unwind_arenas_to(astk: Val, target_depth: Val, dgen: Val) -> Val {
+pub fn xaire_unwind_arenas_to(astk: XaaeArenaStack, target_depth: i64, dgen: XaaeGenSet) -> (XaaeArenaStack, XaaeGenSet) {
     if (xaire_list_len(astk) <= target_depth) {
         cons(astk, dgen)
     } else {
@@ -4553,7 +4450,7 @@ pub fn xaire_unwind_arenas_to(astk: Val, target_depth: Val, dgen: Val) -> Val {
 }
 
 /// Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses.
-pub fn xaire_str_hash56_loop(s: Val, i: Val, n: Val, h: Val) -> Val {
+pub fn xaire_str_hash56_loop(s: String, i: i64, n: i64, h: i64) -> i64 {
     if (i >= n) {
         (1 + al_mod(h, 72057594037927935))
     } else {
@@ -4562,12 +4459,12 @@ pub fn xaire_str_hash56_loop(s: Val, i: Val, n: Val, h: Val) -> Val {
 }
 
 /// Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers.
-pub fn xaire_str_hash56(s: Val) -> Val {
+pub fn xaire_str_hash56(s: String) -> i64 {
     xaire_str_hash56_loop(s, 0, s.len(), 2166136261)
 }
 
 /// Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
-pub fn xaire_rt_num_binop(rname: Val, vals: Val, dgen: Val, astk: Val) -> Val {
+pub fn xaire_rt_num_binop(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack) -> Val {
     if (!(xaire_list_len(vals) == 2)) {
         (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
     } else {
@@ -4596,7 +4493,7 @@ pub fn xaire_rt_num_binop(rname: Val, vals: Val, dgen: Val, astk: Val) -> Val {
 }
 
 /// Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
-pub fn xaire_rt_num_cmp(rname: Val, vals: Val, dgen: Val) -> Val {
+pub fn xaire_rt_num_cmp(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet) -> Val {
     if (!(xaire_list_len(vals) == 2)) {
         (None, vec![sym("trap"), "arity", concat(rname, " expects 2 args")])
     } else {
@@ -4621,7 +4518,7 @@ pub fn xaire_rt_num_cmp(rname: Val, vals: Val, dgen: Val) -> Val {
 }
 
 /// Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines.
-pub fn xaire_check_str_range(s_op: Val, i_op: Val, j_op: Val, dgen: Val, opname: Val) -> Val {
+pub fn xaire_check_str_range(s_op: Val, i_op: Val, j_op: Val, dgen: XaaeGenSet, opname: String) -> Val {
     let (ok1, ds) = xaire_deref(s_op, dgen);
     if ok1.is_none() {
         (None, ds)
@@ -4647,7 +4544,7 @@ pub fn xaire_check_str_range(s_op: Val, i_op: Val, j_op: Val, dgen: Val, opname:
 }
 
 /// Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word.
-pub fn xaire_href_totb(addr: Val, mem: Val) -> Val {
+pub fn xaire_href_totb(addr: Val, mem: XaaeMemMap) -> Val {
     let w = mem.get(addr);
     if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
         al_div(nth(1, w), 256)
@@ -4659,7 +4556,7 @@ pub fn xaire_href_totb(addr: Val, mem: Val) -> Val {
 }
 
 /// Reads all boxed `val` elements of a tag-5 heap vector href (header kind 104) into a host list.
-pub fn xaire_href_vec_to_list(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_href_vec_to_list(mem: XaaeMemMap, addr: Val, i: i64, n: i64, acc: XaaeAnyList) -> XaaeAnyList {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -4668,7 +4565,7 @@ pub fn xaire_href_vec_to_list(mem: Val, addr: Val, i: Val, n: Val, acc: Val) -> 
 }
 
 /// Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`.
-pub fn xaire_rt_unbox_f64(v: Val, dgen: Val, mem: Val) -> Val {
+pub fn xaire_rt_unbox_f64(v: Val, dgen: XaaeGenSet, mem: XaaeMemMap) -> Val {
     let (okd, dv) = xaire_deref(v, dgen);
     if okd.is_none() {
         (None, dv)
@@ -4689,7 +4586,7 @@ pub fn xaire_rt_unbox_f64(v: Val, dgen: Val, mem: Val) -> Val {
 }
 
 /// Runtime routine fallback for call.rt / tailcall.rt
-pub fn xaire_call_rt(rname: Val, vals: Val, st: Val) -> Val {
+pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
     let astk = xaire_st_astk(st);
     let dgen = xaire_st_dgen(st);
     let agen = xaire_st_agen(st);
@@ -5158,29 +5055,21 @@ pub fn xaire_call_rt(rname: Val, vals: Val, st: Val) -> Val {
 }
 
 /// Checks that every element in a list is a host number.
-pub fn xaire_all_nums_p(xs: Val) -> Val {
-    if xs.is_none() {
-        true
-    } else if numberp(head(xs)) {
-        xaire_all_nums_p(tail(xs))
-    } else {
-        None
-    }
+pub fn xaire_all_nums_p(xs: XaaeAnyList) -> bool {
+    xaire_list_every((|x| {
+    numberp(x)
+}), xs)
 }
 
 /// Checks that every element in a list is a host string for string concatenation routines.
-pub fn xaire_all_strs_p(xs: Val) -> Val {
-    if xs.is_none() {
-        true
-    } else if stringp(head(xs)) {
-        xaire_all_strs_p(tail(xs))
-    } else {
-        None
-    }
+pub fn xaire_all_strs_p(xs: XaaeAnyList) -> bool {
+    xaire_list_every((|x| {
+    stringp(x)
+}), xs)
 }
 
 /// Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-pub fn xaire_deref_list(xs: Val, dead_gens: Val, acc: Val) -> Val {
+pub fn xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList) -> Val {
     if xs.is_none() {
         (true, reverse(acc))
     } else {
@@ -5194,7 +5083,7 @@ pub fn xaire_deref_list(xs: Val, dead_gens: Val, acc: Val) -> Val {
 }
 
 /// Check integer index (raw i64 or val int) and support negative indexing
-pub fn xaire_resolve_idx(iv: Val, len_n: Val, opname: Val) -> Val {
+pub fn xaire_resolve_idx(iv: Val, len_n: i64, opname: String) -> Val {
     let idx = xaire_unwrap_strict_int(iv);
     if idx.is_none() {
         (None, vec![sym("trap"), "type", concat(opname, ": index must be integer")])
@@ -5209,7 +5098,7 @@ pub fn xaire_resolve_idx(iv: Val, len_n: Val, opname: Val) -> Val {
 }
 
 /// Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
-pub fn xaire_eval_h_num_op(op: Val, a: Val, b: Val, astk: Val) -> Val {
+pub fn xaire_eval_h_num_op(op: String, a: Val, b: Val, astk: XaaeArenaStack) -> Val {
     if ((!numberp(a)) || (!numberp(b))) {
         (None, vec![sym("trap"), "type", concat(op, ": expected integer operands")])
     } else if (op == "h.add") {
@@ -5241,7 +5130,7 @@ pub fn xaire_eval_h_num_op(op: Val, a: Val, b: Val, astk: Val) -> Val {
 }
 
 /// Evaluates 61-bit wrapping fixnum arithmetic and bitwise/shift-mod-64 ops (`h.fx.*`), trapping on non-fixnums or div0.
-pub fn xaire_eval_h_fx_op(op: Val, a: Val, b: Val) -> Val {
+pub fn xaire_eval_h_fx_op(op: String, a: Val, b: Val) -> Val {
     if ((!al_truthy(xaire_fixnum_p(a))) || (!al_truthy(xaire_fixnum_p(b)))) {
         (None, vec![sym("trap"), "type", concat(op, ": expected fixnum operands")])
     } else if (op == "h.fx.add") {
@@ -5278,7 +5167,7 @@ pub fn xaire_eval_h_fx_op(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
-pub fn xaire_eval_h_cmp(op: Val, a: Val, b: Val, dead_gens: Val, mem: Val) -> Val {
+pub fn xaire_eval_h_cmp(op: String, a: Val, b: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     if (op == "h.eq") {
         let res = (if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) { ((nth(1, a) == nth(1, b)) && (nth(2, a) == nth(2, b))) } else { al_eq(a, b) });
         (true, xaire_mk_b1(res))
@@ -5309,7 +5198,7 @@ pub fn xaire_eval_h_cmp(op: Val, a: Val, b: Val, dead_gens: Val, mem: Val) -> Va
 
 /// Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
 /// edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
-pub fn xaire_eval_l_int2(op: Val, a: Val, b: Val, w: Val) -> Val {
+pub fn xaire_eval_l_int2(op: String, a: Val, b: Val, w: i64) -> Val {
     if (op == "l.add") {
         (true, xaire_mk_int_typed((a + b), (if (w == 64) { "i64" } else { concat("i", w.to_string()) })))
     } else if (op == "l.sub") {
@@ -5422,7 +5311,7 @@ pub fn xaire_host_tag5_subtag(dv: Val) -> Val {
 }
 
 /// Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
-pub fn xaire_host_load_shortcut(op: Val, mty: Val, base: Val, off: Val, dgen: Val) -> Val {
+pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen: XaaeGenSet) -> Val {
     if (!((op == "l.load") || (op == "l.load.imm") || (op == "l.load.vol"))) {
         (None, None)
     } else {
@@ -5496,7 +5385,7 @@ pub fn xaire_host_load_shortcut(op: Val, mty: Val, base: Val, off: Val, dgen: Va
 }
 
 /// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
-pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty: Val, dgen: Val) -> Val {
+pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty: Val, dgen: XaaeGenSet) -> Val {
     let (okd, dv) = xaire_deref(base, dgen);
     if okd.is_none() {
         (sym("err"), dv)
@@ -5510,7 +5399,7 @@ pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty
 }
 
 /// Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
-pub fn xaire_eval_l_ovf(op: Val, a: Val, b: Val) -> Val {
+pub fn xaire_eval_l_ovf(op: String, a: Val, b: Val) -> Val {
     let sa = xaire_i64_wrap(a);
     let sb = xaire_i64_wrap(b);
     if (op == "l.add.ovf") {
@@ -5542,7 +5431,7 @@ pub fn xaire_eval_l_ovf(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Evaluates signed and unsigned 64-bit AIR-L integer comparisons (`l.eq`..`l.uge`) returning a `b1`.
-pub fn xaire_eval_l_cmp(op: Val, a: Val, b: Val) -> Val {
+pub fn xaire_eval_l_cmp(op: String, a: Val, b: Val) -> Val {
     let sa = xaire_i64_wrap(a);
     let sb = xaire_i64_wrap(b);
     let ua = xaire_uwrap(a, 64);
@@ -5551,7 +5440,7 @@ pub fn xaire_eval_l_cmp(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel.
-pub fn xaire_eval_l_float(op: Val, args: Val, d0ty: Val) -> Val {
+pub fn xaire_eval_l_float(op: String, args: XaaeAnyList, d0ty: Val) -> Val {
     let is_f32 = (d0ty == "f32");
     if (op == "l.fadd") {
         if (xaire_list_len(args) < 2) {
@@ -5706,7 +5595,7 @@ pub fn xaire_eval_l_float(op: Val, args: Val, d0ty: Val) -> Val {
 
 /// SIMD helpers (float lanes stored as raw bits u64/u32)
 /// Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
-pub fn xaire_simd_lane_to_f64(ety: Val, bits: Val) -> Val {
+pub fn xaire_simd_lane_to_f64(ety: String, bits: Val) -> f64 {
     if (ety == "f32") {
         xaire_bits32_to_f64(bits)
     } else {
@@ -5715,7 +5604,7 @@ pub fn xaire_simd_lane_to_f64(ety: Val, bits: Val) -> Val {
 }
 
 /// Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern.
-pub fn xaire_simd_f64_to_lane(ety: Val, fv: Val) -> Val {
+pub fn xaire_simd_f64_to_lane(ety: String, fv: f64) -> Val {
     if (ety == "f32") {
         xaire_f64_to_bits32(fv)
     } else {
@@ -5724,7 +5613,7 @@ pub fn xaire_simd_f64_to_lane(ety: Val, fv: Val) -> Val {
 }
 
 /// Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap.
-pub fn xaire_simd_lane_add(ety: Val, a: Val, b: Val) -> Val {
+pub fn xaire_simd_lane_add(ety: String, a: Val, b: Val) -> Val {
     if ((ety == "f64") || (ety == "f32")) {
         let fa = xaire_simd_lane_to_f64(ety, a);
         let fb = xaire_simd_lane_to_f64(ety, b);
@@ -5742,7 +5631,7 @@ pub fn xaire_simd_lane_add(ety: Val, a: Val, b: Val) -> Val {
 }
 
 /// Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
-pub fn xaire_simd_lane_mul(ety: Val, a: Val, b: Val) -> Val {
+pub fn xaire_simd_lane_mul(ety: String, a: Val, b: Val) -> Val {
     if ((ety == "f64") || (ety == "f32")) {
         let fa = xaire_simd_lane_to_f64(ety, a);
         let fb = xaire_simd_lane_to_f64(ety, b);
@@ -5760,7 +5649,7 @@ pub fn xaire_simd_lane_mul(ety: Val, a: Val, b: Val) -> Val {
 }
 
 /// Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math.
-pub fn xaire_simd_lane_fma(ety: Val, a: Val, b: Val, c: Val) -> Val {
+pub fn xaire_simd_lane_fma(ety: String, a: Val, b: Val, c: Val) -> Val {
     if ((ety == "f64") || (ety == "f32")) {
         let fa = xaire_simd_lane_to_f64(ety, a);
         let fb = xaire_simd_lane_to_f64(ety, b);
@@ -5772,7 +5661,7 @@ pub fn xaire_simd_lane_fma(ety: Val, a: Val, b: Val, c: Val) -> Val {
 }
 
 /// Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise).
-pub fn xaire_simd_lane_cmpeq(ety: Val, a: Val, b: Val) -> Val {
+pub fn xaire_simd_lane_cmpeq(ety: String, a: Val, b: Val) -> Val {
     if ((ety == "f64") || (ety == "f32")) {
         let fa = xaire_simd_lane_to_f64(ety, a);
         let fb = xaire_simd_lane_to_f64(ety, b);
@@ -5794,7 +5683,7 @@ pub fn xaire_simd_lane_cmpeq(ety: Val, a: Val, b: Val) -> Val {
 }
 
 /// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
-pub fn xaire_simd_map2(op: Val, ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
+pub fn xaire_simd_map2(op: String, ety: String, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if (xs.is_none() || ys.is_none()) {
         reverse(acc)
     } else {
@@ -5806,7 +5695,7 @@ pub fn xaire_simd_map2(op: Val, ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
 }
 
 /// Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
-pub fn xaire_simd_map3(ety: Val, xs: Val, ys: Val, zs: Val, acc: Val) -> Val {
+pub fn xaire_simd_map3(ety: String, xs: XaaeAnyList, ys: XaaeAnyList, zs: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if (xs.is_none() || ys.is_none() || zs.is_none()) {
         reverse(acc)
     } else {
@@ -5815,7 +5704,7 @@ pub fn xaire_simd_map3(ety: Val, xs: Val, ys: Val, zs: Val, acc: Val) -> Val {
 }
 
 /// Builds a lane list of length n filled with a single broadcast scalar value.
-pub fn xaire_simd_bcast_loop(n: Val, v: Val, acc: Val) -> Val {
+pub fn xaire_simd_bcast_loop<A>(n: i64, v: A, acc: Vec<A>) -> Vec<A> {
     if (n <= 0) {
         acc
     } else {
@@ -5824,7 +5713,7 @@ pub fn xaire_simd_bcast_loop(n: Val, v: Val, acc: Val) -> Val {
 }
 
 /// Loads n contiguous little-endian SIMD lanes from virtual memory (keeping float lanes as raw bits).
-pub fn xaire_simd_load_loop(mem: Val, addr: Val, ety: Val, eb: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_simd_load_loop(mem: XaaeMemMap, addr: Val, ety: String, eb: i64, i: i64, n: i64, acc: XaaeAnyList) -> XaaeAnyList {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -5834,7 +5723,7 @@ pub fn xaire_simd_load_loop(mem: Val, addr: Val, ety: Val, eb: Val, i: Val, n: V
 }
 
 /// Stores SIMD lane values contiguously into virtual memory in little-endian element order.
-pub fn xaire_simd_store_loop(mem: Val, addr: Val, ety: Val, eb: Val, elems: Val, i: Val) -> Val {
+pub fn xaire_simd_store_loop(mem: XaaeMemMap, addr: Val, ety: String, eb: i64, elems: XaaeAnyList, i: i64) -> XaaeMemMap {
     if elems.is_none() {
         mem
     } else {
@@ -5844,7 +5733,7 @@ pub fn xaire_simd_store_loop(mem: Val, addr: Val, ety: Val, eb: Val, elems: Val,
 }
 
 /// Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
-pub fn xaire_simd_movemask_loop(ety: Val, elems: Val, bit: Val, acc: Val) -> Val {
+pub fn xaire_simd_movemask_loop(ety: String, elems: XaaeAnyList, bit: Val, acc: Val) -> Val {
     if elems.is_none() {
         acc
     } else {
@@ -5854,11 +5743,13 @@ pub fn xaire_simd_movemask_loop(ety: Val, elems: Val, bit: Val, acc: Val) -> Val
     }
 }
 
-pub fn xaire_simd_vec_matches_mty_p(v0: Val, mty: Val) -> Val {
+/// Verifies that a SIMD vector value matches an optional explicit `(vec ETY LANES)` type operand.
+pub fn xaire_simd_vec_matches_mty_p(v0: XaaeAnyList, mty: Val) -> bool {
     (mty.is_none() || (pairp(mty) && (al_eq(head(mty), sym("vec")) && ((nth(1, mty) == nth(1, v0)) && (nth(2, mty) == xaire_list_len(nth(2, v0)))))))
 }
 
-pub fn xaire_simd_reduce_op_ok_p(rop: Val, is_fl: Val) -> Val {
+/// Checks whether a horizontal `v.reduce` reduction operator is valid for integer or float lanes.
+pub fn xaire_simd_reduce_op_ok_p(rop: String, is_fl: bool) -> bool {
     if ((rop == "add") || (rop == "mul") || (rop == "min") || (rop == "max")) {
         true
     } else if ((rop == "and") || (rop == "or") || (rop == "xor")) {
@@ -5869,7 +5760,7 @@ pub fn xaire_simd_reduce_op_ok_p(rop: Val, is_fl: Val) -> Val {
 }
 
 /// Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
-pub fn xaire_simd_reduce_loop(rop: Val, ety: Val, elems: Val, acc: Val) -> Val {
+pub fn xaire_simd_reduce_loop(rop: String, ety: String, elems: XaaeAnyList, acc: Val) -> Val {
     if elems.is_none() {
         acc
     } else {
@@ -5896,13 +5787,13 @@ pub fn xaire_simd_reduce_loop(rop: Val, ety: Val, elems: Val, acc: Val) -> Val {
 }
 
 /// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
-pub fn xaire_cpu_has_p(feat: Val) -> Val {
+pub fn xaire_cpu_has_p(feat: String) -> bool {
     let f = string_downcase(feat);
     ((f == "avx2") || ((f == "fma") || ((f == "sse2") || ((f == "sse4.2") || ((f == "lzcnt") || ((f == "tzcnt") || ((f == "popcnt") || ((f == "bmi1") || (f == "bmi2")))))))))
 }
 
 /// Separates an optional leading `imm-type` operand from the remaining instruction operands.
-pub fn xaire_extract_mty_and_rest(args: Val, default_ty: Val) -> Val {
+pub fn xaire_extract_mty_and_rest(args: XaaeAnyList, default_ty: Val) -> (Val, XaaeAnyList) {
     if (pairp(args) && al_eq(head(head(args)), sym("imm-type"))) {
         cons(nth(1, head(args)), tail(args))
     } else {
@@ -5911,7 +5802,7 @@ pub fn xaire_extract_mty_and_rest(args: Val, default_ty: Val) -> Val {
 }
 
 /// Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
-pub fn xaire_cas_eq_p(mty: Val, cur: Val, expv: Val) -> Val {
+pub fn xaire_cas_eq_p(mty: Val, cur: Val, expv: Val) -> bool {
     if (mty == "val") {
         if (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) && al_truthy(xaire_tag_head_p(expv, sym("xaire-href")))) {
             ((nth(1, cur) == nth(1, expv)) && (nth(2, cur) == nth(2, expv)))
@@ -5937,7 +5828,7 @@ pub fn xaire_cas_eq_p(mty: Val, cur: Val, expv: Val) -> Val {
 }
 
 /// Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-pub fn xaire_eval_l_mem(inst: Val, st: Val) -> Val {
+pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeAnyList) -> Val {
     let op = nth(2, inst);
     let args = nth(3, inst);
     let dsts = nth(1, inst);
@@ -6493,7 +6384,7 @@ pub fn xaire_eval_l_mem(inst: Val, st: Val) -> Val {
 }
 
 /// Initializes payload slots (from offset 8 to limit) of an `l.alloc.fill` allocation with a repeated fill value.
-pub fn xaire_alloc_fill_loop(mem: Val, base: Val, off: Val, limit: Val, v: Val) -> Val {
+pub fn xaire_alloc_fill_loop(mem: XaaeMemMap, base: Val, off: Val, limit: Val, v: Val) -> XaaeMemMap {
     if (off >= limit) {
         mem
     } else {
@@ -6503,7 +6394,7 @@ pub fn xaire_alloc_fill_loop(mem: Val, base: Val, off: Val, limit: Val, v: Val) 
 
 /// Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
 /// `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
-pub fn xaire_eval_simd(inst: Val, st: Val) -> Val {
+pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeAnyList) -> Val {
     let op = nth(2, inst);
     let args = nth(3, inst);
     let dsts = nth(1, inst);
@@ -6757,7 +6648,7 @@ pub fn xaire_eval_simd(inst: Val, st: Val) -> Val {
 }
 
 /// Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
-pub fn xaire_match_sw_key_p(v: Val, kdesc: Val) -> Val {
+pub fn xaire_match_sw_key_p(v: Val, kdesc: XaaeAnyList) -> bool {
     let ktag = head(kdesc);
     if al_eq(ktag, sym("k-int")) {
         let nv = xaire_unwrap_strict_int(v);
@@ -6776,7 +6667,7 @@ pub fn xaire_match_sw_key_p(v: Val, kdesc: Val) -> Val {
 }
 
 /// Scans `switch` / `h.case` arms in order, returning the first matching target block or trailing default `blk-ref`.
-pub fn xaire_match_case_arms(v: Val, arms: Val, dead_gens: Val) -> Val {
+pub fn xaire_match_case_arms(v: Val, arms: XaaeAnyList, dead_gens: XaaeGenSet) -> Val {
     if arms.is_none() {
         None
     } else {
@@ -6796,7 +6687,7 @@ pub fn xaire_match_case_arms(v: Val, arms: Val, dead_gens: Val) -> Val {
 }
 
 /// Checks a function's attribute list for `var-results`, indicating variable-arity multi-value return padding.
-pub fn xaire_var_results_p(attrs: Val) -> Val {
+pub fn xaire_var_results_p(attrs: XaaeAnyList) -> bool {
     if attrs.is_none() {
         None
     } else if (xaire_ident_str(head(attrs)) == "var-results") {
@@ -6807,7 +6698,7 @@ pub fn xaire_var_results_p(attrs: Val) -> Val {
 }
 
 /// Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-pub fn xaire_call_fills_results_p(callee_fn: Val, st: Val) -> Val {
+pub fn xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeAnyList) -> bool {
     let ins = al_vec_ref(nth(3, xaire_st_blk(st)), xaire_st_pc(st));
     let op = nth(2, ins);
     let args = nth(3, ins);
@@ -6817,7 +6708,7 @@ pub fn xaire_call_fills_results_p(callee_fn: Val, st: Val) -> Val {
 
 /// Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 /// on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-pub fn xaire_exec_call_clo(callee_fn: Val, arg_vals: Val, clo_v: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+pub fn xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: Val, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     let cfid = xaire_st_cfid(st);
     let kstk = xaire_st_kstk(st);
     let astk = xaire_st_astk(st);
@@ -6847,12 +6738,12 @@ pub fn xaire_exec_call_clo(callee_fn: Val, arg_vals: Val, clo_v: Val, dsts: Val,
 }
 
 /// Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-pub fn xaire_exec_call(callee_fn: Val, arg_vals: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+pub fn xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     xaire_exec_call_clo(callee_fn, arg_vals, None, dsts, is_tail, st)
 }
 
 /// Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
-pub fn xaire_fold_rt_binop(rname: Val, acc: Val, rest: Val, st: Val) -> Val {
+pub fn xaire_fold_rt_binop(rname: String, acc: Val, rest: XaaeAnyList, st: XaaeAnyList) -> Val {
     if rest.is_none() {
         (true, vec![acc])
     } else {
@@ -6866,7 +6757,7 @@ pub fn xaire_fold_rt_binop(rname: Val, acc: Val, rest: Val, st: Val) -> Val {
 }
 
 /// Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
-pub fn xaire_call_builtin_vals(bname: Val, vals: Val, st: Val) -> Val {
+pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
     let dgen = xaire_st_dgen(st);
     let astk = xaire_st_astk(st);
     let mem = xaire_st_mem(st);
@@ -7003,13 +6894,13 @@ pub fn xaire_call_builtin_vals(bname: Val, vals: Val, st: Val) -> Val {
 
 /// AIR SSA identifiers are strings. Symbol keys keep the result-count
 /// tables separate from every identifier the parser can introduce.
-pub fn xaire_save_result_count(env: Val, kind: Val, name: Val, count: Val) -> Val {
-    let counts = env.get(kind);
-    map_put(env, kind, map_put((if counts.is_none() { HashMap::new() } else { counts }), name, count))
+pub fn xaire_save_result_count(env: XaaeEnvMap, kind: Symbol, name: String, count: Val) -> XaaeEnvMap {
+    let counts = al_map_get_or(env, kind, HashMap::new());
+    map_put(env, kind, map_put(counts, name, count))
 }
 
 /// Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
-pub fn xaire_read_result_count(env: Val, kind: Val, name: Val) -> Val {
+pub fn xaire_read_result_count(env: XaaeEnvMap, kind: Symbol, name: String) -> Val {
     let counts = env.get(kind);
     if counts.is_none() {
         None
@@ -7019,7 +6910,7 @@ pub fn xaire_read_result_count(env: Val, kind: Val, name: Val) -> Val {
 }
 
 /// Records the actual returned MV count for multi-destination calls so downstream `catch-result-count` attrs preserve arity.
-pub fn xaire_save_call_result_count(dsts: Val, rvals: Val, env: Val) -> Val {
+pub fn xaire_save_call_result_count(dsts: XaaeAnyList, rvals: XaaeAnyList, env: XaaeEnvMap) -> XaaeEnvMap {
     if (dsts.is_none() || tail(dsts).is_none()) {
         env
     } else {
@@ -7029,7 +6920,7 @@ pub fn xaire_save_call_result_count(dsts: Val, rvals: Val, env: Val) -> Val {
 
 /// Delivers runtime/builtin return values to the current call's destinations, or directly
 /// to the caller frame (popping stale catches) on tail calls.
-pub fn xaire_return_rvals(rvals: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+pub fn xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     let fn_ = xaire_st_fn(st);
     let blk = xaire_st_blk(st);
     let pc = xaire_st_pc(st);
@@ -7074,7 +6965,7 @@ pub fn xaire_return_rvals(rvals: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
 
 /// Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 /// arity) or to `__xa_b_*` builtin routines.
-pub fn xaire_exec_clo_call(clo_v: Val, call_args: Val, dsts: Val, is_tail: Val, st: Val) -> Val {
+pub fn xaire_exec_clo_call(clo_v: Val, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     let (ok, dc) = xaire_deref(clo_v, xaire_st_dgen(st));
     if ok.is_none() {
         (None, dc)
@@ -7112,7 +7003,7 @@ pub fn xaire_exec_clo_call(clo_v: Val, call_args: Val, dsts: Val, is_tail: Val, 
 }
 
 /// Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
-pub fn xaire_flatten_apply_tail(xs: Val, dgen: Val, mem: Val, acc: Val) -> Val {
+pub fn xaire_flatten_apply_tail(xs: Val, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList) -> Val {
     let (ok, dv) = xaire_deref_mem(xs, dgen, mem);
     if ok.is_none() {
         (None, dv)
@@ -7131,7 +7022,7 @@ pub fn xaire_flatten_apply_tail(xs: Val, dgen: Val, mem: Val, acc: Val) -> Val {
 }
 
 /// Collects leading positional arguments and appends the flattened final list argument for `rt_b_apply`.
-pub fn xaire_flatten_apply_args(args: Val, dgen: Val, mem: Val, acc: Val) -> Val {
+pub fn xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList) -> Val {
     if args.is_none() {
         (None, vec![sym("trap"), "arity", "rt_b_apply expects closure and list"])
     } else if tail(args).is_none() {
@@ -7142,7 +7033,7 @@ pub fn xaire_flatten_apply_args(args: Val, dgen: Val, mem: Val, acc: Val) -> Val
 }
 
 /// Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-pub fn xaire_exec_inst(inst: Val, st: Val) -> Val {
+pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList) -> Val {
     let dsts = nth(1, inst);
     let op = nth(2, inst);
     let args = nth(3, inst);
@@ -8662,8 +8553,7 @@ pub fn xaire_exec_inst(inst: Val, st: Val) -> Val {
                 } else {
                     let asz = (al_div((sz + 15), 16) * 16);
                     let tc = xaire_st_tc(st);
-                    let sp0 = tc.get(-2);
-                    let base = (if numberp(sp0) { sp0 } else { 536870912 });
+                    let base = al_map_get_or(tc, -2, 536870912);
                     let nsp = (base + asz);
                     let m1 = xaire_zero_mem_loop(mem, base, 0, asz);
                     let ntc = map_put(tc, -2, nsp);
@@ -8713,7 +8603,7 @@ pub fn xaire_exec_inst(inst: Val, st: Val) -> Val {
 }
 
 /// Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.
-pub fn xaire_fit_mv_vals(xs: Val, n: Val, acc: Val) -> Val {
+pub fn xaire_fit_mv_vals(xs: XaaeAnyList, n: i64, acc: XaaeAnyList) -> XaaeAnyList {
     if (n <= 0) {
         reverse(acc)
     } else if xs.is_none() {
@@ -8724,7 +8614,7 @@ pub fn xaire_fit_mv_vals(xs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`.
-pub fn xaire_drop_arenas_for_frame(astk: Val, dgen: Val, cfid: Val) -> Val {
+pub fn xaire_drop_arenas_for_frame(astk: XaaeArenaStack, dgen: XaaeGenSet, cfid: i64) -> (XaaeArenaStack, XaaeGenSet) {
     if (pairp(astk) && (tail(head(astk)) == cfid)) {
         xaire_drop_arenas_for_frame(tail(astk), map_put(dgen, head(head(astk)), true), cfid)
     } else {
@@ -8733,7 +8623,7 @@ pub fn xaire_drop_arenas_for_frame(astk: Val, dgen: Val, cfid: Val) -> Val {
 }
 
 /// Resolves a `catch-result-count` attribute (literal count, prior `call`, `handler`, or `join`) for exact MV propagation.
-pub fn xaire_result_count_attr(attrs: Val, args: Val, env: Val) -> Val {
+pub fn xaire_result_count_attr(attrs: XaaeAnyList, args: XaaeAnyList, env: XaaeEnvMap) -> Val {
     if attrs.is_none() {
         None
     } else {
@@ -8762,7 +8652,7 @@ pub fn xaire_result_count_attr(attrs: Val, args: Val, env: Val) -> Val {
 }
 
 /// Slices a returned value list down to the dynamic result count when fewer values were produced than static slots.
-pub fn xaire_take_result_count(vals: Val, count: Val) -> Val {
+pub fn xaire_take_result_count(vals: XaaeAnyList, count: Val) -> XaaeAnyList {
     let n = xaire_list_len(vals);
     if (count.is_none() || (count >= n)) {
         vals
@@ -8772,7 +8662,7 @@ pub fn xaire_take_result_count(vals: Val, count: Val) -> Val {
 }
 
 /// Reads a `catch-result-handler` attribute on `ret` to forward the dynamic MV count delivered to that catch handler.
-pub fn xaire_ret_result_count(attrs: Val, env: Val) -> Val {
+pub fn xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap) -> Val {
     if attrs.is_none() {
         None
     } else {
@@ -8792,7 +8682,7 @@ pub fn xaire_ret_result_count(attrs: Val, env: Val) -> Val {
 
 /// Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 /// `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-pub fn xaire_exec_term(term: Val, st: Val) -> Val {
+pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
     let op = nth(1, term);
     let args = nth(2, term);
     let fn_ = xaire_st_fn(st);
@@ -9047,7 +8937,7 @@ pub fn xaire_exec_term(term: Val, st: Val) -> Val {
 }
 
 /// Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
-pub fn xaire_unwind_cstk_to(cstk: Val, target_fid: Val) -> Val {
+pub fn xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: i64) -> XaaeAnyList {
     if cstk.is_none() {
         None
     } else {
@@ -9061,16 +8951,12 @@ pub fn xaire_unwind_cstk_to(cstk: Val, target_fid: Val) -> Val {
 }
 
 /// Formats a list of runtime values via `xaire-format-val` for multi-value output and trap messages.
-pub fn xaire_fmt_vals_list(vals: Val, acc: Val) -> Val {
-    if vals.is_none() {
-        reverse(acc)
-    } else {
-        xaire_fmt_vals_list(tail(vals), cons(xaire_format_val(head(vals)), acc))
-    }
+pub fn xaire_fmt_vals_list(vals: XaaeAnyList, acc: XaaeStrList) -> XaaeStrList {
+    xaire_list_map_loop(xaire_format_val, vals, acc)
 }
 
 /// Main trampoline step loop (100% tail-recursive)
-pub fn xaire_step_loop(st: Val) -> Val {
+pub fn xaire_step_loop(st: XaaeAnyList) -> XaaeAnyList {
     if (xaire_st_fuel(st) <= 0) {
         vec![sym("trap"), "fuel", "fuel limit exhausted"]
     } else {
@@ -9120,7 +9006,7 @@ pub fn xaire_coerce_cli_arg(arg: Val, pty: Val) -> Val {
 }
 
 /// Coerces CLI arguments pairwise against the entry function's parameter list.
-pub fn xaire_coerce_cli_args(args: Val, params: Val, acc: Val) -> Val {
+pub fn xaire_coerce_cli_args(args: XaaeAnyList, params: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if args.is_none() {
         reverse(acc)
     } else if params.is_none() {
@@ -9131,7 +9017,7 @@ pub fn xaire_coerce_cli_args(args: Val, params: Val, acc: Val) -> Val {
 }
 
 /// Writes a `raw` data section's byte sequence into virtual memory and yields the updated memory and byte length.
-pub fn xaire_write_raw_bytes_loop(mem: Val, addr: Val, bs: Val, i: Val) -> Val {
+pub fn xaire_write_raw_bytes_loop(mem: XaaeMemMap, addr: Val, bs: XaaeIntList, i: i64) -> Val {
     if bs.is_none() {
         (mem, i)
     } else {
@@ -9141,7 +9027,7 @@ pub fn xaire_write_raw_bytes_loop(mem: Val, addr: Val, bs: Val, i: Val) -> Val {
 
 /// Allocates all `xaire-raw-bytes` module data buffers into virtual memory (8-byte aligned from
 /// 0x08000000) and rebinds their data labels to raw pointers.
-pub fn xaire_materialize_raw_data_loop(keys: Val, mdata: Val, mem: Val, dptr: Val) -> Val {
+pub fn xaire_materialize_raw_data_loop(keys: XaaeStrList, mdata: XaaeStrMap, mem: XaaeMemMap, dptr: Val) -> Val {
     if keys.is_none() {
         (mdata, mem)
     } else {
@@ -9160,11 +9046,11 @@ pub fn xaire_materialize_raw_data_loop(keys: Val, mdata: Val, mem: Val, dptr: Va
 
 /// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 /// binds coerced CLI args, and starts the trampoline step loop.
-pub fn xaire_eval_module(mod_: Val, fn_name_opt: Val, cli_args: Val, fuel: Val, check_facts: Val) -> Val {
+pub fn xaire_eval_module(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
     let mdata0 = nth(2, mod_);
     let fmap = nth(3, mod_);
     let forder = nth(4, mod_);
-    let fname = (if (!fn_name_opt.is_none()) { fn_name_opt } else { (if fmap.contains_key("xa_main") { "xa_main" } else { (if fmap.contains_key("main") { "main" } else { (if pairp(forder) { head(forder) } else { "xa_main" }) }) }) });
+    let fname = (if (!fn_name_opt.is_none()) { fn_name_opt } else { (if fmap.contains_key("xa_main") { "xa_main" } else { (if fmap.contains_key("main") { "main" } else { al_list_head_or(forder, "xa_main") }) }) });
     let entry_fn = fmap.get(fname);
     if entry_fn.is_none() {
         vec![sym("trap"), "user", concat("function not found: ", fname)]
@@ -9190,7 +9076,7 @@ pub fn xaire_eval_module(mod_: Val, fn_name_opt: Val, cli_args: Val, fuel: Val, 
 }
 
 /// Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-pub fn xaire_run_src(src: Val, fn_name: Val, args: Val, fuel: Val, check_facts: Val) -> Val {
+pub fn xaire_run_src(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
     let mr = xaire_parse_module(src);
     if al_truthy(xaire_err_p(mr)) {
         vec![sym("trap"), "parse", tail(mr)]
@@ -9200,7 +9086,7 @@ pub fn xaire_run_src(src: Val, fn_name: Val, args: Val, fuel: Val, check_facts: 
 }
 
 /// Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
-pub fn xaire_res_ok_str(res: Val) -> Val {
+pub fn xaire_res_ok_str(res: XaaeAnyList) -> String {
     if al_eq(head(res), sym("done")) {
         let vs = tail(res);
         if vs.is_none() {
@@ -9218,7 +9104,7 @@ pub fn xaire_res_ok_str(res: Val) -> Val {
 }
 
 /// Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-pub fn xaire_st_check(name: Val, src: Val, fn_: Val, args: Val, fuel: Val, chk: Val, exp_tag: Val, exp_val: Val, acc: Val) -> Val {
+pub fn xaire_st_check(name: String, src: String, fn_: Val, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeAnyList) -> XaaeAnyList {
     let res = xaire_run_src(src, fn_, args, fuel, chk);
     let tag = head(res);
     let pass = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
@@ -9227,7 +9113,7 @@ pub fn xaire_st_check(name: Val, src: Val, fn_: Val, args: Val, fuel: Val, chk: 
 
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
-pub fn xaire_run_all_self_tests() -> Val {
+pub fn xaire_run_all_self_tests() -> XaaeAnyList {
     let acc = None;
     let m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
     let acc_2 = xaire_st_check("1.airh_sum_list", m1, "xa_main", None, 100000, true, sym("done"), "100", acc);
@@ -9372,7 +9258,7 @@ pub fn xaire_run_all_self_tests() -> Val {
 
 /// Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 // !caps: !io
-pub fn xaire_report_self_tests(results: Val, pass_cnt: Val, fail_cnt: Val) -> Val {
+pub fn xaire_report_self_tests(results: XaaeAnyList, pass_cnt: i64, fail_cnt: i64) -> i64 {
     if results.is_none() {
         print(concat("AIR-EVAL SELF-TEST: ", concat(pass_cnt.to_string(), concat("/", concat((pass_cnt + fail_cnt).to_string(), " passed")))));
         if (fail_cnt == 0) {
@@ -9397,7 +9283,7 @@ pub fn xaire_report_self_tests(results: Val, pass_cnt: Val, fail_cnt: Val) -> Va
 
 /// Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
 // !caps: !io
-pub fn xaire_print_help() -> Val {
+pub fn xaire_print_help() -> i64 {
     print("Usage: xa_air_eval [OPTIONS]");
     print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite");
     print("  --file <path>         Load AIR module from file");
@@ -9412,7 +9298,7 @@ pub fn xaire_print_help() -> Val {
 }
 
 /// Constructs the default CLI option map (including the default 10,000,000 fuel limit).
-pub fn xaire_default_cfg() -> Val {
+pub fn xaire_default_cfg() -> XaaeStrMap {
     let m = HashMap::new();
     let m_2 = map_put(m, "self-test", None);
     let m_3 = map_put(m_2, "file", None);
@@ -9428,7 +9314,7 @@ pub fn xaire_default_cfg() -> Val {
 
 /// Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
 /// `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
-pub fn xaire_parse_cli(args: Val, cfg: Val) -> Val {
+pub fn xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes {
     if args.is_none() {
         cons(true, cfg)
     } else {
@@ -9488,7 +9374,7 @@ pub fn xaire_parse_cli(args: Val, cfg: Val) -> Val {
 }
 
 /// Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-pub fn xaire_parse_cli_args_str(s: Val) -> Val {
+pub fn xaire_parse_cli_args_str(s: Val) -> XaaeParseRes {
     if s.is_none() {
         xaire_ok(None)
     } else {
@@ -9516,7 +9402,7 @@ pub fn xaire_parse_cli_args_str(s: Val) -> Val {
 
 /// Prints a CLI usage error to stderr and returns exit code 2.
 // !caps: !io
-pub fn xaire_usage_err(msg: Val) -> Val {
+pub fn xaire_usage_err(msg: String) -> i64 {
     print_err(concat("xa_air_eval: error: ", msg));
     2
 }
@@ -9524,7 +9410,7 @@ pub fn xaire_usage_err(msg: Val) -> Val {
 /// Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
 /// execution with `--expect-trap` exit-code matching.
 // !caps: (!io !fs-ro)
-pub fn xa_cli_main() -> Val {
+pub fn xa_cli_main() -> i64 {
     let pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg());
     if head(pres).is_none() {
         xaire_usage_err(tail(pres))

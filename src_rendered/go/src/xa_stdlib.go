@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -617,7 +617,7 @@ func xaStdScanRun(s any, idx any, n any, term any) any {
 	}
 }
 
-// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 func xaStdScanStr(s any, idx any, n any, acc any, term any) any {
 	e := xaStdScanRun(s, idx, n, term)
 	acc2 := func() any { if (e > idx) { return alCons(alSub(s, idx, e), acc) }; return acc }()
@@ -625,7 +625,7 @@ func xaStdScanStr(s any, idx any, n any, acc any, term any) any {
 		if ((e < n) && alEqual(alAt(s, e), term)) {
 			return alCons((e + 1), xaStdJoinRev(acc2))
 		} else {
-			panic(func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
+			return alCons(nil, func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }())
 		}
 	} else if alEqual(alAt(s, e), term) {
 		return alCons((e + 1), xaStdJoinRev(acc2))
@@ -641,10 +641,10 @@ func xaStdScanStrEsc(s any, idx any, n any, acc any, term any) any {
 	return xaStdScanStr(s, (idx + 2), n, alCons(rep, acc), term)
 }
 
-// Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+// Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 func xaStdTokLoop(s any, idx any, n any, acc any) any {
 	if (idx >= n) {
-		return reverse(acc)
+		return alCons(true, reverse(acc))
 	} else {
 		cc := charCode(stringRef(s, idx))
 		if alTruthy(xaStdIsWs(cc)) {
@@ -690,7 +690,11 @@ func xaStdTokStr(s any, idx any, n any, acc any) any {
 	res := xaStdScanStr(s, idx, n, nil, 34)
 	nidx := alHead(res)
 	sv := alTail(res)
-	return xaStdTokLoop(s, nidx, n, alCons(alCons(4, sv), acc))
+	if (nidx == nil) {
+		return alCons(nil, sv)
+	} else {
+		return xaStdTokLoop(s, nidx, n, alCons(alCons(4, sv), acc))
+	}
 }
 
 // |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
@@ -698,7 +702,11 @@ func xaStdTokBar(s any, idx any, n any, acc any) any {
 	res := xaStdScanStr(s, idx, n, nil, 124)
 	nidx := alHead(res)
 	sv := alTail(res)
-	return xaStdTokLoop(s, nidx, n, alCons(alCons(7, sv), acc))
+	if (nidx == nil) {
+		return alCons(nil, sv)
+	} else {
+		return xaStdTokLoop(s, nidx, n, alCons(alCons(7, sv), acc))
+	}
 }
 
 // Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
@@ -853,21 +861,21 @@ func xaStdCloseList(ritems any) any {
 	}
 }
 
-// Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+// Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
 func xaStdCloseVec(ritems any) any {
 	if alTruthy(xaStdDotPenultP(ritems)) {
-		panic("Dotted pair syntax not allowed inside vector literal")
+		return alCons(nil, "Dotted pair syntax not allowed inside vector literal")
 	} else {
-		return alApply(vec, xaStdFixDots(ritems, nil))
+		return alCons(true, alApply(vec, xaStdFixDots(ritems, nil)))
 	}
 }
 
-// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
 func xaStdCloseFrame(fkind any, ritems any) any {
 	if alEqual(fkind, 2) {
 		return xaStdCloseVec(ritems)
 	} else {
-		return xaStdCloseList(ritems)
+		return alCons(true, xaStdCloseList(ritems))
 	}
 }
 
@@ -880,12 +888,12 @@ func xaStdAttach(val any, stk any, kstk any, qstk any, toks any) any {
 	return xaStdParseLoop(toks, nstk, kstk, nqstk)
 }
 
-// Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+// Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
 func xaStdParseEnd(stk any, qstk any) any {
 	if (pairp(alTail(stk)) || (!(alHead(qstk) == nil))) {
-		panic("Unclosed '(' or '#(' or dangling quote")
+		return []any{alSym("err"), "Unclosed '(' or '#(' or dangling quote"}
 	} else {
-		return xaStdFixDots(alHead(stk), nil)
+		return []any{alSym("ok"), xaStdFixDots(alHead(stk), nil)}
 	}
 }
 
@@ -917,20 +925,24 @@ func xaStdParseLoop(toks any, stk any, kstk any, qstk any) any {
 	}
 }
 
-// Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+// Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
 func xaStdParseRparen(rem any, stk any, kstk any, qstk any) any {
 	if (alTail(stk) == nil) {
-		panic("Unexpected ')'")
+		return []any{alSym("err"), "Unexpected ')'"}
 	} else if (!(alHead(qstk) == nil)) {
-		panic("Dangling quote before ')'")
+		return []any{alSym("err"), "Dangling quote before ')'"}
 	} else {
 		closed := xaStdCloseFrame(alHead(kstk), alHead(stk))
-		return xaStdAttach(closed, alTail(stk), alTail(kstk), alTail(qstk), rem)
+		if (alHead(closed) == nil) {
+			return []any{alSym("err"), alTail(closed)}
+		} else {
+			return xaStdAttach(alTail(closed), alTail(stk), alTail(kstk), alTail(qstk), rem)
+		}
 	}
 }
 
-// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
-func xaStdParseLisp(src any) any {
+// Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+func xaStdParseLispTry(src any) any {
 	n := alLen(src)
 	start := func() any {
 	if ((n >= 2) && alEqual(charCode(stringRef(src, 0)), 35) && alEqual(charCode(stringRef(src, 1)), 33)) {
@@ -944,8 +956,22 @@ func xaStdParseLisp(src any) any {
 		return 0
 	}
 }()
-	toks := xaStdTokLoop(src, start, n, nil)
-	return xaStdParseLoop(toks, []any{nil}, []any{0}, []any{nil})
+	tres := xaStdTokLoop(src, start, n, nil)
+	if (alHead(tres) == nil) {
+		return []any{alSym("err"), alTail(tres)}
+	} else {
+		return xaStdParseLoop(alTail(tres), []any{nil}, []any{0}, []any{nil})
+	}
+}
+
+// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+func xaStdParseLisp(src any) any {
+	r := xaStdParseLispTry(src)
+	if alEq(alVecRef(r, 0), alSym("ok")) {
+		return alVecRef(r, 1)
+	} else {
+		panic(alVecRef(r, 1))
+	}
 }
 
 // ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----

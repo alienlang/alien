@@ -26,11 +26,19 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
     raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_list_head_or(xs, d):  # head of list or default when empty
+    if xs is None: return d
+    if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
+    return d if len(xs) == 0 else xs[0]
+
+type Port = int
+
+type PayloadVec = list[int]
 
 @dataclass(frozen=True)
 class TcpReq:
     n: Any
-    values: list[Any]
+    values: PayloadVec
 
 @dataclass(frozen=True)
 class TcpOk:
@@ -48,13 +56,13 @@ def valid_tcp_req_p(n, vals) -> bool:
 
 # Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 # local
-def build_tcp_reply(n, vals: list[Any]):
+def build_tcp_reply(n, vals: PayloadVec) -> TcpMsg:
     return TcpOk(sym("tcp-actors-ok"), (n * 2), al_len(vals))
 
 # TCP / Actor shell functions
 # Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 # !caps: (!actors !net)
-def run_server(server_port: int, client_port: int):
+def run_server(server_port: Port, client_port: Port):
     node_listen(1, server_port)
     __xar_msg = recv_timeout(2000)  # recv-match
     if __xar_msg is None:
@@ -70,7 +78,7 @@ def run_server(server_port: int, client_port: int):
 
 # Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
 # !caps: (!actors !net)
-def run_client(server_port: int):
+def run_client(server_port: Port) -> list[Any]:
     node_connect(1, "127.0.0.1", server_port)
     send(make_pid(1, 1), TcpReq(1000000000000000000000000000000, [10, 20, 30, 40]))
     __xar_msg = recv_timeout(2000)  # recv-match
@@ -84,7 +92,7 @@ def run_client(server_port: int):
 
 # Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 # !caps: (!actors !exec)
-def spawn_server(parent: Pid, program: str, server_port: int, client_port: int):
+def spawn_server(parent: Pid, program: str, server_port: Port, client_port: Port):
     return send(parent, sys_exec([program, "--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")], ""))
 
 # Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
@@ -95,7 +103,7 @@ def demo():
     client_port = (server_port + 1)
     _ = node_listen(2, client_port)
     parent = self()
-    program = head(sys_argv())
+    program = al_list_head_or(sys_argv(), "")
     _worker = spawn(spawn_server, [parent, program, server_port, client_port])
     early_exit = (lambda __xar_msg: (None if (__xar_msg is None) else (lambda __xar_m: ((lambda rc, _out, _err: raise_err(("Actor server exited early with code " + str(rc))))(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(200))
     result = (early_exit if al_truthy(early_exit) else run_client(server_port))

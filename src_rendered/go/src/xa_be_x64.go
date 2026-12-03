@@ -99,6 +99,19 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
+// Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+type XaBeX64StrList = []string
+
+type XaBeX64I64List = []int64
+
+type XaBeX64I64Pair = struct{ Head int64; Tail int64 }
+
+type XaBeX64SlotMap = map[int64]int64
+
+type XaBeX64RegOffList = []struct{ Head string; Tail int64 }
+
+type XaBeX64Alist[K any, V any] = []struct{ Head K; Tail V }
+
 // Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 // ([-2^60, 2^60 - 1]) so immediate constants can avoid heap bigint boxing.
 func xaBeX64FixnumFits(n any) any {
@@ -113,7 +126,7 @@ func xaBeX64I32Fits(n any) any {
 
 // Round a non-negative byte size up to the next multiple of the alignment
 // boundary for stack frames, SIMD spill slots, and static data objects.
-func xaBeX64AlignUp(n any, align any) any {
+func xaBeX64AlignUp(n int64, align int64) int64 {
 	if ((align <= 1) || (n <= 0)) {
 		if (n < 0) {
 			return 0
@@ -131,7 +144,7 @@ func xaBeX64AlignUp(n any, align any) any {
 }
 
 // Return the larger of two fixnums; used when sizing per-function staging slots.
-func xaBeX64Max2(a any, b any) any {
+func xaBeX64Max2(a int64, b int64) int64 {
 	if (a >= b) {
 		return a
 	} else {
@@ -141,7 +154,7 @@ func xaBeX64Max2(a any, b any) any {
 
 // Structural membership predicate over a list; used to avoid forbidden scratch
 // registers when picking temporary GPRs or XMM registers.
-func xaBeX64InListP(x any, xs any) any {
+func xaBeX64InListP[A any](x A, xs []A) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(x, alHead(xs)) {
@@ -173,7 +186,7 @@ func xaBeX64JoinErrs(errs any) any {
 }
 
 // Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1.
-func xaBeX64HexDigit(cc any) any {
+func xaBeX64HexDigit(cc int64) int64 {
 	if ((cc >= 48) && (cc <= 57)) {
 		return alWrap((cc - 48))
 	} else if ((cc >= 97) && (cc <= 102)) {
@@ -238,7 +251,7 @@ func xaBeX64NormQvalPushVec(v any, i any, n any, stk any) any {
 }
 
 // Convert a compile-time map literal into an association list for quote serialization.
-func xaBeX64NormQvalMapAlist(ks any, m any, acc any) any {
+func xaBeX64NormQvalMapAlist[Tk any, Tv any](ks []Tk, m map[Tk]Tv, acc XaBeX64Alist[Tk, Tv]) XaBeX64Alist[Tk, Tv] {
 	if (ks == nil) {
 		return reverse(acc)
 	} else {
@@ -348,19 +361,19 @@ func xaBeX64FnArity(fname any, fnLblMap any) any {
 
 // Return all 25 caller-saved x86-64 registers (9 GPRs + 16 XMMs) clobbered
 // across C/runtime ABI calls.
-func xaBeX64CClobbers() any {
+func xaBeX64CClobbers() XaBeX64StrList {
 	return []any{"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
 }
 
 // Identify runtime entry points that use the variadic (argc, argv_ptr) ABI
 // instead of fixed SysV argument registers.
-func xaBeX64RtVariadicP(rtName any) any {
+func xaBeX64RtVariadicP(rtName string) bool {
 	return (alEqual(rtName, "rt_b_vec") || alEqual(rtName, "rt_b_list") || alEqual(rtName, "rt_b_append") || alEqual(rtName, "rt_b_string_append") || alEqual(rtName, "rt_b_print") || alEqual(rtName, "rt_b_print_err") || alEqual(rtName, "rt_b_funcall") || alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_error") || alEqual(rtName, "rt_b_add") || alEqual(rtName, "rt_b_sub") || alEqual(rtName, "rt_b_mul") || alEqual(rtName, "rt_b_fx_sub_v") || alEqual(rtName, "rt_b_xa_jit_sandbox") || alEqual(rtName, "rt_b_xa_jit_sandbox_stats") || alEqual(rtName, "rt_b_xa_jit_sandbox_isolated"))
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 // safepoint flags and avoid forcing a counted GC frame.
-func xaBeX64RtNogcP(rtName any) any {
+func xaBeX64RtNogcP(rtName string) bool {
 	return (alEqual(rtName, "rt_b_fx_add") || alEqual(rtName, "rt_b_fx_sub") || alEqual(rtName, "rt_b_fx_mul") || alEqual(rtName, "rt_b_fx_div") || alEqual(rtName, "rt_b_fx_mod") || alEqual(rtName, "rt_b_fx_lt") || alEqual(rtName, "rt_b_fx_gt") || alEqual(rtName, "rt_b_fx_le") || alEqual(rtName, "rt_b_fx_ge") || alEqual(rtName, "rt_b_fx_eq") || alEqual(rtName, "rt_b_fxand") || alEqual(rtName, "rt_b_fxor") || alEqual(rtName, "rt_b_fxxor") || alEqual(rtName, "rt_b_fxshl") || alEqual(rtName, "rt_b_fxshr") || alEqual(rtName, "rt_b_fx_sub_v") || alEqual(rtName, "rt_b_null") || alEqual(rtName, "rt_b_not") || alEqual(rtName, "rt_b_pairp") || alEqual(rtName, "rt_b_symbolp") || alEqual(rtName, "rt_b_stringp") || alEqual(rtName, "rt_b_numberp") || alEqual(rtName, "rt_b_functionp") || alEqual(rtName, "rt_b_vecp") || alEqual(rtName, "rt_b_mapp") || alEqual(rtName, "rt_b_pidp") || alEqual(rtName, "rt_b_slicep") || alEqual(rtName, "rt_b_futurep") || alEqual(rtName, "rt_b_f64p") || alEqual(rtName, "rt_b_f64_vecp") || alEqual(rtName, "rt_b_i64_vecp") || alEqual(rtName, "rt_b_f32_vecp") || alEqual(rtName, "rt_b_i32_vecp") || alEqual(rtName, "rt_b_u8_vecp") || alEqual(rtName, "rt_b_eq") || alEqual(rtName, "rt_b_equal") || alEqual(rtName, "rt_equal_bool") || alEqual(rtName, "rt_cmp") || alEqual(rtName, "rt_cmp_i") || alEqual(rtName, "rt_b_len") || alEqual(rtName, "rt_b_length") || alEqual(rtName, "rt_b_vec_len") || alEqual(rtName, "rt_b_string_length") || alEqual(rtName, "rt_b_slice_len") || alEqual(rtName, "rt_b_map_len") || alEqual(rtName, "rt_b_f64_vec_len") || alEqual(rtName, "rt_b_i64_vec_len") || alEqual(rtName, "rt_b_f32_vec_len") || alEqual(rtName, "rt_b_i32_vec_len") || alEqual(rtName, "rt_b_u8_vec_len") || alEqual(rtName, "rt_b_char_code") || alEqual(rtName, "rt_b_char_code_at") || alEqual(rtName, "rt_b_string_eq_at") || alEqual(rtName, "rt_b_string_find") || alEqual(rtName, "rt_b_f64_lt") || alEqual(rtName, "rt_b_f64_gt") || alEqual(rtName, "rt_b_f64_eq") || alEqual(rtName, "rt_b_i32_vec_ref") || alEqual(rtName, "rt_b_u8_vec_ref") || alEqual(rtName, "rt_b_u8_vec_find") || alEqual(rtName, "rt_b_u8_vec_sum") || alEqual(rtName, "rt_b_slice_ref") || alEqual(rtName, "rt_b_slice_eq") || alEqual(rtName, "rt_slice_chk") || alEqual(rtName, "rt_map_get_str_range") || alEqual(rtName, "rt_str_range_eq") || alEqual(rtName, "rt_b_map_has") || alEqual(rtName, "rt_b_map_get") || alEqual(rtName, "rt_b_map_get_raw") || alEqual(rtName, "rt_b_map_has_raw") || alEqual(rtName, "rt_b_map_get_sym_raw") || alEqual(rtName, "rt_b_map_has_sym_raw") || alEqual(rtName, "rt_b_bytes_byte") || alEqual(rtName, "rt_b_bytes_u32_at") || alEqual(rtName, "rt_b_bytes_find_byte") || alEqual(rtName, "rt_b_bytes_skip_ws") || alEqual(rtName, "rt_b_unix_close") || alEqual(rtName, "rt_rem_slot") || alEqual(rtName, "rt_arena_enter") || alEqual(rtName, "rt_arena_exit_mv") || alEqual(rtName, "rt_arena_unwind_to") || alEqual(rtName, "rt_arena_unwind_to_depth") || alEqual(rtName, "rt_f64_unbox") || alEqual(rtName, "rt_val_to_i64") || alEqual(rtName, "rt_b_recv_stash_take") || alEqual(rtName, "rt_b_recv_stash_put") || alEqual(rtName, "rt_b_recv_deadline") || alEqual(rtName, "rt_b_lt") || alEqual(rtName, "rt_b_gt") || alEqual(rtName, "rt_b_le") || alEqual(rtName, "rt_b_ge") || alEqual(rtName, "rt_b_num_eq") || alEqual(rtName, "rt_b_nth") || alEqual(rtName, "rt_f64_both") || alEqual(rtName, "rt_big_cmp_abs") || alEqual(rtName, "rt_el_core") || alEqual(rtName, "rt_ryu_ent_mv") || alEqual(rtName, "rt_sha256_blocks_shani"))
 }
 
@@ -724,7 +737,7 @@ func xaBeX64VregsHasSimdP(vregs any, i any, n any) any {
 }
 
 // Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-func xaBeX64SplitRawSlots(i any, maxIdx any, simdM any, s16Acc any, s8Acc any) any {
+func xaBeX64SplitRawSlots(i int64, maxIdx int64, simdM any, s16Acc XaBeX64I64List, s8Acc XaBeX64I64List) struct{ Head XaBeX64I64List; Tail XaBeX64I64List } {
 	if (i > maxIdx) {
 		return alCons(reverse(s16Acc), reverse(s8Acc))
 	} else if alTruthy(xaSbHasP(i, simdM)) {
@@ -735,7 +748,7 @@ func xaBeX64SplitRawSlots(i any, maxIdx any, simdM any, s16Acc any, s8Acc any) a
 }
 
 // Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-func xaBeX64Map16bSlots(slots any, basePos any, m any) any {
+func xaBeX64Map16bSlots(slots XaBeX64I64List, basePos int64, m XaBeX64SlotMap) XaBeX64SlotMap {
 	if (slots == nil) {
 		return m
 	} else {
@@ -745,7 +758,7 @@ func xaBeX64Map16bSlots(slots any, basePos any, m any) any {
 }
 
 // Assign 8-byte negative rbp offsets to each scalar raw spill slot.
-func xaBeX64Map8bSlots(slots any, basePos any, m any) any {
+func xaBeX64Map8bSlots(slots XaBeX64I64List, basePos int64, m XaBeX64SlotMap) XaBeX64SlotMap {
 	if (slots == nil) {
 		return m
 	} else {
@@ -755,7 +768,7 @@ func xaBeX64Map8bSlots(slots any, basePos any, m any) any {
 }
 
 // Unwrap RA saved-root entries into a plain list of callee-saved GPR names.
-func xaBeX64ExtractRootRegs(savedRoots any, acc any) any {
+func xaBeX64ExtractRootRegs(savedRoots any, acc XaBeX64StrList) XaBeX64StrList {
 	if (savedRoots == nil) {
 		return reverse(acc)
 	} else {
@@ -766,7 +779,7 @@ func xaBeX64ExtractRootRegs(savedRoots any, acc any) any {
 }
 
 // Assign 8-byte negative rbp save offsets for callee-saved roots in uncounted frames.
-func xaBeX64MapSavedRegs(regs any, basePos any, acc any) any {
+func xaBeX64MapSavedRegs(regs XaBeX64StrList, basePos int64, acc XaBeX64RegOffList) XaBeX64RegOffList {
 	if (regs == nil) {
 		return reverse(acc)
 	} else {
@@ -776,7 +789,7 @@ func xaBeX64MapSavedRegs(regs any, basePos any, acc any) any {
 }
 
 // Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
-func xaBeX64CountParamsKinds(params any, gcnt any, fcnt any) any {
+func xaBeX64CountParamsKinds(params any, gcnt int64, fcnt int64) XaBeX64I64Pair {
 	if (params == nil) {
 		return alCons(gcnt, fcnt)
 	} else {
@@ -791,7 +804,7 @@ func xaBeX64CountParamsKinds(params any, gcnt any, fcnt any) any {
 }
 
 // Count GPR versus FP/SIMD call arguments to detect extra-arg staging needs.
-func xaBeX64CountArgsKinds(args any, gcnt any, fcnt any, valtbl any) any {
+func xaBeX64CountArgsKinds(args any, gcnt int64, fcnt int64, valtbl any) XaBeX64I64Pair {
 	if (args == nil) {
 		return alCons(gcnt, fcnt)
 	} else {
@@ -1300,7 +1313,7 @@ func xaBeX64OpXmmId(xloc any) any {
 }
 
 // Return the first candidate register id not present in the forbidden set.
-func xaBeX64PickTempLoop(cands any, forbid any) any {
+func xaBeX64PickTempLoop(cands XaBeX64I64List, forbid XaBeX64I64List) int64 {
 	if (cands == nil) {
 		return 0
 	} else if alTruthy(xaBeX64InListP(alHead(cands), forbid)) {
@@ -1311,12 +1324,12 @@ func xaBeX64PickTempLoop(cands any, forbid any) any {
 }
 
 // Pick a temporary GPR outside the forbidden list (preferring caller-saved regs) for save/restore use.
-func xaBeX64PickGprTemp(forbid any) any {
+func xaBeX64PickGprTemp(forbid XaBeX64I64List) int64 {
 	return xaBeX64PickTempLoop([]any{0, 1, 2, 6, 7, 8, 9, 10}, forbid)
 }
 
 // Pick a temporary XMM register outside the forbidden list (preferring xmm15/xmm14 first).
-func xaBeX64PickXmmTemp(forbid any) any {
+func xaBeX64PickXmmTemp(forbid XaBeX64I64List) int64 {
 	return xaBeX64PickTempLoop([]any{15, 14, 0, 1, 2, 3}, forbid)
 }
 
@@ -1541,7 +1554,7 @@ func xaBeX64EmitI32ListData(xs any, cm any) any {
 }
 
 // Tail-recursively convert a vector slice to a list.
-func xaBeX64VecToListLoop(v any, i any, n any, acc any) any {
+func xaBeX64VecToListLoop[A any](v []A, i int64, n int64, acc []A) []A {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -8990,34 +9003,32 @@ func xaBeX64BoolJoinInfo(blk any, bid any, useCntM any) any {
 						a0s := xaAirInstArgs(ins0)
 						if (!(pairp(d0s) && (alTail(d0s) == nil) && alEqual(xaAirVDstName(alHead(d0s)), cname) && alEqual(xaSbGetVal(cname, useCntM), 1))) {
 							return nil
-						} else {
-							if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
+						} else if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 0)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 0)))
 }())) {
-								if alEqual(op0, "l.eq") {
-									return []any{fbref, tbref}
-								} else {
-									return []any{tbref, fbref}
-								}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
+							if alEqual(op0, "l.eq") {
+								return []any{fbref, tbref}
+							} else {
+								return []any{tbref, fbref}
+							}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 1)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 1)))
 }())) {
+							return []any{tbref, fbref}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
+							hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
+							s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
+							if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
 								return []any{tbref, fbref}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
-								hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
-								s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
-								if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
-									return []any{tbref, fbref}
-								} else {
-									return nil
-								}
 							} else {
 								return nil
 							}
+						} else {
+							return nil
 						}
 					} else {
 						return nil
@@ -9762,7 +9773,15 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 				d := nth(1, ins)
 				cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 				am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
-				sm1 := func() any { if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) { return nil }; return func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }() }()
+				sm1 := func() any {
+	if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) {
+		return nil
+	} else if (slotM == nil) {
+		return nil
+	} else {
+		return xaBeX64PeepAlDelSlotReg(d, slotM, nil)
+	}
+}()
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, nil, alCons(ins, acc))
 			}
 		case 145:

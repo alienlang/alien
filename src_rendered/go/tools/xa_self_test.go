@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 622 fns, 0 structs | 303 effectful]
+// [Alien pure view (go) | 634 fns, 0 structs | 303 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 package alien
 
@@ -320,12 +320,12 @@ func xatLastNonemptyLine(s any) any {
 	}
 }
 
-// Tail-recursive list length counter avoiding stack overflow on large form lists.
+// Tail-recursive list length counter avoiding stack overflow and improper-list crashes on large form lists.
 func xatListLenLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return acc
-	} else {
+	if pairp(xs) {
 		return xatListLenLoop(alTail(xs), alWrap((acc + 1)))
+	} else {
+		return acc
 	}
 }
 
@@ -1032,7 +1032,7 @@ func xatStage0VmNames() any {
 
 // Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list.
 func xatStage0NativeOnlyNames() any {
-	return []any{"xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file"}
+	return []any{"xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-argv", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file"}
 }
 
 // Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
@@ -1055,20 +1055,70 @@ func xatIsStructHead(hd any) any {
 	return (alEq(hd, alSym("defstruct")) || alEq(hd, alSym("struct")))
 }
 
-// Recognize type annotations in struct field specs so `(field Type)` isn't confused with field lists.
-func xatIsTypeSpec(t0 any) any {
+// Match top-level `type` alias declaration heads.
+func xatIsTypeHead(hd any) any {
+	return alEq(hd, alSym("type"))
+}
+
+// Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
+func xatTparamsValidP(tps any, seen any) any {
+	if (tps == nil) {
+		return true
+	} else if (pairp(tps) && (!(alHead(tps) == nil)) && symbolp(alHead(tps))) {
+		nm := stringDowncase(alStr(alHead(tps)))
+		if (alEqual(nm, "t") || alHas(seen, nm)) {
+			return nil
+		} else {
+			return xatTparamsValidP(alTail(tps), alPut(seen, nm, true))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
+func xatDefHdrSym(hdr any) any {
+	if ((!(hdr == nil)) && symbolp(hdr) && (!(alEqual(stringDowncase(alStr(hdr)), "t")))) {
+		return hdr
+	} else if (pairp(hdr) && (!(alHead(hdr) == nil)) && symbolp(alHead(hdr)) && (!(alEqual(stringDowncase(alStr(alHead(hdr))), "t"))) && pairp(alTail(hdr)) && alTruthy(xatTparamsValidP(alTail(hdr), map[any]any{}))) {
+		return alHead(hdr)
+	} else {
+		return nil
+	}
+}
+
+// Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
+func xatHdrTparamsMapLoop(tps any, acc any) any {
+	if (pairp(tps) == nil) {
+		return acc
+	} else {
+		return xatHdrTparamsMapLoop(alTail(tps), func() any { if ((!(alHead(tps) == nil)) && symbolp(alHead(tps))) { return alPut(acc, stringDowncase(alStr(alHead(tps))), true) }; return acc }())
+	}
+}
+
+// Build a lookup map of generic type parameters declared on a struct header, or an empty map for plain headers.
+func xatHdrTparamsMap(hdr any) any {
+	if pairp(hdr) {
+		return xatHdrTparamsMapLoop(alTail(hdr), map[any]any{})
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Recognize type annotations (builtins, generic params, declared aliases/structs, or compound forms) in struct field specs.
+func xatIsTypeSpec(t0 any, tpset any, tdecls any) any {
 	if pairp(t0) {
 		return true
 	} else if symbolp(t0) {
 		s := stringDowncase(alStr(t0))
-		return (alEqual(s, "i64") || alEqual(s, "int") || alEqual(s, "fixnum") || alEqual(s, "f64") || alEqual(s, "str") || alEqual(s, "string") || alEqual(s, "sym") || alEqual(s, "symbol") || alEqual(s, "bool") || alEqual(s, "any") || alEqual(s, "list") || alEqual(s, "pair") || alEqual(s, "vec") || alEqual(s, "map") || alEqual(s, "slice") || alEqual(s, "f64-vec") || alEqual(s, "i64-vec") || alEqual(s, "pid") || alEqual(s, "bytes") || alEqual(s, "fn"))
+		return (alEqual(s, "i64") || alEqual(s, "int") || alEqual(s, "fixnum") || alEqual(s, "f64") || alEqual(s, "float") || alEqual(s, "str") || alEqual(s, "string") || alEqual(s, "sym") || alEqual(s, "symbol") || alEqual(s, "bool") || alEqual(s, "boolean") || alEqual(s, "any") || alEqual(s, "list") || alEqual(s, "pair") || alEqual(s, "vec") || alEqual(s, "vector") || alEqual(s, "pvec") || alEqual(s, "!vec") || alEqual(s, "map") || alEqual(s, "!map") || alEqual(s, "slice") || alEqual(s, "f64-vec") || alEqual(s, "i64-vec") || alEqual(s, "f32-vec") || alEqual(s, "i32-vec") || alEqual(s, "u8-vec") || alEqual(s, "pid") || alEqual(s, "bytes") || alEqual(s, "fn") || alEqual(s, "function") || alHas(tpset, s) || alHas(tdecls, s))
 	} else {
 		return nil
 	}
 }
 
 // Normalize both parenthesized and flat `struct`/`defstruct` field declarations into a field list.
-func xatStructFields(f any) any {
+func xatStructFields(f any, tpset any, tdecls any) any {
 	r2 := alTail(alTail(f))
 	if (r2 == nil) {
 		return nil
@@ -1077,7 +1127,7 @@ func xatStructFields(f any) any {
 		if (f0 == nil) {
 			return nil
 		} else if pairp(f0) {
-			if (symbolp(alHead(f0)) && pairp(alTail(f0)) && (alTail(alTail(f0)) == nil) && alTruthy(xatIsTypeSpec(nth(1, f0)))) {
+			if (symbolp(alHead(f0)) && pairp(alTail(f0)) && (alTail(alTail(f0)) == nil) && alTruthy(xatIsTypeSpec(nth(1, f0), tpset, tdecls))) {
 				return r2
 			} else {
 				return f0
@@ -1109,12 +1159,34 @@ func xatAddStructFieldArities(nstr any, fields any, arities any, names any) (any
 	}
 }
 
-// Extract the parameter symbol from either a bare parameter or typed `(name Type)` pair.
+// Extract the parameter symbol from either a bare parameter or typed `(name Type [pred])` form, or nil if invalid.
 func xatParamSym(p any) any {
-	if pairp(p) {
+	if ((!(p == nil)) && symbolp(p)) {
+		return p
+	} else if (pairp(p) && (!(alHead(p) == nil)) && symbolp(alHead(p)) && pairp(alTail(p)) && ((alTail(alTail(p)) == nil) || (pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil)))) {
 		return alHead(p)
 	} else {
-		return p
+		return nil
+	}
+}
+
+// Extract the bound variable symbol from a bare `x` or typed `(x Type)` let/let* binding LHS, or nil if invalid.
+func xatLetBindSym(lhs any) any {
+	if ((!(lhs == nil)) && symbolp(lhs)) {
+		return lhs
+	} else if (pairp(lhs) && (!(alHead(lhs) == nil)) && symbolp(alHead(lhs)) && pairp(alTail(lhs)) && (alTail(alTail(lhs)) == nil)) {
+		return alHead(lhs)
+	} else {
+		return nil
+	}
+}
+
+// Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
+func xatLambdaBody(rest any) any {
+	if (pairp(rest) && symbolp(alHead(rest)) && alEqual(alStr(alHead(rest)), "->") && pairp(alTail(rest)) && pairp(alTail(alTail(rest)))) {
+		return alTail(alTail(rest))
+	} else {
+		return rest
 	}
 }
 
@@ -1165,79 +1237,147 @@ func xatDefunBody(f any) any {
 }
 
 // Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
-func xatCollectAritiesLoop(forms any, arities any, names any) (any, any) {
-	if (forms == nil) {
+func xatCollectAritiesLoop(forms any, arities any, names any, tdecls any) (any, any) {
+	if (pairp(forms) == nil) {
 		return arities, reverse(names)
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
-			if (alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f)) && pairp(alTail(alTail(f))) && symbolp(alHead(alTail(f)))) {
-				nm := alStr(alHead(alTail(f)))
-				ps := nth(2, f)
-				ar := xatListLen(ps)
-				return xatCollectAritiesLoop(alTail(forms), alPut(arities, nm, ar), alCons(nm, names))
-			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-				nstr := stringDowncase(alStr(alHead(alTail(f))))
-				fields := xatStructFields(f)
-				mkNm := alCat("make-", nstr)
-				prNm := alCat(nstr, "-p")
-				a0 := alPut(alPut(arities, mkNm, xatListLen(fields)), prNm, 1)
-				n0 := alCons(prNm, alCons(mkNm, names))
-				a1, n1 := xatAddStructFieldArities(nstr, fields, a0, n0)
-				return xatCollectAritiesLoop(alTail(forms), a1, n1)
+			if (alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+				hsym := xatDefHdrSym(alHead(alTail(f)))
+				if (!(hsym == nil)) {
+					nm := alStr(hsym)
+					ps := nth(2, f)
+					ar := xatListLen(ps)
+					return xatCollectAritiesLoop(alTail(forms), alPut(arities, nm, ar), alCons(nm, names), tdecls)
+				} else {
+					return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
+				}
+			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
+				hsym := xatDefHdrSym(alHead(alTail(f)))
+				if (!(hsym == nil)) {
+					nstr := stringDowncase(alStr(hsym))
+					tpset := xatHdrTparamsMap(alHead(alTail(f)))
+					fields := xatStructFields(f, tpset, tdecls)
+					mkNm := alCat("make-", nstr)
+					prNm := alCat(nstr, "-p")
+					a0 := alPut(alPut(arities, mkNm, xatListLen(fields)), prNm, 1)
+					n0 := alCons(prNm, alCons(mkNm, names))
+					a1, n1 := xatAddStructFieldArities(nstr, fields, a0, n0)
+					return xatCollectAritiesLoop(alTail(forms), a1, n1, tdecls)
+				} else {
+					return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
+				}
 			} else {
-				return xatCollectAritiesLoop(alTail(forms), arities, names)
+				return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
 			}
 		} else {
-			return xatCollectAritiesLoop(alTail(forms), arities, names)
+			return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
 		}
 	}
 }
 
-// Insert a function or lambda's parameter names into the lexical scope map.
-func xatBindParams(params any, bmap any) any {
-	if (params == nil) {
-		return bmap
+// Collect top-level `type` and `struct`/`defstruct` declared type names for namespace, uniqueness, and field-type checks.
+func xatCollectTypeNamesLoop(forms any, acc any) any {
+	if (pairp(forms) == nil) {
+		return reverse(acc)
 	} else {
-		return xatBindParams(alTail(params), alPut(bmap, alStr(xatParamSym(alHead(params))), true))
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f))) {
+			if (alTruthy(xatIsTypeHead(alHead(f))) && pairp(alTail(f)) && pairp(alTail(alTail(f))) && (alTail(alTail(alTail(f))) == nil)) {
+				hsym := xatDefHdrSym(alHead(alTail(f)))
+				if (!(hsym == nil)) {
+					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
+				} else {
+					return xatCollectTypeNamesLoop(alTail(forms), acc)
+				}
+			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
+				hsym := xatDefHdrSym(alHead(alTail(f)))
+				if (!(hsym == nil)) {
+					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
+				} else {
+					return xatCollectTypeNamesLoop(alTail(forms), acc)
+				}
+			} else {
+				return xatCollectTypeNamesLoop(alTail(forms), acc)
+			}
+		} else {
+			return xatCollectTypeNamesLoop(alTail(forms), acc)
+		}
+	}
+}
+
+// Collect duplicate names within a top-level definition list so Phase 0 catches accidental redefinitions.
+func xatFindDupNamesLoop(names any, seen any, bad any) any {
+	if (pairp(names) == nil) {
+		return reverse(bad)
+	} else {
+		nm := alHead(names)
+		if alHas(seen, nm) {
+			return xatFindDupNamesLoop(alTail(names), seen, alCons(nm, bad))
+		} else {
+			return xatFindDupNamesLoop(alTail(names), alPut(seen, nm, true), bad)
+		}
+	}
+}
+
+// Validate bare or typed parameter specs and bind their runtime variable names in the lexical scope map.
+func xatAuditParams(params any, bmap any, fn any, issues any) any {
+	if (params == nil) {
+		return alValues(bmap, issues)
+	} else if (pairp(params) == nil) {
+		return alValues(bmap, alCons(alCat(fn, ":bad_params"), issues))
+	} else {
+		ps := xatParamSym(alHead(params))
+		if (ps == nil) {
+			return xatAuditParams(alTail(params), bmap, fn, alCons(alCat(fn, ":bad_param"), issues))
+		} else {
+			return xatAuditParams(alTail(params), alPut(bmap, alStr(ps), true), fn, issues)
+		}
 	}
 }
 
 // Push multiple sub-expressions paired with the same lexical bound map onto the static-audit work stack.
 func xatPushSameBound(exprs any, bmap any, stk any) any {
-	if (exprs == nil) {
+	if (pairp(exprs) == nil) {
 		return stk
 	} else {
 		return xatPushSameBound(alTail(exprs), bmap, alCons(alCons(alHead(exprs), bmap), stk))
 	}
 }
 
-// Validate parallel `let` binding pairs, scheduling RHSs under the outer scope while building the body scope.
-func xatAuditLetBinds(bnds any, oldb any, newb any, fn any, stk any, issues any) (any, any, any) {
+// Validate parallel `let` binding pairs (bare or typed), scheduling RHSs under the outer scope while building the body scope.
+func xatAuditLetBinds(bnds any, oldb any, newb any, fn any, stk any, issues any) any {
 	if (bnds == nil) {
-		return newb, stk, issues
+		return alValues(newb, stk, issues)
+	} else if (pairp(bnds) == nil) {
+		return alValues(newb, stk, alCons(alCat(fn, ":bad_let"), issues))
 	} else {
 		b := alHead(bnds)
-		if ((pairp(b) == nil) || (pairp(alTail(b)) == nil) || (!(alTail(alTail(b)) == nil)) || (symbolp(alHead(b)) == nil)) {
+		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xatLetBindSym(alHead(b)) }; return nil }()
+		if (vsym == nil) {
 			return xatAuditLetBinds(alTail(bnds), oldb, newb, fn, stk, alCons(alCat(fn, ":bad_let"), issues))
 		} else {
-			vnm := alStr(alHead(b))
+			vnm := alStr(vsym)
 			rhs := alHead(alTail(b))
 			return xatAuditLetBinds(alTail(bnds), oldb, alPut(newb, vnm, true), fn, alCons(alCons(rhs, oldb), stk), issues)
 		}
 	}
 }
 
-// Validate sequential `let*` binding pairs, extending scope incrementally for each subsequent RHS.
-func xatAuditLetstarBinds(bnds any, curb any, fn any, stk any, issues any) (any, any, any) {
+// Validate sequential `let*` binding pairs (bare or typed), extending scope incrementally for each subsequent RHS.
+func xatAuditLetstarBinds(bnds any, curb any, fn any, stk any, issues any) any {
 	if (bnds == nil) {
-		return curb, stk, issues
+		return alValues(curb, stk, issues)
+	} else if (pairp(bnds) == nil) {
+		return alValues(curb, stk, alCons(alCat(fn, ":bad_let*"), issues))
 	} else {
 		b := alHead(bnds)
-		if ((pairp(b) == nil) || (pairp(alTail(b)) == nil) || (!(alTail(alTail(b)) == nil)) || (symbolp(alHead(b)) == nil)) {
+		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xatLetBindSym(alHead(b)) }; return nil }()
+		if (vsym == nil) {
 			return xatAuditLetstarBinds(alTail(bnds), curb, fn, stk, alCons(alCat(fn, ":bad_let*"), issues))
 		} else {
-			vnm := alStr(alHead(b))
+			vnm := alStr(vsym)
 			rhs := alHead(alTail(b))
 			return xatAuditLetstarBinds(alTail(bnds), alPut(curb, vnm, true), fn, alCons(alCons(rhs, curb), stk), issues)
 		}
@@ -1246,7 +1386,7 @@ func xatAuditLetstarBinds(bnds any, curb any, fn any, stk any, issues any) (any,
 
 // Push all test and body forms from `cond` clauses onto the static-audit stack.
 func xatAuditCondPush(cls any, bmap any, stk any) any {
-	if (cls == nil) {
+	if (pairp(cls) == nil) {
 		return stk
 	} else {
 		cl := alHead(cls)
@@ -1260,7 +1400,7 @@ func xatAuditCondPush(cls any, bmap any, stk any) any {
 
 // Push only the body expressions of `case` clauses (skipping literal keys) onto the static-audit stack.
 func xatAuditCasePush(cls any, bmap any, stk any) any {
-	if (cls == nil) {
+	if (pairp(cls) == nil) {
 		return stk
 	} else {
 		cl := alHead(cls)
@@ -1424,22 +1564,34 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 				} else if alEqual(h, "quasiquote") {
 					s1 := func() any { if pairp(args) { return xatPushQqUnq([]any{alCons(alHead(args), 0)}, bound, rem) }; return rem }()
 					return xatAuditWalk(fn, s1, arities, builtins, specials, issues)
-				} else if alEqual(h, "let") {
-					nb, stk1, iss1 := xatAuditLetBinds(alHead(args), bound, bound, fn, rem, issues)
-					return xatAuditWalk(fn, xatPushSameBound(alTail(args), nb, stk1), arities, builtins, specials, iss1)
+				} else if (alEqual(h, "let") || alEqual(h, "par-let")) {
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (!alTruthy(xatProperListP(alTail(args))))) {
+						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_", h), issues))
+					} else {
+						nb, stk1, iss1 := xatAuditLetBinds(alHead(args), bound, bound, fn, rem, issues)
+						return xatAuditWalk(fn, xatPushSameBound(alTail(args), nb, stk1), arities, builtins, specials, iss1)
+					}
 				} else if alEqual(h, "let*") {
-					nb, stk1, iss1 := xatAuditLetstarBinds(alHead(args), bound, fn, rem, issues)
-					return xatAuditWalk(fn, xatPushSameBound(alTail(args), nb, stk1), arities, builtins, specials, iss1)
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (!alTruthy(xatProperListP(alTail(args))))) {
+						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_let*"), issues))
+					} else {
+						nb, stk1, iss1 := xatAuditLetstarBinds(alHead(args), bound, fn, rem, issues)
+						return xatAuditWalk(fn, xatPushSameBound(alTail(args), nb, stk1), arities, builtins, specials, iss1)
+					}
 				} else if (alEqual(h, "mv-let") || alEqual(h, "bind")) {
-					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil) || (!alTruthy(xatProperListP(alTail(alTail(args)))))) {
 						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_mv_let"), issues))
 					} else {
 						nb, iss1 := xatAuditMvVars(alHead(args), bound, fn, issues)
 						return xatAuditWalk(fn, alCons(alCons(alHead(alTail(args)), bound), xatPushSameBound(alTail(alTail(args)), nb, rem)), arities, builtins, specials, iss1)
 					}
 				} else if alEqual(h, "lambda") {
-					nb := xatBindParams(alHead(args), bound)
-					return xatAuditWalk(fn, xatPushSameBound(alTail(args), nb, rem), arities, builtins, specials, issues)
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (!alTruthy(xatProperListP(alTail(args))))) {
+						return xatAuditWalk(fn, rem, arities, builtins, specials, alCons(alCat(fn, ":bad_lambda"), issues))
+					} else {
+						nb, iss1 := xatAuditParams(alHead(args), bound, fn, issues)
+						return xatAuditWalk(fn, xatPushSameBound(xatLambdaBody(alTail(args)), nb, rem), arities, builtins, specials, iss1)
+					}
 				} else if alEqual(h, "cond") {
 					return xatAuditWalk(fn, xatAuditCondPush(args, bound, rem), arities, builtins, specials, issues)
 				} else if alEqual(h, "case") {
@@ -1482,19 +1634,35 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 	}
 }
 
-// Run `xat-audit-walk` across every top-level function body in the assembled compiler source.
+// Run `xat-audit-walk` across every top-level function body in the assembled compiler source and validate `type` declarations.
 func xatStaticAuditLoop(forms any, arities any, builtins any, specials any, issues any) any {
 	if (forms == nil) {
 		return reverse(issues)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f)))) {
-			fn := alStr(alHead(alTail(f)))
-			b0 := xatBindParams(nth(2, f), map[any]any{})
-			body := xatDefunBody(f)
-			stk := xatPushSameBound(body, b0, nil)
-			iss1 := xatAuditWalk(fn, stk, arities, builtins, specials, issues)
-			return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, iss1)
+		if (pairp(f) && symbolp(alHead(f))) {
+			if alTruthy(xatIsDefunHead(alHead(f))) {
+				hsym := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && pairp(alTail(alTail(alTail(f))))) { return xatDefHdrSym(alHead(alTail(f))) }; return nil }()
+				if (hsym == nil) {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("def:bad_hdr", issues))
+				} else {
+					fn := alStr(hsym)
+					b0, iss0 := xatAuditParams(nth(2, f), map[any]any{}, fn, issues)
+					body := xatDefunBody(f)
+					iss0b := func() any { if alTruthy(xatProperListP(body)) { return iss0 }; return alCons(alCat(fn, ":bad_body"), iss0) }()
+					stk := xatPushSameBound(body, b0, nil)
+					iss1 := xatAuditWalk(fn, stk, arities, builtins, specials, iss0b)
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, iss1)
+				}
+			} else if alTruthy(xatIsTypeHead(alHead(f))) {
+				if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && (alTail(alTail(alTail(f))) == nil) && (!(xatDefHdrSym(alHead(alTail(f))) == nil))) {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
+				} else {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("type:bad_decl", issues))
+				}
+			} else {
+				return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
+			}
 		} else {
 			return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
 		}
@@ -1508,7 +1676,7 @@ func xatStaticAudit(forms any, arities any) any {
 
 // Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag.
 func xatTrPushAll(xs any, flag any, stk any) any {
-	if (xs == nil) {
+	if (pairp(xs) == nil) {
 		return stk
 	} else {
 		return xatTrPushAll(alTail(xs), flag, alCons(alCons(alHead(xs), flag), stk))
@@ -1517,9 +1685,9 @@ func xatTrPushAll(xs any, flag any, stk any) any {
 
 // Push a sequential body onto the tail-recursion stack with only the final form inheriting tail position.
 func xatTrPushSeq(xs any, tailFlag any, stk any) any {
-	if (xs == nil) {
+	if (pairp(xs) == nil) {
 		return stk
-	} else if (alTail(xs) == nil) {
+	} else if (pairp(alTail(xs)) == nil) {
 		return alCons(alCons(alHead(xs), tailFlag), stk)
 	} else {
 		return xatTrPushSeq(alTail(xs), tailFlag, alCons(alCons(alHead(xs), nil), stk))
@@ -1528,7 +1696,7 @@ func xatTrPushSeq(xs any, tailFlag any, stk any) any {
 
 // Push `let`/`let*` binding RHSs onto the tail-recursion stack marked non-tail.
 func xatTrPushLetRhss(bnds any, stk any) any {
-	if (bnds == nil) {
+	if (pairp(bnds) == nil) {
 		return stk
 	} else {
 		b := alHead(bnds)
@@ -1538,7 +1706,7 @@ func xatTrPushLetRhss(bnds any, stk any) any {
 
 // Push `cond` tests (non-tail) and clause bodies (inheriting tail status) onto the tail-recursion stack.
 func xatTrPushCond(cls any, tailFlag any, stk any) any {
-	if (cls == nil) {
+	if (pairp(cls) == nil) {
 		return stk
 	} else {
 		cl := alHead(cls)
@@ -1555,7 +1723,7 @@ func xatTrPushCond(cls any, tailFlag any, stk any) any {
 
 // Push `case` clause bodies onto the tail-recursion stack preserving tail status.
 func xatTrPushCase(cls any, tailFlag any, stk any) any {
-	if (cls == nil) {
+	if (pairp(cls) == nil) {
 		return stk
 	} else {
 		cl := alHead(cls)
@@ -1569,21 +1737,21 @@ func xatTrPushCase(cls any, tailFlag any, stk any) any {
 
 // Push `->>` steps onto the tail-recursion stack with only the final step inheriting tail position.
 func xatTrPushThreadSteps(steps any, tailFlag any, stk any) any {
-	if (steps == nil) {
+	if (pairp(steps) == nil) {
 		return stk
 	} else {
 		st := alHead(steps)
 		form := func() any { if symbolp(st) { return []any{st} }; return st }()
-		tf := func() any { if (alTail(steps) == nil) { return tailFlag }; return nil }()
+		tf := func() any { if (pairp(alTail(steps)) == nil) { return tailFlag }; return nil }()
 		return xatTrPushThreadSteps(alTail(steps), tailFlag, alCons(alCons(form, tf), stk))
 	}
 }
 
 // Push the initial expression and steps of a `->>` pipeline onto the tail-recursion audit stack.
 func xatTrPushThread(args any, tailFlag any, stk any) any {
-	if (args == nil) {
+	if (pairp(args) == nil) {
 		return stk
-	} else if (alTail(args) == nil) {
+	} else if (pairp(alTail(args)) == nil) {
 		return alCons(alCons(alHead(args), tailFlag), stk)
 	} else {
 		return xatTrPushThreadSteps(alTail(args), tailFlag, alCons(alCons(alHead(args), nil), stk))
@@ -1618,7 +1786,7 @@ func xatTrWalk(fn any, stk any) any {
 					s2 := func() any { if pairp(alTail(args)) { return alCons(alCons(alHead(alTail(args)), inTail), s1) }; return s1 }()
 					s3 := func() any { if pairp(alTail(alTail(args))) { return alCons(alCons(nth(2, args), inTail), s2) }; return s2 }()
 					return xatTrWalk(fn, s3)
-				} else if (alEqual(h, "let") || alEqual(h, "let*")) {
+				} else if (alEqual(h, "let") || alEqual(h, "let*") || alEqual(h, "par-let")) {
 					__th_1 := rem
 					__th_2 := xatTrPushLetRhss(alHead(args), __th_1)
 					__th_3 := xatTrPushSeq(alTail(args), inTail, __th_2)
@@ -1636,7 +1804,7 @@ func xatTrWalk(fn any, stk any) any {
 					s2 := func() any { if pairp(args) { return xatTrPushCase(alTail(args), inTail, s1) }; return s1 }()
 					return xatTrWalk(fn, s2)
 				} else if alEqual(h, "lambda") {
-					return xatTrWalk(fn, xatTrPushAll(alTail(args), nil, rem))
+					return xatTrWalk(fn, xatTrPushAll(xatLambdaBody(alTail(args)), nil, rem))
 				} else if alEqual(h, "->>") {
 					return xatTrWalk(fn, xatTrPushThread(args, inTail, rem))
 				} else if (alEqual(h, fn) && (inTail == nil)) {
@@ -1655,14 +1823,19 @@ func xatAuditTailRecLoop(forms any, bad any) any {
 		return reverse(bad)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f)))) {
-			fn := alStr(alHead(alTail(f)))
-			body := xatDefunBody(f)
-			stk := xatTrPushSeq(body, true, nil)
-			if alTruthy(xatTrWalk(fn, stk)) {
-				return xatAuditTailRecLoop(alTail(forms), alCons(fn, bad))
-			} else {
+		if (pairp(f) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f))) {
+			hsym := xatDefHdrSym(alHead(alTail(f)))
+			if (hsym == nil) {
 				return xatAuditTailRecLoop(alTail(forms), bad)
+			} else {
+				fn := alStr(hsym)
+				body := xatDefunBody(f)
+				stk := xatTrPushSeq(body, true, nil)
+				if alTruthy(xatTrWalk(fn, stk)) {
+					return xatAuditTailRecLoop(alTail(forms), alCons(fn, bad))
+				} else {
+					return xatAuditTailRecLoop(alTail(forms), bad)
+				}
 			}
 		} else {
 			return xatAuditTailRecLoop(alTail(forms), bad)
@@ -1677,7 +1850,7 @@ func xatAuditTailRec(forms any) any {
 
 // Collect any compiler definition violating the strict `xa-` / `make-xa-` namespace prefix invariant.
 func xatCheckNsLoop(names any, bad any) any {
-	if (names == nil) {
+	if (pairp(names) == nil) {
 		return reverse(bad)
 	} else {
 		d := alHead(names)
@@ -1685,6 +1858,20 @@ func xatCheckNsLoop(names any, bad any) any {
 			return xatCheckNsLoop(alTail(names), bad)
 		} else {
 			return xatCheckNsLoop(alTail(names), alCons(d, bad))
+		}
+	}
+}
+
+// Collect any `type`/`struct` declaration name violating the strict `xa-` namespace prefix (disallowing `make-xa-`).
+func xatCheckTypeNsLoop(tnames any, bad any) any {
+	if (pairp(tnames) == nil) {
+		return reverse(bad)
+	} else {
+		d := alHead(tnames)
+		if alTruthy(xatStartswith(d, "xa-")) {
+			return xatCheckTypeNsLoop(alTail(tnames), bad)
+		} else {
+			return xatCheckTypeNsLoop(alTail(tnames), alCons(d, bad))
 		}
 	}
 }
@@ -1717,13 +1904,23 @@ func xatScanSymEnd(s any, idx any, n any) any {
 	}
 }
 
+// Advance past whitespace and an optional `(` so generic `(def (name a) ...)` tool headers scan `name`.
+func xatScanDefNameStart(s any, idx any, n any) any {
+	i0 := xatSkipSp(s, idx, n)
+	if ((i0 < n) && (alAt(s, i0) == 40)) {
+		return xatSkipSp(s, alWrap((i0 + 1)), n)
+	} else {
+		return i0
+	}
+}
+
 // Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map.
 func xatScanKwInStr(txt any, kwNl any, kwLen any, pos any, n any, fname any, sibMap any) any {
 	hit := stringFind(txt, kwNl, pos)
 	if (hit < 0) {
 		return sibMap
 	} else {
-		st := xatSkipSp(txt, alWrap((hit + kwLen)), n)
+		st := xatScanDefNameStart(txt, alWrap((hit + kwLen)), n)
 		en := xatScanSymEnd(txt, st, n)
 		if (en > st) {
 			nm := stringDowncase(alSub(txt, st, en))
@@ -1742,7 +1939,7 @@ func xatScanKwInFile(txt any, kw any, fname any, sibMap any) any {
 	kwNl := alCat("\n", kw0)
 	m0 := func() any {
 	if alTruthy(stringEqAt(txt, 0, kw0)) {
-		st := xatSkipSp(txt, kw0Len, n)
+		st := xatScanDefNameStart(txt, kw0Len, n)
 		en := xatScanSymEnd(txt, st, n)
 		if (en > st) {
 			nm := stringDowncase(alSub(txt, st, en))
@@ -1820,13 +2017,14 @@ func xatCollectStrs(f any, acc any) any {
 	}
 }
 
-// Find the top-level definition form matching a given symbol name in a parsed form list.
+// Find the top-level function definition form matching a given symbol name in a parsed form list.
 func xatFindDefForm(forms any, name any) any {
-	if (forms == nil) {
+	if (pairp(forms) == nil) {
 		return nil
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && pairp(alTail(f)) && symbolp(nth(1, f)) && alEqual(alStr(nth(1, f)), name)) {
+		hsym := func() any { if (pairp(f) && pairp(alTail(f)) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f)))) { return xatDefHdrSym(nth(1, f)) }; return nil }()
+		if ((!(hsym == nil)) && alEqual(alStr(hsym), name)) {
 			return f
 		} else {
 			return xatFindDefForm(alTail(forms), name)
@@ -1858,11 +2056,10 @@ func xatStdDefNames(forms any, acc any) any {
 		return acc
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && pairp(alTail(f)) && symbolp(alHead(f)) && symbolp(nth(1, f))) {
-			hd := alStr(alHead(f))
-			nm := alStr(nth(1, f))
-			if ((alEqual(hd, "def") || alEqual(hd, "defun") || alEqual(hd, "defun-local")) && alTruthy(xatStartswith(nm, "xa-std-"))) {
-				return xatStdDefNames(alTail(forms), alCons(nm, acc))
+		if (pairp(f) && pairp(alTail(f)) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f)))) {
+			hsym := xatDefHdrSym(nth(1, f))
+			if ((!(hsym == nil)) && alTruthy(xatStartswith(alStr(hsym), "xa-std-"))) {
+				return xatStdDefNames(alTail(forms), alCons(alStr(hsym), acc))
 			} else {
 				return xatStdDefNames(alTail(forms), acc)
 			}
@@ -1936,6 +2133,74 @@ func xatCheckDefmacroNs(forms any) any {
 	}
 }
 
+// Verify Phase 0 auditor handles Wave 1+2 syntax (generic defs, type aliases, generic structs, typed let/let*/lambda) while still catching real bugs.
+func xatPhase0Wave12Selfcheck() any {
+	okSrc := alCat("(type xa-Score i64)\n", "(type (xa-Tbl v) (map str v))\n", "(struct (xa-box a) (val a))\n", "(struct xa-sbox (val xa-Score))\n", "(struct xa-ubox (v !vec))\n", "(def (xa-w2-id a) ((x a)) -> a x)\n", "(def- (xa-w2-swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n", "(def (xa-w2-mk a) ((x a)) -> (xa-box a) (make-xa-box x))\n", "(def xa-w2-use ((xs (vec i64)) (u !vec)) -> i64\n", "  (let (((v (!vec i64)) xs)\n", "        ((sb xa-sbox) (make-xa-sbox 1))\n", "        ((ub xa-ubox) (make-xa-ubox u))\n", "        ((f (fn (i64) i64)) (lambda ((k i64)) -> i64 (+ k 1))))\n", "    (let* (((n i64) (vec-len v))\n", "           ((m (!map str i64)) (put (map) \"n\" (funcall f n))))\n", "      (xa-w2-id (+ (xa-sbox-val sb) (+ (vec-len (xa-ubox-v ub)) (get m \"n\")))))))\n")
+	okForms := xaStdParseLisp(okSrc)
+	okTnames := xatCollectTypeNamesLoop(okForms, nil)
+	okTdecls := xatMapPutList(map[any]any{}, okTnames)
+	badTrForms := xaStdParseLisp("(def (xa-bad-rec a) ((x a)) -> a (+ 1 (xa-bad-rec x)))\n")
+	badNsForms := xaStdParseLisp("(type BadAlias i64)\n(type (BadGen v) (map str v))\n(type make-xa-bad i64)\n(def (bad-fn a) ((x a)) -> a x)\n")
+	badVarForms := xaStdParseLisp("(type xa-Env (map str i64))\n(def (xa-bad-var a) ((x a)) -> a (xa-Env y))\n")
+	badLetForms := xaStdParseLisp("(def xa-bad-let () (let (((123 i64) 1)) 1))\n(def xa-empty-let () (let))\n(def xa-nob-let () (let ((a 1))))\n")
+	badTpForms := xaStdParseLisp("(type (xa-dup-tp a a) (pair a a))\n(def (xa-bad-tp t) ((x i64)) x)\n")
+	badImpForms := xaStdParseLisp("(def xa-imp-p (x . y) x)\n(def xa-imp-l (x) (let ((a 1) . b) a))\n(def xa-imp-b (x) 1 . 2)\n")
+	dupForms := xaStdParseLisp("(def (xa-dup a) ((x a)) -> a x)\n(def xa-dup (x) x)\n")
+	dupTsForms := xaStdParseLisp("(type xa-ts i64)\n(struct xa-ts (a i64))\n")
+	toolScan := xatScanFileDefuns("(def (xa-coll a) ((x a)) -> a x)\n", "t.aln", map[any]any{})
+	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
+	bvAr, bvNames := xatCollectAritiesLoop(badVarForms, map[any]any{}, nil, map[any]any{})
+	blAr, blNames := xatCollectAritiesLoop(badLetForms, map[any]any{}, nil, map[any]any{})
+	bnAr, bnNames := xatCollectAritiesLoop(badNsForms, map[any]any{}, nil, map[any]any{})
+	biAr, biNames := xatCollectAritiesLoop(badImpForms, map[any]any{}, nil, map[any]any{})
+	dpAr, dpNames := xatCollectAritiesLoop(dupForms, map[any]any{}, nil, map[any]any{})
+	okIss := xatStaticAudit(okForms, okAr)
+	okTr := xatAuditTailRec(okForms)
+	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
+	okDup := xatFindDupNamesLoop(okNames, map[any]any{}, nil)
+	okTdup := xatFindDupNamesLoop(okTnames, map[any]any{}, nil)
+	btr := xatAuditTailRec(badTrForms)
+	bns := xatAppendList(xatCheckNsLoop(bnNames, nil), xatCheckTypeNsLoop(xatCollectTypeNamesLoop(badNsForms, nil), nil))
+	bvar := xatStaticAudit(badVarForms, bvAr)
+	blet := xatStaticAudit(badLetForms, blAr)
+	btp := xatStaticAudit(badTpForms, map[any]any{})
+	bimp := xatStaticAudit(badImpForms, biAr)
+	bimpTr := xatAuditTailRec(badImpForms)
+	bdup := xatFindDupNamesLoop(dpNames, map[any]any{}, nil)
+	bdupts := xatFindDupNamesLoop(xatCollectTypeNamesLoop(dupTsForms, nil), map[any]any{}, nil)
+	if (!(okIss == nil)) {
+		return alCat("positive static issues: ", stringJoin(okIss, ", "))
+	} else if (!(okTr == nil)) {
+		return alCat("positive false non-tail: ", alHead(okTr))
+	} else if (!(okNs == nil)) {
+		return alCat("positive false ns: ", alHead(okNs))
+	} else if (!(okDup == nil)) {
+		return alCat("positive false dup: ", alHead(okDup))
+	} else if (!(okTdup == nil)) {
+		return alCat("positive false type dup: ", alHead(okTdup))
+	} else if (member("xa-bad-rec", btr) == nil) {
+		return "missed non-tail self-rec in generic def"
+	} else if ((member("bad-fn", bns) == nil) || (member("badalias", bns) == nil) || (member("badgen", bns) == nil) || (member("make-xa-bad", bns) == nil)) {
+		return "missed namespace violation on generic def or type alias"
+	} else if ((member("xa-bad-var:unknown:xa-env", bvar) == nil) || (member("xa-bad-var:unbound:y", bvar) == nil)) {
+		return "missed unknown type-alias call or unbound runtime var"
+	} else if ((member("xa-bad-let:bad_let", blet) == nil) || (member("xa-empty-let:bad_let", blet) == nil) || (member("xa-nob-let:bad_let", blet) == nil)) {
+		return "missed malformed/empty let binding"
+	} else if ((member("type:bad_decl", btp) == nil) || (member("def:bad_hdr", btp) == nil)) {
+		return "missed duplicate/reserved type parameter"
+	} else if ((member("xa-imp-p:bad_params", bimp) == nil) || (member("xa-imp-l:bad_let", bimp) == nil) || (member("xa-imp-b:bad_body", bimp) == nil) || (!(bimpTr == nil))) {
+		return "improper list audit mismatch"
+	} else if (member("xa-dup", bdup) == nil) {
+		return "missed duplicate def across generic/plain headers"
+	} else if (member("xa-ts", bdupts) == nil) {
+		return "missed type vs struct name collision"
+	} else if (alHas(toolScan, "xa-coll") == nil) {
+		return "missed generic def in tools collision scanner"
+	} else {
+		return nil
+	}
+}
+
 // Phase 0: verify 22-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
@@ -1976,12 +2241,20 @@ func xatRunPhase0(cfg any) any {
 				return alTail(expRes)
 			} else {
 				forms := alTail(expRes)
-				arities, names := xatCollectAritiesLoop(forms, map[any]any{}, nil)
+				tnames := xatCollectTypeNamesLoop(forms, nil)
+				tdecls := xatMapPutList(map[any]any{}, tnames)
+				arities, names := xatCollectAritiesLoop(forms, map[any]any{}, nil, tdecls)
 				ndefs := xatListLen(names)
+				dupDefs := xatFindDupNamesLoop(names, map[any]any{}, nil)
+				dupTypes := xatFindDupNamesLoop(tnames, map[any]any{}, nil)
 				issues := xatStaticAudit(forms, arities)
 				badTr := xatAuditTailRec(forms)
-				badNs := xatCheckNsLoop(names, nil)
-				if (!(issues == nil)) {
+				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
+				if (!(dupDefs == nil)) {
+					return alCat("Phase 0 duplicate def: ", alHead(dupDefs))
+				} else if (!(dupTypes == nil)) {
+					return alCat("Phase 0 duplicate type alias: ", alHead(dupTypes))
+				} else if (!(issues == nil)) {
 					return alCat("Phase 0 static issues (", alStr(xatListLen(issues)), "): ", stringJoin(issues, ", "))
 				} else if (!(badTr == nil)) {
 					return alCat("Phase 0 non-tail self-rec: ", alHead(badTr))
@@ -1992,9 +2265,12 @@ func xatRunPhase0(cfg any) any {
 					entries := sysReaddir(toolsDir)
 					sibMap, fcnt := xatScanSiblingsLoop(toolsDir, entries, map[any]any{}, 0)
 					dups := xatFindCollisionsLoop(names, sibMap, nil)
+					w12Sc := xatPhase0Wave12Selfcheck()
 					ms := xatMsSince(t0)
 					if (!(dups == nil)) {
 						return alCat("Phase 0 tools/src name collision: ", alHead(dups))
+					} else if (!(w12Sc == nil)) {
+						return alCat("Phase 0 Wave 1+2 auditor self-check: ", w12Sc)
 					} else if (!(xatObjdumpSelfcheck() == nil)) {
 						return alCat("Phase 0 objdump sanity self-check: ", xatObjdumpSelfcheck())
 					} else if (!(xatCheckStdEmbedParity(dir) == nil)) {
@@ -5746,7 +6022,7 @@ func xatRunP13c(comp any, td any) (any, any) {
 
 // Return the 33-check JIT sandbox capability/nesting/cost/stack fixture (blocks `jit` escalation, `xa-try` nesting, deep ASTs, and compile-time DoS).
 func xatSecSandboxSrc() any {
-	return stringJoin([]any{"(def sec-err (r m) (and (vecp r) (and (eq (at r 0) 'err) (equal (at r 1) m))))", "(def sec-ok-val (r v) (and (vecp r) (and (eq (at r 0) 'ok) (equal (at r 1) v))))", "(def sec-sb (forms caps) !jit (xa-jit-sandbox forms \"f\" (list 9) caps 1048576 100000))", "(def sec-sbb (forms caps) !jit (xa-jit-sandbox forms \"f\" (list 9) caps 268435456 100000000))", "(def sec-rec () !jit (xa-jit-sandbox '((def g (n) (+ 1 (g (+ n 1)))) (def f (x) (g 0))) \"f\" (list 9) \"none\" 1048576 100000000))", "(def sec-nest (n acc) (if (<= n 0) acc (sec-nest (- n 1) (list '+ 1 acc))))", "(def sec-iota (n acc) (if (<= n 0) acc (sec-iota (- n 1) (cons n acc))))", "(def sec-rep (n x acc) (if (<= n 0) acc (sec-rep (- n 1) x (cons x acc))))", "(def sec-an (i) (sym (cat \"a\" (str i))))", "(def sec-binds (n acc) (if (<= n 0) acc (sec-binds (- n 1) (cons (list (sec-an n) n) acc))))", "(def sec-vars (n acc) (if (<= n 0) acc (sec-vars (- n 1) (cons (sec-an n) acc))))", "(def sec-nlam (n acc) (if (<= n 0) acc (sec-nlam (- n 1) (list 'lambda '() acc))))", "(def sec-cost () \"Sandbox source too expensive to compile (n-ary + - * argument budget, lambda nesting > 24 or lambda capture budget exceeded)\")", "(def sec-def (body) (list (list 'def 'f '(x) body)))", "(def sec-timed (body) (!io !jit)", "  (let* ((t0 (sys-time-ns))", "         (r (sec-sb (sec-def body) \"none\"))", "         (ms (/ (- (sys-time-ns) t0) 1000000)))", "    (list r ms)))", "(def sec-fast-err (tr m) (and (sec-err (car tr) m) (< (car (cdr tr)) 2000)))", "(def sec-fast-ok (tr v) (and (sec-ok-val (car tr) v) (< (car (cdr tr)) 2000)))", "(def sec-fast-clo (tr) (and (sec-err (car tr) \"Cannot return closure from JIT/sandbox\\n\") (< (car (cdr tr)) 2000)))", "(def sec-capbody (n) (list 'let (sec-binds n nil) (list 'len (list 'funcall (list 'lambda '() (cons 'list (sec-vars n nil)))))))", "(def sec-calls (n acc) (if (<= n 0) acc (sec-calls (- n 1) (cons (list (sec-an n)) acc))))", "(def sec-worker (parent) (!actors !jit) (send parent (sec-rec)))", "(def sec-actor () (!actors !jit) (progn (spawn sec-worker (list (self))) (sec-err (recv) \"Sandbox stack limit exceeded\")))", "(def sec-loop (n) !jit (if (<= n 0) t (if (sec-err (sec-rec) \"Sandbox stack limit exceeded\") (sec-loop (- n 1)) nil)))", "(def sec-run () (!io !jit !try !actors !dyn)", "  (let* ((r-jit (sec-sb '((def f (x) !jit (xa-jit-call '((def h () 42)) \"h\" nil))) \"jit\"))", "         (r-all (sec-sb '((def f (x) !jit (xa-jit-call '((def h () 42)) \"h\" nil))) \"all\"))", "         (r-alias (sec-sb '((def f (x) (!jit !dyn) (let ((k xa-jit-call)) (k '((def h () 42)) \"h\" nil)))) \"all\"))", "         (r-nest (sec-sb '((def f (x) !jit (xa-jit-sandbox '((def h (y) 42)) \"h\" (list 1) \"all\" 100000000 100000000))) \"all\"))", "         (r-argcall (xa-jit-sandbox '((def f (k) (k '((def h () 42)) \"h\" nil))) \"f\" (list xa-jit-call) \"none\" 1048576 100000))", "         (r-argsb (xa-jit-sandbox '((def f (k) (k '((def h (y) 42)) \"h\" (list 1) \"none\" 100000 100000))) \"f\" (list xa-jit-sandbox) \"none\" 1048576 100000))", "         (r-argtry (xa-jit-sandbox '((def f (k) (k (lambda () 1)))) \"f\" (list xa-try) \"none\" 1048576 100000))", "         (r-nest2 (sec-sb '((def f (x) !jit (xa-jit-sandbox '((def h (y) 42)) \"h\" (list 1) \"jit\" 100000 100000))) \"jit\"))", "         (r-try-jit (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"jit\"))", "         (r-try (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"try\"))", "         (r-try-all (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"all\"))", "         (h-jit (xa-jit-call '((def h (x) (* x 6))) \"h\" (list 7)))", "         (h-try (xa-try (lambda () (+ 1 2))))", "         (r-rec (sec-rec))", "         (r-ok (sec-sb '((def f (x) (* x 2))) \"none\"))", "         (r-vec (sec-sbb '((def deepv (n x) (if (<= n 0) x (deepv (- n 1) (vec x)))) (def f (x) (len (str (deepv 1000000 nil))))) \"none\"))", "         (r-send (sec-sbb '((def deep (n x) (if (<= n 0) x (deep (- n 1) (list x)))) (def f (x) !actors (send (self) (deep 1000000 nil)))) \"actors\"))", "         (r-src (sec-sb (list (list 'def 'f '(x) (sec-nest 100000 0))) \"none\"))", "         (r-wide (sec-sb (list (list 'def 'f '(x) (list 'len (list 'quote (sec-iota 100000 nil))))) \"none\"))", "         (c-dos (sec-timed (list 'progn (cons '+ (sec-rep 2040 'x nil)) 'x)))", "         (c-plus-ok (sec-timed (cons '+ (sec-rep 300 'x nil))))", "         (c-plus-big (sec-timed (cons '* (sec-rep 600 'x nil))))", "         (c-lam25 (sec-timed (sec-nlam 25 1)))", "         (c-lam24 (sec-timed (sec-nlam 24 1)))", "         (c-cap-big (sec-timed (sec-capbody 2000)))", "         (c-cap-ok (sec-timed (sec-capbody 1000)))", "         (c-head-big (sec-timed (list 'let (sec-binds 1000 nil) (sec-nlam 24 (cons 'progn (sec-calls 1000 nil))))))", "         (c-head-ok (sec-timed (list 'let (sec-binds 300 nil) (sec-nlam 1 (cons 'progn (sec-calls 300 nil))))))", "         (r-src-ok (sec-sb (list (list 'def 'f '(x) (sec-nest 100 0))) \"none\"))", "         (r-bigframe (sec-sbb '((def g (k) (let ((a1 1) (a2 2) (a3 3) (a4 4) (a5 5) (a6 6) (a7 7) (a8 8) (a9 9) (a10 10) (a11 11) (a12 12)) (+ a1 (+ a12 (g (+ k 1)))))) (def f (x) (g 0))) \"none\")))", "    (list", "      (sec-err r-jit \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-all \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-alias \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-nest \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-argcall \"xa-jit-call is not allowed inside a sandbox\")", "      (sec-err r-argsb \"xa-jit-sandbox cannot be nested inside a sandbox or xa-try\")", "      (sec-err r-argtry \"xa-try is not available inside a sandbox or another xa-try\")", "      (sec-err r-nest2 \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-try-jit \"Capability error in f: declared !try not allowed by module --caps\")", "      (sec-err r-try \"xa-try is not available inside a sandbox or another xa-try\")", "      (sec-err r-try-all \"xa-try is not available inside a sandbox or another xa-try\")", "      (equal h-jit 42)", "      (and (vecp h-try) (eq (at h-try 0) 'ok))", "      (sec-err r-rec \"Sandbox stack limit exceeded\")", "      (sec-ok-val r-ok 18)", "      (sec-err r-vec \"Sandbox stack limit exceeded\")", "      (sec-err r-send \"Sandbox stack limit exceeded\")", "      (sec-err r-src \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")", "      (sec-err r-wide \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")", "      (sec-ok-val r-src-ok 100)", "      (sec-err r-bigframe \"Sandbox stack limit exceeded\")", "      (sec-fast-err c-dos (sec-cost))", "      (sec-fast-ok c-plus-ok 2700)", "      (sec-fast-err c-plus-big (sec-cost))", "      (sec-fast-err c-lam25 (sec-cost))", "      (sec-fast-clo c-lam24)", "      (sec-fast-err c-cap-big (sec-cost))", "      (sec-fast-ok c-cap-ok 1000)", "      (sec-fast-err c-head-big (sec-cost))", "      (sec-fast-clo c-head-ok)", "      (sec-loop 12)", "      (sec-actor)", "      (equal (xa-jit-call '((def h (x) (* x 7))) \"h\" (list 6)) 42))))"}, "\n")
+	return stringJoin([]any{"(def sec-err (r m) (and (vecp r) (and (eq (at r 0) 'err) (equal (at r 1) m))))", "(def sec-ok-val (r v) (and (vecp r) (and (eq (at r 0) 'ok) (equal (at r 1) v))))", "(def sec-sb (forms caps) !jit (xa-jit-sandbox forms \"f\" (list 9) caps 1048576 100000))", "(def sec-sbb (forms caps) !jit (xa-jit-sandbox forms \"f\" (list 9) caps 268435456 100000000))", "(def sec-rec () !jit (xa-jit-sandbox '((def g (n) (+ 1 (g (+ n 1)))) (def f (x) (g 0))) \"f\" (list 9) \"none\" 1048576 100000000))", "(def sec-nest (n acc) (if (<= n 0) acc (sec-nest (- n 1) (list '+ 1 acc))))", "(def sec-iota (n acc) (if (<= n 0) acc (sec-iota (- n 1) (cons n acc))))", "(def sec-rep (n x acc) (if (<= n 0) acc (sec-rep (- n 1) x (cons x acc))))", "(def sec-an (i) (sym (cat \"a\" (str i))))", "(def sec-binds (n acc) (if (<= n 0) acc (sec-binds (- n 1) (cons (list (sec-an n) n) acc))))", "(def sec-vars (n acc) (if (<= n 0) acc (sec-vars (- n 1) (cons (sec-an n) acc))))", "(def sec-nlam (n acc) (if (<= n 0) acc (sec-nlam (- n 1) (list 'lambda '() acc))))", "(def sec-cost () \"Sandbox source too expensive to compile (n-ary + - * argument budget, lambda nesting > 24 or lambda capture budget exceeded)\")", "(def sec-def (body) (list (list 'def 'f '(x) body)))", "(def sec-timed (body) (!io !jit)", "  (let* ((t0 (sys-time-ns))", "         (r (sec-sb (sec-def body) \"none\"))", "         (ms (/ (- (sys-time-ns) t0) 1000000)))", "    (list r ms)))", "(def sec-fast-err (tr m) (and (sec-err (car tr) m) (< (car (cdr tr)) 2000)))", "(def sec-fast-ok (tr v) (and (sec-ok-val (car tr) v) (< (car (cdr tr)) 2000)))", "(def sec-fast-clo (tr) (and (sec-err (car tr) \"Cannot return closure from JIT/sandbox\\n\") (< (car (cdr tr)) 2000)))", "(def sec-capbody (n) (list 'let (sec-binds n nil) (list 'len (list 'funcall (list 'lambda '() (cons 'list (sec-vars n nil)))))))", "(def sec-calls (n acc) (if (<= n 0) acc (sec-calls (- n 1) (cons (list (sec-an n)) acc))))", "(def sec-worker (parent) (!actors !jit) (send parent (sec-rec)))", "(def sec-actor () (!actors !jit) (progn (spawn sec-worker (list (self))) (sec-err (recv) \"Sandbox stack limit exceeded\")))", "(def sec-loop (n) !jit (if (<= n 0) t (if (sec-err (sec-rec) \"Sandbox stack limit exceeded\") (sec-loop (- n 1)) nil)))", "(def sec-run () (!io !jit !try !actors !dyn)", "  (let* ((r-jit (sec-sb '((def f (x) !jit (xa-jit-call '((def h () 42)) \"h\" nil))) \"jit\"))", "         (r-all (sec-sb '((def f (x) !jit (xa-jit-call '((def h () 42)) \"h\" nil))) \"all\"))", "         (r-alias (sec-sb '((def f (x) (!jit !dyn) (let ((k xa-jit-call)) (k '((def h () 42)) \"h\" nil)))) \"all\"))", "         (r-nest (sec-sb '((def f (x) !jit (xa-jit-sandbox '((def h (y) 42)) \"h\" (list 1) \"all\" 100000000 100000000))) \"all\"))", "         (r-argcall (xa-jit-sandbox '((def f (k) (k '((def h () 42)) \"h\" nil))) \"f\" (list xa-jit-call) \"none\" 1048576 100000))", "         (r-argsb (xa-jit-sandbox '((def f (k) (k '((def h (y) 42)) \"h\" (list 1) \"none\" 100000 100000))) \"f\" (list xa-jit-sandbox) \"none\" 1048576 100000))", "         (r-argtry (xa-jit-sandbox '((def f (k) (k (lambda () 1)))) \"f\" (list xa-try) \"none\" 1048576 100000))", "         (r-nest2 (sec-sb '((def f (x) !jit (xa-jit-sandbox '((def h (y) 42)) \"h\" (list 1) \"jit\" 100000 100000))) \"jit\"))", "         (r-try-jit (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"jit\"))", "         (r-try (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"try\"))", "         (r-try-all (sec-sb '((def f (x) !try (xa-try (lambda () 1)))) \"all\"))", "         (h-jit (xa-jit-call '((def h (x) (* x 6))) \"h\" (list 7)))", "         (h-try (xa-try (lambda () (+ 1 2))))", "         (r-rec (sec-rec))", "         (r-ok (sec-sb '((def f (x) (* x 2))) \"none\"))", "         (r-vec (sec-sbb '((def deepv (n x) (if (<= n 0) x (deepv (- n 1) (vec x)))) (def f (x) (len (str (deepv 1000000 nil))))) \"none\"))", "         (r-send (sec-sbb '((def deep (n x) (if (<= n 0) x (deep (- n 1) (list x)))) (def f (x) !actors (send (self) (deep 1000000 nil)))) \"actors\"))", "         (r-src (sec-sb (list (list 'def 'f '(x) (sec-nest 100000 0))) \"none\"))", "         (r-wide (sec-sb (list (list 'def 'f '(x) (list 'len (list 'quote (sec-iota 100000 nil))))) \"none\"))", "         (c-dos (sec-timed (list 'progn (cons '+ (sec-rep 2040 'x nil)) 'x)))", "         (c-plus-ok (sec-timed (cons '+ (sec-rep 300 'x nil))))", "         (c-plus-big (sec-timed (cons '* (sec-rep 600 'x nil))))", "         (c-lam25 (sec-timed (sec-nlam 25 1)))", "         (c-lam24 (sec-timed (sec-nlam 24 1)))", "         (c-cap-big (sec-timed (sec-capbody 2000)))", "         (c-cap-ok (sec-timed (sec-capbody 1000)))", "         (c-head-big (sec-timed (list 'let (sec-binds 1000 nil) (sec-nlam 24 (cons 'progn (sec-calls 1000 nil))))))", "         (c-head-ok (sec-timed (list 'let (sec-binds 300 nil) (sec-nlam 1 (cons 'progn (sec-calls 300 nil))))))", "         (r-src-ok (sec-sb (list (list 'def 'f '(x) (sec-nest 100 0))) \"none\"))", "         (r-bigframe (sec-sbb '((def g (k) (let ((a1 1) (a2 2) (a3 3) (a4 4) (a5 5) (a6 6) (a7 7) (a8 8) (a9 9) (a10 10) (a11 11) (a12 12)) (+ a1 (+ a12 (g (+ k 1)))))) (def f (x) (g 0))) \"none\")))", "    (list", "      (sec-err r-jit \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-all \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-alias \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-nest \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-argcall \"xa-jit-call is not allowed inside a sandbox\")", "      (sec-err r-argsb \"xa-jit-sandbox cannot be nested inside a sandbox or xa-try\")", "      (sec-err r-argtry \"xa-try is not available inside a sandbox\")", "      (sec-err r-nest2 \"Capability error in f: declared !jit not allowed by module --caps\")", "      (sec-err r-try-jit \"Capability error in f: declared !try not allowed by module --caps\")", "      (sec-err r-try \"xa-try is not available inside a sandbox\")", "      (sec-err r-try-all \"xa-try is not available inside a sandbox\")", "      (equal h-jit 42)", "      (and (vecp h-try) (eq (at h-try 0) 'ok))", "      (sec-err r-rec \"Sandbox stack limit exceeded\")", "      (sec-ok-val r-ok 18)", "      (sec-err r-vec \"Sandbox stack limit exceeded\")", "      (sec-err r-send \"Sandbox stack limit exceeded\")", "      (sec-err r-src \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")", "      (sec-err r-wide \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")", "      (sec-ok-val r-src-ok 100)", "      (sec-err r-bigframe \"Sandbox stack limit exceeded\")", "      (sec-fast-err c-dos (sec-cost))", "      (sec-fast-ok c-plus-ok 2700)", "      (sec-fast-err c-plus-big (sec-cost))", "      (sec-fast-err c-lam25 (sec-cost))", "      (sec-fast-clo c-lam24)", "      (sec-fast-err c-cap-big (sec-cost))", "      (sec-fast-ok c-cap-ok 1000)", "      (sec-fast-err c-head-big (sec-cost))", "      (sec-fast-clo c-head-ok)", "      (sec-loop 12)", "      (sec-actor)", "      (equal (xa-jit-call '((def h (x) (* x 7))) \"h\" (list 6)) 42))))"}, "\n")
 }
 
 // Run the JIT sandbox capability-integrity, compile-cost, stack-budget, and warm-daemon survival security suite.

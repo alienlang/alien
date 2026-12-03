@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 357 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 354 fns, 0 structs | 4 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -58,7 +59,56 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
+def al_list_head_or(xs, d):  # head of list or default when empty
+    if xs is None: return d
+    if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
+    return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Homogeneous list of strings (formatted tokens, function order, CLI args).
+type XaaeStrList = list[str]
+
+# Homogeneous list of fixnum integers (0..255 byte lists, kind metadata, unpacked float parts).
+type XaaeIntList = list[int]
+
+# Set of exited/dead arena generation ids (`gen -> bool`).
+type XaaeGenSet = dict[int, bool]
+
+# Map from virtual addresses to fixnum metadata (arena generation ids or allocation byte sizes).
+type XaaeIntMap = dict[int, int]
+
+# Sparse word-addressed virtual memory and Thread Context slot map (`addr/offset -> word/val`).
+type XaaeMemMap = dict[int, Any]
+
+# String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
+type XaaeStrMap = dict[str, Any]
+
+# Runtime SSA environment mapping string var names and symbol MV-count tags to values.
+type XaaeEnvMap = dict[Any, Any]
+
+# Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
+type XaaeArenaStack = list[tuple[int, int]]
+
+# Explicit tail-recursive formatter stack of `(0 . literal-str)` and `(1 . runtime-val)` entries.
+type XaaeFmtStk = list[tuple[int, Any]]
+
+# Parser result pair `(t . value)` on success or `(nil . error-msg)` on failure.
+type XaaeParseRes = tuple[bool, Any]
+
+# Homogeneous list of key-value or element pairs.
+type XaaePairList[A, B] = list[tuple[A, B]]
+
+# Unary predicate function type.
+type XaaePred[A] = Callable[[A], bool]
+
+# Homogeneous list of arbitrary runtime or AST values.
+type XaaeAnyList = list[Any]
+
+# Homogeneous flat vector of arbitrary runtime or AST values.
+type XaaeAnyVec = list[Any]
 
 # Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 def xaire_fx_min():
@@ -97,7 +147,7 @@ def xaire_u32_mod():
     return 4294967296
 
 # Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
-def xaire_fixnum_p(v):
+def xaire_fixnum_p(v: Any) -> bool:
     return (numberp(v) and (al_bool((not f64p(v))) and (al_bool((v >= xaire_fx_min())) and al_bool((v <= xaire_fx_max())))))
 
 # Wraps an arbitrary integer into signed 61-bit two's-complement range for h.fx.* ops.
@@ -135,7 +185,7 @@ def xaire_pow2(k):
         return xaire_pow2_loop(k, 1)
 
 # Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
-def xaire_type_bits(ty):
+def xaire_type_bits(ty: Any) -> int:
     if al_equal(ty, "i8"):
         return 8
     elif al_equal(ty, "i16"):
@@ -158,7 +208,7 @@ def xaire_type_bits(ty):
         return 64
 
 # Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
-def xaire_type_bytes(ty):
+def xaire_type_bytes(ty: Any) -> int:
     if stringp(ty):
         if al_equal(ty, "i8"):
             return 1
@@ -309,18 +359,18 @@ def xaire_trunc_rem(a, b):
     return (a - (xaire_trunc_div(a, b) * b))
 
 # Tail-recursive counter for computing proper-list length without host stack growth.
-def xaire_list_len_loop(xs, n):
+def xaire_list_len_loop[A](xs: list[A], n: int) -> int:
     if (xs is None):
         return n
     else:
         return xaire_list_len_loop(tail(xs), al_wrap((n + 1)))
 
 # Computes the length of a proper list in O(n) tail-recursively.
-def xaire_list_len(xs):
+def xaire_list_len[A](xs: list[A]) -> int:
     return xaire_list_len_loop(xs, 0)
 
 # Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs).
-def xaire_proper_list_p(xs):
+def xaire_proper_list_p(xs: Any) -> bool:
     if (xs is None):
         return True
     elif pairp(xs):
@@ -329,29 +379,45 @@ def xaire_proper_list_p(xs):
         return None
 
 # Tail-recursively reverses a prefix list onto a tail list.
-def xaire_rev_append(rxs, tail_2):
+def xaire_rev_append[A](rxs: list[A], tail_2: list[A]) -> list[A]:
     if (rxs is None):
         return tail_2
     else:
         return xaire_rev_append(tail(rxs), cons(head(rxs), tail_2))
 
 # Tail-recursive list concatenation built on reverse and xaire-rev-append.
-def xaire_append(a, b):
-    return xaire_rev_append(reverse(a), b)
+def xaire_append[A](xs: list[A], ys: list[A]) -> list[A]:
+    return xaire_rev_append(reverse(xs), ys)
 
 # Tail-recursive loop rebuilding a list with one indexed element replaced.
-def xaire_list_set_loop(xs, idx, v, i, acc):
+def xaire_list_set_loop[A](xs: list[A], idx: int, v: A, i: int, acc: list[A]) -> list[A]:
     if (xs is None):
         return reverse(acc)
     else:
         return xaire_list_set_loop(tail(xs), idx, v, (i + 1), cons((v if al_num_eq(i, idx) else head(xs)), acc))
 
 # Functional indexed update for struct field lists without mutating host state.
-def xaire_list_set(xs, idx, v):
+def xaire_list_set[A](xs: list[A], idx: int, v: A) -> list[A]:
     return xaire_list_set_loop(xs, idx, v, 0, None)
 
+# Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
+def xaire_list_every[A](pred: XaaePred[A], xs: list[A]) -> bool:
+    if (xs is None):
+        return True
+    elif al_truthy(pred(head(xs))):
+        return xaire_list_every(pred, tail(xs))
+    else:
+        return None
+
+# Tail-recursively maps a checked unary function over a list, preserving element order.
+def xaire_list_map_loop[A, B](f: Callable[[A], B], xs: list[A], acc: list[B]) -> list[B]:
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xaire_list_map_loop(f, tail(xs), cons(f(head(xs)), acc))
+
 # Tail-recursive loop interspersing single spaces between string fragments.
-def xaire_join_sp_loop(xs, acc):
+def xaire_join_sp_loop(xs: XaaeStrList, acc: XaaeStrList) -> str:
     if (xs is None):
         return bytes_concat(reverse(acc))
     else:
@@ -362,14 +428,14 @@ def xaire_join_sp_loop(xs, acc):
             return xaire_join_sp_loop(nxt, cons(" ", cons(head(xs), acc)))
 
 # Joins a list of formatted strings with spaces for multi-value and trap output.
-def xaire_join_sp(xs):
+def xaire_join_sp(xs: XaaeStrList) -> str:
     if (xs is None):
         return ""
     else:
         return xaire_join_sp_loop(xs, None)
 
 # Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters.
-def xaire_hex_val(cc):
+def xaire_hex_val(cc: int) -> int:
     if ((cc >= 48) and (cc <= 57)):
         return al_wrap((cc - 48))
     elif ((cc >= 97) and (cc <= 102)):
@@ -380,7 +446,7 @@ def xaire_hex_val(cc):
         return -1
 
 # Tail-recursive hex accumulator returning nil if any character is non-hexadecimal.
-def xaire_parse_hex_loop(s, i, n, acc):
+def xaire_parse_hex_loop(s: str, i: int, n: int, acc: Any):
     if (i >= n):
         return acc
     else:
@@ -391,7 +457,7 @@ def xaire_parse_hex_loop(s, i, n, acc):
             return xaire_parse_hex_loop(s, al_wrap((i + 1)), n, ((acc * 16) + d))
 
 # Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
-def xaire_parse_hex(s):
+def xaire_parse_hex(s: str):
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
@@ -399,7 +465,7 @@ def xaire_parse_hex(s):
         return xaire_parse_hex_loop(s, 0, n, 0)
 
 # Checks that every character in a string slice is an ASCII decimal digit.
-def xaire_all_digits_p(s, i, n):
+def xaire_all_digits_p(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
     else:
@@ -410,7 +476,7 @@ def xaire_all_digits_p(s, i, n):
             return None
 
 # Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
-def xaire_parse_int_str(s):
+def xaire_parse_int_str(s: str):
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
@@ -422,14 +488,14 @@ def xaire_parse_int_str(s):
         return None
 
 # Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string.
-def xaire_hex_digit_ch(d):
+def xaire_hex_digit_ch(d: int) -> str:
     if (d < 10):
         return bytes_byte(al_wrap((48 + d)))
     else:
         return bytes_byte(al_wrap((87 + d)))
 
 # Tail-recursive unsigned integer to lowercase hex digit accumulator.
-def xaire_to_hex_loop(u, acc):
+def xaire_to_hex_loop(u: Any, acc: XaaeStrList) -> str:
     if al_num_eq(u, 0):
         if (acc is None):
             return "0"
@@ -439,7 +505,7 @@ def xaire_to_hex_loop(u, acc):
         return xaire_to_hex_loop(al_div(u, 16), cons(xaire_hex_digit_ch((u % 16)), acc))
 
 # Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
-def xaire_to_hex(u):
+def xaire_to_hex(u: Any) -> str:
     return xaire_to_hex_loop(xaire_uwrap(u, 64), None)
 
 # Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
@@ -467,53 +533,53 @@ def xaire_val_ident_str(x):
         return s
 
 # Converts a host list to a host vector, handling the empty-list case cleanly.
-def xaire_list_to_vec(xs):
+def xaire_list_to_vec[A](xs: list[A]) -> list[A]:
     if (xs is None):
         return []
     else:
         return vec(*xs)
 
 # Tail-recursive reverse-index traversal converting a host vector into a list.
-def xaire_vec_to_list_loop(v, i, acc):
+def xaire_vec_to_list_loop[A](v: list[A], i: int, acc: list[A]) -> list[A]:
     if (i < 0):
         return acc
     else:
         return xaire_vec_to_list_loop(v, al_wrap((i - 1)), cons(al_vec_ref(v, i), acc))
 
 # Materializes a host vector's elements as a list for uniform traversal and formatting.
-def xaire_vec_to_list(v):
+def xaire_vec_to_list[A](v: list[A]) -> list[A]:
     return xaire_vec_to_list_loop(v, al_wrap((al_len(v) - 1)), None)
 
 # Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
-def xaire_f64_two64():
+def xaire_f64_two64() -> float:
     return (f64(4294967296) * f64(4294967296))
 
 # Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules.
-def xaire_f64_neg_zero():
+def xaire_f64_neg_zero() -> float:
     return (f64(0) * f64(-1))
 
 # Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
-def xaire_f64_nan():
+def xaire_f64_nan() -> float:
     return (f64(0) / f64(0))
 
 # Constructs IEEE-754 positive infinity (+inf).
-def xaire_f64_inf():
+def xaire_f64_inf() -> float:
     return f64("inf")
 
 # Constructs IEEE-754 negative infinity (-inf).
-def xaire_f64_ninf():
+def xaire_f64_ninf() -> float:
     return f64("-inf")
 
 # Tests IEEE-754 NaN via reflexivity failure (x != x).
-def xaire_f64_nan_p(x):
+def xaire_f64_nan_p(x: float) -> bool:
     return al_bool((not al_num_eq(x, x)))
 
 # Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
-def xaire_f64_neg_zero_p(x):
+def xaire_f64_neg_zero_p(x: float) -> bool:
     return (al_bool(al_num_eq(x, f64(0))) and al_bool(((f64(1) / x) < f64(0))))
 
 # Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
-def xaire_f64_ldexp(x, k):
+def xaire_f64_ldexp(x: float, k: int) -> float:
     if al_num_eq(k, 0):
         return x
     elif (k >= 64):
@@ -526,7 +592,7 @@ def xaire_f64_ldexp(x, k):
         return xaire_f64_ldexp((x / f64(2)), (k + 1))
 
 # Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
-def xaire_bits_to_f64(u64):
+def xaire_bits_to_f64(u64: Any) -> float:
     u = xaire_uwrap(u64, 64)
     sign = al_div(u, xaire_i64_half())
     rem1 = (u % xaire_i64_half())
@@ -542,7 +608,7 @@ def xaire_bits_to_f64(u64):
         return mag
 
 # Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-def xaire_f64_scale_step(ax, e, lo, hi):
+def xaire_f64_scale_step(ax: float, e: int, lo: float, hi: float) -> tuple[float, int]:
     if (ax < lo):
         return xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
     elif (not (ax < hi)):
@@ -551,7 +617,7 @@ def xaire_f64_scale_step(ax, e, lo, hi):
         return cons(ax, e)
 
 # Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
-def xaire_f64_to_bits(x):
+def xaire_f64_to_bits(x: float):
     if al_truthy(xaire_f64_nan_p(x)):
         return 9221120237041090560
     elif al_num_eq(x, xaire_f64_inf()):
@@ -582,7 +648,7 @@ def xaire_f64_to_bits(x):
             return (sign_bit + ((exp * p52) + frac))
 
 # Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
-def xaire_bits32_to_f64(u32):
+def xaire_bits32_to_f64(u32: Any) -> float:
     u = xaire_uwrap(u32, 32)
     p31 = 2147483648
     p23 = 8388608
@@ -599,7 +665,7 @@ def xaire_bits32_to_f64(u32):
         return mag
 
 # Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
-def xaire_f64_to_bits32(x):
+def xaire_f64_to_bits32(x: float) -> int:
     if al_truthy(xaire_f64_nan_p(x)):
         return 2143289344
     elif al_num_eq(x, xaire_f64_inf()):
@@ -646,11 +712,11 @@ def xaire_f64_to_bits32(x):
                     return (sb32 + ((exp32 * 8388608) + (q2 - 8388608)))
 
 # Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
-def xaire_round_f32(x):
+def xaire_round_f32(x: float) -> float:
     return xaire_bits32_to_f64(xaire_f64_to_bits32(x))
 
 # Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
-def xaire_cvt_f64_to_i64(x):
+def xaire_cvt_f64_to_i64(x: float):
     u = xaire_f64_to_bits(x)
     p52 = 4503599627370496
     sign = al_div(u, xaire_i64_half())
@@ -674,7 +740,7 @@ def xaire_cvt_f64_to_i64(x):
                 return mag
 
 # Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
-def xaire_round_dyadic_f64(mag, exp, sign):
+def xaire_round_dyadic_f64(mag: Any, exp: int, sign: int) -> float:
     if al_num_eq(mag, 0):
         if al_num_eq(sign, 1):
             return xaire_f64_neg_zero()
@@ -715,7 +781,7 @@ def xaire_round_dyadic_f64(mag, exp, sign):
                 return xaire_bits_to_f64(((sign * xaire_i64_half()) + ((biased * p52) + (norm_mant - p52))))
 
 # Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
-def xaire_round_dyadic_f32(mag, exp, sign):
+def xaire_round_dyadic_f32(mag: Any, exp: int, sign: int) -> float:
     if al_num_eq(mag, 0):
         if al_num_eq(sign, 1):
             return xaire_f64_neg_zero()
@@ -756,7 +822,7 @@ def xaire_round_dyadic_f32(mag, exp, sign):
                 return xaire_bits32_to_f64(((sign * 2147483648) + ((biased * p23) + (norm_mant - p23))))
 
 # Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA.
-def xaire_f64_unpack_fin(x):
+def xaire_f64_unpack_fin(x: float) -> XaaeIntList:
     u = xaire_f64_to_bits(x)
     p52 = 4503599627370496
     sign = al_div(u, xaire_i64_half())
@@ -771,7 +837,7 @@ def xaire_f64_unpack_fin(x):
         return [sign, (p52 + frac), (exp - 1075)]
 
 # Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
-def xaire_fma_core(a, b, c, is_f32):
+def xaire_fma_core(a: float, b: float, c: float, is_f32: bool) -> float:
     if (al_truthy(xaire_f64_nan_p(a)) or al_truthy(xaire_f64_nan_p(b)) or al_truthy(xaire_f64_nan_p(c))):
         return xaire_f64_nan()
     elif (al_num_eq(a, xaire_f64_inf()) or al_num_eq(a, xaire_f64_ninf()) or al_num_eq(b, xaire_f64_inf()) or al_num_eq(b, xaire_f64_ninf())):
@@ -869,15 +935,15 @@ def xaire_fma_core(a, b, c, is_f32):
                         return xaire_round_dyadic_f64(tmag, base_e, tsign)
 
 # Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma.
-def xaire_f64_fma(a, b, c):
+def xaire_f64_fma(a: float, b: float, c: float) -> float:
     return xaire_fma_core(a, b, c, None)
 
 # Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
-def xaire_f32_fma(a, b, c):
+def xaire_f32_fma(a: float, b: float, c: float) -> float:
     return xaire_fma_core(a, b, c, True)
 
 # Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
-def xaire_fcmp(pred, a, b):
+def xaire_fcmp(pred: str, a: float, b: float) -> bool:
     ord = (al_bool(al_num_eq(a, a)) and al_bool(al_num_eq(b, b)))
     if (al_equal(pred, "eq") or al_equal(pred, "oeq") or al_equal(pred, "==")):
         return (al_bool(al_num_eq(a, b)) if al_truthy(ord) else None)
@@ -951,15 +1017,15 @@ def xaire_mk_aobj(gen, payload):
     return [sym("xaire-aobj"), gen, payload]
 
 # Checks whether a runtime value is an internal tagged record with a specific symbol head.
-def xaire_tag_head_p(v, tag):
+def xaire_tag_head_p(v: Any, tag: str) -> bool:
     return (pairp(v) and al_eq(head(v), tag))
 
 # Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects.
-def xaire_raw_p(v):
+def xaire_raw_p(v: Any) -> bool:
     return (pairp(v) and (al_eq(head(v), sym("xaire-i64")) or (al_eq(head(v), sym("xaire-f64")) or (al_eq(head(v), sym("xaire-ptr")) or (al_eq(head(v), sym("xaire-b1")) or al_eq(head(v), sym("xaire-vec")))))))
 
 # Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs.
-def xaire_special_val_p(v):
+def xaire_special_val_p(v: Any) -> bool:
     return (pairp(v) and (al_eq(head(v), sym("xaire-href")) or (al_eq(head(v), sym("xaire-clo")) or (al_eq(head(v), sym("xaire-struct")) or (al_eq(head(v), sym("xaire-aobj")) or al_eq(head(v), sym("xaire-hamt-fallback")))))))
 
 # Extracts an integer from raw i64/ptr/b1 or boxed integer values for permissive AIR-L integer consumers.
@@ -997,7 +1063,7 @@ def xaire_unwrap_f64(v):
         return None
 
 # Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
-def xaire_b1_true_p(v):
+def xaire_b1_true_p(v: Any) -> bool:
     if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))):
         return al_bool((not (nth(1, v) is None)))
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))):
@@ -1006,7 +1072,7 @@ def xaire_b1_true_p(v):
         return al_bool((not (v is None)))
 
 # Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-def xaire_deref(v, dead_gens):
+def xaire_deref(v: Any, dead_gens: XaaeGenSet):
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
         gen = nth(1, v)
         payload = nth(2, v)
@@ -1018,7 +1084,7 @@ def xaire_deref(v, dead_gens):
         return (True, v)
 
 # Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas.
-def xaire_wrap_arena(v, arena_stack):
+def xaire_wrap_arena(v: Any, arena_stack: XaaeArenaStack):
     if (arena_stack is None):
         return v
     else:
@@ -1026,14 +1092,14 @@ def xaire_wrap_arena(v, arena_stack):
 
 # Tail-recursive deep check ensuring no nested dead arena objects exist
 # Prepends a list of values onto the dead-arena traversal worklist.
-def xaire_push_all_wl(xs, wl):
+def xaire_push_all_wl[A](xs: list[A], wl: list[A]) -> list[A]:
     if (xs is None):
         return wl
     else:
         return xaire_push_all_wl(tail(xs), cons(head(xs), wl))
 
 # Pushes all keys and values of a map onto the dead-arena traversal worklist.
-def xaire_push_map_wl(ks, m, wl):
+def xaire_push_map_wl[Kt, Vt](ks: list[Kt], m: dict[Kt, Vt], wl: XaaeAnyList) -> XaaeAnyList:
     if (ks is None):
         return wl
     else:
@@ -1041,7 +1107,7 @@ def xaire_push_map_wl(ks, m, wl):
         return xaire_push_map_wl(tail(ks), m, cons(k, cons(m.get(k), wl)))
 
 # Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-def xaire_check_no_dead_wl(wl, dead_gens, agen):
+def xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap):
     if (wl is None):
         return (True, None)
     else:
@@ -1074,14 +1140,14 @@ def xaire_check_no_dead_wl(wl, dead_gens, agen):
 
 # Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
 # Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
-def xaire_push_zip_wl(xs, ys, wl):
+def xaire_push_zip_wl[A, B](xs: list[A], ys: list[B], wl: XaaePairList[A, B]) -> XaaePairList[A, B]:
     if ((xs is None) or (ys is None)):
         return wl
     else:
         return xaire_push_zip_wl(tail(xs), tail(ys), cons(cons(head(xs), head(ys)), wl))
 
 # Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-def xaire_push_map_cmp_wl(ks, m1, m2, wl):
+def xaire_push_map_cmp_wl[Kt, Vt](ks: list[Kt], m1: dict[Kt, Vt], m2: dict[Kt, Vt], wl: XaaePairList[Vt, Vt]):
     if (ks is None):
         return (True, wl)
     else:
@@ -1092,7 +1158,7 @@ def xaire_push_map_cmp_wl(ks, m1, m2, wl):
             return xaire_push_map_cmp_wl(tail(ks), m1, m2, cons(cons(m1.get(k), m2.get(k)), wl))
 
 # Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory.
-def xaire_deref_mem(v, dead_gens, mem):
+def xaire_deref_mem(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1116,7 +1182,7 @@ def xaire_deref_mem(v, dead_gens, mem):
         return (True, dv)
 
 # Recursively materializes href-backed keys and values inside a map when returning top-level results.
-def xaire_reify_map_kvs(ks, m, mem, dgen, depth, acc):
+def xaire_reify_map_kvs(ks: XaaeAnyList, m: XaaeEnvMap, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int, acc: XaaePairList[Any, Any]) -> XaaeEnvMap:
     if (ks is None):
         return map_from_pairs(reverse(acc))
     else:
@@ -1126,14 +1192,14 @@ def xaire_reify_map_kvs(ks, m, mem, dgen, depth, acc):
         return xaire_reify_map_kvs(tail(ks), m, mem, dgen, depth, cons(cons(rk, rv), acc))
 
 # Materializes each element of a list through xaire-reify-mem-val for final result formatting.
-def xaire_reify_list_items(xs, mem, dgen, depth, acc):
+def xaire_reify_list_items(xs: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int, acc: XaaeAnyList) -> XaaeAnyList:
     if (xs is None):
         return reverse(acc)
     else:
         return xaire_reify_list_items(tail(xs), mem, dgen, depth, cons(xaire_reify_mem_val(head(xs), mem, dgen, al_wrap((depth + 1))), acc))
 
 # Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128).
-def xaire_reify_mem_val(v, mem, dgen, depth):
+def xaire_reify_mem_val(v: Any, mem: XaaeMemMap, dgen: XaaeGenSet, depth: int):
     if (depth > 128):
         return v
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
@@ -1164,14 +1230,14 @@ def xaire_reify_mem_val(v, mem, dgen, depth):
         return v
 
 # Reifies a list of return values from virtual memory before finalizing interpreter output.
-def xaire_reify_mem_list(vals, mem, dgen, acc):
+def xaire_reify_mem_list(vals: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, acc: XaaeAnyList) -> XaaeAnyList:
     if (vals is None):
         return reverse(acc)
     else:
         return xaire_reify_mem_list(tail(vals), mem, dgen, cons(xaire_reify_mem_val(head(vals), mem, dgen, 0), acc))
 
 # Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word.
-def xaire_href_raw_payload_eq(a1, a2, off, totb, is_f64, mem):
+def xaire_href_raw_payload_eq(a1: Any, a2: Any, off: int, totb: int, is_f64: bool, mem: XaaeMemMap) -> bool:
     if (off >= totb):
         return True
     elif al_truthy(is_f64):
@@ -1190,7 +1256,7 @@ def xaire_href_raw_payload_eq(a1, a2, off, totb, is_f64, mem):
             return None
 
 # Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist.
-def xaire_href_vec_push_wl(a1, a2, i, n, wl, mem):
+def xaire_href_vec_push_wl(a1: Any, a2: Any, i: int, n: int, wl: XaaePairList[Any, Any], mem: XaaeMemMap) -> XaaePairList[Any, Any]:
     if (i >= n):
         return wl
     else:
@@ -1199,7 +1265,7 @@ def xaire_href_vec_push_wl(a1, a2, i, n, wl, mem):
         return xaire_href_vec_push_wl(a1, a2, (i + 1), n, cons(cons(e1, e2), wl), mem)
 
 # Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements.
-def xaire_href_raw_vs_vec_eq(a1, v2, i, k, is_f64, dead_gens, mem):
+def xaire_href_raw_vs_vec_eq(a1: Any, v2: XaaeAnyVec, i: int, k: int, is_f64: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     if (i > k):
         return (True, True)
     else:
@@ -1222,7 +1288,7 @@ def xaire_href_raw_vs_vec_eq(a1, v2, i, k, is_f64, dead_gens, mem):
                 return (True, None)
 
 # Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq.
-def xaire_deep_equal_wl(wl, dead_gens, mem):
+def xaire_deep_equal_wl(wl: XaaePairList[Any, Any], dead_gens: XaaeGenSet, mem: XaaeMemMap):
     if (wl is None):
         return (True, True)
     else:
@@ -1317,7 +1383,7 @@ def xaire_deep_equal_wl(wl, dead_gens, mem):
                 return (True, None)
 
 # Computes proper-list length while dereferencing each cons link against dead-arena generations.
-def xaire_list_len_deref(xs, dead_gens, n):
+def xaire_list_len_deref(xs: Any, dead_gens: XaaeGenSet, n: int):
     ok, dv = xaire_deref(xs, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1329,7 +1395,7 @@ def xaire_list_len_deref(xs, dead_gens, n):
         return (True, None)
 
 # Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length.
-def xaire_rt_list_length(xs, dead_gens, mem, n):
+def xaire_rt_list_length(xs: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap, n: int):
     ok, dv = xaire_deref(xs, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1341,7 +1407,7 @@ def xaire_rt_list_length(xs, dead_gens, mem, n):
         return (True, [n])
 
 # Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists.
-def xaire_rev_append_deref(xs, tail_2, dead_gens):
+def xaire_rev_append_deref(xs: Any, tail_2: XaaeAnyList, dead_gens: XaaeGenSet):
     ok, dv = xaire_deref(xs, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1353,7 +1419,7 @@ def xaire_rev_append_deref(xs, tail_2, dead_gens):
         return (None, [sym("trap"), "type", "h.rev.reuse expects proper list"])
 
 # Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
-def xaire_record_alloc_gen(agen, base, off, limit, gen):
+def xaire_record_alloc_gen(agen: XaaeIntMap, base: Any, off: int, limit: int, gen: int) -> XaaeIntMap:
     if (off >= limit):
         return agen
     else:
@@ -1361,7 +1427,7 @@ def xaire_record_alloc_gen(agen, base, off, limit, gen):
 
 # Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
 # evst = (list mem hp agen asize)
-def xaire_evac_href_step(src_addr, dst_base, off, limit, tag, stk, dead_gens, outer_gen, evst):
+def xaire_evac_href_step(src_addr: Any, dst_base: Any, off: int, limit: int, tag: int, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: int, evst: XaaeAnyList):
     if (off >= limit):
         return xaire_evac_finish(xaire_mk_href(dst_base, tag), stk, dead_gens, outer_gen, evst)
     else:
@@ -1376,7 +1442,7 @@ def xaire_evac_href_step(src_addr, dst_base, off, limit, tag, stk, dead_gens, ou
             return xaire_evac_href_step(src_addr, dst_base, (off + 8), limit, tag, stk, dead_gens, outer_gen, [nm, nth(1, evst), nth(2, evst), nth(3, evst)])
 
 # Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation.
-def xaire_evac_finish(val, stk, dead_gens, outer_gen, evst):
+def xaire_evac_finish(val: Any, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: int, evst: XaaeAnyList):
     if (stk is None):
         return (True, cons(val, evst))
     else:
@@ -1435,7 +1501,7 @@ def xaire_evac_finish(val, stk, dead_gens, outer_gen, evst):
             return xaire_evac_finish(val, rem, dead_gens, outer_gen, evst)
 
 # Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting.
-def xaire_evac_map_pairs(ks, m, acc):
+def xaire_evac_map_pairs[Kt, Vt](ks: list[Kt], m: dict[Kt, Vt], acc: XaaePairList[Kt, Vt]) -> XaaePairList[Kt, Vt]:
     if (ks is None):
         return reverse(acc)
     else:
@@ -1443,7 +1509,7 @@ def xaire_evac_map_pairs(ks, m, acc):
         return xaire_evac_map_pairs(tail(ks), m, cons(cons(k, m.get(k)), acc))
 
 # Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
-def xaire_evac_push(v, stk, dead_gens, outer_gen, evst):
+def xaire_evac_push(v: Any, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: int, evst: XaaeAnyList):
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
         gen = nth(1, v)
         pl = nth(2, v)
@@ -1464,8 +1530,7 @@ def xaire_evac_push(v, stk, dead_gens, outer_gen, evst):
             return (None, [sym("trap"), "arena-use-after-free", ("evacuate dead arena href 0x" + xaire_to_hex(addr))])
         elif (numberp(g) and (g > outer_gen)):
             asize = nth(3, evst)
-            asz0 = asize.get(addr)
-            asz = (asz0 if numberp(asz0) else 8)
+            asz = al_map_get_or(asize, addr, 8)
             hp = nth(1, evst)
             nhp = (hp + asz)
             agen1 = (xaire_record_alloc_gen(agen, hp, 0, asz, outer_gen) if (outer_gen > 0) else agen)
@@ -1506,7 +1571,7 @@ def xaire_evac_push(v, stk, dead_gens, outer_gen, evst):
         return xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
 
 # Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations.
-def xaire_evacuate_list(vals, dead_gens, outer_gen, evst, acc):
+def xaire_evacuate_list(vals: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: int, evst: XaaeAnyList, acc: XaaeAnyList):
     if (vals is None):
         return (True, cons(reverse(acc), evst))
     else:
@@ -1518,7 +1583,7 @@ def xaire_evacuate_list(vals, dead_gens, outer_gen, evst, acc):
 
 # Canonical formatter (tail-recursive explicit stack)
 # Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
-def xaire_fmt_f64(x):
+def xaire_fmt_f64(x: float) -> str:
     if al_truthy(xaire_f64_nan_p(x)):
         return "nan"
     elif al_num_eq(x, xaire_f64_inf()):
@@ -1529,7 +1594,7 @@ def xaire_fmt_f64(x):
         return f64_to_str(x)
 
 # Joins a list of strings with a separator string using tail-recursive accumulation.
-def xaire_fmt_list_join(xs, sep, acc):
+def xaire_fmt_list_join(xs: XaaeStrList, sep: str, acc: XaaeStrList) -> str:
     if (xs is None):
         return bytes_concat(reverse(acc))
     else:
@@ -1540,7 +1605,7 @@ def xaire_fmt_list_join(xs, sep, acc):
             return xaire_fmt_list_join(nxt, sep, cons(sep, cons(head(xs), acc)))
 
 # Schedules reversed map key:value entries onto the explicit formatter stack.
-def xaire_push_map_fmt_rev(rkvs, stk):
+def xaire_push_map_fmt_rev(rkvs: XaaePairList[Any, Any], stk: XaaeFmtStk) -> XaaeFmtStk:
     if (rkvs is None):
         return stk
     else:
@@ -1553,7 +1618,7 @@ def xaire_push_map_fmt_rev(rkvs, stk):
             return xaire_push_map_fmt_rev(nxt, cons(cons(0, " "), s1))
 
 # Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting.
-def xaire_fmt_vec_elems(ety, elems, acc):
+def xaire_fmt_vec_elems(ety: str, elems: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if (elems is None):
         return reverse(acc)
     else:
@@ -1561,7 +1626,7 @@ def xaire_fmt_vec_elems(ety, elems, acc):
         return xaire_fmt_vec_elems(ety, tail(elems), cons((xaire_bits_to_f64(el) if al_equal(ety, "f64") else (xaire_bits32_to_f64(el) if al_equal(ety, "f32") else el)), acc))
 
 # Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
-def xaire_fmt_loop(stk, out):
+def xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> str:
     if (stk is None):
         return bytes_concat(reverse(out))
     else:
@@ -1612,7 +1677,7 @@ def xaire_fmt_loop(stk, out):
             return xaire_fmt_loop(rem, cons(format_sexp(item), out))
 
 # Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
-def xaire_collect_pair(p, acc):
+def xaire_collect_pair(p: Any, acc: XaaeAnyList) -> tuple[XaaeAnyList, Any]:
     if al_truthy(xaire_tag_head_p(p, sym("xaire-aobj"))):
         return xaire_collect_pair(nth(2, p), acc)
     elif (pairp(p) and (not al_truthy(xaire_raw_p(p))) and (not al_truthy(xaire_special_val_p(p)))):
@@ -1621,7 +1686,7 @@ def xaire_collect_pair(p, acc):
         return cons(acc, p)
 
 # Pushes reversed items separated by space tokens onto the explicit formatter stack.
-def xaire_push_sep_items_rev(ritems, stk):
+def xaire_push_sep_items_rev(ritems: XaaeAnyList, stk: XaaeFmtStk) -> XaaeFmtStk:
     if (ritems is None):
         return stk
     else:
@@ -1634,15 +1699,15 @@ def xaire_push_sep_items_rev(ritems, stk):
             return xaire_push_sep_items_rev(nxt, cons(cons(0, " "), s1))
 
 # Schedules a sequence of values onto the formatter stack in forward order with space separators.
-def xaire_push_sep_items(items, stk):
+def xaire_push_sep_items(items: XaaeAnyList, stk: XaaeFmtStk) -> XaaeFmtStk:
     return xaire_push_sep_items_rev(reverse(items), stk)
 
 # Formats any interpreter runtime value into its canonical printable string representation.
-def xaire_format_val(v):
+def xaire_format_val(v: Any) -> str:
     return xaire_fmt_loop([cons(1, v)], None)
 
 # Kind info: (list kind-num tag)
-def xaire_kind_info(name):
+def xaire_kind_info(name: str) -> XaaeIntList:
     if al_equal(name, "pair"):
         return [8, 1]
     elif al_equal(name, "string"):
@@ -1687,7 +1752,7 @@ def xaire_kind_info(name):
         return None
 
 # Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
-def xaire_tc_slot_info(name):
+def xaire_tc_slot_info(name: str) -> XaaeAnyList:
     if al_equal(name, "base"):
         return [0, None]
     elif al_equal(name, "thread-kind"):
@@ -1778,7 +1843,7 @@ def xaire_tc_slot_info(name):
         return None
 
 # Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
-def xaire_tc_slot_qwords(name):
+def xaire_tc_slot_qwords(name: str) -> int:
     if al_equal(name, "mv-roots"):
         return 4
     elif al_equal(name, "extra-args"):
@@ -1801,7 +1866,7 @@ def xaire_tc_slot_qwords(name):
         return 0
 
 # Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks.
-def xaire_val_tag(v, dead_gens, mem):
+def xaire_val_tag(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1809,7 +1874,7 @@ def xaire_val_tag(v, dead_gens, mem):
         return (True, (-1 if al_truthy(xaire_raw_p(dv)) else (nth(2, dv) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else (0 if al_truthy(xaire_fixnum_p(dv)) else (6 if numberp(dv) else (7 if (dv is None) else (2 if stringp(dv) else (3 if symbolp(dv) else (4 if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) else (5 if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else (5 if al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) else (1 if pairp(dv) else (5 if (vecp(dv) or mapp(dv) or f64p(dv) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or isinstance(dv, list) or al_truthy(slicep(dv)) or al_truthy(pidp(dv)) or al_truthy(futurep(dv))) else -1)))))))))))))
 
 # Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address.
-def xaire_href_hdr_kind(addr, mem):
+def xaire_href_hdr_kind(addr: Any, mem: XaaeMemMap):
     w = mem.get(addr)
     if (w is None):
         return None
@@ -1821,7 +1886,7 @@ def xaire_href_hdr_kind(addr, mem):
         return None
 
 # Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.).
-def xaire_val_is_kind_p(v, kname, dead_gens, mem):
+def xaire_val_is_kind_p(v: Any, kname: str, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1841,7 +1906,7 @@ def xaire_val_is_kind_p(v, kname, dead_gens, mem):
         return (True, (None if al_truthy(xaire_raw_p(dv)) else ((pairp(dv) and al_bool((not al_truthy(xaire_special_val_p(dv))))) if al_equal(kname, "pair") else (stringp(dv) if al_equal(kname, "string") else ((al_bool((not (dv is None))) and symbolp(dv)) if al_equal(kname, "symbol") else (xaire_tag_head_p(dv, sym("xaire-clo")) if al_equal(kname, "closure") else ((numberp(dv) and al_bool((not al_truthy(xaire_fixnum_p(dv))))) if al_equal(kname, "bigint") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f64-vec") else (pidp(dv) if al_equal(kname, "pid") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f32-vec") else ((True if vecp(dv) else (al_equal(nth(1, dv), "vec") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None)) if al_equal(kname, "vec") else ((al_equal(nth(1, dv), "raw-f64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-f64-struct") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i64-vec") else ((al_equal(nth(1, dv), "raw-i64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (futurep(dv) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((al_equal(nth(1, dv), "hnode") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "hnode") else None))))))))))))))))))))))
 
 # Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
-def xaire_val_len(v, dead_gens):
+def xaire_val_len(v: Any, dead_gens: XaaeGenSet):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -1873,7 +1938,7 @@ def xaire_val_len(v, dead_gens):
         return (True, None)
 
 # Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
-def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
+def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     ok0, dv = xaire_deref(v, dead_gens)
     if (ok0 is None):
         return (None, dv)
@@ -1948,7 +2013,7 @@ def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
         return (True, None)
 
 # Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
-def xaire_check_facts_list(v, facts, env, dead_gens, mem, ctx):
+def xaire_check_facts_list(v: Any, facts: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     if (facts is None):
         return (True, None)
     else:
@@ -1959,11 +2024,11 @@ def xaire_check_facts_list(v, facts, env, dead_gens, mem, ctx):
             return xaire_check_facts_list(v, tail(facts), env, dead_gens, mem, ctx)
 
 # Initial virtual heap bump pointer (0x10000000) above the raw data segment.
-def xaire_hp_init():
+def xaire_hp_init() -> int:
     return 268435456
 
 # Initializes the simulated Thread Context map with nursery bounds, caps-mask, and virtual stack pointer.
-def xaire_tc_init():
+def xaire_tc_init() -> XaaeMemMap:
     tc = {}
     tc_2 = map_put(tc, 0, 0)
     tc_3 = map_put(tc_2, 16, 268435456)
@@ -2043,14 +2108,14 @@ def xaire_word_as_val(w):
         return w
 
 # Reads a single byte from an arbitrary byte address inside the 8-byte-aligned word memory map.
-def xaire_read_byte(mem, addr):
+def xaire_read_byte(mem: XaaeMemMap, addr: Any) -> int:
     off = (addr % 8)
     waddr = (addr - off)
     u = xaire_word_as_u64(mem.get(waddr))
     return (al_div(u, xaire_pow2((off * 8))) % 256)
 
 # Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits.
-def xaire_write_byte(mem, addr, b):
+def xaire_write_byte(mem: XaaeMemMap, addr: Any, b: Any) -> XaaeMemMap:
     off = (addr % 8)
     waddr = (addr - off)
     u = xaire_word_as_u64(mem.get(waddr))
@@ -2060,7 +2125,7 @@ def xaire_write_byte(mem, addr, b):
     return map_put(mem, waddr, [sym("wraw"), nu])
 
 # Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer.
-def xaire_read_bytes_le_loop(mem, addr, i, n, acc):
+def xaire_read_bytes_le_loop(mem: XaaeMemMap, addr: Any, i: int, n: int, acc: Any):
     if (i >= n):
         return acc
     else:
@@ -2068,14 +2133,14 @@ def xaire_read_bytes_le_loop(mem, addr, i, n, acc):
         return xaire_read_bytes_le_loop(mem, addr, al_wrap((i + 1)), n, (acc + (b * xaire_pow2((i * 8)))))
 
 # Tail-recursively writes the low n little-endian bytes of an unsigned integer into virtual memory.
-def xaire_write_bytes_le_loop(mem, addr, u, i, n):
+def xaire_write_bytes_le_loop(mem: XaaeMemMap, addr: Any, u: Any, i: int, n: int) -> XaaeMemMap:
     if (i >= n):
         return mem
     else:
         return xaire_write_bytes_le_loop(xaire_write_byte(mem, (addr + i), (u % 256)), addr, al_div(u, 256), al_wrap((i + 1)), n)
 
 # Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads.
-def xaire_mem_load(mem, addr, ty):
+def xaire_mem_load(mem: XaaeMemMap, addr: Any, ty: Any):
     if (al_equal(ty, "val") and al_num_eq((addr % 8), 0)):
         return xaire_word_as_val(mem.get(addr))
     elif al_equal(ty, "val"):
@@ -2104,7 +2169,7 @@ def xaire_mem_load(mem, addr, ty):
         return xaire_mk_i64(xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
 
 # Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
-def xaire_mem_store(mem, addr, ty, v):
+def xaire_mem_store(mem: XaaeMemMap, addr: Any, ty: Any, v: Any) -> XaaeMemMap:
     if (al_equal(ty, "val") and al_num_eq((addr % 8), 0)):
         return map_put(mem, addr, [sym("wval"), v])
     elif al_equal(ty, "val"):
@@ -2141,7 +2206,7 @@ def xaire_mem_store(mem, addr, ty, v):
         return xaire_write_bytes_le_loop(mem, addr, xaire_uwrap(xaire_unwrap_int(v), 64), 0, 8)
 
 # Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store.
-def xaire_mem_store_safe(mem, addr, ty, v, op):
+def xaire_mem_store_safe(mem: XaaeMemMap, addr: Any, ty: Any, v: Any, op: str):
     if (al_equal(ty, "f64") or al_equal(ty, "f32")):
         fv = xaire_unwrap_f64(v)
         if f64p(fv):
@@ -2158,7 +2223,7 @@ def xaire_mem_store_safe(mem, addr, ty, v, op):
         return (True, xaire_mem_store(mem, addr, ty, v))
 
 # Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF.
-def xaire_check_addr_live(addr, dead_gens, alloc_gens):
+def xaire_check_addr_live(addr: Any, dead_gens: XaaeGenSet, alloc_gens: XaaeIntMap):
     aligned = (addr - (addr % 8))
     agen = alloc_gens.get(aligned)
     if (numberp(agen) and (agen in dead_gens)):
@@ -2167,7 +2232,7 @@ def xaire_check_addr_live(addr, dead_gens, alloc_gens):
         return (True, addr)
 
 # Extracts an effective base address from a ptr, tag-folded href (base + tag), or int and verifies arena liveness.
-def xaire_base_addr(base, dead_gens, alloc_gens):
+def xaire_base_addr(base: Any, dead_gens: XaaeGenSet, alloc_gens: XaaeIntMap):
     ok, dv = xaire_deref(base, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -2179,7 +2244,7 @@ def xaire_base_addr(base, dead_gens, alloc_gens):
             return xaire_check_addr_live(addr, dead_gens, alloc_gens)
 
 # Forward word-granularity copy loop preserving wval boxed entries when src, dst, and length are 8-byte aligned.
-def xaire_memcpy_words_loop(mem, dst, src, i, n):
+def xaire_memcpy_words_loop(mem: XaaeMemMap, dst: Any, src: Any, i: Any, n: Any) -> XaaeMemMap:
     if (i >= n):
         return mem
     else:
@@ -2188,14 +2253,14 @@ def xaire_memcpy_words_loop(mem, dst, src, i, n):
         return xaire_memcpy_words_loop(nm, dst, src, (i + 8), n)
 
 # Zero-initializes 8-byte words across an allocated stack buffer for l.alloca.
-def xaire_zero_mem_loop(mem, base, off, limit):
+def xaire_zero_mem_loop(mem: XaaeMemMap, base: Any, off: int, limit: int) -> XaaeMemMap:
     if (off >= limit):
         return mem
     else:
         return xaire_zero_mem_loop(map_put(mem, (base + off), [sym("wraw"), 0]), base, (off + 8), limit)
 
 # Backward word-granularity copy loop preserving wval entries for overlapping aligned regions.
-def xaire_memcpy_words_rev_loop(mem, dst, src, i):
+def xaire_memcpy_words_rev_loop(mem: XaaeMemMap, dst: Any, src: Any, i: Any) -> XaaeMemMap:
     if (i < 0):
         return mem
     else:
@@ -2204,7 +2269,7 @@ def xaire_memcpy_words_rev_loop(mem, dst, src, i):
         return xaire_memcpy_words_rev_loop(nm, dst, src, (i - 8))
 
 # Forward byte-by-byte memory copy loop for unaligned transfers.
-def xaire_memcpy_loop(mem, dst, src, i, n):
+def xaire_memcpy_loop(mem: XaaeMemMap, dst: Any, src: Any, i: Any, n: Any) -> XaaeMemMap:
     if (i >= n):
         return mem
     else:
@@ -2212,7 +2277,7 @@ def xaire_memcpy_loop(mem, dst, src, i, n):
         return xaire_memcpy_loop(xaire_write_byte(mem, (dst + i), b), dst, src, (i + 1), n)
 
 # Backward byte-by-byte memory copy loop handling overlapping unaligned transfers safely.
-def xaire_memcpy_rev_loop(mem, dst, src, i):
+def xaire_memcpy_rev_loop(mem: XaaeMemMap, dst: Any, src: Any, i: Any) -> XaaeMemMap:
     if (i < 0):
         return mem
     else:
@@ -2220,7 +2285,7 @@ def xaire_memcpy_rev_loop(mem, dst, src, i):
         return xaire_memcpy_rev_loop(xaire_write_byte(mem, (dst + i), b), dst, src, (i - 1))
 
 # Copies n bytes in virtual memory, preserving wval objects on aligned copies and handling overlap safely.
-def xaire_memcpy(mem, dst, src, n):
+def xaire_memcpy(mem: XaaeMemMap, dst: Any, src: Any, n: Any) -> XaaeMemMap:
     if (n <= 0):
         return mem
     elif (al_num_eq((dst % 8), 0) and al_num_eq((src % 8), 0) and al_num_eq((n % 8), 0)):
@@ -2234,139 +2299,54 @@ def xaire_memcpy(mem, dst, src, n):
         return xaire_memcpy_loop(mem, dst, src, 0, n)
 
 # Tail-recursive byte fill loop implementing AIR-L l.memset.
-def xaire_memset_loop(mem, dst, bytev, i, n):
+def xaire_memset_loop(mem: XaaeMemMap, dst: Any, bytev: Any, i: Any, n: Any) -> XaaeMemMap:
     if (i >= n):
         return mem
     else:
         return xaire_memset_loop(xaire_write_byte(mem, (dst + i), bytev), dst, bytev, (i + 1), n)
 
 # Wraps a successful parser result as (t . value).
-def xaire_ok(v):
+def xaire_ok(v: Any) -> XaaeParseRes:
     return cons(True, v)
 
 # Wraps a parser failure diagnostic as (nil . message).
-def xaire_err(msg):
+def xaire_err(msg: str) -> XaaeParseRes:
     return cons(None, msg)
 
 # Tests whether a parser result pair represents an error.
-def xaire_err_p(r):
+def xaire_err_p(r: XaaeParseRes) -> bool:
     return al_bool((head(r) is None))
 
-# Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
-# Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
-def xaire_scan_str_bal(s, i, n):
-    if (i >= n):
-        return None
+# Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+def xaire_parse_map_loop[A](parse_fn: Callable[[A], XaaeParseRes], xs: list[A], acc: XaaeAnyList) -> XaaeParseRes:
+    if (xs is None):
+        return xaire_ok(reverse(acc))
     else:
-        cc = al_at(s, i)
-        if al_num_eq(cc, 34):
-            return al_wrap((i + 1))
-        elif al_num_eq(cc, 92):
-            if (al_wrap((i + 1)) < n):
-                return xaire_scan_str_bal(s, al_wrap((i + 2)), n)
-            else:
-                return None
+        r = parse_fn(head(xs))
+        if al_truthy(xaire_err_p(r)):
+            return r
         else:
-            return xaire_scan_str_bal(s, al_wrap((i + 1)), n)
+            return xaire_parse_map_loop(parse_fn, tail(xs), cons(tail(r), acc))
 
-# Scans past a pipe-delimited |symbol| literal (respecting backslash escapes), returning nil if unterminated.
-def xaire_scan_bar_bal(s, i, n):
-    if (i >= n):
-        return None
+# Parses S-expressions non-trappingly via `try-parse-lisp` (skipping an optional `#!` shebang),
+# returning `(t . forms)` on success or `(nil . msg)` on syntax error.
+def xaire_safe_parse_lisp(src: str) -> XaaeParseRes:
+    r = try_parse_lisp(src)
+    if al_eq(r[0], sym("ok")):
+        return xaire_ok(r[1])
     else:
-        cc = al_at(s, i)
-        if al_num_eq(cc, 124):
-            return al_wrap((i + 1))
-        elif al_num_eq(cc, 92):
-            if (al_wrap((i + 1)) < n):
-                return xaire_scan_bar_bal(s, al_wrap((i + 2)), n)
-            else:
-                return None
-        else:
-            return xaire_scan_bar_bal(s, al_wrap((i + 1)), n)
-
-# Advances past a `;` line comment to the next newline during delimiter pre-checking.
-def xaire_skip_cmt_bal(s, i, n):
-    if (i >= n):
-        return n
-    elif al_num_eq(al_at(s, i), 10):
-        return al_wrap((i + 1))
-    else:
-        return xaire_skip_cmt_bal(s, al_wrap((i + 1)), n)
-
-# Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR).
-def xaire_ws_p(cc):
-    return (al_bool(al_num_eq(cc, 32)) or (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13)))))
-
-# Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
-# fails with a clean parse trap instead of crashing host parse-lisp.
-def xaire_check_bal_loop(s, i, n, depth, qpend):
-    if (i >= n):
-        if (not al_num_eq(depth, 0)):
-            return xaire_err("unclosed '(' in input")
-        elif al_truthy(qpend):
-            return xaire_err("dangling quote at end of input")
-        else:
-            return xaire_ok(True)
-    else:
-        cc = al_at(s, i)
-        if al_truthy(xaire_ws_p(cc)):
-            return xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, qpend)
-        elif al_num_eq(cc, 59):
-            return xaire_check_bal_loop(s, xaire_skip_cmt_bal(s, al_wrap((i + 1)), n), n, depth, qpend)
-        elif al_num_eq(cc, 34):
-            ni = xaire_scan_str_bal(s, al_wrap((i + 1)), n)
-            if (ni is None):
-                return xaire_err("unterminated string literal")
-            else:
-                return xaire_check_bal_loop(s, ni, n, depth, None)
-        elif al_num_eq(cc, 124):
-            ni = xaire_scan_bar_bal(s, al_wrap((i + 1)), n)
-            if (ni is None):
-                return xaire_err("unterminated |symbol|")
-            else:
-                return xaire_check_bal_loop(s, ni, n, depth, None)
-        elif (al_num_eq(cc, 39) or al_num_eq(cc, 96) or al_num_eq(cc, 44)):
-            ni = (al_wrap((i + 2)) if (al_num_eq(cc, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)) else al_wrap((i + 1)))
-            return xaire_check_bal_loop(s, ni, n, depth, True)
-        elif al_num_eq(cc, 40):
-            return xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None)
-        elif al_num_eq(cc, 41):
-            if al_truthy(qpend):
-                return xaire_err("dangling quote before ')'")
-            elif (depth <= 0):
-                return xaire_err("unexpected ')' in input")
-            else:
-                return xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None)
-        else:
-            return xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, None)
-
-# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-def xaire_skip_shebang(s, n):
-    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
-        return xaire_skip_cmt_bal(s, 2, n)
-    else:
-        return 0
-
-# Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair.
-def xaire_safe_parse_lisp(src):
-    n = al_len(src)
-    chk = xaire_check_bal_loop(src, xaire_skip_shebang(src, n), n, 0, None)
-    if al_truthy(xaire_err_p(chk)):
-        return chk
-    else:
-        return xaire_ok(parse_lisp(src))
+        return xaire_err(r[1])
 
 # Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).
-def xaire_scalar_type_p(ty):
+def xaire_scalar_type_p(ty: Any) -> bool:
     return (al_equal(ty, "val") or (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or (al_equal(ty, "f32") or (al_equal(ty, "ptr") or al_equal(ty, "b1")))))))))
 
 # Recognizes valid SIMD vector lane element types (i64..i8, f64, f32).
-def xaire_vec_elem_p(ty):
+def xaire_vec_elem_p(ty: Any) -> bool:
     return (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or al_equal(ty, "f32"))))))
 
 # Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
-def xaire_parse_type(form):
+def xaire_parse_type(form: Any) -> XaaeParseRes:
     if symbolp(form):
         s = symbol_to_string(form)
         if al_truthy(xaire_scalar_type_p(s)):
@@ -2390,11 +2370,11 @@ def xaire_parse_type(form):
         return xaire_err("invalid type form")
 
 # Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape).
-def xaire_fact_valid_str_p(s):
+def xaire_fact_valid_str_p(s: Any) -> bool:
     return (al_equal(s, "fix") or (al_equal(s, "nonzero") or (al_equal(s, "immutable") or (al_equal(s, "unique") or (al_equal(s, "young") or al_equal(s, "noescape"))))))
 
 # Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
-def xaire_parse_fact(form):
+def xaire_parse_fact(form: Any) -> XaaeParseRes:
     if symbolp(form):
         s = symbol_to_string(form)
         if al_truthy(xaire_fact_valid_str_p(s)):
@@ -2440,18 +2420,11 @@ def xaire_parse_fact(form):
         return xaire_err("invalid fact form")
 
 # Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
-def xaire_parse_facts_loop(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        fr = xaire_parse_fact(head(xs))
-        if al_truthy(xaire_err_p(fr)):
-            return fr
-        else:
-            return xaire_parse_facts_loop(tail(xs), cons(tail(fr), acc))
+def xaire_parse_facts_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_fact, xs, acc)
 
 # Parses a function or block parameter as bare `name` (default val) or `(name type [facts...])`.
-def xaire_parse_param(form):
+def xaire_parse_param(form: Any) -> XaaeParseRes:
     if symbolp(form):
         nm = xaire_val_ident_str(form)
         if (nm is None):
@@ -2496,29 +2469,15 @@ def xaire_parse_param(form):
         return xaire_err("malformed parameter")
 
 # Parses a parameter list into `(name type facts)` triples.
-def xaire_parse_params_loop(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        pr = xaire_parse_param(head(xs))
-        if al_truthy(xaire_err_p(pr)):
-            return pr
-        else:
-            return xaire_parse_params_loop(tail(xs), cons(tail(pr), acc))
+def xaire_parse_params_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_param, xs, acc)
 
 # Parses the return type list following `->` in a function signature.
-def xaire_parse_rets_loop(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        tr = xaire_parse_type(head(xs))
-        if al_truthy(xaire_err_p(tr)):
-            return tr
-        else:
-            return xaire_parse_rets_loop(tail(xs), cons(tail(tr), acc))
+def xaire_parse_rets_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_type, xs, acc)
 
 # Checks whether a string uses the `#x...` / `#X...` 64-bit IEEE-754 hex float literal prefix.
-def xaire_hex_imm_p(s):
+def xaire_hex_imm_p(s: str) -> bool:
     n = al_len(s)
     if ((n < 3) or (n > 18)):
         return None
@@ -2526,14 +2485,14 @@ def xaire_hex_imm_p(s):
         return (al_bool(al_num_eq(al_at(s, 0), 35)) and (al_bool(al_num_eq(al_at(s, 1), 120)) or al_bool(al_num_eq(al_at(s, 1), 88))))
 
 # Advances an index past contiguous ASCII decimal digits for float literal validation.
-def xaire_scan_digits(s, i, n):
+def xaire_scan_digits(s: str, i: int, n: int) -> int:
     if ((i >= n) or (al_at(s, i) < 48) or (al_at(s, i) > 57)):
         return i
     else:
         return xaire_scan_digits(s, al_wrap((i + 1)), n)
 
 # Validates decimal/scientific float literal syntax so invalid text traps cleanly before calling host `f64`.
-def xaire_fl_lit_valid_p(s):
+def xaire_fl_lit_valid_p(s: str) -> bool:
     n = al_len(s)
     c0 = (al_at(s, 0) if (n > 0) else 0)
     i1 = (1 if (al_num_eq(c0, 45) or al_num_eq(c0, 43)) else 0)
@@ -2550,7 +2509,7 @@ def xaire_fl_lit_valid_p(s):
             return al_bool(al_num_eq(e3, n))
 
 # Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals.
-def xaire_parse_f64_str(s):
+def xaire_parse_f64_str(s: str):
     low = string_downcase(s)
     if al_truthy(xaire_hex_imm_p(s)):
         u = xaire_parse_hex(al_sub(s, 2, al_len(s)))
@@ -2570,7 +2529,7 @@ def xaire_parse_f64_str(s):
         return None
 
 # Parses the argument of an `(f ...)` immediate float operand into an `imm-f` AST node.
-def xaire_parse_f_operand(v):
+def xaire_parse_f_operand(v: Any) -> XaaeParseRes:
     if f64p(v):
         return xaire_ok([sym("imm-f"), v])
     elif numberp(v):
@@ -2586,7 +2545,7 @@ def xaire_parse_f_operand(v):
         return xaire_err("invalid (f ...) operand")
 
 # Parses a non-block AIR operand: variable, literal, or tagged form (quote, i, f, sym, str, data, type, kind, fact, vec).
-def xaire_parse_simple_op(form):
+def xaire_parse_simple_op(form: Any) -> XaaeParseRes:
     if (form is None):
         return xaire_ok([sym("imm-nil")])
     elif al_equal(form, True):
@@ -2656,18 +2615,11 @@ def xaire_parse_simple_op(form):
         return xaire_err("malformed operand")
 
 # Parses the edge-argument operand list of a block target reference.
-def xaire_parse_blk_ref_args(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        or1 = xaire_parse_simple_op(head(xs))
-        if al_truthy(xaire_err_p(or1)):
-            return or1
-        else:
-            return xaire_parse_blk_ref_args(tail(xs), cons(tail(or1), acc))
+def xaire_parse_blk_ref_args(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_simple_op, xs, acc)
 
 # Parses a block target reference `bname` or `(bname arg...)` into a `blk-ref` AST node.
-def xaire_parse_blk_ref(form):
+def xaire_parse_blk_ref(form: Any) -> XaaeParseRes:
     if (symbolp(form) or stringp(form)):
         bn = xaire_ident_str(form)
         if (bn is None):
@@ -2688,37 +2640,30 @@ def xaire_parse_blk_ref(form):
         return xaire_err("malformed block ref")
 
 # Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
-def xaire_parse_operand(form):
+def xaire_parse_operand(form: Any) -> XaaeParseRes:
     if (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 2) and al_equal(xaire_ident_str(head(form)), "blk")):
         return xaire_parse_blk_ref(tail(form))
     else:
         return xaire_parse_simple_op(form)
 
 # Tail-recursively parses a sequence of general AIR operands.
-def xaire_parse_op_list(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        or1 = xaire_parse_operand(head(xs))
-        if al_truthy(xaire_err_p(or1)):
-            return or1
-        else:
-            return xaire_parse_op_list(tail(xs), cons(tail(or1), acc))
+def xaire_parse_op_list(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_operand, xs, acc)
 
 # Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
-def xaire_op_takes_type0_p(op):
+def xaire_op_takes_type0_p(op: str) -> bool:
     return (al_equal(op, "l.load") or (al_equal(op, "l.load.imm") or (al_equal(op, "l.load.vol") or (al_equal(op, "l.store") or (al_equal(op, "l.loadx") or (al_equal(op, "l.storex") or (al_equal(op, "l.load.acq") or (al_equal(op, "l.load.sc") or (al_equal(op, "l.store.rel") or (al_equal(op, "l.store.sc") or (al_equal(op, "l.cas") or (al_equal(op, "l.xchg") or (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))))))))))))))
 
 # Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
-def xaire_op_takes_sym0_p(op):
+def xaire_op_takes_sym0_p(op: str) -> bool:
     return (al_equal(op, "call") or (al_equal(op, "call.u") or (al_equal(op, "call.rt") or (al_equal(op, "tailcall") or (al_equal(op, "tailcall.u") or (al_equal(op, "tailcall.rt") or (al_equal(op, "h.clo.new") or (al_equal(op, "l.cpu.has") or (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))))))))))
 
 # Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
-def xaire_type_form_p(x):
+def xaire_type_form_p(x: Any) -> bool:
     return al_or(((al_equal(xaire_ident_str(head(x)), "type") if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None), lambda: al_bool((not al_truthy(xaire_err_p(xaire_parse_type(x))))))
 
 # Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
-def xaire_parse_type_arg0(a0):
+def xaire_parse_type_arg0(a0: Any) -> XaaeParseRes:
     if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "type")):
         return xaire_parse_simple_op(a0)
     else:
@@ -2729,7 +2674,7 @@ def xaire_parse_type_arg0(a0):
             return xaire_ok([sym("imm-type"), tail(tr)])
 
 # Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
-def xaire_parse_sym_arg0(a0):
+def xaire_parse_sym_arg0(a0: Any) -> XaaeParseRes:
     if (symbolp(a0) and (not al_equal(a0, True))):
         s = symbol_to_string(a0)
         if (al_len(s) > 0):
@@ -2745,7 +2690,7 @@ def xaire_parse_sym_arg0(a0):
         return xaire_parse_operand(a0)
 
 # Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
-def xaire_parse_kind_arg0(a0):
+def xaire_parse_kind_arg0(a0: Any) -> XaaeParseRes:
     if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "kind")):
         return xaire_parse_simple_op(a0)
     else:
@@ -2756,7 +2701,7 @@ def xaire_parse_kind_arg0(a0):
             return xaire_err("unknown kind")
 
 # Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node.
-def xaire_parse_fact_arg(a1):
+def xaire_parse_fact_arg(a1: Any) -> XaaeParseRes:
     if (pairp(a1) and al_truthy(xaire_proper_list_p(a1)) and al_equal(xaire_ident_str(head(a1)), "fact")):
         return xaire_parse_simple_op(a1)
     else:
@@ -2767,7 +2712,7 @@ def xaire_parse_fact_arg(a1):
             return xaire_ok([sym("imm-fact"), tail(fr)])
 
 # Parses a `switch` / `h.case` dispatch key (nil, t, int, symbol, string, or tagged `(i|sym|str ...)`).
-def xaire_parse_sw_key(k):
+def xaire_parse_sw_key(k: Any) -> XaaeParseRes:
     if (k is None):
         return xaire_ok([sym("k-nil")])
     elif al_eq(k, True):
@@ -2796,11 +2741,11 @@ def xaire_parse_sw_key(k):
         return xaire_err("invalid switch key")
 
 # Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
-def xaire_sw_key_tag_list_p(k):
+def xaire_sw_key_tag_list_p(k: Any) -> bool:
     return ((((lambda hd: (al_equal(hd, "i") or (al_equal(hd, "sym") or al_equal(hd, "str"))))(xaire_ident_str(head(k))) if al_num_eq(xaire_list_len(k), 2) else None) if al_truthy(xaire_proper_list_p(k)) else None) if pairp(k) else None)
 
 # Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
-def xaire_parse_sw_key_group(ks, bref, acc):
+def xaire_parse_sw_key_group(ks: XaaeAnyList, bref: Any, acc: XaaeAnyList) -> XaaeParseRes:
     if (ks is None):
         return xaire_ok(reverse(acc))
     else:
@@ -2811,7 +2756,7 @@ def xaire_parse_sw_key_group(ks, bref, acc):
             return xaire_parse_sw_key_group(tail(ks), bref, cons([sym("sw-arm"), tail(kr), bref], acc))
 
 # Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch.
-def xaire_parse_sw_arm(arm):
+def xaire_parse_sw_arm(arm: Any) -> XaaeParseRes:
     if (not (pairp(arm) and al_truthy(xaire_proper_list_p(arm)) and al_num_eq(xaire_list_len(arm), 2))):
         return xaire_err("malformed switch arm")
     else:
@@ -2829,7 +2774,7 @@ def xaire_parse_sw_arm(arm):
                 return xaire_ok([[sym("sw-arm"), tail(kr), tail(br)]])
 
 # Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
-def xaire_parse_sw_arms(xs, acc):
+def xaire_parse_sw_arms(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_ok(acc)
     else:
@@ -2840,16 +2785,11 @@ def xaire_parse_sw_arms(xs, acc):
             return xaire_parse_sw_arms(tail(xs), xaire_append(acc, tail(ar)))
 
 # Checks whether every element of a list has the 2-element shape of a switch arm.
-def xaire_all_sw_arms_p(xs):
-    if (xs is None):
-        return True
-    elif (pairp(head(xs)) and al_truthy(xaire_proper_list_p(head(xs))) and al_num_eq(xaire_list_len(head(xs)), 2)):
-        return xaire_all_sw_arms_p(tail(xs))
-    else:
-        return None
+def xaire_all_sw_arms_p(xs: XaaeAnyList) -> bool:
+    return xaire_list_every((lambda x: ((al_bool(al_num_eq(xaire_list_len(x), 2)) if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None)), xs)
 
 # Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand.
-def xaire_grouped_sw_arms_p(r1):
+def xaire_grouped_sw_arms_p(r1: Any) -> bool:
     if (r1 is None):
         return True
     elif (pairp(r1) and al_truthy(xaire_proper_list_p(r1)) and al_truthy(xaire_all_sw_arms_p(r1))):
@@ -2860,15 +2800,15 @@ def xaire_grouped_sw_arms_p(r1):
         return None
 
 # Recognizes a `(default target)` clause in `switch` and `h.case`.
-def xaire_default_clause_p(x):
+def xaire_default_clause_p(x: Any) -> bool:
     return (((al_bool(al_num_eq(xaire_list_len(x), 2)) and al_equal(xaire_ident_str(head(x)), "default")) if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None)
 
 # Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
-def xaire_op_tag_hd_p(hd):
+def xaire_op_tag_hd_p(hd: Any) -> bool:
     return (al_equal(hd, "i") or (al_equal(hd, "f") or (al_equal(hd, "sym") or (al_equal(hd, "str") or (al_equal(hd, "data") or (al_equal(hd, "type") or (al_equal(hd, "kind") or (al_equal(hd, "fact") or al_equal(hd, "blk")))))))))
 
 # Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets.
-def xaire_parse_hcase_flat(xs, acc):
+def xaire_parse_hcase_flat(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_ok(acc)
     else:
@@ -2909,7 +2849,7 @@ def xaire_parse_hcase_flat(xs, acc):
                 return xaire_parse_hcase_flat(rem, xaire_append(acc, [tail(or1)]))
 
 # Parses the arm list and optional `(default ...)` clause of an `h.case` instruction or terminator.
-def xaire_parse_hcase_tail(rest):
+def xaire_parse_hcase_tail(rest: XaaeAnyList) -> XaaeParseRes:
     if (rest is None):
         return xaire_ok(None)
     else:
@@ -2934,7 +2874,7 @@ def xaire_parse_hcase_tail(rest):
             return xaire_parse_hcase_flat(rest, None)
 
 # Parses a leading type operand followed by ordinary operands for typed AIR-L instructions.
-def xaire_parse_typed0_rest(a0, rest):
+def xaire_parse_typed0_rest(a0: Any, rest: XaaeAnyList) -> XaaeParseRes:
     r0 = xaire_parse_type_arg0(a0)
     if al_truthy(xaire_err_p(r0)):
         return r0
@@ -2946,7 +2886,7 @@ def xaire_parse_typed0_rest(a0, rest):
             return xaire_ok(cons(tail(r0), tail(rr)))
 
 # Parses a leading symbol operand followed by ordinary operands for named-target instructions.
-def xaire_parse_sym0_rest(a0, rest):
+def xaire_parse_sym0_rest(a0: Any, rest: XaaeAnyList) -> XaaeParseRes:
     r0 = xaire_parse_sym_arg0(a0)
     if al_truthy(xaire_err_p(r0)):
         return r0
@@ -2958,7 +2898,7 @@ def xaire_parse_sym0_rest(a0, rest):
             return xaire_ok(cons(tail(r0), tail(rr)))
 
 # Dispatches op-specific argument parsing rules (types, symbols, kinds, facts, TC slots, predicates, and `h.case`).
-def xaire_parse_op_args(op, raw_args):
+def xaire_parse_op_args(op: str, raw_args: XaaeAnyList) -> XaaeParseRes:
     if (raw_args is None):
         return xaire_ok(None)
     else:
@@ -3044,7 +2984,7 @@ def xaire_parse_op_args(op, raw_args):
             return xaire_parse_op_list(raw_args, None)
 
 # Identifies trailing instruction metadata clauses: `facts`, `src`, `ord`, `reuse`, `cap`, `eff`, `attr`.
-def xaire_clause_head_p(x):
+def xaire_clause_head_p(x: Any) -> bool:
     if (pairp(x) and al_truthy(xaire_proper_list_p(x))):
         hd = xaire_ident_str(head(x))
         return (al_equal(hd, "facts") or (al_equal(hd, "src") or (al_equal(hd, "ord") or (al_equal(hd, "reuse") or (al_equal(hd, "cap") or (al_equal(hd, "eff") or al_equal(hd, "attr")))))))
@@ -3052,14 +2992,14 @@ def xaire_clause_head_p(x):
         return None
 
 # Peels recognized trailing metadata clauses off a reversed argument list, preserving operand order.
-def xaire_split_tail_clauses(rev_xs, clauses):
+def xaire_split_tail_clauses(rev_xs: XaaeAnyList, clauses: XaaeAnyList) -> tuple[XaaeAnyList, XaaeAnyList]:
     if (pairp(rev_xs) and al_truthy(xaire_clause_head_p(head(rev_xs)))):
         return xaire_split_tail_clauses(tail(rev_xs), cons(head(rev_xs), clauses))
     else:
         return cons(reverse(rev_xs), clauses)
 
 # Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators.
-def xaire_parse_clauses(xs, facts, src, attrs):
+def xaire_parse_clauses(xs: XaaeAnyList, facts: XaaeAnyList, src: Any, attrs: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_ok([facts, src, reverse(attrs)])
     else:
@@ -3087,7 +3027,7 @@ def xaire_parse_clauses(xs, facts, src, attrs):
                 return xaire_parse_clauses(tail(xs), facts, src, attrs)
 
 # Parses one SSA destination binding as `name` (default val) or `(name type)`.
-def xaire_parse_dst_spec(spec):
+def xaire_parse_dst_spec(spec: Any) -> XaaeParseRes:
     if (symbolp(spec) or stringp(spec)):
         nm = xaire_val_ident_str(spec)
         if (nm is None):
@@ -3107,22 +3047,15 @@ def xaire_parse_dst_spec(spec):
         return xaire_err("malformed dst spec")
 
 # Parses a list of SSA destination specifications for multi-result instructions.
-def xaire_parse_dsts_loop(xs, acc):
-    if (xs is None):
-        return xaire_ok(reverse(acc))
-    else:
-        dr = xaire_parse_dst_spec(head(xs))
-        if al_truthy(xaire_err_p(dr)):
-            return dr
-        else:
-            return xaire_parse_dsts_loop(tail(xs), cons(tail(dr), acc))
+def xaire_parse_dsts_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+    return xaire_parse_map_loop(xaire_parse_dst_spec, xs, acc)
 
 # Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
-def xaire_single_typed_dst_p(dst_form):
+def xaire_single_typed_dst_p(dst_form: Any) -> bool:
     return (((al_bool(al_num_eq(xaire_list_len(dst_form), 2)) and (al_bool((not (xaire_val_ident_str(head(dst_form)) is None))) and al_bool((not al_truthy(xaire_err_p(xaire_parse_type(nth(1, dst_form)))))))) if al_truthy(xaire_proper_list_p(dst_form)) else None) if pairp(dst_form) else None)
 
 # Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).
-def xaire_parse_dsts(dst_form):
+def xaire_parse_dsts(dst_form: Any) -> XaaeParseRes:
     if (dst_form is None):
         return xaire_ok(None)
     elif symbolp(dst_form):
@@ -3140,7 +3073,7 @@ def xaire_parse_dsts(dst_form):
         return xaire_err("malformed dst list")
 
 # Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
-def xaire_parse_inst(form):
+def xaire_parse_inst(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)))):
         return xaire_err("malformed instruction")
     else:
@@ -3182,7 +3115,7 @@ def xaire_parse_inst(form):
                 return xaire_ok([sym("inst"), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
 
 # Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
-def xaire_split_switch_flat(xs, acc):
+def xaire_split_switch_flat(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_err("switch missing (default ...)")
     elif al_truthy(xaire_default_clause_p(head(xs))):
@@ -3191,7 +3124,7 @@ def xaire_split_switch_flat(xs, acc):
         return xaire_split_switch_flat(tail(xs), cons(head(xs), acc))
 
 # Parses a block terminator (`br`, `jump`, `switch`, `ret`, `tailcall*`, `h.catch-ret`, `trap`, `h.case`, `unreachable`).
-def xaire_parse_term(form):
+def xaire_parse_term(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)))):
         return xaire_err("malformed terminator")
     else:
@@ -3278,7 +3211,7 @@ def xaire_parse_term(form):
                 return xaire_ok([sym("term"), op, tail(ar), nth(2, tail(cr))])
 
 # Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator.
-def xaire_parse_blk_body(xs, acc):
+def xaire_parse_blk_body(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_err("block missing terminator")
     elif (tail(xs) is None):
@@ -3295,7 +3228,7 @@ def xaire_parse_blk_body(xs, acc):
             return xaire_parse_blk_body(tail(xs), cons(tail(ir), acc))
 
 # Parses `(block name (params...) [(attrs ...)] insts... term)` into a `blk` record with a vector of instructions.
-def xaire_parse_block(form):
+def xaire_parse_block(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 4))):
         return xaire_err("malformed block")
     else:
@@ -3323,7 +3256,7 @@ def xaire_parse_block(form):
                     return xaire_ok([sym("blk"), bname, tail(pr), xaire_list_to_vec(head(tail(br1))), tail(tail(br1))])
 
 # Records declared parameter types into a function's `valtypes` map for width-sensitive AIR-L ops.
-def xaire_reg_params_types(params, valtypes):
+def xaire_reg_params_types(params: XaaeAnyList, valtypes: XaaeStrMap) -> XaaeStrMap:
     if (params is None):
         return valtypes
     else:
@@ -3331,7 +3264,7 @@ def xaire_reg_params_types(params, valtypes):
         return xaire_reg_params_types(tail(params), map_put(valtypes, nth(0, p), nth(1, p)))
 
 # Records declared SSA destination types into a function's `valtypes` map.
-def xaire_reg_dsts_types(dsts, op, args, valtypes):
+def xaire_reg_dsts_types(dsts: XaaeAnyList, op: str, args: XaaeAnyList, valtypes: XaaeStrMap) -> XaaeStrMap:
     if (dsts is None):
         return valtypes
     else:
@@ -3343,7 +3276,7 @@ def xaire_reg_dsts_types(dsts, op, args, valtypes):
         return xaire_reg_dsts_types(tail(dsts), op, args, __th_3)
 
 # Walks a block's instruction vector to register all SSA destination types in `valtypes`.
-def xaire_reg_insts_types(insts, i, n, valtypes):
+def xaire_reg_insts_types(insts: XaaeAnyVec, i: int, n: int, valtypes: XaaeStrMap) -> XaaeStrMap:
     if (i >= n):
         return valtypes
     else:
@@ -3351,7 +3284,7 @@ def xaire_reg_insts_types(insts, i, n, valtypes):
         return xaire_reg_insts_types(insts, al_wrap((i + 1)), n, xaire_reg_dsts_types(nth(1, ins), nth(2, ins), nth(3, ins), valtypes))
 
 # Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-def xaire_parse_blocks_loop(bforms, blk_map, first_blk, valtypes):
+def xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_blk: Any, valtypes: XaaeStrMap) -> XaaeParseRes:
     if (bforms is None):
         return xaire_ok([blk_map, first_blk, valtypes])
     else:
@@ -3368,7 +3301,7 @@ def xaire_parse_blocks_loop(bforms, blk_map, first_blk, valtypes):
             return xaire_parse_blocks_loop(tail(bforms), map_put(blk_map, bn, blk), fb, vt2)
 
 # Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
-def xaire_parse_func(form):
+def xaire_parse_func(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 4))):
         return xaire_err("malformed func")
     else:
@@ -3406,11 +3339,11 @@ def xaire_parse_func(form):
                             return xaire_ok([sym("fn"), fname, tail(pr), tail(rr), nth(0, bi), nth(1, bi), nth(2, bi), (tail(head(body0)) if al_truthy(has_attrs) else None)])
 
 # Checks that a data payload element is an integer byte in 0..255.
-def xaire_byte_int_p(x):
+def xaire_byte_int_p(x: Any) -> bool:
     return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 255)))))
 
 # Validates that a list contains only integer byte values 0..255.
-def xaire_byte_list_ok_p(xs):
+def xaire_byte_list_ok_p(xs: Any) -> bool:
     if (xs is None):
         return True
     elif pairp(xs):
@@ -3422,7 +3355,7 @@ def xaire_byte_list_ok_p(xs):
         return None
 
 # Validates and extracts byte elements 0..255 from a vector data payload.
-def xaire_byte_vec_to_list(v, i, n, acc):
+def xaire_byte_vec_to_list(v: XaaeAnyVec, i: int, n: int, acc: XaaeIntList):
     if (i >= n):
         return (True, reverse(acc))
     else:
@@ -3433,7 +3366,7 @@ def xaire_byte_vec_to_list(v, i, n, acc):
             return (None, "invalid byte in vector")
 
 # Accepts either a list or vector of bytes 0..255 for `bytes` and `raw` data declarations.
-def xaire_extract_byte_list(payload):
+def xaire_extract_byte_list(payload: Any):
     if al_truthy(xaire_byte_list_ok_p(payload)):
         return (True, payload)
     elif vecp(payload):
@@ -3442,21 +3375,21 @@ def xaire_extract_byte_list(payload):
         return (None, "expected list or vector of bytes 0..255")
 
 # Converts a list of byte integers into a host byte-string.
-def xaire_byte_list_to_str_loop(bs, acc):
+def xaire_byte_list_to_str_loop(bs: XaaeIntList, acc: XaaeStrList) -> str:
     if (bs is None):
         return bytes_concat(reverse(acc))
     else:
         return xaire_byte_list_to_str_loop(tail(bs), cons(bytes_byte(head(bs)), acc))
 
 # Encodes a host string as a NUL-terminated list of byte integers for `raw` data materialization.
-def xaire_str_to_cbytes_loop(s, i, n, acc):
+def xaire_str_to_cbytes_loop(s: str, i: int, n: int, acc: XaaeIntList) -> XaaeIntList:
     if (i >= n):
         return reverse(cons(0, acc))
     else:
         return xaire_str_to_cbytes_loop(s, al_wrap((i + 1)), n, cons(al_at(s, i), acc))
 
 # Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
-def xaire_resolve_data_val(kind, payload):
+def xaire_resolve_data_val(kind: str, payload: Any):
     if al_equal(kind, "string"):
         return (True, (payload if stringp(payload) else str(payload)))
     elif al_equal(kind, "bytes"):
@@ -3493,7 +3426,7 @@ def xaire_resolve_data_val(kind, payload):
         return (True, payload)
 
 # Parses top-level `(air-module ...)` items (`attrs`, `data`, `func`) into data/function maps and declaration order.
-def xaire_parse_mod_items(items, data_map, fn_map, fn_order):
+def xaire_parse_mod_items(items: XaaeAnyList, data_map: XaaeStrMap, fn_map: XaaeStrMap, fn_order: XaaeStrList) -> XaaeParseRes:
     if (items is None):
         return xaire_ok([data_map, fn_map, reverse(fn_order)])
     else:
@@ -3530,7 +3463,7 @@ def xaire_parse_mod_items(items, data_map, fn_map, fn_order):
                 return xaire_err(("unknown module item " + (hd if stringp(hd) else "")))
 
 # Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing.
-def xaire_parse_module(src):
+def xaire_parse_module(src: Any) -> XaaeParseRes:
     if (not stringp(src)):
         return xaire_err("expected string AIR source")
     else:
@@ -3556,103 +3489,103 @@ def xaire_parse_module(src):
                         return xaire_ok([sym("mod"), xaire_ident_str(nth(1, m)), nth(0, info), nth(1, info), nth(2, info)])
 
 # Reads slot 0 of engine state: the currently executing function record.
-def xaire_st_fn(st):
+def xaire_st_fn(st: XaaeAnyList) -> XaaeAnyList:
     return nth(0, st)
 
 # Reads slot 1 of engine state: the currently executing basic block record.
-def xaire_st_blk(st):
+def xaire_st_blk(st: XaaeAnyList) -> XaaeAnyList:
     return nth(1, st)
 
 # Reads slot 2 of engine state: the instruction index within the current block.
-def xaire_st_pc(st):
+def xaire_st_pc(st: XaaeAnyList) -> int:
     return nth(2, st)
 
 # Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-def xaire_st_env(st):
+def xaire_st_env(st: XaaeAnyList) -> XaaeEnvMap:
     return nth(3, st)
 
 # Reads slot 4 of engine state: the explicit call-return frame stack.
-def xaire_st_cstk(st):
+def xaire_st_cstk(st: XaaeAnyList) -> XaaeAnyList:
     return nth(4, st)
 
 # Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-def xaire_st_kstk(st):
+def xaire_st_kstk(st: XaaeAnyList) -> XaaeAnyList:
     return nth(5, st)
 
 # Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-def xaire_st_astk(st):
+def xaire_st_astk(st: XaaeAnyList) -> XaaeArenaStack:
     return nth(6, st)
 
 # Reads slot 7 of engine state: the next monotonic arena generation counter.
-def xaire_st_ngen(st):
+def xaire_st_ngen(st: XaaeAnyList) -> int:
     return nth(7, st)
 
 # Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-def xaire_st_dgen(st):
+def xaire_st_dgen(st: XaaeAnyList) -> XaaeGenSet:
     return nth(8, st)
 
 # Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-def xaire_st_agen(st):
+def xaire_st_agen(st: XaaeAnyList) -> XaaeIntMap:
     return nth(9, st)
 
 # Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-def xaire_st_mem(st):
+def xaire_st_mem(st: XaaeAnyList) -> XaaeMemMap:
     return nth(10, st)
 
 # Reads slot 11 of engine state: the virtual heap bump pointer.
-def xaire_st_hp(st):
+def xaire_st_hp(st: XaaeAnyList):
     return nth(11, st)
 
 # Reads slot 12 of engine state: the simulated Thread Context slot map.
-def xaire_st_tc(st):
+def xaire_st_tc(st: XaaeAnyList) -> XaaeMemMap:
     return nth(12, st)
 
 # Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-def xaire_st_fuel(st):
+def xaire_st_fuel(st: XaaeAnyList):
     return nth(13, st)
 
 # Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-def xaire_st_cyc(st):
+def xaire_st_cyc(st: XaaeAnyList):
     return nth(14, st)
 
 # Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-def xaire_st_data(st):
+def xaire_st_data(st: XaaeAnyList) -> XaaeStrMap:
     return nth(15, st)
 
 # Reads slot 16 of engine state: the module function-name-to-record map.
-def xaire_st_fmap(st):
+def xaire_st_fmap(st: XaaeAnyList) -> XaaeStrMap:
     return nth(16, st)
 
 # Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-def xaire_st_chkf(st):
+def xaire_st_chkf(st: XaaeAnyList) -> bool:
     return nth(17, st)
 
 # Reads slot 18 of engine state: the next monotonic call frame id counter.
-def xaire_st_nfid(st):
+def xaire_st_nfid(st: XaaeAnyList) -> int:
     return nth(18, st)
 
 # Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-def xaire_st_cfid(st):
+def xaire_st_cfid(st: XaaeAnyList) -> int:
     return nth(19, st)
 
 # Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-def xaire_st_asize(st):
+def xaire_st_asize(st: XaaeAnyList) -> XaaeIntMap:
     return nth(20, st)
 
 # Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-def xaire_st_cur_clo(st):
+def xaire_st_cur_clo(st: XaaeAnyList):
     return nth(21, st)
 
 # Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-def xaire_st_with_pc(st, fn, blk, pc, env):
+def xaire_st_with_pc(st: XaaeAnyList, fn: XaaeAnyList, blk: XaaeAnyList, pc: int, env: XaaeEnvMap) -> XaaeAnyList:
     return [fn, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
 
 # Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-def xaire_st_with_mem(st, pc, env, agen, mem, hp, tc, fuel_cost, asize):
+def xaire_st_with_mem(st: XaaeAnyList, pc: int, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Any, tc: XaaeMemMap, fuel_cost: Any, asize: XaaeIntMap) -> XaaeAnyList:
     return [nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuel_cost), (nth(14, st) + fuel_cost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)]
 
 # Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
-def xaire_req_int(v, op):
+def xaire_req_int(v: Any, op: str):
     n = xaire_unwrap_int(v)
     if numberp(n):
         return (True, n)
@@ -3660,7 +3593,7 @@ def xaire_req_int(v, op):
         return (None, [sym("trap"), "type", (op + ": expected integer/ptr, got " + xaire_format_val(v))])
 
 # Unwraps an f64 operand or returns a `type` trap naming the instruction.
-def xaire_req_f64(v, op):
+def xaire_req_f64(v: Any, op: str):
     x = xaire_unwrap_f64(v)
     if f64p(x):
         return (True, x)
@@ -3668,7 +3601,7 @@ def xaire_req_f64(v, op):
         return (None, [sym("trap"), "type", (op + ": expected f64, got " + xaire_format_val(v))])
 
 # Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
-def xaire_eval_op(op, env, mod_data, valtypes):
+def xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap):
     tag = head(op)
     if al_eq(tag, sym("var")):
         nm = nth(1, op)
@@ -3700,7 +3633,7 @@ def xaire_eval_op(op, env, mod_data, valtypes):
         return (None, [sym("trap"), "user", ("cannot evaluate operand " + format_sexp(op))])
 
 # Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
-def xaire_eval_ops_loop(ops, env, mod_data, valtypes, acc):
+def xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList):
     if (ops is None):
         return (True, reverse(acc))
     else:
@@ -3711,14 +3644,10 @@ def xaire_eval_ops_loop(ops, env, mod_data, valtypes, acc):
             return xaire_eval_ops_loop(tail(ops), env, mod_data, valtypes, cons(v, acc))
 
 # Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`.
-def xaire_op_val_type(op, valtypes):
+def xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap):
     tag = head(op)
     if al_eq(tag, sym("var")):
-        t1 = valtypes.get(nth(1, op))
-        if (t1 is None):
-            return "val"
-        else:
-            return t1
+        return al_map_get_or(valtypes, nth(1, op), "val")
     elif al_eq(tag, sym("imm-i")):
         return "i64"
     elif al_eq(tag, sym("imm-f")):
@@ -3727,7 +3656,7 @@ def xaire_op_val_type(op, valtypes):
         return "val"
 
 # Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
-def xaire_bind_params_env(params, vals, env, ctx):
+def xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: str):
     if ((params is None) and (vals is None)):
         return (True, env)
     elif ((params is None) or (vals is None)):
@@ -3736,7 +3665,7 @@ def xaire_bind_params_env(params, vals, env, ctx):
         return xaire_bind_params_env(tail(params), tail(vals), map_put(env, nth(0, head(params)), head(vals)), ctx)
 
 # Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
-def xaire_check_params_facts(params, env, dead_gens, mem, ctx):
+def xaire_check_params_facts(params: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     if (params is None):
         return (True, None)
     else:
@@ -3753,7 +3682,7 @@ def xaire_check_params_facts(params, env, dead_gens, mem, ctx):
                 return xaire_check_params_facts(tail(params), env, dead_gens, mem, ctx)
 
 # Binds function or block parameters with arity checking and optional `--check-facts` verification.
-def xaire_bind_params_loop(params, vals, env, chk_facts, dead_gens, mem, ctx):
+def xaire_bind_params_loop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     ok, nenv = xaire_bind_params_env(params, vals, env, ctx)
     if (ok is None):
         return (None, nenv)
@@ -3767,7 +3696,7 @@ def xaire_bind_params_loop(params, vals, env, chk_facts, dead_gens, mem, ctx):
             return (True, nenv)
 
 # Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
-def xaire_bind_dsts_loop(dsts, vals, env, facts, chk_facts, dead_gens, mem, ctx):
+def xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     if (dsts is None):
         return (True, env)
     elif (vals is None):
@@ -3787,7 +3716,7 @@ def xaire_bind_dsts_loop(dsts, vals, env, facts, chk_facts, dead_gens, mem, ctx)
             return xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
 
 # Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-def xaire_jump_to_blk(st, fn, bname, edge_arg_ops):
+def xaire_jump_to_blk(st: XaaeAnyList, fn: XaaeAnyList, bname: str, edge_arg_ops: XaaeAnyList):
     blk_map = nth(4, fn)
     tblk = blk_map.get(bname)
     if (tblk is None):
@@ -3807,7 +3736,7 @@ def xaire_jump_to_blk(st, fn, bname, edge_arg_ops):
                 return (True, xaire_st_with_pc(st, fn, tblk, 0, nenv))
 
 # Pops any stale `h.catch.enter` entries owned by frames deeper than the returning frame id.
-def xaire_drop_catches_for_frame(kstk, rfid):
+def xaire_drop_catches_for_frame(kstk: XaaeAnyList, rfid: int) -> XaaeAnyList:
     if (kstk is None):
         return None
     elif (nth(0, head(kstk)) > rfid):
@@ -3816,25 +3745,25 @@ def xaire_drop_catches_for_frame(kstk, rfid):
         return kstk
 
 # Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
-def xaire_unwind_arenas_to(astk, target_depth, dgen):
+def xaire_unwind_arenas_to(astk: XaaeArenaStack, target_depth: int, dgen: XaaeGenSet) -> tuple[XaaeArenaStack, XaaeGenSet]:
     if (xaire_list_len(astk) <= target_depth):
         return cons(astk, dgen)
     else:
         return xaire_unwind_arenas_to(tail(astk), target_depth, map_put(dgen, head(head(astk)), True))
 
 # Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses.
-def xaire_str_hash56_loop(s, i, n, h):
+def xaire_str_hash56_loop(s: str, i: int, n: int, h: int) -> int:
     if (i >= n):
         return (1 + (h % 72057594037927935))
     else:
         return xaire_str_hash56_loop(s, al_wrap((i + 1)), n, (((h * 131) + (al_at(s, i) + 1)) % 72057594037927936))
 
 # Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers.
-def xaire_str_hash56(s):
+def xaire_str_hash56(s: str) -> int:
     return xaire_str_hash56_loop(s, 0, al_len(s), 2166136261)
 
 # Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
-def xaire_rt_num_binop(rname, vals, dgen, astk):
+def xaire_rt_num_binop(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack):
     if (not al_num_eq(xaire_list_len(vals), 2)):
         return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
     else:
@@ -3858,7 +3787,7 @@ def xaire_rt_num_binop(rname, vals, dgen, astk):
                 return (None, [sym("trap"), "type", (rname + " expects matching numbers")])
 
 # Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
-def xaire_rt_num_cmp(rname, vals, dgen):
+def xaire_rt_num_cmp(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet):
     if (not al_num_eq(xaire_list_len(vals), 2)):
         return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
     else:
@@ -3879,7 +3808,7 @@ def xaire_rt_num_cmp(rname, vals, dgen):
                 return (None, [sym("trap"), "type", (rname + " expects matching numbers")])
 
 # Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines.
-def xaire_check_str_range(s_op, i_op, j_op, dgen, opname):
+def xaire_check_str_range(s_op: Any, i_op: Any, j_op: Any, dgen: XaaeGenSet, opname: str):
     ok1, ds = xaire_deref(s_op, dgen)
     if (ok1 is None):
         return (None, ds)
@@ -3901,7 +3830,7 @@ def xaire_check_str_range(s_op, i_op, j_op, dgen, opname):
                 return (True, [s0, di, dj])
 
 # Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word.
-def xaire_href_totb(addr, mem):
+def xaire_href_totb(addr: Any, mem: XaaeMemMap):
     w = mem.get(addr)
     if al_truthy(xaire_tag_head_p(w, sym("wraw"))):
         return al_div(nth(1, w), 256)
@@ -3911,14 +3840,14 @@ def xaire_href_totb(addr, mem):
         return 0
 
 # Reads all boxed `val` elements of a tag-5 heap vector href (header kind 104) into a host list.
-def xaire_href_vec_to_list(mem, addr, i, n, acc):
+def xaire_href_vec_to_list(mem: XaaeMemMap, addr: Any, i: int, n: int, acc: XaaeAnyList) -> XaaeAnyList:
     if (i >= n):
         return reverse(acc)
     else:
         return xaire_href_vec_to_list(mem, addr, al_wrap((i + 1)), n, cons(xaire_mem_load(mem, (addr + 16 + (i * 8)), "val"), acc))
 
 # Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`.
-def xaire_rt_unbox_f64(v, dgen, mem):
+def xaire_rt_unbox_f64(v: Any, dgen: XaaeGenSet, mem: XaaeMemMap):
     okd, dv = xaire_deref(v, dgen)
     if (okd is None):
         return (None, dv)
@@ -3936,7 +3865,7 @@ def xaire_rt_unbox_f64(v, dgen, mem):
         return (None, [sym("trap"), "type", "expected f64 or number"])
 
 # Runtime routine fallback for call.rt / tailcall.rt
-def xaire_call_rt(rname, vals, st):
+def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
     astk = xaire_st_astk(st)
     dgen = xaire_st_dgen(st)
     agen = xaire_st_agen(st)
@@ -4332,25 +4261,15 @@ def xaire_call_rt(rname, vals, st):
         return (None, [sym("trap"), "user", ("unknown runtime routine: " + rname)])
 
 # Checks that every element in a list is a host number.
-def xaire_all_nums_p(xs):
-    if (xs is None):
-        return True
-    elif numberp(head(xs)):
-        return xaire_all_nums_p(tail(xs))
-    else:
-        return None
+def xaire_all_nums_p(xs: XaaeAnyList) -> bool:
+    return xaire_list_every((lambda x: numberp(x)), xs)
 
 # Checks that every element in a list is a host string for string concatenation routines.
-def xaire_all_strs_p(xs):
-    if (xs is None):
-        return True
-    elif stringp(head(xs)):
-        return xaire_all_strs_p(tail(xs))
-    else:
-        return None
+def xaire_all_strs_p(xs: XaaeAnyList) -> bool:
+    return xaire_list_every((lambda x: stringp(x)), xs)
 
 # Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-def xaire_deref_list(xs, dead_gens, acc):
+def xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList):
     if (xs is None):
         return (True, reverse(acc))
     else:
@@ -4361,7 +4280,7 @@ def xaire_deref_list(xs, dead_gens, acc):
             return xaire_deref_list(tail(xs), dead_gens, cons(dv, acc))
 
 # Check integer index (raw i64 or val int) and support negative indexing
-def xaire_resolve_idx(iv, len_n, opname):
+def xaire_resolve_idx(iv: Any, len_n: int, opname: str):
     idx = xaire_unwrap_strict_int(iv)
     if (idx is None):
         return (None, [sym("trap"), "type", (opname + ": index must be integer")])
@@ -4373,7 +4292,7 @@ def xaire_resolve_idx(iv, len_n, opname):
             return (True, idx1)
 
 # Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
-def xaire_eval_h_num_op(op, a, b, astk):
+def xaire_eval_h_num_op(op: str, a: Any, b: Any, astk: XaaeArenaStack):
     if ((not numberp(a)) or (not numberp(b))):
         return (None, [sym("trap"), "type", (op + ": expected integer operands")])
     elif al_equal(op, "h.add"):
@@ -4401,7 +4320,7 @@ def xaire_eval_h_num_op(op, a, b, astk):
         return (None, [sym("trap"), "user", ("unknown h num op " + op)])
 
 # Evaluates 61-bit wrapping fixnum arithmetic and bitwise/shift-mod-64 ops (`h.fx.*`), trapping on non-fixnums or div0.
-def xaire_eval_h_fx_op(op, a, b):
+def xaire_eval_h_fx_op(op: str, a: Any, b: Any):
     if ((not al_truthy(xaire_fixnum_p(a))) or (not al_truthy(xaire_fixnum_p(b)))):
         return (None, [sym("trap"), "type", (op + ": expected fixnum operands")])
     elif al_equal(op, "h.fx.add"):
@@ -4434,7 +4353,7 @@ def xaire_eval_h_fx_op(op, a, b):
         return (None, [sym("trap"), "user", ("unknown h.fx op " + op)])
 
 # Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
-def xaire_eval_h_cmp(op, a, b, dead_gens, mem):
+def xaire_eval_h_cmp(op: str, a: Any, b: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     if al_equal(op, "h.eq"):
         res = ((al_bool(al_num_eq(nth(1, a), nth(1, b))) and al_bool(al_num_eq(nth(2, a), nth(2, b)))) if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) else al_eq(a, b))
         return (True, xaire_mk_b1(res))
@@ -4460,7 +4379,7 @@ def xaire_eval_h_cmp(op, a, b, dead_gens, mem):
 
 # Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
 # edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
-def xaire_eval_l_int2(op, a, b, w):
+def xaire_eval_l_int2(op: str, a: Any, b: Any, w: int):
     if al_equal(op, "l.add"):
         return (True, xaire_mk_int_typed((a + b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
     elif al_equal(op, "l.sub"):
@@ -4564,7 +4483,7 @@ def xaire_host_tag5_subtag(dv):
         return None
 
 # Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
-def xaire_host_load_shortcut(op, mty, base, off, dgen):
+def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeGenSet):
     if (not (al_equal(op, "l.load") or al_equal(op, "l.load.imm") or al_equal(op, "l.load.vol"))):
         return (None, None)
     else:
@@ -4628,7 +4547,7 @@ def xaire_host_load_shortcut(op, mty, base, off, dgen):
             return (None, None)
 
 # Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
-def xaire_host_loadx_shortcut(base, idx, scale, disp, mty, dgen):
+def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: Any, dgen: XaaeGenSet):
     okd, dv = xaire_deref(base, dgen)
     if (okd is None):
         return (sym("err"), dv)
@@ -4640,7 +4559,7 @@ def xaire_host_loadx_shortcut(base, idx, scale, disp, mty, dgen):
         return (None, None)
 
 # Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
-def xaire_eval_l_ovf(op, a, b):
+def xaire_eval_l_ovf(op: str, a: Any, b: Any):
     sa = xaire_i64_wrap(a)
     sb = xaire_i64_wrap(b)
     if al_equal(op, "l.add.ovf"):
@@ -4670,7 +4589,7 @@ def xaire_eval_l_ovf(op, a, b):
         return (None, [sym("trap"), "user", ("unknown ovf op " + op)])
 
 # Evaluates signed and unsigned 64-bit AIR-L integer comparisons (`l.eq`..`l.uge`) returning a `b1`.
-def xaire_eval_l_cmp(op, a, b):
+def xaire_eval_l_cmp(op: str, a: Any, b: Any):
     sa = xaire_i64_wrap(a)
     sb = xaire_i64_wrap(b)
     ua = xaire_uwrap(a, 64)
@@ -4678,7 +4597,7 @@ def xaire_eval_l_cmp(op, a, b):
     return xaire_mk_b1((al_bool(al_num_eq(ua, ub)) if al_equal(op, "l.eq") else (al_bool((not al_num_eq(ua, ub))) if al_equal(op, "l.ne") else (al_bool((sa < sb)) if al_equal(op, "l.lt") else (al_bool((sa <= sb)) if al_equal(op, "l.le") else (al_bool((sa > sb)) if al_equal(op, "l.gt") else (al_bool((sa >= sb)) if al_equal(op, "l.ge") else (al_bool((ua < ub)) if al_equal(op, "l.ult") else (al_bool((ua <= ub)) if al_equal(op, "l.ule") else (al_bool((ua > ub)) if al_equal(op, "l.ugt") else (al_bool((ua >= ub)) if al_equal(op, "l.uge") else None)))))))))))
 
 # Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel.
-def xaire_eval_l_float(op, args, d0ty):
+def xaire_eval_l_float(op: str, args: XaaeAnyList, d0ty: Any):
     is_f32 = al_equal(d0ty, "f32")
     if al_equal(op, "l.fadd"):
         if (xaire_list_len(args) < 2):
@@ -4805,21 +4724,21 @@ def xaire_eval_l_float(op, args, d0ty):
 
 # SIMD helpers (float lanes stored as raw bits u64/u32)
 # Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
-def xaire_simd_lane_to_f64(ety, bits):
+def xaire_simd_lane_to_f64(ety: str, bits: Any) -> float:
     if al_equal(ety, "f32"):
         return xaire_bits32_to_f64(bits)
     else:
         return xaire_bits_to_f64(bits)
 
 # Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern.
-def xaire_simd_f64_to_lane(ety, fv):
+def xaire_simd_f64_to_lane(ety: str, fv: float):
     if al_equal(ety, "f32"):
         return xaire_f64_to_bits32(fv)
     else:
         return xaire_f64_to_bits(fv)
 
 # Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap.
-def xaire_simd_lane_add(ety, a, b):
+def xaire_simd_lane_add(ety: str, a: Any, b: Any):
     if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
@@ -4828,7 +4747,7 @@ def xaire_simd_lane_add(ety, a, b):
         return xaire_int_wrap((a + b), xaire_type_bits(ety))
 
 # Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
-def xaire_simd_lane_mul(ety, a, b):
+def xaire_simd_lane_mul(ety: str, a: Any, b: Any):
     if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
@@ -4837,7 +4756,7 @@ def xaire_simd_lane_mul(ety, a, b):
         return xaire_int_wrap((a * b), xaire_type_bits(ety))
 
 # Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math.
-def xaire_simd_lane_fma(ety, a, b, c):
+def xaire_simd_lane_fma(ety: str, a: Any, b: Any, c: Any):
     if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
@@ -4847,7 +4766,7 @@ def xaire_simd_lane_fma(ety, a, b, c):
         return xaire_int_wrap(((a * b) + c), xaire_type_bits(ety))
 
 # Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise).
-def xaire_simd_lane_cmpeq(ety, a, b):
+def xaire_simd_lane_cmpeq(ety: str, a: Any, b: Any):
     if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
@@ -4865,7 +4784,7 @@ def xaire_simd_lane_cmpeq(ety, a, b):
         return 0
 
 # Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
-def xaire_simd_map2(op, ety, xs, ys, acc):
+def xaire_simd_map2(op: str, ety: str, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if ((xs is None) or (ys is None)):
         return reverse(acc)
     else:
@@ -4875,21 +4794,21 @@ def xaire_simd_map2(op, ety, xs, ys, acc):
         return xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
 
 # Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
-def xaire_simd_map3(ety, xs, ys, zs, acc):
+def xaire_simd_map3(ety: str, xs: XaaeAnyList, ys: XaaeAnyList, zs: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if ((xs is None) or (ys is None) or (zs is None)):
         return reverse(acc)
     else:
         return xaire_simd_map3(ety, tail(xs), tail(ys), tail(zs), cons(xaire_simd_lane_fma(ety, head(xs), head(ys), head(zs)), acc))
 
 # Builds a lane list of length n filled with a single broadcast scalar value.
-def xaire_simd_bcast_loop(n, v, acc):
+def xaire_simd_bcast_loop[A](n: int, v: A, acc: list[A]) -> list[A]:
     if (n <= 0):
         return acc
     else:
         return xaire_simd_bcast_loop((n - 1), v, cons(v, acc))
 
 # Loads n contiguous little-endian SIMD lanes from virtual memory (keeping float lanes as raw bits).
-def xaire_simd_load_loop(mem, addr, ety, eb, i, n, acc):
+def xaire_simd_load_loop(mem: XaaeMemMap, addr: Any, ety: str, eb: int, i: int, n: int, acc: XaaeAnyList) -> XaaeAnyList:
     if (i >= n):
         return reverse(acc)
     else:
@@ -4897,7 +4816,7 @@ def xaire_simd_load_loop(mem, addr, ety, eb, i, n, acc):
         return xaire_simd_load_loop(mem, addr, ety, eb, al_wrap((i + 1)), n, cons(raw, acc))
 
 # Stores SIMD lane values contiguously into virtual memory in little-endian element order.
-def xaire_simd_store_loop(mem, addr, ety, eb, elems, i):
+def xaire_simd_store_loop(mem: XaaeMemMap, addr: Any, ety: str, eb: int, elems: XaaeAnyList, i: int) -> XaaeMemMap:
     if (elems is None):
         return mem
     else:
@@ -4905,7 +4824,7 @@ def xaire_simd_store_loop(mem, addr, ety, eb, elems, i):
         return xaire_simd_store_loop(nm, addr, ety, eb, tail(elems), al_wrap((i + 1)))
 
 # Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
-def xaire_simd_movemask_loop(ety, elems, bit, acc):
+def xaire_simd_movemask_loop(ety: str, elems: XaaeAnyList, bit: Any, acc: Any):
     if (elems is None):
         return acc
     else:
@@ -4913,10 +4832,12 @@ def xaire_simd_movemask_loop(ety, elems, bit, acc):
         msb = (al_bool((xaire_uwrap(el, 64) >= xaire_i64_half())) if al_equal(ety, "f64") else (al_bool((xaire_uwrap(el, 32) >= 2147483648)) if al_equal(ety, "f32") else al_bool((xaire_int_wrap(el, xaire_type_bits(ety)) < 0))))
         return xaire_simd_movemask_loop(ety, tail(elems), (bit * 2), ((acc + bit) if al_truthy(msb) else acc))
 
-def xaire_simd_vec_matches_mty_p(v0, mty):
+# Verifies that a SIMD vector value matches an optional explicit `(vec ETY LANES)` type operand.
+def xaire_simd_vec_matches_mty_p(v0: XaaeAnyList, mty: Any) -> bool:
     return (al_bool((mty is None)) or (pairp(mty) and (al_eq(head(mty), sym("vec")) and (al_equal(nth(1, mty), nth(1, v0)) and al_bool(al_num_eq(nth(2, mty), xaire_list_len(nth(2, v0))))))))
 
-def xaire_simd_reduce_op_ok_p(rop, is_fl):
+# Checks whether a horizontal `v.reduce` reduction operator is valid for integer or float lanes.
+def xaire_simd_reduce_op_ok_p(rop: str, is_fl: bool) -> bool:
     if (al_equal(rop, "add") or al_equal(rop, "mul") or al_equal(rop, "min") or al_equal(rop, "max")):
         return True
     elif (al_equal(rop, "and") or al_equal(rop, "or") or al_equal(rop, "xor")):
@@ -4925,7 +4846,7 @@ def xaire_simd_reduce_op_ok_p(rop, is_fl):
         return None
 
 # Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
-def xaire_simd_reduce_loop(rop, ety, elems, acc):
+def xaire_simd_reduce_loop(rop: str, ety: str, elems: XaaeAnyList, acc: Any):
     if (elems is None):
         return acc
     else:
@@ -4936,19 +4857,19 @@ def xaire_simd_reduce_loop(rop, ety, elems, acc):
         return xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
 
 # Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
-def xaire_cpu_has_p(feat):
+def xaire_cpu_has_p(feat: str) -> bool:
     f = string_downcase(feat)
     return (al_equal(f, "avx2") or (al_equal(f, "fma") or (al_equal(f, "sse2") or (al_equal(f, "sse4.2") or (al_equal(f, "lzcnt") or (al_equal(f, "tzcnt") or (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))))))))
 
 # Separates an optional leading `imm-type` operand from the remaining instruction operands.
-def xaire_extract_mty_and_rest(args, default_ty):
+def xaire_extract_mty_and_rest(args: XaaeAnyList, default_ty: Any) -> tuple[Any, XaaeAnyList]:
     if (pairp(args) and al_eq(head(head(args)), sym("imm-type"))):
         return cons(nth(1, head(args)), tail(args))
     else:
         return cons(default_ty, args)
 
 # Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
-def xaire_cas_eq_p(mty, cur, expv):
+def xaire_cas_eq_p(mty: Any, cur: Any, expv: Any) -> bool:
     if al_equal(mty, "val"):
         if (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(expv, sym("xaire-href")))):
             return (al_bool(al_num_eq(nth(1, cur), nth(1, expv))) and al_bool(al_num_eq(nth(2, cur), nth(2, expv))))
@@ -4971,7 +4892,7 @@ def xaire_cas_eq_p(mty, cur, expv):
         return (numberp(ic) and (numberp(ie) and al_bool(al_num_eq(xaire_uwrap(ic, w), xaire_uwrap(ie, w)))))
 
 # Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-def xaire_eval_l_mem(inst, st):
+def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeAnyList):
     op = nth(2, inst)
     args = nth(3, inst)
     dsts = nth(1, inst)
@@ -5436,7 +5357,7 @@ def xaire_eval_l_mem(inst, st):
         return (None, [sym("trap"), "user", ("unhandled mem op " + op)])
 
 # Initializes payload slots (from offset 8 to limit) of an `l.alloc.fill` allocation with a repeated fill value.
-def xaire_alloc_fill_loop(mem, base, off, limit, v):
+def xaire_alloc_fill_loop(mem: XaaeMemMap, base: Any, off: Any, limit: Any, v: Any) -> XaaeMemMap:
     if (off >= limit):
         return mem
     else:
@@ -5444,7 +5365,7 @@ def xaire_alloc_fill_loop(mem, base, off, limit, v):
 
 # Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
 # `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
-def xaire_eval_simd(inst, st):
+def xaire_eval_simd(inst: XaaeAnyList, st: XaaeAnyList):
     op = nth(2, inst)
     args = nth(3, inst)
     dsts = nth(1, inst)
@@ -5662,7 +5583,7 @@ def xaire_eval_simd(inst, st):
         return (None, [sym("trap"), "user", ("unknown simd op " + op)])
 
 # Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor.
-def xaire_match_sw_key_p(v, kdesc):
+def xaire_match_sw_key_p(v: Any, kdesc: XaaeAnyList) -> bool:
     ktag = head(kdesc)
     if al_eq(ktag, sym("k-int")):
         nv = xaire_unwrap_strict_int(v)
@@ -5679,7 +5600,7 @@ def xaire_match_sw_key_p(v, kdesc):
         return None
 
 # Scans `switch` / `h.case` arms in order, returning the first matching target block or trailing default `blk-ref`.
-def xaire_match_case_arms(v, arms, dead_gens):
+def xaire_match_case_arms(v: Any, arms: XaaeAnyList, dead_gens: XaaeGenSet):
     if (arms is None):
         return None
     else:
@@ -5695,7 +5616,7 @@ def xaire_match_case_arms(v, arms, dead_gens):
             return xaire_match_case_arms(v, tail(arms), dead_gens)
 
 # Checks a function's attribute list for `var-results`, indicating variable-arity multi-value return padding.
-def xaire_var_results_p(attrs):
+def xaire_var_results_p(attrs: XaaeAnyList) -> bool:
     if (attrs is None):
         return None
     elif al_equal(xaire_ident_str(head(attrs)), "var-results"):
@@ -5704,7 +5625,7 @@ def xaire_var_results_p(attrs):
         return xaire_var_results_p(tail(attrs))
 
 # Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-def xaire_call_fills_results_p(callee_fn, st):
+def xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeAnyList) -> bool:
     ins = al_vec_ref(nth(3, xaire_st_blk(st)), xaire_st_pc(st))
     op = nth(2, ins)
     args = nth(3, ins)
@@ -5713,7 +5634,7 @@ def xaire_call_fills_results_p(callee_fn, st):
 
 # Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 # on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-def xaire_exec_call_clo(callee_fn, arg_vals, clo_v, dsts, is_tail, st):
+def xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: Any, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     cfid = xaire_st_cfid(st)
     kstk = xaire_st_kstk(st)
     astk = xaire_st_astk(st)
@@ -5739,11 +5660,11 @@ def xaire_exec_call_clo(callee_fn, arg_vals, clo_v, dsts, is_tail, st):
                 return (True, [callee_fn, eblk, 0, env2, cons(ret_frame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), clo_v])
 
 # Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-def xaire_exec_call(callee_fn, arg_vals, dsts, is_tail, st):
+def xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     return xaire_exec_call_clo(callee_fn, arg_vals, None, dsts, is_tail, st)
 
 # Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
-def xaire_fold_rt_binop(rname, acc, rest, st):
+def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeAnyList):
     if (rest is None):
         return (True, [acc])
     else:
@@ -5754,7 +5675,7 @@ def xaire_fold_rt_binop(rname, acc, rest, st):
             return xaire_fold_rt_binop(rname, head(r), tail(rest), st)
 
 # Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
-def xaire_call_builtin_vals(bname, vals, st):
+def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
     dgen = xaire_st_dgen(st)
     astk = xaire_st_astk(st)
     mem = xaire_st_mem(st)
@@ -5877,12 +5798,12 @@ def xaire_call_builtin_vals(bname, vals, st):
 
 # AIR SSA identifiers are strings. Symbol keys keep the result-count
 # tables separate from every identifier the parser can introduce.
-def xaire_save_result_count(env, kind, name, count):
-    counts = env.get(kind)
-    return map_put(env, kind, map_put(({} if (counts is None) else counts), name, count))
+def xaire_save_result_count(env: XaaeEnvMap, kind: str, name: str, count: Any) -> XaaeEnvMap:
+    counts = al_map_get_or(env, kind, {})
+    return map_put(env, kind, map_put(counts, name, count))
 
 # Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
-def xaire_read_result_count(env, kind, name):
+def xaire_read_result_count(env: XaaeEnvMap, kind: str, name: str):
     counts = env.get(kind)
     if (counts is None):
         return None
@@ -5890,7 +5811,7 @@ def xaire_read_result_count(env, kind, name):
         return counts.get(name)
 
 # Records the actual returned MV count for multi-destination calls so downstream `catch-result-count` attrs preserve arity.
-def xaire_save_call_result_count(dsts, rvals, env):
+def xaire_save_call_result_count(dsts: XaaeAnyList, rvals: XaaeAnyList, env: XaaeEnvMap) -> XaaeEnvMap:
     if ((dsts is None) or (tail(dsts) is None)):
         return env
     else:
@@ -5898,7 +5819,7 @@ def xaire_save_call_result_count(dsts, rvals, env):
 
 # Delivers runtime/builtin return values to the current call's destinations, or directly
 # to the caller frame (popping stale catches) on tail calls.
-def xaire_return_rvals(rvals, dsts, is_tail, st):
+def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     fn = xaire_st_fn(st)
     blk = xaire_st_blk(st)
     pc = xaire_st_pc(st)
@@ -5938,7 +5859,7 @@ def xaire_return_rvals(rvals, dsts, is_tail, st):
 
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
-def xaire_exec_clo_call(clo_v, call_args, dsts, is_tail, st):
+def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
     ok, dc = xaire_deref(clo_v, xaire_st_dgen(st))
     if (ok is None):
         return (None, dc)
@@ -5971,7 +5892,7 @@ def xaire_exec_clo_call(clo_v, call_args, dsts, is_tail, st):
                 return xaire_return_rvals(rvals, dsts, is_tail, st)
 
 # Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
-def xaire_flatten_apply_tail(xs, dgen, mem, acc):
+def xaire_flatten_apply_tail(xs: Any, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList):
     ok, dv = xaire_deref_mem(xs, dgen, mem)
     if (ok is None):
         return (None, dv)
@@ -5987,7 +5908,7 @@ def xaire_flatten_apply_tail(xs, dgen, mem, acc):
         return (None, [sym("trap"), "type", "rt_b_apply expects proper list"])
 
 # Collects leading positional arguments and appends the flattened final list argument for `rt_b_apply`.
-def xaire_flatten_apply_args(args, dgen, mem, acc):
+def xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList):
     if (args is None):
         return (None, [sym("trap"), "arity", "rt_b_apply expects closure and list"])
     elif (tail(args) is None):
@@ -5996,7 +5917,7 @@ def xaire_flatten_apply_args(args, dgen, mem, acc):
         return xaire_flatten_apply_args(tail(args), dgen, mem, cons(head(args), acc))
 
 # Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-def xaire_exec_inst(inst, st):
+def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
     dsts = nth(1, inst)
     op = nth(2, inst)
     args = nth(3, inst)
@@ -7189,8 +7110,7 @@ def xaire_exec_inst(inst, st):
                 else:
                     asz = (al_div((sz + 15), 16) * 16)
                     tc = xaire_st_tc(st)
-                    sp0 = tc.get(-2)
-                    base = (sp0 if numberp(sp0) else 536870912)
+                    base = al_map_get_or(tc, -2, 536870912)
                     nsp = (base + asz)
                     m1 = xaire_zero_mem_loop(mem, base, 0, asz)
                     ntc = map_put(tc, -2, nsp)
@@ -7230,7 +7150,7 @@ def xaire_exec_inst(inst, st):
         return (None, [sym("trap"), "user", ("unsupported instruction: " + op)])
 
 # Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.
-def xaire_fit_mv_vals(xs, n, acc):
+def xaire_fit_mv_vals(xs: XaaeAnyList, n: int, acc: XaaeAnyList) -> XaaeAnyList:
     if (n <= 0):
         return reverse(acc)
     elif (xs is None):
@@ -7239,14 +7159,14 @@ def xaire_fit_mv_vals(xs, n, acc):
         return xaire_fit_mv_vals(tail(xs), (n - 1), cons(head(xs), acc))
 
 # Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`.
-def xaire_drop_arenas_for_frame(astk, dgen, cfid):
+def xaire_drop_arenas_for_frame(astk: XaaeArenaStack, dgen: XaaeGenSet, cfid: int) -> tuple[XaaeArenaStack, XaaeGenSet]:
     if (pairp(astk) and al_num_eq(tail(head(astk)), cfid)):
         return xaire_drop_arenas_for_frame(tail(astk), map_put(dgen, head(head(astk)), True), cfid)
     else:
         return cons(astk, dgen)
 
 # Resolves a `catch-result-count` attribute (literal count, prior `call`, `handler`, or `join`) for exact MV propagation.
-def xaire_result_count_attr(attrs, args, env):
+def xaire_result_count_attr(attrs: XaaeAnyList, args: XaaeAnyList, env: XaaeEnvMap):
     if (attrs is None):
         return None
     else:
@@ -7270,7 +7190,7 @@ def xaire_result_count_attr(attrs, args, env):
             return xaire_result_count_attr(tail(attrs), args, env)
 
 # Slices a returned value list down to the dynamic result count when fewer values were produced than static slots.
-def xaire_take_result_count(vals, count):
+def xaire_take_result_count(vals: XaaeAnyList, count: Any) -> XaaeAnyList:
     n = xaire_list_len(vals)
     if ((count is None) or (count >= n)):
         return vals
@@ -7278,7 +7198,7 @@ def xaire_take_result_count(vals, count):
         return xaire_fit_mv_vals(vals, count, None)
 
 # Reads a `catch-result-handler` attribute on `ret` to forward the dynamic MV count delivered to that catch handler.
-def xaire_ret_result_count(attrs, env):
+def xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap):
     if (attrs is None):
         return None
     else:
@@ -7294,7 +7214,7 @@ def xaire_ret_result_count(attrs, env):
 
 # Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 # `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-def xaire_exec_term(term, st):
+def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
     op = nth(1, term)
     args = nth(2, term)
     fn = xaire_st_fn(st)
@@ -7515,7 +7435,7 @@ def xaire_exec_term(term, st):
         return (None, [sym("trap"), "user", ("unsupported terminator: " + op)])
 
 # Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
-def xaire_unwind_cstk_to(cstk, target_fid):
+def xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: int) -> XaaeAnyList:
     if (cstk is None):
         return None
     else:
@@ -7526,14 +7446,11 @@ def xaire_unwind_cstk_to(cstk, target_fid):
             return xaire_unwind_cstk_to(tail(cstk), target_fid)
 
 # Formats a list of runtime values via `xaire-format-val` for multi-value output and trap messages.
-def xaire_fmt_vals_list(vals, acc):
-    if (vals is None):
-        return reverse(acc)
-    else:
-        return xaire_fmt_vals_list(tail(vals), cons(xaire_format_val(head(vals)), acc))
+def xaire_fmt_vals_list(vals: XaaeAnyList, acc: XaaeStrList) -> XaaeStrList:
+    return xaire_list_map_loop(xaire_format_val, vals, acc)
 
 # Main trampoline step loop (100% tail-recursive)
-def xaire_step_loop(st):
+def xaire_step_loop(st: XaaeAnyList) -> XaaeAnyList:
     if (xaire_st_fuel(st) <= 0):
         return [sym("trap"), "fuel", "fuel limit exhausted"]
     else:
@@ -7555,7 +7472,7 @@ def xaire_step_loop(st):
                 return xaire_step_loop(res)
 
 # Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
-def xaire_coerce_cli_arg(arg, pty):
+def xaire_coerce_cli_arg(arg: Any, pty: Any):
     if al_equal(pty, "i64"):
         return xaire_mk_i64((arg if numberp(arg) else 0))
     elif al_equal(pty, "i32"):
@@ -7576,7 +7493,7 @@ def xaire_coerce_cli_arg(arg, pty):
         return arg
 
 # Coerces CLI arguments pairwise against the entry function's parameter list.
-def xaire_coerce_cli_args(args, params, acc):
+def xaire_coerce_cli_args(args: XaaeAnyList, params: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if (args is None):
         return reverse(acc)
     elif (params is None):
@@ -7585,7 +7502,7 @@ def xaire_coerce_cli_args(args, params, acc):
         return xaire_coerce_cli_args(tail(args), tail(params), cons(xaire_coerce_cli_arg(head(args), nth(1, head(params))), acc))
 
 # Writes a `raw` data section's byte sequence into virtual memory and yields the updated memory and byte length.
-def xaire_write_raw_bytes_loop(mem, addr, bs, i):
+def xaire_write_raw_bytes_loop(mem: XaaeMemMap, addr: Any, bs: XaaeIntList, i: int):
     if (bs is None):
         return (mem, i)
     else:
@@ -7593,7 +7510,7 @@ def xaire_write_raw_bytes_loop(mem, addr, bs, i):
 
 # Allocates all `xaire-raw-bytes` module data buffers into virtual memory (8-byte aligned from
 # 0x08000000) and rebinds their data labels to raw pointers.
-def xaire_materialize_raw_data_loop(keys, mdata, mem, dptr):
+def xaire_materialize_raw_data_loop(keys: XaaeStrList, mdata: XaaeStrMap, mem: XaaeMemMap, dptr: Any):
     if (keys is None):
         return (mdata, mem)
     else:
@@ -7609,11 +7526,11 @@ def xaire_materialize_raw_data_loop(keys, mdata, mem, dptr):
 
 # Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 # binds coerced CLI args, and starts the trampoline step loop.
-def xaire_eval_module(mod, fn_name_opt, cli_args, fuel, check_facts):
+def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     mdata0 = nth(2, mod)
     fmap = nth(3, mod)
     forder = nth(4, mod)
-    fname = (fn_name_opt if (not (fn_name_opt is None)) else ("xa_main" if ("xa_main" in fmap) else ("main" if ("main" in fmap) else (head(forder) if pairp(forder) else "xa_main"))))
+    fname = (fn_name_opt if (not (fn_name_opt is None)) else ("xa_main" if ("xa_main" in fmap) else ("main" if ("main" in fmap) else al_list_head_or(forder, "xa_main"))))
     entry_fn = fmap.get(fname)
     if (entry_fn is None):
         return [sym("trap"), "user", ("function not found: " + fname)]
@@ -7635,7 +7552,7 @@ def xaire_eval_module(mod, fn_name_opt, cli_args, fuel, check_facts):
                 return xaire_step_loop([entry_fn, eblk, 0, env2, None, None, None, 1, {}, {}, mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, {}, None])
 
 # Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-def xaire_run_src(src, fn_name, args, fuel, check_facts):
+def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
         return [sym("trap"), "parse", tail(mr)]
@@ -7643,7 +7560,7 @@ def xaire_run_src(src, fn_name, args, fuel, check_facts):
         return xaire_eval_module(tail(mr), fn_name, args, fuel, check_facts)
 
 # Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
-def xaire_res_ok_str(res):
+def xaire_res_ok_str(res: XaaeAnyList) -> str:
     if al_eq(head(res), sym("done")):
         vs = tail(res)
         if (vs is None):
@@ -7658,7 +7575,7 @@ def xaire_res_ok_str(res):
         return ("(fact-fail " + (format_sexp(nth(1, res)) + ")"))
 
 # Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-def xaire_st_check(name, src, fn, args, fuel, chk, exp_tag, exp_val, acc):
+def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, acc: XaaeAnyList) -> XaaeAnyList:
     res = xaire_run_src(src, fn, args, fuel, chk)
     tag = head(res)
     pass_ = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
@@ -7666,7 +7583,7 @@ def xaire_st_check(name, src, fn, args, fuel, chk, exp_tag, exp_val, acc):
 
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 # fact-check, and privileged-op regression suite.
-def xaire_run_all_self_tests():
+def xaire_run_all_self_tests() -> XaaeAnyList:
     acc = None
     m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
     acc_2 = xaire_st_check("1.airh_sum_list", m1, "xa_main", None, 100000, True, sym("done"), "100", acc)
@@ -7810,7 +7727,7 @@ def xaire_run_all_self_tests():
 
 # Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 # !caps: !io
-def xaire_report_self_tests(results, pass_cnt, fail_cnt):
+def xaire_report_self_tests(results: XaaeAnyList, pass_cnt: int, fail_cnt: int) -> int:
     if (results is None):
         print(("AIR-EVAL SELF-TEST: " + (str(pass_cnt) + ("/" + (str((pass_cnt + fail_cnt)) + " passed")))))
         if al_num_eq(fail_cnt, 0):
@@ -7831,7 +7748,7 @@ def xaire_report_self_tests(results, pass_cnt, fail_cnt):
 
 # Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
 # !caps: !io
-def xaire_print_help():
+def xaire_print_help() -> int:
     print("Usage: xa_air_eval [OPTIONS]")
     print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite")
     print("  --file <path>         Load AIR module from file")
@@ -7845,7 +7762,7 @@ def xaire_print_help():
     return 0
 
 # Constructs the default CLI option map (including the default 10,000,000 fuel limit).
-def xaire_default_cfg():
+def xaire_default_cfg() -> XaaeStrMap:
     m = {}
     m_2 = map_put(m, "self-test", None)
     m_3 = map_put(m_2, "file", None)
@@ -7860,7 +7777,7 @@ def xaire_default_cfg():
 
 # Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
 # `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
-def xaire_parse_cli(args, cfg):
+def xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes:
     if (args is None):
         return cons(True, cfg)
     else:
@@ -7910,7 +7827,7 @@ def xaire_parse_cli(args, cfg):
             return cons(None, ("unknown option: " + a))
 
 # Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-def xaire_parse_cli_args_str(s):
+def xaire_parse_cli_args_str(s: Any) -> XaaeParseRes:
     if (s is None):
         return xaire_ok(None)
     else:
@@ -7933,14 +7850,14 @@ def xaire_parse_cli_args_str(s):
 
 # Prints a CLI usage error to stderr and returns exit code 2.
 # !caps: !io
-def xaire_usage_err(msg):
+def xaire_usage_err(msg: str) -> int:
     print_err(("xa_air_eval: error: " + msg))
     return 2
 
 # Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
 # execution with `--expect-trap` exit-code matching.
 # !caps: (!io !fs-ro)
-def xa_cli_main():
+def xa_cli_main() -> int:
     pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg())
     if (head(pres) is None):
         return xaire_usage_err(tail(pres))

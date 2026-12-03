@@ -3,6 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
 /// Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
 pub fn xa_rt_data_cstr(lbl: Val, text: Val, acc: Val) -> Val {
@@ -121,59 +122,60 @@ pub fn xa_rt_emit_data_msgs_onto(acc: Val) -> Val {
     let __th_63 = xa_rt_data_cstr("rt_fl_profjson", "--profile-json", __th_62);
     let __th_64 = xa_rt_data_cstr("rt_fl_compd", "--compile-daemon", __th_63);
     let __th_65 = xa_rt_data_cstr("rt_fl_sbworker", "--sandbox-worker", __th_64);
-    let __th_66 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_65);
-    let __th_67 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", __th_66);
-    let __th_68 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", __th_67);
-    let __th_69 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", __th_68);
-    let __th_70 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", __th_69);
-    let __th_71 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", __th_70);
-    let __th_72 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", __th_71);
-    let __th_73 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", __th_72);
-    let __th_74 = xa_rt_data_cstr("rt_msg_profj_comma", ",", __th_73);
-    let __th_75 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", __th_74);
-    let __th_76 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", __th_75);
-    let __th_77 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", __th_76);
-    let __th_78 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", __th_77);
-    let __th_79 = xa_rt_data_q("rt_msg_vec_open", 10275, __th_78);
-    let __th_80 = xa_rt_data_q("rt_msg_vec_close", 41, __th_79);
-    let __th_81 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", __th_80);
-    let __th_82 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", __th_81);
-    let __th_83 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_82);
-    let __th_84 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_83);
-    let __th_85 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_84);
-    let __th_86 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_85);
-    let __th_87 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_86);
-    let __th_88 = xa_rt_data_cstr("rt_msg_gt", ">", __th_87);
-    let __th_89 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", __th_88);
-    let __th_90 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", __th_89);
-    let __th_91 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", __th_90);
-    let __th_92 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", __th_91);
-    let __th_93 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", __th_92);
-    let __th_94 = xa_rt_data_cstr("rt_sym_down_cstr", "down", __th_93);
-    let __th_95 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", __th_94);
-    let __th_96 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", __th_95);
-    let __th_97 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", __th_96);
-    let __th_98 = xa_rt_data_cstr("rt_sym_error_cstr", "error", __th_97);
-    let __th_99 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", __th_98);
-    let __th_100 = xa_rt_pl_errdata(__th_99);
-    let __th_101 = xa_rt_data_cstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_100);
-    let __th_102 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", __th_101);
-    let __th_103 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", __th_102);
-    let __th_104 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", __th_103);
-    let __th_105 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", __th_104);
-    let __th_106 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", __th_105);
-    let __th_107 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", __th_106);
-    let __th_108 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", __th_107);
-    let __th_109 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_108);
-    let __th_110 = xa_rt_data_cstr("rt_fl_dashdash", "--", __th_109);
-    let __th_111 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_110);
-    let __th_112 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_111);
-    let __th_113 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", __th_112);
-    let __th_114 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_113);
-    let __th_115 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_114);
-    let __th_116 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_115);
-    let __th_117 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_116);
-    xa_rt_emit_sandbox_data_onto(__th_117)
+    let __th_66 = xa_rt_data_cstr("rt_fl_notypecheck", "--no-typecheck", __th_65);
+    let __th_67 = xa_rt_data_cstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_66);
+    let __th_68 = xa_rt_data_cstr("rt_msg_prof_calls", " calls=", __th_67);
+    let __th_69 = xa_rt_data_cstr("rt_msg_prof_cyc", " cycles=", __th_68);
+    let __th_70 = xa_rt_data_cstr("rt_msg_profj_hdr", "{\"profile\":[", __th_69);
+    let __th_71 = xa_rt_data_cstr("rt_msg_profj_fn", "{\"fn\":\"", __th_70);
+    let __th_72 = xa_rt_data_cstr("rt_msg_profj_calls", "\",\"calls\":", __th_71);
+    let __th_73 = xa_rt_data_cstr("rt_msg_profj_cyc", ",\"cycles\":", __th_72);
+    let __th_74 = xa_rt_data_cstr("rt_msg_profj_rbrace", "}", __th_73);
+    let __th_75 = xa_rt_data_cstr("rt_msg_profj_comma", ",", __th_74);
+    let __th_76 = xa_rt_data_cstr("rt_msg_profj_end", "]}\n", __th_75);
+    let __th_77 = xa_rt_data_cstr("rt_msg_profj_esc_q", "\\\"", __th_76);
+    let __th_78 = xa_rt_data_cstr("rt_msg_profj_esc_bs", "\\\\", __th_77);
+    let __th_79 = xa_rt_data_cstr("rt_msg_profj_qmark", "?", __th_78);
+    let __th_80 = xa_rt_data_q("rt_msg_vec_open", 10275, __th_79);
+    let __th_81 = xa_rt_data_q("rt_msg_vec_close", 41, __th_80);
+    let __th_82 = xa_rt_data_cstr("rt_msg_map_pfx", "#<map:", __th_81);
+    let __th_83 = xa_rt_data_cstr("rt_msg_pid_pfx", "#<pid:", __th_82);
+    let __th_84 = xa_rt_data_cstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_83);
+    let __th_85 = xa_rt_data_cstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_84);
+    let __th_86 = xa_rt_data_cstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_85);
+    let __th_87 = xa_rt_data_cstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_86);
+    let __th_88 = xa_rt_data_cstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_87);
+    let __th_89 = xa_rt_data_cstr("rt_msg_gt", ">", __th_88);
+    let __th_90 = xa_rt_data_cstr("rt_msg_not_map", "Expected map\n", __th_89);
+    let __th_91 = xa_rt_data_cstr("rt_msg_not_pid", "Expected pid\n", __th_90);
+    let __th_92 = xa_rt_data_cstr("rt_msg_clone_err", "Actor clone failed\n", __th_91);
+    let __th_93 = xa_rt_data_cstr("rt_msg_net_err", "Network syscall error\n", __th_92);
+    let __th_94 = xa_rt_data_cstr("rt_msg_msg_err", "Unserializable message value\n", __th_93);
+    let __th_95 = xa_rt_data_cstr("rt_sym_down_cstr", "down", __th_94);
+    let __th_96 = xa_rt_data_cstr("rt_sym_normal_cstr", "normal", __th_95);
+    let __th_97 = xa_rt_data_cstr("rt_sym_timeout_cstr", "timeout", __th_96);
+    let __th_98 = xa_rt_data_cstr("rt_sym_ok_cstr", "ok", __th_97);
+    let __th_99 = xa_rt_data_cstr("rt_sym_error_cstr", "error", __th_98);
+    let __th_100 = xa_rt_data_cstr("rt_sym_noproc_cstr", "noproc", __th_99);
+    let __th_101 = xa_rt_pl_errdata(__th_100);
+    let __th_102 = xa_rt_data_cstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_101);
+    let __th_103 = xa_rt_data_cstr("rt_msg_parse_err", "Lisp parse error\n", __th_102);
+    let __th_104 = xa_rt_data_cstr("rt_msg_ok_pfx", "OK ", __th_103);
+    let __th_105 = xa_rt_data_cstr("rt_sym_quote_cstr", "quote", __th_104);
+    let __th_106 = xa_rt_data_cstr("rt_sym_qq_cstr", "quasiquote", __th_105);
+    let __th_107 = xa_rt_data_cstr("rt_sym_unq_cstr", "unquote", __th_106);
+    let __th_108 = xa_rt_data_cstr("rt_sym_unqs_cstr", "unquote-splicing", __th_107);
+    let __th_109 = xa_rt_data_cstr("rt_sym_dot_cstr", ".", __th_108);
+    let __th_110 = xa_rt_data_cstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_109);
+    let __th_111 = xa_rt_data_cstr("rt_fl_dashdash", "--", __th_110);
+    let __th_112 = xa_rt_data_cstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_111);
+    let __th_113 = xa_rt_data_cstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_112);
+    let __th_114 = xa_rt_data_cstr("rt_cstr_pfx_bin", "/bin/", __th_113);
+    let __th_115 = xa_rt_data_cstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_114);
+    let __th_116 = xa_rt_data_cstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_115);
+    let __th_117 = xa_rt_data_cstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_116);
+    let __th_118 = xa_rt_data_cstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_117);
+    xa_rt_emit_sandbox_data_onto(__th_118)
 }
 
 /// Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
@@ -837,7 +839,7 @@ pub fn xa_rt_emit_vcf_onto(acc: Val) -> Val {
 
 /// Classify each runtime CLI flag into gc/bench/int/value/boolean buckets or report unknown option and exit 2.
 pub fn xa_rt_emit_vcf_body_onto(acc: Val) -> Val {
-    xa_asm(acc, call("rt_cstr_eq"), cmp_ri(0, 0), jcc("ne", "rt_vcf_done"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_gcsize", "rt_fl_gcthresh"], "rt_vcf_gc"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_bench"], "rt_vcf_bench"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_intarg"], "rt_vcf_int"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_call", "rt_fl_arg", "rt_fl_args", "rt_fl_filearg", "rt_fl_filearg2", "rt_fl_lisparg", "rt_fl_lispman", "rt_fl_out", "rt_fl_outelf", "rt_fl_outelfraw", "rt_fl_jitlisp", "rt_fl_rinit", "rt_fl_rstep", "rt_fl_rreply", "rt_fl_tsep", "rt_fl_sfile"], "rt_vcf_val"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_raw", "rt_fl_fmtprog", "rt_fl_gcstats", "rt_fl_profile", "rt_fl_profjson", "rt_fl_sbworker", "rt_fl_compd"], "rt_vcf_next"), label("rt_vcf_unknown"), xa_rt_emit_vcf_write_onto("rt_msg_vcf_err", None), xa_rt_emit_vcf_write_onto("rt_msg_vcf_unk", None), xa_rt_emit_vcf_write_onto(-24, true), xa_rt_emit_vcf_write_onto("rt_msg_vcf_unk2", None), xa_rt_emit_vcf_tail_onto)
+    xa_asm(acc, call("rt_cstr_eq"), cmp_ri(0, 0), jcc("ne", "rt_vcf_done"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_gcsize", "rt_fl_gcthresh"], "rt_vcf_gc"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_bench"], "rt_vcf_bench"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_intarg"], "rt_vcf_int"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_call", "rt_fl_arg", "rt_fl_args", "rt_fl_filearg", "rt_fl_filearg2", "rt_fl_lisparg", "rt_fl_lispman", "rt_fl_out", "rt_fl_outelf", "rt_fl_outelfraw", "rt_fl_jitlisp", "rt_fl_rinit", "rt_fl_rstep", "rt_fl_rreply", "rt_fl_tsep", "rt_fl_sfile"], "rt_vcf_val"), xa_rt_emit_vcf_chain_onto(vec!["rt_fl_raw", "rt_fl_fmtprog", "rt_fl_gcstats", "rt_fl_profile", "rt_fl_profjson", "rt_fl_sbworker", "rt_fl_compd", "rt_fl_notypecheck"], "rt_vcf_next"), label("rt_vcf_unknown"), xa_rt_emit_vcf_write_onto("rt_msg_vcf_err", None), xa_rt_emit_vcf_write_onto("rt_msg_vcf_unk", None), xa_rt_emit_vcf_write_onto(-24, true), xa_rt_emit_vcf_write_onto("rt_msg_vcf_unk2", None), xa_rt_emit_vcf_tail_onto)
 }
 
 /// Emit the exit_group(2) failure exit for invalid runtime CLI flags.
@@ -1514,19 +1516,19 @@ pub fn xa_rt_emit_sandbox_stats_helpers_onto(acc: Val) -> Val {
     xa_asm(acc, label("rt_sb_now_ns"), mov_ri(7, 1), lea_rm(6, 5, -272), mov_ri(0, 228), xa_rt_emit_sb_now_chk_onto, mov_rm(0, 5, -272), mov_ri(1, 1000000000), imul_rr(0, 1), mov_rm(2, 5, -264), add_rr(0, 2), ret(), label("rt_sb_capture_stats"), call("rt_sb_now_ns"), mov_rm(1, 5, -232), sub_rr(0, 1), cmp_ri(0, 0), jcc("ge", "rt_sbcs_ns_ok"), mov_ri(0, 0), label("rt_sbcs_ns_ok"), mov_mr(5, -256, 0), mov_rm(0, 5, -224), cmp_ri(0, 0), jcc("ne", "rt_sbcs_exec"), mov_mr(5, -240, 0), mov_mr(5, -248, 0), ret(), label("rt_sbcs_exec"), mov_rm(0, 5, -128), mov_rgs(1, 328), sub_rr(0, 1), cmp_ri(0, 0), jcc("ge", "rt_sbcs_st_ok"), mov_ri(0, 0), label("rt_sbcs_st_ok"), mov_mr(5, -240, 0), mov_rm(2, 5, -120), mov_rgs(1, 424), cmp_ri(1, 0), jcc("e", "rt_sbcs_mem_calc"), mov_rr(0, 2), jmp("rt_sbcs_mem_st"), label("rt_sbcs_mem_calc"), mov_rgs(0, 416), mov_rgs(1, 408), sub_rr(0, 1), mov_rgs(1, 336), sub_rr(1, 0), mov_rr(0, 2), sub_rr(0, 1), cmp_ri(0, 0), jcc("ge", "rt_sbcs_mem_hi"), mov_ri(0, 0), label("rt_sbcs_mem_hi"), cmp_rr(0, 2), jcc("le", "rt_sbcs_mem_st"), mov_rr(0, 2), label("rt_sbcs_mem_st"), mov_mr(5, -248, 0), ret())
 }
 
-/// Save caller JIT globals/exports/chain and actor receive stash before entering xa-try.
+/// Save caller JIT globals/exports/chain before entering xa-try (live actor receive stash TLS[65480] is preserved/evacuated on unwind).
 pub fn xa_rt_emit_try_save_jit_onto(acc: Val) -> Val {
-    xa_asm(acc, mov_rgs(8, 280), mov_mr(5, -64, 8), mov_rgs(8, 288), mov_mr(5, -72, 8), mov_rgs(8, 296), mov_mr(5, -80, 8), mov_rgs(8, 304), mov_mr(5, -88, 8), mov_rgs(8, 480), mov_mr(5, -120, 8), mov_rgs(8, 488), mov_mr(5, -128, 8), mov_rgs(8, 400), mov_mr(5, -112, 8), mov_rgs(8, 65480), mov_mr(5, -56, 8))
+    xa_asm(acc, mov_rgs(8, 280), mov_mr(5, -64, 8), mov_rgs(8, 288), mov_mr(5, -72, 8), mov_rgs(8, 296), mov_mr(5, -80, 8), mov_rgs(8, 304), mov_mr(5, -88, 8), mov_rgs(8, 480), mov_mr(5, -120, 8), mov_rgs(8, 488), mov_mr(5, -128, 8), mov_rgs(8, 400), mov_mr(5, -112, 8))
 }
 
 /// Restore caller JIT pointers and evacuate/unmap any 32 MiB JIT arenas abandoned by an error inside xa-try.
 pub fn xa_rt_emit_try_catch_jit_onto(acc: Val) -> Val {
-    xa_asm(acc, mov_rm(8, 5, -64), mov_gsr(280, 8), mov_rm(8, 5, -72), mov_gsr(288, 8), mov_rm(8, 5, -80), mov_gsr(296, 8), mov_rm(8, 5, -88), mov_gsr(304, 8), mov_rm(8, 5, -120), mov_gsr(480, 8), mov_rm(8, 5, -128), mov_gsr(488, 8), label("rt_try_jit_loop"), mov_rgs(8, 400), cmp_ri(8, 0), jcc("e", "rt_try_nojit"), mov_rm(9, 5, -112), cmp_rr(8, 9), jcc("e", "rt_try_nojit"), mov_rm(7, 5, -56), mov_gsr(65480, 7), mov_rm(7, 5, -40), mov_rr(6, 8), mov_rr(2, 8), add_ri(2, 33554432), xa_rt_emit_jev_call_reset_onto, mov_mr(5, -40, 0), mov_rgs(7, 400), mov_rm(9, 7, 33554424), mov_gsr(400, 9), mov_ri(0, 11), mov_ri(6, 33554432), syscall(), jmp("rt_try_jit_loop"), label("rt_try_nojit"), mov_rm(8, 5, -112), mov_gsr(400, 8))
+    xa_asm(acc, mov_rm(8, 5, -64), mov_gsr(280, 8), mov_rm(8, 5, -72), mov_gsr(288, 8), mov_rm(8, 5, -80), mov_gsr(296, 8), mov_rm(8, 5, -88), mov_gsr(304, 8), mov_rm(8, 5, -120), mov_gsr(480, 8), mov_rm(8, 5, -128), mov_gsr(488, 8), label("rt_try_jit_loop"), mov_rgs(8, 400), cmp_ri(8, 0), jcc("e", "rt_try_nojit"), mov_rm(9, 5, -112), cmp_rr(8, 9), jcc("e", "rt_try_nojit"), mov_rgs(7, 65480), cmp_ri(7, 7), jcc("e", "rt_try_jit_st_ok"), mov_rr(6, 8), mov_rr(2, 8), add_ri(2, 33554432), xa_rt_emit_jev_call_reset_onto, mov_gsr(65480, 0), label("rt_try_jit_st_ok"), mov_rgs(8, 400), mov_rm(7, 5, -40), mov_rr(6, 8), mov_rr(2, 8), add_ri(2, 33554432), xa_rt_emit_jev_call_reset_onto, mov_mr(5, -40, 0), mov_rgs(7, 400), mov_rm(9, 7, 33554424), mov_gsr(400, 9), mov_ri(0, 11), mov_ri(6, 33554432), syscall(), jmp("rt_try_jit_loop"), label("rt_try_nojit"), mov_rm(8, 5, -112), mov_gsr(400, 8))
 }
 
 /// Emit rt_catch_barrier / rt_catch_barrier_task (isolate return-val frames) and rt_b_xa_try (mode-3 error trap returning #(ok v) or #(err msg)).
 pub fn xa_rt_emit_xa_try_onto(acc: Val) -> Val {
-    xa_asm(acc, label("rt_catch_barrier"), push(3), mov_ri(3, 63392), jmp("rt_cbar_body"), label("rt_catch_barrier_task"), push(3), mov_ri(3, 69632), label("rt_cbar_body"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", "rt_cbar_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", "rt_cbar_nj"), cmp_ri(3, 63392), jcc("e", "rt_err_catch_depth"), mov_rgs(2, 0), add_ri(2, 66624), jmp("rt_cbar_push"), label("rt_cbar_nj"), mov_rgs(0, 0), add_rr(0, 3), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp("rt_cbar_push"), label("rt_cbar_zero"), mov_rgs(2, 0), add_ri(2, 8704), label("rt_cbar_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), mov_mr(2, 16, 4), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), pop(3), ret(), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("ne", "rt_sb_nested_try_err"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_try_notfn"), xa_rt_pro_with(6, 104), mov_mr(5, -40, 7), xa_rt_emit_try_save_jit_onto, mov_rgs(8, 208), mov_mr(5, -96, 8), mov_rgs(8, 224), mov_mr(5, -104, 8), mov_rgs(8, 504), mov_mr(5, -136, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), xa_rt_emit_clamp_floor_onto("rt_tryf"), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_ri(8, 0), mov_gsr(320, 8), mov_gsr(200, 8), mov_rm(8, 5, -136), mov_gsr(504, 8), mov_rm(8, 5, -96), mov_gsr(208, 8), mov_rm(8, 5, -104), mov_gsr(224, 8), mov_mr(5, -40, 0), lea_rip(7, "rt_sym_ok_cstr"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp("rt_try_mkvec"), label("rt_try_catch"), mov_mr(5, -40, 0), mov_ri(8, 0), mov_gsr(320, 8), mov_gsr(200, 8), mov_rm(8, 5, -96), mov_gsr(208, 8), mov_rm(8, 5, -104), mov_gsr(224, 8), xa_rt_emit_try_catch_jit_onto, mov_rm(8, 5, -136), mov_gsr(504, 8), lea_rip(7, "rt_sym_err_cstr"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label("rt_try_mkvec"), mov_ri(7, 32), call("rt_alloc"), mov_ri(2, 8296), mov_mr(0, 0, 2), mov_ri(1, 2), mov_mr(0, 8, 1), mov_rm(8, 5, -48), mov_mr(0, 16, 8), mov_rm(9, 5, -40), mov_mr(0, 24, 9), mov_rr(7, 0), call("rt_vec_rem_chk"), xa_rt_epi_onto, label("rt_try_notfn"), lea_rip(7, "rt_msg_bad_try"), jmp("rt_fatal"))
+    xa_asm(acc, label("rt_catch_barrier"), push(3), mov_ri(3, 63392), jmp("rt_cbar_body"), label("rt_catch_barrier_task"), push(3), mov_ri(3, 69632), label("rt_cbar_body"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", "rt_cbar_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", "rt_cbar_nj"), cmp_ri(3, 63392), jcc("e", "rt_err_catch_depth"), mov_rgs(2, 0), add_ri(2, 66624), jmp("rt_cbar_push"), label("rt_cbar_nj"), mov_rgs(0, 0), add_rr(0, 3), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp("rt_cbar_push"), label("rt_cbar_zero"), mov_rgs(2, 0), add_ri(2, 8704), label("rt_cbar_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), mov_mr(2, 16, 4), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), pop(3), ret(), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("e", "rt_try_mode_ok"), cmp_ri(0, 3), jcc("ne", "rt_sb_nested_try_err"), label("rt_try_mode_ok"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", "rt_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), xa_rt_pro_with(6, 168), mov_mr(5, -40, 7), xa_rt_emit_try_save_jit_onto, mov_rgs(8, 208), mov_mr(5, -96, 8), mov_rgs(8, 224), mov_mr(5, -104, 8), mov_rgs(8, 504), mov_mr(5, -136, 8), mov_rgs(8, 320), mov_mr(5, -144, 8), mov_rgs(8, 344), mov_mr(5, -152, 8), mov_rgs(8, 352), mov_mr(5, -160, 8), mov_rgs(8, 360), mov_mr(5, -168, 8), mov_rgs(8, 376), mov_mr(5, -176, 8), mov_rgs(8, 384), mov_mr(5, -184, 8), mov_rgs(8, 392), mov_mr(5, -192, 8), mov_rgs(8, 496), mov_mr(5, -200, 8), mov_rgs(8, xa_rt_tls_sortkeys_off()), mov_mr(5, -208, 8), mov_rgs(8, 65528), mov_mr(5, -216, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), xa_rt_emit_clamp_floor_onto("rt_tryf"), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_rm(8, 5, -144), mov_gsr(320, 8), mov_rm(8, 5, -152), mov_gsr(344, 8), mov_rm(8, 5, -160), mov_gsr(352, 8), mov_rm(8, 5, -168), mov_gsr(360, 8), mov_rm(8, 5, -176), mov_gsr(376, 8), mov_rm(8, 5, -184), mov_gsr(384, 8), mov_rm(8, 5, -192), mov_gsr(392, 8), mov_rm(8, 5, -200), mov_gsr(496, 8), mov_rm(8, 5, -208), mov_gsr(xa_rt_tls_sortkeys_off(), 8), mov_rm(8, 5, -216), mov_gsr(65528, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rm(8, 5, -136), mov_gsr(504, 8), mov_rm(8, 5, -96), mov_gsr(208, 8), mov_rm(8, 5, -104), mov_gsr(224, 8), mov_mr(5, -40, 0), lea_rip(7, "rt_sym_ok_cstr"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp("rt_try_mkvec"), label("rt_try_catch"), mov_mr(5, -40, 0), mov_rm(8, 5, -144), mov_gsr(320, 8), mov_rm(8, 5, -152), mov_gsr(344, 8), mov_rm(8, 5, -160), mov_gsr(352, 8), mov_rm(8, 5, -168), mov_gsr(360, 8), mov_rm(8, 5, -176), mov_gsr(376, 8), mov_rm(8, 5, -184), mov_gsr(384, 8), mov_rm(8, 5, -192), mov_gsr(392, 8), mov_rm(8, 5, -200), mov_gsr(496, 8), mov_rm(8, 5, -208), mov_gsr(xa_rt_tls_sortkeys_off(), 8), mov_rm(8, 5, -216), mov_gsr(65528, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rm(8, 5, -96), mov_gsr(208, 8), mov_rm(8, 5, -104), mov_gsr(224, 8), mov_rm(8, 5, -136), mov_gsr(504, 8), xa_rt_emit_try_catch_jit_onto, lea_rip(7, "rt_sym_err_cstr"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label("rt_try_mkvec"), mov_ri(7, 32), call("rt_alloc"), mov_ri(2, 8296), mov_mr(0, 0, 2), mov_ri(1, 2), mov_mr(0, 8, 1), mov_rm(8, 5, -48), mov_mr(0, 16, 8), mov_rm(9, 5, -40), mov_mr(0, 24, 9), mov_rr(7, 0), call("rt_vec_rem_chk"), xa_rt_epi_onto, label("rt_try_notfn"), lea_rip(7, "rt_msg_bad_try"), jmp("rt_fatal"))
 }
 
 /// Assemble the complete W^X JIT sandbox, stack-guard, unwind, and xa-try runtime subsystem.
@@ -1544,7 +1546,7 @@ pub fn xa_rt_emit_sb_stack_data_onto(acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = xa_rt_data_cstr("rt_msg_sb_jitcall", "xa-jit-call is not allowed inside a sandbox", __th_1);
     let __th_3 = xa_rt_data_cstr("rt_msg_sb_nested", "xa-jit-sandbox cannot be nested inside a sandbox or xa-try", __th_2);
-    xa_rt_data_cstr("rt_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try", __th_3)
+    xa_rt_data_cstr("rt_msg_sb_try", "xa-try is not available inside a sandbox", __th_3)
 }
 
 /// Emit sandbox stack/nesting error unwind trampolines and include rt_sb_stkchk / rt_sb_stk_release.

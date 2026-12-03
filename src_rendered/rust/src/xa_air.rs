@@ -1,29 +1,57 @@
-// [Alien pure view (rust) | 490 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 491 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// List of AIR identifiers, names, tokens, or verifier diagnostic messages.
+pub type XaAirStrList = Vec<String>;
+
+/// List of AIR integer block IDs or indices.
+pub type XaAirIntList = Vec<i64>;
+
+/// String-to-string AIR lookup map alias.
+pub type XaAirStrMap = HashMap<String, String>;
+
+/// String-to-integer AIR index map alias (e.g., block-name to block-ID maps).
+pub type XaAirIdMap = HashMap<String, i64>;
+
+/// String membership set alias for AIR passes.
+pub type XaAirSet = HashMap<String, bool>;
+
+/// Integer membership set alias for AIR CFG and verifier passes.
+pub type XaAirIntSet = HashMap<i64, bool>;
+
+/// Pair of fixnum integers for AIR bounds and counts.
+pub type XaAirIntPair = (i64, i64);
+
+/// Tagged AIR parse/verify result pair: `(t . val)` on success, `(nil . msg)` on error.
+pub type XaAirRes = (Val, Val);
+
+/// Checked unary mapping function type for AIR list transformers.
+pub type XaAirMapper<A, B> = Box<dyn Fn(A) -> B>;
+
 /// Wraps a successful AIR parse or verification result in a (t . value) pair.
-pub fn xa_air_ok(v: Val) -> Val {
+pub fn xa_air_ok(v: Val) -> XaAirRes {
     cons(true, v)
 }
 
 /// Constructs a tagged AIR error result (nil . msg) for uniform failure propagation.
-pub fn xa_air_err(msg: Val) -> Val {
+pub fn xa_air_err(msg: Val) -> XaAirRes {
     cons(None, msg)
 }
 
 /// Tests whether an AIR result pair represents an error (car is nil).
-pub fn xa_air_err_p(res: Val) -> Val {
+pub fn xa_air_err_p(res: XaAirRes) -> bool {
     head(res).is_none()
 }
 
 /// Converts a Lisp list into a fixed-length vector, handling the empty-list case.
-pub fn xa_air_list_to_vec(xs: Val) -> Val {
+pub fn xa_air_list_to_vec(xs: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
         vec![]
     } else {
@@ -31,8 +59,17 @@ pub fn xa_air_list_to_vec(xs: Val) -> Val {
     }
 }
 
+/// Tail-recursively maps a unary function over a list into an accumulator, preserving order.
+pub fn xa_air_map_list_loop<A, B>(f: XaAirMapper<A, B>, xs: Vec<A>, acc: Vec<B>) -> Vec<B> {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_map_list_loop(f, tail(xs), cons(f(head(xs)), acc))
+    }
+}
+
 /// Validates that an S-expression is nil-terminated rather than an improper dotted pair.
-pub fn xa_air_proper_list_p(xs: Val) -> Val {
+pub fn xa_air_proper_list_p(xs: Val) -> bool {
     if xs.is_none() {
         true
     } else if pairp(xs) {
@@ -73,7 +110,7 @@ pub fn xa_air_val_ident_str(x: Val) -> Val {
 }
 
 /// Formats a symbol name for canonical AIR printing, bar-escaping nil and t so they round-trip.
-pub fn xa_air_sym_repr(s: Val) -> Val {
+pub fn xa_air_sym_repr(s: Val) -> String {
     if (!stringp(s)) {
         xa_std_format_sexp(s)
     } else {
@@ -87,12 +124,12 @@ pub fn xa_air_sym_repr(s: Val) -> Val {
 }
 
 /// Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F).
-pub fn xa_air_hex_char_p(c: Val) -> Val {
+pub fn xa_air_hex_char_p(c: i64) -> bool {
     (((c >= 48) && (c <= 57)) || (((c >= 97) && (c <= 102)) || ((c >= 65) && (c <= 70))))
 }
 
 /// Tail-recursively checks that all remaining characters from the given index are hex digits.
-pub fn xa_air_hex_digits_loop(s: Val, i: Val, n: Val) -> Val {
+pub fn xa_air_hex_digits_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         true
     } else if al_truthy(xa_air_hex_char_p(al_at(s, i))) {
@@ -103,7 +140,7 @@ pub fn xa_air_hex_digits_loop(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Recognizes #x... / #X... hexadecimal float bit-pattern immediates of 1 to 16 digits.
-pub fn xa_air_hex_imm_p(s: Val) -> Val {
+pub fn xa_air_hex_imm_p(s: String) -> bool {
     let n = s.len();
     if ((n < 3) || (n > 18)) {
         None
@@ -119,7 +156,7 @@ pub fn xa_air_hex_imm_p(s: Val) -> Val {
 }
 
 /// Tail-recursively accumulates string tokens separated by single spaces in reverse order.
-pub fn xa_air_join_sp_loop(xs: Val, acc: Val) -> Val {
+pub fn xa_air_join_sp_loop(xs: XaAirStrList, acc: XaAirStrList) -> String {
     if xs.is_none() {
         xa_join_rev(acc)
     } else {
@@ -133,7 +170,7 @@ pub fn xa_air_join_sp_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Joins a list of string tokens with single spaces for canonical AIR rendering.
-pub fn xa_air_join_sp(xs: Val) -> Val {
+pub fn xa_air_join_sp(xs: XaAirStrList) -> String {
     if xs.is_none() {
         ""
     } else {
@@ -317,12 +354,12 @@ pub fn xa_air_term_attrs(tm: Val) -> Val {
 }
 
 /// Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
-pub fn xa_air_young_max() -> Val {
+pub fn xa_air_young_max() -> i64 {
     32768
 }
 
 /// Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown).
-pub fn xa_air_scalar_type_bytes(ty: Val) -> Val {
+pub fn xa_air_scalar_type_bytes(ty: String) -> i64 {
     if (ty == "val") {
         8
     } else if (ty == "i64") {
@@ -347,12 +384,12 @@ pub fn xa_air_scalar_type_bytes(ty: Val) -> Val {
 }
 
 /// Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
-pub fn xa_air_vec_elem_type_p(ty: Val) -> Val {
+pub fn xa_air_vec_elem_type_p(ty: String) -> bool {
     ((ty == "i64") || ((ty == "i32") || ((ty == "i16") || ((ty == "i8") || ((ty == "f64") || (ty == "f32"))))))
 }
 
 /// Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
-pub fn xa_air_type_valid_p(ty: Val) -> Val {
+pub fn xa_air_type_valid_p(ty: Val) -> bool {
     if stringp(ty) {
         (xa_air_scalar_type_bytes(ty) >= 0)
     } else if (pairp(ty) && (head(ty) == sym("vec")) && pairp(tail(ty)) && pairp(tail(tail(ty))) && tail(tail(tail(ty))).is_none()) {
@@ -365,7 +402,7 @@ pub fn xa_air_type_valid_p(ty: Val) -> Val {
 }
 
 /// Checks structural equality between two normalized AIR scalar or vector types.
-pub fn xa_air_type_eq_p(t1: Val, t2: Val) -> Val {
+pub fn xa_air_type_eq_p(t1: Val, t2: Val) -> bool {
     if (stringp(t1) && stringp(t2)) {
         (t1 == t2)
     } else if (pairp(t1) && pairp(t2) && (head(t1) == sym("vec")) && (head(t2) == sym("vec"))) {
@@ -376,7 +413,7 @@ pub fn xa_air_type_eq_p(t1: Val, t2: Val) -> Val {
 }
 
 /// Computes the total storage size in bytes for a scalar or SIMD vector AIR type.
-pub fn xa_air_type_bytes(ty: Val) -> Val {
+pub fn xa_air_type_bytes(ty: Val) -> i64 {
     if stringp(ty) {
         let b = xa_air_scalar_type_bytes(ty);
         if (b >= 0) {
@@ -398,7 +435,7 @@ pub fn xa_air_type_bytes(ty: Val) -> Val {
 }
 
 /// Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
-pub fn xa_air_eff_bit(name: Val) -> Val {
+pub fn xa_air_eff_bit(name: String) -> i64 {
     if (name == "read") {
         1
     } else if (name == "write") {
@@ -423,7 +460,7 @@ pub fn xa_air_eff_bit(name: Val) -> Val {
 }
 
 /// Decodes a 9-bit effect bitmask into its canonical ordered list of effect names.
-pub fn xa_air_eff_names(mask: Val) -> Val {
+pub fn xa_air_eff_names(mask: Val) -> XaAirStrList {
     if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
         None
     } else {
@@ -444,7 +481,7 @@ pub fn xa_air_eff_names(mask: Val) -> Val {
 }
 
 /// Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
-pub fn xa_air_cap_bit(name: Val) -> Val {
+pub fn xa_air_cap_bit(name: String) -> i64 {
     if (name == "io") {
         1
     } else if (name == "fs-ro") {
@@ -471,7 +508,7 @@ pub fn xa_air_cap_bit(name: Val) -> Val {
 }
 
 /// Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
-pub fn xa_air_cap_names(mask: Val) -> Val {
+pub fn xa_air_cap_names(mask: Val) -> XaAirStrList {
     if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
         None
     } else {
@@ -492,7 +529,7 @@ pub fn xa_air_cap_names(mask: Val) -> Val {
 }
 
 /// Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro.
-pub fn xa_air_cap_allowed_p(req: Val, allowed: Val) -> Val {
+pub fn xa_air_cap_allowed_p(req: Val, allowed: Val) -> bool {
     if ((!numberp(req)) || (!numberp(allowed)) || (req < 0) || (req > 511) || (allowed < 0) || (allowed > 511)) {
         None
     } else {
@@ -502,12 +539,12 @@ pub fn xa_air_cap_allowed_p(req: Val, allowed: Val) -> Val {
 }
 
 /// Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
-pub fn xa_air_trap_valid_p(name: Val) -> Val {
+pub fn xa_air_trap_valid_p(name: String) -> bool {
     ((name == "type") || ((name == "pair") || ((name == "int") || ((name == "i64") || ((name == "bounds") || ((name == "div0") || ((name == "arity") || ((name == "overflow") || ((name == "cap") || ((name == "stack") || ((name == "fuel") || ((name == "oom") || (name == "user")))))))))))))
 }
 
 /// Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
-pub fn xa_air_ord_valid_p(name: Val) -> Val {
+pub fn xa_air_ord_valid_p(name: Val) -> bool {
     ((name == "rlx") || ((name == "acq") || ((name == "rel") || ((name == "acqrel") || (name == "sc")))))
 }
 
@@ -3021,7 +3058,7 @@ pub fn xa_air_parse_str(src: Val) -> Val {
 }
 
 /// Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string.
-pub fn xa_air_fmt_type(ty: Val) -> Val {
+pub fn xa_air_fmt_type(ty: Val) -> String {
     if stringp(ty) {
         xa_air_sym_repr(ty)
     } else if (pairp(ty) && (head(ty) == sym("vec"))) {
@@ -3032,7 +3069,7 @@ pub fn xa_air_fmt_type(ty: Val) -> Val {
 }
 
 /// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
-pub fn xa_air_fmt_fact(f: Val) -> Val {
+pub fn xa_air_fmt_fact(f: Val) -> String {
     if stringp(f) {
         xa_air_sym_repr(f)
     } else if pairp(f) {
@@ -3054,16 +3091,12 @@ pub fn xa_air_fmt_fact(f: Val) -> Val {
 }
 
 /// Tail-recursively formats a list of refinement facts into printable strings.
-pub fn xa_air_fmt_facts_loop(fs: Val, acc: Val) -> Val {
-    if fs.is_none() {
-        reverse(acc)
-    } else {
-        xa_air_fmt_facts_loop(tail(fs), cons(xa_air_fmt_fact(head(fs)), acc))
-    }
+pub fn xa_air_fmt_facts_loop(fs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+    xa_air_map_list_loop(xa_air_fmt_fact, fs, acc)
 }
 
 /// Formats a function or block parameter as (name type) or (name type (facts...)).
-pub fn xa_air_fmt_param(p: Val) -> Val {
+pub fn xa_air_fmt_param(p: Vec<Val>) -> String {
     let nm = xa_air_sym_repr(nth(0, p));
     let ty = xa_air_fmt_type(nth(1, p));
     let fs = nth(2, p);
@@ -3075,7 +3108,7 @@ pub fn xa_air_fmt_param(p: Val) -> Val {
 }
 
 /// Formats a parameter list as a parenthesized, space-separated sequence.
-pub fn xa_air_fmt_params_loop(ps: Val, acc: Val) -> Val {
+pub fn xa_air_fmt_params_loop(ps: Vec<Val>, acc: XaAirStrList) -> String {
     if ps.is_none() {
         xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     } else {
@@ -3084,7 +3117,7 @@ pub fn xa_air_fmt_params_loop(ps: Val, acc: Val) -> Val {
 }
 
 /// Formats a function's return type list as a parenthesized, space-separated sequence.
-pub fn xa_air_fmt_rets_loop(rs: Val, acc: Val) -> Val {
+pub fn xa_air_fmt_rets_loop(rs: Vec<Val>, acc: XaAirStrList) -> String {
     if rs.is_none() {
         xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     } else {
@@ -3093,7 +3126,7 @@ pub fn xa_air_fmt_rets_loop(rs: Val, acc: Val) -> Val {
 }
 
 /// Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
-pub fn xa_air_fmt_imm_f(s: Val) -> Val {
+pub fn xa_air_fmt_imm_f(s: String) -> String {
     if (al_truthy(xa_air_hex_imm_p(s)) || al_truthy(xa_std_fl_lit_p(s))) {
         xa_cat3("(f ", s, ")")
     } else {
@@ -3102,7 +3135,7 @@ pub fn xa_air_fmt_imm_f(s: Val) -> Val {
 }
 
 /// Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
-pub fn xa_air_fmt_simple_operand(opnd: Val) -> Val {
+pub fn xa_air_fmt_simple_operand(opnd: Val) -> String {
     if (!pairp(opnd)) {
         xa_std_format_sexp(opnd)
     } else {
@@ -3138,16 +3171,12 @@ pub fn xa_air_fmt_simple_operand(opnd: Val) -> Val {
 }
 
 /// Tail-recursively formats a list of simple operands into canonical text fragments.
-pub fn xa_air_fmt_simple_op_list_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        reverse(acc)
-    } else {
-        xa_air_fmt_simple_op_list_loop(tail(xs), cons(xa_air_fmt_simple_operand(head(xs)), acc))
-    }
+pub fn xa_air_fmt_simple_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+    xa_air_map_list_loop(xa_air_fmt_simple_operand, xs, acc)
 }
 
 /// Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
-pub fn xa_air_fmt_blk_ref_list(br1: Val) -> Val {
+pub fn xa_air_fmt_blk_ref_list(br1: Vec<Val>) -> String {
     let bn = xa_air_sym_repr(nth(1, br1));
     let args = nth(2, br1);
     if args.is_none() {
@@ -3158,7 +3187,7 @@ pub fn xa_air_fmt_blk_ref_list(br1: Val) -> Val {
 }
 
 /// Renders a br target as bare label when nullary or (label args...) when passing block arguments.
-pub fn xa_air_fmt_blk_ref_br(br1: Val) -> Val {
+pub fn xa_air_fmt_blk_ref_br(br1: Vec<Val>) -> String {
     let bn = xa_air_sym_repr(nth(1, br1));
     let args = nth(2, br1);
     if args.is_none() {
@@ -3169,7 +3198,7 @@ pub fn xa_air_fmt_blk_ref_br(br1: Val) -> Val {
 }
 
 /// Renders a switch arm key as a decimal integer or canonical AIR symbol.
-pub fn xa_air_fmt_sw_key(k: Val) -> Val {
+pub fn xa_air_fmt_sw_key(k: Val) -> String {
     if numberp(k) {
         number_to_string(k)
     } else {
@@ -3178,14 +3207,14 @@ pub fn xa_air_fmt_sw_key(k: Val) -> Val {
 }
 
 /// Renders a (sw-arm key blk-ref) entry as (key (label args...)).
-pub fn xa_air_fmt_sw_arm(arm: Val) -> Val {
+pub fn xa_air_fmt_sw_arm(arm: Vec<Val>) -> String {
     let k = xa_air_fmt_sw_key(nth(1, arm));
     let br1 = xa_air_fmt_blk_ref_list(nth(2, arm));
     xa_cat5("(", k, " ", br1, ")")
 }
 
 /// Renders any instruction operand, including (blk label args...) references and sw-arm entries.
-pub fn xa_air_fmt_operand(opnd: Val) -> Val {
+pub fn xa_air_fmt_operand(opnd: Val) -> String {
     if (!pairp(opnd)) {
         xa_std_format_sexp(opnd)
     } else {
@@ -3207,12 +3236,8 @@ pub fn xa_air_fmt_operand(opnd: Val) -> Val {
 }
 
 /// Tail-recursively formats a list of general AIR operands into canonical strings.
-pub fn xa_air_fmt_op_list_loop(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        reverse(acc)
-    } else {
-        xa_air_fmt_op_list_loop(tail(xs), cons(xa_air_fmt_operand(head(xs)), acc))
-    }
+pub fn xa_air_fmt_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+    xa_air_map_list_loop(xa_air_fmt_operand, xs, acc)
 }
 
 /// Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
@@ -3509,7 +3534,7 @@ pub fn xa_air_print_mod(mod_: Val) -> Val {
 }
 
 /// Formats a verifier diagnostic prefixed with [AIR verify], function name, optional block, and src span.
-pub fn xa_air_v_err_fmt(fn_name: Val, blk_name: Val, src: Val, msg: Val) -> Val {
+pub fn xa_air_v_err_fmt(fn_name: Val, blk_name: Val, src: Val, msg: String) -> String {
     let p0 = concat("[AIR verify] ", fn_name.to_string());
     let p1 = (if blk_name.is_none() { p0 } else { xa_cat4(p0, " (", blk_name.to_string(), ")") });
     let p2 = (if src.is_none() { p1 } else { xa_cat4(p1, " (src ", src.to_string(), ")") });
@@ -3517,12 +3542,12 @@ pub fn xa_air_v_err_fmt(fn_name: Val, blk_name: Val, src: Val, msg: Val) -> Val 
 }
 
 /// Prepends a formatted AIR verifier diagnostic message to the accumulated error list.
-pub fn xa_air_v_push_err(errs: Val, fn_name: Val, blk_name: Val, src: Val, msg: Val) -> Val {
+pub fn xa_air_v_push_err(errs: XaAirStrList, fn_name: Val, blk_name: Val, src: Val, msg: String) -> XaAirStrList {
     cons(xa_air_v_err_fmt(fn_name, blk_name, src, msg), errs)
 }
 
 /// Returns the number of basic blocks whether stored as a vector or a plain list.
-pub fn xa_air_v_nblks(blocks: Val) -> Val {
+pub fn xa_air_v_nblks(blocks: Val) -> i64 {
     if vecp(blocks) {
         blocks.len()
     } else {
@@ -3531,7 +3556,7 @@ pub fn xa_air_v_nblks(blocks: Val) -> Val {
 }
 
 /// Indexes the i-th basic block from either a vector or a list representation.
-pub fn xa_air_v_blk_at(blocks: Val, i: Val) -> Val {
+pub fn xa_air_v_blk_at(blocks: Val, i: i64) -> Val {
     if vecp(blocks) {
         al_vec_ref(blocks, i)
     } else {
@@ -3540,7 +3565,7 @@ pub fn xa_air_v_blk_at(blocks: Val, i: Val) -> Val {
 }
 
 /// Returns the instruction count of a block whether stored as a vector or a list.
-pub fn xa_air_v_ninsts(insts: Val) -> Val {
+pub fn xa_air_v_ninsts(insts: Val) -> i64 {
     if vecp(insts) {
         insts.len()
     } else {
@@ -3549,7 +3574,7 @@ pub fn xa_air_v_ninsts(insts: Val) -> Val {
 }
 
 /// Indexes the i-th instruction from either a vector or a list representation.
-pub fn xa_air_v_inst_at(insts: Val, i: Val) -> Val {
+pub fn xa_air_v_inst_at(insts: Val, i: i64) -> Val {
     if vecp(insts) {
         al_vec_ref(insts, i)
     } else {
@@ -3630,7 +3655,7 @@ pub fn xa_air_v_op_arg2(op: Val) -> Val {
 }
 
 /// Linearly tests whether a value is equal to any element of a list.
-pub fn xa_air_v_in_list_p(x: Val, xs: Val) -> Val {
+pub fn xa_air_v_in_list_p<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (x == head(xs)) {
@@ -3641,7 +3666,7 @@ pub fn xa_air_v_in_list_p(x: Val, xs: Val) -> Val {
 }
 
 /// Tail-recursively deduplicates a list of integer block IDs while preserving first-seen order.
-pub fn xa_air_v_dedup_ints_loop(xs: Val, seen: Val, acc: Val) -> Val {
+pub fn xa_air_v_dedup_ints_loop(xs: XaAirIntList, seen: Val, acc: XaAirIntList) -> XaAirIntList {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -3655,12 +3680,12 @@ pub fn xa_air_v_dedup_ints_loop(xs: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Removes duplicate integer IDs from a list while preserving order.
-pub fn xa_air_v_dedup_ints(xs: Val) -> Val {
+pub fn xa_air_v_dedup_ints(xs: XaAirIntList) -> XaAirIntList {
     xa_air_v_dedup_ints_loop(xs, None, None)
 }
 
 /// Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
-pub fn xa_air_v_has_tag_p(items: Val, key: Val) -> Val {
+pub fn xa_air_v_has_tag_p(items: Vec<Val>, key: String) -> bool {
     if items.is_none() {
         None
     } else {
@@ -3676,7 +3701,7 @@ pub fn xa_air_v_has_tag_p(items: Val, key: Val) -> Val {
 }
 
 /// Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
-pub fn xa_air_v_get_tag_val(items: Val, key: Val) -> Val {
+pub fn xa_air_v_get_tag_val(items: Vec<Val>, key: String) -> Val {
     if items.is_none() {
         None
     } else {
@@ -3690,7 +3715,7 @@ pub fn xa_air_v_get_tag_val(items: Val, key: Val) -> Val {
 }
 
 /// Counts how many (key ...) pair entries in a list match a given tag name.
-pub fn xa_air_v_count_tag(items: Val, key: Val, acc: Val) -> Val {
+pub fn xa_air_v_count_tag(items: Vec<Val>, key: String, acc: i64) -> i64 {
     if items.is_none() {
         acc
     } else {
@@ -3704,22 +3729,22 @@ pub fn xa_air_v_count_tag(items: Val, key: Val, acc: Val) -> Val {
 }
 
 /// Tests whether an attribute list contains a given attribute key.
-pub fn xa_air_v_has_attr_p(attrs: Val, key: Val) -> Val {
+pub fn xa_air_v_has_attr_p(attrs: Vec<Val>, key: String) -> bool {
     xa_air_v_has_tag_p(attrs, key)
 }
 
 /// Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-pub fn xa_air_v_get_attr(attrs: Val, key: Val) -> Val {
+pub fn xa_air_v_get_attr(attrs: Vec<Val>, key: String) -> Val {
     xa_air_v_get_tag_val(attrs, key)
 }
 
 /// Tests whether a refinement fact list contains a given fact name.
-pub fn xa_air_v_has_fact_p(facts: Val, fname: Val) -> Val {
+pub fn xa_air_v_has_fact_p(facts: Vec<Val>, fname: String) -> bool {
     xa_air_v_has_tag_p(facts, fname)
 }
 
 /// Retrieves the payload of a structured refinement fact as (t . val) or nil.
-pub fn xa_air_v_get_fact(facts: Val, fname: Val) -> Val {
+pub fn xa_air_v_get_fact(facts: Vec<Val>, fname: String) -> Val {
     xa_air_v_get_tag_val(facts, fname)
 }
 

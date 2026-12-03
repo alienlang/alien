@@ -39,13 +39,21 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+type Port = int
+
+type AstWorkItem = tuple[Any, int]
+
+type AstWorkStack = list[AstWorkItem]
+
+type PayloadMap = dict[str, Any]
+
 @dataclass(frozen=True)
 class JitReq:
     reply_pid: Pid
-    reply_port: int
+    reply_port: Port
     code: list[Any]
     fn_name: str
-    payload: dict[Any, Any]
+    payload: PayloadMap
 
 @dataclass(frozen=True)
 class JitResp:
@@ -62,7 +70,7 @@ JitMsg = JitReq | JitResp | JitBye
 # Pure 0-tag helpers
 # Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
 # local
-def ast_push_vec(v, i, n, d, stk):
+def ast_push_vec(v: list[Any], i: int, n: int, d: int, stk: AstWorkStack) -> AstWorkStack:
     if (i >= n):
         return stk
     else:
@@ -70,7 +78,7 @@ def ast_push_vec(v, i, n, d, stk):
 
 # Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 # local
-def ast_bounded_loop(stk, rem, max_depth):
+def ast_bounded_loop(stk: AstWorkStack, rem: int, max_depth: int) -> bool:
     if (rem < 0):
         return None
     elif (stk is None):
@@ -100,7 +108,7 @@ def ast_bounded_loop(stk, rem, max_depth):
 
 # Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 # local
-def ast_bounded_p(form, max_nodes, max_depth):
+def ast_bounded_p(form, max_nodes: int, max_depth: int) -> bool:
     return ast_bounded_loop([cons(form, 0)], max_nodes, max_depth)
 
 # Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
@@ -123,7 +131,7 @@ def rstrip_nl_loop(s: str, end: int) -> str:
 
 # Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 # local
-def parse_port_pair(p1: int, p2_raw: int) -> int:
+def parse_port_pair(p1: Port, p2_raw: Port) -> Port:
     if al_num_eq(p2_raw, p1):
         if (p1 < 31999):
             return al_wrap((p1 + 1))
@@ -155,17 +163,17 @@ def srv_loop():
 
 # Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
 # !caps: (!actors !net !jit !try)
-def run_server(port: int):
+def run_server(port: Port):
     node_listen(1, port)
     return srv_loop()
 
 # Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 # !caps: (!actors !net)
-def run_client(srv_port: int, cli_port: int):
+def run_client(srv_port: Port, cli_port: Port) -> list[Any]:
     node_connect(1, "127.0.0.1", srv_port)
     remote_main = make_pid(1, 1)
     code = [[sym("def"), sym("agent-task"), [sym("m")], [sym("list"), [sym("get"), sym("m"), [sym("quote"), sym("kind")]], [sym("*"), [sym("get"), sym("m"), [sym("quote"), sym("n")]], 2], [sym("len"), [sym("get"), sym("m"), [sym("quote"), sym("v")]]]]]]
-    m = {sym("kind"): sym("shipped-ast"), sym("n"): 1000000000000000000000000000000, sym("v"): [10, 20, 30, 40]}
+    m: PayloadMap = {sym("kind"): sym("shipped-ast"), sym("n"): 1000000000000000000000000000000, sym("v"): [10, 20, 30, 40]}
     _s = send(remote_main, JitReq(self(), cli_port, code, "agent-task", m))
     ans = (lambda __xar_msg: (raise_err("Remote JIT client timed out") if (__xar_msg is None) else (lambda __xar_m: ((lambda tag, worker, res: [tag, worker, res])(__xar_m.tag, __xar_m.worker, __xar_m.ans) if isinstance(__xar_m, JitResp) else None))(__xar_msg[1])))(recv_timeout(5000))
     send(remote_main, JitBye())
@@ -173,7 +181,7 @@ def run_client(srv_port: int, cli_port: int):
 
 # Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 # !caps: (!actors !exec)
-def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: int):
+def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: Port):
     return send(parent, sys_exec([comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", ("(" + str(port) + ")")], ""))
 
 # Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
@@ -191,7 +199,7 @@ def mk_priv_dir() -> str:
 # Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
 # local
 # !caps: !exec
-def random_port() -> int:
+def random_port() -> Port:
     r = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "")
     out = rstrip_nl_loop(nth(1, r), al_len(nth(1, r)))
     if (al_num_eq(nth(0, r), 0) and (al_len(out) > 0)):

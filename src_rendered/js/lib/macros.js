@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 17 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 26 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -47,7 +47,7 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 
 // module macros
 
-// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*
+// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
 
 /** Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists. */
 // local
@@ -179,17 +179,6 @@ function macros__dotoSteps(vsym, steps, acc) {
   }
 }
 
-/** Pre-validates every (var expr) entry in a let-ok binding list before expansion. */
-// local
-function macros__checkLetOkBnds(bnds) {
-  if ((bnds === null)) {
-    return true;
-  } else {
-    const _b = macros__checkBindingPair(head(bnds), "let-ok");
-    return macros__checkLetOkBnds(tail(bnds));
-  }
-}
-
 /**
  * Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
  * and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
@@ -292,14 +281,81 @@ function macros__expandCondThread(acc, clauses, vgs, idx) {
   }
 }
 
-/** Pre-validates every (var expr) entry in an and-let* binding list before expansion. */
+/** Pre-validates every (var expr) entry in a binding list for a named macro before expansion. */
 // local
-function macros__checkAndLetBnds(bnds) {
+function macros__checkBndsFor(bnds, who) {
   if ((bnds === null)) {
     return true;
   } else {
-    const _b = macros__checkBindingPair(head(bnds), "and-let*");
-    return macros__checkAndLetBnds(tail(bnds));
+    const _b = macros__checkBindingPair(head(bnds), who);
+    return macros__checkBndsFor(tail(bnds), who);
+  }
+}
+
+/** Permits callable non-special, non-macro symbols (excluding _) for bind-fn and ADT constructors. */
+// local
+function macros__validFnSymP(s) {
+  if ((macros__validSymP(s) === null)) {
+    return null;
+  } else {
+    const low = stringDowncase(String(s));
+    return (al_bool((!(al_equal(low, "_")))) && (al_bool((stringFind(low, "|", 0n) >= 0n)) || al_bool((stringFind("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", ("|" + (low + "|")), 0n) < 0n))));
+  }
+}
+
+/**
+ * Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
+ * validating constructor symbols, proper-list bindings, and non-empty body.
+ */
+// local
+function macros__parseAdtLet(arg1, rest, defC1, defC2, who) {
+  const hc = (pairp(arg1) && (symbolp(head(arg1)) && (pairp(tail(arg1)) && (symbolp(nth(1n, arg1)) && al_bool((tail(tail(arg1)) === null))))));
+  const c1 = (al_truthy(hc) ? head(arg1) : stringToSymbol(defC1));
+  const c2 = (al_truthy(hc) ? nth(1n, arg1) : stringToSymbol(defC2));
+  const bnds = (al_truthy(hc) ? (pairp(rest) ? head(rest) : (() => { throw new Error((who + ": expected bindings and body")); })()) : arg1);
+  const body = (al_truthy(hc) ? tail(rest) : rest);
+  if ((al_truthy(hc) && (!(al_truthy(macros__validFnSymP(c1)) && al_truthy(macros__validFnSymP(c2)))))) {
+    throw new Error((who + ": invalid constructor pair " + formatSexp(arg1)));
+  } else if ((macros__properListP(bnds) === null)) {
+    throw new Error((who + ": bindings must be a proper list"));
+  } else if ((macros__properListP(body) === null)) {
+    throw new Error((who + ": body must be a proper list"));
+  } else if ((body === null)) {
+    throw new Error((who + ": expected body"));
+  } else {
+    const _ok = macros__checkBndsFor(bnds, who);
+    return [c1, c2, bnds, body];
+  }
+}
+
+/** Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values. */
+// local
+function macros__expandLetResult(bnds, body, rgs, egs, idx, okCtor, errCtor) {
+  if ((bnds === null)) {
+    return macros__seqBody(body);
+  } else {
+    const b = head(bnds);
+    const var_ = head(b);
+    const expr = nth(1n, b);
+    const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
+    const esym = stringToSymbol((String(egs) + ("_" + String(idx))));
+    const rest = macros__expandLetResult(tail(bnds), body, rgs, egs, (idx + 1n), okCtor, errCtor);
+    return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[errCtor, esym], [errCtor, esym]], [[okCtor, var_], rest]]];
+  }
+}
+
+/** Expands let-some into nested hygienic match forms that short-circuit and re-emit None. */
+// local
+function macros__expandLetSome(bnds, body, ogs, idx, someCtor, noneCtor) {
+  if ((bnds === null)) {
+    return macros__seqBody(body);
+  } else {
+    const b = head(bnds);
+    const var_ = head(b);
+    const expr = nth(1n, b);
+    const osym = stringToSymbol((String(ogs) + ("_" + String(idx))));
+    const rest = macros__expandLetSome(tail(bnds), body, ogs, (idx + 1n), someCtor, noneCtor);
+    return [sym("let"), [[osym, expr]], [sym("match"), osym, [[noneCtor], [noneCtor]], [[someCtor, var_], rest]]];
   }
 }
 
@@ -326,6 +382,89 @@ function macros__expandAndLet(bnds, body, vgs, idx, lastVsym) {
     const rest = macros__expandAndLet(rem, body, vgs, (idx + 1n), vsym);
     const thenExpr = (((rem === null) && (body === null)) ? vsym : [sym("let"), [[var_, vsym]], rest]);
     return [sym("let"), [[vsym, expr]], [sym("if"), vsym, thenExpr, null]];
+  }
+}
+
+/** Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'. */
+// local
+function macros__validTypeIdentP(s) {
+  return (al_truthy(macros__validBinderP(s)) ? (() => {
+  const low = stringDowncase(String(s));
+  return (al_bool((stringFind(low, "|", 0n) >= 0n)) || al_bool((stringFind("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", ("|" + (low + "|")), 0n) < 0n)));
+})() : null);
+}
+
+/** Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name). */
+// local
+function macros__checkNewtypeTparams(ps, seen) {
+  if ((ps === null)) {
+    return true;
+  } else {
+    const tp = head(ps);
+    const low = (al_truthy(macros__validTypeIdentP(tp)) ? stringDowncase(String(tp)) : (() => { throw new Error(("newtype: invalid type parameter " + formatSexp(tp))); })());
+    if (al_truthy(member(low, seen))) {
+      throw new Error(("newtype: duplicate type parameter " + formatSexp(tp)));
+    } else {
+      return macros__checkNewtypeTparams(tail(ps), cons(low, seen));
+    }
+  }
+}
+
+/** Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params. */
+// local
+function macros__checkNewtypeHdr(hdr) {
+  if (symbolp(hdr)) {
+    if (al_truthy(macros__validTypeIdentP(hdr))) {
+      return true;
+    } else {
+      throw new Error(("newtype: invalid type name " + formatSexp(hdr)));
+    }
+  } else if ((pairp(hdr) && al_truthy(macros__properListP(hdr)) && al_truthy(macros__validTypeIdentP(head(hdr))))) {
+    if (pairp(tail(hdr))) {
+      return macros__checkNewtypeTparams(tail(hdr), [stringDowncase(String(head(hdr)))]);
+    } else {
+      throw new Error(("newtype: generic type header expects at least 1 type parameter " + formatSexp(hdr)));
+    }
+  } else {
+    throw new Error(("newtype: invalid type header " + formatSexp(hdr)));
+  }
+}
+
+/** Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'. */
+// local
+function macros__validTypeSymP(s) {
+  return (symbolp(s) ? (() => {
+  const low = stringDowncase(String(s));
+  const n = al_len(low);
+  return ((n > 0n) ? ((!(al_equal(low, "_"))) ? ((!(al_at(low, 0n) === 47n)) ? ((!(al_at(low, (n - 1n)) === 47n)) ? ((al_at(low, 0n) === 33n) ? al_bool((n > 1n)) : macros__validSymP(s)) : null) : null) : null) : null);
+})() : null);
+}
+
+/** Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely. */
+// local
+function macros__doWithShadowedP(bfLow, bnds) {
+  if (((bnds === null) || (tail(bnds) === null))) {
+    return null;
+  } else {
+    return (al_equal(stringDowncase(String(head(head(bnds)))), bfLow) ? true : macros__doWithShadowedP(bfLow, tail(bnds)));
+  }
+}
+
+/** Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards. */
+// local
+function macros__expandDoWith(bf, dir, bnds, body, dgs, idx) {
+  if ((bnds === null)) {
+    return macros__seqBody(body);
+  } else {
+    const b = head(bnds);
+    const var_ = head(b);
+    const p = (al_equal(String(var_), "_") ? stringToSymbol((String(dgs) + ("_" + String(idx)))) : var_);
+    const k = [sym("lambda"), [p], macros__expandDoWith(bf, dir, tail(bnds), body, dgs, (idx + 1n))];
+    if (al_truthy(dir)) {
+      return [bf, nth(1n, b), k];
+    } else {
+      return [sym("funcall"), bf, nth(1n, b), k];
+    }
   }
 }
 
@@ -408,7 +547,7 @@ defmacro(doto, expr(_rest, steps), ((steps === null) ? expr : (() => {
 
 /** Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values. */
 defmacro(letOk, bnds(_rest, body), ((macros__properListP(bnds) === null) ? (() => { throw new Error("let-ok: bindings must be a proper list"); })() : (() => {
-  const _ok = macros__checkLetOkBnds(bnds);
+  const _ok = macros__checkBndsFor(bnds, "let-ok");
   return macros__expandLetOk(bnds, body, quasiquote(r_), quasiquote(v_), 0n);
 })()));
 
@@ -442,7 +581,59 @@ defmacro(condTo, expr(_rest, clauses), ((macros__properListP(clauses) === null) 
  *   - empty bindings and empty body -> returns t
  */
 defmacro(andLetStar, bindings(_rest, body), ((macros__properListP(bindings) === null) ? (() => { throw new Error("and-let*: bindings must be a proper list"); })() : ((macros__properListP(body) === null) ? (() => { throw new Error("and-let*: body must be a proper list"); })() : (() => {
-  const _ok = macros__checkAndLetBnds(bindings);
+  const _ok = macros__checkBndsFor(bindings, "and-let*");
   return macros__expandAndLet(bindings, body, quasiquote(a_), 0n, null);
 })())));
+
+/**
+ * Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
+ * or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
+ */
+defmacro(letResult, arg1(_rest, rest), (() => {
+  const p = macros__parseAdtLet(arg1, rest, "result/Ok", "result/Err", "let-result");
+  return macros__expandLetResult(nth(2n, p), nth(3n, p), quasiquote(r_), quasiquote(e_), 0n, nth(0n, p), nth(1n, p));
+})());
+
+/**
+ * Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
+ * or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
+ */
+defmacro(letSome, arg1(_rest, rest), (() => {
+  const p = macros__parseAdtLet(arg1, rest, "result/Some", "result/None", "let-some");
+  return macros__expandLetSome(nth(2n, p), nth(3n, p), quasiquote(o_), 0n, nth(0n, p), nth(1n, p));
+})());
+
+/**
+ * Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
+ * write (struct Name ((field BaseType))) directly since modules expand before user macros).
+ */
+defmacro(newtype, hdr(baseType, _rest, rest), (() => {
+  const _h = macros__checkNewtypeHdr(hdr);
+  const _t = ((al_truthy(macros__validTypeSymP(baseType)) || (pairp(baseType) && al_truthy(macros__properListP(baseType)) && al_truthy(macros__validTypeSymP(head(baseType))) && pairp(tail(baseType)))) ? true : (() => { throw new Error(("newtype: invalid base type " + formatSexp(baseType))); })());
+  const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
+  const f = head(rest);
+  if ((al_truthy(macros__validBinderP(f)) && (!(al_equal(String(f), "_"))) && (!(al_equal(stringDowncase(String(f)), "p"))))) {
+    return f;
+  } else {
+    throw new Error(("newtype: invalid field name " + formatSexp(f)));
+  }
+})() : (() => { throw new Error("newtype: expected (newtype Name BaseType [field-name])"); })()));
+  return quasiquote(struct(unquote(hdr), unquote(field)(unquote(baseType))()));
+})());
+
+/**
+ * Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
+ * direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
+ */
+defmacro(doWith, bindFn(bindings, _rest, body), ((!(al_truthy(macros__validFnSymP(bindFn)) || (pairp(bindFn) && al_truthy(macros__properListP(bindFn))))) ? (() => { throw new Error(("do-with: invalid bind function " + formatSexp(bindFn))); })() : ((macros__properListP(bindings) === null) ? (() => { throw new Error("do-with: bindings must be a proper list"); })() : ((macros__properListP(body) === null) ? (() => { throw new Error("do-with: body must be a proper list"); })() : ((body === null) ? (() => { throw new Error("do-with: expected body"); })() : (() => {
+  const _bs = macros__checkBndsFor(bindings, "do-with");
+  if ((bindings === null)) {
+    return [sym("let"), [[quasiquote(bf_), bindFn]], macros__seqBody(body)];
+  } else if ((symbolp(bindFn) && (macros__doWithShadowedP(stringDowncase(String(bindFn)), bindings) === null))) {
+    return macros__expandDoWith(bindFn, true, bindings, body, quasiquote(d_), 0n);
+  } else {
+    const bfsym = quasiquote(bf_);
+    return [sym("let"), [[bfsym, bindFn]], macros__expandDoWith(bfsym, null, bindings, body, quasiquote(d_), 0n)];
+  }
+})())))));
 
