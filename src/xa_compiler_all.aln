@@ -2495,9 +2495,9 @@
         121 122 123 124 125 126 127 128 129 130 131 133 134)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 145 148)
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148)
        (fx= (nth 1 ins) reg))
-      ((76 140)
+      ((76 140 145)
        (fx= (nth 2 ins) reg))
       (t t))))
 
@@ -6372,11 +6372,15 @@
 ;; Map the thread nursery of soft size [rbp-40]; rax = base. The main thread (kind [rbp-16] = 0) first tries to reserve
 ;; 4x that size as demand-paged MAP_NORESERVE memory and records it in rt_nur_rsv_base/end, so a with-arena scope that
 ;; outgrows the nursery keeps bump-allocating there (xa-rt-emit-arena-grow-onto) instead of copying its live
-;; temporaries in a minor GC. With a finite RLIMIT_AS/RLIMIT_DATA, or if that mapping fails (e.g. strict overcommit),
-;; it maps just the nursery, with no growth.
+;; temporaries in a minor GC. Isolated sandbox workers (rt_opt_sbworker != 0, whose RLIMIT_AS is installed later and
+;; whose region growth is disabled), finite RLIMIT_AS/RLIMIT_DATA, or mapping failure fall back to mapping just the
+;; nursery with no growth.
 (def xa-rt-emit-itt-nursery-map-onto (acc)
   (xa-asm acc
     (mov-rm 2 5 -16)
+    (cmp-ri 2 0)
+    (jcc "ne" "rt_itt_nmap1")
+    (mov-rrip 2 "rt_opt_sbworker")
     (cmp-ri 2 0)
     (jcc "ne" "rt_itt_nmap1")
     (xa-rt-emit-itt-rlim-inf-onto 9)
@@ -10206,12 +10210,12 @@
     (mov-ri 14 7)
     (mov-ri 15 7)
     (call "rt_prescan_gc_flag")
+    xa-rt-emit-sbworker-pre-onto
     (call "rt_init")
     (call "rt_init_main_stk")
     (call "rt_init_env_telemetry")
     (call "rt_detect_cpu_features")
     (call "rt_parse_cli_dashdash")
-    xa-rt-emit-sbworker-pre-onto
     (call "xa_init_program")
     (call "rt_freeze_const_globals")
     xa-rt-emit-sbworker-chk-onto
@@ -57598,13 +57602,13 @@
 ;;  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
 ;;  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
 ;;  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
-;; 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
-;; 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
-;; 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-;; 24: root-fn
+;;  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+;;  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+;;  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+;;  24: root-fn
 (def xa-air-l-mk-st (fn-sigs data-tbl data-rev next-data-id)
   (vec 0 nil nil nil
-    (vec nil 0 1 fn-sigs data-tbl data-rev next-data-id 0 (map) nil 0 nil 0 0 nil "entry"
+    (vec nil 0 1 fn-sigs data-tbl data-rev next-data-id 0 (map) nil 0 nil 0 0 nil (cons "entry" nil)
       nil nil 0 nil nil nil nil 0 nil nil)))
 
 ;; Read the name of the function currently being lowered from cold state.
@@ -57653,7 +57657,9 @@
 ;; Read the per-slot return type guard kinds enforced before returning from the current function.
 (def xa-air-l-st-retguards (st) (vec-ref (vec-ref st 4) 14))
 ;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
-(def xa-air-l-st-selftgt (st) (vec-ref (vec-ref st 4) 15))
+(def xa-air-l-st-selftgt (st) (car (vec-ref (vec-ref st 4) 15)))
+;; Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
+(def xa-air-l-st-pguards (st) (cdr (vec-ref (vec-ref st 4) 15)))
 ;; Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
 (def xa-air-l-st-pureclop (st) (vec-ref (vec-ref st 4) 16))
 ;; Read whether the function currently being lowered is the synthetic top-level entry function.
@@ -57681,12 +57687,12 @@
 
 ;; Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 ;; and lifted lambdas.
-(def xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt)
+(def xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt pguards)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec fname arity retcnt
         (vec-ref c 3) (vec-ref c 4) (vec-ref c 5) (vec-ref c 6)
-        0 used nil 0 nil 0 fn-caps ret-guards self-tgt
+        0 used nil 0 nil 0 fn-caps ret-guards (cons self-tgt pguards)
         (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
         (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil))))
 
@@ -57848,12 +57854,12 @@
 
 ;; Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 ;; lambda counters.
-(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 self-tgt nlam-id sq root0 used0)
+(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 self-tgt pguards nlam-id sq root0 used0)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec lam-name arity retcnt fn-sigs0
         (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) 0
-        used0 nil 0 nil 0 (vec-ref c 13) nil self-tgt
+        used0 nil 0 nil 0 (vec-ref c 13) nil (cons self-tgt pguards)
         (vec-ref c 16) nil nlam-id (vec-ref c 19)
         sq nil (map) 0 root0 nil))))
 
@@ -59260,6 +59266,19 @@
       (cons (xa-sb-put sym (car rr) env) (cdr rr)))
     (cons env st)))
 
+;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+;; recursive iterations enforce declared scalar parameter types identically to function entry.
+(def xa-air-l-apply-pguards-loop (vnames pguards st acc)
+  (cond
+    ((or (null vnames) (null pguards))
+     (cons (xa-rev-prepend acc vnames) st))
+    ((null (car pguards))
+     (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) st (cons (car vnames) acc)))
+    (t
+     (let ((r (xa-air-l-emit1 "pg" "val" "h.check"
+                (list (list 'imm-kind (car pguards)) (list 'var (car vnames))) st)))
+       (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))))
+
 ;; Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
 (def xa-air-l-apply-retguards-loop (rvars rguards st acc)
   (cond
@@ -59796,11 +59815,16 @@
          ((fx> retcnt 8)
           (xa-air-l-cont (list 'err (cat "air-lower: call exceeds max 8 return values calling " fname)) kstk st0))
          ((and eff-tail (equal fname (xa-air-l-st-fn st0)) (fx= (xa-list-len vnames) (xa-air-l-st-arity st0)))
-          (->> st0
-            xa-air-l-st-set-loophdr
-            (xa-air-l-close-blk
-              (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt vargs)) nil nil))
-            (xa-air-l-cont (list 'term) kstk)))
+          (let* ((pguards (xa-air-l-st-pguards st0))
+                 (pgr (if (null pguards)
+                        (cons vnames st0)
+                        (xa-air-l-apply-pguards-loop vnames pguards st0 nil)))
+                 (cvargs (xa-air-l-map-vars (car pgr) nil)))
+            (->> (cdr pgr)
+              xa-air-l-st-set-loophdr
+              (xa-air-l-close-blk
+                (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
+              (xa-air-l-cont (list 'term) kstk))))
          ((and eff-tail (not has-rg) (fx= retcnt (xa-air-l-st-retcnt st0)))
           (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
@@ -60366,7 +60390,7 @@
                    (eu (xa-air-l-seed-param-env params (map) (map)))
                    (used0 (cdr eu))
                    (st-lam1 (xa-air-l-st-mk-lam st lam-name (xa-list-len params) retcnt
-                              fn-sigs0 self-tgt nlam-id sq root0 used0))
+                              fn-sigs0 self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0))
                    (st-ent0 (xa-air-l-open-blk "entry" params nil st-lam1))
                    (cap-res (if (null caps)
                               (cons (map) st-ent0)
@@ -62219,7 +62243,7 @@
               (sq (xa-air-l-scan-setq-names body))
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
-              (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt))
+              (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
               (st0a (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq fname))
               (st-ent (xa-air-l-open-blk "entry" params nil st0a))
               (prep (if (not has-pguards)
@@ -135615,6 +135639,30 @@
          (if (null hit) "vec" hit)))
       (t "vec"))))
 
+;; Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil.
+(def xa-typ-vec-tag-type-in-op (hn args stypes sound-p)
+  (if (null sound-p)
+    (xa-typ-vec-tag-type-in args stypes)
+    (let ((st (xa-typ-vec-tag-type args)))
+      (cond
+        ((not (equal st "vec"))
+         (let ((rec (xa-typ-stypes-rec st stypes)))
+           (if (or (null rec) (< (car rec) 0) (not (equal (xa-list-len args) (+ (car rec) 1))))
+             "vec"
+             (let* ((nf (car rec))
+                    (ftypes (cdr rec))
+                    (isgen (xa-typ-stypes-generic-p st stypes))
+                    (israwf64 (and (null isgen) (>= nf 1) (<= nf 6) (xa-typ-all-f64-fields-p ftypes)))
+                    (israwi64 (if israwf64 nil (and (null isgen) (>= nf 1) (<= nf 6) (xa-typ-all-i64-fields-p ftypes)))))
+               (cond
+                 ((equal hn "__xa_raw_f64_struct") (if israwf64 st "vec"))
+                 ((equal hn "__xa_raw_i64_struct") (if israwi64 st "vec"))
+                 (t (if (or israwf64 israwi64) "vec" st)))))))
+        ((and (equal hn "vec") (pairp args) (numberp (car args)))
+         (let ((hit (xa-sb-get-val (cat "datatag:" (str (car args))) stypes)))
+           (if (null hit) "vec" hit)))
+        (t "vec")))))
+
 ;; Looks up a struct or ADT record in `stypes`, normalizing bare names with the `"struct:"` prefix.
 (def xa-typ-stypes-rec (sname stypes)
   (if (null stypes)
@@ -135681,33 +135729,35 @@
   (let ((frec (xa-sb-get-val hn funs)))
     (if (null frec) nil (xa-typ-body-is-raw-i64-ref-p (nth 3 frec)))))
 
-;; Returns a struct field's gradual type, conservatively widening raw-i64 struct fields to `0` during
-;; return-type inference.
+;; Returns a struct field's gradual type. Under sound/inference modes (`(nth 4 state)` non-nil), only
+;; unforgeable raw-f64 structs guarantee their field type (`"f64"`); boxed and raw-i64 structs widen to `0`.
 (def xa-typ-st-field-for (sname idx state)
   (let ((ft (xa-typ-st-field sname idx (nth 2 state))))
-    (if (and (nth 4 state) (equal ft 1))
+    (if (null (nth 4 state))
+      ft
       (let ((rec (xa-typ-stypes-rec sname (nth 2 state))))
         (if (and (not (null rec))
+              (null (xa-typ-stypes-generic-p sname (nth 2 state)))
               (>= (car rec) 1)
               (<= (car rec) 6)
-              (xa-typ-all-i64-fields-p (cdr rec)))
-          0
-          ft))
-      ft)))
+              (xa-typ-all-f64-fields-p (cdr rec))
+              (equal ft "f64"))
+          "f64"
+          0)))))
 
-;; Looks up a callee's gradual return type (widening raw-i64 accessors in infer mode and treating direct
-;; self-calls as `"__err__"` bottom).
+;; Looks up a callee's gradual return type (widening raw-i64 accessors in infer/sound mode and treating
+;; direct self-calls as `"__err__"` bottom in return-inference mode).
 (def xa-typ-eval-fn-ret (hn kstk state)
   (let* ((fhit (xa-sb-get-val hn (nth 1 state)))
          (rt (if (null fhit) 0 (cdr fhit))))
     (cond
       ((not (equal rt 0))
-       (if (and (nth 4 state)
+       (if (and (not (null (nth 4 state)))
              (equal rt 1)
              (xa-typ-fn-is-raw-i64-p hn (nth 5 state)))
          (xa-typ-cont 0 kstk state)
          (xa-typ-cont rt kstk state)))
-      ((and (nth 4 state) (equal hn (car state)))
+      ((and (eq (nth 4 state) t) (equal hn (car state)))
        (xa-typ-cont "__err__" kstk state))
       (t (xa-typ-cont 0 kstk state)))))
 
@@ -135735,7 +135785,7 @@
          ((or (equal hn "vec")
             (equal hn "__xa_raw_f64_struct")
             (equal hn "__xa_raw_i64_struct"))
-          (xa-typ-cont (xa-typ-vec-tag-type-in args (nth 2 state)) kstk state))
+          (xa-typ-cont (xa-typ-vec-tag-type-in-op hn args (nth 2 state) (nth 4 state)) kstk state))
          ((equal hn "__xa_raw_f64_ref") (xa-typ-cont "f64" kstk state))
          ((equal hn "__xa_raw_i64_ref") (xa-typ-cont 0 kstk state))
          ((equal hn "vec-set")
@@ -140102,7 +140152,7 @@
            (globs (xa-nth-safe 7 ctxinfo))
            (ftypes (if (null typtbl) nil (car typtbl)))
            (stypes (if (null typtbl) nil (car (cdr typtbl))))
-           (tstate (list curfn ftypes stypes mset nil funs)))
+           (tstate (list curfn ftypes stypes mset 'sound funs)))
       (xa-o2-tf-loop (list (list expr lex tenv sfenv)) totalset tstate funs ftypes stypes globs mset))))
 
 ;; Dominating Pure-Call & Pure-Read Common Subexpression Elimination (-O2 CSE)
@@ -140816,7 +140866,7 @@
   (let* ((typtbl (nth 3 ctxinfo))
          (ftypes (if (null typtbl) nil (car typtbl)))
          (stypes (if (null typtbl) nil (car (cdr typtbl)))))
-    (xa-typ-infer-val expr tenv (list (nth 0 ctxinfo) ftypes stypes mset nil (nth 1 ctxinfo)))))
+    (xa-typ-infer-val expr tenv (list (nth 0 ctxinfo) ftypes stypes mset 'sound (nth 1 ctxinfo)))))
 
 ;; Verifies every field expression of a raw-f64/raw-i64 struct has the exact required element type before
 ;; SRA eliminates its tag check.
@@ -141191,8 +141241,36 @@
          (globs (xa-nth-safe 7 ctxinfo))
          (ftypes (if (null typtbl) nil (car typtbl)))
          (stypes (if (null typtbl) nil (car (cdr typtbl))))
-         (tstate (list curfn ftypes stypes mset nil funs)))
+         (tstate (list curfn ftypes stypes mset 'sound funs)))
     (xa-o2-strict-fixnum-p expr sfenv shad tenv tstate totalset globs)))
+
+;; Evaluates sound gradual types for each element of a `(vec ...)` constructor expression.
+(def xa-o2-rw-elem-types-loop (xs tenv mset ctxinfo acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-o2-rw-elem-types-loop (cdr xs) tenv mset ctxinfo
+      (cons (xa-o2-rw-infer-typ (car xs) tenv mset ctxinfo) acc))))
+
+;; Returns the list of sound element types when `rhs` is an unshadowed `(vec ...)` constructor, else nil.
+(def xa-o2-rw-vec-elem-types (rhs shad tenv mset ctxinfo)
+  (if (and (pairp rhs)
+        (symbolp (car rhs))
+        (equal (str (car rhs)) "vec")
+        (null (xa-o2-shadowed-p "vec" shad))
+        (pairp (cdr rhs)))
+    (xa-o2-rw-elem-types-loop (cdr rhs) tenv mset ctxinfo nil)
+    nil))
+
+;; Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
+(def xa-o2-rw-bind-let-cvenv (rbnds allb oshad otenv ocv mset ctxinfo acc)
+  (if (null rbnds)
+    acc
+    (let* ((b (car rbnds))
+           (bnm (str (xa-mac-bnd-var b)))
+           (cv (if (or (not (null (xa-sb-has-p bnm mset))) (> (xa-o2-bce-count-bnd allb bnm 0) 1))
+                 nil
+                 (xa-o2-rw-vec-elem-types (nth 1 b) oshad otenv mset ctxinfo))))
+      (xa-o2-rw-bind-let-cvenv (cdr rbnds) allb oshad otenv ocv mset ctxinfo (xa-avl-put bnm cv acc)))))
 
 ;; Extends `tenv` across parallel `let` bindings with inferred types of unmutated RHSs.
 (def xa-o2-rw-bind-let-tenv (rbnds otenv mset ctxinfo acc)
@@ -141359,63 +141437,64 @@
       (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil))))
 
 ;; Explicit-stack list driver for `-O2` bottom-up AST simplification and constructor expansion.
-(def xa-o2-rw-list (xs shad tenv sfenv kstk mset globs ctxinfo)
+(def xa-o2-rw-list (xs shad tenv sfenv cvenv kstk mset globs ctxinfo)
   (if (null xs)
     (xa-o2-rw-cont nil kstk mset globs ctxinfo)
-    (xa-o2-rw-eval (car xs) shad tenv sfenv (cons (list 0 nil (cdr xs) shad tenv sfenv) kstk) mset globs ctxinfo)))
+    (xa-o2-rw-eval (car xs) shad tenv sfenv cvenv (cons (list 0 nil (cdr xs) shad tenv sfenv cvenv) kstk) mset globs ctxinfo)))
 
 ;; Explicit-stack rewriter simplifying `case` clause bodies while preserving key datums.
-(def xa-o2-rw-clauses (cls shad tenv sfenv kstk mset globs ctxinfo)
+(def xa-o2-rw-clauses (cls shad tenv sfenv cvenv kstk mset globs ctxinfo)
   (if (null cls)
     (xa-o2-rw-cont nil kstk mset globs ctxinfo)
     (let ((cl0 (car cls)))
-      (xa-o2-rw-list (cdr cl0) shad tenv sfenv (cons (list 4 nil (cdr cls) (car cl0) shad tenv sfenv) kstk) mset globs ctxinfo))))
+      (xa-o2-rw-list (cdr cl0) shad tenv sfenv cvenv (cons (list 4 nil (cdr cls) (car cl0) shad tenv sfenv cvenv) kstk) mset globs ctxinfo))))
 
-;; Explicit-stack `-O2` rewriter evaluating `let`/`let*` RHSs and threading updated `shad`, `tenv`, and `sfenv`.
-(def xa-o2-rw-let (hd args shad tenv sfenv kstk mset globs ctxinfo)
+;; Explicit-stack `-O2` rewriter evaluating `let`/`let*` RHSs and threading updated `shad`, `tenv`, `sfenv`, and `cvenv`.
+(def xa-o2-rw-let (hd args shad tenv sfenv cvenv kstk mset globs ctxinfo)
   (let* ((bnds (car args))
          (body (cdr args)))
     (if (null bnds)
-      (xa-o2-rw-list body shad tenv sfenv (cons (list 9 hd nil shad tenv sfenv nil nil) kstk) mset globs ctxinfo)
+      (xa-o2-rw-list body shad tenv sfenv cvenv (cons (list 9 hd nil shad tenv sfenv nil nil) kstk) mset globs ctxinfo)
       (let* ((b0 (car bnds))
              (isstar (equal (str hd) "let*")))
-        (xa-o2-rw-eval (nth 1 b0) shad tenv sfenv (cons (list 2 hd nil (cdr bnds) body (car b0) shad isstar shad tenv tenv sfenv sfenv nil) kstk) mset globs ctxinfo)))))
+        (xa-o2-rw-eval (nth 1 b0) shad tenv sfenv cvenv (cons (list 2 hd nil (cdr bnds) body (car b0) shad isstar shad tenv tenv sfenv sfenv cvenv cvenv nil) kstk) mset globs ctxinfo)))))
 
 ;; Explicit-stack `-O2` rewriter simplifying every test and body expression of a `cond` form.
-(def xa-o2-rw-cond (hd args shad tenv sfenv kstk mset globs ctxinfo)
+(def xa-o2-rw-cond (hd args shad tenv sfenv cvenv kstk mset globs ctxinfo)
   (if (null args)
     (xa-o2-rw-cont (list hd) kstk mset globs ctxinfo)
-    (xa-o2-rw-list (car args) shad tenv sfenv (cons (list 3 nil (cdr args) shad tenv sfenv) kstk) mset globs ctxinfo)))
+    (xa-o2-rw-list (car args) shad tenv sfenv cvenv (cons (list 3 nil (cdr args) shad tenv sfenv cvenv) kstk) mset globs ctxinfo)))
 
 ;; Core explicit-stack `-O2` bottom-up AST rewriter dispatching special forms, shadowing, and simplification.
-(def xa-o2-rw-eval (expr shad tenv sfenv kstk mset globs ctxinfo)
+(def xa-o2-rw-eval (expr shad tenv sfenv cvenv kstk mset globs ctxinfo)
   (if (null (pairp expr))
     (xa-o2-rw-cont expr kstk mset globs ctxinfo)
     (let* ((hd (car expr))
            (args (cdr expr)))
       (if (null (symbolp hd))
-        (xa-o2-rw-list expr shad tenv sfenv kstk mset globs ctxinfo)
+        (xa-o2-rw-list expr shad tenv sfenv cvenv kstk mset globs ctxinfo)
         (let ((hn (str hd)))
           (cond
             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
              (xa-o2-rw-cont expr kstk mset globs ctxinfo))
             ((or (equal hn "let") (equal hn "let*"))
-             (xa-o2-rw-let hd args shad tenv sfenv kstk mset globs ctxinfo))
+             (xa-o2-rw-let hd args shad tenv sfenv cvenv kstk mset globs ctxinfo))
             ((equal hn "cond")
-             (xa-o2-rw-cond hd args shad tenv sfenv kstk mset globs ctxinfo))
+             (xa-o2-rw-cond hd args shad tenv sfenv cvenv kstk mset globs ctxinfo))
             ((equal hn "mv-let")
-             (xa-o2-rw-eval (nth 1 args) shad tenv sfenv (cons (list 6 (car args) (cdr (cdr args)) (xa-sym-set-add-list (car args) shad) (xa-typ-env-shadow (car args) tenv) (xa-o2-sfenv-shadow (car args) sfenv)) kstk) mset globs ctxinfo))
+             (xa-o2-rw-eval (nth 1 args) shad tenv sfenv cvenv (cons (list 6 (car args) (cdr (cdr args)) (xa-sym-set-add-list (car args) shad) (xa-typ-env-shadow (car args) tenv) (xa-o2-sfenv-shadow (car args) sfenv) (xa-o2-sfenv-shadow (car args) cvenv)) kstk) mset globs ctxinfo))
             ((equal hn "lambda")
              (let* ((nshad (xa-sym-set-add-list (car args) shad))
                     (ntenv (xa-typ-env-shadow (car args) tenv))
-                    (nsf (xa-o2-sfenv-shadow (car args) sfenv)))
-               (xa-o2-rw-list (cdr args) nshad ntenv nsf (cons (list 1 (list hd (car args))) kstk) mset globs ctxinfo)))
+                    (nsf (xa-o2-sfenv-shadow (car args) sfenv))
+                    (ncv (xa-o2-sfenv-shadow (car args) cvenv)))
+               (xa-o2-rw-list (cdr args) nshad ntenv nsf ncv (cons (list 1 (list hd (car args))) kstk) mset globs ctxinfo)))
             ((equal hn "__xa_setq")
-             (xa-o2-rw-list (cdr args) shad tenv sfenv (cons (list 1 (list hd (car args))) kstk) mset globs ctxinfo))
+             (xa-o2-rw-list (cdr args) shad tenv sfenv cvenv (cons (list 1 (list hd (car args))) kstk) mset globs ctxinfo))
             ((equal hn "case")
-             (xa-o2-rw-eval (car args) shad tenv sfenv (cons (list 5 hd (cdr args) shad tenv sfenv) kstk) mset globs ctxinfo))
+             (xa-o2-rw-eval (car args) shad tenv sfenv cvenv (cons (list 5 hd (cdr args) shad tenv sfenv cvenv) kstk) mset globs ctxinfo))
             (t
-             (xa-o2-rw-list args shad tenv sfenv (cons (list 8 hd shad tenv) kstk) mset globs ctxinfo))))))))
+             (xa-o2-rw-list args shad tenv sfenv cvenv (cons (list 8 hd shad tenv cvenv) kstk) mset globs ctxinfo))))))))
 
 ;; Continuation handler for `xa-o2-rw-eval` applying call simplification, ctor expansion, `let`/`mv-let`/`case` folding.
 (def xa-o2-rw-cont (val kstk mset globs ctxinfo)
@@ -141430,7 +141509,7 @@
                 (todo (nth 2 fr)))
            (if (null todo)
              (xa-o2-rw-cont (reverse ndone) rem mset globs ctxinfo)
-             (xa-o2-rw-eval (car todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (cons (list 0 ndone (cdr todo) (nth 3 fr) (nth 4 fr) (nth 5 fr)) rem) mset globs ctxinfo))))
+             (xa-o2-rw-eval (car todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (cons (list 0 ndone (cdr todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem) mset globs ctxinfo))))
         ((equal kind 1)
          (xa-o2-rw-cont (xa-append-fast (nth 1 fr) val) rem mset globs ctxinfo))
         ((equal kind 2)
@@ -141446,7 +141525,9 @@
                 (otenv (nth 10 fr))
                 (csf (nth 11 fr))
                 (osf (nth 12 fr))
-                (renvs (nth 13 fr))
+                (ccv (nth 13 fr))
+                (ocv (nth 14 fr))
+                (renvs (nth 15 fr))
                 (nrenvs (if isstar (cons (list cshad ctenv csf) renvs) renvs))
                 (bnm (str (xa-mac-bnd-var (list vsym nil))))
                 (nshad (if isstar (xa-avl-put bnm t cshad) cshad))
@@ -141457,21 +141538,26 @@
                 (nsf (if isstar
                        (let ((bs (if (not (null (xa-sb-has-p bnm mset))) nil (xa-o2-rw-strict-fixnum-p val csf cshad ctenv mset ctxinfo))))
                          (xa-avl-put bnm (if bs t nil) csf))
-                       csf)))
+                       csf))
+                (ncv (if isstar
+                       (let ((bv (if (not (null (xa-sb-has-p bnm mset))) nil (xa-o2-rw-vec-elem-types val cshad ctenv mset ctxinfo))))
+                         (xa-avl-put bnm bv ccv))
+                       ccv)))
            (if (null btodo)
              (let* ((rbnds (if isstar nil (reverse ndone)))
                     (fshad (if isstar nshad (xa-sym-set-add-list (xa-o2-let-bnd-names rbnds nil) cshad)))
                     (ftenv (if isstar ntenv (xa-o2-rw-bind-let-tenv rbnds otenv mset ctxinfo otenv)))
-                    (fsf (if isstar nsf (xa-o2-rw-bind-let-sfenv rbnds rbnds oshad otenv osf mset ctxinfo osf))))
-               (xa-o2-rw-list body fshad ftenv fsf (cons (list 9 hd rbnds oshad otenv osf ndone nrenvs) rem) mset globs ctxinfo))
+                    (fsf (if isstar nsf (xa-o2-rw-bind-let-sfenv rbnds rbnds oshad otenv osf mset ctxinfo osf)))
+                    (fcv (if isstar ncv (xa-o2-rw-bind-let-cvenv rbnds rbnds oshad otenv ocv mset ctxinfo ocv))))
+               (xa-o2-rw-list body fshad ftenv fsf fcv (cons (list 9 hd rbnds oshad otenv osf ndone nrenvs) rem) mset globs ctxinfo))
              (let ((bn (car btodo)))
-               (xa-o2-rw-eval (nth 1 bn) nshad ntenv nsf (cons (list 2 hd ndone (cdr btodo) body (car bn) nshad isstar oshad ntenv otenv nsf osf nrenvs) rem) mset globs ctxinfo)))))
+               (xa-o2-rw-eval (nth 1 bn) nshad ntenv nsf ncv (cons (list 2 hd ndone (cdr btodo) body (car bn) nshad isstar oshad ntenv otenv nsf osf ncv ocv nrenvs) rem) mset globs ctxinfo)))))
         ((equal kind 3)
          (let* ((ndone (cons val (nth 1 fr)))
                 (todo (nth 2 fr)))
            (if (null todo)
              (xa-o2-rw-cont (cons 'cond (reverse ndone)) rem mset globs ctxinfo)
-             (xa-o2-rw-list (car todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (cons (list 3 ndone (cdr todo) (nth 3 fr) (nth 4 fr) (nth 5 fr)) rem) mset globs ctxinfo))))
+             (xa-o2-rw-list (car todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (cons (list 3 ndone (cdr todo) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem) mset globs ctxinfo))))
         ((equal kind 4)
          (let* ((ncl (cons (nth 3 fr) val))
                 (ndone (cons ncl (nth 1 fr)))
@@ -141479,17 +141565,17 @@
            (if (null todo)
              (xa-o2-rw-cont (reverse ndone) rem mset globs ctxinfo)
              (let ((nxt (car todo)))
-               (xa-o2-rw-list (cdr nxt) (nth 4 fr) (nth 5 fr) (nth 6 fr) (cons (list 4 ndone (cdr todo) (car nxt) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem) mset globs ctxinfo)))))
+               (xa-o2-rw-list (cdr nxt) (nth 4 fr) (nth 5 fr) (nth 6 fr) (nth 7 fr) (cons (list 4 ndone (cdr todo) (car nxt) (nth 4 fr) (nth 5 fr) (nth 6 fr) (nth 7 fr)) rem) mset globs ctxinfo)))))
         ((equal kind 5)
-         (xa-o2-rw-clauses (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (cons (list 10 (nth 1 fr) val (nth 3 fr)) rem) mset globs ctxinfo))
+         (xa-o2-rw-clauses (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (cons (list 10 (nth 1 fr) val (nth 3 fr)) rem) mset globs ctxinfo))
         ((equal kind 6)
-         (xa-o2-rw-list (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (cons (list 7 (nth 1 fr) val) rem) mset globs ctxinfo))
+         (xa-o2-rw-list (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (cons (list 7 (nth 1 fr) val) rem) mset globs ctxinfo))
         ((equal kind 7)
          (xa-o2-rw-cont (xa-o2-simplify-mvlet (nth 1 fr) (nth 2 fr) val) rem mset globs ctxinfo))
         ((equal kind 8)
          (let* ((c1 (xa-o2-simplify-call (nth 1 fr) val (nth 2 fr)))
                 (exp (if (and (pairp c1) (eq (car c1) (nth 1 fr)))
-                       (xa-o2-try-expand-ctor-call (str (nth 1 fr)) val (nth 2 fr) ctxinfo (nth 3 fr) mset)
+                       (xa-o2-try-expand-ctor-call (str (nth 1 fr)) val (nth 2 fr) ctxinfo (nth 3 fr) (nth 4 fr) mset)
                        nil)))
            (xa-o2-rw-cont (if (null exp) c1 (cdr exp)) rem mset globs ctxinfo)))
         ((equal kind 9)
@@ -141580,7 +141666,7 @@
 (def xa-o2-ctor-arg-match-p (arg pt tenv mset curfn ftypes stypes funs)
   (if (or (null pt) (equal pt 0) (equal pt "bool"))
     t
-    (let ((atyp (xa-typ-eval arg tenv nil (list curfn ftypes stypes mset nil funs))))
+    (let ((atyp (xa-typ-eval arg tenv nil (list curfn ftypes stypes mset 'sound funs))))
       (equal atyp pt))))
 
 ;; Verifies every call argument satisfies `xa-o2-ctor-arg-match-p` so inlining skips no required parameter type check.
@@ -141728,18 +141814,42 @@
     (not (null (xa-sb-has-p (str a) tenv)))
     (null (xa-sb-has-p (str a) mset))))
 
-;; Confirms an expanded constructor/accessor expression statically preserves its declared return type.
+;; Confirms an expanded constructor/accessor expression statically preserves its declared return type
+;; under sound type evaluation (never trusting unchecked boxed-struct fields).
 (def xa-o2-ctor-ret-ok-p (hn bh b0 params ptypes rtype ftypes stypes funs)
   (cond
     ((or (null rtype) (equal rtype 0) (equal rtype "bool")) t)
     ((and (equal bh "__xa_raw_i64_ref") (equal rtype 1)) t)
     (t
      (let ((cenv (xa-typ-env-bind-params params ptypes nil)))
-       (equal (xa-typ-eval b0 cenv nil (list hn ftypes stypes nil nil funs)) rtype)))))
+       (equal (xa-typ-eval b0 cenv nil (list hn ftypes stypes nil 'sound funs)) rtype)))))
+
+;; Checks whether an accessor's field at `idx` is statically proven to satisfy its declared return type
+;; `rtype`, via a trivial return type, an unmutated local constructed via `(vec ...)`, or a direct `(vec ...)`.
+(def xa-o2-ctor-field-proven-p (arg idx rtype shad tenv cvenv mset curfn ftypes stypes funs)
+  (cond
+    ((or (null rtype) (equal rtype 0) (equal rtype "bool")) t)
+    ((symbolp arg)
+     (if (not (null (xa-sb-has-p (str arg) mset)))
+       nil
+       (let ((ets (xa-sb-get-val (str arg) cvenv)))
+         (and (not (null ets))
+              (>= idx 0)
+              (< idx (xa-list-len ets))
+              (equal (nth idx ets) rtype)))))
+    ((and (pairp arg)
+          (symbolp (car arg))
+          (equal (str (car arg)) "vec")
+          (null (xa-o2-shadowed-p "vec" shad)))
+     (let ((elems (cdr arg)))
+       (and (>= idx 0)
+            (< idx (xa-list-len elems))
+            (equal (xa-typ-eval (nth idx elems) tenv nil (list curfn ftypes stypes mset 'sound funs)) rtype))))
+    (t nil)))
 
 ;; Hygienically expands direct calls to generated struct/ADT constructors, accessors, and predicates so
-;; `-O2` SRA/CSE can optimize them.
-(def xa-o2-try-expand-ctor-call (hn args shad ctxinfo tenv mset)
+;; `-O2` SRA/CSE can optimize them without dropping required field return guards on forged boxed structs/ADTs.
+(def xa-o2-try-expand-ctor-call (hn args shad ctxinfo tenv cvenv mset)
   (let* ((curfn (nth 0 ctxinfo))
          (funs (nth 1 ctxinfo))
          (tfn (nth 2 ctxinfo))
@@ -141787,7 +141897,8 @@
                          (xa-o2-ctor-local-immut-sym-p (car args) tenv mset)
                          (xa-o2-adt-acc-body-p b0 (str (car params)) shad)
                          (xa-o2-ctor-body-hygienic-p b0 params (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref" "error") shad tenv)
-                         (xa-o2-ctor-arg-match-p (car args) (car ptypes) tenv mset curfn ftypes stypes funs))
+                         (xa-o2-ctor-arg-match-p (car args) (car ptypes) tenv mset curfn ftypes stypes funs)
+                         (xa-o2-ctor-field-proven-p (car args) (nth 2 (nth 2 b0)) rtype shad tenv cvenv mset curfn ftypes stypes funs))
                        (cons 'expanded (xa-o2-ctor-subst-eval b0 params args nil)))
                       ((and (equal arity 1)
                          (not (null fthit))
@@ -141801,7 +141912,9 @@
                          (>= (nth 2 b0) 1)
                          (xa-o2-ctor-body-hygienic-p b0 params (list bh) shad tenv)
                          (xa-o2-ctor-arg-match-p (car args) (car ptypes) tenv mset curfn ftypes stypes funs)
-                         (xa-o2-ctor-ret-ok-p hn bh b0 params ptypes rtype ftypes stypes funs))
+                         (or (xa-o2-ctor-ret-ok-p hn bh b0 params ptypes rtype ftypes stypes funs)
+                             (and (equal bh "vec-ref")
+                                  (xa-o2-ctor-field-proven-p (car args) (nth 2 b0) rtype shad tenv cvenv mset curfn ftypes stypes funs))))
                        (cons 'expanded (list (car b0) (car args) (nth 2 b0))))
                       ((and (equal arity 1)
                          (or (null fthit) (equal (xa-list-len ptypes) 1))
@@ -141815,7 +141928,7 @@
 ;; Iterates `-O2` AST rewriting on one function body up to 5 rounds with precomputed parameter shadow set `pseed`, returning `(body . changed-p)`.
 (def xa-o2-rw-fixpt-pseed (body pseed funs mset globs ctxinfo tenv0 sfenv0 iter chg)
   (let* ((nshad (xa-o2-bshad-loop body pseed))
-         (nbody (xa-o2-rw-list body nshad tenv0 sfenv0 nil mset globs ctxinfo)))
+         (nbody (xa-o2-rw-list body nshad tenv0 sfenv0 nil nil mset globs ctxinfo)))
     (cond
       ((equal nbody body) (cons nbody chg))
       ((>= iter 4) (cons nbody t))
@@ -141938,9 +142051,9 @@
     (let* ((bnds (car args))
            (lbody (cdr args))
            (nshad (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) shad))
-           (ahit (xa-o2-lin-find-cdr-alias bnds active shad 0)))
+           (ahit (if active (xa-o2-lin-find-cdr-alias bnds active shad 0) nil)))
       (if (null ahit)
-        (let* ((isshad (xa-o2-bnd-names-has-p bnds active))
+        (let* ((isshad (if active (xa-o2-bnd-names-has-p bnds active) nil))
                (nact (if isshad nil active))
                (s1 (xa-o2-lin-push-seq lbody tail nact nshad rem)))
           (cons t (xa-o2-lin-push-all-nontail (xa-o2-collect-rhss bnds nil) active shad s1)))
@@ -141973,11 +142086,11 @@
                    (rest (cdr bnds))
                    (rscope (if (null rest) lbody (list (cons 'let* (cons rest lbody)))))
                    (nshad (xa-avl-put v0 t shad)))
-              (if (and (null (xa-sb-has-p "cdr" shad)) (xa-o2-is-cdr-of-p rhs0 active))
+              (if (and active (null (xa-sb-has-p "cdr" shad)) (xa-o2-is-cdr-of-p rhs0 active))
                 (if (and (not (equal v0 active)) (xa-exprs-use-var-p rscope active))
                   nil
                   (cons t (xa-o2-lin-push-seq rscope tail v0 nshad rem)))
-                (let* ((nact (if (equal v0 active) nil active))
+                (let* ((nact (if (and active (equal v0 active)) nil active))
                        (s1 (xa-o2-lin-push-seq rscope tail nact nshad rem)))
                   (cons t (cons (list rhs0 nil active shad) s1)))))))))))
 
@@ -142023,9 +142136,8 @@
            (active (nth 2 it))
            (shad (nth 3 it)))
       (cond
-        ((null active) (xa-o2-lin-loop rem fname arity k has-reuse))
         ((symbolp expr)
-         (if (equal (str expr) active)
+         (if (and active (equal (str expr) active))
            nil
            (xa-o2-lin-loop rem fname arity k has-reuse)))
         ((null (pairp expr)) (xa-o2-lin-loop rem fname arity k has-reuse))
@@ -142036,11 +142148,13 @@
              (xa-o2-lin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k has-reuse)
              (let ((hn (str hd)))
                (cond
-                 ((equal hn active) nil)
+                 ((and active (equal hn active)) nil)
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-lin-loop rem fname arity k has-reuse))
                  ((equal hn "with-arena")
-                  (if (xa-exprs-use-var-p args active) nil (xa-o2-lin-loop rem fname arity k has-reuse)))
+                  (if (and active (xa-exprs-use-var-p args active))
+                    nil
+                    (xa-o2-lin-loop (xa-o2-lin-push-all-nontail args nil shad rem) fname arity k has-reuse)))
                  ((equal hn "__xa_uniq")
                   (xa-o2-lin-loop (if (pairp (cdr args)) (cons (list (nth 1 args) tail active shad) rem) rem) fname arity k has-reuse))
                  ((equal hn "if")
@@ -142068,7 +142182,7 @@
                         (null (xa-o2-sc-all-syms-p (car args))))
                     nil
                     (let* ((vars (car args))
-                           (nact (if (xa-euv-sym-in-list-p vars active) nil active))
+                           (nact (if (and active (xa-euv-sym-in-list-p vars active)) nil active))
                            (nshad (xa-sym-set-add-list vars shad))
                            (s1 (xa-o2-lin-push-seq (cdr (cdr args)) tail nact nshad rem)))
                       (xa-o2-lin-loop (cons (list (nth 1 args) nil active shad) s1) fname arity k has-reuse))))
@@ -142076,22 +142190,24 @@
                   (cond
                     ((or (null (pairp args)) (null (xa-o2-sc-all-syms-p (car args))))
                      nil)
-                    ((and (not (xa-euv-sym-in-list-p (car args) active)) (xa-exprs-use-var-p (cdr args) active))
+                    ((and active (not (xa-euv-sym-in-list-p (car args) active)) (xa-exprs-use-var-p (cdr args) active))
                      nil)
-                    (t (xa-o2-lin-loop rem fname arity k has-reuse))))
+                    (t
+                     (let ((nshad (xa-sym-set-add-list (car args) shad)))
+                       (xa-o2-lin-loop (xa-o2-lin-push-all-nontail (cdr args) nil nshad rem) fname arity k has-reuse)))))
                  ((equal hn "__xa_setq")
                   (cond
                     ((or (null (pairp args))
                        (null (symbolp (car args)))
                        (null (pairp (cdr args))))
                      nil)
-                    ((equal (str (car args)) active) nil)
+                    ((and active (equal (str (car args)) active)) nil)
                     (t
                      (xa-o2-lin-loop (cons (list (nth 1 args) nil active shad) rem) fname arity k has-reuse))))
-                 ((xa-o2-lin-safe-read-p hn args active shad)
+                 ((and active (xa-o2-lin-safe-read-p hn args active shad))
                   (xa-o2-lin-loop rem fname arity k has-reuse))
                  ((and (equal hn fname) (null (xa-sb-has-p hn shad)))
-                  (if (or (null tail) (not (equal (xa-list-len args) arity)))
+                  (if (or (null tail) (null active) (not (equal (xa-list-len args) arity)))
                     nil
                     (let ((akres (xa-o2-lin-self-arg-k (nth k args) active shad)))
                       (if (null akres)
@@ -142596,7 +142712,9 @@
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-vlin-loop rem fname arity k funs has-reuse))
                  ((equal hn "with-arena")
-                  (if (and active (xa-exprs-use-var-p args active)) nil (xa-o2-vlin-loop rem fname arity k funs has-reuse)))
+                  (if (and active (xa-exprs-use-var-p args active))
+                    nil
+                    (xa-o2-vlin-loop (xa-o2-vlin-push-nontail args nil shad rem) fname arity k funs has-reuse)))
                  ((equal hn "__xa_uniq")
                   (xa-o2-vlin-loop (if (pairp (cdr args)) (cons (list (nth 1 args) tail active shad) rem) rem) fname arity k funs has-reuse))
                  ((equal hn "if")
@@ -142736,9 +142854,27 @@
         (t
          (xa-o2-vlin-merge-ext (cdr args) (cdr flags) shad mod (cons 0 acc)))))))
 
+;; Intersects self-call arguments against flat-vector FBIP flags, accepting fresh vectors or unshadowed
+;; parameter pass-through/in-place updates.
+(def xa-o2-vlin-merge-self (args params flags shad lshad mod acc)
+  (if (null flags)
+    (reverse acc)
+    (let* ((flg (car flags))
+           (a0 (car args))
+           (pn (str (car params))))
+      (cond
+        ((equal flg 0)
+         (xa-o2-vlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))
+        ((or (xa-o2-fresh-vec-p a0 shad mod)
+             (and (null (xa-sb-has-p pn lshad))
+                  (not (null (xa-o2-vlin-self-arg-k a0 pn shad (xa-cmod-xcmfuns mod))))))
+         (xa-o2-vlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 1 acc)))
+        (t
+         (xa-o2-vlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))))))
+
 ;; Records a direct call site against the flat-vector FBIP table, marking escape on arity mismatch and
-;; skipping self-calls.
-(def xa-o2-vlin-record-call (hname args curfn shad mod tbl)
+;; validating both external and self-calls.
+(def xa-o2-vlin-record-call (hname args curfn shad lshad mod tbl)
   (let ((hit (xa-sb-get hname tbl)))
     (if (null hit)
       tbl
@@ -142749,20 +142885,23 @@
             (cond
               ((not (equal (xa-list-len args) (nth 1 frec)))
                (xa-fp-mark-escape hname tbl))
-              ((equal hname curfn) tbl)
+              ((equal hname curfn)
+               (let ((nflags (xa-o2-vlin-merge-self args (nth 2 frec) (nth 2 ent) shad lshad mod nil)))
+                 (xa-sb-put hname (list (nth 0 ent) 0 nflags) tbl)))
               (t
                (let ((nflags (xa-o2-vlin-merge-ext args (nth 2 ent) shad mod nil)))
                  (xa-sb-put hname (list 1 0 nflags) tbl))))))))))
 
-;; Explicit-stack call-site and escape scanner verifying all external callers pass fresh vectors to
+;; Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear vectors to
 ;; flat-vector FBIP callees.
 (def xa-o2-vlin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
     (let* ((top (car stk))
            (rem (cdr stk))
-           (expr (car top))
-           (shad (cdr top)))
+           (expr (nth 0 top))
+           (shad (nth 1 top))
+           (lshad (nth 2 top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -142774,39 +142913,43 @@
          (let* ((hd (car expr))
                 (args (cdr expr)))
            (if (null (symbolp hd))
-             (xa-o2-vlin-scan-loop (xa-push-exprs-with shad rem expr) curfn mod tbl)
+             (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 expr shad lshad rem) curfn mod tbl)
              (case hd
                (quote (xa-o2-vlin-scan-loop rem curfn mod tbl))
-               (case (xa-o2-vlin-scan-loop (cons (cons (car args) shad) (xa-push-case-clauses (cdr args) shad rem)) curfn mod tbl))
+               (case (xa-o2-vlin-scan-loop (cons (list (car args) shad lshad) (xa-o2-rlin-push-case3 (cdr args) shad lshad rem)) curfn mod tbl))
                (let
                 (let* ((bnds (car args))
-                       (s1 (xa-push-let-rhss bnds shad rem))
-                       (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad)))
-                  (xa-o2-vlin-scan-loop (xa-push-exprs-with nshad s1 (cdr args)) curfn mod tbl)))
+                       (s1 (xa-o2-rlin-push-rhss3 bnds shad lshad rem))
+                       (bnames (xa-o2-let-bnd-names bnds nil))
+                       (nshad (xa-sym-set-add-list bnames shad))
+                       (nlshad (xa-sym-set-add-list bnames lshad)))
+                  (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 (cdr args) nshad nlshad s1) curfn mod tbl)))
                (let*
-                (let ((res (xa-o2-ord-push-letstar (car args) shad rem)))
-                  (xa-o2-vlin-scan-loop (xa-push-exprs-with (car res) (cdr res) (cdr args)) curfn mod tbl)))
+                (let ((res (xa-o2-rlin-scan-letstar (car args) shad lshad rem)))
+                  (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 (cdr args) (nth 0 res) (nth 1 res) (nth 2 res)) curfn mod tbl)))
                (mv-let
-                (let* ((s1 (cons (cons (nth 1 args) shad) rem))
-                       (nshad (xa-sym-set-add-list (car args) shad)))
-                  (xa-o2-vlin-scan-loop (xa-push-exprs-with nshad s1 (cdr (cdr args))) curfn mod tbl)))
+                (let* ((s1 (cons (list (nth 1 args) shad lshad) rem))
+                       (nshad (xa-sym-set-add-list (car args) shad))
+                       (nlshad (xa-sym-set-add-list (car args) lshad)))
+                  (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 (cdr (cdr args)) nshad nlshad s1) curfn mod tbl)))
                (lambda
-                (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                  (xa-o2-vlin-scan-loop (xa-push-exprs-with nshad rem (cdr args)) curfn mod tbl)))
-               (cond (xa-o2-vlin-scan-loop (xa-push-cond-clauses args shad rem) curfn mod tbl))
+                (let* ((nshad (xa-sym-set-add-list (car args) shad))
+                       (nlshad (xa-sym-set-add-list (car args) lshad)))
+                  (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 (cdr args) nshad nlshad rem) curfn mod tbl)))
+               (cond (xa-o2-vlin-scan-loop (xa-o2-rlin-push-cond3 args shad lshad rem) curfn mod tbl))
                (else
                 (let ((hn (str hd)))
                   (if (and (fx> (len hn) 0) (fx= (at hn 0) 95))
                     (cond
                       ((equal hn "__xa_vec_lit") (xa-o2-vlin-scan-loop rem curfn mod tbl))
-                      ((equal hn "__xa_setq") (xa-o2-vlin-scan-loop (cons (cons (nth 1 args) shad) rem) curfn mod tbl))
+                      ((equal hn "__xa_setq") (xa-o2-vlin-scan-loop (cons (list (nth 1 args) shad lshad) rem) curfn mod tbl))
                       (t
-                       (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-vlin-record-call hn args curfn shad mod tbl) tbl)))
-                         (xa-o2-vlin-scan-loop (xa-push-exprs-with shad rem args) curfn mod tbl2))))
-                    (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-vlin-record-call hn args curfn shad mod tbl) tbl)))
-                      (xa-o2-vlin-scan-loop (xa-push-exprs-with shad rem args) curfn mod tbl2)))))))))))))
+                       (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-vlin-record-call hn args curfn shad lshad mod tbl) tbl)))
+                         (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 args shad lshad rem) curfn mod tbl2))))
+                    (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-vlin-record-call hn args curfn shad lshad mod tbl) tbl)))
+                      (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 args shad lshad rem) curfn mod tbl2)))))))))))))
 
-;; Scans every function body in the module to validate external callers of flat-vector FBIP candidates.
+;; Scans every function body in the module to validate callers of flat-vector FBIP candidates.
 (def xa-o2-vlin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
@@ -142816,7 +142959,7 @@
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-vlin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
-               (stk0 (xa-push-exprs-with shad0 nil body))
+               (stk0 (xa-o2-rlin-push3 body shad0 nil nil))
                (tbl2 (xa-o2-vlin-scan-loop stk0 fn mod tbl)))
           (xa-o2-vlin-scan-defuns (cdr names) mod tbl2))))))
 
@@ -142892,7 +143035,7 @@
     (if (null cand)
       out
       (let* ((tbl1 (xa-o2-vlin-scan-defuns names mod cand))
-             (tstk (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)))
+             (tstk (xa-o2-rlin-push3 (xa-cmod-xcmtops mod) nil nil nil))
              (tbl2 (xa-o2-vlin-scan-loop tstk "" mod tbl1)))
         (xa-o2-vlin-finalize names (xa-cmod-xcmfuns mod) tbl2 out)))))
 
@@ -143052,7 +143195,9 @@
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-mlin-loop rem fname arity k funs has-reuse))
                  ((equal hn "with-arena")
-                  (if (and active (xa-exprs-use-var-p args active)) nil (xa-o2-mlin-loop rem fname arity k funs has-reuse)))
+                  (if (and active (xa-exprs-use-var-p args active))
+                    nil
+                    (xa-o2-mlin-loop (xa-o2-mlin-push-nontail args nil shad canread rem) fname arity k funs has-reuse)))
                  ((equal hn "__xa_uniq")
                   (xa-o2-mlin-loop (if (pairp (cdr args)) (cons (list (nth 1 args) tail active shad canread) rem) rem) fname arity k funs has-reuse))
                  ((equal hn "if")
@@ -143197,8 +143342,27 @@
         (t
          (xa-o2-mlin-merge-ext (cdr args) (cdr flags) shad mod (cons 0 acc)))))))
 
-;; Records a direct call site against the HAMT map FBIP table, marking escape on arity mismatch and skipping self-calls.
-(def xa-o2-mlin-record-call (hname args curfn shad mod tbl)
+;; Intersects self-call arguments against HAMT map FBIP flags, accepting fresh maps or unshadowed
+;; parameter pass-through/`map-put`/`put` updates.
+(def xa-o2-mlin-merge-self (args params flags shad lshad mod acc)
+  (if (null flags)
+    (reverse acc)
+    (let* ((flg (car flags))
+           (a0 (car args))
+           (pn (str (car params))))
+      (cond
+        ((equal flg 0)
+         (xa-o2-mlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))
+        ((or (xa-o2-fresh-map-p a0 shad mod)
+             (and (null (xa-sb-has-p pn lshad))
+                  (not (null (xa-o2-mlin-self-arg-k a0 pn shad (xa-cmod-xcmfuns mod))))))
+         (xa-o2-mlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 1 acc)))
+        (t
+         (xa-o2-mlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))))))
+
+;; Records a direct call site against the HAMT map FBIP table, marking escape on arity mismatch and
+;; validating both external and self-calls.
+(def xa-o2-mlin-record-call (hname args curfn shad lshad mod tbl)
   (let ((hit (xa-sb-get hname tbl)))
     (if (null hit)
       tbl
@@ -143209,19 +143373,22 @@
             (cond
               ((not (equal (xa-list-len args) (nth 1 frec)))
                (xa-fp-mark-escape hname tbl))
-              ((equal hname curfn) tbl)
+              ((equal hname curfn)
+               (let ((nflags (xa-o2-mlin-merge-self args (nth 2 frec) (nth 2 ent) shad lshad mod nil)))
+                 (xa-sb-put hname (list (nth 0 ent) 0 nflags) tbl)))
               (t
                (let ((nflags (xa-o2-mlin-merge-ext args (nth 2 ent) shad mod nil)))
                  (xa-sb-put hname (list 1 0 nflags) tbl))))))))))
 
-;; Explicit-stack call-site and escape scanner verifying all external callers pass fresh maps to HAMT map FBIP callees.
+;; Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear maps to HAMT map FBIP callees.
 (def xa-o2-mlin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
     (let* ((top (car stk))
            (rem (cdr stk))
-           (expr (car top))
-           (shad (cdr top)))
+           (expr (nth 0 top))
+           (shad (nth 1 top))
+           (lshad (nth 2 top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -143233,37 +143400,41 @@
          (let* ((hd (car expr))
                 (args (cdr expr)))
            (if (null (symbolp hd))
-             (xa-o2-mlin-scan-loop (xa-push-exprs-with shad rem expr) curfn mod tbl)
+             (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 expr shad lshad rem) curfn mod tbl)
              (let ((hn (str hd)))
                (cond
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-mlin-scan-loop rem curfn mod tbl))
                  ((equal hn "case")
-                  (xa-o2-mlin-scan-loop (cons (cons (car args) shad) (xa-push-case-clauses (cdr args) shad rem)) curfn mod tbl))
+                  (xa-o2-mlin-scan-loop (cons (list (car args) shad lshad) (xa-o2-rlin-push-case3 (cdr args) shad lshad rem)) curfn mod tbl))
                  ((equal hn "let")
                   (let* ((bnds (car args))
-                         (s1 (xa-push-let-rhss bnds shad rem))
-                         (nshad (xa-sym-set-add-list (xa-let-bind-names bnds nil) shad)))
-                    (xa-o2-mlin-scan-loop (xa-push-exprs-with nshad s1 (cdr args)) curfn mod tbl)))
+                         (s1 (xa-o2-rlin-push-rhss3 bnds shad lshad rem))
+                         (bnames (xa-o2-let-bnd-names bnds nil))
+                         (nshad (xa-sym-set-add-list bnames shad))
+                         (nlshad (xa-sym-set-add-list bnames lshad)))
+                    (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 (cdr args) nshad nlshad s1) curfn mod tbl)))
                  ((equal hn "let*")
-                  (let ((res (xa-o2-ord-push-letstar (car args) shad rem)))
-                    (xa-o2-mlin-scan-loop (xa-push-exprs-with (car res) (cdr res) (cdr args)) curfn mod tbl)))
+                  (let ((res (xa-o2-rlin-scan-letstar (car args) shad lshad rem)))
+                    (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 (cdr args) (nth 0 res) (nth 1 res) (nth 2 res)) curfn mod tbl)))
                  ((equal hn "mv-let")
-                  (let* ((s1 (cons (cons (nth 1 args) shad) rem))
-                         (nshad (xa-sym-set-add-list (car args) shad)))
-                    (xa-o2-mlin-scan-loop (xa-push-exprs-with nshad s1 (cdr (cdr args))) curfn mod tbl)))
+                  (let* ((s1 (cons (list (nth 1 args) shad lshad) rem))
+                         (nshad (xa-sym-set-add-list (car args) shad))
+                         (nlshad (xa-sym-set-add-list (car args) lshad)))
+                    (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 (cdr (cdr args)) nshad nlshad s1) curfn mod tbl)))
                  ((equal hn "lambda")
-                  (let ((nshad (xa-sym-set-add-list (car args) shad)))
-                    (xa-o2-mlin-scan-loop (xa-push-exprs-with nshad rem (cdr args)) curfn mod tbl)))
+                  (let* ((nshad (xa-sym-set-add-list (car args) shad))
+                         (nlshad (xa-sym-set-add-list (car args) lshad)))
+                    (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 (cdr args) nshad nlshad rem) curfn mod tbl)))
                  ((equal hn "cond")
-                  (xa-o2-mlin-scan-loop (xa-push-cond-clauses args shad rem) curfn mod tbl))
+                  (xa-o2-mlin-scan-loop (xa-o2-rlin-push-cond3 args shad lshad rem) curfn mod tbl))
                  ((equal hn "__xa_setq")
-                  (xa-o2-mlin-scan-loop (cons (cons (nth 1 args) shad) rem) curfn mod tbl))
+                  (xa-o2-mlin-scan-loop (cons (list (nth 1 args) shad lshad) rem) curfn mod tbl))
                  (t
-                  (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-mlin-record-call hn args curfn shad mod tbl) tbl)))
-                    (xa-o2-mlin-scan-loop (xa-push-exprs-with shad rem args) curfn mod tbl2))))))))))))
+                  (let ((tbl2 (if (null (xa-sb-has-p hn shad)) (xa-o2-mlin-record-call hn args curfn shad lshad mod tbl) tbl)))
+                    (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 args shad lshad rem) curfn mod tbl2))))))))))))
 
-;; Scans every function body in the module to validate external callers of HAMT map FBIP candidates.
+;; Scans every function body in the module to validate callers of HAMT map FBIP candidates.
 (def xa-o2-mlin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
@@ -143273,7 +143444,7 @@
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-mlin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
-               (stk0 (xa-push-exprs-with shad0 nil body))
+               (stk0 (xa-o2-rlin-push3 body shad0 nil nil))
                (tbl2 (xa-o2-mlin-scan-loop stk0 fn mod tbl)))
           (xa-o2-mlin-scan-defuns (cdr names) mod tbl2))))))
 
@@ -143304,7 +143475,7 @@
     (if (null cand)
       out
       (let* ((tbl1 (xa-o2-mlin-scan-defuns names mod cand))
-             (tstk (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)))
+             (tstk (xa-o2-rlin-push3 (xa-cmod-xcmtops mod) nil nil nil))
              (tbl2 (xa-o2-mlin-scan-loop tstk "" mod tbl1)))
         (xa-o2-mlin-finalize names (xa-cmod-xcmfuns mod) tbl2 out)))))
 
@@ -144039,7 +144210,7 @@
                                (equal rtype 0)
                                (equal rtype "bool"))
                            t
-                           (equal (xa-typ-infer-val (xa-typ-last-expr body) tenv0 (list fn ftypes stypes (nth 2 mres) nil funs)) rtype))))
+                           (equal (xa-typ-infer-val (xa-typ-last-expr body) tenv0 (list fn ftypes stypes (nth 2 mres) 'sound funs)) rtype))))
                   (if (null retok)
                     (xa-o2-total-seed-cands-with (cdr names) funs fncaps globs tfn ftypes stypes mres-tbl acc)
                     (let* ((lex0 (xa-sym-set-add-list params nil))
@@ -144063,7 +144234,7 @@
            (tenv0 (nth 3 it))
            (sfenv0 (nth 4 it))
            (rtype (nth 5 it))
-           (tstate (list fn ftypes stypes nil nil funs)))
+           (tstate (list fn ftypes stypes nil 'sound funs)))
       (if (and (xa-o2-tf-loop (xa-o2-tf-push-xs body lex0 tenv0 sfenv0 nil) curset tstate funs ftypes stypes globs nil)
                (or (not (equal rtype 1))
                    (xa-o2-strict-fixnum-p (xa-typ-last-expr body) sfenv0 lex0 tenv0 tstate curset globs)))
@@ -145188,7 +145359,7 @@
                    ((not (null (xa-sb-get-val fn mres-tbl))) (nth 2 (xa-sb-get-val fn mres-tbl)))
                    (t (nth 2 (xa-analyze-fn-body-with params body)))))
                (benv0 (xa-o2-bce-fn-benv0 fn funs ftypes tbl finfo))
-               (tstate (list fn ftypes stypes mset nil funs))
+               (tstate (list fn ftypes stypes mset 'sound funs))
                (ntbl (xa-o2-bce-scan-loop (xa-o2-bce-push-list body benv0 nil nil) fn mode tstate funs globs mset finfo tbl)))
           (xa-o2-bce-scan-defuns-with (cdr names) mode funs globs ftypes stypes finfo mres-tbl ntbl))))))
 
@@ -145203,7 +145374,7 @@
       t1
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))
              (benv0 (xa-o2-bce-env-mk nil nil nil nil nil nil))
-             (tstate (list "" ftypes stypes tmset nil funs)))
+             (tstate (list "" ftypes stypes tmset 'sound funs)))
         (xa-o2-bce-scan-loop (xa-o2-bce-push-list tops benv0 nil nil) "" mode tstate funs globs tmset finfo t1)))))
 
 ;; Executes one full BCE analysis sweep across all module functions and top-level forms.
@@ -145395,14 +145566,14 @@
                  (let* ((t1 (xa-o2-vlin-scan-defuns names mod vcand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
-                              (xa-o2-vlin-scan-loop (xa-push-exprs-with nil nil tops) "" mod t1))))
+                              (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
                    (xa-o2-vlin-finalize names funs t2 nil))))
          (mtbl (if (null mcand)
                  nil
                  (let* ((t1 (xa-o2-mlin-scan-defuns names mod mcand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
-                              (xa-o2-mlin-scan-loop (xa-push-exprs-with nil nil tops) "" mod t1))))
+                              (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
                    (xa-o2-mlin-finalize names funs t2 nil))))
          (rtbl (if (null rcand)
                  nil
@@ -146061,7 +146232,7 @@
 
 ;; Infers an expression's gradual type during `$f64` dual-entry ABI verification.
 (def xa-o2-f64abi-expr-typ (expr tenv ftypes stypes funs fn)
-  (xa-typ-eval expr tenv nil (list fn ftypes stypes nil nil funs)))
+  (xa-typ-eval expr tenv nil (list fn ftypes stypes nil 'sound funs)))
 
 ;; Verifies an expression evaluates to a tagged fixnum in a GPR during `$f64` ABI checking.
 (def xa-o2-f64abi-fixexpr-p (expr kenv tenv ftypes stypes funs fn)

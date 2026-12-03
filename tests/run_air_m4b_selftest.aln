@@ -3271,6 +3271,44 @@ send_wire_file \"done.bin\" 0
                        r-leg
                        (cons t (fx+ pass 1))))))))))))))
 
+;; Helper compiling one o2audit regression case at -O2 via m4b or a64 full compiler entry and verifying expected output.
+(def- check-o2audit-case (ctx label call-nm src-path exp-str out-name use-qemu) (!io !fs-ro !fs !exec)
+  (let* ((w (ctx-w ctx))
+         (bin-p (sh/path-join w out-name))
+         (c-res (run-ok (cat label " compile")
+                  (list (ctx-comp ctx) "--call" call-nm
+                        "--aln-file-arg" src-path "--out-elf" bin-p
+                        "--args" "(\"all\" t nil t)"))))
+    (cond
+      ((not (car c-res)) c-res)
+      ((not (sh/chmod 493 bin-p)) (cons nil (cat "FAIL: " label " chmod +x failed")))
+      (t
+       (let* ((cmd (if use-qemu (list (ctx-qemu ctx) bin-p "--call" "main") (list bin-p "--call" "main")))
+              (r (sh/exec-cmd cmd ""))
+              (got (s/trim-right (at r 1))))
+         (if (and (fx= (at r 0) 0) (equal got exp-str))
+           (cons t nil)
+           (cons nil (cat "FAIL: " label " rc=" (str (at r 0)) " expected=" exp-str " got=" got))))))))
+
+;; Section 16: Opus O2 audit m4b -O2 & a64 -O2 parity for F1 (mlin with-arena) and P5 (self-TCO param guards).
+(def- sec-16-o2audit-o2 (ctx pass) (!io !fs-ro !fs !exec)
+  (let* ((f1-src "tests/regress/o2audit_f1_mlin_with_arena.aln")
+         (f1-exp (s/trim-right (read-file "tests/regress/o2audit_f1_mlin_with_arena.expected")))
+         (p5-src "tests/regress/o2audit_p5_air_self_tco_pguards.aln")
+         (p5-exp (s/trim-right (read-file "tests/regress/o2audit_p5_air_self_tco_pguards.expected")))
+         (r1 (check-o2audit-case ctx "F1 m4b -O2" "xa-compile-air-m4b-elf-full" f1-src f1-exp "f1_m4b_o2" nil))
+         (r2 (if (car r1)
+               (check-o2audit-case ctx "P5 m4b -O2" "xa-compile-air-m4b-elf-full" p5-src p5-exp "p5_m4b_o2" nil)
+               r1))
+         (has-q (and (stringp (ctx-qemu ctx)) (fx> (len (ctx-qemu ctx)) 0)))
+         (r3 (if (and (car r2) has-q)
+               (check-o2audit-case ctx "F1 a64 -O2" "xa-compile-air-a64-to-elf-full" f1-src f1-exp "f1_a64_o2" t)
+               r2))
+         (r4 (if (and (car r3) has-q)
+               (check-o2audit-case ctx "P5 a64 -O2" "xa-compile-air-a64-to-elf-full" p5-src p5-exp "p5_a64_o2" t)
+               r3)))
+    (if (car r4) (cons t (fx+ pass 1)) r4)))
+
 ;; ============================================================================
 ;; Modular Suite Driver & CLI Entrypoint
 ;; ============================================================================
@@ -3328,7 +3366,8 @@ send_wire_file \"done.bin\" 0
          (st (if (car st) (sec-12-typed-s-cmp-bytes ctx (cdr st)) st))
          (st (if (car st) (sec-13-typed-s-data-and-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-14-r2-gc-alias ctx (cdr st)) st))
-         (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st)))
+         (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st))
+         (st (if (car st) (sec-16-o2audit-o2 ctx (cdr st)) st)))
     st))
 
 ;; Resolves optional positional work-dir or creates an owned temp dir, returning #(ok w own-w err).

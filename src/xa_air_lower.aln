@@ -74,13 +74,13 @@
 ;;  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
 ;;  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
 ;;  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
-;; 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
-;; 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
-;; 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-;; 24: root-fn
+;;  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+;;  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+;;  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+;;  24: root-fn
 (def xa-air-l-mk-st (fn-sigs data-tbl data-rev next-data-id)
   (vec 0 nil nil nil
-    (vec nil 0 1 fn-sigs data-tbl data-rev next-data-id 0 (map) nil 0 nil 0 0 nil "entry"
+    (vec nil 0 1 fn-sigs data-tbl data-rev next-data-id 0 (map) nil 0 nil 0 0 nil (cons "entry" nil)
       nil nil 0 nil nil nil nil 0 nil nil)))
 
 ;; Read the name of the function currently being lowered from cold state.
@@ -129,7 +129,9 @@
 ;; Read the per-slot return type guard kinds enforced before returning from the current function.
 (def xa-air-l-st-retguards (st) (vec-ref (vec-ref st 4) 14))
 ;; Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
-(def xa-air-l-st-selftgt (st) (vec-ref (vec-ref st 4) 15))
+(def xa-air-l-st-selftgt (st) (car (vec-ref (vec-ref st 4) 15)))
+;; Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
+(def xa-air-l-st-pguards (st) (cdr (vec-ref (vec-ref st 4) 15)))
 ;; Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
 (def xa-air-l-st-pureclop (st) (vec-ref (vec-ref st 4) 16))
 ;; Read whether the function currently being lowered is the synthetic top-level entry function.
@@ -157,12 +159,12 @@
 
 ;; Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 ;; and lifted lambdas.
-(def xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt)
+(def xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt pguards)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec fname arity retcnt
         (vec-ref c 3) (vec-ref c 4) (vec-ref c 5) (vec-ref c 6)
-        0 used nil 0 nil 0 fn-caps ret-guards self-tgt
+        0 used nil 0 nil 0 fn-caps ret-guards (cons self-tgt pguards)
         (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
         (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil))))
 
@@ -324,12 +326,12 @@
 
 ;; Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 ;; lambda counters.
-(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 self-tgt nlam-id sq root0 used0)
+(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 self-tgt pguards nlam-id sq root0 used0)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec lam-name arity retcnt fn-sigs0
         (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) 0
-        used0 nil 0 nil 0 (vec-ref c 13) nil self-tgt
+        used0 nil 0 nil 0 (vec-ref c 13) nil (cons self-tgt pguards)
         (vec-ref c 16) nil nlam-id (vec-ref c 19)
         sq nil (map) 0 root0 nil))))
 
@@ -1736,6 +1738,19 @@
       (cons (xa-sb-put sym (car rr) env) (cdr rr)))
     (cons env st)))
 
+;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+;; recursive iterations enforce declared scalar parameter types identically to function entry.
+(def xa-air-l-apply-pguards-loop (vnames pguards st acc)
+  (cond
+    ((or (null vnames) (null pguards))
+     (cons (xa-rev-prepend acc vnames) st))
+    ((null (car pguards))
+     (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) st (cons (car vnames) acc)))
+    (t
+     (let ((r (xa-air-l-emit1 "pg" "val" "h.check"
+                (list (list 'imm-kind (car pguards)) (list 'var (car vnames))) st)))
+       (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))))
+
 ;; Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
 (def xa-air-l-apply-retguards-loop (rvars rguards st acc)
   (cond
@@ -2272,11 +2287,16 @@
          ((fx> retcnt 8)
           (xa-air-l-cont (list 'err (cat "air-lower: call exceeds max 8 return values calling " fname)) kstk st0))
          ((and eff-tail (equal fname (xa-air-l-st-fn st0)) (fx= (xa-list-len vnames) (xa-air-l-st-arity st0)))
-          (->> st0
-            xa-air-l-st-set-loophdr
-            (xa-air-l-close-blk
-              (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt vargs)) nil nil))
-            (xa-air-l-cont (list 'term) kstk)))
+          (let* ((pguards (xa-air-l-st-pguards st0))
+                 (pgr (if (null pguards)
+                        (cons vnames st0)
+                        (xa-air-l-apply-pguards-loop vnames pguards st0 nil)))
+                 (cvargs (xa-air-l-map-vars (car pgr) nil)))
+            (->> (cdr pgr)
+              xa-air-l-st-set-loophdr
+              (xa-air-l-close-blk
+                (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
+              (xa-air-l-cont (list 'term) kstk))))
          ((and eff-tail (not has-rg) (fx= retcnt (xa-air-l-st-retcnt st0)))
           (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
@@ -2842,7 +2862,7 @@
                    (eu (xa-air-l-seed-param-env params (map) (map)))
                    (used0 (cdr eu))
                    (st-lam1 (xa-air-l-st-mk-lam st lam-name (xa-list-len params) retcnt
-                              fn-sigs0 self-tgt nlam-id sq root0 used0))
+                              fn-sigs0 self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0))
                    (st-ent0 (xa-air-l-open-blk "entry" params nil st-lam1))
                    (cap-res (if (null caps)
                               (cons (map) st-ent0)
@@ -4695,7 +4715,7 @@
               (sq (xa-air-l-scan-setq-names body))
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
-              (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt))
+              (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
               (st0a (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq fname))
               (st-ent (xa-air-l-open-blk "entry" params nil st0a))
               (prep (if (not has-pguards)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 462 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 464 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -95,12 +95,12 @@ pub fn xa_air_l_kw_free_p(nm: Val, env: Val, fn_sigs: Val) -> Val {
 ///  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
 ///  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
 ///  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
-/// 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
-/// 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
-/// 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-/// 24: root-fn
+///  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+///  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+///  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+///  24: root-fn
 pub fn xa_air_l_mk_st(fn_sigs: Val, data_tbl: Val, data_rev: Val, next_data_id: Val) -> Val {
-    vec![0, None, None, None, vec![None, 0, 1, fn_sigs, data_tbl, data_rev, next_data_id, 0, HashMap::new(), None, 0, None, 0, 0, None, "entry", None, None, 0, None, None, None, None, 0, None, None]]
+    vec![0, None, None, None, vec![None, 0, 1, fn_sigs, data_tbl, data_rev, next_data_id, 0, HashMap::new(), None, 0, None, 0, 0, None, cons("entry", None), None, None, 0, None, None, None, None, 0, None, None]]
 }
 
 /// Read the name of the function currently being lowered from cold state.
@@ -225,7 +225,12 @@ pub fn xa_air_l_st_retguards(st: Val) -> Val {
 
 /// Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
 pub fn xa_air_l_st_selftgt(st: Val) -> Val {
-    st[4][15]
+    head(st[4][15])
+}
+
+/// Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
+pub fn xa_air_l_st_pguards(st: Val) -> Val {
+    tail(st[4][15])
 }
 
 /// Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
@@ -285,9 +290,9 @@ pub fn xa_air_l_st_with_cold(st: Val, ncold: Val) -> Val {
 
 /// Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 /// and lifted lambdas.
-pub fn xa_air_l_st_reset_fn(st: Val, fname: Val, arity: Val, retcnt: Val, used: Val, fn_caps: Val, ret_guards: Val, self_tgt: Val) -> Val {
+pub fn xa_air_l_st_reset_fn(st: Val, fname: Val, arity: Val, retcnt: Val, used: Val, fn_caps: Val, ret_guards: Val, self_tgt: Val, pguards: Val) -> Val {
     let c = st[4];
-    vec![0, None, None, None, vec![fname, arity, retcnt, c[3], c[4], c[5], c[6], 0, used, None, 0, None, 0, fn_caps, ret_guards, self_tgt, c[16], c[17], c[18], c[19], c[20], None, HashMap::new(), 0, c[24], None]]
+    vec![0, None, None, None, vec![fname, arity, retcnt, c[3], c[4], c[5], c[6], 0, used, None, 0, None, 0, fn_caps, ret_guards, cons(self_tgt, pguards), c[16], c[17], c[18], c[19], c[20], None, HashMap::new(), 0, c[24], None]]
 }
 
 /// Replace the currently open basic block header and instruction list in the lowering state.
@@ -391,9 +396,9 @@ pub fn xa_air_l_st_set_lam(st: Val, fn_sigs: Val, lam_id: Val, lifted_fns: Val) 
 
 /// Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 /// lambda counters.
-pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_sigs0: Val, self_tgt: Val, nlam_id: Val, sq: Val, root0: Val, used0: Val) -> Val {
+pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_sigs0: Val, self_tgt: Val, pguards: Val, nlam_id: Val, sq: Val, root0: Val, used0: Val) -> Val {
     let c = st[4];
-    vec![0, None, None, None, vec![lam_name, arity, retcnt, fn_sigs0, c[4], c[5], c[6], 0, used0, None, 0, None, 0, c[13], None, self_tgt, c[16], None, nlam_id, c[19], sq, None, HashMap::new(), 0, root0, None]]
+    vec![0, None, None, None, vec![lam_name, arity, retcnt, fn_sigs0, c[4], c[5], c[6], 0, used0, None, 0, None, 0, c[13], None, cons(self_tgt, pguards), c[16], None, nlam_id, c[19], sq, None, HashMap::new(), 0, root0, None]]
 }
 
 /// Restore the enclosing function's lowering state after compiling a lambda, merging back data,
@@ -2188,6 +2193,19 @@ pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Va
     }
 }
 
+/// Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+/// recursive iterations enforce declared scalar parameter types identically to function entry.
+pub fn xa_air_l_apply_pguards_loop(vnames: Val, pguards: Val, st: Val, acc: Val) -> Val {
+    if (vnames.is_none() || pguards.is_none()) {
+        cons(xa_rev_prepend(acc, vnames), st)
+    } else if head(pguards).is_none() {
+        xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), st, cons(head(vnames), acc))
+    } else {
+        let r = xa_air_l_emit1("pg", "val", "h.check", vec![vec![sym("imm-kind"), head(pguards)], vec![sym("var"), head(vnames)]], st);
+        xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc))
+    }
+}
+
 /// Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
 pub fn xa_air_l_apply_retguards_loop(rvars: Val, rguards: Val, st: Val, acc: Val) -> Val {
     if (rvars.is_none() || rguards.is_none()) {
@@ -2719,9 +2737,12 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         } else if (retcnt > 8) {
             xa_air_l_cont(vec![sym("err"), concat("air-lower: call exceeds max 8 return values calling ", fname)], kstk, st0)
         } else if (al_truthy(eff_tail) && (fname == xa_air_l_st_fn(st0)) && (xa_list_len(vnames) == xa_air_l_st_arity(st0))) {
-            let __th_1 = st0;
+            let pguards = xa_air_l_st_pguards(st0);
+            let pgr = (if pguards.is_none() { cons(vnames, st0) } else { xa_air_l_apply_pguards_loop(vnames, pguards, st0, None) });
+            let cvargs = xa_air_l_map_vars(head(pgr), None);
+            let __th_1 = tail(pgr);
             let __th_2 = xa_air_l_st_set_loophdr(__th_1);
-            let __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), self_tgt, vargs]], None, None), __th_2);
+            let __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), self_tgt, cvargs]], None, None), __th_2);
             xa_air_l_cont(vec![sym("term")], kstk, __th_3)
         } else if (al_truthy(eff_tail) && (!al_truthy(has_rg)) && (retcnt == xa_air_l_st_retcnt(st0))) {
             let st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", cons(vec![sym("imm-sym"), fname], vargs), None, None), st0);
@@ -3385,7 +3406,7 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                     let sq = xa_air_l_scan_setq_names(body);
                     let eu = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
                     let used0 = tail(eu);
-                    let st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, self_tgt, nlam_id, sq, root0, used0);
+                    let st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, self_tgt, (if al_truthy(has_pguards) { pguards } else { None }), nlam_id, sq, root0, used0);
                     let st_ent0 = xa_air_l_open_blk("entry", params, None, st_lam1);
                     let cap_res = (if caps.is_none() { cons(HashMap::new(), st_ent0) } else { {
     let scr = xa_air_l_emit1("sclo", "val", "l.clo.self", None, st_ent0);
@@ -5199,7 +5220,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
         let sq = xa_air_l_scan_setq_names(body);
         let eu0 = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
         let used0 = tail(eu0);
-        let st0 = xa_air_l_st_reset_fn(st, fname, xa_list_len(params), retcnt, used0, caps, rguards, self_tgt);
+        let st0 = xa_air_l_st_reset_fn(st, fname, xa_list_len(params), retcnt, used0, caps, rguards, self_tgt, (if al_truthy(has_pguards) { pguards } else { None }));
         let st0a = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname);
         let st_ent = xa_air_l_open_blk("entry", params, None, st0a);
         let prep = (if (!al_truthy(has_pguards)) { {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 462 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 464 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -117,12 +117,12 @@ def xa_air_l_kw_free_p(nm, env, fn_sigs):
 #  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
 #  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
 #  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
-# 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
-# 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
-# 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-# 24: root-fn
+#  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+#  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+#  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+#  24: root-fn
 def xa_air_l_mk_st(fn_sigs, data_tbl, data_rev, next_data_id):
-    return [0, None, None, None, [None, 0, 1, fn_sigs, data_tbl, data_rev, next_data_id, 0, {}, None, 0, None, 0, 0, None, "entry", None, None, 0, None, None, None, None, 0, None, None]]
+    return [0, None, None, None, [None, 0, 1, fn_sigs, data_tbl, data_rev, next_data_id, 0, {}, None, 0, None, 0, 0, None, cons("entry", None), None, None, 0, None, None, None, None, 0, None, None]]
 
 # Read the name of the function currently being lowered from cold state.
 def xa_air_l_st_fn(st):
@@ -222,7 +222,11 @@ def xa_air_l_st_retguards(st):
 
 # Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
 def xa_air_l_st_selftgt(st):
-    return st[4][15]
+    return head(st[4][15])
+
+# Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
+def xa_air_l_st_pguards(st):
+    return tail(st[4][15])
 
 # Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
 def xa_air_l_st_pureclop(st):
@@ -270,9 +274,9 @@ def xa_air_l_st_with_cold(st, ncold):
 
 # Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 # and lifted lambdas.
-def xa_air_l_st_reset_fn(st, fname, arity, retcnt, used, fn_caps, ret_guards, self_tgt):
+def xa_air_l_st_reset_fn(st, fname, arity, retcnt, used, fn_caps, ret_guards, self_tgt, pguards):
     c = st[4]
-    return [0, None, None, None, [fname, arity, retcnt, c[3], c[4], c[5], c[6], 0, used, None, 0, None, 0, fn_caps, ret_guards, self_tgt, c[16], c[17], c[18], c[19], c[20], None, {}, 0, c[24], None]]
+    return [0, None, None, None, [fname, arity, retcnt, c[3], c[4], c[5], c[6], 0, used, None, 0, None, 0, fn_caps, ret_guards, cons(self_tgt, pguards), c[16], c[17], c[18], c[19], c[20], None, {}, 0, c[24], None]]
 
 # Replace the currently open basic block header and instruction list in the lowering state.
 def xa_air_l_st_set_blk(st, bname, bparams, binsts, battrs):
@@ -358,9 +362,9 @@ def xa_air_l_st_set_lam(st, fn_sigs, lam_id, lifted_fns):
 
 # Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 # lambda counters.
-def xa_air_l_st_mk_lam(st, lam_name, arity, retcnt, fn_sigs0, self_tgt, nlam_id, sq, root0, used0):
+def xa_air_l_st_mk_lam(st, lam_name, arity, retcnt, fn_sigs0, self_tgt, pguards, nlam_id, sq, root0, used0):
     c = st[4]
-    return [0, None, None, None, [lam_name, arity, retcnt, fn_sigs0, c[4], c[5], c[6], 0, used0, None, 0, None, 0, c[13], None, self_tgt, c[16], None, nlam_id, c[19], sq, None, {}, 0, root0, None]]
+    return [0, None, None, None, [lam_name, arity, retcnt, fn_sigs0, c[4], c[5], c[6], 0, used0, None, 0, None, 0, c[13], None, cons(self_tgt, pguards), c[16], None, nlam_id, c[19], sq, None, {}, 0, root0, None]]
 
 # Restore the enclosing function's lowering state after compiling a lambda, merging back data,
 # signatures, and lifted lambdas.
@@ -1899,6 +1903,17 @@ def xa_air_l_apply_refine(bname, ref_info, env, st):
     else:
         return cons(env, st)
 
+# Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+# recursive iterations enforce declared scalar parameter types identically to function entry.
+def xa_air_l_apply_pguards_loop(vnames, pguards, st, acc):
+    if ((vnames is None) or (pguards is None)):
+        return cons(xa_rev_prepend(acc, vnames), st)
+    elif (head(pguards) is None):
+        return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), st, cons(head(vnames), acc))
+    else:
+        r = xa_air_l_emit1("pg", "val", "h.check", [[sym("imm-kind"), head(pguards)], [sym("var"), head(vnames)]], st)
+        return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc))
+
 # Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
 def xa_air_l_apply_retguards_loop(rvars, rguards, st, acc):
     if ((rvars is None) or (rguards is None)):
@@ -2351,9 +2366,12 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         elif (retcnt > 8):
             return xa_air_l_cont([sym("err"), ("air-lower: call exceeds max 8 return values calling " + fname)], kstk, st0)
         elif (al_truthy(eff_tail) and al_equal(fname, xa_air_l_st_fn(st0)) and al_num_eq(xa_list_len(vnames), xa_air_l_st_arity(st0))):
-            __th_1 = st0
+            pguards = xa_air_l_st_pguards(st0)
+            pgr = (cons(vnames, st0) if (pguards is None) else xa_air_l_apply_pguards_loop(vnames, pguards, st0, None))
+            cvargs = xa_air_l_map_vars(head(pgr), None)
+            __th_1 = tail(pgr)
             __th_2 = xa_air_l_st_set_loophdr(__th_1)
-            __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, vargs]], None, None), __th_2)
+            __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, cvargs]], None, None), __th_2)
             return xa_air_l_cont([sym("term")], kstk, __th_3)
         elif (al_truthy(eff_tail) and (not al_truthy(has_rg)) and al_num_eq(retcnt, xa_air_l_st_retcnt(st0))):
             st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), fname], vargs), None, None), st0)
@@ -2912,7 +2930,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                     sq = xa_air_l_scan_setq_names(body)
                     eu = xa_air_l_seed_param_env(params, {}, {})
                     used0 = tail(eu)
-                    st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, self_tgt, nlam_id, sq, root0, used0)
+                    st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, self_tgt, (pguards if al_truthy(has_pguards) else None), nlam_id, sq, root0, used0)
                     st_ent0 = xa_air_l_open_blk("entry", params, None, st_lam1)
                     cap_res = (cons({}, st_ent0) if (caps is None) else (lambda scr: xa_air_l_emit_lam_caps_loop(caps, head(scr), 0, {}, tail(scr)))(xa_air_l_emit1("sclo", "val", "l.clo.self", None, st_ent0)))
                     env1 = head(cap_res)
@@ -4488,7 +4506,7 @@ def xa_air_l_lower_def(def_item, st):
         sq = xa_air_l_scan_setq_names(body)
         eu0 = xa_air_l_seed_param_env(params, {}, {})
         used0 = tail(eu0)
-        st0 = xa_air_l_st_reset_fn(st, fname, xa_list_len(params), retcnt, used0, caps, rguards, self_tgt)
+        st0 = xa_air_l_st_reset_fn(st, fname, xa_list_len(params), retcnt, used0, caps, rguards, self_tgt, (pguards if al_truthy(has_pguards) else None))
         st0a = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname)
         st_ent = xa_air_l_open_blk("entry", params, None, st0a)
         prep = ((lambda eu: cons(nth(0, eu), nth(2, eu)))(xa_air_l_seed_param_env_mut(params, raw_pnames, {}, used0, st_ent)) if (not al_truthy(has_pguards)) else (lambda gr: (lambda gvars: (lambda st1: (lambda bvr: (lambda bpnames: (lambda st2: (lambda bb: (lambda st3: cons(nth(0, bb), st3))(xa_air_l_open_blk("body_0", nth(1, bb), None, nth(2, bb))))(xa_air_l_bind_body_params_mut(raw_pnames, bpnames, {}, None, st2)))(tail(bvr)))(head(bvr)))(xa_air_l_fresh_vals_loop("bp_", xa_list_len(params), st1, None)))(xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), "body_0", xa_air_l_map_vars(gvars, None)]], None, None), tail(gr))))(head(gr)))(xa_air_l_emit_param_guards_loop(params, pguards, st_ent, None)))
