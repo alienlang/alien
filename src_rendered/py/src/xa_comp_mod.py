@@ -2774,21 +2774,21 @@ def xa_par_stream_fn(insts, sst, sdefs):
     pos = head(sst)
     gtbl = nth(1, sst)
     acc = nth(2, sst)
-    p1 = xa_stream_pass1_align_fn(insts, pos, 0, 0, 0, None, 0, None)
+    p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0)
     if (p1 is None):
         out = xa_stream_add_fn_ir(insts, 0, sst)
         return cons(out, xa_par_collect_str_defs(insts, nth(1, out), sdefs))
     else:
         nlbls = nth(3, p1)
         if al_num_eq(nlbls, 0):
-            return cons([head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, 0, gtbl, None, None, acc)], sdefs)
+            return cons([head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)], sdefs)
         else:
             evts = reverse(nth(2, p1))
             usemap = al_bool((nlbls > 8))
             ltbl = ({} if al_truthy(usemap) else None)
             lay = ((lambda tbla: (lambda rel: cons(al_wrap((head(rel) + nth(1, p1))), tail(rel)))(xa_relax_fn_events(evts, pos, 0, tbla, usemap, gtbl, ltbl, None)))((xa_build_tbla_map(evts, {}) if al_truthy(usemap) else xa_build_tbla_alist(evts, None))) if al_truthy(nth(4, p1)) else (lambda tp: [head(p1), head(tp), tail(tp), None])(xa_apply_evts_nobr(evts, 0, usemap, gtbl, ltbl)))
             g1 = nth(1, lay)
-            a1 = xa_stream_fn_pass2_loop(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc)
+            a1 = xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
             return cons([head(lay), g1, a1], xa_par_add_event_defs(evts, g1, sdefs))
 
 # Export only named labels, in reverse definition order matching the worker's original IR walk.
@@ -2797,8 +2797,8 @@ def xa_par_add_event_defs(evts, tbl, acc):
         return acc
     else:
         ev = head(evts)
-        if al_num_eq(head(ev), 0):
-            lbl = nth(4, ev)
+        if (pairp(ev) and al_num_eq((head(ev) & 63), 0)):
+            lbl = tail(tail(ev))
             if stringp(lbl):
                 return xa_par_add_event_defs(tail(evts), tbl, cons(cons(lbl, tbl.get(lbl)), acc))
             else:

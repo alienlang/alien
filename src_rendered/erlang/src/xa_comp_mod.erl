@@ -3283,7 +3283,7 @@ xa_par_stream_fn(Insts, Sst, Sdefs) ->
     Pos = al_car(Sst),
     Gtbl = al_nth(1, Sst),
     Acc = al_nth(2, Sst),
-    P1 = xa_stream_pass1_align_fn(Insts, Pos, 0, 0, 0, nil, 0, nil),
+    P1 = xa_stream_pass1_align_fn(Insts, Pos, 0, nil, 0),
     case (P1 =:= nil orelse P1 =:= []) of
         true ->
             Out = xa_stream_add_fn_ir(Insts, 0, Sst),
@@ -3291,7 +3291,7 @@ xa_par_stream_fn(Insts, Sst, Sdefs) ->
         false ->
             Nlbls = al_nth(3, P1),
             case (Nlbls =:= 0) of
-                true -> [[al_car(P1), Gtbl, xa_stream_fn_pass2_loop(Insts, Pos, 0, Gtbl, nil, nil, Acc)] | Sdefs];
+                true -> [[al_car(P1), Gtbl, xa_stream_fn_pass2_loop(Insts, Pos, Gtbl, nil, nil, Acc)] | Sdefs];
                 false ->
                     Evts = lists:reverse(al_nth(2, P1)),
                     Usemap = (Nlbls > 8),
@@ -3312,7 +3312,7 @@ xa_par_stream_fn(Insts, Sst, Sdefs) ->
                             [al_car(P1), al_car(Tp), al_cdr(Tp), nil]
                     end,
                     G1 = al_nth(1, Lay),
-                    A1 = xa_stream_fn_pass2_loop(Insts, Pos, 0, G1, al_nth(2, Lay), al_nth(3, Lay), Acc),
+                    A1 = xa_stream_fn_pass2_loop(Insts, Pos, G1, al_nth(2, Lay), al_nth(3, Lay), Acc),
                     [[al_car(Lay), G1, A1] | xa_par_add_event_defs(Evts, G1, Sdefs)]
             end
     end.
@@ -3323,9 +3323,9 @@ xa_par_add_event_defs(Evts, Tbl, Acc) ->
         true -> Acc;
         false ->
             Ev = al_car(Evts),
-            case (al_car(Ev) =:= 0) of
+            case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
                 true ->
-                    Lbl = al_nth(4, Ev),
+                    Lbl = al_cdr(al_cdr(Ev)),
                     case is_list(Lbl) of
                         true -> xa_par_add_event_defs(al_cdr(Evts), Tbl, [[Lbl | maps:get(Lbl, Tbl, nil)] | Acc]);
                         false -> xa_par_add_event_defs(al_cdr(Evts), Tbl, Acc)

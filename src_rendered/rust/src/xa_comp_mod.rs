@@ -3200,14 +3200,14 @@ pub fn xa_par_stream_fn(insts: Val, sst: Val, sdefs: Val) -> Val {
     let pos = head(sst);
     let gtbl = nth(1, sst);
     let acc = nth(2, sst);
-    let p1 = xa_stream_pass1_align_fn(insts, pos, 0, 0, 0, None, 0, None);
+    let p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0);
     if p1.is_none() {
         let out = xa_stream_add_fn_ir(insts, 0, sst);
         cons(out, xa_par_collect_str_defs(insts, nth(1, out), sdefs))
     } else {
         let nlbls = nth(3, p1);
         if (nlbls == 0) {
-            cons(vec![head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, 0, gtbl, None, None, acc)], sdefs)
+            cons(vec![head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)], sdefs)
         } else {
             let evts = reverse(nth(2, p1));
             let usemap = (nlbls > 8);
@@ -3221,7 +3221,7 @@ pub fn xa_par_stream_fn(insts: Val, sst: Val, sdefs: Val) -> Val {
     vec![head(p1), head(tp), tail(tp), None]
 } });
             let g1 = nth(1, lay);
-            let a1 = xa_stream_fn_pass2_loop(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc);
+            let a1 = xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc);
             cons(vec![head(lay), g1, a1], xa_par_add_event_defs(evts, g1, sdefs))
         }
     }
@@ -3233,8 +3233,8 @@ pub fn xa_par_add_event_defs(evts: Val, tbl: Val, acc: Val) -> Val {
         acc
     } else {
         let ev = head(evts);
-        if (head(ev) == 0) {
-            let lbl = nth(4, ev);
+        if (pairp(ev) && ((head(ev) & 63) == 0)) {
+            let lbl = tail(tail(ev));
             if stringp(lbl) {
                 xa_par_add_event_defs(tail(evts), tbl, cons(cons(lbl, tbl.get(lbl)), acc))
             } else {

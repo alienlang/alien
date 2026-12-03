@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 540 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 544 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_slot_cframe/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_dead_zero_alu_p/2, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_st/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_push_chunks/2, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/2, xa_stream_resolve_loop/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
+-export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_slot_cframe/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_dead_zero_alu_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_emit_mov/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_st/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_push_chunks/2, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/2, xa_stream_resolve_loop/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
 
 %% List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -3419,45 +3419,59 @@ xa_ymm_name(R) ->
 %% Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
 % -spec xa_cc_code(string()) -> integer().
 xa_cc_code(Cc) ->
-    case (Cc =:= "o") of
-        true -> 0;
-        false -> case (Cc =:= "no") of
-            true -> 1;
-            false -> case (Cc =:= "b") of
-                true -> 2;
-                false -> case (Cc =:= "ae") of
-                    true -> 3;
-                    false -> case (Cc =:= "e") of
-                        true -> 4;
-                        false -> case (Cc =:= "ne") of
-                            true -> 5;
-                            false -> case (Cc =:= "be") of
-                                true -> 6;
-                                false -> case (Cc =:= "a") of
-                                    true -> 7;
-                                    false -> case (Cc =:= "s") of
-                                        true -> 8;
-                                        false -> case (Cc =:= "ns") of
-                                            true -> 9;
-                                            false -> case (Cc =:= "l") of
-                                                true -> 12;
-                                                false -> case (Cc =:= "ge") of
-                                                    true -> 13;
-                                                    false -> case (Cc =:= "le") of
-                                                        true -> 14;
-                                                        false -> 15
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
+    case (al_len(Cc) =:= 0) of
+        true -> 15;
+        false ->
+            case al_at(Cc, 0) of
+                110 -> case (Cc =:= "ne") of
+                    true -> 5;
+                    false -> case (Cc =:= "no") of
+                        true -> 1;
+                        false -> case (Cc =:= "ns") of
+                            true -> 9;
+                            false -> 15
                         end
                     end
-                end
+                end;
+                101 -> case (Cc =:= "e") of
+                    true -> 4;
+                    false -> 15
+                end;
+                108 -> case (Cc =:= "l") of
+                    true -> 12;
+                    false -> case (Cc =:= "le") of
+                        true -> 14;
+                        false -> 15
+                    end
+                end;
+                103 -> case (Cc =:= "ge") of
+                    true -> 13;
+                    false -> 15
+                end;
+                97 -> case (Cc =:= "a") of
+                    true -> 7;
+                    false -> case (Cc =:= "ae") of
+                        true -> 3;
+                        false -> 15
+                    end
+                end;
+                98 -> case (Cc =:= "b") of
+                    true -> 2;
+                    false -> case (Cc =:= "be") of
+                        true -> 6;
+                        false -> 15
+                    end
+                end;
+                111 -> case (Cc =:= "o") of
+                    true -> 0;
+                    false -> 15
+                end;
+                115 -> case (Cc =:= "s") of
+                    true -> 8;
+                    false -> 15
+                end;
+                _ -> 15
             end
-        end
     end.
 
 %% Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
@@ -3706,10 +3720,14 @@ xa_peep_emit(Ins, Acc) ->
                     true -> xa_peep_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc);
                     false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                         true -> Acc;
-                        false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
-                        case (Fw =:= nil orelse Fw =:= []) of
-                            true -> [Ins | Acc];
-                            false -> Fw
+                        false -> case (al_nth(2, Ins) =:= 5) of
+                            true ->
+                                Fw = xa_peep_fwd_storeload2(Ins, Acc),
+                                case (Fw =:= nil orelse Fw =:= []) of
+                                    true -> [Ins | Acc];
+                                    false -> Fw
+                                end;
+                            false -> [Ins | Acc]
                         end
                     end
                 end;
@@ -3788,7 +3806,7 @@ xa_peep_nop_p(Ins) ->
         _ -> nil
     end.
 
-%% Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream.
+%% Tail-recursively drive the O1 peephole pass over an IR stream; returns `'xa-need-norm` if symbolic opcodes appear.
 xa_peep_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -3802,18 +3820,24 @@ xa_peep_loop(Xs, Acc) ->
                     true -> xa_peep_loop(R1, Acc);
                     false -> xa_peep_loop(R1, [I1 | Acc])
                 end;
-                AlCase_3 when AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 32; AlCase_3 =:= 33 -> case al_truthy(xa_peep_dead_zero_alu_p(I1, xa_peep_next_real_ins(R1))) of
+                AlCase_3 when AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 32; AlCase_3 =:= 33 -> case ((al_nth(2, I1) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(R1)))) of
                     true -> xa_peep_loop(R1, Acc);
                     false -> xa_peep_loop(R1, [I1 | Acc])
                 end;
-                _ -> xa_peep_loop(R1, [I1 | Acc])
+                _ -> case is_number(Op) of
+                    true -> xa_peep_loop(R1, [I1 | Acc]);
+                    false -> 'xa-need-norm'
+                end
             end
     end.
 
-%% Run the O1 peephole optimizer over an instruction list, normalizing opcodes first.
+%% Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
 xa_peephole(Insts) ->
-    N = xa_norm_insts(Insts),
-    xa_peep_loop(N, nil).
+    Res = xa_peep_loop(Insts, nil),
+    case (Res =:= 'xa-need-norm') of
+        true -> xa_peep_loop(xa_norm_insts_loop(Insts, nil), nil);
+        false -> Res
+    end.
 
 %% Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2.
 xa_o2_pseudo_p(Op) ->
@@ -3843,7 +3867,7 @@ xa_o2_overwrites_reg_p(Ins, Reg) ->
         _ -> nil
     end.
 
-%% Advance past consecutive label definitions to inspect the first real instruction at that address.
+%% Advance past consecutive numeric label definitions to inspect the first real instruction at that address.
 xa_o2_skip_labels(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -3853,34 +3877,60 @@ xa_o2_skip_labels(Xs) ->
         end
     end.
 
-%% Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets.
-xa_o2_build_fwd_loop(Xs, Tbl) ->
+%% Promote a small jump-threading alist to a hash map when more than 8 labels are recorded.
+xa_o2_fwd_alist_to_map(Xs, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false ->
+            E = al_car(Xs),
+            xa_o2_fwd_alist_to_map(al_cdr(Xs), al_put(M, al_car(E), al_cdr(E)))
+    end.
+
+%% Insert a label -> forward-target entry into the O2 jump-threading table (alist for <=8 entries, hash map above).
+xa_o2_fwd_put(Lbl, Val, Tbl, Cnt) ->
+    case (Cnt < 8) of
+        true -> [[Lbl | Val] | Tbl];
+        false -> case (Cnt =:= 8) of
+            true -> al_put(xa_o2_fwd_alist_to_map(lists:reverse(Tbl), #{}), Lbl, Val);
+            false -> al_put(Tbl, Lbl, Val)
+        end
+    end.
+
+%% Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets;
+%% returns `'xa-need-norm` if any symbolic (non-numeric) opcode is encountered.
+xa_o2_build_fwd_loop(Xs, Tbl, Cnt) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Tbl;
         false ->
             Ins = al_car(Xs),
-            case (al_car(Ins) =:= 0) of
-                true ->
-                    Nxt = xa_o2_skip_labels(al_cdr(Xs)),
-                    case (Nxt =:= nil orelse Nxt =:= []) of
-                        true -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl);
-                        false ->
-                            Lbl = al_nth(1, Ins),
-                            Ni = al_car(Nxt),
-                            Nop = al_car(Ni),
-                            case ((Nop =:= 7) orelse (Nop =:= 8)) of
+            Op = al_car(Ins),
+            case (Op =:= 0) of
+                true -> Nxt = xa_o2_skip_labels(al_cdr(Xs)),
+                case (Nxt =:= nil orelse Nxt =:= []) of
+                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt);
+                    false ->
+                        Lbl = al_nth(1, Ins),
+                        Ni = al_car(Nxt),
+                        Nop = al_car(Ni),
+                        case (not is_number(Nop)) of
+                            true -> 'xa-need-norm';
+                            false -> case ((Nop =:= 7) orelse (Nop =:= 8)) of
                                 true -> Dst = al_nth(1, Ni),
                                 case (not (Lbl =:= Dst)) of
-                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_lbl_put(Lbl, [1 | Dst], Tbl));
-                                    false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl)
+                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, [1 | Dst], Tbl, Cnt), al_wrap((Cnt + 1)));
+                                    false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt)
                                 end;
                                 false -> case (Nop =:= 21) of
-                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_lbl_put(Lbl, [2 | true], Tbl));
-                                    false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl)
+                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, [2 | true], Tbl, Cnt), al_wrap((Cnt + 1)));
+                                    false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt)
                                 end
                             end
-                    end;
-                false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl)
+                        end
+                end;
+                false -> case is_number(Op) of
+                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt);
+                    false -> 'xa-need-norm'
+                end
             end
     end.
 
@@ -3889,7 +3939,7 @@ xa_o2_resolve_lbl(Lbl, Ftbl, Hops, Isjmp) ->
     case (Hops =< 0) of
         true -> [1 | Lbl];
         false ->
-            Ent = xa_sb_get_val(Lbl, Ftbl),
+            Ent = xa_lbl_get_val(Lbl, Ftbl),
             case (Ent =:= nil orelse Ent =:= []) of
                 true -> [1 | Lbl];
                 false -> case (al_car(Ent) =:= 2) of
@@ -3943,10 +3993,10 @@ xa_peep_fwd_dst(X) ->
         _ -> nil
     end.
 
-%% Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
-%% [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
-%% conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
-%% slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+%% Walk back over at most `k` already-emitted instructions looking for a store `mov [rbp+off], S` or prior load
+%% `mov R, [rbp+off]` that a reload of [rbp+off] can be forwarded from; `wmask` accumulates registers written on the
+%% way. Only register-only ops, conditional branches (fall-through path), and 8-byte stores (`mov-mr`/`mov-mi64`) to
+%% OTHER, non-overlapping rbp slots may intervene; anything writing rbp is a blocker. Returns source reg, or nil.
 xa_peep_fwd_find(Xs, Off, K, Wmask) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
         true -> nil;
@@ -3968,16 +4018,32 @@ xa_peep_fwd_find(Xs, Off, K, Wmask) ->
                         end
                     end
                 end;
-                false -> case (Op =:= 5) of
-                    true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
-                    false -> Xd = xa_peep_fwd_dst(X),
-                    case (Xd =:= nil orelse Xd =:= []) of
-                        true -> nil;
-                        false -> case (Xd =:= -1) of
-                            true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
-                            false -> case (Xd =:= 5) of
-                                true -> nil;
+                false -> case (Op =:= 142) of
+                    true -> case ((al_nth(1, X) =:= 5) andalso ((al_wrap((al_nth(2, X) - Off)) >= 8) orelse (al_wrap((Off - al_nth(2, X))) >= 8))) of
+                        true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                        false -> nil
+                    end;
+                    false -> case (Op =:= 2) of
+                        true -> Xd = al_nth(1, X),
+                        case (Xd =:= 5) of
+                            true -> nil;
+                            false -> case ((al_nth(2, X) =:= 5) andalso (al_nth(3, X) =:= Off) andalso (not (Xd =:= 4)) andalso ((Wmask band al_wrap((1 bsl Xd))) =:= 0)) of
+                                true -> Xd;
                                 false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl Xd))))
+                            end
+                        end;
+                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                            false -> Xd_1 = xa_peep_fwd_dst(X),
+                            case (Xd_1 =:= nil orelse Xd_1 =:= []) of
+                                true -> nil;
+                                false -> case (Xd_1 =:= -1) of
+                                    true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
+                                    false -> case (Xd_1 =:= 5) of
+                                        true -> nil;
+                                        false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl Xd_1))))
+                                    end
+                                end
                             end
                         end
                     end
@@ -3985,14 +4051,14 @@ xa_peep_fwd_find(Xs, Off, K, Wmask) ->
             end
     end.
 
-%% Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
-%% when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
-%% reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+%% Store/load-to-load forwarding: `mov [rbp+off], S` or `mov S, [rbp+off]` followed by `mov D, [rbp+off]` becomes
+%% `mov D, S` (or drops the reload when D = S) when intervening instructions leave S and the slot intact (no GC).
+%% Returns the new accumulator, or nil when the pattern does not apply.
 xa_peep_fwd_storeload2(Ins, Acc) ->
     case ((Acc =:= nil orelse Acc =:= []) orelse (not (al_nth(2, Ins) =:= 5))) of
         true -> nil;
         false ->
-            Sr = xa_peep_fwd_find(Acc, al_nth(3, Ins), 6, 0),
+            Sr = xa_peep_fwd_find(Acc, al_nth(3, Ins), 8, 0),
             case (Sr =:= nil orelse Sr =:= []) of
                 true -> nil;
                 false -> case (Sr =:= al_nth(1, Ins)) of
@@ -4003,17 +4069,17 @@ xa_peep_fwd_storeload2(Ins, Acc) ->
     end.
 
 %% O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, NextIns) ->
+xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, Rem) ->
     case (al_nth(1, Prev) =:= al_nth(1, Ins)) of
         true ->
             case (Op2 =:= 4) of
-                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
                 false -> case ((Op2 =:= 1) andalso (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
-                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
                     false -> case (((Op2 =:= 2) orelse (Op2 =:= 14)) andalso (al_nth(1, Prev) =:= al_nth(2, Ins))) of
                         true -> Sum = (al_nth(3, Prev) + al_nth(3, Ins)),
                         case al_truthy(xa_i32_fits(Sum)) of
-                            true -> xa_peep_o2_emit([Op2, al_nth(1, Ins), al_nth(2, Prev), Sum], al_cdr(Acc), NextIns);
+                            true -> xa_peep_o2_emit([Op2, al_nth(1, Ins), al_nth(2, Prev), Sum], al_cdr(Acc), Rem);
                             false -> [Ins | Acc]
                         end;
                         false -> [Ins | Acc]
@@ -4039,8 +4105,31 @@ xa_peep_eflags_safe_next_p(Ins) ->
         true -> nil;
         false ->
             case al_car(Ins) of
-                AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 59 -> true;
+                AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 59; AlCase_1 =:= 163 -> true;
                 _ -> nil
+            end
+    end.
+
+%% Test whether EFLAGS is provably dead across at most `depth` straight-line non-flag-reading instructions before
+%% reaching an instruction that unconditionally kills EFLAGS without reading them.
+xa_peep_eflags_dead_p(Xs, Depth) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Depth =< 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case al_truthy(xa_peep_nop_p(Ins)) of
+                true -> xa_peep_eflags_dead_p(al_cdr(Xs), Depth);
+                false -> case ((Op =:= 50) orelse (Op =:= 51)) of
+                    true -> xa_peep_eflags_dead_p(al_cdr(Xs), Depth);
+                    false -> case al_truthy(xa_peep_eflags_safe_next_p(Ins)) of
+                        true -> true;
+                        false -> case Op of
+                            AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 39; AlCase_1 =:= 40; AlCase_1 =:= 41; AlCase_1 =:= 42; AlCase_1 =:= 43; AlCase_1 =:= 44; AlCase_1 =:= 45; AlCase_1 =:= 56; AlCase_1 =:= 70; AlCase_1 =:= 71; AlCase_1 =:= 135; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 150 -> xa_peep_eflags_dead_p(al_cdr(Xs), al_wrap((Depth - 1)));
+                            _ -> nil
+                        end
+                    end
+                end
             end
     end.
 
@@ -4066,38 +4155,76 @@ end) of
         end
     end.
 
+%% Drop a dead pure register producer `prev2` sitting immediately behind a non-reading `mov-mr`/`mov-mi64` store
+%% `prev` when `ins` unconditionally overwrites `prev2`'s destination register without reading it.
+xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem) ->
+    case al_null(al_cdr(Acc)) of
+        true -> nil;
+        false ->
+            Prev2 = al_car(al_cdr(Acc)),
+            Op2a = al_car(Prev2),
+            case ((Op2a =:= 1) orelse (Op2a =:= 4) orelse (Op2a =:= 14) orelse ((Op2a =:= 2) andalso (al_nth(2, Prev2) =:= 5))) of
+                true ->
+                    Ra = al_nth(1, Prev2),
+                    Op1 = al_car(Prev),
+                    case (al_truthy(xa_o2_overwrites_reg_p(Ins, Ra)) andalso (not (al_nth(1, Prev) =:= Ra)) andalso ((Op1 =:= 142) orelse (not (al_nth(3, Prev) =:= Ra)))) of
+                        true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], Rem);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
 %% Process mov-rr against immediate previous instruction in O2 peephole pass.
-xa_peep_o2_emit_mov(Prev, Ins, Acc, NextIns) ->
+xa_peep_o2_emit_mov(Prev, Ins, Acc, Rem) ->
     Op1 = al_car(Prev),
     case (Op1 =:= 1) of
-        true -> xa_peep_o2_fold_movmov(Prev, Ins, Acc, NextIns);
+        true -> xa_peep_o2_fold_movmov(Prev, Ins, Acc, Rem);
         false -> case (Op1 =:= 14) of
-            true -> xa_peep_o2_fold_lea(Prev, Ins, 1, Acc, NextIns);
+            true -> xa_peep_o2_fold_lea(Prev, Ins, 1, Acc, Rem);
             false -> case ((Op1 =:= 4) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
-                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
                 false -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
-                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-                    false -> [Ins | Acc]
+                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
+                    false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
+                        true -> Ds = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
+                        case (Ds =:= nil orelse Ds =:= []) of
+                            true -> [Ins | Acc];
+                            false -> Ds
+                        end;
+                        false -> [Ins | Acc]
+                    end
                 end
             end
         end
     end.
 
+%% Fold `mov r, 0` into the shorter zero-latency `xor r64, r64` (`27`) when EFLAGS is provably dead and
+%% the next instruction does not immediately overwrite or copy-fold `r`.
+xa_peep_o2_zero_ri(Ins, Acc, Rem) ->
+    case ((al_nth(2, Ins) =:= 0) andalso (not ((is_list(Rem) andalso Rem =/= []) andalso (al_truthy(xa_o2_overwrites_reg_p(al_car(Rem), al_nth(1, Ins))) orelse ((al_car(al_car(Rem)) =:= 1) andalso (al_nth(2, al_car(Rem)) =:= al_nth(1, Ins)))))) andalso al_truthy(xa_peep_eflags_dead_p(Rem, 3))) of
+        true -> [[27, al_nth(1, Ins), al_nth(1, Ins)] | Acc];
+        false -> [Ins | Acc]
+    end.
+
 %% Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-%% EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
-xa_peep_o2_emit(Ins, Acc, NextIns) ->
+%% EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) lazily inspect `rem` for a flag-killing next instruction.
+xa_peep_o2_emit(Ins, Acc, Rem) ->
+    Op2 = al_car(Ins),
     case (Acc =:= nil orelse Acc =:= []) of
         true ->
-            case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
-                true -> Acc;
-                false -> [Ins | Acc]
+            case (Op2 =:= 4) of
+                true -> xa_peep_o2_zero_ri(Ins, Acc, Rem);
+                false -> case (((Op2 =:= 11) orelse (Op2 =:= 12) orelse (Op2 =:= 32) orelse (Op2 =:= 33)) andalso (al_nth(2, Ins) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
+                    true -> Acc;
+                    false -> [Ins | Acc]
+                end
             end;
         false ->
             Prev = al_car(Acc),
             Op1 = al_car(Prev),
-            Op2 = al_car(Ins),
             case Op2 of
-                0 -> xa_peep_o2_emit_lbl(Ins, Acc, NextIns);
+                0 -> xa_peep_o2_emit_lbl(Ins, Acc, Rem);
                 1 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
                     true -> Acc;
                     false -> case ((not al_null(al_cdr(Acc))) andalso (al_car(al_car(al_cdr(Acc))) =:= 1)) of
@@ -4108,76 +4235,96 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                         I2 = al_nth(2, Ins),
                         case ((((I1 =:= Rb) andalso (I2 =:= Ra)) orelse ((I1 =:= Ra) andalso (I2 =:= Rb))) andalso al_null(xa_peep_op_modifies_reg_p(Prev, Ra)) andalso al_null(xa_peep_op_modifies_reg_p(Prev, Rb))) of
                             true -> Acc;
-                            false -> xa_peep_o2_emit_mov(Prev, Ins, Acc, NextIns)
+                            false -> xa_peep_o2_emit_mov(Prev, Ins, Acc, Rem)
                         end;
-                        false -> xa_peep_o2_emit_mov(Prev, Ins, Acc, NextIns)
+                        false -> xa_peep_o2_emit_mov(Prev, Ins, Acc, Rem)
                     end
                 end;
                 2 -> case (Op1 =:= 1) of
                     true -> case ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(1, Prev) =:= al_nth(2, Ins))) of
-                        true -> xa_peep_o2_emit([2, al_nth(1, Ins), al_nth(2, Prev), al_nth(3, Ins)], al_cdr(Acc), NextIns);
-                        false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns)
+                        true -> xa_peep_o2_emit([2, al_nth(1, Ins), al_nth(2, Prev), al_nth(3, Ins)], al_cdr(Acc), Rem);
+                        false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem)
                     end;
                     false -> case (Op1 =:= 14) of
-                        true -> xa_peep_o2_fold_lea(Prev, Ins, 2, Acc, NextIns);
+                        true -> xa_peep_o2_fold_lea(Prev, Ins, 2, Acc, Rem);
                         false -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(3, Ins))) of
-                            true -> xa_peep_o2_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc, NextIns);
+                            true -> xa_peep_o2_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc, Rem);
                             false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                                 true -> Acc;
-                                false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
-                                case (Fw =:= nil orelse Fw =:= []) of
-                                    true -> [Ins | Acc];
-                                    false -> Fw
+                                false -> Ds = case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
+                                    true -> xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem);
+                                    false -> nil
+                                end,
+                                case (not (Ds =:= nil orelse Ds =:= [])) of
+                                    true -> Ds;
+                                    false -> case (al_nth(2, Ins) =:= 5) of
+                                        true -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
+                                        case (Fw =:= nil orelse Fw =:= []) of
+                                            true -> [Ins | Acc];
+                                            false -> Fw
+                                        end;
+                                        false -> [Ins | Acc]
+                                    end
                                 end
                             end
                         end
                     end
                 end;
-                3 -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(3, Ins)) andalso (al_nth(3, Prev) =:= al_nth(2, Ins)) andalso (not (al_nth(1, Prev) =:= 5))) of
-                    true -> Acc;
-                    false -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))) of
-                        true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-                        false -> [Ins | Acc]
+                3 -> case ((Op1 =:= 1) andalso (al_nth(3, Ins) =:= al_nth(1, Prev)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
+                    true -> [[3, al_nth(1, Ins), al_nth(2, Ins), al_nth(2, Prev)] | Acc];
+                    false -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(3, Ins)) andalso (al_nth(3, Prev) =:= al_nth(2, Ins)) andalso (not (al_nth(1, Prev) =:= 5))) of
+                        true -> Acc;
+                        false -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))) of
+                            true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
+                            false -> [Ins | Acc]
+                        end
                     end
                 end;
                 4 -> case (Op1 =:= 14) of
-                    true -> xa_peep_o2_fold_lea(Prev, Ins, 4, Acc, NextIns);
+                    true -> xa_peep_o2_fold_lea(Prev, Ins, 4, Acc, Rem);
                     false -> case ((Op1 =:= 4) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
-                        true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+                        true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
                         false -> case (Op1 =:= 1) of
                             true -> case (al_nth(1, Prev) =:= al_nth(1, Ins)) of
-                                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-                                false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns)
+                                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
+                                false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem)
                             end;
                             false -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
-                                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-                                false -> [Ins | Acc]
+                                true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
+                                false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
+                                    true -> Ds_1 = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
+                                    case (not (Ds_1 =:= nil orelse Ds_1 =:= [])) of
+                                        true -> Ds_1;
+                                        false -> xa_peep_o2_zero_ri(Ins, Acc, Rem)
+                                    end;
+                                    false -> xa_peep_o2_zero_ri(Ins, Acc, Rem)
+                                end
                             end
                         end
                     end
                 end;
-                11 -> case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
+                11 -> case ((al_nth(2, Ins) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 11) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 11) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                         true -> Sum = (al_nth(2, Prev) + al_nth(2, Ins)),
                         case (Sum =:= 0) of
                             true -> al_cdr(Acc);
                             false -> case al_truthy(xa_i32_fits(Sum)) of
-                                true -> xa_peep_o2_emit([11, al_nth(1, Ins), Sum], al_cdr(Acc), NextIns);
+                                true -> xa_peep_o2_emit([11, al_nth(1, Ins), Sum], al_cdr(Acc), Rem);
                                 false -> [Ins | Acc]
                             end
                         end;
                         false -> [Ins | Acc]
                     end
                 end;
-                12 -> case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
+                12 -> case ((al_nth(2, Ins) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 12) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 12) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                         true -> Sum_1 = (al_nth(2, Prev) + al_nth(2, Ins)),
                         case (Sum_1 =:= 0) of
                             true -> al_cdr(Acc);
                             false -> case al_truthy(xa_i32_fits(Sum_1)) of
-                                true -> xa_peep_o2_emit([12, al_nth(1, Ins), Sum_1], al_cdr(Acc), NextIns);
+                                true -> xa_peep_o2_emit([12, al_nth(1, Ins), Sum_1], al_cdr(Acc), Rem);
                                 false -> [Ins | Acc]
                             end
                         end;
@@ -4186,36 +4333,50 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 14 -> case (Op1 =:= 1) of
                     true -> case ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(1, Prev) =:= al_nth(2, Ins))) of
-                        true -> xa_peep_o2_emit([14, al_nth(1, Ins), al_nth(2, Prev), al_nth(3, Ins)], al_cdr(Acc), NextIns);
-                        false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns)
+                        true -> xa_peep_o2_emit([14, al_nth(1, Ins), al_nth(2, Prev), al_nth(3, Ins)], al_cdr(Acc), Rem);
+                        false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem)
                     end;
                     false -> case (Op1 =:= 14) of
-                        true -> xa_peep_o2_fold_lea(Prev, Ins, 14, Acc, NextIns);
-                        false -> [Ins | Acc]
+                        true -> xa_peep_o2_fold_lea(Prev, Ins, 14, Acc, Rem);
+                        false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
+                            true -> Ds_2 = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
+                            case (Ds_2 =:= nil orelse Ds_2 =:= []) of
+                                true -> [Ins | Acc];
+                                false -> Ds_2
+                            end;
+                            false -> [Ins | Acc]
+                        end
                     end
                 end;
                 16 -> case (Op1 =:= 1) of
-                    true -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns);
-                    false -> [Ins | Acc]
+                    true -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem);
+                    false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
+                        true -> Ds_3 = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
+                        case (Ds_3 =:= nil orelse Ds_3 =:= []) of
+                            true -> [Ins | Acc];
+                            false -> Ds_3
+                        end;
+                        false -> [Ins | Acc]
+                    end
                 end;
                 19 -> case (Op1 =:= 18) of
-                    true -> xa_peep_o2_fold_pp(al_nth(1, Prev), al_nth(1, Ins), al_cdr(Acc), NextIns);
+                    true -> xa_peep_o2_fold_pp(al_nth(1, Prev), al_nth(1, Ins), al_cdr(Acc), Rem);
                     false -> [Ins | Acc]
                 end;
                 31 -> case ((Op1 =:= 31) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
                     true ->
                         K = (al_nth(2, Prev) band al_nth(2, Ins)),
-                        xa_peep_o2_emit([31, al_nth(1, Ins), K], al_cdr(Acc), NextIns);
+                        xa_peep_o2_emit([31, al_nth(1, Ins), K], al_cdr(Acc), Rem);
                     false -> [Ins | Acc]
                 end;
                 34 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 34) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 34) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                         true -> K1 = al_nth(2, Prev),
                         K2 = al_nth(2, Ins),
                         Sum_2 = (K1 + K2),
                         case ((K1 > 0) andalso (K1 < 64) andalso (K2 > 0) andalso (K2 < 64) andalso (Sum_2 < 64)) of
-                            true -> xa_peep_o2_emit([34, al_nth(1, Ins), Sum_2], al_cdr(Acc), NextIns);
+                            true -> xa_peep_o2_emit([34, al_nth(1, Ins), Sum_2], al_cdr(Acc), Rem);
                             false -> [Ins | Acc]
                         end;
                         false -> [Ins | Acc]
@@ -4223,12 +4384,12 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 36 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 36) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 36) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                         true -> K1_1 = al_nth(2, Prev),
                         K2_1 = al_nth(2, Ins),
                         Sum_3 = (K1_1 + K2_1),
                         case ((K1_1 > 0) andalso (K1_1 < 64) andalso (K2_1 > 0) andalso (K2_1 < 64) andalso (Sum_3 < 64)) of
-                            true -> xa_peep_o2_emit([36, al_nth(1, Ins), Sum_3], al_cdr(Acc), NextIns);
+                            true -> xa_peep_o2_emit([36, al_nth(1, Ins), Sum_3], al_cdr(Acc), Rem);
                             false -> [Ins | Acc]
                         end;
                         false -> [Ins | Acc]
@@ -4238,7 +4399,7 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
-                AlCase_1 when AlCase_1 =:= 32; AlCase_1 =:= 33 -> case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
+                AlCase_1 when AlCase_1 =:= 32; AlCase_1 =:= 33 -> case ((al_nth(2, Ins) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
@@ -4259,13 +4420,13 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
     end.
 
 %% Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-xa_peep_o2_emit_lbl(Ins, Acc, NextIns) ->
+xa_peep_o2_emit_lbl(Ins, Acc, Rem) ->
     Lbl = al_nth(1, Ins),
     Prev = al_car(Acc),
     case al_truthy(xa_o2_branch_to_p(Prev, Lbl)) of
-        true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+        true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
         false -> case ((al_car(Prev) =:= 51) andalso (not al_null(al_cdr(Acc))) andalso al_truthy(xa_o2_branch_to_p(al_car(al_cdr(Acc)), Lbl))) of
-            true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], NextIns);
+            true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], Rem);
             false -> [Ins | Acc]
         end
     end.
@@ -4282,26 +4443,37 @@ xa_peep_o2_copy3_rewrite(Prev2, Rc) ->
         false -> [Op2a, Rc, al_nth(2, Prev2)]
     end.
 
-%% O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns) ->
+%% Identify register-immediate ALU/shift opcodes eligible for O2 `mov rA,rB; op rA,imm; mov rB,rA; kill rA` folding.
+xa_peep_o2_alu_ri_p(Op) ->
+    ((Op =:= 11) orelse (Op =:= 12) orelse (Op =:= 31) orelse (Op =:= 32) orelse (Op =:= 33) orelse (Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36)).
+
+%% O2 3/4-instruction window collapsing `prod rB; mov rC, rB; kill rB` into `prod rC`, and collapsing
+%% `mov rA, rB; alu-ri rA, imm; mov rB, rA; kill rA` directly into `alu-ri rB, imm` (exact same EFLAGS).
+xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem) ->
     case ((not al_null(al_cdr(Acc))) andalso (al_car(Prev) =:= 1)) of
         true ->
             Prev2 = al_car(al_cdr(Acc)),
             Op2a = al_car(Prev2),
             case (al_truthy(xa_peep_o2_copy3_src_p(Op2a)) andalso (al_nth(2, Prev) =:= al_nth(1, Prev2)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev))) andalso al_truthy(xa_o2_overwrites_reg_p(Ins, al_nth(1, Prev2)))) of
-                true ->
-                    Rc = al_nth(1, Prev),
-                    case ((Op2a =:= 1) andalso (Rc =:= al_nth(2, Prev2))) of
-                        true -> xa_peep_o2_emit(Ins, al_cdr(al_cdr(Acc)), NextIns);
-                        false -> xa_peep_o2_emit(Ins, [xa_peep_o2_copy3_rewrite(Prev2, Rc) | al_cdr(al_cdr(Acc))], NextIns)
+                true -> Rc = al_nth(1, Prev),
+                case ((Op2a =:= 1) andalso (Rc =:= al_nth(2, Prev2))) of
+                    true -> xa_peep_o2_emit(Ins, al_cdr(al_cdr(Acc)), Rem);
+                    false -> xa_peep_o2_emit(Ins, [xa_peep_o2_copy3_rewrite(Prev2, Rc) | al_cdr(al_cdr(Acc))], Rem)
+                end;
+                false -> case (al_truthy(xa_peep_o2_alu_ri_p(Op2a)) andalso (al_nth(2, Prev) =:= al_nth(1, Prev2)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev))) andalso (not al_null(al_cdr(al_cdr(Acc)))) andalso al_truthy(xa_o2_overwrites_reg_p(Ins, al_nth(1, Prev2)))) of
+                    true -> Prev3 = al_car(al_cdr(al_cdr(Acc))),
+                    case ((al_car(Prev3) =:= 1) andalso (al_nth(1, Prev3) =:= al_nth(1, Prev2)) andalso (al_nth(2, Prev3) =:= al_nth(1, Prev))) of
+                        true -> xa_peep_o2_emit(Ins, [[Op2a, al_nth(1, Prev), al_nth(2, Prev2)] | al_cdr(al_cdr(al_cdr(Acc)))], Rem);
+                        false -> [Ins | Acc]
                     end;
-                false -> [Ins | Acc]
+                    false -> [Ins | Acc]
+                end
             end;
         false -> [Ins | Acc]
     end.
 
 %% O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-xa_peep_o2_fold_movmov(Prev, Ins, Acc, NextIns) ->
+xa_peep_o2_fold_movmov(Prev, Ins, Acc, Rem) ->
     P1 = al_nth(1, Prev),
     P2 = al_nth(2, Prev),
     I1 = al_nth(1, Ins),
@@ -4312,26 +4484,26 @@ xa_peep_o2_fold_movmov(Prev, Ins, Acc, NextIns) ->
             true -> case (P2 =:= I2) of
                 true -> Acc;
                 false -> case (not (I2 =:= I1)) of
-                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
+                    true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
                     false -> [Ins | Acc]
                 end
             end;
-            false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns)
+            false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem)
         end
     end.
 
 %% Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-xa_peep_o2_fold_pp(Src, Dst, Acc, NextIns) ->
+xa_peep_o2_fold_pp(Src, Dst, Acc, Rem) ->
     case (Src =:= Dst) of
         true -> Acc;
-        false -> xa_peep_o2_emit([1, Dst, Src], Acc, NextIns)
+        false -> xa_peep_o2_emit([1, Dst, Src], Acc, Rem)
     end.
 
 %% Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-xa_peep_o2_fold_storeload(Sreg, Dreg, Acc, NextIns) ->
+xa_peep_o2_fold_storeload(Sreg, Dreg, Acc, Rem) ->
     case (Sreg =:= Dreg) of
         true -> Acc;
-        false -> xa_peep_o2_emit([1, Dreg, Sreg], Acc, NextIns)
+        false -> xa_peep_o2_emit([1, Dreg, Sreg], Acc, Rem)
     end.
 
 %% Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
@@ -4347,38 +4519,82 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
         true -> [lists:reverse(Acc) | Chg];
         false ->
             Orig = al_car(Xs),
-            I0 = xa_peep_o2_norm_lea(Orig),
             R1 = al_cdr(Xs),
-            NextIns = xa_peep_next_real_ins(R1),
-            Op0 = al_car(I0),
+            Op0 = al_car(Orig),
             case al_truthy(Dead) of
-                true -> case (Op0 =:= 0) of
-                    true -> A1 = xa_peep_o2_emit(I0, Acc, NextIns),
-                    xa_peep_o2_loop(R1, A1, Ftbl, nil, case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not ((I0 =:= Orig) andalso (is_list(A1) andalso A1 =/= []) andalso (al_car(A1) =:= Orig) andalso (al_cdr(A1) =:= Acc))) end);
-                    false -> case al_truthy(xa_o2_pseudo_p(Op0)) of
-                        true -> A1_1 = xa_peep_o2_emit(I0, Acc, NextIns),
-                        xa_peep_o2_loop(R1, A1_1, Ftbl, true, case Chg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (not ((I0 =:= Orig) andalso (is_list(A1_1) andalso A1_1 =/= []) andalso (al_car(A1_1) =:= Orig) andalso (al_cdr(A1_1) =:= Acc))) end);
-                        false -> xa_peep_o2_loop(R1, Acc, Ftbl, true, true)
+                true ->
+                    case (Op0 =:= 0) of
+                        true -> A1 = xa_peep_o2_emit(Orig, Acc, R1),
+                        xa_peep_o2_loop(R1, A1, Ftbl, nil, case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not ((is_list(A1) andalso A1 =/= []) andalso (al_car(A1) =:= Orig) andalso (al_cdr(A1) =:= Acc))) end);
+                        false -> case ((Op0 >= 46) andalso (Op0 =< 51)) of
+                            true -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, true, Chg);
+                            false -> xa_peep_o2_loop(R1, Acc, Ftbl, true, true)
+                        end
+                    end;
+                false ->
+                    case Op0 of
+                        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 16; AlCase_1 =:= 19; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 79; AlCase_1 =:= 80 -> A1_1 = xa_peep_o2_emit(Orig, Acc, R1),
+                        xa_peep_o2_loop(R1, A1_1, Ftbl, nil, case Chg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (not ((is_list(A1_1) andalso A1_1 =/= []) andalso (al_car(A1_1) =:= Orig) andalso (al_cdr(A1_1) =:= Acc))) end);
+                        1 -> case (al_nth(1, Orig) =:= al_nth(2, Orig)) of
+                            true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
+                            false ->
+                                A1_2 = xa_peep_o2_emit(Orig, Acc, R1),
+                                xa_peep_o2_loop(R1, A1_2, Ftbl, nil, case Chg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> (not ((is_list(A1_2) andalso A1_2 =/= []) andalso (al_car(A1_2) =:= Orig) andalso (al_cdr(A1_2) =:= Acc))) end)
+                        end;
+                        14 -> I0 = case (al_nth(3, Orig) =:= 0) of
+                            true -> [1, al_nth(1, Orig), al_nth(2, Orig)];
+                            false -> Orig
+                        end,
+                        case ((al_car(I0) =:= 1) andalso (al_nth(1, I0) =:= al_nth(2, I0))) of
+                            true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
+                            false ->
+                                A1_3 = xa_peep_o2_emit(I0, Acc, R1),
+                                xa_peep_o2_loop(R1, A1_3, Ftbl, nil, case Chg of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> (not ((I0 =:= Orig) andalso (is_list(A1_3) andalso A1_3 =/= []) andalso (al_car(A1_3) =:= Orig) andalso (al_cdr(A1_3) =:= Acc))) end)
+                        end;
+                        AlCase_2 when AlCase_2 =:= 34; AlCase_2 =:= 36 -> case (al_nth(2, Orig) =:= 0) of
+                            true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
+                            false ->
+                                A1_4 = xa_peep_o2_emit(Orig, Acc, R1),
+                                xa_peep_o2_loop(R1, A1_4, Ftbl, nil, case Chg of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> (not ((is_list(A1_4) andalso A1_4 =/= []) andalso (al_car(A1_4) =:= Orig) andalso (al_cdr(A1_4) =:= Acc))) end)
+                        end;
+                        35 -> case (al_nth(2, Orig) =:= 0) of
+                            true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
+                            false -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, nil, Chg)
+                        end;
+                        94 -> case (al_nth(1, Orig) =:= al_nth(2, Orig)) of
+                            true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
+                            false ->
+                                A1_5 = xa_peep_o2_emit(Orig, Acc, R1),
+                                xa_peep_o2_loop(R1, A1_5, Ftbl, nil, case Chg of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> (not ((is_list(A1_5) andalso A1_5 =/= []) andalso (al_car(A1_5) =:= Orig) andalso (al_cdr(A1_5) =:= Acc))) end)
+                        end;
+                        AlCase_3 when AlCase_3 =:= 7; AlCase_3 =:= 8 -> Ti = case (Ftbl =:= nil orelse Ftbl =:= []) of
+                            true -> Orig;
+                            false -> xa_o2_thread_inst(Orig, Ftbl)
+                        end,
+                        Nchg = case Chg of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> (not (Ti =:= Orig)) end,
+                        xa_peep_o2_loop(R1, [Ti | Acc], Ftbl, true, Nchg);
+                        AlCase_4 when AlCase_4 =:= 5; AlCase_4 =:= 6 -> Ti_1 = case (Ftbl =:= nil orelse Ftbl =:= []) of
+                            true -> Orig;
+                            false -> xa_o2_thread_inst(Orig, Ftbl)
+                        end,
+                        Nchg_1 = case Chg of AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8; _ -> (not (Ti_1 =:= Orig)) end,
+                        xa_peep_o2_loop(R1, [Ti_1 | Acc], Ftbl, nil, Nchg_1);
+                        AlCase_5 when AlCase_5 =:= 21; AlCase_5 =:= 60 -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, true, Chg);
+                        _ -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, nil, Chg)
                     end
-                end;
-                false -> case al_truthy(xa_peep_nop_p(I0)) of
-                    true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
-                    false -> Ti = case ((not (Ftbl =:= nil orelse Ftbl =:= [])) andalso ((Op0 =:= 7) orelse (Op0 =:= 8) orelse (Op0 =:= 5) orelse (Op0 =:= 6))) of
-                        true -> xa_o2_thread_inst(I0, Ftbl);
-                        false -> I0
-                    end,
-                    Top = al_car(Ti),
-                    A1_2 = xa_peep_o2_emit(Ti, Acc, NextIns),
-                    Nchg = case Chg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> (not ((Ti =:= Orig) andalso (is_list(A1_2) andalso A1_2 =/= []) andalso (al_car(A1_2) =:= Orig) andalso (al_cdr(A1_2) =:= Acc))) end,
-                    xa_peep_o2_loop(R1, A1_2, Ftbl, xa_o2_term_p(Top), Nchg)
-                end
             end
     end.
 
 %% Runs one `-O2` IR peephole/jump-threading/DCE pass and returns `(insts . changed-p)` so `xa-peephole-o2` skips redundant passes.
 xa_peep_o2_pass_chg(Insts) ->
-    Ftbl = xa_o2_build_fwd_loop(Insts, nil),
-    xa_peep_o2_loop(Insts, nil, Ftbl, nil, nil).
+    Ftbl = xa_o2_build_fwd_loop(Insts, nil, 0),
+    case (Ftbl =:= 'xa-need-norm') of
+        true ->
+            N = xa_norm_insts_loop(Insts, nil),
+            Ftbl2 = xa_o2_build_fwd_loop(N, nil, 0),
+            xa_peep_o2_loop(N, nil, Ftbl2, nil, nil);
+        false -> xa_peep_o2_loop(Insts, nil, Ftbl, nil, nil)
+    end.
 
 %% Build the jump-threading table and execute one full O2 optimization pass over an IR stream.
 xa_peep_o2_pass(Insts) ->
@@ -4386,7 +4602,7 @@ xa_peep_o2_pass(Insts) ->
 
 %% Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
 xa_peephole_o2(Insts) ->
-    P1 = xa_peep_o2_pass_chg(xa_norm_insts(Insts)),
+    P1 = xa_peep_o2_pass_chg(Insts),
     case al_truthy(al_cdr(P1)) of
         true -> xa_peep_o2_pass(al_car(P1));
         false -> al_car(P1)
@@ -6054,7 +6270,7 @@ xa_enc_jccs_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
 xa_enc_rel5_dst(Opc, Lbl, Dst, Vaddr, Acc) ->
     Nxt = al_wrap((Vaddr + 5)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [xa_pk1_u32(Opc, Rel) | Acc].
+    [(360287970189639680 bor (Opc bor al_wrap(((Rel band 4294967295) bsl 8)))) | Acc].
 
 %% Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr.
 xa_enc_rel5_raw(Opc, Lbl, Vaddr, Lbls, Acc) ->
@@ -6065,7 +6281,7 @@ xa_enc_jcc_dst(Cc, Lbl, Dst, Vaddr, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Nxt = al_wrap((Vaddr + 6)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [xa_pk2_u32(15, al_wrap((128 + Ccnum)), Rel) | Acc].
+    [(432345564227567631 bor (al_wrap((al_wrap((128 + Ccnum)) bsl 8)) bor al_wrap(((Rel band 4294967295) bsl 16)))) | Acc].
 
 %% Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr.
 xa_enc_jcc_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
@@ -6401,7 +6617,7 @@ xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc) ->
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
     Nxt = al_wrap((Vaddr + 7)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [xa_pk3_u32(Rex, Opc, Mrm, Rel) | Acc].
+    [(504403158265495552 bor (Rex bor (al_wrap((Opc bsl 8)) bor (al_wrap((Mrm bsl 16)) bor al_wrap(((Rel band 4294967295) bsl 24)))))) | Acc].
 
 %% Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 xa_enc_ripop_raw(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
@@ -7105,7 +7321,7 @@ xa_stream_enc_jcc(Cc, Lbl, Vaddr, Lbls, Acc) ->
 xa_stream_push_ripop(Opc, R, Lbl, Vaddr, Acc) ->
     Rex = xa_rex_w1(xa_reg_hi(R), 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
-    Pfx = xa_pk3(Rex, Opc, Mrm),
+    Pfx = (216172782113783808 bor (Rex bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm bsl 16))))),
     A1 = [Pfx | Acc],
     Nxt = al_wrap((Vaddr + 7)),
     Ref = [Lbl | Nxt],
@@ -7181,111 +7397,135 @@ xa_can_short_br_pos_p(Lbl, Pos, Acnt, Tbl) ->
             (al_wrap((Dist + Pad)) =< 120)
     end.
 
-%% Fused pass-1 scan over one function's numeric IR that sizes instructions and records label, relaxable-branch,
-%% and align events; returns `nil` if symbolic opcodes require normalization.
-xa_stream_pass1_align_fn(Insts, Pos, Vbase, Acnt, Run, Evts, Nlbls, Hasbr) ->
+%% Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
+%% relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
+%% if symbolic opcodes require normalization.
+xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Pos, Run, Evts, Nlbls, Hasbr];
+        true -> [Pos, Run, Evts, (Meta bsr 21), (not ((Meta band 1) =:= 0))];
         false ->
             Ins = al_car(Insts),
             Rest = al_cdr(Insts),
             Op = al_car(Ins),
             case Op of
                 0 -> Lbl = al_car(al_cdr(Ins)),
-                xa_stream_pass1_align_fn(Rest, Pos, Vbase, Acnt, 0, [[0, Run, Pos, Acnt, Lbl] | Evts], al_wrap((Nlbls + 1)), Hasbr);
-                1 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), Vbase, Acnt, al_wrap((Run + 3)), Evts, Nlbls, Hasbr);
+                Pa = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
+                xa_stream_pass1_align_fn(Rest, Pos, 0, [[al_wrap((Run bsl 6)) | [Pa | Lbl]] | Evts], al_wrap((Meta + 2097152)));
+                1 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), al_wrap((Run + 3)), Evts, Meta);
                 AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1 = al_cdr(Ins),
                 T2 = al_cdr(T1),
-                Sz = al_wrap((2 + xa_mem_tail_len(al_car(T2), al_car(al_cdr(T2))))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz)), Vbase, Acnt, al_wrap((Run + Sz)), Evts, Nlbls, Hasbr);
+                Bl = (al_car(T2) band 7),
+                Disp = al_car(al_cdr(T2)),
+                Sib = case (Bl =:= 4) of
+                    true -> 1;
+                    false -> 0
+                end,
+                Sz = case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
+                    true -> al_wrap((3 + Sib));
+                    false -> case ((Disp >= -128) andalso (Disp =< 127)) of
+                        true -> al_wrap((4 + Sib));
+                        false -> al_wrap((7 + Sib))
+                    end
+                end,
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz)), al_wrap((Run + Sz)), Evts, Meta);
                 AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_1 = al_cdr(Ins),
-                Sz_1 = al_wrap((2 + xa_mem_tail_len(al_car(T1_1), al_car(al_cdr(T1_1))))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_1)), Vbase, Acnt, al_wrap((Run + Sz_1)), Evts, Nlbls, Hasbr);
+                Bl_1 = (al_car(T1_1) band 7),
+                Disp_1 = al_car(al_cdr(T1_1)),
+                Sib_1 = case (Bl_1 =:= 4) of
+                    true -> 1;
+                    false -> 0
+                end,
+                Sz_1 = case ((Disp_1 =:= 0) andalso (not (Bl_1 =:= 5))) of
+                    true -> al_wrap((3 + Sib_1));
+                    false -> case ((Disp_1 >= -128) andalso (Disp_1 =< 127)) of
+                        true -> al_wrap((4 + Sib_1));
+                        false -> al_wrap((7 + Sib_1))
+                    end
+                end,
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_1)), al_wrap((Run + Sz_1)), Evts, Meta);
                 4 -> T1_2 = al_cdr(Ins),
                 Sz_2 = xa_movri_size(al_car(T1_2), al_car(al_cdr(T1_2))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_2)), Vbase, Acnt, al_wrap((Run + Sz_2)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_2)), al_wrap((Run + Sz_2)), Evts, Meta);
                 5 -> Lbl_1 = al_car(al_cdr(al_cdr(Ins))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 6)), Vbase, Acnt, 0, [[5, Run, Pos, Acnt, Lbl_1] | Evts], Nlbls, true);
-                AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 2)), Vbase, Acnt, al_wrap((Run + 2)), Evts, Nlbls, Hasbr);
+                Pa_1 = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 6)), 0, [[(al_wrap((Run bsl 6)) bor 5) | [Pa_1 | Lbl_1]] | Evts], (Meta bor 1));
+                AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 2)), al_wrap((Run + 2)), Evts, Meta);
                 7 -> Lbl_2 = al_car(al_cdr(Ins)),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), Vbase, Acnt, 0, [[7, Run, Pos, Acnt, Lbl_2] | Evts], Nlbls, true);
-                AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), Vbase, Acnt, al_wrap((Run + 5)), Evts, Nlbls, Hasbr);
+                Pa_2 = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), 0, [[(al_wrap((Run bsl 6)) bor 7) | [Pa_2 | Lbl_2]] | Evts], (Meta bor 1));
+                AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), al_wrap((Run + 5)), Evts, Meta);
                 AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33 -> Imm = al_car(al_cdr(al_cdr(Ins))),
                 Sz_3 = case ((Imm >= -128) andalso (Imm =< 127)) of
                     true -> 4;
                     false -> 7
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_3)), Vbase, Acnt, al_wrap((Run + Sz_3)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_3)), al_wrap((Run + Sz_3)), Evts, Meta);
                 13 -> T1_3 = al_cdr(Ins),
                 Sz_4 = xa_testri_size(al_car(T1_3), al_car(al_cdr(T1_3))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_4)), Vbase, Acnt, al_wrap((Run + Sz_4)), Evts, Nlbls, Hasbr);
-                AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 17 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 7)), Vbase, Acnt, al_wrap((Run + 7)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_4)), al_wrap((Run + Sz_4)), Evts, Meta);
+                AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 17 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 7)), al_wrap((Run + 7)), Evts, Meta);
                 AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19 -> Sz_5 = case (al_car(al_cdr(Ins)) >= 8) of
                     true -> 2;
                     false -> 1
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_5)), Vbase, Acnt, al_wrap((Run + Sz_5)), Evts, Nlbls, Hasbr);
-                21 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 1)), Vbase, Acnt, al_wrap((Run + 1)), Evts, Nlbls, Hasbr);
-                AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 23; AlCase_8 =:= 24; AlCase_8 =:= 25; AlCase_8 =:= 26; AlCase_8 =:= 27; AlCase_8 =:= 28; AlCase_8 =:= 29; AlCase_8 =:= 30 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), Vbase, Acnt, al_wrap((Run + 3)), Evts, Nlbls, Hasbr);
-                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 4)), Vbase, Acnt, al_wrap((Run + 4)), Evts, Nlbls, Hasbr);
-                51 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align16_pad(Pos))), Vbase, al_wrap((Acnt + 1)), 0, [[51, Run] | Evts], Nlbls, Hasbr);
-                50 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align8_pad(Pos))), Vbase, al_wrap((Acnt + 1)), 0, [[50, Run] | Evts], Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_5)), al_wrap((Run + Sz_5)), Evts, Meta);
+                21 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 1)), al_wrap((Run + 1)), Evts, Meta);
+                AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 23; AlCase_8 =:= 24; AlCase_8 =:= 25; AlCase_8 =:= 26; AlCase_8 =:= 27; AlCase_8 =:= 28; AlCase_8 =:= 29; AlCase_8 =:= 30 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), al_wrap((Run + 3)), Evts, Meta);
+                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 4)), al_wrap((Run + 4)), Evts, Meta);
+                51 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align16_pad(Pos))), 0, [(al_wrap((Run bsl 6)) bor 51) | Evts], al_wrap((Meta + 2)));
+                50 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align8_pad(Pos))), 0, [(al_wrap((Run bsl 6)) bor 50) | Evts], al_wrap((Meta + 2)));
                 _ -> case is_number(Op) of
                     true ->
                         Sz_6 = xa_inst_size(Ins, Pos),
-                        xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_6)), Vbase, Acnt, al_wrap((Run + Sz_6)), Evts, Nlbls, Hasbr);
+                        xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_6)), al_wrap((Run + Sz_6)), Evts, Meta);
                     false -> nil
                 end
             end
     end.
 
-%% Populates a hash map of label -> packed `(pos, acnt)` from pass-1 events for branch-relaxation lookup in functions with >8 labels.
+%% Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels).
 xa_build_tbla_map(Fevts, Tbl) ->
     case (Fevts =:= nil orelse Fevts =:= []) of
         true -> Tbl;
         false ->
             Ev = al_car(Fevts),
-            case (al_car(Ev) =:= 0) of
+            case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
                 true ->
-                    R2 = al_cdr(al_cdr(Ev)),
-                    Pos = al_car(R2),
-                    R3 = al_cdr(R2),
-                    Acnt = al_car(R3),
-                    Lbl = al_car(al_cdr(R3)),
-                    xa_build_tbla_map(al_cdr(Fevts), al_put(Tbl, Lbl, xa_pack_pos_acnt(Pos, Acnt)));
+                    Pl = al_cdr(Ev),
+                    xa_build_tbla_map(al_cdr(Fevts), al_put(Tbl, al_cdr(Pl), al_car(Pl)));
                 false -> xa_build_tbla_map(al_cdr(Fevts), Tbl)
             end
     end.
 
-%% Builds an alist of `(lbl . packed (pos, acnt))` from pass-1 events for allocation-light branch relaxation in functions with <=8 labels.
+%% Builds an alist of `(lbl . packed (pos, acnt))` from compact pass-1 events for branch relaxation (<=8 labels).
 xa_build_tbla_alist(Fevts, Tbl) ->
     case (Fevts =:= nil orelse Fevts =:= []) of
         true -> Tbl;
         false ->
             Ev = al_car(Fevts),
-            case (al_car(Ev) =:= 0) of
+            case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
                 true ->
-                    R2 = al_cdr(al_cdr(Ev)),
-                    Pos = al_car(R2),
-                    R3 = al_cdr(R2),
-                    Acnt = al_car(R3),
-                    Lbl = al_car(al_cdr(R3)),
-                    xa_build_tbla_alist(al_cdr(Fevts), [[Lbl | xa_pack_pos_acnt(Pos, Acnt)] | Tbl]);
+                    Pl = al_cdr(Ev),
+                    xa_build_tbla_alist(al_cdr(Fevts), [[al_cdr(Pl) | al_car(Pl)] | Tbl]);
                 false -> xa_build_tbla_alist(al_cdr(Fevts), Tbl)
             end
     end.
 
-%% Commits final global and local label virtual addresses directly from pass-1 events when a function has no relaxable branches.
+%% Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches.
 xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, Ltbl) ->
     case (Fevts =:= nil orelse Fevts =:= []) of
         true -> [Gtbl | Ltbl];
         false ->
             Ev = al_car(Fevts),
-            case (al_car(Ev) =:= 0) of
+            case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
                 true ->
-                    R2 = al_cdr(al_cdr(Ev)),
-                    Pos = al_car(R2),
-                    Lbl = al_car(al_cdr(al_cdr(R2))),
+                    Pl = al_cdr(Ev),
+                    Pa = al_car(Pl),
+                    Lbl = al_cdr(Pl),
+                    Pos = case (is_list(Pa) andalso Pa =/= []) of
+                        true -> al_car(Pa);
+                        false -> (Pa bsr 20)
+                    end,
                     Addr = al_wrap((Vbase + Pos)),
                     case is_number(Lbl) of
                         true ->
@@ -7307,7 +7547,7 @@ end, Lbl, Addr), Ltbl)
 xa_stream_add_ir(Insts, Vbase, Sst) ->
     xa_stream_add_fn_ir(Insts, Vbase, Sst).
 
-%% Walks pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
+%% Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
 %% align padding and label addresses, and record per-branch short flags.
 xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
     case (Evts =:= nil orelse Evts =:= []) of
@@ -7315,44 +7555,60 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
         false ->
             Ev = al_car(Evts),
             Rest = al_cdr(Evts),
-            Op = al_car(Ev),
-            R1 = al_cdr(Ev),
-            P0 = al_wrap((Newp + al_car(R1))),
-            case Op of
-                0 -> Lbl = al_car(al_cdr(al_cdr(al_cdr(R1)))),
-                Addr = al_wrap((Vbase + P0)),
-                case is_number(Lbl) of
-                    true ->
-                        xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, Gtbl, case al_truthy(Usemap) of
+            case (is_list(Ev) andalso Ev =/= []) of
+                true ->
+                    Hdr = al_car(Ev),
+                    Op = (Hdr band 63),
+                    P0 = al_wrap((Newp + (Hdr bsr 6))),
+                    Pl = al_cdr(Ev),
+                    Pa = al_car(Pl),
+                    Lbl = al_cdr(Pl),
+                    case Op of
+                        0 -> Addr = al_wrap((Vbase + P0)),
+                        case is_number(Lbl) of
+                            true ->
+                                xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, Gtbl, case al_truthy(Usemap) of
     true -> al_put(Ltbl, Lbl, Addr);
     false -> [[Lbl | Addr] | Ltbl]
 end, Brflags);
-                    false ->
-                        xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
+                            false ->
+                                xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
     true -> #{};
     false -> Gtbl
 end, Lbl, Addr), Ltbl, Brflags)
-                end;
-                5 -> R2 = al_cdr(R1),
-                Oldp = al_car(R2),
-                R3 = al_cdr(R2),
-                Acnt = al_car(R3),
-                Lbl_1 = al_car(al_cdr(R3)),
-                case al_truthy(xa_can_short_br_pos_p(Lbl_1, Oldp, Acnt, Tbla)) of
-                    true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
-                    false -> xa_relax_fn_events(Rest, al_wrap((P0 + 6)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
-                end;
-                7 -> R2_1 = al_cdr(R1),
-                Oldp_1 = al_car(R2_1),
-                R3_1 = al_cdr(R2_1),
-                Acnt_1 = al_car(R3_1),
-                Lbl_2 = al_car(al_cdr(R3_1)),
-                case al_truthy(xa_can_short_br_pos_p(Lbl_2, Oldp_1, Acnt_1, Tbla)) of
-                    true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
-                    false -> xa_relax_fn_events(Rest, al_wrap((P0 + 5)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
-                end;
-                51 -> xa_relax_fn_events(Rest, al_wrap((P0 + xa_align16_pad(P0))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags);
-                _ -> xa_relax_fn_events(Rest, al_wrap((P0 + xa_align8_pad(P0))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags)
+                        end;
+                        5 -> Oldp = case (is_list(Pa) andalso Pa =/= []) of
+                            true -> al_car(Pa);
+                            false -> (Pa bsr 20)
+                        end,
+                        Acnt = case (is_list(Pa) andalso Pa =/= []) of
+                            true -> al_cdr(Pa);
+                            false -> (Pa band 1048575)
+                        end,
+                        case al_truthy(xa_can_short_br_pos_p(Lbl, Oldp, Acnt, Tbla)) of
+                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
+                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 6)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
+                        end;
+                        _ -> Oldp_1 = case (is_list(Pa) andalso Pa =/= []) of
+                            true -> al_car(Pa);
+                            false -> (Pa bsr 20)
+                        end,
+                        Acnt_1 = case (is_list(Pa) andalso Pa =/= []) of
+                            true -> al_cdr(Pa);
+                            false -> (Pa band 1048575)
+                        end,
+                        case al_truthy(xa_can_short_br_pos_p(Lbl, Oldp_1, Acnt_1, Tbla)) of
+                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
+                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 5)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
+                        end
+                    end;
+                false ->
+                    Op_1 = (Ev band 63),
+                    P0_1 = al_wrap((Newp + (Ev bsr 6))),
+                    case (Op_1 =:= 51) of
+                        true -> xa_relax_fn_events(Rest, al_wrap((P0_1 + xa_align16_pad(P0_1))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags);
+                        false -> xa_relax_fn_events(Rest, al_wrap((P0_1 + xa_align8_pad(P0_1))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags)
+                    end
             end
     end.
 
@@ -7408,83 +7664,9 @@ end, Acc);
         _ -> xa_enc_inst_raw(Ins, Vaddr, Gtbl, Acc)
     end.
 
-%% Pass-2 fast-path encoder for `[base + disp]` memory ops (handling `rbp`/`r13` zero-disp and `rsp`/`r12` SIB
-%% rules) that tail-continues `xa-stream-fn-pass2-loop`.
-xa_stream_fn_p2_memop(W, Opc, R, Base, Disp, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
-    Rex = xa_rex_rb(W, xa_reg_hi(R), xa_reg_hi(Base)),
-    Rl = xa_reg_lo(R),
-    Bl = xa_reg_lo(Base),
-    Hassib = (Bl =:= 4),
-    case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
-        true -> case al_truthy(Hassib) of
-            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, Opc, xa_modrm(0, Rl, Bl), 36) | Acc]);
-            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3(Rex, Opc, xa_modrm(0, Rl, Bl)) | Acc])
-        end;
-        false -> case ((Disp >= -128) andalso (Disp =< 127)) of
-            true -> case al_truthy(Hassib) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk5(Rex, Opc, xa_modrm(1, Rl, Bl), 36, Disp) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, Opc, xa_modrm(1, Rl, Bl), Disp) | Acc])
-            end;
-            false -> D32 = xa_chk_i32(Disp, "mem32"),
-            Mrm = xa_modrm(2, Rl, Bl),
-            case al_truthy(Hassib) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 8)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1_u32(36, D32) | [xa_pk3(Rex, Opc, Mrm) | Acc]]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, Opc, Mrm, D32) | Acc])
-            end
-        end
-    end.
-
-%% Pass-2 fast-path encoder for `mov reg, imm` choosing the shortest `u32`/`i32`/`u64` encoding and tail-continuing `xa-stream-fn-pass2-loop`.
-xa_stream_fn_p2_movri(Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
-    Hi = xa_reg_hi(Dst),
-    Dlo = xa_reg_lo(Dst),
-    case al_truthy(xa_u32_fits(Imm)) of
-        true ->
-            Opb = al_wrap((184 + Dlo)),
-            case (Hi =:= 1) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 6)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk2_u32(65, Opb, Imm) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1_u32(Opb, Imm) | Acc])
-            end;
-        false ->
-            Rex = xa_rex_b(Hi),
-            case al_truthy(xa_i32_fits(Imm)) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 199, xa_modrm(3, 0, Dlo), Imm) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 10)), Vbase, Gtbl, Ltbl, Brflags, xa_push_u64_raw(Imm, [xa_pk2(Rex, al_wrap((184 + Dlo))) | Acc]))
-            end
-    end.
-
-%% Pass-2 fast-path encoder for 64-bit register-immediate ALU ops (`0x83` `imm8` vs `0x81` `imm32`) that tail-continues `xa-stream-fn-pass2-loop`.
-xa_stream_fn_p2_aluri(Op, Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
-    Rex = xa_rex_b(xa_reg_hi(Dst)),
-    Mrm = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst)),
-    case ((Imm >= -128) andalso (Imm =< 127)) of
-        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, 131, Mrm, Imm) | Acc]);
-        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 129, Mrm, xa_chk_i32(Imm, "alu-ri")) | Acc])
-    end.
-
-%% Pass-2 fast-path encoder for `test reg, imm` using compact `0xA8`/`0xF6` forms for `[0,127]` or 7-byte `0xF7` `imm32`,
-%% tail-continuing `xa-stream-fn-pass2-loop`.
-xa_stream_fn_p2_testri(Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
-    case ((Imm >= 0) andalso (Imm =< 127)) of
-        true ->
-            case (Dst =:= 0) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk2(168, Imm) | Acc]);
-                false -> case (Dst =< 3) of
-                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3(246, xa_modrm(3, 0, Dst), Imm) | Acc]);
-                    false -> case (Dst =< 7) of
-                        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(64, 246, xa_modrm(3, 0, Dst), Imm) | Acc]);
-                        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(Dst)), Imm) | Acc])
-                    end
-                end
-            end;
-        false ->
-            Rex = xa_rex_b(xa_reg_hi(Dst)),
-            Mrm = xa_modrm(3, 0, xa_reg_lo(Dst)),
-            xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 247, Mrm, xa_chk_i32(Imm, "test-ri")) | Acc])
-    end.
-
-%% Tail-recursively encode one function's relaxed IR using separate global and function-local label maps.
-xa_stream_fn_pass2_loop(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
+%% 6-register direct self-TCO pass-2 encoder for one function's relaxed IR (valid whenever `vbase` is 16-byte aligned).
+%% Inlines the hot `memop`/`movri`/`aluri`/`testri` encoders to eliminate mutual tail-call frame churn.
+xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> Acc;
         false ->
@@ -7492,17 +7674,102 @@ xa_stream_fn_pass2_loop(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
             Rest = al_cdr(Insts),
             Op = al_car(Ins),
             case Op of
-                0 -> xa_stream_fn_pass2_loop(Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                0 -> xa_stream_fn_pass2_loop(Rest, Va, Gtbl, Ltbl, Brflags, Acc);
                 1 -> T1 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_movrr_raw(al_car(T1), al_car(al_cdr(T1)), Acc));
-                2 -> T1_1 = al_cdr(Ins),
+                Dst = al_car(T1),
+                Src = al_car(al_cdr(T1)),
+                Rex = xa_rex_w1(xa_reg_hi(Src), xa_reg_hi(Dst)),
+                Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 3)), Gtbl, Ltbl, Brflags, [(216172782113818880 bor (Rex bor al_wrap((Mrm bsl 16)))) | Acc]);
+                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1_1 = al_cdr(Ins),
                 T2 = al_cdr(T1_1),
-                xa_stream_fn_p2_memop(1, 139, al_car(T1_1), al_car(T2), al_car(al_cdr(T2)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
-                3 -> T1_2 = al_cdr(Ins),
+                R = al_car(T1_1),
+                Base = al_car(T2),
+                Disp = al_car(al_cdr(T2)),
+                Opc8 = case (Op =:= 2) of
+                    true -> 35584;
+                    false -> 36096
+                end,
+                Hdr = (xa_rex_w1(xa_reg_hi(R), xa_reg_hi(Base)) bor Opc8),
+                Rl = xa_reg_lo(R),
+                Bl = xa_reg_lo(Base),
+                Hassib = (Bl =:= 4),
+                case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
+                    true -> H3 = (Hdr bor al_wrap((xa_modrm(0, Rl, Bl) bsl 16))),
+                    case al_truthy(Hassib) of
+                        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376755691520 bor H3) | Acc]);
+                        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 3)), Gtbl, Ltbl, Brflags, [(216172782113783808 bor H3) | Acc])
+                    end;
+                    false -> case ((Disp >= -128) andalso (Disp =< 127)) of
+                        true -> H3_1 = (Hdr bor al_wrap((xa_modrm(1, Rl, Bl) bsl 16))),
+                        case al_truthy(Hassib) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 5)), Gtbl, Ltbl, Brflags, [(360287970793619456 bor (H3_1 bor al_wrap(((Disp band 255) bsl 32)))) | Acc]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151711744 bor (H3_1 bor al_wrap(((Disp band 255) bsl 24)))) | Acc])
+                        end;
+                        false -> D32 = (xa_chk_i32(Disp, "mem32") band 4294967295),
+                        H3_2 = (Hdr bor al_wrap((xa_modrm(2, Rl, Bl) bsl 16))),
+                        case al_truthy(Hassib) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 8)), Gtbl, Ltbl, Brflags, [(360287970189639716 bor al_wrap((D32 bsl 8))) | [(216172782113783808 bor H3_2) | Acc]]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, [(504403158265495552 bor (H3_2 bor al_wrap((D32 bsl 24)))) | Acc])
+                        end
+                    end
+                end;
+                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_2 = al_cdr(Ins),
                 T2_1 = al_cdr(T1_2),
-                xa_stream_fn_p2_memop(1, 137, al_car(al_cdr(T2_1)), al_car(T1_2), al_car(T2_1), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                Base_1 = al_car(T1_2),
+                Disp_1 = al_car(T2_1),
+                R_1 = al_car(al_cdr(T2_1)),
+                Is3 = (Op =:= 3),
+                Opc8_1 = case al_truthy(Is3) of
+                    true -> 35072;
+                    false -> 34816
+                end,
+                Hdr_1 = (xa_rex_rb(case al_truthy(Is3) of
+    true -> 1;
+    false -> 0
+end, xa_reg_hi(R_1), xa_reg_hi(Base_1)) bor Opc8_1),
+                Rl_1 = xa_reg_lo(R_1),
+                Bl_1 = xa_reg_lo(Base_1),
+                Hassib_1 = (Bl_1 =:= 4),
+                case ((Disp_1 =:= 0) andalso (not (Bl_1 =:= 5))) of
+                    true -> H3_3 = (Hdr_1 bor al_wrap((xa_modrm(0, Rl_1, Bl_1) bsl 16))),
+                    case al_truthy(Hassib_1) of
+                        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376755691520 bor H3_3) | Acc]);
+                        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 3)), Gtbl, Ltbl, Brflags, [(216172782113783808 bor H3_3) | Acc])
+                    end;
+                    false -> case ((Disp_1 >= -128) andalso (Disp_1 =< 127)) of
+                        true -> H3_4 = (Hdr_1 bor al_wrap((xa_modrm(1, Rl_1, Bl_1) bsl 16))),
+                        case al_truthy(Hassib_1) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 5)), Gtbl, Ltbl, Brflags, [(360287970793619456 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 32)))) | Acc]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151711744 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 24)))) | Acc])
+                        end;
+                        false -> D32_1 = (xa_chk_i32(Disp_1, "mem32") band 4294967295),
+                        H3_5 = (Hdr_1 bor al_wrap((xa_modrm(2, Rl_1, Bl_1) bsl 16))),
+                        case al_truthy(Hassib_1) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 8)), Gtbl, Ltbl, Brflags, [(360287970189639716 bor al_wrap((D32_1 bsl 8))) | [(216172782113783808 bor H3_5) | Acc]]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, [(504403158265495552 bor (H3_5 bor al_wrap((D32_1 bsl 24)))) | Acc])
+                        end
+                    end
+                end;
                 4 -> T1_3 = al_cdr(Ins),
-                xa_stream_fn_p2_movri(al_car(T1_3), al_car(al_cdr(T1_3)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                Dst_1 = al_car(T1_3),
+                Imm = al_car(al_cdr(T1_3)),
+                Hi = xa_reg_hi(Dst_1),
+                Dlo = xa_reg_lo(Dst_1),
+                case al_truthy(xa_u32_fits(Imm)) of
+                    true ->
+                        Opb = al_wrap((184 + Dlo)),
+                        case (Hi =:= 1) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 6)), Gtbl, Ltbl, Brflags, [(432345564227567681 bor (al_wrap((Opb bsl 8)) bor al_wrap((Imm bsl 16)))) | Acc]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 5)), Gtbl, Ltbl, Brflags, [(360287970189639680 bor (Opb bor al_wrap((Imm bsl 8)))) | Acc])
+                        end;
+                    false ->
+                        Rex_1 = xa_rex_b(Hi),
+                        case al_truthy(xa_i32_fits(Imm)) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, [(504403158265546496 bor (Rex_1 bor (al_wrap((xa_modrm(3, 0, Dlo) bsl 16)) bor al_wrap(((Imm band 4294967295) bsl 24))))) | Acc]);
+                            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 10)), Gtbl, Ltbl, Brflags, xa_push_u64_raw(Imm, [xa_pk2(Rex_1, al_wrap((184 + Dlo))) | Acc]))
+                        end
+                end;
                 5 -> T1_4 = al_cdr(Ins),
                 Cc = al_car(T1_4),
                 Lbl = al_car(al_cdr(T1_4)),
@@ -7513,12 +7780,12 @@ xa_stream_fn_pass2_loop(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
                 end,
                 case al_truthy(Issh) of
                     true ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr, xa_enc_jccs_raw(Cc, Lbl, al_wrap((Vbase + Pos)), case is_number(Lbl) of
+                        xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Nbr, xa_enc_jccs_raw(Cc, Lbl, Va, case is_number(Lbl) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
                     false ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 6)), Vbase, Gtbl, Ltbl, Nbr, xa_stream_enc_jcc(Cc, Lbl, al_wrap((Vbase + Pos)), case is_number(Lbl) of
+                        xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 6)), Gtbl, Ltbl, Nbr, xa_stream_enc_jcc(Cc, Lbl, Va, case is_number(Lbl) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc))
@@ -7526,7 +7793,7 @@ end, Acc))
                 6 -> T1_5 = al_cdr(Ins),
                 Cc_1 = al_car(T1_5),
                 Lbl_1 = al_car(al_cdr(T1_5)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_jccs_raw(Cc_1, Lbl_1, al_wrap((Vbase + Pos)), case is_number(Lbl_1) of
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, xa_enc_jccs_raw(Cc_1, Lbl_1, Va, case is_number(Lbl_1) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
@@ -7538,78 +7805,182 @@ end, Acc));
                 end,
                 case al_truthy(Issh_1) of
                     true ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr_1, xa_enc_jmps_raw_to(Lbl_2, al_wrap((Vbase + Pos)), case is_number(Lbl_2) of
+                        xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Nbr_1, xa_enc_jmps_raw_to(Lbl_2, Va, case is_number(Lbl_2) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
                     false ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Nbr_1, xa_stream_enc_rel5(233, Lbl_2, al_wrap((Vbase + Pos)), case is_number(Lbl_2) of
+                        xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 5)), Gtbl, Ltbl, Nbr_1, xa_stream_enc_rel5(233, Lbl_2, Va, case is_number(Lbl_2) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc))
                 end;
                 8 -> Lbl_3 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_jmps_raw_to(Lbl_3, al_wrap((Vbase + Pos)), case is_number(Lbl_3) of
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, xa_enc_jmps_raw_to(Lbl_3, Va, case is_number(Lbl_3) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
                 9 -> Lbl_4 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_rel5(232, Lbl_4, al_wrap((Vbase + Pos)), case is_number(Lbl_4) of
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 5)), Gtbl, Ltbl, Brflags, xa_stream_enc_rel5(232, Lbl_4, Va, case is_number(Lbl_4) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
-                AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33 -> T1_6 = al_cdr(Ins),
-                xa_stream_fn_p2_aluri(Op, al_car(T1_6), al_car(al_cdr(T1_6)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                AlCase_3 when AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33 -> T1_6 = al_cdr(Ins),
+                Dst_2 = al_car(T1_6),
+                Imm_1 = al_car(al_cdr(T1_6)),
+                Rex_2 = xa_rex_b(xa_reg_hi(Dst_2)),
+                Mrm_1 = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst_2)),
+                case ((Imm_1 >= -128) andalso (Imm_1 =< 127)) of
+                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151745280 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((Imm_1 band 255) bsl 24))))) | Acc]);
+                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, [(504403158265528576 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_1, "alu-ri") band 4294967295) bsl 24))))) | Acc])
+                end;
                 13 -> T1_7 = al_cdr(Ins),
-                xa_stream_fn_p2_testri(al_car(T1_7), al_car(al_cdr(T1_7)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
-                14 -> T1_8 = al_cdr(Ins),
-                T2_2 = al_cdr(T1_8),
-                xa_stream_fn_p2_memop(1, 141, al_car(T1_8), al_car(T2_2), al_car(al_cdr(T2_2)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
-                15 -> T1_9 = al_cdr(Ins),
-                R = al_car(T1_9),
-                Lbl_5 = al_car(al_cdr(T1_9)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(141, R, Lbl_5, al_wrap((Vbase + Pos)), case is_number(Lbl_5) of
+                Dst_3 = al_car(T1_7),
+                Imm_2 = al_car(al_cdr(T1_7)),
+                case ((Imm_2 >= 0) andalso (Imm_2 =< 127)) of
+                    true ->
+                        case (Dst_3 =:= 0) of
+                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(168, Imm_2) | Acc]);
+                            false -> case (Dst_3 =< 3) of
+                                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 3)), Gtbl, Ltbl, Brflags, [(216172782113784054 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 8)) bor al_wrap((Imm_2 bsl 16)))) | Acc]);
+                                false -> case (Dst_3 =< 7) of
+                                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151774784 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 16)) bor al_wrap((Imm_2 bsl 24)))) | Acc]);
+                                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151774785 bor (al_wrap((xa_modrm(3, 0, xa_reg_lo(Dst_3)) bsl 16)) bor al_wrap((Imm_2 bsl 24)))) | Acc])
+                                end
+                            end
+                        end;
+                    false ->
+                        Rex_3 = xa_rex_b(xa_reg_hi(Dst_3)),
+                        Mrm_2 = xa_modrm(3, 0, xa_reg_lo(Dst_3)),
+                        xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, [(504403158265558784 bor (Rex_3 bor (al_wrap((Mrm_2 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_2, "test-ri") band 4294967295) bsl 24))))) | Acc])
+                end;
+                15 -> T1_8 = al_cdr(Ins),
+                R_2 = al_car(T1_8),
+                Lbl_5 = al_car(al_cdr(T1_8)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(141, R_2, Lbl_5, Va, case is_number(Lbl_5) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
-                16 -> T1_10 = al_cdr(Ins),
-                R_1 = al_car(T1_10),
-                Lbl_6 = al_car(al_cdr(T1_10)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(139, R_1, Lbl_6, al_wrap((Vbase + Pos)), case is_number(Lbl_6) of
+                16 -> T1_9 = al_cdr(Ins),
+                R_3 = al_car(T1_9),
+                Lbl_6 = al_car(al_cdr(T1_9)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(139, R_3, Lbl_6, Va, case is_number(Lbl_6) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
-                17 -> T1_11 = al_cdr(Ins),
-                Lbl_7 = al_car(T1_11),
-                R_2 = al_car(al_cdr(T1_11)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(137, R_2, Lbl_7, al_wrap((Vbase + Pos)), case is_number(Lbl_7) of
+                17 -> T1_10 = al_cdr(Ins),
+                Lbl_7 = al_car(T1_10),
+                R_4 = al_car(al_cdr(T1_10)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 7)), Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(137, R_4, Lbl_7, Va, case is_number(Lbl_7) of
     true -> Ltbl;
     false -> Gtbl
 end, Acc));
-                18 -> R_3 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_3))))), Vbase, Gtbl, Ltbl, Brflags, xa_enc_pushpop_raw(80, R_3, Acc));
-                19 -> R_4 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_4))))), Vbase, Gtbl, Ltbl, Brflags, xa_enc_pushpop_raw(88, R_4, Acc));
-                21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 1)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1(195) | Acc]);
-                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_alurr_raw(Ins, Op, Acc));
-                AlCase_3 when AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36 -> T1_12 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_shiftr_raw(Op, al_car(T1_12), al_car(al_cdr(T1_12)), Acc));
+                18 -> R_5 = al_car(al_cdr(Ins)),
+                Hi_1 = xa_reg_hi(R_5),
+                Opb_1 = al_wrap((80 + xa_reg_lo(R_5))),
+                case (Hi_1 =:= 1) of
+                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(65, Opb_1) | Acc]);
+                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(Opb_1) | Acc])
+                end;
+                19 -> R_6 = al_car(al_cdr(Ins)),
+                Hi_2 = xa_reg_hi(R_6),
+                Opb_2 = al_wrap((88 + xa_reg_lo(R_6))),
+                case (Hi_2 =:= 1) of
+                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(65, Opb_2) | Acc]);
+                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(Opb_2) | Acc])
+                end;
+                21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(195) | Acc]);
+                AlCase_4 when AlCase_4 =:= 22; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 28; AlCase_4 =:= 29; AlCase_4 =:= 30 -> T1_11 = al_cdr(Ins),
+                Dst_4 = al_car(T1_11),
+                Src_1 = al_car(al_cdr(T1_11)),
+                Opc = xa_alu_rr_opcode(Op),
+                Rex_4 = xa_rex_w1(xa_reg_hi(Src_1), xa_reg_hi(Dst_4)),
+                Mrm_3 = xa_modrm(3, xa_reg_lo(Src_1), xa_reg_lo(Dst_4)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 3)), Gtbl, Ltbl, Brflags, [(216172782113783808 bor (Rex_4 bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm_3 bsl 16))))) | Acc]);
+                AlCase_5 when AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36 -> T1_12 = al_cdr(Ins),
+                Dst_5 = al_car(T1_12),
+                Cnt = al_car(al_cdr(T1_12)),
+                Ext = case Op of
+                    34 -> 4;
+                    35 -> 5;
+                    _ -> 7
+                end,
+                Rex_5 = xa_rex_b(xa_reg_hi(Dst_5)),
+                Mrm_4 = xa_modrm(3, Ext, xa_reg_lo(Dst_5)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, [(288230376151761152 bor (Rex_5 bor (al_wrap((Mrm_4 bsl 16)) bor al_wrap(((Cnt band 255) bsl 24))))) | Acc]);
                 37 -> T1_13 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_imulrr_raw(al_car(T1_13), al_car(al_cdr(T1_13)), Acc));
-                39 -> T1_14 = al_cdr(Ins),
-                T2_3 = al_cdr(T1_14),
-                xa_stream_fn_p2_memop(0, 136, al_car(al_cdr(T2_3)), al_car(T1_14), al_car(T2_3), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
-                _ -> Sz = xa_inst_size(Ins, Pos),
-                Va = al_wrap((Vbase + Pos)),
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 4)), Gtbl, Ltbl, Brflags, xa_enc_imulrr_raw(al_car(T1_13), al_car(al_cdr(T1_13)), Acc));
+                _ -> Sz = xa_inst_size(Ins, Va),
                 Nacc = xa_stream_fn_enc_inst(Ins, Va, Gtbl, Ltbl, Acc),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + Sz)), Vbase, Gtbl, Ltbl, Brflags, Nacc)
+                xa_stream_fn_pass2_loop(Rest, al_wrap((Va + Sz)), Gtbl, Ltbl, Brflags, Nacc)
             end
+    end.
+
+%% Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
+xa_stream_fn_pass2_unaligned(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            Rest = al_cdr(Insts),
+            Op = al_car(Ins),
+            Va = al_wrap((Vbase + Pos)),
+            case Op of
+                5 -> T1 = al_cdr(Ins),
+                Cc = al_car(T1),
+                Lbl = al_car(al_cdr(T1)),
+                Issh = case (is_list(Brflags) andalso Brflags =/= []) of true -> al_car(Brflags); false -> nil end,
+                Nbr = case (is_list(Brflags) andalso Brflags =/= []) of
+                    true -> al_cdr(Brflags);
+                    false -> nil
+                end,
+                case al_truthy(Issh) of
+                    true ->
+                        xa_stream_fn_pass2_unaligned(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr, xa_enc_jccs_raw(Cc, Lbl, Va, case is_number(Lbl) of
+    true -> Ltbl;
+    false -> Gtbl
+end, Acc));
+                    false ->
+                        xa_stream_fn_pass2_unaligned(Rest, al_wrap((Pos + 6)), Vbase, Gtbl, Ltbl, Nbr, xa_stream_enc_jcc(Cc, Lbl, Va, case is_number(Lbl) of
+    true -> Ltbl;
+    false -> Gtbl
+end, Acc))
+                end;
+                7 -> Lbl_1 = al_car(al_cdr(Ins)),
+                Issh_1 = case (is_list(Brflags) andalso Brflags =/= []) of true -> al_car(Brflags); false -> nil end,
+                Nbr_1 = case (is_list(Brflags) andalso Brflags =/= []) of
+                    true -> al_cdr(Brflags);
+                    false -> nil
+                end,
+                case al_truthy(Issh_1) of
+                    true ->
+                        xa_stream_fn_pass2_unaligned(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr_1, xa_enc_jmps_raw_to(Lbl_1, Va, case is_number(Lbl_1) of
+    true -> Ltbl;
+    false -> Gtbl
+end, Acc));
+                    false ->
+                        xa_stream_fn_pass2_unaligned(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Nbr_1, xa_stream_enc_rel5(233, Lbl_1, Va, case is_number(Lbl_1) of
+    true -> Ltbl;
+    false -> Gtbl
+end, Acc))
+                end;
+                _ -> Sz = xa_inst_size(Ins, Pos),
+                Nacc = xa_stream_fn_enc_inst(Ins, Va, Gtbl, Ltbl, Acc),
+                xa_stream_fn_pass2_unaligned(Rest, al_wrap((Pos + Sz)), Vbase, Gtbl, Ltbl, Brflags, Nacc)
+            end
+    end.
+
+%% Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback.
+xa_stream_fn_pass2(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
+    case ((Vbase band 15) =:= 0) of
+        true -> xa_stream_fn_pass2_loop(Insts, al_wrap((Vbase + Pos)), Gtbl, Ltbl, Brflags, Acc);
+        false -> xa_stream_fn_pass2_unaligned(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc)
     end.
 
 %% Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
 %% or relaxed label layout, and encodes pass-2 bytes.
 xa_stream_add_fn_ir_norm(Ninsts, Pos, Vbase, Gtbl, Acc) ->
-    P1 = xa_stream_pass1_align_fn(Ninsts, Pos, Vbase, 0, 0, nil, 0, nil),
+    P1 = xa_stream_pass1_align_fn(Ninsts, Pos, 0, nil, 0),
     case (P1 =:= nil orelse P1 =:= []) of
         true -> xa_stream_add_fn_ir_norm(xa_norm_insts_loop(Ninsts, nil), Pos, Vbase, Gtbl, Acc);
         false ->
@@ -7619,7 +7990,7 @@ xa_stream_add_fn_ir_norm(Ninsts, Pos, Vbase, Gtbl, Acc) ->
             Nlbls = al_nth(3, P1),
             Hasbr = al_nth(4, P1),
             case (Nlbls =:= 0) of
-                true -> [Endpos, Gtbl, xa_stream_fn_pass2_loop(Ninsts, Pos, Vbase, Gtbl, nil, nil, Acc)];
+                true -> [Endpos, Gtbl, xa_stream_fn_pass2(Ninsts, Pos, Vbase, Gtbl, nil, nil, Acc)];
                 false -> case (Hasbr =:= nil orelse Hasbr =:= []) of
                     true -> Fevts = lists:reverse(Evts),
                     Usemap = (Nlbls > 8),
@@ -7629,7 +8000,7 @@ xa_stream_add_fn_ir_norm(Ninsts, Pos, Vbase, Gtbl, Acc) ->
 end),
                     Gtbl1 = al_car(Tp),
                     Ltbl1 = al_cdr(Tp),
-                    Nacc = xa_stream_fn_pass2_loop(Ninsts, Pos, Vbase, Gtbl1, Ltbl1, nil, Acc),
+                    Nacc = xa_stream_fn_pass2(Ninsts, Pos, Vbase, Gtbl1, Ltbl1, nil, Acc),
                     [Endpos, Gtbl1, Nacc];
                     false -> Fevts_1 = lists:reverse(Evts),
                     Usemap_1 = (Nlbls > 8),
@@ -7645,7 +8016,7 @@ end, nil),
                     Gtbl1_1 = al_nth(1, Rel),
                     Ltbl1_1 = al_nth(2, Rel),
                     Brflags = al_nth(3, Rel),
-                    Nacc_1 = xa_stream_fn_pass2_loop(Ninsts, Pos, Vbase, Gtbl1_1, Ltbl1_1, Brflags, Acc),
+                    Nacc_1 = xa_stream_fn_pass2(Ninsts, Pos, Vbase, Gtbl1_1, Ltbl1_1, Brflags, Acc),
                     [Newpos, Gtbl1_1, Nacc_1]
                 end
             end
