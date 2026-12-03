@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 795 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 804 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -541,6 +541,26 @@ function xaEmitAtomInto(expr, reg, ctx, mod) {
   }
 }
 
+/** Return the GPR id (non-rax) holding an immutable, unboxed lexical symbol in `ctx`, or `nil`. */
+function xaCgRegAtom(expr, ctx) {
+  if ((symbolp(expr) === null)) {
+    return null;
+  } else {
+    const sname = String(expr);
+    const loc = xaLexLookup(sname, xaFnctxXfcenv(ctx));
+    if (((al_bool((loc === null)) === null) && al_equal(head(loc), 0n) && al_equal(nth(2n, loc), 0n) && (!(al_equal(nth(1n, loc), 0n))) && (xaAvlGet(sname, xaFnctxXfcboxed(ctx)) === null) && (xaAvlGet(sname, xaFnctxXfcmut(ctx)) === null))) {
+      return nth(1n, loc);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Check whether a register id is callee-saved (`rbx`=3, `r14`=14, `r15`=15). */
+function xaCgCalleeSavedP(r) {
+  return (al_equal(r, 3n) || (al_equal(r, 14n) || al_equal(r, 15n)));
+}
+
 /** Test whether an atomic expression is pure and immutable across subexpression evaluation. */
 function xaCgAtomPureP(expr, ctx) {
   if ((expr === null)) {
@@ -595,23 +615,102 @@ function xaEnvHasXmmP(env) {
   }
 }
 
-/** Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`. */
+/** Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops. */
+function xaCgFxTreeLoop(wl, steps, ctx, mod) {
+  if ((wl === null)) {
+    return true;
+  } else if ((steps <= 0n)) {
+    return null;
+  } else {
+    const expr = head(wl);
+    const rem = tail(wl);
+    if (al_truthy(xaAtomInP(expr, ctx))) {
+      return xaCgFxTreeLoop(rem, (steps - 1n), ctx, mod);
+    } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+      return null;
+    } else {
+      const hn = String(head(expr));
+      const args = tail(expr);
+      const argc = xaListLen(args);
+      if ((xaUnshadowedBuiltinP(hn, ctx, mod) === null)) {
+        return null;
+      } else if ((al_equal(argc, 1n) && al_equal(hn, "fx-"))) {
+        return xaCgFxTreeLoop(cons(head(args), rem), (steps - 1n), ctx, mod);
+      } else if ((al_equal(argc, 2n) && (al_equal(hn, "fx+") || al_equal(hn, "fx-") || al_equal(hn, "fx*") || al_equal(hn, "fxand") || al_equal(hn, "fxor") || al_equal(hn, "fxxor") || al_equal(hn, "fxshl") || al_equal(hn, "fxshr")))) {
+        return xaCgFxTreeLoop(cons(head(args), cons(nth(1n, args), rem)), (steps - 1n), ctx, mod);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`. */
+function xaCgFxTreeP(expr, ctx, mod) {
+  if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+    return null;
+  } else {
+    return xaCgFxTreeLoop([expr], 16n, ctx, mod);
+  }
+}
+
+/** Pick the first unused temporary scratch register from `(r10, r9, r11)` not occupied in `env`. */
+function xaCgPickAluTreg(env) {
+  if ((xaEnvUsesRegP(env, 10n) === null)) {
+    return 10n;
+  } else if ((xaEnvUsesRegP(env, 9n) === null)) {
+    return 9n;
+  } else if ((xaEnvUsesRegP(env, 11n) === null)) {
+    return 11n;
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`. */
+function xaCgR10FreeLoop(wl, steps, ctx, mod) {
+  if ((wl === null)) {
+    return true;
+  } else if ((steps <= 0n)) {
+    return null;
+  } else {
+    const expr = head(wl);
+    const rem = tail(wl);
+    if (al_truthy(xaAtomInP(expr, ctx))) {
+      return xaCgR10FreeLoop(rem, (steps - 1n), ctx, mod);
+    } else if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+      return null;
+    } else {
+      const hn = String(head(expr));
+      const args = tail(expr);
+      const argc = xaListLen(args);
+      if ((xaUnshadowedBuiltinP(hn, ctx, mod) === null)) {
+        return null;
+      } else if ((al_equal(argc, 1n) && al_equal(hn, "fx-"))) {
+        return xaCgR10FreeLoop(cons(head(args), rem), (steps - 1n), ctx, mod);
+      } else if ((al_equal(argc, 2n) && (al_equal(hn, "fx+") || al_equal(hn, "fx-") || al_equal(hn, "fx*") || al_equal(hn, "fxand") || al_equal(hn, "fxor") || al_equal(hn, "fxxor") || al_equal(hn, "fxshl") || al_equal(hn, "fxshr")))) {
+        const a1 = head(args);
+        const a2 = nth(1n, args);
+        if (al_truthy(xaAtomInP(a2, ctx))) {
+          return xaCgR10FreeLoop(cons(a1, rem), (steps - 1n), ctx, mod);
+        } else if ((al_truthy(xaAtomInP(a1, ctx)) && al_truthy(xaCgAtomPureP(a1, ctx)))) {
+          return xaCgR10FreeLoop(cons(a2, rem), (steps - 1n), ctx, mod);
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`. */
 function xaCgR10FreeE2P(expr, ctx, mod) {
   if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
     return null;
   } else {
-    const hn = String(head(expr));
-    const args = tail(expr);
-    const argc = xaListLen(args);
-    if ((xaUnshadowedBuiltinP(hn, ctx, mod) === null)) {
-      return null;
-    } else if ((al_equal(argc, 1n) && al_equal(hn, "fx-"))) {
-      return xaAtomInP(head(args), ctx);
-    } else if ((al_equal(argc, 2n) && (al_equal(hn, "fx+") || al_equal(hn, "fx-") || al_equal(hn, "fx*") || al_equal(hn, "fxand") || al_equal(hn, "fxor") || al_equal(hn, "fxxor") || al_equal(hn, "fxshl") || al_equal(hn, "fxshr")))) {
-      return (al_truthy(xaAtomInP(head(args), ctx)) ? xaAtomInP(nth(1n, args), ctx) : null);
-    } else {
-      return null;
-    }
+    return xaCgR10FreeLoop([expr], 8n, ctx, mod);
   }
 }
 
@@ -2755,7 +2854,7 @@ function xaExprFixnumBuiltinP(hname, args, argc, ctx, mod) {
     return true;
   } else if ((al_equal(argc, 1n) && (al_equal(hname, "map-len") || al_equal(hname, "i64-vec-len") || al_equal(hname, "f32-vec-len") || al_equal(hname, "i32-vec-len") || al_equal(hname, "u8-vec-len") || al_equal(hname, "u8-vec-sum")))) {
     return true;
-  } else if ((al_equal(argc, 2n) && (al_equal(hname, "char-code-at") || al_equal(hname, "byte") || al_equal(hname, "i32-vec-ref") || al_equal(hname, "u8-vec-ref")))) {
+  } else if ((al_equal(argc, 2n) && (al_equal(hname, "char-code-at") || al_equal(hname, "byte") || al_equal(hname, "bytes-u32-at") || al_equal(hname, "i32-vec-ref") || al_equal(hname, "u8-vec-ref")))) {
     return true;
   } else if ((al_equal(argc, 2n) && al_equal(hname, "at"))) {
     return al_equal(xaExprTypeAt(args, ctx, mod), 1n);
@@ -3536,6 +3635,8 @@ function xaO2CfBuiltinP(hname, args, argc, ctx, mod, wl) {
     } else {
       return null;
     }
+  } else if ((al_truthy(xaCmodO2P(mod)) && al_equal(argc, 2n) && al_equal(hname, "bytes-u32-at"))) {
+    return cons(true, xaO2CfPushList(args, ctx, wl));
   } else if ((al_equal(argc, 2n) && (al_equal(hname, "<") || al_equal(hname, "<=") || al_equal(hname, ">") || al_equal(hname, ">=") || al_equal(hname, "=")) && al_truthy(xaExprFixnumP(head(args), ctx, mod)) && al_truthy(xaExprFixnumP(nth(1n, args), ctx, mod)))) {
     return cons(true, xaO2CfPushList(args, ctx, wl));
   } else {
@@ -6956,8 +7057,21 @@ function xaCgBranchCmp(cc, e1, e2, wanttrue, lbl, ctx, mod) {
 
 /** Fast path for fused comparison branches when both operands are statically proven fixnums. */
 function xaCgBranchCmpFast(jccuse, e1, e2, lbl, ctx, mod) {
-  const pr = xaCgPairArgs(e1, e2, ctx, mod);
-  return cons(head(pr), xaEmit(xaEmit(tail(pr), cmpRr(7n, 6n)), jcc(jccuse, lbl)));
+  const r1 = xaCgRegAtom(e1, ctx);
+  const r2 = xaCgRegAtom(e2, ctx);
+  if (((al_bool((r1 === null)) === null) && (al_bool((r2 === null)) === null))) {
+    return cons(ctx, xaEmit(mod, cmpRr(r1, r2), jcc(jccuse, lbl)));
+  } else if (((al_bool((r2 === null)) === null) && (al_truthy(xaAtomInP(e1, ctx)) || al_truthy(xaCgCalleeSavedP(r2))))) {
+    const saved = xaFnctxXfcslot(ctx);
+    const ev = (al_truthy(xaAtomInP(e1, ctx)) ? cons(ctx, xaEmitAtomInto(e1, 0n, ctx, mod)) : (() => {
+  const rr = xaCgExpr(e1, null, ctx, mod);
+  return cons(xaCtxRestoreCar(saved, rr), tail(rr));
+})());
+    return cons(head(ev), xaEmit(tail(ev), cmpRr(0n, r2), jcc(jccuse, lbl)));
+  } else {
+    const pr = xaCgPairArgs(e1, e2, ctx, mod);
+    return cons(head(pr), xaEmit(xaEmit(tail(pr), cmpRr(7n, 6n)), jcc(jccuse, lbl)));
+  }
 }
 
 /** Emit a fused comparison branch against a small fixnum immediate with a cold `rt_cmp` slow path for non-fixnums. */
@@ -7380,6 +7494,24 @@ function xaCgBuiltinChecked(hname, binfo, args, argc, intail, ctx, mod) {
       return xaCgInlineBytesSkipWsOver(args, intail, ctx, mod);
     } else {
       return xaCgFixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod);
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hname, "bytes-u32-at"))) {
+    if (al_truthy(xaCmodO2P(mod))) {
+      return xaCgInlineBytesAtOver(4n, 0n, args, intail, ctx, mod);
+    } else {
+      return xaCgFixed2("rt_b_bytes_u32_at", args, intail, ctx, mod);
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hname, "bytes-u64-at"))) {
+    if (al_truthy(xaCmodO2P(mod))) {
+      return xaCgInlineBytesAtOver(8n, 1n, args, intail, ctx, mod);
+    } else {
+      return xaCgFixed2("rt_b_bytes_u64_at", args, intail, ctx, mod);
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hname, "bytes-i64-at"))) {
+    if (al_truthy(xaCmodO2P(mod))) {
+      return xaCgInlineBytesAtOver(8n, 2n, args, intail, ctx, mod);
+    } else {
+      return xaCgFixed2("rt_b_bytes_i64_at", args, intail, ctx, mod);
     }
   } else if ((al_equal(argc, 3n) && al_equal(hname, "bytes-find-byte"))) {
     if (((xaEnvHasXmmP(xaFnctxXfcenv(ctx)) === null) && al_equal(xaExprType(head(args), ctx, mod), "str") && al_truthy(xaExprFixnumP(nth(1n, args), ctx, mod)) && al_truthy(xaExprFixnumP(nth(2n, args), ctx, mod)))) {
@@ -11074,28 +11206,67 @@ function xaCgInlineBytesSkipWsOver(args, intail, ctx, mod) {
   const __th_6 = xaCmodEmit([36n, 1n, 3n], __th_5);
   const __th_7 = xaCmodEmit([2n, 2n, 7n, 6n], __th_6);
   const __th_8 = xaCmodEmit([22n, 1n, 2n], __th_7);
-  const __th_9 = xaCmodEmit([5n, "ae", lslow], __th_8);
-  const __th_10 = xaCmodEmit([14n, 11n, 7n, 14n], __th_9);
-  const __th_11 = xaCmodEmit([40n, 0n, 11n, 1n], __th_10);
-  const __th_12 = xaCmodEmit([10n, 0n, 32n], __th_11);
-  const __th_13 = xaCmodEmit([5n, "a", lret0], __th_12);
-  const __th_14 = xaCmodEmit([5n, "ne", lslow], __th_13);
-  const __th_15 = xaCmodEmit([11n, 1n, 1n], __th_14);
-  const __th_16 = xaCmodEmit([22n, 1n, 2n], __th_15);
-  const __th_17 = xaCmodEmit([5n, "ae", lslow], __th_16);
-  const __th_18 = xaCmodEmit([40n, 0n, 11n, 1n], __th_17);
-  const __th_19 = xaCmodEmit([10n, 0n, 32n], __th_18);
-  const __th_20 = xaCmodEmit([5n, "be", lslow], __th_19);
-  const __th_21 = xaCmodEmit([14n, 0n, 6n, 8n], __th_20);
-  const __th_22 = xaCmodEmit([7n, ldone], __th_21);
-  const __th_23 = xaCmodEmit([0n, lret0], __th_22);
-  const __th_24 = xaCmodEmit([1n, 0n, 6n], __th_23);
-  const __th_25 = xaCmodEmit([0n, ldone], __th_24);
-  const __th_26 = xaCmodEmitCold([0n, lslow], __th_25);
-  const __th_27 = xaCmodEmitCold([9n, "rt_b_bytes_skip_ws"], __th_26);
-  const __th_28 = xaCmodEmitCold([7n, ldone], __th_27);
-  const __th_29 = xaFinishTail(intail, ctx1, __th_28);
-  return cons(ctx1, __th_29);
+  const __th_9 = xaCmodEmit([5n, "e", lret0], __th_8);
+  const __th_10 = xaCmodEmit([5n, "a", lslow], __th_9);
+  const __th_11 = xaCmodEmit([14n, 11n, 7n, 14n], __th_10);
+  const __th_12 = xaCmodEmit([40n, 0n, 11n, 1n], __th_11);
+  const __th_13 = xaCmodEmit([10n, 0n, 32n], __th_12);
+  const __th_14 = xaCmodEmit([5n, "a", lret0], __th_13);
+  const __th_15 = xaCmodEmit([5n, "ne", lslow], __th_14);
+  const __th_16 = xaCmodEmit([11n, 1n, 1n], __th_15);
+  const __th_17 = xaCmodEmit([22n, 1n, 2n], __th_16);
+  const __th_18 = xaCmodEmit([5n, "a", lslow], __th_17);
+  const __th_19 = xaCmodEmit([5n, "e", lslow], __th_18);
+  const __th_20 = xaCmodEmit([40n, 0n, 11n, 1n], __th_19);
+  const __th_21 = xaCmodEmit([10n, 0n, 32n], __th_20);
+  const __th_22 = xaCmodEmit([5n, "be", lslow], __th_21);
+  const __th_23 = xaCmodEmit([14n, 0n, 6n, 8n], __th_22);
+  const __th_24 = xaCmodEmit([7n, ldone], __th_23);
+  const __th_25 = xaCmodEmit([0n, lret0], __th_24);
+  const __th_26 = xaCmodEmit([1n, 0n, 6n], __th_25);
+  const __th_27 = xaCmodEmit([0n, ldone], __th_26);
+  const __th_28 = xaCmodEmitCold([0n, lslow], __th_27);
+  const __th_29 = xaCmodEmitCold([9n, "rt_b_bytes_skip_ws"], __th_28);
+  const __th_30 = xaCmodEmitCold([7n, ldone], __th_29);
+  const __th_31 = xaFinishTail(intail, ctx1, __th_30);
+  return cons(ctx1, __th_31);
+}
+
+/** Emit direct-trap tag checks and bounds-checked inline load for `-O2` `bytes-u32-at` (0), `bytes-u64-at` (1), and `bytes-i64-at` (2). */
+function xaCgInlineBytesAtBody(width, kind, sreg, ireg, isstr, isidx, intail, ctx, mod) {
+  const m1 = (al_truthy(isstr) ? mod : xaEmit(mod, leaRm(1n, sreg, -2n), testRi(1n, 7n), jcc("ne", "rt_bytes_notstr")));
+  const m2 = (al_truthy(isidx) ? m1 : xaEmit(m1, testRi(ireg, 7n), jcc("ne", "rt_prim_oob")));
+  const m3 = xaEmit(m2, movRr(1n, ireg), sarRi(1n, 3n), movRm(2n, sreg, 6n), subRi(2n, width), jcc("b", "rt_prim_oob"), cmpRr(1n, 2n), jcc("a", "rt_prim_oob"), leaRm(2n, sreg, 14n), addRr(2n, 1n));
+  if (al_equal(kind, 0n)) {
+    return cons(ctx, xaEmit(m3, movRm32(0n, 2n, 0n), shlRi(0n, 3n), xaFinishTail(intail, ctx)));
+  } else if (al_equal(kind, 1n)) {
+    const lp1 = xaCmodLabel(".Lu64b", m3);
+    const lcold = head(lp1);
+    const lp2 = xaCmodLabel(".Ld", tail(lp1));
+    const ldone = head(lp2);
+    return cons(ctx, xaEmit(tail(lp2), movRm(0n, 2n, 0n), movRr(1n, 0n), shrRi(1n, 60n), jcc("ne", lcold), shlRi(0n, 3n), label(ldone), xaCmodEmitCold([0n, lcold]), xaCmodEmitCold([9n, "rt_b_bytes_u64_at"]), xaCmodEmitCold([7n, ldone]), xaFinishTail(intail, ctx)));
+  } else {
+    const lp = xaCmodLabel(".Ld", m3);
+    const ldone = head(lp);
+    return cons(ctx, xaEmit(tail(lp), movRm(0n, 2n, 0n), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx)));
+  }
+}
+
+/** Compile `-O2` `bytes-u32-at`, `bytes-u64-at`, and `bytes-i64-at` inline with zero-call bounds checks and cold BigInt boxing. */
+function xaCgInlineBytesAtOver(width, kind, args, intail, ctx, mod) {
+  const sexpr = head(args);
+  const iexpr = nth(1n, args);
+  const isstr = al_equal(xaExprType(sexpr, ctx, mod), "str");
+  const isidx = xaExprFixnumP(iexpr, ctx, mod);
+  const rs = (al_equal(kind, 0n) ? xaCgRegAtom(sexpr, ctx) : null);
+  const ri = (al_equal(kind, 0n) ? xaCgRegAtom(iexpr, ctx) : null);
+  if (((al_bool((rs === null)) === null) && (al_bool((ri === null)) === null))) {
+    return xaCgInlineBytesAtBody(width, kind, rs, ri, isstr, isidx, intail, ctx, mod);
+  } else {
+    const pr = xaCgPairArgs(sexpr, iexpr, ctx, mod);
+    const ctx1 = head(pr);
+    return xaCgInlineBytesAtBody(width, kind, 7n, 6n, isstr, isidx, intail, ctx1, tail(pr));
+  }
 }
 
 /** Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`. */
@@ -11262,6 +11433,46 @@ function xaCgInlineFxnegOn(e1, intail, ctx, mod) {
   return cons(ctx1, __th_5);
 }
 
+/** Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe. */
+function xaCgInlineFxbinAlu(rrop, comm, e1, e2, intail, ctx, mod) {
+  const isf1 = xaExprFixnumP(e1, ctx, mod);
+  const isf2 = xaExprFixnumP(e2, ctx, mod);
+  const r2 = xaCgRegAtom(e2, ctx);
+  if (((al_bool((r2 === null)) === null) && (al_truthy(xaAtomInP(e1, ctx)) || al_truthy(xaCgCalleeSavedP(r2))))) {
+    const saved = xaFnctxXfcslot(ctx);
+    const ev = (al_truthy(xaAtomInP(e1, ctx)) ? cons(ctx, xaEmitAtomInto(e1, 0n, ctx, mod)) : (() => {
+  const rr = xaCgExpr(e1, null, ctx, mod);
+  return cons(xaCtxRestoreCar(saved, rr), tail(rr));
+})());
+    const ctx1 = head(ev);
+    const __th_1 = ev;
+    const __th_2 = tail(__th_1);
+    const __th_3 = xaCgChkFixReg(0n, isf1, __th_2);
+    const __th_4 = xaCgChkFixReg(r2, isf2, __th_3);
+    const __th_5 = xaCmodEmit([rrop, 0n, r2], __th_4);
+    const __th_6 = xaFinishTail(intail, ctx1, __th_5);
+    return cons(ctx1, __th_6);
+  } else if ((al_truthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) === null) && (xaAtomInP(e1, ctx) === null) && (xaAtomInP(e2, ctx) === null) && (!(xaCgPickAluTreg(xaFnctxXfcenv(ctx)) === null)) && al_truthy(xaCgFxTreeP(e2, ctx, mod)))) {
+    const treg = xaCgPickAluTreg(xaFnctxXfcenv(ctx));
+    const saved = xaFnctxXfcslot(ctx);
+    const r1 = xaCgExpr(e1, null, ctx, mod);
+    const ctx1 = xaCtxRestoreCar(saved, r1);
+    const oldenv = xaFnctxXfcenv(ctx1);
+    const resctx = xaCtxWithEnv(ctx1, cons(cons("", [0n, treg, 0n]), oldenv));
+    const m1 = xaEmit(tail(r1), movRr(treg, 0n));
+    const r2ev = xaCgExpr(e2, null, resctx, m1);
+    const ctx2 = xaCtxWithEnv(xaCtxRestoreCar(saved, r2ev), oldenv);
+    const m2 = xaCgChkFixReg(0n, isf2, xaCgChkFixReg(treg, isf1, tail(r2ev)));
+    const m3 = (al_truthy(comm) ? xaCmodEmit([rrop, 0n, treg], m2) : xaCmodEmit([rrop, 0n, 6n], xaEmit(xaEmit(m2, movRr(6n, 0n)), movRr(0n, treg))));
+    return cons(ctx2, xaFinishTail(intail, ctx2, m3));
+  } else {
+    const pr = xaCgPairArgsAlu(e1, e2, ctx, mod);
+    const m0 = xaCgChkFixAlu(isf1, isf2, tail(pr));
+    const m1 = xaCmodEmit([rrop, 0n, 6n], m0);
+    return cons(head(pr), xaFinishTail(intail, head(pr), m1));
+  }
+}
+
 /** Compile wrapping fixnum `fx+`/`fx-` inline, folding small immediate operands and eliding proven tag checks. */
 function xaCgInlineFxaddsub(rrop, riop, e1, e2, intail, ctx, mod) {
   if (al_truthy(xaSmallFixImmP(e2))) {
@@ -11269,12 +11480,7 @@ function xaCgInlineFxaddsub(rrop, riop, e1, e2, intail, ctx, mod) {
   } else if ((al_equal(rrop, 23n) && al_truthy(xaSmallFixImmP(e1)))) {
     return xaCgInlineFxRiop(riop, e2, e1, intail, ctx, mod);
   } else {
-    const isf1 = xaExprFixnumP(e1, ctx, mod);
-    const isf2 = xaExprFixnumP(e2, ctx, mod);
-    const pr = xaCgPairArgsAlu(e1, e2, ctx, mod);
-    const m0 = xaCgChkFixAlu(isf1, isf2, tail(pr));
-    const m1 = xaCmodEmit([rrop, 0n, 6n], m0);
-    return cons(head(pr), xaFinishTail(intail, head(pr), m1));
+    return xaCgInlineFxbinAlu(rrop, al_equal(rrop, 23n), e1, e2, intail, ctx, mod);
   }
 }
 
@@ -11301,12 +11507,7 @@ function xaCgInlineFxbit(rrop, riop, e1, e2, intail, ctx, mod) {
   } else if (al_truthy(xaSmallFixImmP(e1))) {
     return xaCgInlineFxRiop(riop, e2, e1, intail, ctx, mod);
   } else {
-    const isf1 = xaExprFixnumP(e1, ctx, mod);
-    const isf2 = xaExprFixnumP(e2, ctx, mod);
-    const pr = xaCgPairArgsAlu(e1, e2, ctx, mod);
-    const m0 = xaCgChkFixAlu(isf1, isf2, tail(pr));
-    const m1 = xaCmodEmit([rrop, 0n, 6n], m0);
-    return cons(head(pr), xaFinishTail(intail, head(pr), m1));
+    return xaCgInlineFxbinAlu(rrop, true, e1, e2, intail, ctx, mod);
   }
 }
 

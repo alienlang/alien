@@ -2,6 +2,7 @@
 ;; P4-RT sandbox fuel regression: verify R3-3 proportional sandbox fuel metering is strictly preserved on
 ;; frameless zero-copy/nursery rt_b_substring, rt_b_string_join (0/1/many, nosep/sep), and 8B/4B rt_val_hash.
 
+;; Build an x86-64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
 (def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
   (let* ((tbytes (bytes-concat
                    (list
@@ -22,6 +23,7 @@
                      (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
     (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
 
+;; Build an AArch64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
 (def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
   (let* ((w0 (fxand fn-addr 65535))
          (w1 (fxand (fxshr fn-addr 16) 65535))
@@ -46,19 +48,23 @@
                      (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
     (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
 
+;; Hook used by xa-jit-sandbox to compile a single-helper trampoline for x86-64 or AArch64.
 (def xa-jit-compile-sandbox (forms symalist jitvbase caps)
   (let* ((nm (car forms))
          (ar (cadr forms))
          (hit (assoc nm symalist)))
-    (if (null hit)
-      (error (cat "missing sym: " nm))
-      (if (not (null (assoc "__xa_arch_a64" symalist)))
-        (mk-a64-tramp-pkg (cdr hit) ar jitvbase)
-        (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
 
+;; Double string s n times to construct large test payloads without loops.
 (def dbl (n s) (if (<= n 0) s (dbl (- n 1) (cat s s))))
+;; Build an n-element list repeating v for string-join element-count fuel checks.
 (def mk-list (n v acc) (if (<= n 0) acc (mk-list (- n 1) v (cons v acc))))
 
+;; Run all R3-3 proportional sandbox fuel checks for substring, string-join, and map-get.
 (def main () !jit
   (let* ((sa (dbl 17 "a"))
          (xs600 (mk-list 600 "x" nil))

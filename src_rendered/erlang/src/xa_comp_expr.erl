@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 795 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 804 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_slot_off/1, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_emit_seq/2, xa_emit_prof_exit_in/2, xa_clear_mv_if2/2, xa_cg_emit_type_guard/6, xa_cg_scalar_return_p/2, xa_cg_call_tail_mode/4, xa_finish_tail/3, xa_emit_load_loc/3, xa_emit_read_var/3, xa_emit_store_loc/3, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_glob_lbl_of/3, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_cg_quote_into/3, xa_cg_quote/4, xa_cg_var_into/4, xa_cg_arity_guard_fn/4, xa_cg_arity_guard_bi/4, xa_cg_cap_guard/3, xa_cg_var_fun_into/4, xa_cg_var_builtin_into/3, xa_cg_var/4, xa_atom_p/1, xa_atom_in_p/2, xa_all_atoms_in_p/2, xa_emit_atom_into/4, xa_cg_atom_pure_p/2, xa_cg_pair_args/4, xa_env_has_xmm_p/1, xa_cg_r10_free_e2_p/3, xa_cg_pair_args_alu/4, xa_cg_pair_args_atom/4, xa_cg_pair_args_bothatom/4, xa_cg_arena_depth/1, xa_uq_wrap_p/1, xa_uq_fix_extend/4, xa_uq_shadow_fix1/2, xa_uq_shadow_fix_vars/2, xa_cg_unique_base/2, xa_cg_fresh_prod_base/2, xa_cg_chain_upd_idx/2, xa_cg_unique_expr_base/3, xa_cg_fbip_put_lbl/1, xa_cg_fbip_3arg_lbl/4, xa_arena_last_form/1, xa_arena_mv_join/2, xa_arena_mv_kind_loop/2, xa_arena_exit_kind/2, xa_cg_with_arena/4, xa_cg_arena_clear_slots/3, xa_cg_arena_clear_regs/2, xa_cg_expr/4, xa_cg_seq/4, xa_cg_if/4, xa_cg_if_full/6, xa_ctx_with_fix/2, xa_narrow_pred_type/1, xa_bce_var_stamp/2, xa_bce_stamp_ok_p/3, xa_bce_len_builtin_p/1, xa_bce_len_arg/3, xa_bce_add_ge0/3, xa_bce_add_ltlen/4, xa_bce_add_ltvar/4, xa_bce_stamp_eq_p/2, xa_bce_add_minlen/4, xa_bce_minlen_for_n_loop/5, xa_bce_add_geconst/4, xa_bce_apply_n_geconst/5, xa_bce_add_le_pair/6, xa_bce_add_leneq/5, xa_bce_add_lelen/5, xa_bce_add_ltconst/4, xa_bce_copy_lelen_loop/6, xa_bce_off_plus_k/3, xa_bce_add_offltlen/6, xa_bce_add_offltvar/6, xa_bce_rhs_len_minus_k/4, xa_bce_cmp_op/2, xa_bce_apply_lt/5, xa_bce_apply_le/5, xa_bce_apply_eq/5, xa_bce_apply_cmp/6, xa_bce_push_list/3, xa_narrow_fix_loop/4, xa_narrow_ctx_for_test/3, xa_narrow_ctx_for_false/3, xa_bce_name_in_bnds_p/2, xa_bce_name_in_pairs_p/2, xa_bce_add_bnd_read_pair/3, xa_bce_inherit_off_loop/7, xa_bce_add_bnd_chk/8, xa_bce_add_bnd/7, xa_bce_narrow_let_loop/6, xa_bce_narrow_let/5, xa_bce_ge0_p/3, xa_bce_n_has_v_loop/4, xa_bce_n_has_any_len_p/3, xa_bce_var_bounded_loop/4, xa_bce_var_bounded_p/3, xa_bce_ltvar_matches_v_loop/5, xa_bce_off_inbounds_loop/6, xa_bce_inbounds_p/4, xa_cg_if_branch/6, xa_cg_if_cmov_imm/8, xa_cg_if_cmov_imm_finish/7, xa_cg_if_cmov_pair/8, xa_cg_if_cmov_tagp/7, xa_cg_if_cmov_tagp_finish/6, xa_cg_if_cmov_eq/7, xa_cg_if_cmov_fxcmp/9, xa_cg_if_cmov_cmp/9, xa_cg_if_atom_sym/6, xa_cg_if_atom_try/6, xa_cg_if_tail_alt/4, xa_type_last_expr/1, xa_expr_type_bind_let/5, xa_expr_type_bind_letstar/3, xa_expr_type_qval/1, xa_expr_type_vec_fields_ok/6, xa_expr_type_vec/3, xa_expr_type_vecset_ret/4, xa_expr_type_vecset/3, xa_expr_type_vecref/4, xa_expr_type_at/3, xa_expr_type_put/3, xa_expr_type_int/3, xa_all_f64_p/3, xa_expr_type_poly/5, xa_raw_f64_struct_type/3, xa_expr_type_call/4, xa_expr_type_if/3, xa_expr_type_cond_loop/4, xa_expr_type_cond/3, xa_expr_type/3, xa_expr_fixnum_builtin_p/5, xa_expr_fixnum_p/3, xa_expr_fixnum_qval_p/1, xa_expr_fixnum_divmod_p/3, xa_fix_flag/5, xa_o2_reg_bit/1, xa_int_in_list_p/2, xa_o2_live_reg_mask/4, xa_o2_add_dead_regs/4, xa_o2_reclaim_tail_regs_mask/4, xa_o2_reclaim_tail_regs/3, xa_o2_acc_reg_mask/2, xa_bnds_rhss/2, xa_ctx_with_freeregs/2, xa_ctx_with_env/2, xa_all_eq_f64_p/1, xa_raw_f64_struct_p/2, xa_all_eq_i64_p/1, xa_raw_i64_struct_p/2, xa_raw_struct_p/2, xa_adt_type_p/2, xa_boxed_vec_type_p/2, xa_env_uses_reg_p/2, xa_loc_eq_p/2, xa_o2_pick_scratch_reg/1, xa_o2_nonneg_fixlit_p/1, xa_o2_cf_wrap_nontail/2, xa_o2_cf2_push_nontail/3, xa_o2_cf2_push_seq/4, xa_o2_cf2_push_bnds/3, xa_o2_cf2_letstar_step/4, xa_o2_cf2_cond_loop/4, xa_o2_cf2_case_loop/4, xa_o2_cf2_builtin/8, xa_bnds_any_boxed_p/2, xa_acc_any_boxed_p/2, xa_o2_cf_ext_loop/5, xa_o2_cf_loop_ext_regs/4, xa_o2_cf_push_list/3, xa_o2_cf_push_bnds/3, xa_o2_cf_letstar_step/4, xa_o2_cf_cond_loop/3, xa_o2_cf_case_datums_p/1, xa_o2_cf_case_loop/3, xa_o2_cf_fxop_p/2, xa_o2_cf_pred_p/1, xa_o2_cf_builtin_p/6, xa_o2_callfree_loop/2, xa_o2_callfree_exprs_p/3, xa_env_add_acc_sibs/3, xa_env_add_bnd_sibs/3, xa_pick_free_scratch_pair/3, xa_cg_let_scratch_res/9, xa_cg_let_scratch_ok_p/9, xa_cg_let_pick_scratch/9, xa_cg_let_eval/8, xa_ctx_reserve_reg/2, xa_cg_let_eval_scratch/12, xa_cg_let_eval_reclaim/9, xa_cg_let_eval_reg/12, xa_cg_let_eval_reg_atom/13, xa_cg_let_bind/3, xa_cg_let_bind_direct/6, xa_cg_let/4, xa_o2_reg_live_in_env_p/4, xa_o2_scratch_reg_free_p/4, xa_pick_free_scratch_pair_dead/5, xa_cg_letstar_live_to_body_p/3, xa_cg_letstar_live_prefix_loop/4, xa_cg_atomic_call_rhs_p/3, xa_list_init_last/2, xa_cg_letstar_scratch_res/8, xa_cg_letstar_scratch_ok_p/8, xa_cg_letstar_pick_scratch/10, xa_cg_letstar_loop/7, xa_cg_letstar_scratch/11, xa_cg_letstar_reclaim/8, xa_cg_letstar_reg/11, xa_cg_letstar_reg_atom/11, xa_cg_letstar/4, xa_cg_and/4, xa_cg_and_tail_end/3, xa_cg_and_loop/5, xa_cg_or/4, xa_cg_or_loop/5, xa_cg_cond/4, xa_cg_kw_free_p/3, xa_cg_cond_loop/5, xa_cg_cond_fused/8, xa_cg_cond_tclause/4, xa_cg_cond_body/4, xa_cg_cond_jmpdone/3, xa_cg_setq/4, xa_cg_emit_sandbox_fuel/1, xa_cg_while/4, xa_cg_catch/4, xa_catch_sub_tail/1, xa_cg_catch_finish/3, xa_cg_returnval/3, xa_cg_returnval_nil_in/2, xa_make_fvar_specs/3, xa_cg_lambda/4, xa_cg_fill_cloenv/4, xa_cg_vec/4, xa_cg_call/5, xa_cg_bi_alias_call/5, xa_cg_charstr/4, xa_cg_eval_args_to_slots/4, xa_cg_eval_args_rev_slots/4, xa_arg_reg/1, xa_cg_load_call_regs_from/4, xa_cg_store_extra_args_from/4, xa_cg_setup_extra_args_from/3, xa_cg_self_move_direct/4, xa_self_unchanged_p/4, xa_self_collect_changed/5, xa_emit_store_loc_cold/3, xa_fbip_cdr_self_p/4, xa_fbip_cons_cdr_match/5, xa_cg_self_store_fbip/4, xa_o2_vlin_put_rtlbl/3, xa_o2_vlin_match/5, xa_o2_mlin_match/5, xa_o2_lin_match_any/5, xa_cg_self_store_vlin/4, xa_cg_self_store_param/5, xa_cg_self_store_expr/4, xa_parlocs_has_kind3_p/1, xa_self_split_k3/3, xa_self_k3_all_unboxable_p/4, xa_cg_self_k3_eval_xmm/4, xa_cg_self_k3_copy_xmm/3, xa_self_collect_guards/7, xa_cg_emit_self_loc_guard/3, xa_cg_emit_self_guards/2, xa_cg_self_pop_k3_or_gpr/2, xa_cg_self_move_k3_or_gpr/4, xa_cg_self_tco_k3_fallback/4, xa_cg_self_tco_k3/4, xa_cg_self_tco_gpr_body/3, xa_cg_self_tco_smart/3, xa_cg_self_tco1_body/3, xa_env_vars_at_loc/5, xa_expr_uses_any_var_p/2, xa_expr_conflicts_loc_p/4, xa_cg_self_tco2_body/4, xa_cg_self_tco2_seq_body/8, xa_self_extract_args/2, xa_self_extract_locs/2, xa_self_items_conflict_loc_p/4, xa_self_pick_peel/4, xa_cg_self_tco_multi_body/3, xa_cg_self_push_args/3, xa_cg_self_pop_locs/2, xa_o2_all_type_p/4, xa_o2_len_safe_type_p/2, xa_o2_spill_fx_op_p/2, xa_o2_spill_num_op_p/2, xa_o2_spill_f64_op_p/2, xa_o2_spill_pred_op_p/2, xa_o2_spill_safe_op_p/5, xa_o2_spill_safe_loop/2, xa_o2_spill_safe_exprs_p/3, xa_o2_spill_safe_expr_p/3, xa_o2_truly_pure_exprs_p/3, xa_o2_truly_pure_expr_p/3, xa_vlin_is_last_chg_p/2, xa_vlin_args_pure_p/4, xa_vlin_spill_reorder_ok_p/4, xa_self_split_vlin/5, xa_self_has_vlin_or_mlin_p/3, xa_self_vp_conflicts_after_p/3, xa_cg_self_eval_chg_to_slots/5, xa_cg_self_tco_spill_std/5, xa_cg_self_tco_spill_body/3, xa_cg_defun_finish/4, xa_cg_defun_call1/5, xa_cg_defun_call2_atom/6, xa_cg_defun_call3_atom/7, xa_cg_inline_eval_args/6, xa_cg_inline_arg_sym/8, xa_cg_inline_arg_expr/8, xa_cg_inline_arg_reg/10, xa_cg_inline_arg_reg_atom/11, xa_inline_fix_env/6, xa_cg_inline_call_expr/6, xa_cg_inline_call_branch/7, xa_cg_defun_call/6, xa_ptypes_has_guard_p/1, xa_trace_active_p/1, xa_nil_lit_p/2, xa_arg_typed_match_p/5, xa_args_unchecked_ok_p/5, xa_inline_args_typed_ok_p/4, xa_call_u_lbl/6, xa_cg_defun_try_inline/7, xa_f64abi_count_parts/3, xa_f64abi_call_args_unbox_ok_p/5, xa_cg_save_xmms_loop/3, xa_cg_rest_xmms_loop/3, xa_cg_load_f64_rsp_loop/4, xa_cg_load_gpr_rbp_loop/4, xa_cg_f64abi_eval_call_args/8, xa_cg_f64abi_call_emit/9, xa_cg_defun_call_direct/7, xa_cg_defun_call0/5, xa_emit_tail_jmp_to/2, xa_cg_indirect_call/5, xa_cg_indirect_tail/4, xa_cg_ind_tail_extra/3, xa_cg_ind_tail_xloop/4, xa_cg_ind_tail_regs/4, xa_eq_only_sym_lit_p/2, xa_eq_only_lit_p/2, xa_eq_only_qval_p/1, xa_small_eq_imm/2, xa_small_eq_qimm/1, xa_pow2_exp_loop/2, xa_pow2_exp/1, xa_inv_cc/1, xa_pick_cc/2, xa_unshadowed_builtin_p/3, xa_cg_branch/5, xa_cg_branch_f64_cmp/8, xa_cg_branch_user_or_fallback/7, xa_cg_branch_flip/5, xa_cg_branch_const/5, xa_cg_branch_sym/5, xa_cg_branch_fallback/5, xa_cg_branch_and/5, xa_cg_branch_and_false_loop/4, xa_cg_branch_and_true_loop/5, xa_cg_branch_or/5, xa_cg_branch_or_true_loop/4, xa_cg_branch_or_false_loop/5, xa_cg_branch_tagp/6, xa_cg_branch_nump_on/5, xa_cg_branch_nump_true_to/3, xa_cg_branch_eq/6, xa_cg_branch_eq_imm/6, xa_cg_branch_equal/6, xa_cg_branch_eq_str0/5, xa_cg_branch_eq_str0_false_to/3, xa_cg_branch_eq_cstr/6, xa_cg_branch_eq_cstr_true_with/5, xa_cg_branch_eq_ch1/6, xa_cg_branch_eq_ch1_false_against/4, xa_cmp_callee/1, xa_cg_branch_cmp/7, xa_cg_branch_cmp_fast/6, xa_cg_branch_cmp_imm/6, xa_cg_branch_cmp_imm_fast/6, xa_f64_left_fold/3, xa_cg_f64_arith_fold/5, xa_cg_poly_len/5, xa_cg_poly_at/4, xa_cg_poly_put/4, xa_cg_poly_str/5, xa_cg_poly_sym/5, xa_cg_poly_int/5, xa_cg_builtin_poly_f64/6, xa_cg_builtin_poly/6, xa_cg_builtin/6, xa_cg_builtin_checked/7, xa_cg_inline_map_get_has/5, xa_cg_inline_veclen_on/4, xa_cg_inline_i64veclen_on/4, xa_cg_i64vec_tag5_chk/4, xa_cg_inline_pveclen_on/7, xa_cg_pvec_tag5_chk/5, xa_cg_inline_pvecref_over/8, xa_cg_inline_i64vecref_over/4, xa_f64_safe_fixexpr_loop/3, xa_f64_safe_fixexpr_p/3, xa_f64_struct_vecref_p/4, xa_f64_struct_acc_idx/4, xa_f64_unboxable_op_p/6, xa_f64_unboxable_p/4, xa_pnames_find_idx/3, xa_env_count_name/3, xa_verified_raw_struct_param_p/5, xa_cg_raw_verified_ref/6, xa_cg_f64_load_raw_field/5, xa_cg_f64_unboxed_op/5, xa_cg_f64_unboxed/4, xa_cg_f64_vecref_unboxed/5, xa_cg_f64_box_xmm0/1, xa_f64_builtin_name_p/1, xa_cg_f64_cmp_val/6, xa_cg_f64_builtin/7, xa_cg_apply_builtin_over/4, xa_cg_apply_tail/4, xa_cg_fixed0/4, xa_cg_fixed1/5, xa_cg_fixed1_atom/5, xa_cg_fixed2/5, xa_cg_atom_pure_local_p/2, xa_cg_load3_args/5, xa_cg_inline_fbip_i64vecset/6, xa_cg_fixed3/5, xa_cg_fixed4/5, xa_cg_fixed4_atoms/8, xa_cg_variadic_builtin/5, xa_cg_variadic0/4, xa_cg_carcdr_step/3, xa_cg_inline_carcdr/6, xa_cg_inline_carcdr2/8, xa_cg_try_inline_nth_over/4, xa_cg_nth_cdr_steps/3, xa_cg_inline_nth/5, xa_emit_bool_cmov/2, xa_emit_bool_cmov_cold/2, xa_cg_inline_null_on/4, xa_static_type_kind/2, xa_static_tagp_fold/4, xa_static_nump_fold/3, xa_static_tag5p_fold/4, xa_cg_emit_static_bool/4, xa_cg_inline_tagp/5, xa_cg_inline_nump_on/4, xa_cg_str_tag_chk_rax/2, xa_cg_str_tag_chk_rdi/2, xa_cg_cat1/4, xa_cg_inline_strlen_on/4, xa_cg_rax_str_chk/3, xa_cg_inline_charcode_on/4, xa_cg_inline_sref_over/4, xa_o2_cons_call_p/3, xa_cg_cons2_batch/7, xa_cg_inline_cons_over/4, xa_all_atoms_p/1, xa_cg_batch_list_fill/4, xa_cg_batch_list_last_at/2, xa_cg_inline_list_batch/5, xa_cg_inline_list/4, xa_cg_list_cons_loop_from/3, xa_cg_vec_alloc_bump/3, xa_cg_vec_fill_atoms/4, xa_cg_vec_fill_slots/5, xa_cg_inline_vec/5, xa_raw_f64_all_unboxable_p/4, xa_cg_raw_f64_eval_xmm/4, xa_cg_raw_struct_alloc/4, xa_cg_raw_f64_struct_alloc/3, xa_cg_raw_f64_store_xmm/3, xa_cg_raw_f64_store_slots/4, xa_cg_raw_f64_struct/4, xa_cg_emit_raw_vec_chk/4, xa_cg_emit_raw_vecref_cold/4, xa_cg_raw_checked_ref/5, xa_cg_raw_f64_ref/4, xa_cg_raw_i64_unbox_rax/3, xa_cg_raw_i64_store_atoms/4, xa_cg_raw_i64_store_slots/5, xa_cg_raw_i64_struct/4, xa_cg_raw_i64_box_rax/2, xa_cg_raw_i64_ref/4, xa_cg_inline_eq_over/4, xa_cg_inline_eq_imm/5, xa_cg_inline_equal_over/4, xa_cg_inline_cmp/5, xa_cg_inline_cmp_fast/6, xa_cg_inline_cmp_imm/6, xa_cg_inline_cmp_imm_fast/6, xa_small_fix_imm_p/1, xa_bit_len_loop/2, xa_pow2_n_loop/2, xa_cg_arith_divmod/6, xa_cg_fold_divmod/6, xa_cg_divmod_pow2/7, xa_cg_divmod_pow2_fast/7, xa_cg_divmod_pow2_body/4, xa_cg_div_pow2_body/2, xa_cg_mod_pow2_mask/2, xa_cg_divmod_posconst/6, xa_cg_divmod_posconst_fast/6, xa_cg_opt_sar_rdx/2, xa_cg_divmod_posconst_body/3, xa_cg_magic_mod_tail_by/2, xa_cg_magic_div_tail_by/2, xa_cg_divmod_finish_cold/5, xa_cg_num1_checked/4, xa_cg_arith_add/4, xa_cg_add2/5, xa_cg_fold_const/4, xa_cg_arith_sub/4, xa_cg_sub2/5, xa_cg_arith_mul/4, xa_mul_const_ok_p/1, xa_cg_mul2/5, xa_cg_mul2_fast_on/5, xa_cg_mul_const_on/5, xa_cg_mul_const_fast_on/5, xa_cg_mul_const_body/3, xa_cg_addsub_imm/7, xa_cg_addsub_imm_fast/7, xa_cg_binfix/7, xa_cg_binfix_fast/7, xa_mv_root_off/1, xa_cg_values_finish/4, xa_cg_values_finish_mv/3, xa_cg_values_finish_tail/3, xa_cg_values_finish_leaf/3, xa_cg_values_load_regs_from/4, xa_cg_values_load_extra_from/5, xa_cg_values/4, xa_cg_values2_atom/5, xa_cg_values1/4, xa_cg_mvlet_val_reg/1, xa_cg_mvlet_load_into/3, xa_cg_mvlet_store_one/3, xa_cg_mvlet_exact_src/1, xa_cg_mvlet_emit_slot/4, xa_cg_mvlet_emit_reg/4, xa_cg_mvlet_store_loop/6, xa_cg_mvlet_store_reg/9, xa_cg_mvlet_finish/10, xa_cg_mvlet_exact/6, xa_cg_mvlet_tls/6, xa_cg_mvlet/4, xa_case_norm_datums/1, xa_case_dense_add_keys/3, xa_case_scan_dense/5, xa_case_emit_jtbl_data/6, xa_case_emit_arms/6, xa_cg_case_sub_min/2, xa_cg_case_jtbl/9, xa_cg_case_def_body/4, xa_cg_case_cmp_one/5, xa_cg_case_cmp_imm/4, xa_cg_case_cmp_eqreg/3, xa_cg_case_cmp_list/5, xa_cg_case_chain_loop/6, xa_symcase_add_keys/3, xa_case_scan_sym/5, xa_symcase_byte_at/2, xa_symcase_key/3, xa_symcase_cands_loop/3, xa_symcase_clamp_cands_loop/3, xa_symcase_find_sels3/4, xa_symcase_take/3, xa_symcase_pair_keys/5, xa_symcase_find_sels2/4, xa_symcase_find_sels1/3, xa_symcase_key3/4, xa_symcase_pair_keys3/6, xa_symcase_find_sels/3, xa_symcase_next_pow2/2, xa_symcase_try_slots/5, xa_symcase_try_shifts/4, xa_symcase_try_mults/4, xa_symcase_try_ms/4, xa_symcase_solve/4, xa_symcase_intern_all/3, xa_symcase_emit_load_byte/2, xa_symcase_emit_key_build/4, xa_symcase_emit_symtbl/5, xa_symcase_emit_jtbl/6, xa_cg_case_symjtbl/10, xa_cg_case_try_sym/5, xa_cg_case/4, xa_cg_case_empty/4, xa_cg_branch_tag5p/6, xa_cg_branch_tag5p_false/4, xa_cg_inline_tag5p/5, xa_cg_inline_tag5len/6, xa_cg_inline_tag5len_off/7, xa_cg_vecref_idx_tag/3, xa_cg_vecref_tag5_chk/4, xa_cg_inline_vecref_over/4, xa_cg_inline_vecref_const/5, xa_cg_cca_str_chk/3, xa_cg_cca_idx_chk/3, xa_cg_inline_cca_over/4, xa_cg_inline_bytes_skip_ws_over/4, xa_cg_sliceref_tag_chk/2, xa_cg_sliceref_idx_chk/2, xa_cg_sliceref_neg_adj/2, xa_cg_inline_sliceref_over/4, xa_cg_chk_fix_reg/3, xa_cg_chk_fix2/3, xa_cg_chk_fix_alu/3, xa_cg_branch_fx_cmp/7, xa_cg_inline_fxcmp/5, xa_cg_inline_fxneg_on/4, xa_cg_inline_fxaddsub/7, xa_cg_inline_fx_riop/6, xa_cg_inline_fxbit/7, xa_cg_inline_fxmul_on/5, xa_cg_inline_fxmul_const_on/5, xa_cg_inline_fxdivmod/6, xa_cg_inline_fxshl_on/5, xa_cg_inline_fxshl_const_on/5, xa_cg_inline_fxshr_on/5, xa_cg_inline_fxshr_const_on/5, xa_cg_inline_fxshr_fast/4, xa_licm_in_set_p/2, xa_licm_inv_init/4, xa_licm_drop_self_args/4, xa_licm_inv_loop/6, xa_licm_inv_params/5, xa_licm_safe_fix_loop/5, xa_licm_verified_f64_acc_p/6, xa_licm_trapfree_loop/5, xa_licm_hoistable_p/5, xa_licm_cand_has_p/2, xa_licm_inv_param_p/4, xa_licm_gpr_fix_loop/5, xa_licm_gpr_len_ok_p/7, xa_licm_gpr_acc_idx/4, xa_licm_gpr_struct_ref_ok_p/6, xa_licm_arg_inv_or_lit_p/4, xa_licm_args_inv_or_lit_p/4, xa_licm_fixnum_lit_p/1, xa_licm_verified_fixnum_arg_p/3, xa_licm_qval_matches_ptype_p/2, xa_licm_local_type_matches_p/3, xa_licm_arg_matches_ptype_p/5, xa_licm_call_args_match_ptypes_p/5, xa_licm_pure_call_type/8, xa_licm_gpr_cand_type/7, xa_licm_push_seq_rev/3, xa_licm_push_seq/3, xa_licm_let_rhss_rev/2, xa_licm_letstar_rev/3, xa_licm_push_pairs/2, xa_licm_push_case_rev/3, xa_licm_push_cond_rev/3, xa_licm_push_form/4, xa_licm_collect_loop/9, xa_licm_collect_cands/4, xa_licm_all_syms_unshad_loop/2, xa_str_is_licm_p/1, xa_str_list_mentions_licm_p/1, xa_expr_mentions_licm_loop/1, xa_expr_mentions_licm_p/1, xa_licm_find_cand/4, xa_licm_subst_list/4, xa_licm_subst_clauses/4, xa_licm_subst_let/5, xa_licm_subst_cond/5, xa_licm_subst_eval/4, xa_licm_subst_cont/3, xa_licm_subst_seq/2, xa_licm_assign_locs/4, xa_licm_extract_exprs/2, xa_licm_emit_preheader/4, xa_licm_bind_ctx/4, xa_o2_unroll_step_dir/4, xa_o2_unroll_cmp_dir/6, xa_o2_unroll_flip_op/1, xa_o2_unroll_param_loc/2, xa_o2_unroll_lim_ok/4, xa_o2_unroll_match_self/4, xa_o2_unroll_try_orient/7, xa_o2_unroll_all_regs_p/1, xa_o2_unroll_other_chg/3, xa_o2_unroll_gpr_op_ok_p/5, xa_o2_unroll_safe_gpr_loop/2, xa_o2_unroll_safe_f64_loop/3, xa_o2_unroll_safe_expr_p/4, xa_o2_unroll_all_safe_p/3, xa_o2_unroll_other_use_i_p/2, xa_o2_unroll_pick_limreg/1, xa_o2_unroll_drop_reg/3, xa_o2_tight_sse_op/5, xa_o2_tight_xmm_collect/5, xa_cg_tight_xmm_chain_emit/4, xa_cg_tight_direct_gpr/3, xa_cg_tight_one_step/4, xa_cg_tight_repeat_step/8, xa_cg_tight_4steps/7, xa_cg_tight_cmp_jcc/6, xa_cg_tight_entry_guard/6, xa_cg_tight_preheader/7, xa_cg_tight_4back/6, xa_cg_tight_emit_loop/10, xa_o2_unroll_analyze/5, xa_o2_tight_push_list/3, xa_o2_tight_push_bnds/3, xa_o2_tight_push_cond/3, xa_o2_tight_push_case/3, xa_o2_tight_max_lets_loop/2, xa_o2_tight_max_lets/1, xa_cg_tight_tco_emit_if_ok/8, xa_cg_tight_tco_try/3, xa_cg_tight_tco_seq/4, xa_f64abi_emit_load_slot/3, xa_f64abi_emit_store_slot/3, xa_f64abi_emit_load_xmm/3, xa_f64abi_emit_store_xmm/3, xa_f64abi_ctx_retlbl/1, xa_f64abi_ctx_thunks/1, xa_f64abi_ctx_add_thunk/3, xa_f64abi_ctx_merge/2, xa_f64abi_ctx_merge_open/2, xa_f64abi_finish_ret/3, xa_f64abi_atom_ok_p/2, xa_f64abi_pair_args/4, xa_f64abi_fixed1/4, xa_f64abi_fixed2/5, xa_f64abi_fixed3/6, xa_f64abi_all_f64_p/3, xa_f64abi_rt_let_extend/5, xa_f64abi_rt_cond_f64_p/3, xa_f64abi_rt_is_f64_p/3, xa_f64abi_has_call_loop/3, xa_cg_f64abi_alloc_locs/3, xa_cg_f64abi_in_eval_args/6, xa_cg_f64abi_load_xmm_list/3, xa_cg_f64abi_load_gpr_list/3, xa_cg_f64abi_save_xmms/3, xa_cg_f64abi_rest_xmms/3, xa_cg_f64abi_call_other/6, xa_cg_f64abi_self_eval_chg/4, xa_cg_f64abi_self_copy_chg/4, xa_cg_f64abi_self_tco/3, xa_cg_f64abi_bind_let_eval/5, xa_cg_f64abi_bind_let_apply_loop/6, xa_cg_f64abi_bind_let_apply/5, xa_cg_f64abi_bind_letstar/3, xa_cg_f64abi_emit_f64_seq/5, xa_cg_f64abi_emit_f64_cond/5, xa_cg_f64abi_emit_f64_cond_loop/6, xa_cg_f64abi_vecref/5, xa_cg_f64abi_emit_f64_op/5, xa_cg_f64abi_emit_f64/5, xa_cg_f64abi_branch_and/5, xa_cg_f64abi_branch_and_false/4, xa_cg_f64abi_branch_and_true/5, xa_cg_f64abi_branch_or/5, xa_cg_f64abi_branch_or_true/4, xa_cg_f64abi_branch_or_false/5, xa_cg_f64abi_branch_f64cmp/7, xa_cg_f64abi_branch/5, xa_cg_f64abi_emit_gpr_seq/3, xa_cg_f64abi_emit_andor/4, xa_cg_f64abi_emit_andor_loop/5, xa_cg_f64abi_emit_gpr_cond/3, xa_cg_f64abi_emit_gpr_cond_loop/4, xa_cg_f64abi_gpr_pvecref/8, xa_cg_f64abi_emit_gpr_form/3, xa_cg_f64abi_emit_gpr/3, xa_f64abi_safe_fixed_bi_p/2, xa_cg_f64abi_emit_gpr_bi/5, xa_cg_f64abi_seq/4, xa_cg_f64abi_fn/4]).
+-export([xa_slot_off/1, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_emit_seq/2, xa_emit_prof_exit_in/2, xa_clear_mv_if2/2, xa_cg_emit_type_guard/6, xa_cg_scalar_return_p/2, xa_cg_call_tail_mode/4, xa_finish_tail/3, xa_emit_load_loc/3, xa_emit_read_var/3, xa_emit_store_loc/3, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_glob_lbl_of/3, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_cg_quote_into/3, xa_cg_quote/4, xa_cg_var_into/4, xa_cg_arity_guard_fn/4, xa_cg_arity_guard_bi/4, xa_cg_cap_guard/3, xa_cg_var_fun_into/4, xa_cg_var_builtin_into/3, xa_cg_var/4, xa_atom_p/1, xa_atom_in_p/2, xa_all_atoms_in_p/2, xa_emit_atom_into/4, xa_cg_reg_atom/2, xa_cg_callee_saved_p/1, xa_cg_atom_pure_p/2, xa_cg_pair_args/4, xa_env_has_xmm_p/1, xa_cg_fx_tree_loop/4, xa_cg_fx_tree_p/3, xa_cg_pick_alu_treg/1, xa_cg_r10_free_loop/4, xa_cg_r10_free_e2_p/3, xa_cg_pair_args_alu/4, xa_cg_pair_args_atom/4, xa_cg_pair_args_bothatom/4, xa_cg_arena_depth/1, xa_uq_wrap_p/1, xa_uq_fix_extend/4, xa_uq_shadow_fix1/2, xa_uq_shadow_fix_vars/2, xa_cg_unique_base/2, xa_cg_fresh_prod_base/2, xa_cg_chain_upd_idx/2, xa_cg_unique_expr_base/3, xa_cg_fbip_put_lbl/1, xa_cg_fbip_3arg_lbl/4, xa_arena_last_form/1, xa_arena_mv_join/2, xa_arena_mv_kind_loop/2, xa_arena_exit_kind/2, xa_cg_with_arena/4, xa_cg_arena_clear_slots/3, xa_cg_arena_clear_regs/2, xa_cg_expr/4, xa_cg_seq/4, xa_cg_if/4, xa_cg_if_full/6, xa_ctx_with_fix/2, xa_narrow_pred_type/1, xa_bce_var_stamp/2, xa_bce_stamp_ok_p/3, xa_bce_len_builtin_p/1, xa_bce_len_arg/3, xa_bce_add_ge0/3, xa_bce_add_ltlen/4, xa_bce_add_ltvar/4, xa_bce_stamp_eq_p/2, xa_bce_add_minlen/4, xa_bce_minlen_for_n_loop/5, xa_bce_add_geconst/4, xa_bce_apply_n_geconst/5, xa_bce_add_le_pair/6, xa_bce_add_leneq/5, xa_bce_add_lelen/5, xa_bce_add_ltconst/4, xa_bce_copy_lelen_loop/6, xa_bce_off_plus_k/3, xa_bce_add_offltlen/6, xa_bce_add_offltvar/6, xa_bce_rhs_len_minus_k/4, xa_bce_cmp_op/2, xa_bce_apply_lt/5, xa_bce_apply_le/5, xa_bce_apply_eq/5, xa_bce_apply_cmp/6, xa_bce_push_list/3, xa_narrow_fix_loop/4, xa_narrow_ctx_for_test/3, xa_narrow_ctx_for_false/3, xa_bce_name_in_bnds_p/2, xa_bce_name_in_pairs_p/2, xa_bce_add_bnd_read_pair/3, xa_bce_inherit_off_loop/7, xa_bce_add_bnd_chk/8, xa_bce_add_bnd/7, xa_bce_narrow_let_loop/6, xa_bce_narrow_let/5, xa_bce_ge0_p/3, xa_bce_n_has_v_loop/4, xa_bce_n_has_any_len_p/3, xa_bce_var_bounded_loop/4, xa_bce_var_bounded_p/3, xa_bce_ltvar_matches_v_loop/5, xa_bce_off_inbounds_loop/6, xa_bce_inbounds_p/4, xa_cg_if_branch/6, xa_cg_if_cmov_imm/8, xa_cg_if_cmov_imm_finish/7, xa_cg_if_cmov_pair/8, xa_cg_if_cmov_tagp/7, xa_cg_if_cmov_tagp_finish/6, xa_cg_if_cmov_eq/7, xa_cg_if_cmov_fxcmp/9, xa_cg_if_cmov_cmp/9, xa_cg_if_atom_sym/6, xa_cg_if_atom_try/6, xa_cg_if_tail_alt/4, xa_type_last_expr/1, xa_expr_type_bind_let/5, xa_expr_type_bind_letstar/3, xa_expr_type_qval/1, xa_expr_type_vec_fields_ok/6, xa_expr_type_vec/3, xa_expr_type_vecset_ret/4, xa_expr_type_vecset/3, xa_expr_type_vecref/4, xa_expr_type_at/3, xa_expr_type_put/3, xa_expr_type_int/3, xa_all_f64_p/3, xa_expr_type_poly/5, xa_raw_f64_struct_type/3, xa_expr_type_call/4, xa_expr_type_if/3, xa_expr_type_cond_loop/4, xa_expr_type_cond/3, xa_expr_type/3, xa_expr_fixnum_builtin_p/5, xa_expr_fixnum_p/3, xa_expr_fixnum_qval_p/1, xa_expr_fixnum_divmod_p/3, xa_fix_flag/5, xa_o2_reg_bit/1, xa_int_in_list_p/2, xa_o2_live_reg_mask/4, xa_o2_add_dead_regs/4, xa_o2_reclaim_tail_regs_mask/4, xa_o2_reclaim_tail_regs/3, xa_o2_acc_reg_mask/2, xa_bnds_rhss/2, xa_ctx_with_freeregs/2, xa_ctx_with_env/2, xa_all_eq_f64_p/1, xa_raw_f64_struct_p/2, xa_all_eq_i64_p/1, xa_raw_i64_struct_p/2, xa_raw_struct_p/2, xa_adt_type_p/2, xa_boxed_vec_type_p/2, xa_env_uses_reg_p/2, xa_loc_eq_p/2, xa_o2_pick_scratch_reg/1, xa_o2_nonneg_fixlit_p/1, xa_o2_cf_wrap_nontail/2, xa_o2_cf2_push_nontail/3, xa_o2_cf2_push_seq/4, xa_o2_cf2_push_bnds/3, xa_o2_cf2_letstar_step/4, xa_o2_cf2_cond_loop/4, xa_o2_cf2_case_loop/4, xa_o2_cf2_builtin/8, xa_bnds_any_boxed_p/2, xa_acc_any_boxed_p/2, xa_o2_cf_ext_loop/5, xa_o2_cf_loop_ext_regs/4, xa_o2_cf_push_list/3, xa_o2_cf_push_bnds/3, xa_o2_cf_letstar_step/4, xa_o2_cf_cond_loop/3, xa_o2_cf_case_datums_p/1, xa_o2_cf_case_loop/3, xa_o2_cf_fxop_p/2, xa_o2_cf_pred_p/1, xa_o2_cf_builtin_p/6, xa_o2_callfree_loop/2, xa_o2_callfree_exprs_p/3, xa_env_add_acc_sibs/3, xa_env_add_bnd_sibs/3, xa_pick_free_scratch_pair/3, xa_cg_let_scratch_res/9, xa_cg_let_scratch_ok_p/9, xa_cg_let_pick_scratch/9, xa_cg_let_eval/8, xa_ctx_reserve_reg/2, xa_cg_let_eval_scratch/12, xa_cg_let_eval_reclaim/9, xa_cg_let_eval_reg/12, xa_cg_let_eval_reg_atom/13, xa_cg_let_bind/3, xa_cg_let_bind_direct/6, xa_cg_let/4, xa_o2_reg_live_in_env_p/4, xa_o2_scratch_reg_free_p/4, xa_pick_free_scratch_pair_dead/5, xa_cg_letstar_live_to_body_p/3, xa_cg_letstar_live_prefix_loop/4, xa_cg_atomic_call_rhs_p/3, xa_list_init_last/2, xa_cg_letstar_scratch_res/8, xa_cg_letstar_scratch_ok_p/8, xa_cg_letstar_pick_scratch/10, xa_cg_letstar_loop/7, xa_cg_letstar_scratch/11, xa_cg_letstar_reclaim/8, xa_cg_letstar_reg/11, xa_cg_letstar_reg_atom/11, xa_cg_letstar/4, xa_cg_and/4, xa_cg_and_tail_end/3, xa_cg_and_loop/5, xa_cg_or/4, xa_cg_or_loop/5, xa_cg_cond/4, xa_cg_kw_free_p/3, xa_cg_cond_loop/5, xa_cg_cond_fused/8, xa_cg_cond_tclause/4, xa_cg_cond_body/4, xa_cg_cond_jmpdone/3, xa_cg_setq/4, xa_cg_emit_sandbox_fuel/1, xa_cg_while/4, xa_cg_catch/4, xa_catch_sub_tail/1, xa_cg_catch_finish/3, xa_cg_returnval/3, xa_cg_returnval_nil_in/2, xa_make_fvar_specs/3, xa_cg_lambda/4, xa_cg_fill_cloenv/4, xa_cg_vec/4, xa_cg_call/5, xa_cg_bi_alias_call/5, xa_cg_charstr/4, xa_cg_eval_args_to_slots/4, xa_cg_eval_args_rev_slots/4, xa_arg_reg/1, xa_cg_load_call_regs_from/4, xa_cg_store_extra_args_from/4, xa_cg_setup_extra_args_from/3, xa_cg_self_move_direct/4, xa_self_unchanged_p/4, xa_self_collect_changed/5, xa_emit_store_loc_cold/3, xa_fbip_cdr_self_p/4, xa_fbip_cons_cdr_match/5, xa_cg_self_store_fbip/4, xa_o2_vlin_put_rtlbl/3, xa_o2_vlin_match/5, xa_o2_mlin_match/5, xa_o2_lin_match_any/5, xa_cg_self_store_vlin/4, xa_cg_self_store_param/5, xa_cg_self_store_expr/4, xa_parlocs_has_kind3_p/1, xa_self_split_k3/3, xa_self_k3_all_unboxable_p/4, xa_cg_self_k3_eval_xmm/4, xa_cg_self_k3_copy_xmm/3, xa_self_collect_guards/7, xa_cg_emit_self_loc_guard/3, xa_cg_emit_self_guards/2, xa_cg_self_pop_k3_or_gpr/2, xa_cg_self_move_k3_or_gpr/4, xa_cg_self_tco_k3_fallback/4, xa_cg_self_tco_k3/4, xa_cg_self_tco_gpr_body/3, xa_cg_self_tco_smart/3, xa_cg_self_tco1_body/3, xa_env_vars_at_loc/5, xa_expr_uses_any_var_p/2, xa_expr_conflicts_loc_p/4, xa_cg_self_tco2_body/4, xa_cg_self_tco2_seq_body/8, xa_self_extract_args/2, xa_self_extract_locs/2, xa_self_items_conflict_loc_p/4, xa_self_pick_peel/4, xa_cg_self_tco_multi_body/3, xa_cg_self_push_args/3, xa_cg_self_pop_locs/2, xa_o2_all_type_p/4, xa_o2_len_safe_type_p/2, xa_o2_spill_fx_op_p/2, xa_o2_spill_num_op_p/2, xa_o2_spill_f64_op_p/2, xa_o2_spill_pred_op_p/2, xa_o2_spill_safe_op_p/5, xa_o2_spill_safe_loop/2, xa_o2_spill_safe_exprs_p/3, xa_o2_spill_safe_expr_p/3, xa_o2_truly_pure_exprs_p/3, xa_o2_truly_pure_expr_p/3, xa_vlin_is_last_chg_p/2, xa_vlin_args_pure_p/4, xa_vlin_spill_reorder_ok_p/4, xa_self_split_vlin/5, xa_self_has_vlin_or_mlin_p/3, xa_self_vp_conflicts_after_p/3, xa_cg_self_eval_chg_to_slots/5, xa_cg_self_tco_spill_std/5, xa_cg_self_tco_spill_body/3, xa_cg_defun_finish/4, xa_cg_defun_call1/5, xa_cg_defun_call2_atom/6, xa_cg_defun_call3_atom/7, xa_cg_inline_eval_args/6, xa_cg_inline_arg_sym/8, xa_cg_inline_arg_expr/8, xa_cg_inline_arg_reg/10, xa_cg_inline_arg_reg_atom/11, xa_inline_fix_env/6, xa_cg_inline_call_expr/6, xa_cg_inline_call_branch/7, xa_cg_defun_call/6, xa_ptypes_has_guard_p/1, xa_trace_active_p/1, xa_nil_lit_p/2, xa_arg_typed_match_p/5, xa_args_unchecked_ok_p/5, xa_inline_args_typed_ok_p/4, xa_call_u_lbl/6, xa_cg_defun_try_inline/7, xa_f64abi_count_parts/3, xa_f64abi_call_args_unbox_ok_p/5, xa_cg_save_xmms_loop/3, xa_cg_rest_xmms_loop/3, xa_cg_load_f64_rsp_loop/4, xa_cg_load_gpr_rbp_loop/4, xa_cg_f64abi_eval_call_args/8, xa_cg_f64abi_call_emit/9, xa_cg_defun_call_direct/7, xa_cg_defun_call0/5, xa_emit_tail_jmp_to/2, xa_cg_indirect_call/5, xa_cg_indirect_tail/4, xa_cg_ind_tail_extra/3, xa_cg_ind_tail_xloop/4, xa_cg_ind_tail_regs/4, xa_eq_only_sym_lit_p/2, xa_eq_only_lit_p/2, xa_eq_only_qval_p/1, xa_small_eq_imm/2, xa_small_eq_qimm/1, xa_pow2_exp_loop/2, xa_pow2_exp/1, xa_inv_cc/1, xa_pick_cc/2, xa_unshadowed_builtin_p/3, xa_cg_branch/5, xa_cg_branch_f64_cmp/8, xa_cg_branch_user_or_fallback/7, xa_cg_branch_flip/5, xa_cg_branch_const/5, xa_cg_branch_sym/5, xa_cg_branch_fallback/5, xa_cg_branch_and/5, xa_cg_branch_and_false_loop/4, xa_cg_branch_and_true_loop/5, xa_cg_branch_or/5, xa_cg_branch_or_true_loop/4, xa_cg_branch_or_false_loop/5, xa_cg_branch_tagp/6, xa_cg_branch_nump_on/5, xa_cg_branch_nump_true_to/3, xa_cg_branch_eq/6, xa_cg_branch_eq_imm/6, xa_cg_branch_equal/6, xa_cg_branch_eq_str0/5, xa_cg_branch_eq_str0_false_to/3, xa_cg_branch_eq_cstr/6, xa_cg_branch_eq_cstr_true_with/5, xa_cg_branch_eq_ch1/6, xa_cg_branch_eq_ch1_false_against/4, xa_cmp_callee/1, xa_cg_branch_cmp/7, xa_cg_branch_cmp_fast/6, xa_cg_branch_cmp_imm/6, xa_cg_branch_cmp_imm_fast/6, xa_f64_left_fold/3, xa_cg_f64_arith_fold/5, xa_cg_poly_len/5, xa_cg_poly_at/4, xa_cg_poly_put/4, xa_cg_poly_str/5, xa_cg_poly_sym/5, xa_cg_poly_int/5, xa_cg_builtin_poly_f64/6, xa_cg_builtin_poly/6, xa_cg_builtin/6, xa_cg_builtin_checked/7, xa_cg_inline_map_get_has/5, xa_cg_inline_veclen_on/4, xa_cg_inline_i64veclen_on/4, xa_cg_i64vec_tag5_chk/4, xa_cg_inline_pveclen_on/7, xa_cg_pvec_tag5_chk/5, xa_cg_inline_pvecref_over/8, xa_cg_inline_i64vecref_over/4, xa_f64_safe_fixexpr_loop/3, xa_f64_safe_fixexpr_p/3, xa_f64_struct_vecref_p/4, xa_f64_struct_acc_idx/4, xa_f64_unboxable_op_p/6, xa_f64_unboxable_p/4, xa_pnames_find_idx/3, xa_env_count_name/3, xa_verified_raw_struct_param_p/5, xa_cg_raw_verified_ref/6, xa_cg_f64_load_raw_field/5, xa_cg_f64_unboxed_op/5, xa_cg_f64_unboxed/4, xa_cg_f64_vecref_unboxed/5, xa_cg_f64_box_xmm0/1, xa_f64_builtin_name_p/1, xa_cg_f64_cmp_val/6, xa_cg_f64_builtin/7, xa_cg_apply_builtin_over/4, xa_cg_apply_tail/4, xa_cg_fixed0/4, xa_cg_fixed1/5, xa_cg_fixed1_atom/5, xa_cg_fixed2/5, xa_cg_atom_pure_local_p/2, xa_cg_load3_args/5, xa_cg_inline_fbip_i64vecset/6, xa_cg_fixed3/5, xa_cg_fixed4/5, xa_cg_fixed4_atoms/8, xa_cg_variadic_builtin/5, xa_cg_variadic0/4, xa_cg_carcdr_step/3, xa_cg_inline_carcdr/6, xa_cg_inline_carcdr2/8, xa_cg_try_inline_nth_over/4, xa_cg_nth_cdr_steps/3, xa_cg_inline_nth/5, xa_emit_bool_cmov/2, xa_emit_bool_cmov_cold/2, xa_cg_inline_null_on/4, xa_static_type_kind/2, xa_static_tagp_fold/4, xa_static_nump_fold/3, xa_static_tag5p_fold/4, xa_cg_emit_static_bool/4, xa_cg_inline_tagp/5, xa_cg_inline_nump_on/4, xa_cg_str_tag_chk_rax/2, xa_cg_str_tag_chk_rdi/2, xa_cg_cat1/4, xa_cg_inline_strlen_on/4, xa_cg_rax_str_chk/3, xa_cg_inline_charcode_on/4, xa_cg_inline_sref_over/4, xa_o2_cons_call_p/3, xa_cg_cons2_batch/7, xa_cg_inline_cons_over/4, xa_all_atoms_p/1, xa_cg_batch_list_fill/4, xa_cg_batch_list_last_at/2, xa_cg_inline_list_batch/5, xa_cg_inline_list/4, xa_cg_list_cons_loop_from/3, xa_cg_vec_alloc_bump/3, xa_cg_vec_fill_atoms/4, xa_cg_vec_fill_slots/5, xa_cg_inline_vec/5, xa_raw_f64_all_unboxable_p/4, xa_cg_raw_f64_eval_xmm/4, xa_cg_raw_struct_alloc/4, xa_cg_raw_f64_struct_alloc/3, xa_cg_raw_f64_store_xmm/3, xa_cg_raw_f64_store_slots/4, xa_cg_raw_f64_struct/4, xa_cg_emit_raw_vec_chk/4, xa_cg_emit_raw_vecref_cold/4, xa_cg_raw_checked_ref/5, xa_cg_raw_f64_ref/4, xa_cg_raw_i64_unbox_rax/3, xa_cg_raw_i64_store_atoms/4, xa_cg_raw_i64_store_slots/5, xa_cg_raw_i64_struct/4, xa_cg_raw_i64_box_rax/2, xa_cg_raw_i64_ref/4, xa_cg_inline_eq_over/4, xa_cg_inline_eq_imm/5, xa_cg_inline_equal_over/4, xa_cg_inline_cmp/5, xa_cg_inline_cmp_fast/6, xa_cg_inline_cmp_imm/6, xa_cg_inline_cmp_imm_fast/6, xa_small_fix_imm_p/1, xa_bit_len_loop/2, xa_pow2_n_loop/2, xa_cg_arith_divmod/6, xa_cg_fold_divmod/6, xa_cg_divmod_pow2/7, xa_cg_divmod_pow2_fast/7, xa_cg_divmod_pow2_body/4, xa_cg_div_pow2_body/2, xa_cg_mod_pow2_mask/2, xa_cg_divmod_posconst/6, xa_cg_divmod_posconst_fast/6, xa_cg_opt_sar_rdx/2, xa_cg_divmod_posconst_body/3, xa_cg_magic_mod_tail_by/2, xa_cg_magic_div_tail_by/2, xa_cg_divmod_finish_cold/5, xa_cg_num1_checked/4, xa_cg_arith_add/4, xa_cg_add2/5, xa_cg_fold_const/4, xa_cg_arith_sub/4, xa_cg_sub2/5, xa_cg_arith_mul/4, xa_mul_const_ok_p/1, xa_cg_mul2/5, xa_cg_mul2_fast_on/5, xa_cg_mul_const_on/5, xa_cg_mul_const_fast_on/5, xa_cg_mul_const_body/3, xa_cg_addsub_imm/7, xa_cg_addsub_imm_fast/7, xa_cg_binfix/7, xa_cg_binfix_fast/7, xa_mv_root_off/1, xa_cg_values_finish/4, xa_cg_values_finish_mv/3, xa_cg_values_finish_tail/3, xa_cg_values_finish_leaf/3, xa_cg_values_load_regs_from/4, xa_cg_values_load_extra_from/5, xa_cg_values/4, xa_cg_values2_atom/5, xa_cg_values1/4, xa_cg_mvlet_val_reg/1, xa_cg_mvlet_load_into/3, xa_cg_mvlet_store_one/3, xa_cg_mvlet_exact_src/1, xa_cg_mvlet_emit_slot/4, xa_cg_mvlet_emit_reg/4, xa_cg_mvlet_store_loop/6, xa_cg_mvlet_store_reg/9, xa_cg_mvlet_finish/10, xa_cg_mvlet_exact/6, xa_cg_mvlet_tls/6, xa_cg_mvlet/4, xa_case_norm_datums/1, xa_case_dense_add_keys/3, xa_case_scan_dense/5, xa_case_emit_jtbl_data/6, xa_case_emit_arms/6, xa_cg_case_sub_min/2, xa_cg_case_jtbl/9, xa_cg_case_def_body/4, xa_cg_case_cmp_one/5, xa_cg_case_cmp_imm/4, xa_cg_case_cmp_eqreg/3, xa_cg_case_cmp_list/5, xa_cg_case_chain_loop/6, xa_symcase_add_keys/3, xa_case_scan_sym/5, xa_symcase_byte_at/2, xa_symcase_key/3, xa_symcase_cands_loop/3, xa_symcase_clamp_cands_loop/3, xa_symcase_find_sels3/4, xa_symcase_take/3, xa_symcase_pair_keys/5, xa_symcase_find_sels2/4, xa_symcase_find_sels1/3, xa_symcase_key3/4, xa_symcase_pair_keys3/6, xa_symcase_find_sels/3, xa_symcase_next_pow2/2, xa_symcase_try_slots/5, xa_symcase_try_shifts/4, xa_symcase_try_mults/4, xa_symcase_try_ms/4, xa_symcase_solve/4, xa_symcase_intern_all/3, xa_symcase_emit_load_byte/2, xa_symcase_emit_key_build/4, xa_symcase_emit_symtbl/5, xa_symcase_emit_jtbl/6, xa_cg_case_symjtbl/10, xa_cg_case_try_sym/5, xa_cg_case/4, xa_cg_case_empty/4, xa_cg_branch_tag5p/6, xa_cg_branch_tag5p_false/4, xa_cg_inline_tag5p/5, xa_cg_inline_tag5len/6, xa_cg_inline_tag5len_off/7, xa_cg_vecref_idx_tag/3, xa_cg_vecref_tag5_chk/4, xa_cg_inline_vecref_over/4, xa_cg_inline_vecref_const/5, xa_cg_cca_str_chk/3, xa_cg_cca_idx_chk/3, xa_cg_inline_cca_over/4, xa_cg_inline_bytes_skip_ws_over/4, xa_cg_inline_bytes_at_body/9, xa_cg_inline_bytes_at_over/6, xa_cg_sliceref_tag_chk/2, xa_cg_sliceref_idx_chk/2, xa_cg_sliceref_neg_adj/2, xa_cg_inline_sliceref_over/4, xa_cg_chk_fix_reg/3, xa_cg_chk_fix2/3, xa_cg_chk_fix_alu/3, xa_cg_branch_fx_cmp/7, xa_cg_inline_fxcmp/5, xa_cg_inline_fxneg_on/4, xa_cg_inline_fxbin_alu/7, xa_cg_inline_fxaddsub/7, xa_cg_inline_fx_riop/6, xa_cg_inline_fxbit/7, xa_cg_inline_fxmul_on/5, xa_cg_inline_fxmul_const_on/5, xa_cg_inline_fxdivmod/6, xa_cg_inline_fxshl_on/5, xa_cg_inline_fxshl_const_on/5, xa_cg_inline_fxshr_on/5, xa_cg_inline_fxshr_const_on/5, xa_cg_inline_fxshr_fast/4, xa_licm_in_set_p/2, xa_licm_inv_init/4, xa_licm_drop_self_args/4, xa_licm_inv_loop/6, xa_licm_inv_params/5, xa_licm_safe_fix_loop/5, xa_licm_verified_f64_acc_p/6, xa_licm_trapfree_loop/5, xa_licm_hoistable_p/5, xa_licm_cand_has_p/2, xa_licm_inv_param_p/4, xa_licm_gpr_fix_loop/5, xa_licm_gpr_len_ok_p/7, xa_licm_gpr_acc_idx/4, xa_licm_gpr_struct_ref_ok_p/6, xa_licm_arg_inv_or_lit_p/4, xa_licm_args_inv_or_lit_p/4, xa_licm_fixnum_lit_p/1, xa_licm_verified_fixnum_arg_p/3, xa_licm_qval_matches_ptype_p/2, xa_licm_local_type_matches_p/3, xa_licm_arg_matches_ptype_p/5, xa_licm_call_args_match_ptypes_p/5, xa_licm_pure_call_type/8, xa_licm_gpr_cand_type/7, xa_licm_push_seq_rev/3, xa_licm_push_seq/3, xa_licm_let_rhss_rev/2, xa_licm_letstar_rev/3, xa_licm_push_pairs/2, xa_licm_push_case_rev/3, xa_licm_push_cond_rev/3, xa_licm_push_form/4, xa_licm_collect_loop/9, xa_licm_collect_cands/4, xa_licm_all_syms_unshad_loop/2, xa_str_is_licm_p/1, xa_str_list_mentions_licm_p/1, xa_expr_mentions_licm_loop/1, xa_expr_mentions_licm_p/1, xa_licm_find_cand/4, xa_licm_subst_list/4, xa_licm_subst_clauses/4, xa_licm_subst_let/5, xa_licm_subst_cond/5, xa_licm_subst_eval/4, xa_licm_subst_cont/3, xa_licm_subst_seq/2, xa_licm_assign_locs/4, xa_licm_extract_exprs/2, xa_licm_emit_preheader/4, xa_licm_bind_ctx/4, xa_o2_unroll_step_dir/4, xa_o2_unroll_cmp_dir/6, xa_o2_unroll_flip_op/1, xa_o2_unroll_param_loc/2, xa_o2_unroll_lim_ok/4, xa_o2_unroll_match_self/4, xa_o2_unroll_try_orient/7, xa_o2_unroll_all_regs_p/1, xa_o2_unroll_other_chg/3, xa_o2_unroll_gpr_op_ok_p/5, xa_o2_unroll_safe_gpr_loop/2, xa_o2_unroll_safe_f64_loop/3, xa_o2_unroll_safe_expr_p/4, xa_o2_unroll_all_safe_p/3, xa_o2_unroll_other_use_i_p/2, xa_o2_unroll_pick_limreg/1, xa_o2_unroll_drop_reg/3, xa_o2_tight_sse_op/5, xa_o2_tight_xmm_collect/5, xa_cg_tight_xmm_chain_emit/4, xa_cg_tight_direct_gpr/3, xa_cg_tight_one_step/4, xa_cg_tight_repeat_step/8, xa_cg_tight_4steps/7, xa_cg_tight_cmp_jcc/6, xa_cg_tight_entry_guard/6, xa_cg_tight_preheader/7, xa_cg_tight_4back/6, xa_cg_tight_emit_loop/10, xa_o2_unroll_analyze/5, xa_o2_tight_push_list/3, xa_o2_tight_push_bnds/3, xa_o2_tight_push_cond/3, xa_o2_tight_push_case/3, xa_o2_tight_max_lets_loop/2, xa_o2_tight_max_lets/1, xa_cg_tight_tco_emit_if_ok/8, xa_cg_tight_tco_try/3, xa_cg_tight_tco_seq/4, xa_f64abi_emit_load_slot/3, xa_f64abi_emit_store_slot/3, xa_f64abi_emit_load_xmm/3, xa_f64abi_emit_store_xmm/3, xa_f64abi_ctx_retlbl/1, xa_f64abi_ctx_thunks/1, xa_f64abi_ctx_add_thunk/3, xa_f64abi_ctx_merge/2, xa_f64abi_ctx_merge_open/2, xa_f64abi_finish_ret/3, xa_f64abi_atom_ok_p/2, xa_f64abi_pair_args/4, xa_f64abi_fixed1/4, xa_f64abi_fixed2/5, xa_f64abi_fixed3/6, xa_f64abi_all_f64_p/3, xa_f64abi_rt_let_extend/5, xa_f64abi_rt_cond_f64_p/3, xa_f64abi_rt_is_f64_p/3, xa_f64abi_has_call_loop/3, xa_cg_f64abi_alloc_locs/3, xa_cg_f64abi_in_eval_args/6, xa_cg_f64abi_load_xmm_list/3, xa_cg_f64abi_load_gpr_list/3, xa_cg_f64abi_save_xmms/3, xa_cg_f64abi_rest_xmms/3, xa_cg_f64abi_call_other/6, xa_cg_f64abi_self_eval_chg/4, xa_cg_f64abi_self_copy_chg/4, xa_cg_f64abi_self_tco/3, xa_cg_f64abi_bind_let_eval/5, xa_cg_f64abi_bind_let_apply_loop/6, xa_cg_f64abi_bind_let_apply/5, xa_cg_f64abi_bind_letstar/3, xa_cg_f64abi_emit_f64_seq/5, xa_cg_f64abi_emit_f64_cond/5, xa_cg_f64abi_emit_f64_cond_loop/6, xa_cg_f64abi_vecref/5, xa_cg_f64abi_emit_f64_op/5, xa_cg_f64abi_emit_f64/5, xa_cg_f64abi_branch_and/5, xa_cg_f64abi_branch_and_false/4, xa_cg_f64abi_branch_and_true/5, xa_cg_f64abi_branch_or/5, xa_cg_f64abi_branch_or_true/4, xa_cg_f64abi_branch_or_false/5, xa_cg_f64abi_branch_f64cmp/7, xa_cg_f64abi_branch/5, xa_cg_f64abi_emit_gpr_seq/3, xa_cg_f64abi_emit_andor/4, xa_cg_f64abi_emit_andor_loop/5, xa_cg_f64abi_emit_gpr_cond/3, xa_cg_f64abi_emit_gpr_cond_loop/4, xa_cg_f64abi_gpr_pvecref/8, xa_cg_f64abi_emit_gpr_form/3, xa_cg_f64abi_emit_gpr/3, xa_f64abi_safe_fixed_bi_p/2, xa_cg_f64abi_emit_gpr_bi/5, xa_cg_f64abi_seq/4, xa_cg_f64abi_fn/4]).
 -export_type([xa_comp_expr_reg_list/0, xa_comp_expr_str_list/0, xa_comp_expr_pair_list/2]).
 
 %% Expression-codegen type aliases (Wave 1+2 parameterized containers).
@@ -448,6 +448,23 @@ xa_emit_atom_into(Expr, Reg, Ctx, Mod) ->
         end
     end.
 
+%% Return the GPR id (non-rax) holding an immutable, unboxed lexical symbol in `ctx`, or `nil`.
+xa_cg_reg_atom(Expr, Ctx) ->
+    case al_null(is_atom(Expr)) of
+        true -> nil;
+        false ->
+            Sname = al_str(Expr),
+            Loc = xa_lex_lookup(Sname, xa_fnctx_xfcenv(Ctx)),
+            case (al_null((Loc =:= nil orelse Loc =:= [])) andalso (al_car(Loc) =:= 0) andalso (al_nth(2, Loc) =:= 0) andalso (not (al_nth(1, Loc) =:= 0)) andalso al_null(xa_avl_get(Sname, xa_fnctx_xfcboxed(Ctx))) andalso al_null(xa_avl_get(Sname, xa_fnctx_xfcmut(Ctx)))) of
+                true -> al_nth(1, Loc);
+                false -> nil
+            end
+    end.
+
+%% Check whether a register id is callee-saved (`rbx`=3, `r14`=14, `r15`=15).
+xa_cg_callee_saved_p(R) ->
+    ((R =:= 3) orelse (R =:= 14) orelse (R =:= 15)).
+
 %% Test whether an atomic expression is pure and immutable across subexpression evaluation.
 xa_cg_atom_pure_p(Expr, Ctx) ->
     case (Expr =:= nil orelse Expr =:= []) of
@@ -502,24 +519,99 @@ xa_env_has_xmm_p(Env) ->
         end
     end.
 
-%% Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
-xa_cg_r10_free_e2_p(Expr, Ctx, Mod) ->
-    case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
-        true -> nil;
-        false ->
-            Hn = al_str(al_car(Expr)),
-            Args = al_cdr(Expr),
-            Argc = xa_list_len(Args),
-            case al_null(xa_unshadowed_builtin_p(Hn, Ctx, Mod)) of
-                true -> nil;
-                false -> case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
-                    true -> xa_atom_in_p(al_car(Args), Ctx);
-                    false -> case ((Argc =:= 2) andalso ((Hn =:= "fx+") orelse (Hn =:= "fx-") orelse (Hn =:= "fx*") orelse (Hn =:= "fxand") orelse (Hn =:= "fxor") orelse (Hn =:= "fxxor") orelse (Hn =:= "fxshl") orelse (Hn =:= "fxshr"))) of
-                        true -> case al_truthy(xa_atom_in_p(al_car(Args), Ctx)) of true -> xa_atom_in_p(al_nth(1, Args), Ctx); false -> nil end;
-                        false -> nil
+%% Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops.
+xa_cg_fx_tree_loop(Wl, Steps, Ctx, Mod) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> true;
+        false -> case (Steps =< 0) of
+            true -> nil;
+            false -> Expr = al_car(Wl),
+            Rem = al_cdr(Wl),
+            case al_truthy(xa_atom_in_p(Expr, Ctx)) of
+                true -> xa_cg_fx_tree_loop(Rem, (Steps - 1), Ctx, Mod);
+                false -> case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
+                    true -> nil;
+                    false -> Hn = al_str(al_car(Expr)),
+                    Args = al_cdr(Expr),
+                    Argc = xa_list_len(Args),
+                    case al_null(xa_unshadowed_builtin_p(Hn, Ctx, Mod)) of
+                        true -> nil;
+                        false -> case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
+                            true -> xa_cg_fx_tree_loop([al_car(Args) | Rem], (Steps - 1), Ctx, Mod);
+                            false -> case ((Argc =:= 2) andalso ((Hn =:= "fx+") orelse (Hn =:= "fx-") orelse (Hn =:= "fx*") orelse (Hn =:= "fxand") orelse (Hn =:= "fxor") orelse (Hn =:= "fxxor") orelse (Hn =:= "fxshl") orelse (Hn =:= "fxshr"))) of
+                                true -> xa_cg_fx_tree_loop([al_car(Args) | [al_nth(1, Args) | Rem]], (Steps - 1), Ctx, Mod);
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end
+        end
+    end.
+
+%% Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`.
+xa_cg_fx_tree_p(Expr, Ctx, Mod) ->
+    case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
+        true -> nil;
+        false -> xa_cg_fx_tree_loop([Expr], 16, Ctx, Mod)
+    end.
+
+%% Pick the first unused temporary scratch register from `(r10, r9, r11)` not occupied in `env`.
+xa_cg_pick_alu_treg(Env) ->
+    case al_null(xa_env_uses_reg_p(Env, 10)) of
+        true -> 10;
+        false -> case al_null(xa_env_uses_reg_p(Env, 9)) of
+            true -> 9;
+            false -> case al_null(xa_env_uses_reg_p(Env, 11)) of
+                true -> 11;
+                false -> nil
+            end
+        end
+    end.
+
+%% Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`.
+xa_cg_r10_free_loop(Wl, Steps, Ctx, Mod) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> true;
+        false -> case (Steps =< 0) of
+            true -> nil;
+            false -> Expr = al_car(Wl),
+            Rem = al_cdr(Wl),
+            case al_truthy(xa_atom_in_p(Expr, Ctx)) of
+                true -> xa_cg_r10_free_loop(Rem, (Steps - 1), Ctx, Mod);
+                false -> case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
+                    true -> nil;
+                    false -> Hn = al_str(al_car(Expr)),
+                    Args = al_cdr(Expr),
+                    Argc = xa_list_len(Args),
+                    case al_null(xa_unshadowed_builtin_p(Hn, Ctx, Mod)) of
+                        true -> nil;
+                        false -> case ((Argc =:= 1) andalso (Hn =:= "fx-")) of
+                            true -> xa_cg_r10_free_loop([al_car(Args) | Rem], (Steps - 1), Ctx, Mod);
+                            false -> case ((Argc =:= 2) andalso ((Hn =:= "fx+") orelse (Hn =:= "fx-") orelse (Hn =:= "fx*") orelse (Hn =:= "fxand") orelse (Hn =:= "fxor") orelse (Hn =:= "fxxor") orelse (Hn =:= "fxshl") orelse (Hn =:= "fxshr"))) of
+                                true -> A1 = al_car(Args),
+                                A2 = al_nth(1, Args),
+                                case al_truthy(xa_atom_in_p(A2, Ctx)) of
+                                    true -> xa_cg_r10_free_loop([A1 | Rem], (Steps - 1), Ctx, Mod);
+                                    false -> case (al_truthy(xa_atom_in_p(A1, Ctx)) andalso al_truthy(xa_cg_atom_pure_p(A1, Ctx))) of
+                                        true -> xa_cg_r10_free_loop([A2 | Rem], (Steps - 1), Ctx, Mod);
+                                        false -> nil
+                                    end
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`.
+xa_cg_r10_free_e2_p(Expr, Ctx, Mod) ->
+    case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
+        true -> nil;
+        false -> xa_cg_r10_free_loop([Expr], 8, Ctx, Mod)
     end.
 
 %% Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
@@ -2707,7 +2799,7 @@ xa_expr_fixnum_builtin_p(Hname, Args, Argc, Ctx, Mod) ->
                     true -> true;
                     false -> case ((Argc =:= 1) andalso ((Hname =:= "map-len") orelse (Hname =:= "i64-vec-len") orelse (Hname =:= "f32-vec-len") orelse (Hname =:= "i32-vec-len") orelse (Hname =:= "u8-vec-len") orelse (Hname =:= "u8-vec-sum"))) of
                         true -> true;
-                        false -> case ((Argc =:= 2) andalso ((Hname =:= "char-code-at") orelse (Hname =:= "byte") orelse (Hname =:= "i32-vec-ref") orelse (Hname =:= "u8-vec-ref"))) of
+                        false -> case ((Argc =:= 2) andalso ((Hname =:= "char-code-at") orelse (Hname =:= "byte") orelse (Hname =:= "bytes-u32-at") orelse (Hname =:= "i32-vec-ref") orelse (Hname =:= "u8-vec-ref"))) of
                             true -> true;
                             false -> case ((Argc =:= 2) andalso (Hname =:= "at")) of
                                 true -> (xa_expr_type_at(Args, Ctx, Mod) =:= 1);
@@ -3462,9 +3554,12 @@ xa_o2_cf_builtin_p(Hname, Args, Argc, Ctx, Mod, Wl) ->
                                                         true -> [true | [[al_car(Args) | Ctx] | Wl]];
                                                         false -> nil
                                                     end;
-                                                    false -> case ((Argc =:= 2) andalso ((Hname =:= "<") orelse (Hname =:= "<=") orelse (Hname =:= ">") orelse (Hname =:= ">=") orelse (Hname =:= "=")) andalso al_truthy(xa_expr_fixnum_p(al_car(Args), Ctx, Mod)) andalso al_truthy(xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod))) of
+                                                    false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Argc =:= 2) andalso (Hname =:= "bytes-u32-at")) of
                                                         true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
-                                                        false -> nil
+                                                        false -> case ((Argc =:= 2) andalso ((Hname =:= "<") orelse (Hname =:= "<=") orelse (Hname =:= ">") orelse (Hname =:= ">=") orelse (Hname =:= "=")) andalso al_truthy(xa_expr_fixnum_p(al_car(Args), Ctx, Mod)) andalso al_truthy(xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod))) of
+                                                            true -> [true | xa_o2_cf_push_list(Args, Ctx, Wl)];
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end
@@ -6923,8 +7018,23 @@ end]))]
 
 %% Fast path for fused comparison branches when both operands are statically proven fixnums.
 xa_cg_branch_cmp_fast(Jccuse, E1, E2, Lbl, Ctx, Mod) ->
-    Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
-    [al_car(Pr) | xa_emit(xa_emit(al_cdr(Pr), cmp_rr(7, 6)), jcc(Jccuse, Lbl))].
+    R1 = xa_cg_reg_atom(E1, Ctx),
+    R2 = xa_cg_reg_atom(E2, Ctx),
+    case (al_null((R1 =:= nil orelse R1 =:= [])) andalso al_null((R2 =:= nil orelse R2 =:= []))) of
+        true -> [Ctx | xa_emit(Mod, cmp_rr(R1, R2), jcc(Jccuse, Lbl))];
+        false -> case (al_null((R2 =:= nil orelse R2 =:= [])) andalso (al_truthy(xa_atom_in_p(E1, Ctx)) orelse al_truthy(xa_cg_callee_saved_p(R2)))) of
+            true -> Saved = xa_fnctx_xfcslot(Ctx),
+            Ev = case al_truthy(xa_atom_in_p(E1, Ctx)) of
+                true -> [Ctx | xa_emit_atom_into(E1, 0, Ctx, Mod)];
+                false ->
+                    Rr = xa_cg_expr(E1, nil, Ctx, Mod),
+                    [xa_ctx_restore_car(Saved, Rr) | al_cdr(Rr)]
+            end,
+            [al_car(Ev) | xa_emit(al_cdr(Ev), cmp_rr(0, R2), jcc(Jccuse, Lbl))];
+            false -> Pr = xa_cg_pair_args(E1, E2, Ctx, Mod),
+            [al_car(Pr) | xa_emit(xa_emit(al_cdr(Pr), cmp_rr(7, 6)), jcc(Jccuse, Lbl))]
+        end
+    end.
 
 %% Emit a fused comparison branch against a small fixnum immediate with a cold `rt_cmp` slow path for non-fixnums.
 xa_cg_branch_cmp_imm(Jccuse, E1, K, Lbl, Ctx, Mod) ->
@@ -7373,42 +7483,60 @@ end, al_car(Args), Intail, Ctx, Mod);
                                                                                                                                                                                                                                                                                                                                     true -> xa_cg_inline_bytes_skip_ws_over(Args, Intail, Ctx, Mod);
                                                                                                                                                                                                                                                                                                                                     false -> xa_cg_fixed2("rt_b_bytes_skip_ws", Args, Intail, Ctx, Mod)
                                                                                                                                                                                                                                                                                                                                 end;
-                                                                                                                                                                                                                                                                                                                                false -> case ((Argc =:= 3) andalso (Hname =:= "bytes-find-byte")) of
-                                                                                                                                                                                                                                                                                                                                    true -> case (al_null(xa_env_has_xmm_p(xa_fnctx_xfcenv(Ctx))) andalso (xa_expr_type(al_car(Args), Ctx, Mod) =:= "str") andalso al_truthy(xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod)) andalso al_truthy(xa_expr_fixnum_p(al_nth(2, Args), Ctx, Mod))) of
-                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_fixed3("rt_b_bytes_find_byte_raw", Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                        false -> xa_cg_fixed3("rt_b_bytes_find_byte", Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                false -> case ((Argc =:= 2) andalso (Hname =:= "bytes-u32-at")) of
+                                                                                                                                                                                                                                                                                                                                    true -> case al_truthy(xa_cmod_o2_p(Mod)) of
+                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_inline_bytes_at_over(4, 0, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                        false -> xa_cg_fixed2("rt_b_bytes_u32_at", Args, Intail, Ctx, Mod)
                                                                                                                                                                                                                                                                                                                                     end;
-                                                                                                                                                                                                                                                                                                                                    false -> case ((Argc =:= 1) andalso (Hname =:= "reverse")) of
-                                                                                                                                                                                                                                                                                                                                        true -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso is_atom(al_car(Args)) andalso al_truthy(xa_unshadowed_builtin_p("reverse", Ctx, Mod)) andalso al_truthy(begin
+                                                                                                                                                                                                                                                                                                                                    false -> case ((Argc =:= 2) andalso (Hname =:= "bytes-u64-at")) of
+                                                                                                                                                                                                                                                                                                                                        true -> case al_truthy(xa_cmod_o2_p(Mod)) of
+                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_inline_bytes_at_over(8, 1, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                            false -> xa_cg_fixed2("rt_b_bytes_u64_at", Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                                                                                                                        false -> case ((Argc =:= 2) andalso (Hname =:= "bytes-i64-at")) of
+                                                                                                                                                                                                                                                                                                                                            true -> case al_truthy(xa_cmod_o2_p(Mod)) of
+                                                                                                                                                                                                                                                                                                                                                true -> xa_cg_inline_bytes_at_over(8, 2, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                false -> xa_cg_fixed2("rt_b_bytes_i64_at", Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                                                                                            false -> case ((Argc =:= 3) andalso (Hname =:= "bytes-find-byte")) of
+                                                                                                                                                                                                                                                                                                                                                true -> case (al_null(xa_env_has_xmm_p(xa_fnctx_xfcenv(Ctx))) andalso (xa_expr_type(al_car(Args), Ctx, Mod) =:= "str") andalso al_truthy(xa_expr_fixnum_p(al_nth(1, Args), Ctx, Mod)) andalso al_truthy(xa_expr_fixnum_p(al_nth(2, Args), Ctx, Mod))) of
+                                                                                                                                                                                                                                                                                                                                                    true -> xa_cg_fixed3("rt_b_bytes_find_byte_raw", Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                    false -> xa_cg_fixed3("rt_b_bytes_find_byte", Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                                                                                                                                                false -> case ((Argc =:= 1) andalso (Hname =:= "reverse")) of
+                                                                                                                                                                                                                                                                                                                                                    true -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso is_atom(al_car(Args)) andalso al_truthy(xa_unshadowed_builtin_p("reverse", Ctx, Mod)) andalso al_truthy(begin
     Pname = al_str(al_car(Args)),
     case al_truthy(xa_o2_param_rlin_p(xa_fnctx_xfcfn(Ctx), Pname, Mod)) of true -> (xa_env_count_name(Pname, xa_fnctx_xfcenv(Ctx), 0) =:= 1); false -> nil end
 end)) of
-                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_fixed1("rt_fbip_reverse", Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                            false -> xa_cg_fixed1("rt_b_reverse", Args, Intail, Ctx, Mod)
-                                                                                                                                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                                                                                                                                        false -> case ((Hname =:= "funcall") andalso (Argc >= 1)) of
-                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_indirect_call(al_car(Args), al_cdr(Args), Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                            false -> case (Hname =:= "apply") of
-                                                                                                                                                                                                                                                                                                                                                true -> xa_cg_apply_builtin_over(Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                false -> case al_truthy(xa_f64_builtin_name_p(Hname)) of
-                                                                                                                                                                                                                                                                                                                                                    true -> xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                    false -> Barity = al_car(Binfo),
-                                                                                                                                                                                                                                                                                                                                                    Flbl = al_nth(1, Binfo),
-                                                                                                                                                                                                                                                                                                                                                    case (Barity =:= -1) of
-                                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_variadic_builtin(Flbl, Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                        false -> case (Argc =:= 0) of
-                                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_fixed0(Flbl, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                            false -> case (Argc =:= 1) of
-                                                                                                                                                                                                                                                                                                                                                                true -> xa_cg_fixed1(Flbl, Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                                false -> case (Argc =:= 2) of
-                                                                                                                                                                                                                                                                                                                                                                    true -> xa_cg_fixed2(Flbl, Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                                    false -> case (Argc =:= 4) of
-                                                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_fixed4(Flbl, Args, Intail, Ctx, Mod);
-                                                                                                                                                                                                                                                                                                                                                                        false -> Fblbl = xa_cg_fbip_3arg_lbl(Hname, Args, Ctx, Mod),
-                                                                                                                                                                                                                                                                                                                                                                        xa_cg_fixed3(case (Fblbl =:= nil orelse Fblbl =:= []) of
+                                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_fixed1("rt_fbip_reverse", Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                        false -> xa_cg_fixed1("rt_b_reverse", Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hname =:= "funcall") andalso (Argc >= 1)) of
+                                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_indirect_call(al_car(Args), al_cdr(Args), Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                        false -> case (Hname =:= "apply") of
+                                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_apply_builtin_over(Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                            false -> case al_truthy(xa_f64_builtin_name_p(Hname)) of
+                                                                                                                                                                                                                                                                                                                                                                true -> xa_cg_f64_builtin(Hname, Binfo, Args, Argc, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                false -> Barity = al_car(Binfo),
+                                                                                                                                                                                                                                                                                                                                                                Flbl = al_nth(1, Binfo),
+                                                                                                                                                                                                                                                                                                                                                                case (Barity =:= -1) of
+                                                                                                                                                                                                                                                                                                                                                                    true -> xa_cg_variadic_builtin(Flbl, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                    false -> case (Argc =:= 0) of
+                                                                                                                                                                                                                                                                                                                                                                        true -> xa_cg_fixed0(Flbl, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                        false -> case (Argc =:= 1) of
+                                                                                                                                                                                                                                                                                                                                                                            true -> xa_cg_fixed1(Flbl, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                            false -> case (Argc =:= 2) of
+                                                                                                                                                                                                                                                                                                                                                                                true -> xa_cg_fixed2(Flbl, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                                false -> case (Argc =:= 4) of
+                                                                                                                                                                                                                                                                                                                                                                                    true -> xa_cg_fixed4(Flbl, Args, Intail, Ctx, Mod);
+                                                                                                                                                                                                                                                                                                                                                                                    false -> Fblbl = xa_cg_fbip_3arg_lbl(Hname, Args, Ctx, Mod),
+                                                                                                                                                                                                                                                                                                                                                                                    xa_cg_fixed3(case (Fblbl =:= nil orelse Fblbl =:= []) of
     true -> Flbl;
     false -> Fblbl
 end, Args, Intail, Ctx, Mod)
+                                                                                                                                                                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                                                                        end
                                                                                                                                                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                                                                                                                                                 end
                                                                                                                                                                                                                                                                                                                                                             end
@@ -11120,28 +11248,77 @@ xa_cg_inline_bytes_skip_ws_over(Args, Intail, Ctx, Mod) ->
     _Th6 = xa_cmod_emit([36, 1, 3], _Th5),
     _Th7 = xa_cmod_emit([2, 2, 7, 6], _Th6),
     _Th8 = xa_cmod_emit([22, 1, 2], _Th7),
-    _Th9 = xa_cmod_emit([5, "ae", Lslow], _Th8),
-    _Th10 = xa_cmod_emit([14, 11, 7, 14], _Th9),
-    _Th11 = xa_cmod_emit([40, 0, 11, 1], _Th10),
-    _Th12 = xa_cmod_emit([10, 0, 32], _Th11),
-    _Th13 = xa_cmod_emit([5, "a", Lret0], _Th12),
-    _Th14 = xa_cmod_emit([5, "ne", Lslow], _Th13),
-    _Th15 = xa_cmod_emit([11, 1, 1], _Th14),
-    _Th16 = xa_cmod_emit([22, 1, 2], _Th15),
-    _Th17 = xa_cmod_emit([5, "ae", Lslow], _Th16),
-    _Th18 = xa_cmod_emit([40, 0, 11, 1], _Th17),
-    _Th19 = xa_cmod_emit([10, 0, 32], _Th18),
-    _Th20 = xa_cmod_emit([5, "be", Lslow], _Th19),
-    _Th21 = xa_cmod_emit([14, 0, 6, 8], _Th20),
-    _Th22 = xa_cmod_emit([7, Ldone], _Th21),
-    _Th23 = xa_cmod_emit([0, Lret0], _Th22),
-    _Th24 = xa_cmod_emit([1, 0, 6], _Th23),
-    _Th25 = xa_cmod_emit([0, Ldone], _Th24),
-    _Th26 = xa_cmod_emit_cold([0, Lslow], _Th25),
-    _Th27 = xa_cmod_emit_cold([9, "rt_b_bytes_skip_ws"], _Th26),
-    _Th28 = xa_cmod_emit_cold([7, Ldone], _Th27),
-    _Th29 = xa_finish_tail(Intail, Ctx1, _Th28),
-    [Ctx1 | _Th29].
+    _Th9 = xa_cmod_emit([5, "e", Lret0], _Th8),
+    _Th10 = xa_cmod_emit([5, "a", Lslow], _Th9),
+    _Th11 = xa_cmod_emit([14, 11, 7, 14], _Th10),
+    _Th12 = xa_cmod_emit([40, 0, 11, 1], _Th11),
+    _Th13 = xa_cmod_emit([10, 0, 32], _Th12),
+    _Th14 = xa_cmod_emit([5, "a", Lret0], _Th13),
+    _Th15 = xa_cmod_emit([5, "ne", Lslow], _Th14),
+    _Th16 = xa_cmod_emit([11, 1, 1], _Th15),
+    _Th17 = xa_cmod_emit([22, 1, 2], _Th16),
+    _Th18 = xa_cmod_emit([5, "a", Lslow], _Th17),
+    _Th19 = xa_cmod_emit([5, "e", Lslow], _Th18),
+    _Th20 = xa_cmod_emit([40, 0, 11, 1], _Th19),
+    _Th21 = xa_cmod_emit([10, 0, 32], _Th20),
+    _Th22 = xa_cmod_emit([5, "be", Lslow], _Th21),
+    _Th23 = xa_cmod_emit([14, 0, 6, 8], _Th22),
+    _Th24 = xa_cmod_emit([7, Ldone], _Th23),
+    _Th25 = xa_cmod_emit([0, Lret0], _Th24),
+    _Th26 = xa_cmod_emit([1, 0, 6], _Th25),
+    _Th27 = xa_cmod_emit([0, Ldone], _Th26),
+    _Th28 = xa_cmod_emit_cold([0, Lslow], _Th27),
+    _Th29 = xa_cmod_emit_cold([9, "rt_b_bytes_skip_ws"], _Th28),
+    _Th30 = xa_cmod_emit_cold([7, Ldone], _Th29),
+    _Th31 = xa_finish_tail(Intail, Ctx1, _Th30),
+    [Ctx1 | _Th31].
+
+%% Emit direct-trap tag checks and bounds-checked inline load for `-O2` `bytes-u32-at` (0), `bytes-u64-at` (1), and `bytes-i64-at` (2).
+xa_cg_inline_bytes_at_body(Width, Kind, Sreg, Ireg, Isstr, Isidx, Intail, Ctx, Mod) ->
+    M1 = case al_truthy(Isstr) of
+        true -> Mod;
+        false -> xa_emit(Mod, lea_rm(1, Sreg, -2), test_ri(1, 7), jcc("ne", "rt_bytes_notstr"))
+    end,
+    M2 = case al_truthy(Isidx) of
+        true -> M1;
+        false -> xa_emit(M1, test_ri(Ireg, 7), jcc("ne", "rt_prim_oob"))
+    end,
+    M3 = xa_emit(M2, mov_rr(1, Ireg), sar_ri(1, 3), mov_rm(2, Sreg, 6), sub_ri(2, Width), jcc("b", "rt_prim_oob"), cmp_rr(1, 2), jcc("a", "rt_prim_oob"), lea_rm(2, Sreg, 14), add_rr(2, 1)),
+    case (Kind =:= 0) of
+        true -> [Ctx | xa_emit(M3, mov_rm32(0, 2, 0), shl_ri(0, 3), xa_finish_tail(Intail, Ctx))];
+        false -> case (Kind =:= 1) of
+            true -> Lp1 = xa_cmod_label(".Lu64b", M3),
+            Lcold = al_car(Lp1),
+            Lp2 = xa_cmod_label(".Ld", al_cdr(Lp1)),
+            Ldone = al_car(Lp2),
+            [Ctx | xa_emit(al_cdr(Lp2), mov_rm(0, 2, 0), mov_rr(1, 0), shr_ri(1, 60), jcc("ne", Lcold), shl_ri(0, 3), label(Ldone), xa_cmod_emit_cold([0, Lcold]), xa_cmod_emit_cold([9, "rt_b_bytes_u64_at"]), xa_cmod_emit_cold([7, Ldone]), xa_finish_tail(Intail, Ctx))];
+            false -> Lp = xa_cmod_label(".Ld", M3),
+            Ldone_1 = al_car(Lp),
+            [Ctx | xa_emit(al_cdr(Lp), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(Ldone_1), xa_finish_tail(Intail, Ctx))]
+        end
+    end.
+
+%% Compile `-O2` `bytes-u32-at`, `bytes-u64-at`, and `bytes-i64-at` inline with zero-call bounds checks and cold BigInt boxing.
+xa_cg_inline_bytes_at_over(Width, Kind, Args, Intail, Ctx, Mod) ->
+    Sexpr = al_car(Args),
+    Iexpr = al_nth(1, Args),
+    Isstr = (xa_expr_type(Sexpr, Ctx, Mod) =:= "str"),
+    Isidx = xa_expr_fixnum_p(Iexpr, Ctx, Mod),
+    Rs = case (Kind =:= 0) of
+        true -> xa_cg_reg_atom(Sexpr, Ctx);
+        false -> nil
+    end,
+    Ri = case (Kind =:= 0) of
+        true -> xa_cg_reg_atom(Iexpr, Ctx);
+        false -> nil
+    end,
+    case (al_null((Rs =:= nil orelse Rs =:= [])) andalso al_null((Ri =:= nil orelse Ri =:= []))) of
+        true -> xa_cg_inline_bytes_at_body(Width, Kind, Rs, Ri, Isstr, Isidx, Intail, Ctx, Mod);
+        false ->
+            Pr = xa_cg_pair_args(Sexpr, Iexpr, Ctx, Mod),
+            Ctx1 = al_car(Pr),
+            xa_cg_inline_bytes_at_body(Width, Kind, 7, 6, Isstr, Isidx, Intail, Ctx1, al_cdr(Pr))
+    end.
 
 %% Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
 xa_cg_sliceref_tag_chk(Isslice, Mod) ->
@@ -11300,18 +11477,57 @@ xa_cg_inline_fxneg_on(E1, Intail, Ctx, Mod) ->
     _Th5 = xa_finish_tail(Intail, Ctx1, _Th4),
     [Ctx1 | _Th5].
 
+%% Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
+xa_cg_inline_fxbin_alu(Rrop, Comm, E1, E2, Intail, Ctx, Mod) ->
+    Isf1 = xa_expr_fixnum_p(E1, Ctx, Mod),
+    Isf2 = xa_expr_fixnum_p(E2, Ctx, Mod),
+    R2 = xa_cg_reg_atom(E2, Ctx),
+    case (al_null((R2 =:= nil orelse R2 =:= [])) andalso (al_truthy(xa_atom_in_p(E1, Ctx)) orelse al_truthy(xa_cg_callee_saved_p(R2)))) of
+        true -> Saved = xa_fnctx_xfcslot(Ctx),
+        Ev = case al_truthy(xa_atom_in_p(E1, Ctx)) of
+            true -> [Ctx | xa_emit_atom_into(E1, 0, Ctx, Mod)];
+            false ->
+                Rr = xa_cg_expr(E1, nil, Ctx, Mod),
+                [xa_ctx_restore_car(Saved, Rr) | al_cdr(Rr)]
+        end,
+        Ctx1 = al_car(Ev),
+        _Th1 = Ev,
+        _Th2 = al_cdr(_Th1),
+        _Th3 = xa_cg_chk_fix_reg(0, Isf1, _Th2),
+        _Th4 = xa_cg_chk_fix_reg(R2, Isf2, _Th3),
+        _Th5 = xa_cmod_emit([Rrop, 0, R2], _Th4),
+        _Th6 = xa_finish_tail(Intail, Ctx1, _Th5),
+        [Ctx1 | _Th6];
+        false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso al_null(xa_fnctx_xfcleaf(Ctx)) andalso al_null(xa_atom_in_p(E1, Ctx)) andalso al_null(xa_atom_in_p(E2, Ctx)) andalso (not al_null(xa_cg_pick_alu_treg(xa_fnctx_xfcenv(Ctx)))) andalso al_truthy(xa_cg_fx_tree_p(E2, Ctx, Mod))) of
+            true -> Treg = xa_cg_pick_alu_treg(xa_fnctx_xfcenv(Ctx)),
+            Saved_1 = xa_fnctx_xfcslot(Ctx),
+            R1 = xa_cg_expr(E1, nil, Ctx, Mod),
+            Ctx1_1 = xa_ctx_restore_car(Saved_1, R1),
+            Oldenv = xa_fnctx_xfcenv(Ctx1_1),
+            Resctx = xa_ctx_with_env(Ctx1_1, [["" | [0, Treg, 0]] | Oldenv]),
+            M1 = xa_emit(al_cdr(R1), mov_rr(Treg, 0)),
+            R2ev = xa_cg_expr(E2, nil, Resctx, M1),
+            Ctx2 = xa_ctx_with_env(xa_ctx_restore_car(Saved_1, R2ev), Oldenv),
+            M2 = xa_cg_chk_fix_reg(0, Isf2, xa_cg_chk_fix_reg(Treg, Isf1, al_cdr(R2ev))),
+            M3 = case al_truthy(Comm) of
+                true -> xa_cmod_emit([Rrop, 0, Treg], M2);
+                false -> xa_cmod_emit([Rrop, 0, 6], xa_emit(xa_emit(M2, mov_rr(6, 0)), mov_rr(0, Treg)))
+            end,
+            [Ctx2 | xa_finish_tail(Intail, Ctx2, M3)];
+            false -> Pr = xa_cg_pair_args_alu(E1, E2, Ctx, Mod),
+            M0 = xa_cg_chk_fix_alu(Isf1, Isf2, al_cdr(Pr)),
+            M1_1 = xa_cmod_emit([Rrop, 0, 6], M0),
+            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1_1)]
+        end
+    end.
+
 %% Compile wrapping fixnum `fx+`/`fx-` inline, folding small immediate operands and eliding proven tag checks.
 xa_cg_inline_fxaddsub(Rrop, Riop, E1, E2, Intail, Ctx, Mod) ->
     case al_truthy(xa_small_fix_imm_p(E2)) of
         true -> xa_cg_inline_fx_riop(Riop, E1, E2, Intail, Ctx, Mod);
         false -> case ((Rrop =:= 23) andalso al_truthy(xa_small_fix_imm_p(E1))) of
             true -> xa_cg_inline_fx_riop(Riop, E2, E1, Intail, Ctx, Mod);
-            false -> Isf1 = xa_expr_fixnum_p(E1, Ctx, Mod),
-            Isf2 = xa_expr_fixnum_p(E2, Ctx, Mod),
-            Pr = xa_cg_pair_args_alu(E1, E2, Ctx, Mod),
-            M0 = xa_cg_chk_fix_alu(Isf1, Isf2, al_cdr(Pr)),
-            M1 = xa_cmod_emit([Rrop, 0, 6], M0),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1)]
+            false -> xa_cg_inline_fxbin_alu(Rrop, (Rrop =:= 23), E1, E2, Intail, Ctx, Mod)
         end
     end.
 
@@ -11336,12 +11552,7 @@ xa_cg_inline_fxbit(Rrop, Riop, E1, E2, Intail, Ctx, Mod) ->
         true -> xa_cg_inline_fx_riop(Riop, E1, E2, Intail, Ctx, Mod);
         false -> case al_truthy(xa_small_fix_imm_p(E1)) of
             true -> xa_cg_inline_fx_riop(Riop, E2, E1, Intail, Ctx, Mod);
-            false -> Isf1 = xa_expr_fixnum_p(E1, Ctx, Mod),
-            Isf2 = xa_expr_fixnum_p(E2, Ctx, Mod),
-            Pr = xa_cg_pair_args_alu(E1, E2, Ctx, Mod),
-            M0 = xa_cg_chk_fix_alu(Isf1, Isf2, al_cdr(Pr)),
-            M1 = xa_cmod_emit([Rrop, 0, 6], M0),
-            [al_car(Pr) | xa_finish_tail(Intail, al_car(Pr), M1)]
+            false -> xa_cg_inline_fxbin_alu(Rrop, true, E1, E2, Intail, Ctx, Mod)
         end
     end.
 
