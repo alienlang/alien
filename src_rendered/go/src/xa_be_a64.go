@@ -19558,7 +19558,7 @@ func xaBeA64Selftest() any {
 																																xaBeA64IrHasOpP(irLeafOk, alSym("csel")),
 																																func() any {
 																																	return alAnd(
-																																		xaBeA64IrHasExactOpP(irLeafOk, []any{alSym("csel"), 2, 16, 31, "ne"}),
+																																		xaBeA64IrHasExactOpP(irLeafOk, []any{alSym("csel"), 0, 16, 31, "ne"}),
 																																		func() any {
 																																			return alAnd(
 																																				xaBeA64IrHasOpP(irMem, alSym("ldr-x")),

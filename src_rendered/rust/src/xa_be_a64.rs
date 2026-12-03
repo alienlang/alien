@@ -19657,7 +19657,7 @@ pub fn xa_be_a64_selftest() -> Val {
                                                             )) {
                                                             if al_truthy(xa_be_a64_ir_has_op_p(ir_arith, sym("csel"))) {
                                                                 if al_truthy(xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("csel"))) {
-                                                                    if al_truthy(xa_be_a64_ir_has_exact_op_p(ir_leaf_ok, vec![sym("csel"), 2, 16, 31, "ne"])) {
+                                                                    if al_truthy(xa_be_a64_ir_has_exact_op_p(ir_leaf_ok, vec![sym("csel"), 0, 16, 31, "ne"])) {
                                                                         if al_truthy(xa_be_a64_ir_has_op_p(ir_mem, sym("ldr-x"))) {
                                                                             if al_truthy(xa_be_a64_ir_has_op_p(ir_mem, sym("str-x"))) {
                                                                                 if al_truthy(xa_be_a64_ir_has_op_p(ir_mem, sym("cbz"))) {
