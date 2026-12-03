@@ -396,7 +396,7 @@ typedef struct {
     uint32_t sym_if, sym_cond, sym_case, sym_else, sym_otherwise;
     uint32_t sym_and, sym_or, sym_let, sym_par_let, sym_let_star, sym_thread_last;
     uint32_t sym_future, sym_values, sym_mv_let, sym_bind, sym_lambda;
-    uint32_t sym_defun, sym_def, sym_defun_local, sym_def_local;
+    uint32_t sym_defun, sym_def, sym_defun_local, sym_def_local, sym_type;
     uint32_t sym_arrow, sym_requires, sym_ensures, sym_decreases;
     uint32_t sym_progn, sym_catch_return, sym_return_val, sym_xa_vec_lit;
     uint32_t sym_dot, sym_list, sym_ok, sym_err;
@@ -3160,6 +3160,62 @@ static uint32_t extract_bind_sym(VM *vm, Val lhs, const char *form_name) {
     vm_errorf(vm, "Invalid %s binding: %s", form_name, ((ObjStr *)as_obj(s))->data);
 }
 
+static uint32_t extract_param_sym(VM *vm, Val p, const char *form_name) {
+    if (is_sym(p)) return sym_id(p);
+    if (is_pair(p) && is_sym(as_pair(p)->car) && is_pair(as_pair(p)->cdr)) {
+        Val tl2 = as_pair(as_pair(p)->cdr)->cdr;
+        if (is_nil(tl2) || (is_pair(tl2) && is_nil(as_pair(tl2)->cdr))) {
+            return sym_id(as_pair(p)->car);
+        }
+    }
+    vm_errorf(vm, "%s parameter must be symbol or (name Type [pred])", form_name);
+}
+
+static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx) {
+    SpecialSyms *ss = &vm->sp_syms;
+    if (!is_pair(tp_start)) {
+        vm_errorf(vm, "%s generic header requires at least one type parameter", ctx);
+    }
+    Val tp = tp_start;
+    while (is_pair(tp)) {
+        Val elem = as_pair(tp)->car;
+        if (!is_sym(elem) || sym_id(elem) == ss->t) {
+            vm_errorf(vm, "%s type parameter must be non-reserved symbol", ctx);
+        }
+        uint32_t tid = sym_id(elem);
+        Val prev = tp_start;
+        while (prev != tp) {
+            if (sym_id(as_pair(prev)->car) == tid) {
+                vm_errorf(vm, "Duplicate type parameter %s in %s", vm->syms[tid].name, ctx);
+            }
+            prev = as_pair(prev)->cdr;
+        }
+        tp = as_pair(tp)->cdr;
+    }
+    if (!is_nil(tp)) {
+        vm_errorf(vm, "Malformed %s generic header", ctx);
+    }
+}
+
+static void s0_validate_type_decl(VM *vm, Val args) {
+    if (!is_pair(args) || !is_pair(as_pair(args)->cdr) ||
+        !is_nil(as_pair(as_pair(args)->cdr)->cdr)) {
+        vm_errorf(vm, "Malformed type declaration: expects name and target");
+    }
+    Val thdr = as_pair(args)->car;
+    if (is_sym(thdr)) {
+        if (sym_id(thdr) == vm->sp_syms.t) {
+            vm_errorf(vm, "Malformed type declaration header");
+        }
+        return;
+    }
+    if (!is_pair(thdr) || !is_sym(as_pair(thdr)->car) ||
+        sym_id(as_pair(thdr)->car) == vm->sp_syms.t) {
+        vm_errorf(vm, "Malformed type declaration header");
+    }
+    s0_validate_tparams(vm, as_pair(thdr)->cdr, "type");
+}
+
 static bool is_thread_bad_head(const char *name) {
     static const char *const bad[] = {
         "quote", "__xa_vec_lit", "if", "cond", "case", "match", "recv-match",
@@ -4340,7 +4396,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             return;
         }
 
-        /* (lambda (params...) body...) */
+        /* (lambda (params...) [-> T] body...) */
         if (hid == ss->sym_lambda) {
             if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
                 vm_errorf(vm, "lambda requires params and body");
@@ -4354,10 +4410,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             vm_cleanup_push(vm, &cc_par, NULL);
             Val pc = plist;
             while (is_pair(pc)) {
-                Val p = as_pair(pc)->car;
-                if (!is_sym(p)) {
-                    vm_errorf(vm, "Lambda parameter must be symbol");
-                }
+                uint32_t psid = extract_param_sym(vm, as_pair(pc)->car, "lambda");
                 if (np == pcap) {
                     size_t nc = pcap * 2u;
                     uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
@@ -4366,11 +4419,16 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                     params = np2; pcap = (uint32_t)nc;
                     cc_par.ptr = params;
                 }
-                params[np++] = sym_id(p);
+                params[np++] = psid;
                 pc = as_pair(pc)->cdr;
             }
             if (!is_nil(pc)) {
                 vm_errorf(vm, "Malformed lambda params");
+            }
+            if (is_pair(body) && is_sym(as_pair(body)->car) &&
+                sym_id(as_pair(body)->car) == ss->sym_arrow &&
+                is_pair(as_pair(body)->cdr) && is_pair(as_pair(as_pair(body)->cdr)->cdr)) {
+                body = as_pair(as_pair(body)->cdr)->cdr;
             }
             Proto *sub = compile_fn_proto(c, "<lambda>", np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
@@ -4382,14 +4440,23 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             return;
         }
 
-        /* (def / defun / def- / defun-local name (params...) [-> T] [!eff] [(requires...)] body...) */
+        /* (def / defun / def- / defun-local name|(name tp1 ...) (params...) [-> T] [!eff] [(requires...)] body...) */
         if (hid == ss->sym_def || hid == ss->sym_defun ||
             hid == ss->sym_def_local || hid == ss->sym_defun_local) {
-            if (!is_pair(args) || !is_sym(as_pair(args)->car) ||
+            if (!is_pair(args) ||
                 !is_pair(as_pair(args)->cdr) || !is_pair(as_pair(as_pair(args)->cdr)->cdr)) {
                 vm_errorf(vm, "%s requires name, params, and body", vm->syms[hid].name);
             }
-            uint32_t fn_sym = sym_id(as_pair(args)->car);
+            Val fn_hdr = as_pair(args)->car;
+            uint32_t fn_sym;
+            if (is_sym(fn_hdr)) {
+                fn_sym = sym_id(fn_hdr);
+            } else if (is_pair(fn_hdr) && is_sym(as_pair(fn_hdr)->car)) {
+                s0_validate_tparams(vm, as_pair(fn_hdr)->cdr, vm->syms[hid].name);
+                fn_sym = sym_id(as_pair(fn_hdr)->car);
+            } else {
+                vm_errorf(vm, "%s requires name, params, and body", vm->syms[hid].name);
+            }
             Val plist = as_pair(as_pair(args)->cdr)->car;
             Val body = as_pair(as_pair(args)->cdr)->cdr;
 
@@ -4400,13 +4467,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             vm_cleanup_push(vm, &cc_par, NULL);
             Val pc = plist;
             while (is_pair(pc)) {
-                Val p = as_pair(pc)->car;
-                uint32_t psid;
-                if (is_sym(p)) psid = sym_id(p);
-                else if (is_pair(p) && is_sym(as_pair(p)->car)) psid = sym_id(as_pair(p)->car);
-                else {
-                    vm_errorf(vm, "%s parameter must be symbol", vm->syms[hid].name);
-                }
+                uint32_t psid = extract_param_sym(vm, as_pair(pc)->car, vm->syms[hid].name);
                 if (np == pcap) {
                     size_t nc = pcap * 2u;
                     uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
@@ -4734,13 +4795,17 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
 }
 
 static bool s0_has_defmacro_p(VM *vm, Val forms) {
-    typedef struct { Val v; int qd; } DItem;
+    typedef struct { Val v; int qd; uint8_t top; } DItem;
     DItem sbuf[64];
     DItem *stk = sbuf;
     size_t top = 0, cap = 64;
+    Val tdbuf[16];
+    Val *tdecls = tdbuf;
+    size_t ntdecls = 0, tdcap = 16;
+    bool defines_type = false;
     SpecialSyms *ss = &vm->sp_syms;
 
-    #define DPUSH(val_in, qd_in) do { \
+    #define DPUSH_T(val_in, qd_in, top_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
             DItem *ns = xmalloc(nc * sizeof(DItem)); \
@@ -4748,18 +4813,22 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
             if (stk != sbuf) free(stk); \
             stk = ns; cap = nc; \
         } \
-        stk[top++] = (DItem){ (val_in), (qd_in) }; \
+        stk[top++] = (DItem){ (val_in), (qd_in), (uint8_t)(top_in) }; \
     } while (0)
 
-    #define DPUSH_ELEMS(list_in, qd_in) do { \
+    #define DPUSH(val_in, qd_in) DPUSH_T((val_in), (qd_in), 0)
+
+    #define DPUSH_ELEMS_T(list_in, qd_in, top_in) do { \
         Val _c = (list_in); \
         while (is_pair(_c)) { \
-            DPUSH(as_pair(_c)->car, (qd_in)); \
+            DPUSH_T(as_pair(_c)->car, (qd_in), (top_in)); \
             _c = as_pair(_c)->cdr; \
         } \
     } while (0)
 
-    DPUSH_ELEMS(forms, 0);
+    #define DPUSH_ELEMS(list_in, qd_in) DPUSH_ELEMS_T((list_in), (qd_in), 0)
+
+    DPUSH_ELEMS_T(forms, 0, 1);
     bool found = false;
     while (top > 0) {
         DItem it = stk[--top];
@@ -4773,12 +4842,38 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                 uint32_t hid = sym_id(hd);
                 if (hid == ss->sym_defmacro) { found = true; break; }
                 if (hid == ss->quote || hid == ss->sym_xa_vec_lit) continue;
+                if (it.top && hid == ss->sym_progn) {
+                    DPUSH_ELEMS_T(tl, 0, 1);
+                    continue;
+                }
+                if (it.top && hid == ss->sym_type && !defines_type) {
+                    if (ntdecls == tdcap) {
+                        size_t nc = tdcap * 2u;
+                        Val *nt = xmalloc(nc * sizeof(Val));
+                        memcpy(nt, tdecls, ntdecls * sizeof(Val));
+                        if (tdecls != tdbuf) free(tdecls);
+                        tdecls = nt; tdcap = nc;
+                    }
+                    tdecls[ntdecls++] = tl;
+                    continue;
+                }
                 if (hid == ss->sym_quasiquote && is_pair(tl) && is_nil(as_pair(tl)->cdr)) {
                     DPUSH(as_pair(tl)->car, 1);
                     continue;
                 }
                 if (hid == ss->sym_def || hid == ss->sym_defun ||
                     hid == ss->sym_def_local || hid == ss->sym_defun_local) {
+                    if (is_pair(tl)) {
+                        Val fhdr = as_pair(tl)->car;
+                        Val fsym = is_pair(fhdr) ? as_pair(fhdr)->car : fhdr;
+                        if (is_sym(fsym) && sym_id(fsym) == ss->sym_type && !defines_type) {
+                            defines_type = true;
+                            for (size_t di = 0; di < ntdecls; di++) {
+                                DPUSH_ELEMS(tdecls[di], 0);
+                            }
+                            ntdecls = 0;
+                        }
+                    }
                     if (is_pair(tl) && is_pair(as_pair(tl)->cdr)) {
                         Val rest = as_pair(as_pair(tl)->cdr)->cdr;
                         if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
@@ -4799,7 +4894,15 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                     continue;
                 }
                 if (hid == ss->sym_lambda) {
-                    if (is_pair(tl)) DPUSH_ELEMS(as_pair(tl)->cdr, 0);
+                    if (is_pair(tl)) {
+                        Val rest = as_pair(tl)->cdr;
+                        if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
+                            sym_id(as_pair(rest)->car) == ss->sym_arrow &&
+                            is_pair(as_pair(rest)->cdr) && is_pair(as_pair(as_pair(rest)->cdr)->cdr)) {
+                            rest = as_pair(as_pair(rest)->cdr)->cdr;
+                        }
+                        DPUSH_ELEMS(rest, 0);
+                    }
                     continue;
                 }
                 if (hid == ss->sym_bind || hid == ss->sym_mv_let) {
@@ -4907,7 +5010,10 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
         }
     }
     #undef DPUSH_ELEMS
+    #undef DPUSH_ELEMS_T
     #undef DPUSH
+    #undef DPUSH_T
+    if (tdecls != tdbuf) free(tdecls);
     if (stk != sbuf) free(stk);
     return found;
 }
@@ -4986,11 +5092,36 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
         if (s0_has_defmacro_p(sb, sb_forms)) {
             vm_errorf(sb, "defmacro is not allowed inside xa-jit-sandbox");
         }
-        Val cur = sb_forms;
-        while (is_pair(cur)) {
-            vm_eval_top(sb, as_pair(cur)->car);
-            cur = as_pair(cur)->cdr;
+        size_t sb_rsave = sb->root_top;
+        size_t sb_todo_slot = sb->root_top;
+        Val todo = sb_forms;
+        root_push(sb, todo);
+        while (is_pair(todo)) {
+            Val form = as_pair(todo)->car;
+            todo = as_pair(todo)->cdr;
+            sb->roots[sb_todo_slot] = todo;
+            if (is_pair(form) && is_sym(as_pair(form)->car) &&
+                sym_id(as_pair(form)->car) == sb->sp_syms.sym_progn) {
+                Val sc = as_pair(form)->cdr;
+                size_t sub_start = sb->root_top;
+                while (is_pair(sc)) {
+                    root_push(sb, as_pair(sc)->car);
+                    sc = as_pair(sc)->cdr;
+                }
+                if (!is_nil(sc)) {
+                    sb->root_top = sub_start;
+                    vm_errorf(sb, "Malformed top-level progn");
+                }
+                for (size_t k = sb->root_top; k > sub_start; k--) {
+                    todo = alloc_pair(sb, sb->roots[k - 1], todo);
+                }
+                sb->root_top = sub_start;
+                sb->roots[sb_todo_slot] = todo;
+                continue;
+            }
+            vm_eval_top(sb, form);
         }
+        sb->root_top = sb_rsave;
         uint32_t fn_sid = intern_sym_n(sb, fn_name, fn_len);
         Val fn_obj = sb->globals[fn_sid];
         if (fn_obj == VAL_UNDEF || (!is_obj_kind(fn_obj, OBJ_CLO) && !is_builtin(fn_obj))) {
@@ -7473,6 +7604,13 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
 }
 
 static Val vm_eval_top(VM *vm, Val form) {
+    SpecialSyms *ss = &vm->sp_syms;
+    if (is_pair(form) && is_sym(as_pair(form)->car) &&
+        sym_id(as_pair(form)->car) == ss->sym_type &&
+        vm->globals[ss->sym_type] == VAL_UNDEF) {
+        s0_validate_type_decl(vm, as_pair(form)->cdr);
+        return VAL_NIL;
+    }
     size_t rsave = vm->root_top;
     root_push(vm, form);
     Proto *pr = new_proto(vm, "<top>", 0);
@@ -7572,6 +7710,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     ss->sym_def        = intern_sym(vm, "def");
     ss->sym_defun_local= intern_sym(vm, "defun-local");
     ss->sym_def_local  = intern_sym(vm, "def-");
+    ss->sym_type       = intern_sym(vm, "type");
     ss->sym_arrow      = intern_sym(vm, "->");
     ss->sym_requires   = intern_sym(vm, "requires");
     ss->sym_ensures    = intern_sym(vm, "ensures");
@@ -8345,6 +8484,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
 
             if (hid == ss->sym_lambda && is_pair(args)) {
                 Val plist = as_pair(args)->car;
+                Val rest = as_pair(args)->cdr;
                 size_t lex_save = vm->expand_lex_top;
                 Val pc = plist;
                 while (is_pair(pc)) {
@@ -8353,9 +8493,23 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     if (is_sym(s)) s0_lex_push(vm, sym_id(s));
                     pc = as_pair(pc)->cdr;
                 }
-                Val nbody = s0_expand_list_items(vm, as_pair(args)->cdr, false, 0);
+                size_t hdr_start = vm->root_top;
+                root_push(vm, hd);
+                root_push(vm, plist);
+                if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
+                    sym_id(as_pair(rest)->car) == ss->sym_arrow &&
+                    is_pair(as_pair(rest)->cdr) && is_pair(as_pair(as_pair(rest)->cdr)->cdr)) {
+                    root_push(vm, as_pair(rest)->car);
+                    root_push(vm, as_pair(as_pair(rest)->cdr)->car);
+                    rest = as_pair(as_pair(rest)->cdr)->cdr;
+                }
+                size_t hdr_end = vm->root_top;
+                Val nbody = s0_expand_list_items(vm, rest, false, 0);
                 vm->expand_lex_top = lex_save;
-                Val res = alloc_pair(vm, hd, alloc_pair(vm, plist, nbody));
+                Val res = nbody;
+                for (size_t k = hdr_end; k > hdr_start; k--) {
+                    res = alloc_pair(vm, vm->roots[k - 1], res);
+                }
                 vm->root_top = rsave;
                 return res;
             }
@@ -8675,6 +8829,13 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
             uint32_t fhid = sym_id(as_pair(form)->car);
             if (fhid == ss->sym_defmacro) {
                 last = s0_register_defmacro(vm, form);
+                vm->roots[last_slot] = last;
+                continue;
+            }
+            if (fhid == ss->sym_type && vm->globals[fhid] == VAL_UNDEF &&
+                !(vm->nmacros > 0 && s0_find_macro(vm, fhid))) {
+                s0_validate_type_decl(vm, as_pair(form)->cdr);
+                last = VAL_NIL;
                 vm->roots[last_slot] = last;
                 continue;
             }
@@ -9398,6 +9559,29 @@ static int run_self_test(bool gc_stress) {
         "  (assert-eq \"m2-sb-bigvec\" sb-bigvec #(err \"Sandbox memory limit exceeded\"))\n"
         "  (assert-eq \"m2-sb-str-oom\" sb-str-oom #(err \"Sandbox memory limit exceeded\"))\n"
         "  (assert-eq \"m2-sb-small-ok\" sb-small-ok #(ok 42)))\n"
+        ";; 12. Wave 1+2 typing syntax (type aliases, generic def headers, typed let/let*/lambda, macro+sandbox)\n"
+        "(type Score i64)\n"
+        "(type (Tbl v) (map str v))\n"
+        "(type (FnPair a b) (fn ((pair a b)) (pair b a)))\n"
+        "(defmacro w2-gen () '(progn (type GenScore i64) (def (w2-gen-id a) ((x a)) -> a x)))\n"
+        "(w2-gen)\n"
+        "(def (w2-id a) ((x a)) -> a x)\n"
+        "(def- (w2-swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n"
+        "(def w2-typed-let ((xs (vec i64))) -> i64\n"
+        "  (let (((v (!vec i64)) xs)\n"
+        "        ((f (fn (i64) i64)) (lambda ((k i64)) -> i64 (+ k 1))))\n"
+        "    (let* (((n i64) (vec-len v))\n"
+        "           ((m (!map str i64)) (put (map) \"n\" (funcall f n))))\n"
+        "      (get m \"n\"))))\n"
+        "(assert-eq \"w2-id\" (w2-id 42) 42)\n"
+        "(assert-eq \"w2-gen-id\" (w2-gen-id 99) 99)\n"
+        "(assert-eq \"w2-swap\" (w2-swap (cons 1 \"hi\")) '(\"hi\" . 1))\n"
+        "(assert-eq \"w2-let\" (w2-typed-let #(10 20 30)) 4)\n"
+        "(assert-eq \"w2-sb\" (xa-jit-sandbox '((type S i64) (def (g a) ((x a)) -> a x) (def entry ((v (vec S))) -> S (g (vec-len v)))) \"entry\" '(#(1 2 3)) \"none\" 67108864 100000) #(ok 3))\n"
+        "(assert-eq \"w2-sb-progn\" (xa-jit-sandbox '((progn (type S i64) (def entry () 42))) \"entry\" '() \"none\" 67108864 100000) #(ok 42))\n"
+        "(assert-eq \"w2-sb-dm-tp\" (xa-jit-sandbox '((type (F defmacro) (fn (defmacro) defmacro)) (type (defmacro a) (vec a)) (def entry () 42)) \"entry\" '() \"none\" 67108864 100000) #(ok 42))\n"
+        "(assert-eq \"w2-sb-dm-bypass\" (at (xa-jit-sandbox '((def type (x y) (+ x y)) (type (defmacro m () 1) 2) (def entry () 42)) \"entry\" '() \"none\" 67108864 100000) 0) 'err)\n"
+        "(assert-eq \"w2-shadow-type\" (let ((type (lambda (x y) (+ x y)))) (type 10 20)) 30)\n"
         "'macro-self-test-ok\n";
 
     VM vm2;
@@ -9418,7 +9602,23 @@ static int run_self_test(bool gc_stress) {
         "(defmacro dup (x x) x)",
         "(defmacro badt (t) t)",
         "(defmacro duprest (x &rest x) x)",
-        "(defmacro dupdot (x . x) x)"
+        "(defmacro dupdot (x . x) x)",
+        "(type OnlyOne)",
+        "(type (EmptyTp) i64)",
+        "(type (BadTp 123) i64)",
+        "(type (DupTp a a) (pair a a))",
+        "(type (ResTp t) i64)",
+        "(type t i64)",
+        "(def (empty-tp) (x) x)",
+        "(def (bad-tp 42) (x) x)",
+        "(def (dup-tp a a) ((x a)) x)",
+        "(def (res-tp t) ((x i64)) x)",
+        "(def bad-p1 ((x)) x)",
+        "(def bad-p2 ((x . 123)) x)",
+        "(def bad-p3 ((x i64 (> x 0) extra)) x)",
+        "((lambda ((x)) x) 1)",
+        "((lambda ((x . 123)) x) 1)",
+        "((lambda ((x i64 (> x 0) extra)) x) 1)"
     };
     for (size_t bi = 0; bi < sizeof(bad_macros) / sizeof(bad_macros[0]); bi++) {
         VM bvm;
