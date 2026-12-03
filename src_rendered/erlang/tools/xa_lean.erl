@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 827 fns, 0 structs | 58 effectful]
+% [Alien pure view (erlang) | 831 fns, 0 structs | 58 effectful]
 % effects: sys-exec=6, spawn=1
 -module(alien_mod).
--export([xal_fail_cons/1, xal_fail_vec3/1, xal_write_stdout/1, xal_write_stderr/1, xal_err_code/2, xal_err/1, xal_min2/2, xal_rev_append/2, xal_append_fast/2, xal_list_all_p/2, xal_list_map_rev/3, xal_list_map/2, xal_proper_list_len_loop/2, xal_proper_list_len/1, xal_proper_list_p/1, xal_all_symbols_p/1, xal_law_form_valid_p/1, xal_malformed_law/1, xal_ms_since/1, xal_format_ms/1, xal_regular_file_p/1, xal_executable_p/1, xal_trim_ws_right/2, xal_trim_right/1, xal_count_lines_loop/4, xal_count_lines/1, xal_str_contains_p/2, xal_str_starts_with_p/2, xal_join/2, xal_vec_to_list_loop/3, xal_vec_to_list/1, xal_all_digits/3, xal_is_int_str/1, xal_has_f64_p/1, xal_parse_lisp/1, xal_parse_lisp_guarded/1, xal_push_bind_vals/2, xal_push_cond_clauses/2, xal_when_kw_p/1, xal_split_match_clause/1, xal_push_case_clauses/2, xal_push_match_clauses/2, xal_impure_op_p/1, xal_pure_special_p/1, xal_builtin_arity_range/1, xal_arity_error_text/3, xal_builtin_arity_problem/2, xal_pure_builtin_p/1, xal_let_lhs_parts/1, xal_let_lhs_sym/1, xal_let_binds_no_dup_p/2, xal_valid_let_binds_p/2, xal_valid_clauses_p/1, xal_pure_add_sym/2, xal_pure_add_syms/2, xal_pure_add_pat_vars_list/3, xal_pure_add_pat_vars/3, xal_pure_push/3, xal_key_parts_size/3, xal_key_size/3, xal_map_literal_keys_ok/2, xal_verified_keys_p/2, xal_key_refine_then/2, xal_pure_push_let_loop/5, xal_pure_push_let/5, xal_pure_push_cond_clauses_rev/3, xal_pure_push_case_clauses_rev/3, xal_pure_push_match_clauses_rev/4, xal_check_expr_pure_loop/6, xal_bang_base_p/1, xal_unbang_type_str/1, xal_known_type_sym_p/1, xal_i64_type_p/1, xal_i64_param_conds/3, xal_fn_i64_guard/2, xal_all_i64_types_p/1, xal_field_conds/4, xal_data_ctor_wrap/3, xal_data_ctor_names/3, xal_data_ctor_lets/2, xal_parse_param_list_loop/5, xal_parse_param_list/1, xal_arrow_sym_p/1, xal_sym_bang_p/1, xal_cap_name_valid_p/1, xal_cap_form_p/1, xal_parse_one_cap/1, xal_parse_cap_list_loop/3, xal_parse_fn_cap_spec/1, xal_type_expr_list_p/3, xal_type_expr_p_with/4, xal_type_expr_p/2, xal_type_expr_head_p/2, xal_ret_mentions_result_loop/1, xal_ret_mentions_result_p/1, xal_ret_pred_head_p/1, xal_tparams_has_name_p/2, xal_split_ret_refinement_in/3, xal_split_ret_refinement_with/2, xal_split_contracts_loop/4, xal_reserved_type_name_p/1, xal_tparam_sym_valid_p/1, xal_parse_tparams_checked/4, xal_parse_defun_header_checked/1, xal_parse_type_alias_header_checked/1, xal_parse_defun_form_with/2, xal_parse_defun_form/1, xal_check_tparams_loop/2, xal_parse_type_header/1, xal_collect_type_names_loop/2, xal_defstruct_raw_fields_with/3, xal_parse_defstruct_form_with/2, xal_parse_defstruct_form/1, xal_parse_data_variant/1, xal_parse_data_variants_loop/2, xal_parse_data_form/1, xal_last_slash_loop/3, xal_mod_split_prefix/1, xal_sym_perm/1, xal_struct_op_sym_make/1, xal_struct_op_sym_pred/1, xal_struct_op_sym_get/2, xal_struct_op_sym_set/2, xal_allow_struct_fields/3, xal_allow_data_variants/2, xal_collect_allowed_ops_loop/5, xal_collect_vmap_from_parsed/2, xal_tmap_with_tparams/2, xal_check_opt_types_valid_with_p/3, xal_check_opt_types_valid_p/2, xal_check_variants_types_valid_p/2, xal_collect_all_tparams_tmap/2, xal_ta_id_subst/2, xal_ta_bind_subst/3, xal_ta_charge_size/2, xal_ta_expand_type_list_budget/7, xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/3, xal_ta_rw_forms_loop/5, xal_expand_type_aliases/1, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_any_in_map_p/2, xal_prop_fuel_pass/4, xal_prop_fuel_loop/4, xal_mark_mutual_pass/5, xal_mark_mutual_callees/6, xal_mark_mutual_loop/5, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5, xal_valid_case_clauses_p/2, xal_case_key_list/2, xal_case_key_alts/2, xal_emit_case_clauses/5, xal_desugar_list_pat_rev/2, xal_desugar_list_pat/1, xal_aval_pat_vec_conds/6, xal_aval_or_conds/5, xal_aval_pat_conds/5, xal_aval_pat_vec_binds/7, xal_aval_pat_binds/6, xal_aval_wrap_binds_rev/2, xal_pat_list_has_adt_p/2, xal_pat_has_adt_p/2, xal_match_has_adt_p/2, xal_pat_or_lit_t_p/1, xal_tag_match_clauses/3, xal_match_expand_or_tagged_rev/3, xal_match_expand_or_clauses_rev/3, xal_match_expand_or_group_rev/4, xal_match_item_grp/1, xal_or_pat_flat_alts/2, xal_emit_or_guard_alts/7, xal_emit_match_clauses/6, xal_emit_match/6, xal_remove_sym/3, xal_remove_syms/2, xal_emit_let_star/6, xal_let_param_names/2, xal_let_val_exprs/6, xal_emit_let/6, xal_emit_mv_tmp_binds/3, xal_emit_mv_vars/4, xal_emit_mv_let/7, xal_emit_map_lit/2, xal_builtin_unary/1, xal_builtin_binary/1, xal_builtin_ternary/1, xal_emit_expr/5, xal_fx_bin_int_fn/1, xal_fx_cmp_op_p/1, xal_int_op_str/1, xal_emit_int_args/2, xal_fold_infix/3, xal_emit_int_let_star/2, xal_int_let_val_exprs/2, xal_emit_int_let/2, xal_emit_int_expr/1, xal_fmt_params_loop/3, xal_lean_pascal_loop/5, xal_lean_pascal_ident/1, xal_lean_type_ident/1, xal_lean_variant_ident/1, xal_scalar_kind/1, xal_list_kind_p/1, xal_kind_targs/1, xal_type_kind_list/6, xal_type_kind_in/5, xal_type_kind/3, xal_field_type_kind_in/4, xal_field_type_kind/3, xal_kind_lean_args/2, xal_kind_lean_type_inner/2, xal_kind_lean_type/1, xal_type_to_lean_args/5, xal_type_to_lean_inner/5, xal_type_to_lean/3, xal_type_to_lean_top/3, xal_type_decidable_eq_memo/6, xal_decl_decidable_eq_memo/6, xal_all_decidable_eq_memo/6, xal_all_decidable_eq_p_with/5, xal_kind_list_decidable_eq_p/3, xal_tyexpr_has_bool_p/4, xal_tyexpr_list_has_bool_p/4, xal_variants_have_bool_p/4, xal_kind_decidable_eq_p/3, xal_fmt_doc_params_loop/6, xal_emit_defun_doc/3, xal_fmt_tparam_binders_loop/2, xal_fmt_tparam_app_loop/2, xal_struct_field_lines/6, xal_struct_mk_elems/2, xal_struct_acc_fns/7, xal_struct_wilds/2, xal_emit_struct/3, xal_data_ctor_params/6, xal_tparam_ident_clash_p/2, xal_data_variant_lines/6, xal_data_decidable_eq_memo/6, xal_data_decidable_eq_p_with/5, xal_emit_data/3, xal_emit_type_decls_loop/4, xal_vt_get_nz_map/2, xal_vt_is_nz_p/3, xal_vt_mark_nz/3, xal_vt_get_fix_map/1, xal_vt_is_fix_p/2, xal_vt_mark_fix/2, xal_i64vec_max_len/0, xal_i32vec_max_len/0, xal_f32vec_max_len/0, xal_u8vec_max_len/0, xal_i64_min_val/0, xal_i64_max_val/0, xal_i32_min_val/0, xal_i32_max_val/0, xal_vt_get_map_k/2, xal_vt_get_list_k/2, xal_vt_is_nonneg_p/2, xal_vt_mark_nonneg/2, xal_vt_is_cap_ok_p/2, xal_vt_mark_cap_ok/2, xal_alist_has_pair_p/3, xal_alist_drop_sym/3, xal_alist_get_sym/2, xal_vt_mark_lt_vlen/3, xal_vt_is_lt_vlen_p/3, xal_vt_mark_le_vlen/3, xal_vt_is_le_vlen_p/3, xal_vt_get_vlen_min/2, xal_vt_mark_vlen_min/3, xal_vt_get_vlen_exact/2, xal_vt_mark_vlen_exact/3, xal_vt_mark_vlen_alias/3, xal_vt_mark_eq_vlen/3, xal_vt_get_vlen_sym/2, xal_vt_link_vlen_sym_loop/5, xal_vt_mark_vlen_sym/3, xal_vt_get_ibound/2, xal_vt_refine_ibound/4, xal_map_drop_vlen_sym_val/4, xal_vt_clear_nz/2, xal_vt_clear_syms/2, xal_vt_put_var/3, xal_vec_len_op_max/1, xal_vec_base_sym/2, xal_i64vec_base_sym/2, xal_vec_len_expr_sym/2, xal_i64vec_len_expr_sym/2, xal_const_int_val/1, xal_safe_const_for_cmp/2, xal_safe_bound_for_cmp/2, xal_expr_ibound/2, xal_vec_make_max/1, xal_literal_list_elems/1, xal_vec_from_list_max/1, xal_vec_known_len_range/2, xal_i64vec_known_min_len/2, xal_vec_expr_len_sym/2, xal_eq_vlen_reach_loop/4, xal_eq_vlen_neighbors/3, xal_vec_same_len_p/3, xal_vt_bind_i64vec_info_in/5, xal_vt_bind_i64vec_info/4, xal_vt_add_cmp_bounds/5, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/4, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_pat_mark_nested_ctors/3, xal_pat_mark_nested_or/3, xal_pat_mark_nested_args/5, xal_pat_hits_marked_wild_p/3, xal_pats_any_marked_wild_p/3, xal_pat_args_marked_wild_p/5, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_typed_match_rem_arms/9, xal_typed_match_clauses_with/13, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1, xal_type_avalfree_p_with/5, xal_all_avalfree_p_with/5, xal_data_avalfree_p_with/5, xal_kind_list_avalfree_p/3, xal_kind_avalfree_p/3, xal_comparison_kind_p/3, xal_contract_cmp_prop_op/1, xal_contract_term_list/6, xal_int_args_contract/6, xal_contract_call_args/6, xal_contract_let_binds_in/9, xal_contract_let_binds/8, xal_contract_var/2, xal_contract_as_float/4, xal_contract_float_list/5, xal_contract_int_list/6, xal_contract_term/5, xal_contract_term_core/5, xal_contract_prop_list/5, xal_contract_prop_and_list/5, xal_contract_prop_and_dep/4, xal_contract_prop_or_dep/4, xal_contract_prop/4, xal_contract_req_params/6, xal_rec_req_binders/6, xal_rec_req_names/3, xal_fmt_param_names/2, xal_expr_mentions_sym_work/2, xal_collect_typed_callees_loop/6, xal_try_emit_spec_theorem/14, xal_dec_atom/4, xal_dec_nonneg_obligations/5, xal_dec_list/5, xal_emit_termination_by/4, xal_has_data_param_p/1, xal_map_del_syms/2, xal_try_emit_typed_defun/7, xal_emit_nonfuel_defun/5, xal_emit_mutual_defun/3, xal_emit_wrapper_defun/3, xal_emit_nonfuel_defun_arena/5, xal_emit_nonfuel_defuns_loop/6, xal_emit_defuns_loop/5, xal_emit_rec_typed_arena/6, xal_emit_rec_typed_loop/7, xal_law_is_int_p/3, xal_law_callees_bfs/5, xal_emit_law/5, xal_emit_laws_loop/6, xal_split_defuns_loop/6, xal_check_dup_pvars_or/4, xal_or_alt_vars/3, xal_or_alt_vars_list/3, xal_keys_in_p/2, xal_check_or_alts_sym/2, xal_check_or_alts_sym_loop/3, xal_check_dup_pvars_list/4, xal_check_dup_pvars_pat/4, xal_expand_match_clauses_chk_work/2, xal_expand_match_clauses_chk/2, xal_pat_bool_lit_p/1, xal_pat_adt_type/2, xal_match_exhaust_step/12, xal_pats_disjoint_p/3, xal_pat_seq_kind_p/2, xal_pats_disjoint_list_p/3, xal_pat_ctor_name/2, xal_pat_disjoint_all_p/3, xal_or_alts_disjoint_p/2, xal_check_guarded_or/3, xal_check_match_dups_clauses/5, xal_check_match_dups_loop/2, xal_collect_match_stk_loop/3, xal_check_match_dups_forms/3, xal_check_unique_sanitized_syms/3, xal_reg_top_name/4, xal_check_struct_op_names/3, xal_check_variants_sanitized/3, xal_check_tdecls_collisions/4, xal_reg_sibling_name/4, xal_check_defuns_collisions/3, xal_check_laws_collisions/3, xal_scope_push/3, xal_scope_let/4, xal_scope_pattern_vars/3, xal_scope_pattern_list/3, xal_scope_clauses/5, xal_scope_cond_clauses/3, xal_check_call_scope_loop/2, xal_check_defun_scopes/2, xal_check_law_scopes/2, xal_check_lean_collisions/4, xal_safe_eq_imm_p/1, xal_check_div0_loop/1, xal_check_div0_forms/2, xal_bind_i64_params_only/6, xal_collect_pat_vars_list/3, xal_collect_pat_vars/3, xal_extract_bind_syms/2, xal_check_i64vec_list/4, xal_audit_infer_val_kind/2, xal_check_i64vec_let_binds_in/7, xal_check_i64vec_let_binds/6, xal_check_i64vec_cond/4, xal_check_i64vec_match_clauses/5, xal_check_i64vec_expr/4, xal_check_i64vec_reqs/4, xal_has_vec_safe_op_loop/1, xal_check_i64vec_defuns/4, xal_check_i64vec_laws/2, xal_check_i64vec_top_other/2, xal_check_i64vec_parsed/4, xal_check_i64vec_top_nondefuns/3, xal_check_i64vec_forms/4, xal_mod_seg_start_p/1, xal_mod_seg_char_p/1, xal_mod_valid_seg_loop/3, xal_mod_valid_seg_p/1, xal_mod_valid_name_loop/5, xal_mod_valid_name_p/1, xal_mod_has_forms_p/1, xal_mod_check_no_slash_sym/2, xal_mod_str_list_to_map/2, xal_mod_sym_list_to_str_map/2, xal_mod_merge_maps/3, xal_mod_collect_body_tnames/2, xal_mod_field_name_sym/1, xal_mod_add_struct_defs/3, xal_mod_add_data_var_defs/3, xal_mod_add_data_vars/5, xal_mod_add_exports_loop/3, xal_mod_scan_body/8, xal_mod_verify_exports/4, xal_mod_collect_loop/7, xal_mod_fmt_cycle_loop/3, xal_mod_push_cycle_deps/3, xal_mod_cycle_dfs_loop/5, xal_mod_init_cycle_stk/2, xal_mod_check_cycles/2, xal_mod_parse_only_list/4, xal_mod_parse_imp_opts/6, xal_mod_bind_unqual_keys/5, xal_mod_process_import/6, xal_mod_type_arity_in_mod/3, xal_mod_is_exported_type_p/3, xal_mod_is_nullary_adt_p/2, xal_mod_is_adt_ctor_p/3, xal_mod_rw_sym/4, xal_mod_collect_typs_unqual/4, xal_mod_all_types_env/1, xal_mod_to_sym_tmap/3, xal_mod_type_arity_sym/2, xal_mod_type_expr_list_p/3, xal_mod_type_expr_p_with/4, xal_mod_type_expr_p/2, xal_mod_looks_like_type_p/2, xal_mod_rw_type_list/4, xal_mod_rw_type_eval/4, xal_mod_rw_type_cont/4, xal_mod_rw_type/3, xal_mod_pat_eval/5, xal_mod_pat_list/4, xal_mod_pat_cont/4, xal_mod_rw_bnd_pair/3, xal_mod_bnd_var_name/1, xal_mod_add_bnds_lex/2, xal_mod_rw_params_loop/4, xal_mod_rw_params/3, xal_mod_rw_expr_list/4, xal_mod_rw_cond_step/5, xal_mod_rw_case_step/5, xal_mod_rw_match_step/5, xal_mod_rw_expr_eval/4, xal_mod_rw_expr_cont/4, xal_mod_rw_expr/3, xal_mod_rw_exprs_loop/4, xal_mod_ret_is_refinement_p/2, xal_mod_rw_ret_sig/3, xal_mod_split_defun_sig/1, xal_mod_rw_contracts_body/4, xal_mod_rw_struct_fields/4, xal_mod_rw_data_vars/5, xal_mod_rw_top_hdr/2, xal_mod_rw_def_form/2, xal_mod_rw_law_form/2, xal_mod_rw_top_list/4, xal_expand_modules/1, xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_translate_program_opts/3, xal_translate_program/2, xal_resolve_lean/1, xal_st_run_lean_opts/5, xal_st_run_lean/3, xal_st_build_prelude/3, xal_st_report/3, xal_st_skip/1, xal_st_all_rejected_p/1, xal_st_all_parse_fail_p/1, xal_st_purity_reject/0, xal_st_no_sorry_ax_p/2, xal_st_no_warn_p/2, xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_bare_ctor_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0, xal_st_ta_prep_negs/6, xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_run_self_test_serial/2, xal_run_self_test_parallel/3, xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
+-export([xal_fail_cons/1, xal_fail_vec3/1, xal_write_stdout/1, xal_write_stderr/1, xal_err_code/2, xal_err/1, xal_min2/2, xal_rev_append/2, xal_append_fast/2, xal_list_all_p/2, xal_list_map_rev/3, xal_list_map/2, xal_proper_list_len_loop/2, xal_proper_list_len/1, xal_proper_list_p/1, xal_all_symbols_p/1, xal_law_form_valid_p/1, xal_malformed_law/1, xal_ms_since/1, xal_format_ms/1, xal_regular_file_p/1, xal_executable_p/1, xal_trim_ws_right/2, xal_trim_right/1, xal_count_lines_loop/4, xal_count_lines/1, xal_str_contains_p/2, xal_str_starts_with_p/2, xal_join/2, xal_vec_to_list_loop/3, xal_vec_to_list/1, xal_all_digits/3, xal_is_int_str/1, xal_has_f64_p/1, xal_parse_lisp/1, xal_parse_lisp_guarded/1, xal_push_bind_vals/2, xal_push_cond_clauses/2, xal_when_kw_p/1, xal_split_match_clause/1, xal_push_case_clauses/2, xal_push_match_clauses/2, xal_impure_op_p/1, xal_pure_special_p/1, xal_builtin_arity_range/1, xal_arity_error_text/3, xal_builtin_arity_problem/2, xal_pure_builtin_p/1, xal_let_lhs_parts/1, xal_let_lhs_sym/1, xal_let_binds_no_dup_p/2, xal_valid_let_binds_p/2, xal_valid_clauses_p/1, xal_pure_add_sym/2, xal_pure_add_syms/2, xal_pure_add_pat_vars_list/3, xal_pure_add_pat_vars/3, xal_pure_push/3, xal_key_parts_size/3, xal_key_size/3, xal_map_literal_keys_ok/2, xal_verified_keys_p/2, xal_key_refine_then/2, xal_pure_push_let_loop/5, xal_pure_push_let/5, xal_pure_push_cond_clauses_rev/3, xal_pure_push_case_clauses_rev/3, xal_pure_push_match_clauses_rev/4, xal_check_expr_pure_loop/6, xal_bang_base_p/1, xal_unbang_type_str/1, xal_known_type_sym_p/1, xal_i64_type_p/1, xal_i64_param_conds/3, xal_fn_i64_guard/2, xal_all_i64_types_p/1, xal_field_conds/4, xal_data_ctor_wrap/3, xal_data_ctor_names/3, xal_data_ctor_lets/2, xal_parse_param_list_loop/5, xal_parse_param_list/1, xal_arrow_sym_p/1, xal_sym_bang_p/1, xal_cap_name_valid_p/1, xal_cap_form_p/1, xal_parse_one_cap/1, xal_parse_cap_list_loop/3, xal_parse_fn_cap_spec/1, xal_type_expr_list_p/3, xal_type_expr_p_with/4, xal_type_expr_p/2, xal_type_expr_head_p/2, xal_ret_mentions_result_loop/1, xal_ret_mentions_result_p/1, xal_ret_pred_head_p/1, xal_tparams_has_name_p/2, xal_split_ret_refinement_in/3, xal_split_ret_refinement_with/2, xal_split_contracts_loop/4, xal_reserved_type_name_p/1, xal_tparam_sym_valid_p/1, xal_parse_tparams_checked/4, xal_parse_defun_header_checked/1, xal_parse_type_alias_header_checked/1, xal_parse_defun_form_with/2, xal_parse_defun_form/1, xal_check_tparams_loop/2, xal_parse_type_header/1, xal_collect_type_names_loop/2, xal_defstruct_raw_fields_with/3, xal_parse_defstruct_form_with/2, xal_parse_defstruct_form/1, xal_parse_data_variant/1, xal_parse_data_variants_loop/2, xal_parse_data_form/1, xal_last_slash_loop/3, xal_mod_split_prefix/1, xal_sym_perm/1, xal_struct_op_sym_make/1, xal_struct_op_sym_pred/1, xal_struct_op_sym_get/2, xal_struct_op_sym_set/2, xal_allow_struct_fields/3, xal_allow_data_variants/2, xal_collect_allowed_ops_loop/5, xal_collect_vmap_from_parsed/2, xal_tmap_with_tparams/2, xal_check_opt_types_valid_with_p/3, xal_check_opt_types_valid_p/2, xal_check_variants_types_valid_p/2, xal_collect_all_tparams_tmap/2, xal_ta_id_subst/2, xal_ta_bind_subst/3, xal_ta_charge_size/2, xal_ta_expand_type_list_budget/7, xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/3, xal_ta_rw_forms_loop/5, xal_expand_type_aliases/1, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_any_in_map_p/2, xal_prop_fuel_pass/4, xal_prop_fuel_loop/4, xal_mark_mutual_pass/5, xal_mark_mutual_callees/6, xal_mark_mutual_loop/5, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5, xal_valid_case_clauses_p/2, xal_case_key_list/2, xal_case_key_alts/2, xal_emit_case_clauses/5, xal_desugar_list_pat_rev/2, xal_desugar_list_pat/1, xal_aval_pat_vec_conds/6, xal_aval_or_conds/5, xal_aval_pat_conds/5, xal_aval_pat_vec_binds/7, xal_aval_pat_binds/6, xal_aval_wrap_binds_rev/2, xal_pat_list_has_adt_p/2, xal_pat_has_adt_p/2, xal_match_has_adt_p/2, xal_pat_or_lit_t_p/1, xal_tag_match_clauses/3, xal_match_expand_or_tagged_rev/3, xal_match_expand_or_clauses_rev/3, xal_or_pat_flat_alts/2, xal_emit_or_guard_alts/7, xal_emit_match_clauses/6, xal_emit_match/6, xal_remove_sym/3, xal_remove_syms/2, xal_emit_let_star/6, xal_let_param_names/2, xal_let_val_exprs/6, xal_emit_let/6, xal_emit_mv_tmp_binds/3, xal_emit_mv_vars/4, xal_emit_mv_let/7, xal_emit_map_lit/2, xal_builtin_unary/1, xal_builtin_binary/1, xal_builtin_ternary/1, xal_emit_expr/5, xal_fx_bin_int_fn/1, xal_fx_cmp_op_p/1, xal_int_op_str/1, xal_emit_int_args/2, xal_fold_infix/3, xal_emit_int_let_star/2, xal_int_let_val_exprs/2, xal_emit_int_let/2, xal_emit_int_expr/1, xal_fmt_params_loop/3, xal_lean_pascal_loop/5, xal_lean_pascal_ident/1, xal_lean_type_ident/1, xal_lean_variant_ident/1, xal_scalar_kind/1, xal_list_kind_p/1, xal_kind_targs/1, xal_type_kind_list/6, xal_type_kind_in/5, xal_type_kind/3, xal_field_type_kind_in/4, xal_field_type_kind/3, xal_kind_lean_args/2, xal_kind_lean_type_inner/2, xal_kind_lean_type/1, xal_type_to_lean_args/5, xal_type_to_lean_inner/5, xal_type_to_lean/3, xal_type_to_lean_top/3, xal_type_decidable_eq_memo/6, xal_decl_decidable_eq_memo/6, xal_all_decidable_eq_memo/6, xal_all_decidable_eq_p_with/5, xal_kind_list_decidable_eq_p/3, xal_tyexpr_has_bool_p/4, xal_tyexpr_list_has_bool_p/4, xal_variants_have_bool_p/4, xal_kind_decidable_eq_p/3, xal_fmt_doc_params_loop/6, xal_emit_defun_doc/3, xal_fmt_tparam_binders_loop/2, xal_fmt_tparam_app_loop/2, xal_struct_field_lines/6, xal_struct_mk_elems/2, xal_struct_acc_fns/7, xal_struct_wilds/2, xal_emit_struct/3, xal_data_ctor_params/6, xal_tparam_ident_clash_p/2, xal_data_variant_lines/6, xal_data_decidable_eq_memo/6, xal_data_decidable_eq_p_with/5, xal_emit_data/3, xal_emit_type_decls_loop/4, xal_vt_get_nz_map/2, xal_vt_is_nz_p/3, xal_vt_mark_nz/3, xal_vt_get_fix_map/1, xal_vt_is_fix_p/2, xal_vt_mark_fix/2, xal_i64vec_max_len/0, xal_i32vec_max_len/0, xal_f32vec_max_len/0, xal_u8vec_max_len/0, xal_i64_min_val/0, xal_i64_max_val/0, xal_i32_min_val/0, xal_i32_max_val/0, xal_vt_get_map_k/2, xal_vt_get_list_k/2, xal_vt_is_nonneg_p/2, xal_vt_mark_nonneg/2, xal_vt_is_cap_ok_p/2, xal_vt_mark_cap_ok/2, xal_alist_has_pair_p/3, xal_alist_drop_sym/3, xal_alist_get_sym/2, xal_vt_mark_lt_vlen/3, xal_vt_is_lt_vlen_p/3, xal_vt_mark_le_vlen/3, xal_vt_is_le_vlen_p/3, xal_vt_get_vlen_min/2, xal_vt_mark_vlen_min/3, xal_vt_get_vlen_exact/2, xal_vt_mark_vlen_exact/3, xal_vt_mark_vlen_alias/3, xal_vt_mark_eq_vlen/3, xal_vt_get_vlen_sym/2, xal_vt_link_vlen_sym_loop/5, xal_vt_mark_vlen_sym/3, xal_vt_get_ibound/2, xal_vt_refine_ibound/4, xal_map_drop_vlen_sym_val/4, xal_vt_clear_nz/2, xal_vt_clear_syms/2, xal_vt_put_var/3, xal_vec_len_op_max/1, xal_vec_base_sym/2, xal_i64vec_base_sym/2, xal_vec_len_expr_sym/2, xal_i64vec_len_expr_sym/2, xal_const_int_val/1, xal_safe_const_for_cmp/2, xal_safe_bound_for_cmp/2, xal_expr_ibound/2, xal_vec_make_max/1, xal_literal_list_elems/1, xal_vec_from_list_max/1, xal_vec_known_len_range/2, xal_i64vec_known_min_len/2, xal_vec_expr_len_sym/2, xal_eq_vlen_reach_loop/4, xal_eq_vlen_neighbors/3, xal_vec_same_len_p/3, xal_vt_bind_i64vec_info_in/5, xal_vt_bind_i64vec_info/4, xal_vt_add_cmp_bounds/5, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/4, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_pat_mark_nested_ctors/3, xal_pat_mark_nested_or/3, xal_pat_mark_nested_args/5, xal_pat_hits_marked_wild_p/3, xal_pats_any_marked_wild_p/3, xal_pat_args_marked_wild_p/5, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_syms_to_map/2, xal_expr_mentions_any_sym_work/2, xal_match_clauses_have_guard_p/1, xal_match_clauses_bind_sym_p/3, xal_typed_match_wrap_acc/7, xal_typed_match_guard_alts/11, xal_typed_match_rem_expr/10, xal_typed_match_clauses_with/14, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1, xal_type_avalfree_p_with/5, xal_all_avalfree_p_with/5, xal_data_avalfree_p_with/5, xal_kind_list_avalfree_p/3, xal_kind_avalfree_p/3, xal_comparison_kind_p/3, xal_contract_cmp_prop_op/1, xal_contract_term_list/6, xal_int_args_contract/6, xal_contract_call_args/6, xal_contract_let_binds_in/9, xal_contract_let_binds/8, xal_contract_var/2, xal_contract_as_float/4, xal_contract_float_list/5, xal_contract_int_list/6, xal_contract_term/5, xal_contract_term_core/5, xal_contract_prop_list/5, xal_contract_prop_and_list/5, xal_contract_prop_and_dep/4, xal_contract_prop_or_dep/4, xal_contract_prop/4, xal_contract_req_params/6, xal_rec_req_binders/6, xal_rec_req_names/3, xal_fmt_param_names/2, xal_expr_mentions_sym_work/2, xal_collect_typed_callees_loop/6, xal_try_emit_spec_theorem/14, xal_dec_atom/4, xal_dec_nonneg_obligations/5, xal_dec_list/5, xal_emit_termination_by/4, xal_has_data_param_p/1, xal_map_del_syms/2, xal_try_emit_typed_defun/7, xal_emit_nonfuel_defun/5, xal_emit_mutual_defun/3, xal_emit_wrapper_defun/3, xal_emit_nonfuel_defun_arena/5, xal_emit_nonfuel_defuns_loop/6, xal_emit_defuns_loop/5, xal_emit_rec_typed_arena/6, xal_emit_rec_typed_loop/7, xal_law_is_int_p/3, xal_law_callees_bfs/5, xal_emit_law/5, xal_emit_laws_loop/6, xal_split_defuns_loop/6, xal_check_dup_pvars_or/4, xal_or_alt_vars/3, xal_or_alt_vars_list/3, xal_keys_in_p/2, xal_check_or_alts_sym/2, xal_check_or_alts_sym_loop/3, xal_check_dup_pvars_list/4, xal_check_dup_pvars_pat/4, xal_expand_match_clauses_chk_work/2, xal_expand_match_clauses_chk/2, xal_pat_bool_lit_p/1, xal_pat_adt_type/2, xal_match_exhaust_step/12, xal_pats_disjoint_p/3, xal_pat_seq_kind_p/2, xal_pats_disjoint_list_p/3, xal_pat_ctor_name/2, xal_pat_disjoint_all_p/3, xal_or_alts_disjoint_p/2, xal_check_guarded_or/3, xal_check_match_dups_clauses/5, xal_check_match_dups_loop/2, xal_collect_match_stk_loop/3, xal_check_match_dups_forms/3, xal_check_unique_sanitized_syms/3, xal_reg_top_name/4, xal_check_struct_op_names/3, xal_check_variants_sanitized/3, xal_check_tdecls_collisions/4, xal_reg_sibling_name/4, xal_check_defuns_collisions/3, xal_check_laws_collisions/3, xal_scope_push/3, xal_scope_let/4, xal_scope_pattern_vars/3, xal_scope_pattern_list/3, xal_scope_clauses/5, xal_scope_cond_clauses/3, xal_check_call_scope_loop/2, xal_check_defun_scopes/2, xal_check_law_scopes/2, xal_check_lean_collisions/4, xal_safe_eq_imm_p/1, xal_check_div0_loop/1, xal_check_div0_forms/2, xal_bind_i64_params_only/6, xal_collect_pat_vars_list/3, xal_collect_pat_vars/3, xal_extract_bind_syms/2, xal_check_i64vec_list/4, xal_audit_infer_val_kind/2, xal_check_i64vec_let_binds_in/7, xal_check_i64vec_let_binds/6, xal_check_i64vec_cond/4, xal_check_i64vec_match_clauses/5, xal_check_i64vec_expr/4, xal_check_i64vec_reqs/4, xal_has_vec_safe_op_loop/1, xal_check_i64vec_defuns/4, xal_check_i64vec_laws/2, xal_check_i64vec_top_other/2, xal_check_i64vec_parsed/4, xal_check_i64vec_top_nondefuns/3, xal_check_i64vec_forms/4, xal_mod_seg_start_p/1, xal_mod_seg_char_p/1, xal_mod_valid_seg_loop/3, xal_mod_valid_seg_p/1, xal_mod_valid_name_loop/5, xal_mod_valid_name_p/1, xal_mod_has_forms_p/1, xal_mod_check_no_slash_sym/2, xal_mod_str_list_to_map/2, xal_mod_sym_list_to_str_map/2, xal_mod_merge_maps/3, xal_mod_collect_body_tnames/2, xal_mod_field_name_sym/1, xal_mod_add_struct_defs/3, xal_mod_add_data_var_defs/3, xal_mod_add_data_vars/5, xal_mod_add_exports_loop/3, xal_mod_scan_body/8, xal_mod_verify_exports/4, xal_mod_collect_loop/7, xal_mod_fmt_cycle_loop/3, xal_mod_push_cycle_deps/3, xal_mod_cycle_dfs_loop/5, xal_mod_init_cycle_stk/2, xal_mod_check_cycles/2, xal_mod_parse_only_list/4, xal_mod_parse_imp_opts/6, xal_mod_bind_unqual_keys/5, xal_mod_process_import/6, xal_mod_type_arity_in_mod/3, xal_mod_is_exported_type_p/3, xal_mod_is_nullary_adt_p/2, xal_mod_is_adt_ctor_p/3, xal_mod_rw_sym/4, xal_mod_collect_typs_unqual/4, xal_mod_all_types_env/1, xal_mod_to_sym_tmap/3, xal_mod_type_arity_sym/2, xal_mod_type_expr_list_p/3, xal_mod_type_expr_p_with/4, xal_mod_type_expr_p/2, xal_mod_looks_like_type_p/2, xal_mod_rw_type_list/4, xal_mod_rw_type_eval/4, xal_mod_rw_type_cont/4, xal_mod_rw_type/3, xal_mod_pat_eval/5, xal_mod_pat_list/4, xal_mod_pat_cont/4, xal_mod_rw_bnd_pair/3, xal_mod_bnd_var_name/1, xal_mod_add_bnds_lex/2, xal_mod_rw_params_loop/4, xal_mod_rw_params/3, xal_mod_rw_expr_list/4, xal_mod_rw_cond_step/5, xal_mod_rw_case_step/5, xal_mod_rw_match_step/5, xal_mod_rw_expr_eval/4, xal_mod_rw_expr_cont/4, xal_mod_rw_expr/3, xal_mod_rw_exprs_loop/4, xal_mod_ret_is_refinement_p/2, xal_mod_rw_ret_sig/3, xal_mod_split_defun_sig/1, xal_mod_rw_contracts_body/4, xal_mod_rw_struct_fields/4, xal_mod_rw_data_vars/5, xal_mod_rw_top_hdr/2, xal_mod_rw_def_form/2, xal_mod_rw_law_form/2, xal_mod_rw_top_list/4, xal_expand_modules/1, xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_translate_program_opts/3, xal_translate_program/2, xal_resolve_lean/1, xal_st_run_lean_opts/5, xal_st_run_lean/3, xal_st_build_prelude/3, xal_st_report/3, xal_st_skip/1, xal_st_all_rejected_p/1, xal_st_all_parse_fail_p/1, xal_st_purity_reject/0, xal_st_no_sorry_ax_p/2, xal_st_no_warn_p/2, xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_bare_ctor_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0, xal_st_ta_prep_negs/6, xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_run_self_test_serial/2, xal_run_self_test_parallel/3, xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
 -export_type([xal_strlist/0, xal_symlist/0, xal_strmap/0, xal_strset/0, xal_symset/0, xal_symuset/0, xal_symintumap/0, xal_symanyumap/0, xal_symlistumap/0, xal_strpair/0, xal_respair/0, xal_res/1, xal_pred/1]).
 
 %% Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes.
@@ -5949,27 +5949,6 @@ xal_match_expand_or_clauses_rev(Ralts, RestCl, Rest) ->
             )
     end.
 
-%% Expands the reversed alternatives of a GUARDED `(or ...)` clause into tagged items carrying the group marker `grp`
-%% (`(cons 'grp R)`, R = the clauses after the whole `or` clause), so a failed guard skips every sibling alternative.
-xal_match_expand_or_group_rev(Ralts, RestCl, Grp, Rest) ->
-    case (Ralts =:= nil orelse Ralts =:= []) of
-        true -> Rest;
-        false ->
-            xal_match_expand_or_group_rev(
-                al_cdr(Ralts),
-                RestCl,
-                Grp,
-                al_cons(al_vec([al_cons(al_car(Ralts), RestCl), true, Grp]), Rest)
-            )
-    end.
-
-%% Group marker of a tagged match item (see xal-match-expand-or-group-rev), or nil for an ordinary clause.
-xal_match_item_grp(Item) ->
-    case ((is_tuple(Item) andalso element(1, Item) =:= al_vec) andalso (al_len(Item) > 2)) of
-        true -> al_at(Item, 2);
-        false -> nil
-    end.
-
 %% Flattens nested top-level `(or ...)` alternatives in order, as the runtime does: `(or (or a b) c)` = `(or a b c)`.
 xal_or_pat_flat_alts(Pats, Acc) ->
     case (Pats =:= nil orelse Pats =:= []) of
@@ -6002,9 +5981,10 @@ xal_emit_or_guard_alts(Alts, Guard, Body, Nf, IntVars, Tenv, Bvars) ->
                 false -> xal_aval_pat_binds(Pat, "__xal_m", Vmap, Smap, nil, nil)
             end,
             NewBvs = xal_append_fast(al_cdr(Bres), Bvars),
+            Iv2 = xal_remove_syms(al_cdr(Bres), IntVars),
             Arm = xal_aval_wrap_binds_rev(
                 al_car(Bres),
-                ("(if aTruth " ++ xal_emit_expr(Guard, Nf, IntVars, Tenv, NewBvs) ++ " then " ++ xal_emit_progn(Body, Nf, IntVars, Tenv, NewBvs) ++ " else __xal_ofall ())")
+                ("(if aTruth " ++ xal_emit_expr(Guard, Nf, Iv2, Tenv, NewBvs) ++ " then " ++ xal_emit_progn(Body, Nf, Iv2, Tenv, NewBvs) ++ " else __xal_ofall ())")
             ),
             case (Conds =:= nil orelse Conds =:= []) of
                 true -> Arm;
@@ -6086,23 +6066,20 @@ xal_emit_match_clauses(Clauses, Nf, IntVars, Tenv, Bvars, IsAdt) ->
                             end,
                             Rbnds = al_car(Bres),
                             NewBvs = xal_append_fast(al_cdr(Bres), Bvars),
-                            RawBstr = xal_emit_progn(Body, Nf, IntVars, Tenv, NewBvs),
+                            Iv2 = xal_remove_syms(al_cdr(Bres), IntVars),
+                            RawBstr = xal_emit_progn(Body, Nf, Iv2, Tenv, NewBvs),
                             case al_truthy(Hasg) of
                                 true ->
-                                    Gstr = xal_emit_expr(Guard, Nf, IntVars, Tenv, NewBvs),
+                                    Gstr = xal_emit_expr(Guard, Nf, Iv2, Tenv, NewBvs),
                                     NextStr = xal_emit_match_clauses(al_cdr(Clauses), Nf, IntVars, Tenv, Bvars, IsAdt),
-                                    case (Conds =:= nil orelse Conds =:= []) of
-                                        true ->
-                                            xal_aval_wrap_binds_rev(
-                                                Rbnds,
-                                                ("(if aTruth " ++ Gstr ++ " then " ++ RawBstr ++ " else " ++ NextStr ++ ")")
-                                            );
-                                        false ->
-                                            ("(let __xal_fall := fun (_ : Unit) => " ++ NextStr ++ "; " ++ "if (" ++ xal_join(Conds, " && ") ++ ") then " ++ xal_aval_wrap_binds_rev(
-    Rbnds,
-    ("(if aTruth " ++ Gstr ++ " then " ++ RawBstr ++ " else __xal_fall ())")
-) ++ " else __xal_fall ())")
-                                    end;
+                                    Gbody = xal_aval_wrap_binds_rev(
+                                        Rbnds,
+                                        ("(if aTruth " ++ Gstr ++ " then " ++ RawBstr ++ " else __xal_fall ())")
+                                    ),
+                                    ("(let __xal_fall := fun (_ : Unit) => " ++ NextStr ++ "; " ++ case (Conds =:= nil orelse Conds =:= []) of
+    true -> Gbody;
+    false -> ("if (" ++ xal_join(Conds, " && ") ++ ") then " ++ Gbody ++ " else __xal_fall ()")
+end ++ ")");
                                 false ->
                                     Bstr = xal_aval_wrap_binds_rev(Rbnds, RawBstr),
                                     case (Conds =:= nil orelse Conds =:= []) of
@@ -10621,7 +10598,7 @@ xal_eta_flat_binders(Args, Idx, Vmap, Acc) ->
 %% When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
 %% / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
 %% constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
-xal_typed_match_ctor_eta(Pat, Body, ScrutStr, Bk, RetK, Tenv) ->
+xal_typed_match_ctor_eta(Pat, Body, OrigScrut, Bk, RetK, Tenv) ->
     case (not ((is_list(Bk) andalso Bk =/= []) andalso
         al_truthy(xaln_tag_p(Bk, data)) andalso
         (is_list(RetK) andalso RetK =/= []) andalso
@@ -10631,7 +10608,9 @@ xal_typed_match_ctor_eta(Pat, Body, ScrutStr, Bk, RetK, Tenv) ->
         (is_list(Body) andalso Body =/= []) andalso
         al_null(al_cdr(Body)) andalso
         is_atom(al_car(Body)) andalso
-        (xal_lean_var(al_car(Body)) =:= ScrutStr))) of
+        is_atom(OrigScrut) andalso
+        (al_car(Body) =:= OrigScrut) andalso
+        al_null(member(OrigScrut, xal_collect_pat_vars(Pat, xal_tenv_vmap(Tenv), nil))))) of
         true -> nil;
         false ->
             Vmap = xal_tenv_vmap(Tenv),
@@ -10693,10 +10672,165 @@ xal_typed_match_ctor_eta(Pat, Body, ScrutStr, Bk, RetK, Tenv) ->
             end
     end.
 
-%% Lowers the clauses a failed guarded arm continues with into the arms of a nested exhaustive Lean `match`; for an
-%% ADT scrutinee without a fallback, earlier unguarded constructor arms they miss are re-added (unreachable at
-%% runtime, they keep the nested match exhaustive). -> (cons kind arms) | (cons nil nil)
-xal_typed_match_rem_arms(Rem0, Bk, SeenUng, ScrutStr, Sk, Vt, Tsigs, Tenv, Rk) ->
+%% Inserts every symbol in a list into a map for O(1) binder-shadowing checks.
+xal_syms_to_map(Syms, Acc) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> Acc;
+        false -> xal_syms_to_map(al_cdr(Syms), al_put(Acc, al_car(Syms), true))
+    end.
+
+%% Iteratively tests whether any expression in a worklist mentions a symbol present in `sym-set`.
+xal_expr_mentions_any_sym_work(Work, SymSet) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> nil;
+        false ->
+            Cur = al_car(Work),
+            Rem = al_cdr(Work),
+            case is_atom(Cur) of
+                true -> case maps:is_key(Cur, SymSet) of
+                    true -> true;
+                    false -> xal_expr_mentions_any_sym_work(Rem, SymSet)
+                end;
+                false -> case (is_list(Cur) andalso Cur =/= []) of
+                    true -> xal_expr_mentions_any_sym_work([al_car(Cur) | al_cons(al_cdr(Cur), Rem)], SymSet);
+                    false -> xal_expr_mentions_any_sym_work(Rem, SymSet)
+                end
+            end
+    end.
+
+%% Tests whether any clause in a tagged `match` clause list carries a `:when` guard.
+xal_match_clauses_have_guard_p(Clauses) ->
+    case (Clauses =:= nil orelse Clauses =:= []) of
+        true -> nil;
+        false ->
+            Item = al_car(Clauses),
+            Cl = case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                true -> al_at(Item, 0);
+                false -> Item
+            end,
+            Sr = xal_split_match_clause(Cl),
+            case ((not al_null(al_at(Sr, 0))) andalso (not al_null(al_at(Sr, 2)))) of
+                true -> true;
+                false -> xal_match_clauses_have_guard_p(al_cdr(Clauses))
+            end
+    end.
+
+%% Tests whether any clause pattern in a tagged `match` clause list binds `sym` (shadowing a symbol scrutinee).
+xal_match_clauses_bind_sym_p(Clauses, Sym, Vmap) ->
+    case (Clauses =:= nil orelse Clauses =:= []) of
+        true -> nil;
+        false ->
+            Item = al_car(Clauses),
+            Cl = case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
+                true -> al_at(Item, 0);
+                false -> Item
+            end,
+            Sr = xal_split_match_clause(Cl),
+            case ((not al_null(al_at(Sr, 0))) andalso
+                (not al_null(member(Sym, xal_collect_pat_vars(al_at(Sr, 1), Vmap, nil))))) of
+                true -> true;
+                false -> xal_match_clauses_bind_sym_p(al_cdr(Clauses), Sym, Vmap)
+            end
+    end.
+
+%% Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
+%% already covers every value of `bk`.
+xal_typed_match_wrap_acc(Acc, ScrutStr, Bk, SynCtors, SynWild, Tenv, Gexpr) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Gexpr;
+        false -> case al_truthy(xal_match_cov_complete_p(Bk, SynCtors, SynWild, Tenv)) of
+            true -> ("(match " ++ ScrutStr ++ " with " ++ xal_join(lists:reverse(Acc), " ") ++ ")");
+            false -> ("(match " ++ ScrutStr ++ " with " ++ xal_join(lists:reverse(al_cons(("| _ => " ++ Gexpr), Acc)), " ") ++ ")")
+        end
+    end.
+
+%% Lowers the pattern alternatives of a guarded `(or ...)` clause into nested Lean `match` arms whose guard-failure
+%% and pattern-exhaustion paths both invoke hoisted `__xal_fall ()`.
+xal_typed_match_guard_alts(Alts, FromOr, Guard, Body, ScrutStr, Sk, Bk, Vt, Tsigs, Tenv, RetK) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true ->
+            case (RetK =:= nil orelse RetK =:= []) of
+                true -> [nil];
+                false -> al_cons(RetK, "__xal_fall ()")
+            end;
+        false ->
+            Pat = al_car(Alts),
+            IsOrTElse = case al_truthy(FromOr) of true -> xal_pat_or_lit_t_p(Pat); false -> nil end,
+            case ((al_truthy(IsOrTElse) andalso
+                    (is_list(Bk) andalso Bk =/= []) andalso
+                    al_truthy(xaln_tag_p(Bk, data))) orelse
+                (al_truthy(xal_utd_p(Sk)) andalso
+                    (is_list(Bk) andalso Bk =/= []) andalso
+                    (al_truthy(xaln_tag_p(Bk, data)) orelse al_truthy(xaln_tag_p(Bk, struct))) andalso
+                    al_truthy(xal_pat_catch_all_like_p(Pat, Tenv)))) of
+                true -> [nil];
+                false ->
+                    xal_let_ok_or(
+                        fun xal_fail_cons/1,
+                        (pinfo(xal_typed_match_pat(Pat, Sk, Vt, Tenv, (not al_truthy(FromOr)), nil)))(),
+                        [begin
+                            Pstr = al_at(pinfo, 0),
+                            Vt1 = al_at(pinfo, 1),
+                            Irref = case al_truthy(IsOrTElse) of
+                                true -> nil;
+                                false -> xal_pat_irrefutable_p(Pat, Tenv)
+                            end,
+                            Gr = xal_typed_expr(Guard, Vt1, Tsigs, Tenv, true, bool),
+                            VtBody = xal_vt_add_nz_from_pred(Guard, Vt1),
+                            Br = xal_typed_progn(Body, VtBody, Tsigs, Tenv, RetK),
+                            Jk = case (Br =:= nil orelse Br =:= []) of
+                                true -> nil;
+                                false -> case (RetK =:= nil orelse RetK =:= []) of
+                                    true -> al_car(Br);
+                                    false -> xal_kind_join(RetK, al_car(Br))
+                                end
+                            end,
+                            case ((not al_truthy(xal_boolish_p(Gr))) orelse (Jk =:= nil orelse Jk =:= [])) of
+                                true -> [nil];
+                                false ->
+                                    Cv = case (Bk =:= bool) of
+                                        true -> xal_pat_bool_lit(Pat);
+                                        false -> case ((Pat =:= true) andalso (is_list(Bk) andalso Bk =/= []) andalso (al_car(Bk) =:= data)) of
+                                            true -> nil;
+                                            false -> xal_pat_top_ctor_covered(Pat, Tenv)
+                                        end
+                                    end,
+                                    IsWildSyn = case Irref of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            ((not al_truthy(FromOr)) andalso
+                                                (Pat =:= true) andalso
+                                                (is_list(Bk) andalso Bk =/= []) andalso
+                                                (al_car(Bk) =:= data))
+                                    end,
+                                    SingleCov = xal_match_cov_complete_p(
+                                        Bk,
+                                        case (Cv =:= nil orelse Cv =:= []) of
+                                            true -> #{};
+                                            false -> al_put(#{}, Cv, true)
+                                        end,
+                                        IsWildSyn,
+                                        Tenv
+                                    ),
+                                    Garm = ("| " ++ Pstr ++ " => (if _h_wg : " ++ al_cdr(Gr) ++ " then " ++ al_cdr(Br) ++ " else __xal_fall ())"),
+                                    RestR = xal_typed_match_guard_alts(al_cdr(Alts), FromOr, Guard, Body, ScrutStr, Sk, Bk, Vt, Tsigs, Tenv, Jk),
+                                    case al_null(al_car(RestR)) of
+                                        true -> [nil];
+                                        false ->
+                                            case al_truthy(SingleCov) of
+                                                true -> al_cons(al_car(RestR), ("(match " ++ ScrutStr ++ " with " ++ Garm ++ ")"));
+                                                false -> al_cons(al_car(RestR), ("(match " ++ ScrutStr ++ " with " ++ Garm ++ " | _ => " ++ al_cdr(RestR) ++ ")"))
+                                            end
+                                    end
+                            end
+                        end]
+                    )
+            end
+    end.
+
+%% Lowers the clauses a failed guarded arm continues with into an exhaustive Lean expression; for an ADT scrutinee
+%% without a fallback, earlier unguarded constructor arms they miss are re-added so the nested match stays exhaustive.
+xal_typed_match_rem_expr(Rem0, Bk, SeenUng, ScrutStr, OrigScrut, Sk, Vt, Tsigs, Tenv, Rk) ->
     RemCls = case ((is_list(Bk) andalso Bk =/= []) andalso
         (al_car(Bk) =:= data) andalso
         (not al_truthy(xal_clauses_have_fallback_p(Rem0, Tenv)))) of
@@ -10708,6 +10842,7 @@ xal_typed_match_rem_arms(Rem0, Bk, SeenUng, ScrutStr, Sk, Vt, Tsigs, Tenv, Rk) -
     xal_typed_match_clauses_with(
         RemCls,
         ScrutStr,
+        OrigScrut,
         Sk,
         Vt,
         Tsigs,
@@ -10721,15 +10856,16 @@ xal_typed_match_rem_arms(Rem0, Bk, SeenUng, ScrutStr, Sk, Vt, Tsigs, Tenv, Rk) -
         nil
     ).
 
-%% Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
-xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, SeenCtors, SeenUng, CovWild, SynCtors, SynWild) ->
+%% Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
+%% hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
+xal_typed_match_clauses_with(Clauses, ScrutStr, OrigScrut, Sk, Vt, Tsigs, Tenv, RetK, Acc, SeenCtors, SeenUng, CovWild, SynCtors, SynWild) ->
     Bk = xal_strip_utd(Sk),
     case (Clauses =:= nil orelse Clauses =:= []) of
         true ->
             case ((RetK =:= nil orelse RetK =:= []) orelse
                 (not al_truthy(xal_match_cov_complete_p(Bk, SeenCtors, CovWild, Tenv)))) of
                 true -> [nil];
-                false -> al_cons(RetK, lists:reverse(Acc))
+                false -> al_cons(RetK, ("(match " ++ ScrutStr ++ " with " ++ xal_join(lists:reverse(Acc), " ") ++ ")"))
             end;
         false ->
             Item = al_car(Clauses),
@@ -10750,221 +10886,261 @@ xal_typed_match_clauses_with(Clauses, ScrutStr, Sk, Vt, Tsigs, Tenv, RetK, Acc, 
                     Hasg = al_at(Sr, 2),
                     Guard = al_at(Sr, 3),
                     Body = al_at(Sr, 4),
-                    case ((is_list(Pat) andalso Pat =/= []) andalso
-                        al_truthy(xal_proper_list_p(Pat)) andalso
-                        al_truthy(xaln_tag_p(Pat, 'or'))) of
+                    IsOrPat = case (is_list(Pat) andalso Pat =/= []) of
                         true ->
-                            case al_null(al_cdr(Pat)) of
+                            case al_truthy(xal_proper_list_p(Pat)) of true -> xaln_tag_p(Pat, 'or'); false -> nil end;
+                        false -> nil
+                    end,
+                    case (al_truthy(IsOrPat) andalso (Hasg =:= nil orelse Hasg =:= [])) of
+                        true -> case al_null(al_cdr(Pat)) of
+                            true -> [nil];
+                            false ->
+                                xal_typed_match_clauses_with(
+                                    xal_match_expand_or_tagged_rev(lists:reverse(al_cdr(Pat)), al_cdr(Cl), al_cdr(Clauses)),
+                                    ScrutStr,
+                                    OrigScrut,
+                                    Sk,
+                                    Vt,
+                                    Tsigs,
+                                    Tenv,
+                                    RetK,
+                                    Acc,
+                                    SeenCtors,
+                                    SeenUng,
+                                    CovWild,
+                                    SynCtors,
+                                    SynWild
+                                )
+                        end;
+                        false -> case (al_truthy(IsOrPat) andalso (not (Hasg =:= nil orelse Hasg =:= []))) of
+                            true -> Alts = xal_or_pat_flat_alts(al_cdr(Pat), nil),
+                            Rem0 = al_cdr(Clauses),
+                            case ((Alts =:= nil orelse Alts =:= []) orelse (Rem0 =:= nil orelse Rem0 =:= [])) of
                                 true -> [nil];
                                 false ->
-                                    xal_typed_match_clauses_with(
-                                        case al_truthy(Hasg) of
-                                            true ->
-                                                xal_match_expand_or_group_rev(
-                                                    lists:reverse(al_cdr(Pat)),
-                                                    al_cdr(Cl),
-                                                    begin
-                                                        G0 = xal_match_item_grp(Item),
-                                                        case (G0 =:= nil orelse G0 =:= []) of
-                                                            true -> al_cons(grp, al_cdr(Clauses));
-                                                            false -> G0
-                                                        end
-                                                    end,
-                                                    al_cdr(Clauses)
-                                                );
-                                            false -> xal_match_expand_or_tagged_rev(lists:reverse(al_cdr(Pat)), al_cdr(Cl), al_cdr(Clauses))
-                                        end,
-                                        ScrutStr,
-                                        Sk,
-                                        Vt,
-                                        Tsigs,
-                                        Tenv,
-                                        RetK,
-                                        Acc,
-                                        SeenCtors,
-                                        SeenUng,
-                                        CovWild,
-                                        SynCtors,
-                                        SynWild
-                                    )
-                            end;
-                        false ->
-                            IsOrTElse = case al_truthy(FromOr) of true -> xal_pat_or_lit_t_p(Pat); false -> nil end,
-                            case ((al_truthy(IsOrTElse) andalso
-                                    (is_list(Bk) andalso Bk =/= []) andalso
-                                    al_truthy(xaln_tag_p(Bk, data))) orelse
-                                (al_truthy(xal_utd_p(Sk)) andalso
-                                    (is_list(Bk) andalso Bk =/= []) andalso
-                                    (al_truthy(xaln_tag_p(Bk, data)) orelse al_truthy(xaln_tag_p(Bk, struct))) andalso
-                                    al_truthy(xal_pat_catch_all_like_p(Pat, Tenv)))) of
-                                true -> [nil];
-                                false ->
-                                    xal_let_ok_or(
-                                        fun xal_fail_cons/1,
-                                        (pinfo(xal_typed_match_pat(Pat, Sk, Vt, Tenv, (not al_truthy(FromOr)), IsLast)))(),
-                                        [begin
-                                            Pstr = al_at(pinfo, 0),
-                                            Vt1 = al_at(pinfo, 1),
-                                            Irref = case al_truthy(IsOrTElse) of
-                                                true -> nil;
-                                                false -> xal_pat_irrefutable_p(Pat, Tenv)
-                                            end,
-                                            case (Hasg =:= nil orelse Hasg =:= []) of
-                                                true ->
-                                                    Eta = xal_typed_match_ctor_eta(Pat, Body, ScrutStr, Bk, RetK, Tenv),
-                                                    PstrUse = case (Eta =:= nil orelse Eta =:= []) of
-                                                        true -> Pstr;
-                                                        false -> al_car(Eta)
-                                                    end,
-                                                    Br = case (Eta =:= nil orelse Eta =:= []) of
-                                                        true -> xal_typed_progn(Body, Vt1, Tsigs, Tenv, RetK);
-                                                        false -> al_cons(RetK, al_cdr(Eta))
-                                                    end,
-                                                    Jk = case (Br =:= nil orelse Br =:= []) of
-                                                        true -> nil;
-                                                        false -> case (RetK =:= nil orelse RetK =:= []) of
-                                                            true -> al_car(Br);
-                                                            false -> xal_kind_join(RetK, al_car(Br))
-                                                        end
-                                                    end,
-                                                    case (Jk =:= nil orelse Jk =:= []) of
-                                                        true -> [nil];
-                                                        false ->
-                                                            Rk = Jk,
-                                                            Arm = ("| " ++ PstrUse ++ " => " ++ al_cdr(Br)),
-                                                            IsWildCov = case Irref of
-                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                                _ ->
-                                                                    ((not al_truthy(FromOr)) andalso
-                                                                        (Pat =:= true) andalso
-                                                                        (is_list(Bk) andalso Bk =/= []) andalso
-                                                                        (al_car(Bk) =:= data))
-                                                            end,
-                                                            Cv = case (Bk =:= bool) of
-                                                                true -> xal_pat_bool_lit(Pat);
-                                                                false -> case ((Pat =:= true) andalso (is_list(Bk) andalso Bk =/= []) andalso (al_car(Bk) =:= data)) of
-                                                                    true -> nil;
-                                                                    false -> xal_pat_top_ctor_covered(Pat, Tenv)
-                                                                end
-                                                            end,
-                                                            Sc2 = case (Cv =:= nil orelse Cv =:= []) of
-                                                                true -> SeenCtors;
-                                                                false -> al_put(SeenCtors, Cv, true)
-                                                            end,
-                                                            Syc2 = case (Cv =:= nil orelse Cv =:= []) of
-                                                                true -> SynCtors;
-                                                                false -> al_put(SynCtors, Cv, true)
-                                                            end,
-                                                            Su2 = case (Cv =:= nil orelse Cv =:= []) of
-                                                                true -> SeenUng;
-                                                                false -> al_cons(al_cons(Cv, Item), SeenUng)
-                                                            end,
-                                                            xal_typed_match_clauses_with(
-                                                                al_cdr(Clauses),
-                                                                ScrutStr,
-                                                                Sk,
-                                                                Vt,
-                                                                Tsigs,
-                                                                Tenv,
-                                                                Rk,
-                                                                al_cons(Arm, Acc),
-                                                                Sc2,
-                                                                Su2,
-                                                                case CovWild of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsWildCov end,
-                                                                Syc2,
-                                                                case SynWild of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> IsWildCov end
-                                                            )
-                                                    end;
+                                    GrRes = xal_typed_match_guard_alts(Alts, true, Guard, Body, ScrutStr, Sk, Bk, Vt, Tsigs, Tenv, RetK),
+                                    case al_null(al_car(GrRes)) of
+                                        true -> [nil];
+                                        false ->
+                                            Gk = al_car(GrRes),
+                                            Rr = xal_typed_match_rem_expr(Rem0, Bk, SeenUng, ScrutStr, OrigScrut, Sk, Vt, Tsigs, Tenv, Gk),
+                                            case al_null(al_car(Rr)) of
+                                                true -> [nil];
                                                 false ->
-                                                    Gr = xal_typed_expr(Guard, Vt1, Tsigs, Tenv, true, bool),
-                                                    VtBody = xal_vt_add_nz_from_pred(Guard, Vt1),
-                                                    Br_1 = xal_typed_progn(Body, VtBody, Tsigs, Tenv, RetK),
-                                                    Jk_1 = case (Br_1 =:= nil orelse Br_1 =:= []) of
-                                                        true -> nil;
-                                                        false -> case (RetK =:= nil orelse RetK =:= []) of
-                                                            true -> al_car(Br_1);
-                                                            false -> xal_kind_join(RetK, al_car(Br_1))
-                                                        end
-                                                    end,
-                                                    case ((not al_truthy(xal_boolish_p(Gr))) orelse (Jk_1 =:= nil orelse Jk_1 =:= [])) of
+                                                    Kres = xal_kind_join(Gk, al_car(Rr)),
+                                                    case (Kres =:= nil orelse Kres =:= []) of
                                                         true -> [nil];
                                                         false ->
-                                                            Rk_1 = Jk_1,
-                                                            Grp = xal_match_item_grp(Item),
-                                                            Rem0 = case (Grp =:= nil orelse Grp =:= []) of
-                                                                true -> al_cdr(Clauses);
-                                                                false -> al_cdr(Grp)
-                                                            end,
-                                                            case (Rem0 =:= nil orelse Rem0 =:= []) of
-                                                                true -> [nil];
-                                                                false ->
-                                                                    VtRem = case al_truthy(Irref) of
-                                                                        true -> xal_vt_add_nz_from_pred(['not', Guard], Vt);
-                                                                        false -> Vt
-                                                                    end,
-                                                                    Rcr0 = xal_typed_match_rem_arms(Rem0, Bk, SeenUng, ScrutStr, Sk, VtRem, Tsigs, Tenv, Rk_1),
-                                                                    case al_null(al_car(Rcr0)) of
-                                                                        true -> [nil];
-                                                                        false ->
-                                                                            Rcr = al_cdr(Rcr0),
-                                                                            RemStr = ("(match " ++ ScrutStr ++ " with " ++ xal_join(Rcr, " ") ++ ")"),
-                                                                            Garm = ("| " ++ Pstr ++ " => (if _h_wg : " ++ al_cdr(Gr) ++ " then " ++ al_cdr(Br_1) ++ " else " ++ RemStr ++ ")"),
-                                                                            Cv_1 = case (Bk =:= bool) of
-                                                                                true -> xal_pat_bool_lit(Pat);
-                                                                                false -> case ((Pat =:= true) andalso (is_list(Bk) andalso Bk =/= []) andalso (al_car(Bk) =:= data)) of
-                                                                                    true -> nil;
-                                                                                    false -> xal_pat_top_ctor_covered(Pat, Tenv)
-                                                                                end
-                                                                            end,
-                                                                            Syc2_1 = case (Cv_1 =:= nil orelse Cv_1 =:= []) of
-                                                                                true -> SynCtors;
-                                                                                false -> al_put(SynCtors, Cv_1, true)
-                                                                            end,
-                                                                            IsWildSyn = case Irref of
-                                                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                                                                _ ->
-                                                                                    ((not al_truthy(FromOr)) andalso
-                                                                                        (Pat =:= true) andalso
-                                                                                        (is_list(Bk) andalso Bk =/= []) andalso
-                                                                                        (al_car(Bk) =:= data))
-                                                                            end,
-                                                                            AllSyn = xal_match_cov_complete_p(
-                                                                                Bk,
-                                                                                Syc2_1,
-                                                                                case SynWild of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> IsWildSyn end,
-                                                                                Tenv
-                                                                            ),
-                                                                            Pcr0 = case (al_truthy(AllSyn) orelse (Grp =:= nil orelse Grp =:= [])) of
-                                                                                true -> Rcr0;
-                                                                                false -> xal_typed_match_rem_arms(al_cdr(Clauses), Bk, SeenUng, ScrutStr, Sk, Vt, Tsigs, Tenv, al_car(Rcr0))
-                                                                            end,
-                                                                            Kres = case al_null(al_car(Pcr0)) of
-                                                                                true -> nil;
-                                                                                false -> xal_kind_join(al_car(Rcr0), al_car(Pcr0))
-                                                                            end,
-                                                                            case (Kres =:= nil orelse Kres =:= []) of
-                                                                                true -> [nil];
-                                                                                false -> case al_truthy(AllSyn) of
-                                                                                    true -> al_cons(Kres, lists:reverse(al_cons(Garm, Acc)));
-                                                                                    false -> PatStr = case (Grp =:= nil orelse Grp =:= []) of
-                                                                                        true -> RemStr;
-                                                                                        false -> ("(match " ++ ScrutStr ++ " with " ++ xal_join(al_cdr(Pcr0), " ") ++ ")")
-                                                                                    end,
-                                                                                    al_cons(Kres, lists:reverse([("| _ => " ++ PatStr) | al_cons(Garm, Acc)]))
-                                                                                end
-                                                                            end
-                                                                    end
-                                                            end
+                                                            FallTy = xal_kind_lean_type(xal_strip_utd(Kres)),
+                                                            Gexpr = ("(let __xal_fall : Unit → " ++ FallTy ++ " := fun (_ : Unit) => " ++ al_cdr(Rr) ++ "; " ++ al_cdr(GrRes) ++ ")"),
+                                                            al_cons(Kres, xal_typed_match_wrap_acc(Acc, ScrutStr, Bk, SynCtors, SynWild, Tenv, Gexpr))
                                                     end
                                             end
-                                        end]
-                                    )
+                                    end
+                            end;
+                            false -> case (not (Hasg =:= nil orelse Hasg =:= [])) of
+                                true -> IsOrTElse = case al_truthy(FromOr) of true -> xal_pat_or_lit_t_p(Pat); false -> nil end,
+                                Rem0_1 = al_cdr(Clauses),
+                                case ((Rem0_1 =:= nil orelse Rem0_1 =:= []) orelse
+                                    (al_truthy(IsOrTElse) andalso
+                                        (is_list(Bk) andalso Bk =/= []) andalso
+                                        al_truthy(xaln_tag_p(Bk, data))) orelse
+                                    (al_truthy(xal_utd_p(Sk)) andalso
+                                        (is_list(Bk) andalso Bk =/= []) andalso
+                                        (al_truthy(xaln_tag_p(Bk, data)) orelse al_truthy(xaln_tag_p(Bk, struct))) andalso
+                                        al_truthy(xal_pat_catch_all_like_p(Pat, Tenv)))) of
+                                    true -> [nil];
+                                    false ->
+                                        xal_let_ok_or(
+                                            fun xal_fail_cons/1,
+                                            (pinfo(xal_typed_match_pat(Pat, Sk, Vt, Tenv, (not al_truthy(FromOr)), nil)))(),
+                                            [begin
+                                                Pstr = al_at(pinfo, 0),
+                                                Vt1 = al_at(pinfo, 1),
+                                                Irref = case al_truthy(IsOrTElse) of
+                                                    true -> nil;
+                                                    false -> xal_pat_irrefutable_p(Pat, Tenv)
+                                                end,
+                                                Gr = xal_typed_expr(Guard, Vt1, Tsigs, Tenv, true, bool),
+                                                VtBody = xal_vt_add_nz_from_pred(Guard, Vt1),
+                                                Br = xal_typed_progn(Body, VtBody, Tsigs, Tenv, RetK),
+                                                Jk = case (Br =:= nil orelse Br =:= []) of
+                                                    true -> nil;
+                                                    false -> case (RetK =:= nil orelse RetK =:= []) of
+                                                        true -> al_car(Br);
+                                                        false -> xal_kind_join(RetK, al_car(Br))
+                                                    end
+                                                end,
+                                                case ((not al_truthy(xal_boolish_p(Gr))) orelse (Jk =:= nil orelse Jk =:= [])) of
+                                                    true -> [nil];
+                                                    false ->
+                                                        Pvars = case al_truthy(Irref) of
+                                                            true -> xal_collect_pat_vars(Pat, xal_tenv_vmap(Tenv), nil);
+                                                            false -> nil
+                                                        end,
+                                                        SafeVtRem = case al_truthy(Irref) of
+                                                            true ->
+                                                                ((Pvars =:= nil orelse Pvars =:= []) orelse
+                                                                    (not al_truthy(xal_expr_mentions_any_sym_work([Guard], xal_syms_to_map(Pvars, #{})))));
+                                                            false -> nil
+                                                        end,
+                                                        VtRem = case al_truthy(SafeVtRem) of
+                                                            true -> xal_vt_add_nz_from_pred(['not', Guard], Vt);
+                                                            false -> Vt
+                                                        end,
+                                                        Rr_1 = xal_typed_match_rem_expr(Rem0_1, Bk, SeenUng, ScrutStr, OrigScrut, Sk, VtRem, Tsigs, Tenv, Jk),
+                                                        case al_null(al_car(Rr_1)) of
+                                                            true -> [nil];
+                                                            false ->
+                                                                Kres_1 = xal_kind_join(Jk, al_car(Rr_1)),
+                                                                case (Kres_1 =:= nil orelse Kres_1 =:= []) of
+                                                                    true -> [nil];
+                                                                    false ->
+                                                                        FallTy_1 = xal_kind_lean_type(xal_strip_utd(Kres_1)),
+                                                                        Garm = ("| " ++ Pstr ++ " => (if _h_wg : " ++ al_cdr(Gr) ++ " then " ++ al_cdr(Br) ++ " else __xal_fall ())"),
+                                                                        Cv = case (Bk =:= bool) of
+                                                                            true -> xal_pat_bool_lit(Pat);
+                                                                            false -> case ((Pat =:= true) andalso (is_list(Bk) andalso Bk =/= []) andalso (al_car(Bk) =:= data)) of
+                                                                                true -> nil;
+                                                                                false -> xal_pat_top_ctor_covered(Pat, Tenv)
+                                                                            end
+                                                                        end,
+                                                                        IsWildSyn = case Irref of
+                                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                            _ ->
+                                                                                ((not al_truthy(FromOr)) andalso
+                                                                                    (Pat =:= true) andalso
+                                                                                    (is_list(Bk) andalso Bk =/= []) andalso
+                                                                                    (al_car(Bk) =:= data))
+                                                                        end,
+                                                                        PrevAllSyn = case (not (Acc =:= nil orelse Acc =:= [])) of
+                                                                            true ->
+                                                                                xal_match_cov_complete_p(Bk, SynCtors, SynWild, Tenv);
+                                                                            false -> nil
+                                                                        end,
+                                                                        case al_truthy(PrevAllSyn) of
+                                                                            true -> al_cons(Kres_1, ("(match " ++ ScrutStr ++ " with " ++ xal_join(lists:reverse(Acc), " ") ++ ")"));
+                                                                            false -> case ((not (Cv =:= nil orelse Cv =:= [])) andalso maps:is_key(Cv, SynCtors)) of
+                                                                                true -> Inner = ("(let __xal_fall : Unit → " ++ FallTy_1 ++ " := fun (_ : Unit) => " ++ al_cdr(Rr_1) ++ "; (match " ++ ScrutStr ++ " with " ++ Garm ++ " | _ => __xal_fall ()))"),
+                                                                                al_cons(Kres_1, xal_typed_match_wrap_acc(Acc, ScrutStr, Bk, SynCtors, SynWild, Tenv, Inner));
+                                                                                false -> Syc2 = case (Cv =:= nil orelse Cv =:= []) of
+                                                                                    true -> SynCtors;
+                                                                                    false -> al_put(SynCtors, Cv, true)
+                                                                                end,
+                                                                                AllSyn = xal_match_cov_complete_p(
+                                                                                    Bk,
+                                                                                    Syc2,
+                                                                                    case SynWild of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsWildSyn end,
+                                                                                    Tenv
+                                                                                ),
+                                                                                Arms = case al_truthy(AllSyn) of
+                                                                                    true -> lists:reverse(al_cons(Garm, Acc));
+                                                                                    false -> lists:reverse(["| _ => __xal_fall ()" | al_cons(Garm, Acc)])
+                                                                                end,
+                                                                                al_cons(Kres_1, ("(let __xal_fall : Unit → " ++ FallTy_1 ++ " := fun (_ : Unit) => " ++ al_cdr(Rr_1) ++ "; (match " ++ ScrutStr ++ " with " ++ xal_join(Arms, " ") ++ "))"))
+                                                                            end
+                                                                        end
+                                                                end
+                                                        end
+                                                end
+                                            end]
+                                        )
+                                end;
+                                false -> IsOrTElse_1 = case al_truthy(FromOr) of true -> xal_pat_or_lit_t_p(Pat); false -> nil end,
+                                case ((al_truthy(IsOrTElse_1) andalso
+                                        (is_list(Bk) andalso Bk =/= []) andalso
+                                        al_truthy(xaln_tag_p(Bk, data))) orelse
+                                    (al_truthy(xal_utd_p(Sk)) andalso
+                                        (is_list(Bk) andalso Bk =/= []) andalso
+                                        (al_truthy(xaln_tag_p(Bk, data)) orelse al_truthy(xaln_tag_p(Bk, struct))) andalso
+                                        al_truthy(xal_pat_catch_all_like_p(Pat, Tenv)))) of
+                                    true -> [nil];
+                                    false ->
+                                        xal_let_ok_or(
+                                            fun xal_fail_cons/1,
+                                            (pinfo(xal_typed_match_pat(Pat, Sk, Vt, Tenv, (not al_truthy(FromOr)), IsLast)))(),
+                                            [begin
+                                                Pstr_1 = al_at(pinfo, 0),
+                                                Vt1_1 = al_at(pinfo, 1),
+                                                Irref_1 = case al_truthy(IsOrTElse_1) of
+                                                    true -> nil;
+                                                    false -> xal_pat_irrefutable_p(Pat, Tenv)
+                                                end,
+                                                Eta = xal_typed_match_ctor_eta(Pat, Body, OrigScrut, Bk, RetK, Tenv),
+                                                PstrUse = case (Eta =:= nil orelse Eta =:= []) of
+                                                    true -> Pstr_1;
+                                                    false -> al_car(Eta)
+                                                end,
+                                                Br_1 = case (Eta =:= nil orelse Eta =:= []) of
+                                                    true -> xal_typed_progn(Body, Vt1_1, Tsigs, Tenv, RetK);
+                                                    false -> al_cons(RetK, al_cdr(Eta))
+                                                end,
+                                                Jk_1 = case (Br_1 =:= nil orelse Br_1 =:= []) of
+                                                    true -> nil;
+                                                    false -> case (RetK =:= nil orelse RetK =:= []) of
+                                                        true -> al_car(Br_1);
+                                                        false -> xal_kind_join(RetK, al_car(Br_1))
+                                                    end
+                                                end,
+                                                case (Jk_1 =:= nil orelse Jk_1 =:= []) of
+                                                    true -> [nil];
+                                                    false ->
+                                                        Rk = Jk_1,
+                                                        Arm = ("| " ++ PstrUse ++ " => " ++ al_cdr(Br_1)),
+                                                        IsWildCov = case Irref_1 of
+                                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                            _ ->
+                                                                ((not al_truthy(FromOr)) andalso
+                                                                    (Pat =:= true) andalso
+                                                                    (is_list(Bk) andalso Bk =/= []) andalso
+                                                                    (al_car(Bk) =:= data))
+                                                        end,
+                                                        Cv_1 = case (Bk =:= bool) of
+                                                            true -> xal_pat_bool_lit(Pat);
+                                                            false -> case ((Pat =:= true) andalso (is_list(Bk) andalso Bk =/= []) andalso (al_car(Bk) =:= data)) of
+                                                                true -> nil;
+                                                                false -> xal_pat_top_ctor_covered(Pat, Tenv)
+                                                            end
+                                                        end,
+                                                        Sc2 = case (Cv_1 =:= nil orelse Cv_1 =:= []) of
+                                                            true -> SeenCtors;
+                                                            false -> al_put(SeenCtors, Cv_1, true)
+                                                        end,
+                                                        Syc2_1 = case (Cv_1 =:= nil orelse Cv_1 =:= []) of
+                                                            true -> SynCtors;
+                                                            false -> al_put(SynCtors, Cv_1, true)
+                                                        end,
+                                                        Su2 = case (Cv_1 =:= nil orelse Cv_1 =:= []) of
+                                                            true -> SeenUng;
+                                                            false -> al_cons(al_cons(Cv_1, Item), SeenUng)
+                                                        end,
+                                                        xal_typed_match_clauses_with(
+                                                            al_cdr(Clauses),
+                                                            ScrutStr,
+                                                            OrigScrut,
+                                                            Sk,
+                                                            Vt,
+                                                            Tsigs,
+                                                            Tenv,
+                                                            Rk,
+                                                            al_cons(Arm, Acc),
+                                                            Sc2,
+                                                            Su2,
+                                                            case CovWild of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> IsWildCov end,
+                                                            Syc2_1,
+                                                            case SynWild of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> IsWildCov end
+                                                        )
+                                                end
+                                            end]
+                                        )
+                                end
                             end
+                        end
                     end
             end
     end.
 
-%% Translates a typed `match` expression into Lean `match`, binding non-symbol scrutinees once in `__xal_tm`.
+%% Translates a typed `match` expression into Lean `match`, binding non-symbol or shadowed guarded scrutinees in `__xal_tm`.
 xal_typed_match(Scrut, Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
         true -> nil;
@@ -10974,18 +11150,27 @@ xal_typed_match(Scrut, Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
                 true -> nil;
                 false ->
                     Sstr = al_cdr(Rs),
-                    UseLet = (not is_atom(Scrut)),
+                    Tcls = xal_tag_match_clauses(Clauses, nil, nil),
+                    UseLet = case (not is_atom(Scrut)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(xal_match_clauses_have_guard_p(Tcls)) of
+                                true ->
+                                    xal_match_clauses_bind_sym_p(Tcls, Scrut, xal_tenv_vmap(Tenv));
+                                false -> nil
+                            end
+                    end,
                     ScId = case al_truthy(UseLet) of
                         true -> "__xal_tm";
                         false -> Sstr
                     end,
-                    Tcls = xal_tag_match_clauses(Clauses, nil, nil),
                     Cr = case al_truthy(xal_match_has_unsafe_nested_catchall_p(Tcls, Tenv, #{})) of
                         true -> [nil];
                         false ->
                             xal_typed_match_clauses_with(
                                 Tcls,
                                 ScId,
+                                Scrut,
                                 al_car(Rs),
                                 Vt,
                                 Tsigs,
@@ -11002,8 +11187,8 @@ xal_typed_match(Scrut, Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
                     case al_null(al_car(Cr)) of
                         true -> nil;
                         false -> case al_truthy(UseLet) of
-                            true -> al_cons(al_car(Cr), ("(let __xal_tm := " ++ Sstr ++ "; (match __xal_tm with " ++ xal_join(al_cdr(Cr), " ") ++ "))"));
-                            false -> al_cons(al_car(Cr), ("(match " ++ Sstr ++ " with " ++ xal_join(al_cdr(Cr), " ") ++ ")"))
+                            true -> al_cons(al_car(Cr), ("(let __xal_tm : " ++ xal_kind_lean_type(al_car(Rs)) ++ " := " ++ Sstr ++ "; " ++ al_cdr(Cr) ++ ")"));
+                            false -> Cr
                         end
                     end
             end
@@ -13577,8 +13762,8 @@ xal_try_emit_spec_theorem(Lname, Nm, Params, Pkinds, Reqs, Ens, RetK, Vt0, Tsigs
                                     )
                             end,
                             ProofTac = case al_truthy(IsRec) of
-                                true -> ("  fun_induction " ++ CallRhs ++ " <;> (try simp_all) <;>\n" ++ "    repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n");
-                                false -> ("  dsimp only [" ++ xal_join(UnfoldCallees, ", ") ++ "]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+                                true -> ("  fun_induction " ++ CallRhs ++ " <;> (try simp_all +zetaDelta) <;>\n" ++ "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n");
+                                false -> ("  dsimp only [" ++ xal_join(UnfoldCallees, ", ") ++ "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
                             end,
                             ("set_option linter.unusedSimpArgs false in\n" ++ "theorem " ++ Lname ++ "_spec" ++ SigBinders ++ " :\n" ++ "    let " ++ LetBinder ++ " := " ++ CallRhs ++ "\n" ++ "    " ++ EnsProp ++ " := by\n" ++ ProofTac ++ "#print axioms " ++ Lname ++ "_spec\n\n")
                     end
@@ -21612,7 +21797,7 @@ xal_st_finish_wave2(LeanBin, TmpDir, Prep, ResMap, UsePre) ->
 %% Types-audit (V-01..V-10) sound positives: payload/field arithmetic with validated ints, guarded boundaries, bool
 %% truthiness, explicit-ctor matches, non-negative decreases, inductive binder capture, double-paren structs.
 xal_st_ta_pos_src() ->
-    ("(data (Opt a) (ONone) (OSome (val a)))\n" ++ "(struct (Bx a) (val a))\n" ++ "(data Lst (Empty) (Link (h i64) (tl Lst)))\n" ++ "(data Tk (TNum (n i64)) (TStr (s str)))\n" ++ "(data (Res ok err) (ROk (val ok)) (RErr (err err)))\n" ++ "(struct Pt2 ((x i64) (y i64)))\n" ++ "(type (Wrap a) (list a))\n" ++ "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n" ++ "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n" ++ "(def opt-add ((o (Opt i64)) (k i64 (and (>= k 0) (< k 10)))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) k) ((OSome n) (if (< n 0) k (+ n k)))))\n" ++ "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (Bx-val b))) (if (< x 1) 1 x)))\n" ++ "(def str-len-ok2 ((s str)) -> (i64 (>= result 0)) (len s))\n" ++ "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n" ++ "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n" ++ "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n" ++ "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n" ++ "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n" ++ "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n" ++ "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n" ++ "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n" ++ "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n" ++ "(data P2or (Pr2 (a i64) (b i64)))\n" ++ "(data Qor (QA (x i64) (y i64)) (QC))\n" ++ "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n" ++ "(def or-guard-multi () -> (i64 (= result 2))\n" ++ "  (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n" ++ "(def or-guard-g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0)))\n" ++ "(law or-guard-g-59 () (or-guard-g (list 5 9)) 0)\n" ++ "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n").
+    ("(data (Opt a) (ONone) (OSome (val a)))\n" ++ "(struct (Bx a) (val a))\n" ++ "(data Lst (Empty) (Link (h i64) (tl Lst)))\n" ++ "(data Tk (TNum (n i64)) (TStr (s str)))\n" ++ "(data (Res ok err) (ROk (val ok)) (RErr (err err)))\n" ++ "(struct Pt2 ((x i64) (y i64)))\n" ++ "(type (Wrap a) (list a))\n" ++ "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n" ++ "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n" ++ "(def opt-add ((o (Opt i64)) (k i64 (and (>= k 0) (< k 10)))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) k) ((OSome n) (if (< n 0) k (+ n k)))))\n" ++ "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (Bx-val b))) (if (< x 1) 1 x)))\n" ++ "(def str-len-ok2 ((s str)) -> (i64 (>= result 0)) (len s))\n" ++ "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n" ++ "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n" ++ "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n" ++ "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n" ++ "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n" ++ "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n" ++ "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n" ++ "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n" ++ "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n" ++ "(data P2or (Pr2 (a i64) (b i64)))\n" ++ "(data Qor (QA (x i64) (y i64)) (QC))\n" ++ "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n" ++ "(def or-guard-multi () -> (i64 (= result 2))\n" ++ "  (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n" ++ "(def or-guard-g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0)))\n" ++ "(law or-guard-g-59 () (or-guard-g (list 5 9)) 0)\n" ++ "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n" ++ "(data T2g (A2g (h i64) (tt T2g)) (B2g (h i64) (tt T2g)) (E2g))\n" ++ "(def guard-shadow-pick ((o (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n" ++ "  (requires (and (>= n 2000) (< n 3000)))\n" ++ "  (match o ((OSome n) :when (> n 1000) 0) ((OSome _) n) ((ONone) 0)))\n" ++ "(def guard-shadow-ung-first ((o (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n" ++ "  (requires (and (>= n 2000) (< n 3000)))\n" ++ "  (match o ((ONone) 0) ((OSome n) :when (> n 1000) 0) ((OSome _) n)))\n" ++ "(def guard-shadow-scrut () -> (i64 (= result 3))\n" ++ "  (let ((l (Link 5 (Link 6 (Empty)))))\n" ++ "    (match l ((Link h l) :when (> h 100) 1) ((Link h l2) :when (> h 5) 2) (_ 3))))\n" ++ "(def guard-shadow-or () -> (i64 (= result 3))\n" ++ "  (let ((l (A2g 5 (B2g 6 (E2g)))))\n" ++ "    (match l ((or (A2g h l) (B2g h l)) :when (> h 100) 1) ((or (A2g h l2) (B2g h l2)) :when (> h 5) 2) (_ 3))))\n" ++ "(def guard-shadow-irref ((o i64) (n i64)) -> (i64 (or (= result 0) (= result n)))\n" ++ "  (requires (and (>= n 2000) (< n 3000)))\n" ++ "  (match o (n :when (> n 1000) 0) (_ n)))\n" ++ "(def guard-shadow-struct ((p Pt2) (x i64)) -> (i64 (or (= result 0) (= result x)))\n" ++ "  (requires (and (>= x 2000) (< x 3000)))\n" ++ "  (match p ((Pt2 x y) :when (> x 1000) 0) (_ x)))\n" ++ "(def guard-shadow-nested ((a (Opt i64)) (b (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n" ++ "  (requires (and (>= n 2000) (< n 3000)))\n" ++ "  (match a ((OSome n) :when (match b ((OSome n) :when (> n 1000) t) (_ nil)) 0) ((OSome _) n) ((ONone) 0)))\n" ++ "(def guard-shadow-aval (o n) (match o (n :when (> n 1000) 0) (_ n)))\n" ++ "(law guard-shadow-aval-fall () (guard-shadow-aval 7 2500) 2500)\n" ++ "(law guard-shadow-aval-hit () (guard-shadow-aval 1500 2500) 0)\n" ++ "(def guard-shadow-aval-or (o n) (match o ((or (cons n _) (vec n _)) :when (> n 1000) 0) (_ n)))\n" ++ "(law guard-shadow-aval-or-fall () (guard-shadow-aval-or (cons 7 9) 2500) 2500)\n" ++ "(law guard-shadow-aval-or-hit () (guard-shadow-aval-or (cons 1500 9) 2500) 0)\n" ++ "(def guard-let-rhs ((x i64)) -> (i64 (>= result 20))\n" ++ "  (let ((v (match x (a :when (> a 100) 1) (_ 2)))) (if (= v 2) 20 30)))\n" ++ "(def guard-outer-scrut ((x i64)) -> (i64 (>= result 10))\n" ++ "  (match (match x (a :when (> a 100) 1) (_ 2)) (1 10) (_ 20)))\n" ++ "(def guard-take-pos ((xs Lst)) -> (i64 (>= result 0))\n" ++ "  (match xs ((Empty) 0) ((Link h tl) :when (> h 0) (+ 1 (guard-take-pos tl))) ((Link _ _) 0)))\n" ++ "(def guard-take-pos-rec ((xs Lst)) -> i64\n" ++ "  (match xs ((Empty) 0) ((Link h tl) :when (> h 0) (+ h (guard-take-pos-rec tl))) ((Link _ tl) (guard-take-pos-rec tl))))\n" ++ "(data Tree3g (Leaf3g) (NodeAg (v i64) (s Tree3g)) (NodeBg (s Tree3g)))\n" ++ "(def guard-count-a ((tr Tree3g)) -> (i64 (>= result 0))\n" ++ "  (match tr ((Leaf3g) 0) ((NodeAg v s) :when (> v 0) (+ 1 (guard-count-a s))) ((NodeAg _ _) 0) ((NodeBg _) 0)))\n" ++ "(def guard-count-a-rec ((tr Tree3g)) -> i64\n" ++ "  (match tr ((Leaf3g) 0) ((NodeAg v s) :when (> v 0) (+ 1 (guard-count-a-rec s))) ((NodeAg _ s) (guard-count-a-rec s)) ((NodeBg s) (guard-count-a-rec s))))\n" ++ "(def guard-cd ((m i64) (n i64)) -> (i64 (= result 0))\n" ++ "  (requires (>= n 0))\n" ++ "  (decreases n)\n" ++ "  (match m (k :when (> k 100) 0) (_ (if (> n 0) (guard-cd m (- n 1)) 0))))\n").
 
 %% Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
 %% catch-all arms and `len` on unvalidated values, compiler-split refinements mentioning `result` (V-03), literal
@@ -21649,17 +21834,29 @@ xal_st_ta_extract_negs() ->
         "(struct (Bx a) (val a)) (def f ((b (Bx str))) -> (i64 (>= result 0)) (len (Bx-val b)))",
         "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)",
         "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)",
-        "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))"
+        "(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))",
+        "(def boom ((m i64) (n i64)) -> (i64 (= result result)) (match m (n :when (= n 0) 0) (_ (/ 10 n))))",
+        "(struct Pt (x i64) (y i64)) (def boom2 ((p Pt) (x i64)) -> (i64 (= result result)) (match p ((Pt x y) :when (= x 0) 0) (_ (/ 10 x))))"
     ].
 
 %% Negatives that extract but whose spec theorem the Lean kernel must refute: no fix61 range on payloads or generic
 %% fields (V-02/V-05), decreases measures that are not provably non-negative on entry (V-06), a guarded `or` clause
-%% retried per alternative (F2, typed and AVal/law models), and no integer identity on two unvalidated ints (F1).
+%% retried per alternative (F2, typed and AVal/law models), no integer identity on two unvalidated ints (F1), and
+%% shadowed `:when` guard continuations in typed and AVal models (single arm, unguarded-first, irrefutable var/struct,
+%% scrutinee shadowing, and guarded `(or ...)` groups).
 xal_st_ta_kernel_negs() ->
     [
         "(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))",
         "(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))",
         "(def g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0))) (law g-59 () (g (list 5 9)) 9)",
+        "(data (Opt a) (ONone) (OSome (val a))) (def pick ((o (Opt i64)) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o ((OSome n) :when (> n 1000) 0) ((OSome _) n) ((ONone) 0)))",
+        "(data (Opt a) (ONone) (OSome (val a))) (def pick2 ((o (Opt i64)) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o ((ONone) 0) ((OSome n) :when (> n 1000) 0) ((OSome _) n)))",
+        "(data Lst (Nl) (Cns (h i64) (tl Lst))) (def f () -> (i64 (= result 2)) (let ((l (Cns 5 (Cns 6 (Nl))))) (match l ((Cns h l) :when (> h 100) 1) ((Cns h l2) :when (> h 5) 2) (_ 3))))",
+        "(data T2 (A2 (h i64) (tt T2)) (B2 (h i64) (tt T2)) (E2)) (def k () -> (i64 (= result 2)) (let ((l (A2 5 (B2 6 (E2))))) (match l ((or (A2 h l) (B2 h l)) :when (> h 100) 1) ((or (A2 h l2) (B2 h l2)) :when (> h 5) 2) (_ 3))))",
+        "(def f ((o i64) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o (n :when (> n 1000) 0) (_ n)))",
+        "(struct Pt (x i64) (y i64)) (def spick ((p Pt) (x i64)) -> (i64 (<= result 1000)) (requires (and (>= x 2000) (< x 3000))) (match p ((Pt x y) :when (> x 1000) 0) (_ x)))",
+        "(def k (o n) (match o (n :when (> n 1000) 0) (_ n))) (law k-capture () (k 7 2500) 7)",
+        "(def ko (o n) (match o ((or (cons n _) (vec n _)) :when (> n 1000) 0) (_ n))) (law ko-capture () (ko (cons 7 9) 2500) 7)",
         "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))",
         "(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))",
         "(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))",
@@ -21758,7 +21955,79 @@ xal_st_prep_types_audit(LeanBin, TmpDir, UsePre) ->
                                                                                 true ->
                                                                                     case al_truthy(xal_str_contains_p(LeanCode, "theorem law_or_guard_g_59")) of
                                                                                         true ->
-                                                                                            xal_str_contains_p(LeanCode, "theorem opt_diff_spec");
+                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem opt_diff_spec")) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_pick_spec")) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_ung_first_spec")) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_scrut_spec")) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_or_spec")) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_irref_spec")) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_struct_spec")) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_shadow_nested_spec")) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem law_guard_shadow_aval_fall")) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem law_guard_shadow_aval_hit")) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem law_guard_shadow_aval_or_fall")) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem law_guard_shadow_aval_or_hit")) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_let_rhs_spec")) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_outer_scrut_spec")) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_take_pos_spec")) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "def guard_take_pos_rec_typed")) of
+                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                            case al_truthy(xal_str_contains_p(LeanCode, "theorem guard_count_a_spec")) of
+                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                    case al_truthy(xal_str_contains_p(LeanCode, "def guard_count_a_rec_typed")) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            xal_str_contains_p(LeanCode, "theorem guard_cd_spec");
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil
