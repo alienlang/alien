@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 71 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 
@@ -270,30 +270,17 @@ function xaRtEmitF64ParseSpecialOnto(acc) {
 
 /** Scan integer and fractional decimal digits into an 18-digit significand (r8) and base-10 exponent (r11). */
 function xaRtEmitF64ParseDigitsOnto(acc) {
-  return xaAsm(acc, label("rt_f64p_digits"), movRi(8n, 0n), movRi(10n, 0n), movRi(11n, 0n), label("rt_f64p_int_loop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_chk_dot"), orRi(9n, 4n), cmpRi(10n, 0n), jcc("ne", "rt_f64p_int_add"), cmpRi(0n, 0n), jcc("e", "rt_f64p_int_nxt"), label("rt_f64p_int_add"), cmpRi(10n, 18n), jcc("ge", "rt_f64p_int_ovf"), movRi(2n, 10n), imulRr(8n, 2n), addRr(8n, 0n), addRi(10n, 1n), xaRtF64pCntflag("rt_f64p_int_cf"), jmp("rt_f64p_int_nxt"), label("rt_f64p_int_ovf"), addRi(11n, 1n), label("rt_f64p_int_nxt"), addRi(1n, 1n), jmp("rt_f64p_int_loop"), label("rt_f64p_chk_dot"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 46n), jcc("ne", "rt_f64p_chk_exp"), addRi(1n, 1n), label("rt_f64p_frac_loop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_chk_exp"), orRi(9n, 4n), cmpRi(10n, 0n), jcc("ne", "rt_f64p_frac_add"), cmpRi(0n, 0n), jcc("ne", "rt_f64p_frac_add"), subRi(11n, 1n), jmp("rt_f64p_frac_nxt"), label("rt_f64p_frac_add"), cmpRi(10n, 18n), jcc("ge", "rt_f64p_frac_nxt"), movRi(2n, 10n), imulRr(8n, 2n), addRr(8n, 0n), addRi(10n, 1n), xaRtF64pCntflag("rt_f64p_frac_cf"), subRi(11n, 1n), label("rt_f64p_frac_nxt"), addRi(1n, 1n), jmp("rt_f64p_frac_loop"), xaRtEmitF64ParseExpOnto);
+  return xaAsm(acc, label("rt_f64p_digits"), movRi(8n, 0n), movRi(10n, 0n), movRi(11n, 0n), label("rt_f64p_int_loop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_chk_dot"), orRi(9n, 4n), cmpRi(10n, 0n), jcc("ne", "rt_f64p_int_add"), cmpRi(0n, 0n), jcc("e", "rt_f64p_int_nxt"), label("rt_f64p_int_add"), cmpRi(10n, 18n), jcc("ge", "rt_f64p_int_ovf"), imulRri(8n, 8n, 10n), addRr(8n, 0n), addRi(10n, 1n), jmp("rt_f64p_int_nxt"), label("rt_f64p_int_ovf"), addRi(11n, 1n), label("rt_f64p_int_nxt"), addRi(1n, 1n), jmp("rt_f64p_int_loop"), label("rt_f64p_chk_dot"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 46n), jcc("ne", "rt_f64p_chk_exp"), addRi(1n, 1n), label("rt_f64p_frac_loop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_chk_exp"), orRi(9n, 4n), cmpRi(10n, 0n), jcc("ne", "rt_f64p_frac_add"), cmpRi(0n, 0n), jcc("ne", "rt_f64p_frac_add"), subRi(11n, 1n), jmp("rt_f64p_frac_nxt"), label("rt_f64p_frac_add"), cmpRi(10n, 18n), jcc("ge", "rt_f64p_frac_nxt"), imulRri(8n, 8n, 10n), addRr(8n, 0n), addRi(10n, 1n), subRi(11n, 1n), label("rt_f64p_frac_nxt"), addRi(1n, 1n), jmp("rt_f64p_frac_loop"), xaRtEmitF64ParseExpOnto);
 }
 
-/** Parse optional scientific-notation e/E[+-]digits exponent (clamped at 10000) and combine with r11. */
+/** Record the significand width once, then parse the optional scientific-notation exponent into r11. */
 function xaRtEmitF64ParseExpOnto(acc) {
-  return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 101n), jcc("e", "rt_f64p_exp_go"), cmpRi(0n, 69n), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1n, 1n), movRi(10n, 0n), movRi(2n, 0n), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 45n), jcc("ne", "rt_f64p_eplus"), movRi(10n, 1n), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0n, 43n), jcc("ne", "rt_f64p_eloop"), addRi(1n, 1n), label("rt_f64p_eloop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_edone"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_edone"), cmpRi(2n, 10000n), jcc("ge", "rt_f64p_enxt"), imulRri(2n, 2n, 10n), addRr(2n, 0n), label("rt_f64p_enxt"), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10n, 0n), jcc("e", "rt_f64p_eadd"), negR(2n), label("rt_f64p_eadd"), addRr(11n, 2n), xaRtEmitF64ParseBuildOnto);
+  return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10n, 16n), jcc("l", "rt_f64p_width_done"), orRi(9n, 2n), label("rt_f64p_width_done"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 101n), jcc("e", "rt_f64p_exp_go"), cmpRi(0n, 69n), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1n, 1n), movRi(10n, 0n), movRi(2n, 0n), cmpRr(1n, 6n), jcc("ge", "rt_f64p_build"), movzxRx8(0n, 7n, 1n), cmpRi(0n, 45n), jcc("ne", "rt_f64p_eplus"), movRi(10n, 1n), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0n, 43n), jcc("ne", "rt_f64p_eloop"), addRi(1n, 1n), label("rt_f64p_eloop"), cmpRr(1n, 6n), jcc("ge", "rt_f64p_edone"), movzxRx8(0n, 7n, 1n), subRi(0n, 48n), cmpRi(0n, 9n), jcc("a", "rt_f64p_edone"), cmpRi(2n, 10000n), jcc("ge", "rt_f64p_enxt"), imulRri(2n, 2n, 10n), addRr(2n, 0n), label("rt_f64p_enxt"), addRi(1n, 1n), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10n, 0n), jcc("e", "rt_f64p_eadd"), negR(2n), label("rt_f64p_eadd"), addRr(11n, 2n), xaRtEmitF64ParseBuildOnto);
 }
 
 /** Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign. */
 function xaRtEmitF64ParseBuildOnto(acc) {
   return xaAsm(acc, label("rt_f64p_build"), cmpRi(8n, 0n), jcc("e", "rt_f64p_mzero"), xaRtF64pSlowchk, cvtsi2sdXr(0n, 8n), cmpRi(11n, 0n), jcc("e", "rt_f64p_apply_sign"), jcc("l", "rt_f64p_neg_exp"), cmpRi(11n, 308n), jcc("g", "rt_f64p_ovf_inf"), call("rt_f64_pow10"), mulsdXx(0n, 1n), jmp("rt_f64p_apply_sign"), label("rt_f64p_ovf_inf"), movRi(0n, 9218868437227405312n), movqXr(0n, 0n), jmp("rt_f64p_apply_sign"), label("rt_f64p_neg_exp"), negR(11n), cmpRi(11n, 343n), jcc("g", "rt_f64p_zero"), cmpRi(11n, 308n), jcc("le", "rt_f64p_ndiv"), movRi(0n, 6103021453049119613n), movqXr(2n, 0n), divsdXx(0n, 2n), subRi(11n, 100n), label("rt_f64p_ndiv"), call("rt_f64_pow10"), divsdXx(0n, 1n), jmp("rt_f64p_apply_sign"), label("rt_f64p_mzero"), testRi(9n, 4n), jcc("ne", "rt_f64p_zero"), andRi(9n, -2n), label("rt_f64p_zero"), movRi(0n, 0n), movqXr(0n, 0n), label("rt_f64p_apply_sign"), testRi(9n, 1n), jcc("e", "rt_f64p_box_ret"), movqRx(0n, 0n), movRi(2n, -9223372036854775808n), xorRr(0n, 2n), movqXr(0n, 0n), label("rt_f64p_box_ret"), jmp("rt_f64_box"));
-}
-
-/**
- * The fast path above is exact only for <= 15 significant digits and |decimal exponent| <= 22 (one rounding of an
- * exact integer by an exact power of ten). Anything else is parsed by the correctly rounded stdlib parser.
- * r9 bit 1 records "more than 15 significant digits were seen" (bit 0 is the sign).
- */
-function xaRtF64pCntflag(lbl, acc) {
-  const __th_1 = acc;
-  const __th_2 = xaOp2("cmp-ri", 10n, 16n, __th_1);
-  const __th_3 = xaOp2("jcc", "l", lbl, __th_2);
-  const __th_4 = xaOp2("or-ri", 9n, 2n, __th_3);
-  return xaOp1("label", lbl, __th_4);
 }
 
 /** Branch to rt_f64p_slow whenever >15 significant digits or |exponent| > 22 exceeds single-rounding f64 fast-path exactness. */

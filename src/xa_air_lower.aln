@@ -413,6 +413,13 @@
          (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil attrs)))
     (cons vn (xa-air-l-st-set-vid-inst st (cdr vr) ins))))
 
+;; Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
+(def xa-air-l-emit1-facts (pfx ty op args facts st)
+  (let* ((vr (xa-air-l-fresh-val-loop pfx (xa-air-l-st-vid st) (xa-air-l-st-used st)))
+         (vn (car vr))
+         (ins (xa-air-mk-inst (list (list vn ty)) op args facts nil nil)))
+    (cons vn (xa-air-l-st-set-vid-inst st (cdr vr) ins))))
+
 ;; Convert SSA variable names into `(name "val")` instruction destination descriptors.
 (def xa-air-l-mk-dst-specs (vns acc)
   (if (null vns)
@@ -2177,7 +2184,7 @@
                        st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
          ((and mv-rt-p in-tail (fx< rcnt 0) (fx= (xa-air-l-st-adepth st1) 0)
-               (null (xa-air-l-st-cstack st1)))
+               (null (xa-air-l-st-cstack st1)) (null (xa-air-l-st-retguards st1)))
           (let ((st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil attrs) st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
          ((and mv-rt-p (fx> eff-mv 8))
@@ -2255,7 +2262,12 @@
           (let ((st1 (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)))
             (xa-air-l-return (list 'mv nil) in-tail want-mv kstk st1)))
          ((fx= retcnt 1)
-          (let ((r (xa-air-l-emit1 "r" "val" "call" (cons (list 'imm-sym fname) vargs) st0)))
+          ;; A callee with a fixnum return guard checks every value it returns (tail calls are only emitted when
+          ;; the target's guards cover the caller's), so its single result is known fix.
+          (let ((r (if (and (pairp callee-rg) (equal (car callee-rg) "fix"))
+                     (xa-air-l-emit1-facts "r" "val" "call" (cons (list 'imm-sym fname) vargs)
+                       (list "fix") st0)
+                     (xa-air-l-emit1 "r" "val" "call" (cons (list 'imm-sym fname) vargs) st0))))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          (t
           (let ((r (xa-air-l-emit-mv "r" (xa-air-l-retcnt-capacity retcnt)
@@ -5647,14 +5659,15 @@
           (xa-sb-put (nth 0 d) (str (nth 1 d)) acc)
           acc)))))
 
-;; Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`).
+;; Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+;; fixnum fact `"fix"`, which maps to kind "fix").
 (def xa-air-h2l-extract-fact-kind (facts)
   (if (null facts)
     nil
     (let ((f (car facts)))
       (cond
         ((stringp f)
-         (if (not (null (xa-air-kind-info f))) f (xa-air-h2l-extract-fact-kind (cdr facts))))
+         (if (or (equal f "fix") (not (null (xa-air-kind-info f)))) f (xa-air-h2l-extract-fact-kind (cdr facts))))
         ((and (pairp f) (equal (str (car f)) "kind") (pairp (cdr f)))
          (str (nth 1 f)))
         (t (xa-air-h2l-extract-fact-kind (cdr facts)))))))
@@ -5837,8 +5850,9 @@
       (xa-air-h2l-prop-param-kinds (cdr params) (cdr args) nkm))))
 
 ;; Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-;; after parameter guards).
-(def xa-air-h2l-prop-single-pred (blocks b nb pcnts pinfo kind-map)
+;; after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+;; have predecessors the terminator count misses and are skipped.
+(def xa-air-h2l-prop-single-pred (blocks b nb pcnts pinfo irefs kind-map)
   (if (fx>= b nb)
     kind-map
     (let* ((blk (vec-ref blocks b))
@@ -5846,7 +5860,7 @@
            (ps (xa-air-blk-params blk))
            (ch (xa-sb-get-val bname pcnts))
            (is-hnd (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-           (nkm (if (and (not is-hnd) (pairp ps) (not (null ch)) (fx= ch 1))
+           (nkm (if (and (not is-hnd) (pairp ps) (not (null ch)) (fx= ch 1) (null (xa-sb-get-val bname irefs)))
                   (let* ((ih (xa-sb-get-val bname pinfo))
                          (pred-b (car ih))
                          (eargs (cdr ih)))
@@ -5854,7 +5868,170 @@
                       (xa-air-h2l-prop-param-kinds ps eargs kind-map)
                       kind-map))
                   kind-map)))
-      (xa-air-h2l-prop-single-pred blocks (fx+ b 1) nb pcnts pinfo nkm))))
+      (xa-air-h2l-prop-single-pred blocks (fx+ b 1) nb pcnts pinfo irefs nkm))))
+
+;; Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
+(def xa-air-h2l-rec-edge-args (ops emap)
+  (if (null ops)
+    emap
+    (let ((opnd (car ops)))
+      (cond
+        ((eq (xa-air-v-op-tag opnd) 'blk-ref)
+         (let ((tname (nth 1 opnd)))
+           (xa-air-h2l-rec-edge-args (cdr ops)
+             (xa-sb-put tname (cons (nth 2 opnd) (xa-sb-get-val tname emap)) emap))))
+        ((and (pairp opnd) (eq (car opnd) 'sw-arm))
+         (xa-air-h2l-rec-edge-args (cons (nth 2 opnd) (cdr ops)) emap))
+        (t (xa-air-h2l-rec-edge-args (cdr ops) emap))))))
+
+;; Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+;; handlers, h.case arms) to `acc`.
+(def xa-air-h2l-mark-inst-blkrefs (ops acc)
+  (if (null ops)
+    acc
+    (let ((o (car ops)))
+      (cond
+        ((eq (xa-air-v-op-tag o) 'blk-ref)
+         (xa-air-h2l-mark-inst-blkrefs (cdr ops) (xa-sb-put (nth 1 o) t acc)))
+        ((and (pairp o) (eq (car o) 'sw-arm))
+         (xa-air-h2l-mark-inst-blkrefs (cons (nth 2 o) (cdr ops)) acc))
+        (t (xa-air-h2l-mark-inst-blkrefs (cdr ops) acc))))))
+
+;; Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
+(def xa-air-h2l-scan-inst-blkrefs (insts i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-h2l-scan-inst-blkrefs insts (fx+ i 1) n
+      (xa-air-h2l-mark-inst-blkrefs (xa-air-inst-args (vec-ref insts i)) acc))))
+
+;; One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
+(def xa-air-h2l-scan-edges (blocks b nb emap irefs)
+  (if (fx>= b nb)
+    (cons emap irefs)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (insts (xa-air-blk-insts blk))
+           (nemap (if (null term) emap (xa-air-h2l-rec-edge-args (xa-air-term-args term) emap)))
+           (nirefs (xa-air-h2l-scan-inst-blkrefs insts 0 (vec-len insts) irefs)))
+      (xa-air-h2l-scan-edges blocks (fx+ b 1) nb nemap nirefs))))
+
+;; True iff every recorded edge passes exactly np arguments.
+(def xa-air-h2l-mp-edges-arity-p (edges np)
+  (cond
+    ((null edges) t)
+    ((fx= (xa-list-len (car edges)) np) (xa-air-h2l-mp-edges-arity-p (cdr edges) np))
+    (t nil)))
+
+;; Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+;; that no instruction operand names and whose recorded edges all pass one argument per param.
+(def xa-air-h2l-mp-cands (blocks b nb emap irefs acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (bname (xa-air-blk-name blk))
+           (ps (xa-air-blk-params blk))
+           (edges (xa-sb-get-val bname emap))
+           (ok (and (pairp ps) (pairp edges)
+                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                    (null (xa-sb-get-val bname irefs))
+                    (xa-air-h2l-mp-edges-arity-p edges (xa-list-len ps)))))
+      (xa-air-h2l-mp-cands blocks (fx+ b 1) nb emap irefs
+        (if ok (cons (list bname ps edges) acc) acc)))))
+
+;; Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+(def xa-air-h2l-mp-cset-params (ps kind-map acc)
+  (if (null ps)
+    acc
+    (let ((pnm (nth 0 (car ps))))
+      (xa-air-h2l-mp-cset-params (cdr ps) kind-map
+        (if (or (xa-sb-has-p pnm kind-map) (not (equal (str (nth 1 (car ps))) "val"))) acc (xa-sb-put pnm t acc))))))
+
+;; Set of all not-yet-kinded params of the candidate blocks.
+(def xa-air-h2l-mp-cset (cands kind-map acc)
+  (if (null cands)
+    acc
+    (xa-air-h2l-mp-cset (cdr cands) kind-map (xa-air-h2l-mp-cset-params (nth 1 (car cands)) kind-map acc))))
+
+;; Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+;; Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+(def xa-air-h2l-mp-arg-kind (a kind-map cset pk)
+  (let ((tg (xa-air-v-op-tag a)))
+    (cond
+      ((eq tg 'imm-i) (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a)) "fix" 'none))
+      ((eq tg 'var)
+       (let* ((vn (xa-air-v-op-arg1 a))
+              (k (xa-sb-get-val vn kind-map)))
+         (cond
+           ((not (null k)) (if (equal k "fix") "fix" 'none))
+           ((xa-sb-has-p vn pk) (xa-sb-get-val vn pk))
+           ((xa-sb-has-p vn cset) 'top)
+           (t 'none))))
+      (t 'none))))
+
+;; Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+(def xa-air-h2l-mp-meet (acc k)
+  (cond
+    ((eq k 'top) acc)
+    ((eq acc 'top) k)
+    ((or (eq acc 'none) (eq k 'none)) 'none)
+    ((equal acc k) acc)
+    (t 'none)))
+
+;; Meet of argument j over every edge.
+(def xa-air-h2l-mp-edges-meet (edges j kind-map cset pk acc)
+  (if (or (null edges) (eq acc 'none))
+    acc
+    (xa-air-h2l-mp-edges-meet (cdr edges) j kind-map cset pk
+      (xa-air-h2l-mp-meet acc (xa-air-h2l-mp-arg-kind (nth j (car edges)) kind-map cset pk)))))
+
+;; Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+(def xa-air-h2l-mp-update-params (ps j edges kind-map cset pk changed)
+  (if (null ps)
+    (cons pk changed)
+    (let ((pnm (nth 0 (car ps))))
+      (if (not (xa-sb-has-p pnm cset))
+        (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset pk changed)
+        (let ((cur (if (xa-sb-has-p pnm pk) (xa-sb-get-val pnm pk) 'top))
+              (nk (xa-air-h2l-mp-edges-meet edges j kind-map cset pk 'top)))
+          (if (or (eq nk 'top) (equal nk cur))
+            (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset pk changed)
+            (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset (xa-sb-put pnm nk pk) t)))))))
+
+;; One pass over all candidate blocks; returns (pk . changed).
+(def xa-air-h2l-mp-pass (cands kind-map cset pk changed)
+  (if (null cands)
+    (cons pk changed)
+    (let* ((c (car cands))
+           (r (xa-air-h2l-mp-update-params (nth 1 c) 0 (nth 2 c) kind-map cset pk changed)))
+      (xa-air-h2l-mp-pass (cdr cands) kind-map cset (car r) (cdr r)))))
+
+;; Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+(def xa-air-h2l-mp-fix (cands kind-map cset pk iters)
+  (let ((r (xa-air-h2l-mp-pass cands kind-map cset pk nil)))
+    (cond
+      ((null (cdr r)) (car r))
+      ((fx<= iters 0) (map))
+      (t (xa-air-h2l-mp-fix cands kind-map cset (car r) (fx- iters 1))))))
+
+;; Copy the params that settled on a concrete kind into the kind map.
+(def xa-air-h2l-mp-merge (ks pk kind-map)
+  (if (null ks)
+    kind-map
+    (let ((k (xa-sb-get-val (car ks) pk)))
+      (xa-air-h2l-mp-merge (cdr ks) pk
+        (if (stringp k) (xa-sb-put (car ks) k kind-map) kind-map)))))
+
+;; Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+;; incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+;; some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+;; typed accumulators and counters.
+(def xa-air-h2l-prop-multi-pred (blocks nb sc kind-map)
+  (let* ((cands (xa-air-h2l-mp-cands blocks 1 nb (car sc) (cdr sc) nil))
+         (cset (xa-air-h2l-mp-cset cands kind-map (map))))
+    (if (fx= (map-len cset) 0)
+      kind-map
+      (let ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 2 (map-len cset)) 2))))
+        (xa-air-h2l-mp-merge (map-keys pk) pk kind-map)))))
 
 ;; Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 (def xa-air-h2l-resolve-var (vn subst steps)
@@ -7679,7 +7856,9 @@
          (u0r (xa-air-h2l-seed-params fparams (map) (map)))
          (sr (xa-air-h2l-seed-blks blocks 0 nb (car u0r) (map) (map) (cdr u0r) data-map))
          (preds (xa-air-h2l-scan-preds blocks 0 nb (map) (map)))
-         (kmap1 (xa-air-h2l-prop-single-pred blocks 1 nb (car preds) (cdr preds) (nth 3 sr)))
+         (escan (xa-air-h2l-scan-edges blocks 0 nb (map) (map)))
+         (kmap1 (xa-air-h2l-prop-multi-pred blocks nb escan
+                  (xa-air-h2l-prop-single-pred blocks 1 nb (car preds) (cdr preds) (cdr escan) (nth 3 sr))))
          (valtbl (xa-air-fn-valtbl fn))
          (elide-m (xa-air-h2l-f64-elide-set blocks nb valtbl (nth 2 sr) kmap1))
          (has-reg (xa-air-h2l-fn-has-region-p blocks 0 nb))
