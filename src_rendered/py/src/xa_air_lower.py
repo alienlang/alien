@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 527 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 662 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2053,9 +2053,21 @@ def xa_air_l_apply_retcnt_defs(defs, fn_ret_map, exact_m, fn_sigs, acc):
         rc = xa_sb_get_val(fname, fn_ret_map)
         caps = nth(3, d)
         fbip = (nth(10, d) if (xa_list_len(d) > 10) else None)
-        nd = [fname, params, rc, caps, nth(4, d), nth(5, d), nth(6, d), nth(7, d), nth(8, d), nth(9, d), fbip]
+        nd = xa_append_fast(
+            [fname, params, rc, caps, nth(4, d), nth(5, d), nth(6, d), nth(7, d), nth(8, d), nth(9, d), fbip],
+            xa_air_l_def_tail(d, 11)
+        )
         nsigs = xa_sb_put(fname, [xa_list_len(params), rc, caps, nth(7, d), xa_sb_get_val(fname, exact_m)], fn_sigs)
         return xa_air_l_apply_retcnt_defs(tail(defs), fn_ret_map, exact_m, nsigs, cons(nd, acc))
+
+# Optional trailing fields of a def record from index `k` on (`kst` at 11, struct guard info at 12), or nil.
+def xa_air_l_def_tail(d, k):
+    if (d is None):
+        return None
+    elif (k <= 0):
+        return d
+    else:
+        return xa_air_l_def_tail(tail(d), al_wrap((k - 1)))
 
 # Parse a top-level `def`/`defun` form into a normalized definition record with params, return guards,
 # caps, and stripped body.
@@ -2737,7 +2749,8 @@ def xa_air_l_lookup_var(vh, st):
 
 # Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 # mutated by `__xa_setq`.
-def xa_air_l_bind_lex(nm, ssa_var, env, st):
+def xa_air_l_bind_lex(nm, ssa_var, env, st0):
+    st = (st0 if (xa_air_l_st_fbip(st0) is None) else xa_air_l_uniq_bind(st0, nm, ssa_var))
     sq = xa_air_l_st_setqnames(st)
     if ((sq is None) or (xa_sb_has_p(nm, sq) is None)):
         return cons(xa_sb_put(nm, ssa_var, env), st)
@@ -2931,13 +2944,34 @@ def xa_air_l_emit_one_retguard(v, gk, st):
         btr = xa_air_l_fresh_blk("sgtr_", tail(bok))
         st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
         st2 = xa_air_l_open_blk(head(bl), None, None, st1)
-        lnr = xa_air_l_emit1("sgln", "val", "h.vec.len", [[sym("var"), v]], st2)
-        exr = xa_air_l_emit_int(al_wrap((nf + 1)), tail(lnr))
-        lck = xa_air_l_emit1("sglk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(exr)]], tail(exr))
+        raw_p = al_bool((not al_eq(head(gk), sym("struct"))))
+        lck = (
+            (
+                lambda hdr:
+                    (
+                        lambda szr:
+                            xa_air_l_emit1("sglk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
+                    )(xa_air_l_emit1("sgsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8]], tail(hdr)))
+            )(xa_air_l_emit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5]], st2))
+            if al_truthy(raw_p)
+            else (
+                lambda lnr:
+                    (
+                        lambda exr:
+                            xa_air_l_emit1("sglk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(exr)]], tail(exr))
+                    )(xa_air_l_emit_int(al_wrap((nf + 1)), tail(lnr)))
+            )(xa_air_l_emit1("sgln", "val", "h.vec.len", [[sym("var"), v]], st2))
+        )
         st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck))
         st4 = xa_air_l_open_blk(head(bt), None, None, st3)
-        z0r = xa_air_l_emit_int(0, st4)
-        t0r = xa_air_l_emit1("sgt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(z0r)]], tail(z0r))
+        t0r = (
+            xa_air_l_emit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), 3]], st4)
+            if al_truthy(raw_p)
+            else (
+                lambda z0r:
+                    xa_air_l_emit1("sgt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(z0r)]], tail(z0r))
+            )(xa_air_l_emit_int(0, st4))
+        )
         tgr = xa_air_l_quote_eval(string_to_symbol(tsym_str), tail(t0r))
         tck = xa_air_l_emit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
         __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bok), head(btr)), tail(tck))
@@ -3575,7 +3609,11 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
     elif al_eq(tag, sym("raw-f64-ref")):
         ci = nth(0, data)
         if numberp(ci):
-            r = xa_air_l_emit_raw_checked_ref(120, nth(0, vnames), ci, st)
+            r = (
+                xa_air_l_emit_raw_known_f64_ref(nth(0, vnames), ci, st)
+                if al_truthy(nth(3, data))
+                else xa_air_l_emit_raw_checked_ref(120, nth(0, vnames), ci, st)
+            )
             return xa_air_l_return([sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, tail(r))
         else:
             r = xa_air_l_emit1("rr", "val", "call.rt", cons([sym("imm-sym"), "rt_b_vec_ref"], xa_air_l_map_vars(vnames, None)), st)
@@ -3583,7 +3621,11 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
     elif al_eq(tag, sym("raw-i64-ref")):
         ci = nth(0, data)
         if numberp(ci):
-            r = xa_air_l_emit_raw_checked_ref(152, nth(0, vnames), ci, st)
+            r = (
+                xa_air_l_emit_raw_known_i64_ref(nth(0, vnames), ci, st)
+                if al_truthy(nth(3, data))
+                else xa_air_l_emit_raw_checked_ref(152, nth(0, vnames), ci, st)
+            )
             return xa_air_l_return([sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, tail(r))
         else:
             r = xa_air_l_emit1("rr", "val", "call.rt", cons([sym("imm-sym"), "rt_b_vec_ref"], xa_air_l_map_vars(vnames, None)), st)
@@ -4311,39 +4353,16 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                         cr = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", clo_args, cattrs, st_cap)
                         return cons(xa_air_ok(head(cr)), tail(cr))
 
-# Emit inline tag-5/subtag-216 type guards (trapping with `type` on failure) and `l.load` f64 unboxes
-# for raw-f64-struct constructor fields.
+# Unbox raw-f64-struct constructor fields: an `h.check` of kind `f64` (trapping with `type` like a field type guard;
+# dropped when the field is proven f64) then `h.f64.unbox`, which reuses the raw register of a same-block f64 result
+# whose box H->L lowering then elides.
 def xa_air_l_unbox_f64_loop(vnames, st, acc):
     if (vnames is None):
         return cons(reverse(acc), st)
     else:
         v = head(vnames)
-        wr = xa_air_l_emit1("fw", "i64", "l.val.bits", [[sym("var"), v]], st)
-        tgr = xa_air_l_emit1("ftg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
-        is5 = xa_air_l_emit1("f5_", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 5]], tail(tgr))
-        b5 = xa_air_l_fresh_blk("rf5_", tail(is5))
-        b216 = xa_air_l_fresh_blk("rfu_", tail(b5))
-        btrp = xa_air_l_fresh_blk("rft_", tail(b216))
-        st1 = xa_air_l_close_blk(xa_air_mk_term(
-            "br",
-            [[sym("var"), head(is5)], [sym("blk-ref"), head(b5), None], [sym("blk-ref"), head(btrp), None]],
-            None,
-            None
-        ), tail(btrp))
-        st2 = xa_air_l_open_blk(head(b5), None, None, st1)
-        hdrr = xa_air_l_emit1("fhdr", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5]], st2)
-        subr = xa_air_l_emit1("fsub", "i64", "l.and", [[sym("var"), head(hdrr)], [sym("imm-i"), 248]], tail(hdrr))
-        okf = xa_air_l_emit1("ff", "b1", "l.eq", [[sym("var"), head(subr)], [sym("imm-i"), 216]], tail(subr))
-        st3 = xa_air_l_close_blk(xa_air_mk_term(
-            "br",
-            [[sym("var"), head(okf)], [sym("blk-ref"), head(b216), None], [sym("blk-ref"), head(btrp), None]],
-            None,
-            None
-        ), tail(okf))
-        st4 = xa_air_l_open_blk(head(btrp), None, ["cold"], st3)
-        st5 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), st4)
-        st6 = xa_air_l_open_blk(head(b216), None, None, st5)
-        ur = xa_air_l_emit1("fu", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), v], [sym("imm-i"), 3]], st6)
+        cr = xa_air_l_emit1("fc", "val", "h.check", [[sym("imm-kind"), "f64"], [sym("var"), v]], st)
+        ur = xa_air_l_emit1("fu", "f64", "h.f64.unbox", [[sym("var"), head(cr)]], tail(cr))
         return xa_air_l_unbox_f64_loop(tail(vnames), tail(ur), cons(head(ur), acc))
 
 # Store unboxed `f64` or `i64` field values sequentially at byte offsets `16 + 8*i` of a freshly
@@ -4447,6 +4466,91 @@ def xa_air_l_emit_raw_i64_struct(tag_q, vnames, st):
     __th_1 = xa_air_l_emit_0("l.store", [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 8], [sym("var"), tag_v]], tail(pr))
     __th_2 = xa_air_l_store_raw_fields("i64", p, rvars, 0, __th_1)
     return xa_air_l_emit1("ris", "val", "l.tag", [[sym("var"), p], [sym("imm-i"), 5]], __th_2)
+
+# Lower constant-index `__xa_raw_f64_ref` on a raw f64 struct known to hold field `ci`: load the field and box it with
+# `h.f64.box` (elided by H->L lowering when only same-block f64 consumers use it).
+def xa_air_l_emit_raw_known_f64_ref(obj_v, ci, st):
+    fvr = xa_air_l_emit1("rfv", "f64", "l.load", [
+        [sym("imm-type"), "f64"],
+        [sym("var"), obj_v],
+        [sym("imm-i"), al_wrap((11 + al_wrap((al_wrap((ci - 1)) * 8))))]
+    ], st)
+    return xa_air_l_emit1("rfb", "val", "h.f64.box", [[sym("var"), head(fvr)]], tail(fvr))
+
+# Lower constant-index `__xa_raw_i64_ref` on a raw i64 struct known to hold field `ci`: load the field and box it as a
+# fixnum, or as a bignum through cold `rt_i64_to_val` when it does not fit.
+def xa_air_l_emit_raw_known_i64_ref(obj_v, ci, st):
+    rvr = xa_air_l_emit1("rrv", "i64", "l.load", [
+        [sym("imm-type"), "i64"],
+        [sym("var"), obj_v],
+        [sym("imm-i"), al_wrap((11 + al_wrap((al_wrap((ci - 1)) * 8))))]
+    ], st)
+    rv = head(rvr)
+    shr = xa_air_l_fresh_val("rsh_", tail(rvr))
+    ovfr = xa_air_l_fresh_val("rov_", tail(shr))
+    st1 = xa_air_l_emit_inst(xa_air_mk_inst(
+        [[head(shr), "i64"], [head(ovfr), "b1"]],
+        "l.mul.ovf",
+        [[sym("var"), rv], [sym("imm-i"), 8]],
+        None,
+        None,
+        None
+    ), tail(ovfr))
+    bo = xa_air_l_fresh_blk("rso_", st1)
+    bv = xa_air_l_fresh_blk("rsv_", tail(bo))
+    bj = xa_air_l_fresh_blk("rsj_", tail(bv))
+    st2 = xa_air_l_close_blk(xa_air_mk_term(
+        "br",
+        [[sym("var"), head(ovfr)], [sym("blk-ref"), head(bv), None], [sym("blk-ref"), head(bo), None]],
+        None,
+        None
+    ), tail(bj))
+    fwr = xa_air_l_emit1("rfx", "val", "l.fix.word", [[sym("var"), head(shr)]], xa_air_l_open_blk(head(bo), None, None, st2))
+    st3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(fwr)]]]], None, None), tail(fwr))
+    bvr = xa_air_l_emit1("rbg", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), rv]], xa_air_l_open_blk(head(bv), None, ["cold"], st3))
+    st4 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(bvr)]]]], None, None), tail(bvr))
+    resr = xa_air_l_fresh_val("rr_", st4)
+    return cons(head(resr), xa_air_l_open_blk(head(bj), [[head(resr), "val", None]], None, tail(resr)))
+
+# Field count of the raw struct (subtag `sub`) that symbol `e` names in `env` when it is a struct parameter whose
+# guard dominates the whole body (or was elided as proven): the third table of the function's FBIP slot. Else nil.
+def xa_air_l_known_raw_struct_nf(sub, e, env, st):
+    fb = xa_air_l_st_fbip(st)
+    if ((not pairp(fb)) or (not pairp(tail(fb))) or (not pairp(tail(tail(fb)))) or (not symbolp(e))):
+        return None
+    else:
+        km = nth(2, fb)
+        vh = xa_sb_get_val(symbol_to_string(e), env)
+        hit = (xa_sb_get_val(vh, km) if (stringp(vh) and (not (km is None))) else None)
+        if (pairp(hit) and al_equal(head(hit), sub)):
+            return tail(hit)
+        else:
+            return None
+
+# Map `(pname sub nf)` raw struct parameter entries through the entry environment to SSA name -> `(sub . nf)`.
+def xa_air_l_known_struct_map(kst, env, acc):
+    if (kst is None):
+        return acc
+    else:
+        vh = xa_sb_get_val(nth(0, head(kst)), env)
+        return xa_air_l_known_struct_map(tail(kst), env, (
+            xa_sb_put(vh, cons(nth(1, head(kst)), nth(2, head(kst))), acc)
+            if (stringp(vh) and numberp(nth(1, head(kst))))
+            else acc
+        ))
+
+# Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
+# depth 0 (the legacy `__u:<param>` seeds).
+def xa_air_l_uniq_param_map(kst, env, acc):
+    if (kst is None):
+        return acc
+    else:
+        vh = xa_sb_get_val(nth(0, head(kst)), env)
+        return xa_air_l_uniq_param_map(tail(kst), env, (
+            xa_sb_put(xa_air_l_uniq_key(nth(0, head(kst)), vh), cons(nth(2, head(kst)), 0), acc)
+            if (stringp(vh) and al_eq(nth(1, head(kst)), sym("uniq")))
+            else acc
+        ))
 
 # Lower constant-index `__xa_raw_{f64,i64}_ref`: check tag/subtag/size, load and box the raw field (with
 # overflow-to-bignum for i64), or fall back to `rt_b_vec_ref`.
@@ -5488,10 +5592,12 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                 else:
                     return xa_air_l_eval_args(args, env, sym("prim-h"), ["h.vec.new", in_tail, want_mv], kstk, st)
             elif al_equal(hn, "__xa_uniq"):
-                if (argc >= 2):
+                if (argc < 2):
+                    return xa_air_l_cont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
+                elif (al_truthy(in_tail) or (not al_equal(want_mv, 1)) or (not stringp(head(args)))):
                     return xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
                 else:
-                    return xa_air_l_cont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
+                    return xa_air_l_eval(nth(1, args), env, None, 1, cons([sym("uniq-mark"), head(args)], kstk), st)
             elif al_equal(hn, "lambda"):
                 if (argc < 2):
                     return xa_air_l_cont([sym("err"), "air-lower: lambda requires params and body"], kstk, st)
@@ -5542,16 +5648,18 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                 else:
                     idx_e = nth(1, args)
                     ci = (idx_e if (numberp(idx_e) and (idx_e >= 1) and (idx_e <= 6)) else None)
+                    knf = (None if (ci is None) else xa_air_l_known_raw_struct_nf(120, head(args), env, st))
                     eval_list = (args if (ci is None) else [head(args)])
-                    return xa_air_l_eval_args(eval_list, env, sym("raw-f64-ref"), [ci, in_tail, want_mv], kstk, st)
+                    return xa_air_l_eval_args(eval_list, env, sym("raw-f64-ref"), [ci, in_tail, want_mv, (numberp(knf) and al_bool((ci <= knf)))], kstk, st)
             elif al_equal(hn, "__xa_raw_i64_ref"):
                 if (not al_num_eq(argc, 2)):
                     return xa_air_l_cont([sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st)
                 else:
                     idx_e = nth(1, args)
                     ci = (idx_e if (numberp(idx_e) and (idx_e >= 1) and (idx_e <= 6)) else None)
+                    knf = (None if (ci is None) else xa_air_l_known_raw_struct_nf(152, head(args), env, st))
                     eval_list = (args if (ci is None) else [head(args)])
-                    return xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), [ci, in_tail, want_mv], kstk, st)
+                    return xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), [ci, in_tail, want_mv, (numberp(knf) and al_bool((ci <= knf)))], kstk, st)
             elif (al_equal(hn, "__xa_raw_f64_struct_p") or al_equal(hn, "__xa_raw_i64_struct_p")):
                 sub = (120 if al_equal(hn, "__xa_raw_f64_struct_p") else 152)
                 if (not al_num_eq(argc, 3)):
@@ -5805,6 +5913,10 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                         al_num_eq(argc, 3) and
                         al_truthy(xa_air_l_fbip_var_p(1, head(args), env, st))):
                         return xa_air_l_eval_args(args, env, sym("prim-call-rt"), ["rt_fbip_map_put", None, in_tail, want_mv], kstk, st)
+                    elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
+                        al_num_eq(argc, 3) and
+                        (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
+                        return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
                     else:
                         return xa_air_l_eval_args(args, env, tag, data, kstk, st)
 
@@ -5821,6 +5933,183 @@ def xa_air_l_fbip_var_p(kind_idx, arg_expr, env, st):
         else:
             vh = xa_sb_get_val(symbol_to_string(arg_expr), env)
             return (xa_sb_has_p(vh, fm) if stringp(vh) else None)
+
+# Element `i` of a list, or nil past its end.
+def xa_air_l_nth_or_nil(xs, i):
+    if (not pairp(xs)):
+        return None
+    elif (i <= 0):
+        return head(xs)
+    else:
+        return xa_air_l_nth_or_nil(tail(xs), al_wrap((i - 1)))
+
+# The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+def xa_air_l_st_set_fbip_at(st, i, v):
+    fb = xa_air_l_st_fbip(st)
+    return xa_air_l_st_set_fbip(st, [
+        (v if al_num_eq(i, 0) else xa_air_l_nth_or_nil(fb, 0)),
+        (v if al_num_eq(i, 1) else xa_air_l_nth_or_nil(fb, 1)),
+        (v if al_num_eq(i, 2) else xa_air_l_nth_or_nil(fb, 2)),
+        (v if al_num_eq(i, 3) else xa_air_l_nth_or_nil(fb, 3)),
+        (v if al_num_eq(i, 4) else xa_air_l_nth_or_nil(fb, 4))
+    ])
+
+# Key of a uniquely owned binding: the variable name and the SSA value it is bound to (so an alias under another
+# name, or a rebinding, never inherits the ownership).
+def xa_air_l_uniq_key(nm, v):
+    return (nm + (" " + v))
+
+# Record that the `__xa_uniq` (`!T` let initializer) result `v` owns a container of `base` at the current arena
+# depth; the binding that receives it (`xa-air-l-uniq-bind`) claims the ownership.
+def xa_air_l_uniq_pend(st, v, base):
+    pm = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 4)
+    return xa_air_l_st_set_fbip_at(st, 4, xa_sb_put(v, cons(base, xa_air_l_st_adepth(st)), ({} if (pm is None) else pm)))
+
+# Track unique ownership through a lexical binding of `nm` to `v`, mirroring the legacy `__u:` entries: binding a
+# pending `__xa_uniq` result makes `nm` its owner; any other binding of `nm` to `v` drops a stale ownership.
+def xa_air_l_uniq_bind(st, nm, v):
+    fb = xa_air_l_st_fbip(st)
+    um = xa_air_l_nth_or_nil(fb, 3)
+    pm = xa_air_l_nth_or_nil(fb, 4)
+    if (not stringp(v)):
+        return st
+    elif ((not (pm is None)) and al_truthy(xa_sb_has_p(v, pm))):
+        return xa_air_l_st_set_fbip_at(xa_air_l_st_set_fbip_at(st, 4, map_del(pm, v)), 3, xa_sb_put(xa_air_l_uniq_key(nm, v), xa_sb_get_val(v, pm), ({} if (um is None) else um)))
+    elif ((not (um is None)) and al_truthy(xa_sb_has_p(xa_air_l_uniq_key(nm, v), um))):
+        return xa_air_l_st_set_fbip_at(st, 3, map_del(um, xa_air_l_uniq_key(nm, v)))
+    else:
+        return st
+
+# Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
+def xa_air_l_uniq_sym_base(e, env, st):
+    um = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 3)
+    if ((um is None) or (not symbolp(e)) or (e is None) or al_eq(e, True)):
+        return None
+    else:
+        nm = symbol_to_string(e)
+        vh = xa_sb_get_val(nm, env)
+        ent = (xa_sb_get_val(xa_air_l_uniq_key(nm, vh), um) if stringp(vh) else None)
+        if (pairp(ent) and al_equal(tail(ent), xa_air_l_st_adepth(st))):
+            return head(ent)
+        else:
+            return None
+
+# Builtins always allocating a fresh container (as `xa-cg-fresh-prod-base`), mapped to its kind, else nil.
+def xa_air_l_uniq_fresh_base(bn, argc):
+    if al_equal(bn, "vec"):
+        return "vec"
+    elif ((al_equal(bn, "make-map") or al_equal(bn, "map")) and al_num_eq(argc, 0)):
+        return "map"
+    elif ((al_num_eq(argc, 2) and al_equal(bn, "i64-vec-make")) or
+        (al_num_eq(argc, 1) and al_equal(bn, "i64-vec-from-list"))):
+        return "i64-vec"
+    elif ((al_num_eq(argc, 1) and al_equal(bn, "f64-vec-from-list")) or
+        (al_num_eq(argc, 2) and
+            (al_equal(bn, "f64-vec-add") or al_equal(bn, "f64-vec-mul") or al_equal(bn, "f64-vec-scale")))):
+        return "f64-vec"
+    elif ((al_num_eq(argc, 1) and al_equal(bn, "f32-vec-from-list")) or
+        (al_num_eq(argc, 2) and
+            (al_equal(bn, "f32-vec-make") or al_equal(bn, "f32-vec-add") or al_equal(bn, "f32-vec-scale")))):
+        return "f32-vec"
+    elif ((al_num_eq(argc, 1) and al_equal(bn, "i32-vec-from-list")) or
+        (al_num_eq(argc, 2) and (al_equal(bn, "i32-vec-make") or al_equal(bn, "i32-vec-add")))):
+        return "i32-vec"
+    elif ((al_num_eq(argc, 1) and al_equal(bn, "u8-vec-from-list")) or
+        (al_num_eq(argc, 2) and al_equal(bn, "u8-vec-make"))):
+        return "u8-vec"
+    else:
+        return None
+
+# Argument index of the container an ownership-preserving update builtin returns (as `xa-cg-chain-upd-idx`), else -1.
+def xa_air_l_uniq_upd_idx(bn, argc):
+    if (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
+        return 2
+    elif (al_num_eq(argc, 3) and
+        (al_equal(bn, "put") or
+            al_equal(bn, "vec-set") or
+            al_equal(bn, "i64-vec-set") or
+            al_equal(bn, "f64-vec-set") or
+            al_equal(bn, "f32-vec-set") or
+            al_equal(bn, "i32-vec-set") or
+            al_equal(bn, "u8-vec-set") or
+            al_equal(bn, "map-put"))):
+        return 0
+    else:
+        return -1
+
+# Container kind of a uniquely owned value an expression yields (as `xa-cg-unique-expr-base`): an owning variable,
+# a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+def xa_air_l_uniq_expr_base(e, env, st):
+    if symbolp(e):
+        return xa_air_l_uniq_sym_base(e, env, st)
+    elif (not (pairp(e) and symbolp(head(e)) and al_truthy(xa_air_proper_list_p(e)))):
+        return None
+    else:
+        hn = symbol_to_string(head(e))
+        args = tail(e)
+        argc = xa_list_len(args)
+        if al_equal(hn, "__xa_uniq"):
+            if pairp(tail(args)):
+                return xa_air_l_uniq_expr_base(nth(1, args), env, st)
+            else:
+                return None
+        elif ((not al_truthy(xa_bi_alias_p(hn))) and
+            (al_truthy(xa_sb_has_p(hn, env)) or al_truthy(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st))))):
+            return None
+        else:
+            bn = xa_bi_name(hn)
+            fp = xa_air_l_uniq_fresh_base(bn, argc)
+            ui = (xa_air_l_uniq_upd_idx(bn, argc) if (fp is None) else -1)
+            if (not (fp is None)):
+                return fp
+            elif (ui >= 0):
+                return xa_air_l_uniq_expr_base(nth(ui, args), env, st)
+            else:
+                return None
+
+# In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container (as `xa-cg-poly-put`
+# and `xa-cg-fbip-3arg-lbl`), else nil.
+def xa_air_l_fbip_upd_lbl(hn, args, env, st):
+    bn = xa_bi_name(hn)
+    if al_equal(bn, "put"):
+        ub = xa_air_l_uniq_expr_base(head(args), env, st)
+        if al_equal(ub, "map"):
+            return "rt_fbip_map_put"
+        elif al_equal(ub, "i64-vec"):
+            return "rt_fbip_i64_vec_set"
+        elif al_equal(ub, "f64-vec"):
+            return "rt_fbip_f64_vec_set"
+        elif al_equal(ub, "f32-vec"):
+            return "rt_fbip_f32_vec_set"
+        elif al_equal(ub, "i32-vec"):
+            return "rt_fbip_i32_vec_set"
+        elif al_equal(ub, "u8-vec"):
+            return "rt_fbip_u8_vec_set"
+        elif al_equal(ub, "vec"):
+            return "rt_fbip_vec_set"
+        else:
+            return None
+    elif al_equal(bn, "f64-vec-axpy"):
+        if (xa_air_l_uniq_expr_base(nth(2, args), env, st) is None):
+            return None
+        else:
+            return "rt_fbip_f64_vec_axpy"
+    elif (not (al_equal(bn, "vec-set") or
+        al_equal(bn, "i64-vec-set") or
+        al_equal(bn, "f64-vec-set") or
+        al_equal(bn, "f32-vec-set") or
+        al_equal(bn, "i32-vec-set") or
+        al_equal(bn, "u8-vec-set") or
+        al_equal(bn, "map-put"))):
+        return None
+    elif (xa_air_l_uniq_expr_base(head(args), env, st) is None):
+        return None
+    elif al_equal(bn, "vec-set"):
+        return "rt_fbip_vec_set"
+    elif al_equal(bn, "map-put"):
+        return "rt_fbip_map_put"
+    else:
+        return ("rt_fbip_" + (al_sub(bn, 0, al_wrap((al_len(bn) - 8))) + "_vec_set"))
 
 # Map a list of certified FBIP parameter names through the function's entry environment into SSA-name lookup maps.
 def xa_air_l_fbip_bind_map(pnames, env, acc):
@@ -6157,8 +6446,8 @@ def xa_air_l_cont_term_pass_p(tag):
         )
     )
 
-# Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind, length (`nf + 1`), and slot-0 tag
-# checks returning `t` or `nil`.
+# Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
+# (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
 def xa_air_l_emit_raw_struct_p(v, sub, nf, tag_sym, in_tail, want_mv, rem, st):
     kind_str = ("raw-f64-struct" if al_num_eq(sub, 120) else "raw-i64-struct")
     kr = xa_air_l_emit1("rk", "b1", "h.is", [[sym("imm-kind"), kind_str], [sym("var"), v]], st)
@@ -6169,13 +6458,12 @@ def xa_air_l_emit_raw_struct_p(v, sub, nf, tag_sym, in_tail, want_mv, rem, st):
     bj = xa_air_l_fresh_blk("rsj_", tail(bf))
     st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(bl), head(bf), tail(bj)), tail(bj))
     st2 = xa_air_l_open_blk_mut(head(bl), None, None, st1)
-    lnr = xa_air_l_emit1("rln", "val", "h.vec.len", [[sym("var"), v]], st2)
-    exr = xa_air_l_emit_int(al_wrap((nf + 1)), tail(lnr))
-    lck = xa_air_l_emit1("rlk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(exr)]], tail(exr))
+    hdr = xa_air_l_emit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), -5]], st2)
+    szr = xa_air_l_emit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8]], tail(hdr))
+    lck = xa_air_l_emit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8 * al_wrap((nf + 2))))]], tail(szr))
     st3 = xa_air_l_close_blk(xa_air_l_br_term(head(lck), head(bt), head(bf), tail(lck)), tail(lck))
     st4 = xa_air_l_open_blk_mut(head(bt), None, None, st3)
-    zr = xa_air_l_emit_int(0, st4)
-    t0r = xa_air_l_emit1("rt0_", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(zr)]], tail(zr))
+    t0r = xa_air_l_emit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), v], [sym("imm-i"), 3]], st4)
     tgr = xa_air_l_quote_eval(tag_sym, tail(t0r))
     tck = xa_air_l_emit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
     st5 = xa_air_l_close_blk(xa_air_l_br_term(head(tck), head(bok), head(bf), tail(tck)), tail(tck))
@@ -6207,6 +6495,12 @@ def xa_air_l_cont(vres, kstk, st):
         elif al_eq(tag, sym("restore-mkeys")):
             st1 = xa_air_l_st_set_mut(st, nth(1, fr), xa_air_l_st_mutvals(st), xa_air_l_st_mutid(st))
             return xa_air_l_cont(vres, rem, st1)
+        elif al_eq(tag, sym("uniq-mark")):
+            return xa_air_l_cont(vres, rem, (
+                xa_air_l_uniq_pend(st, nth(1, vres), nth(1, fr))
+                if (al_eq(head(vres), sym("ok")) and stringp(nth(1, vres)))
+                else st
+            ))
         elif al_eq(tag, sym("seq")):
             return xa_air_l_eval_seq(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), rem, st)
         elif al_eq(tag, sym("args-next")):
@@ -7012,6 +7306,25 @@ def xa_air_l_bind_body_params_loop(params, bnames, env, bparams_acc):
         bnm = head(bnames)
         return xa_air_l_bind_body_params_loop(tail(params), tail(bnames), xa_sb_put(pnm, bnm, env), cons([bnm, "val", None], bparams_acc))
 
+# True when some parameter carries an imported `f64` fact (a closed-world elided guard); such a function keeps a
+# separate `body_0` self-tail-call header so the loop-carried f64 stays an unboxable block parameter.
+def xa_air_l_params_have_facts_p(params):
+    if (params is None):
+        return None
+    elif al_truthy(xa_air_v_in_list_p(["kind", "f64"], nth(2, head(params)))):
+        return True
+    else:
+        return xa_air_l_params_have_facts_p(tail(params))
+
+# Copy each function parameter's imported facts (closed-world elided guards) onto the matching `body_0` parameter.
+def xa_air_l_copy_param_facts(bparams, params, acc):
+    if (bparams is None):
+        return reverse(acc)
+    else:
+        bp = head(bparams)
+        pf = (nth(2, head(params)) if pairp(params) else None)
+        return xa_air_l_copy_param_facts(tail(bparams), (tail(params) if pairp(params) else None), cons((bp if (pf is None) else [nth(0, bp), nth(1, bp), pf]), acc))
+
 # Lower one top-level function definition into a complete AIR-H function record, including parameter
 # guards, body lowering, and block finalization.
 def xa_air_l_lower_def(def_item, st):
@@ -7025,13 +7338,15 @@ def xa_air_l_lower_def(def_item, st):
     rguards = nth(7, def_item)
     raw_pnames = nth(9, def_item)
     fbip_pnames = (nth(10, def_item) if (xa_list_len(def_item) > 10) else None)
+    kst = (nth(11, def_item) if (xa_list_len(def_item) > 11) else None)
     if (xa_list_len(params) > 1030):
         return cons(xa_air_err(("air-lower: Too many call arguments (max 1030) in " + fname)), st)
     elif (retcnt > 8):
         return cons(xa_air_err("values: more than 8 return values not supported"), st)
     else:
         has_pguards = xa_air_l_has_nonnil_p(pguards)
-        self_tgt = ("body_0" if al_truthy(has_pguards) else "entry")
+        use_body0 = (has_pguards if al_truthy(has_pguards) else xa_air_l_params_have_facts_p(params))
+        self_tgt = ("body_0" if al_truthy(use_body0) else "entry")
         sq = xa_air_l_scan_setq_names(body)
         eu0 = xa_air_l_seed_param_env(params, {}, {})
         used0 = tail(eu0)
@@ -7043,7 +7358,7 @@ def xa_air_l_lower_def(def_item, st):
                 lambda eu:
                     cons(nth(0, eu), nth(2, eu))
             )(xa_air_l_seed_param_env_mut(params, raw_pnames, {}, used0, st_ent))
-            if (not al_truthy(has_pguards))
+            if (not al_truthy(use_body0))
             else (
                 lambda gr:
                     (
@@ -7058,7 +7373,10 @@ def xa_air_l_lower_def(def_item, st):
                                                         lambda st2:
                                                             (
                                                                 lambda bb:
-                                                                    (lambda st3: cons(nth(0, bb), st3))(xa_air_l_open_blk("body_0", nth(1, bb), None, nth(2, bb)))
+                                                                    (
+                                                                        lambda st3:
+                                                                            cons(nth(0, bb), st3)
+                                                                    )(xa_air_l_open_blk("body_0", xa_air_l_copy_param_facts(nth(1, bb), params, None), None, nth(2, bb)))
                                                             )(xa_air_l_bind_body_params_mut(raw_pnames, bpnames, {}, None, st2))
                                                     )(tail(bvr))
                                             )(head(bvr))
@@ -7069,14 +7387,20 @@ def xa_air_l_lower_def(def_item, st):
         )
         st_body = (
             tail(prep)
-            if (fbip_pnames is None)
+            if ((fbip_pnames is None) and (kst is None))
             else (
                 lambda env0:
                     (
                         lambda rm:
                             (
                                 lambda mm:
-                                    xa_air_l_st_set_fbip(tail(prep), [rm, mm])
+                                    (
+                                        lambda km:
+                                            (
+                                                lambda um:
+                                                    xa_air_l_st_set_fbip(tail(prep), [rm, mm, km, um, None])
+                                            )((None if (kst is None) else xa_air_l_uniq_param_map(kst, env0, {})))
+                                    )((None if (kst is None) else xa_air_l_known_struct_map(kst, env0, {})))
                             )((
                                     None
                                     if (nth(1, fbip_pnames) is None)
@@ -7916,6 +8240,19 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                     if al_truthy(xa_cmod_o2_p(cmod))
                     else None
                 )
+                kst = xa_append_fast(
+                    (
+                        xa_air_l_cmod_raw_struct_params(use_params, ptypes, cmod, None)
+                        if al_truthy(guard_p)
+                        else None
+                    ),
+                    xa_air_l_cmod_uniq_params(fname, use_params, cmod)
+                )
+                sgi = (
+                    [body3, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
+                    if (al_truthy(guard_p) and (not al_truthy(traced_p)))
+                    else None
+                )
                 return xa_air_ok(
                     [
                         fname,
@@ -7928,9 +8265,45 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                         rguards,
                         has_ret,
                         nth(2, pinfo),
-                        fbip_pn
+                        fbip_pn,
+                        kst,
+                        sgi
                     ]
                 )
+
+# Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
+# affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
+def xa_air_l_cmod_uniq_params(fname, params, cmod):
+    uhit = xa_uq_utbl_get(fname, xa_cmod_utbl(cmod))
+    if ((uhit is None) or (not pairp(tail(uhit)))):
+        return None
+    else:
+        return xa_air_l_cmod_uniq_params_loop(params, head(tail(uhit)), None)
+
+# Zip parameter names with their unique container kinds.
+def xa_air_l_cmod_uniq_params_loop(params, puniqs, acc):
+    if ((params is None) or (not pairp(puniqs))):
+        return reverse(acc)
+    else:
+        pn = (symbol_to_string(head(params)) if symbolp(head(params)) else head(params))
+        return xa_air_l_cmod_uniq_params_loop(tail(params), tail(puniqs), (cons([pn, sym("uniq"), head(puniqs)], acc) if (stringp(pn) and stringp(head(puniqs))) else acc))
+
+# Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
+def xa_air_l_cmod_param_descs(params, ptypes, cmod, acc):
+    if (params is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cmod_param_descs(tail(params), (tail(ptypes) if pairp(ptypes) else None), cmod, cons((xa_air_l_cmod_struct_ret_guard(head(ptypes), cmod) if pairp(ptypes) else None), acc))
+
+# Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
+# fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+def xa_air_l_cmod_raw_struct_params(params, ptypes, cmod, acc):
+    if ((params is None) or (not pairp(ptypes))):
+        return reverse(acc)
+    else:
+        d = xa_air_l_cmod_struct_ret_guard(head(ptypes), cmod)
+        pn = (symbol_to_string(head(params)) if symbolp(head(params)) else head(params))
+        return xa_air_l_cmod_raw_struct_params(tail(params), tail(ptypes), cmod, (acc if (not (pairp(d) and stringp(pn))) else (cons([pn, 120, nth(1, d)], acc) if al_eq(head(d), sym("raw-f64-struct")) else (cons([pn, 152, nth(1, d)], acc) if al_eq(head(d), sym("raw-i64-struct")) else acc))))
 
 # Iterate over a compiler module's ordered function names to build normalized AIR def records and
 # signature entries.
@@ -7995,6 +8368,1333 @@ def xa_air_l_cmod_parse_opts(opts):
     else:
         return ["module", al_bool((not (opts is None))), None]
 
+# True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
+def xa_air_l_cw_list_k_p(k):
+    return (al_equal(k, "pair") or (al_equal(k, "nil") or al_equal(k, "list")))
+
+# True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself).
+def xa_air_l_cw_num_k_p(k):
+    return (al_equal(k, "fix") or (al_equal(k, "bigint") or (al_equal(k, "f64") or al_equal(k, "number"))))
+
+# True for a struct kind: `(S . desc)` for a value passing struct guard descriptor `desc` (`(raw-f64-struct nf tag)`,
+# `(raw-i64-struct nf tag)`, `(struct nf tag)`, `(adt base nvars)` or `(pvec)`, as `xa-air-l-cmod-struct-ret-guard`
+# builds them), or `(R lo hi)` for a vector whose slot 0 is a fixnum ADT tag in `[lo, hi]`.
+def xa_air_l_cw_st_p(k):
+    return (pairp(k) and (al_eq(head(k), sym("s")) or al_eq(head(k), sym("r"))))
+
+# AIR kind every value of struct kind `k` has: raw structs keep their subtag kind, the others are plain vectors.
+def xa_air_l_cw_st_base(k):
+    if (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("raw-f64-struct"))):
+        return "raw-f64-struct"
+    elif (al_eq(head(k), sym("s")) and al_eq(nth(1, k), sym("raw-i64-struct"))):
+        return "raw-i64-struct"
+    else:
+        return "vec"
+
+# Struct kind of a struct guard descriptor, else `'none`.
+def xa_air_l_cw_desc_kind(d):
+    if (pairp(d) and
+        (al_eq(head(d), sym("raw-f64-struct")) or
+            al_eq(head(d), sym("raw-i64-struct")) or
+            al_eq(head(d), sym("struct")) or
+            al_eq(head(d), sym("adt")) or
+            al_eq(head(d), sym("pvec")))):
+        return cons(sym("s"), d)
+    else:
+        return sym("none")
+
+# True when every value of struct kind `k` passes the struct guard of struct kind `g`: equal kinds, or an ADT tag
+# range inside the guard's `[base, base + nvars)`.
+def xa_air_l_cw_st_sat_p(k, g):
+    if al_equal(k, g):
+        return True
+    elif (pairp(k) and
+        al_eq(head(k), sym("r")) and
+        al_eq(head(g), sym("s")) and
+        al_eq(nth(1, g), sym("adt"))):
+        return (al_bool((nth(1, k) >= nth(2, g))) and al_bool((nth(2, k) < (nth(2, g) + nth(3, g)))))
+    else:
+        return None
+
+# Join of two struct kinds: an equal kind, the hull of two ADT tag ranges, an ADT guard kind covering a range, else
+# the join of their AIR kinds.
+def xa_air_l_cw_st_join(a, b):
+    if al_equal(a, b):
+        return a
+    elif (al_eq(head(a), sym("r")) and al_eq(head(b), sym("r"))):
+        return [
+            sym("r"),
+            (nth(1, a) if (nth(1, a) < nth(1, b)) else nth(1, b)),
+            (nth(2, a) if (nth(2, a) > nth(2, b)) else nth(2, b))
+        ]
+    elif (al_eq(head(a), sym("r")) and
+        al_eq(head(b), sym("s")) and
+        al_truthy(xa_air_l_cw_st_sat_p(a, b))):
+        return b
+    elif (al_eq(head(b), sym("r")) and
+        al_eq(head(a), sym("s")) and
+        al_truthy(xa_air_l_cw_st_sat_p(b, a))):
+        return a
+    else:
+        return xa_air_l_cw_join(xa_air_l_cw_st_base(a), xa_air_l_cw_st_base(b))
+
+# True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
+# struct kinds).
+def xa_air_l_cw_vec_k_p(k):
+    return (
+        True
+        if al_equal(k, "vec")
+        else (
+            True
+            if al_equal(k, "raw-f64-struct")
+            else (True if al_equal(k, "raw-i64-struct") else xa_air_l_cw_st_p(k))
+        )
+    )
+
+# True for a multiple-value kind `(mv k0 k1 ...)`.
+def xa_air_l_cw_mv_p(k):
+    return (pairp(k) and al_eq(head(k), sym("mv")))
+
+# Single-value view of a kind: slot 0 of a multiple-value kind (`nil` for zero values), else the kind itself.
+def xa_air_l_cw_k1(k):
+    if (not al_truthy(xa_air_l_cw_mv_p(k))):
+        return k
+    elif pairp(tail(k)):
+        return nth(1, k)
+    else:
+        return "nil"
+
+# Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
+def xa_air_l_cw_join_slots(as_, bs, acc):
+    if ((as_ is None) and (bs is None)):
+        return cons(sym("mv"), reverse(acc))
+    elif ((as_ is None) or (bs is None)):
+        return xa_air_l_cw_join_slots((tail(as_) if pairp(as_) else None), (tail(bs) if pairp(bs) else None), cons(sym("none"), acc))
+    else:
+        return xa_air_l_cw_join_slots(tail(as_), tail(bs), cons(xa_air_l_cw_join(head(as_), head(bs)), acc))
+
+# Least upper bound of two closed-world kinds: `'bot` is the identity, `'none` absorbs, multiple-value kinds join
+# slotwise (a single value counting as one slot), and mixed list, number or vec family kinds widen to their AIR union.
+def xa_air_l_cw_join(a, b):
+    if al_eq(a, sym("bot")):
+        return b
+    elif al_eq(b, sym("bot")):
+        return a
+    elif (al_eq(a, sym("none")) or al_eq(b, sym("none"))):
+        return sym("none")
+    elif (al_truthy(xa_air_l_cw_mv_p(a)) or al_truthy(xa_air_l_cw_mv_p(b))):
+        return xa_air_l_cw_join_slots((tail(a) if al_truthy(xa_air_l_cw_mv_p(a)) else [a]), (tail(b) if al_truthy(xa_air_l_cw_mv_p(b)) else [b]), None)
+    elif (al_truthy(xa_air_l_cw_st_p(a)) and al_truthy(xa_air_l_cw_st_p(b))):
+        return xa_air_l_cw_st_join(a, b)
+    elif al_truthy(xa_air_l_cw_st_p(a)):
+        if stringp(b):
+            return xa_air_l_cw_join(xa_air_l_cw_st_base(a), b)
+        else:
+            return sym("none")
+    elif al_truthy(xa_air_l_cw_st_p(b)):
+        if stringp(a):
+            return xa_air_l_cw_join(a, xa_air_l_cw_st_base(b))
+        else:
+            return sym("none")
+    elif ((not stringp(a)) or (not stringp(b))):
+        return sym("none")
+    elif al_equal(a, b):
+        return a
+    elif (al_truthy(xa_air_l_cw_list_k_p(a)) and al_truthy(xa_air_l_cw_list_k_p(b))):
+        return "list"
+    elif (al_truthy(xa_air_l_cw_num_k_p(a)) and al_truthy(xa_air_l_cw_num_k_p(b))):
+        return "number"
+    elif (al_truthy(xa_air_l_cw_vec_k_p(a)) and al_truthy(xa_air_l_cw_vec_k_p(b))):
+        return "vec"
+    else:
+        return sym("none")
+
+# True when every value of kind `k` passes the runtime check of guard kind `g`: an `h.check` kind or a struct guard
+# kind (`'bot` passes vacuously).
+def xa_air_l_cw_sat_p(k, g):
+    if al_eq(k, sym("bot")):
+        return True
+    elif al_truthy(xa_air_l_cw_st_p(g)):
+        return xa_air_l_cw_st_sat_p(k, g)
+    elif (al_truthy(xa_air_l_cw_st_p(k)) and stringp(g)):
+        return xa_air_l_cw_sat_p(xa_air_l_cw_st_base(k), g)
+    elif ((not stringp(k)) or (not stringp(g))):
+        return None
+    elif al_equal(k, g):
+        return True
+    elif al_equal(g, "list"):
+        return xa_air_l_cw_list_k_p(k)
+    elif al_equal(g, "number"):
+        return xa_air_l_cw_num_k_p(k)
+    elif al_equal(g, "vec"):
+        return xa_air_l_cw_vec_k_p(k)
+    else:
+        return None
+
+# Runtime kind of a quoted or self-evaluating datum.
+def xa_air_l_cw_datum_kind(d):
+    if (d is None):
+        return "nil"
+    elif f64p(d):
+        return "f64"
+    elif numberp(d):
+        if al_truthy(xa_air_l_fixnum_fits(d)):
+            return "fix"
+        else:
+            return "bigint"
+    elif stringp(d):
+        return "string"
+    elif symbolp(d):
+        return "symbol"
+    elif pairp(d):
+        return "pair"
+    elif vecp(d):
+        return "vec"
+    else:
+        return sym("none")
+
+# Kind proven by an AIR result fact (`fix`, `(kind K)` or `(tag 7)`), else `'none`.
+def xa_air_l_cw_fact_kind(f):
+    if al_equal(f, "fix"):
+        return "fix"
+    elif (pairp(f) and al_equal(head(f), "kind") and pairp(tail(f)) and stringp(nth(1, f))):
+        return nth(1, f)
+    elif (pairp(f) and al_equal(head(f), "tag") and pairp(tail(f)) and al_equal(nth(1, f), 7)):
+        return "nil"
+    else:
+        return sym("none")
+
+# Result kind of builtin `bn` applied to argument kinds `kinds` (`argc` of them): the AIR-H proven result fact of the
+# op or runtime routine `xa-air-l-plan-builtin-opts` lowers it to, refined for kind-preserving `put` and string `at`
+# (`'bot` for `error`, `'none` when unknown).
+def xa_air_l_cw_bi_kind(bn, argc, kinds):
+    hop = (xa_air_l_unary_h_op(bn) if (not (xa_air_l_unary_h_op(bn) is None)) else (xa_air_l_binary_h_op(bn) if (not (xa_air_l_binary_h_op(bn) is None)) else (xa_air_l_ternary_h_op(bn) if (not (xa_air_l_ternary_h_op(bn) is None)) else None)))
+    if (al_equal(bn, "error") or al_equal(bn, "__xa_contract_fail")):
+        return sym("bot")
+    elif (al_equal(bn, "not") or
+        al_equal(bn, "null") or
+        (not (xa_air_l_pred_kind(bn) is None)) or
+        (not (xa_air_l_cmp_op(bn) is None))):
+        return sym("none")
+    elif al_equal(bn, "fx-"):
+        return "fix"
+    elif (not (hop is None)):
+        return xa_air_l_cw_fact_kind(xa_air_opt_h_def_proven_fact(hop, None))
+    elif al_equal(bn, "list"):
+        if al_num_eq(argc, 0):
+            return "nil"
+        else:
+            return "pair"
+    elif al_equal(bn, "vec"):
+        return "vec"
+    elif (al_equal(bn, "cat") or al_equal(bn, "string-append")):
+        return "string"
+    elif al_equal(bn, "map"):
+        return "map"
+    elif al_equal(bn, "put"):
+        k0 = (head(kinds) if pairp(kinds) else sym("none"))
+        if al_eq(k0, sym("bot")):
+            return sym("bot")
+        elif al_truthy(xa_air_l_cw_vec_k_p(k0)):
+            return "vec"
+        elif (al_equal(k0, "map") or
+            al_equal(k0, "i64-vec") or
+            al_equal(k0, "f64-vec") or
+            al_equal(k0, "f32-vec") or
+            al_equal(k0, "i32-vec") or
+            al_equal(k0, "u8-vec")):
+            return k0
+        else:
+            return sym("none")
+    elif al_equal(bn, "at"):
+        if (not pairp(kinds)):
+            return sym("none")
+        elif al_eq(head(kinds), sym("bot")):
+            return sym("bot")
+        elif al_equal(head(kinds), "string"):
+            return "fix"
+        else:
+            return sym("none")
+    else:
+        bi = xa_air_l_rt_builtin(bn)
+        if (bi is None):
+            return sym("none")
+        else:
+            return xa_air_l_cw_fact_kind(xa_air_opt_h_rt_proven_fact(nth(2, bi)))
+
+# Struct kind of a raw struct constructor `(__xa_raw_{f64,i64}_struct 'tag f1 ... fn)`: its `n` fields and tag are
+# exactly what the struct guard checks (the plain raw kind when the tag is not a symbol).
+def xa_air_l_cw_raw_ctor_kind(f64_p, args, argc):
+    tg = (xa_air_l_unwrap_tag_sym(head(args)) if pairp(args) else None)
+    if (symbolp(tg) and (not (tg is None)) and (argc >= 2)):
+        return [
+            sym("s"),
+            (sym("raw-f64-struct") if al_truthy(f64_p) else sym("raw-i64-struct")),
+            al_wrap((argc - 1)),
+            symbol_to_string(tg)
+        ]
+    elif al_truthy(f64_p):
+        return "raw-f64-struct"
+    else:
+        return "raw-i64-struct"
+
+# Struct kind of a builtin `(vec x0 ...)` call whose first argument is a quoted symbol (a plain struct: length and
+# slot-0 tag fixed) or a fixnum literal (an ADT value with that tag), else nil.
+def xa_air_l_cw_vec_lit_kind(args, argc):
+    a0 = (head(args) if pairp(args) else None)
+    if (argc < 1):
+        return None
+    elif (pairp(a0) and
+        al_truthy(xa_air_proper_list_p(a0)) and
+        al_num_eq(xa_list_len(a0), 2) and
+        al_truthy(xa_air_l_sym_eq(head(a0), "quote")) and
+        symbolp(nth(1, a0)) and
+        (not (nth(1, a0) is None))):
+        return [sym("s"), sym("struct"), al_wrap((argc - 1)), symbol_to_string(nth(1, a0))]
+    elif (numberp(a0) and (not f64p(a0)) and al_truthy(xa_air_l_fixnum_fits(a0))):
+        return [sym("r"), a0, a0]
+    else:
+        return None
+
+# Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
+# every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
+def xa_air_l_cw_ret_kind(nm, ctx):
+    sig = xa_sb_get_val(nm, nth(1, ctx))
+    rg = (nth(3, sig) if (pairp(sig) and (xa_list_len(sig) >= 4)) else None)
+    if pairp(rg):
+        if (not ((tail(rg) is None) and al_equal(nth(1, sig), 1))):
+            return sym("none")
+        elif stringp(head(rg)):
+            return head(rg)
+        else:
+            return xa_air_l_cw_desc_kind(head(rg))
+    elif al_truthy(xa_sb_has_p(nm, nth(4, ctx))):
+        return xa_sb_get_val(nm, nth(4, ctx))
+    else:
+        return sym("none")
+
+# Replace slot `i` of the closed-world context `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+def xa_air_l_cw_ctx_set(ctx, i, v):
+    return [
+        (v if al_num_eq(i, 0) else nth(0, ctx)),
+        (v if al_num_eq(i, 1) else nth(1, ctx)),
+        (v if al_num_eq(i, 2) else nth(2, ctx)),
+        (v if al_num_eq(i, 3) else nth(3, ctx)),
+        (v if al_num_eq(i, 4) else nth(4, ctx)),
+        (v if al_num_eq(i, 5) else nth(5, ctx)),
+        (v if al_num_eq(i, 6) else nth(6, ctx))
+    ]
+
+# Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
+def xa_air_l_cw_escape(nm, ctx):
+    if al_truthy(xa_sb_has_p(nm, nth(0, ctx))):
+        return xa_air_l_cw_ctx_set(ctx, 3, xa_sb_put(nm, True, nth(3, ctx)))
+    else:
+        return ctx
+
+# While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
+# inferred kind re-queues it.
+def xa_air_l_cw_note_call(nm, ctx):
+    cur = nth(6, ctx)
+    if ((not stringp(cur)) or (not al_truthy(xa_sb_has_p(nm, nth(4, ctx))))):
+        return ctx
+    else:
+        cs = xa_sb_get_val(nm, nth(5, ctx))
+        if ((not (cs is None)) and al_truthy(xa_sb_has_p(cur, cs))):
+            return ctx
+        else:
+            return xa_air_l_cw_ctx_set(ctx, 5, xa_sb_put(nm, xa_sb_put(cur, True, ({} if (cs is None) else cs)), nth(5, ctx)))
+
+# Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
+# candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+def xa_air_l_cw_bind(nm, k, env, ctx):
+    sq = tail(env)
+    return cons(
+        cons(
+            xa_sb_put(
+                nm,
+                (sym("none") if ((not (sq is None)) and al_truthy(xa_sb_has_p(nm, sq))) else xa_air_l_cw_k1(k)),
+                head(env)
+            ),
+            sq
+        ),
+        xa_air_l_cw_escape(nm, ctx)
+    )
+
+# Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
+def xa_air_l_cw_bind_all(names, kinds, env, ctx):
+    if (names is None):
+        return cons(env, ctx)
+    else:
+        br = xa_air_l_cw_bind(head(names), (head(kinds) if pairp(kinds) else sym("none")), env, ctx)
+        return xa_air_l_cw_bind_all(tail(names), (tail(kinds) if pairp(kinds) else None), head(br), tail(br))
+
+# Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
+def xa_air_l_cw_bind_unknown(ps, env, ctx):
+    if (not pairp(ps)):
+        return cons(env, ctx)
+    else:
+        p = head(ps)
+        nm = (symbol_to_string(p) if symbolp(p) else (symbol_to_string(head(p)) if (pairp(p) and symbolp(head(p))) else None))
+        if (nm is None):
+            return xa_air_l_cw_bind_unknown(tail(ps), env, ctx)
+        else:
+            br = xa_air_l_cw_bind(nm, sym("none"), env, ctx)
+            return xa_air_l_cw_bind_unknown(tail(ps), head(br), tail(br))
+
+# Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
+# value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
+def xa_air_l_cw_bind_mv(vars, p, env, ctx):
+    if (not pairp(vars)):
+        return cons(env, ctx)
+    else:
+        v = head(vars)
+        nm = (symbol_to_string(v) if symbolp(v) else None)
+        k = (sym("bot") if al_eq(p, sym("bot")) else ((nth(1, p) if pairp(tail(p)) else sym("none")) if al_truthy(xa_air_l_cw_mv_p(p)) else p))
+        np = (sym("bot") if al_eq(p, sym("bot")) else ((cons(sym("mv"), tail(tail(p))) if pairp(tail(p)) else sym("none")) if al_truthy(xa_air_l_cw_mv_p(p)) else sym("none")))
+        br = (cons(env, ctx) if (nm is None) else xa_air_l_cw_bind(nm, k, env, ctx))
+        return xa_air_l_cw_bind_mv(tail(vars), np, head(br), tail(br))
+
+# Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
+# other captured variable keeps its kind).
+def xa_air_l_cw_forget(names, vm):
+    if (names is None):
+        return vm
+    elif al_truthy(xa_sb_has_p(head(names), vm)):
+        return xa_air_l_cw_forget(tail(names), xa_sb_put(head(names), sym("none"), vm))
+    else:
+        return xa_air_l_cw_forget(tail(names), vm)
+
+# Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
+def xa_air_l_cw_sym_kind(e, env, ctx):
+    nm = symbol_to_string(e)
+    vm = head(env)
+    if al_truthy(xa_bi_alias_p(nm)):
+        return cons("closure", ctx)
+    elif al_truthy(xa_sb_has_p(nm, vm)):
+        return cons(xa_sb_get_val(nm, vm), ctx)
+    elif al_eq(e, True):
+        return cons("symbol", ctx)
+    elif al_truthy(xa_sb_has_p(nm, nth(0, ctx))):
+        return cons("closure", xa_air_l_cw_escape(nm, ctx))
+    elif al_truthy(xa_sb_has_p(nm, nth(1, ctx))):
+        return cons("closure", ctx)
+    elif al_equal(nm, "nil"):
+        return cons("nil", ctx)
+    elif al_equal(nm, "t"):
+        return cons("symbol", ctx)
+    else:
+        return cons(sym("none"), ctx)
+
+# Prepend frames evaluating `exprs` left to right, leaving one kind per expression on the kind stack.
+def xa_air_l_cw_push_args(exprs, env, ks):
+    return xa_air_l_cw_push_args_rev(reverse(exprs), env, ks)
+
+# Prepend `ev` frames for reversed expressions `rexprs`, so the first expression ends up on top.
+def xa_air_l_cw_push_args_rev(rexprs, env, ks):
+    if (rexprs is None):
+        return ks
+    else:
+        return xa_air_l_cw_push_args_rev(tail(rexprs), env, cons([sym("ev"), head(rexprs), env], ks))
+
+# Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
+# body yields `nil`.
+def xa_air_l_cw_push_seq(body, env, ks):
+    if (body is None):
+        return cons([sym("push"), "nil"], ks)
+    else:
+        return xa_air_l_cw_push_seq_rev(reverse(body), env, ks, True)
+
+# Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
+def xa_air_l_cw_push_seq_rev(rbody, env, ks, last_p):
+    if (rbody is None):
+        return ks
+    else:
+        return xa_air_l_cw_push_seq_rev(tail(rbody), env, (
+            cons([sym("ev"), head(rbody), env], ks)
+            if al_truthy(last_p)
+            else cons([sym("ev"), head(rbody), env], cons([sym("pop")], ks))
+        ), None)
+
+# Pop `n` kinds, returning `(kinds-in-push-order . rest)`.
+def xa_air_l_cw_take(vs, n, acc):
+    if ((n <= 0) or (vs is None)):
+        return cons(acc, vs)
+    else:
+        return xa_air_l_cw_take(tail(vs), al_wrap((n - 1)), cons(head(vs), acc))
+
+# Drop `n` kinds from the kind stack.
+def xa_air_l_cw_drop(vs, n):
+    if ((n <= 0) or (vs is None)):
+        return vs
+    else:
+        return xa_air_l_cw_drop(tail(vs), al_wrap((n - 1)))
+
+# Pop `n` kinds and push their join.
+def xa_air_l_cw_pop_join(vs, n, acc):
+    if ((n <= 0) or (vs is None)):
+        return cons(acc, vs)
+    else:
+        return xa_air_l_cw_pop_join(tail(vs), al_wrap((n - 1)), xa_air_l_cw_join(acc, head(vs)))
+
+# Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
+def xa_air_l_cw_bi_head(hd, env, ctx):
+    if ((hd is None) or (not symbolp(hd))):
+        return None
+    else:
+        hn = symbol_to_string(hd)
+        if al_truthy(xa_bi_alias_p(hn)):
+            return xa_bi_name(hn)
+        elif (al_truthy(xa_sb_has_p(hn, head(env))) or al_truthy(xa_sb_has_p(hn, nth(1, ctx)))):
+            return None
+        else:
+            return hn
+
+# Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
+# (`__xa_setq`) or unbound names alone.
+def xa_air_l_cw_narrow(x, k, env):
+    nm = symbol_to_string(x)
+    vm = head(env)
+    sq = tail(env)
+    if ((not al_truthy(xa_sb_has_p(nm, vm))) or
+        ((not (sq is None)) and al_truthy(xa_sb_has_p(nm, sq))) or
+        al_truthy(xa_air_l_cw_sat_p(xa_sb_get_val(nm, vm), k))):
+        return env
+    else:
+        return cons(xa_sb_put(nm, k, vm), sq)
+
+# Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
+# `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
+def xa_air_l_cw_refine_atom(tst, env, ctx):
+    if (pairp(tst) and
+        symbolp(head(tst)) and
+        al_truthy(xa_air_proper_list_p(tst)) and
+        al_num_eq(xa_list_len(tst), 4) and
+        (al_equal(str(head(tst)), "__xa_raw_f64_struct_p") or
+            al_equal(str(head(tst)), "__xa_raw_i64_struct_p")) and
+        symbolp(nth(1, tst)) and
+        (not (nth(1, tst) is None)) and
+        (not al_eq(nth(1, tst), True)) and
+        numberp(nth(2, tst)) and
+        (not f64p(nth(2, tst))) and
+        al_truthy(xa_air_l_fixnum_fits(nth(2, tst))) and
+        (nth(2, tst) >= 1) and
+        symbolp(xa_air_l_unwrap_tag_sym(nth(3, tst))) and
+        (not (xa_air_l_unwrap_tag_sym(nth(3, tst)) is None))):
+        return cons(
+            xa_air_l_cw_narrow(nth(1, tst), [
+                sym("s"),
+                (
+                    sym("raw-f64-struct")
+                    if al_equal(str(head(tst)), "__xa_raw_f64_struct_p")
+                    else sym("raw-i64-struct")
+                ),
+                nth(2, tst),
+                symbol_to_string(xa_air_l_unwrap_tag_sym(nth(3, tst)))
+            ], env),
+            env
+        )
+    elif (symbolp(tst) and
+        (not (tst is None)) and
+        (not al_eq(tst, True)) and
+        al_equal(xa_sb_get_val(symbol_to_string(tst), head(env)), "list")):
+        return cons(xa_air_l_cw_narrow(tst, "pair", env), env)
+    elif (pairp(tst) and
+        pairp(tail(tst)) and
+        (tail(tail(tst)) is None) and
+        symbolp(nth(1, tst)) and
+        (not (nth(1, tst) is None)) and
+        (not al_eq(nth(1, tst), True))):
+        bn = xa_air_l_cw_bi_head(head(tst), env, ctx)
+        k = (None if (bn is None) else xa_air_l_pred_kind(bn))
+        if (k is None):
+            return cons(env, env)
+        else:
+            return cons(xa_air_l_cw_narrow(nth(1, tst), k, env), env)
+    else:
+        return cons(env, env)
+
+# Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
+def xa_air_l_cw_refine_and(conj, env, ctx):
+    if (not pairp(conj)):
+        return env
+    else:
+        return xa_air_l_cw_refine_and(tail(conj), head(xa_air_l_cw_refine_atom(head(conj), env, ctx)), ctx)
+
+# Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
+def xa_air_l_cw_refine(tst, env, ctx):
+    bn = (
+        xa_air_l_cw_bi_head(head(tst), env, ctx)
+        if (pairp(tst) and al_truthy(xa_air_proper_list_p(tst)))
+        else None
+    )
+    if ((al_equal(bn, "null") or al_equal(bn, "not")) and
+        pairp(tail(tst)) and
+        (tail(tail(tst)) is None)):
+        r = xa_air_l_cw_refine_atom(nth(1, tst), env, ctx)
+        return cons(tail(r), head(r))
+    elif al_equal(bn, "and"):
+        return cons(xa_air_l_cw_refine_and(tail(tst), env, ctx), env)
+    else:
+        return xa_air_l_cw_refine_atom(tst, env, ctx)
+
+# Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
+def xa_air_l_cw_and_scopes(args, env, ctx, acc):
+    if (not pairp(args)):
+        return acc
+    else:
+        return xa_air_l_cw_and_scopes(tail(args), head(xa_air_l_cw_refine_atom(head(args), env, ctx)), ctx, cons(cons(head(args), env), acc))
+
+# Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
+def xa_air_l_cw_push_scoped_rev(rpairs, ks, last_p):
+    if (rpairs is None):
+        return ks
+    else:
+        return xa_air_l_cw_push_scoped_rev(tail(rpairs), (
+            cons([sym("ev"), head(head(rpairs)), tail(head(rpairs))], ks)
+            if al_truthy(last_p)
+            else cons([sym("ev"), head(head(rpairs)), tail(head(rpairs))], cons([sym("pop")], ks))
+        ), None)
+
+# True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
+def xa_air_l_cw_cond_has_def(cls, env, fn_sigs):
+    if (cls is None):
+        return None
+    elif (pairp(head(cls)) and
+        al_truthy((
+            lambda tst:
+                al_or(
+                    xa_air_l_is_cond_default_p(tst, head(env), fn_sigs),
+                    lambda: (pairp(tail(head(cls))) and (numberp(tst) or stringp(tst)))
+                )
+        )(head(head(cls))))):
+        return True
+    else:
+        return xa_air_l_cw_cond_has_def(tail(cls), env, fn_sigs)
+
+# Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
+# any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
+def xa_air_l_cw_push_cond_rev(rcls, env, ctx, ks):
+    if (rcls is None):
+        return ks
+    else:
+        cl = head(rcls)
+        fn_sigs = nth(1, ctx)
+        return xa_air_l_cw_push_cond_rev(tail(rcls), env, ctx, (
+            cons([sym("push"), sym("none")], ks)
+            if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl))))
+            else (
+                lambda tst:
+                    (
+                        lambda body:
+                            (
+                                lambda dflt:
+                                    (cons([sym("push"), "symbol"], ks) if (al_truthy(dflt) and (body is None)) else (xa_air_l_cw_push_seq(body, env, ks) if al_truthy(dflt) else (cons([sym("ev"), tst, env], ks) if (body is None) else cons(
+                                        [sym("ev"), tst, env],
+                                        cons([sym("pop")], xa_air_l_cw_push_seq(body, head(xa_air_l_cw_refine(tst, env, ctx)), ks))
+                                    ))))
+                            )(al_or(
+                                    xa_air_l_is_cond_default_p(tst, head(env), fn_sigs),
+                                    lambda: (al_bool((not (body is None))) and (numberp(tst) or stringp(tst)))
+                                ))
+                    )(tail(cl))
+            )(head(cl))
+        ))
+
+# Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
+def xa_air_l_cw_push_case_rev(rcls, env, ks):
+    if (rcls is None):
+        return ks
+    else:
+        cl = head(rcls)
+        return xa_air_l_cw_push_case_rev(tail(rcls), env, (
+            cons([sym("push"), sym("none")], ks)
+            if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl))))
+            else xa_air_l_cw_push_seq(tail(cl), env, ks)
+        ))
+
+# True when some `case` clause is a `t`/`else` default.
+def xa_air_l_cw_case_has_def(cls):
+    if (cls is None):
+        return None
+    elif (pairp(head(cls)) and al_truthy(xa_air_l_is_case_default_p(head(head(cls))))):
+        return True
+    else:
+        return xa_air_l_cw_case_has_def(tail(cls))
+
+# Collect `(name rhs)` pairs of a `let` binding list via `xa-air-l-let-bind-name`, or `'bad` for a malformed binding.
+def xa_air_l_cw_let_pairs(bs, acc):
+    if (bs is None):
+        return reverse(acc)
+    elif (not pairp(bs)):
+        return sym("bad")
+    else:
+        b0 = xa_air_l_let_bind_name(head(bs))
+        if (b0 is None):
+            return sym("bad")
+        else:
+            return xa_air_l_cw_let_pairs(tail(bs), cons(b0, acc))
+
+# Project the names (`which` = 0) or right-hand sides (`which` = 1) of `(name rhs)` binding pairs.
+def xa_air_l_cw_pair_col(ps, which, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_pair_col(tail(ps), which, cons(nth(which, head(ps)), acc))
+
+# Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
+def xa_air_l_cw_lets_step(bs, body, env, ks, vs, ctx):
+    if (bs is None):
+        return xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, ks), vs, ctx)
+    else:
+        b0 = (xa_air_l_let_bind_name(head(bs)) if pairp(bs) else None)
+        if (b0 is None):
+            return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+        else:
+            return xa_air_l_cw_ev(nth(1, b0), env, cons([sym("lets"), head(b0), tail(bs), body, env], ks), vs, ctx)
+
+# Queue the next `->>` step as a call whose last argument is the threaded value already on the kind stack, resolving
+# the step head like `xa-air-l-eval-thread-step`.
+def xa_air_l_cw_thread(steps, env, ks, vs, ctx):
+    if (steps is None):
+        return xa_air_l_cw_run(ks, vs, ctx)
+    else:
+        step = head(steps)
+        hd = (head(step) if pairp(step) else step)
+        eargs = (tail(step) if pairp(step) else None)
+        argc = al_wrap((xa_list_len(eargs) + 1))
+        k1 = cons([sym("thread"), tail(steps), env], ks)
+        if ((hd is None) or (not symbolp(hd))):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(cons(hd, eargs), env, cons([sym("popn"), al_wrap((argc + 1)), sym("none")], k1)), vs, ctx)
+        else:
+            hn = symbol_to_string(hd)
+            if al_truthy(xa_bi_alias_p(hn)):
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), xa_bi_name(hn), argc], k1)), vs, ctx)
+            elif al_truthy(xa_sb_has_p(hn, head(env))):
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, ctx)
+            elif al_truthy(xa_sb_has_p(hn, nth(1, ctx))):
+                if al_num_eq(argc, nth(0, xa_sb_get_val(hn, nth(1, ctx)))):
+                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("callt"), hn, argc], k1)), vs, ctx)
+                else:
+                    return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("popn"), argc, sym("none")], k1)), vs, xa_air_l_cw_escape(hn, ctx))
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons([sym("bit"), hn, argc], k1)), vs, ctx)
+
+# Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
+# function (a direct call site, or an escape on an arity mismatch), then builtin.
+def xa_air_l_cw_ev_call(hn, args, argc, env, ks, vs, ctx):
+    if ((al_equal(hn, "vec") or al_equal(hn, "__xa_b_vec")) and
+        (not al_truthy(xa_sb_has_p(hn, head(env)))) and
+        (al_truthy(xa_bi_alias_p(hn)) or (not al_truthy(xa_sb_has_p(hn, nth(1, ctx))))) and
+        (not (xa_air_l_cw_vec_lit_kind(args, argc) is None))):
+        return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, xa_air_l_cw_vec_lit_kind(args, argc)], ks)), vs, ctx)
+    elif al_truthy(xa_bi_alias_p(hn)):
+        return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("bi"), xa_bi_name(hn), argc], ks)), vs, ctx)
+    elif al_truthy(xa_sb_has_p(hn, head(env))):
+        return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)
+    elif al_truthy(xa_sb_has_p(hn, nth(1, ctx))):
+        if al_num_eq(argc, nth(0, xa_sb_get_val(hn, nth(1, ctx)))):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("call"), hn, argc], ks)), vs, ctx)
+        else:
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, xa_air_l_cw_escape(hn, ctx))
+    else:
+        return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("bi"), hn, argc], ks)), vs, ctx)
+
+# Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
+# lowering rejects it anyway).
+def xa_air_l_cw_ev_list(e, env, ks, vs, ctx):
+    if (not al_truthy(xa_air_proper_list_p(e))):
+        return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+    else:
+        hd = head(e)
+        args = tail(e)
+        argc = xa_list_len(args)
+        hn = (symbol_to_string(hd) if symbolp(hd) else "")
+        if (not symbolp(hd)):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(e, env, cons([sym("popn"), al_wrap((argc + 1)), sym("none")], ks)), vs, ctx)
+        elif al_equal(hn, "quote"):
+            return xa_air_l_cw_run(ks, cons((xa_air_l_cw_datum_kind(head(args)) if al_num_eq(argc, 1) else sym("none")), vs), ctx)
+        elif al_equal(hn, "__xa_vec_lit"):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, "vec"], ks)), vs, ctx)
+        elif al_equal(hn, "__xa_uniq"):
+            if (argc >= 2):
+                return xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)
+            else:
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+        elif al_equal(hn, "lambda"):
+            if ((argc < 2) or (not al_truthy(xa_air_proper_list_p(head(args))))):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                lsq = xa_air_l_scan_setq_names(tail(args))
+                lvm = (head(env) if (lsq is None) else xa_air_l_cw_forget(map_keys(lsq), head(env)))
+                br = xa_air_l_cw_bind_unknown(head(args), cons(lvm, lsq), ctx)
+                return xa_air_l_cw_run(xa_air_l_cw_push_seq(tail(args), head(br), cons([sym("popn"), 1, "closure"], ks)), vs, tail(br))
+        elif al_equal(hn, "__xa_while"):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)
+        elif al_equal(hn, "values"):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("values"), argc], ks)), vs, ctx)
+        elif al_equal(hn, "__xa_setq"):
+            if al_num_eq(argc, 2):
+                return xa_air_l_cw_ev(nth(1, args), env, cons([sym("popn"), 1, sym("none")], ks), vs, ctx)
+            else:
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+        elif (al_equal(hn, "__xa_raw_f64_struct") or al_equal(hn, "__xa_raw_i64_struct")):
+            if (argc < 1):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(tail(args), env, cons(
+                    [
+                        sym("popn"),
+                        al_wrap((argc - 1)),
+                        xa_air_l_cw_raw_ctor_kind(al_equal(hn, "__xa_raw_f64_struct"), args, argc)
+                    ],
+                    ks
+                )), vs, ctx)
+        elif al_equal(hn, "__xa_raw_f64_ref"):
+            if (not al_num_eq(argc, 2)):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            elif al_truthy((
+                lambda ix:
+                    (
+                        (
+                            (al_bool((ix >= 1)) if al_truthy(xa_air_l_fixnum_fits(ix)) else None)
+                            if (not f64p(ix))
+                            else None
+                        )
+                        if numberp(ix)
+                        else None
+                    )
+            )(nth(1, args))):
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("rawref")], ks)), vs, ctx)
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), 2, sym("none")], ks)), vs, ctx)
+        elif (al_equal(hn, "__xa_raw_i64_ref") or
+            al_equal(hn, "__xa_raw_f64_struct_p") or
+            al_equal(hn, "__xa_raw_i64_struct_p")):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)
+        elif al_equal(hn, "->>"):
+            if (argc < 1):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                return xa_air_l_cw_ev(head(args), env, cons([sym("thread"), tail(args), env], ks), vs, ctx)
+        elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
+            return xa_air_l_cw_run(xa_air_l_cw_push_seq(args, env, ks), vs, ctx)
+        elif al_equal(hn, "let"):
+            ps = (
+                xa_air_l_cw_let_pairs(head(args), None)
+                if (pairp(args) and al_truthy(xa_air_proper_list_p(head(args))))
+                else sym("bad")
+            )
+            if al_eq(ps, sym("bad")):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(xa_air_l_cw_pair_col(ps, 1, None), env, cons([sym("letb"), xa_air_l_cw_pair_col(ps, 0, None), tail(args), env], ks)), vs, ctx)
+        elif al_equal(hn, "let*"):
+            if (pairp(args) and al_truthy(xa_air_proper_list_p(head(args)))):
+                return xa_air_l_cw_lets_step(head(args), tail(args), env, ks, vs, ctx)
+            else:
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+        elif al_equal(hn, "if"):
+            if ((argc < 2) or (argc > 3)):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                rf = xa_air_l_cw_refine(nth(0, args), env, ctx)
+                return xa_air_l_cw_ev(nth(0, args), env, cons(
+                    [sym("pop")],
+                    cons(
+                        [sym("ev"), nth(1, args), head(rf)],
+                        cons(
+                            ([sym("ev"), nth(2, args), tail(rf)] if al_num_eq(argc, 3) else [sym("push"), "nil"]),
+                            cons([sym("join"), 2], ks)
+                        )
+                    )
+                ), vs, ctx)
+        elif al_equal(hn, "cond"):
+            hasdef = xa_air_l_cw_cond_has_def(args, env, nth(1, ctx))
+            tail_2 = (
+                cons([sym("join"), argc], ks)
+                if al_truthy(hasdef)
+                else cons([sym("push"), "nil"], cons([sym("join"), al_wrap((argc + 1))], ks))
+            )
+            return xa_air_l_cw_run(xa_air_l_cw_push_cond_rev(reverse(args), env, ctx, tail_2), vs, ctx)
+        elif al_equal(hn, "case"):
+            if (argc < 1):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                cls = tail(args)
+                ncl = xa_list_len(cls)
+                tail_2 = (
+                    cons([sym("join"), ncl], ks)
+                    if al_truthy(xa_air_l_cw_case_has_def(cls))
+                    else cons([sym("push"), "nil"], cons([sym("join"), al_wrap((ncl + 1))], ks))
+                )
+                return xa_air_l_cw_ev(head(args), env, cons([sym("pop")], xa_air_l_cw_push_case_rev(reverse(cls), env, tail_2)), vs, ctx)
+        elif al_equal(hn, "and"):
+            if (args is None):
+                return xa_air_l_cw_run(ks, cons("symbol", vs), ctx)
+            elif (tail(args) is None):
+                return xa_air_l_cw_ev(head(args), env, ks, vs, ctx)
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_scoped_rev(xa_air_l_cw_and_scopes(args, env, ctx, None), cons([sym("push"), "nil"], cons([sym("join"), 2], ks)), True), vs, ctx)
+        elif al_equal(hn, "or"):
+            if (args is None):
+                return xa_air_l_cw_run(ks, cons("nil", vs), ctx)
+            else:
+                return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("join"), argc], ks)), vs, ctx)
+        elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
+            if ((argc < 2) or (not al_truthy(xa_air_proper_list_p(head(args))))):
+                return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+            else:
+                return xa_air_l_cw_ev(nth(1, args), env, cons([sym("mvbind"), head(args), tail(tail(args)), env], ks), vs, ctx)
+        elif al_equal(hn, "catch-return"):
+            return xa_air_l_cw_run(xa_air_l_cw_push_seq(args, env, cons([sym("popn"), 1, sym("none")], ks)), vs, ctx)
+        elif al_equal(hn, "return-val"):
+            return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("bot")], ks)), vs, ctx)
+        elif (al_equal(hn, "def") or
+            al_equal(hn, "def-") or
+            al_equal(hn, "defun") or
+            al_equal(hn, "defun-local") or
+            al_equal(hn, "export")):
+            return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
+        else:
+            return xa_air_l_cw_ev_call(hn, args, argc, env, ks, vs, ctx)
+
+# Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
+def xa_air_l_cw_ev(e, env, ks, vs, ctx):
+    if (e is None):
+        return xa_air_l_cw_run(ks, cons("nil", vs), ctx)
+    elif symbolp(e):
+        r = xa_air_l_cw_sym_kind(e, env, ctx)
+        return xa_air_l_cw_run(ks, cons(head(r), vs), tail(r))
+    elif pairp(e):
+        return xa_air_l_cw_ev_list(e, env, ks, vs, ctx)
+    else:
+        return xa_air_l_cw_run(ks, cons(xa_air_l_cw_datum_kind(e), vs), ctx)
+
+# Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
+def xa_air_l_cw_and_proofs(pg, kinds, old, acc):
+    if (pg is None):
+        return reverse(acc)
+    else:
+        ok = (
+            (
+                (
+                    True
+                    if (head(pg) is None)
+                    else xa_air_l_cw_sat_p((xa_air_l_cw_k1(head(kinds)) if pairp(kinds) else sym("none")), head(pg))
+                )
+                if al_truthy(head(old))
+                else None
+            )
+            if pairp(old)
+            else None
+        )
+        return xa_air_l_cw_and_proofs(tail(pg), (tail(kinds) if pairp(kinds) else None), (tail(old) if pairp(old) else None), cons((True if al_truthy(ok) else None), acc))
+
+# Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
+def xa_air_l_cw_record(nm, kinds, ctx):
+    pg = xa_sb_get_val(nm, nth(0, ctx))
+    if ((pg is None) or al_truthy(xa_sb_has_p(nm, nth(3, ctx)))):
+        return ctx
+    else:
+        return xa_air_l_cw_ctx_set(ctx, 2, xa_sb_put(nm, xa_air_l_cw_and_proofs(pg, kinds, xa_sb_get_val(nm, nth(2, ctx)), None), nth(2, ctx)))
+
+# Single-value views of a kind list (builtin arguments).
+def xa_air_l_cw_k1_all(ks, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_k1_all(tail(ks), cons(xa_air_l_cw_k1(head(ks)), acc))
+
+# Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
+# `(vs . ctx)`; `ctx` is `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+def xa_air_l_cw_run(ks, vs, ctx):
+    if (ks is None):
+        return cons(vs, ctx)
+    else:
+        fr = head(ks)
+        rem = tail(ks)
+        tag = head(fr)
+        if al_eq(tag, sym("ev")):
+            return xa_air_l_cw_ev(nth(1, fr), nth(2, fr), rem, vs, ctx)
+        elif al_eq(tag, sym("pop")):
+            return xa_air_l_cw_run(rem, tail(vs), ctx)
+        elif al_eq(tag, sym("push")):
+            return xa_air_l_cw_run(rem, cons(nth(1, fr), vs), ctx)
+        elif al_eq(tag, sym("popn")):
+            return xa_air_l_cw_run(rem, cons(nth(2, fr), xa_air_l_cw_drop(vs, nth(1, fr))), ctx)
+        elif al_eq(tag, sym("join")):
+            pr = xa_air_l_cw_pop_join(vs, nth(1, fr), sym("bot"))
+            return xa_air_l_cw_run(rem, cons(head(pr), tail(pr)), ctx)
+        elif al_eq(tag, sym("bi")):
+            pr = xa_air_l_cw_take(vs, nth(2, fr), None)
+            return xa_air_l_cw_run(rem, cons(xa_air_l_cw_bi_kind(nth(1, fr), nth(2, fr), xa_air_l_cw_k1_all(head(pr), None)), tail(pr)), ctx)
+        elif al_eq(tag, sym("bit")):
+            pr = xa_air_l_cw_take(vs, al_wrap((nth(2, fr) - 1)), None)
+            prev = (head(tail(pr)) if pairp(tail(pr)) else sym("none"))
+            return xa_air_l_cw_run(rem, cons(
+                xa_air_l_cw_bi_kind(nth(1, fr), nth(2, fr), xa_air_l_cw_k1_all(xa_append_fast(head(pr), [prev]), None)),
+                xa_air_l_cw_drop(tail(pr), 1)
+            ), ctx)
+        elif al_eq(tag, sym("call")):
+            pr = xa_air_l_cw_take(vs, nth(2, fr), None)
+            return xa_air_l_cw_run(rem, cons(xa_air_l_cw_ret_kind(nth(1, fr), ctx), tail(pr)), xa_air_l_cw_note_call(nth(1, fr), xa_air_l_cw_record(nth(1, fr), head(pr), ctx)))
+        elif al_eq(tag, sym("callt")):
+            pr = xa_air_l_cw_take(vs, al_wrap((nth(2, fr) - 1)), None)
+            prev = (head(tail(pr)) if pairp(tail(pr)) else sym("none"))
+            return xa_air_l_cw_run(rem, cons(xa_air_l_cw_ret_kind(nth(1, fr), ctx), xa_air_l_cw_drop(tail(pr), 1)), xa_air_l_cw_note_call(nth(1, fr), xa_air_l_cw_record(nth(1, fr), xa_append_fast(head(pr), [prev]), ctx)))
+        elif al_eq(tag, sym("values")):
+            pr = xa_air_l_cw_take(vs, nth(1, fr), None)
+            return xa_air_l_cw_run(rem, cons(cons(sym("mv"), xa_air_l_cw_k1_all(head(pr), None)), tail(pr)), ctx)
+        elif al_eq(tag, sym("rawref")):
+            obj = xa_air_l_cw_k1(nth(1, vs))
+            return xa_air_l_cw_run(rem, cons(
+                (sym("bot") if al_eq(obj, sym("bot")) else ("f64" if (al_equal(obj, "raw-f64-struct") or
+                    (al_truthy(xa_air_l_cw_st_p(obj)) and al_equal(xa_air_l_cw_st_base(obj), "raw-f64-struct"))) else sym("none"))),
+                xa_air_l_cw_drop(vs, 2)
+            ), ctx)
+        elif al_eq(tag, sym("letb")):
+            names = nth(1, fr)
+            pr = xa_air_l_cw_take(vs, xa_list_len(names), None)
+            br = xa_air_l_cw_bind_all(names, head(pr), nth(3, fr), ctx)
+            return xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(pr), tail(br))
+        elif al_eq(tag, sym("lets")):
+            br = xa_air_l_cw_bind(nth(1, fr), head(vs), nth(4, fr), ctx)
+            return xa_air_l_cw_lets_step(nth(2, fr), nth(3, fr), head(br), rem, tail(vs), tail(br))
+        elif al_eq(tag, sym("mvbind")):
+            br = xa_air_l_cw_bind_mv(nth(1, fr), head(vs), nth(3, fr), ctx)
+            return xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(vs), tail(br))
+        elif al_eq(tag, sym("thread")):
+            return xa_air_l_cw_thread(nth(1, fr), nth(2, fr), rem, vs, ctx)
+        else:
+            return xa_air_l_cw_run(rem, vs, ctx)
+
+# Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+def xa_air_l_cw_param_env(rnames, pguards, sq, vm):
+    if (not pairp(rnames)):
+        return vm
+    else:
+        nm = head(rnames)
+        g = (head(pguards) if pairp(pguards) else None)
+        k = (sym("none") if ((g is None) or ((not (sq is None)) and al_truthy(xa_sb_has_p(nm, sq)))) else g)
+        return xa_air_l_cw_param_env(tail(rnames), (tail(pguards) if pairp(pguards) else None), sq, xa_sb_put(nm, k, vm))
+
+# Mark candidates shadowed by a definition's parameter names as escaped.
+def xa_air_l_cw_mark_names(rnames, ctx):
+    if (not pairp(rnames)):
+        return ctx
+    else:
+        return xa_air_l_cw_mark_names(tail(rnames), (xa_air_l_cw_escape(head(rnames), ctx) if stringp(head(rnames)) else ctx))
+
+# Walk one definition body with its parameters' guard kinds in scope, returning `(body-kind . ctx)`.
+def xa_air_l_cw_walk_def(d, ctx):
+    body = nth(4, d)
+    rnames = nth(9, d)
+    sq = xa_air_l_scan_setq_names(body)
+    env = cons(xa_air_l_cw_param_env(rnames, xa_air_l_cw_guards(d), sq, {}), sq)
+    r = xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, None), None, xa_air_l_cw_mark_names(rnames, ctx))
+    return cons((head(head(r)) if pairp(head(r)) else sym("none")), tail(r))
+
+# Record every definition's direct calls and escapes (the final pass, with converged return kinds); returns
+# `(ctx . body-kinds)` (a name defined twice gets the unknown kind).
+def xa_air_l_cw_scan_defs(defs, ctx, bks):
+    if (defs is None):
+        return cons(ctx, bks)
+    else:
+        r = xa_air_l_cw_walk_def(head(defs), ctx)
+        nm = nth(0, head(defs))
+        return xa_air_l_cw_scan_defs(tail(defs), tail(r), (bks if (not stringp(nm)) else (xa_sb_put(nm, sym("none"), bks) if al_truthy(xa_sb_has_p(nm, bks)) else xa_sb_put(nm, head(r), bks))))
+
+# Def records with optional field 12 (struct guard info, used only by this analysis) dropped.
+def xa_air_l_cw_strip_defs(defs, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_strip_defs(tail(defs), cons(xa_air_l_cw_first_n(head(defs), 12, None), acc))
+
+# Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
+def xa_air_l_cw_infer_defs(defs, dm, acc):
+    if (defs is None):
+        return cons(dm, reverse(acc))
+    else:
+        d = head(defs)
+        if ((not (nth(5, d) is None)) or
+            pairp(nth(7, d)) or
+            (not stringp(nth(0, d))) or
+            al_truthy(xa_sb_has_p(nth(0, d), dm))):
+            return xa_air_l_cw_infer_defs(tail(defs), dm, acc)
+        else:
+            return xa_air_l_cw_infer_defs(tail(defs), xa_sb_put(nth(0, d), d, dm), cons(nth(0, d), acc))
+
+# Seed every inferred definition's return kind to `'bot` (least fixpoint start).
+def xa_air_l_cw_bot_kinds(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_l_cw_bot_kinds(tail(names), xa_sb_put(head(names), sym("bot"), acc))
+
+# Queue each caller in a caller set that is not already queued; returns `(queue . queued-set)`.
+def xa_air_l_cw_enqueue(names, q, qs):
+    if (names is None):
+        return cons(q, qs)
+    elif al_truthy(xa_sb_has_p(head(names), qs)):
+        return xa_air_l_cw_enqueue(tail(names), q, qs)
+    else:
+        return xa_air_l_cw_enqueue(tail(names), cons(head(names), q), xa_sb_put(head(names), True, qs))
+
+# Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
+# return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
+# becomes unknown (sound).
+def xa_air_l_cw_fix(q, qs, dm, ctx, fuel):
+    if (q is None):
+        return ctx
+    elif (fuel <= 0):
+        return xa_air_l_cw_ctx_set(ctx, 4, xa_air_l_cw_none_kinds(map_keys(nth(4, ctx)), nth(4, ctx)))
+    else:
+        nm = head(q)
+        qs1 = map_del(qs, nm)
+        r = xa_air_l_cw_walk_def(xa_sb_get_val(nm, dm), xa_air_l_cw_ctx_set(ctx, 6, nm))
+        ctx1 = tail(r)
+        old = xa_sb_get_val(nm, nth(4, ctx1))
+        nk = xa_air_l_cw_join(old, head(r))
+        if al_equal(nk, old):
+            return xa_air_l_cw_fix(tail(q), qs1, dm, ctx1, al_wrap((fuel - 1)))
+        else:
+            ctx2 = xa_air_l_cw_ctx_set(ctx1, 4, xa_sb_put(nm, nk, nth(4, ctx1)))
+            cs = xa_sb_get_val(nm, nth(5, ctx2))
+            eq1 = xa_air_l_cw_enqueue((None if (cs is None) else map_keys(cs)), tail(q), qs1)
+            return xa_air_l_cw_fix(head(eq1), tail(eq1), dm, ctx2, al_wrap((fuel - 1)))
+
+# Map every inferred return kind to unknown.
+def xa_air_l_cw_none_kinds(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_l_cw_none_kinds(tail(names), xa_sb_put(head(names), sym("none"), acc))
+
+# Names the runtime or toolchain may invoke directly (stdlib hooks, `pvec` helpers, the CLI entry, `__xa_b_` aliases).
+def xa_air_l_cw_hook_name_p(nm: str) -> bool:
+    return al_or(
+        xa_bi_alias_p(nm),
+        lambda: (
+            (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "xa-std-")) or
+            (
+                (al_bool((al_len(nm) >= 4)) and al_equal(al_sub(nm, 0, 4), "pvec")) or
+                al_equal(nm, "xa-cli-main")
+            )
+        )
+    )
+
+# A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
+# wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+def xa_air_l_cw_guards(d):
+    sg = (nth(12, d) if (xa_list_len(d) > 12) else None)
+    if (sg is None):
+        return nth(6, d)
+    else:
+        return xa_air_l_cw_guards_loop(nth(6, d), nth(3, sg), None)
+
+# Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
+def xa_air_l_cw_guards_loop(pg, sd, acc):
+    if ((pg is None) and (sd is None)):
+        return reverse(acc)
+    else:
+        g = (head(pg) if pairp(pg) else None)
+        d = (head(sd) if pairp(sd) else None)
+        k = (g if (not (g is None)) else (None if (d is None) else (lambda dk: (None if al_eq(dk, sym("none")) else dk))(xa_air_l_cw_desc_kind(d))))
+        return xa_air_l_cw_guards_loop((tail(pg) if pairp(pg) else None), (tail(sd) if pairp(sd) else None), cons(k, acc))
+
+# Candidates: non-entry, non-exported `def-` functions (never hook names) with at least one scalar or struct
+# parameter guard or a return guard, mapped to their guard kind lists.
+def xa_air_l_cw_cands(defs, locals, exps, tfn, acc):
+    if (defs is None):
+        return acc
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        lhit = (xa_sb_get(nm, locals) if stringp(nm) else None)
+        return xa_air_l_cw_cands(tail(defs), locals, exps, tfn, (
+            xa_sb_put(nm, xa_air_l_cw_guards(d), acc)
+            if ((not (lhit is None)) and
+                (not (tail(lhit) is None)) and
+                (nth(5, d) is None) and
+                (not al_equal(nm, tfn)) and
+                (not al_truthy(xa_sb_has_p(nm, exps))) and
+                (not al_truthy(xa_air_l_cw_hook_name_p(nm))) and
+                (al_truthy(xa_air_l_has_nonnil_p(xa_air_l_cw_guards(d))) or pairp(nth(7, d))) and
+                (not al_truthy(xa_sb_has_p(nm, acc))))
+            else acc
+        ))
+
+# Set of the string names in a list (the externally callable names of `xa-export-names-for`).
+def xa_air_l_cw_name_set(names, acc):
+    if (names is None):
+        return acc
+    elif stringp(head(names)):
+        return xa_air_l_cw_name_set(tail(names), xa_sb_put(head(names), True, acc))
+    elif symbolp(head(names)):
+        return xa_air_l_cw_name_set(tail(names), xa_sb_put(symbol_to_string(head(names)), True, acc))
+    else:
+        return xa_air_l_cw_name_set(tail(names), acc)
+
+# Seed every candidate's guard proofs to all-true (one slot per parameter).
+def xa_air_l_cw_init_proofs(names, cands, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_l_cw_init_proofs(tail(names), cands, xa_sb_put(head(names), xa_air_l_cw_trues(xa_sb_get_val(head(names), cands), None), acc))
+
+# One `t` per element of `xs`.
+def xa_air_l_cw_trues(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_air_l_cw_trues(tail(xs), cons(True, acc))
+
+# Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions.
+def xa_air_l_cw_kind_fact(g):
+    if al_equal(g, "fix"):
+        return "fix"
+    elif (not (xa_air_kind_info(g) is None)):
+        return ["kind", g]
+    else:
+        return None
+
+# Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct guard is dropped by
+# `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact; returns `(params . pguards)`.
+def xa_air_l_cw_rewrite_params(ps, cg, pg, proofs, pacc, gacc):
+    if (ps is None):
+        return cons(reverse(pacc), reverse(gacc))
+    else:
+        p = head(ps)
+        g = (head(cg) if pairp(cg) else None)
+        ok = ((head(proofs) if pairp(proofs) else None) if (not (g is None)) else None)
+        f = (None if (not al_truthy(ok)) else (xa_air_l_cw_kind_fact(g) if stringp(g) else xa_air_l_cw_kind_fact(xa_air_l_cw_st_base(g))))
+        return xa_air_l_cw_rewrite_params(tail(ps), (tail(cg) if pairp(cg) else None), (tail(pg) if pairp(pg) else None), (tail(proofs) if pairp(proofs) else None), cons((p if (f is None) else [nth(0, p), nth(1, p), [f]]), pacc), cons((None if (al_truthy(ok) or (not pairp(pg))) else head(pg)), gacc))
+
+# Per-parameter flags: a struct guard kind proven at every call site (its body-wrapping guard is dropped).
+def xa_air_l_cw_st_drops(cg, proofs, acc):
+    if (cg is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_st_drops(tail(cg), (tail(proofs) if pairp(proofs) else None), cons(
+            (
+                ((True if al_truthy(head(proofs)) else None) if pairp(proofs) else None)
+                if al_truthy(xa_air_l_cw_st_p(head(cg)))
+                else None
+            ),
+            acc
+        ))
+
+# Parameter types with each dropped struct parameter's type replaced by untyped `0`.
+def xa_air_l_cw_drop_types(pts, drops, acc):
+    if (pts is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_drop_types(tail(pts), (tail(drops) if pairp(drops) else None), cons((0 if (pairp(drops) and al_truthy(head(drops))) else head(pts)), acc))
+
+# Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+# leaving out the struct guards of the dropped parameters.
+def xa_air_l_cw_rewrap_body(sgi, drops, cmod):
+    rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_air_l_cw_drop_types(nth(2, sgi), drops, None), None, None)
+    return xa_air_l_strip_contracts(xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), nth(0, sgi), cmod))
+
+# True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
+def xa_air_l_cw_ret_proven_p(rg, rc, bk):
+    return (
+        (
+            (
+                (
+                    xa_air_l_cw_sat_p(bk, (head(rg) if stringp(head(rg)) else xa_air_l_cw_desc_kind(head(rg))))
+                    if (not (bk is None))
+                    else None
+                )
+                if al_equal(rc, 1)
+                else None
+            )
+            if (tail(rg) is None)
+            else None
+        )
+        if pairp(rg)
+        else None
+    )
+
+# First `n` elements of a list.
+def xa_air_l_cw_first_n(xs, n, acc):
+    if ((xs is None) or (n <= 0)):
+        return reverse(acc)
+    else:
+        return xa_air_l_cw_first_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+
+# Rewrite the definitions of non-escaped candidates with their proven parameter guards (scalar and struct) and
+# proven single return guard elided (body kinds `bks` from the final walk); every record leaves without field 12.
+def xa_air_l_cw_rewrite_defs(defs, ctx, bks, cmod, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        live = (
+            al_bool((not al_truthy(xa_sb_has_p(nm, nth(3, ctx)))))
+            if al_truthy(xa_sb_has_p(nm, nth(0, ctx)))
+            else None
+        )
+        pf = (xa_sb_get_val(nm, nth(2, ctx)) if al_truthy(live) else None)
+        d12 = xa_air_l_cw_first_n(d, 12, None)
+        nd = (
+            d12
+            if (not al_truthy(live))
+            else (
+                lambda cg:
+                    (
+                        lambda pr:
+                            (
+                                lambda sgi:
+                                    (
+                                        lambda drops:
+                                            (
+                                                lambda body:
+                                                    (
+                                                        lambda rg:
+                                                            xa_append_fast(
+                                                                [nth(0, d), head(pr), nth(2, d), nth(3, d), body, nth(5, d), tail(pr), rg, nth(8, d), nth(9, d)],
+                                                                xa_air_l_def_tail(d12, 10)
+                                                            )
+                                                    )((
+                                                            None
+                                                            if al_truthy(xa_air_l_cw_ret_proven_p(nth(7, d), nth(2, d), xa_sb_get_val(nm, bks)))
+                                                            else nth(7, d)
+                                                        ))
+                                            )((
+                                                    xa_air_l_cw_rewrap_body(sgi, drops, cmod)
+                                                    if ((not (sgi is None)) and al_truthy(xa_air_l_has_nonnil_p(drops)))
+                                                    else nth(4, d)
+                                                ))
+                                    )(xa_air_l_cw_st_drops(cg, pf, None))
+                            )((nth(12, d) if (xa_list_len(d) > 12) else None))
+                    )(xa_air_l_cw_rewrite_params(nth(1, d), cg, nth(6, d), pf, None, None))
+            )(xa_air_l_cw_guards(d))
+        )
+        return xa_air_l_cw_rewrite_defs(tail(defs), ctx, bks, cmod, cons(nd, acc))
+
+# Closed-world guard elision over resolved `(fn-sigs defs)`: disabled under `--trace` and `--no-typecheck`.
+def xa_air_l_cw_apply(sd, cmod, tfn):
+    fn_sigs = nth(0, sd)
+    defs = nth(1, sd)
+    if ((not (xa_cmod_trace_fn(cmod) is None)) or al_truthy(xa_cmod_no_typecheck_p(cmod))):
+        return [fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+    else:
+        cands = xa_air_l_cw_cands(defs, xa_cmod_xcmlocals(cmod), xa_air_l_cw_name_set(xa_export_names_for(cmod), {}), tfn, {})
+        if al_num_eq(al_len(cands), 0):
+            return [fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+        else:
+            ir = xa_air_l_cw_infer_defs(defs, {}, None)
+            names = tail(ir)
+            ctx0 = [cands, fn_sigs, {}, {}, xa_air_l_cw_bot_kinds(names, {}), {}, None]
+            ctx1 = xa_air_l_cw_fix(names, xa_air_l_cw_bot_kinds(names, {}), head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)))
+            sr = xa_air_l_cw_scan_defs(defs, [cands, fn_sigs, xa_air_l_cw_init_proofs(map_keys(cands), cands, {}), {}, nth(4, ctx1), {}, None], {})
+            return [fn_sigs, xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, None)]
+
 # Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 # and resolve return arities.
 def xa_air_l_scan_cmod(cmod, top_fn, ext_sigs):
@@ -8008,10 +9708,15 @@ def xa_air_l_scan_cmod(cmod, top_fn, ext_sigs):
         fn_sigs0 = head(tail(dr))
         defs_rev = tail(tail(dr))
         tops = xa_cmod_xcmtops(cmod)
-        if (tops is None):
-            return xa_air_ok(xa_air_l_resolve_retcnts(reverse(defs_rev), fn_sigs0))
+        sr = (
+            xa_air_ok(xa_air_l_resolve_retcnts(reverse(defs_rev), fn_sigs0))
+            if (tops is None)
+            else xa_air_l_scan_top_loop(tops, fn_sigs0, defs_rev, None, tfn)
+        )
+        if al_truthy(xa_air_err_p(sr)):
+            return sr
         else:
-            return xa_air_l_scan_top_loop(tops, fn_sigs0, defs_rev, None, tfn)
+            return xa_air_ok(xa_air_l_cw_apply(tail(sr), cmod, tfn))
 
 # Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
 # recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
@@ -11805,9 +13510,46 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box)))))
         return xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, nmb)
 
+# Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
+# an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
+def xa_air_h2l_fp_mark_edge_args(args, qs, b, subst, def_blk, conv, must_box):
+    if (args is None):
+        return must_box
+    else:
+        a = head(args)
+        q = (head(qs) if pairp(qs) else None)
+        rv = (
+            xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, 0)
+            if al_eq(xa_air_v_op_tag(a), sym("var"))
+            else None
+        )
+        keep = (
+            (
+                (al_equal(xa_sb_get_val(rv, def_blk), b) if al_truthy(xa_sb_has_p(nth(0, q), conv)) else None)
+                if pairp(q)
+                else None
+            )
+            if (not (rv is None))
+            else None
+        )
+        return xa_air_h2l_fp_mark_edge_args(tail(args), (tail(qs) if pairp(qs) else None), b, subst, def_blk, conv, (must_box if al_truthy(keep) else xa_air_h2l_mark_vars_stk([a], subst, must_box)))
+
+# Mark terminator operands as `must-box` (see `xa-air-h2l-fp-mark-edge-args` for edges into unboxed f64 params).
+def xa_air_h2l_fp_mark_term(ops, b, subst, def_blk, conv, bpm, must_box):
+    if (ops is None):
+        return must_box
+    else:
+        o = head(ops)
+        if (pairp(o) and al_eq(head(o), sym("blk-ref"))):
+            return xa_air_h2l_fp_mark_term(tail(ops), b, subst, def_blk, conv, bpm, xa_air_h2l_fp_mark_edge_args(nth(2, o), xa_sb_get_val(nth(1, o), bpm), b, subst, def_blk, conv, must_box))
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+            return xa_air_h2l_fp_mark_term(cons(nth(2, o), tail(ops)), b, subst, def_blk, conv, bpm, must_box)
+        else:
+            return xa_air_h2l_fp_mark_term(tail(ops), b, subst, def_blk, conv, bpm, xa_air_h2l_mark_vars_stk([o], subst, must_box))
+
 # Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
 # box-elision analysis.
-def xa_air_h2l_scan_f64_uses_blks(blocks, b, nb, valtbl, subst, def_blk, kmap, must_box):
+def xa_air_h2l_scan_f64_uses_blks(blocks, b, nb, valtbl, subst, def_blk, kmap, conv, bpm, must_box):
     if (b >= nb):
         return must_box
     else:
@@ -11815,8 +13557,8 @@ def xa_air_h2l_scan_f64_uses_blks(blocks, b, nb, valtbl, subst, def_blk, kmap, m
         insts = xa_air_blk_insts(blk)
         mb1 = xa_air_h2l_scan_f64_uses_insts(insts, 0, al_len(insts), b, valtbl, subst, def_blk, kmap, must_box)
         term = xa_air_blk_term(blk)
-        mb2 = (mb1 if (term is None) else xa_air_h2l_mark_vars_stk(xa_air_term_args(term), subst, mb1))
-        return xa_air_h2l_scan_f64_uses_blks(blocks, al_wrap((b + 1)), nb, valtbl, subst, def_blk, kmap, mb2)
+        mb2 = (mb1 if (term is None) else (xa_air_h2l_mark_vars_stk(xa_air_term_args(term), subst, mb1) if al_num_eq(al_len(conv), 0) else xa_air_h2l_fp_mark_term(xa_air_term_args(term), b, subst, def_blk, conv, bpm, mb1)))
+        return xa_air_h2l_scan_f64_uses_blks(blocks, al_wrap((b + 1)), nb, valtbl, subst, def_blk, kmap, conv, bpm, mb2)
 
 # Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
 def xa_air_h2l_build_elide_set(cands: XaAirLStrList, must_box: XaAirLStrSet, acc: XaAirLStrSet) -> XaAirLStrSet:
@@ -11826,16 +13568,430 @@ def xa_air_h2l_build_elide_set(cands: XaAirLStrList, must_box: XaAirLStrSet, acc
         v = head(cands)
         return xa_air_h2l_build_elide_set(tail(cands), must_box, (acc if (v in must_box) else map_put(acc, v, True)))
 
-# Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
-# so their heap boxing can be skipped.
-def xa_air_h2l_f64_elide_set(blocks: list[Any], nb: int, valtbl, subst, kmap) -> XaAirLStrSet:
+# Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers (and by
+# same-block edges into unboxed f64 parameters `conv`) so their heap boxing can be skipped.
+def xa_air_h2l_f64_elide_set(blocks: list[Any], nb: int, valtbl, subst, kmap, conv, bpm) -> XaAirLStrSet:
     dr = xa_air_h2l_scan_f64_defs_blks(blocks, 0, nb, valtbl, subst, kmap, {}, None)
     cands = tail(dr)
     if (cands is None):
         return {}
     else:
-        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, head(dr), kmap, {})
+        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, head(dr), kmap, conv, bpm, {})
         return xa_air_h2l_build_elide_set(cands, mb, {})
+
+# Map block names to their AIR-H parameter lists (edge positions -> target parameters).
+def xa_air_h2l_fp_bparams(blocks, b, nb, acc):
+    if (b >= nb):
+        return acc
+    else:
+        blk = al_vec_ref(blocks, b)
+        return xa_air_h2l_fp_bparams(blocks, al_wrap((b + 1)), nb, xa_sb_put(xa_air_blk_name(blk), xa_air_blk_params(blk), acc))
+
+# True when an operand list holds only SSA variables.
+def xa_air_h2l_fp_all_vars_p(ops):
+    if (ops is None):
+        return True
+    elif al_eq(xa_air_v_op_tag(head(ops)), sym("var")):
+        return xa_air_h2l_fp_all_vars_p(tail(ops))
+    else:
+        return None
+
+# True when every recorded edge into a block passes exactly `nps` variable arguments.
+def xa_air_h2l_fp_edges_ok_p(edges, nps):
+    if (edges is None):
+        return True
+    elif (al_num_eq(xa_list_len(head(edges)), nps) and al_truthy(xa_air_h2l_fp_all_vars_p(head(edges)))):
+        return xa_air_h2l_fp_edges_ok_p(tail(edges), nps)
+    else:
+        return None
+
+# Add a block's `val` parameters whose kind is `f64` to the candidate set.
+def xa_air_h2l_fp_cand_params(ps, kmap, acc):
+    if (ps is None):
+        return acc
+    else:
+        p = head(ps)
+        return xa_air_h2l_fp_cand_params(tail(ps), kmap, (
+            xa_sb_put(nth(0, p), True, acc)
+            if (al_equal(str(nth(1, p)), "val") and al_equal(xa_sb_get_val(nth(0, p), kmap), "f64"))
+            else acc
+        ))
+
+# Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names and whose
+# incoming edges all pass one variable per parameter.
+def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, kmap, acc):
+    if (b >= nb):
+        return acc
+    else:
+        blk = al_vec_ref(blocks, b)
+        bname = xa_air_blk_name(blk)
+        ps = xa_air_blk_params(blk)
+        attrs = xa_air_blk_attrs(blk)
+        edges = xa_sb_get_val(bname, emap)
+        ok = (
+            (
+                (
+                    (
+                        (
+                            xa_air_h2l_fp_edges_ok_p(edges, xa_list_len(ps))
+                            if (xa_sb_get_val(bname, irefs) is None)
+                            else None
+                        )
+                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
+                        else None
+                    )
+                    if al_truthy(xa_air_v_has_attr_p(attrs, "loop-header"))
+                    else None
+                )
+                if pairp(edges)
+                else None
+            )
+            if pairp(ps)
+            else None
+        )
+        return xa_air_h2l_fp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, kmap, (xa_air_h2l_fp_cand_params(ps, kmap, acc) if al_truthy(ok) else acc))
+
+# Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
+def xa_air_h2l_fp_bad_ops(stk, cands, bad):
+    if (stk is None):
+        return bad
+    else:
+        o = head(stk)
+        rem = tail(stk)
+        if (not pairp(o)):
+            return xa_air_h2l_fp_bad_ops(rem, cands, bad)
+        elif al_eq(head(o), sym("var")):
+            return xa_air_h2l_fp_bad_ops(rem, cands, (xa_sb_put(nth(1, o), True, bad) if al_truthy(xa_sb_has_p(nth(1, o), cands)) else bad))
+        elif al_eq(head(o), sym("blk-ref")):
+            return xa_air_h2l_fp_bad_ops(xa_append_fast(nth(2, o), rem), cands, bad)
+        elif al_eq(head(o), sym("sw-arm")):
+            return xa_air_h2l_fp_bad_ops(cons(nth(2, o), rem), cands, bad)
+        else:
+            return xa_air_h2l_fp_bad_ops(rem, cands, bad)
+
+# A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
+# runtime fallback would need the box).
+def xa_air_h2l_fp_bin_opnd(opnd, other, other_orig, cands, kmap, bad):
+    if (al_eq(xa_air_v_op_tag(opnd), sym("var")) and
+        al_truthy(xa_sb_has_p(xa_air_v_op_arg1(opnd), cands)) and
+        (not (al_truthy(xa_air_h2l_op_is_kind_p(other, kmap, "f64")) or
+            al_truthy(xa_air_h2l_op_is_kind_p(other_orig, kmap, "f64"))))):
+        return xa_sb_put(xa_air_v_op_arg1(opnd), True, bad)
+    else:
+        return bad
+
+# Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else.
+def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
+    if (i >= n):
+        return bad
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        orig_args = xa_air_inst_args(ins)
+        args = xa_air_h2l_subst_ops(orig_args, subst, None)
+        ck = (
+            sym("skip")
+            if al_equal(op, "h.refine")
+            else xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl)
+        )
+        nbad = (bad if (al_eq(ck, sym("skip")) or
+            al_eq(ck, sym("unbox")) or
+            al_eq(ck, sym("sqrt")) or
+            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad)))
+        return xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
+
+# Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
+# else it is bad. Returns `(bad . deps)`.
+def xa_air_h2l_fp_edge_uses(args, qs, cands, bad, deps):
+    if (args is None):
+        return cons(bad, deps)
+    else:
+        a = head(args)
+        q = (head(qs) if pairp(qs) else None)
+        v = (xa_air_v_op_arg1(a) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
+        if ((v is None) or (not al_truthy(xa_sb_has_p(v, cands)))):
+            return xa_air_h2l_fp_edge_uses(tail(args), (tail(qs) if pairp(qs) else None), cands, bad, deps)
+        elif (pairp(q) and al_truthy(xa_sb_has_p(nth(0, q), cands))):
+            return xa_air_h2l_fp_edge_uses(tail(args), tail(qs), cands, bad, xa_sb_put(v, cons(nth(0, q), xa_sb_get_val(v, deps)), deps))
+        else:
+            return xa_air_h2l_fp_edge_uses(tail(args), (tail(qs) if pairp(qs) else None), cands, xa_sb_put(v, True, bad), deps)
+
+# Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
+# bad. Returns `(bad . deps)`.
+def xa_air_h2l_fp_scan_term(ops, cands, bpm, bad, deps):
+    if (ops is None):
+        return cons(bad, deps)
+    else:
+        o = head(ops)
+        if (pairp(o) and al_eq(head(o), sym("blk-ref"))):
+            r = xa_air_h2l_fp_edge_uses(nth(2, o), xa_sb_get_val(nth(1, o), bpm), cands, bad, deps)
+            return xa_air_h2l_fp_scan_term(tail(ops), cands, bpm, head(r), tail(r))
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+            return xa_air_h2l_fp_scan_term(cons(nth(2, o), tail(ops)), cands, bpm, bad, deps)
+        else:
+            return xa_air_h2l_fp_scan_term(tail(ops), cands, bpm, xa_air_h2l_fp_bad_ops([o], cands, bad), deps)
+
+# Mark each candidate parameter of an edge's target that a conditional terminator feeds an argument not f64 on every
+# path (neither its original nor its substituted name has kind `f64`): unboxing that argument would load it before
+# the branch, where an edge-only refinement does not hold yet.
+def xa_air_h2l_fp_cond_args(args, sargs, qs, cands, kmap, bad):
+    if ((args is None) or (not pairp(qs))):
+        return bad
+    else:
+        q = head(qs)
+        a = head(args)
+        sa = (head(sargs) if pairp(sargs) else head(args))
+        return xa_air_h2l_fp_cond_args(tail(args), (tail(sargs) if pairp(sargs) else None), tail(qs), cands, kmap, (
+            xa_sb_put(nth(0, q), True, bad)
+            if (pairp(q) and
+                al_truthy(xa_sb_has_p(nth(0, q), cands)) and
+                (not (al_truthy(xa_air_h2l_op_is_kind_p(a, kmap, "f64")) or
+                    al_truthy(xa_air_h2l_op_is_kind_p(sa, kmap, "f64")))))
+            else bad
+        ))
+
+# Apply `xa-air-h2l-fp-cond-args` to every `blk-ref` (or `sw-arm` target) of a `br`/`switch`, walking the original
+# and substituted operand lists in step.
+def xa_air_h2l_fp_cond_edges(ops, sops, cands, bpm, kmap, bad):
+    if (ops is None):
+        return bad
+    else:
+        o = head(ops)
+        so = (head(sops) if pairp(sops) else head(ops))
+        if (pairp(o) and al_eq(head(o), sym("blk-ref")) and pairp(so) and al_eq(head(so), sym("blk-ref"))):
+            return xa_air_h2l_fp_cond_edges(tail(ops), (tail(sops) if pairp(sops) else None), cands, bpm, kmap, xa_air_h2l_fp_cond_args(nth(2, o), nth(2, so), xa_sb_get_val(nth(1, o), bpm), cands, kmap, bad))
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm")) and pairp(so) and al_eq(head(so), sym("sw-arm"))):
+            return xa_air_h2l_fp_cond_edges(cons(nth(2, o), tail(ops)), cons(nth(2, so), (tail(sops) if pairp(sops) else None)), cands, bpm, kmap, bad)
+        else:
+            return xa_air_h2l_fp_cond_edges(tail(ops), (tail(sops) if pairp(sops) else None), cands, bpm, kmap, bad)
+
+# Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
+# single-value `ret` returns.
+def xa_air_h2l_fp_scan_blks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad, deps, rets):
+    if (b >= nb):
+        return cons(cons(bad, deps), rets)
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        bad1 = xa_air_h2l_fp_scan_insts(insts, 0, al_len(insts), subst, valtbl, cands, kmap, bad)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_h2l_subst_ops(xa_air_term_args(term), subst, None))
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        ret1 = (
+            al_equal(top, "ret") and
+            (
+                pairp(targs) and
+                (al_bool((tail(targs) is None)) and al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
+            )
+        )
+        r = (cons(bad1, deps) if (term is None) else (cons(bad1, deps) if al_truthy(ret1) else (xa_air_h2l_fp_scan_term(targs, cands, bpm, bad1, deps) if al_equal(top, "jump") else ((
+            lambda r0:
+                cons(xa_air_h2l_fp_cond_edges(xa_air_term_args(term), targs, cands, bpm, kmap, head(r0)), tail(r0))
+        )(xa_air_h2l_fp_scan_term(targs, cands, bpm, bad1, deps)) if (al_equal(top, "br") or al_equal(top, "switch")) else cons(xa_air_h2l_fp_bad_ops(targs, cands, bad1), deps)))))
+        return xa_air_h2l_fp_scan_blks(blocks, al_wrap((b + 1)), nb, subst, valtbl, cands, kmap, bpm, head(r), tail(r), (xa_sb_put(xa_air_v_op_arg1(head(targs)), True, rets) if al_truthy(ret1) else rets))
+
+# Candidates that are neither bad nor (transitively) passed to a dropped candidate parameter.
+def xa_air_h2l_fp_keep(names, bad, deps, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_keep(tail(names), bad, deps, (acc if al_truthy(xa_sb_has_p(head(names), bad)) else xa_sb_put(head(names), True, acc)))
+
+# Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
+def xa_air_h2l_fp_prune(names, deps, keep, changed):
+    if (names is None):
+        return cons(keep, changed)
+    else:
+        v = head(names)
+        ds = xa_sb_get_val(v, deps)
+        ok = xa_air_h2l_fp_all_in_p(ds, keep)
+        if (al_truthy(ok) or (not al_truthy(xa_sb_has_p(v, keep)))):
+            return xa_air_h2l_fp_prune(tail(names), deps, keep, changed)
+        else:
+            return xa_air_h2l_fp_prune(tail(names), deps, map_del(keep, v), True)
+
+# True when every name of a list is in set `m`.
+def xa_air_h2l_fp_all_in_p(xs, m):
+    if (xs is None):
+        return True
+    elif al_truthy(xa_sb_has_p(head(xs), m)):
+        return xa_air_h2l_fp_all_in_p(tail(xs), m)
+    else:
+        return None
+
+# Iterate `xa-air-h2l-fp-prune` to its fixpoint (each pass removes at least one name, so it terminates).
+def xa_air_h2l_fp_prune_fix(deps, keep):
+    r = xa_air_h2l_fp_prune(map_keys(keep), deps, keep, None)
+    if al_truthy(tail(r)):
+        return xa_air_h2l_fp_prune_fix(deps, head(r))
+    else:
+        return head(r)
+
+# Selected parameters that need a memo: those returned by a `ret`, and (transitively) those passed to one that does.
+def xa_air_h2l_fp_memo_fix(names, deps, keep, memo):
+    r = xa_air_h2l_fp_memo_pass(names, deps, keep, memo, None)
+    if al_truthy(tail(r)):
+        return xa_air_h2l_fp_memo_fix(names, deps, keep, head(r))
+    else:
+        return head(r)
+
+# One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
+def xa_air_h2l_fp_memo_pass(names, deps, keep, memo, changed):
+    if (names is None):
+        return cons(memo, changed)
+    else:
+        v = head(names)
+        if (al_truthy(xa_sb_has_p(v, memo)) or
+            (not al_truthy(xa_sb_has_p(v, keep))) or
+            (not al_truthy(xa_air_h2l_fp_any_in_p(xa_sb_get_val(v, deps), memo)))):
+            return xa_air_h2l_fp_memo_pass(tail(names), deps, keep, memo, changed)
+        else:
+            return xa_air_h2l_fp_memo_pass(tail(names), deps, keep, xa_sb_put(v, True, memo), True)
+
+# True when some name of a list is in set `m`.
+def xa_air_h2l_fp_any_in_p(xs, m):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_sb_has_p(head(xs), m)):
+        return True
+    else:
+        return xa_air_h2l_fp_any_in_p(tail(xs), m)
+
+# Kept members of a candidate set.
+def xa_air_h2l_fp_only_kept(names, keep, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_h2l_fp_only_kept(tail(names), keep, (xa_sb_put(head(names), True, acc) if al_truthy(xa_sb_has_p(head(names), keep)) else acc))
+
+# The loop-carried f64 parameters to unbox in a function and the subset needing a memo, as `(conv . memo)` (empty
+# with regions or handlers, whose arena and unwind edges are not modeled here).
+def xa_air_h2l_fp_select(blocks, nb, escan, kmap, subst, valtbl, bpm):
+    cands = xa_air_h2l_fp_cands(blocks, 1, nb, head(escan), tail(escan), kmap, {})
+    if al_num_eq(al_len(cands), 0):
+        return cons(cands, {})
+    else:
+        r = xa_air_h2l_fp_scan_blks(blocks, 0, nb, subst, valtbl, cands, kmap, bpm, {}, {}, {})
+        deps = tail(head(r))
+        keep = xa_air_h2l_fp_prune_fix(deps, xa_air_h2l_fp_keep(map_keys(cands), head(head(r)), deps, {}))
+        names = map_keys(keep)
+        return cons(
+            keep,
+            xa_air_h2l_fp_memo_fix(names, deps, keep, xa_air_h2l_fp_only_kept(map_keys(tail(r)), keep, {}))
+        )
+
+# Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
+# `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
+# block starts with).
+def xa_air_h2l_fp_names(names, memo, conv, seed, st):
+    if (names is None):
+        return cons(cons(conv, seed), st)
+    else:
+        rr = xa_air_h2l_fresh_val(st)
+        mr = (
+            xa_air_h2l_fresh_val(tail(rr))
+            if al_truthy(xa_sb_has_p(head(names), memo))
+            else cons(None, tail(rr))
+        )
+        return xa_air_h2l_fp_names(tail(names), memo, xa_sb_put(head(names), cons(head(rr), head(mr)), conv), xa_sb_put(head(names), head(rr), seed), tail(mr))
+
+# Rewrite a block's parameters: each selected one becomes its raw `f64` parameter, and the memo `val` parameters are
+# appended in order.
+def xa_air_h2l_fp_block_params(ps, conv, pacc, macc):
+    if (ps is None):
+        return xa_append_fast(reverse(pacc), reverse(macc))
+    else:
+        p = head(ps)
+        c = xa_sb_get_val(nth(0, p), conv)
+        if (c is None):
+            return xa_air_h2l_fp_block_params(tail(ps), conv, cons(p, pacc), macc)
+        else:
+            return xa_air_h2l_fp_block_params(tail(ps), conv, cons([head(c), "f64", None], pacc), (macc if (tail(c) is None) else cons([tail(c), "val", None], macc)))
+
+# Raw f64 operand and (when `want-memo`) memo operand for edge argument `a` into a selected parameter: a selected
+# parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
+# else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
+def xa_air_h2l_fp_edge_arg(a, conv, want_memo, st):
+    v = xa_air_v_op_arg1(a)
+    c = xa_sb_get_val(v, conv)
+    uv = xa_sb_get_val(v, xa_air_h2l_st_f64map(st))
+    if (not (c is None)):
+        return cons(cons([sym("var"), head(c)], ([sym("var"), tail(c)] if al_truthy(want_memo) else None)), st)
+    elif ((not (uv is None)) and al_truthy(xa_sb_has_p(v, xa_air_h2l_st_elidebox(st)))):
+        if al_truthy(want_memo):
+            nr = xa_air_h2l_emit_fresh("val", "h.const", [[sym("imm-nil")]], st)
+            return cons(cons([sym("var"), uv], [sym("var"), head(nr)]), tail(nr))
+        else:
+            return cons(cons([sym("var"), uv], None), st)
+    elif (not (uv is None)):
+        return cons(cons([sym("var"), uv], a), st)
+    else:
+        lr = xa_air_h2l_emit_fresh("f64", "l.load", [[sym("imm-type"), "f64"], a, [sym("imm-i"), 3]], st)
+        return cons(cons([sym("var"), head(lr)], a), tail(lr))
+
+# Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
+# Returns `(args . st)`.
+def xa_air_h2l_fp_edge_args(args, qs, conv, racc, macc, st):
+    if (args is None):
+        return cons(xa_append_fast(reverse(racc), reverse(macc)), st)
+    else:
+        a = head(args)
+        q = (head(qs) if pairp(qs) else None)
+        if (pairp(q) and al_truthy(xa_sb_has_p(nth(0, q), conv))):
+            wm = al_bool((not (tail(xa_sb_get_val(nth(0, q), conv)) is None)))
+            r = xa_air_h2l_fp_edge_arg(a, conv, wm, st)
+            return xa_air_h2l_fp_edge_args(tail(args), tail(qs), conv, cons(head(head(r)), racc), (cons(tail(head(r)), macc) if al_truthy(wm) else macc), tail(r))
+        else:
+            return xa_air_h2l_fp_edge_args(tail(args), (tail(qs) if pairp(qs) else None), conv, cons(a, racc), macc, st)
+
+# Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
+def xa_air_h2l_fp_term_ops(ops, conv, bpm, acc, st):
+    if (ops is None):
+        return cons(reverse(acc), st)
+    else:
+        o = head(ops)
+        if (pairp(o) and al_eq(head(o), sym("blk-ref"))):
+            r = xa_air_h2l_fp_edge_args(nth(2, o), xa_sb_get_val(nth(1, o), bpm), conv, None, None, st)
+            return xa_air_h2l_fp_term_ops(tail(ops), conv, bpm, cons([sym("blk-ref"), nth(1, o), head(r)], acc), tail(r))
+        elif (pairp(o) and
+            al_eq(head(o), sym("sw-arm")) and
+            pairp(nth(2, o)) and
+            al_eq(head(nth(2, o)), sym("blk-ref"))):
+            b = nth(2, o)
+            r = xa_air_h2l_fp_edge_args(nth(2, b), xa_sb_get_val(nth(1, b), bpm), conv, None, None, st)
+            return xa_air_h2l_fp_term_ops(tail(ops), conv, bpm, cons([sym("sw-arm"), nth(1, o), [sym("blk-ref"), nth(1, b), head(r)]], acc), tail(r))
+        else:
+            return xa_air_h2l_fp_term_ops(tail(ops), conv, bpm, cons(o, acc), st)
+
+# Close the current block with a (substituted) terminator, unboxing edges into selected parameters; a `ret` of a
+# selected parameter returns its memo box when present and boxes the raw value otherwise.
+def xa_air_h2l_fp_close(term, conv, bpm, st):
+    top = str(xa_air_term_op(term))
+    targs = xa_air_term_args(term)
+    src = xa_air_term_src(term)
+    tattrs = xa_air_term_attrs(term)
+    c = (
+        xa_sb_get_val(xa_air_v_op_arg1(head(targs)), conv)
+        if (al_equal(top, "ret") and
+            pairp(targs) and
+            (tail(targs) is None) and
+            al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
+        else None
+    )
+    if (not (c is None)):
+        wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), tail(c)]], st)
+        cr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
+        brb = xa_air_h2l_fresh_blk(tail(cr))
+        brr = xa_air_h2l_fresh_blk(tail(brb))
+        st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(cr), head(brb), None, head(brr), None, src), tail(brr))
+        st2 = xa_air_h2l_close_blk(xa_air_mk_term("ret", [[sym("var"), tail(c)]], src, tattrs), xa_air_h2l_open_blk(head(brr), None, None, st1))
+        bxr = xa_air_h2l_box_f64_to(head(c), None, None, None, xa_air_h2l_open_blk(head(brb), None, None, st2))
+        return xa_air_h2l_close_blk(xa_air_mk_term("ret", [[sym("var"), head(bxr)]], src, tattrs), tail(bxr))
+    elif (al_equal(top, "jump") or al_equal(top, "br") or al_equal(top, "switch")):
+        r = xa_air_h2l_fp_term_ops(targs, conv, bpm, None, st)
+        return xa_air_h2l_close_blk(xa_air_mk_term(xa_air_term_op(term), head(r), src, tattrs), tail(r))
+    else:
+        return xa_air_h2l_close_blk(term, st)
 
 # Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
 def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
@@ -11844,19 +14000,20 @@ def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
     else:
         return xa_air_h2l_insts_loop(insts, al_wrap((i + 1)), n, valtbl, blocks, xa_air_h2l_inst(al_vec_ref(insts, i), valtbl, blocks, st))
 
-# Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block and
-# substituting terminator operands.
-def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, st):
+# Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
+# registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
+def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, st):
     if (b >= nb):
         return st
     else:
         blk = al_vec_ref(blocks, b)
         bname = xa_air_blk_name(blk)
-        bparams = xa_air_blk_params(blk)
+        bparams0 = xa_air_blk_params(blk)
+        bparams = (bparams0 if (fp is None) else xa_air_h2l_fp_block_params(bparams0, nth(0, fp), None, None))
         battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
-        st1 = xa_air_h2l_st_set_f64map(xa_air_h2l_open_blk(bname, bparams, battrs, st), {})
+        st1 = xa_air_h2l_st_set_f64map(xa_air_h2l_open_blk(bname, bparams, battrs, st), ({} if (fp is None) else nth(1, fp)))
         st2 = xa_air_h2l_insts_loop(insts, 0, al_len(insts), valtbl, blocks, st1)
         nterm = (
             None
@@ -11868,7 +14025,11 @@ def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, st):
                 xa_air_term_attrs(term)
             )
         )
-        return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, xa_air_h2l_close_blk(nterm, st2))
+        return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, (
+            xa_air_h2l_close_blk(nterm, st2)
+            if ((fp is None) or (nterm is None))
+            else xa_air_h2l_fp_close(nterm, nth(0, fp), nth(2, fp), st2)
+        ))
 
 # Check whether a block contains any arena or catch region enter/exit instruction.
 def xa_air_h2l_insts_has_region_p(insts: list[Any], i: int, n: int) -> bool:
@@ -11918,11 +14079,25 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     escan = xa_air_h2l_scan_edges(blocks, 0, nb, {}, {})
     kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), tail(escan), nth(3, sr)))
     valtbl = xa_air_fn_valtbl(fn)
-    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, nth(2, sr), kmap1)
     has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb)
+    bpm = xa_air_h2l_fp_bparams(blocks, 0, nb, {})
+    fsel = (
+        cons({}, {})
+        if al_truthy(has_reg)
+        else xa_air_h2l_fp_select(blocks, nb, escan, kmap1, nth(2, sr), valtbl, bpm)
+    )
+    conv0 = head(fsel)
+    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, nth(2, sr), kmap1, conv0, bpm)
     st0a = xa_air_h2l_st_set_elidebox(xa_air_h2l_st_set_kinds(xa_air_h2l_mk_st(nth(0, sr), nth(1, sr), nth(2, sr)), kmap1, data_map), elide_m)
-    st0 = (xa_air_h2l_st_set_traptype(st0a, sym("no-share")) if al_truthy(has_reg) else st0a)
-    st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, st0)
+    st0b = (xa_air_h2l_st_set_traptype(st0a, sym("no-share")) if al_truthy(has_reg) else st0a)
+    fpn = (
+        None
+        if al_num_eq(al_len(conv0), 0)
+        else xa_air_h2l_fp_names(map_keys(conv0), tail(fsel), {}, {}, st0b)
+    )
+    fp = (None if (fpn is None) else [head(head(fpn)), tail(head(fpn)), bpm])
+    st0 = (st0b if (fpn is None) else tail(fpn))
+    st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, st0)
     tt = xa_air_h2l_st_traptype(st1)
     st2 = (xa_air_h2l_emit_shared_trap_blks(tt, st1) if pairp(tt) else st1)
     raw_blks = reverse(xa_air_h2l_st_fblks(st2))
