@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,eval
 ;; alien-eval error-message wording parity with compiled code (apply limit, string-append/cat, arity, DF-7, typed guards)
+;; The 0-arg call of a 1-arg lambda goes through id: literal-lambda arity inside xa-try is checked statically (N-15/N-19).
 (struct pt (a i64) (b i64))
 (def id (x) x)
 (def two (a b) (+ a b))
@@ -21,7 +22,7 @@
     (rt-msg (xa-try (lambda () (funcall (id two) 1 2 3))))
     (rt-msg (xa-try (lambda () (apply (id two) (list 1)))))
     (rt-msg (xa-try (lambda () (funcall (mk2) 1))))
-    (rt-msg (xa-try (lambda () (funcall (lambda (a) a)))))
+    (rt-msg (xa-try (lambda () (funcall (id (lambda (a) a))))))
     (rt-msg (xa-try (lambda () ((id (lambda (a) a)) 1 2))))
     (rt-msg (xa-try (lambda () (apply (id two) 5))))
     (rt-msg (xa-try (lambda () (apply (id two) (cons 1 2)))))

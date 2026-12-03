@@ -124,19 +124,20 @@ vec_get_opt(V, I) ->
     end.
 
 %% Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+%% Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
 % -spec pvec_get_opt(list(A), any()) -> option(A).
 pvec_get_opt(Pv, I) ->
     case al_null(is_number(I)) of
         true -> error("pvec-get-opt: expected integer index");
         false ->
-            N = al_len(Pv),
+            N = xa_pvec_len(Pv),
             Idx = case (I < 0) of
                 true -> (I + N);
                 false -> I
             end,
             case ((Idx < 0) orelse (Idx >= N)) of
                 true -> {none};
-                false -> {some, al_at(Pv, Idx)}
+                false -> {some, xa_pvec_ref(Pv, Idx)}
             end
     end.
 
@@ -168,10 +169,11 @@ end};
         false -> {err, "from-try: invalid try result"}
     end.
 
-%% Pure S-expression parser returning Ok forms or Err message without requiring !try.
+%% Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+%% private reader core so a user try-parse-lisp override cannot hijack it.
 % -spec parse_lisp_result(string()) -> result(any(), string()).
 parse_lisp_result(Src) ->
-    from_try(al_try_parse_lisp(Src)).
+    from_try(xa_std_parse_lisp_try(Src)).
 
 %% Alien semantics helpers
 
@@ -184,9 +186,6 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
-
-al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
-al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

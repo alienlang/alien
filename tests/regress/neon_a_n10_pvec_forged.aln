@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-10: forged pvecs (shift wrap, negative/non-fixnum cnt, bad shift/tail/root) fail every pvec op cleanly
+;; instead of a 54 GB allocation, a tail[31] overwrite, or a non-i64 pvec-len escaping (pvec i64) code.
+(def any-id (x) x)
+(def mk32 (v) (vec v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v v))
+(def tag (th) !try
+  (let ((r (xa-try th)))
+    (if (eq (vec-ref r 0) 'ok) (list 'ok (vec-ref r 1)) 'err)))
+(def leak ((pv (pvec i64))) -> (list i64) (list (pvec-len pv)))
+(def main () !try
+  (list (tag (lambda () (pvec-len (pvec-push (any-id (vec '__pvec 64 1000000000 nil (mk32 nil))) 1))))
+        (tag (lambda () (leak (any-id (vec '__pvec "evil-str" 5 nil (mk32 nil))))))
+        (tag (lambda () (pvec-push (any-id (vec '__pvec -1 5 nil (mk32 nil))) 99)))
+        (tag (lambda () (pvec-push (any-id (vec '__pvec 64 50048 nil (mk32 nil))) 1)))
+        (tag (lambda () (pvec-ref (any-id (vec '__pvec 1 5 nil (vec 1 2))) 0)))
+        (tag (lambda () (pvec-set (any-id (vec '__pvec 1 5 (vec 7) (mk32 nil))) 0 1)))
+        (tag (lambda () (pvec-get-or (any-id (vec '__pvec 99999999999999999999 5 nil (mk32 nil))) 0 'd)))
+        (pvecp (any-id (vec '__pvec 0 7 nil (mk32 nil))))
+        (pvecp (any-id (vec '__pvec 0 5 nil (mk32 nil))))))

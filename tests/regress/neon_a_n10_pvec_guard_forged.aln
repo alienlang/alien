@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-10: a `(pvec T)` parameter and return guard enforces the pvec invariants (cnt, shift, root, tail), not just
+;; the length-5 `'__pvec` shape, across legacy x86, eval, and all AIR backends (air, air-o2, m4b, a64).
+(def any-id (x) x)
+(def accept-pvec ((pv (pvec i64))) -> (pvec i64) pv)
+(def main () !try
+  (let ((bad (any-id (vec '__pvec "evil-str" 999999999 "bad-root" "bad-tail")))
+        (bad2 (any-id (vec '__pvec 3 7 nil (vec 1 2))))
+        (good (pvec-push (pvec-push (pvec-empty) 1) 2)))
+    (list (pvecp bad) (xa-try (lambda () (accept-pvec bad))) (xa-try (lambda () (accept-pvec bad2)))
+          (pvec-len (accept-pvec good)))))

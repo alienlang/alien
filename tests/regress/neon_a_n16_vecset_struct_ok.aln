@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-16 control: vec-set on a plain struct with a well-typed slot value keeps the struct type.
+(struct Pt (x i64) (y str))
+(def bump ((p Pt)) -> Pt (vec-set p 1 42))
+(def main () (let ((p (bump (make-pt 41 "a")))) (list (pt-x p) (pt-y p))))

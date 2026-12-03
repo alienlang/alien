@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in main: argument to vec-set expected i64, got str

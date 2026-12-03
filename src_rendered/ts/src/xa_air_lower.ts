@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 493 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 494 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2604,9 +2604,108 @@ export function xaAirLEmitOneRetguard(v: unknown, gk: unknown, st: unknown): unk
     const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
     const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
     return cons(v, __th_4);
+  } else if ((pairp(gk) && al_eq(head(gk), sym("pvec")))) {
+    return xaAirLEmitPvecRetguard(v, st);
   } else {
     return cons(v, st);
   }
+}
+
+/**
+ * Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
+ * 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
+ * 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
+ */
+export function xaAirLEmitPvecRetguard(v: unknown, st: unknown): unknown {
+  const kr = xaAirLEmit1("pvk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st);
+  const bl = xaAirLFreshBlk("pvl_", tail(kr));
+  const bt = xaAirLFreshBlk("pvt_", tail(bl));
+  const bc = xaAirLFreshBlk("pvc_", tail(bt));
+  const bcg = xaAirLFreshBlk("pvcg_", tail(bc));
+  const bs = xaAirLFreshBlk("pvs_", tail(bcg));
+  const bsg = xaAirLFreshBlk("pvsg_", tail(bs));
+  const bsl = xaAirLFreshBlk("pvsl_", tail(bsg));
+  const bsm = xaAirLFreshBlk("pvsm_", tail(bsl));
+  const btl = xaAirLFreshBlk("pvtl_", tail(bsm));
+  const btll = xaAirLFreshBlk("pvtll_", tail(btl));
+  const br = xaAirLFreshBlk("pvr_", tail(btll));
+  const brv = xaAirLFreshBlk("pvrv_", tail(br));
+  const brvl = xaAirLFreshBlk("pvrvl_", tail(brv));
+  const bok = xaAirLFreshBlk("pvok_", tail(brvl));
+  const btr = xaAirLFreshBlk("pvtr_", tail(bok));
+  const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), head(bl), head(btr)), tail(btr));
+  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+  const lnr = xaAirLEmit1("pvln", "val", "h.vec.len", [[sym("var"), v]], st2);
+  const c5 = xaAirLEmitInt(5n, tail(lnr));
+  const lck = xaAirLEmit1("pvlk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(c5)]], tail(c5));
+  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), head(btr)), tail(lck));
+  const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
+  const c0 = xaAirLEmitInt(0n, st4);
+  const t0r = xaAirLEmit1("pvt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c0)]], tail(c0));
+  const tgr = xaAirLQuoteEval(sym("__pvec"), tail(t0r));
+  const tck = xaAirLEmit1("pvtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
+  const st5 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), head(bc), head(btr)), tail(tck));
+  const st6 = xaAirLOpenBlk(head(bc), null, null, st5);
+  const c1 = xaAirLEmitInt(1n, st6);
+  const cntr = xaAirLEmit1("pvcnt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c1)]], tail(c1));
+  const cfix = xaAirLEmit1("pvcf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(cntr)]], tail(cntr));
+  const st7 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cfix), head(bcg), head(btr)), tail(cfix));
+  const st8 = xaAirLOpenBlk(head(bcg), null, null, st7);
+  const z0 = xaAirLEmitInt(0n, st8);
+  const cge = xaAirLEmit1("pvcg", "b1", "h.fx.ge", [[sym("var"), head(cntr)], [sym("var"), head(z0)]], tail(z0));
+  const st9 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cge), head(bs), head(btr)), tail(cge));
+  const st10 = xaAirLOpenBlk(head(bs), null, null, st9);
+  const c2 = xaAirLEmitInt(2n, st10);
+  const shfr = xaAirLEmit1("pvshf", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c2)]], tail(c2));
+  const sfix = xaAirLEmit1("pvsf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(shfr)]], tail(shfr));
+  const st11 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sfix), head(bsg), head(btr)), tail(sfix));
+  const st12 = xaAirLOpenBlk(head(bsg), null, null, st11);
+  const k5 = xaAirLEmitInt(5n, st12);
+  const sge5 = xaAirLEmit1("pvsg5", "b1", "h.fx.ge", [[sym("var"), head(shfr)], [sym("var"), head(k5)]], tail(k5));
+  const st13 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sge5), head(bsl), head(btr)), tail(sge5));
+  const st14 = xaAirLOpenBlk(head(bsl), null, null, st13);
+  const k60 = xaAirLEmitInt(60n, st14);
+  const sle60 = xaAirLEmit1("pvsl60", "b1", "h.fx.le", [[sym("var"), head(shfr)], [sym("var"), head(k60)]], tail(k60));
+  const st15 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sle60), head(bsm), head(btr)), tail(sle60));
+  const st16 = xaAirLOpenBlk(head(bsm), null, null, st15);
+  const k60b = xaAirLEmitInt(60n, st16);
+  const seq60 = xaAirLEmit1("pvse60", "b1", "h.fx.eq", [[sym("var"), head(shfr)], [sym("var"), head(k60b)]], tail(k60b));
+  const bmask = xaAirLFreshBlk("pvmk_", tail(seq60));
+  const st17 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(seq60), head(btl), head(bmask)), tail(bmask));
+  const st18 = xaAirLOpenBlk(head(bmask), null, null, st17);
+  const km = xaAirLEmitInt(37191016277640224n, st18);
+  const k1 = xaAirLEmitInt(1n, tail(km));
+  const shr1 = xaAirLEmit1("pvshr", "val", "h.fx.shr", [[sym("var"), head(km)], [sym("var"), head(shfr)]], tail(k1));
+  const and1 = xaAirLEmit1("pvand", "val", "h.fx.and", [[sym("var"), head(shr1)], [sym("var"), head(k1)]], tail(shr1));
+  const meq1 = xaAirLEmit1("pvmeq", "b1", "h.fx.eq", [[sym("var"), head(and1)], [sym("var"), head(k1)]], tail(and1));
+  const st19 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(meq1), head(btl), head(btr)), tail(meq1));
+  const st20 = xaAirLOpenBlk(head(btl), null, null, st19);
+  const c4 = xaAirLEmitInt(4n, st20);
+  const tlr = xaAirLEmit1("pvtl", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c4)]], tail(c4));
+  const tlvec = xaAirLEmit1("pvtlv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(tlr)]], tail(tlr));
+  const st21 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tlvec), head(btll), head(btr)), tail(tlvec));
+  const st22 = xaAirLOpenBlk(head(btll), null, null, st21);
+  const tlln = xaAirLEmit1("pvtll", "val", "h.vec.len", [[sym("var"), head(tlr)]], st22);
+  const k32a = xaAirLEmitInt(32n, tail(tlln));
+  const tllck = xaAirLEmit1("pvtlk", "b1", "h.fx.eq", [[sym("var"), head(tlln)], [sym("var"), head(k32a)]], tail(k32a));
+  const st23 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tllck), head(br), head(btr)), tail(tllck));
+  const st24 = xaAirLOpenBlk(head(br), null, null, st23);
+  const c3 = xaAirLEmitInt(3n, st24);
+  const rtr = xaAirLEmit1("pvrt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c3)]], tail(c3));
+  const rtnil = xaAirLEmit1("pvrn", "b1", "h.is", [[sym("imm-kind"), "nil"], [sym("var"), head(rtr)]], tail(rtr));
+  const st25 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtnil), head(bok), head(brv)), tail(rtnil));
+  const st26 = xaAirLOpenBlk(head(brv), null, null, st25);
+  const rtvec = xaAirLEmit1("pvrv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(rtr)]], st26);
+  const st27 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtvec), head(brvl), head(btr)), tail(rtvec));
+  const st28 = xaAirLOpenBlk(head(brvl), null, null, st27);
+  const rtln = xaAirLEmit1("pvrl", "val", "h.vec.len", [[sym("var"), head(rtr)]], st28);
+  const k32b = xaAirLEmitInt(32n, tail(rtln));
+  const rtlck = xaAirLEmit1("pvrlk", "b1", "h.fx.eq", [[sym("var"), head(rtln)], [sym("var"), head(k32b)]], tail(k32b));
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtlck), head(bok), head(btr)), tail(rtlck));
+  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
+  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
+  const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
+  return cons(v, __th_4);
 }
 
 /** Emit return type guards for each non-nil guard slot before a function returns. */
@@ -6303,7 +6402,7 @@ export function xaAirLCmodStructGuardExpr(varSym: unknown, pt: unknown, cmod: un
   if ((!stringp(pt))) {
     return null;
   } else if (al_equal(pt, "pvec")) {
-    return [sym("and"), [sym("__xa_b_vecp"), varSym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], 5n], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), varSym, 0n], [sym("quote"), sym("__pvec")]]];
+    return [sym("and"), [sym("__xa_b_vecp"), varSym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], 5n], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), varSym, 0n], [sym("quote"), sym("__pvec")]], [sym("let"), [[sym("__air_pcnt"), [sym("__xa_b_vec-ref"), varSym, 1n]], [sym("__air_pshf"), [sym("__xa_b_vec-ref"), varSym, 2n]], [sym("__air_proot"), [sym("__xa_b_vec-ref"), varSym, 3n]], [sym("__air_ptail"), [sym("__xa_b_vec-ref"), varSym, 4n]]], [sym("and"), [sym("__xa_b_numberp"), sym("__air_pcnt")], [sym("__xa_b_>="), sym("__air_pcnt"), 0n], [sym("__xa_b_<="), sym("__air_pcnt"), 1152921504606846975n], [sym("__xa_b_numberp"), sym("__air_pshf")], [sym("__xa_b_>="), sym("__air_pshf"), 5n], [sym("__xa_b_<="), sym("__air_pshf"), 60n], [sym("if"), [sym("__xa_b_fx="), sym("__air_pshf"), 60n], true, [sym("__xa_b_fx="), [sym("__xa_b_fxand"), [sym("__xa_b_fxshr"), 37191016277640224n, sym("__air_pshf")], 1n], 1n]], [sym("__xa_b_vecp"), sym("__air_ptail")], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), sym("__air_ptail")], 32n], [sym("or"), [sym("__xa_b_null"), sym("__air_proot")], [sym("and"), [sym("__xa_b_vecp"), sym("__air_proot")], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), sym("__air_proot")], 32n]]]]]];
   } else {
     const nf = xaTypStructNf(pt, cmod);
     if (numberp(nf)) {
@@ -6388,7 +6487,7 @@ export function xaAirLCmodWrapParamGuardsRev(rparams: readonly unknown[], rptype
  * are alpha-renamed first.
  */
 export function xaAirLCmodGuardReservedNames(): XaAirLStrList {
-  return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"];
+  return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_<=", "__xa_b_fxand", "__xa_b_fxshr", "__xa_b_null", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__air_pcnt", "__air_pshf", "__air_proot", "__air_ptail", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"];
 }
 
 /**
@@ -6538,7 +6637,7 @@ export function xaAirLCmodStructRetGuard(pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
   } else if (al_equal(pt, "pvec")) {
-    return [sym("struct"), 4n, "__pvec"];
+    return [sym("pvec")];
   } else {
     const nf = xaTypStructNf(pt, cmod);
     if (numberp(nf)) {

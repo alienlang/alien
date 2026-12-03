@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 875 fns, 0 structs | 133 effectful]
+// [Alien pure view (go) | 888 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -203,15 +203,47 @@ func xaEmitTgStructTag(reg any, scr any, scr2 any, off any, pt any, mod any, acc
 	}
 }
 
-// Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
-func xaEmitTgPvec(reg any, scr any, scr2 any, mod any, acc any) any {
+// Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
+// enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
+func xaEmitTgPvec(reg any, scr any, scr2 any, lok any, mod any, acc any) any {
 	hit := func() any { if (mod == nil) { return nil }; return xaSbGet("__pvec", xaCmodXcmsyms(mod)) }()
 	b1 := xaAsm(acc, xaEmitTgBoxSub(reg, scr, 104), movRm(scr, reg, 3), cmpRi(scr, 5), jcc("ne", "rt_err_type"))
+	b2 := func() any {
 	if (!(hit == nil)) {
 		slbl := xaObjSym("xsym_", alTail(hit), mod)
 		return xaAsm(b1, movRm(scr, reg, 11), movRrip(scr2, slbl), cmpRr(scr, scr2), jcc("ne", "rt_err_type"))
 	} else {
 		return xaAsm(b1, movRm(scr, reg, 11), leaRm(scr2, scr, -3), testRi(scr2, 7), jcc("ne", "rt_err_type"), movRm(scr, scr, 5), movRm(scr2, scr, 6), cmpRi(scr2, 6), jcc("ne", "rt_err_type"), movRm(scr2, scr, 14), shlRi(scr2, 16), shrRi(scr2, 16), movRi(scr, 109287429922655), cmpRr(scr2, scr), jcc("ne", "rt_err_type"))
+	}
+}()
+	return xaEmitTgPvecFields(reg, scr, scr2, lok, b2)
+}
+
+// Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
+func xaEmitTgAnyvec(reg any, scr any, lok any, acc any) any {
+	return xaAsm(acc, xaEmitTgTag(reg, scr, 5), movRm(scr, reg, -5), andRi(scr, 248), cmpRi(scr, 104), jcc("e", lok), cmpRi(scr, 120), jcc("e", lok), cmpRi(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+}
+
+// Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
+// 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
+// the guard's unique label `lok` (a string or a numeric label id).
+func xaEmitTgPvecFields(reg any, scr any, scr2 any, lok any, acc any) any {
+	base := alCat(".Lpv", alStr(lok))
+	ls := alCat(base, "s")
+	lt := alCat(base, "t")
+	lr := alCat(base, "r")
+	lr1 := alCat(base, "q")
+	b1 := xaAsm(acc, movRm(scr, reg, 19), testRi(scr, 7), jcc("ne", "rt_err_type"), testRr(scr, scr), jcc("s", "rt_err_type"), movRm(scr, reg, 27))
+	b2 := xaEmitTgPvecShiftLoop(scr, 40, ls, b1)
+	return xaAsm(b2, jmp("rt_err_type"), label(ls), movRm(scr, reg, 43), xaEmitTgAnyvec(scr, scr2, lt), movRm(scr2, scr, 3), cmpRi(scr2, 32), jcc("ne", "rt_err_type"), movRm(scr, reg, 35), cmpRi(scr, 7), jcc("e", lr), xaEmitTgAnyvec(scr, scr2, lr1), movRm(scr2, scr, 3), cmpRi(scr2, 32), jcc("ne", "rt_err_type"), label(lr))
+}
+
+// Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
+func xaEmitTgPvecShiftLoop(scr any, v any, ls any, acc any) any {
+	if (v > 480) {
+		return acc
+	} else {
+		return xaEmitTgPvecShiftLoop(scr, (v + 40), ls, xaAsm(acc, cmpRi(scr, v), jcc("e", ls)))
 	}
 }
 
@@ -291,7 +323,7 @@ func xaEmitTypeGuardCore(pt any, reg any, scr any, scr2 any, lok any, allowbig a
 	} else if alEqual(pt, "vec") {
 		return xaAsm(acc, xaEmitTgTag(reg, scr, 5), movRm(scr, reg, -5), andRi(scr, 248), cmpRi(scr, 104), jcc("e", lok), cmpRi(scr, 120), jcc("e", lok), cmpRi(scr, 152), jcc("ne", "rt_err_type"), label(lok))
 	} else if alEqual(pt, "pvec") {
-		return xaEmitTgPvec(reg, scr, scr2, mod, acc)
+		return xaEmitTgPvec(reg, scr, scr2, lok, mod, acc)
 	} else if stringp(pt) {
 		return xaEmitTgStruct(reg, scr, scr2, pt, mod, acc)
 	} else {
@@ -5435,6 +5467,7 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 // !caps: (!jit !io !try)
 func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
 	mforms := xaExpandProgram(forms0)
+	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	mod0a := xaCmodNew()
@@ -5442,8 +5475,8 @@ func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, if
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
+	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -5481,6 +5514,38 @@ func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, if
 		return xaXao7Format(objid, initlbl, nil, tres, gres, mres, cres, expnames, mod5, nil, userTextEnd)
 	} else {
 		return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
+	}
+}
+
+// XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
+// never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
+// twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+func xaXaoChkReservedDefs(forms any) any {
+	if (xaXaoHasXaDefP(forms) == nil) {
+		return true
+	} else {
+		pdef := xaPrepFirstPrivateDef(forms, xaPrepStdPrivateNames(xaStdEmbeddedForms(), nil))
+		if (pdef == nil) {
+			return true
+		} else {
+			panic(alCat("Reserved internal name: ", alCat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+		}
+	}
+}
+
+// Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
+func xaXaoHasXaDefP(forms any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		nm := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f)))))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		ns := func() any { if (nm == nil) { return "" }; return stringDowncase(alStr(nm)) }()
+		if ((alLen(ns) >= 3) && alEqual(alSub(ns, 0, 3), "xa-")) {
+			return true
+		} else {
+			return xaXaoHasXaDefP(alTail(forms))
+		}
 	}
 }
 
@@ -5775,6 +5840,7 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 // !caps: (!jit !io !try)
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
 	mforms := xaExpandProgram(forms0)
+	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	mod0a := xaCmodNew()
@@ -5782,8 +5848,8 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
+	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -6058,13 +6124,14 @@ func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cm
 // !caps: (!jit !io !try)
 func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
 	mforms := xaExpandProgram(forms0)
+	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
 	_pchk := xaCheckPureSyntax(mforms)
 	mod0a := xaCmodNew()
 	mod0 := xaCmodUpd(mod0a, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
+	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -6492,6 +6559,22 @@ func xaXifStripDef(f any) any {
 // Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 func xaXaoIface(forms0 any) any {
+	return xaXaoIfaceCore(forms0, nil)
+}
+
+// Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+// unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+// !caps: !jit
+func xaXaoIfaceWith(forms0 any, extforms any) any {
+	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
+	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
+	_ok := xaXaoChkIfitems(items)
+	return xaXaoIfaceCore(forms0, xaXifPickItemMetas(items, nil))
+}
+
+// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+// !caps: !jit
+func xaXaoIfaceCore(forms0 any, ifm any) any {
 	hasMac := xaUmacHasDefmacroP(forms0)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0) }()
 	mforms0 := func() any {
@@ -6503,12 +6586,20 @@ func xaXaoIface(forms0 any) any {
 		return forms0
 	}
 }()
-	tares := xaTaXifExpand(mforms0)
+	tares := xaTaXifExpandIf(mforms0, ifm)
 	mforms := alHead(tares)
 	tmetas := alTail(tares)
 	sd0 := xaXifPick(mforms, []any{"struct", "defstruct", "data"}, nil)
 	sd := func() any { if alTruthy(hasMac) { return sd0 }; return xaNormVecLits(sd0) }()
-	stbl := xaMacCollectStructs(sd, nil)
+	seed := func() any { if (ifm == nil) { return nil }; return xaMacSeedMetas(ifm, nil, nil) }()
+	stbl := func() any {
+	if (ifm == nil) {
+		return xaMacCollectStructs(sd, nil)
+	} else {
+		ah := xaAvlGet("__all_tparams", seed)
+		return xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, func() any { if (ah == nil) { return nil }; return alTail(ah) }()))
+	}
+}()
 	exp := xaMacExpandTopLoop(sd, stbl, alCons(1, nil), nil)
 	sdmetas := xaXifPick(exp, []any{"__xa_struct_meta", "__xa_data_meta"}, nil)
 	metas := xaAppendFast(tmetas, sdmetas)
@@ -6601,21 +6692,37 @@ func xaXifRecordGfn(fname any, rawptypes any, rawret any, hasret any, fntps any,
 	}
 }
 
-// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+// (strictly: an unknown bare name is not assumed to be a struct).
 func xaXifTypeKnownP(rawt any, stypes any, fntpset any) any {
-	return xaIsTypeExprLoop([]any{alCons(rawt, nil)}, stypes, true, fntpset, true, nil)
+	return xaIsTypeExprLoop([]any{alCons(rawt, nil)}, stypes, true, fntpset, true, true)
 }
 
-// Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
-func xaXifSanitizeParams(ps any, stypes any, fntpset any, acc any) any {
+// Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+// an alias name as a struct.
+func xaXifChkKnownType(rawt any, stypes any, fntpset any, name any) any {
+	if alTruthy(xaXifTypeKnownP(rawt, stypes, fntpset)) {
+		return true
+	} else {
+		panic(alCat("Link error: interface of ", alCat(name, alCat(" references unknown type ", xaStdFormatSexp(rawt)))))
+	}
+}
+
+// Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+// (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+func xaXifSanitizeParams(ps any, stypes any, fntpset any, name any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else {
 		p := alHead(ps)
-		if (pairp(p) && pairp(alTail(p)) && (xaXifTypeKnownP(nth(1, p), stypes, fntpset) == nil)) {
-			return xaXifSanitizeParams(alTail(ps), stypes, fntpset, alCons(alHead(p), acc))
+		if ((pairp(p) && pairp(alTail(p))) == nil) {
+			return xaXifSanitizeParams(alTail(ps), stypes, fntpset, name, alCons(p, acc))
+		} else if stringp(nth(1, p)) {
+			return xaXifSanitizeParams(alTail(ps), stypes, fntpset, name, alCons(alHead(p), acc))
 		} else {
-			return xaXifSanitizeParams(alTail(ps), stypes, fntpset, alCons(p, acc))
+			_ok := xaXifChkKnownType(nth(1, p), stypes, fntpset, name)
+			return xaXifSanitizeParams(alTail(ps), stypes, fntpset, name, alCons(p, acc))
 		}
 	}
 }
@@ -6643,11 +6750,11 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	fntpset := func() any { if alTruthy(isgenfn) { return xaStrListToAvl(fntps, nil) }; return nil }()
 	rawparams := nth(2, stub)
 	pu := xaParseParamUniques(rawparams, nil, nil)
-	params := xaXifSanitizeParams(rawparams, stypes, fntpset, nil)
+	params := xaXifSanitizeParams(rawparams, stypes, fntpset, name, nil)
 	pr := xaParseTypedParamsTp(params, stypes, fntpset, nil, nil, nil, nil, nil)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(stub))))
-	rawret0 := func() any { if alTruthy(alHead(sig)) { return nth(1, sig) }; return nil }()
-	retOk := alAnd(alHead(sig), func() any { return xaXifTypeKnownP(rawret0, stypes, fntpset) })
+	rawret0 := func() any { if alTruthy(alHead(sig)) { return alHead(xaSplitRetRefinementTp(nth(1, sig), stypes, true, fntpset)) }; return nil }()
+	retOk := alAnd(alHead(sig), func() any { return alAnd((!stringp(rawret0)), func() any { return xaXifChkKnownType(rawret0, stypes, fntpset, name) }) })
 	rawret := func() any { if alTruthy(retOk) { return rawret0 }; return nil }()
 	rtype := func() any { if alTruthy(retOk) { return xaNormTypeValIn(rawret, stypes, true, fntpset, true) }; return 0 }()
 	runiq := func() any { if (alTruthy(alHead(sig)) && alTruthy(xaTypeIsUniqueP(rawret0))) { return xaTypeUniqueBase(rawret0) }; return nil }()
@@ -6715,9 +6822,85 @@ func xaXifApplySigsLoop(items any, ifm any, mod any) any {
 	}
 }
 
+// Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+func xaXifStubRawTypes(stub any) any {
+	ps := func() any { if pairp(alTail(alTail(stub))) { return nth(2, stub) }; return nil }()
+	sig := xaSplitDefunSig(func() any { if pairp(alTail(alTail(stub))) { return alTail(alTail(alTail(stub))) }; return nil }())
+	pts := xaXifParamRawTypes(ps, nil)
+	if (alTruthy(alHead(sig)) && (!(stringp(nth(1, sig))))) {
+		return alCons(nth(1, sig), pts)
+	} else {
+		return pts
+	}
+}
+
+// Collects the declared raw types of a stub parameter list (non-string annotations only).
+func xaXifParamRawTypes(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return acc
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps))) && (!(stringp(nth(1, alHead(ps)))))) {
+		return xaXifParamRawTypes(alTail(ps), alCons(nth(1, alHead(ps)), acc))
+	} else {
+		return xaXifParamRawTypes(alTail(ps), acc)
+	}
+}
+
+// Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+// whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+func xaXifSigsNeedGenP(items any, ifm any, stypes any) any {
+	if (items == nil) {
+		return nil
+	} else {
+		it := alHead(items)
+		if alTruthy(xaXifItemKindP(it, "xif-sig")) {
+			stub0 := nth(3, it)
+			stub := func() any {
+	if (ifm == nil) {
+		return stub0
+	} else {
+		ex := xaExpandTypeAliasesIf([]any{stub0}, ifm)
+		if pairp(ex) {
+			return alHead(ex)
+		} else {
+			return stub0
+		}
+	}
+}()
+			hdr := func() any { if pairp(alTail(stub)) { return nth(1, stub) }; return nil }()
+			if (pairp(hdr) || alTruthy(xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes))) {
+				return true
+			} else {
+				return xaXifSigsNeedGenP(alTail(items), ifm, stypes)
+			}
+		} else {
+			return xaXifSigsNeedGenP(alTail(items), ifm, stypes)
+		}
+	}
+}
+
+// Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+// BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+func xaXifPreMarkGen(items any, ifm any, mod any) any {
+	tt := xaCmodTyptbl(mod)
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	if ((!(st == nil)) && alTruthy(xaSbHasP(" ?has_gen", st))) {
+		return mod
+	} else if alTruthy(xaXifSigsNeedGenP(items, ifm, st)) {
+		return xaScanPreMarkGen(mod)
+	} else {
+		return mod
+	}
+}
+
 // Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
 func xaXifApplySigs(items any, mod any) any {
 	return xaXifApplySigsLoop(items, xaXifPickItemMetas(items, nil), mod)
+}
+
+// Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
+// expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
+func xaXifApplySigsWith(items any, own any, mod any) any {
+	return xaXifApplySigsLoop(items, xaAppendFast(xaXifPickItemMetas(items, nil), own), mod)
 }
 
 // Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
@@ -11507,10 +11690,11 @@ func xaAirExtraPubStdP(nm any) any {
 	return (alEqual(nm, "map-get-or") || alEqual(nm, "get-or") || alEqual(nm, "vec-get-or") || alEqual(nm, "pvec-get-or") || alEqual(nm, "list-head-or") || alEqual(nm, "try-parse-lisp"))
 }
 
-// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
+// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+// functions vs user-defined roots.
 func xaAirEmbeddedStdFnP(nm any, locals any) any {
 	n := alLen(nm)
-	return alOr(((n >= 7) && alEqual(alSub(nm, 0, 7), "xa-std-")), func() any { return alOr(alAnd((n >= 8), func() any { return alAnd(alEqual(alSub(nm, 0, 8), "xa-pvec-"), func() any { return xaSbGetVal(nm, locals) }) }), func() any { return alOr(xaPubStdNameP(nm), func() any { return xaAirExtraPubStdP(nm) }) }) })
+	return alOr(((n >= 7) && alEqual(alSub(nm, 0, 7), "xa-std-")), func() any { return alOr(alAnd((n >= 8), func() any { return alAnd(alEqual(alSub(nm, 0, 8), "xa-pvec-"), func() any { return xaSbGetVal(nm, locals) }) }), func() any { return alOr(xaStdTwinNameP(nm), func() any { return alOr(xaPubStdNameP(nm), func() any { return xaAirExtraPubStdP(nm) }) }) }) })
 }
 
 // Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
@@ -11533,8 +11717,10 @@ func xaAirHookMaskSym(sn any, mask any) any {
 		return (mask | 4)
 	} else if (alEqual(sn, "eval") || ((alLen(sn) >= 7) && alEqual(alSub(sn, 0, 7), "xa-jit-"))) {
 		return (mask | 16)
-	} else if alEqual(sn, "try-parse-lisp") {
+	} else if (alEqual(sn, "try-parse-lisp") || alEqual(sn, "xa-std-parse-lisp-try")) {
 		return (mask | 33)
+	} else if alTruthy(xaStdTwinNameP(sn)) {
+		return (mask | 32)
 	} else if (alTruthy(xaPubStdNameP(sn)) || alTruthy(xaAirExtraPubStdP(sn)) || alEqual(sn, "unquote-splicing")) {
 		return (mask | 32)
 	} else {

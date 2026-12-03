@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; N-13: the private library entry points (xa-pvec-len, ...) are reserved like every other stdlib helper.
+(def xa-pvec-len (pv) 1000)
+(def main () (pvec-len (pvec-empty)))

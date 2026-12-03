@@ -165,16 +165,17 @@ pub mod result {
     }
 
     /// Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+    /// Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
     pub fn pvec_get_opt<A>(pv: Vec<A>, i: Val) -> Option<A> {
         if numberp(i).is_none() {
             panic!("{}", "pvec-get-opt: expected integer index");
         } else {
-            let n = pvec_len(pv);
+            let n = xa_pvec_len(pv);
             let idx = (if (i < 0) { (i + n) } else { i });
             if ((idx < 0) || (idx >= n)) {
                 result::Option::None
             } else {
-                result::Option::Some(pvec_ref(pv, idx))
+                result::Option::Some(xa_pvec_ref(pv, idx))
             }
         }
     }
@@ -205,9 +206,10 @@ pub mod result {
         }
     }
 
-    /// Pure S-expression parser returning Ok forms or Err message without requiring !try.
+    /// Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+    /// private reader core so a user try-parse-lisp override cannot hijack it.
     pub fn parse_lisp_result(src: String) -> Result<Val, String> {
-        from_try(try_parse_lisp(src))
+        from_try(xa_std_parse_lisp_try(src))
     }
 
 }
