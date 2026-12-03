@@ -1,0 +1,855 @@
+;;; lib/exp/ml/autograd.aln -- Pure PyTree combinators and reverse-mode automatic differentiation
+;;;
+;;; 100% pure (--caps none). Provides canonical sorted-key PyTree traversal and
+;;; invocation-scoped TagLeaf reverse-mode AD supporting higher-order differentiation
+;;; and nested Siskind-Pearlmutter closures.
+
+(module exp.ml.autograd
+  (import exp.str :as s)
+  (import exp.ml.num :as num)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (export tree-leaves tree-leaves-with-paths tree-map tree-map-with-path
+          tree-map2 tree-fold tree-count-params
+          make-tag-leaf value-and-grad value-and-grad-tagged grad grad-tagged)
+
+  (type Id120 (pair i64 i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small list and shape helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff xs is a proper nil-terminated list.
+  (def- proper-list-p ((xs any)) -> bool
+    (cond
+      ((null xs) t)
+      ((pairp xs) (proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Replaces the element at index idx in a list of i64 with val.
+  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+    (if (fx= idx 0)
+      (cons val (cdr xs))
+      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+
+  ;; Joins a parent PyTree path prefix and a child segment with "/".
+  (def- join-path ((prefix str) (seg str)) -> str
+    (if (fx= (len prefix) 0)
+      seg
+      (cat prefix (cat "/" seg))))
+
+  ;; Builds a sorted list of string keys and a map from string key to original map key.
+  (def- sorted-map-keys ((m any)) -> (pair (list str) any)
+    (let* ((raw-ks (map-keys m))
+           (pair-res (build-key-lookup raw-ks '() (map)))
+           (str-ks (s/sort-strings (car pair-res)))
+           (lookup (cdr pair-res)))
+      (cons str-ks lookup)))
+
+  ;; Populates the list of type-prefixed stringified keys and lookup map from raw map keys.
+  (def- build-key-lookup ((ks (list any)) (str-ks (list str)) (lookup any)) -> (pair (list str) any)
+    (if (null ks)
+      (cons str-ks lookup)
+      (let* ((k (car ks))
+             (ks-str (cond
+                       ((stringp k) (cat "S:" k))
+                       ((symbolp k) (cat "Y:" (str k)))
+                       ((numberp k) (cat "I:" (str k)))
+                       (t (cat "O:" (format-sexp k))))))
+        (build-key-lookup (cdr ks) (cons ks-str str-ks) (put lookup ks-str k)))))
+
+  ;; Returns t iff dtype is a floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical PyTree combinators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collects (path . tensor) pairs from a PyTree in canonical order into reversed acc.
+  (def- leaves-with-paths-loop ((x any) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
+    (cond
+      ((ten/tensor-p x)
+       (cons (cons path x) acc))
+      ((null x)
+       acc)
+      ((mapp x)
+       (let* ((sk (sorted-map-keys x)))
+         (leaves-map-loop x (car sk) (cdr sk) path acc)))
+      ((vecp x)
+       (leaves-vec-loop x 0 (len x) path acc))
+      ((pairp x)
+       (if (proper-list-p x)
+         (leaves-list-loop x 0 path acc)
+         (let* ((acc1 (leaves-with-paths-loop (car x) (join-path path "p0") acc)))
+           (leaves-with-paths-loop (cdr x) (join-path path "p1") acc1))))
+      (t acc)))
+
+  ;; Collects leaves from a map in sorted string key order.
+  (def- leaves-map-loop ((m any) (ks (list str)) (lookup any) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
+    (if (null ks)
+      acc
+      (let* ((kstr (car ks))
+             (orig-k (get lookup kstr))
+             (seg (cat "m" (cat (str (len kstr)) (cat ":" kstr))))
+             (acc1 (leaves-with-paths-loop (get m orig-k) (join-path path seg) acc)))
+        (leaves-map-loop m (cdr ks) lookup path acc1))))
+
+  ;; Collects leaves from a vector in index order.
+  (def- leaves-vec-loop ((v any) (i i64) (n i64) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
+    (if (fx>= i n)
+      acc
+      (let* ((acc1 (leaves-with-paths-loop (at v i) (join-path path (cat "v" (str i))) acc)))
+        (leaves-vec-loop v (fx+ i 1) n path acc1))))
+
+  ;; Collects leaves from a proper list in index order.
+  (def- leaves-list-loop ((xs (list any)) (i i64) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
+    (if (null xs)
+      acc
+      (let* ((acc1 (leaves-with-paths-loop (car xs) (join-path path (cat "l" (str i))) acc)))
+        (leaves-list-loop (cdr xs) (fx+ i 1) path acc1))))
+
+  ;; Returns all leaf Tensors paired with their canonical dotted paths.
+  (def tree-leaves-with-paths ((tree any)) -> (list (pair str ten/Tensor))
+    (reverse (leaves-with-paths-loop tree "" '())))
+
+  ;; Extracts the Tensor values from a list of (path . tensor) pairs.
+  (def- strip-paths ((ps (list (pair str ten/Tensor))) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ps)
+      (reverse acc)
+      (strip-paths (cdr ps) (cons (cdr (car ps)) acc))))
+
+  ;; Returns all leaf Tensors of a PyTree in canonical sorted-key order.
+  (def tree-leaves ((tree any)) -> (list ten/Tensor)
+    (strip-paths (tree-leaves-with-paths tree) '()))
+
+  ;; Maps f over a PyTree passing (path leaf-tensor) to f.
+  (def- tree-map-with-path-loop ((f any) (x any) (path str)) -> any
+    (cond
+      ((ten/tensor-p x)
+       (f path x))
+      ((null x)
+       nil)
+      ((mapp x)
+       (let* ((sk (sorted-map-keys x)))
+         (map-map-loop f x (car sk) (cdr sk) path (map))))
+      ((vecp x)
+       (apply vec (reverse (map-vec-loop f x 0 (len x) path '()))))
+      ((pairp x)
+       (if (proper-list-p x)
+         (reverse (map-list-loop f x 0 path '()))
+         (cons (tree-map-with-path-loop f (car x) (join-path path "p0"))
+               (tree-map-with-path-loop f (cdr x) (join-path path "p1")))))
+      (t x)))
+
+  ;; Maps f over map entries in sorted key order, preserving original keys.
+  (def- map-map-loop ((f any) (m any) (ks (list str)) (lookup any) (path str) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((kstr (car ks))
+             (orig-k (get lookup kstr))
+             (seg (cat "m" (cat (str (len kstr)) (cat ":" kstr))))
+             (nv (tree-map-with-path-loop f (get m orig-k) (join-path path seg))))
+        (map-map-loop f m (cdr ks) lookup path (put acc orig-k nv)))))
+
+  ;; Maps f over vector elements in index order, collecting reversed results.
+  (def- map-vec-loop ((f any) (v any) (i i64) (n i64) (path str) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      acc
+      (map-vec-loop f v (fx+ i 1) n path
+                    (cons (tree-map-with-path-loop f (at v i) (join-path path (cat "v" (str i)))) acc))))
+
+  ;; Maps f over proper list elements in index order, collecting reversed results.
+  (def- map-list-loop ((f any) (xs (list any)) (i i64) (path str) (acc (list any))) -> (list any)
+    (if (null xs)
+      acc
+      (map-list-loop f (cdr xs) (fx+ i 1) path
+                     (cons (tree-map-with-path-loop f (car xs) (join-path path (cat "l" (str i)))) acc))))
+
+  ;; Applies f(path, leaf) to every Tensor leaf in tree, preserving structure.
+  (def tree-map-with-path ((f any) (tree any)) -> any
+    (tree-map-with-path-loop f tree ""))
+
+  ;; Applies f(leaf) to every Tensor leaf in tree, preserving structure.
+  (def tree-map ((f any) (tree any)) -> any
+    (tree-map-with-path-loop (lambda (_p leaf) (f leaf)) tree ""))
+
+  ;; Zips two structurally identical maps in sorted key order with f.
+  (def- map2-map-loop ((f any) (a any) (b any) (ks (list str)) (lookup any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((kstr (car ks))
+             (orig-k (get lookup kstr)))
+        (if (not (has b orig-k))
+          (error "tree-map2: map key mismatch")
+          (let* ((nv (tree-map2 f (get a orig-k) (get b orig-k))))
+            (map2-map-loop f a b (cdr ks) lookup (put acc orig-k nv)))))))
+
+  ;; Zips two equal-length vectors elementwise with f, collecting reversed results.
+  (def- map2-vec-loop ((f any) (a any) (b any) (i i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      acc
+      (map2-vec-loop f a b (fx+ i 1) n (cons (tree-map2 f (at a i) (at b i)) acc))))
+
+  ;; Zips two equal-length proper lists elementwise with f, collecting reversed results.
+  (def- map2-list-loop ((f any) (a (list any)) (b (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((and (null a) (null b)) acc)
+      ((or (null a) (null b)) (error "tree-map2: list length mismatch"))
+      (t (map2-list-loop f (cdr a) (cdr b) (cons (tree-map2 f (car a) (car b)) acc)))))
+
+  ;; Zips two structurally identical PyTrees by applying f(leaf-a, leaf-b) at each leaf.
+  (def tree-map2 ((f any) (a any) (b any)) -> any
+    (cond
+      ((and (ten/tensor-p a) (ten/tensor-p b))
+       (f a b))
+      ((and (null a) (null b))
+       nil)
+      ((and (mapp a) (mapp b))
+       (let* ((ka (map-keys a))
+              (kb (map-keys b)))
+         (if (not (fx= (length ka) (length kb)))
+           (error "tree-map2: map size mismatch")
+           (let* ((sk (sorted-map-keys a)))
+             (map2-map-loop f a b (car sk) (cdr sk) (map))))))
+      ((and (vecp a) (vecp b))
+       (let* ((na (len a))
+              (nb (len b)))
+         (if (not (fx= na nb))
+           (error "tree-map2: vector length mismatch")
+           (apply vec (reverse (map2-vec-loop f a b 0 na '()))))))
+      ((and (pairp a) (pairp b))
+       (let* ((pa (proper-list-p a))
+              (pb (proper-list-p b)))
+         (cond
+           ((and pa pb) (reverse (map2-list-loop f a b '())))
+           ((and (not pa) (not pb))
+            (cons (tree-map2 f (car a) (car b)) (tree-map2 f (cdr a) (cdr b))))
+           (t (error "tree-map2: list vs pair mismatch")))))
+      ((or (ten/tensor-p a) (ten/tensor-p b)
+           (mapp a) (mapp b)
+           (vecp a) (vecp b)
+           (pairp a) (pairp b))
+       (error "tree-map2: structural mismatch"))
+      ((not (equal a b))
+       (error "tree-map2: non-tensor leaf mismatch"))
+      (t a)))
+
+  ;; Folds f(acc, leaf) left-to-right over a list of leaf Tensors.
+  (def- fold-leaves-loop ((f any) (acc any) (leaves (list ten/Tensor))) -> any
+    (if (null leaves)
+      acc
+      (fold-leaves-loop f (f acc (car leaves)) (cdr leaves))))
+
+  ;; Folds f(acc, leaf) over all Tensor leaves of tree in canonical order.
+  (def tree-fold ((f any) (init any) (tree any)) -> any
+    (fold-leaves-loop f init (tree-leaves tree)))
+
+  ;; Counts the total number of scalar parameters across all Tensor leaves in tree.
+  (def tree-count-params ((tree any)) -> i64
+    (tree-fold (lambda (acc leaf) (fx+ acc (ten/tensor-numel leaf))) 0 tree))
+
+  ;; ---------------------------------------------------------------------------
+  ;; TagLeaf identity and invocation trace-tag hashing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps primal in a lazy TagLeaf Tensor with invocation-scoped 120-bit ID.
+  (def make-tag-leaf ((primal ten/Tensor) (path str) (trace-tag Id120)) -> ten/Tensor
+    (let* ((h0 (num/hash120-mix-str (num/hash120-init) "leaf"))
+           (h1 (num/hash120-mix-id h0 trace-tag))
+           (h2 (num/hash120-mix-str h1 path))
+           (id (num/hash120-mix-id h2 (ten/tensor-id primal))))
+      (ten/make-tensor (car id) (cdr id) (ten/tensor-dtype primal)
+                       (ten/tensor-shape primal) (ten/tensor-strides primal)
+                       (ten/tensor-offset primal) nil
+                       (list 'tag-leaf primal path trace-tag))))
+
+  ;; Mixes all canonical primal leaf paths and IDs into a trace-tag hash state.
+  (def- hash-leaves-loop ((h Id120) (ps (list (pair str ten/Tensor)))) -> Id120
+    (if (null ps)
+      h
+      (let* ((p (car ps))
+             (h1 (num/hash120-mix-str h (car p)))
+             (h2 (num/hash120-mix-id h1 (ten/tensor-id (cdr p)))))
+        (hash-leaves-loop h2 (cdr ps)))))
+
+  ;; Computes the deterministic 120-bit trace-tag for a value-and-grad-tagged call.
+  (def- compute-trace-tag ((tag-str str) (leaves-with-paths (list (pair str ten/Tensor)))) -> Id120
+    (let* ((h0 (num/hash120-mix-str (num/hash120-init) "vag"))
+           (h1 (num/hash120-mix-str h0 tag-str)))
+      (hash-leaves-loop h1 leaves-with-paths)))
+
+  ;; Builds the set (map Id120 bool) of stamped leaf IDs from stamped-params.
+  (def- build-leaf-id-set ((leaves (list ten/Tensor)) (acc any)) -> any
+    (if (null leaves)
+      acc
+      (build-leaf-id-set (cdr leaves) (put acc (ten/tensor-id (car leaves)) t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shallow structural collision check
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff two lists of Tensors have identical 120-bit IDs in order.
+  (def- tensor-ids-eq-p ((as (list ten/Tensor)) (bs (list ten/Tensor))) -> bool
+    (cond
+      ((and (null as) (null bs)) t)
+      ((or (null as) (null bs)) nil)
+      ((num/hash120-eq (ten/tensor-id (car as)) (ten/tensor-id (car bs)))
+       (tensor-ids-eq-p (cdr as) (cdr bs)))
+      (t nil)))
+
+  ;; Shallowly compares two canonical attr values for structural equality.
+  (def- attrs-eq-p ((a any) (b any)) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((and (numberp a) (numberp b)) (fx= a b))
+      ((and (f64p a) (f64p b)) (or (f64= a b) (and (num/f64-nan-p a) (num/f64-nan-p b))))
+      ((and (symbolp a) (symbolp b)) (eq a b))
+      ((and (stringp a) (stringp b)) (equal a b))
+      ((and (ten/tensor-p a) (ten/tensor-p b))
+       (num/hash120-eq (ten/tensor-id a) (ten/tensor-id b)))
+      ((and (pairp a) (pairp b))
+       (and (attrs-eq-p (car a) (car b)) (attrs-eq-p (cdr a) (cdr b))))
+      (t (equal a b))))
+
+  ;; Shallowly checks that two Tensors sharing a 120-bit ID have identical metadata and node structure.
+  (def- shallow-node-eq-p ((a ten/Tensor) (b ten/Tensor)) -> bool
+    (if (not (and (eq (ten/tensor-dtype a) (ten/tensor-dtype b))
+                  (equal (ten/tensor-shape a) (ten/tensor-shape b))
+                  (equal (ten/tensor-strides a) (ten/tensor-strides b))
+                  (fx= (ten/tensor-offset a) (ten/tensor-offset b))))
+      nil
+      (let* ((na (ten/tensor-node a))
+             (nb (ten/tensor-node b)))
+        (cond
+          ((not (and (pairp na) (pairp nb))) (equal na nb))
+          ((not (eq (car na) (car nb))) nil)
+          ((eq (car na) 'op)
+           (let* ((opa (car (cdr na)))
+                  (opb (car (cdr nb)))
+                  (ina (car (cdr (cdr na))))
+                  (inb (car (cdr (cdr nb))))
+                  (ata (car (cdr (cdr (cdr na)))))
+                  (atb (car (cdr (cdr (cdr nb))))))
+             (and (eq opa opb)
+                  (tensor-ids-eq-p ina inb)
+                  (attrs-eq-p ata atb))))
+          ((eq (car na) 'tag-leaf)
+           (let* ((pa (car (cdr na)))
+                  (pb (car (cdr nb)))
+                  (patha (car (cdr (cdr na))))
+                  (pathb (car (cdr (cdr nb))))
+                  (taga (car (cdr (cdr (cdr na)))))
+                  (tagb (car (cdr (cdr (cdr nb))))))
+             (and (num/hash120-eq (ten/tensor-id pa) (ten/tensor-id pb))
+                  (equal patha pathb)
+                  (num/hash120-eq taga tagb))))
+          (t (attrs-eq-p na nb))))))
+
+  ;; Registers (tid -> x) in id->node, raising an error on any 120-bit hash collision.
+  (def- register-node ((id->node any) (tid Id120) (x ten/Tensor)) -> any
+    (if (has id->node tid)
+      (if (shallow-node-eq-p (get id->node tid) x)
+        id->node
+        (error "autograd: 120-bit tensor ID hash collision detected"))
+      (put id->node tid x)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 1: Deterministic DFS post-order topological sort (O(V+E))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Traverses a list of input Tensors during Phase 1 DFS.
+  (def- topo-visit-list ((ts (list ten/Tensor)) (trace-tag Id120) (leaf-id-set any)
+                         (visited any) (id->node any) (topo-rev (list ten/Tensor))) -> any
+    (if (null ts)
+      (list visited id->node topo-rev)
+      (let* ((res (topo-visit (car ts) trace-tag leaf-id-set visited id->node topo-rev))
+             (v1 (car res))
+             (m1 (car (cdr res)))
+             (tr1 (car (cdr (cdr res)))))
+        (topo-visit-list (cdr ts) trace-tag leaf-id-set v1 m1 tr1))))
+
+  ;; Visits a single Tensor node in DFS post-order, enforcing foreign TagLeaf and collision checks.
+  (def- topo-visit ((x ten/Tensor) (trace-tag Id120) (leaf-id-set any)
+                    (visited any) (id->node any) (topo-rev (list ten/Tensor))) -> any
+    (let* ((tid (ten/tensor-id x))
+           (id->node1 (register-node id->node tid x)))
+      (if (has visited tid)
+        (list visited id->node1 topo-rev)
+        (let* ((visited1 (put visited tid t))
+               (node (ten/tensor-node x)))
+          (cond
+            ((and (pairp node) (eq (car node) 'tag-leaf))
+             (let* ((primal (car (cdr node)))
+                    (tag (car (cdr (cdr (cdr node))))))
+               (if (num/hash120-eq tag trace-tag)
+                 (if (has leaf-id-set tid)
+                   (list visited1 id->node1 (cons x topo-rev))
+                   (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
+                 (let* ((res (topo-visit primal trace-tag leaf-id-set visited1 id->node1 topo-rev))
+                        (v2 (car res))
+                        (m2 (car (cdr res)))
+                        (tr2 (car (cdr (cdr res)))))
+                   (list v2 m2 (cons x tr2))))))
+            ((and (pairp node) (eq (car node) 'op))
+             (let* ((inputs (car (cdr (cdr node))))
+                    (res (topo-visit-list inputs trace-tag leaf-id-set visited1 id->node1 topo-rev))
+                    (v2 (car res))
+                    (m2 (car (cdr res)))
+                    (tr2 (car (cdr (cdr res)))))
+               (list v2 m2 (cons x tr2))))
+            (t
+             (list visited1 id->node1 (cons x topo-rev))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 2: Forward active propagation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff at least one Tensor in ts is marked active.
+  (def- any-active-p ((ts (list ten/Tensor)) (active any)) -> bool
+    (cond
+      ((null ts) nil)
+      ((has active (ten/tensor-id (car ts))) t)
+      (t (any-active-p (cdr ts) active))))
+
+  ;; Propagates active flags in forward topological order from leaf-id-set to loss.
+  (def- mark-active-loop ((topo-fwd (list ten/Tensor)) (trace-tag Id120) (leaf-id-set any) (active any)) -> any
+    (if (null topo-fwd)
+      active
+      (let* ((x (car topo-fwd))
+             (tid (ten/tensor-id x))
+             (node (ten/tensor-node x))
+             (is-act
+               (cond
+                 ((has leaf-id-set tid) t)
+                 ((and (pairp node) (eq (car node) 'tag-leaf))
+                  (let* ((primal (car (cdr node)))
+                         (tag (car (cdr (cdr (cdr node))))))
+                    (if (num/hash120-eq tag trace-tag)
+                      nil
+                      (has active (ten/tensor-id primal)))))
+                 ((and (pairp node) (eq (car node) 'op))
+                  (any-active-p (car (cdr (cdr node))) active))
+                 (t nil)))
+             (active1 (if is-act (put active tid t) active)))
+        (mark-active-loop (cdr topo-fwd) trace-tag leaf-id-set active1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VJP shape and primitive helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums out prepended leading axes from x until its rank equals target-rank.
+  (def- sum-leading-axes ((x ten/Tensor) (extra i64)) -> ten/Tensor
+    (if (fx<= extra 0)
+      x
+      (sum-leading-axes (ops/t-sum x 0 nil) (fx- extra 1))))
+
+  ;; Sums out size-1 broadcast axes in x to match target-shape (same rank).
+  (def- sum-size1-axes ((x ten/Tensor) (cur-sh (list i64)) (tgt-sh (list i64)) (axis i64)) -> ten/Tensor
+    (if (null tgt-sh)
+      x
+      (let* ((cd (car cur-sh))
+             (td (car tgt-sh))
+             (x1 (if (and (fx= td 1) (fx> cd 1)) (ops/t-sum x axis t) x)))
+        (sum-size1-axes x1 (cdr cur-sh) (cdr tgt-sh) (fx+ axis 1)))))
+
+  ;; Reduces a broadcasted cotangent x back to target-shape.
+  (def- unbroadcast ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor
+    (let* ((r-cur (ten/tensor-rank x))
+           (r-tgt (length target-shape))
+           (x1 (sum-leading-axes x (fx- r-cur r-tgt))))
+      (sum-size1-axes x1 (ten/tensor-shape x1) target-shape 0)))
+
+  ;; Finds the index of target value in a list of i64.
+  (def- find-index-i64 ((xs (list i64)) (target i64) (i i64)) -> i64
+    (cond
+      ((null xs) (error "autograd: invalid permutation"))
+      ((fx= (car xs) target) i)
+      (t (find-index-i64 (cdr xs) target (fx+ i 1)))))
+
+  ;; Computes the inverse permutation of order.
+  (def- invert-perm-loop ((order (list i64)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (invert-perm-loop order (fx+ i 1) n (cons (find-index-i64 order i 0) acc))))
+
+  ;; Computes the inverse permutation for t-permute VJP.
+  (def- invert-perm ((order (list i64))) -> (list i64)
+    (invert-perm-loop order 0 (length order) '()))
+
+  ;; Builds the list of (input . sliced-dout) pairs for concat VJP.
+  (def- concat-vjp-loop ((ins (list ten/Tensor)) (dout ten/Tensor) (axis i64) (off i64)
+                         (acc (list (pair ten/Tensor ten/Tensor)))) -> (list (pair ten/Tensor ten/Tensor))
+    (if (null ins)
+      (reverse acc)
+      (let* ((cur (car ins))
+             (sz (nth-i64 (ten/tensor-shape cur) axis))
+             (end (fx+ off sz))
+             (din (ten/t-slice dout axis off end)))
+        (concat-vjp-loop (cdr ins) dout axis end (cons (cons cur din) acc)))))
+
+  ;; Computes the exact smooth GELU VJP using Taylor expansion near zero and gelu(x)/x away from zero.
+  (def- vjp-gelu ((x ten/Tensor) (dout ten/Tensor)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (inv-sqrt-2pi (ten/tensor-full '() dt 0.3989422804014327))
+           (half (ten/tensor-full '() dt 0.5))
+           (neg-half (ten/tensor-full '() dt -0.5))
+           (one (ten/tensor-full '() dt 1.0))
+           (sixth (ten/tensor-full '() dt 0.16666666666666666))
+           (thresh (ten/tensor-full '() dt 0.001))
+           (x2 (ops/t-mul x x))
+           (phi (ops/t-mul inv-sqrt-2pi (ops/t-exp (ops/t-mul neg-half x2))))
+           (small (ops/t-le (ops/t-abs x) thresh))
+           (safe-x (ops/t-where small one x))
+           (cdf-big (ops/t-div (ops/t-gelu safe-x) safe-x))
+           (x3 (ops/t-mul x2 x))
+           (cdf-small (ops/t-add half (ops/t-mul inv-sqrt-2pi (ops/t-sub x (ops/t-mul x3 sixth)))))
+           (cdf (ops/t-where small cdf-small cdf-big)))
+      (ops/t-mul dout (ops/t-add cdf (ops/t-mul x phi)))))
+
+  ;; Computes VJP cotangent pairs (list (pair input dinput)) for a single op node.
+  (def- vjp-op ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
+                (dout ten/Tensor) (active any)) -> (list (pair ten/Tensor ten/Tensor))
+    (let* ((dt (ten/tensor-dtype out)))
+      (cond
+        ;; No-grad ops (comparisons, generators)
+        ((or (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)
+             (eq op 'fill) (eq op 'arange) (eq op 'tril-mask))
+         '())
+        ;; Unary ops
+        ((eq op 'neg)
+         (list (cons (car inputs) (ops/t-neg dout))))
+        ((eq op 'abs)
+         (let* ((x (car inputs))
+                (z (ten/tensor-full '() dt 0.0))
+                (pos1 (ten/tensor-full '() dt 1.0))
+                (neg1 (ten/tensor-full '() dt -1.0))
+                (sgn (ops/t-where (ops/t-lt x z) neg1 (ops/t-where (ops/t-gt x z) pos1 z))))
+           (list (cons x (ops/t-mul dout sgn)))))
+        ((eq op 'exp)
+         (list (cons (car inputs) (ops/t-mul dout out))))
+        ((eq op 'log)
+         (list (cons (car inputs) (ops/t-div dout (car inputs)))))
+        ((eq op 'sqrt)
+         (let* ((half (ten/tensor-full '() dt 0.5)))
+           (list (cons (car inputs) (ops/t-mul dout (ops/t-div half out))))))
+        ((eq op 'rsqrt)
+         (let* ((neg-half (ten/tensor-full '() dt -0.5))
+                (o3 (ops/t-mul (ops/t-mul out out) out)))
+           (list (cons (car inputs) (ops/t-mul dout (ops/t-mul neg-half o3))))))
+        ((eq op 'tanh)
+         (let* ((one (ten/tensor-full '() dt 1.0)))
+           (list (cons (car inputs) (ops/t-mul dout (ops/t-sub one (ops/t-mul out out)))))))
+        ((eq op 'sigmoid)
+         (let* ((one (ten/tensor-full '() dt 1.0)))
+           (list (cons (car inputs) (ops/t-mul dout (ops/t-mul out (ops/t-sub one out)))))))
+        ((eq op 'relu)
+         (let* ((x (car inputs))
+                (z (ten/tensor-full '() dt 0.0)))
+           (list (cons x (ops/t-where (ops/t-gt x z) dout z)))))
+        ((eq op 'silu)
+         (let* ((x (car inputs))
+                (one (ten/tensor-full '() dt 1.0))
+                (sig (ops/t-sigmoid x))
+                (dsilu (ops/t-add sig (ops/t-mul x (ops/t-mul sig (ops/t-sub one sig))))))
+           (list (cons x (ops/t-mul dout dsilu)))))
+        ((eq op 'gelu)
+         (list (cons (car inputs) (vjp-gelu (car inputs) dout))))
+        ((eq op 'sin)
+         (list (cons (car inputs) (ops/t-mul dout (ops/t-cos (car inputs))))))
+        ((eq op 'cos)
+         (list (cons (car inputs) (ops/t-mul dout (ops/t-neg (ops/t-sin (car inputs)))))))
+        ((eq op 'cast)
+         (let* ((x (car inputs))
+                (in-dt (ten/tensor-dtype x)))
+           (if (and (float-dtype-p in-dt) (float-dtype-p dt))
+             (list (cons x (ops/t-cast dout in-dt)))
+             '())))
+        ;; Binary ops
+        ((eq op 'add)
+         (list (cons (car inputs) dout)
+               (cons (car (cdr inputs)) dout)))
+        ((eq op 'sub)
+         (list (cons (car inputs) dout)
+               (cons (car (cdr inputs)) (ops/t-neg dout))))
+        ((eq op 'mul)
+         (let* ((a (car inputs))
+                (b (car (cdr inputs))))
+           (list (cons a (ops/t-mul dout b))
+                 (cons b (ops/t-mul dout a)))))
+        ((eq op 'div)
+         (let* ((a (car inputs))
+                (b (car (cdr inputs)))
+                (da (ops/t-div dout b))
+                (db (ops/t-div (ops/t-neg (ops/t-mul dout a)) (ops/t-mul b b))))
+           (list (cons a da) (cons b db))))
+        ((eq op 'pow)
+         (let* ((a (car inputs))
+                (b (car (cdr inputs)))
+                (zero (ten/tensor-full '() dt 0.0))
+                (one (ten/tensor-full '() dt 1.0))
+                (a-act (has active (ten/tensor-id a)))
+                (b-act (has active (ten/tensor-id b)))
+                (p1 (if a-act
+                      (let* ((b-is-zero (ops/t-eq b zero))
+                             (b-safe (ops/t-where b-is-zero one b))
+                             (da-raw (ops/t-mul dout (ops/t-mul b (ops/t-pow a (ops/t-sub b-safe one)))))
+                             (da (ops/t-where b-is-zero zero da-raw)))
+                        (list (cons a da)))
+                      '())))
+           (if b-act
+             (let* ((nan-t (ten/tensor-full '() dt (f64/ 0.0 0.0)))
+                    (a-pos (ops/t-where (ops/t-gt a zero) a one))
+                    (db-pos (ops/t-mul dout (ops/t-mul out (ops/t-log a-pos))))
+                    (db (ops/t-where (ops/t-eq a zero) zero
+                                     (ops/t-where (ops/t-lt a zero) nan-t db-pos))))
+               (cons (cons b db) p1))
+             p1)))
+        ((eq op 'max)
+         (let* ((a (car inputs))
+                (b (car (cdr inputs)))
+                (eq-ab (ops/t-eq a b))
+                (gt-ab (ops/t-gt a b))
+                (nan-a (ops/t-ne a a))
+                (nan-b (ops/t-ne b b))
+                (nan-t (ten/tensor-full '() dt (f64/ 0.0 0.0)))
+                (half (ten/tensor-full '() dt 0.5))
+                (one (ten/tensor-full '() dt 1.0))
+                (zero (ten/tensor-full '() dt 0.0))
+                (wa (ops/t-where eq-ab half (ops/t-where gt-ab one zero)))
+                (wb (ops/t-sub one wa))
+                (da0 (ops/t-mul dout wa))
+                (db0 (ops/t-mul dout wb))
+                (da (ops/t-where nan-a nan-t (ops/t-where nan-b nan-t da0)))
+                (db (ops/t-where nan-a nan-t (ops/t-where nan-b nan-t db0))))
+           (list (cons a da)
+                 (cons b db))))
+        ((eq op 'min)
+         (let* ((a (car inputs))
+                (b (car (cdr inputs)))
+                (eq-ab (ops/t-eq a b))
+                (lt-ab (ops/t-lt a b))
+                (nan-a (ops/t-ne a a))
+                (nan-b (ops/t-ne b b))
+                (nan-t (ten/tensor-full '() dt (f64/ 0.0 0.0)))
+                (half (ten/tensor-full '() dt 0.5))
+                (one (ten/tensor-full '() dt 1.0))
+                (zero (ten/tensor-full '() dt 0.0))
+                (wa (ops/t-where eq-ab half (ops/t-where lt-ab one zero)))
+                (wb (ops/t-sub one wa))
+                (da0 (ops/t-mul dout wa))
+                (db0 (ops/t-mul dout wb))
+                (da (ops/t-where nan-a nan-t (ops/t-where nan-b nan-t da0)))
+                (db (ops/t-where nan-a nan-t (ops/t-where nan-b nan-t db0))))
+           (list (cons a da)
+                 (cons b db))))
+        ;; Ternary where
+        ((eq op 'where)
+         (let* ((c (car inputs))
+                (a (car (cdr inputs)))
+                (b (car (cdr (cdr inputs))))
+                (z (ten/tensor-zeros (ten/tensor-shape dout) dt)))
+           (list (cons a (ops/t-where c dout z))
+                 (cons b (ops/t-where c z dout)))))
+        ;; Views and layout ops
+        ((eq op 'contiguous)
+         (list (cons (car inputs) dout)))
+        ((eq op 'reshape)
+         (let* ((x (car inputs)))
+           (list (cons x (ten/t-reshape (ten/t-contiguous dout) (ten/tensor-shape x))))))
+        ((eq op 'transpose)
+         (let* ((x (car inputs))
+                (d0 (car attrs))
+                (d1 (car (cdr attrs))))
+           (list (cons x (ten/t-transpose dout d0 d1)))))
+        ((eq op 'permute)
+         (let* ((x (car inputs))
+                (order (car attrs)))
+           (list (cons x (ten/t-permute dout (invert-perm order))))))
+        ((eq op 'expand)
+         (let* ((x (car inputs)))
+           (list (cons x (unbroadcast dout (ten/tensor-shape x))))))
+        ((eq op 'slice)
+         (let* ((x (car inputs))
+                (xsh (ten/tensor-shape x))
+                (r (ten/tensor-rank x))
+                (raw-ax (car attrs))
+                (ax (if (fx< raw-ax 0) (fx+ r raw-ax) raw-ax))
+                (dim-sz (nth-i64 xsh ax))
+                (raw-start (car (cdr attrs)))
+                (raw-end (car (cdr (cdr attrs))))
+                (start (if (fx< raw-start 0) (fx+ dim-sz raw-start) raw-start))
+                (end (if (fx< raw-end 0) (fx+ dim-sz raw-end) raw-end))
+                (after-sz (fx- dim-sz end))
+                (tail (if (fx> after-sz 0)
+                        (list (ten/tensor-zeros (set-nth-i64 xsh ax after-sz) dt))
+                        '()))
+                (mid (cons dout tail))
+                (parts (if (fx> start 0)
+                         (cons (ten/tensor-zeros (set-nth-i64 xsh ax start) dt) mid)
+                         mid))
+                (dx (if (null (cdr parts)) dout (ops/t-concat parts ax))))
+           (list (cons x dx))))
+        ((eq op 'concat)
+         (let* ((raw-ax (car attrs))
+                (ax (if (fx< raw-ax 0) (fx+ (ten/tensor-rank dout) raw-ax) raw-ax)))
+           (concat-vjp-loop inputs dout ax 0 '())))
+        ;; Linear algebra
+        ((or (eq op 'matmul) (eq op 'bmm))
+         (let* ((a (car inputs))
+                (b (car (cdr inputs)))
+                (da (unbroadcast (ops/t-matmul dout (ten/t-transpose b -2 -1)) (ten/tensor-shape a)))
+                (db (unbroadcast (ops/t-matmul (ten/t-transpose a -2 -1) dout) (ten/tensor-shape b))))
+           (list (cons a da) (cons b db))))
+        ;; Reductions
+        ((eq op 'sum)
+         (let* ((x (car inputs))
+                (ax (car attrs))
+                (kd (car (cdr attrs)))
+                (dout-kd (if (or (null ax) kd) dout (ten/t-unsqueeze dout ax))))
+           (list (cons x (ten/t-expand dout-kd (ten/tensor-shape x))))))
+        ((eq op 'reduce-max)
+         (let* ((x (car inputs))
+                (xsh (ten/tensor-shape x))
+                (ax (car attrs))
+                (kd (car (cdr attrs)))
+                (out-kd (if (or (null ax) kd) out (ten/t-unsqueeze out ax)))
+                (dout-kd (if (or (null ax) kd) dout (ten/t-unsqueeze dout ax)))
+                (out-exp (ten/t-expand out-kd xsh))
+                (dout-exp (ten/t-expand dout-kd xsh))
+                (mask (ops/t-cast (ops/t-eq x out-exp) dt))
+                (cnt (if (null ax) (ops/t-sum mask nil nil) (ops/t-sum mask ax t)))
+                (dx (ops/t-div (ops/t-mul dout-exp mask) (ten/t-expand cnt xsh))))
+           (list (cons x dx))))
+        ;; Indexing ops
+        ((eq op 'gather)
+         (let* ((table (car inputs))
+                (idx (car (cdr inputs)))
+                (tsh (ten/tensor-shape table))
+                (rows (car tsh))
+                (cols (sh/shape-numel (cdr tsh)))
+                (m (ten/tensor-numel idx))
+                (flat-idx (ten/t-reshape (ten/t-contiguous idx) (list m)))
+                (flat-dout (ten/t-reshape (ten/t-contiguous dout) (list m cols)))
+                (dtable-2d (ops/t-scatter-add rows flat-idx flat-dout))
+                (dtable (ten/t-reshape dtable-2d tsh)))
+           (list (cons table dtable))))
+        ((eq op 'scatter-add)
+         (let* ((idx (car inputs))
+                (src (car (cdr inputs)))
+                (m (ten/tensor-numel idx))
+                (flat-idx (ten/t-reshape (ten/t-contiguous idx) (list m)))
+                (dsrc-flat (ops/t-embedding dout flat-idx))
+                (dsrc (ten/t-reshape dsrc-flat (ten/tensor-shape src))))
+           (list (cons src dsrc))))
+        (t
+         (error (cat "autograd: unsupported op in VJP: " (str op)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 3: Reverse cotangent accumulation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulates a single cotangent din into grads[tid] if tid is active.
+  (def- accum-grad ((grads any) (active any) (in-t ten/Tensor) (din ten/Tensor)) -> any
+    (let* ((tid (ten/tensor-id in-t)))
+      (cond
+        ((not (has active tid)) grads)
+        ((has grads tid) (put grads tid (ops/t-add (get grads tid) din)))
+        (t (put grads tid din)))))
+
+  ;; Accumulates a list of (input . dinput) pairs into grads.
+  (def- accum-grad-list ((grads any) (active any) (pairs (list (pair ten/Tensor ten/Tensor)))) -> any
+    (if (null pairs)
+      grads
+      (let* ((p (car pairs)))
+        (accum-grad-list (accum-grad grads active (car p) (cdr p)) active (cdr pairs)))))
+
+  ;; Walks reverse topological order to accumulate cotangents into active nodes.
+  (def- backward-loop ((topo-rev (list ten/Tensor)) (trace-tag Id120) (active any) (grads any)) -> any
+    (if (null topo-rev)
+      grads
+      (let* ((cur (car topo-rev))
+             (tid (ten/tensor-id cur)))
+        (if (or (not (has active tid)) (not (has grads tid)))
+          (backward-loop (cdr topo-rev) trace-tag active grads)
+          (let* ((dout (get grads tid))
+                 (node (ten/tensor-node cur)))
+            (cond
+              ((and (pairp node) (eq (car node) 'tag-leaf))
+               (let* ((primal (car (cdr node)))
+                      (tag (car (cdr (cdr (cdr node))))))
+                 (if (num/hash120-eq tag trace-tag)
+                   (backward-loop (cdr topo-rev) trace-tag active grads)
+                   (backward-loop (cdr topo-rev) trace-tag active
+                                  (accum-grad grads active primal dout)))))
+              ((and (pairp node) (eq (car node) 'op))
+               (let* ((op (car (cdr node)))
+                      (inputs (car (cdr (cdr node))))
+                      (attrs (car (cdr (cdr (cdr node)))))
+                      (pairs (vjp-op op cur inputs attrs dout active))
+                      (grads1 (accum-grad-list grads active pairs)))
+                 (backward-loop (cdr topo-rev) trace-tag active grads1)))
+              (t
+               (backward-loop (cdr topo-rev) trace-tag active grads))))))))
+
+  ;; Runs O(V+E) two-phase active-marked reverse-mode AD from scalar loss.
+  (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> any
+    (let* ((topo-res (topo-visit loss trace-tag leaf-id-set (map) (map) '()))
+           (topo-rev (car (cdr (cdr topo-res))))
+           (topo-fwd (reverse topo-rev))
+           (active (mark-active-loop topo-fwd trace-tag leaf-id-set (map)))
+           (seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss)))
+           (grads0 (put (map) (ten/tensor-id loss) seed)))
+      (backward-loop topo-rev trace-tag active grads0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public reverse-mode AD API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
+  (def value-and-grad-tagged ((loss-fn any) (params any) (tag-str str)) -> (pair ten/Tensor any)
+    (let* ((lwp (tree-leaves-with-paths params))
+           (trace-tag (compute-trace-tag tag-str lwp))
+           (stamped-params (tree-map-with-path
+                             (lambda (p leaf)
+                               (make-tag-leaf leaf p trace-tag))
+                             params))
+           (leaf-id-set (build-leaf-id-set (tree-leaves stamped-params) (map)))
+           (loss (loss-fn stamped-params)))
+      (cond
+        ((not (ten/tensor-p loss))
+         (error "value-and-grad-tagged: loss-fn must return a Tensor"))
+        ((not (fx= (ten/tensor-numel loss) 1))
+         (error "value-and-grad-tagged: loss must be a scalar or 1-element Tensor"))
+        ((not (or (eq (ten/tensor-dtype loss) 'f32) (eq (ten/tensor-dtype loss) 'f64)))
+         (error "value-and-grad-tagged: loss must have floating-point dtype (f32 or f64)"))
+        (t
+         (let* ((grad-map (backward loss trace-tag leaf-id-set))
+                (grad-tree (tree-map
+                             (lambda (stamped-leaf)
+                               (let* ((tid (ten/tensor-id stamped-leaf)))
+                                 (if (has grad-map tid)
+                                   (get grad-map tid)
+                                   (ten/tensor-zeros (ten/tensor-shape stamped-leaf)
+                                                     (ten/tensor-dtype stamped-leaf)))))
+                             stamped-params)))
+           (cons loss grad-tree))))))
+
+  ;; Evaluates (loss-fn params) and computes gradients wrt params using the default tag.
+  (def value-and-grad ((loss-fn any) (params any)) -> (pair ten/Tensor any)
+    (value-and-grad-tagged loss-fn params "default"))
+
+  ;; Computes gradients of (loss-fn params) wrt params using an explicit tag string.
+  (def grad-tagged ((loss-fn any) (params any) (tag-str str)) -> any
+    (cdr (value-and-grad-tagged loss-fn params tag-str)))
+
+  ;; Computes gradients of (loss-fn params) wrt params using the default tag.
+  (def grad ((loss-fn any) (params any)) -> any
+    (cdr (value-and-grad loss-fn params))))
