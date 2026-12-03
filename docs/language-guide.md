@@ -471,6 +471,8 @@ pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
 - **`:when` guards** for conditional arms (guarded arms do not satisfy exhaustiveness on their own, so a fallback arm is required).
 - **Non-duplicating `or`-patterns** such as `(or (cons 'err _) (cons nil _) (vec 'err _))` (capped at `64` `or`-branches in sandboxed compilations).
 - **Static exhaustiveness checking** across nested ADT patterns and **O(1) grouped ADT jump tables** in codegen.
+- **Proper-list patterns only**: a dotted compound pattern such as `(cons a . b)` or `(Some . x)` is a compile error (`match: invalid pattern list`, or `match: invalid or pattern` for a dotted `or`).
+- **Lexically scoped binders**: every variable a pattern binds, at any nesting depth (for example `n` in `((Some (cons n _)) ...)`), shadows same-named functions and macros in its `:when` guard and arm body. Only a bare top-level `else` clause head is a catch-all; an `else` nested inside a pattern is an ordinary binder.
 
 ### Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields
 
@@ -596,6 +598,7 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 Module compilation and linking guarantees:
 - **Search & caching**: `--lib-dir <dir>` locates imported modules on disk; `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG8`/`XAO7`/`XPL2`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
 - **Path & export safety**: Strict symlink, path-traversal, and export-visibility checks prevent importing unexported or out-of-tree definitions.
+- **Unqualified import clashes**: An unqualified import (plain or `:only`) of a name that the importing scope also defines is a compile error, at top level exactly as inside a module. Clashing definitions include `def`/`def-`/`defmacro` names and every name a `struct`/`data`/`type` declaration introduces (type name, constructor, predicate, accessors, updaters, variants); two unqualified imports of the same name from different modules are rejected too. Disambiguate with `(import m :as alias)` or a narrower `:only (...)` list.
 - **Compiler-derived cross-module interfaces**: Each module's interface (`struct`/`data` definitions, `type` aliases, `!` uniqueness, and explicitly typed or polymorphic signatures) is emitted by the compiler itself, so cross-module `struct`/ADT/`match` use, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity checks behave identically to whole-program builds. Inferred-only (unannotated) types are not exported.
 - **Cross-module capability soundness**: Capabilities are enforced across `.xao2` boundaries (`CAP_EXPORT`/`CAP_CHECKED`); for example, a pure function in module A calling an `!io` function in module B is rejected at link time with `Capability error ... requires !io`.
 
@@ -747,7 +750,7 @@ Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name 
 ### Runtime Splicing, Name Clashes & Expansion Budgets
 
 - **Proper-list check for `,@`**: `unquote-splicing` (`@`) requires a proper list at runtime in **every** pipeline, including ordinary non-macro code (`unquote-splicing: expected proper list, got X`).
-- **Name clashes**: A `def`/`defmacro` collision, a `defmacro`/`defmacro` collision, or a local definition sharing the name of an imported macro is a **compile error**. (A local *variable* binding with the same name as a macro simply shadows/suppresses expansion in its scope.)
+- **Name clashes**: A `def`/`defmacro` collision, a `defmacro`/`defmacro` collision, or a local definition sharing the name of an imported macro is a **compile error** (as is a top-level definition sharing the name of any unqualified import; see [Modules & Imports](#modules--imports)). (A local *variable* binding with the same name as a macro, including a `match`/`recv-match` pattern variable bound at any nesting depth, simply shadows/suppresses expansion in its scope.)
 - **Reserved user names**: Defining a user `def` named `__xam_*` is rejected.
 - **Expansion limits**:
 

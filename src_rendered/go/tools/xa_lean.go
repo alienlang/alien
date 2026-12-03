@@ -674,7 +674,8 @@ func xalImpureOpP(sym any) any {
 	if (!symbolp(sym)) {
 		return nil
 	} else {
-		s := stringDowncase(alStr(sym))
+		raw := stringDowncase(alStr(sym))
+		s := func() any { if ((alLen(raw) > 7) && alEqual(alSub(raw, 0, 7), "__xa_b_")) { return alSub(raw, 7, alLen(raw)) }; return raw }()
 		return alOr(
 			alEqual(s, "defvar"),
 			func() any {

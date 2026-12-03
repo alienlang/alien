@@ -4858,229 +4858,295 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                     vec![sym("ret"), vec![None]]
                                 ]
                             ],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 88]], 0, 0],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 312]], 0, 0],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
-                                0,
-                                sym("jit_buf")
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("=="), sym("saved_480"), 0],
-                                vec![
-                                    sym("progn"),
-                                    vec![
-                                        sym("store"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
-                                        0,
-                                        sym("saved_jrs")
-                                    ],
-                                    vec![
-                                        sym("store"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 488]],
-                                        0,
-                                        sym("saved_jre")
-                                    ]
-                                ]
-                            ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
-                                0,
-                                sym("r_start")
-                            ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
-                                0,
-                                sym("r_end")
-                            ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
-                                0,
-                                sym("jit_exp")
-                            ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
-                                0,
-                                sym("init_fn")
-                            ],
                             vec![
                                 sym("let"),
                                 vec![
+                                    vec![sym("saved_ct"), sym("i64"), vec![sym("tc-load"), sym("catch-top")]],
                                     vec![
-                                        sym("_init_ign"),
-                                        sym("val"),
-                                        vec![sym("call-rt"), "rt_jit_invoke_tramp", sym("init_fn"), 0, 0, 0, 0, 0, 0]
+                                        sym("saved_224"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 224]], 0]
                                     ]
                                 ],
                                 vec![
-                                    sym("let"),
+                                    sym("if"),
+                                    vec![sym("!="), sym("saved_ct"), 0],
                                     vec![
-                                        vec![
-                                            sym("fn_clo"),
-                                            sym("val"),
-                                            vec![
-                                                sym("call"),
-                                                "rt_find_export",
-                                                sym("jit_exp"),
-                                                vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("fn_name")], 2], 16]
-                                            ]
-                                        ]
-                                    ],
-                                    vec![
-                                        sym("if"),
-                                        vec![sym("=="), vec![sym("val->i64"), sym("fn_clo")], 0],
-                                        vec![
-                                            sym("progn"),
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
-                                                0,
-                                                sym("saved_jrs")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
-                                                0,
-                                                sym("saved_jre")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
-                                                0,
-                                                sym("saved_exp")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
-                                                0,
-                                                sym("saved_ini")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
-                                                0,
-                                                sym("saved_480")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 488]],
-                                                0,
-                                                sym("saved_488")
-                                            ],
-                                            vec![
-                                                sym("store"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
-                                                0,
-                                                sym("saved_chain")
-                                            ],
-                                            vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
-                                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_notfound"]],
-                                            vec![sym("ret"), vec![None]]
-                                        ]
-                                    ],
-                                    vec![
-                                        sym("let*"),
-                                        vec![
-                                            vec![sym("raw_res"), sym("val"), vec![sym("call"), "rt_apply_list", sym("fn_clo"), sym("args")]],
-                                            vec![
-                                                sym("ev_res"),
-                                                sym("val"),
-                                                vec![
-                                                    sym("call"),
-                                                    "rt_jit_evacuate_val",
-                                                    sym("raw_res"),
-                                                    sym("jit_buf"),
-                                                    vec![sym("+"), sym("jit_buf"), 33554432]
-                                                ]
-                                            ],
-                                            vec![sym("stash0"), sym("val"), vec![sym("tc-load"), sym("root-stash")]]
-                                        ],
+                                        sym("let"),
+                                        vec![vec![sym("rec"), sym("i64"), vec![sym("+"), sym("saved_ct"), 32]]],
                                         vec![
                                             sym("if"),
-                                            vec![sym("!="), vec![sym("val->i64"), sym("stash0")], 7],
+                                            vec![sym("=="), sym("rec"), vec![sym("+"), sym("tc"), 63392]],
+                                            vec![sym("set!"), sym("rec"), vec![sym("+"), sym("tc"), 66624]],
                                             vec![
-                                                sym("tc-store"),
-                                                sym("root-stash"),
+                                                sym("if"),
+                                                vec![sym("u>="), sym("rec"), vec![sym("+"), sym("tc"), 69632]],
                                                 vec![
-                                                    sym("call"),
-                                                    "rt_jit_evacuate_val",
-                                                    sym("stash0"),
-                                                    sym("jit_buf"),
-                                                    vec![sym("+"), sym("jit_buf"), 33554432]
+                                                    sym("progn"),
+                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 88]], 0, 0],
+                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 312]], 0, 0],
+                                                    vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                    vec![sym("call-void"), "rt_err_catch_depth"],
+                                                    vec![sym("ret"), vec![None]]
                                                 ]
                                             ]
                                         ],
+                                        vec![
+                                            sym("let"),
+                                            vec![vec![sym("rp"), sym("ptr"), vec![sym("i64->ptr"), sym("rec")]]],
+                                            vec![sym("store"), sym("i64"), sym("rp"), 0, sym("saved_ct")],
+                                            vec![sym("store"), sym("i64"), sym("rp"), 8, vec![sym("fp-get")]],
+                                            vec![sym("store"), sym("i64"), sym("rp"), 16, vec![sym("ptr->i64"), vec![sym("alloca"), 8]]],
+                                            vec![sym("store"), sym("i64"), sym("rp"), 24, vec![sym("sym-addr"), "rt_bad_ret"]],
+                                            vec![sym("tc-store"), sym("catch-top"), sym("rec")]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 88]], 0, 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 312]], 0, 0],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
+                                    0,
+                                    sym("jit_buf")
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("saved_480"), 0],
+                                    vec![
+                                        sym("progn"),
                                         vec![
                                             sym("store"),
                                             sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
+                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
                                             0,
                                             sym("saved_jrs")
                                         ],
                                         vec![
                                             sym("store"),
                                             sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
-                                            0,
-                                            sym("saved_jre")
-                                        ],
-                                        vec![
-                                            sym("store"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
-                                            0,
-                                            sym("saved_exp")
-                                        ],
-                                        vec![
-                                            sym("store"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
-                                            0,
-                                            sym("saved_ini")
-                                        ],
-                                        vec![
-                                            sym("store"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
-                                            0,
-                                            sym("saved_480")
-                                        ],
-                                        vec![
-                                            sym("store"),
-                                            sym("i64"),
                                             vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 488]],
                                             0,
-                                            sym("saved_488")
+                                            sym("saved_jre")
+                                        ]
+                                    ]
+                                ],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
+                                    0,
+                                    sym("r_start")
+                                ],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
+                                    0,
+                                    sym("r_end")
+                                ],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
+                                    0,
+                                    sym("jit_exp")
+                                ],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
+                                    0,
+                                    sym("init_fn")
+                                ],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("_init_ign"),
+                                            sym("val"),
+                                            vec![sym("call-rt"), "rt_jit_invoke_tramp", sym("init_fn"), 0, 0, 0, 0, 0, 0]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("fn_clo"),
+                                                sym("val"),
+                                                vec![
+                                                    sym("call"),
+                                                    "rt_find_export",
+                                                    sym("jit_exp"),
+                                                    vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("fn_name")], 2], 16]
+                                                ]
+                                            ]
                                         ],
                                         vec![
-                                            sym("store"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
-                                            0,
-                                            sym("saved_chain")
+                                            sym("if"),
+                                            vec![sym("=="), vec![sym("val->i64"), sym("fn_clo")], 0],
+                                            vec![
+                                                sym("progn"),
+                                                vec![sym("tc-store"), sym("catch-top"), sym("saved_ct")],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 224]],
+                                                    0,
+                                                    sym("saved_224")
+                                                ],
+                                                vec![sym("tc-store"), sym("mv-count"), 0],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
+                                                    0,
+                                                    sym("saved_jrs")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
+                                                    0,
+                                                    sym("saved_jre")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
+                                                    0,
+                                                    sym("saved_exp")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
+                                                    0,
+                                                    sym("saved_ini")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
+                                                    0,
+                                                    sym("saved_480")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 488]],
+                                                    0,
+                                                    sym("saved_488")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
+                                                    0,
+                                                    sym("saved_chain")
+                                                ],
+                                                vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_notfound"]],
+                                                vec![sym("ret"), vec![None]]
+                                            ]
                                         ],
-                                        vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
-                                        vec![sym("ret"), sym("ev_res")]
+                                        vec![
+                                            sym("let"),
+                                            vec![vec![sym("raw_res"), sym("val"), vec![sym("call"), "rt_apply_list", sym("fn_clo"), sym("args")]]],
+                                            vec![sym("tc-store"), sym("catch-top"), sym("saved_ct")],
+                                            vec![
+                                                sym("store"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 224]],
+                                                0,
+                                                sym("saved_224")
+                                            ],
+                                            vec![sym("tc-store"), sym("mv-count"), 0],
+                                            vec![
+                                                sym("let*"),
+                                                vec![
+                                                    vec![
+                                                        sym("ev_res"),
+                                                        sym("val"),
+                                                        vec![
+                                                            sym("call"),
+                                                            "rt_jit_evacuate_val",
+                                                            sym("raw_res"),
+                                                            sym("jit_buf"),
+                                                            vec![sym("+"), sym("jit_buf"), 33554432]
+                                                        ]
+                                                    ],
+                                                    vec![sym("stash0"), sym("val"), vec![sym("tc-load"), sym("root-stash")]]
+                                                ],
+                                                vec![
+                                                    sym("if"),
+                                                    vec![sym("!="), vec![sym("val->i64"), sym("stash0")], 7],
+                                                    vec![
+                                                        sym("tc-store"),
+                                                        sym("root-stash"),
+                                                        vec![
+                                                            sym("call"),
+                                                            "rt_jit_evacuate_val",
+                                                            sym("stash0"),
+                                                            sym("jit_buf"),
+                                                            vec![sym("+"), sym("jit_buf"), 33554432]
+                                                        ]
+                                                    ]
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 280]],
+                                                    0,
+                                                    sym("saved_jrs")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 288]],
+                                                    0,
+                                                    sym("saved_jre")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]],
+                                                    0,
+                                                    sym("saved_exp")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 304]],
+                                                    0,
+                                                    sym("saved_ini")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 480]],
+                                                    0,
+                                                    sym("saved_480")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 488]],
+                                                    0,
+                                                    sym("saved_488")
+                                                ],
+                                                vec![
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]],
+                                                    0,
+                                                    sym("saved_chain")
+                                                ],
+                                                vec![sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432],
+                                                vec![sym("ret"), sym("ev_res")]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -5171,7 +5237,20 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                 ]
                             ],
                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 400]], 0, sym("nxt")],
-                            vec![sym("sys-void"), sym("munmap"), sym("node"), 33554432]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("load-acq"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_multicore_active"]],
+                                        0
+                                    ],
+                                    0
+                                ],
+                                vec![sym("sys-void"), sym("munmap"), sym("node"), 33554432]
+                            ]
                         ]
                     ]
                 ]

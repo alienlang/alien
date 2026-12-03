@@ -4137,7 +4137,7 @@
         (if (!= (and wn 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((n i64 (sar wn 3)))
           (if (or (< n 0) (> n 33554432)) (progn (call-void "rt_err_vsz" 33554432) (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
+          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
           (let* ((iv i64 (call "rt_w1d_val_to_i64" init))
                  (totb i64 (+ 16 (* n 8)))
                  (p i64 (call "rt_alloc" totb))

@@ -64,6 +64,7 @@ export function xaAirRtW2pData(): unknown {
       [sym("data"), "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"],
       [sym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
       [sym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
+      [sym("data"), "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
       [sym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"],
       [sym("data"), "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
       [
@@ -6958,6 +6959,43 @@ export function xaAirRtW2pPoolRoutines(): unknown {
   return [
     [
       sym("routine"),
+      "rt_w2p_in_jit_call_p",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [
+            sym("node"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 400n]], 0n]
+          ]
+        ],
+        [
+          sym("while"),
+          [sym("!="), sym("node"), 0n],
+          [
+            sym("if"),
+            [
+              sym("!="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554352n]], 0n],
+              2n
+            ],
+            [sym("ret"), 1n]
+          ],
+          [
+            sym("set!"),
+            sym("node"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]
+          ]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_call_clo_task",
       [[sym("clo"), sym("val")], [sym("argc"), sym("i64")], [sym("argv_i"), sym("i64")]],
       sym("->"),
@@ -10101,7 +10139,11 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           [[sym("use_pool"), sym("i64"), 0n], [sym("l0lk"), sym("i64"), [sym("sym-addr"), "rt_pool_l0_lock"]]],
           [
             sym("if"),
-            [sym("!="), [sym("tc-load"), sym("non-main")], 2n],
+            [
+              sym("and"),
+              [sym("!="), [sym("tc-load"), sym("non-main")], 2n],
+              [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n]
+            ],
             [
               sym("progn"),
               [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -10325,7 +10367,8 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                 sym("and"),
                 [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
                 [sym("!="), [sym("tc-load"), sym("non-main")], 2n],
-                [sym(">="), sym("n"), 4n]
+                [sym(">="), sym("n"), 4n],
+                [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n]
               ],
               [
                 sym("progn"),
@@ -10764,7 +10807,8 @@ export function xaAirRtW2pPoolRoutines(): unknown {
               sym("and"),
               [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
               [sym("!="), [sym("tc-load"), sym("non-main")], 2n],
-              [sym(">="), sym("nchunks"), 2n]
+              [sym(">="), sym("nchunks"), 2n],
+              [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n]
             ],
             [
               sym("progn"),
@@ -11224,7 +11268,12 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           [sym("if"), [sym("=="), sym("n"), 0n], [sym("ret"), [sym("call"), "rt_w2p_alloc_vec_nil", 0n]]],
           [
             sym("if"),
-            [sym("and"), [sym("!="), [sym("tc-load"), sym("sandbox")], 2n], [sym(">"), sym("n"), 1n]],
+            [
+              sym("and"),
+              [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
+              [sym(">"), sym("n"), 1n],
+              [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n]
+            ],
             [
               sym("if"),
               [sym("!="), [sym("tc-load"), sym("non-main")], 2n],
@@ -11660,7 +11709,11 @@ export function xaAirRtW2pPoolRoutines(): unknown {
       ],
       [
         sym("if"),
-        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [
+          sym("or"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("!="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n]
+        ],
         [
           sym("let"),
           [[sym("fp"), sym("i64"), [sym("call"), "rt_alloc", 24n]]],
@@ -13499,6 +13552,15 @@ export function xaAirRtW2pActorRoutines(): unknown {
         [
           sym("progn"),
           [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_clone_err"]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_w2p_in_jit_call_p"], 0n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_jit_spawn"]],
           [sym("ret"), [null]]
         ]
       ],

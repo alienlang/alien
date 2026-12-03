@@ -15633,7 +15633,7 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                            vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), sym("n"), 1]]
+                            vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), vec![sym("shr"), sym("n"), 6], 1]]
                         ],
                         vec![
                             sym("let*"),

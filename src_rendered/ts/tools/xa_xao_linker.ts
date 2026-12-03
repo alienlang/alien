@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 631 fns, 0 structs | 165 effectful]
+// [Alien pure view (ts) | 633 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3799,9 +3799,19 @@ export function xalPackImportsLoop(keys: XalStrList, selfMods: XalStrSet, acc: X
 
 /**
  * Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
- * 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
- * Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+ * 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+ * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
+export function xalSigScannerVer(): string {
+  return "xsg8-scan-v2";
+}
+
+/** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */
+export function xalSigEntryHash(srcHash16: string): string {
+  return xalHash16Multi([xalSigScannerVer(), srcHash16]);
+}
+
+/** Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector. */
 export function xalScanSummary(src: string, sz: unknown, mt: unknown, hash16: string): readonly unknown[] {
   {
     // with-arena
@@ -3822,7 +3832,7 @@ export function xalScanSummary(src: string, sz: unknown, mt: unknown, hash16: st
     const cbin = xalPackExtCandsLoop(refKeys, defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const pbin = xalPackPrunedRefsLoop(refKeys, defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const ibin = xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, null);
-    return [sz, mt, hash16, hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin];
+    return [sz, mt, xalSigEntryHash(hash16), hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin];
   }
 }
 
@@ -7643,9 +7653,9 @@ export function xalManifestKeyLoop(fstats: XalVecList, acc: XalStrList): string 
   }
 }
 
-/** Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash. */
+/** Compute the XPL2 manifest-level cache key over the scanner version, compiler key, and every source path and content hash. */
 export function xalManifestKey(compKey: string, fstats: XalVecList): string {
-  return xalManifestKeyLoop(fstats, ["xpl2", compKey]);
+  return xalManifestKeyLoop(fstats, ["xpl2", xalSigScannerVer(), compKey]);
 }
 
 /**
@@ -7833,11 +7843,12 @@ export function xalPrepSources(origPaths: XalStrList, fstats: XalVecList, sigCac
     const sz = al_at(fs, 2n);
     const mt = al_at(fs, 3n);
     const h16 = al_at(fs, 4n);
+    const sigH16 = xalSigEntryHash(h16);
     const ent = sigCache.get(origP);
     if ((al_truthy(ent) &&
       al_equal(al_at(ent, 0n), sz) &&
       al_equal(al_at(ent, 1n), mt) &&
-      al_equal(al_at(ent, 2n), h16))) {
+      al_equal(al_at(ent, 2n), sigH16))) {
       return xalPrepSources(tail(origPaths), tail(fstats), sigCache, cons(h16, hashesRev), cons(sz, sizesRev), mapPut(hitsMap, idx, ent), missesRev);
     } else {
       return xalPrepSources(tail(origPaths), tail(fstats), sigCache, cons(h16, hashesRev), cons(sz, sizesRev), hitsMap, cons([idx, readP, sz, mt, h16, origP], missesRev));
@@ -12956,13 +12967,36 @@ export function xalStHexOkP(h: string): boolean {
   return (al_bool((al_len(h) === 64n)) && al_equal(h, stringDowncase(h)));
 }
 
-/** Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames. */
+/** Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, scanner-version sig invalidation, and bumped cache filenames. */
 export function xalStCacheChecks1(): unknown {
-  const fa = [[0n, "m/a.aln", 1n, 0n, xalHash16("(def f () 1)")]];
-  const fb = [[0n, "m/a.aln", 1n, 0n, xalHash16("(def f () 2)")]];
+  const srcA = "(def f () 1)";
+  const ha = xalHash16(srcA);
+  const fa = [[0n, "m/a.aln", 12n, 7n, ha]];
+  const fb = [[0n, "m/a.aln", 12n, 7n, xalHash16("(def f () 2)")]];
   const k1 = xalManifestKey("ck", fa);
   const k2 = xalManifestKey("ck", fb);
   const k3 = xalManifestKey("ck2", fa);
+  const eh = xalSigEntryHash(ha);
+  const sumCur = xalScanSummary(srcA, 12n, 7n, ha);
+  const sumStale = [
+    12n,
+    7n,
+    ha,
+    al_at(sumCur, 3n),
+    al_at(sumCur, 4n),
+    al_at(sumCur, 5n),
+    al_at(sumCur, 6n),
+    al_at(sumCur, 7n),
+    al_at(sumCur, 8n),
+    al_at(sumCur, 9n),
+    al_at(sumCur, 10n)
+  ];
+  const bStale = xalEncSigEntries(["m/a.aln"], mapPut(new Map(), "m/a.aln", sumStale), [bytesU32(1n), "XSG8"]);
+  const mStale = xalDecSigEntries(bStale, 8n, al_len(bStale), 1n, new Map());
+  const bCur = xalEncSigEntries(["m/a.aln"], mapPut(new Map(), "m/a.aln", sumCur), [bytesU32(1n), "XSG8"]);
+  const mCur = xalDecSigEntries(bCur, 8n, al_len(bCur), 1n, new Map());
+  const pStale = xalPrepSources(["m/a.aln"], fa, mStale, null, null, new Map(), null);
+  const pCur = xalPrepSources(["m/a.aln"], fa, mCur, null, null, new Map(), null);
   if ((!(al_equal(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))) {
     return "cache self-test: xal-hash16 is not SHA-256";
   } else if ((!al_truthy(xalStHexOkP(k1)))) {
@@ -12975,6 +13009,12 @@ export function xalStCacheChecks1(): unknown {
     return "cache self-test: source hash ignores a one-byte change";
   } else if (al_equal(xalHash16Multi(["ab", "c"]), xalHash16Multi(["a", "bc"]))) {
     return "cache self-test: multi-key encoding is ambiguous";
+  } else if (((!al_truthy(xalStHexOkP(eh))) || al_equal(eh, ha))) {
+    return "cache self-test: sig entry hash did not mix scanner version";
+  } else if (((!(al_len(al_at(pStale, 2n)) === 0n)) || (!(xalListLen(al_at(pStale, 3n)) === 1n)))) {
+    return "cache self-test: stale pre-versioning XSG8 entry was not invalidated";
+  } else if (((!(al_len(al_at(pCur, 2n)) === 1n)) || (!(al_at(pCur, 3n) === null)))) {
+    return "cache self-test: current-version XSG8 entry did not hit";
   } else if (al_equal(xalPlanFileName(), "_plan_v1.bin")) {
     return "cache self-test: plan cache format not bumped";
   } else if (al_equal(xalSigFileName(), "_sigs_v5.bin")) {

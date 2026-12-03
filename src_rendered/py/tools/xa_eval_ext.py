@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 782 fns, 0 structs | 139 effectful]
+# [Alien pure view (python) | 794 fns, 0 structs | 139 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -278,6 +278,11 @@ def xae_genv_stash(genv: list[Any]) -> list[Any]:
 # Reads the unique environment identity used to detect cross-environment closure calls.
 def xae_genv_id(genv: list[Any]):
     return al_at(genv, 7)
+
+# Returns t iff genv is a sandboxed pure macro-expansion environment where effectful builtins are forbidden.
+def xae_genv_pure_p(genv: list[Any]) -> bool:
+    gid = xae_genv_id(genv)
+    return (pairp(gid) and al_eq(head(gid), sym("pure-env")))
 
 # Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
 def xae_genv_depth(genv: list[Any]) -> int:
@@ -2425,7 +2430,10 @@ def xae_pat_check_dups(pat, genv, seen):
         if (not symbolp(hd)):
             return xae_raise("match: invalid pattern")
         elif (al_eq(hd, sym("quote")) or al_eq(hd, sym("__xa_vec_lit"))):
-            return seen
+            if al_truthy(xae_proper_list_p(pargs)):
+                return seen
+            else:
+                return xae_raise("match: invalid pattern list")
         elif al_eq(hd, sym("or")):
             return xae_pat_check_dups_or(pargs, genv, seen, seen)
         else:
@@ -4716,12 +4724,46 @@ def xae_eval_recv_match_d(clauses, lenv, genv, d: int):
 def xae_eval_recv_match(clauses, lenv, genv):
     return xae_eval_recv_match_d(clauses, lenv, genv, xae_genv_depth(genv))
 
+# Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases.
+def xae_mtp_shielded_bi_p(nm: str) -> bool:
+    return (
+        al_bool((string_find(nm, "|", 0) < 0)) and
+        al_bool((string_find(
+            "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+            ("|" + (nm + "|")),
+            0
+        ) >= 0))
+    )
+
+# Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias.
+def xae_shielded_bi_alias_name(s: str):
+    if ((al_len(s) > 7) and al_num_eq(al_at(s, 0), 95) and al_num_eq(al_at(s, 1), 95)):
+        low = string_downcase(s)
+        if al_equal(al_sub(low, 0, 7), "__xa_b_"):
+            bn = al_sub(low, 7, al_len(low))
+            if al_truthy(xae_mtp_shielded_bi_p(bn)):
+                return bn
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
 # Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_call_slow(hd, args, lenv, genv, d: int):
-    fn = xae_env_lookup(hd, lenv, genv)
-    arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
-    return xae_apply_tail_d(fn, arg_vals, ng1, d)
+    bn = xae_shielded_bi_alias_name(str(hd))
+    if al_truthy(bn):
+        if ((not al_equal(bn, "error")) and al_truthy(xae_genv_pure_p(genv))):
+            return xae_raise(("Undefined variable: " + str(hd)))
+        else:
+            arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
+            return xae_dispatch_builtin_d(string_to_symbol(bn), arg_vals, ng1, d)
+    else:
+        fn = xae_env_lookup(hd, lenv, genv)
+        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
+        return xae_apply_tail_d(fn, arg_vals, ng1, d)
 
 # Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
 def xae_hot_unshadowed_p(hd: str, lenv: XaeLenv, genv: list[Any]) -> bool:
@@ -5229,12 +5271,6 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_raise("Module error: import must be at top level")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
-    elif al_equal(__xar_case_k, sym("__xa_b_xa-try")):
-        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
-        return xae_dispatch_builtin_d(sym("xa-try"), arg_vals, ng1, d)
-    elif al_equal(__xar_case_k, sym("__xa_b_error")):
-        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
-        return xae_dispatch_builtin_d(sym("error"), arg_vals, ng1, d)
     elif al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")):
         if (pairp(args) and
             pairp(tail(args)) and
@@ -6836,7 +6872,7 @@ def xae_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
             else:
                 return xae_raise(("Module error: unknown import option " + ks))
 
-# Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports.
+# Binds unqualified imported names while rejecting conflicts with local defs, top-level defs, top-level macros, or other imports.
 def xae_mod_bind_unqual_keys(keys: XaeStrList, tname: str, curmod, localdefs: XaeStrSet, unqual: dict[str, XaeStrPair], macset: XaeStrSet) -> dict[str, XaeStrPair]:
     if (keys is None):
         return unqual
@@ -6847,8 +6883,11 @@ def xae_mod_bind_unqual_keys(keys: XaeStrList, tname: str, curmod, localdefs: Xa
         else:
             prev = unqual.get(k)
             nq = (tname + "/" + k)
-            if ((curmod is None) and (k in localdefs) and (k in macset)):
-                xae_raise(("Module error: local definition of " + k + " conflicts with imported macro " + nq))
+            if ((curmod is None) and (k in localdefs)):
+                if (k in macset):
+                    xae_raise(("Module error: local definition of " + k + " conflicts with imported macro " + nq))
+                else:
+                    xae_raise(("Module error: top-level definition of " + k + " conflicts with imported " + nq))
             if ((not (prev is None)) and (not al_equal(tail(prev), nq))):
                 return xae_raise(("Module error: ambiguous unqualified import of " + k + " from " + head(prev) + " and " + tname))
             else:
@@ -7049,6 +7088,8 @@ def xae_mod_subpat_eval(pat, headp, env, pvars):
             hn = string_downcase(str(hd))
             if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return cons(pat, pvars)
+            elif (not al_truthy(xae_proper_list_p(tail(pat)))):
+                return xae_raise(("match: invalid or pattern" if al_equal(hn, "or") else "match: invalid pattern list"))
             else:
                 nhd = (
                     hd
@@ -7918,17 +7959,24 @@ def xae_mtp_rw_ret(rawret, sc, mlex, env):
         else:
             return xae_mtp_rw_type(rawret, mlex, env)
 
-# Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope.
-def xae_mtp_params_loop(ps, sc, nsc, mlex, env, acc):
+# Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+def xae_mtp_params_scope(ps, sc):
+    if ((pairp(ps) is None) or al_truthy(xae_mtp_hole_p(ps))):
+        return sc
+    else:
+        return xae_mtp_params_scope(tail(ps), xae_mtp_bind(head(ps), sc))
+
+# Rewrites template parameter types, in-scope refinements, and unquote holes.
+def xae_mtp_params_loop(ps, sc, mlex, env, acc):
     if (ps is None):
-        return cons(reverse(acc), nsc)
+        return reverse(acc)
     elif (pairp(ps) is None):
-        return cons(xae_mtp_rev_onto(acc, ps), nsc)
+        return xae_mtp_rev_onto(acc, ps)
     elif al_truthy(xae_mtp_hole_p(ps)):
-        return cons(xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env)), nsc)
+        return xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env))
     else:
         p = head(ps)
-        return xae_mtp_params_loop(tail(ps), sc, xae_mtp_bind(p, nsc), mlex, env, cons(
+        return xae_mtp_params_loop(tail(ps), sc, mlex, env, cons(
             (xae_mtp_hole(p, mlex, env) if al_truthy(xae_mtp_hole_p(p)) else ((
                 [head(p), xae_mtp_rw_type(nth(1, p), mlex, env), xae_mtp_sub(nth(2, p), sc, mlex, env)]
                 if pairp(tail(tail(p)))
@@ -7937,23 +7985,56 @@ def xae_mtp_params_loop(ps, sc, nsc, mlex, env, acc):
             acc
         ))
 
+# Returns rewritten template parameters and their scope for the surrounding body and contracts.
+def xae_mtp_params(ps, sc, mlex, env):
+    psc = xae_mtp_params_scope(ps, sc)
+    return cons(xae_mtp_params_loop(ps, psc, mlex, env, None), psc)
+
 # Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes.
 def xae_mtp_lambda(f, sc, mlex, env):
     if (pairp(tail(f)) and al_truthy(xae_mtp_params_ok(nth(1, f)))):
-        pr = xae_mtp_params_loop(nth(1, f), sc, sc, mlex, env, None)
+        pr = xae_mtp_params(nth(1, f), sc, mlex, env)
         return cons(head(f), cons(head(pr), xae_mtp_list(tail(tail(f)), tail(pr), mlex, env)))
     else:
         return xae_mtp_opaque(f, mlex, env)
 
-# (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body
+# Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+def xae_mtp_contracts_body(xs, sc, mlex, env, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(xs) is None):
+        return xae_mtp_rev_onto(acc, xs)
+    elif al_truthy(xae_mtp_hole_p(xs)):
+        return xae_mtp_rev_onto(acc, xae_mtp_hole(xs, mlex, env))
+    else:
+        f = head(xs)
+        if al_truthy(xae_mtp_hole_p(f)):
+            return xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(xae_mtp_hole(f, mlex, env), acc))
+        elif ((not (tail(xs) is None)) and pairp(f) and symbolp(head(f))):
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "ensures"):
+                return xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), map_put(sc, "result", True), mlex, env)), acc))
+            elif (al_equal(hn, "requires") or al_equal(hn, "decreases")):
+                return xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), sc, mlex, env)), acc))
+            else:
+                return xae_mtp_list_loop(xs, sc, mlex, env, acc)
+        else:
+            return xae_mtp_list_loop(xs, sc, mlex, env, acc)
+
+# (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
 def xae_mtp_def(f, sc, mlex, env):
     hdr = (nth(1, f) if pairp(tail(f)) else None)
     after = (tail(tail(tail(f))) if (pairp(tail(f)) and pairp(tail(tail(f)))) else None)
+    isdm = al_equal(string_downcase(str(head(f))), "defmacro")
     if (pairp(tail(f)) and
         pairp(tail(tail(f))) and
         al_truthy(xae_mtp_hdr_ok(hdr)) and
+        (symbolp(hdr) or al_truthy(xae_mtp_hole_p(hdr)) or (not al_truthy(isdm))) and
         al_truthy(xae_mtp_params_ok(nth(2, f)))):
-        hasret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
+        hasret = (
+            al_bool((not al_truthy(isdm))) and
+            (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
+        )
         retok = (al_bool((not al_truthy(hasret))) or (pairp(tail(after)) and pairp(tail(tail(after)))))
         if (not al_truthy(retok)):
             return xae_mtp_opaque(f, mlex, env)
@@ -7964,25 +8045,37 @@ def xae_mtp_def(f, sc, mlex, env):
                 else {}
             )
             env1 = xae_mod_env_with_tpset(env, tpset)
-            pr = xae_mtp_params_loop(nth(2, f), sc, map_put(sc, "result", True), mlex, env1, None)
-            sc1 = tail(pr)
+            pr = xae_mtp_params(nth(2, f), sc, mlex, env1)
+            bsc = tail(pr)
             nhdr = xae_mtp_rw_hdr(hdr, mlex, env)
-            nret = (xae_mtp_rw_ret(head(tail(after)), sc1, mlex, env1) if al_truthy(hasret) else None)
+            nret = (
+                xae_mtp_rw_ret(head(tail(after)), map_put(bsc, "result", True), mlex, env1)
+                if al_truthy(hasret)
+                else None
+            )
             after1 = (tail(tail(after)) if al_truthy(hasret) else after)
             hascap = (
                 (
-                    al_or(
-                        xae_sym_bang_p(head(after1)),
-                        lambda: (xae_sym_bang_p(head(head(after1))) if pairp(head(after1)) else None)
+                    (
+                        al_or(
+                            xae_sym_bang_p(head(after1)),
+                            lambda: (xae_sym_bang_p(head(head(after1))) if pairp(head(after1)) else None)
+                        )
+                        if pairp(tail(after1))
+                        else None
                     )
-                    if pairp(tail(after1))
+                    if pairp(after1)
                     else None
                 )
-                if pairp(after1)
+                if (not al_truthy(isdm))
                 else None
             )
             rem = (tail(after1) if al_truthy(hascap) else after1)
-            nbody = xae_mtp_list(rem, sc1, mlex, env1)
+            nbody = (
+                xae_mtp_list(rem, bsc, mlex, env1)
+                if al_truthy(isdm)
+                else xae_mtp_contracts_body(rem, bsc, mlex, env1, None)
+            )
             wcap = (cons(head(after1), nbody) if al_truthy(hascap) else nbody)
             nrest = (cons(head(after), cons(nret, wcap)) if al_truthy(hasret) else wcap)
             return cons(head(f), cons(nhdr, cons(head(pr), nrest)))
@@ -8046,7 +8139,7 @@ def xae_mtp_let(f, sc, mlex, env):
 # Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
 def xae_mtp_bind_form(f, sc, mlex, env):
     if (pairp(tail(f)) and pairp(tail(tail(f))) and al_truthy(xae_mtp_params_ok(nth(1, f)))):
-        pr = xae_mtp_params_loop(nth(1, f), sc, sc, mlex, env, None)
+        pr = xae_mtp_params(nth(1, f), sc, mlex, env)
         return cons(
             head(f),
             cons(
@@ -8154,12 +8247,12 @@ def xae_mtp_match_cls(cls, isrecv, sc, mlex, env, acc):
             acc
         ))
 
-# Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+# Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
 def xae_mtp_call_head(s, sc, env):
     r = xae_mtp_sym(s, sc, env)
     if (symbolp(r) and al_eq(r, s) and (not (s is None))):
         nm = string_downcase(str(s))
-        if ((al_bool((nm in sc)) is None) and (al_equal(nm, "xa-try") or al_equal(nm, "error"))):
+        if ((al_bool((nm in sc)) is None) and al_truthy(xae_mtp_shielded_bi_p(nm))):
             return string_to_symbol(("__xa_b_" + nm))
         else:
             return r
@@ -8954,12 +9047,113 @@ def xae_mod_enforce_privs_loop(forms: list[Any], privmap: XaeStrMap, acc: list[A
             _ok = xae_mod_chk_priv_stk([f], privmap, None)
             return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
 
+# Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+def xae_mod_imp_only_set(syms, acc):
+    if (syms is None):
+        return cons(True, acc)
+    elif (pairp(syms) and symbolp(head(syms)) and (not (head(syms) is None))):
+        return xae_mod_imp_only_set(tail(syms), map_put(acc, string_downcase(str(head(syms))), True))
+    else:
+        return None
+
+# Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+def xae_mod_imp_unqual_opts(opts, hasonly, onlyset):
+    if (opts is None):
+        return [True, hasonly, onlyset]
+    elif (not symbolp(head(opts))):
+        return None
+    else:
+        ks = string_downcase(str(head(opts)))
+        if al_equal(ks, ":as"):
+            return None
+        elif al_equal(ks, ":only"):
+            if (al_truthy(hasonly) or
+                (not pairp(tail(opts))) or
+                (not al_truthy(xae_proper_list_p(head(tail(opts)))))):
+                return None
+            else:
+                os = xae_mod_imp_only_set(head(tail(opts)), {})
+                if (os is None):
+                    return None
+                else:
+                    return xae_mod_imp_unqual_opts(tail(tail(opts)), True, tail(os))
+        else:
+            return None
+
+# Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+def xae_mod_imp_add_types(ks, expmap, typmap, hasonly, onlyset, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        if ((k in expmap) and ((hasonly is None) or (k in onlyset))):
+            ar0 = typmap.get(k)
+            ar = (ar0 if numberp(ar0) else 0)
+            return xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, map_put(acc, k, ar))
+        else:
+            return xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, acc)
+
+# Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+def xae_mod_imp_types_step(impform, modmap, typs):
+    if ((not al_truthy(xae_proper_list_p(impform))) or
+        (not pairp(tail(impform))) or
+        (not symbolp(head(tail(impform))))):
+        return typs
+    else:
+        mrec = modmap.get(string_downcase(str(head(tail(impform)))))
+        if (mrec is None):
+            return typs
+        else:
+            opts = xae_mod_imp_unqual_opts(tail(tail(impform)), None, {})
+            if (opts is None):
+                return typs
+            else:
+                typmap = al_at(mrec, 2)
+                return xae_mod_imp_add_types(map_keys(typmap), al_at(mrec, 0), typmap, al_at(opts, 1), al_at(opts, 2), typs)
+
+# Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
+# updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
+# structs referencing imported types parse accurately before collision checks.
+def xae_mod_top_decl_defs(forms, modmap, toptypes, defs):
+    if (forms is None):
+        return defs
+    else:
+        f = head(forms)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "import"):
+                return xae_mod_top_decl_defs(tail(forms), modmap, xae_mod_imp_types_step(f, modmap, toptypes), defs)
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
+                hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
+                sname = al_at(hinfo, 0)
+                d0 = map_put(map_put(map_put(defs, sname, True), ("make-" + sname), True), (sname + "-p"), True)
+                d1 = (
+                    (
+                        lambda fields:
+                            (xae_mod_add_struct_defs(sname, fields, d0) if al_truthy(xae_proper_list_p(fields)) else d0)
+                    )(xae_mod_raw_struct_fields(tail(tail(f)), xae_tparam_set(al_at(hinfo, 2), {}), toptypes))
+                    if al_truthy(xae_proper_list_p(f))
+                    else d0
+                )
+                return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, d1)
+            elif al_equal(hn, "data"):
+                tname = al_at(xae_parse_type_hdr(head(tail(f)), "Data error"), 0)
+                return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(map_put(defs, tname, True), (tname + "-p"), True))
+            elif al_equal(hn, "type"):
+                aname = al_at(xae_parse_type_alias_hdr(head(tail(f))), 0)
+                return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, aname, True))
+            else:
+                return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+        else:
+            return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+
 # Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
 def xae_expand_modules_with_privs(forms):
     col = xae_mod_collect_loop(forms, {}, {}, {}, {})
     modmap = al_at(col, 0)
     privmap = xae_mod_build_privmap_loop(map_keys(modmap), modmap, {})
-    env0 = [None, al_at(col, 1), al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, None, {}, {}]
+    topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1))
+    env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, None, {}, {}]
     rewritten = xae_mod_rw_top_list(forms, env0, None, None)
     return cons(rewritten, privmap)
 
@@ -9139,7 +9333,7 @@ def xae_pv_bad_val_sym_p(s):
         )
     )
 
-# Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
+# Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
 def xae_pv_bad_op_head_p(s):
     low = string_downcase(s)
     return al_or(
@@ -9149,7 +9343,7 @@ def xae_pv_bad_op_head_p(s):
             lambda: (
                 (
                     al_bool((not al_equal(low, "__xa_vec_lit"))) and
-                    (al_bool((not al_equal(low, "__xa_b_xa-try"))) and al_bool((not al_equal(low, "__xa_b_error"))))
+                    al_bool((xae_shielded_bi_alias_name(low) is None))
                 )
                 if al_truthy(xae_pv_xa_pfx_p(low))
                 else None
@@ -10314,10 +10508,7 @@ def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: di
             if (symbolp(head(x)) and
                 al_truthy((
                     lambda sh:
-                        (
-                            al_equal(sh, "__xa_vec_lit") or
-                            (al_equal(sh, "__xa_b_xa-try") or al_equal(sh, "__xa_b_error"))
-                        )
+                        (al_equal(sh, "__xa_vec_lit") or al_bool((not (xae_shielded_bi_alias_name(sh) is None))))
                 )(string_downcase(str(head(x)))))):
                 return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             else:
@@ -10604,7 +10795,7 @@ def xae_mac_uses_match_cls(cls, isrecv, lex, stk):
                 pairp(tail(pat))):
                 return xae_mac_uses_match_cls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xae_mac_push_lex(crem, lex, stk)))
             else:
-                nlex = xae_mac_pat_lex([pat], lex)
+                nlex = xae_mac_clause_pat_lex(pat, lex)
                 return xae_mac_uses_match_cls(tail(cls), isrecv, lex, xae_mac_push_lex(crem, nlex, stk))
 
 # Scope-aware check testing whether an AST contains any unshadowed reference to a macro in mset.
@@ -10834,7 +11025,8 @@ def xae_mac_push_any(xs, stk):
     else:
         return cons(xs, stk)
 
-# Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped.
+# Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+# nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
 def xae_mac_pat_lex(stk, lex):
     if (stk is None):
         return lex
@@ -10845,7 +11037,7 @@ def xae_mac_pat_lex(stk, lex):
             return xae_mac_pat_lex(rem, lex)
         elif symbolp(p):
             s = string_downcase(str(p))
-            if (al_equal(s, "_") or al_equal(s, "else")):
+            if al_equal(s, "_"):
                 return xae_mac_pat_lex(rem, lex)
             else:
                 return xae_mac_pat_lex(rem, map_put(lex, s, True))
@@ -10856,6 +11048,13 @@ def xae_mac_pat_lex(stk, lex):
                 return xae_mac_pat_lex(xae_mac_push_any(tail(p), rem), lex)
         else:
             return xae_mac_pat_lex(rem, lex)
+
+# Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
+def xae_mac_clause_pat_lex(pat, lex):
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return lex
+    else:
+        return xae_mac_pat_lex([pat], lex)
 
 # Macro-expands match/recv-match guards, bodies, and :after timeouts under per-arm pattern-bound scopes.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -10878,7 +11077,7 @@ def xae_mac_exp_match(cls, isrecv, mmap, lex, mid, tot, menv, acc):
                 nb, m2, t2 = xae_mac_exp_list(crem, mmap, lex, m1, t1, menv, None)
                 return xae_mac_exp_match(tail(cls), isrecv, mmap, lex, m2, t2, menv, cons(cons([head(pat), nt], nb), acc))
             else:
-                nlex = xae_mac_pat_lex([pat], lex)
+                nlex = xae_mac_clause_pat_lex(pat, lex)
                 if (symbolp(head(crem)) and
                     al_equal(string_downcase(str(head(crem))), ":when") and
                     pairp(tail(crem)) and
@@ -13250,7 +13449,7 @@ def xae_make_pure_env() -> list[Any]:
         sym("proc-wait"),
         sym("xa-try")
     ])
-    return xae_genv_with_bindings(env, bm)
+    return map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 
 # Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
 def xae_make_env() -> list[Any]:

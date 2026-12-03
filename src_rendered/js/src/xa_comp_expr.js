@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 821 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 822 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5436,14 +5436,12 @@ function xaCgAnd(args, intail, ctx, mod) {
     const lp = xaCmodLabel(".Land_d_", mod);
     const ldone = head(lp);
     const mod2 = tail(lp);
-    const res = xaCgAndLoop(args, ldone, intail, ctx, mod2);
+    const sp = (al_equal(intail, 2n) ? xaCmodLabel(".Land_s_", mod2) : cons(ldone, mod2));
+    const lshort = head(sp);
+    const mod2s = tail(sp);
+    const res = xaCgAndLoop(args, lshort, intail, ctx, mod2s);
     const ctxf = xaCtxWithFix(head(res), savedfix);
-    if (al_equal(intail, true)) {
-      return xaCgAndTailEnd(ldone, ctxf, tail(res));
-    } else {
-      const mod3 = xaEmit(tail(res), label(ldone));
-      return cons(ctxf, mod3);
-    }
+    return xaCgShortEnd(ldone, lshort, intail, ctxf, tail(res));
   }
 }
 
@@ -5451,6 +5449,19 @@ function xaCgAnd(args, intail, ctx, mod) {
 function xaCgAndTailEnd(ldone, ctx, mod) {
   const mod2 = xaEmit(mod, label(ldone));
   return cons(ctx, xaFinishTail(true, ctx, mod2));
+}
+
+/** Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2. */
+function xaCgShortEnd(ldone, lshort, intail, ctx, mod) {
+  if (al_equal(intail, true)) {
+    return xaCgAndTailEnd(ldone, ctx, mod);
+  } else if (al_equal(intail, 2n)) {
+    const m1 = xaEmit(mod, jmp(ldone), label(lshort));
+    const m2 = xaClearMvIf2(2n, m1);
+    return cons(ctx, xaEmit(m2, label(ldone)));
+  } else {
+    return cons(ctx, xaEmit(mod, label(ldone)));
+  }
 }
 
 /** Emit sequential short-circuit checks for `(and ...)`, branching out on `nil` (7) and narrowing subsequent operands. */
@@ -5479,14 +5490,12 @@ function xaCgOr(args, intail, ctx, mod) {
     const lp = xaCmodLabel(".Lor_d_", mod);
     const ldone = head(lp);
     const mod2 = tail(lp);
-    const res = xaCgOrLoop(args, ldone, intail, ctx, mod2);
+    const sp = (al_equal(intail, 2n) ? xaCmodLabel(".Lor_s_", mod2) : cons(ldone, mod2));
+    const lshort = head(sp);
+    const mod2s = tail(sp);
+    const res = xaCgOrLoop(args, lshort, intail, ctx, mod2s);
     const ctxf = xaCtxWithFix(head(res), savedfix);
-    if (al_equal(intail, true)) {
-      return xaCgAndTailEnd(ldone, ctxf, tail(res));
-    } else {
-      const mod3 = xaEmit(tail(res), label(ldone));
-      return cons(ctxf, mod3);
-    }
+    return xaCgShortEnd(ldone, lshort, intail, ctxf, tail(res));
   }
 }
 

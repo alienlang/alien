@@ -2298,11 +2298,11 @@ xac_ux_rpc(Sock, ReqStr, Deadline, WaitMs) ->
 xac_ux_rpc_control(Sock, Req) ->
     xac_ux_rpc(Sock, Req, "0.5s", "500").
 
-%% Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
+%% Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
 % !caps: !exec
 % -spec xac_compiler_fingerprint(string()) -> any().
 xac_compiler_fingerprint(Compiler) ->
-    Ex = sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", Compiler], ""),
+    Ex = sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y", "--", Compiler], ""),
     Fingerprint = xac_trim(al_car(al_cdr(Ex))),
     case ((al_car(Ex) =:= 0) andalso (al_len(Fingerprint) > 0)) of
         true -> Fingerprint;

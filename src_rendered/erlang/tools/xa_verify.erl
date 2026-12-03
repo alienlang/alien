@@ -675,7 +675,11 @@ xan_impure_op_p(Sym) ->
     case (not is_atom(Sym)) of
         true -> nil;
         false ->
-            S = string:lowercase(al_str(Sym)),
+            Raw = string:lowercase(al_str(Sym)),
+            S = case ((al_len(Raw) > 7) andalso (al_sub(Raw, 0, 7) =:= "__xa_b_")) of
+                true -> al_sub(Raw, 7, al_len(Raw));
+                false -> Raw
+            end,
             case (S =:= "defvar") of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->

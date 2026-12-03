@@ -68,6 +68,12 @@ func xaAirRtW2pData() any {
 		[]any{alSym("data"), "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"},
 		[]any{alSym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"},
 		[]any{alSym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"},
+		[]any{
+			alSym("data"),
+			"rt_d_w2p_msg_jit_spawn",
+			"string",
+			"spawn is not allowed inside xa-jit-call",
+		},
 		[]any{alSym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"},
 		[]any{
 			alSym("data"),
@@ -9819,6 +9825,58 @@ func xaAirRtW2pPoolRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
+			"rt_w2p_in_jit_call_p",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("node"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 400}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("!="), alSym("node"), 0},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("node"), 33554352}},
+								0,
+							},
+							2,
+						},
+						[]any{alSym("ret"), 1},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("node"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("node"), 33554424}},
+							0,
+						},
+					},
+				},
+				[]any{alSym("ret"), 0},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_call_clo_task",
 			[]any{
 				[]any{alSym("clo"), alSym("val")},
@@ -14646,7 +14704,11 @@ func xaAirRtW2pPoolRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), []any{alSym("tc-load"), alSym("non-main")}, 2},
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), []any{alSym("tc-load"), alSym("non-main")}, 2},
+							[]any{alSym("=="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
+						},
 						[]any{
 							alSym("progn"),
 							[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
@@ -15032,6 +15094,7 @@ func xaAirRtW2pPoolRoutines() any {
 								[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 								[]any{alSym("!="), []any{alSym("tc-load"), alSym("non-main")}, 2},
 								[]any{alSym(">="), alSym("n"), 4},
+								[]any{alSym("=="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
 							},
 							[]any{
 								alSym("progn"),
@@ -15692,6 +15755,7 @@ func xaAirRtW2pPoolRoutines() any {
 							[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 							[]any{alSym("!="), []any{alSym("tc-load"), alSym("non-main")}, 2},
 							[]any{alSym(">="), alSym("nchunks"), 2},
+							[]any{alSym("=="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
 						},
 						[]any{
 							alSym("progn"),
@@ -16366,6 +16430,7 @@ func xaAirRtW2pPoolRoutines() any {
 							alSym("and"),
 							[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 							[]any{alSym(">"), alSym("n"), 1},
+							[]any{alSym("=="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
 						},
 						[]any{
 							alSym("if"),
@@ -17043,7 +17108,11 @@ func xaAirRtW2pPoolRoutines() any {
 			},
 			[]any{
 				alSym("if"),
-				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{
+					alSym("or"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("!="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
+				},
 				[]any{
 					alSym("let"),
 					[]any{[]any{alSym("fp"), alSym("i64"), []any{alSym("call"), "rt_alloc", 24}}},
@@ -19538,6 +19607,15 @@ func xaAirRtW2pActorRoutines() any {
 				[]any{
 					alSym("progn"),
 					[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_clone_err"}},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_w2p_in_jit_call_p"}, 0},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_jit_spawn"}},
 					[]any{alSym("ret"), []any{nil}},
 				},
 			},

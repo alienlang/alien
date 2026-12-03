@@ -22,27 +22,27 @@
   ;; Reads a file into Ok string content or Err message without aborting on I/O failure (caller needs !fs-ro !try);
   ;; the typed bindings keep the old function's `(str) -> (Result str str)` static checks.
   (defmacro try-read-file (path)
-    `(let (((rio-path str) ,path))
-       (let (((rio-res (Result str str)) (from-try (xa-try (lambda () (read-file rio-path))))))
-         rio-res)))
+    `(let (((rio-path# str) ,path))
+       (let (((rio-res# (Result str str)) (from-try (xa-try (lambda () (read-file rio-path#))))))
+         rio-res#)))
 
   ;; Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
   (defmacro try-mmap-file (path)
-    `(let (((rio-path str) ,path))
-       (let (((rio-res (Result str str)) (from-try (xa-try (lambda () (mmap-file rio-path))))))
-         rio-res)))
+    `(let (((rio-path# str) ,path))
+       (let (((rio-res# (Result str str)) (from-try (xa-try (lambda () (mmap-file rio-path#))))))
+         rio-res#)))
 
   ;; Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try).
   (defmacro try-write-file (path data)
-    `(let (((rio-path str) ,path)
-           ((rio-data str) ,data))
-       (let (((rio-res (Result bool str)) (from-try (xa-try (lambda () (write-file rio-path rio-data))))))
-         rio-res)))
+    `(let (((rio-path# str) ,path)
+           ((rio-data# str) ,data))
+       (let (((rio-res# (Result bool str)) (from-try (xa-try (lambda () (write-file rio-path# rio-data#))))))
+         rio-res#)))
 
   ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
   ;; (caller needs !exec !try).
   (defmacro try-sys-exec (argv stdin-str)
-    `(let (((rio-argv (list str)) ,argv)
-           ((rio-stdin str) ,stdin-str))
-       (let (((rio-res (Result list str)) (from-try (xa-try (lambda () (sys-exec rio-argv rio-stdin))))))
-         rio-res))))
+    `(let (((rio-argv# (list str)) ,argv)
+           ((rio-stdin# str) ,stdin-str))
+       (let (((rio-res# (Result list str)) (from-try (xa-try (lambda () (sys-exec rio-argv# rio-stdin#))))))
+         rio-res#))))

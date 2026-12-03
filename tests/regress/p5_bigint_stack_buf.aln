@@ -1,7 +1,8 @@
 ;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
 ;; P5 BigInt stack/heap scratch buffer regression across fixnum boundaries, 18-digit chunk boundaries
 ;; (19..30, 35..38, 53..56, 60..90), legacy 250-digit mmap fallback, AIR 32/33-limb (2^1024) & 350-digit
-;; heap fallback, leading signs/zeros/whitespace, invalid inputs under xa-try, and GC64K stress.
+;; (guarded 256-limb stack scratch) formatting, leading signs/zeros/whitespace, invalid inputs under xa-try, and
+;; GC64K stress. The AIR >256-limb heap fallback is pinned by sol1_r5_bigint_fmt_scratch.
 
 ;; Repeat string s n times onto acc.
 (def rep-str (s n acc)
@@ -118,7 +119,7 @@
          ;; 250-digit BigInt (26 limbs: exercises mmap fallback in legacy x86-64, stack path in AIR).
          (big250 (mk-digits 250 0 ""))
          (big250-ok (and (check-rt big250 big250) (check-rt (string-append "-" big250) (string-append "-" big250))))
-         ;; AIR 32/33-limb (2^1024) boundary, 10^309 (310 digits), and 350-digit (37 limbs) heap fallback.
+         ;; AIR 32/33-limb (2^1024) boundary, 10^309 (310 digits), and 350-digit (37 limbs) guarded stack scratch.
          (u1024m-s
            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137215")
          (u1024p-s
@@ -147,6 +148,6 @@
              (equal (try-tag (xa-try (lambda () (string-to-number 123)))) 'err)
              (equal (try-tag (xa-try (lambda () (number-to-string "123")))) 'err)
              (equal (try-tag (xa-try (lambda () (int (list 1 2))))) 'err)))
-         ;; GC64K stress loop mixing small, 250-digit, and 350-digit (>32-limb AIR heap) BigInts.
+         ;; GC64K stress loop mixing small, 250-digit, and 350-digit (>32-limb) BigInts.
          (gc-cnt (gc-stress 0 120 big250 big350 0)))
     (list fix-bounds edge-cases sw19 sw35 sw53 sw60 big250-ok air-heap-cases inv-cases gc-cnt)))

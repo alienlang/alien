@@ -1609,9 +1609,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-ux-rpc-control ((sock str) (req str)) -> (xac-Result str) (!fs-ro !exec)
   (xac-ux-rpc sock req "0.5s" "500"))
 
-;; Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
+;; Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
 (def xac-compiler-fingerprint ((compiler str)) -> any !exec
-  (let* ((ex (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y:%Z" "--" compiler) ""))
+  (let* ((ex (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y" "--" compiler) ""))
          (fingerprint (xac-trim (cadr ex))))
     (if (and (fx= (car ex) 0) (fx> (len fingerprint) 0)) fingerprint nil)))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 782 fns, 0 structs | 139 effectful]
+// [Alien pure view (ts) | 794 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -334,6 +334,12 @@ export function xaeGenvStash(genv: readonly unknown[]): readonly unknown[] {
 /** Reads the unique environment identity used to detect cross-environment closure calls. */
 export function xaeGenvId(genv: readonly unknown[]): unknown {
   return al_at(genv, 7n);
+}
+
+/** Returns t iff genv is a sandboxed pure macro-expansion environment where effectful builtins are forbidden. */
+export function xaeGenvPureP(genv: readonly unknown[]): boolean {
+  const gid = xaeGenvId(genv);
+  return (pairp(gid) && al_eq(head(gid), sym("pure-env")));
 }
 
 /** Reads the current non-tail evaluation nesting depth for recursion-limit enforcement. */
@@ -3007,7 +3013,11 @@ export function xaePatCheckDups(pat: unknown, genv: unknown, seen: unknown): unk
     if ((!symbolp(hd))) {
       return xaeRaise("match: invalid pattern");
     } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
-      return seen;
+      if (al_truthy(xaeProperListP(pargs))) {
+        return seen;
+      } else {
+        return xaeRaise("match: invalid pattern list");
+      }
     } else if (al_eq(hd, sym("or"))) {
       return xaePatCheckDupsOr(pargs, genv, seen, seen);
     } else {
@@ -5642,12 +5652,53 @@ export function xaeEvalRecvMatch(clauses: unknown, lenv: unknown, genv: unknown)
   return xaeEvalRecvMatchD(clauses, lenv, genv, xaeGenvDepth(genv));
 }
 
+/** Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases. */
+export function xaeMtpShieldedBiP(nm: string): boolean {
+  return (
+    al_bool((stringFind(nm, "|", 0n) < 0n)) &&
+    al_bool((stringFind(
+      "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+      ("|" + (nm + "|")),
+      0n
+    ) >= 0n))
+  );
+}
+
+/** Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias. */
+export function xaeShieldedBiAliasName(s: string): unknown {
+  if (((al_len(s) > 7n) && (al_at(s, 0n) === 95n) && (al_at(s, 1n) === 95n))) {
+    const low = stringDowncase(s);
+    if (al_equal(al_sub(low, 0n, 7n), "__xa_b_")) {
+      const bn = al_sub(low, 7n, al_len(low));
+      if (al_truthy(xaeMtpShieldedBiP(bn))) {
+        return bn;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity). */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalCallSlow(hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
-  const fn = xaeEnvLookup(hd, lenv, genv);
-  const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
-  return xaeApplyTailD(fn, argVals, ng1, d);
+  const bn = xaeShieldedBiAliasName(String(hd));
+  if (al_truthy(bn)) {
+    if (((!(al_equal(bn, "error"))) && al_truthy(xaeGenvPureP(genv)))) {
+      return xaeRaise(("Undefined variable: " + String(hd)));
+    } else {
+      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+      return xaeDispatchBuiltinD(stringToSymbol(bn), argVals, ng1, d);
+    }
+  } else {
+    const fn = xaeEnvLookup(hd, lenv, genv);
+    const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+    return xaeApplyTailD(fn, argVals, ng1, d);
+  }
 }
 
 /** Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv. */
@@ -6334,16 +6385,6 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
     case sym("__xa_vec_lit"):
     {
       return [vec(...args), genv];
-    }
-    case sym("__xa_b_xa-try"):
-    {
-      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
-      return xaeDispatchBuiltinD(sym("xa-try"), argVals, ng1, d);
-    }
-    case sym("__xa_b_error"):
-    {
-      const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
-      return xaeDispatchBuiltinD(sym("error"), argVals, ng1, d);
     }
     case sym("fxshl"):
     case sym("fxshr"):
@@ -8251,7 +8292,7 @@ export function xaeModParseImpOpts(opts: unknown, tname: unknown, expmap: unknow
   }
 }
 
-/** Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports. */
+/** Binds unqualified imported names while rejecting conflicts with local defs, top-level defs, top-level macros, or other imports. */
 export function xaeModBindUnqualKeys(keys: XaeStrList, tname: string, curmod: unknown, localdefs: XaeStrSet, unqual: ReadonlyMap<string, XaeStrPair>, macset: XaeStrSet): ReadonlyMap<string, XaeStrPair> {
   if ((keys === null)) {
     return unqual;
@@ -8262,8 +8303,12 @@ export function xaeModBindUnqualKeys(keys: XaeStrList, tname: string, curmod: un
     } else {
       const prev = unqual.get(k);
       const nq = (tname + "/" + k);
-      if (((curmod === null) && localdefs.has(k) && macset.has(k))) {
-        xaeRaise(("Module error: local definition of " + k + " conflicts with imported macro " + nq));
+      if (((curmod === null) && localdefs.has(k))) {
+        if (macset.has(k)) {
+          xaeRaise(("Module error: local definition of " + k + " conflicts with imported macro " + nq));
+        } else {
+          xaeRaise(("Module error: top-level definition of " + k + " conflicts with imported " + nq));
+        }
       }
       if (((!(prev === null)) && (!(al_equal(tail(prev), nq))))) {
         return xaeRaise(("Module error: ambiguous unqualified import of " + k + " from " + head(prev) + " and " + tname));
@@ -8503,6 +8548,8 @@ export function xaeModSubpatEval(pat: unknown, headp: unknown, env: unknown, pva
       const hn = stringDowncase(String(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return cons(pat, pvars);
+      } else if ((!al_truthy(xaeProperListP(tail(pat))))) {
+        return xaeRaise((al_equal(hn, "or") ? "match: invalid or pattern" : "match: invalid pattern list"));
       } else {
         const nhd = (
           (al_equal(hn, "cons") || al_equal(hn, "vec") || al_equal(hn, "list") || al_equal(hn, "or"))
@@ -9515,17 +9562,26 @@ export function xaeMtpRwRet(rawret: unknown, sc: unknown, mlex: unknown, env: un
   }
 }
 
-/** Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope. */
-export function xaeMtpParamsLoop(ps: unknown, sc: unknown, nsc: unknown, mlex: unknown, env: unknown, acc: unknown): unknown {
+/** Collects literal parameter names before rewriting refinements, leaving unquote holes opaque. */
+export function xaeMtpParamsScope(ps: unknown, sc: unknown): unknown {
+  if (((pairp(ps) === null) || al_truthy(xaeMtpHoleP(ps)))) {
+    return sc;
+  } else {
+    return xaeMtpParamsScope(tail(ps), xaeMtpBind(head(ps), sc));
+  }
+}
+
+/** Rewrites template parameter types, in-scope refinements, and unquote holes. */
+export function xaeMtpParamsLoop(ps: unknown, sc: unknown, mlex: unknown, env: unknown, acc: unknown): unknown {
   if ((ps === null)) {
-    return cons(reverse(acc), nsc);
+    return reverse(acc);
   } else if ((pairp(ps) === null)) {
-    return cons(xaeMtpRevOnto(acc, ps), nsc);
+    return xaeMtpRevOnto(acc, ps);
   } else if (al_truthy(xaeMtpHoleP(ps))) {
-    return cons(xaeMtpRevOnto(acc, xaeMtpHole(ps, mlex, env)), nsc);
+    return xaeMtpRevOnto(acc, xaeMtpHole(ps, mlex, env));
   } else {
     const p = head(ps);
-    return xaeMtpParamsLoop(tail(ps), sc, xaeMtpBind(p, nsc), mlex, env, cons(
+    return xaeMtpParamsLoop(tail(ps), sc, mlex, env, cons(
       (al_truthy(xaeMtpHoleP(p)) ? xaeMtpHole(p, mlex, env) : (pairp(p) ? (
         pairp(tail(tail(p)))
           ? [head(p), xaeMtpRwType(nth(1n, p), mlex, env), xaeMtpSub(nth(2n, p), sc, mlex, env)]
@@ -9536,25 +9592,63 @@ export function xaeMtpParamsLoop(ps: unknown, sc: unknown, nsc: unknown, mlex: u
   }
 }
 
+/** Returns rewritten template parameters and their scope for the surrounding body and contracts. */
+export function xaeMtpParams(ps: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
+  const psc = xaeMtpParamsScope(ps, sc);
+  return cons(xaeMtpParamsLoop(ps, psc, mlex, env, null), psc);
+}
+
 /** Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes. */
 export function xaeMtpLambda(f: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
   if ((pairp(tail(f)) && al_truthy(xaeMtpParamsOk(nth(1n, f))))) {
-    const pr = xaeMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, null);
+    const pr = xaeMtpParams(nth(1n, f), sc, mlex, env);
     return cons(head(f), cons(head(pr), xaeMtpList(tail(tail(f)), tail(pr), mlex, env)));
   } else {
     return xaeMtpOpaque(f, mlex, env);
   }
 }
 
-/** (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body */
+/** Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures. */
+export function xaeMtpContractsBody(xs: unknown, sc: unknown, mlex: unknown, env: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaeMtpRevOnto(acc, xs);
+  } else if (al_truthy(xaeMtpHoleP(xs))) {
+    return xaeMtpRevOnto(acc, xaeMtpHole(xs, mlex, env));
+  } else {
+    const f = head(xs);
+    if (al_truthy(xaeMtpHoleP(f))) {
+      return xaeMtpContractsBody(tail(xs), sc, mlex, env, cons(xaeMtpHole(f, mlex, env), acc));
+    } else if (((!(tail(xs) === null)) && pairp(f) && symbolp(head(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if (al_equal(hn, "ensures")) {
+        return xaeMtpContractsBody(tail(xs), sc, mlex, env, cons(cons(head(f), xaeMtpList(tail(f), mapPut(sc, "result", true), mlex, env)), acc));
+      } else if ((al_equal(hn, "requires") || al_equal(hn, "decreases"))) {
+        return xaeMtpContractsBody(tail(xs), sc, mlex, env, cons(cons(head(f), xaeMtpList(tail(f), sc, mlex, env)), acc));
+      } else {
+        return xaeMtpListLoop(xs, sc, mlex, env, acc);
+      }
+    } else {
+      return xaeMtpListLoop(xs, sc, mlex, env, acc);
+    }
+  }
+}
+
+/** (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`). */
 export function xaeMtpDef(f: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
   const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
   const after = ((pairp(tail(f)) && pairp(tail(tail(f)))) ? tail(tail(tail(f))) : null);
+  const isdm = al_equal(stringDowncase(String(head(f))), "defmacro");
   if ((pairp(tail(f)) &&
     pairp(tail(tail(f))) &&
     al_truthy(xaeMtpHdrOk(hdr)) &&
+    (symbolp(hdr) || al_truthy(xaeMtpHoleP(hdr)) || (!al_truthy(isdm))) &&
     al_truthy(xaeMtpParamsOk(nth(2n, f))))) {
-    const hasret = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
+    const hasret = (
+      al_bool((!al_truthy(isdm))) &&
+      (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")))
+    );
     const retok = (al_bool((!al_truthy(hasret))) || (pairp(tail(after)) && pairp(tail(tail(after)))));
     if ((!al_truthy(retok))) {
       return xaeMtpOpaque(f, mlex, env);
@@ -9565,25 +9659,37 @@ export function xaeMtpDef(f: unknown, sc: unknown, mlex: unknown, env: unknown):
           : new Map()
       );
       const env1 = xaeModEnvWithTpset(env, tpset);
-      const pr = xaeMtpParamsLoop(nth(2n, f), sc, mapPut(sc, "result", true), mlex, env1, null);
-      const sc1 = tail(pr);
+      const pr = xaeMtpParams(nth(2n, f), sc, mlex, env1);
+      const bsc = tail(pr);
       const nhdr = xaeMtpRwHdr(hdr, mlex, env);
-      const nret = (al_truthy(hasret) ? xaeMtpRwRet(head(tail(after)), sc1, mlex, env1) : null);
+      const nret = (
+        al_truthy(hasret)
+          ? xaeMtpRwRet(head(tail(after)), mapPut(bsc, "result", true), mlex, env1)
+          : null
+      );
       const after1 = (al_truthy(hasret) ? tail(tail(after)) : after);
       const hascap = (
-        pairp(after1)
+        (!al_truthy(isdm))
           ? (
-            pairp(tail(after1))
-              ? al_or(
-                xaeSymBangP(head(after1)),
-                () => (pairp(head(after1)) ? xaeSymBangP(head(head(after1))) : null)
+            pairp(after1)
+              ? (
+                pairp(tail(after1))
+                  ? al_or(
+                    xaeSymBangP(head(after1)),
+                    () => (pairp(head(after1)) ? xaeSymBangP(head(head(after1))) : null)
+                  )
+                  : null
               )
               : null
           )
           : null
       );
       const rem = (al_truthy(hascap) ? tail(after1) : after1);
-      const nbody = xaeMtpList(rem, sc1, mlex, env1);
+      const nbody = (
+        al_truthy(isdm)
+          ? xaeMtpList(rem, bsc, mlex, env1)
+          : xaeMtpContractsBody(rem, bsc, mlex, env1, null)
+      );
       const wcap = (al_truthy(hascap) ? cons(head(after1), nbody) : nbody);
       const nrest = (al_truthy(hasret) ? cons(head(after), cons(nret, wcap)) : wcap);
       return cons(head(f), cons(nhdr, cons(head(pr), nrest)));
@@ -9658,7 +9764,7 @@ export function xaeMtpLet(f: unknown, sc: unknown, mlex: unknown, env: unknown):
 /** Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body. */
 export function xaeMtpBindForm(f: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
   if ((pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xaeMtpParamsOk(nth(1n, f))))) {
-    const pr = xaeMtpParamsLoop(nth(1n, f), sc, sc, mlex, env, null);
+    const pr = xaeMtpParams(nth(1n, f), sc, mlex, env);
     return cons(
       head(f),
       cons(
@@ -9770,12 +9876,12 @@ export function xaeMtpMatchCls(cls: unknown, isrecv: unknown, sc: unknown, mlex:
   }
 }
 
-/** Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases. */
+/** Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases. */
 export function xaeMtpCallHead(s: unknown, sc: unknown, env: unknown): unknown {
   const r = xaeMtpSym(s, sc, env);
   if ((symbolp(r) && al_eq(r, s) && (!(s === null)))) {
     const nm = stringDowncase(String(s));
-    if (((al_bool(sc.has(nm)) === null) && (al_equal(nm, "xa-try") || al_equal(nm, "error")))) {
+    if (((al_bool(sc.has(nm)) === null) && al_truthy(xaeMtpShieldedBiP(nm)))) {
       return stringToSymbol(("__xa_b_" + nm));
     } else {
       return r;
@@ -10658,14 +10764,137 @@ export function xaeModEnforcePrivsLoop(forms: readonly unknown[], privmap: XaeSt
   }
 }
 
+/** Collects lowercase symbol names from a top-level import's :only list without raising on malformed input. */
+export function xaeModImpOnlySet(syms: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return cons(true, acc);
+  } else if ((pairp(syms) && symbolp(head(syms)) && (!(head(syms) === null)))) {
+    return xaeModImpOnlySet(tail(syms), mapPut(acc, stringDowncase(String(head(syms))), true));
+  } else {
+    return null;
+  }
+}
+
+/** Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising. */
+export function xaeModImpUnqualOpts(opts: unknown, hasonly: unknown, onlyset: unknown): unknown {
+  if ((opts === null)) {
+    return [true, hasonly, onlyset];
+  } else if ((!symbolp(head(opts)))) {
+    return null;
+  } else {
+    const ks = stringDowncase(String(head(opts)));
+    if (al_equal(ks, ":as")) {
+      return null;
+    } else if (al_equal(ks, ":only")) {
+      if ((al_truthy(hasonly) || (!pairp(tail(opts))) || (!al_truthy(xaeProperListP(head(tail(opts))))))) {
+        return null;
+      } else {
+        const os = xaeModImpOnlySet(head(tail(opts)), new Map());
+        if ((os === null)) {
+          return null;
+        } else {
+          return xaeModImpUnqualOpts(tail(tail(opts)), true, tail(os));
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing. */
+export function xaeModImpAddTypes(ks: unknown, expmap: unknown, typmap: unknown, hasonly: unknown, onlyset: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    if ((expmap.has(k) && ((hasonly === null) || onlyset.has(k)))) {
+      const ar0 = typmap.get(k);
+      const ar = (numberp(ar0) ? ar0 : 0n);
+      return xaeModImpAddTypes(tail(ks), expmap, typmap, hasonly, onlyset, mapPut(acc, k, ar));
+    } else {
+      return xaeModImpAddTypes(tail(ks), expmap, typmap, hasonly, onlyset, acc);
+    }
+  }
+}
+
+/** Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...). */
+export function xaeModImpTypesStep(impform: unknown, modmap: unknown, typs: unknown): unknown {
+  if (((!al_truthy(xaeProperListP(impform))) ||
+    (!pairp(tail(impform))) ||
+    (!symbolp(head(tail(impform)))))) {
+    return typs;
+  } else {
+    const mrec = modmap.get(stringDowncase(String(head(tail(impform)))));
+    if ((mrec === null)) {
+      return typs;
+    } else {
+      const opts = xaeModImpUnqualOpts(tail(tail(impform)), null, new Map());
+      if ((opts === null)) {
+        return typs;
+      } else {
+        const typmap = al_at(mrec, 2n);
+        return xaeModImpAddTypes(mapKeys(typmap), al_at(mrec, 0n), typmap, al_at(opts, 1n), al_at(opts, 2n), typs);
+      }
+    }
+  }
+}
+
+/**
+ * Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
+ * updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
+ * structs referencing imported types parse accurately before collision checks.
+ */
+export function xaeModTopDeclDefs(forms: unknown, modmap: unknown, toptypes: unknown, defs: unknown): unknown {
+  if ((forms === null)) {
+    return defs;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if (al_equal(hn, "import")) {
+        return xaeModTopDeclDefs(tail(forms), modmap, xaeModImpTypesStep(f, modmap, toptypes), defs);
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+        const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
+        const sname = al_at(hinfo, 0n);
+        const d0 = mapPut(mapPut(mapPut(defs, sname, true), ("make-" + sname), true), (sname + "-p"), true);
+        const d1 = (
+          al_truthy(xaeProperListP(f))
+            ? (() => {
+              const fields = xaeModRawStructFields(tail(tail(f)), xaeTparamSet(al_at(hinfo, 2n), new Map()), toptypes);
+              if (al_truthy(xaeProperListP(fields))) {
+                return xaeModAddStructDefs(sname, fields, d0);
+              } else {
+                return d0;
+              }
+            })()
+            : d0
+        );
+        return xaeModTopDeclDefs(tail(forms), modmap, toptypes, d1);
+      } else if (al_equal(hn, "data")) {
+        const tname = al_at(xaeParseTypeHdr(head(tail(f)), "Data error"), 0n);
+        return xaeModTopDeclDefs(tail(forms), modmap, toptypes, mapPut(mapPut(defs, tname, true), (tname + "-p"), true));
+      } else if (al_equal(hn, "type")) {
+        const aname = al_at(xaeParseTypeAliasHdr(head(tail(f))), 0n);
+        return xaeModTopDeclDefs(tail(forms), modmap, toptypes, mapPut(defs, aname, true));
+      } else {
+        return xaeModTopDeclDefs(tail(forms), modmap, toptypes, defs);
+      }
+    } else {
+      return xaeModTopDeclDefs(tail(forms), modmap, toptypes, defs);
+    }
+  }
+}
+
 /** Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap). */
 export function xaeExpandModulesWithPrivs(forms: unknown): unknown {
   const col = xaeModCollectLoop(forms, new Map(), new Map(), new Map(), new Map());
   const modmap = al_at(col, 0n);
   const privmap = xaeModBuildPrivmapLoop(mapKeys(modmap), modmap, new Map());
+  const topdefs = xaeModTopDeclDefs(forms, modmap, al_at(col, 2n), al_at(col, 1n));
   const env0 = [
     null,
-    al_at(col, 1n),
+    topdefs,
     al_at(col, 2n),
     al_at(col, 3n),
     new Map(),
@@ -10893,7 +11122,7 @@ export function xaePvBadValSymP(s: unknown): unknown {
   );
 }
 
-/** Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases). */
+/** Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases). */
 export function xaePvBadOpHeadP(s: unknown): unknown {
   const low = stringDowncase(s);
   return al_or(
@@ -10902,10 +11131,7 @@ export function xaePvBadOpHeadP(s: unknown): unknown {
       xaeMacXamPfxP(low),
       () => (
         al_truthy(xaePvXaPfxP(low))
-          ? (
-            al_bool((!(al_equal(low, "__xa_vec_lit")))) &&
-            (al_bool((!(al_equal(low, "__xa_b_xa-try")))) && al_bool((!(al_equal(low, "__xa_b_error")))))
-          )
+          ? (al_bool((!(al_equal(low, "__xa_vec_lit")))) && al_bool((xaeShieldedBiAliasName(low) === null)))
           : null
       )
     )
@@ -12257,10 +12483,7 @@ export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: un
       if ((symbolp(head(x)) &&
         al_truthy((() => {
           const sh = stringDowncase(String(head(x)));
-          return (
-            al_equal(sh, "__xa_vec_lit") ||
-            (al_equal(sh, "__xa_b_xa-try") || al_equal(sh, "__xa_b_error"))
-          );
+          return (al_equal(sh, "__xa_vec_lit") || al_bool((!(xaeShieldedBiAliasName(sh) === null))));
         })()))) {
         return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids, gm);
       } else {
@@ -12594,7 +12817,7 @@ export function xaeMacUsesMatchCls(cls: unknown, isrecv: unknown, lex: unknown, 
         pairp(tail(pat)))) {
         return xaeMacUsesMatchCls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xaeMacPushLex(crem, lex, stk)));
       } else {
-        const nlex = xaeMacPatLex([pat], lex);
+        const nlex = xaeMacClausePatLex(pat, lex);
         return xaeMacUsesMatchCls(tail(cls), isrecv, lex, xaeMacPushLex(crem, nlex, stk));
       }
     }
@@ -12867,7 +13090,10 @@ export function xaeMacPushAny(xs: unknown, stk: unknown): unknown {
   }
 }
 
-/** Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped. */
+/**
+ * Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+ * nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
+ */
 export function xaeMacPatLex(stk: unknown, lex: unknown): unknown {
   if ((stk === null)) {
     return lex;
@@ -12878,7 +13104,7 @@ export function xaeMacPatLex(stk: unknown, lex: unknown): unknown {
       return xaeMacPatLex(rem, lex);
     } else if (symbolp(p)) {
       const s = stringDowncase(String(p));
-      if ((al_equal(s, "_") || al_equal(s, "else"))) {
+      if (al_equal(s, "_")) {
         return xaeMacPatLex(rem, lex);
       } else {
         return xaeMacPatLex(rem, mapPut(lex, s, true));
@@ -12892,6 +13118,15 @@ export function xaeMacPatLex(stk: unknown, lex: unknown): unknown {
     } else {
       return xaeMacPatLex(rem, lex);
     }
+  }
+}
+
+/** Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler. */
+export function xaeMacClausePatLex(pat: unknown, lex: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+    return lex;
+  } else {
+    return xaeMacPatLex([pat], lex);
   }
 }
 
@@ -12916,7 +13151,7 @@ export function xaeMacExpMatch(cls: unknown, isrecv: unknown, mmap: unknown, lex
         const [nb, m2, t2] = xaeMacExpList(crem, mmap, lex, m1, t1, menv, null);
         return xaeMacExpMatch(tail(cls), isrecv, mmap, lex, m2, t2, menv, cons(cons([head(pat), nt], nb), acc));
       } else {
-        const nlex = xaeMacPatLex([pat], lex);
+        const nlex = xaeMacClausePatLex(pat, lex);
         if ((symbolp(head(crem)) &&
           al_equal(stringDowncase(String(head(crem))), ":when") &&
           pairp(tail(crem)) &&
@@ -16041,7 +16276,7 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("proc-wait"),
     sym("xa-try")
   ]);
-  return xaeGenvWithBindings(env, bm);
+  return mapPut(xaeGenvWithBindings(env, bm), 7n, cons(sym("pure-env"), null));
 }
 
 /** Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings. */

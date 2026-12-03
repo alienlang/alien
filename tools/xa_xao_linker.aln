@@ -2656,7 +2656,14 @@
         (xal-pack-imports-loop (cdr keys) self-mods (cons k (cons (bytes-u32 (len k)) acc)))))))
 
 ;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
-;;; 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v2")
+
+;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
+(def xal-sig-entry-hash ((src-hash16 str)) -> str
+  (xal-hash16-multi (list (xal-sig-scanner-ver) src-hash16)))
+
 ;; Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
 (def xal-scan-summary ((src str) (sz any) (mt any) (hash16 str)) -> vec
   (with-arena
@@ -2677,7 +2684,7 @@
            (cbin (xal-pack-ext-cands-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
            (pbin (xal-pack-pruned-refs-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
            (ibin (xal-pack-imports-loop (xal-sort-str-list (map-keys imports)) self-mods nil)))
-      (vec sz mt hash16 has-std tbin cbin ibin dbin ubin cbin-caps pbin))))
+      (vec sz mt (xal-sig-entry-hash hash16) has-std tbin cbin ibin dbin ubin cbin-caps pbin))))
 
 ;;; Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
 ;; Serialize sorted signature cache map entries into the XSG8 binary blob.
@@ -5390,9 +5397,9 @@
     (let ((fs (car fstats)))
       (xal-manifest-key-loop (cdr fstats) (cons (at fs 4) (cons (at fs 1) acc))))))
 
-;; Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
+;; Compute the XPL2 manifest-level cache key over the scanner version, compiler key, and every source path and content hash.
 (def xal-manifest-key ((comp-key str) (fstats xal-VecList)) -> str
-  (xal-manifest-key-loop fstats (list "xpl2" comp-key)))
+  (xal-manifest-key-loop fstats (list "xpl2" (xal-sig-scanner-ver) comp-key)))
 
 ;;; Binary Plan Cache (_plan_v2.bin, magic "XPL2")
 ;; Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
@@ -5525,8 +5532,9 @@
            (sz (at fs 2))
            (mt (at fs 3))
            (h16 (at fs 4))
+           (sig-h16 (xal-sig-entry-hash h16))
            (ent (get sig-cache orig-p)))
-      (if (and ent (equal (at ent 0) sz) (equal (at ent 1) mt) (equal (at ent 2) h16))
+      (if (and ent (equal (at ent 0) sz) (equal (at ent 1) mt) (equal (at ent 2) sig-h16))
         (xal-prep-sources
           (cdr orig-paths) (cdr fstats) sig-cache
           (cons h16 hashes-rev) (cons sz sizes-rev)
@@ -9154,13 +9162,25 @@
 (def xal-st-hex-ok-p ((h str)) -> bool
   (and (fx= (len h) 64) (equal h (string-downcase h))))
 
-;; Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
+;; Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, scanner-version sig invalidation, and bumped cache filenames.
 (def xal-st-cache-checks-1 ()
-  (let* ((fa (list (vec 0 "m/a.aln" 1 0 (xal-hash16 "(def f () 1)"))))
-         (fb (list (vec 0 "m/a.aln" 1 0 (xal-hash16 "(def f () 2)"))))
+  (let* ((src-a "(def f () 1)")
+         (ha (xal-hash16 src-a))
+         (fa (list (vec 0 "m/a.aln" 12 7 ha)))
+         (fb (list (vec 0 "m/a.aln" 12 7 (xal-hash16 "(def f () 2)"))))
          (k1 (xal-manifest-key "ck" fa))
          (k2 (xal-manifest-key "ck" fb))
-         (k3 (xal-manifest-key "ck2" fa)))
+         (k3 (xal-manifest-key "ck2" fa))
+         (eh (xal-sig-entry-hash ha))
+         (sum-cur (xal-scan-summary src-a 12 7 ha))
+         (sum-stale (vec 12 7 ha (at sum-cur 3) (at sum-cur 4) (at sum-cur 5) (at sum-cur 6)
+                         (at sum-cur 7) (at sum-cur 8) (at sum-cur 9) (at sum-cur 10)))
+         (b-stale (xal-enc-sig-entries (list "m/a.aln") (put (map) "m/a.aln" sum-stale) (list (bytes-u32 1) "XSG8")))
+         (m-stale (xal-dec-sig-entries b-stale 8 (len b-stale) 1 (map)))
+         (b-cur (xal-enc-sig-entries (list "m/a.aln") (put (map) "m/a.aln" sum-cur) (list (bytes-u32 1) "XSG8")))
+         (m-cur (xal-dec-sig-entries b-cur 8 (len b-cur) 1 (map)))
+         (p-stale (xal-prep-sources (list "m/a.aln") fa m-stale nil nil (map) nil))
+         (p-cur (xal-prep-sources (list "m/a.aln") fa m-cur nil nil (map) nil)))
     (cond
       ((not (equal (xal-hash16 "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
        "cache self-test: xal-hash16 is not SHA-256")
@@ -9169,6 +9189,11 @@
       ((equal k1 k3) "cache self-test: manifest key ignores the compiler key")
       ((equal (xal-hash16 "(def f () 1)") (xal-hash16 "(def f () 2)")) "cache self-test: source hash ignores a one-byte change")
       ((equal (xal-hash16-multi (list "ab" "c")) (xal-hash16-multi (list "a" "bc"))) "cache self-test: multi-key encoding is ambiguous")
+      ((or (not (xal-st-hex-ok-p eh)) (equal eh ha)) "cache self-test: sig entry hash did not mix scanner version")
+      ((or (not (fx= (map-len (at p-stale 2)) 0)) (not (fx= (xal-list-len (at p-stale 3)) 1)))
+       "cache self-test: stale pre-versioning XSG8 entry was not invalidated")
+      ((or (not (fx= (map-len (at p-cur 2)) 1)) (not (null (at p-cur 3))))
+       "cache self-test: current-version XSG8 entry did not hit")
       ((equal (xal-plan-file-name) "_plan_v1.bin") "cache self-test: plan cache format not bumped")
       ((equal (xal-sig-file-name) "_sigs_v5.bin") "cache self-test: sig cache format not bumped")
       (t nil))))

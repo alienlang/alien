@@ -13520,7 +13520,7 @@ function xaAirRtW1dPvecRoutines() {
             [
               sym("if"),
               [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-              [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1n]]
+              [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6n], 1n]]
             ],
             [
               sym("let*"),
