@@ -1952,7 +1952,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         22 | 28 => {
             ((xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), 0, 0, 0)
         }
-        24 | 27 => {
+        24 | 27 | 163 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             if (d == s) {
@@ -2050,7 +2050,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         108 | 109 | 123 | 124 | 129 | 130 | 131 => {
             (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
         }
-        110 | 125 => {
+        110 | 125 | 161 | 162 => {
             (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
         }
         112 => {
@@ -2522,6 +2522,10 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
                 let sk = xav_vk_get(vk, s);
                 (xav_vk_set(vk, d, (if ((dk == 2) || (sk == 2) || al_truthy(xav_nfx_p(nfx, d)) || al_truthy(xav_nfx_p(nfx, s))) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) })), rslots, xav_nfx_clr(nfx, d))
             }
+        }
+        163 => {
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, (if (d == nth(2, ins)) { 1 } else { 2 })), rslots, xav_nfx_clr(nfx, d))
         }
         23 | 25 | 26 => {
             let d = nth(1, ins);
@@ -3508,7 +3512,7 @@ pub fn xav_gen_cross(op: i64, lists: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     xav_cross_emit(op, xav_cross_loop(vec![None], lists), acc)
 }
 
-/// Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+/// Sweep extended encodings over their register, displacement, and immediate boundaries.
 pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let regs16 = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let dst = vec![0, 15];
@@ -3535,7 +3539,10 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_17 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_16);
     let __th_18 = xav_gen_rr_ops(vec![152, 153, 154, 156, 158, 159, 160], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_17);
     let __th_19 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_18);
-    xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_19)
+    let __th_20 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_19);
+    let __th_21 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_20);
+    let __th_22 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_21);
+    xav_gen_cross(163, vec![regs16, regs16], __th_22)
 }
 
 /// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
@@ -5330,15 +5337,15 @@ pub fn xav_air_verify_mod(mod_form: Val) -> Val {
     }
 }
 
-/// Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+/// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
 pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbls: XaiStrSet, fn_entries: XaiStrSet) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 160) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..160: ", op.to_string())
+        if ((!numberp(op)) || (op < 0) || (op > 163) || (op == 146) || (op == 147) || (op == 149)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..163: ", op.to_string())
         } else if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) {
             if (!(((alen == 4) || (alen == 5)) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins))) && ((alen == 4) || al_truthy(xav_i32_ok_p(nth(4, ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid SIB load operand in op ", op.to_string())
@@ -5422,6 +5429,18 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid SSE/SSSE3 xxi imm8 operand in op ", op.to_string())
+            }
+        } else if ((op == 161) || (op == 162)) {
+            if ((alen == 4) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid scalar FMA operands")
+            }
+        } else if (op == 163) {
+            if ((alen == 3) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid xor-rr32 operands")
             }
         } else {
             xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
@@ -5540,7 +5559,7 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, 
     let h0 = (aux & notw);
     let fx0 = ((aux >> 16) & notw);
     let h1 = (if ((op == 2) && ((nth(3, ins) == -5) || (nth(3, ins) == -2) || (nth(3, ins) == -1)) && (!(nth(2, ins) == 4)) && (!(nth(2, ins) == 5)) && (!(xav_vk_get(vk, nth(2, ins)) == 2))) { (h0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_hdr_has_p(aux, nth(2, ins)))) { (h0 | xav_bit(nth(1, ins))) } else { h0 }) });
-    let fx1 = (if ((op == 34) && (nth(2, ins) == 3)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) && (nth(3, ins) == 8)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) && (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) || al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) && (nth(2, ins) == 8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(1, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) && (nth(3, ins) == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(2, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) }) });
+    let fx1 = (if ((op == 34) && (nth(2, ins) == 3)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) && (nth(3, ins) == 8)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) && (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) || al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) && (nth(2, ins) == 8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(1, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) && (nth(3, ins) == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(2, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) }) });
     xav_amir_pack_aux(h1, fx1)
 }
 
@@ -6609,7 +6628,7 @@ pub fn xav_print_help() -> Val {
     print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)");
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
-    print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check");
+    print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");

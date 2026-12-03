@@ -1865,7 +1865,7 @@ xav_inst_rw_masks(Ins) ->
         18 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
         19 -> {values, 0, xav_bit(al_nth(1, Ins)), 0, 0};
         AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 28 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(2, Ins))), 0, 0, 0};
-        AlCase_9 when AlCase_9 =:= 24; AlCase_9 =:= 27 -> D = al_nth(1, Ins),
+        AlCase_9 when AlCase_9 =:= 24; AlCase_9 =:= 27; AlCase_9 =:= 163 -> D = al_nth(1, Ins),
         S = al_nth(2, Ins),
         case (D =:= S) of
             true -> {values, 0, xav_bit(D), 0, 0};
@@ -1906,7 +1906,7 @@ xav_inst_rw_masks(Ins) ->
         103 -> {values, 3, 15, 0, 0};
         104 -> {values, 2, 5, 0, 0};
         AlCase_26 when AlCase_26 =:= 108; AlCase_26 =:= 109; AlCase_26 =:= 123; AlCase_26 =:= 124; AlCase_26 =:= 129; AlCase_26 =:= 130; AlCase_26 =:= 131 -> {values, 0, 0, (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(1, Ins))};
-        AlCase_27 when AlCase_27 =:= 110; AlCase_27 =:= 125 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), xav_bit(al_nth(1, Ins))};
+        AlCase_27 when AlCase_27 =:= 110; AlCase_27 =:= 125; AlCase_27 =:= 161; AlCase_27 =:= 162 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), xav_bit(al_nth(1, Ins))};
         112 -> {values, 0, 0, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins))};
         113 -> D_5 = al_nth(1, Ins),
         S1 = al_nth(2, Ins),
@@ -2406,65 +2406,70 @@ end, Nfx}
     end
 end), Rslots, xav_nfx_clr(Nfx, D_4)}
         end;
-        AlCase_9 when AlCase_9 =:= 23; AlCase_9 =:= 25; AlCase_9 =:= 26 -> D_5 = al_nth(1, Ins),
+        163 -> D_5 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_5, case (D_5 =:= al_nth(2, Ins)) of
+    true -> 1;
+    false -> 2
+end), Rslots, xav_nfx_clr(Nfx, D_5)};
+        AlCase_9 when AlCase_9 =:= 23; AlCase_9 =:= 25; AlCase_9 =:= 26 -> D_6 = al_nth(1, Ins),
         S_2 = al_nth(2, Ins),
-        Dk_1 = xav_vk_get(Vk, D_5),
+        Dk_1 = xav_vk_get(Vk, D_6),
         Sk_3 = xav_vk_get(Vk, S_2),
-        {values, xav_vk_set(Vk, D_5, case ((Dk_1 =:= 2) orelse (Sk_3 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_5)) orelse al_truthy(xav_nfx_p(Nfx, S_2))) of
+        {values, xav_vk_set(Vk, D_6, case ((Dk_1 =:= 2) orelse (Sk_3 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_6)) orelse al_truthy(xav_nfx_p(Nfx, S_2))) of
     true -> 2;
     false -> case ((Dk_1 =:= 1) andalso (Sk_3 =:= 1)) of
         true -> 1;
         false -> 3
     end
-end), Rslots, xav_nfx_clr(Nfx, D_5)};
-        AlCase_10 when AlCase_10 =:= 29; AlCase_10 =:= 30 -> D_6 = al_nth(1, Ins),
-        {values, xav_vk_set(Vk, D_6, 2), Rslots, xav_nfx_clr(Nfx, D_6)};
-        37 -> D_7 = al_nth(1, Ins),
+end), Rslots, xav_nfx_clr(Nfx, D_6)};
+        AlCase_10 when AlCase_10 =:= 29; AlCase_10 =:= 30 -> D_7 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_7, 2), Rslots, xav_nfx_clr(Nfx, D_7)};
+        37 -> D_8 = al_nth(1, Ins),
         S_3 = al_nth(2, Ins),
-        Dk_2 = xav_vk_get(Vk, D_7),
+        Dk_2 = xav_vk_get(Vk, D_8),
         Sk_4 = xav_vk_get(Vk, S_3),
-        IsFxMul = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 36) of true -> case (al_nth(2, PrevIns) =:= 3) of true -> case case (al_nth(1, PrevIns) =:= D_7) of true -> begin
-            Pk = xav_vk_get(PrevVk, D_7),
-            (((Pk =:= 1) orelse (Pk =:= 3)) andalso (not al_truthy(xav_nfx_p(PrevNfx, D_7))) andalso ((Sk_4 =:= 1) orelse (Sk_4 =:= 3)) andalso (not al_truthy(xav_nfx_p(Nfx, S_3))))
+        IsFxMul = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 36) of true -> case (al_nth(2, PrevIns) =:= 3) of true -> case case (al_nth(1, PrevIns) =:= D_8) of true -> begin
+            Pk = xav_vk_get(PrevVk, D_8),
+            (((Pk =:= 1) orelse (Pk =:= 3)) andalso (not al_truthy(xav_nfx_p(PrevNfx, D_8))) andalso ((Sk_4 =:= 1) orelse (Sk_4 =:= 3)) andalso (not al_truthy(xav_nfx_p(Nfx, S_3))))
         end; false -> nil end of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (al_nth(1, PrevIns) =:= S_3) of true -> begin
             Pk_1 = xav_vk_get(PrevVk, S_3),
-            (((Pk_1 =:= 1) orelse (Pk_1 =:= 3)) andalso (not al_truthy(xav_nfx_p(PrevNfx, S_3))) andalso ((Dk_2 =:= 1) orelse (Dk_2 =:= 3)) andalso (not al_truthy(xav_nfx_p(Nfx, D_7))))
+            (((Pk_1 =:= 1) orelse (Pk_1 =:= 3)) andalso (not al_truthy(xav_nfx_p(PrevNfx, S_3))) andalso ((Dk_2 =:= 1) orelse (Dk_2 =:= 3)) andalso (not al_truthy(xav_nfx_p(Nfx, D_8))))
         end; false -> nil end end; false -> nil end; false -> nil end; false -> nil end,
-        {values, xav_vk_set(Vk, D_7, case al_truthy(IsFxMul) of
+        {values, xav_vk_set(Vk, D_8, case al_truthy(IsFxMul) of
     true -> 1;
-    false -> case ((Dk_2 =:= 2) orelse (Sk_4 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_7)) orelse al_truthy(xav_nfx_p(Nfx, S_3))) of
+    false -> case ((Dk_2 =:= 2) orelse (Sk_4 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_8)) orelse al_truthy(xav_nfx_p(Nfx, S_3))) of
         true -> 2;
         false -> case ((Dk_2 =:= 1) andalso (Sk_4 =:= 1)) of
             true -> 1;
             false -> 3
         end
     end
-end), Rslots, xav_nfx_clr(Nfx, D_7)};
-        AlCase_11 when AlCase_11 =:= 57; AlCase_11 =:= 61 -> D_8 = al_nth(1, Ins),
-        Dk_3 = xav_vk_get(Vk, D_8),
-        K_6 = case ((Dk_3 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_8))) of
+end), Rslots, xav_nfx_clr(Nfx, D_8)};
+        AlCase_11 when AlCase_11 =:= 57; AlCase_11 =:= 61 -> D_9 = al_nth(1, Ins),
+        Dk_3 = xav_vk_get(Vk, D_9),
+        K_6 = case ((Dk_3 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_9))) of
             true -> 2;
             false -> case (Dk_3 =:= 1) of
                 true -> 1;
                 false -> 3
             end
         end,
-        {values, xav_vk_set(Vk, D_8, K_6), Rslots, xav_nfx_clr(Nfx, D_8)};
-        62 -> D_9 = al_nth(1, Ins),
-        {values, xav_vk_set(Vk, D_9, 2), Rslots, xav_nfx_clr(Nfx, D_9)};
-        44 -> D_10 = al_nth(1, Ins),
-        {values, xav_vk_set(Vk, D_10, 3), Rslots, xav_nfx_clr(Nfx, D_10)};
-        19 -> D_11 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_9, K_6), Rslots, xav_nfx_clr(Nfx, D_9)};
+        62 -> D_10 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_10, 2), Rslots, xav_nfx_clr(Nfx, D_10)};
+        44 -> D_11 = al_nth(1, Ins),
         {values, xav_vk_set(Vk, D_11, 3), Rslots, xav_nfx_clr(Nfx, D_11)};
+        19 -> D_12 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_12, 3), Rslots, xav_nfx_clr(Nfx, D_12)};
         70 -> Dst_10 = al_nth(1, Ins),
         Off_4 = al_nth(2, Ins),
         {values, xav_vk_set(Vk, Dst_10, case ((Off_4 >= 232) andalso (Off_4 =< 256)) of
     true -> 1;
     false -> 3
 end), Rslots, xav_nfx_clr(Nfx, Dst_10)};
-        76 -> D_12 = al_nth(2, Ins),
+        76 -> D_13 = al_nth(2, Ins),
         S_4 = al_nth(3, Ins),
-        {values, xav_vk_set(Vk, D_12, xav_vk_join1(xav_vk_get(Vk, D_12), xav_vk_get(Vk, S_4))), Rslots, xav_nfx_put(Nfx, D_12, case xav_nfx_p(Nfx, D_12) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xav_nfx_p(Nfx, S_4) end)};
+        {values, xav_vk_set(Vk, D_13, xav_vk_join1(xav_vk_get(Vk, D_13), xav_vk_get(Vk, S_4))), Rslots, xav_nfx_put(Nfx, D_13, case xav_nfx_p(Nfx, D_13) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xav_nfx_p(Nfx, S_4) end)};
         AlCase_12 when AlCase_12 =:= 63; AlCase_12 =:= 64 -> R = al_nth(1, Ins),
         K_7 = case ((xav_vk_get(Vk, 0) =:= 2) orelse (xav_vk_get(Vk, R) =:= 2) orelse al_truthy(xav_nfx_p(Nfx, 0)) orelse al_truthy(xav_nfx_p(Nfx, R))) of
             true -> 2;
@@ -3539,7 +3544,7 @@ xav_cross_emit(Op, Tuples, Acc) ->
 xav_gen_cross(Op, Lists, Acc) ->
     xav_cross_emit(Op, xav_cross_loop([nil], Lists), Acc).
 
-%% Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+%% Sweep extended encodings over their register, displacement, and immediate boundaries.
 % -spec xav_gen_r5_ops(xai_str_list(), list()) -> list().
 xav_gen_r5_ops(Ccs, A0) ->
     Regs16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -3567,7 +3572,10 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th17 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th16),
     _Th18 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160], [[0 | 1], [0 | 7], [7 | 8], [8 | 12], [12 | 15], [15 | 0]], _Th17),
     _Th19 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th18),
-    xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th19).
+    _Th20 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th19),
+    _Th21 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th20),
+    _Th22 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th21),
+    xav_gen_cross(163, [Regs16, Regs16], _Th22).
 
 %% Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 %% plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -5453,7 +5461,7 @@ xav_air_verify_mod(ModForm) ->
             end
     end.
 
-%% Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+%% Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
@@ -5461,8 +5469,8 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
         false ->
             Op = al_car(Ins),
             Alen = xav_list_len(Ins),
-            case ((not is_number(Op)) orelse (Op < 0) orelse (Op > 160) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..160: " ++ al_str(Op));
+            case ((not is_number(Op)) orelse (Op < 0) orelse (Op > 163) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..163: " ++ al_str(Op));
                 false -> case ((Op =:= 40) orelse (Op =:= 42) orelse (Op =:= 44) orelse (Op =:= 120)) of
                     true -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins))) andalso ((Alen =:= 4) orelse al_truthy(xav_i32_ok_p(al_nth(4, Ins)))))) of
                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB load operand in op " ++ al_str(Op));
@@ -5537,7 +5545,19 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
                                                                         true -> nil;
                                                                         false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SSSE3 xxi imm8 operand in op " ++ al_str(Op))
                                                                     end;
-                                                                    false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                                    false -> case ((Op =:= 161) orelse (Op =:= 162)) of
+                                                                        true -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                                                                            true -> nil;
+                                                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid scalar FMA operands")
+                                                                        end;
+                                                                        false -> case (Op =:= 163) of
+                                                                            true -> case ((Alen =:= 3) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+                                                                                true -> nil;
+                                                                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid xor-rr32 operands")
+                                                                            end;
+                                                                            false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                                        end
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -5649,7 +5669,7 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask) ->
             true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
             false -> case ((Op =:= 31) andalso ((al_nth(2, Ins) band 7) =:= 0)) of
                 true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                false -> case (((Op =:= 24) orelse (Op =:= 27)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) of
+                false -> case (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) of
                     true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
                     false -> case ((Op =:= 77) andalso (al_nth(3, Ins) =:= 8)) of
                         true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
@@ -6896,7 +6916,7 @@ xav_print_help() ->
     print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)"),
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file"),
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file"),
-    print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check"),
+    print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"),
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
     print("  --verbose, -v       Print per-target verification details"),

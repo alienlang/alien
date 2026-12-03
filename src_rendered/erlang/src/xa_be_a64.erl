@@ -5317,7 +5317,7 @@ end, OpA, OpB, LocMap, Vmap, Fr, DataMap, St),
     _Th2 = xa_be_a64_emit([cset, RD, EffCc], _Th1),
     xa_be_a64_store_gpr(DXloc, RD, _Th2).
 
-%% Shifts (l.shl, l.shr, l.sar)
+%% Lower shifts with direct GPR sources when no input width normalization is needed.
 xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, St) ->
     Dg = xa_be_a64_op_gpr_id(DstXloc),
     RD = case (Dg >= 0) of
@@ -5326,6 +5326,7 @@ xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, S
     end,
     IsShr = (Skind =:= "shr"),
     IsSar = (Skind =:= "sar"),
+    Sub64Rshift = case (al_truthy(IsShr) orelse al_truthy(IsSar)) of true -> ((Dty =:= "i8") orelse (Dty =:= "i16") orelse (Dty =:= "i32")); false -> nil end,
     AVarP = (xa_air_v_op_tag(OpA) =:= var),
     BVarP = (xa_air_v_op_tag(OpB) =:= var),
     Ag = case al_truthy(AVarP) of
@@ -5339,21 +5340,26 @@ xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, S
     case (xa_air_v_op_tag(OpB) =:= 'imm-i') of
         true ->
             Cnt = al_mod(xa_air_v_op_arg1(OpB), 64),
-            S0 = xa_be_a64_load_op_gpr(OpA, RD, LocMap, Vmap, Fr, nil, DataMap, St),
-            S1 = case al_truthy(IsShr) of
-                true -> xa_be_a64_wrap_reg_width(RD, Dty, nil, S0);
-                false -> case al_truthy(IsSar) of
-                    true -> xa_be_a64_wrap_reg_width(RD, Dty, true, S0);
-                    false -> S0
-                end
+            Direct = ((Ag >= 0) andalso (not al_truthy(Sub64Rshift)) andalso (Cnt > 0)),
+            Ra = case al_truthy(Direct) of
+                true -> Ag;
+                false -> RD
+            end,
+            S0 = case al_truthy(Direct) of
+                true -> St;
+                false -> xa_be_a64_load_op_gpr(OpA, RD, LocMap, Vmap, Fr, nil, DataMap, St)
+            end,
+            S1 = case al_truthy(Sub64Rshift) of
+                true -> xa_be_a64_wrap_reg_width(RD, Dty, IsSar, S0);
+                false -> S0
             end,
             S2 = case (Cnt =:= 0) of
                 true -> S1;
                 false -> case (Skind =:= "shl") of
-                    true -> xa_be_a64_emit([ubfm, RD, RD, al_wrap((64 - Cnt)), al_wrap((63 - Cnt))], S1);
+                    true -> xa_be_a64_emit([ubfm, RD, Ra, al_wrap((64 - Cnt)), al_wrap((63 - Cnt))], S1);
                     false -> case al_truthy(IsShr) of
-                        true -> xa_be_a64_emit([ubfm, RD, RD, Cnt, 63], S1);
-                        false -> xa_be_a64_emit([sbfm, RD, RD, Cnt, 63], S1)
+                        true -> xa_be_a64_emit([ubfm, RD, Ra, Cnt, 63], S1);
+                        false -> xa_be_a64_emit([sbfm, RD, Ra, Cnt, 63], S1)
                     end
                 end
             end,
@@ -5368,7 +5374,6 @@ xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, S
                     false -> asrv
                 end
             end,
-            Sub64Shift = case (al_truthy(IsShr) orelse al_truthy(IsSar)) of true -> ((Dty =:= "i8") orelse (Dty =:= "i16") orelse (Dty =:= "i32")); false -> nil end,
             Rb = case (Bg >= 0) of
                 true -> Bg;
                 false -> 17
@@ -5377,14 +5382,14 @@ xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, S
                 true -> xa_be_a64_load_op_gpr(OpB, 17, LocMap, Vmap, Fr, nil, DataMap, St);
                 false -> St
             end,
-            Ra = case al_truthy(Sub64Shift) of
+            Ra_1 = case al_truthy(Sub64Rshift) of
                 true -> 16;
                 false -> case (Ag >= 0) of
                     true -> Ag;
                     false -> 16
                 end
             end,
-            S1_1 = case al_truthy(Sub64Shift) of
+            S1_1 = case al_truthy(Sub64Rshift) of
                 true -> _Th1_1 = S0_1,
                 _Th2_1 = xa_be_a64_load_op_gpr(OpA, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
                 xa_be_a64_wrap_reg_width(16, Dty, IsSar, _Th2_1);
@@ -5395,7 +5400,7 @@ xa_be_a64_emit_shift(Skind, Dty, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, S
             end,
             S2_1 = begin
                 _Th1_2 = S1_1,
-                _Th2_2 = xa_be_a64_emit([Vop, RD, Ra, Rb], _Th1_2),
+                _Th2_2 = xa_be_a64_emit([Vop, RD, Ra_1, Rb], _Th1_2),
                 xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_2)
             end,
             xa_be_a64_store_gpr(DstXloc, RD, S2_1)
@@ -14053,6 +14058,11 @@ xa_be_a64_selftest() ->
     RxS32 = lists:reverse(al_nth(0, xa_be_a64_emit_storex([['imm-type', "i32"], [var, "b"], [var, "i"], ['imm-i', 4], ['imm-i', 0], [var, "v"]], #{}, RxLm, RxVm, Mfr, #{}, [nil, nil, Cmod0]))),
     RxD16 = lists:reverse(al_nth(0, xa_be_a64_emit_loadx([gpr | 2], [['imm-type', "i64"], [var, "b"], [var, "i"], ['imm-i', 8], ['imm-i', 16]], "i64", RxLm, RxVm, Mfr, #{}, [nil, nil, Cmod0]))),
     RxSc3 = lists:reverse(al_nth(0, xa_be_a64_emit_loadx([gpr | 2], [['imm-type', "i64"], [var, "b"], [var, "i"], ['imm-i', 3], ['imm-i', 0]], "i64", RxLm, RxVm, Mfr, #{}, [nil, nil, Cmod0]))),
+    ShiftB = [var, "b"],
+    ShiftD = [gpr | 2],
+    Shift5 = ['imm-i', 5],
+    ShiftSt = [nil, nil, Cmod0],
+    ShiftOk = ((al_car(xa_be_a64_emit_shift("shl", "i64", ShiftD, ShiftB, Shift5, RxLm, RxVm, Mfr, #{}, ShiftSt)) =:= [[ubfm, 2, 0, 59, 58]]) andalso (al_car(xa_be_a64_emit_shift("shr", "i64", ShiftD, ShiftB, Shift5, RxLm, RxVm, Mfr, #{}, ShiftSt)) =:= [[ubfm, 2, 0, 5, 63]]) andalso (al_car(xa_be_a64_emit_shift("sar", "i64", ShiftD, ShiftB, Shift5, RxLm, RxVm, Mfr, #{}, ShiftSt)) =:= [[sbfm, 2, 0, 5, 63]]) andalso (al_car(xa_be_a64_emit_shift("sar", "i8", ShiftD, ShiftB, Shift5, RxLm, RxVm, Mfr, #{}, ShiftSt)) =:= [[sbfm, 2, 2, 0, 7], [sbfm, 2, 2, 5, 63], [sbfm, 2, 2, 0, 7], ['mov-rr', 2, 0]]) andalso (al_car(xa_be_a64_emit_shift("shl", "i64", ShiftD, ShiftB, ['imm-i', 64], RxLm, RxVm, Mfr, #{}, ShiftSt)) =:= [['mov-rr', 2, 0]])),
     RxOk = case (xa_be_a64_inst_word(['ldr-rx', 0, 1, 2, 1], 0, #{}) =:= 4167202848) of true -> case (xa_be_a64_inst_word(['ldrsw-rx', 0, 1, 2, 1], 0, #{}) =:= 3097655328) of true -> case (xa_be_a64_inst_word(['str-rx', 0, 1, 2, 0], 0, #{}) =:= 4163004448) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxL64, ['ldr-rx', 2, 0, 1, 1])) of true -> case (xa_list_len(RxL64) =:= 1) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxL32, ['ldrsw-rx', 2, 0, 1, 1])) of true -> case (xa_be_a64_ir_count_op_loop(RxL32, sbfm, 0) =:= 0) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxL1, ['ldr-rx', 2, 0, 1, 0])) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxLf64, ['ldr-rd', 0, 0, 1, 1])) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxS64, ['str-rx', 2, 0, 1, 1])) of true -> case (xa_list_len(RxS64) =:= 1) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxS32, ['str-rw', 2, 0, 1, 1])) of true -> case (xa_list_len(RxS32) =:= 1) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxD16, ['add-i', 16, 0, 16])) of true -> case al_truthy(xa_be_a64_ir_has_exact_op_p(RxD16, ['ldr-rx', 2, 16, 1, 1])) of true -> case (not al_truthy(xa_be_a64_ir_has_op_p(RxSc3, 'ldr-rx'))) of true -> case al_truthy(al_car(xa_be_a64_check_ir_opts([[lbl, "f"] | xa_append_fast(RxL64, [[ret]])], nil, 0, true))) of true -> case al_truthy(al_car(xa_be_a64_check_ir_opts([[lbl, "f"] | xa_append_fast(RxL32, [[ret]])], nil, 0, true))) of true -> al_car(xa_be_a64_check_ir_opts([[lbl, "f"] | xa_append_fast(RxS64, [[ret]])], nil, 0, true)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
     CbzLbls = xa_sb_put("t", [4194488 | true], #{}),
     WCbz = xa_be_a64_inst_word([cbz, 0, "t"], 4194480, CbzLbls),
@@ -14184,9 +14194,9 @@ xa_be_a64_selftest() ->
     end,
     FlPeep = xa_be_a64_peephole([['cmp-i', 0, 0], [bcond, "eq", 10], ['mov-rr', 2, 3], [csel, 2, 1, 0, "eq"], [lbl, 10]]),
     AdvOk = case (not al_truthy(xa_air_err_p(BjCr))) of true -> case al_truthy(xa_be_a64_ir_has_op_p(BjIr, cset)) of true -> xa_be_a64_ir_has_exact_op_p(FlPeep, ['cmp-i', 0, 0]); false -> nil end; false -> nil end,
-    case (al_truthy(xa_be_a64_far_unconditional_selftest()) andalso al_null(al_car(BadChk)) andalso al_null(al_car(BadBig)) andalso al_null(al_car(BadStl)) andalso al_null(al_car(BadOrd)) andalso al_truthy(M4bOk) andalso al_truthy(LimOk) andalso al_truthy(GateOk) andalso al_truthy(RxOk) andalso al_truthy(R3Ok) andalso al_truthy(R4Ok) andalso al_truthy(R5Ok) andalso al_truthy(AdvOk)) of
+    case (al_truthy(xa_be_a64_far_unconditional_selftest()) andalso al_null(al_car(BadChk)) andalso al_null(al_car(BadBig)) andalso al_null(al_car(BadStl)) andalso al_null(al_car(BadOrd)) andalso al_truthy(M4bOk) andalso al_truthy(LimOk) andalso al_truthy(GateOk) andalso al_truthy(RxOk) andalso al_truthy(ShiftOk) andalso al_truthy(R3Ok) andalso al_truthy(R4Ok) andalso al_truthy(R5Ok) andalso al_truthy(AdvOk)) of
         true -> true;
-        false -> error(("a64 selftest failed: " ++ format_sexp([m4b, M4bOk, lim, LimOk, gate, GateOk, rx, RxOk, r3, R3Ok, r4, R4Ok, r5, R5Ok, wcbz, WCbz, wcbnz, WCbnz, wcfar, WCbzFar, badcbz, al_car(BadCbz), widen, xa_be_a64_ir_has_op_p(al_nth(2, WidenCbz), 'cbz-far'), 'reg-stp', xa_be_a64_ir_has_op_p(IrReg, 'stp-pre'), 'leaf-stp', xa_be_a64_ir_has_op_p(IrLeafOk, 'stp-pre'), 'lfr-stp', xa_be_a64_ir_has_op_p(IrLeafFr, 'stp-pre'), lfid, LfId2p, c0id, xa_cmod_xcmid(Cmod0), 'arith-csel', xa_be_a64_ir_has_op_p(IrArith, csel), 'leaf-csel', xa_be_a64_ir_has_op_p(IrLeafOk, csel), 'leaf-ir', IrLeafOk, 'mem-ir', IrMem, w64, xa_be_a64_inst_word(['ldr-rx', 0, 1, 2, 1], 0, #{}), w32, xa_be_a64_inst_word(['ldrsw-rx', 0, 1, 2, 1], 0, #{}), ws64, xa_be_a64_inst_word(['str-rx', 0, 1, 2, 0], 0, #{}), l64, RxL64, l32, RxL32, l1, RxL1, lf64, RxLf64, s64, RxS64, s32, RxS32, d16, RxD16, sc3, RxSc3])))
+        false -> error(("a64 selftest failed: " ++ format_sexp([m4b, M4bOk, lim, LimOk, gate, GateOk, rx, RxOk, shift, ShiftOk, r3, R3Ok, r4, R4Ok, r5, R5Ok, wcbz, WCbz, wcbnz, WCbnz, wcfar, WCbzFar, badcbz, al_car(BadCbz), widen, xa_be_a64_ir_has_op_p(al_nth(2, WidenCbz), 'cbz-far'), 'reg-stp', xa_be_a64_ir_has_op_p(IrReg, 'stp-pre'), 'leaf-stp', xa_be_a64_ir_has_op_p(IrLeafOk, 'stp-pre'), 'lfr-stp', xa_be_a64_ir_has_op_p(IrLeafFr, 'stp-pre'), lfid, LfId2p, c0id, xa_cmod_xcmid(Cmod0), 'arith-csel', xa_be_a64_ir_has_op_p(IrArith, csel), 'leaf-csel', xa_be_a64_ir_has_op_p(IrLeafOk, csel), 'leaf-ir', IrLeafOk, 'mem-ir', IrMem, w64, xa_be_a64_inst_word(['ldr-rx', 0, 1, 2, 1], 0, #{}), w32, xa_be_a64_inst_word(['ldrsw-rx', 0, 1, 2, 1], 0, #{}), ws64, xa_be_a64_inst_word(['str-rx', 0, 1, 2, 0], 0, #{}), l64, RxL64, l32, RxL32, l1, RxL1, lf64, RxLf64, s64, RxS64, s32, RxS32, d16, RxD16, sc3, RxSc3])))
     end.
 
 %% Alien semantics helpers

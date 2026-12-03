@@ -2260,6 +2260,7 @@ export function xavInstRwMasks(ins: unknown): unknown {
     }
     case 24n:
     case 27n:
+    case 163n:
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
@@ -2456,6 +2457,8 @@ export function xavInstRwMasks(ins: unknown): unknown {
     }
     case 110n:
     case 125n:
+    case 161n:
+    case 162n:
     {
       return [0n, 0n, (xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), xavBit(nth(1n, ins))];
     }
@@ -3024,6 +3027,11 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
         const sk = xavVkGet(vk, s);
         return [xavVkSet(vk, d, (((dk === 2n) || (sk === 2n) || al_truthy(xavNfxP(nfx, d)) || al_truthy(xavNfxP(nfx, s))) ? 2n : (((dk === 1n) && (sk === 1n)) ? 1n : 3n))), rslots, xavNfxClr(nfx, d)];
       }
+    }
+    case 163n:
+    {
+      const d = nth(1n, ins);
+      return [xavVkSet(vk, d, ((d === nth(2n, ins)) ? 1n : 2n)), rslots, xavNfxClr(nfx, d)];
     }
     case 23n:
     case 25n:
@@ -4052,7 +4060,7 @@ export function xavGenCross(op: bigint, lists: readonly unknown[], acc: readonly
   return xavCrossEmit(op, xavCrossLoop([null], lists), acc);
 }
 
-/** Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops. */
+/** Sweep extended encodings over their register, displacement, and immediate boundaries. */
 export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly unknown[] {
   const regs16 = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n, 15n];
   const dst = [0n, 15n];
@@ -4079,7 +4087,10 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_17 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_16);
   const __th_18 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_17);
   const __th_19 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_18);
-  return xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_19);
+  const __th_20 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_19);
+  const __th_21 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_20);
+  const __th_22 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_21);
+  return xavGenCross(163n, [regs16, regs16], __th_22);
 }
 
 /**
@@ -5890,15 +5901,15 @@ export function xavAirVerifyMod(modForm: unknown): unknown {
   }
 }
 
-/** Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!) */
+/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes. */
 export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint, localLbls: XaiStrSet, fnEntries: XaiStrSet): unknown {
   if ((!pairp(ins))) {
     return (fnName + "@" + String(idx) + ": MIR instruction is not a list");
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) || (op < 0n) || (op > 160n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..160: " + String(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 163n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..163: " + String(op));
     } else if (((op === 40n) || (op === 42n) || (op === 44n) || (op === 120n))) {
       if ((!(((alen === 4n) || (alen === 5n)) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))) && ((alen === 4n) || al_truthy(xavI32OkP(nth(4n, ins))))))) {
         return (fnName + "@" + String(idx) + ": invalid SIB load operand in op " + String(op));
@@ -5982,6 +5993,18 @@ export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint
         return null;
       } else {
         return (fnName + "@" + String(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + String(op));
+      }
+    } else if (((op === 161n) || (op === 162n))) {
+      if (((alen === 4n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid scalar FMA operands");
+      }
+    } else if ((op === 163n)) {
+      if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid xor-rr32 operands");
       }
     } else {
       return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
@@ -6115,7 +6138,7 @@ export function xavAmirStepAux(ins: readonly unknown[], prevIns: unknown, prevAu
   const h0 = (aux & notw);
   const fx0 = ((aux >> 16n) & notw);
   const h1 = (((op === 2n) && ((nth(3n, ins) === -5n) || (nth(3n, ins) === -2n) || (nth(3n, ins) === -1n)) && (!(nth(2n, ins) === 4n)) && (!(nth(2n, ins) === 5n)) && (!(xavVkGet(vk, nth(2n, ins)) === 2n))) ? (h0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirHdrHasP(aux, nth(2n, ins)))) ? (h0 | xavBit(nth(1n, ins))) : h0));
-  const fx1 = (((op === 34n) && (nth(2n, ins) === 3n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) && al_equal(nth(3n, ins), 8n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) && (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) && (nth(2n, ins) === 8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(1n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 14n) && (nth(3n, ins) === -8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(2n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0)))))))));
+  const fx1 = (((op === 34n) && (nth(2n, ins) === 3n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n) || (op === 163n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) && al_equal(nth(3n, ins), 8n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) && (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) && (nth(2n, ins) === 8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(1n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 14n) && (nth(3n, ins) === -8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(2n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0)))))))));
   return xavAmirPackAux(h1, fx1);
 }
 
@@ -7218,7 +7241,7 @@ export function xavPrintHelp(): unknown {
   print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)");
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
-  print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check");
+  print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
   print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");

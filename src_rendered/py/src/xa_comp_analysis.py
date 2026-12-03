@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1705 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1715 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -19085,7 +19085,7 @@ def xa_o2_sf_eval(expr, sfenv, lex, tenv, kstk, sfctx):
             if (not (frec is None)):
                 ftypes = nth(1, tstate)
                 fthit = xa_sb_get_val(hn, ftypes)
-                okfn = (((al_equal(argc, nth(1, frec)) and (al_bool((not (fthit is None))) and al_equal(tail(fthit), 1))) if al_truthy(xa_sb_has_p(hn, totalset)) else None) if (not (totalset is None)) else None)
+                okfn = ((((al_equal(argc, nth(1, frec)) and (al_bool((not (fthit is None))) and al_equal(tail(fthit), 1))) if al_truthy(xa_sb_has_p(hn, totalset)) else None) if (not al_equal(hn, head(tstate))) else None) if (not (totalset is None)) else None)
                 return xa_o2_sf_cont(okfn, kstk, sfctx)
             elif al_truthy(xa_o2_shadowed_p(hn, lex)):
                 return xa_o2_sf_cont(None, kstk, sfctx)
@@ -19362,7 +19362,7 @@ def xa_o2_tf_loop(stk, totalset, tstate, funs, ftypes, stypes, globs, mset):
                 frec = xa_sb_get_val(hn, funs)
                 argc = xa_list_len(args)
                 if (not (frec is None)):
-                    if ((totalset is None) or (xa_sb_has_p(hn, totalset) is None) or (not al_equal(argc, nth(1, frec)))):
+                    if ((totalset is None) or al_equal(hn, head(tstate)) or (xa_sb_has_p(hn, totalset) is None) or (not al_equal(argc, nth(1, frec)))):
                         return None
                     else:
                         fthit = xa_sb_get_val(hn, ftypes)
@@ -23460,6 +23460,36 @@ def xa_o2_total_seed_cands_with(names, funs, fncaps, globs, tfn, ftypes, stypes,
 def xa_o2_total_seed_cands(names, funs, fncaps, globs, tfn, ftypes, stypes, acc):
     return xa_o2_total_seed_cands_with(names, funs, fncaps, globs, tfn, ftypes, stypes, None, acc)
 
+# Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration.
+def xa_o2_total_candset_loop(cands, acc):
+    if (cands is None):
+        return acc
+    else:
+        return xa_o2_total_candset_loop(tail(cands), xa_sb_put(nth(0, head(cands)), True, acc))
+
+# Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
+def xa_o2_total_cand_ok_p(it, tset, funs, ftypes, stypes, globs):
+    fn = nth(0, it)
+    body = nth(1, it)
+    lex0 = nth(2, it)
+    tenv0 = nth(3, it)
+    sfenv0 = nth(4, it)
+    rtype = nth(5, it)
+    tstate = [fn, ftypes, stypes, None, sym("sound"), funs]
+    return ((True if (not al_equal(rtype, 1)) else xa_o2_strict_fixnum_p(xa_typ_last_expr(body), sfenv0, lex0, tenv0, tstate, tset, globs)) if al_truthy(xa_o2_tf_loop(xa_o2_tf_push_xs(body, lex0, tenv0, sfenv0, None), tset, tstate, funs, ftypes, stypes, globs, None)) else None)
+
+# Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
+# permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+def xa_o2_total_prefilter(cands, candset, funs, ftypes, stypes, globs, acc):
+    if (cands is None):
+        return reverse(acc)
+    else:
+        it = head(cands)
+        if al_truthy(xa_o2_total_cand_ok_p(it, candset, funs, ftypes, stypes, globs)):
+            return xa_o2_total_prefilter(tail(cands), candset, funs, ftypes, stypes, globs, cons(it, acc))
+        else:
+            return xa_o2_total_prefilter(tail(cands), candset, funs, ftypes, stypes, globs, acc)
+
 # Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 # into `totaltbl`.
 def xa_o2_total_round_step(todo, curset, funs, ftypes, stypes, globs, nextset, remcands, changed):
@@ -23468,13 +23498,7 @@ def xa_o2_total_round_step(todo, curset, funs, ftypes, stypes, globs, nextset, r
     else:
         it = head(todo)
         fn = nth(0, it)
-        body = nth(1, it)
-        lex0 = nth(2, it)
-        tenv0 = nth(3, it)
-        sfenv0 = nth(4, it)
-        rtype = nth(5, it)
-        tstate = [fn, ftypes, stypes, None, sym("sound"), funs]
-        if (al_truthy(xa_o2_tf_loop(xa_o2_tf_push_xs(body, lex0, tenv0, sfenv0, None), curset, tstate, funs, ftypes, stypes, globs, None)) and ((not al_equal(rtype, 1)) or al_truthy(xa_o2_strict_fixnum_p(xa_typ_last_expr(body), sfenv0, lex0, tenv0, tstate, curset, globs)))):
+        if al_truthy(xa_o2_total_cand_ok_p(it, curset, funs, ftypes, stypes, globs)):
             return xa_o2_total_round_step(tail(todo), curset, funs, ftypes, stypes, globs, xa_sb_put(fn, True, nextset), remcands, True)
         else:
             return xa_o2_total_round_step(tail(todo), curset, funs, ftypes, stypes, globs, nextset, cons(it, remcands), changed)
@@ -23490,17 +23514,30 @@ def xa_o2_total_rounds(todo, curset, round, funs, ftypes, stypes, globs):
         else:
             return xa_o2_total_rounds(nth(2, sr), nth(1, sr), (round + 1), funs, ftypes, stypes, globs)
 
-# Top-level `-O2` totality analysis (`totaltbl`) reusing precomputed `mres-tbl` entries.
+# Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
+# before least-fixpoint rounds.
 def xa_o2_compute_totaltbl_with(mod, mres_tbl):
+    names = xa_cmod_xcmfunord(mod)
     funs = xa_cmod_xcmfuns(mod)
+    globs = xa_cmod_xcmglobs(mod)
     tt = xa_cmod_typtbl(mod)
     ftypes = (None if (tt is None) else head(tt))
     stypes = (None if (tt is None) else head(tail(tt)))
-    cands = xa_o2_total_seed_cands_with(xa_cmod_xcmfunord(mod), funs, xa_cmod_fncaps(mod), xa_cmod_xcmglobs(mod), xa_cmod_trace_fn(mod), ftypes, stypes, mres_tbl, None)
+    cands = xa_o2_total_seed_cands_with(names, funs, xa_cmod_fncaps(mod), globs, xa_cmod_trace_fn(mod), ftypes, stypes, mres_tbl, None)
     if (cands is None):
         return None
     else:
-        return xa_o2_total_rounds(cands, None, 0, funs, ftypes, stypes, xa_cmod_xcmglobs(mod))
+        candset = xa_o2_total_candset_loop(cands, None)
+        viable1 = xa_o2_total_prefilter(cands, candset, funs, ftypes, stypes, globs, None)
+        if (viable1 is None):
+            return None
+        else:
+            candset2 = xa_o2_total_candset_loop(viable1, None)
+            viable2 = xa_o2_total_prefilter(viable1, candset2, funs, ftypes, stypes, globs, None)
+            if (viable2 is None):
+                return None
+            else:
+                return xa_o2_total_rounds(viable2, None, 0, funs, ftypes, stypes, globs)
 
 # Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM.
 def xa_o2_compute_totaltbl(mod):
@@ -24239,6 +24276,15 @@ def xa_o2_bce_mark_esc(nm, tbl):
     else:
         return xa_sb_put(nm, [True, nth(1, ent), None, None], tbl)
 
+# Return true if every flag in a BCE `ge0` flag list is already `0`.
+def xa_o2_bce_flags_all_zero_p(fs):
+    if (fs is None):
+        return True
+    elif al_equal(head(fs), 1):
+        return None
+    else:
+        return xa_o2_bce_flags_all_zero_p(tail(fs))
+
 # Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
 def xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl):
     ent = xa_sb_get_val(hn, tbl)
@@ -24251,27 +24297,28 @@ def xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo,
         if (not al_equal(xa_list_len(args), nth(1, frec))):
             return xa_o2_bce_mark_esc(hn, tbl)
         else:
-            fi = xa_sb_get_val(hn, finfo)
-            pnames = nth(0, fi)
-            ptypes = nth(1, fi)
-            if al_eq(mode, sym("both")):
-                olel = nth(2, ent)
-                oge0 = nth(3, ent)
-                nlel = (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None))
-                nge0 = (xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None) if al_equal(hn, curfn) else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None))
-                nseen = al_or(nth(1, ent), lambda: al_bool((not al_equal(hn, curfn))))
-                return xa_sb_put(hn, [None, nseen, nlel, nge0], tbl)
-            elif al_eq(mode, sym("lelen")):
-                olel = nth(2, ent)
-                nlel = (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None))
-                nseen = al_or(nth(1, ent), lambda: al_bool((not al_equal(hn, curfn))))
-                return xa_sb_put(hn, [None, nseen, nlel, nth(3, ent)], tbl)
+            olel = nth(2, ent)
+            oge0 = nth(3, ent)
+            oseen = nth(1, ent)
+            if (al_truthy(oseen) and (olel is None) and al_truthy(xa_o2_bce_flags_all_zero_p(oge0))):
+                return tbl
             else:
-                oge0 = nth(3, ent)
-                olel = nth(2, ent)
-                nge0 = (xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None) if al_equal(hn, curfn) else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None))
-                nseen = al_or(nth(1, ent), lambda: al_bool((not al_equal(hn, curfn))))
-                return xa_sb_put(hn, [None, nseen, olel, nge0], tbl)
+                fi = xa_sb_get_val(hn, finfo)
+                pnames = nth(0, fi)
+                ptypes = nth(1, fi)
+                if al_eq(mode, sym("both")):
+                    nlel = (None if (olel is None) else (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None)))
+                    nge0 = (xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None) if al_equal(hn, curfn) else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None))
+                    nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
+                    return xa_sb_put(hn, [None, nseen, nlel, nge0], tbl)
+                elif al_eq(mode, sym("lelen")):
+                    nlel = (None if (olel is None) else (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None)))
+                    nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
+                    return xa_sb_put(hn, [None, nseen, nlel, oge0], tbl)
+                else:
+                    nge0 = (xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None) if al_equal(hn, curfn) else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None))
+                    nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
+                    return xa_sb_put(hn, [None, nseen, olel, nge0], tbl)
 
 # Pushes expressions paired with `(benv pshad)` onto the BCE call-site scanner stack.
 def xa_o2_bce_push_list(xs, benv, pshad, stk):
@@ -24755,9 +24802,33 @@ def xa_o2_fbip_seed_all(names, mod, funs, hasexps, expset, fseed, do_c, do_r, mr
                     nr = ((lambda fres: (r0 if (fres is None) else xa_sb_put(fn, [0, 0, tail(fres)], r0)))(xa_o2_rlin_init_flags(fn, arity, params, 0, params, body, mset, cset, None, None)) if al_truthy(need_r) else r0)
                     return xa_o2_fbip_seed_all(tail(names), mod, funs, hasexps, expset, fseed, do_c, do_r, mres_tbl, nc, nv, nm, nr)
 
+# Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
+def xa_o2_fbip_union_cands(names, ccand, vcand, mcand, rcand, acc):
+    if (names is None):
+        return acc
+    else:
+        fn = head(names)
+        if ((al_truthy(ccand) and al_truthy(xa_sb_has_p(fn, ccand))) or (al_truthy(vcand) and al_truthy(xa_sb_has_p(fn, vcand))) or (al_truthy(mcand) and al_truthy(xa_sb_has_p(fn, mcand))) or (al_truthy(rcand) and al_truthy(xa_sb_has_p(fn, rcand)))):
+            return xa_o2_fbip_union_cands(tail(names), ccand, vcand, mcand, rcand, xa_sb_put(fn, True, acc))
+        else:
+            return xa_o2_fbip_union_cands(tail(names), ccand, vcand, mcand, rcand, acc)
+
+# Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
+def xa_o2_fbip_filter_callers(names, funs, union_tbl, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        fn = head(names)
+        frec = xa_sb_get_val(fn, funs)
+        body = (None if (frec is None) else nth(3, frec))
+        if ((not (body is None)) and al_truthy(xa_o2_body_mentions_tbl_loop(body, union_tbl))):
+            return xa_o2_fbip_filter_callers(tail(names), funs, union_tbl, cons(fn, acc))
+        else:
+            return xa_o2_fbip_filter_callers(tail(names), funs, union_tbl, acc)
+
 # Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-# using unified single-pass FBIP seeding, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing `noalloc`/`totaltbl`
-# when AST rewriting made no changes.
+# using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+# `noalloc`/`totaltbl` when AST rewriting made no changes.
 def xa_o2_compute_lintbl_mres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, mres_tbl):
     names = xa_cmod_xcmfunord(mod)
     funs = xa_cmod_xcmfuns(mod)
@@ -24772,10 +24843,12 @@ def xa_o2_compute_lintbl_mres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, mr
     vcand = nth(1, seeds)
     mcand = nth(2, seeds)
     rcand = nth(3, seeds)
-    ctbl = (None if (ccand is None) else (lambda t1: (lambda t2: xa_o2_lin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_lin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod, t1))))(xa_o2_lin_scan_defuns(names, mod, ccand)))
-    vtbl = (None if (vcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_vlin_scan_defuns(names, mod, vcand)))
-    mtbl = (None if (mcand is None) else (lambda t1: (lambda t2: xa_o2_mlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_mlin_scan_defuns(names, mod, mcand)))
-    rtbl = (None if (rcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_rlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_rlin_scan_defuns(names, mod, rcand)))
+    n_active = al_wrap(((0 if (ccand is None) else 1) + al_wrap(((0 if (vcand is None) else 1) + al_wrap(((0 if (mcand is None) else 1) + (0 if (rcand is None) else 1)))))))
+    scan_names = (xa_o2_fbip_filter_callers(names, funs, xa_o2_fbip_union_cands(names, ccand, vcand, mcand, rcand, None), None) if (n_active >= 2) else names)
+    ctbl = (None if (ccand is None) else (lambda t1: (lambda t2: xa_o2_lin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_lin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod, t1))))(xa_o2_lin_scan_defuns(scan_names, mod, ccand)))
+    vtbl = (None if (vcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_vlin_scan_defuns(scan_names, mod, vcand)))
+    mtbl = (None if (mcand is None) else (lambda t1: (lambda t2: xa_o2_mlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_mlin_scan_defuns(scan_names, mod, mcand)))
+    rtbl = (None if (rcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_rlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_rlin_scan_defuns(scan_names, mod, rcand)))
     noalloc = (noalloc0 if al_truthy(reuse) else xa_o2_compute_noalloc_with(mod, hasraw, mres_tbl))
     totaltbl = (totaltbl0 if al_truthy(reuse) else xa_o2_compute_totaltbl_with(mod, mres_tbl))
     bcetbl = xa_o2_compute_bcetbl_with(mod, hasexps, expset, mres_tbl)
@@ -24870,35 +24943,98 @@ def xa_o2_funs_exceed_depth_p(names, funs, lim):
         else:
             return xa_o2_funs_exceed_depth_p(tail(names), funs, lim)
 
-# Worker running `-O2` AST rewrites over one chunk of function names, reusing `mres-tbl` and hoisted `pseed`,
-# and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
-def xa_o2_rw_chunk_loop(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, acc):
+# Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
+# so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
+def xa_o2_rw_keep_frec_p(frec):
+    body = nth(3, frec)
+    if ((body is None) or (not (tail(body) is None))):
+        return None
+    else:
+        b0 = head(body)
+        if ((pairp(b0) is None) or (symbolp(head(b0)) is None)):
+            return None
+        else:
+            bh = str(head(b0))
+            arity = nth(1, frec)
+            params = nth(2, frec)
+            if (al_equal(bh, "vec") or al_equal(bh, "__xa_raw_f64_struct") or al_equal(bh, "__xa_raw_i64_struct") or al_equal(bh, "vec-ref") or al_equal(bh, "__xa_raw_f64_ref") or al_equal(bh, "__xa_raw_i64_ref")):
+                return al_bool((xa_ast_exceeds_depth_p(body, 200) is None))
+            elif (al_equal(arity, 1) and pairp(params) and symbolp(head(params)) and (al_truthy(xa_o2_adt_acc_body_p(b0, str(head(params)), None)) or al_truthy(xa_o2_pred_body_p(b0, str(head(params)), None)))):
+                return al_bool((xa_ast_exceeds_depth_p(body, 200) is None))
+            else:
+                return None
+
+# Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
+# stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+def xa_o2_rw_build_stubs(names, funs, acc):
     if (names is None):
-        return reverse(acc)
+        return acc
     else:
         fn = head(names)
         frec = xa_sb_get_val(fn, funs)
+        if (frec is None):
+            return xa_o2_rw_build_stubs(tail(names), funs, acc)
+        else:
+            stub = (frec if al_truthy(xa_o2_rw_keep_frec_p(frec)) else [head(frec), nth(1, frec), None, (None if (nth(3, frec) is None) else [0])])
+            return xa_o2_rw_build_stubs(tail(names), funs, xa_sb_put(fn, stub, acc))
+
+# Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
+def xa_o2_precompute_noalloc_retcnts(names, noalloc0, funs, globs, retcnts):
+    if (names is None):
+        return retcnts
+    else:
+        fn = head(names)
+        if (al_truthy(xa_sb_has_p(fn, noalloc0)) and (xa_sb_get_val(fn, retcnts) is None)):
+            v = (1 if al_truthy(xa_o2_function_single_ret_p(fn, funs, globs, retcnts)) else 2)
+            return xa_o2_precompute_noalloc_retcnts(tail(names), noalloc0, funs, globs, xa_sb_put(fn, v, retcnts))
+        else:
+            return xa_o2_precompute_noalloc_retcnts(tail(names), noalloc0, funs, globs, retcnts)
+
+# Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
+def xa_o2_rw_collect_items(names, funs, mres_tbl, safe, deep):
+    if (names is None):
+        return cons(reverse(safe), reverse(deep))
+    else:
+        fn = head(names)
+        frec = xa_sb_get_val(fn, funs)
+        body = (None if (frec is None) else nth(3, frec))
+        if ((frec is None) or (body is None)):
+            return xa_o2_rw_collect_items(tail(names), funs, mres_tbl, safe, deep)
+        elif al_truthy(xa_ast_exceeds_depth_p(body, 200)):
+            return xa_o2_rw_collect_items(tail(names), funs, mres_tbl, safe, cons(fn, deep))
+        else:
+            return xa_o2_rw_collect_items(tail(names), funs, mres_tbl, cons([fn, frec, xa_sb_get_val(fn, mres_tbl)], safe), deep)
+
+# Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
+# updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+def xa_o2_rw_chunk_loop(items, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, acc):
+    if (items is None):
+        return reverse(acc)
+    else:
+        it = head(items)
+        fn = nth(0, it)
+        frec = nth(1, it)
+        mhit = nth(2, it)
         params = nth(2, frec)
         body = nth(3, frec)
         ft0 = (None if (typtbl is None) else head(typtbl))
         fhit = xa_sb_get_val(fn, ft0)
         ptypes = (None if (fhit is None) else head(fhit))
-        mhit = xa_sb_get_val(fn, mres_tbl)
         mset = nth(2, (mhit if (not (mhit is None)) else xa_analyze_fn_body_with(params, body)))
         allowbig = xa_o2_raw_i64_ctor_body_p(fn, body, typtbl)
         tenv0 = xa_typ_env_bind_params(params, ptypes, None)
         sfenv0 = xa_o2_sfenv_init_params(params, ptypes, allowbig, mset, None)
-        ctxinfo = [fn, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts]
+        ctxinfo = [fn, stubs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts]
         pseed = xa_o2_bshad_names(params, xa_sym_set_add_list(params, fseed))
-        rw = xa_o2_rw_fixpt_pseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None)
+        rw = xa_o2_rw_fixpt_pseed(body, pseed, stubs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None)
         nbody = head(rw)
         fchg = tail(rw)
-        nacc = ((cons(cons(sym("deep"), fn), acc) if al_truthy(xa_ast_exceeds_depth_p(nbody, 200)) else cons(cons(fn, [nth(0, frec), nth(1, frec), params, nbody]), acc)) if al_truthy(fchg) else acc)
-        return xa_o2_rw_chunk_loop(tail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, nacc)
+        nacc = ((cons(cons(sym("deep"), fn), acc) if al_truthy(xa_ast_exceeds_depth_p(nbody, 200)) else (lambda nfrec, nmres: cons([fn, nfrec, nmres], acc))([nth(0, frec), nth(1, frec), params, nbody], xa_analyze_fn_body_with(params, nbody))) if al_truthy(fchg) else acc)
+        return xa_o2_rw_chunk_loop(tail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nacc)
 
 # `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
 def xa_o2_rw_chunk_worker(task):
-    return xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), None)
+    return xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), None)
 
 # Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
 def xa_o2_split_names_loop(names, remk, q, r, acc):
@@ -24909,14 +25045,14 @@ def xa_o2_split_names_loop(names, remk, q, r, acc):
         sp = xa_take_drop(names, sz, None)
         return xa_o2_split_names_loop(tail(sp), al_wrap((remk - 1)), q, (al_wrap((r - 1)) if (r > 0) else 0), cons(head(sp), acc))
 
-# Build a vector of parallel worker tasks from split function-name chunks.
-def xa_o2_mk_rw_tasks_loop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, acc):
+# Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+def xa_o2_mk_rw_tasks_loop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, acc):
     if (chunks is None):
         return xa_air_list_to_vec(reverse(acc))
     else:
-        return xa_o2_mk_rw_tasks_loop(tail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, cons([head(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl], acc))
+        return xa_o2_mk_rw_tasks_loop(tail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, cons([head(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts], acc))
 
-# Apply one worker's `(fn . new-frec)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+# Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
 def xa_o2_apply_rw_updates_mres(upds, funs, mres, chg, deep):
     if (upds is None):
         return [funs, chg, deep, mres]
@@ -24925,9 +25061,10 @@ def xa_o2_apply_rw_updates_mres(upds, funs, mres, chg, deep):
         if al_eq(head(u), sym("deep")):
             return xa_o2_apply_rw_updates_mres(tail(upds), funs, mres, True, cons(tail(u), deep))
         else:
-            fn = head(u)
-            nfrec = tail(u)
-            nmres = (None if (mres is None) else xa_sb_put(fn, xa_analyze_fn_body_with(nth(2, nfrec), nth(3, nfrec)), mres))
+            fn = nth(0, u)
+            nfrec = nth(1, u)
+            wmr = nth(2, u)
+            nmres = (None if (mres is None) else xa_sb_put(fn, wmr, mres))
             return xa_o2_apply_rw_updates_mres(tail(upds), xa_sb_put(fn, nfrec, funs), nmres, True, deep)
 
 # Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
@@ -24938,24 +25075,33 @@ def xa_o2_merge_rw_vec_mres(res_vec, idx, n, funs, mres, chg, deep):
         pr = xa_o2_apply_rw_updates_mres(al_at(res_vec, idx), funs, mres, chg, deep)
         return xa_o2_merge_rw_vec_mres(res_vec, al_wrap((idx + 1)), n, nth(0, pr), nth(3, pr), nth(1, pr), nth(2, pr))
 
-# Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` for non-sandbox modules with >=160
-# safe-depth defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+# Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
+# for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 def xa_o2_rw_defuns_par_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, sb):
     n = xa_list_len(names)
-    if ((sb is None) and (n >= 160) and (xa_o2_funs_exceed_depth_p(names, funs, 200) is None)):
-        nw = (8 if (n >= 640) else 4)
-        chunks = xa_o2_split_names_loop(names, nw, al_wrap((n // nw)), (n % nw), None)
-        tasks = xa_o2_mk_rw_tasks_loop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
-        res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks)
-        mr = xa_o2_merge_rw_vec_mres(res_vec, 0, al_len(res_vec), funs, mres_tbl, None, None)
-        funs1 = nth(0, mr)
-        chg1 = nth(1, mr)
-        deep = nth(2, mr)
-        mres1 = nth(3, mr)
-        if (deep is None):
-            return [funs1, chg1, mres1]
+    if ((sb is None) and (n >= 160)):
+        pr = xa_o2_rw_collect_items(names, funs, mres_tbl, None, None)
+        safe = head(pr)
+        deep0 = tail(pr)
+        ns = xa_list_len(safe)
+        if (ns < 80):
+            return xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
         else:
-            return xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres1, chg1)
+            stubs = xa_o2_rw_build_stubs(names, funs, None)
+            retcnts1 = (retcnts if (noalloc0 is None) else xa_o2_precompute_noalloc_retcnts(names, noalloc0, funs, globs, retcnts))
+            nw = (16 if (ns >= 640) else (8 if (ns >= 320) else 4))
+            chunks = xa_o2_split_names_loop(safe, nw, al_wrap((ns // nw)), (ns % nw), None)
+            tasks = xa_o2_mk_rw_tasks_loop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, None)
+            res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks)
+            mr = xa_o2_merge_rw_vec_mres(res_vec, 0, al_len(res_vec), funs, mres_tbl, None, None)
+            funs1 = nth(0, mr)
+            chg1 = nth(1, mr)
+            deep = xa_append_fast(deep0, nth(2, mr))
+            mres1 = nth(3, mr)
+            if (deep is None):
+                return [funs1, chg1, mres1]
+            else:
+                return xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1)
     else:
         return xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
 
@@ -24975,13 +25121,14 @@ def xa_o2_transform_mod_mres_opts(mod0, mres0, skip_gchk):
     mod = xa_strip_let_ann_mod(mod0)
     names = xa_cmod_xcmfunord(mod)
     funs0 = xa_cmod_xcmfuns(mod)
+    sb = xa_cmod_sandbox_p(mod)
     mr0 = (mres0 if ((not (mres0 is None)) and al_eq(mod, mod0)) else xa_o2_mres_build(names, funs0, None))
     fseed = xa_o2_bshad_fns(names, None)
     totaltbl0 = xa_o2_compute_totaltbl_with(mod, mr0)
     hasraw = xa_o2_mod_has_raw_struct_p(mod)
     sr0 = xa_o2_noalloc_seed_with(names, funs0, hasraw, mr0, None, None)
     noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), funs0, head(sr0), hasraw)
-    rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod), fseed, xa_cmod_trace_fn(mod), (None if al_truthy(notc) else xa_cmod_typtbl(mod)), totaltbl0, noalloc0, xa_cmod_fncaps(mod), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod)), mr0, xa_cmod_sandbox_p(mod))
+    rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod), fseed, xa_cmod_trace_fn(mod), (None if al_truthy(notc) else xa_cmod_typtbl(mod)), totaltbl0, noalloc0, xa_cmod_fncaps(mod), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod)), mr0, sb)
     nfuns = nth(0, rwr)
     rwchg = nth(1, rwr)
     mres1 = nth(2, rwr)

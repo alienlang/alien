@@ -1666,7 +1666,7 @@
       (18 (values (xav-bit (nth 1 ins)) 0 0 0))
       (19 (values 0 (xav-bit (nth 1 ins)) 0 0))
       ((22 28) (values (fxor (xav-bit (nth 1 ins)) (xav-bit (nth 2 ins))) 0 0 0))
-      ((24 27)
+      ((24 27 163)
        ;; sub r, r / xor r, r is a zeroing idiom (does not read r!)
        (let ((d (nth 1 ins)) (s (nth 2 ins)))
          (if (fx= d s)
@@ -1713,7 +1713,7 @@
       (104 (values 2 5 0 0))                ;; xgetbv
       ((108 109 123 124 129 130 131)
        (values 0 0 (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))) (xav-bit (nth 1 ins))))
-      ((110 125)
+      ((110 125 161 162)
        (values 0 0
                (fxor (xav-bit (nth 1 ins)) (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))))
                (xav-bit (nth 1 ins))))
@@ -2178,6 +2178,10 @@
                              (t 3)))
                      rslots
                      (xav-nfx-clr nfx d))))))
+      (163
+       ;; Only the zero-idiom is known tagged. Truncating any other input can forge tag bits.
+       (let ((d (nth 1 ins)))
+         (values (xav-vk-set vk d (if (fx= d (nth 2 ins)) 1 2)) rslots (xav-nfx-clr nfx d))))
       ((23 25 26)
        ;; add/or/and-rr: sticky raw and rejects nfx (nil/ptr) inputs -> raw (2)!
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
@@ -3171,7 +3175,7 @@
 (def xav-gen-cross ((op i64) (lists list) (acc list)) -> list
   (xav-cross-emit op (xav-cross-loop (list nil) lists) acc))
 
-;; Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+;; Sweep extended encodings over their register, displacement, and immediate boundaries.
 (def xav-gen-r5-ops ((ccs xai-str-list) (a0 list)) -> list
   (let* ((regs16 (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
          (dst (list 0 15))
@@ -3202,7 +3206,11 @@
       (xav-gen-rr-ops (list 152 153 154 156 158 159 160)
         (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0)))
       (xav-gen-cross 155 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 14 27 177 255)))
-      (xav-gen-cross 157 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 4 8 12 16 255))))))
+      (xav-gen-cross 157 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 4 8 12 16 255)))
+      ;; Cross all REX/VEX extension boundaries independently for each operand.
+      (xav-gen-cross 161 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 162 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 163 (list regs16 regs16)))))
 
 ;; Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 ;; plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -4958,15 +4966,15 @@
 ;;; Section 12: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
 
-;; Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 160) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..160: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 163) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..163: " (str op)))
         ;; 40..45, 120: SIB ops with optional 5th i32 displacement operand!
         ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120))
          (cond
@@ -5030,6 +5038,12 @@
          (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins))
                   (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
            nil (cat fn-name "@" (str idx) ": invalid SSE/SSSE3 xxi imm8 operand in op " (str op))))
+        ((or (fx= op 161) (fx= op 162))
+         (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid scalar FMA operands")))
+        ((fx= op 163)
+         (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid xor-rr32 operands")))
         (t
          (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))))
 
@@ -5117,7 +5131,7 @@
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 31) (fx= (fxand (nth 2 ins) 7) 0))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (or (fx= op 24) (fx= op 27)) (fx= (nth 1 ins) (nth 2 ins)))
+                ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 77) (equal (nth 3 ins) 8))
                  (fxor fx0 (xav-bit (nth 1 ins))))
@@ -6446,7 +6460,7 @@
     (print "  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)")
     (print "  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     (print "  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
-    (print "  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check")
+    (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --verbose, -v       Print per-target verification details")

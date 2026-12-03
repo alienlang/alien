@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 482 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 485 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -483,6 +483,8 @@ func xaOpIdV(op string) int64 {
 		return 109
 	} else if alEqual(op, "vfmadd231pd-yyy") {
 		return 110
+	} else if alEqual(op, "vfmadd231sd-xxx") {
+		return 161
 	} else if alEqual(op, "vbroadcastsd-ym") {
 		return 111
 	} else if alEqual(op, "vextractf128-xyi") {
@@ -506,6 +508,8 @@ func xaOpIdV2(op string) int64 {
 		return 124
 	} else if alEqual(op, "vfmadd231ps-yyy") {
 		return 125
+	} else if alEqual(op, "vfmadd231ss-xxx") {
+		return 162
 	} else if alEqual(op, "vbroadcastss-ym") {
 		return 126
 	} else if alEqual(op, "vmovdqu-ym") {
@@ -529,7 +533,7 @@ func xaOpIdV2(op string) int64 {
 	}
 }
 
-// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
+// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 func xaOpId(op any) int64 {
 	if numberp(op) {
 		return op
@@ -671,6 +675,8 @@ func xaOpId(op any) int64 {
 		case 120:
 			if alEqual(op, "xor-rr") {
 				return 27
+			} else if alEqual(op, "xor-rr32") {
+				return 163
 			} else if alEqual(op, "xor-ri") {
 				return 33
 			} else if alEqual(op, "xgetbv") {
@@ -3910,7 +3916,7 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 func xaPeepFwdDst(x any) any {
 	__xar_case_k := alHead(x)
 	switch __xar_case_k {
-	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44:
+	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44, 163:
 		return nth(1, x)
 	case 10, 13, 22, 28:
 		return -1
@@ -4006,9 +4012,9 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -4510,7 +4516,7 @@ func xaGasLbl(lbl any) any {
 	}
 }
 
-// Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
+// Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 func xaGasInst(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -4789,6 +4795,12 @@ func xaGasInst(ins any) any {
 		return xaGasXx("  sha256msg1 ", nth(1, ins), nth(2, ins))
 	case 160:
 		return xaGasXx("  sha256msg2 ", nth(1, ins), nth(2, ins))
+	case 161:
+		return xaGasXxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 162:
+		return xaGasXxx("  vfmadd231ss ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 163:
+		return xaCat5("  xor ", xaReg32Name(nth(1, ins)), ", ", xaReg32Name(nth(2, ins)), "\n")
 	default:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
 	}
@@ -4884,6 +4896,11 @@ func xaGasYm(pfx any, ptr any, ymm any, base any, disp any) any {
 // Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS.
 func xaGasYyy(pfx any, ydst any, ysrc1 any, ysrc2 any) any {
 	return xaCat5(pfx, xaYmmName(ydst), ", ", xaYmmName(ysrc1), xaCat3(", ", xaYmmName(ysrc2), "\n"))
+}
+
+// Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
+func xaGasXxx(pfx any, dst any, src1 any, src2 any) any {
+	return xaCat5(pfx, xaXmmName(dst), ", ", xaXmmName(src1), xaCat3(", ", xaXmmName(src2), "\n"))
 }
 
 // Format a generic two-operand Intel-syntax GAS ALU instruction line.
@@ -5089,7 +5106,7 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((4 + xaMemTailLen(nth(2, ins), nth(3, ins))))
 	case 107, 122, 128:
 		return alWrap((4 + xaMemTailLen(nth(1, ins), nth(2, ins))))
-	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 132, 133:
+	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 132, 133, 161, 162:
 		return 5
 	case 112:
 		return 6
@@ -5147,6 +5164,12 @@ func xaInstSize(ins any, pos any) any {
 			return 7
 		} else {
 			return 6
+		}
+	case 163:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 3
+		} else {
+			return 2
 		}
 	default:
 		return 3
@@ -5379,7 +5402,7 @@ func xaEncMovrrRaw(dst any, src any, acc any) any {
 	return alCons(xaPk3(rex, 137, mrm), acc)
 }
 
-// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
+// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -5658,6 +5681,12 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEnc0f38XxRaw(204, nth(1, ins), nth(2, ins), acc)
 	case 160:
 		return xaEnc0f38XxRaw(205, nth(1, ins), nth(2, ins), acc)
+	case 161:
+		return xaEncVexRrrPpRaw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 162:
+		return xaEncVexRrrPpRaw(2, 1, 0, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 163:
+		return xaEncXorrr32Raw(nth(1, ins), nth(2, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
@@ -5719,6 +5748,18 @@ func xaEncMovrr32Raw(dst any, src any, acc any) any {
 	rex := xaRex(0, xaRegHi(src), 0, xaRegHi(dst))
 	mrm := xaModrm(3, xaRegLo(src), xaRegLo(dst))
 	return alCons(xaPk3(rex, 137, mrm), acc)
+}
+
+// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+func xaEncXorrr32Raw(dst any, src any, acc any) any {
+	r := xaRegHi(src)
+	b := xaRegHi(dst)
+	mrm := xaModrm(3, xaRegLo(src), xaRegLo(dst))
+	if ((r | b) == 0) {
+		return alCons(xaPk2(49, mrm), acc)
+	} else {
+		return alCons(xaPk3(xaRex(0, r, 0, b), 49, mrm), acc)
+	}
 }
 
 // Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
@@ -6003,22 +6044,27 @@ func xaVexB1(r any, b any, m5 any) any {
 	return ((alWrap((alWrap((1 - r)) << 7)) | 64) | (alWrap((alWrap((1 - b)) << 5)) | m5))
 }
 
-// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA.
-func xaVexB2Pp(w any, vreg any, pp any) any {
-	return (alWrap((w << 7)) | (alWrap((alWrap((15 - (vreg & 15))) << 3)) | (4 | pp)))
+// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+func xaVexB2Pp(w any, vreg any, l any, pp any) any {
+	return (alWrap((w << 7)) | (alWrap((alWrap((15 - (vreg & 15))) << 3)) | (alWrap((l << 2)) | pp)))
 }
 
 // Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
 func xaVexB2(w any, vreg any) any {
-	return xaVexB2Pp(w, vreg, 1)
+	return xaVexB2Pp(w, vreg, 1, 1)
+}
+
+// Encode a 3-operand VEX register instruction with the selected vector length.
+func xaEncVexRrrPpRaw(m5 any, pp any, w any, l any, opc any, dst any, src1 any, src2 any, acc any) any {
+	b1 := xaVexB1(xaRegHi(dst), xaRegHi(src2), m5)
+	b2 := xaVexB2Pp(w, src1, l, pp)
+	mrm := xaModrm(3, xaRegLo(dst), xaRegLo(src2))
+	return alCons(xaPk5(196, b1, b2, opc, mrm), acc)
 }
 
 // Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
 func xaEncVexYyyPpRaw(m5 any, pp any, w any, opc any, ydst any, ysrc1 any, ysrc2 any, acc any) any {
-	b1 := xaVexB1(xaRegHi(ydst), xaRegHi(ysrc2), m5)
-	b2 := xaVexB2Pp(w, ysrc1, pp)
-	mrm := xaModrm(3, xaRegLo(ydst), xaRegLo(ysrc2))
-	return alCons(xaPk5(196, b1, b2, opc, mrm), acc)
+	return xaEncVexRrrPpRaw(m5, pp, w, 1, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 // Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
@@ -6029,7 +6075,7 @@ func xaEncVexYyyRaw(m5 any, w any, opc any, ydst any, ysrc1 any, ysrc2 any, acc 
 // Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
 func xaEncVexYmemPpRaw(m5 any, pp any, opc any, yreg any, base any, disp any, acc any) any {
 	b1 := xaVexB1(xaRegHi(yreg), xaRegHi(base), m5)
-	b2 := xaVexB2Pp(0, 0, pp)
+	b2 := xaVexB2Pp(0, 0, 1, pp)
 	a1 := alCons(xaPk4(196, b1, b2, opc), acc)
 	return xaEncMemTailRaw(xaRegLo(yreg), xaRegLo(base), disp, a1)
 }
@@ -6042,7 +6088,7 @@ func xaEncVexYmemRaw(m5 any, opc any, yreg any, base any, disp any, acc any) any
 // Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
 func xaEncVexYyPpRaw(m5 any, pp any, opc any, dst any, src any, acc any) any {
 	b1 := xaVexB1(xaRegHi(dst), xaRegHi(src), m5)
-	b2 := xaVexB2Pp(0, 0, pp)
+	b2 := xaVexB2Pp(0, 0, 1, pp)
 	mrm := xaModrm(3, xaRegLo(dst), xaRegLo(src))
 	return alCons(xaPk5(196, b1, b2, opc, mrm), acc)
 }

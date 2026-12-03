@@ -2064,7 +2064,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, xavBit(nth(1, ins)), 0, 0)
 	case 22, 28:
 		return alValues((xavBit(nth(1, ins)) | xavBit(nth(2, ins))), 0, 0, 0)
-	case 24, 27:
+	case 24, 27, 163:
 		d := nth(1, ins)
 		s := nth(2, ins)
 		if (d == s) {
@@ -2134,7 +2134,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(2, 5, 0, 0)
 	case 108, 109, 123, 124, 129, 130, 131:
 		return alValues(0, 0, (xavBit(nth(2, ins)) | xavBit(nth(3, ins))), xavBit(nth(1, ins)))
-	case 110, 125:
+	case 110, 125, 161, 162:
 		return alValues(0, 0, (xavBit(nth(1, ins)) | (xavBit(nth(2, ins)) | xavBit(nth(3, ins)))), xavBit(nth(1, ins)))
 	case 112:
 		return alValues(0, 0, xavBit(nth(2, ins)), xavBit(nth(1, ins)))
@@ -2678,6 +2678,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	}
 }()), rslots, xavNfxClr(nfx, d))
 		}
+	case 163:
+		d := nth(1, ins)
+		return alValues(xavVkSet(vk, d, func() any { if (d == nth(2, ins)) { return 1 }; return 2 }()), rslots, xavNfxClr(nfx, d))
 	case 23, 25, 26:
 		d := nth(1, ins)
 		s := nth(2, ins)
@@ -3736,7 +3739,7 @@ func xavGenCross(op int64, lists []any, acc []any) []any {
 	return xavCrossEmit(op, xavCrossLoop([]any{nil}, lists), acc)
 }
 
-// Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+// Sweep extended encodings over their register, displacement, and immediate boundaries.
 func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	regs16 := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	dst := []any{0, 15}
@@ -3763,7 +3766,10 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	__th_17 := xavGenSseMem(151, []any{0, 7, 8, 12, 15}, []any{0, 4, 5, 12, 13}, []any{0, 16, -16, 256}, __th_16)
 	__th_18 := xavGenRrOps([]any{152, 153, 154, 156, 158, 159, 160}, []any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)}, __th_17)
 	__th_19 := xavGenCross(155, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 14, 27, 177, 255}}, __th_18)
-	return xavGenCross(157, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 4, 8, 12, 16, 255}}, __th_19)
+	__th_20 := xavGenCross(157, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 4, 8, 12, 16, 255}}, __th_19)
+	__th_21 := xavGenCross(161, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_20)
+	__th_22 := xavGenCross(162, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_21)
+	return xavGenCross(163, []any{regs16, regs16}, __th_22)
 }
 
 // Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
@@ -5582,15 +5588,15 @@ func xavAirVerifyMod(modForm any) (any, any, any) {
 	}
 }
 
-// Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
 func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
 		op := alHead(ins)
 		alen := xavListLen(ins)
-		if ((!numberp(op)) || (op < 0) || (op > 160) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..160: ", alStr(op))
+		if ((!numberp(op)) || (op < 0) || (op > 163) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..163: ", alStr(op))
 		} else if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) {
 			if (!(((alen == 4) || (alen == 5)) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))) && alTruthy(xavRegOkP(nth(3, ins))) && ((alen == 4) || alTruthy(xavI32OkP(nth(4, ins)))))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid SIB load operand in op ", alStr(op))
@@ -5674,6 +5680,18 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 				return nil
 			} else {
 				return alCat(fnName, "@", alStr(idx), ": invalid SSE/SSSE3 xxi imm8 operand in op ", alStr(op))
+			}
+		} else if ((op == 161) || (op == 162)) {
+			if ((alen == 4) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))) && alTruthy(xavRegOkP(nth(3, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid scalar FMA operands")
+			}
+		} else if (op == 163) {
+			if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid xor-rr32 operands")
 			}
 		} else {
 			return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
@@ -5796,7 +5814,7 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 		return (fx0 | xavBit(nth(1, ins)))
 	} else if ((op == 31) && ((nth(2, ins) & 7) == 0)) {
 		return (fx0 | xavBit(nth(1, ins)))
-	} else if (((op == 24) || (op == 27)) && (nth(1, ins) == nth(2, ins))) {
+	} else if (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins))) {
 		return (fx0 | xavBit(nth(1, ins)))
 	} else if ((op == 77) && alEqual(nth(3, ins), 8)) {
 		return (fx0 | xavBit(nth(1, ins)))
@@ -6956,7 +6974,7 @@ func xavPrintHelp() any {
 	print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)")
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
 	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
-	print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check")
+	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
