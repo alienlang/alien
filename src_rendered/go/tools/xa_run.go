@@ -58,6 +58,8 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -66,6 +68,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -97,6 +114,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -369,7 +396,12 @@ func xarBytesToHexLoop(b string, i int64, n int64, acc XarStrList) string {
 		return bytesConcat(reverse(acc))
 	} else {
 		c := alAt(b, i)
-		return xarBytesToHexLoop(b, alWrap((i + 1)), n, alCons(xarHexNibble((c & 15)), alCons(xarHexNibble(((c >> 4) & 15)), acc)))
+		return xarBytesToHexLoop(
+			b,
+			alWrap((i + 1)),
+			n,
+			alCons(xarHexNibble((c & 15)), alCons(xarHexNibble((alShr(c, 4) & 15)), acc)),
+		)
 	}
 }
 
@@ -741,7 +773,13 @@ func xarSplitWsLoop(s any, i any, n any, start any, acc any) any {
 	if (i >= n) {
 		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
 	} else if ((alAt(s, i) == 32) || (alAt(s, i) == 9)) {
-		return xarSplitWsLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
+		return xarSplitWsLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alWrap((i + 1)),
+			func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }(),
+		)
 	} else {
 		return xarSplitWsLoop(s, alWrap((i + 1)), n, start, acc)
 	}
@@ -828,7 +866,12 @@ func xarParseUintSliceLoop(buf any, i any, end any, acc any) any {
 	} else {
 		c := alAt(buf, i)
 		if ((c >= 48) && (c <= 57)) {
-			return xarParseUintSliceLoop(buf, alWrap((i + 1)), end, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+			return xarParseUintSliceLoop(
+				buf,
+				alWrap((i + 1)),
+				end,
+				alWrap((alWrap((acc * 10)) + alWrap((c - 48)))),
+			)
 		} else {
 			return nil
 		}
@@ -916,7 +959,14 @@ func xarMountCollectLoop(buf any, pos any, n any, p any, plen any, acc any) any 
 				if ((mid == nil) || (pid == nil) || (tail == nil) || alTruthy(hasBs)) {
 					return alCons(nil, nil)
 				} else {
-					return xarMountCollectLoop(buf, nxt, n, p, plen, alCons([]any{mid, pid, alWrap((mpE - mpS)), alSub(buf, optS, optE), alHead(tail), alTail(tail)}, acc))
+					return xarMountCollectLoop(
+						buf,
+						nxt,
+						n,
+						p,
+						plen,
+						alCons([]any{mid, pid, alWrap((mpE - mpS)), alSub(buf, optS, optE), alHead(tail), alTail(tail)}, acc),
+					)
 				}
 			}
 		}
@@ -1699,7 +1749,7 @@ func xarParseHexUintLoop(s string, i int64, n int64, acc int64) any {
 		if (v < 0) {
 			return nil
 		} else {
-			return xarParseHexUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc << 4)) + v)))
+			return xarParseHexUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap(alShl(acc, 4)) + v)))
 		}
 	}
 }
@@ -1723,7 +1773,14 @@ func xarSplitByteLoop(s string, start int64, n int64, sep int64, omitFinalEmpty 
 		if (hit < 0) {
 			return reverse(alCons(alSub(s, start, n), acc))
 		} else {
-			return xarSplitByteLoop(s, alWrap((hit + 1)), n, sep, omitFinalEmpty, alCons(alSub(s, start, hit), acc))
+			return xarSplitByteLoop(
+				s,
+				alWrap((hit + 1)),
+				n,
+				sep,
+				omitFinalEmpty,
+				alCons(alSub(s, start, hit), acc),
+			)
 		}
 	}
 }
@@ -1922,7 +1979,7 @@ func xarValidModNameLoop(s string, i int64, n int64, segLen int64, segCnt int64)
 			if alTruthy(xarModSegStartP(c)) {
 				return xarValidModNameLoop(s, alWrap((i + 1)), n, 1, segCnt)
 			} else {
-				return nil
+				panic("non-exhaustive")
 			}
 		} else if alTruthy(xarModSegCharP(c)) {
 			return xarValidModNameLoop(s, alWrap((i + 1)), n, alWrap((segLen + 1)), segCnt)
@@ -2097,7 +2154,10 @@ func xarScanModChildren(forms any, curMod any, seenImps XarStrSet, impsRev XarSt
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && alEq(alHead(f), alSym("import"))) {
-			return xarLetOk((ir(xarCheckImportForm(f, curMod, seenImps, impsRev)))(), xarScanModChildren(alTail(forms), curMod, alHead(ir), alTail(ir)))
+			return xarLetOk(
+				(ir(xarCheckImportForm(f, curMod, seenImps, impsRev)))(),
+				xarScanModChildren(alTail(forms), curMod, alHead(ir), alTail(ir)),
+			)
 		} else {
 			return xarScanModChildren(alTail(forms), curMod, seenImps, impsRev)
 		}
@@ -2113,9 +2173,15 @@ func xarScanAstModsLoop(forms any, inlines XarStrSet, seenImps XarStrSet, impsRe
 		if (pairp(f) && alEq(alHead(f), alSym("module"))) {
 			mname := func() any { if (pairp(alTail(f)) && symbolp(alHead(alTail(f)))) { return alStr(alHead(alTail(f))) }; return nil }()
 			in2 := func() any { if (!(mname == nil)) { return alPut(inlines, mname, true) }; return inlines }()
-			return xarLetOk((cr(func() any { if pairp(alTail(f)) { return xarScanModChildren(alTail(alTail(f)), mname, seenImps, impsRev) }; return alCons(true, alCons(seenImps, impsRev)) }()))(), xarScanAstModsLoop(alTail(forms), in2, alHead(cr), alTail(cr)))
+			return xarLetOk(
+				(cr(func() any { if pairp(alTail(f)) { return xarScanModChildren(alTail(alTail(f)), mname, seenImps, impsRev) }; return alCons(true, alCons(seenImps, impsRev)) }()))(),
+				xarScanAstModsLoop(alTail(forms), in2, alHead(cr), alTail(cr)),
+			)
 		} else if (pairp(f) && alEq(alHead(f), alSym("import"))) {
-			return xarLetOk((ir(xarCheckImportForm(f, nil, seenImps, impsRev)))(), xarScanAstModsLoop(alTail(forms), inlines, alHead(ir), alTail(ir)))
+			return xarLetOk(
+				(ir(xarCheckImportForm(f, nil, seenImps, impsRev)))(),
+				xarScanAstModsLoop(alTail(forms), inlines, alHead(ir), alTail(ir)),
+			)
 		} else {
 			return xarScanAstModsLoop(alTail(forms), inlines, seenImps, impsRev)
 		}
@@ -2160,13 +2226,21 @@ func xarPushVisitFrames(imps XarStrList, depth int64, stack []any) []any {
 	if (imps == nil) {
 		return stack
 	} else {
-		return xarPushVisitFrames(alTail(imps), depth, alCons([]any{alSym("visit"), alHead(imps), depth}, stack))
+		return xarPushVisitFrames(
+			alTail(imps),
+			depth,
+			alCons([]any{alSym("visit"), alHead(imps), depth}, stack),
+		)
 	}
 }
 
 // Parse an Alien source file purely and extract its inline module names and import list.
 func xarScanFileImports(path string, txt string) XarResult {
-	return xarLetOkWith(e(alCons(nil, alCat("parse error in ", path, ": ", e))), forms(xarParseLisp(txt))(), xarScanAstModsImports(forms))
+	return xarLetOkWith(
+		e(alCons(nil, alCat("parse error in ", path, ": ", e))),
+		forms(xarParseLisp(txt))(),
+		xarScanAstModsImports(forms),
+	)
 }
 
 // Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
@@ -2182,7 +2256,16 @@ func xarResolveDfsLoop(stack []any, visiting XarStrSet, active XarStrList, visit
 		if alEq(tag, alSym("finish")) {
 			mpath := nth(2, fr)
 			mtxt := nth(3, fr)
-			return xarResolveDfsLoop(rem, alDel(visiting, mname), alTail(active), alPut(visited, mname, true), cnt, alCons([]any{mname, mpath, mtxt}, orderedRev), entryDir, libDir)
+			return xarResolveDfsLoop(
+				rem,
+				alDel(visiting, mname),
+				alTail(active),
+				alPut(visited, mname, true),
+				cnt,
+				alCons([]any{mname, mpath, mtxt}, orderedRev),
+				entryDir,
+				libDir,
+			)
 		} else {
 			depth := nth(2, fr)
 			if alHas(visited, mname) {
@@ -2194,20 +2277,36 @@ func xarResolveDfsLoop(stack []any, visiting XarStrSet, active XarStrList, visit
 			} else if (cnt >= 256) {
 				return alCons(nil, "Module error: resolved module count exceeds limit (256)")
 			} else {
-				return xarLetErrWith(e(alCons(nil, e)), (mpath(xarFindModFile(mname, entryDir, libDir)))(), xarLetOk(mtxt(xarTryReadFile(mpath))(info(xarScanFileImports(mpath, mtxt))), func() any {
-					inlines := alVecGetOr(info, 0, map[any]any{})
-					imps := alVecGetOr(info, 1, nil)
-					if (!(alHas(inlines, mname))) {
-						return alCons(nil, alCat("Module error: file ", mpath, " must declare (module ", mname, " ...)"))
-					} else if alTruthy(xarStrListContainsP(imps, mname)) {
-						return alCons(nil, alCat("Module error: circular import detected: ", mname, " -> ", mname))
-					} else {
-						extImps := xarFilterExtImportsLoop(imps, inlines, nil)
-						st1 := alCons([]any{alSym("finish"), mname, mpath, mtxt}, rem)
-						st2 := xarPushVisitFrames(reverse(extImps), alWrap((depth + 1)), st1)
-						return xarResolveDfsLoop(st2, alPut(visiting, mname, true), alCons(mname, active), visited, alWrap((cnt + 1)), orderedRev, entryDir, libDir)
-					}
-				}()))
+				return xarLetErrWith(
+					e(alCons(nil, e)),
+					(mpath(xarFindModFile(mname, entryDir, libDir)))(),
+					xarLetOk(
+						mtxt(xarTryReadFile(mpath))(info(xarScanFileImports(mpath, mtxt))),
+						func() any {
+							inlines := alVecGetOr(info, 0, map[any]any{})
+							imps := alVecGetOr(info, 1, nil)
+							if (!(alHas(inlines, mname))) {
+								return alCons(nil, alCat("Module error: file ", mpath, " must declare (module ", mname, " ...)"))
+							} else if alTruthy(xarStrListContainsP(imps, mname)) {
+								return alCons(nil, alCat("Module error: circular import detected: ", mname, " -> ", mname))
+							} else {
+								extImps := xarFilterExtImportsLoop(imps, inlines, nil)
+								st1 := alCons([]any{alSym("finish"), mname, mpath, mtxt}, rem)
+								st2 := xarPushVisitFrames(reverse(extImps), alWrap((depth + 1)), st1)
+								return xarResolveDfsLoop(
+									st2,
+									alPut(visiting, mname, true),
+									alCons(mname, active),
+									visited,
+									alWrap((cnt + 1)),
+									orderedRev,
+									entryDir,
+									libDir,
+								)
+							}
+						}(),
+					),
+				)
 			}
 		}
 	}
@@ -2216,24 +2315,33 @@ func xarResolveDfsLoop(stack []any, visiting XarStrSet, active XarStrList, visit
 // Read the script source and resolve all transitive imported modules into (t . #(src mods)).
 // !caps: (!fs-ro !try)
 func xarCollectScriptDeps(scriptPath string, libDir any) XarResult {
-	return xarLetOk(src(xarTryReadFile(scriptPath))(), func() any {
-		if (!alTruthy(xarMayHaveImportP(src))) {
-			return alCons(true, []any{src, nil})
-		} else {
-			return xarLetOk((info(xarScanFileImports(scriptPath, src)))(), func() any {
-				inlines := alVecGetOr(info, 0, map[any]any{})
-				imps := alVecGetOr(info, 1, nil)
-				extImps := xarFilterExtImportsLoop(imps, inlines, nil)
-				if (extImps == nil) {
-					return alCons(true, []any{src, nil})
-				} else {
-					entryDir := xarDirname(scriptPath)
-					initSt := xarPushVisitFrames(reverse(extImps), 1, nil)
-					return xarLetOk((mods(xarResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir)))(), alCons(true, []any{src, mods}))
-				}
-			}())
-		}
-	}())
+	return xarLetOk(
+		src(xarTryReadFile(scriptPath))(),
+		func() any {
+			if (!alTruthy(xarMayHaveImportP(src))) {
+				return alCons(true, []any{src, nil})
+			} else {
+				return xarLetOk(
+					(info(xarScanFileImports(scriptPath, src)))(),
+					func() any {
+						inlines := alVecGetOr(info, 0, map[any]any{})
+						imps := alVecGetOr(info, 1, nil)
+						extImps := xarFilterExtImportsLoop(imps, inlines, nil)
+						if (extImps == nil) {
+							return alCons(true, []any{src, nil})
+						} else {
+							entryDir := xarDirname(scriptPath)
+							initSt := xarPushVisitFrames(reverse(extImps), 1, nil)
+							return xarLetOk(
+								(mods(xarResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir)))(),
+								alCons(true, []any{src, mods}),
+							)
+						}
+					}(),
+				)
+			}
+		}(),
+	)
 }
 
 // Append length-framed module name and source byte entries onto the SHA-256 preimage list.
@@ -2486,10 +2594,16 @@ func xarResolveCacheDir(explicit any, repoRoot any, procEnv any, procSt XarVecRe
 			} else if alTruthy(xarStrContainsP(alTail(r), "Security error")) {
 				return r
 			} else {
-				return xarLetOk((tmpC(xarDefaultTmpCache(procEnv, procSt)))(), xarEnsureCacheDir(tmpC, procEnv, procSt, mnts))
+				return xarLetOk(
+					(tmpC(xarDefaultTmpCache(procEnv, procSt)))(),
+					xarEnsureCacheDir(tmpC, procEnv, procSt, mnts),
+				)
 			}
 		} else {
-			return xarLetOk((tmpC(xarDefaultTmpCache(procEnv, procSt)))(), xarEnsureCacheDir(tmpC, procEnv, procSt, mnts))
+			return xarLetOk(
+				(tmpC(xarDefaultTmpCache(procEnv, procSt)))(),
+				xarEnsureCacheDir(tmpC, procEnv, procSt, mnts),
+			)
 		}
 	}
 }
@@ -2695,53 +2809,57 @@ func xarRefreshHintBestEffort(cacheDir string, hintKey any, fullKey string) any 
 // Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
 // !caps: (!fs !exec !try)
 func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string) XarVecRes {
-	return xarLetOkWith(e([]any{alSym("sys-err"), e}), (stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(), func() any {
-		stagedBin := xarPathJoin(stageDir, "script")
-		stagedSha := xarPathJoin(stageDir, "script.sha256")
-		entry := xarPathJoin(cacheDir, alCat("script-", key))
-		sidecar := alCat(entry, ".sha256")
-		cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, stagedBin)
-		if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
-			xarRmTempDir(stageDir)
-			return cres
-		} else if (!alTruthy(xarRegularFileP(stagedBin))) {
-			xarRmTempDir(stageDir)
-			return []any{alSym("sys-err"), "compiler succeeded but produced no binary"}
-		} else if (!(alTruthy(xarEnsureFileMode(stagedBin, 448, "00700")))) {
-			xarRmTempDir(stageDir)
-			return []any{alSym("sys-err"), "failed to chmod 0700 staged script binary"}
-		} else {
-			br := xarTryMmapFile(stagedBin)
-			if (alHead(br) == nil) {
+	return xarLetOkWith(
+		e([]any{alSym("sys-err"), e}),
+		(stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(),
+		func() any {
+			stagedBin := xarPathJoin(stageDir, "script")
+			stagedSha := xarPathJoin(stageDir, "script.sha256")
+			entry := xarPathJoin(cacheDir, alCat("script-", key))
+			sidecar := alCat(entry, ".sha256")
+			cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, stagedBin)
+			if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
 				xarRmTempDir(stageDir)
-				return []any{alSym("sys-err"), alTail(br)}
+				return cres
+			} else if (!alTruthy(xarRegularFileP(stagedBin))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "compiler succeeded but produced no binary"}
+			} else if (!(alTruthy(xarEnsureFileMode(stagedBin, 448, "00700")))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "failed to chmod 0700 staged script binary"}
 			} else {
-				bsha := xarSha256Hex(alTail(br))
-				wr := xaTry(
-					func() any {
-						return bytesWriteFile(alCat(bsha, "\n"), stagedSha, 384)
-					},
-				)
-				if (!(alEq(alVecGetOr(wr, 0, alSym("err")), alSym("ok")))) {
+				br := xarTryMmapFile(stagedBin)
+				if (alHead(br) == nil) {
 					xarRmTempDir(stageDir)
-					return []any{alSym("sys-err"), "failed to write cache sha256 sidecar"}
-				} else if (!(alTruthy(xarEnsureFileMode(stagedSha, 384, "00600")))) {
-					xarRmTempDir(stageDir)
-					return []any{alSym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"}
-				} else if (!(alTruthy(sysRename(stagedSha, sidecar)))) {
-					xarRmTempDir(stageDir)
-					return []any{alSym("sys-err"), "failed to publish cache sha256 sidecar"}
-				} else if (!(alTruthy(sysRename(stagedBin, entry)))) {
-					xarRmTempDir(stageDir)
-					return []any{alSym("sys-err"), "failed to publish cached script binary"}
+					return []any{alSym("sys-err"), alTail(br)}
 				} else {
-					xarPublishHintInStage(stageDir, cacheDir, hintKey, key)
-					xarRmTempDir(stageDir)
-					return []any{alSym("ok"), entry}
+					bsha := xarSha256Hex(alTail(br))
+					wr := xaTry(
+						func() any {
+							return bytesWriteFile(alCat(bsha, "\n"), stagedSha, 384)
+						},
+					)
+					if (!(alEq(alVecGetOr(wr, 0, alSym("err")), alSym("ok")))) {
+						xarRmTempDir(stageDir)
+						return []any{alSym("sys-err"), "failed to write cache sha256 sidecar"}
+					} else if (!(alTruthy(xarEnsureFileMode(stagedSha, 384, "00600")))) {
+						xarRmTempDir(stageDir)
+						return []any{alSym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"}
+					} else if (!(alTruthy(sysRename(stagedSha, sidecar)))) {
+						xarRmTempDir(stageDir)
+						return []any{alSym("sys-err"), "failed to publish cache sha256 sidecar"}
+					} else if (!(alTruthy(sysRename(stagedBin, entry)))) {
+						xarRmTempDir(stageDir)
+						return []any{alSym("sys-err"), "failed to publish cached script binary"}
+					} else {
+						xarPublishHintInStage(stageDir, cacheDir, hintKey, key)
+						xarRmTempDir(stageDir)
+						return []any{alSym("ok"), entry}
+					}
 				}
 			}
-		}
-	}())
+		}(),
+	)
 }
 
 // Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
@@ -2810,18 +2928,22 @@ func xarReportCompileFail(cres XarVecRes) int64 {
 func xarRunNoCache(opts XarOpts, cli string, compiler string, libDir any) int64 {
 	scriptPath := alMapGetOr(opts, "script", "")
 	scriptArgs := alMapGetOr(opts, "script-args", nil)
-	return xarLetOkWith(e(xarErr(e, 1)), tmpDir(xarMktempDir("alien-run"))(), func() any {
-		tmpBin := xarPathJoin(tmpDir, "script")
-		cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin)
-		if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
-			xarRmTempDir(tmpDir)
-			return xarReportCompileFail(cres)
-		} else {
-			rc := xarRunCompiled(tmpBin, scriptPath, scriptArgs)
-			xarRmTempDir(tmpDir)
-			return rc
-		}
-	}())
+	return xarLetOkWith(
+		e(xarErr(e, 1)),
+		tmpDir(xarMktempDir("alien-run"))(),
+		func() any {
+			tmpBin := xarPathJoin(tmpDir, "script")
+			cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin)
+			if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
+				xarRmTempDir(tmpDir)
+				return xarReportCompileFail(cres)
+			} else {
+				rc := xarRunCompiled(tmpBin, scriptPath, scriptArgs)
+				xarRmTempDir(tmpDir)
+				return rc
+			}
+		}(),
+	)
 }
 
 // Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
@@ -2989,7 +3111,21 @@ func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, sr
 							if (candKey == nil) {
 								return alCons(alSym("miss"), nil)
 							} else {
-								return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, src, mods, uidStr)
+								return xarVerifyFastWarmEntry(
+									canonDir,
+									stDir0,
+									sent,
+									stSent,
+									rpComp,
+									stC1,
+									rpCli,
+									stC2,
+									candKey,
+									opts,
+									src,
+									mods,
+									uidStr,
+								)
 							}
 						}
 					}
@@ -3005,54 +3141,62 @@ func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoo
 	scriptPath := alMapGetOr(opts, "script", "")
 	scriptArgs := alMapGetOr(opts, "script-args", nil)
 	buildOnly := alMapGetOr(opts, "build-only", nil)
-	return xarLetOkWith(e(xarErr(e, 1)), (deps(xarCollectScriptDeps(scriptPath, libDir)))(), func() any {
-		src := alVecGetOr(deps, 0, "")
-		mods := alVecGetOr(deps, 1, nil)
-		rawCdir := xarPickFastCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt)
-		fast := xarTryFastWarmHit(rawCdir, opts, compiler, cli, src, mods, procEnv, procSt, mnts)
-		if alEq(alHead(fast), alSym("sec")) {
-			return xarErr(alTail(fast), 1)
-		} else if alEq(alHead(fast), alSym("hit")) {
-			binPath := alTail(fast)
-			if alTruthy(buildOnly) {
-				print(binPath)
-				return 0
-			} else {
-				return xarRunCompiled(binPath, scriptPath, scriptArgs)
-			}
-		} else {
-			return xarLetOkWith(e(xarErr(e, 1)), (cacheDir(xarResolveCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt, mnts)))(toolFp(xarStatFingerprint(compiler, cli))), func() any {
-				key := xarComputeCacheKey(opts, toolFp, src, mods)
-				hkey := xarMakeHintKey(opts, compiler, cli, src, mods)
-				hit := xarCacheCheck(cacheDir, key, procSt, mnts)
-				if (!(hit == nil)) {
-					binPath := alTail(hit)
-					xarRefreshHintBestEffort(cacheDir, hkey, key)
-					if alTruthy(buildOnly) {
-						print(binPath)
-						return 0
-					} else {
-						return xarRunCompiled(binPath, scriptPath, scriptArgs)
-					}
+	return xarLetOkWith(
+		e(xarErr(e, 1)),
+		(deps(xarCollectScriptDeps(scriptPath, libDir)))(),
+		func() any {
+			src := alVecGetOr(deps, 0, "")
+			mods := alVecGetOr(deps, 1, nil)
+			rawCdir := xarPickFastCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt)
+			fast := xarTryFastWarmHit(rawCdir, opts, compiler, cli, src, mods, procEnv, procSt, mnts)
+			if alEq(alHead(fast), alSym("sec")) {
+				return xarErr(alTail(fast), 1)
+			} else if alEq(alHead(fast), alSym("hit")) {
+				binPath := alTail(fast)
+				if alTruthy(buildOnly) {
+					print(binPath)
+					return 0
 				} else {
-					sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath)
-					if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
-						binPath := alVecGetOr(sres, 1, "")
-						if alTruthy(buildOnly) {
-							print(binPath)
-							return 0
-						} else {
-							return xarRunCompiled(binPath, scriptPath, scriptArgs)
-						}
-					} else if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("err")) {
-						return xarReportCompileFail(sres)
-					} else {
-						return xarErr(alVecGetOr(sres, 1, "cache compile error"), 1)
-					}
+					return xarRunCompiled(binPath, scriptPath, scriptArgs)
 				}
-			}())
-		}
-	}())
+			} else {
+				return xarLetOkWith(
+					e(xarErr(e, 1)),
+					(cacheDir(xarResolveCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt, mnts)))(toolFp(xarStatFingerprint(compiler, cli))),
+					func() any {
+						key := xarComputeCacheKey(opts, toolFp, src, mods)
+						hkey := xarMakeHintKey(opts, compiler, cli, src, mods)
+						hit := xarCacheCheck(cacheDir, key, procSt, mnts)
+						if (!(hit == nil)) {
+							binPath := alTail(hit)
+							xarRefreshHintBestEffort(cacheDir, hkey, key)
+							if alTruthy(buildOnly) {
+								print(binPath)
+								return 0
+							} else {
+								return xarRunCompiled(binPath, scriptPath, scriptArgs)
+							}
+						} else {
+							sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath)
+							if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
+								binPath := alVecGetOr(sres, 1, "")
+								if alTruthy(buildOnly) {
+									print(binPath)
+									return 0
+								} else {
+									return xarRunCompiled(binPath, scriptPath, scriptArgs)
+								}
+							} else if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("err")) {
+								return xarReportCompileFail(sres)
+							} else {
+								return xarErr(alVecGetOr(sres, 1, "cache compile error"), 1)
+							}
+						}
+					}(),
+				)
+			}
+		}(),
+	)
 }
 
 // Check whether a single capability token is one of the 9 supported static capability names.
@@ -3368,7 +3512,12 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 			)
 		},
 	)
-	st15 := xarStRecord(ok15, "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", func() any { if alTruthy(ok15) { return "5 over-mount cases verified" }; return "over-mount bypassed" }(), st0)
+	st15 := xarStRecord(
+		ok15,
+		"15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
+		func() any { if alTruthy(ok15) { return "5 over-mount cases verified" }; return "over-mount bypassed" }(),
+		st0,
+	)
 	hlCache := xarPathJoin(work, "hl_cache")
 	hlOther := xarPathJoin(work, "hl_other")
 	hlScript := xarPathJoin(work, "hl_s.aln")
@@ -3452,7 +3601,12 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 			)
 		},
 	)
-	st16 := xarStRecord(ok16, "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", func() any { if alTruthy(ok16) { return "hardlinks rejected & replaced" }; return alCat(in1, " -> ", in2, " -> ", in3, " / ", sh3, " -> ", sh4) }(), st15)
+	st16 := xarStRecord(
+		ok16,
+		"16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
+		func() any { if alTruthy(ok16) { return "hardlinks rejected & replaced" }; return alCat(in1, " -> ", in2, " -> ", in3, " / ", sh3, " -> ", sh4) }(),
+		st15,
+	)
 	rpFile := xarPathJoin(work, "rp_reg_file")
 	rpDir := xarPathJoin(work, "rp_real_dir")
 	rpBad := xarPathJoin(work, "rp_bad_slash")
@@ -3475,19 +3629,39 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 		(!(rpDirC == nil)) &&
 		alEqual(xarRealpath(rpGood), rpDirC) &&
 		alEqual(xarRealpath(rpGoodCh), rpDirC))
-	st17 := xarStRecord(ok17, "17. xar-realpath preserves trailing '/' on symlink targets", func() any { if alTruthy(ok17) { return "file/ -> nil, dir/ -> dir" }; return "trailing-slash mismatch" }(), st16)
+	st17 := xarStRecord(
+		ok17,
+		"17. xar-realpath preserves trailing '/' on symlink targets",
+		func() any { if alTruthy(ok17) { return "file/ -> nil, dir/ -> dir" }; return "trailing-slash mismatch" }(),
+		st16,
+	)
 	f3Sh := alCat("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; ", "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; ", "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; ", "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; ", "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; ", "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; ", "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); ", "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); ", "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; ", "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; ", "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; ", "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; ", "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; ", "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; ", "exit 0")
 	r18 := xarStExec([]any{"/bin/sh", "-c", f3Sh, "_", work, selfExe, cli, compiler, fastScript, cacheDir})
 	ok18 := (alVecGetOr(r18, 0, 1) == 0)
-	st18 := xarStRecord(ok18, "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", func() any { if alTruthy(ok18) { return "CWD hijack & lib injection blocked" }; return alCat("rc=", alStr(alVecGetOr(r18, 0, -1)), " ", alVecGetOr(r18, 2, "")) }(), st17)
+	st18 := xarStRecord(
+		ok18,
+		"18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
+		func() any { if alTruthy(ok18) { return "CWD hijack & lib injection blocked" }; return alCat("rc=", alStr(alVecGetOr(r18, 0, -1)), " ", alVecGetOr(r18, 2, "")) }(),
+		st17,
+	)
 	f4Sh := alCat("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; ", "mkdir -p \"$w/fp/build\"; ", "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; ", "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; ", "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; ", "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); ", "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; ", "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; ", "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; ", "exit 0")
 	r19 := xarStExec([]any{"/bin/sh", "-c", f4Sh, "_", work, selfExe, cli, compiler})
 	ok19 := (alVecGetOr(r19, 0, 1) == 0)
-	st19 := xarStRecord(ok19, "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", func() any { if alTruthy(ok19) { return "same-size/mtime swap caused cache miss" }; return alCat("rc=", alStr(alVecGetOr(r19, 0, -1))) }(), st18)
+	st19 := xarStRecord(
+		ok19,
+		"19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
+		func() any { if alTruthy(ok19) { return "same-size/mtime swap caused cache miss" }; return alCat("rc=", alStr(alVecGetOr(r19, 0, -1))) }(),
+		st18,
+	)
 	f11Sh := alCat("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; ", "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; ", "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; ", "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); ", "[ \"$out\" = \"UNSET\" ]")
 	r20 := xarStExec(append([]any{"/bin/sh", "-c", f11Sh, "_", work, cacheDir}, base))
 	ok20 := (alVecGetOr(r20, 0, 1) == 0)
-	st20 := xarStRecord(ok20, "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", func() any { if alTruthy(ok20) { return "ALIEN_SCRIPT_PATH=UNSET" }; return alCat("rc=", alStr(alVecGetOr(r20, 0, -1)), " ", alVecGetOr(r20, 2, "")) }(), st19)
+	st20 := xarStRecord(
+		ok20,
+		"20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
+		func() any { if alTruthy(ok20) { return "ALIEN_SCRIPT_PATH=UNSET" }; return alCat("rc=", alStr(alVecGetOr(r20, 0, -1)), " ", alVecGetOr(r20, 2, "")) }(),
+		st19,
+	)
 	return st20
 }
 
@@ -3524,7 +3698,12 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 			)
 		},
 	)
-	st10 := xarStRecord(ok10, "10. --caps static isolation (pure ok, !io rejected under none)", alCat("pure=", alStr(alVecGetOr(r10Pure, 0, -1)), ", io/none=", alStr(alVecGetOr(r10Io, 0, -1)), ", io/io=", alStr(alVecGetOr(r10IoOk, 0, -1))), st0)
+	st10 := xarStRecord(
+		ok10,
+		"10. --caps static isolation (pure ok, !io rejected under none)",
+		alCat("pure=", alStr(alVecGetOr(r10Pure, 0, -1)), ", io/none=", alStr(alVecGetOr(r10Io, 0, -1)), ", io/io=", alStr(alVecGetOr(r10IoOk, 0, -1))),
+		st0,
+	)
 	r11Ok := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--check-contracts", ccScript}))
 	r11Req := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--check-contracts", ccScript, "req"}))
 	r11Ens := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--check-contracts", ccScript, "ens"}))
@@ -3554,7 +3733,12 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 			)
 		},
 	)
-	st11 := xarStRecord(ok11, "11. --check-contracts catches requires & ensures violations", alCat("ok=", alStr(alVecGetOr(r11Ok, 0, -1)), ", req=", alStr(alVecGetOr(r11Req, 0, -1)), ", ens=", alStr(alVecGetOr(r11Ens, 0, -1))), st10)
+	st11 := xarStRecord(
+		ok11,
+		"11. --check-contracts catches requires & ensures violations",
+		alCat("ok=", alStr(alVecGetOr(r11Ok, 0, -1)), ", req=", alStr(alVecGetOr(r11Req, 0, -1)), ", ens=", alStr(alVecGetOr(r11Ens, 0, -1))),
+		st10,
+	)
 	bBase := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", ioScript}))
 	bO2 := xarStExec(append(base, []any{"--cache-dir", cacheDir, "-O2", "--build-only", ioScript}))
 	bCaps := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--caps", "io", "--build-only", ioScript}))
@@ -3617,7 +3801,12 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 			)
 		},
 	)
-	st12 := xarStRecord(ok12, "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast", func() any { if alTruthy(ok12) { return "6 distinct 0700/0600 entries" }; return "cache key collision or build error" }(), st11)
+	st12 := xarStRecord(
+		ok12,
+		"12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast",
+		func() any { if alTruthy(ok12) { return "6 distinct 0700/0600 entries" }; return "cache key collision or build error" }(),
+		st11,
+	)
 	spScript := xarPathJoin(work, "script_path_check.aln")
 	_wsp := writeFile(
 		spScript,
@@ -3636,454 +3825,560 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 		alEqual(alVecGetOr(r13Warm, 1, ""), "fast-ok\n") &&
 		(alVecGetOr(r13Warm, 3, 0) < alVecGetOr(r13Cold, 3, 0)) &&
 		(alVecGetOr(r13Warm, 3, 0) < 50000000))
-	st13 := xarStRecord(ok13, "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", alCat("cold=", xarFormatMs(alVecGetOr(r13Cold, 3, 0)), "ms, warm=", xarFormatMs(alVecGetOr(r13Warm, 3, 0)), "ms"), st12)
+	st13 := xarStRecord(
+		ok13,
+		"13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
+		alCat("cold=", xarFormatMs(alVecGetOr(r13Cold, 3, 0)), "ms, warm=", xarFormatMs(alVecGetOr(r13Warm, 3, 0)), "ms"),
+		st12,
+	)
 	return st13
 }
 
 // Execute the 20-check built-in self-test suite in an isolated temporary workspace.
 // !caps: (!io !fs !exec !try)
 func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int64 {
-	return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, "alien CLI", "--cli", mnts)))(
-		compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, "compiler", "--compiler", mnts)),
-		work(xarMktempDir("alien-run-selftest")),
-	), func() any {
-		procEnv := xarLoadProcEnv()
-		gcSize := alMapGetOr(opts, "gc-size", nil)
-		cliRp := xarRealpath(cli)
-		compRp := xarRealpath(compiler)
-		cliAbs := func() any { if (!(cliRp == nil)) { return cliRp }; return cli }()
-		compAbs := func() any { if (!(compRp == nil)) { return compRp }; return compiler }()
-		rawBase := xarStBaseCmd(selfExe, cliAbs, compAbs, gcSize)
-		base := func() any { if alEqual(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1") { return append([]any{"/usr/bin/env", "-u", "ALIEN_SCRIPT_NO_CACHE"}, rawBase) }; return rawBase }()
-		libDir := xarPathJoin(work, "lib")
-		subDir := xarPathJoin(libDir, "sub")
-		cacheDir := xarPathJoin(work, "cache")
-		tmpRoot := xarPathJoin(work, "tmproot")
-		realSymTgt := xarPathJoin(work, "real_cache")
-		symCache := xarPathJoin(work, "sym_cache")
-		symWork := xarPathJoin(work, "sym_work")
-		symLib := xarPathJoin(work, "sym_lib")
-		unusedCache := xarPathJoin(work, "unused_nocache_dir")
-		modLeaf := xarPathJoin(subDir, "leaf.aln")
-		modWrap := xarPathJoin(libDir, "wrap.aln")
-		appScript := xarPathJoin(work, "app.aln")
-		argsScript := xarPathJoin(work, "args.aln")
-		exitScript := xarPathJoin(work, "exit_code.aln")
-		notcScript := xarPathJoin(work, "notc.aln")
-		sysMkdir(libDir)
-		sysMkdir(subDir)
-		sysMkdir(tmpRoot)
-		sysMkdir(realSymTgt)
-		sysExec([]any{"ln", "-s", realSymTgt, symCache}, "")
-		sysExec([]any{"ln", "-s", work, symWork}, "")
-		sysExec([]any{"ln", "-s", libDir, symLib}, "")
-		writeFile(modLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n")
-		writeFile(
-			modWrap,
-			"(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n",
-		)
-		writeFile(
-			appScript,
-			"(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n",
-		)
-		writeFile(
-			argsScript,
-			"(def xa-cli-main () !io\n  (print (format-sexp (cdr (sys-argv))))\n  0)\n",
-		)
-		writeFile(
-			exitScript,
-			"(def xa-cli-main () !io\n  (let ((a (cdr (sys-argv))))\n    (if (null a) 0 (string-to-number (car a)))))\n",
-		)
-		writeFile(
-			notcScript,
-			"(def f ((xs (list i64))) -> i64 (len xs))\n(def xa-cli-main () !io\n  (print (str (f (list \"a\" \"b\"))))\n  0)\n",
-		)
-		cmdApp := append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, appScript})
-		r1 := xarStExec(cmdApp)
-		b1 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
-		bin1 := xarTrim(alVecGetOr(b1, 1, ""))
-		stamp1 := xarStInodeStamp(bin1)
-		ok1 := alAnd(
-			(alVecGetOr(r1, 0, 1) == 0),
-			func() any {
-				return alAnd(
-					alEqual(alVecGetOr(r1, 1, ""), "val=15\n"),
-					func() any {
-						return alAnd(
-							(alVecGetOr(b1, 0, 1) == 0),
-							func() any {
-								return alAnd(xarRegularFileP(bin1), func() any { return xarRegularFileP(alCat(bin1, ".sha256")) })
-							},
-						)
-					},
-				)
-			},
-		)
-		st1 := xarStRecord(ok1, "1. cold compile + transitive --lib-dir import", alCat("cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"), []any{0, 0})
-		r2 := xarStExec(cmdApp)
-		stamp2 := xarStInodeStamp(bin1)
-		ok2 := ((alVecGetOr(r2, 0, 1) == 0) &&
-			alEqual(alVecGetOr(r2, 1, ""), "val=15\n") &&
-			(alLen(stamp1) > 0) &&
-			alEqual(stamp1, stamp2) &&
-			(alVecGetOr(r2, 3, 0) < alVecGetOr(r1, 3, 0)))
-		st2 := xarStRecord(ok2, "2. warm cache hit (reused + faster)", alCat("warm=", xarFormatMs(alVecGetOr(r2, 3, 0)), "ms vs cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"), st1)
-		writeFile(
-			appScript,
-			"(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n",
-		)
-		r3 := xarStExec(cmdApp)
-		b3 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
-		bin3 := xarTrim(alVecGetOr(b3, 1, ""))
-		ok3 := ((alVecGetOr(r3, 0, 1) == 0) &&
-			alEqual(alVecGetOr(r3, 1, ""), "val2=15\n") &&
-			(!(alEqual(bin3, bin1))))
-		st3 := xarStRecord(ok3, "3. cache invalidation on script change", func() any { if alTruthy(ok3) { return "new cache key" }; return alCat("out=", alVecGetOr(r3, 1, "")) }(), st2)
-		writeFile(modLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n")
-		r4 := xarStExec(cmdApp)
-		b4 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
-		bin4 := xarTrim(alVecGetOr(b4, 1, ""))
-		ok4 := ((alVecGetOr(r4, 0, 1) == 0) &&
-			alEqual(alVecGetOr(r4, 1, ""), "val2=42\n") &&
-			(!(alEqual(bin4, bin3))))
-		st4 := xarStRecord(ok4, "4. cache invalidation on transitive module change", func() any { if alTruthy(ok4) { return "new cache key" }; return alCat("out=", alVecGetOr(r4, 1, "")) }(), st3)
-		r5a := xarStExec(append(
-			base,
-			[]any{"--cache-dir", cacheDir, argsScript, "--help", "--unknown", "-h", "--", "-j", "4"},
-		))
-		r5b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--", argsScript, "--help"}))
-		ok5 := ((alVecGetOr(r5a, 0, 1) == 0) &&
-			alEqual(alVecGetOr(r5a, 1, ""), "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") &&
-			(alVecGetOr(r5b, 0, 1) == 0) &&
-			alEqual(alVecGetOr(r5b, 1, ""), "(\"--help\")\n"))
-		st5 := xarStRecord(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", func() any { if alTruthy(ok5) { return "forwarded exact" }; return alCat("out=", alVecGetOr(r5a, 1, "")) }(), st4)
-		e0 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "0"}))
-		e1 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "1"}))
-		e2 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "2"}))
-		e42 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "42"}))
-		ok6 := ((alVecGetOr(e0, 0, 1) == 0) &&
-			(alVecGetOr(e1, 0, 0) == 1) &&
-			(alVecGetOr(e2, 0, 0) == 2) &&
-			(alVecGetOr(e42, 0, 0) == 42))
-		st6 := xarStRecord(ok6, "6. exact exit code propagation (0, 1, 2, 42)", alCat(alStr(alVecGetOr(e0, 0, -1)), ",", alStr(alVecGetOr(e1, 0, -1)), ",", alStr(alVecGetOr(e2, 0, -1)), ",", alStr(alVecGetOr(e42, 0, -1))), st5)
-		b7 := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", argsScript}))
-		bin7 := xarStripOneNl(alVecGetOr(b7, 1, ""))
-		d7 := func() any { if ((alVecGetOr(b7, 0, 1) == 0) && alTruthy(xarAbsPathP(bin7)) && alTruthy(xarExecutableP(bin7))) { return xarStExec([]any{bin7, "direct", "--ok"}) }; return []any{1, "", "", 0} }()
-		bad7 := xarStExec(append(base, []any{"--build-only", "--no-cache", argsScript}))
-		ok7 := ((alVecGetOr(b7, 0, 1) == 0) &&
-			(alVecGetOr(d7, 0, 1) == 0) &&
-			alEqual(alVecGetOr(d7, 1, ""), "(\"direct\" \"--ok\")\n") &&
-			(alVecGetOr(bad7, 0, 0) == 2))
-		st7 := xarStRecord(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", func() any { if alTruthy(ok7) { return "verified" }; return alCat("rc=", alStr(alVecGetOr(b7, 0, -1)), "/", alStr(alVecGetOr(d7, 0, -1)), "/", alStr(alVecGetOr(bad7, 0, -1))) }(), st6)
-		r8a := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", argsScript, "nocache"}))
-		left8a := xarStDirEntryCount(tmpRoot)
-		r8b := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", exitScript, "42"}))
-		left8b := xarStDirEntryCount(tmpRoot)
-		r8c := xarStExecEnvNocache(tmpRoot, append(rawBase, []any{"--cache-dir", unusedCache, argsScript, "env-nocache"}))
-		left8c := xarStDirEntryCount(tmpRoot)
-		r8d := xarStExecEnvNocache(tmpRoot, append(rawBase, []any{"--cache-dir", cacheDir, "--build-only", argsScript}))
-		ok8 := alAnd(
-			(alVecGetOr(r8a, 0, 1) == 0),
-			func() any {
-				return alAnd(
-					alEqual(alVecGetOr(r8a, 1, ""), "(\"nocache\")\n"),
-					func() any {
-						return alAnd(
-							(left8a == 0),
-							func() any {
-								return alAnd(
-									(alVecGetOr(r8b, 0, 0) == 42),
-									func() any {
-										return alAnd(
-											(left8b == 0),
-											func() any {
-												return alAnd(
-													(alVecGetOr(r8c, 0, 1) == 0),
-													func() any {
-														return alAnd(
-															alEqual(alVecGetOr(r8c, 1, ""), "(\"env-nocache\")\n"),
-															func() any {
-																return alAnd(
-																	(left8c == 0),
-																	func() any {
-																		return alAnd(
-																			(!alTruthy(xarDirP(unusedCache))),
-																			func() any {
-																				return alAnd(
-																					(alVecGetOr(r8d, 0, 1) == 0),
-																					func() any {
-																						return xarRegularFileP(xarStripOneNl(alVecGetOr(r8d, 1, "")))
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		st8 := xarStRecord(ok8, "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", alCat("leftover=", alStr(left8a), ",", alStr(left8b), ",", alStr(left8c)), st7)
-		r9a := xarStExec(append(base, []any{"--cache-dir", symCache, argsScript}))
-		r9b := xarStExec(append(base, []any{"--cache-dir", alCat(symCache, " "), argsScript}))
-		r9c := xarStExec(append(
-			[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symCache},
-			base,
-			[]any{"--cache-dir", "relcache", argsScript},
-		))
-		r9e := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/sub"), argsScript}))
-		dangSym := xarPathJoin(work, "dang_sym")
-		_ds9 := sysExec([]any{"ln", "-s", xarPathJoin(realSymTgt, "nonexistent"), dangSym}, "")
-		r9j := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/.."), argsScript}))
-		r9k := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/.."), argsScript}))
-		r9l := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/../sub"), argsScript}))
-		sgidParent := xarPathJoin(work, "sgid_parent")
-		_sg1 := sysMkdir(sgidParent)
-		_sg2 := sysExec([]any{"chmod", "2755", "--", sgidParent}, "")
-		r9d := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(sgidParent, "subcache"), argsScript, "sgid-ok"}))
-		realCwd9 := xarPathJoin(work, "real_cwd9")
-		dangPwd9 := xarPathJoin(work, "dangling_pwd9")
-		_rc9 := sysMkdir(realCwd9)
-		_dp9 := sysExec([]any{"ln", "-s", xarPathJoin(work, "no_such_dir/../real_cwd9"), dangPwd9}, "")
-		r9f := xarStExec(append(
-			[]any{
-				"/bin/sh",
-				"-c",
-				"CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"",
-				"_",
-				realCwd9,
-				dangPwd9,
-			},
-			base,
-			[]any{"--cache-dir", "okcache", argsScript, "dpwd-ok"},
-		))
-		r9g := xarStExec(append(
-			[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symWork},
-			base,
-			[]any{"--lib-dir", "lib", "--cache-dir", cacheDir, "./app.aln"},
-		))
-		r9h := xarStExec(append(
-			[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
-			base,
-			[]any{"--lib-dir", "sym_lib", "--cache-dir", cacheDir, "./app.aln"},
-		))
-		r9i := xarStExec(append(
-			[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
-			base,
-			[]any{"--lib-dir", "ghost/../sym_lib", "--cache-dir", cacheDir, "./app.aln"},
-		))
-		r9m := xarStExec(append(
-			[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
-			base,
-			[]any{"--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", cacheDir, "./app.aln"},
-		))
-		tgtCnt := xarStDirEntryCount(realSymTgt)
-		ok9 := alAnd(
-			(!(alVecGetOr(r9a, 0, 0) == 0)),
-			func() any {
-				return alAnd(
-					xarStrContainsP(alVecGetOr(r9a, 2, ""), "symlink"),
-					func() any {
-						return alAnd(
-							(alVecGetOr(r9b, 0, 1) == 0),
-							func() any {
-								return alAnd(
-									(tgtCnt == 0),
-									func() any {
-										return alAnd(
-											(!(alVecGetOr(r9c, 0, 0) == 0)),
-											func() any {
-												return alAnd(
-													xarStrContainsP(alVecGetOr(r9c, 2, ""), "symlink"),
-													func() any {
-														return alAnd(
-															(!(alVecGetOr(r9e, 0, 0) == 0)),
-															func() any {
-																return alAnd(
-																	xarStrContainsP(alVecGetOr(r9e, 2, ""), "symlink"),
-																	func() any {
-																		return alAnd(
-																			(!(alVecGetOr(r9j, 0, 0) == 0)),
-																			func() any {
-																				return alAnd(
-																					xarStrContainsP(alVecGetOr(r9j, 2, ""), "symlink"),
-																					func() any {
-																						return alAnd(
-																							(!(alVecGetOr(r9k, 0, 0) == 0)),
-																							func() any {
-																								return alAnd(
-																									xarStrContainsP(alVecGetOr(r9k, 2, ""), "symlink"),
-																									func() any {
-																										return alAnd(
-																											(!(alVecGetOr(r9l, 0, 0) == 0)),
-																											func() any {
-																												return alAnd(
-																													xarStrContainsP(alVecGetOr(r9l, 2, ""), "symlink"),
-																													func() any {
-																														return alAnd(
-																															(alVecGetOr(r9d, 0, 1) == 0),
-																															func() any {
-																																return alAnd(
-																																	alEqual(alVecGetOr(r9d, 1, ""), "(\"sgid-ok\")\n"),
-																																	func() any {
-																																		return alAnd(
-																																			(alVecGetOr(r9f, 0, 1) == 0),
-																																			func() any {
-																																				return alAnd(
-																																					alEqual(alVecGetOr(r9f, 1, ""), "(\"dpwd-ok\")\n"),
-																																					func() any {
-																																						return alAnd(
-																																							(alVecGetOr(r9g, 0, 1) == 0),
-																																							func() any {
-																																								return alAnd(
-																																									alEqual(alVecGetOr(r9g, 1, ""), "val2=42\n"),
-																																									func() any {
-																																										return alAnd(
-																																											(!(alVecGetOr(r9h, 0, 0) == 0)),
-																																											func() any {
-																																												return alAnd(
-																																													xarStrContainsP(alVecGetOr(r9h, 2, ""), "symlink"),
-																																													func() any {
-																																														return alAnd(
-																																															(!(alVecGetOr(r9i, 0, 0) == 0)),
-																																															func() any {
-																																																return alAnd(
-																																																	xarStrContainsP(alVecGetOr(r9i, 2, ""), "symlink"),
-																																																	func() any {
-																																																		return alAnd(
-																																																			(!(alVecGetOr(r9m, 0, 0) == 0)),
-																																																			func() any {
-																																																				return xarStrContainsP(alVecGetOr(r9m, 2, ""), "symlink")
-																																																			},
-																																																		)
-																																																	},
-																																																)
-																																															},
-																																														)
-																																													},
-																																												)
-																																											},
-																																										)
-																																									},
-																																								)
-																																							},
-																																						)
-																																					},
-																																				)
-																																			},
-																																		)
-																																	},
-																																)
-																															},
-																														)
-																													},
-																												)
-																											},
-																										)
-																									},
-																								)
-																							},
-																						)
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		st9 := xarStRecord(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", alCat("rc=", alStr(alVecGetOr(r9a, 0, -1)), "/", alStr(alVecGetOr(r9c, 0, -1)), "/", alStr(alVecGetOr(r9e, 0, -1)), "/", alStr(alVecGetOr(r9g, 0, -1)), "/", alStr(alVecGetOr(r9h, 0, -1)), "/", alStr(alVecGetOr(r9i, 0, -1)), ", target-entries=", alStr(tgtCnt)), st8)
-		st13 := xarStRunSafetyAndSpeed(base, work, cacheDir, st9)
-		r14a := xarStExec(append(base, []any{"--cache-dir", cacheDir, notcScript}))
-		r14b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--no-typecheck", notcScript}))
-		r14c := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", "--no-typecheck", notcScript}))
-		b14a := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", argsScript}))
-		b14b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--no-typecheck", "--build-only", argsScript}))
-		bin14a := xarStripOneNl(alVecGetOr(b14a, 1, ""))
-		bin14b := xarStripOneNl(alVecGetOr(b14b, 1, ""))
-		ok14 := alAnd(
-			(!(alVecGetOr(r14a, 0, 0) == 0)),
-			func() any {
-				return alAnd(
-					alOr(
-						xarStrContainsP(alVecGetOr(r14a, 2, ""), "Type error"),
+	return xarLetOkWith(
+		e(xarErr(e, 1)),
+		(cli(
+			xarResolveTool(
+				alMapGetOr(opts, "cli", nil),
+				selfDir,
+				[]any{"alien"},
+				"alien CLI",
+				"--cli",
+				mnts,
+			),
+		))(
+			compiler(
+				xarResolveTool(
+					alMapGetOr(opts, "compiler", nil),
+					selfDir,
+					[]any{"alien-compiler", "xa_stage2"},
+					"compiler",
+					"--compiler",
+					mnts,
+				),
+			),
+			work(xarMktempDir("alien-run-selftest")),
+		),
+		func() any {
+			procEnv := xarLoadProcEnv()
+			gcSize := alMapGetOr(opts, "gc-size", nil)
+			cliRp := xarRealpath(cli)
+			compRp := xarRealpath(compiler)
+			cliAbs := func() any { if (!(cliRp == nil)) { return cliRp }; return cli }()
+			compAbs := func() any { if (!(compRp == nil)) { return compRp }; return compiler }()
+			rawBase := xarStBaseCmd(selfExe, cliAbs, compAbs, gcSize)
+			base := func() any { if alEqual(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1") { return append([]any{"/usr/bin/env", "-u", "ALIEN_SCRIPT_NO_CACHE"}, rawBase) }; return rawBase }()
+			libDir := xarPathJoin(work, "lib")
+			subDir := xarPathJoin(libDir, "sub")
+			cacheDir := xarPathJoin(work, "cache")
+			tmpRoot := xarPathJoin(work, "tmproot")
+			realSymTgt := xarPathJoin(work, "real_cache")
+			symCache := xarPathJoin(work, "sym_cache")
+			symWork := xarPathJoin(work, "sym_work")
+			symLib := xarPathJoin(work, "sym_lib")
+			unusedCache := xarPathJoin(work, "unused_nocache_dir")
+			modLeaf := xarPathJoin(subDir, "leaf.aln")
+			modWrap := xarPathJoin(libDir, "wrap.aln")
+			appScript := xarPathJoin(work, "app.aln")
+			argsScript := xarPathJoin(work, "args.aln")
+			exitScript := xarPathJoin(work, "exit_code.aln")
+			notcScript := xarPathJoin(work, "notc.aln")
+			sysMkdir(libDir)
+			sysMkdir(subDir)
+			sysMkdir(tmpRoot)
+			sysMkdir(realSymTgt)
+			sysExec([]any{"ln", "-s", realSymTgt, symCache}, "")
+			sysExec([]any{"ln", "-s", work, symWork}, "")
+			sysExec([]any{"ln", "-s", libDir, symLib}, "")
+			writeFile(modLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n")
+			writeFile(
+				modWrap,
+				"(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n",
+			)
+			writeFile(
+				appScript,
+				"(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n",
+			)
+			writeFile(
+				argsScript,
+				"(def xa-cli-main () !io\n  (print (format-sexp (cdr (sys-argv))))\n  0)\n",
+			)
+			writeFile(
+				exitScript,
+				"(def xa-cli-main () !io\n  (let ((a (cdr (sys-argv))))\n    (if (null a) 0 (string-to-number (car a)))))\n",
+			)
+			writeFile(
+				notcScript,
+				"(def f ((xs (list i64))) -> i64 (len xs))\n(def xa-cli-main () !io\n  (print (str (f (list \"a\" \"b\"))))\n  0)\n",
+			)
+			cmdApp := append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, appScript})
+			r1 := xarStExec(cmdApp)
+			b1 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
+			bin1 := xarTrim(alVecGetOr(b1, 1, ""))
+			stamp1 := xarStInodeStamp(bin1)
+			ok1 := alAnd(
+				(alVecGetOr(r1, 0, 1) == 0),
+				func() any {
+					return alAnd(
+						alEqual(alVecGetOr(r1, 1, ""), "val=15\n"),
 						func() any {
-							return xarStrContainsP(alVecGetOr(r14a, 1, ""), "Type error")
+							return alAnd(
+								(alVecGetOr(b1, 0, 1) == 0),
+								func() any {
+									return alAnd(xarRegularFileP(bin1), func() any { return xarRegularFileP(alCat(bin1, ".sha256")) })
+								},
+							)
 						},
-					),
-					func() any {
-						return alAnd(
-							(alVecGetOr(r14b, 0, 1) == 0),
-							func() any {
-								return alAnd(
-									alEqual(alVecGetOr(r14b, 1, ""), "2\n"),
-									func() any {
-										return alAnd(
-											(alVecGetOr(r14c, 0, 1) == 0),
-											func() any {
-												return alAnd(
-													alEqual(alVecGetOr(r14c, 1, ""), "2\n"),
-													func() any {
-														return alAnd(
-															(alVecGetOr(b14a, 0, 1) == 0),
-															func() any {
-																return alAnd(
-																	(alVecGetOr(b14b, 0, 1) == 0),
-																	func() any {
-																		return alAnd(
-																			xarRegularFileP(bin14a),
-																			func() any {
-																				return alAnd(xarRegularFileP(bin14b), func() any { return (!(alEqual(bin14a, bin14b))) })
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
+					)
+				},
+			)
+			st1 := xarStRecord(
+				ok1,
+				"1. cold compile + transitive --lib-dir import",
+				alCat("cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"),
+				[]any{0, 0},
+			)
+			r2 := xarStExec(cmdApp)
+			stamp2 := xarStInodeStamp(bin1)
+			ok2 := ((alVecGetOr(r2, 0, 1) == 0) &&
+				alEqual(alVecGetOr(r2, 1, ""), "val=15\n") &&
+				(alLen(stamp1) > 0) &&
+				alEqual(stamp1, stamp2) &&
+				(alVecGetOr(r2, 3, 0) < alVecGetOr(r1, 3, 0)))
+			st2 := xarStRecord(
+				ok2,
+				"2. warm cache hit (reused + faster)",
+				alCat("warm=", xarFormatMs(alVecGetOr(r2, 3, 0)), "ms vs cold=", xarFormatMs(alVecGetOr(r1, 3, 0)), "ms"),
+				st1,
+			)
+			writeFile(
+				appScript,
+				"(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n",
+			)
+			r3 := xarStExec(cmdApp)
+			b3 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
+			bin3 := xarTrim(alVecGetOr(b3, 1, ""))
+			ok3 := ((alVecGetOr(r3, 0, 1) == 0) &&
+				alEqual(alVecGetOr(r3, 1, ""), "val2=15\n") &&
+				(!(alEqual(bin3, bin1))))
+			st3 := xarStRecord(
+				ok3,
+				"3. cache invalidation on script change",
+				func() any { if alTruthy(ok3) { return "new cache key" }; return alCat("out=", alVecGetOr(r3, 1, "")) }(),
+				st2,
+			)
+			writeFile(modLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n")
+			r4 := xarStExec(cmdApp)
+			b4 := xarStExec(append(base, []any{"--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript}))
+			bin4 := xarTrim(alVecGetOr(b4, 1, ""))
+			ok4 := ((alVecGetOr(r4, 0, 1) == 0) &&
+				alEqual(alVecGetOr(r4, 1, ""), "val2=42\n") &&
+				(!(alEqual(bin4, bin3))))
+			st4 := xarStRecord(
+				ok4,
+				"4. cache invalidation on transitive module change",
+				func() any { if alTruthy(ok4) { return "new cache key" }; return alCat("out=", alVecGetOr(r4, 1, "")) }(),
+				st3,
+			)
+			r5a := xarStExec(
+				append(
+					base,
+					[]any{"--cache-dir", cacheDir, argsScript, "--help", "--unknown", "-h", "--", "-j", "4"},
+				),
+			)
+			r5b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--", argsScript, "--help"}))
+			ok5 := ((alVecGetOr(r5a, 0, 1) == 0) &&
+				alEqual(alVecGetOr(r5a, 1, ""), "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") &&
+				(alVecGetOr(r5b, 0, 1) == 0) &&
+				alEqual(alVecGetOr(r5b, 1, ""), "(\"--help\")\n"))
+			st5 := xarStRecord(
+				ok5,
+				"5. verbatim argument forwarding (--help/--unknown/--)",
+				func() any { if alTruthy(ok5) { return "forwarded exact" }; return alCat("out=", alVecGetOr(r5a, 1, "")) }(),
+				st4,
+			)
+			e0 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "0"}))
+			e1 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "1"}))
+			e2 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "2"}))
+			e42 := xarStExec(append(base, []any{"--cache-dir", cacheDir, exitScript, "42"}))
+			ok6 := ((alVecGetOr(e0, 0, 1) == 0) &&
+				(alVecGetOr(e1, 0, 0) == 1) &&
+				(alVecGetOr(e2, 0, 0) == 2) &&
+				(alVecGetOr(e42, 0, 0) == 42))
+			st6 := xarStRecord(
+				ok6,
+				"6. exact exit code propagation (0, 1, 2, 42)",
+				alCat(alStr(alVecGetOr(e0, 0, -1)), ",", alStr(alVecGetOr(e1, 0, -1)), ",", alStr(alVecGetOr(e2, 0, -1)), ",", alStr(alVecGetOr(e42, 0, -1))),
+				st5,
+			)
+			b7 := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", argsScript}))
+			bin7 := xarStripOneNl(alVecGetOr(b7, 1, ""))
+			d7 := func() any { if ((alVecGetOr(b7, 0, 1) == 0) && alTruthy(xarAbsPathP(bin7)) && alTruthy(xarExecutableP(bin7))) { return xarStExec([]any{bin7, "direct", "--ok"}) }; return []any{1, "", "", 0} }()
+			bad7 := xarStExec(append(base, []any{"--build-only", "--no-cache", argsScript}))
+			ok7 := ((alVecGetOr(b7, 0, 1) == 0) &&
+				(alVecGetOr(d7, 0, 1) == 0) &&
+				alEqual(alVecGetOr(d7, 1, ""), "(\"direct\" \"--ok\")\n") &&
+				(alVecGetOr(bad7, 0, 0) == 2))
+			st7 := xarStRecord(
+				ok7,
+				"7. --build-only direct exec + --no-cache conflict (rc=2)",
+				func() any { if alTruthy(ok7) { return "verified" }; return alCat("rc=", alStr(alVecGetOr(b7, 0, -1)), "/", alStr(alVecGetOr(d7, 0, -1)), "/", alStr(alVecGetOr(bad7, 0, -1))) }(),
+				st6,
+			)
+			r8a := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", argsScript, "nocache"}))
+			left8a := xarStDirEntryCount(tmpRoot)
+			r8b := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", exitScript, "42"}))
+			left8b := xarStDirEntryCount(tmpRoot)
+			r8c := xarStExecEnvNocache(
+				tmpRoot,
+				append(rawBase, []any{"--cache-dir", unusedCache, argsScript, "env-nocache"}),
+			)
+			left8c := xarStDirEntryCount(tmpRoot)
+			r8d := xarStExecEnvNocache(
+				tmpRoot,
+				append(rawBase, []any{"--cache-dir", cacheDir, "--build-only", argsScript}),
+			)
+			ok8 := alAnd(
+				(alVecGetOr(r8a, 0, 1) == 0),
+				func() any {
+					return alAnd(
+						alEqual(alVecGetOr(r8a, 1, ""), "(\"nocache\")\n"),
+						func() any {
+							return alAnd(
+								(left8a == 0),
+								func() any {
+									return alAnd(
+										(alVecGetOr(r8b, 0, 0) == 42),
+										func() any {
+											return alAnd(
+												(left8b == 0),
+												func() any {
+													return alAnd(
+														(alVecGetOr(r8c, 0, 1) == 0),
+														func() any {
+															return alAnd(
+																alEqual(alVecGetOr(r8c, 1, ""), "(\"env-nocache\")\n"),
+																func() any {
+																	return alAnd(
+																		(left8c == 0),
+																		func() any {
+																			return alAnd(
+																				(!alTruthy(xarDirP(unusedCache))),
+																				func() any {
+																					return alAnd(
+																						(alVecGetOr(r8d, 0, 1) == 0),
+																						func() any {
+																							return xarRegularFileP(xarStripOneNl(alVecGetOr(r8d, 1, "")))
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			st8 := xarStRecord(
+				ok8,
+				"8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup",
+				alCat("leftover=", alStr(left8a), ",", alStr(left8b), ",", alStr(left8c)),
+				st7,
+			)
+			r9a := xarStExec(append(base, []any{"--cache-dir", symCache, argsScript}))
+			r9b := xarStExec(append(base, []any{"--cache-dir", alCat(symCache, " "), argsScript}))
+			r9c := xarStExec(
+				append(
+					[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symCache},
+					base,
+					[]any{"--cache-dir", "relcache", argsScript},
+				),
+			)
+			r9e := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/sub"), argsScript}))
+			dangSym := xarPathJoin(work, "dang_sym")
+			_ds9 := sysExec([]any{"ln", "-s", xarPathJoin(realSymTgt, "nonexistent"), dangSym}, "")
+			r9j := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/.."), argsScript}))
+			r9k := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/.."), argsScript}))
+			r9l := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/../sub"), argsScript}))
+			sgidParent := xarPathJoin(work, "sgid_parent")
+			_sg1 := sysMkdir(sgidParent)
+			_sg2 := sysExec([]any{"chmod", "2755", "--", sgidParent}, "")
+			r9d := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(sgidParent, "subcache"), argsScript, "sgid-ok"}))
+			realCwd9 := xarPathJoin(work, "real_cwd9")
+			dangPwd9 := xarPathJoin(work, "dangling_pwd9")
+			_rc9 := sysMkdir(realCwd9)
+			_dp9 := sysExec([]any{"ln", "-s", xarPathJoin(work, "no_such_dir/../real_cwd9"), dangPwd9}, "")
+			r9f := xarStExec(
+				append(
+					[]any{
+						"/bin/sh",
+						"-c",
+						"CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"",
+						"_",
+						realCwd9,
+						dangPwd9,
 					},
-				)
-			},
-		)
-		st14 := xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(), st13)
-		stFinal := xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st14)
-		xarRmTempDir(work)
-		print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
-		if (alVecGetOr(stFinal, 1, 1) == 0) {
-			return 0
-		} else {
-			return 1
-		}
-	}())
+					base,
+					[]any{"--cache-dir", "okcache", argsScript, "dpwd-ok"},
+				),
+			)
+			r9g := xarStExec(
+				append(
+					[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symWork},
+					base,
+					[]any{"--lib-dir", "lib", "--cache-dir", cacheDir, "./app.aln"},
+				),
+			)
+			r9h := xarStExec(
+				append(
+					[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
+					base,
+					[]any{"--lib-dir", "sym_lib", "--cache-dir", cacheDir, "./app.aln"},
+				),
+			)
+			r9i := xarStExec(
+				append(
+					[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
+					base,
+					[]any{"--lib-dir", "ghost/../sym_lib", "--cache-dir", cacheDir, "./app.aln"},
+				),
+			)
+			r9m := xarStExec(
+				append(
+					[]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work},
+					base,
+					[]any{"--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", cacheDir, "./app.aln"},
+				),
+			)
+			tgtCnt := xarStDirEntryCount(realSymTgt)
+			ok9 := alAnd(
+				(!(alVecGetOr(r9a, 0, 0) == 0)),
+				func() any {
+					return alAnd(
+						xarStrContainsP(alVecGetOr(r9a, 2, ""), "symlink"),
+						func() any {
+							return alAnd(
+								(alVecGetOr(r9b, 0, 1) == 0),
+								func() any {
+									return alAnd(
+										(tgtCnt == 0),
+										func() any {
+											return alAnd(
+												(!(alVecGetOr(r9c, 0, 0) == 0)),
+												func() any {
+													return alAnd(
+														xarStrContainsP(alVecGetOr(r9c, 2, ""), "symlink"),
+														func() any {
+															return alAnd(
+																(!(alVecGetOr(r9e, 0, 0) == 0)),
+																func() any {
+																	return alAnd(
+																		xarStrContainsP(alVecGetOr(r9e, 2, ""), "symlink"),
+																		func() any {
+																			return alAnd(
+																				(!(alVecGetOr(r9j, 0, 0) == 0)),
+																				func() any {
+																					return alAnd(
+																						xarStrContainsP(alVecGetOr(r9j, 2, ""), "symlink"),
+																						func() any {
+																							return alAnd(
+																								(!(alVecGetOr(r9k, 0, 0) == 0)),
+																								func() any {
+																									return alAnd(
+																										xarStrContainsP(alVecGetOr(r9k, 2, ""), "symlink"),
+																										func() any {
+																											return alAnd(
+																												(!(alVecGetOr(r9l, 0, 0) == 0)),
+																												func() any {
+																													return alAnd(
+																														xarStrContainsP(alVecGetOr(r9l, 2, ""), "symlink"),
+																														func() any {
+																															return alAnd(
+																																(alVecGetOr(r9d, 0, 1) == 0),
+																																func() any {
+																																	return alAnd(
+																																		alEqual(alVecGetOr(r9d, 1, ""), "(\"sgid-ok\")\n"),
+																																		func() any {
+																																			return alAnd(
+																																				(alVecGetOr(r9f, 0, 1) == 0),
+																																				func() any {
+																																					return alAnd(
+																																						alEqual(alVecGetOr(r9f, 1, ""), "(\"dpwd-ok\")\n"),
+																																						func() any {
+																																							return alAnd(
+																																								(alVecGetOr(r9g, 0, 1) == 0),
+																																								func() any {
+																																									return alAnd(
+																																										alEqual(alVecGetOr(r9g, 1, ""), "val2=42\n"),
+																																										func() any {
+																																											return alAnd(
+																																												(!(alVecGetOr(r9h, 0, 0) == 0)),
+																																												func() any {
+																																													return alAnd(
+																																														xarStrContainsP(alVecGetOr(r9h, 2, ""), "symlink"),
+																																														func() any {
+																																															return alAnd(
+																																																(!(alVecGetOr(r9i, 0, 0) == 0)),
+																																																func() any {
+																																																	return alAnd(
+																																																		xarStrContainsP(alVecGetOr(r9i, 2, ""), "symlink"),
+																																																		func() any {
+																																																			return alAnd(
+																																																				(!(alVecGetOr(r9m, 0, 0) == 0)),
+																																																				func() any {
+																																																					return xarStrContainsP(alVecGetOr(r9m, 2, ""), "symlink")
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			st9 := xarStRecord(
+				ok9,
+				"9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
+				alCat("rc=", alStr(alVecGetOr(r9a, 0, -1)), "/", alStr(alVecGetOr(r9c, 0, -1)), "/", alStr(alVecGetOr(r9e, 0, -1)), "/", alStr(alVecGetOr(r9g, 0, -1)), "/", alStr(alVecGetOr(r9h, 0, -1)), "/", alStr(alVecGetOr(r9i, 0, -1)), ", target-entries=", alStr(tgtCnt)),
+				st8,
+			)
+			st13 := xarStRunSafetyAndSpeed(base, work, cacheDir, st9)
+			r14a := xarStExec(append(base, []any{"--cache-dir", cacheDir, notcScript}))
+			r14b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--no-typecheck", notcScript}))
+			r14c := xarStExecTmpdir(tmpRoot, append(base, []any{"--no-cache", "--no-typecheck", notcScript}))
+			b14a := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--build-only", argsScript}))
+			b14b := xarStExec(append(base, []any{"--cache-dir", cacheDir, "--no-typecheck", "--build-only", argsScript}))
+			bin14a := xarStripOneNl(alVecGetOr(b14a, 1, ""))
+			bin14b := xarStripOneNl(alVecGetOr(b14b, 1, ""))
+			ok14 := alAnd(
+				(!(alVecGetOr(r14a, 0, 0) == 0)),
+				func() any {
+					return alAnd(
+						alOr(
+							xarStrContainsP(alVecGetOr(r14a, 2, ""), "Type error"),
+							func() any {
+								return xarStrContainsP(alVecGetOr(r14a, 1, ""), "Type error")
+							},
+						),
+						func() any {
+							return alAnd(
+								(alVecGetOr(r14b, 0, 1) == 0),
+								func() any {
+									return alAnd(
+										alEqual(alVecGetOr(r14b, 1, ""), "2\n"),
+										func() any {
+											return alAnd(
+												(alVecGetOr(r14c, 0, 1) == 0),
+												func() any {
+													return alAnd(
+														alEqual(alVecGetOr(r14c, 1, ""), "2\n"),
+														func() any {
+															return alAnd(
+																(alVecGetOr(b14a, 0, 1) == 0),
+																func() any {
+																	return alAnd(
+																		(alVecGetOr(b14b, 0, 1) == 0),
+																		func() any {
+																			return alAnd(
+																				xarRegularFileP(bin14a),
+																				func() any {
+																					return alAnd(xarRegularFileP(bin14b), func() any { return (!(alEqual(bin14a, bin14b))) })
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			st14 := xarStRecord(
+				ok14,
+				"14. --no-typecheck bypass + cache key separation",
+				func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(),
+				st13,
+			)
+			stFinal := xarStRunAuditChecks(
+				selfExe,
+				cliAbs,
+				compAbs,
+				base,
+				work,
+				cacheDir,
+				xarPathJoin(work, "fast_hello.aln"),
+				st14,
+			)
+			xarRmTempDir(work)
+			print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
+			if (alVecGetOr(stFinal, 1, 1) == 0) {
+				return 0
+			} else {
+				return 1
+			}
+		}(),
+	)
 }
 
 // Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
@@ -4095,49 +4390,81 @@ func xaCliMain() int64 {
 	if (args == nil) {
 		return xarErr("no script given (use --help for usage)", 2)
 	} else {
-		return xarLetOkWith(e(xarErr(e, 2)), (opts(xarParseArgsLoop(args, xarDefaultOpts())))(), func() any {
-			if alTruthy(alMapGetOr(opts, "help", nil)) {
-				return xarPrintHelp()
-			} else if alTruthy(alMapGetOr(opts, "self-test", nil)) {
-				selfExe := xarRealSelfExe(argv0)
-				selfDir := func() any { if alTruthy(xarAbsPathP(selfExe)) { return xarDirname(selfExe) }; return "" }()
-				mnts := xarLoadMountinfo()
-				return xarRunSelfTest(opts, selfExe, selfDir, mnts)
-			} else if (alTruthy(alMapGetOr(opts, "build-only", nil)) && alTruthy(alMapGetOr(opts, "no-cache", nil))) {
-				return xarErr("--build-only cannot be combined with --no-cache", 2)
-			} else if (alMapGetOr(opts, "script", nil) == nil) {
-				return xarErr("missing <script.aln> (use --help for usage)", 2)
-			} else {
-				scriptPath := alMapGetOr(opts, "script", "")
-				if ((alLen(scriptPath) == 0) || alTruthy(xarHasBadCtrlP(scriptPath))) {
-					return xarErr("invalid script path", 1)
-				} else if (!alTruthy(xarRegularFileP(scriptPath))) {
-					return xarErr(alCat("script file not found or not a regular file: ", scriptPath), 1)
-				} else {
-					selfDir := xarRealSelfDir(argv0)
-					procEnv := xarLoadProcEnv()
-					procSt := xarLoadProcStatus()
+		return xarLetOkWith(
+			e(xarErr(e, 2)),
+			(opts(xarParseArgsLoop(args, xarDefaultOpts())))(),
+			func() any {
+				if alTruthy(alMapGetOr(opts, "help", nil)) {
+					return xarPrintHelp()
+				} else if alTruthy(alMapGetOr(opts, "self-test", nil)) {
+					selfExe := xarRealSelfExe(argv0)
+					selfDir := func() any { if alTruthy(xarAbsPathP(selfExe)) { return xarDirname(selfExe) }; return "" }()
 					mnts := xarLoadMountinfo()
-					return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, "compiler", "--compiler", mnts))), func() any {
-						repoRoot := xarDetectRepoRoot(selfDir, cli)
-						return xarLetOkWith(e(xarErr(e, 1)), (libDir(xarResolveLibDir(alMapGetOr(opts, "lib-dir", nil), repoRoot)))(), func() any {
-							envNoCache := alEqual(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1")
-							noCache := alOr(
-								alMapGetOr(opts, "no-cache", nil),
-								func() any {
-									return alAnd(envNoCache, func() any { return (!(alTruthy(alMapGetOr(opts, "build-only", nil)))) })
-								},
-							)
-							if alTruthy(noCache) {
-								return xarRunNoCache(opts, cli, compiler, libDir)
-							} else {
-								return xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts)
-							}
-						}())
-					}())
+					return xarRunSelfTest(opts, selfExe, selfDir, mnts)
+				} else if (alTruthy(alMapGetOr(opts, "build-only", nil)) && alTruthy(alMapGetOr(opts, "no-cache", nil))) {
+					return xarErr("--build-only cannot be combined with --no-cache", 2)
+				} else if (alMapGetOr(opts, "script", nil) == nil) {
+					return xarErr("missing <script.aln> (use --help for usage)", 2)
+				} else {
+					scriptPath := alMapGetOr(opts, "script", "")
+					if ((alLen(scriptPath) == 0) || alTruthy(xarHasBadCtrlP(scriptPath))) {
+						return xarErr("invalid script path", 1)
+					} else if (!alTruthy(xarRegularFileP(scriptPath))) {
+						return xarErr(alCat("script file not found or not a regular file: ", scriptPath), 1)
+					} else {
+						selfDir := xarRealSelfDir(argv0)
+						procEnv := xarLoadProcEnv()
+						procSt := xarLoadProcStatus()
+						mnts := xarLoadMountinfo()
+						return xarLetOkWith(
+							e(xarErr(e, 1)),
+							(cli(
+								xarResolveTool(
+									alMapGetOr(opts, "cli", nil),
+									selfDir,
+									[]any{"alien"},
+									"alien CLI",
+									"--cli",
+									mnts,
+								),
+							))(
+								compiler(
+									xarResolveTool(
+										alMapGetOr(opts, "compiler", nil),
+										selfDir,
+										[]any{"alien-compiler", "xa_stage2"},
+										"compiler",
+										"--compiler",
+										mnts,
+									),
+								),
+							),
+							func() any {
+								repoRoot := xarDetectRepoRoot(selfDir, cli)
+								return xarLetOkWith(
+									e(xarErr(e, 1)),
+									(libDir(xarResolveLibDir(alMapGetOr(opts, "lib-dir", nil), repoRoot)))(),
+									func() any {
+										envNoCache := alEqual(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1")
+										noCache := alOr(
+											alMapGetOr(opts, "no-cache", nil),
+											func() any {
+												return alAnd(envNoCache, func() any { return (!(alTruthy(alMapGetOr(opts, "build-only", nil)))) })
+											},
+										)
+										if alTruthy(noCache) {
+											return xarRunNoCache(opts, cli, compiler, libDir)
+										} else {
+											return xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts)
+										}
+									}(),
+								)
+							}(),
+						)
+					}
 				}
-			}
-		}())
+			}(),
+		)
 	}
 }
 

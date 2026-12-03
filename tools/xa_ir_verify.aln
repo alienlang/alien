@@ -2165,7 +2165,12 @@
               (lo (fxand disp 7))
               (bk (xav-vk-get vk base))
               (bnfx (xav-nfx-p nfx base))
-              (is-ptr-tag (or (and (fx= base 12) (not (fx= lo 0)))
+              (is-static-tag (and (not (null prev-ins))
+                                  (fx= (car prev-ins) 15)
+                                  (fx= (nth 1 prev-ins) base)
+                                  (xav-static-data-tag-p (nth 2 prev-ins) disp code-lbls)))
+              (is-ptr-tag (or is-static-tag
+                              (and (fx= base 12) (not (fx= lo 0)))
                               (and (fx= base 10) (not (fx= lo 0)) r10-alloc)))
               (k (cond
                    (is-ptr-tag 1)

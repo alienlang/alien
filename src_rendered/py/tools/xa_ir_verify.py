@@ -3012,10 +3012,27 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
         lo = (disp & 7)
         bk = xav_vk_get(vk, base)
         bnfx = xav_nfx_p(nfx, base)
+        is_static_tag = (
+            (
+                (
+                    xav_static_data_tag_p(nth(2, prev_ins), disp, code_lbls)
+                    if al_num_eq(nth(1, prev_ins), base)
+                    else None
+                )
+                if al_num_eq(head(prev_ins), 15)
+                else None
+            )
+            if (not (prev_ins is None))
+            else None
+        )
         is_ptr_tag = (
-            True
-            if (al_num_eq(base, 12) and (not al_num_eq(lo, 0)))
-            else ((r10_alloc if (not al_num_eq(lo, 0)) else None) if al_num_eq(base, 10) else None)
+            is_static_tag
+            if al_truthy(is_static_tag)
+            else (
+                True
+                if (al_num_eq(base, 12) and (not al_num_eq(lo, 0)))
+                else ((r10_alloc if (not al_num_eq(lo, 0)) else None) if al_num_eq(base, 10) else None)
+            )
         )
         k = (1 if al_truthy(is_ptr_tag) else (2 if (al_num_eq(base, 12) and al_num_eq(lo, 0)) else (2 if al_num_eq(bk, 2) else (2 if (not al_num_eq(lo, 0)) else (2 if (al_truthy(bnfx) and (not al_num_eq(disp, 0))) else (1 if al_num_eq(bk, 1) else 3))))))
         dnfx = (

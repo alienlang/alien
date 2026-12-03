@@ -186,7 +186,7 @@ xar_bytes_to_hex_loop(B, I, N, Acc) ->
                 B,
                 al_wrap((I + 1)),
                 N,
-                [xar_hex_nibble((C band 15)) | [xar_hex_nibble(((C bsr 4) band 15)) | Acc]]
+                [xar_hex_nibble((C band 15)) | al_cons(xar_hex_nibble(((C bsr 4) band 15)), Acc)]
             )
     end.
 
@@ -449,10 +449,10 @@ xar_split_slashes_loop(S, Start, N, Acc) ->
         false ->
             Hit = bytes_find_byte(S, Start, 47),
             case (Hit < 0) of
-                true -> lists:reverse([al_sub(S, Start, N) | Acc]);
+                true -> lists:reverse(al_cons(al_sub(S, Start, N), Acc));
                 false -> case (Hit =:= Start) of
                     true -> xar_split_slashes_loop(S, al_wrap((Start + 1)), N, Acc);
-                    false -> xar_split_slashes_loop(S, al_wrap((Hit + 1)), N, [al_sub(S, Start, Hit) | Acc])
+                    false -> xar_split_slashes_loop(S, al_wrap((Hit + 1)), N, al_cons(al_sub(S, Start, Hit), Acc))
                 end
             end
     end.
@@ -480,13 +480,13 @@ xar_has_dot_seg_p(Segs) ->
 xar_try_read_file(Path) ->
     R = al_try(fun() -> read_file(Path) end),
     case (al_vec_get_or(R, 0, err) =:= ok) of
-        true -> [true | al_vec_get_or(R, 1, "")];
+        true -> al_cons(true, al_vec_get_or(R, 1, ""));
         false ->
             Ev = al_vec_get_or(R, 1, "read error"),
-            [nil | ("cannot read " ++ Path ++ ": " ++ case is_list(Ev) of
+            al_cons(nil, ("cannot read " ++ Path ++ ": " ++ case is_list(Ev) of
     true -> Ev;
     false -> format_sexp(Ev)
-end)]
+end))
     end.
 
 %% Safely read a regular file via non-blocking mmap-file under xa-try, returning (t . bytes) or (nil . msg).
@@ -495,13 +495,13 @@ end)]
 xar_try_mmap_file(Path) ->
     R = al_try(fun() -> mmap_file(Path) end),
     case (al_vec_get_or(R, 0, err) =:= ok) of
-        true -> [true | al_vec_get_or(R, 1, "")];
+        true -> al_cons(true, al_vec_get_or(R, 1, ""));
         false ->
             Ev = al_vec_get_or(R, 1, "read error"),
-            [nil | ("cannot read " ++ Path ++ ": " ++ case is_list(Ev) of
+            al_cons(nil, ("cannot read " ++ Path ++ ": " ++ case is_list(Ev) of
     true -> Ev;
     false -> format_sexp(Ev)
-end)]
+end))
     end.
 
 %% Read /proc/self/environ once for zero-fork environment lookups, returning (t . buf) or nil.
@@ -527,7 +527,7 @@ xar_proc_env_find_loop(Buf, Pos, N, Name, Nlen) ->
             case ((Elen > Nlen) andalso
                 (al_at(Buf, al_wrap((Pos + Nlen))) =:= 61) andalso
                 al_truthy(string_eq_at(Buf, Pos, Name))) of
-                true -> [true | al_sub(Buf, al_wrap((Pos + al_wrap((Nlen + 1)))), End)];
+                true -> al_cons(true, al_sub(Buf, al_wrap((Pos + al_wrap((Nlen + 1)))), End));
                 false -> xar_proc_env_find_loop(Buf, al_wrap((End + 1)), N, Name, Nlen)
             end
     end.
@@ -556,7 +556,7 @@ xar_getenv(ProcEnv, Name) ->
 xar_split_ws_loop(S, I, N, Start, Acc) ->
     case (I >= N) of
         true -> lists:reverse(case (I > Start) of
-    true -> [al_sub(S, Start, I) | Acc];
+    true -> al_cons(al_sub(S, Start, I), Acc);
     false -> Acc
 end);
         false -> case ((al_at(S, I) =:= 32) orelse (al_at(S, I) =:= 9)) of
@@ -566,7 +566,7 @@ end);
                 N,
                 al_wrap((I + 1)),
                 case (I > Start) of
-                    true -> [al_sub(S, Start, I) | Acc];
+                    true -> al_cons(al_sub(S, Start, I), Acc);
                     false -> Acc
                 end
             );
@@ -579,7 +579,7 @@ xar_parse_proc_status_loop(Buf, Pos, N, UidLine, CapLine) ->
     case ((Pos >= N) orelse
         ((not (UidLine =:= nil orelse UidLine =:= [])) andalso
             (not (CapLine =:= nil orelse CapLine =:= [])))) of
-        true -> [UidLine | CapLine];
+        true -> al_cons(UidLine, CapLine);
         false ->
             Nl = bytes_find_byte(Buf, Pos, 10),
             End = case (Nl < 0) of
@@ -737,7 +737,7 @@ xar_mountinfo_tail_in_line(Buf, Pos, End) ->
                         true -> al_sub(Buf, SbS, End);
                         false -> ""
                     end,
-                    [Ft | SbOpts]
+                    al_cons(Ft, SbOpts)
             end
     end.
 
@@ -745,7 +745,7 @@ xar_mountinfo_tail_in_line(Buf, Pos, End) ->
 %% Returns (t . entries) where each entry is #(mid pid mlen opts fstype sb-opts), or (nil . nil) on malformed matching lines.
 xar_mount_collect_loop(Buf, Pos, N, P, Plen, Acc) ->
     case (Pos >= N) of
-        true -> [true | lists:reverse(Acc)];
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Nl = bytes_find_byte(Buf, Pos, 10),
             End = case (Nl < 0) of
@@ -799,7 +799,7 @@ xar_mount_collect_loop(Buf, Pos, N, P, Plen, Acc) ->
                                         N,
                                         P,
                                         Plen,
-                                        [al_vec([Mid, Pid, al_wrap((MpE - MpS)), al_sub(Buf, OptS, OptE), al_car(Tail), al_cdr(Tail)]) | Acc]
+                                        al_cons(al_vec([Mid, Pid, al_wrap((MpE - MpS)), al_sub(Buf, OptS, OptE), al_car(Tail), al_cdr(Tail)]), Acc)
                                     )
                             end
                         end
@@ -842,7 +842,7 @@ xar_mount_find_same_child_loop(Xs, CurMid, CurMlen, Hit) ->
         true ->
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> [none];
-                false -> [ok | Hit]
+                false -> al_cons(ok, Hit)
             end;
         false ->
             M = al_car(Xs),
@@ -866,7 +866,7 @@ xar_mount_find_shallow_child_loop(Xs, CurMid, CurMlen, Best, BestMlen, Ambig) ->
                 true -> [ambig];
                 false -> case (Best =:= nil orelse Best =:= []) of
                     true -> [none];
-                    false -> [ok | Best]
+                    false -> al_cons(ok, Best)
                 end
             end;
         false ->
@@ -1215,7 +1215,7 @@ xar_walk_abs_symlink_stack(Segs, Stk) ->
                     St = xar_try_lstat(Next),
                     case al_truthy(xar_symlink_stat_p(St)) of
                         true -> Next;
-                        false -> xar_walk_abs_symlink_stack(Rem, [Next | Stk])
+                        false -> xar_walk_abs_symlink_stack(Rem, al_cons(Next, Stk))
                     end
                 end
             end
@@ -1240,7 +1240,7 @@ xar_walk_rel_symlink_stack(Segs, Stk) ->
                                 true -> "..";
                                 false -> (al_cdr(al_car(Stk)) ++ "/..")
                             end,
-                            xar_walk_rel_symlink_stack(Rem, [[".." | Next] | Stk])
+                            xar_walk_rel_symlink_stack(Rem, al_cons(al_cons("..", Next), Stk))
                     end;
                     false -> Next_1 = case (Stk =:= nil orelse Stk =:= []) of
                         true -> Seg;
@@ -1249,7 +1249,7 @@ xar_walk_rel_symlink_stack(Segs, Stk) ->
                     St = xar_try_lstat(Next_1),
                     case al_truthy(xar_symlink_stat_p(St)) of
                         true -> Next_1;
-                        false -> xar_walk_rel_symlink_stack(Rem, [[Seg | Next_1] | Stk])
+                        false -> xar_walk_rel_symlink_stack(Rem, al_cons(al_cons(Seg, Next_1), Stk))
                     end
                 end
             end
@@ -1388,7 +1388,7 @@ xar_join_abs_all(Dir, Names, Acc) ->
                 true -> xar_path_join(Dir, al_car(Names));
                 false -> ""
             end,
-            xar_join_abs_all(Dir, al_cdr(Names), [P | Acc])
+            xar_join_abs_all(Dir, al_cdr(Names), al_cons(P, Acc))
     end.
 
 %% Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
@@ -1433,29 +1433,29 @@ xar_resolve_tool(Explicit, SelfDir, Names, Label, Flag, Mnts) ->
     case (not (Explicit =:= nil orelse Explicit =:= [])) of
         true ->
             case ((al_len(Explicit) =:= 0) orelse al_truthy(xar_has_bad_ctrl_p(Explicit))) of
-                true -> [nil | (Label ++ " binary path is invalid")];
+                true -> al_cons(nil, (Label ++ " binary path is invalid"));
                 false -> Ep = xar_explicit_path(Explicit),
                 case (not al_truthy(xar_regular_file_p(Ep))) of
-                    true -> [nil | (Label ++ " binary not found: " ++ Explicit)];
+                    true -> al_cons(nil, (Label ++ " binary not found: " ++ Explicit));
                     false -> case (not al_truthy(xar_exec_ok_p(Ep, Mnts))) of
-                        true -> [nil | (Label ++ " binary is not executable: " ++ Explicit)];
+                        true -> al_cons(nil, (Label ++ " binary is not executable: " ++ Explicit));
                         false -> Rp = xar_realpath(Ep),
-                        [true | case (not (Rp =:= nil orelse Rp =:= [])) of
+                        al_cons(true, case (not (Rp =:= nil orelse Rp =:= [])) of
     true -> Rp;
     false -> Ep
-end]
+end)
                     end
                 end
             end;
         false ->
             Sib = xar_probe_exec(xar_join_abs_all(SelfDir, Names, nil), Mnts),
             case (not (Sib =:= nil orelse Sib =:= [])) of
-                true -> [true | Sib];
+                true -> al_cons(true, Sib);
                 false ->
                     Wh = xar_which_first(Names),
                     case (not (Wh =:= nil orelse Wh =:= [])) of
-                        true -> [true | Wh];
-                        false -> [nil | ("no native " ++ al_list_head_or(Names, Label) ++ " found (pass " ++ Flag ++ " <path> or run 'make all')")]
+                        true -> al_cons(true, Wh);
+                        false -> al_cons(nil, ("no native " ++ al_list_head_or(Names, Label) ++ " found (pass " ++ Flag ++ " <path> or run 'make all')"))
                     end
             end
     end.
@@ -1490,13 +1490,13 @@ xar_detect_repo_root(SelfDir, CliPath) ->
 xar_resolve_lib_dir(Explicit, RepoRoot) ->
     case (not (Explicit =:= nil orelse Explicit =:= [])) of
         true -> case ((al_len(Explicit) =:= 0) orelse al_truthy(xar_has_bad_ctrl_p(Explicit))) of
-            true -> [nil | ("--lib-dir is invalid: " ++ Explicit)];
+            true -> al_cons(nil, ("--lib-dir is invalid: " ++ Explicit));
             false -> Shit = xar_mod_path_symlink_hit(Explicit),
             case (not (Shit =:= nil orelse Shit =:= [])) of
-                true -> [nil | ("Security error: refusing symlinked --lib-dir path: " ++ Shit)];
+                true -> al_cons(nil, ("Security error: refusing symlinked --lib-dir path: " ++ Shit));
                 false -> case (not al_truthy(xar_dir_p(Explicit))) of
-                    true -> [nil | ("--lib-dir is not an existing directory: " ++ Explicit)];
-                    false -> [true | Explicit]
+                    true -> al_cons(nil, ("--lib-dir is not an existing directory: " ++ Explicit));
+                    false -> al_cons(true, Explicit)
                 end
             end
         end;
@@ -1504,7 +1504,7 @@ xar_resolve_lib_dir(Explicit, RepoRoot) ->
             true -> [true];
             false -> Cand = xar_path_join(RepoRoot, "lib"),
             case (al_truthy(xar_dir_p(Cand)) andalso al_null(xar_mod_path_symlink_hit(Cand))) of
-                true -> [true | Cand];
+                true -> al_cons(true, Cand);
                 false -> [true]
             end
         end
@@ -1527,8 +1527,8 @@ xar_mktemp_dir(Pfx) ->
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
     case ((Rc =:= 0) andalso (al_len(Out) > 0)) of
-        true -> [true | Out];
-        false -> [nil | "failed to create private temporary directory"]
+        true -> al_cons(true, Out);
+        false -> al_cons(nil, "failed to create private temporary directory")
     end.
 
 %% Create a mode-0700 private staging directory inside parent so atomic renames stay on one filesystem.
@@ -1549,8 +1549,8 @@ xar_mktemp_dir_in(Parent, Pfx) ->
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
     case ((Rc =:= 0) andalso (al_len(Out) > 0)) of
-        true -> [true | Out];
-        false -> [nil | "failed to create staging directory in cache"]
+        true -> al_cons(true, Out);
+        false -> al_cons(nil, "failed to create staging directory in cache")
     end.
 
 %% Recursively delete a temporary directory created by alien-run.
@@ -1610,13 +1610,21 @@ xar_split_byte_loop(S, Start, N, Sep, OmitFinalEmpty, Acc) ->
         true ->
             lists:reverse(case al_truthy(OmitFinalEmpty) of
     true -> Acc;
-    false -> ["" | Acc]
+    false -> al_cons("", Acc)
 end);
         false ->
             Hit = bytes_find_byte(S, Start, Sep),
             case (Hit < 0) of
-                true -> lists:reverse([al_sub(S, Start, N) | Acc]);
-                false -> xar_split_byte_loop(S, al_wrap((Hit + 1)), N, Sep, OmitFinalEmpty, [al_sub(S, Start, Hit) | Acc])
+                true -> lists:reverse(al_cons(al_sub(S, Start, N), Acc));
+                false ->
+                    xar_split_byte_loop(
+                        S,
+                        al_wrap((Hit + 1)),
+                        N,
+                        Sep,
+                        OmitFinalEmpty,
+                        al_cons(al_sub(S, Start, Hit), Acc)
+                    )
             end
     end.
 
@@ -1668,7 +1676,7 @@ xar_parse_stat_lines_loop(Lines, Acc) ->
             Rec = xar_parse_stat_rec(al_car(Lines)),
             case (Rec =:= nil orelse Rec =:= []) of
                 true -> nil;
-                false -> xar_parse_stat_lines_loop(al_cdr(Lines), [Rec | Acc])
+                false -> xar_parse_stat_lines_loop(al_cdr(Lines), al_cons(Rec, Acc))
             end
     end.
 
@@ -1680,12 +1688,12 @@ xar_stat_batch(FollowP, Paths) ->
         true -> "-Lc";
         false -> "-c"
     end,
-    Cmd = ["stat" | [Flag | ["%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z" | ["--" | Paths]]]],
+    Cmd = ["stat" | [Flag | ["%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z" | al_cons("--", Paths)]]],
     Ex = sys_exec(Cmd, ""),
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
     case (not (Rc =:= 0)) of
-        true -> [nil | "stat failed"];
+        true -> al_cons(nil, "stat failed");
         false ->
             Lines = xar_split_byte_loop(Out, 0, al_len(Out), 10, true, nil),
             Recs = case (al_len(Lines) =:= al_len(Paths)) of
@@ -1693,8 +1701,8 @@ xar_stat_batch(FollowP, Paths) ->
                 false -> nil
             end,
             case (Recs =:= nil orelse Recs =:= []) of
-                true -> [nil | "unexpected stat output"];
-                false -> [true | Recs]
+                true -> al_cons(nil, "unexpected stat output");
+                false -> al_cons(true, Recs)
             end
     end.
 
@@ -1736,12 +1744,12 @@ xar_stat_fingerprint(Compiler, Cli) ->
     end,
     Sr = xar_stat_batch(true, [Compiler, Cli]),
     case al_null(al_car(Sr)) of
-        true -> [nil | "failed to stat compiler/CLI binaries for cache fingerprint"];
+        true -> al_cons(nil, "failed to stat compiler/CLI binaries for cache fingerprint");
         false ->
             Recs = al_cdr(Sr),
             R1 = al_nth(0, Recs),
             R2 = al_nth(1, Recs),
-            [true | (P1 ++ ":" ++ al_at(R1, 3) ++ "\n" ++ P2 ++ ":" ++ al_at(R2, 3))]
+            al_cons(true, (P1 ++ ":" ++ al_at(R1, 3) ++ "\n" ++ P2 ++ ":" ++ al_at(R2, 3)))
     end.
 
 %% Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg).
@@ -1749,8 +1757,8 @@ xar_stat_fingerprint(Compiler, Cli) ->
 xar_parse_lisp(Src) ->
     R = al_try_parse_lisp(Src),
     case (al_vec_get_or(R, 0, err) =:= ok) of
-        true -> [true | al_vec_get_or(R, 1, nil)];
-        false -> [nil | xar_lc_first(al_vec_get_or(R, 1, ""))]
+        true -> al_cons(true, al_vec_get_or(R, 1, nil));
+        false -> al_cons(nil, xar_lc_first(al_vec_get_or(R, 1, "")))
     end.
 
 %% Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
@@ -1853,9 +1861,9 @@ xar_valid_mod_name_p(Name) ->
 % -spec xar_split_mod_segs_loop(string(), integer(), integer(), integer(), xar_strlist()) -> xar_strlist().
 xar_split_mod_segs_loop(S, I, N, Start, Acc) ->
     case (I >= N) of
-        true -> lists:reverse([al_sub(S, Start, N) | Acc]);
+        true -> lists:reverse(al_cons(al_sub(S, Start, N), Acc));
         false -> case (al_at(S, I) =:= 46) of
-            true -> xar_split_mod_segs_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), [al_sub(S, Start, I) | Acc]);
+            true -> xar_split_mod_segs_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(al_sub(S, Start, I), Acc));
             false -> xar_split_mod_segs_loop(S, al_wrap((I + 1)), N, Start, Acc)
         end
     end.
@@ -1876,10 +1884,10 @@ xar_probe_mod_segs_loop(Cur, Segs) ->
             case (St =:= nil orelse St =:= []) of
                 true -> [missing];
                 false -> case al_truthy(xar_symlink_stat_p(St)) of
-                    true -> [sec | ("Security error: refusing symlinked module path: " ++ Leaf)];
+                    true -> al_cons(sec, ("Security error: refusing symlinked module path: " ++ Leaf));
                     false -> case (not al_truthy(xar_reg_stat_p(St))) of
-                        true -> [sec | ("Security error: module path is not a regular file: " ++ Leaf)];
-                        false -> [ok | Leaf]
+                        true -> al_cons(sec, ("Security error: module path is not a regular file: " ++ Leaf));
+                        false -> al_cons(ok, Leaf)
                     end
                 end
             end;
@@ -1889,7 +1897,7 @@ xar_probe_mod_segs_loop(Cur, Segs) ->
             case (St_1 =:= nil orelse St_1 =:= []) of
                 true -> [missing];
                 false -> case al_truthy(xar_symlink_stat_p(St_1)) of
-                    true -> [sec | ("Security error: refusing symlinked module path: " ++ Next)];
+                    true -> al_cons(sec, ("Security error: refusing symlinked module path: " ++ Next));
                     false -> case (not al_truthy(xar_dir_stat_p(St_1))) of
                         true -> [missing];
                         false -> xar_probe_mod_segs_loop(Next, al_cdr(Segs))
@@ -1908,7 +1916,7 @@ xar_probe_one_mod_root(Root, Segs) ->
             Clean = xar_strip_trailing_slashes(Root, al_len(Root)),
             Shit = xar_mod_path_symlink_hit(Clean),
             case (not (Shit =:= nil orelse Shit =:= [])) of
-                true -> [sec | ("Security error: refusing symlinked module path: " ++ Shit)];
+                true -> al_cons(sec, ("Security error: refusing symlinked module path: " ++ Shit));
                 false ->
                     St = xar_try_lstat(Clean),
                     case (not al_truthy(xar_dir_stat_p(St))) of
@@ -1923,9 +1931,9 @@ xar_probe_one_mod_root(Root, Segs) ->
 % -spec xar_probe_mod_roots(string(), any(), xar_strlist()) -> xar_tagresult().
 xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
     case al_truthy(xar_has_bad_ctrl_p(EntryDir)) of
-        true -> [sec | ("Security error: invalid search root: " ++ EntryDir)];
+        true -> al_cons(sec, ("Security error: invalid search root: " ++ EntryDir));
         false -> case ((not (LibDir =:= nil orelse LibDir =:= [])) andalso al_truthy(xar_has_bad_ctrl_p(LibDir))) of
-            true -> [sec | ("Security error: invalid search root: " ++ LibDir)];
+            true -> al_cons(sec, ("Security error: invalid search root: " ++ LibDir));
             false -> R1 = xar_probe_one_mod_root(EntryDir, Segs),
             case (not (al_car(R1) =:= missing)) of
                 true -> R1;
@@ -1942,17 +1950,17 @@ xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
 % -spec xar_find_mod_file(string(), string(), any()) -> xar_tagresult().
 xar_find_mod_file(ModName, EntryDir, LibDir) ->
     case (not al_truthy(xar_valid_mod_name_p(ModName))) of
-        true -> [err | ("Security error: invalid module name: " ++ ModName)];
+        true -> al_cons(err, ("Security error: invalid module name: " ++ ModName));
         false ->
             Segs = xar_split_mod_segs(ModName),
             R = xar_probe_mod_roots(EntryDir, LibDir, Segs),
             case (al_car(R) =:= ok) of
                 true -> R;
                 false -> case (al_car(R) =:= sec) of
-                    true -> [err | al_cdr(R)];
+                    true -> al_cons(err, al_cdr(R));
                     false -> case (not (LibDir =:= nil orelse LibDir =:= [])) of
-                        true -> [err | ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir ++ " or " ++ LibDir)];
-                        false -> [err | ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir)]
+                        true -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir ++ " or " ++ LibDir));
+                        false -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir))
                     end
                 end
             end
@@ -1979,20 +1987,20 @@ xar_format_bad_mod_arg(Arg) ->
 % -spec xar_check_import_form(any(), any(), xar_strset(), xar_strlist()) -> xar_result().
 xar_check_import_form(Form, CurMod, SeenImps, ImpsRev) ->
     case (not al_pairp(al_cdr(Form))) of
-        true -> [nil | "Security error: invalid module name: "];
+        true -> al_cons(nil, "Security error: invalid module name: ");
         false ->
             Arg = al_car(al_cdr(Form)),
             case (not is_atom(Arg)) of
-                true -> [nil | ("Security error: invalid module name: " ++ xar_format_bad_mod_arg(Arg))];
+                true -> al_cons(nil, ("Security error: invalid module name: " ++ xar_format_bad_mod_arg(Arg)));
                 false ->
                     Nm = al_str(Arg),
                     case (not al_truthy(xar_valid_mod_name_p(Nm))) of
-                        true -> [nil | ("Security error: invalid module name: " ++ Nm)];
+                        true -> al_cons(nil, ("Security error: invalid module name: " ++ Nm));
                         false -> case ((not (CurMod =:= nil orelse CurMod =:= [])) andalso (Nm =:= CurMod)) of
-                            true -> [nil | ("Module error: circular import detected: " ++ CurMod ++ " -> " ++ CurMod)];
+                            true -> al_cons(nil, ("Module error: circular import detected: " ++ CurMod ++ " -> " ++ CurMod));
                             false -> case maps:is_key(Nm, SeenImps) of
-                                true -> [true | [SeenImps | ImpsRev]];
-                                false -> [true | [al_put(SeenImps, Nm, true) | [Nm | ImpsRev]]]
+                                true -> [true | al_cons(SeenImps, ImpsRev)];
+                                false -> [true | [al_put(SeenImps, Nm, true) | al_cons(Nm, ImpsRev)]]
                             end
                         end
                     end
@@ -2003,14 +2011,14 @@ xar_check_import_form(Form, CurMod, SeenImps, ImpsRev) ->
 % -spec xar_scan_mod_children(any(), any(), xar_strset(), xar_strlist()) -> xar_result().
 xar_scan_mod_children(Forms, CurMod, SeenImps, ImpsRev) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
-        true -> [true | [SeenImps | ImpsRev]];
+        true -> [true | al_cons(SeenImps, ImpsRev)];
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= import)) of
                 true ->
                     xar_let_ok(
                         (ir(xar_check_import_form(F, CurMod, SeenImps, ImpsRev)))(),
-                        xar_scan_mod_children(al_cdr(Forms), CurMod, al_car(ir), al_cdr(ir))
+                        [xar_scan_mod_children(al_cdr(Forms), CurMod, al_car(ir), al_cdr(ir))]
                     );
                 false -> xar_scan_mod_children(al_cdr(Forms), CurMod, SeenImps, ImpsRev)
             end
@@ -2020,7 +2028,7 @@ xar_scan_mod_children(Forms, CurMod, SeenImps, ImpsRev) ->
 % -spec xar_scan_ast_mods_loop(any(), xar_strset(), xar_strset(), xar_strlist()) -> xar_result().
 xar_scan_ast_mods_loop(Forms, Inlines, SeenImps, ImpsRev) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
-        true -> [true | al_vec([Inlines, lists:reverse(ImpsRev)])];
+        true -> al_cons(true, al_vec([Inlines, lists:reverse(ImpsRev)]));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module)) of
@@ -2036,15 +2044,15 @@ xar_scan_ast_mods_loop(Forms, Inlines, SeenImps, ImpsRev) ->
                     (cr(
                         case al_pairp(al_cdr(F)) of
                             true -> xar_scan_mod_children(al_cdr(al_cdr(F)), Mname, SeenImps, ImpsRev);
-                            false -> [true | [SeenImps | ImpsRev]]
+                            false -> [true | al_cons(SeenImps, ImpsRev)]
                         end
                     ))(),
-                    xar_scan_ast_mods_loop(al_cdr(Forms), In2, al_car(cr), al_cdr(cr))
+                    [xar_scan_ast_mods_loop(al_cdr(Forms), In2, al_car(cr), al_cdr(cr))]
                 );
                 false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= import)) of
                     true -> xar_let_ok(
                         (ir(xar_check_import_form(F, nil, SeenImps, ImpsRev)))(),
-                        xar_scan_ast_mods_loop(al_cdr(Forms), Inlines, al_car(ir), al_cdr(ir))
+                        [xar_scan_ast_mods_loop(al_cdr(Forms), Inlines, al_car(ir), al_cdr(ir))]
                     );
                     false -> xar_scan_ast_mods_loop(al_cdr(Forms), Inlines, SeenImps, ImpsRev)
                 end
@@ -2065,7 +2073,7 @@ xar_filter_ext_imports_loop(Imps, Inlines, Acc) ->
             M = al_car(Imps),
             case maps:is_key(M, Inlines) of
                 true -> xar_filter_ext_imports_loop(al_cdr(Imps), Inlines, Acc);
-                false -> xar_filter_ext_imports_loop(al_cdr(Imps), Inlines, [M | Acc])
+                false -> xar_filter_ext_imports_loop(al_cdr(Imps), Inlines, al_cons(M, Acc))
             end
     end.
 
@@ -2073,12 +2081,12 @@ xar_filter_ext_imports_loop(Imps, Inlines, Acc) ->
 % -spec xar_format_cycle_loop(xar_strlist(), string(), xar_strlist()) -> string().
 xar_format_cycle_loop(Active, Target, Acc) ->
     case (Active =:= nil orelse Active =:= []) of
-        true -> string_join([Target | Acc], " -> ");
+        true -> string_join(al_cons(Target, Acc), " -> ");
         false ->
             M = al_car(Active),
             case (M =:= Target) of
-                true -> string_join([M | Acc], " -> ");
-                false -> xar_format_cycle_loop(al_cdr(Active), Target, [M | Acc])
+                true -> string_join(al_cons(M, Acc), " -> ");
+                false -> xar_format_cycle_loop(al_cdr(Active), Target, al_cons(M, Acc))
             end
     end.
 
@@ -2087,16 +2095,16 @@ xar_format_cycle_loop(Active, Target, Acc) ->
 xar_push_visit_frames(Imps, Depth, Stack) ->
     case (Imps =:= nil orelse Imps =:= []) of
         true -> Stack;
-        false -> xar_push_visit_frames(al_cdr(Imps), Depth, [[visit, al_car(Imps), Depth] | Stack])
+        false -> xar_push_visit_frames(al_cdr(Imps), Depth, al_cons([visit, al_car(Imps), Depth], Stack))
     end.
 
 %% Parse an Alien source file purely and extract its inline module names and import list.
 % -spec xar_scan_file_imports(string(), string()) -> xar_result().
 xar_scan_file_imports(Path, Txt) ->
     xar_let_ok_with(
-        e([nil | ("parse error in " ++ Path ++ ": " ++ e)]),
+        e(al_cons(nil, ("parse error in " ++ Path ++ ": " ++ e))),
         (forms(xar_parse_lisp(Txt)))(),
-        xar_scan_ast_mods_imports(forms)
+        [xar_scan_ast_mods_imports(forms)]
     ).
 
 %% Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
@@ -2104,7 +2112,7 @@ xar_scan_file_imports(Path, Txt) ->
 % -spec xar_resolve_dfs_loop(list(any()), xar_strset(), xar_strlist(), xar_strset(), integer(), list(xar_vecres()), string(), any()) -> xar_result().
 xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir) ->
     case (Stack =:= nil orelse Stack =:= []) of
-        true -> [true | lists:reverse(OrderedRev)];
+        true -> al_cons(true, lists:reverse(OrderedRev));
         false ->
             Fr = al_car(Stack),
             Rem = al_cdr(Stack),
@@ -2120,7 +2128,7 @@ xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                         al_cdr(Active),
                         al_put(Visited, Mname, true),
                         Cnt,
-                        [al_vec([Mname, Mpath, Mtxt]) | OrderedRev],
+                        al_cons(al_vec([Mname, Mpath, Mtxt]), OrderedRev),
                         EntryDir,
                         LibDir
                     );
@@ -2129,30 +2137,30 @@ xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                     case maps:is_key(Mname, Visited) of
                         true -> xar_resolve_dfs_loop(Rem, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir);
                         false -> case maps:is_key(Mname, Visiting) of
-                            true -> [nil | ("Module error: circular import detected: " ++ xar_format_cycle_loop(Active, Mname, [Mname]))];
+                            true -> al_cons(nil, ("Module error: circular import detected: " ++ xar_format_cycle_loop(Active, Mname, [Mname])));
                             false -> case (Depth > 64) of
-                                true -> [nil | "Module error: import recursion depth exceeds limit (64)"];
+                                true -> al_cons(nil, "Module error: import recursion depth exceeds limit (64)");
                                 false -> case (Cnt >= 256) of
-                                    true -> [nil | "Module error: resolved module count exceeds limit (256)"];
+                                    true -> al_cons(nil, "Module error: resolved module count exceeds limit (256)");
                                     false -> xar_let_err_with(
-                                        e([nil | e]),
+                                        e(al_cons(nil, e)),
                                         (mpath(xar_find_mod_file(Mname, EntryDir, LibDir)))(),
-                                        xar_let_ok(
+                                        [xar_let_ok(
                                             (mtxt(xar_try_read_file(mpath)))(info(xar_scan_file_imports(mpath, mtxt))),
-                                            begin
+                                            [begin
                                                 Inlines = al_vec_get_or(info, 0, #{}),
                                                 Imps = al_vec_get_or(info, 1, nil),
                                                 case (not maps:is_key(Mname, Inlines)) of
-                                                    true -> [nil | ("Module error: file " ++ mpath ++ " must declare (module " ++ Mname ++ " ...)")];
+                                                    true -> al_cons(nil, ("Module error: file " ++ mpath ++ " must declare (module " ++ Mname ++ " ...)"));
                                                     false -> case al_truthy(xar_str_list_contains_p(Imps, Mname)) of
-                                                        true -> [nil | ("Module error: circular import detected: " ++ Mname ++ " -> " ++ Mname)];
+                                                        true -> al_cons(nil, ("Module error: circular import detected: " ++ Mname ++ " -> " ++ Mname));
                                                         false -> ExtImps = xar_filter_ext_imports_loop(Imps, Inlines, nil),
-                                                        St1 = [[finish, Mname, mpath, mtxt] | Rem],
+                                                        St1 = al_cons([finish, Mname, mpath, mtxt], Rem),
                                                         St2 = xar_push_visit_frames(lists:reverse(ExtImps), al_wrap((Depth + 1)), St1),
                                                         xar_resolve_dfs_loop(
                                                             St2,
                                                             al_put(Visiting, Mname, true),
-                                                            [Mname | Active],
+                                                            al_cons(Mname, Active),
                                                             Visited,
                                                             al_wrap((Cnt + 1)),
                                                             OrderedRev,
@@ -2161,8 +2169,8 @@ xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                                                         )
                                                     end
                                                 end
-                                            end
-                                        )
+                                            end]
+                                        )]
                                     )
                                 end
                             end
@@ -2177,28 +2185,28 @@ xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
 xar_collect_script_deps(ScriptPath, LibDir) ->
     xar_let_ok(
         (src(xar_try_read_file(ScriptPath)))(),
-        case (not al_truthy(xar_may_have_import_p(src))) of
-            true -> [true | al_vec([src, nil])];
+        [case (not al_truthy(xar_may_have_import_p(src))) of
+            true -> al_cons(true, al_vec([src, nil]));
             false ->
                 xar_let_ok(
                     (info(xar_scan_file_imports(ScriptPath, src)))(),
-                    begin
+                    [begin
                         Inlines = al_vec_get_or(info, 0, #{}),
                         Imps = al_vec_get_or(info, 1, nil),
                         ExtImps = xar_filter_ext_imports_loop(Imps, Inlines, nil),
                         case (ExtImps =:= nil orelse ExtImps =:= []) of
-                            true -> [true | al_vec([src, nil])];
+                            true -> al_cons(true, al_vec([src, nil]));
                             false ->
                                 EntryDir = xar_dirname(ScriptPath),
                                 InitSt = xar_push_visit_frames(lists:reverse(ExtImps), 1, nil),
                                 xar_let_ok(
                                     (mods(xar_resolve_dfs_loop(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir)))(),
-                                    [true | al_vec([src, mods])]
+                                    [al_cons(true, al_vec([src, mods]))]
                                 )
                         end
-                    end
+                    end]
                 )
-        end
+        end]
     ).
 
 %% Append length-framed module name and source byte entries onto the SHA-256 preimage list.
@@ -2211,7 +2219,7 @@ xar_key_append_mods(Mods, Acc) ->
             Mname = al_vec_get_or(M, 0, ""),
             Mtxt = al_vec_get_or(M, 2, ""),
             Entry = bytes_concat(["mod:", al_str(al_len(Mname)), ":", Mname, ":", al_str(al_len(Mtxt)), ":", Mtxt, "\n"]),
-            xar_key_append_mods(al_cdr(Mods), [Entry | Acc])
+            xar_key_append_mods(al_cdr(Mods), al_cons(Entry, Acc))
     end.
 
 %% Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
@@ -2372,21 +2380,21 @@ xar_ensure_cache_dir_slow(Dir) ->
     Rc = al_nth(0, Ex),
     Out = xar_strip_one_nl(al_nth(1, Ex)),
     case ((Rc =:= 0) andalso al_truthy(xar_abs_path_p(Out))) of
-        true -> [true | Out];
+        true -> al_cons(true, Out);
         false -> case (Rc =:= 2) of
-            true -> [nil | ("Security error: refusing symlinked cache directory: " ++ case (al_len(Out) > 0) of
+            true -> al_cons(nil, ("Security error: refusing symlinked cache directory: " ++ case (al_len(Out) > 0) of
     true -> Out;
     false -> Dir
-end)];
+end));
             false -> case (Rc =:= 3) of
-                true -> [nil | ("cache directory path is not a directory: " ++ Dir)];
+                true -> al_cons(nil, ("cache directory path is not a directory: " ++ Dir));
                 false -> case (Rc =:= 4) of
-                    true -> [nil | ("Security error: cache directory not owned by current user: " ++ Dir)];
+                    true -> al_cons(nil, ("Security error: cache directory not owned by current user: " ++ Dir));
                     false -> case (Rc =:= 5) of
-                        true -> [nil | ("Security error: failed to enforce mode 0700 on cache directory: " ++ Dir)];
+                        true -> al_cons(nil, ("Security error: failed to enforce mode 0700 on cache directory: " ++ Dir));
                         false -> case (Rc =:= 6) of
-                            true -> [nil | ("failed to create cache directory: " ++ Dir)];
-                            false -> [nil | ("failed to validate cache directory: " ++ Dir)]
+                            true -> al_cons(nil, ("failed to create cache directory: " ++ Dir));
+                            false -> al_cons(nil, ("failed to validate cache directory: " ++ Dir))
                         end
                     end
                 end
@@ -2432,11 +2440,11 @@ xar_ensure_cache_dir(Dir, ProcEnv, ProcSt, Mnts) ->
     case ((Dir =:= nil orelse Dir =:= []) orelse
         (al_len(Dir) =:= 0) orelse
         al_truthy(xar_has_bad_ctrl_p(Dir))) of
-        true -> [nil | "invalid cache directory path"];
+        true -> al_cons(nil, "invalid cache directory path");
         false ->
             Shit = xar_path_symlink_hit(Dir, ProcEnv),
             case (not (Shit =:= nil orelse Shit =:= [])) of
-                true -> [nil | ("Security error: refusing symlinked cache directory: " ++ Shit)];
+                true -> al_cons(nil, ("Security error: refusing symlinked cache directory: " ++ Shit));
                 false ->
                     Clean = xar_strip_trailing_slashes(Dir, al_len(Dir)),
                     St = sys_lstat(Clean),
@@ -2447,7 +2455,7 @@ xar_ensure_cache_dir(Dir, ProcEnv, ProcSt, Mnts) ->
                             Rp = xar_realpath(Clean),
                             case ((not (Rp =:= nil orelse Rp =:= [])) andalso
                                 al_truthy(xar_cache_sentinel_ok_p(Rp, ProcSt, Mnts))) of
-                                true -> [true | Rp];
+                                true -> al_cons(true, Rp);
                                 false -> xar_ensure_cache_dir_slow(Dir)
                             end;
                         false -> xar_ensure_cache_dir_slow(Dir)
@@ -2466,7 +2474,7 @@ xar_default_tmp_cache(ProcEnv, ProcSt) ->
                 true -> TdRaw;
                 false -> "/tmp"
             end,
-            [true | (Td ++ "/alien-script-cache-" ++ al_vec_get_or(ProcSt, 1, ""))];
+            al_cons(true, (Td ++ "/alien-script-cache-" ++ al_vec_get_or(ProcSt, 1, "")));
         false ->
             Ex = sys_exec(
                 [
@@ -2478,8 +2486,8 @@ xar_default_tmp_cache(ProcEnv, ProcSt) ->
             ),
             Out = al_nth(1, Ex),
             case ((al_nth(0, Ex) =:= 0) andalso (al_len(Out) > 0)) of
-                true -> [true | Out];
-                false -> [nil | "failed to determine default temporary cache directory"]
+                true -> al_cons(true, Out);
+                false -> al_cons(nil, "failed to determine default temporary cache directory")
             end
     end.
 
@@ -2502,13 +2510,13 @@ xar_resolve_cache_dir(Explicit, RepoRoot, ProcEnv, ProcSt, Mnts) ->
                             true -> R;
                             false -> xar_let_ok(
                                 (tmp_c(xar_default_tmp_cache(ProcEnv, ProcSt)))(),
-                                xar_ensure_cache_dir('tmp-c', ProcEnv, ProcSt, Mnts)
+                                [xar_ensure_cache_dir('tmp-c', ProcEnv, ProcSt, Mnts)]
                             )
                         end
                     end;
                     false -> xar_let_ok(
                         (tmp_c(xar_default_tmp_cache(ProcEnv, ProcSt)))(),
-                        xar_ensure_cache_dir('tmp-c', ProcEnv, ProcSt, Mnts)
+                        [xar_ensure_cache_dir('tmp-c', ProcEnv, ProcSt, Mnts)]
                     )
                 end
             end
@@ -2574,7 +2582,7 @@ xar_cache_check(CacheDir, Key, ProcSt, Mnts) ->
                                     case (al_null(al_car(Br)) orelse (not (StBin =:= sys_lstat(Entry)))) of
                                         true -> nil;
                                         false -> case (Want =:= xar_sha256_hex(al_cdr(Br))) of
-                                            true -> [true | Entry];
+                                            true -> al_cons(true, Entry);
                                             false -> nil
                                         end
                                     end
@@ -2714,7 +2722,7 @@ xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, Scr
     xar_let_ok_with(
         e(al_vec(['sys-err', e])),
         (stage_dir(xar_mktemp_dir_in(CacheDir, ".tmp.stage")))(),
-        begin
+        [begin
             StagedBin = xar_path_join('stage-dir', "script"),
             StagedSha = xar_path_join('stage-dir', "script.sha256"),
             Entry = xar_path_join(CacheDir, ("script-" ++ Key)),
@@ -2774,7 +2782,7 @@ xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, Scr
                             end
                     end
             end
-        end
+        end]
     ).
 
 %% Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
@@ -2795,17 +2803,17 @@ xar_build_exec_argv(BinPath, ScriptPath, ScriptArgs) ->
     case (al_truthy(HaveScript) andalso (not (EnvBin =:= nil orelse EnvBin =:= []))) of
         true -> EnvAssign = ("ALIEN_SCRIPT_PATH=" ++ AbsScript),
         case al_truthy(HasEq) of
-            true -> [EnvBin | ["--" | [EnvAssign | ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | [BinPath | ScriptArgs]]]]]]]];
-            false -> [EnvBin | ["--" | [EnvAssign | [BinPath | ScriptArgs]]]]
+            true -> [EnvBin | ["--" | [EnvAssign | ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | al_cons(BinPath, ScriptArgs)]]]]]]];
+            false -> [EnvBin | ["--" | [EnvAssign | al_cons(BinPath, ScriptArgs)]]]
         end;
         false -> case al_truthy(HaveScript) of
-            true -> ["/bin/sh" | ["-c" | ["ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"" | ["_" | [AbsScript | [BinPath | ScriptArgs]]]]]];
+            true -> ["/bin/sh" | ["-c" | ["ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"" | ["_" | [AbsScript | al_cons(BinPath, ScriptArgs)]]]]];
             false -> case (not (EnvBin =:= nil orelse EnvBin =:= [])) of
                 true -> case al_truthy(HasEq) of
-                    true -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | [BinPath | ScriptArgs]]]]]]]]];
-                    false -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | [BinPath | ScriptArgs]]]]]
+                    true -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | al_cons(BinPath, ScriptArgs)]]]]]]]];
+                    false -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | al_cons(BinPath, ScriptArgs)]]]]
                 end;
-                false -> ["/bin/sh" | ["-c" | ["unset ALIEN_SCRIPT_PATH; exec -- \"$@\"" | ["_" | [BinPath | ScriptArgs]]]]]
+                false -> ["/bin/sh" | ["-c" | ["unset ALIEN_SCRIPT_PATH; exec -- \"$@\"" | ["_" | al_cons(BinPath, ScriptArgs)]]]]
             end
         end
     end.
@@ -2844,7 +2852,7 @@ xar_run_no_cache(Opts, Cli, Compiler, LibDir) ->
     xar_let_ok_with(
         e(xar_err(e, 1)),
         (tmp_dir(xar_mktemp_dir("alien-run")))(),
-        begin
+        [begin
             TmpBin = xar_path_join('tmp-dir', "script"),
             Cres = xar_compile_to_bin(Cli, Compiler, LibDir, Opts, ScriptPath, TmpBin),
             case (not (al_vec_get_or(Cres, 0, err) =:= ok)) of
@@ -2856,7 +2864,7 @@ xar_run_no_cache(Opts, Cli, Compiler, LibDir) ->
                     xar_rm_temp_dir('tmp-dir'),
                     Rc
             end
-        end
+        end]
     ).
 
 %% Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
@@ -2976,7 +2984,7 @@ xar_verify_fast_warm_entry(CanonDir, StDir0, Sent, StSent, RpComp, StC1, RpCli, 
                                         (StC2 =:= sys_lstat(RpCli)) andalso
                                         (StDir0 =:= sys_lstat(CanonDir)) andalso
                                         (xar_trim(al_cdr(Sr)) =:= xar_sha256_hex(al_cdr(Br)))) of
-                                        true -> [hit | Entry];
+                                        true -> al_cons(hit, Entry);
                                         false -> [miss]
                                     end
                             end
@@ -2996,7 +3004,7 @@ xar_try_fast_warm_hit(RawDir, Opts, Compiler, Cli, Src, Mods, ProcEnv, ProcSt, M
         false ->
             Shit = xar_path_symlink_hit(RawDir, ProcEnv),
             case (not (Shit =:= nil orelse Shit =:= [])) of
-                true -> [sec | ("Security error: refusing symlinked cache directory: " ++ Shit)];
+                true -> al_cons(sec, ("Security error: refusing symlinked cache directory: " ++ Shit));
                 false -> case (not al_truthy(al_vec_get_or(ProcSt, 2, nil))) of
                     true -> [miss];
                     false -> UidStr = al_vec_get_or(ProcSt, 1, ""),
@@ -3063,7 +3071,7 @@ xar_run_cached(Opts, Cli, Compiler, LibDir, RepoRoot, ProcEnv, ProcSt, Mnts) ->
     xar_let_ok_with(
         e(xar_err(e, 1)),
         (deps(xar_collect_script_deps(ScriptPath, LibDir)))(),
-        begin
+        [begin
             Src = al_vec_get_or(deps, 0, ""),
             Mods = al_vec_get_or(deps, 1, nil),
             RawCdir = xar_pick_fast_cache_dir(al_map_get_or(Opts, "cache-dir", nil), RepoRoot, ProcEnv, ProcSt),
@@ -3081,7 +3089,7 @@ xar_run_cached(Opts, Cli, Compiler, LibDir, RepoRoot, ProcEnv, ProcSt, Mnts) ->
                     false -> xar_let_ok_with(
                         e(xar_err(e, 1)),
                         (cache_dir(xar_resolve_cache_dir(al_map_get_or(Opts, "cache-dir", nil), RepoRoot, ProcEnv, ProcSt, Mnts)))(tool_fp(xar_stat_fingerprint(Compiler, Cli))),
-                        begin
+                        [begin
                             Key = xar_compute_cache_key(Opts, 'tool-fp', Src, Mods),
                             Hkey = xar_make_hint_key(Opts, Compiler, Cli, Src, Mods),
                             Hit = xar_cache_check('cache-dir', Key, ProcSt, Mnts),
@@ -3111,11 +3119,11 @@ xar_run_cached(Opts, Cli, Compiler, LibDir, RepoRoot, ProcEnv, ProcSt, Mnts) ->
                                         end
                                     end
                             end
-                        end
+                        end]
                     )
                 end
             end
-        end
+        end]
     ).
 
 %% Check whether a single capability token is one of the 9 supported static capability names.
@@ -3196,19 +3204,19 @@ xar_default_opts() ->
 % -spec xar_take_opt(string(), xar_strlist(), xar_opts(), string()) -> xar_result().
 xar_take_opt(Flag, Rest, Opts, Key) ->
     case (Rest =:= nil orelse Rest =:= []) of
-        true -> [nil | ("missing value for " ++ Flag)];
+        true -> al_cons(nil, ("missing value for " ++ Flag));
         false -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_car(Rest)))
     end.
 
 %% Consume, lowercase, and validate a --caps argument before continuing option parsing.
 xar_take_caps(Rest, Opts) ->
     case (Rest =:= nil orelse Rest =:= []) of
-        true -> [nil | "missing value for --caps"];
+        true -> al_cons(nil, "missing value for --caps");
         false ->
             V = string:lowercase(al_car(Rest)),
             case al_truthy(xar_caps_valid_p(V)) of
                 true -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, "caps", V));
-                false -> [nil | ("invalid --caps value: " ++ al_car(Rest) ++ " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)")]
+                false -> al_cons(nil, ("invalid --caps value: " ++ al_car(Rest) ++ " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))
             end
     end.
 
@@ -3216,17 +3224,17 @@ xar_take_caps(Rest, Opts) ->
 % -spec xar_parse_args_loop(xar_strlist(), xar_opts()) -> xar_result().
 xar_parse_args_loop(Args, Opts) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | Opts];
+        true -> al_cons(true, Opts);
         false ->
             A = al_car(Args),
             Rest = al_cdr(Args),
             case (A =:= "--") of
                 true -> case (Rest =:= nil orelse Rest =:= []) of
-                    true -> [nil | "missing <script.aln> after --"];
-                    false -> [true | al_put(al_put(Opts, "script", al_car(Rest)), "script-args", al_cdr(Rest))]
+                    true -> al_cons(nil, "missing <script.aln> after --");
+                    false -> al_cons(true, al_put(al_put(Opts, "script", al_car(Rest)), "script-args", al_cdr(Rest)))
                 end;
                 false -> case ((A =:= "-h") orelse (A =:= "--help")) of
-                    true -> [true | al_put(Opts, "help", true)];
+                    true -> al_cons(true, al_put(Opts, "help", true));
                     false -> case (A =:= "--self-test") of
                         true -> xar_parse_args_loop(Rest, al_put(Opts, "self-test", true));
                         false -> case (A =:= "--build-only") of
@@ -3255,15 +3263,15 @@ xar_parse_args_loop(Args, Opts) ->
                                                                         true -> xar_take_opt(A, Rest, Opts, "cache-dir");
                                                                         false -> case ((A =:= "--gc-size") orelse (A =:= "--gc-thresh")) of
                                                                             true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                true -> [nil | ("missing value for " ++ A)];
+                                                                                true -> al_cons(nil, ("missing value for " ++ A));
                                                                                 false -> case (not al_truthy(xar_uint_str_p(al_car(Rest)))) of
-                                                                                    true -> [nil | ("invalid integer for " ++ A ++ ": " ++ al_car(Rest))];
+                                                                                    true -> al_cons(nil, ("invalid integer for " ++ A ++ ": " ++ al_car(Rest)));
                                                                                     false -> xar_parse_args_loop(al_cdr(Rest), al_put(Opts, "gc-size", al_car(Rest)))
                                                                                 end
                                                                             end;
                                                                             false -> case al_truthy(xar_starts_with_dash_p(A)) of
-                                                                                true -> [nil | ("unknown option: " ++ A)];
-                                                                                false -> [true | al_put(al_put(Opts, "script", A), "script-args", Rest)]
+                                                                                true -> al_cons(nil, ("unknown option: " ++ A));
+                                                                                false -> al_cons(true, al_put(al_put(Opts, "script", A), "script-args", Rest))
                                                                             end
                                                                         end
                                                                     end
@@ -3770,7 +3778,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 Mnts
             )
         ), work(xar_mktemp_dir("alien-run-selftest"))),
-        begin
+        [begin
             ProcEnv = xar_load_proc_env(),
             GcSize = al_map_get_or(Opts, "gc-size", nil),
             CliRp = xar_realpath(cli),
@@ -4260,7 +4268,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 true -> 0;
                 false -> 1
             end
-        end
+        end]
     ).
 
 %% Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
@@ -4279,7 +4287,7 @@ xa_cli_main() ->
             xar_let_ok_with(
                 e(xar_err(e, 2)),
                 (opts(xar_parse_args_loop(Args, xar_default_opts())))(),
-                case al_truthy(al_map_get_or(opts, "help", nil)) of
+                [case al_truthy(al_map_get_or(opts, "help", nil)) of
                     true -> xar_print_help();
                     false -> case al_truthy(al_map_get_or(opts, "self-test", nil)) of
                         true -> SelfExe = xar_real_self_exe(Argv0),
@@ -4324,12 +4332,12 @@ xa_cli_main() ->
                                                     Mnts_1
                                                 )
                                             )),
-                                            begin
+                                            [begin
                                                 RepoRoot = xar_detect_repo_root(SelfDir_1, cli),
                                                 xar_let_ok_with(
                                                     e(xar_err(e, 1)),
                                                     (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", nil), RepoRoot)))(),
-                                                    begin
+                                                    [begin
                                                         EnvNoCache = (xar_getenv(ProcEnv, "ALIEN_SCRIPT_NO_CACHE") =:= "1"),
                                                         NoCache = case al_map_get_or(opts, "no-cache", nil) of
                                                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4344,16 +4352,16 @@ xa_cli_main() ->
                                                             true -> xar_run_no_cache(opts, cli, compiler, 'lib-dir');
                                                             false -> xar_run_cached(opts, cli, compiler, 'lib-dir', RepoRoot, ProcEnv, ProcSt, Mnts_1)
                                                         end
-                                                    end
+                                                    end]
                                                 )
-                                            end
+                                            end]
                                         )
                                     end
                                 end
                             end
                         end
                     end
-                end
+                end]
             )
     end.
 
@@ -4440,6 +4448,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

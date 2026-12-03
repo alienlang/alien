@@ -26,7 +26,7 @@
 ast_push_vec(V, I, N, D, Stk) ->
     case (I >= N) of
         true -> Stk;
-        false -> ast_push_vec(V, al_wrap((I + 1)), N, D, [[al_at(V, I) | D] | Stk])
+        false -> ast_push_vec(V, al_wrap((I + 1)), N, D, al_cons(al_cons(al_at(V, I), D), Stk))
     end.
 
 %% Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
@@ -45,7 +45,7 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
                 true -> nil;
                 false -> case (is_list(Node) andalso Node =/= []) of
                     true -> ast_bounded_loop(
-                        [[al_car(Node) | al_wrap((D + 1))] | [[al_cdr(Node) | D] | Rest]],
+                        [al_cons(al_car(Node), al_wrap((D + 1))) | al_cons(al_cons(al_cdr(Node), D), Rest)],
                         al_wrap((Rem - 1)),
                         MaxDepth
                     );
@@ -72,7 +72,7 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
 % local
 % -spec ast_bounded_p(any(), integer(), integer()) -> boolean().
 ast_bounded_p(Form, MaxNodes, MaxDepth) ->
-    ast_bounded_loop([[Form | 0]], MaxNodes, MaxDepth).
+    ast_bounded_loop([al_cons(Form, 0)], MaxNodes, MaxDepth).
 
 %% Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
 %% so malformed requests are dropped before reaching the JIT sandbox.
@@ -293,6 +293,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

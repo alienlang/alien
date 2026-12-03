@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 794 fns, 0 structs | 139 effectful]
+% [Alien pure view (erlang) | 793 fns, 0 structs | 139 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_max_depth/1, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds/6, xae_bind_pairs/2, xae_eval_letstar_bnds/3, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_let_bnds_hd/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_loop/5, xae_recv_reconcile/5, xae_recv_match_first_arm_d/8, xae_recv_match_loop_d/10, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_loop/5, xae_recv_reconcile/5, xae_recv_match_first_arm_d/8, xae_recv_match_loop_d/10, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -63,13 +63,13 @@ xae_future_sentinel() ->
 %% Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
 % -spec xae_raise(string()) -> any().
 xae_raise(Msg) ->
-    throw({al_return, [fun xae_err_sentinel/0 | Msg]}).
+    throw({al_return, al_cons(fun xae_err_sentinel/0, Msg)}).
 
 %% Errors the compiled runtime reports WITHOUT a trailing newline (user (error ...) and parse-lisp errors): xa-try must return
 %% exactly the same string as compiled code, so these are carried as #(nonl msg) and unwrapped at the boundaries.
 % -spec xae_raise_nonl(string()) -> any().
 xae_raise_nonl(Msg) ->
-    throw({al_return, [fun xae_err_sentinel/0 | al_vec([nonl, Msg])]}).
+    throw({al_return, al_cons(fun xae_err_sentinel/0, al_vec([nonl, Msg]))}).
 
 %% Unwraps the raw error string from either a plain message or a #(nonl msg) wrapper.
 xae_err_text(M) ->
@@ -85,7 +85,7 @@ xae_mvp(V) ->
 
 %% Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 xae_single(V) ->
-    case al_truthy(xae_mvp(V)) of
+    case ((is_list(V) andalso V =/= []) andalso (al_car(V) =:= fun xae_mv_sentinel/0)) of
         true -> al_list_head_or(al_cdr(V), nil);
         false -> V
     end.
@@ -442,7 +442,7 @@ xae_list_any_p(Pred, Xs) ->
 xae_list_map_acc(F, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xae_list_map_acc(F, al_cdr(Xs), [F(al_car(Xs)) | Acc])
+        false -> xae_list_map_acc(F, al_cdr(Xs), al_cons(F(al_car(Xs)), Acc))
     end.
 
 %% Counts elements of a proper list tail-recursively, returning -1 on improper/dotted tails.
@@ -738,14 +738,14 @@ xae_esc_char(Cc, Ch) ->
 % -spec xae_esc_loop(string(), integer(), integer(), xae_str_list()) -> string().
 xae_esc_loop(S, Idx, Lim, Acc) ->
     case (Idx >= Lim) of
-        true -> bytes_concat(lists:reverse(["\"" | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons("\"", Acc)));
         false ->
             Cc = al_at(S, Idx),
             Rep = case ((Cc =:= 92) orelse (Cc =:= 34) orelse (Cc =:= 10) orelse (Cc =:= 9) orelse (Cc =:= 13)) of
                 true -> xae_esc_char(Cc, "");
                 false -> string_ref(S, Idx)
             end,
-            xae_esc_loop(S, al_wrap((Idx + 1)), Lim, [Rep | Acc])
+            xae_esc_loop(S, al_wrap((Idx + 1)), Lim, al_cons(Rep, Acc))
     end.
 
 %% Formats a string as a double-quoted Lisp literal with standard backslash escapes.
@@ -765,8 +765,8 @@ xae_is_quote_form(V) ->
 % -spec xae_collect_list(any(), list(any())) -> {list(any()), any()}.
 xae_collect_list(Cur, Acc) ->
     case (is_list(Cur) andalso Cur =/= []) of
-        true -> xae_collect_list(al_cdr(Cur), [al_car(Cur) | Acc]);
-        false -> [Acc | Cur]
+        true -> xae_collect_list(al_cdr(Cur), al_cons(al_car(Cur), Acc));
+        false -> al_cons(Acc, Cur)
     end.
 
 %% Pushes reversed list elements separated by spaces onto the iterative formatter work stack.
@@ -775,11 +775,11 @@ xae_push_rev_elems(Relems, Stk) ->
     case (Relems =:= nil orelse Relems =:= []) of
         true -> Stk;
         false ->
-            S1 = [[1 | al_car(Relems)] | Stk],
+            S1 = al_cons(al_cons(1, al_car(Relems)), Stk),
             Nxt = al_cdr(Relems),
             case (Nxt =:= nil orelse Nxt =:= []) of
                 true -> S1;
-                false -> xae_push_rev_elems(Nxt, [[0 | " "] | S1])
+                false -> xae_push_rev_elems(Nxt, al_cons(al_cons(0, " "), S1))
             end
     end.
 
@@ -789,10 +789,10 @@ xae_push_vec_elems(V, Idx, Stk) ->
     case (Idx < 0) of
         true -> Stk;
         false ->
-            S1 = [[1 | al_at(V, Idx)] | Stk],
+            S1 = al_cons(al_cons(1, al_at(V, Idx)), Stk),
             case (Idx =:= 0) of
                 true -> S1;
-                false -> xae_push_vec_elems(V, al_wrap((Idx - 1)), [[0 | " "] | S1])
+                false -> xae_push_vec_elems(V, al_wrap((Idx - 1)), al_cons(al_cons(0, " "), S1))
             end
     end.
 
@@ -807,58 +807,58 @@ xae_fmt_loop(Stk, Out) ->
             Tag = al_car(Top),
             Item = al_cdr(Top),
             case (Tag =:= 0) of
-                true -> xae_fmt_loop(Rem, [Item | Out]);
+                true -> xae_fmt_loop(Rem, al_cons(Item, Out));
                 false -> case (Item =:= nil orelse Item =:= []) of
-                    true -> xae_fmt_loop(Rem, ["nil" | Out]);
+                    true -> xae_fmt_loop(Rem, al_cons("nil", Out));
                     false -> case is_atom(Item) of
-                        true -> xae_fmt_loop(Rem, [xa_std_sym_repr(al_str(Item)) | Out]);
+                        true -> xae_fmt_loop(Rem, al_cons(xa_std_sym_repr(al_str(Item)), Out));
                         false -> case is_number(Item) of
-                            true -> xae_fmt_loop(Rem, [al_str(Item) | Out]);
+                            true -> xae_fmt_loop(Rem, al_cons(al_str(Item), Out));
                             false -> case is_list(Item) of
-                                true -> xae_fmt_loop(Rem, [xae_escape_str(Item) | Out]);
+                                true -> xae_fmt_loop(Rem, al_cons(xae_escape_str(Item), Out));
                                 false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
                                     true -> N = al_len(Item),
-                                    S1 = [[0 | ")"] | Rem],
+                                    S1 = al_cons(al_cons(0, ")"), Rem),
                                     S2 = xae_push_vec_elems(Item, al_wrap((N - 1)), S1),
-                                    xae_fmt_loop(S2, ["#(" | Out]);
+                                    xae_fmt_loop(S2, al_cons("#(", Out));
                                     false -> case is_map(Item) of
-                                        true -> xae_fmt_loop(Rem, [("#<map:" ++ al_str(al_len(Item)) ++ ">") | Out]);
+                                        true -> xae_fmt_loop(Rem, al_cons(("#<map:" ++ al_str(al_len(Item)) ++ ">"), Out));
                                         false -> case is_pid(Item) of
-                                            true -> xae_fmt_loop(Rem, [format_sexp(Item) | Out]);
+                                            true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
                                             false -> case is_float(Item) of
-                                                true -> xae_fmt_loop(Rem, [al_str(Item) | Out]);
+                                                true -> xae_fmt_loop(Rem, al_cons(al_str(Item), Out));
                                                 false -> case ((is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                                                     (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                                                     (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                                                     (is_tuple(Item) andalso element(1, Item) =:= al_vec) orelse
                                                     (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
-                                                    true -> xae_fmt_loop(Rem, [format_sexp(Item) | Out]);
+                                                    true -> xae_fmt_loop(Rem, al_cons(format_sexp(Item), Out));
                                                     false -> case al_truthy(slicep(Item)) of
-                                                        true -> xae_fmt_loop(Rem, [xae_escape_str(al_str(Item)) | Out]);
+                                                        true -> xae_fmt_loop(Rem, al_cons(xae_escape_str(al_str(Item)), Out));
                                                         false -> case al_truthy(functionp(Item)) of
                                                             true -> xae_fmt_loop(
                                                                 Rem,
-                                                                [case al_truthy(xae_futurep(Item)) of
+                                                                al_cons(case al_truthy(xae_futurep(Item)) of
                                                                     true -> "#<future>";
                                                                     false -> "#<fn>"
-                                                                end | Out]
+                                                                end, Out)
                                                             );
                                                             false -> case (is_list(Item) andalso Item =/= []) of
                                                                 true -> case al_truthy(xae_is_quote_form(Item)) of
-                                                                    true -> xae_fmt_loop([[1 | al_car(al_cdr(Item))] | Rem], ["'" | Out]);
+                                                                    true -> xae_fmt_loop(al_cons(al_cons(1, al_car(al_cdr(Item))), Rem), al_cons("'", Out));
                                                                     false ->
                                                                         Col = xae_collect_list(Item, nil),
                                                                         Relems = al_car(Col),
                                                                         Tail = al_cdr(Col),
-                                                                        S1_1 = [[0 | ")"] | Rem],
+                                                                        S1_1 = al_cons(al_cons(0, ")"), Rem),
                                                                         S2_1 = case (Tail =:= nil orelse Tail =:= []) of
                                                                             true -> S1_1;
-                                                                            false -> [[0 | " . "] | [[1 | Tail] | S1_1]]
+                                                                            false -> [al_cons(0, " . ") | al_cons(al_cons(1, Tail), S1_1)]
                                                                         end,
                                                                         S3 = xae_push_rev_elems(Relems, S2_1),
-                                                                        xae_fmt_loop(S3, ["(" | Out])
+                                                                        xae_fmt_loop(S3, al_cons("(", Out))
                                                                 end;
-                                                                false -> xae_fmt_loop(Rem, ["#<obj>" | Out])
+                                                                false -> xae_fmt_loop(Rem, al_cons("#<obj>", Out))
                                                             end
                                                         end
                                                     end
@@ -877,7 +877,7 @@ xae_fmt_loop(Stk, Out) ->
 %% Formats any Alien runtime value into its canonical S-expression string representation.
 % -spec xae_format_sexp(any()) -> string().
 xae_format_sexp(Val) ->
-    xae_fmt_loop([[1 | Val]], nil).
+    xae_fmt_loop([al_cons(1, Val)], nil).
 
 %% Tail-recursively builds an indentation string using 8-space chunks to minimize consing.
 % -spec xae_spaces_loop(integer(), xae_str_list()) -> string().
@@ -885,8 +885,8 @@ xae_spaces_loop(N, Acc) ->
     case (N =< 0) of
         true -> bytes_concat(Acc);
         false -> case (N >= 8) of
-            true -> xae_spaces_loop(al_wrap((N - 8)), ["        " | Acc]);
-            false -> xae_spaces_loop(al_wrap((N - 1)), [" " | Acc])
+            true -> xae_spaces_loop(al_wrap((N - 8)), al_cons("        ", Acc));
+            false -> xae_spaces_loop(al_wrap((N - 1)), al_cons(" ", Acc))
         end
     end.
 
@@ -904,8 +904,8 @@ xae_fmt_list_sep(Xs, Sep, Acc) ->
             S = xae_format_sexp(al_car(Xs)),
             Nxt = al_cdr(Xs),
             case (Nxt =:= nil orelse Nxt =:= []) of
-                true -> bytes_concat(lists:reverse([S | Acc]));
-                false -> xae_fmt_list_sep(Nxt, Sep, [Sep | [S | Acc]])
+                true -> bytes_concat(lists:reverse(al_cons(S, Acc)));
+                false -> xae_fmt_list_sep(Nxt, Sep, [Sep | al_cons(S, Acc)])
             end
     end.
 
@@ -916,7 +916,7 @@ xae_fmt_pretty_items(Xs, Ind, Pad, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             S = (Pad ++ xae_format_pretty(al_car(Xs), Ind)),
-            xae_fmt_pretty_items(al_cdr(Xs), Ind, Pad, [S | Acc])
+            xae_fmt_pretty_items(al_cdr(Xs), Ind, Pad, al_cons(S, Acc))
     end.
 
 %% 88-column pretty printer for def/let/par-let/if/progn forms matching native format-program.
@@ -992,13 +992,13 @@ end)),
 % -spec xae_format_program_loop(list(any()), xae_str_list()) -> string().
 xae_format_program_loop(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> bytes_concat(lists:reverse(["\n" | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons("\n", Acc)));
         false ->
             S = xae_format_pretty(al_car(Forms), 0),
             Nxt = al_cdr(Forms),
             case (Nxt =:= nil orelse Nxt =:= []) of
-                true -> xae_format_program_loop(Nxt, [S | Acc]);
-                false -> xae_format_program_loop(Nxt, ["\n\n" | [S | Acc]])
+                true -> xae_format_program_loop(Nxt, al_cons(S, Acc));
+                false -> xae_format_program_loop(Nxt, ["\n\n" | al_cons(S, Acc)])
             end
     end.
 
@@ -1080,13 +1080,13 @@ xae_scan_str(S, Idx, N, SegStart, Acc, Term) ->
             Cc = al_at(S, Idx),
             case (Cc =:= Term) of
                 true -> Acc2 = case (Idx > SegStart) of
-                    true -> [al_sub(S, SegStart, Idx) | Acc];
+                    true -> al_cons(al_sub(S, SegStart, Idx), Acc);
                     false -> Acc
                 end,
-                [al_wrap((Idx + 1)) | bytes_concat(lists:reverse(Acc2))];
+                al_cons(al_wrap((Idx + 1)), bytes_concat(lists:reverse(Acc2)));
                 false -> case ((Cc =:= 92) andalso (al_wrap((Idx + 1)) < N)) of
                     true -> Acc2_1 = case (Idx > SegStart) of
-                        true -> [al_sub(S, SegStart, Idx) | Acc];
+                        true -> al_cons(al_sub(S, SegStart, Idx), Acc);
                         false -> Acc
                     end,
                     Ncc = al_at(S, al_wrap((Idx + 1))),
@@ -1098,7 +1098,7 @@ xae_scan_str(S, Idx, N, SegStart, Acc, Term) ->
                         true -> xae_unesc_char(Ncc, "");
                         false -> string_ref(S, al_wrap((Idx + 1)))
                     end,
-                    xae_scan_str(S, al_wrap((Idx + 2)), N, al_wrap((Idx + 2)), [Rep | Acc2_1], Term);
+                    xae_scan_str(S, al_wrap((Idx + 2)), N, al_wrap((Idx + 2)), al_cons(Rep, Acc2_1), Term);
                     false -> xae_scan_str(S, al_wrap((Idx + 1)), N, SegStart, Acc, Term)
                 end
             end
@@ -1117,28 +1117,28 @@ xae_tok_loop(S, Idx, N, Acc) ->
                 false -> case (Cc =:= 59) of
                     true -> xae_tok_loop(S, xae_skip_comment(S, al_wrap((Idx + 1)), N), N, Acc);
                     false -> case ((Cc =:= 35) andalso (al_wrap((Idx + 1)) < N) andalso (al_at(S, al_wrap((Idx + 1))) =:= 40)) of
-                        true -> xae_tok_loop(S, al_wrap((Idx + 2)), N, [[6] | Acc]);
+                        true -> xae_tok_loop(S, al_wrap((Idx + 2)), N, al_cons([6], Acc));
                         false -> case (Cc =:= 40) of
-                            true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, [[1] | Acc]);
+                            true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, al_cons([1], Acc));
                             false -> case (Cc =:= 41) of
-                                true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, [[2] | Acc]);
+                                true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, al_cons([2], Acc));
                                 false -> case (Cc =:= 39) of
-                                    true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, [[3] | Acc]);
+                                    true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, al_cons([3], Acc));
                                     false -> case (Cc =:= 96) of
-                                        true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, [[7] | Acc]);
+                                        true -> xae_tok_loop(S, al_wrap((Idx + 1)), N, al_cons([7], Acc));
                                         false -> case (Cc =:= 44) of
                                             true -> case ((al_wrap((Idx + 1)) < N) andalso (al_at(S, al_wrap((Idx + 1))) =:= 64)) of
-                                                true -> xae_tok_loop(S, al_wrap((Idx + 2)), N, [[9] | Acc]);
-                                                false -> xae_tok_loop(S, al_wrap((Idx + 1)), N, [[8] | Acc])
+                                                true -> xae_tok_loop(S, al_wrap((Idx + 2)), N, al_cons([9], Acc));
+                                                false -> xae_tok_loop(S, al_wrap((Idx + 1)), N, al_cons([8], Acc))
                                             end;
                                             false -> case (Cc =:= 34) of
                                                 true -> Res = xae_scan_str(S, al_wrap((Idx + 1)), N, al_wrap((Idx + 1)), nil, 34),
-                                                xae_tok_loop(S, al_car(Res), N, [[4 | al_cdr(Res)] | Acc]);
+                                                xae_tok_loop(S, al_car(Res), N, al_cons(al_cons(4, al_cdr(Res)), Acc));
                                                 false -> case (Cc =:= 124) of
                                                     true -> Res_1 = xae_scan_str(S, al_wrap((Idx + 1)), N, al_wrap((Idx + 1)), nil, 124),
-                                                    xae_tok_loop(S, al_car(Res_1), N, [[10 | al_cdr(Res_1)] | Acc]);
+                                                    xae_tok_loop(S, al_car(Res_1), N, al_cons(al_cons(10, al_cdr(Res_1)), Acc));
                                                     false -> End = xae_scan_atom(S, Idx, N),
-                                                    xae_tok_loop(S, End, N, [[5 | al_sub(S, Idx, End)] | Acc])
+                                                    xae_tok_loop(S, End, N, al_cons(al_cons(5, al_sub(S, Idx, End)), Acc))
                                                 end
                                             end
                                         end
@@ -1306,7 +1306,7 @@ xae_undot(X) ->
 xae_fix_dots(Ritems, Acc) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Acc;
-        false -> xae_fix_dots(al_cdr(Ritems), [xae_undot(al_car(Ritems)) | Acc])
+        false -> xae_fix_dots(al_cdr(Ritems), al_cons(xae_undot(al_car(Ritems)), Acc))
     end.
 
 %% Reverses elements before a penultimate dot onto the dotted tail cdr.
@@ -1314,7 +1314,7 @@ xae_fix_dots(Ritems, Acc) ->
 xae_build_dotted_rev(Ritems, Acc) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Acc;
-        false -> xae_build_dotted_rev(al_cdr(Ritems), [xae_undot(al_car(Ritems)) | Acc])
+        false -> xae_build_dotted_rev(al_cdr(Ritems), al_cons(xae_undot(al_car(Ritems)), Acc))
     end.
 
 %% Checks whether a reversed frame ends with the valid dotted-pair pattern (a ... . b).
@@ -1359,8 +1359,8 @@ xae_parse_attach(Val, Stk, Kstk, Qstk, Toks) ->
         end,
         Qs
     ),
-    Nstk = [[W | al_car(Stk)] | al_cdr(Stk)],
-    Nqstk = [nil | al_cdr(Qstk)],
+    Nstk = al_cons(al_cons(W, al_car(Stk)), al_cdr(Stk)),
+    Nqstk = al_cons(nil, al_cdr(Qstk)),
     xae_parse_loop(Toks, Nstk, Kstk, Nqstk).
 
 %% kstk kinds: 0=TOP, 1=LIST, 2=VEC
@@ -1379,12 +1379,12 @@ xae_parse_loop(Toks, Stk, Kstk, Qstk) ->
             Kind = al_car(Tok),
             Val = al_cdr(Tok),
             case Kind of
-                3 -> xae_parse_loop(Rem, Stk, Kstk, [[3 | al_car(Qstk)] | al_cdr(Qstk)]);
-                7 -> xae_parse_loop(Rem, Stk, Kstk, [[7 | al_car(Qstk)] | al_cdr(Qstk)]);
-                8 -> xae_parse_loop(Rem, Stk, Kstk, [[8 | al_car(Qstk)] | al_cdr(Qstk)]);
-                9 -> xae_parse_loop(Rem, Stk, Kstk, [[9 | al_car(Qstk)] | al_cdr(Qstk)]);
-                1 -> xae_parse_loop(Rem, [nil | Stk], [1 | Kstk], [nil | Qstk]);
-                6 -> xae_parse_loop(Rem, [nil | Stk], [2 | Kstk], [nil | Qstk]);
+                3 -> xae_parse_loop(Rem, Stk, Kstk, al_cons(al_cons(3, al_car(Qstk)), al_cdr(Qstk)));
+                7 -> xae_parse_loop(Rem, Stk, Kstk, al_cons(al_cons(7, al_car(Qstk)), al_cdr(Qstk)));
+                8 -> xae_parse_loop(Rem, Stk, Kstk, al_cons(al_cons(8, al_car(Qstk)), al_cdr(Qstk)));
+                9 -> xae_parse_loop(Rem, Stk, Kstk, al_cons(al_cons(9, al_car(Qstk)), al_cdr(Qstk)));
+                1 -> xae_parse_loop(Rem, al_cons(nil, Stk), al_cons(1, Kstk), al_cons(nil, Qstk));
+                6 -> xae_parse_loop(Rem, al_cons(nil, Stk), al_cons(2, Kstk), al_cons(nil, Qstk));
                 2 -> case al_null(al_cdr(Stk)) of
                     true -> xae_raise("Unexpected ')'");
                     false -> case (not al_null(al_car(Qstk))) of
@@ -1412,18 +1412,18 @@ xae_intern_toks(Toks, M, Acc) ->
             case (Kind =:= 4) of
                 true -> Hit = maps:get(Val, M, nil),
                 case (Hit =:= nil orelse Hit =:= []) of
-                    true -> xae_intern_toks(al_cdr(Toks), al_put(M, Val, [Val]), [Tok | Acc]);
-                    false -> xae_intern_toks(al_cdr(Toks), M, [[4 | al_car(Hit)] | Acc])
+                    true -> xae_intern_toks(al_cdr(Toks), al_put(M, Val, [Val]), al_cons(Tok, Acc));
+                    false -> xae_intern_toks(al_cdr(Toks), M, al_cons(al_cons(4, al_car(Hit)), Acc))
                 end;
                 false -> case ((Kind =:= 5) andalso (al_len(Val) >= 19) andalso al_truthy(xae_is_int_str(Val))) of
                     true -> N = al_int(Val),
                     Key = [big, Val],
                     Hit_1 = maps:get(Key, M, nil),
                     case (Hit_1 =:= nil orelse Hit_1 =:= []) of
-                        true -> xae_intern_toks(al_cdr(Toks), al_put(M, Key, [N]), [[4 | N] | Acc]);
-                        false -> xae_intern_toks(al_cdr(Toks), M, [[4 | al_car(Hit_1)] | Acc])
+                        true -> xae_intern_toks(al_cdr(Toks), al_put(M, Key, [N]), al_cons(al_cons(4, N), Acc));
+                        false -> xae_intern_toks(al_cdr(Toks), M, al_cons(al_cons(4, al_car(Hit_1)), Acc))
                     end;
-                    false -> xae_intern_toks(al_cdr(Toks), M, [Tok | Acc])
+                    false -> xae_intern_toks(al_cdr(Toks), M, al_cons(Tok, Acc))
                 end
             end
     end.
@@ -1454,7 +1454,7 @@ xae_parse_lisp(Src) ->
 xae_push_vec_work(V, Idx, Stk) ->
     case (Idx < 0) of
         true -> Stk;
-        false -> xae_push_vec_work(V, al_wrap((Idx - 1)), [al_at(V, Idx) | Stk])
+        false -> xae_push_vec_work(V, al_wrap((Idx - 1)), al_cons(al_at(V, Idx), Stk))
     end.
 
 %% Pushes map keys and values onto an iterative work stack.
@@ -1464,7 +1464,7 @@ xae_push_map_work(M, Ks, Stk) ->
         true -> Stk;
         false ->
             K0 = al_car(Ks),
-            xae_push_map_work(M, al_cdr(Ks), [K0 | [maps:get(K0, M, nil) | Stk]])
+            xae_push_map_work(M, al_cdr(Ks), [K0 | al_cons(maps:get(K0, M, nil), Stk)])
     end.
 
 %% Iteratively verifies that a value graph contains only pure immutable data (no closures or futures).
@@ -1489,7 +1489,7 @@ xae_pure_loop(Stk) ->
                 (is_tuple(Item) andalso element(1, Item) =:= al_vec)) of
                 true -> xae_pure_loop(Rem);
                 false -> case (is_list(Item) andalso Item =/= []) of
-                    true -> xae_pure_loop([al_car(Item) | [al_cdr(Item) | Rem]]);
+                    true -> xae_pure_loop([al_car(Item) | al_cons(al_cdr(Item), Rem)]);
                     false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
                         true -> xae_pure_loop(xae_push_vec_work(Item, al_wrap((al_len(Item) - 1)), Rem));
                         false -> case is_map(Item) of
@@ -1561,18 +1561,22 @@ xae_snap_lenv(Lenv, Depth, Acc) ->
                     true ->
                         Tdesc = (al_at(V(), 1))(),
                         Sub = xae_snap_lenv(al_at(Tdesc, 3), al_wrap((Depth - 1)), nil),
-                        xae_snap_lenv(al_cdr(Lenv), Depth, [[Sym | al_vec([sfut, xae_snap_clo(Tdesc, Sub)])] | Acc]);
+                        xae_snap_lenv(
+                            al_cdr(Lenv),
+                            Depth,
+                            al_cons(al_cons(Sym, al_vec([sfut, xae_snap_clo(Tdesc, Sub)])), Acc)
+                        );
                     false -> xae_snap_lenv(al_cdr(Lenv), Depth, Acc)
                 end;
                 false -> case al_truthy(xae_is_pure_p(V)) of
-                    true -> xae_snap_lenv(al_cdr(Lenv), Depth, [[Sym | al_vec([sv, V])] | Acc]);
+                    true -> xae_snap_lenv(al_cdr(Lenv), Depth, al_cons(al_cons(Sym, al_vec([sv, V])), Acc));
                     false -> case al_truthy(functionp(V)) of
                         true -> Desc = V(),
                         case (al_at(Desc, 0) =:= 'xae-builtin') of
-                            true -> xae_snap_lenv(al_cdr(Lenv), Depth, [[Sym | al_vec([sb, al_at(Desc, 1)])] | Acc]);
+                            true -> xae_snap_lenv(al_cdr(Lenv), Depth, al_cons(al_cons(Sym, al_vec([sb, al_at(Desc, 1)])), Acc));
                             false -> case ((al_at(Desc, 0) =:= 'xae-clo') andalso (Depth > 0)) of
                                 true -> Sub_1 = xae_snap_lenv(al_at(Desc, 3), al_wrap((Depth - 1)), nil),
-                                xae_snap_lenv(al_cdr(Lenv), Depth, [[Sym | xae_snap_clo(Desc, Sub_1)] | Acc]);
+                                xae_snap_lenv(al_cdr(Lenv), Depth, al_cons(al_cons(Sym, xae_snap_clo(Desc, Sub_1)), Acc));
                                 false -> xae_snap_lenv(al_cdr(Lenv), Depth, Acc)
                             end
                         end;
@@ -1640,7 +1644,7 @@ xae_restore_lenv(Entries, Genv, Acc) ->
             Ent = al_car(Entries),
             Sym = al_car(Ent),
             Val = xae_restore_val(al_cdr(Ent), Genv),
-            xae_restore_lenv(al_cdr(Entries), Genv, [[Sym | Val] | Acc])
+            xae_restore_lenv(al_cdr(Entries), Genv, al_cons(al_cons(Sym, Val), Acc))
     end.
 
 %% Materializes a serialized pure value, builtin, future, or closure snapshot inside a child actor's genv.
@@ -1697,7 +1701,7 @@ xae_actor_entry(FnSnap, Args, GenvSnap, SpawnerPid) ->
     Fn = xae_restore_val(FnSnap, Cgenv),
     Res = try
         {values, V, _Ng} = xae_apply_tail(Fn, Args, Cgenv),
-        [fun xae_ok_sentinel/0 | V]
+        al_cons(fun xae_ok_sentinel/0, V)
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
@@ -1721,7 +1725,7 @@ xae_recv_raw_timeout(Ms, Genv) ->
 % !caps: (!io !actors)
 xae_recv_mbox_until(Deadline, Genv) ->
     case (Deadline < 0) of
-        true -> {values, [ok | receive AlMsg_1 -> AlMsg_1 end], Genv};
+        true -> {values, al_cons(ok, receive AlMsg_1 -> AlMsg_1 end), Genv};
         false -> case (Deadline == 0) of
             true -> {values, receive AlMsg_2 -> AlMsg_2 after 0 -> nil end, Genv};
             false -> Rem = (Deadline - sys_time_ns()),
@@ -1752,11 +1756,17 @@ xae_recv_loop(Genv) ->
 xae_recv_timeout_loop(Ms, Genv) ->
     xae_recv_raw_timeout(Ms, Genv).
 
-%% Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
-xae_max_depth(Genv) ->
-    case al_truthy(al_at(Genv, 4)) of
-        true -> 2500;
-        false -> 12000
+%% Skip the actor-state lookup below both non-tail stack limits.
+% -spec xae_depth_limit_p(integer(), list()) -> boolean().
+xae_depth_limit_p(D, Genv) ->
+    case (D >= 2500) of
+        true ->
+            case (D >= 12000) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    al_at(Genv, 4)
+            end;
+        false -> nil
     end.
 
 %% Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
@@ -1786,7 +1796,7 @@ xae_unsync_depth(Genv, GSync, Ng) ->
 xae_eval_nt_raw_d(Expr, Lenv, Genv, D) ->
     case (is_list(Expr) andalso Expr =/= []) of
         true ->
-            case (D >= xae_max_depth(Genv)) of
+            case al_truthy(xae_depth_limit_p(D, Genv)) of
                 true -> xae_raise("Maximum recursion depth exceeded");
                 false -> xae_eval_raw_d(Expr, Lenv, Genv, al_wrap((D + 1)))
             end;
@@ -1806,7 +1816,7 @@ xae_eval_nt_d(Expr, Lenv, Genv, D) ->
     case is_atom(Expr) of
         true -> {values, xae_env_lookup(Expr, Lenv, Genv), Genv};
         false -> case (is_list(Expr) andalso Expr =/= []) of
-            true -> case (D >= xae_max_depth(Genv)) of
+            true -> case al_truthy(xae_depth_limit_p(D, Genv)) of
                 true -> xae_raise("Maximum recursion depth exceeded");
                 false ->
                     {values, V, Ng} = xae_eval_raw_d(Expr, Lenv, Genv, al_wrap((D + 1))),
@@ -1825,7 +1835,7 @@ xae_eval_nt(Expr, Lenv, Genv) ->
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_apply_nt(Fn, Args, Genv) ->
     D = xae_genv_depth(Genv),
-    case (D >= xae_max_depth(Genv)) of
+    case al_truthy(xae_depth_limit_p(D, Genv)) of
         true -> xae_raise("Maximum recursion depth exceeded");
         false ->
             {values, V, Ng} = xae_apply_tail_d(Fn, Args, Genv, al_wrap((D + 1))),
@@ -1846,7 +1856,7 @@ xae_apply_task(Fn, Args, Genv) ->
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_apply_task_nt(Fn, Args, Genv) ->
     D = xae_genv_depth(Genv),
-    case (D >= xae_max_depth(Genv)) of
+    case al_truthy(xae_depth_limit_p(D, Genv)) of
         true -> xae_raise("Maximum recursion depth exceeded");
         false ->
             {values, V, Ng} = xae_apply_task(Fn, Args, xae_genv_with_depth(Genv, al_wrap((D + 1)))),
@@ -1879,7 +1889,7 @@ xae_eval_args_loop_d(Exprs, Lenv, Genv, D, Acc) ->
         true -> {values, lists:reverse(Acc), Genv};
         false -> case (is_list(Exprs) andalso Exprs =/= []) of
             true -> {values, V, Ng} = xae_eval_nt_d(al_car(Exprs), Lenv, Genv, D),
-            xae_eval_args_loop_d(al_cdr(Exprs), Lenv, Ng, D, [V | Acc]);
+            xae_eval_args_loop_d(al_cdr(Exprs), Lenv, Ng, D, al_cons(V, Acc));
             false -> xae_raise("Malformed argument list")
         end
     end.
@@ -1936,11 +1946,13 @@ xae_extract_bind_lhs(Lhs) ->
         end
     end.
 
-%% Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names.
+%% Bind parallel let initializers against the original lexical scope, while building
+%% the body scope directly in reverse binding order. Duplicate names are case-insensitive.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_let_bnds(Bnds, Lenv, Genv, Acc, Seen, Who) ->
+% -spec xae_eval_let_bnds_d(any(), any(), any(), integer(), xae_lenv(), any(), any()) -> any().
+xae_eval_let_bnds_d(Bnds, Lenv, Genv, D, BodyEnv, Seen, Who) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> {values, lists:reverse(Acc), Genv};
+        true -> {values, BodyEnv, Genv};
         false -> case (is_list(Bnds) andalso Bnds =/= []) of
             true -> B = al_car(Bnds),
             Vsym = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
@@ -1950,11 +1962,25 @@ xae_eval_let_bnds(Bnds, Lenv, Genv, Acc, Seen, Who) ->
             case (not (Vsym =:= nil orelse Vsym =:= [])) of
                 true ->
                     Key = string:lowercase(al_str(Vsym)),
-                    case maps:is_key(Key, Seen) of
+                    case (al_truthy(Seen) andalso maps:is_key(Key, Seen)) of
                         true -> xae_raise(("Duplicate binding " ++ al_str(Vsym) ++ " in " ++ Who));
                         false ->
-                            {values, V, Ng} = xae_eval_nt(al_car(al_cdr(B)), Lenv, Genv),
-                            xae_eval_let_bnds(al_cdr(Bnds), Lenv, Ng, [[Vsym | V] | Acc], al_put(Seen, Key, true), Who)
+                            {values, V, Ng} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
+                            Rest = al_cdr(Bnds),
+                            NextEnv = al_cons(al_cons(Vsym, V), BodyEnv),
+                            case (Rest =:= nil orelse Rest =:= []) of
+                                true -> {values, NextEnv, Ng};
+                                false ->
+                                    xae_eval_let_bnds_d(
+                                        Rest,
+                                        Lenv,
+                                        Ng,
+                                        D,
+                                        NextEnv,
+                                        al_put(case Seen of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> #{} end, Key, true),
+                                        Who
+                                    )
+                            end
                     end;
                 false -> xae_raise(("Invalid " ++ Who ++ " binding: " ++ xae_format_sexp(B)))
             end;
@@ -1962,17 +1988,10 @@ xae_eval_let_bnds(Bnds, Lenv, Genv, Acc, Seen, Who) ->
         end
     end.
 
-%% Prepends evaluated binding pairs in order, reusing the immutable entries.
-% -spec xae_bind_pairs(list({K, V}), list({K, V})) -> list({K, V}).
-xae_bind_pairs(Pairs, Lenv) ->
-    case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> Lenv;
-        false -> xae_bind_pairs(al_cdr(Pairs), [al_car(Pairs) | Lenv])
-    end.
-
 %% Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_letstar_bnds(Bnds, Lenv, Genv) ->
+% -spec xae_eval_letstar_bnds_d(any(), any(), any(), integer()) -> any().
+xae_eval_letstar_bnds_d(Bnds, Lenv, Genv, D) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> {values, Lenv, Genv};
         false -> case (is_list(Bnds) andalso Bnds =/= []) of
@@ -1983,8 +2002,8 @@ xae_eval_letstar_bnds(Bnds, Lenv, Genv) ->
             end,
             case (not (Vsym =:= nil orelse Vsym =:= [])) of
                 true ->
-                    {values, V, Ng} = xae_eval_nt(al_car(al_cdr(B)), Lenv, Genv),
-                    xae_eval_letstar_bnds(al_cdr(Bnds), [[Vsym | V] | Lenv], Ng);
+                    {values, V, Ng} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
+                    xae_eval_letstar_bnds_d(al_cdr(Bnds), al_cons(al_cons(Vsym, V), Lenv), Ng, D);
                 false -> xae_raise(("Invalid let* binding: " ++ xae_format_sexp(B)))
             end;
             false -> xae_raise("Malformed let* bindings list")
@@ -2002,7 +2021,7 @@ xae_bind_mv_vars(Vars, Mvals, Lenv) ->
                 true -> al_cdr(Mvals);
                 false -> nil
             end,
-            xae_bind_mv_vars(al_cdr(Vars), Rm, [[al_car(Vars) | V] | Lenv])
+            xae_bind_mv_vars(al_cdr(Vars), Rm, al_cons(al_cons(al_car(Vars), V), Lenv))
     end.
 
 %% Checks whether a case key equals any datum in a clause's datum list.
@@ -2058,16 +2077,13 @@ xae_cond_default_p(Tst, Lenv, Genv) ->
         end
     end.
 
-%% par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return".
+%% Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_let_bnds_hd(Hd, Bnds, Lenv, Genv) ->
-    case (Hd =:= 'par-let') of
-        true ->
-            B0 = xae_genv_barrier(Genv),
-            {values, Pairs, Ng} = xae_eval_let_bnds(Bnds, Lenv, xae_genv_with_barrier(Genv, true), nil, #{}, al_str(Hd)),
-            {values, Pairs, xae_genv_with_barrier(Ng, B0)};
-        false -> xae_eval_let_bnds(Bnds, Lenv, Genv, nil, #{}, al_str(Hd))
-    end.
+% -spec xae_eval_par_let_bnds_d(any(), any(), any(), integer()) -> any().
+xae_eval_par_let_bnds_d(Bnds, Lenv, Genv, D) ->
+    B0 = xae_genv_barrier(Genv),
+    {values, BodyEnv, Ng} = xae_eval_let_bnds_d(Bnds, Lenv, xae_genv_with_barrier(Genv, true), D, Lenv, nil, "par-let"),
+    {values, BodyEnv, xae_genv_with_barrier(Ng, B0)}.
 
 %% Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2077,7 +2093,7 @@ xae_eval_catch(Body, Lenv, Genv) ->
     B0 = xae_genv_barrier(Genv),
     A0 = xae_genv_arena_depth(Genv),
     Caught = try
-        {values, V, Ng} = xae_eval_nt_raw([progn | Body], Lenv, xae_genv_with_barrier(Genv, nil)),
+        {values, V, Ng} = xae_eval_nt_raw(al_cons(progn, Body), Lenv, xae_genv_with_barrier(Genv, nil)),
         al_vec([fun xae_ok_sentinel/0, V, Ng])
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
@@ -2128,7 +2144,7 @@ xae_bind_params_loop(Params, Args, Lenv, FnName, NDone) ->
             false -> xae_bind_params_loop(
                 al_cdr(Params),
                 al_cdr(Args),
-                [[al_car(Params) | al_car(Args)] | Lenv],
+                al_cons(al_cons(al_car(Params), al_car(Args)), Lenv),
                 FnName,
                 al_wrap((NDone + 1))
             )
@@ -2224,11 +2240,11 @@ xae_flatten_apply_args(Fn, Xs, Acc, Npfx) ->
             case (Acc =:= nil orelse Acc =:= []) of
                 true -> LastL;
                 false -> case al_null(al_cdr(Acc)) of
-                    true -> [al_car(Acc) | LastL];
+                    true -> al_cons(al_car(Acc), LastL);
                     false -> xae_rev_append(Acc, LastL)
                 end
             end;
-        false -> xae_flatten_apply_args(Fn, al_cdr(Xs), [al_car(Xs) | Acc], al_wrap((Npfx + 1)))
+        false -> xae_flatten_apply_args(Fn, al_cdr(Xs), al_cons(al_car(Xs), Acc), al_wrap((Npfx + 1)))
     end.
 
 %% Evaluates requires or ensures contract predicates under --check-contracts, raising on any falsy clause.
@@ -2271,21 +2287,21 @@ xae_bind_params_fast(Params, Args, Lenv, FnName) ->
             true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
             false -> case al_null(al_cdr(Params)) of
                 true -> case al_null(al_cdr(Args)) of
-                    true -> [[al_car(Params) | al_car(Args)] | Lenv];
+                    true -> al_cons(al_cons(al_car(Params), al_car(Args)), Lenv);
                     false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
                 end;
                 false -> case al_null(al_cdr(Args)) of
                     true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
                     false -> case al_null(al_cdr(al_cdr(Params))) of
                         true -> case al_null(al_cdr(al_cdr(Args))) of
-                            true -> [[al_car(al_cdr(Params)) | al_car(al_cdr(Args))] | [[al_car(Params) | al_car(Args)] | Lenv]];
+                            true -> [al_cons(al_car(al_cdr(Params)), al_car(al_cdr(Args))) | al_cons(al_cons(al_car(Params), al_car(Args)), Lenv)];
                             false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
                         end;
                         false -> case al_null(al_cdr(al_cdr(Args))) of
                             true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
                             false -> case al_null(al_cdr(al_cdr(al_cdr(Params)))) of
                                 true -> case al_null(al_cdr(al_cdr(al_cdr(Args)))) of
-                                    true -> [[al_car(al_cdr(al_cdr(Params))) | al_car(al_cdr(al_cdr(Args)))] | [[al_car(al_cdr(Params)) | al_car(al_cdr(Args))] | [[al_car(Params) | al_car(Args)] | Lenv]]];
+                                    true -> [al_cons(al_car(al_cdr(al_cdr(Params))), al_car(al_cdr(al_cdr(Args)))) | [al_cons(al_car(al_cdr(Params)), al_car(al_cdr(Args))) | al_cons(al_cons(al_car(Params), al_car(Args)), Lenv)]];
                                     false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
                                 end;
                                 false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
@@ -2425,7 +2441,7 @@ xae_apply_tail_d(Fn, ArgVals, Genv, D) ->
                                             false -> xae_eval_seq_d(Body, CallLenv, Ng2, D)
                                         end,
                                         Sres = xae_single(Res_1),
-                                        EnsLenv = [[result | Sres] | CallLenv],
+                                        EnsLenv = al_cons(al_cons(result, Sres), CallLenv),
                                         {values, _En, Ng4} = xae_check_contract_list(Ens, EnsLenv, Ng3, "ensures", Cname),
                                         {values, Res_1, case al_truthy(SameEnv) of
     true -> xae_unsync_depth(Genv, GSync, Ng4);
@@ -2469,7 +2485,7 @@ xae_apply_tail(Fn, ArgVals, Genv) ->
 xae_match_list_elems(Pats, Val, Lenv, Genv) ->
     case (Pats =:= nil orelse Pats =:= []) of
         true -> case (Val =:= nil orelse Val =:= []) of
-            true -> [true | Lenv];
+            true -> al_cons(true, Lenv);
             false -> nil
         end;
         false -> case (not (is_list(Val) andalso Val =/= [])) of
@@ -2485,7 +2501,7 @@ xae_match_list_elems(Pats, Val, Lenv, Genv) ->
 %% Matches positional sub-patterns against vector or struct/ADT payload slots starting at a given index.
 xae_match_vec_elems(Pats, Val, Idx, N, Lenv, Genv) ->
     case (Idx >= N) of
-        true -> [true | Lenv];
+        true -> al_cons(true, Lenv);
         false ->
             R1 = xae_match_pat(al_car(Pats), al_at(Val, Idx), Lenv, Genv),
             case (R1 =:= nil orelse R1 =:= []) of
@@ -2576,30 +2592,30 @@ xae_norm_top_pat(Pat, IsAdt) ->
 xae_match_pat(Pat, Val, Lenv, Genv) ->
     case (Pat =:= nil orelse Pat =:= []) of
         true -> case (Val =:= nil orelse Val =:= []) of
-            true -> [true | Lenv];
+            true -> al_cons(true, Lenv);
             false -> nil
         end;
         false -> case (Pat =:= true) of
             true -> case (Val =:= true) of
-                true -> [true | Lenv];
+                true -> al_cons(true, Lenv);
                 false -> nil
             end;
             false -> case (is_number(Pat) orelse is_list(Pat)) of
                 true -> case (Val =:= Pat) of
-                    true -> [true | Lenv];
+                    true -> al_cons(true, Lenv);
                     false -> nil
                 end;
                 false -> case is_atom(Pat) of
                     true -> case (Pat =:= '_') of
-                        true -> [true | Lenv];
+                        true -> al_cons(true, Lenv);
                         false -> case (Pat =:= nil) of
                             true -> case (Val =:= nil orelse Val =:= []) of
-                                true -> [true | Lenv];
+                                true -> al_cons(true, Lenv);
                                 false -> nil
                             end;
                             false -> case (Pat =:= true) of
                                 true -> case (Val =:= true) of
-                                    true -> [true | Lenv];
+                                    true -> al_cons(true, Lenv);
                                     false -> nil
                                 end;
                                 false -> St = xae_struct_lookup(Pat, xae_genv_structs(Genv)),
@@ -2613,18 +2629,18 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                                 (al_len(Val) =:= 1) andalso
                                                 is_number(al_at(Val, 0)) andalso
                                                 (al_at(Val, 0) =:= Vtag)) of
-                                                true -> [true | Lenv];
+                                                true -> al_cons(true, Lenv);
                                                 false -> nil
                                             end
                                         end;
-                                    false -> [true | [[Pat | Val] | Lenv]]
+                                    false -> [true | al_cons(al_cons(Pat, Val), Lenv)]
                                 end
                             end
                         end
                     end;
                     false -> case (not (is_list(Pat) andalso Pat =/= [])) of
                         true -> case (Val =:= Pat) of
-                            true -> [true | Lenv];
+                            true -> al_cons(true, Lenv);
                             false -> nil
                         end;
                         false -> Hd = al_car(Pat),
@@ -2633,12 +2649,12 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                             true -> xae_raise("match: invalid pattern");
                             false -> case (Hd =:= quote) of
                                 true -> case ((is_list(Pargs) andalso Pargs =/= []) andalso (Val =:= al_car(Pargs))) of
-                                    true -> [true | Lenv];
+                                    true -> al_cons(true, Lenv);
                                     false -> nil
                                 end;
                                 false -> case (Hd =:= '__xa_vec_lit') of
                                     true -> case (Val =:= al_apply(vec, Pargs)) of
-                                        true -> [true | Lenv];
+                                        true -> al_cons(true, Lenv);
                                         false -> nil
                                     end;
                                     false -> case (Hd =:= list) of
@@ -3202,7 +3218,7 @@ xae_parse_tparams_loop(Ps, Nstr, Seen, Acc) ->
                         true -> xae_raise(("Type error: invalid type parameter " ++ Raw ++ " in " ++ Nstr));
                         false -> case maps:is_key(Low, Seen) of
                             true -> xae_raise(("Type error: duplicate type parameter " ++ Low ++ " in " ++ Nstr));
-                            false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), [Low | Acc])
+                            false -> xae_parse_tparams_loop(al_cdr(Ps), Nstr, al_put(Seen, Low, true), al_cons(Low, Acc))
                         end
                     end
             end
@@ -3300,8 +3316,8 @@ xae_split_mod_prefix_loop(S, I, Last) ->
     case (I >= al_len(S)) of
         true ->
             case (Last < 0) of
-                true -> ["" | S];
-                false -> [al_sub(S, 0, al_wrap((Last + 1))) | al_sub(S, al_wrap((Last + 1)), al_len(S))]
+                true -> al_cons("", S);
+                false -> al_cons(al_sub(S, 0, al_wrap((Last + 1))), al_sub(S, al_wrap((Last + 1)), al_len(S)))
             end;
         false ->
             xae_split_mod_prefix_loop(
@@ -3353,7 +3369,7 @@ xae_alias_refs_loop(Texpr, Tpset, Smap, Acc) ->
                     S = string:lowercase(al_str(Texpr)),
                     case (maps:is_key(S, Tpset) orelse al_null(xae_lookup_alias(S, Smap))) of
                         true -> Acc;
-                        false -> [S | Acc]
+                        false -> al_cons(S, Acc)
                     end
             end;
             false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso
@@ -3365,7 +3381,7 @@ xae_alias_refs_loop(Texpr, Tpset, Smap, Acc) ->
                 Args = al_cdr(Texpr),
                 Acc1 = case (al_truthy(xae_sym_bang_p(Hd)) orelse al_null(xae_lookup_alias(Hs, Smap))) of
                     true -> Acc;
-                    false -> [Hs | Acc]
+                    false -> al_cons(Hs, Acc)
                 end,
                 case (((Hs =:= "fn") orelse (Hs =:= "function")) andalso
                     (is_list(Args) andalso Args =/= []) andalso
@@ -3584,7 +3600,7 @@ xae_bind_tparam_sub(Tps, Args, Szs, Acc) ->
                 al_cdr(Tps),
                 al_cdr(Args),
                 al_cdr(Szs),
-                al_put(Acc, al_car(Tps), [al_car(Args) | al_car(Szs)])
+                al_put(Acc, al_car(Tps), al_cons(al_car(Args), al_car(Szs)))
             )
     end.
 
@@ -3601,8 +3617,8 @@ xae_expand_type_list_in(Xs, Smap, Tpset, Submap, Visiting, Budget, Eacc, Szacc, 
                 Submap,
                 Visiting,
                 B1,
-                [Et | Eacc],
-                [Sz | Szacc],
+                al_cons(Et, Eacc),
+                al_cons(Sz, Szacc),
                 al_wrap((TotSz + Sz))
             )
     end.
@@ -3687,7 +3703,7 @@ end, al_wrap((1 + Esz)), B1_1};
                                 case (Arec_1 =:= nil orelse Arec_1 =:= []) of
                                     true ->
                                         {values, Eargs, _Szs, Asz, B1_2} = xae_expand_type_list_in(Args, Smap, Tpset, Submap, Visiting, B0, nil, nil, 0),
-                                        {values, [Hd | Eargs], al_wrap((1 + Asz)), B1_2};
+                                        {values, al_cons(Hd, Eargs), al_wrap((1 + Asz)), B1_2};
                                     false ->
                                         Tps_1 = al_at(Arec_1, 0),
                                         Rhs_1 = al_at(Arec_1, 1),
@@ -4077,7 +4093,7 @@ xae_ret_mentions_result_loop(Stk) ->
                             ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit"))
                         end)) of
                         true -> xae_ret_mentions_result_loop(Rem);
-                        false -> xae_ret_mentions_result_loop([Hd | [al_cdr(Expr) | Rem]])
+                        false -> xae_ret_mentions_result_loop([Hd | al_cons(al_cdr(Expr), Rem)])
                     end;
                     false -> xae_ret_mentions_result_loop(Rem)
                 end
@@ -4143,7 +4159,7 @@ xae_split_ret_refinement(Rawret, Smap, Tpset) ->
             ResTp = maps:is_key("result", Tpset),
             HasRes = case (not al_truthy(ResTp)) of true -> xae_ret_mentions_result_p(P0); false -> nil end,
             case ((not al_truthy(ResTp)) andalso (P0 =:= result)) of
-                true -> [T0 | P0];
+                true -> al_cons(T0, P0);
                 false -> case (not (is_list(P0) andalso P0 =/= [])) of
                     true -> [Rawret];
                     false -> case (is_atom(T0) andalso (not (T0 =:= nil orelse T0 =:= []))) of
@@ -4158,7 +4174,7 @@ xae_split_ret_refinement(Rawret, Smap, Tpset) ->
                                 (Ts =:= "!map") orelse
                                 (Ts =:= "pair")) of
                                 true -> case (al_truthy(HasRes) orelse al_truthy(xae_ret_pred_head_p(P0))) of
-                                    true -> [T0 | P0];
+                                    true -> al_cons(T0, P0);
                                     false -> [Rawret]
                                 end;
                                 false -> Ar = xae_lookup_tdecl_arity(Ts, Smap),
@@ -4166,18 +4182,18 @@ xae_split_ret_refinement(Rawret, Smap, Tpset) ->
                                     true -> case ((Ar =:= 1) andalso (not al_truthy(HasRes)) andalso al_truthy(xae_type_expr_p(P0, Smap, Tpset))) of
                                         true -> [Rawret];
                                         false -> case al_truthy(HasRes) of
-                                            true -> [T0 | P0];
+                                            true -> al_cons(T0, P0);
                                             false -> [Rawret]
                                         end
                                     end;
                                     false -> case al_truthy(xae_type_expr_p(Rawret, Smap, Tpset)) of
                                         true -> [Rawret];
-                                        false -> [T0 | P0]
+                                        false -> al_cons(T0, P0)
                                     end
                                 end
                             end
                         end;
-                        false -> [T0 | P0]
+                        false -> al_cons(T0, P0)
                     end
                 end
             end;
@@ -4259,7 +4275,7 @@ xae_split_defun_cap(Rest) ->
 xae_rev_append(Rxs, Tail) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Tail;
-        false -> xae_rev_append(al_cdr(Rxs), [al_car(Rxs) | Tail])
+        false -> xae_rev_append(al_cdr(Rxs), al_cons(al_car(Rxs), Tail))
     end.
 
 %% Peels leading (requires ...), (ensures ...), and (decreases ...) clauses off a function body.
@@ -4306,13 +4322,13 @@ xae_strip_param_types_loop(Xs, Who, Smap, Tpset, Acc) ->
         false -> case (is_list(Xs) andalso Xs =/= []) of
             true -> P = al_car(Xs),
             case is_atom(P) of
-                true -> xae_strip_param_types_loop(al_cdr(Xs), Who, Smap, Tpset, [P | Acc]);
+                true -> xae_strip_param_types_loop(al_cdr(Xs), Who, Smap, Tpset, al_cons(P, Acc));
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     is_atom(al_car(P)) andalso
                     al_pairp(al_cdr(P)) andalso
                     al_null(al_cdr(al_cdr(P)))) of
                     true -> xae_validate_and_expand_type(al_car(al_cdr(P)), Smap, Tpset),
-                    xae_strip_param_types_loop(al_cdr(Xs), Who, Smap, Tpset, [al_car(P) | Acc]);
+                    xae_strip_param_types_loop(al_cdr(Xs), Who, Smap, Tpset, al_cons(al_car(P), Acc));
                     false -> xae_raise((Who ++ " expects symbol or (name type), got " ++ xae_format_sexp(P)))
                 end
             end;
@@ -4328,17 +4344,17 @@ xae_strip_param_types(Xs, Who, Smap, Tpset) ->
 %% Parses def/lambda parameters of shape x, (x T), or refined (x T pred), validating types and collecting inline requires.
 xae_parse_params_with_reqs_loop(Xs, Who, Smap, Tpset, Pacc, Racc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [lists:reverse(Pacc) | lists:reverse(Racc)];
+        true -> al_cons(lists:reverse(Pacc), lists:reverse(Racc));
         false -> case (is_list(Xs) andalso Xs =/= []) of
             true -> P = al_car(Xs),
             case is_atom(P) of
-                true -> xae_parse_params_with_reqs_loop(al_cdr(Xs), Who, Smap, Tpset, [P | Pacc], Racc);
+                true -> xae_parse_params_with_reqs_loop(al_cdr(Xs), Who, Smap, Tpset, al_cons(P, Pacc), Racc);
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     is_atom(al_car(P)) andalso
                     al_pairp(al_cdr(P)) andalso
                     al_null(al_cdr(al_cdr(P)))) of
                     true -> xae_validate_and_expand_type(al_car(al_cdr(P)), Smap, Tpset),
-                    xae_parse_params_with_reqs_loop(al_cdr(Xs), Who, Smap, Tpset, [al_car(P) | Pacc], Racc);
+                    xae_parse_params_with_reqs_loop(al_cdr(Xs), Who, Smap, Tpset, al_cons(al_car(P), Pacc), Racc);
                     false -> case ((is_list(P) andalso P =/= []) andalso
                         is_atom(al_car(P)) andalso
                         al_pairp(al_cdr(P)) andalso
@@ -4350,8 +4366,8 @@ xae_parse_params_with_reqs_loop(Xs, Who, Smap, Tpset, Pacc, Racc) ->
                             Who,
                             Smap,
                             Tpset,
-                            [al_car(P) | Pacc],
-                            [al_nth(2, P) | Racc]
+                            al_cons(al_car(P), Pacc),
+                            al_cons(al_nth(2, P), Racc)
                         );
                         false -> xae_raise((Who ++ " expects symbol, (name type), or (name type pred), got " ++ xae_format_sexp(P)))
                     end
@@ -4384,7 +4400,7 @@ xae_parse_params_with_reqs(Xs, Who, Smap, Tpset) ->
 %% Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
 % -spec xae_struct_pt(string()) -> {atom(), atom()}.
 xae_struct_pt(S) ->
-    [al_sym(S) | al_sym(("__dtype:" ++ S))].
+    al_cons(al_sym(S), al_sym(("__dtype:" ++ S))).
 
 %% Normalizes a lowercase atomic type name into the evaluator's compact runtime type descriptor.
 xae_norm_sym_type(S) ->
@@ -4651,7 +4667,7 @@ xae_pt_remove(Pt, Xs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (Pt =:= al_car(Xs)) of
             true -> xae_pt_remove(Pt, al_cdr(Xs), Acc);
-            false -> xae_pt_remove(Pt, al_cdr(Xs), [al_car(Xs) | Acc])
+            false -> xae_pt_remove(Pt, al_cdr(Xs), al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -4665,10 +4681,10 @@ xae_eval_seq_rt_d(Body, Lenv, Cgenv, Rt, Cname, D) ->
         true -> Ps = al_cdr(Cur),
         G1 = case ((is_list(Ps) andalso Ps =/= []) andalso (Rt =:= al_car(Ps))) of
             true -> Cgenv;
-            false -> xae_genv_with_chk(Cgenv, [D | [Rt | xae_pt_remove(Rt, Ps, nil)]])
+            false -> xae_genv_with_chk(Cgenv, [D | al_cons(Rt, xae_pt_remove(Rt, Ps, nil))])
         end,
         xae_eval_seq_d(Body, Lenv, G1, D);
-        false -> case (D >= xae_max_depth(Cgenv)) of
+        false -> case al_truthy(xae_depth_limit_p(D, Cgenv)) of
             true -> xae_raise("Maximum recursion depth exceeded");
             false -> Nd = al_wrap((D + 1)),
             G1_1 = xae_genv_with_chk(Cgenv, [Nd | [Rt]]),
@@ -4696,10 +4712,10 @@ xae_eval_seq_rt(Body, Lenv, Cgenv, Rt, Cname) ->
 xae_params_ptypes(Xs, Tpset, Smap) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true ->
-            [case (al_pairp(al_car(Xs)) andalso al_pairp(al_cdr(al_car(Xs)))) of
+            al_cons(case (al_pairp(al_car(Xs)) andalso al_pairp(al_cdr(al_car(Xs)))) of
     true -> xae_norm_type(al_car(al_cdr(al_car(Xs))), Tpset, Smap);
     false -> 0
-end | xae_params_ptypes(al_cdr(Xs), Tpset, Smap)];
+end, xae_params_ptypes(al_cdr(Xs), Tpset, Smap));
         false -> nil
     end.
 
@@ -4756,10 +4772,10 @@ xae_defstruct_raw_fields(R2, Tpset, Smap) ->
 xae_field_pts(RawFields, Tpset, Smap) ->
     case (is_list(RawFields) andalso RawFields =/= []) of
         true ->
-            [case (al_pairp(al_car(RawFields)) andalso al_pairp(al_cdr(al_car(RawFields)))) of
+            al_cons(case (al_pairp(al_car(RawFields)) andalso al_pairp(al_cdr(al_car(RawFields)))) of
     true -> xae_norm_type(al_car(al_cdr(al_car(RawFields))), Tpset, Smap);
     false -> 0
-end | xae_field_pts(al_cdr(RawFields), Tpset, Smap)];
+end, xae_field_pts(al_cdr(RawFields), Tpset, Smap));
         false -> nil
     end.
 
@@ -4787,7 +4803,7 @@ xae_collect_sym_strs(Xs, Acc) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
         false -> case (is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) of
-            true -> xae_collect_sym_strs(al_cdr(Xs), [string:lowercase(al_str(al_car(Xs))) | Acc]);
+            true -> xae_collect_sym_strs(al_cdr(Xs), al_cons(string:lowercase(al_str(al_car(Xs))), Acc));
             false -> xae_collect_sym_strs(al_cdr(Xs), Acc)
         end
     end.
@@ -4900,13 +4916,13 @@ xae_eval_defstruct(Args, Genv) ->
             Mp = xae_split_mod_prefix(Nstr),
             Mksym = al_sym((al_car(Mp) ++ "make-" ++ al_cdr(Mp))),
             Predsym = al_sym((Nstr ++ "-p")),
-            Smap1 = al_put(Smap0, Sname, [Tag | Nf]),
+            Smap1 = al_put(Smap0, Sname, al_cons(Tag, Nf)),
             G1 = xae_genv_with_structs(Genv, Smap1),
             G2 = xae_env_define_global(
                 Mksym,
                 xae_make_clo_t(
                     Fields,
-                    [[vec | [[quote, Tag] | Fields]]],
+                    [[vec | al_cons([quote, Tag], Fields)]],
                     nil,
                     G1,
                     al_str(Mksym),
@@ -5008,7 +5024,7 @@ xae_data_validate_loop(Tstr, Variants, K, Smap, Seen, Acc, Tpset) ->
                                     al_wrap((K + 1)),
                                     Smap,
                                     al_put(Seen, Vlow, true),
-                                    [al_vec([Vsym, Fields, xae_field_pts(RawFields, Tpset, Smap)]) | Acc],
+                                    al_cons(al_vec([Vsym, Fields, xae_field_pts(RawFields, Tpset, Smap)]), Acc),
                                     Tpset
                                 )
                         end
@@ -5031,12 +5047,12 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
             Nf = xae_proper_list_len_loop(Fields, 0),
             Vtag = (BaseTag + K),
             Vpredsym = al_sym((Vlow ++ "-p")),
-            G1 = xae_genv_with_structs(Genv, al_put(xae_genv_structs(Genv), Vsym, [Vtag | Nf])),
+            G1 = xae_genv_with_structs(Genv, al_put(xae_genv_structs(Genv), Vsym, al_cons(Vtag, Nf))),
             G2 = xae_env_define_global(
                 Vsym,
                 xae_make_clo_t(
                     Fields,
-                    [[vec | [Vtag | Fields]]],
+                    [[vec | al_cons(Vtag, Fields)]],
                     nil,
                     G1,
                     Vlow,
@@ -5070,7 +5086,7 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
                 G2
             ),
             G4 = xae_data_fields_loop(Vlow, Fields, 1, Nf, Vtag, G3, Fpts, Tpt),
-            xae_data_commit_loop(al_cdr(Vspecs), BaseTag, al_wrap((K + 1)), G4, [Nf | AritiesRev], Tpt)
+            xae_data_commit_loop(al_cdr(Vspecs), BaseTag, al_wrap((K + 1)), G4, al_cons(Nf, AritiesRev), Tpt)
     end.
 
 %% Evaluates (data ...), checking duplicate/hash-collision tags and defining the type predicate plus all variants.
@@ -5097,7 +5113,7 @@ xae_eval_data(Args, Genv) ->
                     Vspecs = xae_data_validate_loop(Tlow, al_cdr(Args), 0, Smap0, #{}, nil, xae_tparam_set(al_at(Hinfo, 2), #{})),
                     G1 = xae_genv_with_structs(
                         Genv,
-                        al_put(al_put(Smap0, Bkey, Tlow), al_sym(("__dtype:" ++ Tlow)), [BaseTag | xae_proper_list_len_loop(Vspecs, 0)])
+                        al_put(al_put(Smap0, Bkey, Tlow), al_sym(("__dtype:" ++ Tlow)), al_cons(BaseTag, xae_proper_list_len_loop(Vspecs, 0)))
                     ),
                     {values, Arities, G2} = xae_data_commit_loop(Vspecs, BaseTag, 0, G1, nil, xae_struct_pt(Tlow)),
                     Nv = xae_proper_list_len_loop(Arities, 0),
@@ -5196,10 +5212,10 @@ xae_parse_recv_clauses_loop(Clauses, SeenAfter, Pcls, AfterSpec) ->
                             (string:lowercase(al_str(al_car(C0))) =:= ":after")) of
                             true -> case ((not al_pairp(al_cdr(C0))) orelse (not al_null(al_cdr(al_cdr(C0))))) of
                                 true -> xae_raise("recv-match: :after expects 1 timeout expression");
-                                false -> xae_parse_recv_clauses_loop(al_cdr(Clauses), true, Pcls, [al_car(al_cdr(C0)) | al_cdr(Cl)])
+                                false -> xae_parse_recv_clauses_loop(al_cdr(Clauses), true, Pcls, al_cons(al_car(al_cdr(C0)), al_cdr(Cl)))
                             end;
                             false -> Sc = xae_split_match_clause(Cl),
-                            xae_parse_recv_clauses_loop(al_cdr(Clauses), nil, [Sc | Pcls], AfterSpec)
+                            xae_parse_recv_clauses_loop(al_cdr(Clauses), nil, al_cons(Sc, Pcls), AfterSpec)
                         end
                     end
                 end
@@ -5235,12 +5251,12 @@ xae_recv_reconcile_loop(Sf, Pre, Cur, Msg, Post) ->
     case (not (is_list(Cur) andalso Cur =/= [])) of
         true -> {values, nil, Post, true};
         false -> case ((is_list(Sf) andalso Sf =/= []) andalso (al_car(Cur) =:= al_car(Sf))) of
-            true -> xae_recv_reconcile_loop(al_cdr(Sf), [al_car(Cur) | Pre], al_cdr(Cur), Msg, Post);
+            true -> xae_recv_reconcile_loop(al_cdr(Sf), al_cons(al_car(Cur), Pre), al_cdr(Cur), Msg, Post);
             false -> case (is_list(Sf) andalso Sf =/= []) of
                 true -> xae_recv_reconcile_loop(al_cdr(Sf), Pre, Cur, Msg, Post);
                 false -> case (al_car(Cur) =:= Msg) of
                     true -> {values, Pre, al_cdr(Cur), nil};
-                    false -> xae_recv_reconcile_loop(nil, [al_car(Cur) | Pre], al_cdr(Cur), Msg, Post)
+                    false -> xae_recv_reconcile_loop(nil, al_cons(al_car(Cur), Pre), al_cdr(Cur), Msg, Post)
                 end
             end
         end
@@ -5280,14 +5296,14 @@ xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, SkRev, Q, D) ->
             case (Res =:= nil orelse Res =:= []) of
                 true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Genv, IsAdt, SkRev, Q, D);
                 false -> case (not al_truthy(Hasg)) of
-                    true -> {values, [al_cdr(Res) | Body], Genv, SkRev, Q, nil};
-                    false -> Saved = xae_rev_append(SkRev, [Msg | Q]),
+                    true -> {values, al_cons(al_cdr(Res), Body), Genv, SkRev, Q, nil};
+                    false -> Saved = xae_rev_append(SkRev, al_cons(Msg, Q)),
                     a___xa_recv_stash_put(Saved),
                     {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Genv, D),
                     Post = a___xa_recv_stash_take(),
                     {values, Nsk, Nq, Stolen} = xae_recv_reconcile(Post, Saved, SkRev, Msg, Q),
                     case al_truthy(Gv) of
-                        true -> {values, [al_cdr(Res) | Body], Ng, Nsk, Nq, Stolen};
+                        true -> {values, al_cons(al_cdr(Res), Body), Ng, Nsk, Nq, Stolen};
                         false -> case al_truthy(Stolen) of
                             true -> {values, nil, Ng, Nsk, Nq, true};
                             false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Ng, IsAdt, Nsk, Nq, D)
@@ -5322,7 +5338,7 @@ xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Ge
                         Nq2,
                         case al_truthy(Stolen) of
                             true -> Nsk;
-                            false -> [Msg | Nsk]
+                            false -> al_cons(Msg, Nsk)
                         end,
                         HasAfter,
                         Abody,
@@ -5363,7 +5379,7 @@ xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Ge
                                 Nq2_1,
                                 case al_truthy(Stolen_1) of
                                     true -> Nsk_1;
-                                    false -> [Msg_1 | Nsk_1]
+                                    false -> al_cons(Msg_1, Nsk_1)
                                 end,
                                 HasAfter,
                                 Abody,
@@ -5603,7 +5619,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
             true ->
                 {values, A_8, Ng1_9} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
                 {values, B_8, Ng2_8} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_9, D),
-                {values, [A_8 | B_8], Ng2_8};
+                {values, al_cons(A_8, B_8), Ng2_8};
             false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
         end;
         car -> case ((is_list(Args) andalso Args =/= []) andalso
@@ -5824,28 +5840,24 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
                     true ->
                         B_19 = al_car(Bnds),
                         {values, V, Ng1_26} = xae_eval_nt_d(al_car(al_cdr(B_19)), Lenv, Genv, D),
-                        xae_eval_seq_d(al_cdr(Args), [[al_car(B_19) | V] | Lenv], Ng1_26, D);
+                        xae_eval_seq_d(al_cdr(Args), al_cons(al_cons(al_car(B_19), V), Lenv), Ng1_26, D);
                     false ->
-                        GSync = xae_sync_depth(Genv, D),
-                        {values, Pairs, Ng1_27} = xae_eval_let_bnds_hd('let', Bnds, Lenv, GSync),
-                        Nlenv = xae_bind_pairs(Pairs, Lenv),
-                        xae_eval_seq_d(al_cdr(Args), Nlenv, xae_unsync_depth(Genv, GSync, Ng1_27), D)
+                        {values, BodyEnv, Ng1_27} = xae_eval_let_bnds_d(Bnds, Lenv, Genv, D, Lenv, nil, "let"),
+                        xae_eval_seq_d(al_cdr(Args), BodyEnv, Ng1_27, D)
                 end
         end;
         'par-let' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
             true -> xae_raise("Malformed par-let");
             false ->
-                GSync_1 = xae_sync_depth(Genv, D),
-                {values, Pairs_1, Ng1_28} = xae_eval_let_bnds_hd('par-let', al_car(Args), Lenv, GSync_1),
-                Nlenv_1 = xae_bind_pairs(Pairs_1, Lenv),
-                xae_eval_seq_d(al_cdr(Args), Nlenv_1, xae_unsync_depth(Genv, GSync_1, Ng1_28), D)
+                {values, BodyEnv_1, Ng1_28} = xae_eval_par_let_bnds_d(al_car(Args), Lenv, Genv, D),
+                xae_eval_seq_d(al_cdr(Args), BodyEnv_1, Ng1_28, D)
         end;
         values -> {values, Vals, Ng1_29} = xae_eval_args_d(Args, Lenv, Genv, D),
         case (Vals =:= nil orelse Vals =:= []) of
             true -> {values, nil, Ng1_29};
             false -> case al_null(al_cdr(Vals)) of
                 true -> {values, al_car(Vals), Ng1_29};
-                false -> {values, [fun xae_mv_sentinel/0 | Vals], Ng1_29}
+                false -> {values, al_cons(fun xae_mv_sentinel/0, Vals), Ng1_29}
             end
         end;
         AlCase_2 when AlCase_2 =:= 'mv-let'; AlCase_2 =:= bind -> case ((not (is_list(Args) andalso Args =/= [])) orelse
@@ -5864,8 +5876,8 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
                     true -> al_cdr(Prod);
                     false -> [Prod]
                 end,
-                Nlenv_2 = xae_bind_mv_vars(Vars, Mvals, Lenv),
-                xae_eval_seq_d(Body, Nlenv_2, Ng1_30, D)
+                Nlenv = xae_bind_mv_vars(Vars, Mvals, Lenv),
+                xae_eval_seq_d(Body, Nlenv, Ng1_30, D)
         end;
         progn -> xae_eval_seq_d(Args, Lenv, Genv, D);
         'with-arena' -> xae_eval_with_arena_d(Args, Lenv, Genv, D);
@@ -5891,23 +5903,22 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         'let*' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
             true -> xae_raise("let* requires bindings and body");
             false ->
-                GSync_2 = xae_sync_depth(Genv, D),
-                {values, Nlenv_3, Ng1_32} = xae_eval_letstar_bnds(al_car(Args), Lenv, GSync_2),
-                xae_eval_seq_d(al_cdr(Args), Nlenv_3, xae_unsync_depth(Genv, GSync_2, Ng1_32), D)
+                {values, Nlenv_1, Ng1_32} = xae_eval_letstar_bnds_d(al_car(Args), Lenv, Genv, D),
+                xae_eval_seq_d(al_cdr(Args), Nlenv_1, Ng1_32, D)
         end;
         future -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
             true ->
                 Fc = xae_genv_fcache(Genv),
                 Fid = al_car(Fc),
-                Ng = xae_genv_with_fcache(Genv, [al_wrap((Fid + 1)) | al_cdr(Fc)]),
+                Ng = xae_genv_with_fcache(Genv, al_cons(al_wrap((Fid + 1)), al_cdr(Fc))),
                 {values, xae_make_future_id(Fid, xae_make_clo(nil, [al_car(Args)], Lenv, Genv, "<future>")), Ng};
             false -> xae_raise("future expects 1 arg")
         end;
         quasiquote -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
             true ->
-                GSync_3 = xae_sync_depth(Genv, D),
-                {values, V_1, Ng1_33} = xae_eval_qq(al_car(Args), 0, Lenv, GSync_3),
-                {values, V_1, xae_unsync_depth(Genv, GSync_3, Ng1_33)};
+                GSync = xae_sync_depth(Genv, D),
+                {values, V_1, Ng1_33} = xae_eval_qq(al_car(Args), 0, Lenv, GSync),
+                {values, V_1, xae_unsync_depth(Genv, GSync, Ng1_33)};
             false -> xae_raise("quasiquote expects 1 arg")
         end;
         unquote -> xae_raise("unquote (,) outside quasiquote");
@@ -5922,13 +5933,13 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
             end
         end;
         AlCase_3 when AlCase_3 =:= defvar; AlCase_3 =:= setq; AlCase_3 =:= while -> xae_raise(("Pure error: Alien is strictly pure; " ++ al_str(Hd) ++ " is not supported"));
-        'catch-return' -> GSync_4 = xae_sync_depth(Genv, D),
-        {values, V_2, Ng1_35} = xae_eval_catch(Args, Lenv, GSync_4),
-        {values, V_2, xae_unsync_depth(Genv, GSync_4, Ng1_35)};
-        'return-val' -> GSync_5 = xae_sync_depth(Genv, D),
+        'catch-return' -> GSync_1 = xae_sync_depth(Genv, D),
+        {values, V_2, Ng1_35} = xae_eval_catch(Args, Lenv, GSync_1),
+        {values, V_2, xae_unsync_depth(Genv, GSync_1, Ng1_35)};
+        'return-val' -> GSync_2 = xae_sync_depth(Genv, D),
         {values, V_3, Ng1_36} = case (is_list(Args) andalso Args =/= []) of
-            true -> xae_eval_raw(al_car(Args), Lenv, GSync_5);
-            false -> {values, nil, GSync_5}
+            true -> xae_eval_raw(al_car(Args), Lenv, GSync_2);
+            false -> {values, nil, GSync_2}
         end,
         case al_truthy(xae_genv_barrier(Ng1_36)) of
             true -> xae_raise("return-val outside catch-return");
@@ -5980,7 +5991,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
                 Ens0 = al_at(Cinfo, 1),
                 Ens = case (Rpred =:= nil orelse Rpred =:= []) of
                     true -> Ens0;
-                    false -> [Rpred | Ens0]
+                    false -> al_cons(Rpred, Ens0)
                 end,
                 Decs = al_at(Cinfo, 2),
                 Body_2 = al_at(Cinfo, 3),
@@ -6165,7 +6176,7 @@ xae_eval_qq_vec_loop(V, I, N, Depth, Lenv, Genv, Acc) ->
                     end;
                 false ->
                     {values, Ev, Ng1_1} = xae_eval_qq(El, Depth, Lenv, Genv),
-                    xae_eval_qq_vec_loop(V, al_wrap((I + 1)), N, Depth, Lenv, Ng1_1, [Ev | Acc])
+                    xae_eval_qq_vec_loop(V, al_wrap((I + 1)), N, Depth, Lenv, Ng1_1, al_cons(Ev, Acc))
             end
     end.
 
@@ -6220,7 +6231,7 @@ xae_eval_qq(Form, Depth, Lenv, Genv) ->
                                 end;
                                 false -> {values, A, Ng1_1} = xae_eval_qq(Hd, Depth, Lenv, Genv),
                                 {values, D, Ng2_1} = xae_eval_qq(Tl, Depth, Lenv, Ng1_1),
-                                {values, [A | D], Ng2_1}
+                                {values, al_cons(A, D), Ng2_1}
                             end
                         end
                     end
@@ -6442,8 +6453,8 @@ xae_bmac_build(Fname, Bname, Caps, Op, Kinds, Asym, Gsym) ->
         end
     end,
     case (Caps =:= nil orelse Caps =:= []) of
-        true -> [def | [Fname | [[Asym, Gsym] | Body]]];
-        false -> [def | [Fname | [[Asym, Gsym] | [Caps | Body]]]]
+        true -> [def | [Fname | al_cons([Asym, Gsym], Body)]];
+        false -> [def | [Fname | [[Asym, Gsym] | al_cons(Caps, Body)]]]
     end.
 
 %% Defines a pure 0-to-3-arg builtin handler delegating to a native Alien primitive after arity/type checks.
@@ -6867,7 +6878,7 @@ xae_b_read_file(Args, Genv) ->
 xae_b_parse_lisp(Args, Genv) ->
     Src = xae_expect_str(xae_arity1(Args, "parse-lisp"), "parse-lisp"),
     Res = try
-        [fun xae_ok_sentinel/0 | xae_parse_lisp(Src)]
+        al_cons(fun xae_ok_sentinel/0, xae_parse_lisp(Src))
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
@@ -6880,7 +6891,7 @@ xae_b_parse_lisp(Args, Genv) ->
 xae_b_try_parse_lisp(Args, Genv) ->
     Src = xae_expect_str(xae_arity1(Args, "try-parse-lisp"), "try-parse-lisp"),
     Res = try
-        [fun xae_ok_sentinel/0 | xae_parse_lisp(Src)]
+        al_cons(fun xae_ok_sentinel/0, xae_parse_lisp(Src))
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
@@ -6896,14 +6907,14 @@ xae_b_xa_std_parse_lisp_try(Args, Genv) ->
 %% Formats print/print-err/error arguments space-separated (strings unquoted) and tracks the last value.
 xae_fmt_print_items(Args, Acc, Last) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [string_join(lists:reverse(Acc), " ") | Last];
+        true -> al_cons(string_join(lists:reverse(Acc), " "), Last);
         false ->
             X = al_car(Args),
             S = case is_list(X) of
                 true -> X;
                 false -> xae_format_sexp(X)
             end,
-            xae_fmt_print_items(al_cdr(Args), [S | Acc], X)
+            xae_fmt_print_items(al_cdr(Args), al_cons(S, Acc), X)
     end.
 
 %% Builtin handler for print writing space-separated formatted args to stdout and returning the last value.
@@ -7244,7 +7255,7 @@ xae_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
 % -spec xae_mod_add_data_vars(string(), any(), xae_str_set(), #{string() => atom()}) -> {xae_str_set(), #{string() => atom()}}.
 xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
     case (Vars =:= nil orelse Vars =:= []) of
-        true -> [Defmap | Adtset];
+        true -> al_cons(Defmap, Adtset);
         false -> case (not (is_list(Vars) andalso Vars =/= [])) of
             true -> xae_raise(("Module error: invalid variant list in data type " ++ Tname));
             false -> V = al_car(Vars),
@@ -7281,7 +7292,7 @@ xae_mod_add_exports_loop(Syms, Mname, Exps) ->
         true -> Exps;
         false ->
             Nm = xae_mod_check_no_slash_sym(al_car(Syms), ("export in module " ++ Mname)),
-            xae_mod_add_exports_loop(al_cdr(Syms), Mname, [Nm | Exps])
+            xae_mod_add_exports_loop(al_cdr(Syms), Mname, al_cons(Nm, Exps))
     end.
 
 %% Module-pass heuristic distinguishing a typed struct field (f T) from an untyped field name list.
@@ -7658,7 +7669,7 @@ xae_mod_bind_unqual_keys(Keys, Tname, Curmod, Localdefs, Unqual, Macset) ->
                                 Tname,
                                 Curmod,
                                 Localdefs,
-                                al_put(Unqual, K, [Tname | Nq]),
+                                al_put(Unqual, K, al_cons(Tname, Nq)),
                                 Macset
                             )
                     end
@@ -7706,8 +7717,8 @@ xae_mod_process_import(Impform, Curmod, Localdefs, Unqual, Aliases, Modmap) ->
                                     case (Alias =:= nil orelse Alias =:= []) of
                                         true ->
                                             Nunqual = xae_mod_bind_unqual_keys(maps:keys(Allowed), Tname, Curmod, Localdefs, Unqual, al_at(Mrec, 4)),
-                                            [Nunqual | Naliases];
-                                        false -> [Unqual | Naliases]
+                                            al_cons(Nunqual, Naliases);
+                                        false -> al_cons(Unqual, Naliases)
                                     end
                             end
                     end
@@ -7856,7 +7867,7 @@ xae_mod_rw_type(Texpr, Tpset, Env) ->
 xae_mod_rw_type_list(Xs, Tpset, Env, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xae_mod_rw_type_list(al_cdr(Xs), Tpset, Env, [xae_mod_rw_type(al_car(Xs), Tpset, Env) | Acc])
+        false -> xae_mod_rw_type_list(al_cdr(Xs), Tpset, Env, al_cons(xae_mod_rw_type(al_car(Xs), Tpset, Env), Acc))
     end.
 
 %% Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
@@ -7865,7 +7876,7 @@ xae_mod_pat_eval(Pat, Headp, Env, Pvars) ->
     case (is_atom(Pat) andalso
         (not (Pat =:= nil orelse Pat =:= [])) andalso
         (string:lowercase(al_str(Pat)) =:= "else")) of
-        true -> [Pat | Pvars];
+        true -> al_cons(Pat, Pvars);
         false -> xae_mod_subpat_eval(Pat, Headp, Env, Pvars)
     end.
 
@@ -7875,29 +7886,29 @@ xae_mod_subpat_eval(Pat, Headp, Env, Pvars) ->
         (Pat =:= true) orelse
         is_number(Pat) orelse
         is_list(Pat)) of
-        true -> [Pat | Pvars];
+        true -> al_cons(Pat, Pvars);
         false -> case is_atom(Pat) of
             true -> Sn = string:lowercase(al_str(Pat)),
             case ((Sn =:= "_") orelse (Sn =:= "nil") orelse (Sn =:= "t")) of
-                true -> [Pat | Pvars];
+                true -> al_cons(Pat, Pvars);
                 false -> case al_truthy(Headp) of
-                    true -> [xae_mod_rw_sym(Pat, #{}, nil, Env) | Pvars];
+                    true -> al_cons(xae_mod_rw_sym(Pat, #{}, nil, Env), Pvars);
                     false -> case ((xae_mod_last_slash(Sn, 0, -1) >= 0) orelse
                         al_truthy(xae_mod_is_adt_ctor_p(Sn, al_at(Env, 4), Env))) of
-                        true -> [xae_mod_rw_sym(Pat, #{}, nil, Env) | Pvars];
-                        false -> [Pat | al_put(Pvars, Sn, true)]
+                        true -> al_cons(xae_mod_rw_sym(Pat, #{}, nil, Env), Pvars);
+                        false -> al_cons(Pat, al_put(Pvars, Sn, true))
                     end
                 end
             end;
             false -> case (not (is_list(Pat) andalso Pat =/= [])) of
-                true -> [Pat | Pvars];
+                true -> al_cons(Pat, Pvars);
                 false -> Hd = al_car(Pat),
                 case (not is_atom(Hd)) of
-                    true -> [Pat | Pvars];
+                    true -> al_cons(Pat, Pvars);
                     false ->
                         Hn = string:lowercase(al_str(Hd)),
                         case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                            true -> [Pat | Pvars];
+                            true -> al_cons(Pat, Pvars);
                             false -> case (not al_truthy(xae_proper_list_p(al_cdr(Pat)))) of
                                 true -> xae_raise(
                                     case (Hn =:= "or") of
@@ -7910,7 +7921,7 @@ xae_mod_subpat_eval(Pat, Headp, Env, Pvars) ->
                                     false -> xae_mod_rw_sym(Hd, #{}, nil, Env)
                                 end,
                                 Res = xae_mod_pat_list(al_cdr(Pat), Env, Pvars, nil),
-                                [[Nhd | al_car(Res)] | al_cdr(Res)]
+                                al_cons(al_cons(Nhd, al_car(Res)), al_cdr(Res))
                             end
                         end
                 end
@@ -7921,10 +7932,10 @@ xae_mod_subpat_eval(Pat, Headp, Env, Pvars) ->
 %% Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
 xae_mod_pat_list(Xs, Env, Pvars, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [lists:reverse(Acc) | Pvars];
+        true -> al_cons(lists:reverse(Acc), Pvars);
         false ->
             R1 = xae_mod_subpat_eval(al_car(Xs), nil, Env, Pvars),
-            xae_mod_pat_list(al_cdr(Xs), Env, al_cdr(R1), [al_car(R1) | Acc])
+            xae_mod_pat_list(al_cdr(Xs), Env, al_cdr(R1), al_cons(al_car(R1), Acc))
     end.
 
 %% Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
@@ -7967,7 +7978,7 @@ xae_mod_rw_bnd_names(Rbnds, Acc) ->
                 true -> al_car(Lhs);
                 false -> Lhs
             end,
-            xae_mod_rw_bnd_names(al_cdr(Rbnds), [S | Acc])
+            xae_mod_rw_bnd_names(al_cdr(Rbnds), al_cons(S, Acc))
     end.
 
 %% Rewrites let/par-let/let* binding initializers and returns rewritten bindings plus the extended lexical map.
@@ -7975,10 +7986,10 @@ xae_mod_rw_let_bnds(Bnds, Lex, Baselex, Isstar, Env, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true ->
             Rbnds = lists:reverse(Acc),
-            [Rbnds | case al_truthy(Isstar) of
+            al_cons(Rbnds, case al_truthy(Isstar) of
     true -> Lex;
     false -> xae_mod_add_syms_lex(xae_mod_rw_bnd_names(Rbnds, nil), Baselex)
-end];
+end);
         false ->
             B = al_car(Bnds),
             Nlhs = xae_mod_rw_bnd_pair(B, Lex, Env),
@@ -7991,14 +8002,14 @@ end)),
                 true -> al_put(Lex, Vname, true);
                 false -> Lex
             end,
-            xae_mod_rw_let_bnds(al_cdr(Bnds), Nlex, Baselex, Isstar, Env, [[Nlhs, Nrhs] | Acc])
+            xae_mod_rw_let_bnds(al_cdr(Bnds), Nlex, Baselex, Isstar, Env, al_cons([Nlhs, Nrhs], Acc))
     end.
 
 %% Rewrites test and body expressions across every clause of a cond form.
 xae_mod_rw_cond_cls(Cls, Lex, Env, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
-        false -> xae_mod_rw_cond_cls(al_cdr(Cls), Lex, Env, [xae_mod_rw_exprs(al_car(Cls), Lex, Env) | Acc])
+        false -> xae_mod_rw_cond_cls(al_cdr(Cls), Lex, Env, al_cons(xae_mod_rw_exprs(al_car(Cls), Lex, Env), Acc))
     end.
 
 %% Rewrites case clause bodies while leaving literal datum keys untouched.
@@ -8011,7 +8022,7 @@ xae_mod_rw_case_cls(Cls, Lex, Env, Acc) ->
                 al_cdr(Cls),
                 Lex,
                 Env,
-                [[al_car(Cl) | xae_mod_rw_exprs(al_cdr(Cl), Lex, Env)] | Acc]
+                al_cons(al_cons(al_car(Cl), xae_mod_rw_exprs(al_cdr(Cl), Lex, Env)), Acc)
             )
     end.
 
@@ -8029,20 +8040,20 @@ xae_mod_rw_match_cls(Cls, Isrecv, Lex, Env, Acc) ->
                     A0 = al_car(Cl),
                     Nt = xae_mod_rw_expr(al_car(al_cdr(A0)), Lex, Env),
                     Nb = xae_mod_rw_exprs(al_cdr(Cl), Lex, Env),
-                    xae_mod_rw_match_cls(al_cdr(Cls), Isrecv, Lex, Env, [[[':after', Nt] | Nb] | Acc]);
+                    xae_mod_rw_match_cls(al_cdr(Cls), Isrecv, Lex, Env, al_cons(al_cons([':after', Nt], Nb), Acc));
                 false ->
                     Pr = xae_mod_pat_eval(al_car(Cl), nil, Env, Lex),
                     Npat = al_car(Pr),
                     Clex = al_cdr(Pr),
                     Nb_1 = xae_mod_rw_exprs(al_cdr(Cl), Clex, Env),
-                    xae_mod_rw_match_cls(al_cdr(Cls), Isrecv, Lex, Env, [[Npat | Nb_1] | Acc])
+                    xae_mod_rw_match_cls(al_cdr(Cls), Isrecv, Lex, Env, al_cons(al_cons(Npat, Nb_1), Acc))
             end
     end.
 
 %% Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions.
 xae_mod_rw_params(Ps, Lex, Env) ->
     Nlex = xae_mod_add_syms_lex(Ps, Lex),
-    [xae_mod_rw_params_loop(Ps, Nlex, Env, nil) | Nlex].
+    al_cons(xae_mod_rw_params_loop(Ps, Nlex, Env, nil), Nlex).
 
 %% Rewrites parameter type annotations and optional refinement predicates for each parameter entry.
 xae_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
@@ -8056,10 +8067,10 @@ xae_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
                     case (al_pairp(al_cdr(P)) andalso al_pairp(al_cdr(al_cdr(P)))) of
                         true ->
                             Np = xae_mod_rw_expr(al_nth(2, P), Lex, Env),
-                            xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [[al_car(P), Nt, Np] | Acc]);
-                        false -> xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [[al_car(P), Nt] | Acc])
+                            xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons([al_car(P), Nt, Np], Acc));
+                        false -> xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons([al_car(P), Nt], Acc))
                     end;
-                false -> xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, [P | Acc])
+                false -> xae_mod_rw_params_loop(al_cdr(Ps), Lex, Env, al_cons(P, Acc))
             end
     end.
 
@@ -8273,13 +8284,13 @@ xae_mfl_qq_loop(Stk, Fl, Fv, Acc) ->
                         al_null(al_cdr(Tl))) of
                         true -> case (Depth =:= 0) of
                             true -> xae_mfl_qq_loop(Rem, Fl, Fv, xae_mfl_sub(al_car(Tl), Fl, Fv, Acc));
-                            false -> xae_mfl_qq_loop([[al_car(Tl) | (Depth - 1)] | Rem], Fl, Fv, Acc)
+                            false -> xae_mfl_qq_loop(al_cons(al_cons(al_car(Tl), (Depth - 1)), Rem), Fl, Fv, Acc)
                         end;
                         false -> case (is_atom(Hd) andalso
                             (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
                             (is_list(Tl) andalso Tl =/= []) andalso
                             al_null(al_cdr(Tl))) of
-                            true -> xae_mfl_qq_loop([[al_car(Tl) | (Depth + 1)] | Rem], Fl, Fv, Acc);
+                            true -> xae_mfl_qq_loop(al_cons(al_cons(al_car(Tl), (Depth + 1)), Rem), Fl, Fv, Acc);
                             false -> case (is_atom(Hd) andalso
                                 (string:lowercase(al_str(Hd)) =:= "quote") andalso
                                 (Depth =:= 0) andalso
@@ -8287,7 +8298,7 @@ xae_mfl_qq_loop(Stk, Fl, Fv, Acc) ->
                                 al_null(al_cdr(Tl)) andalso
                                 al_truthy(xae_mtp_hole_p(al_car(Tl)))) of
                                 true -> xae_mfl_qq_loop(Rem, Fl, Fv, xae_mfl_sub(al_nth(1, al_car(Tl)), nil, Fv, Acc));
-                                false -> xae_mfl_qq_loop([[Hd | Depth] | [[Tl | Depth] | Rem]], Fl, Fv, Acc)
+                                false -> xae_mfl_qq_loop([al_cons(Hd, Depth) | al_cons(al_cons(Tl, Depth), Rem)], Fl, Fv, Acc)
                             end
                         end
                     end
@@ -8362,7 +8373,7 @@ xae_mfl_let_bnds(Bnds, Fv, Acc) ->
 %% Records flowing call nodes/callee names and routes argument flow according to consume/derive/lookup/list rules.
 xae_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc) ->
     Acc1 = case (al_truthy(Fl) andalso (not (Hd =:= nil orelse Hd =:= []))) of
-        true -> [E | [Hn | Acc]];
+        true -> [E | al_cons(Hn, Acc)];
         false -> Acc
     end,
     case al_truthy(xae_mfl_consume_p(Hn)) of
@@ -8391,7 +8402,7 @@ xae_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc) ->
 xae_mfl_expr(E, Fl, Fv, Acc) ->
     case is_atom(E) of
         true -> case (al_truthy(Fl) andalso (not (E =:= nil orelse E =:= []))) of
-            true -> [string:lowercase(al_str(E)) | Acc];
+            true -> al_cons(string:lowercase(al_str(E)), Acc);
             false -> Acc
         end;
         false -> case al_null((is_list(E) andalso E =/= [])) of
@@ -8409,18 +8420,18 @@ xae_mfl_expr(E, Fl, Fv, Acc) ->
                                 (is_list(Tl) andalso Tl =/= []) andalso
                                 is_atom(al_car(Tl)) andalso
                                 (not al_null(al_car(Tl)))) of
-                                true -> [E | Acc];
+                                true -> al_cons(E, Acc);
                                 false -> Acc
                             end;
                             false -> case (Hn =:= "quasiquote") of
                                 true -> case ((is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
                                     true ->
                                         xae_mfl_qq_loop(
-                                            [[al_car(Tl) | 0]],
+                                            [al_cons(al_car(Tl), 0)],
                                             Fl,
                                             Fv,
                                             case al_truthy(Fl) of
-                                                true -> [E | Acc];
+                                                true -> al_cons(E, Acc);
                                                 false -> Acc
                                             end
                                         );
@@ -8551,10 +8562,10 @@ xae_mfl_specs(Forms, Acc) ->
                     true ->
                         Hn = string:lowercase(al_str(al_car(F))),
                         case ((Hn =:= "defmacro") andalso is_atom(al_nth(1, F))) of
-                            true -> [[true, "", al_cdr(al_cdr(al_cdr(F)))] | Acc];
+                            true -> al_cons([true, "", al_cdr(al_cdr(al_cdr(F)))], Acc);
                             false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                                 (not al_null(xae_def_hdr_name(al_nth(1, F))))) of
-                                true -> [[nil, string:lowercase(al_str(xae_def_hdr_name(al_nth(1, F)))), xae_mfl_def_body(F)] | Acc];
+                                true -> al_cons([nil, string:lowercase(al_str(xae_def_hdr_name(al_nth(1, F)))), xae_mfl_def_body(F)], Acc);
                                 false -> Acc
                             end
                         end;
@@ -8604,7 +8615,7 @@ xae_mfl_nodes(Acc, Out) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Out;
         false -> case al_pairp(al_car(Acc)) of
-            true -> xae_mfl_nodes(al_cdr(Acc), [al_car(Acc) | Out]);
+            true -> xae_mfl_nodes(al_cdr(Acc), al_cons(al_car(Acc), Out));
             false -> xae_mfl_nodes(al_cdr(Acc), Out)
         end
     end.
@@ -8614,7 +8625,7 @@ xae_mfl_fix(Specs, Fv) ->
     Acc = xae_mfl_pass(Specs, Fv, nil),
     Nf = xae_mfl_grow(Acc, Fv),
     case (Nf =:= Fv) of
-        true -> [Fv | xae_mfl_nodes(Acc, nil)];
+        true -> al_cons(Fv, xae_mfl_nodes(Acc, nil));
         false -> xae_mfl_fix(Specs, Nf)
     end.
 
@@ -8684,7 +8695,7 @@ xae_mtp_bind(X, Sc) ->
 xae_mtp_rev_onto(Acc, Tail) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Tail;
-        false -> xae_mtp_rev_onto(al_cdr(Acc), [al_car(Acc) | Tail])
+        false -> xae_mtp_rev_onto(al_cdr(Acc), al_cons(al_car(Acc), Tail))
     end.
 
 %% Mutual-recursion helper dispatching template sub-form rewriting to xae-mtp-expr.
@@ -8699,7 +8710,7 @@ xae_mtp_list_loop(Xs, Sc, Mlex, Env, Acc) ->
             true -> xae_mtp_rev_onto(Acc, Xs);
             false -> case al_truthy(xae_mtp_hole_p(Xs)) of
                 true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Xs, Mlex, Env));
-                false -> xae_mtp_list_loop(al_cdr(Xs), Sc, Mlex, Env, [xae_mtp_sub(al_car(Xs), Sc, Mlex, Env) | Acc])
+                false -> xae_mtp_list_loop(al_cdr(Xs), Sc, Mlex, Env, al_cons(xae_mtp_sub(al_car(Xs), Sc, Mlex, Env), Acc))
             end
         end
     end.
@@ -8736,7 +8747,7 @@ xae_mtp_params_ok(Ps) ->
 xae_mtp_rw_type_list(Xs, Mlex, Env, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xae_mtp_rw_type_list(al_cdr(Xs), Mlex, Env, [xae_mtp_rw_type(al_car(Xs), Mlex, Env) | Acc])
+        false -> xae_mtp_rw_type_list(al_cdr(Xs), Mlex, Env, al_cons(xae_mtp_rw_type(al_car(Xs), Mlex, Env), Acc))
     end.
 
 %% Rewrites a type expression inside a macro template, honoring unquote holes and active generic tparams.
@@ -8819,10 +8830,10 @@ xae_mtp_rw_hdr_list(Xs, Mlex, Env, Acc) ->
                 al_cdr(Xs),
                 Mlex,
                 Env,
-                [case al_truthy(xae_mtp_hole_p(X)) of
+                al_cons(case al_truthy(xae_mtp_hole_p(X)) of
                     true -> xae_mtp_hole(X, Mlex, Env);
                     false -> X
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -8920,7 +8931,7 @@ xae_mtp_params_loop(Ps, Sc, Mlex, Env, Acc) ->
                     Sc,
                     Mlex,
                     Env,
-                    [case al_truthy(xae_mtp_hole_p(P)) of
+                    al_cons(case al_truthy(xae_mtp_hole_p(P)) of
                         true -> xae_mtp_hole(P, Mlex, Env);
                         false -> case (is_list(P) andalso P =/= []) of
                             true -> case al_pairp(al_cdr(al_cdr(P))) of
@@ -8929,7 +8940,7 @@ xae_mtp_params_loop(Ps, Sc, Mlex, Env, Acc) ->
                             end;
                             false -> P
                         end
-                    end | Acc]
+                    end, Acc)
                 )
             end
         end
@@ -8938,14 +8949,14 @@ xae_mtp_params_loop(Ps, Sc, Mlex, Env, Acc) ->
 %% Returns rewritten template parameters and their scope for the surrounding body and contracts.
 xae_mtp_params(Ps, Sc, Mlex, Env) ->
     Psc = xae_mtp_params_scope(Ps, Sc),
-    [xae_mtp_params_loop(Ps, Psc, Mlex, Env, nil) | Psc].
+    al_cons(xae_mtp_params_loop(Ps, Psc, Mlex, Env, nil), Psc).
 
 %% Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes.
 xae_mtp_lambda(F, Sc, Mlex, Env) ->
     case (al_pairp(al_cdr(F)) andalso al_truthy(xae_mtp_params_ok(al_nth(1, F)))) of
         true ->
             Pr = xae_mtp_params(al_nth(1, F), Sc, Mlex, Env),
-            [al_car(F) | [al_car(Pr) | xae_mtp_list(al_cdr(al_cdr(F)), al_cdr(Pr), Mlex, Env)]];
+            [al_car(F) | al_cons(al_car(Pr), xae_mtp_list(al_cdr(al_cdr(F)), al_cdr(Pr), Mlex, Env))];
         false -> xae_mtp_opaque(F, Mlex, Env)
     end.
 
@@ -8959,7 +8970,7 @@ xae_mtp_contracts_body(Xs, Sc, Mlex, Env, Acc) ->
                 true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Xs, Mlex, Env));
                 false -> F = al_car(Xs),
                 case al_truthy(xae_mtp_hole_p(F)) of
-                    true -> xae_mtp_contracts_body(al_cdr(Xs), Sc, Mlex, Env, [xae_mtp_hole(F, Mlex, Env) | Acc]);
+                    true -> xae_mtp_contracts_body(al_cdr(Xs), Sc, Mlex, Env, al_cons(xae_mtp_hole(F, Mlex, Env), Acc));
                     false -> case ((not al_null(al_cdr(Xs))) andalso (is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                         true -> Hn = string:lowercase(al_str(al_car(F))),
                         case (Hn =:= "ensures") of
@@ -8968,7 +8979,7 @@ xae_mtp_contracts_body(Xs, Sc, Mlex, Env, Acc) ->
                                 Sc,
                                 Mlex,
                                 Env,
-                                [[al_car(F) | xae_mtp_list(al_cdr(F), al_put(Sc, "result", true), Mlex, Env)] | Acc]
+                                al_cons(al_cons(al_car(F), xae_mtp_list(al_cdr(F), al_put(Sc, "result", true), Mlex, Env)), Acc)
                             );
                             false -> case ((Hn =:= "requires") orelse (Hn =:= "decreases")) of
                                 true -> xae_mtp_contracts_body(
@@ -8976,7 +8987,7 @@ xae_mtp_contracts_body(Xs, Sc, Mlex, Env, Acc) ->
                                     Sc,
                                     Mlex,
                                     Env,
-                                    [[al_car(F) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)] | Acc]
+                                    al_cons(al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env)), Acc)
                                 );
                                 false -> xae_mtp_list_loop(Xs, Sc, Mlex, Env, Acc)
                             end
@@ -9060,14 +9071,14 @@ xae_mtp_def(F, Sc, Mlex, Env) ->
                         false -> xae_mtp_contracts_body(Rem, Bsc, Mlex, Env1, nil)
                     end,
                     Wcap = case al_truthy(Hascap) of
-                        true -> [al_car(After1) | Nbody];
+                        true -> al_cons(al_car(After1), Nbody);
                         false -> Nbody
                     end,
                     Nrest = case al_truthy(Hasret) of
-                        true -> [al_car(After) | [Nret | Wcap]];
+                        true -> [al_car(After) | al_cons(Nret, Wcap)];
                         false -> Wcap
                     end,
-                    [al_car(F) | [Nhdr | [al_car(Pr) | Nrest]]]
+                    [al_car(F) | [Nhdr | al_cons(al_car(Pr), Nrest)]]
             end;
         false -> xae_mtp_opaque(F, Mlex, Env)
     end.
@@ -9100,10 +9111,18 @@ xae_mtp_bnds_ok(Bnds) ->
 %% rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
 xae_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Acc) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
-        true -> [lists:reverse(Acc) | Nsc];
+        true -> al_cons(lists:reverse(Acc), Nsc);
         false -> B = al_car(Bnds),
         case al_truthy(xae_mtp_hole_p(B)) of
-            true -> xae_mtp_bnds_loop(al_cdr(Bnds), Sc, Isstar, Nsc, Mlex, Env, [xae_mtp_hole(B, Mlex, Env) | Acc]);
+            true -> xae_mtp_bnds_loop(
+                al_cdr(Bnds),
+                Sc,
+                Isstar,
+                Nsc,
+                Mlex,
+                Env,
+                al_cons(xae_mtp_hole(B, Mlex, Env), Acc)
+            );
             false -> case (is_list(B) andalso B =/= []) of
                 true -> Lhs = al_car(B),
                 Init = xae_mtp_sub(
@@ -9122,8 +9141,16 @@ xae_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Acc) ->
                         false -> Lhs
                     end
                 end,
-                xae_mtp_bnds_loop(al_cdr(Bnds), Sc, Isstar, xae_mtp_bind(Lhs, Nsc), Mlex, Env, [[Nlhs, Init] | Acc]);
-                false -> xae_mtp_bnds_loop(al_cdr(Bnds), Sc, Isstar, xae_mtp_bind(B, Nsc), Mlex, Env, [B | Acc])
+                xae_mtp_bnds_loop(
+                    al_cdr(Bnds),
+                    Sc,
+                    Isstar,
+                    xae_mtp_bind(Lhs, Nsc),
+                    Mlex,
+                    Env,
+                    al_cons([Nlhs, Init], Acc)
+                );
+                false -> xae_mtp_bnds_loop(al_cdr(Bnds), Sc, Isstar, xae_mtp_bind(B, Nsc), Mlex, Env, al_cons(B, Acc))
             end
         end
     end.
@@ -9134,11 +9161,11 @@ xae_mtp_let(F, Sc, Mlex, Env) ->
     case al_null(al_pairp(al_cdr(F))) of
         true -> xae_mtp_opaque(F, Mlex, Env);
         false -> case al_truthy(xae_mtp_hole_p(Bnds)) of
-            true -> [al_car(F) | [xae_mtp_hole(Bnds, Mlex, Env) | xae_mtp_list(al_cdr(al_cdr(F)), Sc, Mlex, Env)]];
+            true -> [al_car(F) | al_cons(xae_mtp_hole(Bnds, Mlex, Env), xae_mtp_list(al_cdr(al_cdr(F)), Sc, Mlex, Env))];
             false -> case al_truthy(xae_mtp_bnds_ok(Bnds)) of
                 true -> Isstar = (string:lowercase(al_str(al_car(F))) =:= "let*"),
                 Br = xae_mtp_bnds_loop(Bnds, Sc, Isstar, Sc, Mlex, Env, nil),
-                [al_car(F) | [al_car(Br) | xae_mtp_list(al_cdr(al_cdr(F)), al_cdr(Br), Mlex, Env)]];
+                [al_car(F) | al_cons(al_car(Br), xae_mtp_list(al_cdr(al_cdr(F)), al_cdr(Br), Mlex, Env))];
                 false -> xae_mtp_opaque(F, Mlex, Env)
             end
         end
@@ -9151,7 +9178,7 @@ xae_mtp_bind_form(F, Sc, Mlex, Env) ->
         al_truthy(xae_mtp_params_ok(al_nth(1, F)))) of
         true ->
             Pr = xae_mtp_params(al_nth(1, F), Sc, Mlex, Env),
-            [al_car(F) | [al_car(Pr) | [xae_mtp_sub(al_nth(2, F), Sc, Mlex, Env) | xae_mtp_list(al_cdr(al_cdr(al_cdr(F))), al_cdr(Pr), Mlex, Env)]]];
+            [al_car(F) | [al_car(Pr) | al_cons(xae_mtp_sub(al_nth(2, F), Sc, Mlex, Env), xae_mtp_list(al_cdr(al_cdr(al_cdr(F))), al_cdr(Pr), Mlex, Env))]];
         false -> xae_mtp_opaque(F, Mlex, Env)
     end.
 
@@ -9169,10 +9196,10 @@ xae_mtp_cond_cls(Cls, Sc, Mlex, Env, Acc) ->
                     Sc,
                     Mlex,
                     Env,
-                    [case al_truthy(xae_mtp_hole_p(Cl)) of
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
                         true -> xae_mtp_hole(Cl, Mlex, Env);
                         false -> xae_mtp_list(Cl, Sc, Mlex, Env)
-                    end | Acc]
+                    end, Acc)
                 )
             end
         end
@@ -9192,13 +9219,13 @@ xae_mtp_case_cls(Cls, Sc, Mlex, Env, Acc) ->
                     Sc,
                     Mlex,
                     Env,
-                    [case al_truthy(xae_mtp_hole_p(Cl)) of
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
                         true -> xae_mtp_hole(Cl, Mlex, Env);
                         false -> case (is_list(Cl) andalso Cl =/= []) of
-                            true -> [xae_mtp_opaque(al_car(Cl), Mlex, Env) | xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env)];
+                            true -> al_cons(xae_mtp_opaque(al_car(Cl), Mlex, Env), xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env));
                             false -> Cl
                         end
-                    end | Acc]
+                    end, Acc)
                 )
             end
         end
@@ -9211,7 +9238,7 @@ xae_mtp_pat_has_hole(Stk) ->
         false -> case al_truthy(xae_mtp_hole_p(al_car(Stk))) of
             true -> true;
             false -> case al_pairp(al_car(Stk)) of
-                true -> xae_mtp_pat_has_hole([al_car(al_car(Stk)) | [al_cdr(al_car(Stk)) | al_cdr(Stk)]]);
+                true -> xae_mtp_pat_has_hole([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))]);
                 false -> xae_mtp_pat_has_hole(al_cdr(Stk))
             end
         end
@@ -9238,10 +9265,10 @@ xae_mtp_pat_syms(Stk, Sc) ->
                             [case is_atom(al_car(P)) of
                                 true -> al_cdr(P);
                                 false -> al_car(P)
-                            end | [case is_atom(al_car(P)) of
+                            end | al_cons(case is_atom(al_car(P)) of
                                 true -> nil;
                                 false -> al_cdr(P)
-                            end | al_cdr(Stk)]],
+                            end, al_cdr(Stk))],
                             Sc
                         )
                 end;
@@ -9265,7 +9292,7 @@ xae_mtp_match_cls(Cls, Isrecv, Sc, Mlex, Env, Acc) ->
                     Sc,
                     Mlex,
                     Env,
-                    [case al_truthy(xae_mtp_hole_p(Cl)) of
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
                         true -> xae_mtp_hole(Cl, Mlex, Env);
                         false -> case al_null((is_list(Cl) andalso Cl =/= [])) of
                             true -> Cl;
@@ -9274,15 +9301,15 @@ xae_mtp_match_cls(Cls, Isrecv, Sc, Mlex, Env, Acc) ->
                                 is_atom(al_car(al_car(Cl))) andalso
                                 (string:lowercase(al_str(al_car(al_car(Cl)))) =:= ":after") andalso
                                 al_pairp(al_cdr(al_car(Cl)))) of
-                                true -> [[al_car(al_car(Cl)), xae_mtp_sub(al_nth(1, al_car(Cl)), Sc, Mlex, Env)] | xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env)];
+                                true -> al_cons([al_car(al_car(Cl)), xae_mtp_sub(al_nth(1, al_car(Cl)), Sc, Mlex, Env)], xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env));
                                 false -> case al_truthy(xae_mtp_pat_has_hole([al_car(Cl)])) of
-                                    true -> [xae_mtp_opaque(al_car(Cl), Mlex, Env) | xae_mtp_list(al_cdr(Cl), xae_mtp_pat_syms([al_car(Cl)], Sc), Mlex, Env)];
+                                    true -> al_cons(xae_mtp_opaque(al_car(Cl), Mlex, Env), xae_mtp_list(al_cdr(Cl), xae_mtp_pat_syms([al_car(Cl)], Sc), Mlex, Env));
                                     false -> Pr = xae_mod_pat_eval(al_car(Cl), nil, Env, Sc),
-                                    [al_car(Pr) | xae_mtp_list(al_cdr(Cl), al_cdr(Pr), Mlex, Env)]
+                                    al_cons(al_car(Pr), xae_mtp_list(al_cdr(Cl), al_cdr(Pr), Mlex, Env))
                                 end
                             end
                         end
-                    end | Acc]
+                    end, Acc)
                 )
             end
         end
@@ -9343,19 +9370,19 @@ xae_mtp_expr(F, Sc, Mlex, Env) ->
                                             (Hn =:= "defmacro")) of
                                             true -> xae_mtp_def(F, Sc, Mlex, Env);
                                             false -> case (Hn =:= "cond") of
-                                                true -> [al_car(F) | xae_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, nil)];
+                                                true -> al_cons(al_car(F), xae_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, nil));
                                                 false -> case (Hn =:= "case") of
                                                     true -> case al_pairp(al_cdr(F)) of
-                                                        true -> [al_car(F) | [xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env) | xae_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, nil)]];
+                                                        true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, nil))];
                                                         false -> F
                                                     end;
                                                     false -> case (Hn =:= "match") of
                                                         true -> case al_pairp(al_cdr(F)) of
-                                                            true -> [al_car(F) | [xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env) | xae_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, nil)]];
+                                                            true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, nil))];
                                                             false -> F
                                                         end;
                                                         false -> case (Hn =:= "recv-match") of
-                                                            true -> [al_car(F) | xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil)];
+                                                            true -> al_cons(al_car(F), xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil));
                                                             false -> case ((Hn =:= "if") orelse
                                                                 (Hn =:= "and") orelse
                                                                 (Hn =:= "or") orelse
@@ -9367,8 +9394,8 @@ xae_mtp_expr(F, Sc, Mlex, Env) ->
                                                                 (Hn =:= "with-arena") orelse
                                                                 (Hn =:= "future") orelse
                                                                 (Hn =:= "->>")) of
-                                                                true -> [al_car(F) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)];
-                                                                false -> [xae_mtp_call_head(al_car(F), Sc, Env) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)]
+                                                                true -> al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env));
+                                                                false -> al_cons(xae_mtp_call_head(al_car(F), Sc, Env), xae_mtp_list(al_cdr(F), Sc, Mlex, Env))
                                                             end
                                                         end
                                                     end
@@ -9410,7 +9437,7 @@ xae_mtp_def_names(Stk, Sc) ->
                 true -> al_put(Sc, string:lowercase(al_str(Dnm)), true);
                 false -> Sc
             end,
-            xae_mtp_def_names([al_car(X) | [al_cdr(X) | al_cdr(Stk)]], Sc2)
+            xae_mtp_def_names([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], Sc2)
         end
     end.
 
@@ -9430,7 +9457,7 @@ xae_mod_rw_qq_vec(V, I, N, Depth, Lex, Env, Acc) ->
                 Depth,
                 Lex,
                 Env,
-                [xae_mod_rw_qq(al_at(V, I), Depth, Lex, Env) | Acc]
+                al_cons(xae_mod_rw_qq(al_at(V, I), Depth, Lex, Env), Acc)
             )
     end.
 
@@ -9456,7 +9483,7 @@ xae_mod_rw_qq(Form, Depth, Lex, Env) ->
                     (is_list(Tl) andalso Tl =/= []) andalso
                     al_null(al_cdr(Tl))) of
                     true -> [Hd, xae_mod_rw_qq(al_car(Tl), al_wrap((Depth + 1)), Lex, Env)];
-                    false -> [xae_mod_rw_qq(Hd, Depth, Lex, Env) | xae_mod_rw_qq(Tl, Depth, Lex, Env)]
+                    false -> al_cons(xae_mod_rw_qq(Hd, Depth, Lex, Env), xae_mod_rw_qq(Tl, Depth, Lex, Env))
                 end
             end
         end
@@ -9529,21 +9556,21 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
                                         true -> Br = xae_mod_rw_let_bnds(al_car(Args), Lex, Lex, (Hn =:= "let*"), Env, nil),
                                         Rbnds = al_car(Br),
                                         Blex = al_cdr(Br),
-                                        [Hd | [Rbnds | xae_mod_rw_exprs(al_cdr(Args), Blex, Env)]];
+                                        [Hd | al_cons(Rbnds, xae_mod_rw_exprs(al_cdr(Args), Blex, Env))];
                                         false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
                                             true -> Nlex = xae_mod_add_syms_lex(al_car(Args), Lex),
-                                            [Hd | [al_car(Args) | [xae_mod_rw_expr(al_car(al_cdr(Args)), Lex, Env) | xae_mod_rw_exprs(al_cdr(al_cdr(Args)), Nlex, Env)]]];
+                                            [Hd | [al_car(Args) | al_cons(xae_mod_rw_expr(al_car(al_cdr(Args)), Lex, Env), xae_mod_rw_exprs(al_cdr(al_cdr(Args)), Nlex, Env))]];
                                             false -> case (Hn =:= "lambda") of
                                                 true -> Pr = xae_mod_rw_params(al_car(Args), Lex, Env),
-                                                [Hd | [al_car(Pr) | xae_mod_rw_exprs(al_cdr(Args), al_cdr(Pr), Env)]];
+                                                [Hd | al_cons(al_car(Pr), xae_mod_rw_exprs(al_cdr(Args), al_cdr(Pr), Env))];
                                                 false -> case (Hn =:= "case") of
-                                                    true -> [Hd | [xae_mod_rw_expr(al_car(Args), Lex, Env) | xae_mod_rw_case_cls(al_cdr(Args), Lex, Env, nil)]];
+                                                    true -> [Hd | al_cons(xae_mod_rw_expr(al_car(Args), Lex, Env), xae_mod_rw_case_cls(al_cdr(Args), Lex, Env, nil))];
                                                     false -> case (Hn =:= "cond") of
-                                                        true -> [Hd | xae_mod_rw_cond_cls(Args, Lex, Env, nil)];
+                                                        true -> al_cons(Hd, xae_mod_rw_cond_cls(Args, Lex, Env, nil));
                                                         false -> case (Hn =:= "match") of
-                                                            true -> [Hd | [xae_mod_rw_expr(al_car(Args), Lex, Env) | xae_mod_rw_match_cls(al_cdr(Args), nil, Lex, Env, nil)]];
+                                                            true -> [Hd | al_cons(xae_mod_rw_expr(al_car(Args), Lex, Env), xae_mod_rw_match_cls(al_cdr(Args), nil, Lex, Env, nil))];
                                                             false -> case (Hn =:= "recv-match") of
-                                                                true -> [Hd | xae_mod_rw_match_cls(Args, true, Lex, Env, nil)];
+                                                                true -> al_cons(Hd, xae_mod_rw_match_cls(Args, true, Lex, Env, nil));
                                                                 false -> case ((Hn =:= "if") orelse
                                                                     (Hn =:= "and") orelse
                                                                     (Hn =:= "or") orelse
@@ -9554,11 +9581,11 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
                                                                     (Hn =:= "with-arena") orelse
                                                                     (Hn =:= "future") orelse
                                                                     (Hn =:= "->>")) of
-                                                                    true -> [Hd | xae_mod_rw_exprs(Args, Lex, Env)];
+                                                                    true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
                                                                     false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
                                                                         true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
                                                                         false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
-                                                                        [Nhd | xae_mod_rw_exprs(Args, Lex, Env)]
+                                                                        al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
                                                                     end
                                                                 end
                                                             end
@@ -9579,7 +9606,7 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
 xae_mod_rw_exprs_loop(Xs, Lex, Env, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xae_mod_rw_exprs_loop(al_cdr(Xs), Lex, Env, [xae_mod_rw_expr(al_car(Xs), Lex, Env) | Acc])
+        false -> xae_mod_rw_exprs_loop(al_cdr(Xs), Lex, Env, al_cons(xae_mod_rw_expr(al_car(Xs), Lex, Env), Acc))
     end.
 
 %% Rewrites a list of module expressions under the current lexical shadowing map.
@@ -9833,14 +9860,14 @@ xae_mod_rw_contracts_body(Xs, Lex, Env, Acc) ->
                             al_cdr(Xs),
                             Lex,
                             Env,
-                            [[al_car(F) | xae_mod_rw_exprs(al_cdr(F), al_put(Lex, "result", true), Env)] | Acc]
+                            al_cons(al_cons(al_car(F), xae_mod_rw_exprs(al_cdr(F), al_put(Lex, "result", true), Env)), Acc)
                         );
                         false -> case ((Hn =:= "requires") orelse (Hn =:= "decreases")) of
                             true -> xae_mod_rw_contracts_body(
                                 al_cdr(Xs),
                                 Lex,
                                 Env,
-                                [[al_car(F) | xae_mod_rw_exprs(al_cdr(F), Lex, Env)] | Acc]
+                                al_cons(al_cons(al_car(F), xae_mod_rw_exprs(al_cdr(F), Lex, Env)), Acc)
                             );
                             false -> (lists:reverse(Acc) ++ xae_mod_rw_exprs(Xs, Lex, Env))
                         end
@@ -9909,7 +9936,7 @@ xae_mod_rw_def_form(F, Env) ->
     end,
     Nhdr = case (Tparams =:= nil orelse Tparams =:= []) of
         true -> Nfnm;
-        false -> [Nfnm | al_cdr(Hdr)]
+        false -> al_cons(Nfnm, al_cdr(Hdr))
     end,
     Env1 = xae_mod_env_with_tpset(Env, Tpset),
     Pr = xae_mod_rw_params(al_nth(2, F), #{}, Env1),
@@ -9954,14 +9981,14 @@ xae_mod_rw_def_form(F, Env) ->
     end,
     Nbody = xae_mod_rw_contracts_body(Rem, Lex0, Env1, nil),
     Withcap = case al_truthy(Hascap) of
-        true -> [Rawcap | Nbody];
+        true -> al_cons(Rawcap, Nbody);
         false -> Nbody
     end,
     Nrest = case al_truthy(Hasret) of
-        true -> ['->' | [Nret | Withcap]];
+        true -> ['->' | al_cons(Nret, Withcap)];
         false -> Withcap
     end,
-    [al_car(F) | [Nhdr | [Nparams | Nrest]]].
+    [al_car(F) | [Nhdr | al_cons(Nparams, Nrest)]].
 
 %% Rewrites field type annotations inside a module struct or ADT variant declaration.
 xae_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
@@ -9975,9 +10002,9 @@ xae_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
                         al_cdr(Fields),
                         Tpset,
                         Env,
-                        [[al_car(Sp), xae_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env)] | Acc]
+                        al_cons([al_car(Sp), xae_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env)], Acc)
                     );
-                false -> xae_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, [Sp | Acc])
+                false -> xae_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons(Sp, Acc))
             end
     end.
 
@@ -9994,7 +10021,7 @@ xae_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
                         true -> V;
                         false -> al_sym((Curmod ++ "/" ++ Vn))
                     end,
-                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, [Nv | Acc]);
+                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
                 false ->
                     Vn_1 = string:lowercase(al_str(al_car(V))),
                     Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
@@ -10002,7 +10029,7 @@ xae_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
                         false -> al_sym((Curmod ++ "/" ++ Vn_1))
                     end,
                     Rfs = xae_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil),
-                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, [[Nv_1 | Rfs] | Acc])
+                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc))
             end
     end.
 
@@ -10012,7 +10039,7 @@ xae_mod_rw_top_hdr(Hdr, Curmod) ->
         true -> Hdr;
         false -> case is_atom(Hdr) of
             true -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(Hdr))));
-            false -> [al_sym((Curmod ++ "/" ++ string:lowercase(al_str(al_car(Hdr))))) | al_cdr(Hdr)]
+            false -> al_cons(al_sym((Curmod ++ "/" ++ string:lowercase(al_str(al_car(Hdr))))), al_cdr(Hdr))
         end
     end.
 
@@ -10032,11 +10059,11 @@ xae_mod_rw_def_copy(F, Env) ->
         true ->
             Mhsym = al_sym(("__xa_mh_" ++ Lowfn)),
             Mhhdr = case (is_list(Hdr) andalso Hdr =/= []) of
-                true -> [Mhsym | al_cdr(Hdr)];
+                true -> al_cons(Mhsym, al_cdr(Hdr));
                 false -> Mhsym
             end,
-            Cf = xae_mod_rw_def_form([al_car(F) | [Mhhdr | al_cdr(al_cdr(F))]], xae_mod_env_mt(Env)),
-            ['defun-local' | al_cdr(Cf)];
+            Cf = xae_mod_rw_def_form([al_car(F) | al_cons(Mhhdr, al_cdr(al_cdr(F)))], xae_mod_env_mt(Env)),
+            al_cons('defun-local', al_cdr(Cf));
         false -> nil
     end.
 
@@ -10076,7 +10103,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                 false -> xae_mfl_copyset(al_cdr(al_cdr(F)), al_car(Mfl), #{})
                             end
                         ]),
-                        xae_mod_rw_top_list(al_cdr(al_cdr(F)), Menv, [[Env | al_cdr(Forms)] | Stk], Acc);
+                        xae_mod_rw_top_list(al_cdr(al_cdr(F)), Menv, al_cons(al_cons(Env, al_cdr(Forms)), Stk), Acc);
                         false -> case (Hn =:= "import") of
                             true -> Res = xae_mod_process_import(F, Curmod, al_at(Env, 1), al_at(Env, 4), al_at(Env, 5), al_at(Env, 6)),
                             Nenv = al_vec([
@@ -10095,7 +10122,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                             xae_mod_rw_top_list(al_cdr(Forms), Nenv, Stk, Acc);
                             false -> case (Hn =:= "export") of
                                 true -> case (Curmod =:= nil orelse Curmod =:= []) of
-                                    true -> xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [F | Acc]);
+                                    true -> xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(F, Acc));
                                     false -> xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, Acc)
                                 end;
                                 false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
@@ -10105,8 +10132,8 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                         Env,
                                         Stk,
                                         case (Cp =:= nil orelse Cp =:= []) of
-                                            true -> [xae_mod_rw_def_form(F, Env) | Acc];
-                                            false -> [Cp | [xae_mod_rw_def_form(F, Env) | Acc]]
+                                            true -> al_cons(xae_mod_rw_def_form(F, Env), Acc);
+                                            false -> [Cp | al_cons(xae_mod_rw_def_form(F, Env), Acc)]
                                         end
                                     );
                                     false -> case (Hn =:= "defmacro") of
@@ -10127,7 +10154,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                     false -> xae_mod_env_mt(Env)
                                                 end,
                                                 Nbody = xae_mod_rw_exprs(al_cdr(al_cdr(al_cdr(F))), Mlex, Menv2),
-                                                xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[defmacro | [Nfnm | [Ps | Nbody]]] | Acc])
+                                                xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([defmacro | [Nfnm | al_cons(Ps, Nbody)]], Acc))
                                         end;
                                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                             true -> Hinfo = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
@@ -10136,13 +10163,13 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                             Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, Typs),
                                             Nhdr = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                             Nfs = xae_mod_rw_struct_fields(Fields, Tpset, Env, nil),
-                                            xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[al_car(F) | [Nhdr | Nfs]] | Acc]);
+                                            xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([al_car(F) | al_cons(Nhdr, Nfs)], Acc));
                                             false -> case (Hn =:= "data") of
                                                 true -> Hinfo_1 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
                                                 Tpset_1 = xae_tparam_set(al_at(Hinfo_1, 2), #{}),
                                                 Nhdr_1 = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                                 Nvs = xae_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_1, Env, nil),
-                                                xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[data | [Nhdr_1 | Nvs]] | Acc]);
+                                                xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([data | al_cons(Nhdr_1, Nvs)], Acc));
                                                 false -> case (Hn =:= "type") of
                                                     true -> case (not (xae_proper_list_len_loop(F, 0) =:= 3)) of
                                                         true -> xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
@@ -10151,7 +10178,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                             Tpset_2 = xae_tparam_set(al_at(Hinfo_2, 2), #{}),
                                                             Nhdr_2 = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                                             Nrhs = xae_mod_rw_type(al_nth(2, F), Tpset_2, Env),
-                                                            xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [[type, Nhdr_2, Nrhs] | Acc])
+                                                            xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons([type, Nhdr_2, Nrhs], Acc))
                                                     end;
                                                     false -> case (Hn =:= "defvar") of
                                                         true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
@@ -10160,7 +10187,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                                                             true -> Rw;
                                                             false -> ['__xa_mod_top', Curmod, Rw]
                                                         end,
-                                                        xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [Outf | Acc])
+                                                        xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(Outf, Acc))
                                                     end
                                                 end
                                             end
@@ -10176,7 +10203,7 @@ xae_mod_rw_top_list(Forms, Env, Stk, Acc) ->
                         true -> Rw_1;
                         false -> ['__xa_mod_top', Curmod, Rw_1]
                     end,
-                    xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, [Outf_1 | Acc])
+                    xae_mod_rw_top_list(al_cdr(Forms), Env, Stk, al_cons(Outf_1, Acc))
             end
     end.
 
@@ -10243,7 +10270,7 @@ xae_mod_chk_priv_stk(Stk, Privmap, Ownmod) ->
                     false -> xae_mod_chk_priv_stk(Rem, Privmap, Ownmod)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mod_chk_priv_stk([al_car(X) | [al_cdr(X) | Rem]], Privmap, Ownmod);
+                    true -> xae_mod_chk_priv_stk([al_car(X) | al_cons(al_cdr(X), Rem)], Privmap, Ownmod);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mod_chk_priv_stk(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Privmap, Ownmod);
                         false -> xae_mod_chk_priv_stk(Rem, Privmap, Ownmod)
@@ -10269,37 +10296,37 @@ xae_mod_enforce_privs_loop(Forms, Privmap, Acc) ->
                         true -> Own = al_car(al_cdr(F)),
                         Inn = al_nth(2, F),
                         _Ok = xae_mod_chk_priv_stk([Inn], Privmap, Own),
-                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [Inn | Acc]);
+                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(Inn, Acc));
                         false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                             al_pairp(al_cdr(F)) andalso
                             (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
                             true -> Own_1 = xae_mod_priv_of_fn(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
                             _Ok_1 = xae_mod_chk_priv_stk(al_cdr(al_cdr(F)), Privmap, Own_1),
-                            xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [F | Acc]);
+                            xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(F, Acc));
                             false -> case ((Hn =:= "type") andalso
                                 al_pairp(al_cdr(F)) andalso
                                 (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
                                 true -> Own_2 = xae_mod_priv_of_fn(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
                                 _Ok_2 = xae_mod_chk_priv_stk(al_cdr(al_cdr(F)), Privmap, Own_2),
-                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [F | Acc]);
+                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(F, Acc));
                                 false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) of
-                                    true -> xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [F | Acc]);
+                                    true -> xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(F, Acc));
                                     false -> _Ok_3 = xae_mod_chk_priv_stk([F], Privmap, nil),
-                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [F | Acc])
+                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(F, Acc))
                                 end
                             end
                         end
                     end;
                 false ->
                     _Ok_4 = xae_mod_chk_priv_stk([F], Privmap, nil),
-                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, [F | Acc])
+                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, al_cons(F, Acc))
             end
     end.
 
 %% Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
 xae_mod_imp_only_set(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
-        true -> [true | Acc];
+        true -> al_cons(true, Acc);
         false -> case ((is_list(Syms) andalso Syms =/= []) andalso
             is_atom(al_car(Syms)) andalso
             (not al_null(al_car(Syms)))) of
@@ -10437,7 +10464,7 @@ xae_expand_modules_with_privs(Forms) ->
     Topdefs = xae_mod_top_decl_defs(Forms, Modmap, al_at(Col, 2), al_at(Col, 1)),
     Env0 = al_vec([nil, Topdefs, al_at(Col, 2), al_at(Col, 3), #{}, #{}, Modmap, nil, nil, #{}, #{}]),
     Rewritten = xae_mod_rw_top_list(Forms, Env0, nil, nil),
-    [Rewritten | Privmap].
+    al_cons(Rewritten, Privmap).
 
 %% Expands all module/import forms and immediately enforces module export privacy.
 xae_expand_modules(Forms) ->
@@ -10447,7 +10474,7 @@ xae_expand_modules(Forms) ->
 %% Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
 xae_prescan_collect_loop(Forms, Smap, SdSeen, AlSeen, AlNames) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Smap | lists:reverse(AlNames)];
+        true -> al_cons(Smap, lists:reverse(AlNames));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
@@ -10505,7 +10532,13 @@ xae_prescan_collect_loop(Forms, Smap, SdSeen, AlSeen, AlNames) ->
                                             false -> case maps:is_key(Nm_2, SdSeen) of
                                                 true -> xae_raise(("Type error: duplicate type definition " ++ Nm_2));
                                                 false -> Sm1 = al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Nm_2)), Ar_1), al_sym(("__typ_alias:" ++ Nm_2)), al_vec([Tps_1, Rhs])),
-                                                xae_prescan_collect_loop(al_cdr(Forms), Sm1, SdSeen, al_put(AlSeen, Nm_2, true), [Nm_2 | AlNames])
+                                                xae_prescan_collect_loop(
+                                                    al_cdr(Forms),
+                                                    Sm1,
+                                                    SdSeen,
+                                                    al_put(AlSeen, Nm_2, true),
+                                                    al_cons(Nm_2, AlNames)
+                                                )
                                             end
                                         end
                                 end;
@@ -10533,7 +10566,7 @@ xae_prescan_validate_aliases(AlNames, Smap) ->
 %% Lenient type prescan for intermediate macro-expansion waves where macro-emitted types may not yet be expanded.
 xae_prescan_type_decls_soft(Forms, Smap) ->
     Res = try
-        [fun xae_ok_sentinel/0 | al_car(xae_prescan_collect_loop(Forms, Smap, #{}, #{}, nil))]
+        al_cons(fun xae_ok_sentinel/0, al_car(xae_prescan_collect_loop(Forms, Smap, #{}, #{}, nil)))
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
@@ -11934,7 +11967,7 @@ xae_mac_mg_collect(Stk, Am) ->
                     false -> xae_mac_mg_collect(Rem, Am)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mac_mg_collect([al_car(X) | [al_cdr(X) | Rem]], Am);
+                    true -> xae_mac_mg_collect([al_car(X) | al_cons(al_cdr(X), Rem)], Am);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_mg_collect(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Am);
                         false -> xae_mac_mg_collect(Rem, Am)
@@ -12017,8 +12050,8 @@ xae_mac_chk_out_loop(Stk, Args, Mid, Am, Dids, Gm) ->
                             Sh = string:lowercase(al_str(al_car(X))),
                             ((Sh =:= "__xa_vec_lit") orelse (not al_null(xae_shielded_bi_alias_name(Sh))))
                         end)) of
-                        true -> xae_mac_chk_out_loop([al_cdr(X) | Rem], Args, Mid, Am, Dids, Gm);
-                        false -> xae_mac_chk_out_loop([al_car(X) | [al_cdr(X) | Rem]], Args, Mid, Am, Dids, Gm)
+                        true -> xae_mac_chk_out_loop(al_cons(al_cdr(X), Rem), Args, Mid, Am, Dids, Gm);
+                        false -> xae_mac_chk_out_loop([al_car(X) | al_cons(al_cdr(X), Rem)], Args, Mid, Am, Dids, Gm)
                     end;
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_chk_out_loop(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Args, Mid, Am, Dids, Gm);
@@ -12041,7 +12074,7 @@ xae_mac_chk_no_xam(Stk) ->
                     false -> xae_mac_chk_no_xam(Rem)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mac_chk_no_xam([al_car(X) | [al_cdr(X) | Rem]]);
+                    true -> xae_mac_chk_no_xam([al_car(X) | al_cons(al_cdr(X), Rem)]);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_chk_no_xam(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem));
                         false -> xae_mac_chk_no_xam(Rem)
@@ -12064,7 +12097,7 @@ xae_mac_parse_params(Ps, Seen, Fixed, Mname) ->
                 true -> xae_raise(("Invalid defmacro rest parameter in " ++ Mname));
                 false -> case maps:is_key(Pn, Seen) of
                     true -> xae_raise(("Duplicate defmacro parameter " ++ Pn ++ " in " ++ Mname));
-                    false -> [lists:reverse(Fixed) | Ps]
+                    false -> al_cons(lists:reverse(Fixed), Ps)
                 end
             end;
             false -> case (is_list(Ps) andalso Ps =/= []) of
@@ -12089,7 +12122,7 @@ xae_mac_parse_params(Ps, Seen, Fixed, Mname) ->
                                         true -> xae_raise(("Invalid &rest parameter name in defmacro " ++ Mname));
                                         false -> case maps:is_key(Rn, Seen) of
                                             true -> xae_raise(("Duplicate defmacro parameter " ++ Rn ++ " in " ++ Mname));
-                                            false -> [lists:reverse(Fixed) | al_car(Tl)]
+                                            false -> al_cons(lists:reverse(Fixed), al_car(Tl))
                                         end
                                     end
                             end;
@@ -12097,7 +12130,7 @@ xae_mac_parse_params(Ps, Seen, Fixed, Mname) ->
                                 true -> xae_raise(("Invalid defmacro parameter " ++ Pn_1 ++ " in " ++ Mname));
                                 false -> case maps:is_key(Pn_1, Seen) of
                                     true -> xae_raise(("Duplicate defmacro parameter " ++ Pn_1 ++ " in " ++ Mname));
-                                    false -> xae_mac_parse_params(Tl, al_put(Seen, Pn_1, true), [P | Fixed], Mname)
+                                    false -> xae_mac_parse_params(Tl, al_put(Seen, Pn_1, true), al_cons(P, Fixed), Mname)
                                 end
                             end
                         end
@@ -12111,7 +12144,14 @@ xae_mac_parse_params(Ps, Seen, Fixed, Mname) ->
 xae_mac_rw_gs_vec(V, I, N, Depth, Acc) ->
     case (I >= N) of
         true -> al_apply(vec, lists:reverse(Acc));
-        false -> xae_mac_rw_gs_vec(V, al_wrap((I + 1)), N, Depth, [xae_mac_rw_gs(al_at(V, I), true, Depth) | Acc])
+        false ->
+            xae_mac_rw_gs_vec(
+                V,
+                al_wrap((I + 1)),
+                N,
+                Depth,
+                al_cons(xae_mac_rw_gs(al_at(V, I), true, Depth), Acc)
+            )
     end.
 
 %% Rewrites depth-0 quasiquoted foo# symbols into ,(sym (cat "__mg_" (str __xam_mid) "_foo")) hygiene forms.
@@ -12148,7 +12188,7 @@ xae_mac_rw_gs(Form, InQq, Depth) ->
                             (is_list(Tl) andalso Tl =/= []) andalso
                             al_null(al_cdr(Tl))) of
                             true -> [Hd, xae_mac_rw_gs(al_car(Tl), true, 0)];
-                            false -> [xae_mac_rw_gs(Hd, nil, 0) | xae_mac_rw_gs(Tl, nil, 0)]
+                            false -> al_cons(xae_mac_rw_gs(Hd, nil, 0), xae_mac_rw_gs(Tl, nil, 0))
                         end
                     end;
                     false -> case (is_atom(Hd) andalso
@@ -12167,7 +12207,7 @@ xae_mac_rw_gs(Form, InQq, Depth) ->
                             (is_list(Tl) andalso Tl =/= []) andalso
                             al_null(al_cdr(Tl))) of
                             true -> [Hd, xae_mac_rw_gs(al_car(Tl), true, al_wrap((Depth + 1)))];
-                            false -> [xae_mac_rw_gs(Hd, true, Depth) | xae_mac_rw_gs(Tl, true, Depth)]
+                            false -> al_cons(xae_mac_rw_gs(Hd, true, Depth), xae_mac_rw_gs(Tl, true, Depth))
                         end
                     end
                 end
@@ -12210,12 +12250,12 @@ xae_mac_mg_ids(Stk, Acc) ->
                 xae_mac_mg_ids(
                     Rem,
                     case (V >= 0) of
-                        true -> [S | Acc];
+                        true -> al_cons(S, Acc);
                         false -> Acc
                     end
                 );
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mac_mg_ids([al_car(X) | [al_cdr(X) | Rem]], Acc);
+                    true -> xae_mac_mg_ids([al_car(X) | al_cons(al_cdr(X), Rem)], Acc);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_mg_ids(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Acc);
                         false -> xae_mac_mg_ids(Rem, Acc)
@@ -12247,7 +12287,7 @@ xae_mac_max_mg(Stk, Best) ->
                     false -> xae_mac_max_mg(Rem, Best)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mac_max_mg([al_car(X) | [al_cdr(X) | Rem]], Best);
+                    true -> xae_mac_max_mg([al_car(X) | al_cons(al_cdr(X), Rem)], Best);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_max_mg(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Best);
                         false -> xae_mac_max_mg(Rem, Best)
@@ -12282,7 +12322,7 @@ xae_mac_uses_code_qq(Form, Depth, Mset, Lex) ->
                 (is_list(Tl) andalso Tl =/= []) andalso
                 al_null(al_cdr(Tl))) of
                 true -> case (Depth =:= 0) of
-                    true -> xae_mac_uses_code([[al_car(Tl) | Lex]], Mset);
+                    true -> xae_mac_uses_code([al_cons(al_car(Tl), Lex)], Mset);
                     false -> xae_mac_uses_code_qq(al_car(Tl), al_wrap((Depth - 1)), Mset, Lex)
                 end;
                 false -> case (is_atom(Hd) andalso
@@ -12305,15 +12345,15 @@ xae_mac_push_lex(Xs, Lex, Stk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Stk;
         false -> case (is_list(Xs) andalso Xs =/= []) of
-            true -> xae_mac_push_lex(al_cdr(Xs), Lex, [[al_car(Xs) | Lex] | Stk]);
-            false -> [[Xs | Lex] | Stk]
+            true -> xae_mac_push_lex(al_cdr(Xs), Lex, al_cons(al_cons(al_car(Xs), Lex), Stk));
+            false -> al_cons(al_cons(Xs, Lex), Stk)
         end
     end.
 
 %% Pushes let/let*/par-let initializers with appropriate shadowing maps onto the macro-usage work stack.
 xae_mac_uses_let_bnds(Bnds, Lex, Blex, IsStar, Stk) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
-        true -> [Stk | Blex];
+        true -> al_cons(Stk, Blex);
         false ->
             B = al_car(Bnds),
             case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
@@ -12323,10 +12363,10 @@ xae_mac_uses_let_bnds(Bnds, Lex, Blex, IsStar, Stk) ->
                         Lex,
                         xae_mac_bind_one(al_car(B), Blex),
                         IsStar,
-                        [[al_car(al_cdr(B)) | case al_truthy(IsStar) of
+                        al_cons(al_cons(al_car(al_cdr(B)), case al_truthy(IsStar) of
                             true -> Blex;
                             false -> Lex
-                        end] | Stk]
+                        end), Stk)
                     );
                 false ->
                     Nb = case (is_list(B) andalso B =/= []) of
@@ -12374,7 +12414,7 @@ xae_mac_uses_match_cls(Cls, Isrecv, Lex, Stk) ->
                                 al_cdr(Cls),
                                 Isrecv,
                                 Lex,
-                                [[al_car(al_cdr(Pat)) | Lex] | xae_mac_push_lex(Crem, Lex, Stk)]
+                                al_cons(al_cons(al_car(al_cdr(Pat)), Lex), xae_mac_push_lex(Crem, Lex, Stk))
                             );
                         false ->
                             Nlex = xae_mac_clause_pat_lex(Pat, Lex),
@@ -12421,18 +12461,24 @@ xae_mac_uses_code(Stk, Mset) ->
                                         al_pairp(al_cdr(Tl))) of
                                         true -> Nlex = xae_mac_bind_ps(al_car(Tl), Lex),
                                         xae_mac_uses_code(
-                                            [[al_car(al_cdr(Tl)) | Lex] | xae_mac_push_lex(al_cdr(al_cdr(Tl)), Nlex, Rem)],
+                                            al_cons(al_cons(al_car(al_cdr(Tl)), Lex), xae_mac_push_lex(al_cdr(al_cdr(Tl)), Nlex, Rem)),
                                             Mset
                                         );
                                         false -> case ((Hn =:= "lambda") andalso (is_list(Tl) andalso Tl =/= [])) of
                                             true -> xae_mac_uses_code(xae_mac_push_lex(al_cdr(Tl), xae_mac_bind_ps(al_car(Tl), Lex), Rem), Mset);
                                             false -> case ((Hn =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
-                                                true -> xae_mac_uses_code([[al_car(Tl) | Lex] | xae_mac_uses_case_cls(al_cdr(Tl), Lex, Rem)], Mset);
+                                                true -> xae_mac_uses_code(
+                                                    al_cons(al_cons(al_car(Tl), Lex), xae_mac_uses_case_cls(al_cdr(Tl), Lex, Rem)),
+                                                    Mset
+                                                );
                                                 false -> case ((Hn =:= "match") andalso (is_list(Tl) andalso Tl =/= [])) of
-                                                    true -> xae_mac_uses_code([[al_car(Tl) | Lex] | xae_mac_uses_match_cls(al_cdr(Tl), nil, Lex, Rem)], Mset);
+                                                    true -> xae_mac_uses_code(
+                                                        al_cons(al_cons(al_car(Tl), Lex), xae_mac_uses_match_cls(al_cdr(Tl), nil, Lex, Rem)),
+                                                        Mset
+                                                    );
                                                     false -> case (Hn =:= "recv-match") of
                                                         true -> xae_mac_uses_code(xae_mac_uses_match_cls(Tl, true, Lex, Rem), Mset);
-                                                        false -> xae_mac_uses_code([[Hd | Lex] | xae_mac_push_lex(Tl, Lex, Rem)], Mset)
+                                                        false -> xae_mac_uses_code(al_cons(al_cons(Hd, Lex), xae_mac_push_lex(Tl, Lex, Rem)), Mset)
                                                     end
                                                 end
                                             end
@@ -12460,7 +12506,7 @@ xae_mac_uses_any(Stk, Mset) ->
                     false -> xae_mac_uses_any(Rem, Mset)
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xae_mac_uses_any([al_car(X) | [al_cdr(X) | Rem]], Mset);
+                    true -> xae_mac_uses_any([al_car(X) | al_cons(al_cdr(X), Rem)], Mset);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                         true -> xae_mac_uses_any(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Mset);
                         false -> xae_mac_uses_any(Rem, Mset)
@@ -12512,7 +12558,7 @@ xae_mac_bind_args(Fixed, RestSym, Args, Lenv, Mname) ->
                     true -> Lenv;
                     false -> xae_raise(("Macro " ++ Mname ++ " arity mismatch"))
                 end;
-            false -> [[RestSym | Args] | Lenv]
+            false -> al_cons(al_cons(RestSym, Args), Lenv)
         end;
         false -> case (not (is_list(Args) andalso Args =/= [])) of
             true -> xae_raise(("Macro " ++ Mname ++ " expects more arguments"));
@@ -12520,7 +12566,7 @@ xae_mac_bind_args(Fixed, RestSym, Args, Lenv, Mname) ->
                 al_cdr(Fixed),
                 RestSym,
                 al_cdr(Args),
-                [[al_car(Fixed) | al_car(Args)] | Lenv],
+                al_cons(al_cons(al_car(Fixed), al_car(Args)), Lenv),
                 Mname
             )
         end
@@ -12533,7 +12579,7 @@ xae_mac_apply(Mrec, Args, Mid, Menv, Gm) ->
     Fixed = al_at(Mrec, 1),
     RestSym = al_at(Mrec, 2),
     Body = al_at(Mrec, 3),
-    Lenv0 = [['__xam_mid' | Mid]],
+    Lenv0 = [al_cons('__xam_mid', Mid)],
     Nargs = xae_proper_list_len_loop(Args, 0),
     Nfix = xae_proper_list_len_loop(Fixed, 0),
     _Arity = case (Nargs < 0) of
@@ -12558,7 +12604,7 @@ xae_mac_exp_list(Xs, Mmap, Lex, Mid, Tot, Menv, Acc) ->
         true -> {values, lists:reverse(Acc), Mid, Tot};
         false ->
             {values, V, M1, T1} = xae_mac_exp_expr(al_car(Xs), Mmap, Lex, 0, Mid, Tot, Menv),
-            xae_mac_exp_list(al_cdr(Xs), Mmap, Lex, M1, T1, Menv, [V | Acc])
+            xae_mac_exp_list(al_cdr(Xs), Mmap, Lex, M1, T1, Menv, al_cons(V, Acc))
     end.
 
 %% Macro-expands unquote holes inside a quasiquoted vector literal.
@@ -12568,7 +12614,7 @@ xae_mac_exp_qq_vec(V, I, N, Depth, Mmap, Lex, Mid, Tot, Menv, Acc) ->
         true -> {values, al_apply(vec, lists:reverse(Acc)), Mid, Tot};
         false ->
             {values, Ev, M1, T1} = xae_mac_exp_qq(al_at(V, I), Depth, Mmap, Lex, Mid, Tot, Menv),
-            xae_mac_exp_qq_vec(V, al_wrap((I + 1)), N, Depth, Mmap, Lex, M1, T1, Menv, [Ev | Acc])
+            xae_mac_exp_qq_vec(V, al_wrap((I + 1)), N, Depth, Mmap, Lex, M1, T1, Menv, al_cons(Ev, Acc))
     end.
 
 %% Macro-expands only depth-0 unquote/unquote-splicing holes inside quasiquote templates.
@@ -12603,7 +12649,7 @@ xae_mac_exp_qq(Form, Depth, Mmap, Lex, Mid, Tot, Menv) ->
                     {values, [Hd, V_2], M1_2, T1_2};
                     false -> {values, A, M1_3, T1_3} = xae_mac_exp_qq(Hd, Depth, Mmap, Lex, Mid, Tot, Menv),
                     {values, D, M2, T2} = xae_mac_exp_qq(Tl, Depth, Mmap, Lex, M1_3, T1_3, Menv),
-                    {values, [A | D], M2, T2}
+                    {values, al_cons(A, D), M2, T2}
                 end
             end
         end
@@ -12638,7 +12684,7 @@ xae_mac_exp_let_bnds(Bnds, Mmap, Lex, Blex, IsStar, Mid, Tot, Menv, Acc) ->
                     M1,
                     T1,
                     Menv,
-                    [[al_car(B), V] | Acc]
+                    al_cons([al_car(B), V], Acc)
                 );
                 false -> case ((is_list(B) andalso B =/= []) andalso al_null(al_cdr(B))) of
                     true -> xae_mac_exp_let_bnds(
@@ -12650,7 +12696,7 @@ xae_mac_exp_let_bnds(Bnds, Mmap, Lex, Blex, IsStar, Mid, Tot, Menv, Acc) ->
                         Mid,
                         Tot,
                         Menv,
-                        [B | Acc]
+                        al_cons(B, Acc)
                     );
                     false -> case is_atom(B) of
                         true -> xae_mac_exp_let_bnds(
@@ -12662,9 +12708,9 @@ xae_mac_exp_let_bnds(Bnds, Mmap, Lex, Blex, IsStar, Mid, Tot, Menv, Acc) ->
                             Mid,
                             Tot,
                             Menv,
-                            [B | Acc]
+                            al_cons(B, Acc)
                         );
-                        false -> xae_mac_exp_let_bnds(al_cdr(Bnds), Mmap, Lex, Blex, IsStar, Mid, Tot, Menv, [B | Acc])
+                        false -> xae_mac_exp_let_bnds(al_cdr(Bnds), Mmap, Lex, Blex, IsStar, Mid, Tot, Menv, al_cons(B, Acc))
                     end
                 end
             end
@@ -12680,8 +12726,8 @@ xae_mac_exp_cond(Cls, Mmap, Lex, Mid, Tot, Menv, Acc) ->
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
                     {values, Ncl, M1, T1} = xae_mac_exp_list(Cl, Mmap, Lex, Mid, Tot, Menv, nil),
-                    xae_mac_exp_cond(al_cdr(Cls), Mmap, Lex, M1, T1, Menv, [Ncl | Acc]);
-                false -> xae_mac_exp_cond(al_cdr(Cls), Mmap, Lex, Mid, Tot, Menv, [Cl | Acc])
+                    xae_mac_exp_cond(al_cdr(Cls), Mmap, Lex, M1, T1, Menv, al_cons(Ncl, Acc));
+                false -> xae_mac_exp_cond(al_cdr(Cls), Mmap, Lex, Mid, Tot, Menv, al_cons(Cl, Acc))
             end
     end.
 
@@ -12695,8 +12741,8 @@ xae_mac_exp_case(Cls, Mmap, Lex, Mid, Tot, Menv, Acc) ->
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
                     {values, Nb, M1, T1} = xae_mac_exp_list(al_cdr(Cl), Mmap, Lex, Mid, Tot, Menv, nil),
-                    xae_mac_exp_case(al_cdr(Cls), Mmap, Lex, M1, T1, Menv, [[al_car(Cl) | Nb] | Acc]);
-                false -> xae_mac_exp_case(al_cdr(Cls), Mmap, Lex, Mid, Tot, Menv, [Cl | Acc])
+                    xae_mac_exp_case(al_cdr(Cls), Mmap, Lex, M1, T1, Menv, al_cons(al_cons(al_car(Cl), Nb), Acc));
+                false -> xae_mac_exp_case(al_cdr(Cls), Mmap, Lex, Mid, Tot, Menv, al_cons(Cl, Acc))
             end
     end.
 
@@ -12705,8 +12751,8 @@ xae_mac_push_any(Xs, Stk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Stk;
         false -> case (is_list(Xs) andalso Xs =/= []) of
-            true -> xae_mac_push_any(al_cdr(Xs), [al_car(Xs) | Stk]);
-            false -> [Xs | Stk]
+            true -> xae_mac_push_any(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+            false -> al_cons(Xs, Stk)
         end
     end.
 
@@ -12754,7 +12800,7 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
         false ->
             Cl = al_car(Cls),
             case (not ((is_list(Cl) andalso Cl =/= []) andalso al_pairp(al_cdr(Cl)))) of
-                true -> xae_mac_exp_match(al_cdr(Cls), Isrecv, Mmap, Lex, Mid, Tot, Menv, [Cl | Acc]);
+                true -> xae_mac_exp_match(al_cdr(Cls), Isrecv, Mmap, Lex, Mid, Tot, Menv, al_cons(Cl, Acc));
                 false ->
                     Pat = al_car(Cl),
                     Crem = al_cdr(Cl),
@@ -12766,7 +12812,16 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
                         true ->
                             {values, Nt, M1, T1} = xae_mac_exp_expr(al_car(al_cdr(Pat)), Mmap, Lex, 0, Mid, Tot, Menv),
                             {values, Nb, M2, T2} = xae_mac_exp_list(Crem, Mmap, Lex, M1, T1, Menv, nil),
-                            xae_mac_exp_match(al_cdr(Cls), Isrecv, Mmap, Lex, M2, T2, Menv, [[[al_car(Pat), Nt] | Nb] | Acc]);
+                            xae_mac_exp_match(
+                                al_cdr(Cls),
+                                Isrecv,
+                                Mmap,
+                                Lex,
+                                M2,
+                                T2,
+                                Menv,
+                                al_cons(al_cons([al_car(Pat), Nt], Nb), Acc)
+                            );
                         false ->
                             Nlex = xae_mac_clause_pat_lex(Pat, Lex),
                             case (is_atom(al_car(Crem)) andalso
@@ -12784,11 +12839,20 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
                                         M2_1,
                                         T2_1,
                                         Menv,
-                                        [[Pat | [al_car(Crem) | [Ng | Nb_1]]] | Acc]
+                                        al_cons([Pat | [al_car(Crem) | al_cons(Ng, Nb_1)]], Acc)
                                     );
                                 false ->
                                     {values, Nb_2, M1_2, T1_2} = xae_mac_exp_list(Crem, Mmap, Nlex, Mid, Tot, Menv, nil),
-                                    xae_mac_exp_match(al_cdr(Cls), Isrecv, Mmap, Lex, M1_2, T1_2, Menv, [[Pat | Nb_2] | Acc])
+                                    xae_mac_exp_match(
+                                        al_cdr(Cls),
+                                        Isrecv,
+                                        Mmap,
+                                        Lex,
+                                        M1_2,
+                                        T1_2,
+                                        Menv,
+                                        al_cons(al_cons(Pat, Nb_2), Acc)
+                                    )
                             end
                     end
             end
@@ -12803,13 +12867,13 @@ xae_mac_exp_tsteps(Sts, Mmap, Lex, Mid, Tot, Menv, Acc) ->
             St = al_car(Sts),
             case ((is_list(St) andalso St =/= []) andalso is_atom(al_car(St))) of
                 true -> {values, Na, M1, T1} = xae_mac_exp_list(al_cdr(St), Mmap, Lex, Mid, Tot, Menv, nil),
-                xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, M1, T1, Menv, [[al_car(St) | Na] | Acc]);
+                xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, M1, T1, Menv, al_cons(al_cons(al_car(St), Na), Acc));
                 false -> case ((is_list(St) andalso St =/= []) andalso
                     al_pairp(al_car(St)) andalso
                     al_truthy(xae_proper_list_p(St))) of
                     true -> {values, Ns, M1_1, T1_1} = xae_mac_exp_list(St, Mmap, Lex, Mid, Tot, Menv, nil),
-                    xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, M1_1, T1_1, Menv, [Ns | Acc]);
-                    false -> xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, Mid, Tot, Menv, [St | Acc])
+                    xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, M1_1, T1_1, Menv, al_cons(Ns, Acc));
+                    false -> xae_mac_exp_tsteps(al_cdr(Sts), Mmap, Lex, Mid, Tot, Menv, al_cons(St, Acc))
                 end
             end
     end.
@@ -12847,7 +12911,7 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
                                     (is_list(Args) andalso Args =/= [])) of
                                     true -> {values, Nb, Blex, M1_1, T1_1} = xae_mac_exp_let_bnds(al_car(Args), Mmap, Lex, Lex, (Hn_1 =:= "let*"), Mid, Tot, Menv, nil),
                                     {values, Nbody, M2, T2} = xae_mac_exp_list(al_cdr(Args), Mmap, Blex, M1_1, T1_1, Menv, nil),
-                                    {values, [Hd | [Nb | Nbody]], M2, T2};
+                                    {values, [Hd | al_cons(Nb, Nbody)], M2, T2};
                                     false -> case (((Hn_1 =:= "bind") orelse (Hn_1 =:= "mv-let")) andalso
                                         (is_list(Args) andalso Args =/= []) andalso
                                         al_pairp(al_cdr(Args))) of
@@ -12861,28 +12925,28 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
                                             Menv,
                                             nil
                                         ),
-                                        {values, [Hd | [al_car(Args) | [Np | Nbody_1]]], M2_1, T2_1};
+                                        {values, [Hd | [al_car(Args) | al_cons(Np, Nbody_1)]], M2_1, T2_1};
                                         false -> case ((Hn_1 =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                             true -> {values, Nbody_2, M1_3, T1_3} = xae_mac_exp_list(al_cdr(Args), Mmap, xae_mac_bind_ps(al_car(Args), Lex), Mid, Tot, Menv, nil),
-                                            {values, [Hd | [al_car(Args) | Nbody_2]], M1_3, T1_3};
+                                            {values, [Hd | al_cons(al_car(Args), Nbody_2)], M1_3, T1_3};
                                             false -> case (Hn_1 =:= "cond") of
                                                 true -> {values, Ncls, M1_4, T1_4} = xae_mac_exp_cond(Args, Mmap, Lex, Mid, Tot, Menv, nil),
-                                                {values, [Hd | Ncls], M1_4, T1_4};
+                                                {values, al_cons(Hd, Ncls), M1_4, T1_4};
                                                 false -> case ((Hn_1 =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
                                                     true -> {values, Nk, M1_5, T1_5} = xae_mac_exp_expr(al_car(Args), Mmap, Lex, 0, Mid, Tot, Menv),
                                                     {values, Ncls_1, M2_2, T2_2} = xae_mac_exp_case(al_cdr(Args), Mmap, Lex, M1_5, T1_5, Menv, nil),
-                                                    {values, [Hd | [Nk | Ncls_1]], M2_2, T2_2};
+                                                    {values, [Hd | al_cons(Nk, Ncls_1)], M2_2, T2_2};
                                                     false -> case ((Hn_1 =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
                                                         true -> {values, Ns, M1_6, T1_6} = xae_mac_exp_expr(al_car(Args), Mmap, Lex, 0, Mid, Tot, Menv),
                                                         {values, Ncls_2, M2_3, T2_3} = xae_mac_exp_match(al_cdr(Args), nil, Mmap, Lex, M1_6, T1_6, Menv, nil),
-                                                        {values, [Hd | [Ns | Ncls_2]], M2_3, T2_3};
+                                                        {values, [Hd | al_cons(Ns, Ncls_2)], M2_3, T2_3};
                                                         false -> case (Hn_1 =:= "recv-match") of
                                                             true -> {values, Ncls_3, M1_7, T1_7} = xae_mac_exp_match(Args, true, Mmap, Lex, Mid, Tot, Menv, nil),
-                                                            {values, [Hd | Ncls_3], M1_7, T1_7};
+                                                            {values, al_cons(Hd, Ncls_3), M1_7, T1_7};
                                                             false -> case ((Hn_1 =:= "->>") andalso (is_list(Args) andalso Args =/= [])) of
                                                                 true -> {values, Nf, M1_8, T1_8} = xae_mac_exp_expr(al_car(Args), Mmap, Lex, 0, Mid, Tot, Menv),
                                                                 {values, Nsts, M2_4, T2_4} = xae_mac_exp_tsteps(al_cdr(Args), Mmap, Lex, M1_8, T1_8, Menv, nil),
-                                                                {values, [Hd | [Nf | Nsts]], M2_4, T2_4};
+                                                                {values, [Hd | al_cons(Nf, Nsts)], M2_4, T2_4};
                                                                 false -> case (maps:is_key(Hn_1, Mmap) andalso (not maps:is_key(Hn_1, Lex))) of
                                                                     true -> case (Step >= 256) of
                                                                         true -> xae_raise(("Macro expansion depth limit exceeded in " ++ Hn_1));
@@ -12895,13 +12959,13 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
                                                                                 Lex,
                                                                                 al_wrap((Step + 1)),
                                                                                 (Mid + 1),
-                                                                                [al_wrap((al_car(Tot) + 1)) | Gm2],
+                                                                                al_cons(al_wrap((al_car(Tot) + 1)), Gm2),
                                                                                 Menv
                                                                             )
                                                                         end
                                                                     end;
                                                                     false -> {values, Na, M1_9, T1_9} = xae_mac_exp_list(Args, Mmap, Lex, Mid, Tot, Menv, nil),
-                                                                    {values, [Hd | Na], M1_9, T1_9}
+                                                                    {values, al_cons(Hd, Na), M1_9, T1_9}
                                                                 end
                                                             end
                                                         end
@@ -12938,7 +13002,7 @@ xae_mac_exp_top_mac(F, Mmap, Step, Mid, Tot, Menv) ->
                             Mmap,
                             al_wrap((Step + 1)),
                             (Mid + 1),
-                            [al_wrap((al_car(Tot) + 1)) | Gm2],
+                            al_cons(al_wrap((al_car(Tot) + 1)), Gm2),
                             Menv
                         )
                     end
@@ -12957,8 +13021,16 @@ xae_mac_exp_params(Ps, Mmap, Lex, Mid, Tot, Menv, Acc) ->
             case ((is_list(P) andalso P =/= []) andalso (xae_proper_list_len_loop(P, 0) =:= 3)) of
                 true ->
                     {values, Np, M1, T1} = xae_mac_exp_expr(al_nth(2, P), Mmap, Lex, 0, Mid, Tot, Menv),
-                    xae_mac_exp_params(al_cdr(Ps), Mmap, Lex, M1, T1, Menv, [[al_car(P), al_car(al_cdr(P)), Np] | Acc]);
-                false -> xae_mac_exp_params(al_cdr(Ps), Mmap, Lex, Mid, Tot, Menv, [P | Acc])
+                    xae_mac_exp_params(
+                        al_cdr(Ps),
+                        Mmap,
+                        Lex,
+                        M1,
+                        T1,
+                        Menv,
+                        al_cons([al_car(P), al_car(al_cdr(P)), Np], Acc)
+                    );
+                false -> xae_mac_exp_params(al_cdr(Ps), Mmap, Lex, Mid, Tot, Menv, al_cons(P, Acc))
             end
     end.
 
@@ -12966,7 +13038,7 @@ xae_mac_exp_params(Ps, Mmap, Lex, Mid, Tot, Menv, Acc) ->
 xae_mac_wrap_mtop_onto(Own, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xae_mac_wrap_mtop_onto(Own, al_cdr(Xs), [['__xa_mod_top', Own, al_car(Xs)] | Acc])
+        false -> xae_mac_wrap_mtop_onto(Own, al_cdr(Xs), al_cons(['__xa_mod_top', Own, al_car(Xs)], Acc))
     end.
 
 %% Expands top-level forms (splicing progn outputs, rejecting emitted modules, and expanding defs/laws).
@@ -12996,9 +13068,9 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                         M1,
                                         T1,
                                         Menv,
-                                        [[al_car(F) | [al_car(al_cdr(F)) | [al_nth(2, F) | Nb]]] | Acc]
+                                        al_cons([al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), Nb)]], Acc)
                                     );
-                                    false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, [F | Acc])
+                                    false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc))
                                 end
                             end;
                             false -> case maps:is_key(Hn, Mmap) of
@@ -13008,7 +13080,7 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                     (string:lowercase(al_str(al_car(Ef))) =:= "progn") andalso
                                     al_truthy(xae_proper_list_p(Ef))) of
                                     true -> xae_mac_exp_top_loop((al_cdr(Ef) ++ Rem), Mmap, M1_1, T1_1, Menv, Acc);
-                                    false -> xae_mac_exp_top_loop([Ef | Rem], Mmap, M1_1, T1_1, Menv, Acc)
+                                    false -> xae_mac_exp_top_loop(al_cons(Ef, Rem), Mmap, M1_1, T1_1, Menv, Acc)
                                 end;
                                 false -> case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
                                     true -> xae_mac_exp_top_loop((al_cdr(F) ++ Rem), Mmap, Mid, Tot, Menv, Acc);
@@ -13017,9 +13089,9 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                         (Hn =:= "data") orelse
                                         (Hn =:= "type") orelse
                                         (Hn =:= "export")) of
-                                        true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, [F | Acc]);
+                                        true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
                                         false -> case (not al_truthy(xae_mac_uses_any([F], Mmap))) of
-                                            true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, [F | Acc]);
+                                            true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
                                             false -> case ((Hn =:= "__xa_mod_top") andalso (xae_proper_list_len_loop(F, 0) =:= 3)) of
                                                 true -> Own = al_car(al_cdr(F)),
                                                 Inn = al_nth(2, F),
@@ -13036,7 +13108,7 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                                         M2,
                                                         T2,
                                                         Menv,
-                                                        [[al_car(F), al_car(al_cdr(F)), al_nth(2, F), E1, E2] | Acc]
+                                                        al_cons([al_car(F), al_car(al_cdr(F)), al_nth(2, F), E1, E2], Acc)
                                                     );
                                                     false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                                                         al_pairp(al_cdr(F)) andalso
@@ -13087,17 +13159,17 @@ end, M0, T0}
                                                         end,
                                                         {values, Nb_1, M2_1, T2_1} = xae_mac_exp_list(Body, Mmap, Lex_1, M1_4, T1_4, Menv, nil),
                                                         Wcap = case al_truthy(HasCap) of
-                                                            true -> [al_car(After1) | Nb_1];
+                                                            true -> al_cons(al_car(After1), Nb_1);
                                                             false -> Nb_1
                                                         end,
                                                         Wret = case al_truthy(HasRet) of
-                                                            true -> [al_car(After) | [Nret | Wcap]];
+                                                            true -> [al_car(After) | al_cons(Nret, Wcap)];
                                                             false -> Wcap
                                                         end,
-                                                        Nf = [al_car(F) | [al_car(al_cdr(F)) | [Nps | Wret]]],
-                                                        xae_mac_exp_top_loop(Rem, Mmap, M2_1, T2_1, Menv, [Nf | Acc]);
+                                                        Nf = [al_car(F) | [al_car(al_cdr(F)) | al_cons(Nps, Wret)]],
+                                                        xae_mac_exp_top_loop(Rem, Mmap, M2_1, T2_1, Menv, al_cons(Nf, Acc));
                                                         false -> {values, Ef_1, M1_5, T1_5} = xae_mac_exp_expr(F, Mmap, #{}, 0, Mid, Tot, Menv),
-                                                        xae_mac_exp_top_loop(Rem, Mmap, M1_5, T1_5, Menv, [Ef_1 | Acc])
+                                                        xae_mac_exp_top_loop(Rem, Mmap, M1_5, T1_5, Menv, al_cons(Ef_1, Acc))
                                                     end
                                                 end
                                             end
@@ -13107,7 +13179,7 @@ end, M0, T0}
                             end
                         end
                     end;
-                false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, [F | Acc])
+                false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc))
             end
     end.
 
@@ -13132,7 +13204,7 @@ xae_mac_def_has_cap_p(F) ->
 %% Single pass marking helper functions as blocked if they reference any currently blocked macro or helper.
 xae_mac_blocked_pass(Forms, Blocked, Changed) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [Blocked | Changed];
+        true -> al_cons(Blocked, Changed);
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso
@@ -13171,7 +13243,7 @@ xae_mac_blocked_closure(Forms, Blocked) ->
 xae_mac_try_eval(F, Menv) ->
     Res = try
         {values, _V, Ng} = xae_eval(F, Menv),
-        [fun xae_ok_sentinel/0 | Ng]
+        al_cons(fun xae_ok_sentinel/0, Ng)
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
@@ -13195,10 +13267,10 @@ xae_mac_prep_wave(Forms, Blocked, Menv, Mmap) ->
                         RawBody = al_cdr(al_cdr(al_cdr(F))),
                         Body0 = case al_null(al_cdr(RawBody)) of
                             true -> al_car(RawBody);
-                            false -> [progn | RawBody]
+                            false -> al_cons(progn, RawBody)
                         end,
                         Mlex = xae_mac_bind_ps(al_nth(2, F), #{}),
-                        case al_truthy(xae_mac_uses_code([[Body0 | Mlex]], Blocked)) of
+                        case al_truthy(xae_mac_uses_code([al_cons(Body0, Mlex)], Blocked)) of
                             true -> xae_mac_prep_wave(al_cdr(Forms), Blocked, Menv, Mmap);
                             false ->
                                 _Nx = xae_mac_chk_no_xam([F]),
@@ -13232,7 +13304,7 @@ xae_mac_prep_wave(Forms, Blocked, Menv, Mmap) ->
                                 false -> xae_mac_prep_wave(al_cdr(Forms), Blocked, xae_mac_try_eval(F, Menv), Mmap)
                             end;
                             false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) of
-                                true -> case al_truthy(xae_mac_uses_code([[F | #{}]], Blocked)) of
+                                true -> case al_truthy(xae_mac_uses_code([al_cons(F, #{})], Blocked)) of
                                     true -> xae_mac_prep_wave(al_cdr(Forms), Blocked, Menv, Mmap);
                                     false -> xae_mac_prep_wave(al_cdr(Forms), Blocked, xae_mac_try_eval(F, Menv), Mmap)
                                 end;
@@ -13282,7 +13354,7 @@ xae_mac_run_waves(Forms, StartId, PassNum) ->
             case (al_len(Mmap) =:= 0) of
                 true -> xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro");
                 false ->
-                    {values, Nforms, Nid, _Tot} = xae_mac_exp_top_loop(Forms, Mmap, StartId, [0 | xae_mac_mg_collect([Forms], #{})], Menv, nil),
+                    {values, Nforms, Nid, _Tot} = xae_mac_exp_top_loop(Forms, Mmap, StartId, al_cons(0, xae_mac_mg_collect([Forms], #{})), Menv, nil),
                     xae_mac_run_waves(Nforms, Nid, al_wrap((PassNum + 1)))
             end
         end
@@ -13348,7 +13420,7 @@ xae_nfl_has_f64(Stk) ->
         false ->
             X = al_car(Stk),
             case (is_list(X) andalso X =/= []) of
-                true -> xae_nfl_has_f64([al_car(X) | [al_cdr(X) | al_cdr(Stk)]]);
+                true -> xae_nfl_has_f64([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))]);
                 false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                     true -> xae_nfl_has_f64(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), al_cdr(Stk)));
                     false -> case is_float(X) of
@@ -13363,13 +13435,13 @@ xae_nfl_has_f64(Stk) ->
 xae_nfl_push_vec_elems(V, I, Mode, Acc) ->
     case (I < 0) of
         true -> Acc;
-        false -> xae_nfl_push_vec_elems(V, al_wrap((I - 1)), Mode, [[Mode | al_at(V, I)] | Acc])
+        false -> xae_nfl_push_vec_elems(V, al_wrap((I - 1)), Mode, al_cons(al_cons(Mode, al_at(V, I)), Acc))
     end.
 
 %% Collects pair-chain elements in reverse order for iterative f64-literal AST traversal.
 xae_nfl_rev_kids(X, Acc) ->
     case (is_list(X) andalso X =/= []) of
-        true -> xae_nfl_rev_kids(al_cdr(X), [al_car(X) | Acc]);
+        true -> xae_nfl_rev_kids(al_cdr(X), al_cons(al_car(X), Acc));
         false -> Acc
     end.
 
@@ -13384,13 +13456,13 @@ xae_nfl_pk3(Rev, I, Ma, Mb, Mc, Stk) ->
                 Ma,
                 Mb,
                 Mc,
-                [[case (I =:= 0) of
+                al_cons(al_cons(case (I =:= 0) of
                     true -> Ma;
                     false -> case (I =:= 1) of
                         true -> Mb;
                         false -> Mc
                     end
-                end | al_car(Rev)] | Stk]
+                end, al_car(Rev)), Stk)
             )
     end.
 
@@ -13412,8 +13484,8 @@ xae_nfl_list_tail(X) ->
 % -spec xae_nfl_pop_n(integer(), list(), any()) -> {any(), any()}.
 xae_nfl_pop_n(N, Vals, Acc) ->
     case (N =:= 0) of
-        true -> [Acc | Vals];
-        false -> xae_nfl_pop_n(al_wrap((N - 1)), al_cdr(Vals), [al_car(Vals) | Acc])
+        true -> al_cons(Acc, Vals);
+        false -> xae_nfl_pop_n(al_wrap((N - 1)), al_cdr(Vals), al_cons(al_car(Vals), Acc))
     end.
 
 %% Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data, and rejects it as a case key.
@@ -13466,8 +13538,8 @@ xae_nfl_visit_pair(Kind, X, Stk, Vals) ->
     Md = xae_nfl_modes(Kind, Hn),
     Stk1 = case ((not (Tl =:= nil orelse Tl =:= [])) andalso
         ((Kind =:= 4) orelse ((Kind =:= 6) andalso is_float(Tl)))) of
-        true -> [[al_nth(2, Md) | Tl] | [[7 | N] | Stk]];
-        false -> [[2 | [N | Tl]] | Stk]
+        true -> [al_cons(al_nth(2, Md), Tl) | al_cons(al_cons(7, N), Stk)];
+        false -> al_cons([2 | al_cons(N, Tl)], Stk)
     end,
     xae_nfl_loop(
         xae_nfl_pk3(
@@ -13488,12 +13560,12 @@ xae_nfl_visit(Kind, X, Stk, Vals) ->
         false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
             true -> N = al_len(X),
             xae_nfl_loop(
-                xae_nfl_push_vec_elems(X, al_wrap((N - 1)), xae_nfl_vec_mode(Kind), [[3 | N] | Stk]),
+                xae_nfl_push_vec_elems(X, al_wrap((N - 1)), xae_nfl_vec_mode(Kind), al_cons(al_cons(3, N), Stk)),
                 Vals
             );
             false -> case is_float(X) of
-                true -> xae_nfl_loop(Stk, [xae_nfl_f64_atom(Kind, X) | Vals]);
-                false -> xae_nfl_loop(Stk, [X | Vals])
+                true -> xae_nfl_loop(Stk, al_cons(xae_nfl_f64_atom(Kind, X), Vals));
+                false -> xae_nfl_loop(Stk, al_cons(X, Vals))
             end
         end
     end.
@@ -13508,13 +13580,13 @@ xae_nfl_loop(Stk, Vals) ->
             X = al_cdr(Fr),
             case (Kind =:= 2) of
                 true -> Pr = xae_nfl_pop_n(al_car(X), Vals, al_cdr(X)),
-                xae_nfl_loop(al_cdr(Stk), [al_car(Pr) | al_cdr(Pr)]);
+                xae_nfl_loop(al_cdr(Stk), al_cons(al_car(Pr), al_cdr(Pr)));
                 false -> case (Kind =:= 3) of
                     true -> Pr_1 = xae_nfl_pop_n(X, Vals, nil),
-                    xae_nfl_loop(al_cdr(Stk), [al_apply(vec, al_car(Pr_1)) | al_cdr(Pr_1)]);
+                    xae_nfl_loop(al_cdr(Stk), al_cons(al_apply(vec, al_car(Pr_1)), al_cdr(Pr_1)));
                     false -> case (Kind =:= 7) of
                         true -> Pr_2 = xae_nfl_pop_n(X, al_cdr(Vals), al_car(Vals)),
-                        xae_nfl_loop(al_cdr(Stk), [al_car(Pr_2) | al_cdr(Pr_2)]);
+                        xae_nfl_loop(al_cdr(Stk), al_cons(al_car(Pr_2), al_cdr(Pr_2)));
                         false -> xae_nfl_visit(Kind, X, al_cdr(Stk), Vals)
                     end
                 end
@@ -13524,7 +13596,7 @@ xae_nfl_loop(Stk, Vals) ->
 %% Fast-path entry normalizing code-position f64 literals only when the program actually contains an f64 value.
 xae_norm_f64_lits(Forms) ->
     case al_truthy(xae_nfl_has_f64([Forms])) of
-        true -> xae_nfl_loop([[1 | Forms]], nil);
+        true -> xae_nfl_loop([al_cons(1, Forms)], nil);
         false -> Forms
     end.
 
@@ -13553,7 +13625,7 @@ xae_mh_strip_loop(Forms, Acc) ->
         true -> lists:reverse(Acc);
         false -> case al_truthy(xae_mh_copy_form_p(al_car(Forms))) of
             true -> xae_mh_strip_loop(al_cdr(Forms), Acc);
-            false -> xae_mh_strip_loop(al_cdr(Forms), [al_car(Forms) | Acc])
+            false -> xae_mh_strip_loop(al_cdr(Forms), al_cons(al_car(Forms), Acc))
         end
     end.
 
@@ -13573,7 +13645,7 @@ xae_eval_program(Forms0, Genv) ->
     Hasm = xae_mod_has_forms_p(Forms),
     Mpr = case al_truthy(Hasm) of
         true -> xae_expand_modules_with_privs(Forms);
-        false -> [Forms | #{}]
+        false -> al_cons(Forms, #{})
     end,
     Expanded0 = al_car(Mpr),
     Privmap = al_cdr(Mpr),
@@ -13675,7 +13747,7 @@ xae_pmap_loop(Fn, Xs, Genv, Acc) ->
         true -> {values, lists:reverse(Acc), Genv};
         false -> case (is_list(Xs) andalso Xs =/= []) of
             true -> {values, V, Ng} = xae_apply_task_nt(Fn, [al_car(Xs)], Genv),
-            xae_pmap_loop(Fn, al_cdr(Xs), Ng, [V | Acc]);
+            xae_pmap_loop(Fn, al_cdr(Xs), Ng, al_cons(V, Acc));
             false -> xae_raise("pmap expects proper list")
         end
     end.
@@ -13709,7 +13781,7 @@ xae_b_force(Args, Genv) ->
                     Sv = xae_single(V),
                     Fc2 = xae_genv_fcache(Ng),
                     Ng2 = case (Fid >= 0) of
-                        true -> xae_genv_with_fcache(Ng, [al_car(Fc2) | al_put(al_cdr(Fc2), Fid, Sv)]);
+                        true -> xae_genv_with_fcache(Ng, al_cons(al_car(Fc2), al_put(al_cdr(Fc2), Fid, Sv)));
                         false -> Ng
                     end,
                     {values, Sv, Ng2}
@@ -13724,7 +13796,7 @@ xae_pmap_vec_loop(Fn, V, I, N, Genv, Acc) ->
         true -> {values, al_apply(vec, lists:reverse(Acc)), Genv};
         false ->
             {values, Val, Ng} = xae_apply_task(Fn, [al_at(V, I)], Genv),
-            xae_pmap_vec_loop(Fn, V, al_wrap((I + 1)), N, Ng, [xae_single(Val) | Acc])
+            xae_pmap_vec_loop(Fn, V, al_wrap((I + 1)), N, Ng, al_cons(xae_single(Val), Acc))
     end.
 
 %% Builtin handler for pmap-vec validating callable and vector arguments before running task-isolated mapping.
@@ -13762,7 +13834,7 @@ xae_pfold_elem(Coll, Kind, I) ->
     case Kind of
         vec -> al_at(Coll, I);
         i64 -> al_at(Coll, I);
-        f64 -> f64_vec_ref(Coll, I);
+        f64 -> al_at(Coll, I);
         f32 -> al_at(Coll, I);
         i32 -> al_at(Coll, I);
         _ -> al_at(Coll, I)
@@ -13836,7 +13908,7 @@ xae_b_pfold(Args, Genv) ->
                             false -> case (is_tuple(Coll) andalso element(1, Coll) =:= al_vec) of
                                 true -> xae_pfold_run(Fn, Combine, Init, Coll, u8, al_len(Coll), Genv);
                                 false -> case (is_tuple(Coll) andalso element(1, Coll) =:= al_vec) of
-                                    true -> xae_pfold_run(Fn, Combine, Init, Coll, f64, f64_vec_len(Coll), Genv);
+                                    true -> xae_pfold_run(Fn, Combine, Init, Coll, f64, al_len(Coll), Genv);
                                     false -> case ((Coll =:= nil orelse Coll =:= []) orelse (is_list(Coll) andalso Coll =/= [])) of
                                         true -> xae_check_proper_list(Coll, "pfold"),
                                         xae_pfold_run(Fn, Combine, Init, al_apply(vec, Coll), vec, al_len(Coll), Genv);
@@ -13953,7 +14025,7 @@ xae_expect_f64vec(V, Name) ->
 xae_b_f64_vec_from_list(Args, Genv) ->
     Xs = xae_arity1(Args, "f64-vec-from-list"),
     xae_check_f64num_list(Xs, "f64-vec-from-list"),
-    f64_vec_from_list(Xs).
+    al_vec(Xs).
 
 %% Builtin handler for f64-vec-axpy verifying scalar f64 and matching vector lengths before computing a*x + y.
 xae_b_f64_vec_axpy(Args, Genv) ->
@@ -13961,7 +14033,7 @@ xae_b_f64_vec_axpy(Args, Genv) ->
     A = xae_expect_f64(al_car(Args), "f64-vec-axpy"),
     X = xae_expect_f64vec(al_car(al_cdr(Args)), "f64-vec-axpy"),
     Y = xae_expect_f64vec(al_car(al_cdr(al_cdr(Args))), "f64-vec-axpy"),
-    case (not (f64_vec_len(X) =:= f64_vec_len(Y))) of
+    case (not (al_len(X) =:= al_len(Y))) of
         true -> xae_raise("Index out of bounds");
         false -> f64_vec_axpy(A, X, Y)
     end.
@@ -14240,7 +14312,7 @@ xae_b_len(Args, Genv) ->
                 false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                     true -> al_len(X);
                     false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                        true -> f64_vec_len(X);
+                        true -> al_len(X);
                         false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                             true -> al_len(X);
                             false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
@@ -15060,11 +15132,11 @@ xae_make_env_ex(IsChild) ->
         IsChild,
         #{},
         nil,
-        ['env-id' | IsChild],
+        al_cons('env-id', IsChild),
         0,
         nil,
         nil,
-        [0 | #{}],
+        al_cons(0, #{}),
         nil,
         0,
         0,
@@ -15164,7 +15236,7 @@ xae_try_run_ex(Src, Genv) ->
 % -spec xae_try_run(string(), list()) -> xae_try_res().
 xae_try_run(Src, Genv) ->
     {values, Ok, V, _Ng} = xae_try_run_ex(Src, Genv),
-    [Ok | V].
+    al_cons(Ok, V).
 
 %% Invokes a named global function with pre-parsed args inside catch-return, returning (t . val) or (nil . err).
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -15173,15 +15245,15 @@ xae_try_call(Genv, FnName, CallArgs) ->
     Res = try
         Fn = xae_env_lookup(al_sym(FnName), nil, Genv),
         {values, V, _Ng} = xae_apply_tail(Fn, CallArgs, Genv),
-        [fun xae_ok_sentinel/0 | xae_single(V)]
+        al_cons(fun xae_ok_sentinel/0, xae_single(V))
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
     case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_ok_sentinel/0)) of
-        true -> [true | al_cdr(Res)];
+        true -> al_cons(true, al_cdr(Res));
         false -> case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_err_sentinel/0)) of
-            true -> [nil | xae_err_text(al_cdr(Res))];
-            false -> [nil | "Uncaught return-val outside catch-return"]
+            true -> al_cons(nil, xae_err_text(al_cdr(Res)));
+            false -> al_cons(nil, "Uncaught return-val outside catch-return")
         end
     end.
 
@@ -15194,15 +15266,15 @@ xae_try_parse_args(ArgsStr) ->
             true ->
                 Al = al_car(Forms),
                 xae_check_proper_list(Al, "cli --args"),
-                [fun xae_ok_sentinel/0 | Al];
+                al_cons(fun xae_ok_sentinel/0, Al);
             false -> xae_raise("--args must be a single proper list S-expression")
         end
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
     case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_ok_sentinel/0)) of
-        true -> [true | al_cdr(Res)];
-        false -> [nil | xae_err_text(al_cdr(Res))]
+        true -> al_cons(true, al_cdr(Res));
+        false -> al_cons(nil, xae_err_text(al_cdr(Res)))
     end.
 
 %% Self-test assertion comparing an actual value against expected via equal and printing diagnostic details on mismatch.
@@ -15331,7 +15403,7 @@ xae_test_mv() ->
     Env = xae_make_env(),
     {values, Ok1, Env1} = xae_assert_run_ex(
         "mv-main",
-        "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))",
+        "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))\n           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))\n           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))\n           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))",
         [
             [3, 2],
             [10, 11, 12, 13],
@@ -15354,7 +15426,10 @@ xae_test_mv() ->
             [3, 5],
             [11, 22, 33],
             [44, 55, 66],
-            [0, 200010000, 200010001]
+            [0, 200010000, 200010001],
+            [2, 1],
+            [2, 2],
+            [2, 1]
         ],
         Env
     ),
@@ -15719,7 +15794,7 @@ xae_test_actor() ->
             nil,
             [ok],
             123,
-            [ok | 123],
+            al_cons(ok, 123),
             "(ok . 123)",
             nil,
             9,
@@ -15728,7 +15803,7 @@ xae_test_actor() ->
             36,
             true,
             true,
-            [done | go],
+            al_cons(done, go),
             true,
             true,
             true,
@@ -15785,7 +15860,7 @@ xae_run_dist_node2(P1Str, P2Str, ElidStr) ->
 % !caps: (!exec !actors)
 xae_dist_child_runner(Parent, Exe, P1S, P2S, ElidS) ->
     Res = sys_exec([Exe, "--dist-node2", P1S, P2S, ElidS], ""),
-    (Parent ! ['child-done' | Res]).
+    (Parent ! al_cons('child-done', Res)).
 
 %% Ports are chosen below the kernel ephemeral range (32768-60999) so outgoing
 %% connections cannot steal them; a bind collision is retried on a fresh port pair.
@@ -16225,7 +16300,7 @@ xae_test_sprint234() ->
                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                 "sp234-recv-match",
                                                                                                                                                 "(data Msg (Ping (n i64)) (Pong (s str)))\n       (defun sender (p)\n         (send p (Pong \"hi\"))\n         (send p (Ping 42)))\n       (let ((me (self)))\n         (send me 1)\n         (send me 20)\n         (send me 3)\n         (let* ((a (recv-match\n                     (n :when (> n 10) n)))\n                (b (recv-match\n                     ((:after 0) 'empty)))\n                (c (recv-match\n                     (x :when (< x 5) (* x 10))\n                     ((:after 0) 'none)))\n                (d (recv-timeout 100)))\n           (spawn sender (list me))\n           (let* ((p1 (recv-match\n                        ((Ping v) :when (> v 10) v)\n                        ((:after 2000) -1)))\n                  (s1 (recv-match\n                        ((Pong s) s)\n                        ((:after 2000) \"miss\"))))\n             (list a b c d p1 s1))))",
-                                                                                                                                                [20, empty, 10, [ok | 3], 42, "hi"],
+                                                                                                                                                [20, empty, 10, al_cons(ok, 3), 42, "hi"],
                                                                                                                                                 xae_make_env()
                                                                                                                                             )) of
                                                                                                                                                 true ->
@@ -16620,7 +16695,7 @@ xae_test_parity() ->
                                                                                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                                                                                 "par-typed-ok",
                                                                                                                                                                                                                 "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))",
-                                                                                                                                                                                                                [5, 1, "a", al_f64("2.0"), nil, [1], 3, "b", 1152921504606846976, f64_vec_from_list(nil), true],
+                                                                                                                                                                                                                [5, 1, "a", al_f64("2.0"), nil, [1], 3, "b", 1152921504606846976, al_vec(nil), true],
                                                                                                                                                                                                                 xae_make_env()
                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                 true ->
@@ -16967,7 +17042,7 @@ xae_test_parity() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "par-param-containers",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [99, 7, 2, ["x" | 10], true, true, true],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                [99, 7, 2, al_cons("x", 10), true, true, true],
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 xae_make_env()
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 true ->
@@ -17245,7 +17320,7 @@ xae_parity_wave2_typing() ->
     case al_truthy(xae_assert_run(
         "w2-generic-defs",
         "(def (swap a b) ((p (pair a b))) -> (pair b a)\n         (let (((fst a) (car p))\n               ((snd b) (cdr p)))\n           (cons snd fst)))\n       (def- (id a) ((x a)) -> a x)\n       (defun (wrap-pair a b) ((x a) (y b)) -> (pair a b) (cons x y))\n       (defun-local (second-of a b) ((p (pair a b))) -> b (cdr p))\n       (list\n         (swap (cons 1 \"hi\"))\n         (id 42)\n         (id \"ok\")\n         (wrap-pair 'k 9)\n         (second-of (cons \"a\" 7)))",
-        [["hi" | 1], 42, "ok", [k | 9], 7],
+        [al_cons("hi", 1), 42, "ok", al_cons(k, 9), 7],
         xae_make_env()
     )) of
         true ->
@@ -17323,7 +17398,7 @@ xae_parity_wave2_typing() ->
                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                 "w2-type-aliases-core",
                                                                                                                                                 "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
-                                                                                                                                                [7, 10, [8 | 8], 1, 99, 7, 10],
+                                                                                                                                                [7, 10, al_cons(8, 8), 1, 99, 7, 10],
                                                                                                                                                 xae_make_env()
                                                                                                                                             )) of
                                                                                                                                                 true ->
@@ -17441,7 +17516,7 @@ xae_parity_wave2_typing() ->
                                                                                                                                                                                                                                                                                     case al_truthy(xae_assert_run(
                                                                                                                                                                                                                                                                                         "w2-module-aliases-and-generic-defs",
                                                                                                                                                                                                                                                                                         "(module M\n         (export Env Table Score swap put-tbl bump)\n         (type PrivInt i64)\n         (type Score PrivInt)\n         (type Env (map str Score))\n         (type (Table v) (map str v))\n         (def (swap a b) ((p (pair a b))) -> (pair b a)\n           (cons (cdr p) (car p)))\n         (def (put-tbl v) ((t (Table v)) (k str) (x v)) -> (Table v)\n           (map-put t k x))\n         (def bump ((s PrivInt)) -> Score (+ s 1)))\n       (import M :as m)\n       (import M :only (Env swap))\n       (def read-env ((e m/Env) (k str)) -> m/Score (map-get e k))\n       (let* (((e Env) (m/put-tbl (map) \"a\" 10))\n              (sw1 (m/swap (cons 1 \"x\")))\n              (sw2 (swap (cons \"y\" 2))))\n         (list (read-env e \"a\") (m/bump 41) sw1 sw2))",
-                                                                                                                                                                                                                                                                                        [10, 42, ["x" | 1], [2 | "y"]],
+                                                                                                                                                                                                                                                                                        [10, 42, al_cons("x", 1), al_cons(2, "y")],
                                                                                                                                                                                                                                                                                         xae_make_env()
                                                                                                                                                                                                                                                                                     )) of
                                                                                                                                                                                                                                                                                         true ->
@@ -17462,7 +17537,7 @@ xae_parity_wave2_typing() ->
                                                                                                                                                                                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                                                                                                                                                                                 "w2-fn-types-with-tparams-and-aliases",
                                                                                                                                                                                                                                                                                                                 "(type Score i64)\n       (type (Mapper a b) (fn (a) b))\n       (type (Thunk a) (fn () a))\n       (def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (def (apply-mapper a b) ((f (Mapper a b)) (x a)) -> b (f x))\n       (def (run-thunk a) ((f (fn () a))) -> a (f))\n       (def (run-thunk-alias a) ((f (Thunk a))) -> a (f))\n       (def (combine a b c) ((f (fn (a b) c)) (x a) (y b)) -> c (f x y))\n       (def apply-nested ((f (fn ((pair Score str)) (list Score))) (p (pair Score str))) -> (list Score)\n         (f p))\n       (list\n         (apply-fn (lambda (n) (+ n 1)) 41)\n         (apply-mapper (lambda (s) (len s)) \"hello\")\n         (run-thunk (lambda () 99))\n         (run-thunk-alias (lambda () \"ok\"))\n         (combine (lambda (x y) (cons y x)) 1 \"a\")\n         (apply-nested (lambda (p) (list (car p) (+ (car p) 1))) (cons 10 \"k\")))",
-                                                                                                                                                                                                                                                                                                                [42, 5, 99, "ok", ["a" | 1], [10, 11]],
+                                                                                                                                                                                                                                                                                                                [42, 5, 99, "ok", al_cons("a", 1), [10, 11]],
                                                                                                                                                                                                                                                                                                                 xae_make_env()
                                                                                                                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                                                                                                                 true ->
@@ -17641,7 +17716,7 @@ xae_parity_wave2_typing() ->
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             case al_truthy(xae_assert_run(
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "w2-h2-mod-macro-generic-def-hygiene",
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 "(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (type a str)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (let (((fst a) (car p))\n                    ((snd b) (cdr p))\n                    ((n Score) (helper s)))\n                (cons snd n)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 99 \"ok\") 41)",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                ["ok" | 42],
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_cons("ok", 42),
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 xae_make_env()
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             )) of
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 true ->
@@ -17976,8 +18051,8 @@ xae_run_all_suites(Suites, Passed, Failed) ->
             Nm = al_car(Suites),
             Ok = xae_run_suite_by_name(Nm),
             case al_truthy(Ok) of
-                true -> xae_run_all_suites(al_cdr(Suites), [Nm | Passed], Failed);
-                false -> xae_run_all_suites(al_cdr(Suites), Passed, [Nm | Failed])
+                true -> xae_run_all_suites(al_cdr(Suites), al_cons(Nm, Passed), Failed);
+                false -> xae_run_all_suites(al_cdr(Suites), Passed, al_cons(Nm, Failed))
             end
     end.
 
@@ -18234,100 +18309,98 @@ xa_cli_main() ->
     end.
 
 al_toplevel() ->
-    xae_def_b('xae-b-cons', "cons", cons, any, any),
-    xae_def_b('xae-b-null', "null", null, any),
-    xae_def_b('xae-b-not', "not", 'not', any),
-    xae_def_b('xae-b-pairp', "pairp", pairp, any),
-    xae_def_b('xae-b-symbolp', "symbolp", symbolp, any),
-    xae_def_b('xae-b-stringp', "stringp", stringp, any),
-    xae_def_b('xae-b-numberp', "numberp", numberp, any),
-    xae_def_b('xae-b-eq', "eq", eq, any, any),
-    xae_def_b('xae-b-equal', "equal", equal, any, any),
-    xae_def_b('xae-b-reverse', "reverse", reverse, any),
-    xae_def_b('xae-b-length', "length", length, any),
-    xae_def_b('xae-b-assoc', "assoc", assoc, any, any),
-    xae_def_b('xae-b-member', "member", member, any, any),
-    xae_def_b('xae-b-le', "<=", '<=', int, int),
-    xae_def_b('xae-b-ge', ">=", '>=', int, int),
-    xae_def_b('xae-b-string-length', "string-length", len, str),
+    xae_def_b('xae-b-cons', "cons", cons, [any, any]),
+    xae_def_b('xae-b-null', "null", null, [any]),
+    xae_def_b('xae-b-not', "not", 'not', [any]),
+    xae_def_b('xae-b-pairp', "pairp", pairp, [any]),
+    xae_def_b('xae-b-symbolp', "symbolp", symbolp, [any]),
+    xae_def_b('xae-b-stringp', "stringp", stringp, [any]),
+    xae_def_b('xae-b-numberp', "numberp", numberp, [any]),
+    xae_def_b('xae-b-eq', "eq", eq, [any, any]),
+    xae_def_b('xae-b-equal', "equal", equal, [any, any]),
+    xae_def_b('xae-b-reverse', "reverse", reverse, [any]),
+    xae_def_b('xae-b-length', "length", length, [any]),
+    xae_def_b('xae-b-assoc', "assoc", assoc, [any, any]),
+    xae_def_b('xae-b-member', "member", member, [any, any]),
+    xae_def_b('xae-b-le', "<=", '<=', [int, int]),
+    xae_def_b('xae-b-ge', ">=", '>=', [int, int]),
+    xae_def_b('xae-b-string-length', "string-length", len, [str]),
     xae_def_b_ref('xae-b-string-ref', "string-ref", str, idx, len, 'string-ref'),
-    xae_def_b('xae-b-substring', "substring", sub, str, idx, idx),
-    xae_def_b('xae-b-sha256', "sha256", sha256, str),
-    xae_def_b('xae-b-hmac-sha256', "hmac-sha256", 'hmac-sha256', str, str),
-    xae_def_b('xae-b-string-downcase', "string-downcase", 'string-downcase', str),
-    xae_def_b('xae-b-char-code', "char-code", 'char-code', str),
-    xae_def_b('xae-b-string-to-symbol', "string-to-symbol", sym, str),
-    xae_def_b('xae-b-string-to-number', "string-to-number", int, str),
-    xae_def_b('xae-b-number-to-string', "number-to-string", str, int),
+    xae_def_b('xae-b-substring', "substring", sub, [str, idx, idx]),
+    xae_def_b('xae-b-sha256', "sha256", sha256, [str]),
+    xae_def_b('xae-b-hmac-sha256', "hmac-sha256", 'hmac-sha256', [str, str]),
+    xae_def_b('xae-b-string-downcase', "string-downcase", 'string-downcase', [str]),
+    xae_def_b('xae-b-char-code', "char-code", 'char-code', [str]),
+    xae_def_b('xae-b-string-to-symbol', "string-to-symbol", sym, [str]),
+    xae_def_b('xae-b-string-to-number', "string-to-number", int, [str]),
+    xae_def_b('xae-b-number-to-string', "number-to-string", str, [int]),
     xae_def_b_ref('xae-b-char-code-at', "char-code-at", str, idx, len, at),
-    xae_def_b_cap('xae-b-write-file', "write-file", '!fs', 'write-file', str, str),
-    xae_def_b_cap('xae-b-write-stdout', "write-stdout", '!io', 'write-stdout', str),
-    xae_def_b_cap('xae-b-append-file', "append-file", '!fs', 'append-file', str, str),
-    xae_def_b_cap('xae-b-read-line', "read-line", '!io', 'read-line'),
-    xae_def_b_cap('xae-b-cli-args', "cli-args", '!io', 'cli-args'),
-    xae_def_b('xae-b-format-sexp', "format-sexp", fun xae_format_sexp/1, any),
-    xae_def_b('xae-b-format-program', "format-program", fun xae_format_program/1, any),
+    xae_def_b_cap('xae-b-write-file', "write-file", '!fs', 'write-file', [str, str]),
+    xae_def_b_cap('xae-b-write-stdout', "write-stdout", '!io', 'write-stdout', [str]),
+    xae_def_b_cap('xae-b-append-file', "append-file", '!fs', 'append-file', [str, str]),
+    xae_def_b_cap('xae-b-read-line', "read-line", '!io', 'read-line', []),
+    xae_def_b_cap('xae-b-cli-args', "cli-args", '!io', 'cli-args', []),
+    xae_def_b('xae-b-format-sexp', "format-sexp", fun xae_format_sexp/1, [any]),
+    xae_def_b('xae-b-format-program', "format-program", fun xae_format_program/1, [any]),
     xae_def_b_ref('xae-b-vec-ref', "vec-ref", vec, int, len, at),
     xae_def_b_set('xae-b-vec-set', "vec-set", vec, any, len, put),
-    xae_def_b('xae-b-vec-len', "vec-len", len, vec),
-    xae_def_b('xae-b-vecp', "vecp", vecp, any),
-    xae_def_b('xae-b-make-map', "make-map", map),
-    xae_def_b('xae-b-map-get', "map-get", get, map, any),
-    xae_def_b('xae-b-map-put', "map-put", put, map, any, any),
-    xae_def_b('xae-b-map-del', "map-del", del, map, any),
-    xae_def_b('xae-b-map-has', "map-has", has, map, any),
-    xae_def_b('xae-b-map-len', "map-len", len, map),
-    xae_def_b('xae-b-map-keys', "map-keys", 'map-keys', map),
-    xae_def_b('xae-b-mapp', "mapp", mapp, any),
-    xae_def_b('xae-b-bytes-byte', "bytes-byte", 'bytes-byte', int),
-    xae_def_b('xae-b-bytes-u32', "bytes-u32", 'bytes-u32', int),
-    xae_def_b('xae-b-bytes-u64', "bytes-u64", 'bytes-u64', int),
+    xae_def_b('xae-b-vec-len', "vec-len", len, [vec]),
+    xae_def_b('xae-b-vecp', "vecp", vecp, [any]),
+    xae_def_b('xae-b-make-map', "make-map", map, []),
+    xae_def_b('xae-b-map-get', "map-get", get, [map, any]),
+    xae_def_b('xae-b-map-put', "map-put", put, [map, any, any]),
+    xae_def_b('xae-b-map-del', "map-del", del, [map, any]),
+    xae_def_b('xae-b-map-has', "map-has", has, [map, any]),
+    xae_def_b('xae-b-map-len', "map-len", len, [map]),
+    xae_def_b('xae-b-map-keys', "map-keys", 'map-keys', [map]),
+    xae_def_b('xae-b-mapp', "mapp", mapp, [any]),
+    xae_def_b('xae-b-bytes-byte', "bytes-byte", 'bytes-byte', [int]),
+    xae_def_b('xae-b-bytes-u32', "bytes-u32", 'bytes-u32', [int]),
+    xae_def_b('xae-b-bytes-u64', "bytes-u64", 'bytes-u64', [int]),
     xae_def_b_cap(
         'xae-b-bytes-write-file',
         "bytes-write-file",
         '!fs',
         'bytes-write-file',
-        str,
-        str,
-        idx
+        [str, str, idx]
     ),
     xae_def_b_bytes_at('xae-b-bytes-u32-at', "bytes-u32-at", 4, 'bytes-u32-at'),
     xae_def_b_bytes_at('xae-b-bytes-u64-at', "bytes-u64-at", 8, 'bytes-u64-at'),
-    xae_def_b('xae-b-fx-add', "fx+", 'fx+', idx, idx),
-    xae_def_b('xae-b-fx-mul', "fx*", 'fx*', idx, idx),
-    xae_def_b('xae-b-fx-lt', "fx<", 'fx<', idx, idx),
-    xae_def_b('xae-b-fx-gt', "fx>", 'fx>', idx, idx),
-    xae_def_b('xae-b-fx-le', "fx<=", 'fx<=', idx, idx),
-    xae_def_b('xae-b-fx-ge', "fx>=", 'fx>=', idx, idx),
-    xae_def_b('xae-b-fx-eq', "fx=", 'fx=', idx, idx),
-    xae_def_b('xae-b-fxand', "fxand", fxand, idx, idx),
-    xae_def_b('xae-b-fxor', "fxor", fxor, idx, idx),
-    xae_def_b('xae-b-fxxor', "fxxor", fxxor, idx, idx),
-    xae_def_b('xae-b-fxshl', "fxshl", fxshl, idx, idx),
-    xae_def_b('xae-b-fxshr', "fxshr", fxshr, idx, idx),
-    xae_def_b_cap('xae-b-self', "self", '!actors', self),
-    xae_def_b('xae-b-pidp', "pidp", pidp, any),
-    xae_def_b_cap('xae-b-monitor', "monitor", '!actors', monitor, pid),
-    xae_def_b_cap('xae-b-sys-argv', "sys-argv", '!io', 'sys-argv'),
-    xae_def_b_cap('xae-b-sys-stat', "sys-stat", '!fs-ro', 'sys-stat', str),
-    xae_def_b_cap('xae-b-sys-lstat', "sys-lstat", '!fs-ro', 'sys-lstat', str),
-    xae_def_b_cap('xae-b-sys-readlink', "sys-readlink", '!fs-ro', 'sys-readlink', str),
-    xae_def_b_cap('xae-b-sys-getcwd', "sys-getcwd", '!fs-ro', 'sys-getcwd'),
-    xae_def_b_cap('xae-b-sys-mkdir', "sys-mkdir", '!fs', 'sys-mkdir', str),
-    xae_def_b_cap('xae-b-sys-rename', "sys-rename", '!fs', 'sys-rename', str, str),
-    xae_def_b_cap('xae-b-sys-unlink', "sys-unlink", '!fs', 'sys-unlink', str),
-    xae_def_b_cap('xae-b-sys-time-ns', "sys-time-ns", '!io', 'sys-time-ns'),
-    xae_def_b_cap('xae-b-sys-readdir', "sys-readdir", '!fs-ro', 'sys-readdir', str),
-    xae_def_b('xae-b-futurep', "futurep", fun xae_futurep/1, any),
+    xae_def_b('xae-b-fx-add', "fx+", 'fx+', [idx, idx]),
+    xae_def_b('xae-b-fx-mul', "fx*", 'fx*', [idx, idx]),
+    xae_def_b('xae-b-fx-lt', "fx<", 'fx<', [idx, idx]),
+    xae_def_b('xae-b-fx-gt', "fx>", 'fx>', [idx, idx]),
+    xae_def_b('xae-b-fx-le', "fx<=", 'fx<=', [idx, idx]),
+    xae_def_b('xae-b-fx-ge', "fx>=", 'fx>=', [idx, idx]),
+    xae_def_b('xae-b-fx-eq', "fx=", 'fx=', [idx, idx]),
+    xae_def_b('xae-b-fxand', "fxand", fxand, [idx, idx]),
+    xae_def_b('xae-b-fxor', "fxor", fxor, [idx, idx]),
+    xae_def_b('xae-b-fxxor', "fxxor", fxxor, [idx, idx]),
+    xae_def_b('xae-b-fxshl', "fxshl", fxshl, [idx, idx]),
+    xae_def_b('xae-b-fxshr', "fxshr", fxshr, [idx, idx]),
+    xae_def_b_cap('xae-b-self', "self", '!actors', self, []),
+    xae_def_b('xae-b-pidp', "pidp", pidp, [any]),
+    xae_def_b_cap('xae-b-monitor', "monitor", '!actors', monitor, [pid]),
+    xae_def_b_cap('xae-b-sys-argv', "sys-argv", '!io', 'sys-argv', []),
+    xae_def_b_cap('xae-b-sys-stat', "sys-stat", '!fs-ro', 'sys-stat', [str]),
+    xae_def_b_cap('xae-b-sys-lstat', "sys-lstat", '!fs-ro', 'sys-lstat', [str]),
+    xae_def_b_cap('xae-b-sys-readlink', "sys-readlink", '!fs-ro', 'sys-readlink', [str]),
+    xae_def_b_cap('xae-b-sys-getcwd', "sys-getcwd", '!fs-ro', 'sys-getcwd', []),
+    xae_def_b_cap('xae-b-sys-mkdir', "sys-mkdir", '!fs', 'sys-mkdir', [str]),
+    xae_def_b_cap('xae-b-sys-rename', "sys-rename", '!fs', 'sys-rename', [str, str]),
+    xae_def_b_cap('xae-b-sys-unlink', "sys-unlink", '!fs', 'sys-unlink', [str]),
+    xae_def_b_cap('xae-b-sys-time-ns', "sys-time-ns", '!io', 'sys-time-ns', []),
+    xae_def_b_cap('xae-b-sys-readdir', "sys-readdir", '!fs-ro', 'sys-readdir', [str]),
+    xae_def_b('xae-b-futurep', "futurep", fun xae_futurep/1, [any]),
     xae_def_b_bytes_at('xae-b-bytes-i64-at', "bytes-i64-at", 8, 'bytes-i64-at'),
-    xae_def_b('xae-b-slicep', "slicep", slicep, any),
-    xae_def_b('xae-b-slice-len', "slice-len", len, slice),
+    xae_def_b('xae-b-slicep', "slicep", slicep, [any]),
+    xae_def_b('xae-b-slice-len', "slice-len", len, [slice]),
     xae_def_b_ref('xae-b-slice-ref', "slice-ref", slice, int, len, at),
-    xae_def_b('xae-b-slice-to-string', "slice-to-string", str, slice),
-    xae_def_b('xae-b-slice-to-symbol', "slice-to-symbol", sym, slice),
-    xae_def_b('xae-b-map-merge', "map-merge", 'map-merge', map, map),
-    xae_def_b('xae-b-f64-vecp', "f64-vecp", 'f64-vecp', any),
-    xae_def_b('xae-b-f64-vec-len', "f64-vec-len", 'f64-vec-len', f64vec),
+    xae_def_b('xae-b-slice-to-string', "slice-to-string", str, [slice]),
+    xae_def_b('xae-b-slice-to-symbol', "slice-to-symbol", sym, [slice]),
+    xae_def_b('xae-b-map-merge', "map-merge", 'map-merge', [map, map]),
+    xae_def_b('xae-b-f64-vecp', "f64-vecp", 'f64-vecp', [any]),
+    xae_def_b('xae-b-f64-vec-len', "f64-vec-len", 'f64-vec-len', [f64vec]),
     xae_def_b_ref('xae-b-f64-vec-ref', "f64-vec-ref", f64vec, idx, 'f64-vec-len', 'f64-vec-ref'),
     xae_def_b_set(
         'xae-b-f64-vec-set',
@@ -18340,48 +18413,48 @@ al_toplevel() ->
     xae_def_b_veclen2('xae-b-f64-vec-dot', "f64-vec-dot", f64vec, 'f64-vec-len', 'f64-vec-dot'),
     xae_def_b_veclen2('xae-b-f64-vec-add', "f64-vec-add", f64vec, 'f64-vec-len', 'f64-vec-add'),
     xae_def_b_veclen2('xae-b-f64-vec-mul', "f64-vec-mul", f64vec, 'f64-vec-len', 'f64-vec-mul'),
-    xae_def_b('xae-b-f64-vec-scale', "f64-vec-scale", 'f64-vec-scale', f64vec, f64),
-    xae_def_b('xae-b-f64-vec-sum', "f64-vec-sum", 'f64-vec-sum', f64vec),
-    xae_def_b('xae-b-i64-vecp', "i64-vecp", 'i64-vecp', any),
-    xae_def_b('xae-b-i64-vec-len', "i64-vec-len", 'i64-vec-len', i64vec),
+    xae_def_b('xae-b-f64-vec-scale', "f64-vec-scale", 'f64-vec-scale', [f64vec, f64]),
+    xae_def_b('xae-b-f64-vec-sum', "f64-vec-sum", 'f64-vec-sum', [f64vec]),
+    xae_def_b('xae-b-i64-vecp', "i64-vecp", 'i64-vecp', [any]),
+    xae_def_b('xae-b-i64-vec-len', "i64-vec-len", 'i64-vec-len', [i64vec]),
     xae_def_b_ref('xae-b-i64-vec-ref', "i64-vec-ref", i64vec, int, 'i64-vec-len', 'i64-vec-ref'),
-    xae_def_b('xae-b-i64-vec-sum', "i64-vec-sum", 'i64-vec-sum', i64vec),
-    xae_def_b('xae-b-f32-vecp', "f32-vecp", 'f32-vecp', any),
-    xae_def_b('xae-b-f32-vec-len', "f32-vec-len", 'f32-vec-len', f32vec),
+    xae_def_b('xae-b-i64-vec-sum', "i64-vec-sum", 'i64-vec-sum', [i64vec]),
+    xae_def_b('xae-b-f32-vecp', "f32-vecp", 'f32-vecp', [any]),
+    xae_def_b('xae-b-f32-vec-len', "f32-vec-len", 'f32-vec-len', [f32vec]),
     xae_def_b_ref('xae-b-f32-vec-ref', "f32-vec-ref", f32vec, int, 'f32-vec-len', 'f32-vec-ref'),
     xae_def_b_set('xae-b-f32-vec-set', "f32-vec-set", f32vec, f64num, 'f32-vec-len', 'f32-vec-set'),
     xae_def_b_veclen2('xae-b-f32-vec-dot', "f32-vec-dot", f32vec, 'f32-vec-len', 'f32-vec-dot'),
     xae_def_b_veclen2('xae-b-f32-vec-add', "f32-vec-add", f32vec, 'f32-vec-len', 'f32-vec-add'),
-    xae_def_b('xae-b-f32-vec-scale', "f32-vec-scale", 'f32-vec-scale', f32vec, f64num),
-    xae_def_b('xae-b-f32-vec-sum', "f32-vec-sum", 'f32-vec-sum', f32vec),
-    xae_def_b('xae-b-i32-vecp', "i32-vecp", 'i32-vecp', any),
-    xae_def_b('xae-b-i32-vec-len', "i32-vec-len", 'i32-vec-len', i32vec),
+    xae_def_b('xae-b-f32-vec-scale', "f32-vec-scale", 'f32-vec-scale', [f32vec, f64num]),
+    xae_def_b('xae-b-f32-vec-sum', "f32-vec-sum", 'f32-vec-sum', [f32vec]),
+    xae_def_b('xae-b-i32-vecp', "i32-vecp", 'i32-vecp', [any]),
+    xae_def_b('xae-b-i32-vec-len', "i32-vec-len", 'i32-vec-len', [i32vec]),
     xae_def_b_ref('xae-b-i32-vec-ref', "i32-vec-ref", i32vec, int, 'i32-vec-len', 'i32-vec-ref'),
     xae_def_b_set('xae-b-i32-vec-set', "i32-vec-set", i32vec, i32, 'i32-vec-len', 'i32-vec-set'),
     xae_def_b_veclen2('xae-b-i32-vec-add', "i32-vec-add", i32vec, 'i32-vec-len', 'i32-vec-add'),
-    xae_def_b('xae-b-i32-vec-sum', "i32-vec-sum", 'i32-vec-sum', i32vec),
-    xae_def_b('xae-b-u8-vecp', "u8-vecp", 'u8-vecp', any),
-    xae_def_b('xae-b-u8-vec-len', "u8-vec-len", 'u8-vec-len', u8vec),
+    xae_def_b('xae-b-i32-vec-sum', "i32-vec-sum", 'i32-vec-sum', [i32vec]),
+    xae_def_b('xae-b-u8-vecp', "u8-vecp", 'u8-vecp', [any]),
+    xae_def_b('xae-b-u8-vec-len', "u8-vec-len", 'u8-vec-len', [u8vec]),
     xae_def_b_ref('xae-b-u8-vec-ref', "u8-vec-ref", u8vec, int, 'u8-vec-len', 'u8-vec-ref'),
     xae_def_b_set('xae-b-u8-vec-set', "u8-vec-set", u8vec, u8, 'u8-vec-len', 'u8-vec-set'),
-    xae_def_b('xae-b-u8-vec-sum', "u8-vec-sum", 'u8-vec-sum', u8vec),
-    xae_def_b('xae-b-f64-to-int', "f64->int", 'f64->int', f64num),
-    xae_def_b('xae-b-f64-to-str', "f64->str", 'f64->str', f64num),
-    xae_def_b('xae-b-f64p', "f64p", f64p, any),
-    xae_def_b('xae-b-f64-add', "f64+", 'f64+', f64num, f64num),
-    xae_def_b('xae-b-f64-sub', "f64-", 'f64-', f64num, f64num),
-    xae_def_b('xae-b-f64-mul', "f64*", 'f64*', f64num, f64num),
-    xae_def_b('xae-b-f64-div', "f64/", 'f64/', f64num, f64num),
-    xae_def_b('xae-b-f64sqrt', "f64sqrt", f64sqrt, f64num),
-    xae_def_b('xae-b-f64-lt', "f64<", 'f64<', f64num, f64num),
-    xae_def_b('xae-b-f64-gt', "f64>", 'f64>', f64num, f64num),
-    xae_def_b('xae-b-f64-eq', "f64=", 'f64=', f64num, f64num),
-    xae_def_b('xae-b-pvec-empty', "pvec-empty", 'pvec-empty'),
-    xae_def_b('xae-b-pvecp', "pvecp", pvecp, any),
-    xae_def_b('xae-b-pvec-len', "pvec-len", 'pvec-len', pvec),
+    xae_def_b('xae-b-u8-vec-sum', "u8-vec-sum", 'u8-vec-sum', [u8vec]),
+    xae_def_b('xae-b-f64-to-int', "f64->int", 'f64->int', [f64num]),
+    xae_def_b('xae-b-f64-to-str', "f64->str", 'f64->str', [f64num]),
+    xae_def_b('xae-b-f64p', "f64p", f64p, [any]),
+    xae_def_b('xae-b-f64-add', "f64+", 'f64+', [f64num, f64num]),
+    xae_def_b('xae-b-f64-sub', "f64-", 'f64-', [f64num, f64num]),
+    xae_def_b('xae-b-f64-mul', "f64*", 'f64*', [f64num, f64num]),
+    xae_def_b('xae-b-f64-div', "f64/", 'f64/', [f64num, f64num]),
+    xae_def_b('xae-b-f64sqrt', "f64sqrt", f64sqrt, [f64num]),
+    xae_def_b('xae-b-f64-lt', "f64<", 'f64<', [f64num, f64num]),
+    xae_def_b('xae-b-f64-gt', "f64>", 'f64>', [f64num, f64num]),
+    xae_def_b('xae-b-f64-eq', "f64=", 'f64=', [f64num, f64num]),
+    xae_def_b('xae-b-pvec-empty', "pvec-empty", 'pvec-empty', []),
+    xae_def_b('xae-b-pvecp', "pvecp", pvecp, [any]),
+    xae_def_b('xae-b-pvec-len', "pvec-len", 'pvec-len', [pvec]),
     xae_def_b_ref('xae-b-pvec-ref', "pvec-ref", pvec, int, 'pvec-len', 'pvec-ref'),
     xae_def_b_set('xae-b-pvec-set', "pvec-set", pvec, any, 'pvec-len', 'pvec-set'),
-    xae_def_b('xae-b-pvec-push', "pvec-push", 'pvec-push', pvec, any).
+    xae_def_b('xae-b-pvec-push', "pvec-push", 'pvec-push', [pvec, any]).
 
 %% Alien semantics helpers
 
@@ -18464,6 +18537,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
     end;
 al_nth(_, _) -> nil.
 
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
 al_car([H | _]) -> H;
 al_car(_) -> nil.
 
@@ -18485,11 +18561,16 @@ al_int(S) when is_list(S) ->
     end.
 
 al_f64(X) when is_float(X) -> X;
-al_f64(X) when is_integer(X) -> float(X);
+al_f64(X) when is_integer(X) ->
+    try float(X)
+    catch
+        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;
+        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end
+    end;
 al_f64(S) when is_list(S) ->
     case string:to_float(S) of
         {F, _} when is_float(F) -> F;
-        _ -> float(al_int(S))
+        _ -> al_f64(al_int(S))
     end.
 
 al_sym(S) when is_list(S) -> list_to_atom(S);

@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 256 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 

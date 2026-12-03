@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 794 fns, 0 structs | 139 effectful]
+// [Alien pure view (rust) | 793 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -97,7 +97,7 @@ pub fn xae_mvp(v: Val) -> bool {
 
 /// Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 pub fn xae_single(v: Val) -> Val {
-    if al_truthy(xae_mvp(v)) {
+    if (pairp(v) && al_eq(head(v), xae_mv_sentinel)) {
         al_list_head_or(tail(v), None)
     } else {
         v
@@ -1750,13 +1750,9 @@ pub fn xae_recv_timeout_loop(ms: Val, genv: Val) -> Val {
     xae_recv_raw_timeout(ms, genv)
 }
 
-/// Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
-pub fn xae_max_depth(genv: Val) -> Val {
-    if al_truthy(al_at(genv, 4)) {
-        2500
-    } else {
-        12000
-    }
+/// Skip the actor-state lookup below both non-tail stack limits.
+pub fn xae_depth_limit_p(d: i64, genv: Vec<Val>) -> bool {
+    (if (d >= 2500) { (if (d >= 12000) { true } else { al_at(genv, 4) }) } else { None })
 }
 
 /// Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
@@ -1786,7 +1782,7 @@ pub fn xae_unsync_depth(genv: Vec<Val>, g_sync: Vec<Val>, ng: Vec<Val>) -> Vec<V
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_nt_raw_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if pairp(expr) {
-        if (d >= xae_max_depth(genv)) {
+        if al_truthy(xae_depth_limit_p(d, genv)) {
             xae_raise("Maximum recursion depth exceeded")
         } else {
             xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)))
@@ -1809,7 +1805,7 @@ pub fn xae_eval_nt_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
         (xae_env_lookup(expr, lenv, genv), genv)
     } else if pairp(expr) {
-        if (d >= xae_max_depth(genv)) {
+        if al_truthy(xae_depth_limit_p(d, genv)) {
             xae_raise("Maximum recursion depth exceeded")
         } else {
             let (v, ng) = xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)));
@@ -1830,7 +1826,7 @@ pub fn xae_eval_nt(expr: Val, lenv: Val, genv: Val) -> Val {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_apply_nt(fn_: Val, args: Val, genv: Val) -> Val {
     let d = xae_genv_depth(genv);
-    if (d >= xae_max_depth(genv)) {
+    if al_truthy(xae_depth_limit_p(d, genv)) {
         xae_raise("Maximum recursion depth exceeded")
     } else {
         let (v, ng) = xae_apply_tail_d(fn_, args, genv, al_wrap((d + 1)));
@@ -1853,7 +1849,7 @@ pub fn xae_apply_task(fn_: Val, args: Val, genv: Val) -> Val {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_apply_task_nt(fn_: Val, args: Val, genv: Val) -> Val {
     let d = xae_genv_depth(genv);
-    if (d >= xae_max_depth(genv)) {
+    if al_truthy(xae_depth_limit_p(d, genv)) {
         xae_raise("Maximum recursion depth exceeded")
     } else {
         let (v, ng) = xae_apply_task(fn_, args, xae_genv_with_depth(genv, al_wrap((d + 1))));
@@ -1945,11 +1941,12 @@ pub fn xae_extract_bind_lhs(lhs: Val) -> Val {
     }
 }
 
-/// Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names.
+/// Bind parallel let initializers against the original lexical scope, while building
+/// the body scope directly in reverse binding order. Duplicate names are case-insensitive.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_let_bnds(bnds: Val, lenv: Val, genv: Val, acc: Val, seen: Val, who: Val) -> Val {
+pub fn xae_eval_let_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64, body_env: XaeLenv, seen: Val, who: Val) -> Val {
     if bnds.is_none() {
-        (reverse(acc), genv)
+        (body_env, genv)
     } else if pairp(bnds) {
         let b = head(bnds);
         let vsym = if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
@@ -1959,11 +1956,17 @@ pub fn xae_eval_let_bnds(bnds: Val, lenv: Val, genv: Val, acc: Val, seen: Val, w
         };
         if (!vsym.is_none()) {
             let key = string_downcase(vsym.to_string());
-            if seen.contains_key(key) {
+            if (al_truthy(seen) && seen.contains_key(key)) {
                 xae_raise(concat("Duplicate binding ", vsym.to_string(), " in ", who))
             } else {
-                let (v, ng) = xae_eval_nt(head(tail(b)), lenv, genv);
-                xae_eval_let_bnds(tail(bnds), lenv, ng, cons(cons(vsym, v), acc), map_put(seen, key, true), who)
+                let (v, ng) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
+                let rest = tail(bnds);
+                let next_env = cons(cons(vsym, v), body_env);
+                if rest.is_none() {
+                    (next_env, ng)
+                } else {
+                    xae_eval_let_bnds_d(rest, lenv, ng, d, next_env, map_put((if al_truthy(seen) { seen } else { HashMap::new() }), key, true), who)
+                }
             }
         } else {
             xae_raise(concat("Invalid ", who, " binding: ", xae_format_sexp(b)))
@@ -1973,18 +1976,9 @@ pub fn xae_eval_let_bnds(bnds: Val, lenv: Val, genv: Val, acc: Val, seen: Val, w
     }
 }
 
-/// Prepends evaluated binding pairs in order, reusing the immutable entries.
-pub fn xae_bind_pairs<K, V>(pairs: Vec<(K, V)>, lenv: Vec<(K, V)>) -> Vec<(K, V)> {
-    if pairs.is_none() {
-        lenv
-    } else {
-        xae_bind_pairs(tail(pairs), cons(head(pairs), lenv))
-    }
-}
-
 /// Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_letstar_bnds(bnds: Val, lenv: Val, genv: Val) -> Val {
+pub fn xae_eval_letstar_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if bnds.is_none() {
         (lenv, genv)
     } else if pairp(bnds) {
@@ -1995,8 +1989,8 @@ pub fn xae_eval_letstar_bnds(bnds: Val, lenv: Val, genv: Val) -> Val {
             None
         };
         if (!vsym.is_none()) {
-            let (v, ng) = xae_eval_nt(head(tail(b)), lenv, genv);
-            xae_eval_letstar_bnds(tail(bnds), cons(cons(vsym, v), lenv), ng)
+            let (v, ng) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
+            xae_eval_letstar_bnds_d(tail(bnds), cons(cons(vsym, v), lenv), ng, d)
         } else {
             xae_raise(concat("Invalid let* binding: ", xae_format_sexp(b)))
         }
@@ -2077,16 +2071,12 @@ pub fn xae_cond_default_p(tst: Val, lenv: Val, genv: Val) -> Val {
     }
 }
 
-/// par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return".
+/// Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_let_bnds_hd(hd: Val, bnds: Val, lenv: Val, genv: Val) -> Val {
-    if al_eq(hd, sym("par-let")) {
-        let b0 = xae_genv_barrier(genv);
-        let (pairs, ng) = xae_eval_let_bnds(bnds, lenv, xae_genv_with_barrier(genv, true), None, HashMap::new(), hd.to_string());
-        (pairs, xae_genv_with_barrier(ng, b0))
-    } else {
-        xae_eval_let_bnds(bnds, lenv, genv, None, HashMap::new(), hd.to_string())
-    }
+pub fn xae_eval_par_let_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
+    let b0 = xae_genv_barrier(genv);
+    let (body_env, ng) = xae_eval_let_bnds_d(bnds, lenv, xae_genv_with_barrier(genv, true), d, lenv, None, "par-let");
+    (body_env, xae_genv_with_barrier(ng, b0))
 }
 
 /// Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
@@ -4763,7 +4753,7 @@ pub fn xae_eval_seq_rt_d(body: Val, lenv: Val, cgenv: Val, rt: Val, cname: Val, 
             xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None))))
         };
         xae_eval_seq_d(body, lenv, g1, d)
-    } else if (d >= xae_max_depth(cgenv)) {
+    } else if al_truthy(xae_depth_limit_p(d, cgenv)) {
         xae_raise("Maximum recursion depth exceeded")
     } else {
         let nd = al_wrap((d + 1));
@@ -5816,20 +5806,16 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
                 let (v, ng1) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
                 xae_eval_seq_d(tail(args), cons(cons(head(b), v), lenv), ng1, d)
             } else {
-                let g_sync = xae_sync_depth(genv, d);
-                let (pairs, ng1) = xae_eval_let_bnds_hd(sym("let"), bnds, lenv, g_sync);
-                let nlenv = xae_bind_pairs(pairs, lenv);
-                xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+                let (body_env, ng1) = xae_eval_let_bnds_d(bnds, lenv, genv, d, lenv, None, "let");
+                xae_eval_seq_d(tail(args), body_env, ng1, d)
             }
         }
     } else if __xar_case_k == sym("par-let") {
         if ((!pairp(args)) || (!pairp(tail(args)))) {
             xae_raise("Malformed par-let")
         } else {
-            let g_sync = xae_sync_depth(genv, d);
-            let (pairs, ng1) = xae_eval_let_bnds_hd(sym("par-let"), head(args), lenv, g_sync);
-            let nlenv = xae_bind_pairs(pairs, lenv);
-            xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+            let (body_env, ng1) = xae_eval_par_let_bnds_d(head(args), lenv, genv, d);
+            xae_eval_seq_d(tail(args), body_env, ng1, d)
         }
     } else if __xar_case_k == sym("values") {
         let (vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
@@ -5887,9 +5873,8 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
         if ((!pairp(args)) || (!pairp(tail(args)))) {
             xae_raise("let* requires bindings and body")
         } else {
-            let g_sync = xae_sync_depth(genv, d);
-            let (nlenv, ng1) = xae_eval_letstar_bnds(head(args), lenv, g_sync);
-            xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+            let (nlenv, ng1) = xae_eval_letstar_bnds_d(head(args), lenv, genv, d);
+            xae_eval_seq_d(tail(args), nlenv, ng1, d)
         }
     } else if __xar_case_k == sym("future") {
         if (pairp(args) && tail(args).is_none()) {
@@ -6579,8 +6564,6 @@ pub fn xae_def_b_bytes_at(fname: Val, bname: Val, width: Val, op: Val) -> Val {
     vec![sym("def"), fname, vec![sym("a#"), sym("g#")], vec![sym("xae-arity2"), sym("a#"), bname], vec![sym("let*"), vec![vec![sym("s#"), vec![sym("xae-expect-str"), vec![sym("car"), sym("a#")], bname]], vec![sym("off#"), vec![sym("cadr"), sym("a#")]], vec![sym("n#"), vec![sym("len"), sym("s#")]]], vec![sym("if"), vec![sym("or"), vec![sym("not"), vec![sym("and"), vec![sym("numberp"), sym("off#")], vec![sym("xae-fix61p"), sym("off#")]]], vec![sym("<"), sym("off#"), 0], vec![sym(">"), vec![sym("+"), sym("off#"), width], sym("n#")]], vec![sym("xae-raise"), "Index out of bounds"], vec![op, sym("s#"), sym("off#")]]]]
 }
 
-xae_def_b(xae_b_cons, "cons", cons, any, any);
-
 /// Implements nil-tolerant car matching compiled runtime semantics (nil -> nil, non-pair -> error).
 pub fn xae_safe_car(x: Val, who: Val) -> Val {
     if x.is_none() {
@@ -6638,27 +6621,11 @@ pub fn xae_b_list(args: Val, genv: Val) -> Val {
     args
 }
 
-xae_def_b(xae_b_null, "null", null, any);
-
-xae_def_b(xae_b_not, "not", not, any);
-
-xae_def_b(xae_b_pairp, "pairp", pairp, any);
-
-xae_def_b(xae_b_symbolp, "symbolp", symbolp, any);
-
-xae_def_b(xae_b_stringp, "stringp", stringp, any);
-
-xae_def_b(xae_b_numberp, "numberp", numberp, any);
-
 /// Builtin handler for functionp that excludes interpreted futures from matching as functions.
 pub fn xae_b_functionp(args: Val, genv: Val) -> Val {
     let v = xae_arity1(args, "functionp");
     (if al_truthy(functionp(v)) { (!al_truthy(xae_futurep(v))) } else { None })
 }
-
-xae_def_b(xae_b_eq, "eq", eq, any, any);
-
-xae_def_b(xae_b_equal, "equal", equal, any, any);
 
 /// Validates that all non-final arguments to append are proper lists.
 pub fn xae_append_check_prefix(xs: Val) -> Val {
@@ -6695,10 +6662,6 @@ pub fn xae_b_append(args: Val, genv: Val) -> Val {
         apply(append, args)
     }
 }
-
-xae_def_b(xae_b_reverse, "reverse", reverse, any);
-
-xae_def_b(xae_b_length, "length", length, any);
 
 /// Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
 pub fn xae_nth_walk(idx: Val, cur: Val) -> Val {
@@ -6748,10 +6711,6 @@ pub fn xae_b_elt(args: Val, genv: Val) -> Val {
         }
     }
 }
-
-xae_def_b(xae_b_assoc, "assoc", assoc, any, any);
-
-xae_def_b(xae_b_member, "member", member, any, any);
 
 /// Validates that a value is an f64 float, raising a descriptive type error otherwise.
 pub fn xae_expect_f64(v: Val, name: Val) -> Val {
@@ -6906,10 +6865,6 @@ pub fn xae_b_gt(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_le, "<=", _lt__eq_, int, int);
-
-xae_def_b(xae_b_ge, ">=", _gt__eq_, int, int);
-
 /// Builtin handler for = dispatching IEEE f64= when both operands are f64, else integer equality.
 pub fn xae_b_num_eq(args: Val, genv: Val) -> Val {
     xae_arity2(args, "=");
@@ -6920,12 +6875,6 @@ pub fn xae_b_num_eq(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_string_length, "string-length", len, str);
-
-xae_def_b_ref(xae_b_string_ref, "string-ref", str, idx, len, string_ref);
-
-xae_def_b(xae_b_substring, "substring", sub, str, idx, idx);
-
 /// Builtin handler for string-append using compiler-parity >1030-arg diagnostics and bytes-concat.
 pub fn xae_b_string_append(args: Val, genv: Val) -> Val {
     if al_truthy(xae_len_gt_p(args, 1030)) {
@@ -6935,16 +6884,6 @@ pub fn xae_b_string_append(args: Val, genv: Val) -> Val {
     }
     bytes_concat(args)
 }
-
-xae_def_b(xae_b_sha256, "sha256", sha256, str);
-
-xae_def_b(xae_b_hmac_sha256, "hmac-sha256", hmac_sha256, str, str);
-
-xae_def_b(xae_b_string_downcase, "string-downcase", string_downcase, str);
-
-xae_def_b(xae_b_char_code, "char-code", char_code, str);
-
-xae_def_b(xae_b_string_to_symbol, "string-to-symbol", sym, str);
 
 /// Builtin handler for symbol-to-string mapping nil to "nil" and rejecting non-symbols with Runtime type error.
 pub fn xae_b_symbol_to_string(args: Val, genv: Val) -> Val {
@@ -6957,12 +6896,6 @@ pub fn xae_b_symbol_to_string(args: Val, genv: Val) -> Val {
         xae_raise("Runtime type error")
     }
 }
-
-xae_def_b(xae_b_string_to_number, "string-to-number", int, str);
-
-xae_def_b(xae_b_number_to_string, "number-to-string", str, int);
-
-xae_def_b_ref(xae_b_char_code_at, "char-code-at", str, idx, len, at);
 
 /// Builtin handler for string-eq-at returning nil for negative or BigInt offsets instead of trapping.
 pub fn xae_b_string_eq_at(args: Val, genv: Val) -> Val {
@@ -7046,20 +6979,6 @@ pub fn xae_b_read_file(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
-
-xae_def_b_cap(xae_b_write_stdout, "write-stdout", _bangio, write_stdout, str);
-
-xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);
-
-xae_def_b_cap(xae_b_read_line, "read-line", _bangio, read_line);
-
-xae_def_b_cap(xae_b_cli_args, "cli-args", _bangio, cli_args);
-
-xae_def_b(xae_b_format_sexp, "format-sexp", xae_format_sexp, any);
-
-xae_def_b(xae_b_format_program, "format-program", xae_format_program, any);
-
 /// Builtin handler for parse-lisp wrapping reader errors via xae-raise-nonl for compiled xa-try parity.
 pub fn xae_b_parse_lisp(args: Val, genv: Val) -> Val {
     let src = xae_expect_str(xae_arity1(args, "parse-lisp"), "parse-lisp");
@@ -7125,36 +7044,6 @@ pub fn xae_b_vec(args: Val, genv: Val) -> Val {
     apply(vec, args)
 }
 
-xae_def_b_ref(xae_b_vec_ref, "vec-ref", vec, int, len, at);
-
-xae_def_b_set(xae_b_vec_set, "vec-set", vec, any, len, put);
-
-xae_def_b(xae_b_vec_len, "vec-len", len, vec);
-
-xae_def_b(xae_b_vecp, "vecp", vecp, any);
-
-xae_def_b(xae_b_make_map, "make-map", map);
-
-xae_def_b(xae_b_map_get, "map-get", get, map, any);
-
-xae_def_b(xae_b_map_put, "map-put", put, map, any, any);
-
-xae_def_b(xae_b_map_del, "map-del", del, map, any);
-
-xae_def_b(xae_b_map_has, "map-has", has, map, any);
-
-xae_def_b(xae_b_map_len, "map-len", len, map);
-
-xae_def_b(xae_b_map_keys, "map-keys", map_keys, map);
-
-xae_def_b(xae_b_mapp, "mapp", mapp, any);
-
-xae_def_b(xae_b_bytes_byte, "bytes-byte", bytes_byte, int);
-
-xae_def_b(xae_b_bytes_u32, "bytes-u32", bytes_u32, int);
-
-xae_def_b(xae_b_bytes_u64, "bytes-u64", bytes_u64, int);
-
 /// Builtin handler for bytes-concat validating a proper list of byte strings before concatenating.
 pub fn xae_b_bytes_concat(args: Val, genv: Val) -> Val {
     let xs = xae_arity1(args, "bytes-concat");
@@ -7174,14 +7063,6 @@ pub fn xae_b_bytes_patch_u32(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b_cap(xae_b_bytes_write_file, "bytes-write-file", _bangfs, bytes_write_file, str, str, idx);
-
-xae_def_b_bytes_at(xae_b_bytes_u32_at, "bytes-u32-at", 4, bytes_u32_at);
-
-xae_def_b_bytes_at(xae_b_bytes_u64_at, "bytes-u64-at", 8, bytes_u64_at);
-
-xae_def_b(xae_b_fx_add, "fx+", fx_plus_, idx, idx);
-
 /// Builtin handler for fx- supporting both unary negation and binary 61-bit fixnum subtraction.
 pub fn xae_b_fx_sub(args: Val, genv: Val) -> Val {
     if (pairp(args) && tail(args).is_none()) {
@@ -7192,8 +7073,6 @@ pub fn xae_b_fx_sub(args: Val, genv: Val) -> Val {
         xae_raise("Arity mismatch")
     }
 }
-
-xae_def_b(xae_b_fx_mul, "fx*", fx_star_, idx, idx);
 
 /// Builtin handler for fx/ enforcing 61-bit fixnum operands and raising Division by zero on 0 divisor.
 pub fn xae_b_fx_div(args: Val, genv: Val) -> Val {
@@ -7219,26 +7098,6 @@ pub fn xae_b_fx_mod(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_fx_lt, "fx<", fx_lt_, idx, idx);
-
-xae_def_b(xae_b_fx_gt, "fx>", fx_gt_, idx, idx);
-
-xae_def_b(xae_b_fx_le, "fx<=", fx_lt__eq_, idx, idx);
-
-xae_def_b(xae_b_fx_ge, "fx>=", fx_gt__eq_, idx, idx);
-
-xae_def_b(xae_b_fx_eq, "fx=", fx_eq_, idx, idx);
-
-xae_def_b(xae_b_fxand, "fxand", fxand, idx, idx);
-
-xae_def_b(xae_b_fxor, "fxor", fxor, idx, idx);
-
-xae_def_b(xae_b_fxxor, "fxxor", fxxor, idx, idx);
-
-xae_def_b(xae_b_fxshl, "fxshl", fxshl, idx, idx);
-
-xae_def_b(xae_b_fxshr, "fxshr", fxshr, idx, idx);
-
 /// Builtin handler for spawn snapshotting callable and genv to launch a real OS-thread actor running xae-actor-entry.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_b_spawn(args: Val, genv: Val) -> Val {
@@ -7255,10 +7114,6 @@ pub fn xae_b_spawn(args: Val, genv: Val) -> Val {
         spawn(xae_actor_entry, vec![fn_snap, a_list, genv_snap, self_()])
     }
 }
-
-xae_def_b_cap(xae_b_self, "self", _bangactors, self_);
-
-xae_def_b(xae_b_pidp, "pidp", pidp, any);
 
 /// Builtin handler for make-pid validating unsigned 32-bit node and local actor ids before constructing a pid.
 // !caps: !net
@@ -7312,8 +7167,6 @@ pub fn xae_b_recv_timeout(args: Val, genv: Val) -> Val {
         xae_raise("Expected integer")
     }
 }
-
-xae_def_b_cap(xae_b_monitor, "monitor", _bangactors, monitor, pid);
 
 /// Security: the interpreter delegates to the host runtime's node-listen / node-connect, so it speaks the identical
 /// authenticated transport: 127.0.0.1-only bind (opt-in ALIEN_NODE_BIND), mandatory env ALIEN_NODE_COOKIE (>= 16 bytes)
@@ -13488,26 +13341,6 @@ pub fn xae_b_xa_jit_call(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b_cap(xae_b_sys_argv, "sys-argv", _bangio, sys_argv);
-
-xae_def_b_cap(xae_b_sys_stat, "sys-stat", _bangfs_ro, sys_stat, str);
-
-xae_def_b_cap(xae_b_sys_lstat, "sys-lstat", _bangfs_ro, sys_lstat, str);
-
-xae_def_b_cap(xae_b_sys_readlink, "sys-readlink", _bangfs_ro, sys_readlink, str);
-
-xae_def_b_cap(xae_b_sys_getcwd, "sys-getcwd", _bangfs_ro, sys_getcwd);
-
-xae_def_b_cap(xae_b_sys_mkdir, "sys-mkdir", _bangfs, sys_mkdir, str);
-
-xae_def_b_cap(xae_b_sys_rename, "sys-rename", _bangfs, sys_rename, str, str);
-
-xae_def_b_cap(xae_b_sys_unlink, "sys-unlink", _bangfs, sys_unlink, str);
-
-xae_def_b_cap(xae_b_sys_time_ns, "sys-time-ns", _bangio, sys_time_ns);
-
-xae_def_b_cap(xae_b_sys_readdir, "sys-readdir", _bangfs_ro, sys_readdir, str);
-
 /// Builtin handler for sys-exec validating a non-empty string argv list and string stdin before executing.
 // !caps: !exec
 pub fn xae_b_sys_exec(args: Val, genv: Val) -> Val {
@@ -13605,8 +13438,6 @@ pub fn xae_b_force(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_futurep, "futurep", xae_futurep, any);
-
 /// Maps a callable across vector elements under the task barrier, returning a new immutable vector.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_pmap_vec_loop(fn_: Val, v: Val, i: Val, n: Val, genv: Val, acc: Val) -> Val {
@@ -13660,7 +13491,7 @@ pub fn xae_pfold_elem(coll: Val, kind: Val, i: Val) -> Val {
     } else if __xar_case_k == sym("i64") {
         al_vec_ref(coll, i)
     } else if __xar_case_k == sym("f64") {
-        f64_vec_ref(coll, i)
+        al_vec_ref(coll, i)
     } else if __xar_case_k == sym("f32") {
         al_vec_ref(coll, i)
     } else if __xar_case_k == sym("i32") {
@@ -13743,7 +13574,7 @@ pub fn xae_b_pfold(args: Val, genv: Val) -> Val {
     } else if u8_vecp(coll) {
         xae_pfold_run(fn_, combine, init, coll, sym("u8"), coll.len(), genv)
     } else if f64_vecp(coll) {
-        xae_pfold_run(fn_, combine, init, coll, sym("f64"), f64_vec_len(coll), genv)
+        xae_pfold_run(fn_, combine, init, coll, sym("f64"), coll.len(), genv)
     } else if (coll.is_none() || pairp(coll)) {
         xae_check_proper_list(coll, "pfold");
         xae_pfold_run(fn_, combine, init, apply(vec, coll), sym("vec"), coll.len(), genv)
@@ -13787,8 +13618,6 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at);
-
 /// Builtin handler for slice validating string/slice bounds (0 <= start <= end <= len) before creating a sub-slice.
 pub fn xae_b_slice(args: Val, genv: Val) -> Val {
     xae_arity3(args, "slice");
@@ -13802,16 +13631,6 @@ pub fn xae_b_slice(args: Val, genv: Val) -> Val {
         (&src[st..en] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
 }
-
-xae_def_b(xae_b_slicep, "slicep", slicep, any);
-
-xae_def_b(xae_b_slice_len, "slice-len", len, slice);
-
-xae_def_b_ref(xae_b_slice_ref, "slice-ref", slice, int, len, at);
-
-xae_def_b(xae_b_slice_to_string, "slice-to-string", str, slice);
-
-xae_def_b(xae_b_slice_to_symbol, "slice-to-symbol", sym, slice);
 
 /// Builtin handler for slice-eq comparing byte contents of any combination of strings and slices.
 pub fn xae_b_slice_eq(args: Val, genv: Val) -> Val {
@@ -13847,8 +13666,6 @@ pub fn xae_b_map_from_pairs(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_map_merge, "map-merge", map_merge, map, map);
-
 /// Validates a proper list of f64 or integer values for f64-vec-from-list.
 pub fn xae_check_f64num_list(xs: Val, who: Val) -> Val {
     if xs.is_none() {
@@ -13870,30 +13687,12 @@ pub fn xae_expect_f64vec(v: Val, name: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_f64_vecp, "f64-vecp", f64_vecp, any);
-
 /// Builtin handler for f64-vec-from-list checking numeric list elements before constructing a packed f64-vec.
 pub fn xae_b_f64_vec_from_list(args: Val, genv: Val) -> Val {
     let xs = xae_arity1(args, "f64-vec-from-list");
     xae_check_f64num_list(xs, "f64-vec-from-list");
-    f64_vec_from_list(xs)
+    xs.clone()
 }
-
-xae_def_b(xae_b_f64_vec_len, "f64-vec-len", f64_vec_len, f64vec);
-
-xae_def_b_ref(xae_b_f64_vec_ref, "f64-vec-ref", f64vec, idx, f64_vec_len, f64_vec_ref);
-
-xae_def_b_set(xae_b_f64_vec_set, "f64-vec-set", f64vec, f64num_f64, f64_vec_len, f64_vec_set);
-
-xae_def_b_veclen2(xae_b_f64_vec_dot, "f64-vec-dot", f64vec, f64_vec_len, f64_vec_dot);
-
-xae_def_b_veclen2(xae_b_f64_vec_add, "f64-vec-add", f64vec, f64_vec_len, f64_vec_add);
-
-xae_def_b_veclen2(xae_b_f64_vec_mul, "f64-vec-mul", f64vec, f64_vec_len, f64_vec_mul);
-
-xae_def_b(xae_b_f64_vec_scale, "f64-vec-scale", f64_vec_scale, f64vec, f64);
-
-xae_def_b(xae_b_f64_vec_sum, "f64-vec-sum", f64_vec_sum, f64vec);
 
 /// Builtin handler for f64-vec-axpy verifying scalar f64 and matching vector lengths before computing a*x + y.
 pub fn xae_b_f64_vec_axpy(args: Val, genv: Val) -> Val {
@@ -13901,7 +13700,7 @@ pub fn xae_b_f64_vec_axpy(args: Val, genv: Val) -> Val {
     let a = xae_expect_f64(head(args), "f64-vec-axpy");
     let x = xae_expect_f64vec(head(tail(args)), "f64-vec-axpy");
     let y = xae_expect_f64vec(head(tail(tail(args))), "f64-vec-axpy");
-    if (!(f64_vec_len(x) == f64_vec_len(y))) {
+    if (!(x.len() == y.len())) {
         xae_raise("Index out of bounds")
     } else {
         f64_vec_axpy(a, x, y)
@@ -13938,10 +13737,6 @@ pub fn xae_check_i64_list(xs: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_i64_vecp, "i64-vecp", i64_vecp, any);
-
-xae_def_b(xae_b_i64_vec_len, "i64-vec-len", i64_vec_len, i64vec);
-
 /// Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
 pub fn xae_b_i64_vec_make(args: Val, genv: Val) -> Val {
     xae_arity2(args, "i64-vec-make");
@@ -13961,8 +13756,6 @@ pub fn xae_b_i64_vec_from_list(args: Val, genv: Val) -> Val {
     xs.clone()
 }
 
-xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, int, i64_vec_len, i64_vec_ref);
-
 /// Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 pub fn xae_b_i64_vec_set(args: Val, genv: Val) -> Val {
     xae_arity3(args, "i64-vec-set");
@@ -13977,8 +13770,6 @@ pub fn xae_b_i64_vec_set(args: Val, genv: Val) -> Val {
         i64_vec_set(v, ridx, val)
     }
 }
-
-xae_def_b(xae_b_i64_vec_sum, "i64-vec-sum", i64_vec_sum, i64vec);
 
 /// Validates that a builtin argument is a packed f32-vec.
 pub fn xae_expect_f32vec(v: Val, name: Val) -> Val {
@@ -14075,10 +13866,6 @@ pub fn xae_check_f32_list(xs: Val, who: Val, cnt: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_f32_vecp, "f32-vecp", f32_vecp, any);
-
-xae_def_b(xae_b_f32_vec_len, "f32-vec-len", f32_vec_len, f32vec);
-
 /// Builtin handler for f32-vec-make enforcing size 0..134217724 and numeric fill value.
 pub fn xae_b_f32_vec_make(args: Val, genv: Val) -> Val {
     xae_arity2(args, "f32-vec-make");
@@ -14098,22 +13885,6 @@ pub fn xae_b_f32_vec_from_list(args: Val, genv: Val) -> Val {
     xs.clone()
 }
 
-xae_def_b_ref(xae_b_f32_vec_ref, "f32-vec-ref", f32vec, int, f32_vec_len, f32_vec_ref);
-
-xae_def_b_set(xae_b_f32_vec_set, "f32-vec-set", f32vec, f64num, f32_vec_len, f32_vec_set);
-
-xae_def_b_veclen2(xae_b_f32_vec_dot, "f32-vec-dot", f32vec, f32_vec_len, f32_vec_dot);
-
-xae_def_b_veclen2(xae_b_f32_vec_add, "f32-vec-add", f32vec, f32_vec_len, f32_vec_add);
-
-xae_def_b(xae_b_f32_vec_scale, "f32-vec-scale", f32_vec_scale, f32vec, f64num);
-
-xae_def_b(xae_b_f32_vec_sum, "f32-vec-sum", f32_vec_sum, f32vec);
-
-xae_def_b(xae_b_i32_vecp, "i32-vecp", i32_vecp, any);
-
-xae_def_b(xae_b_i32_vec_len, "i32-vec-len", i32_vec_len, i32vec);
-
 /// Builtin handler for i32-vec-make enforcing size 0..134217724 and signed 32-bit fill value.
 pub fn xae_b_i32_vec_make(args: Val, genv: Val) -> Val {
     xae_arity2(args, "i32-vec-make");
@@ -14132,12 +13903,6 @@ pub fn xae_b_i32_vec_from_list(args: Val, genv: Val) -> Val {
     xae_check_i32_list(xs, "i32-vec-from-list", 0);
     xs.clone()
 }
-
-xae_def_b_ref(xae_b_i32_vec_ref, "i32-vec-ref", i32vec, int, i32_vec_len, i32_vec_ref);
-
-xae_def_b_set(xae_b_i32_vec_set, "i32-vec-set", i32vec, i32, i32_vec_len, i32_vec_set);
-
-xae_def_b_veclen2(xae_b_i32_vec_add, "i32-vec-add", i32vec, i32_vec_len, i32_vec_add);
 
 /// i32-vec-dot is exact (mathematical integer, BigInt when needed).
 pub fn xae_i32_dot_loop(a: Val, b: Val, i: Val, n: Val, acc: Val) -> Val {
@@ -14160,12 +13925,6 @@ pub fn xae_b_i32_vec_dot(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_i32_vec_sum, "i32-vec-sum", i32_vec_sum, i32vec);
-
-xae_def_b(xae_b_u8_vecp, "u8-vecp", u8_vecp, any);
-
-xae_def_b(xae_b_u8_vec_len, "u8-vec-len", u8_vec_len, u8vec);
-
 /// Builtin handler for u8-vec-make enforcing size 0..268435456 and byte fill value in 0..255.
 pub fn xae_b_u8_vec_make(args: Val, genv: Val) -> Val {
     xae_arity2(args, "u8-vec-make");
@@ -14185,10 +13944,6 @@ pub fn xae_b_u8_vec_from_list(args: Val, genv: Val) -> Val {
     xs.clone()
 }
 
-xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, int, u8_vec_len, u8_vec_ref);
-
-xae_def_b_set(xae_b_u8_vec_set, "u8-vec-set", u8vec, u8, u8_vec_len, u8_vec_set);
-
 /// Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 pub fn xae_b_u8_vec_find(args: Val, genv: Val) -> Val {
     xae_arity3(args, "u8-vec-find");
@@ -14203,8 +13958,6 @@ pub fn xae_b_u8_vec_find(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_u8_vec_sum, "u8-vec-sum", u8_vec_sum, u8vec);
-
 /// Builtin handler for f64 converting an integer, f64, or numeric string into an IEEE-754 f64.
 pub fn xae_b_f64(args: Val, genv: Val) -> Val {
     let v = xae_arity1(args, "f64");
@@ -14215,28 +13968,6 @@ pub fn xae_b_f64(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_f64_to_int, "f64->int", f64_to_int, f64num);
-
-xae_def_b(xae_b_f64_to_str, "f64->str", f64_to_str, f64num);
-
-xae_def_b(xae_b_f64p, "f64p", f64p, any);
-
-xae_def_b(xae_b_f64_add, "f64+", f64_plus_, f64num, f64num);
-
-xae_def_b(xae_b_f64_sub, "f64-", f64_, f64num, f64num);
-
-xae_def_b(xae_b_f64_mul, "f64*", f64_star_, f64num, f64num);
-
-xae_def_b(xae_b_f64_div, "f64/", f64_div_, f64num, f64num);
-
-xae_def_b(xae_b_f64sqrt, "f64sqrt", f64sqrt, f64num);
-
-xae_def_b(xae_b_f64_lt, "f64<", f64_lt_, f64num, f64num);
-
-xae_def_b(xae_b_f64_gt, "f64>", f64_gt_, f64num, f64num);
-
-xae_def_b(xae_b_f64_eq, "f64=", f64_eq_, f64num, f64num);
-
 /// Validates that a builtin argument is a persistent vector (pvec), raising a nonl error matching AOT.
 pub fn xae_expect_pvec(v: Val, name: Val) -> Val {
     if al_truthy(pvecp(v)) {
@@ -14245,18 +13976,6 @@ pub fn xae_expect_pvec(v: Val, name: Val) -> Val {
         xae_raise_nonl(concat(name, ": expected pvec"))
     }
 }
-
-xae_def_b(xae_b_pvec_empty, "pvec-empty", pvec_empty);
-
-xae_def_b(xae_b_pvecp, "pvecp", pvecp, any);
-
-xae_def_b(xae_b_pvec_len, "pvec-len", pvec_len, pvec);
-
-xae_def_b_ref(xae_b_pvec_ref, "pvec-ref", pvec, int, pvec_len, pvec_ref);
-
-xae_def_b_set(xae_b_pvec_set, "pvec-set", pvec, any, pvec_len, pvec_set);
-
-xae_def_b(xae_b_pvec_push, "pvec-push", pvec_push, pvec, any);
 
 /// Private stdlib twin of `pvecp` (reserved by the compiler; lib/result.aln calls it so user overrides cannot hijack it).
 pub fn xae_b_xa_pvec_ok_p(args: Val, genv: Val) -> Val {
@@ -14301,7 +14020,7 @@ pub fn xae_b_len(args: Val, genv: Val) -> Val {
     } else if i64_vecp(x) {
         x.len()
     } else if f64_vecp(x) {
-        f64_vec_len(x)
+        x.len()
     } else if f32_vecp(x) {
         x.len()
     } else if i32_vecp(x) {
@@ -15576,7 +15295,7 @@ pub fn xae_test_vec() -> Val {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_test_mv() -> Val {
     let env = xae_make_env();
-    let (ok1, env1) = xae_assert_run_ex("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))", vec![
+    let (ok1, env1) = xae_assert_run_ex("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))\n           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))\n           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))\n           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))", vec![
     vec![3, 2],
     vec![10, 11, 12, 13],
     vec![None, None],
@@ -15598,7 +15317,10 @@ pub fn xae_test_mv() -> Val {
     vec![3, 5],
     vec![11, 22, 33],
     vec![44, 55, 66],
-    vec![0, 200010000, 200010001]
+    vec![0, 200010000, 200010001],
+    vec![2, 1],
+    vec![2, 2],
+    vec![2, 1]
 ], env);
     if al_truthy(ok1) {
         if al_truthy(xae_assert_run("mv-top", "(values 101 202 303)", 101, xae_make_env())) {
@@ -16593,19 +16315,7 @@ pub fn xae_test_parity() -> Val {
                                                                                             if al_truthy(xae_assert_err("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xae_make_env())) {
                                                                                                 if al_truthy(xae_assert_err("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xae_make_env())) {
                                                                                                     if al_truthy(xae_assert_run("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", vec![bigint("13835058042397261827"), bigint("9223372036854775808")], xae_make_env())) {
-                                                                                                        if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", vec![
-                                                                                                                5,
-                                                                                                                1,
-                                                                                                                "a",
-                                                                                                                f64("2.0"),
-                                                                                                                None,
-                                                                                                                vec![1],
-                                                                                                                3,
-                                                                                                                "b",
-                                                                                                                1152921504606846976,
-                                                                                                                f64_vec_from_list(None),
-                                                                                                                true
-                                                                                                            ], xae_make_env())) {
+                                                                                                        if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", vec![5, 1, "a", f64("2.0"), None, vec![1], 3, "b", 1152921504606846976, None.clone(), true], xae_make_env())) {
                                                                                                             if al_truthy(xae_assert_err("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xae_make_env())) {
                                                                                                                 if al_truthy(xae_assert_err("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xae_make_env())) {
                                                                                                                     if al_truthy(xae_assert_err("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xae_make_env())) {
@@ -17537,5 +17247,141 @@ pub fn xa_cli_main() -> Val {
         print(xae_usage_line());
         1
     }
+}
+
+pub fn al_toplevel() {
+    xae_def_b(xae_b_cons, "cons", cons, any, any);
+    xae_def_b(xae_b_null, "null", null, any);
+    xae_def_b(xae_b_not, "not", not, any);
+    xae_def_b(xae_b_pairp, "pairp", pairp, any);
+    xae_def_b(xae_b_symbolp, "symbolp", symbolp, any);
+    xae_def_b(xae_b_stringp, "stringp", stringp, any);
+    xae_def_b(xae_b_numberp, "numberp", numberp, any);
+    xae_def_b(xae_b_eq, "eq", eq, any, any);
+    xae_def_b(xae_b_equal, "equal", equal, any, any);
+    xae_def_b(xae_b_reverse, "reverse", reverse, any);
+    xae_def_b(xae_b_length, "length", length, any);
+    xae_def_b(xae_b_assoc, "assoc", assoc, any, any);
+    xae_def_b(xae_b_member, "member", member, any, any);
+    xae_def_b(xae_b_le, "<=", _lt__eq_, int, int);
+    xae_def_b(xae_b_ge, ">=", _gt__eq_, int, int);
+    xae_def_b(xae_b_string_length, "string-length", len, str);
+    xae_def_b_ref(xae_b_string_ref, "string-ref", str, idx, len, string_ref);
+    xae_def_b(xae_b_substring, "substring", sub, str, idx, idx);
+    xae_def_b(xae_b_sha256, "sha256", sha256, str);
+    xae_def_b(xae_b_hmac_sha256, "hmac-sha256", hmac_sha256, str, str);
+    xae_def_b(xae_b_string_downcase, "string-downcase", string_downcase, str);
+    xae_def_b(xae_b_char_code, "char-code", char_code, str);
+    xae_def_b(xae_b_string_to_symbol, "string-to-symbol", sym, str);
+    xae_def_b(xae_b_string_to_number, "string-to-number", int, str);
+    xae_def_b(xae_b_number_to_string, "number-to-string", str, int);
+    xae_def_b_ref(xae_b_char_code_at, "char-code-at", str, idx, len, at);
+    xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
+    xae_def_b_cap(xae_b_write_stdout, "write-stdout", _bangio, write_stdout, str);
+    xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);
+    xae_def_b_cap(xae_b_read_line, "read-line", _bangio, read_line);
+    xae_def_b_cap(xae_b_cli_args, "cli-args", _bangio, cli_args);
+    xae_def_b(xae_b_format_sexp, "format-sexp", xae_format_sexp, any);
+    xae_def_b(xae_b_format_program, "format-program", xae_format_program, any);
+    xae_def_b_ref(xae_b_vec_ref, "vec-ref", vec, int, len, at);
+    xae_def_b_set(xae_b_vec_set, "vec-set", vec, any, len, put);
+    xae_def_b(xae_b_vec_len, "vec-len", len, vec);
+    xae_def_b(xae_b_vecp, "vecp", vecp, any);
+    xae_def_b(xae_b_make_map, "make-map", map);
+    xae_def_b(xae_b_map_get, "map-get", get, map, any);
+    xae_def_b(xae_b_map_put, "map-put", put, map, any, any);
+    xae_def_b(xae_b_map_del, "map-del", del, map, any);
+    xae_def_b(xae_b_map_has, "map-has", has, map, any);
+    xae_def_b(xae_b_map_len, "map-len", len, map);
+    xae_def_b(xae_b_map_keys, "map-keys", map_keys, map);
+    xae_def_b(xae_b_mapp, "mapp", mapp, any);
+    xae_def_b(xae_b_bytes_byte, "bytes-byte", bytes_byte, int);
+    xae_def_b(xae_b_bytes_u32, "bytes-u32", bytes_u32, int);
+    xae_def_b(xae_b_bytes_u64, "bytes-u64", bytes_u64, int);
+    xae_def_b_cap(xae_b_bytes_write_file, "bytes-write-file", _bangfs, bytes_write_file, str, str, idx);
+    xae_def_b_bytes_at(xae_b_bytes_u32_at, "bytes-u32-at", 4, bytes_u32_at);
+    xae_def_b_bytes_at(xae_b_bytes_u64_at, "bytes-u64-at", 8, bytes_u64_at);
+    xae_def_b(xae_b_fx_add, "fx+", fx_plus_, idx, idx);
+    xae_def_b(xae_b_fx_mul, "fx*", fx_star_, idx, idx);
+    xae_def_b(xae_b_fx_lt, "fx<", fx_lt_, idx, idx);
+    xae_def_b(xae_b_fx_gt, "fx>", fx_gt_, idx, idx);
+    xae_def_b(xae_b_fx_le, "fx<=", fx_lt__eq_, idx, idx);
+    xae_def_b(xae_b_fx_ge, "fx>=", fx_gt__eq_, idx, idx);
+    xae_def_b(xae_b_fx_eq, "fx=", fx_eq_, idx, idx);
+    xae_def_b(xae_b_fxand, "fxand", fxand, idx, idx);
+    xae_def_b(xae_b_fxor, "fxor", fxor, idx, idx);
+    xae_def_b(xae_b_fxxor, "fxxor", fxxor, idx, idx);
+    xae_def_b(xae_b_fxshl, "fxshl", fxshl, idx, idx);
+    xae_def_b(xae_b_fxshr, "fxshr", fxshr, idx, idx);
+    xae_def_b_cap(xae_b_self, "self", _bangactors, self_);
+    xae_def_b(xae_b_pidp, "pidp", pidp, any);
+    xae_def_b_cap(xae_b_monitor, "monitor", _bangactors, monitor, pid);
+    xae_def_b_cap(xae_b_sys_argv, "sys-argv", _bangio, sys_argv);
+    xae_def_b_cap(xae_b_sys_stat, "sys-stat", _bangfs_ro, sys_stat, str);
+    xae_def_b_cap(xae_b_sys_lstat, "sys-lstat", _bangfs_ro, sys_lstat, str);
+    xae_def_b_cap(xae_b_sys_readlink, "sys-readlink", _bangfs_ro, sys_readlink, str);
+    xae_def_b_cap(xae_b_sys_getcwd, "sys-getcwd", _bangfs_ro, sys_getcwd);
+    xae_def_b_cap(xae_b_sys_mkdir, "sys-mkdir", _bangfs, sys_mkdir, str);
+    xae_def_b_cap(xae_b_sys_rename, "sys-rename", _bangfs, sys_rename, str, str);
+    xae_def_b_cap(xae_b_sys_unlink, "sys-unlink", _bangfs, sys_unlink, str);
+    xae_def_b_cap(xae_b_sys_time_ns, "sys-time-ns", _bangio, sys_time_ns);
+    xae_def_b_cap(xae_b_sys_readdir, "sys-readdir", _bangfs_ro, sys_readdir, str);
+    xae_def_b(xae_b_futurep, "futurep", xae_futurep, any);
+    xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at);
+    xae_def_b(xae_b_slicep, "slicep", slicep, any);
+    xae_def_b(xae_b_slice_len, "slice-len", len, slice);
+    xae_def_b_ref(xae_b_slice_ref, "slice-ref", slice, int, len, at);
+    xae_def_b(xae_b_slice_to_string, "slice-to-string", str, slice);
+    xae_def_b(xae_b_slice_to_symbol, "slice-to-symbol", sym, slice);
+    xae_def_b(xae_b_map_merge, "map-merge", map_merge, map, map);
+    xae_def_b(xae_b_f64_vecp, "f64-vecp", f64_vecp, any);
+    xae_def_b(xae_b_f64_vec_len, "f64-vec-len", f64_vec_len, f64vec);
+    xae_def_b_ref(xae_b_f64_vec_ref, "f64-vec-ref", f64vec, idx, f64_vec_len, f64_vec_ref);
+    xae_def_b_set(xae_b_f64_vec_set, "f64-vec-set", f64vec, f64num_f64, f64_vec_len, f64_vec_set);
+    xae_def_b_veclen2(xae_b_f64_vec_dot, "f64-vec-dot", f64vec, f64_vec_len, f64_vec_dot);
+    xae_def_b_veclen2(xae_b_f64_vec_add, "f64-vec-add", f64vec, f64_vec_len, f64_vec_add);
+    xae_def_b_veclen2(xae_b_f64_vec_mul, "f64-vec-mul", f64vec, f64_vec_len, f64_vec_mul);
+    xae_def_b(xae_b_f64_vec_scale, "f64-vec-scale", f64_vec_scale, f64vec, f64);
+    xae_def_b(xae_b_f64_vec_sum, "f64-vec-sum", f64_vec_sum, f64vec);
+    xae_def_b(xae_b_i64_vecp, "i64-vecp", i64_vecp, any);
+    xae_def_b(xae_b_i64_vec_len, "i64-vec-len", i64_vec_len, i64vec);
+    xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, int, i64_vec_len, i64_vec_ref);
+    xae_def_b(xae_b_i64_vec_sum, "i64-vec-sum", i64_vec_sum, i64vec);
+    xae_def_b(xae_b_f32_vecp, "f32-vecp", f32_vecp, any);
+    xae_def_b(xae_b_f32_vec_len, "f32-vec-len", f32_vec_len, f32vec);
+    xae_def_b_ref(xae_b_f32_vec_ref, "f32-vec-ref", f32vec, int, f32_vec_len, f32_vec_ref);
+    xae_def_b_set(xae_b_f32_vec_set, "f32-vec-set", f32vec, f64num, f32_vec_len, f32_vec_set);
+    xae_def_b_veclen2(xae_b_f32_vec_dot, "f32-vec-dot", f32vec, f32_vec_len, f32_vec_dot);
+    xae_def_b_veclen2(xae_b_f32_vec_add, "f32-vec-add", f32vec, f32_vec_len, f32_vec_add);
+    xae_def_b(xae_b_f32_vec_scale, "f32-vec-scale", f32_vec_scale, f32vec, f64num);
+    xae_def_b(xae_b_f32_vec_sum, "f32-vec-sum", f32_vec_sum, f32vec);
+    xae_def_b(xae_b_i32_vecp, "i32-vecp", i32_vecp, any);
+    xae_def_b(xae_b_i32_vec_len, "i32-vec-len", i32_vec_len, i32vec);
+    xae_def_b_ref(xae_b_i32_vec_ref, "i32-vec-ref", i32vec, int, i32_vec_len, i32_vec_ref);
+    xae_def_b_set(xae_b_i32_vec_set, "i32-vec-set", i32vec, i32, i32_vec_len, i32_vec_set);
+    xae_def_b_veclen2(xae_b_i32_vec_add, "i32-vec-add", i32vec, i32_vec_len, i32_vec_add);
+    xae_def_b(xae_b_i32_vec_sum, "i32-vec-sum", i32_vec_sum, i32vec);
+    xae_def_b(xae_b_u8_vecp, "u8-vecp", u8_vecp, any);
+    xae_def_b(xae_b_u8_vec_len, "u8-vec-len", u8_vec_len, u8vec);
+    xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, int, u8_vec_len, u8_vec_ref);
+    xae_def_b_set(xae_b_u8_vec_set, "u8-vec-set", u8vec, u8, u8_vec_len, u8_vec_set);
+    xae_def_b(xae_b_u8_vec_sum, "u8-vec-sum", u8_vec_sum, u8vec);
+    xae_def_b(xae_b_f64_to_int, "f64->int", f64_to_int, f64num);
+    xae_def_b(xae_b_f64_to_str, "f64->str", f64_to_str, f64num);
+    xae_def_b(xae_b_f64p, "f64p", f64p, any);
+    xae_def_b(xae_b_f64_add, "f64+", f64_plus_, f64num, f64num);
+    xae_def_b(xae_b_f64_sub, "f64-", f64_, f64num, f64num);
+    xae_def_b(xae_b_f64_mul, "f64*", f64_star_, f64num, f64num);
+    xae_def_b(xae_b_f64_div, "f64/", f64_div_, f64num, f64num);
+    xae_def_b(xae_b_f64sqrt, "f64sqrt", f64sqrt, f64num);
+    xae_def_b(xae_b_f64_lt, "f64<", f64_lt_, f64num, f64num);
+    xae_def_b(xae_b_f64_gt, "f64>", f64_gt_, f64num, f64num);
+    xae_def_b(xae_b_f64_eq, "f64=", f64_eq_, f64num, f64num);
+    xae_def_b(xae_b_pvec_empty, "pvec-empty", pvec_empty);
+    xae_def_b(xae_b_pvecp, "pvecp", pvecp, any);
+    xae_def_b(xae_b_pvec_len, "pvec-len", pvec_len, pvec);
+    xae_def_b_ref(xae_b_pvec_ref, "pvec-ref", pvec, int, pvec_len, pvec_ref);
+    xae_def_b_set(xae_b_pvec_set, "pvec-set", pvec, any, pvec_len, pvec_set);
+    xae_def_b(xae_b_pvec_push, "pvec-push", pvec_push, pvec, any);
 }
 

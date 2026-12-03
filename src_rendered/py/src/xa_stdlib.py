@@ -652,7 +652,7 @@ def xa_std_wrap_quotes(val, pfxs):
 # no NaN literal). Where it is not the penultimate item of a list it turns back into the symbol '.; the quoted token
 # |.| and (quote .) are ordinary symbols and never mark a dot.
 def xa_std_dot_marker():
-    return (f64(0) / f64(0))
+    return al_div(float(f64(0)), float(f64(0)))
 
 # Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal).
 def xa_std_dot_p(x):
@@ -909,9 +909,9 @@ def xa_std_nd_scaled(num, den, k):
 # Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
 def xa_std_f64_ldexp(x, k):
     if (k >= 64):
-        return xa_std_f64_ldexp((x / xa_std_f_two64()), (k - 64))
+        return xa_std_f64_ldexp(al_div(float(x), float(xa_std_f_two64())), (k - 64))
     elif (k >= 1):
-        return xa_std_f64_ldexp((x / f64(2)), (k - 1))
+        return xa_std_f64_ldexp(al_div(float(x), float(f64(2))), (k - 1))
     elif (k <= -64):
         return xa_std_f64_ldexp((x * xa_std_f_two64()), (k + 64))
     elif (k <= -1):
@@ -1237,8 +1237,8 @@ def xa_std_cmp_f64(a, b):
         return 1
     elif al_num_eq(a, b):
         if al_num_eq(a, f64(0)):
-            ra = (f64(1) / a)
-            rb = (f64(1) / b)
+            ra = al_div(float(f64(1)), float(a))
+            rb = al_div(float(f64(1)), float(b))
             if (ra < rb):
                 return -1
             elif (ra > rb):
@@ -1382,8 +1382,8 @@ def xa_std_fv_loop(r, a, b, i, n):
     if (i >= n):
         return 0
     else:
-        va = (f64_vec_ref(a, i) if al_num_eq(r, 11) else al_at(a, i))
-        vb = (f64_vec_ref(b, i) if al_num_eq(r, 11) else al_at(b, i))
+        va = (al_vec_ref(a, i) if al_num_eq(r, 11) else al_at(a, i))
+        vb = (al_vec_ref(b, i) if al_num_eq(r, 11) else al_at(b, i))
         c = xa_std_cmp_f64(va, vb)
         if al_num_eq(c, 0):
             return xa_std_fv_loop(r, a, b, al_wrap((i + 1)), n)
@@ -1392,8 +1392,8 @@ def xa_std_fv_loop(r, a, b, i, n):
 
 # Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 def xa_std_fv_cmp(r, a, b):
-    la = (f64_vec_len(a) if al_num_eq(r, 11) else al_len(a))
-    lb = (f64_vec_len(b) if al_num_eq(r, 11) else al_len(b))
+    la = (al_len(a) if al_num_eq(r, 11) else al_len(a))
+    lb = (al_len(b) if al_num_eq(r, 11) else al_len(b))
     if (la < lb):
         return -1
     elif (la > lb):

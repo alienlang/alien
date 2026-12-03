@@ -754,7 +754,14 @@ func xaRtActSaveGsList(lst any, base any, disp any, step any, tmp any, acc any) 
 	if (lst == nil) {
 		return acc
 	} else {
-		return xaRtActSaveGsList(alTail(lst), base, (disp + step), step, tmp, xaAsm(acc, movRgs(tmp, alHead(lst)), movMr(base, disp, tmp)))
+		return xaRtActSaveGsList(
+			alTail(lst),
+			base,
+			(disp + step),
+			step,
+			tmp,
+			xaAsm(acc, movRgs(tmp, alHead(lst)), movMr(base, disp, tmp)),
+		)
 	}
 }
 
@@ -763,7 +770,14 @@ func xaRtActRstGsList(lst any, base any, disp any, step any, tmp any, acc any) a
 	if (lst == nil) {
 		return acc
 	} else {
-		return xaRtActRstGsList(alTail(lst), base, (disp + step), step, tmp, xaAsm(acc, movRm(tmp, base, disp), movGsr(alHead(lst), tmp)))
+		return xaRtActRstGsList(
+			alTail(lst),
+			base,
+			(disp + step),
+			step,
+			tmp,
+			xaAsm(acc, movRm(tmp, base, disp), movGsr(alHead(lst), tmp)),
+		)
 	}
 }
 
@@ -6650,7 +6664,11 @@ func xaRtActEmitPoolSaveInstallOnto(acc any) any {
 		movGsr(136, 8),
 		movRm(8, 6, 64),
 		movGsr(80, 8),
-		xaRtActSetGsList([]any{88, 96, 128, 144, 152, 160, 168, 176, 184, 192, 200, 224, 312, 320, 432, 65488, 65496}, 0, 0),
+		xaRtActSetGsList(
+			[]any{88, 96, 128, 144, 152, 160, 168, 176, 184, 192, 200, 224, 312, 320, 432, 65488, 65496},
+			0,
+			0,
+		),
 		xaRtActSetGsList([]any{232, 240, 248, 256, 65480}, 0, 7),
 		movRi(0, 2),
 		movGsr(272, 0),

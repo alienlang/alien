@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 794 fns, 0 structs | 139 effectful]
+// [Alien pure view (ts) | 793 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -178,7 +178,7 @@ export function xaeMvp(v: unknown): boolean {
 
 /** Truncates a multi-value envelope to its primary (first) value for single-value contexts. */
 export function xaeSingle(v: unknown): unknown {
-  if (al_truthy(xaeMvp(v))) {
+  if ((pairp(v) && al_eq(head(v), xaeMvSentinel))) {
     return al_list_head_or(tail(v), null);
   } else {
     return v;
@@ -1913,13 +1913,9 @@ export function xaeRecvTimeoutLoop(ms: unknown, genv: unknown): unknown {
   return xaeRecvRawTimeout(ms, genv);
 }
 
-/** Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks). */
-export function xaeMaxDepth(genv: unknown): unknown {
-  if (al_truthy(al_at(genv, 4n))) {
-    return 2500n;
-  } else {
-    return 12000n;
-  }
+/** Skip the actor-state lookup below both non-tail stack limits. */
+export function xaeDepthLimitP(d: bigint, genv: readonly unknown[]): boolean {
+  return ((d >= 2500n) ? ((d >= 12000n) ? true : al_at(genv, 4n)) : null);
 }
 
 /** Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper. */
@@ -1949,7 +1945,7 @@ export function xaeUnsyncDepth(genv: readonly unknown[], gSync: readonly unknown
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalNtRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (pairp(expr)) {
-    if ((d >= xaeMaxDepth(genv))) {
+    if (al_truthy(xaeDepthLimitP(d, genv))) {
       return xaeRaise("Maximum recursion depth exceeded");
     } else {
       return xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
@@ -1974,7 +1970,7 @@ export function xaeEvalNtD(expr: unknown, lenv: unknown, genv: unknown, d: bigin
   if (symbolp(expr)) {
     return [xaeEnvLookup(expr, lenv, genv), genv];
   } else if (pairp(expr)) {
-    if ((d >= xaeMaxDepth(genv))) {
+    if (al_truthy(xaeDepthLimitP(d, genv))) {
       return xaeRaise("Maximum recursion depth exceeded");
     } else {
       const [v, ng] = xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
@@ -1995,7 +1991,7 @@ export function xaeEvalNt(expr: unknown, lenv: unknown, genv: unknown): unknown 
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeApplyNt(fn: unknown, args: unknown, genv: unknown): unknown {
   const d = xaeGenvDepth(genv);
-  if ((d >= xaeMaxDepth(genv))) {
+  if (al_truthy(xaeDepthLimitP(d, genv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
     const [v, ng] = xaeApplyTailD(fn, args, genv, al_wrap((d + 1n)));
@@ -2020,7 +2016,7 @@ export function xaeApplyTask(fn: unknown, args: unknown, genv: unknown): unknown
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeApplyTaskNt(fn: unknown, args: unknown, genv: unknown): unknown {
   const d = xaeGenvDepth(genv);
-  if ((d >= xaeMaxDepth(genv))) {
+  if (al_truthy(xaeDepthLimitP(d, genv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
     const [v, ng] = xaeApplyTask(fn, args, xaeGenvWithDepth(genv, al_wrap((d + 1n))));
@@ -2112,21 +2108,30 @@ export function xaeExtractBindLhs(lhs: unknown): unknown {
   }
 }
 
-/** Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names. */
+/**
+ * Bind parallel let initializers against the original lexical scope, while building
+ * the body scope directly in reverse binding order. Duplicate names are case-insensitive.
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalLetBnds(bnds: unknown, lenv: unknown, genv: unknown, acc: unknown, seen: unknown, who: unknown): unknown {
+export function xaeEvalLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: bigint, bodyEnv: XaeLenv, seen: unknown, who: unknown): unknown {
   if ((bnds === null)) {
-    return [reverse(acc), genv];
+    return [bodyEnv, genv];
   } else if (pairp(bnds)) {
     const b = head(bnds);
     const vsym = ((pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null)) ? xaeExtractBindLhs(head(b)) : null);
     if ((!(vsym === null))) {
       const key = stringDowncase(String(vsym));
-      if (seen.has(key)) {
+      if ((al_truthy(seen) && seen.has(key))) {
         return xaeRaise(("Duplicate binding " + String(vsym) + " in " + who));
       } else {
-        const [v, ng] = xaeEvalNt(head(tail(b)), lenv, genv);
-        return xaeEvalLetBnds(tail(bnds), lenv, ng, cons(cons(vsym, v), acc), mapPut(seen, key, true), who);
+        const [v, ng] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
+        const rest = tail(bnds);
+        const nextEnv = cons(cons(vsym, v), bodyEnv);
+        if ((rest === null)) {
+          return [nextEnv, ng];
+        } else {
+          return xaeEvalLetBndsD(rest, lenv, ng, d, nextEnv, mapPut((al_truthy(seen) ? seen : new Map()), key, true), who);
+        }
       }
     } else {
       return xaeRaise(("Invalid " + who + " binding: " + xaeFormatSexp(b)));
@@ -2136,26 +2141,17 @@ export function xaeEvalLetBnds(bnds: unknown, lenv: unknown, genv: unknown, acc:
   }
 }
 
-/** Prepends evaluated binding pairs in order, reusing the immutable entries. */
-export function xaeBindPairs<K, V>(pairs: readonly [K, V][], lenv: readonly [K, V][]): readonly [K, V][] {
-  if ((pairs === null)) {
-    return lenv;
-  } else {
-    return xaeBindPairs(tail(pairs), cons(head(pairs), lenv));
-  }
-}
-
 /** Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalLetstarBnds(bnds: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalLetstarBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if ((bnds === null)) {
     return [lenv, genv];
   } else if (pairp(bnds)) {
     const b = head(bnds);
     const vsym = ((pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null)) ? xaeExtractBindLhs(head(b)) : null);
     if ((!(vsym === null))) {
-      const [v, ng] = xaeEvalNt(head(tail(b)), lenv, genv);
-      return xaeEvalLetstarBnds(tail(bnds), cons(cons(vsym, v), lenv), ng);
+      const [v, ng] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
+      return xaeEvalLetstarBndsD(tail(bnds), cons(cons(vsym, v), lenv), ng, d);
     } else {
       return xaeRaise(("Invalid let* binding: " + xaeFormatSexp(b)));
     }
@@ -2236,16 +2232,12 @@ export function xaeCondDefaultP(tst: unknown, lenv: unknown, genv: unknown): unk
   }
 }
 
-/** par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return". */
+/** Preserve the task barrier for par-let and use the same parallel lexical binding rules as let. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalLetBndsHd(hd: unknown, bnds: unknown, lenv: unknown, genv: unknown): unknown {
-  if (al_eq(hd, sym("par-let"))) {
-    const b0 = xaeGenvBarrier(genv);
-    const [pairs, ng] = xaeEvalLetBnds(bnds, lenv, xaeGenvWithBarrier(genv, true), null, new Map(), String(hd));
-    return [pairs, xaeGenvWithBarrier(ng, b0)];
-  } else {
-    return xaeEvalLetBnds(bnds, lenv, genv, null, new Map(), String(hd));
-  }
+export function xaeEvalParLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  const b0 = xaeGenvBarrier(genv);
+  const [bodyEnv, ng] = xaeEvalLetBndsD(bnds, lenv, xaeGenvWithBarrier(genv, true), d, lenv, null, "par-let");
+  return [bodyEnv, xaeGenvWithBarrier(ng, b0)];
 }
 
 /** Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit. */
@@ -5019,7 +5011,7 @@ export function xaeEvalSeqRtD(body: unknown, lenv: unknown, cgenv: unknown, rt: 
         : xaeGenvWithChk(cgenv, cons(d, cons(rt, xaePtRemove(rt, ps, null))))
     );
     return xaeEvalSeqD(body, lenv, g1, d);
-  } else if ((d >= xaeMaxDepth(cgenv))) {
+  } else if (al_truthy(xaeDepthLimitP(d, cgenv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
     const nd = al_wrap((d + 1n));
@@ -6132,10 +6124,8 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
           const [v, ng1] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
           return xaeEvalSeqD(tail(args), cons(cons(head(b), v), lenv), ng1, d);
         } else {
-          const gSync = xaeSyncDepth(genv, d);
-          const [pairs, ng1] = xaeEvalLetBndsHd(sym("let"), bnds, lenv, gSync);
-          const nlenv = xaeBindPairs(pairs, lenv);
-          return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+          const [bodyEnv, ng1] = xaeEvalLetBndsD(bnds, lenv, genv, d, lenv, null, "let");
+          return xaeEvalSeqD(tail(args), bodyEnv, ng1, d);
         }
       }
     }
@@ -6144,10 +6134,8 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
       if (((!pairp(args)) || (!pairp(tail(args))))) {
         return xaeRaise("Malformed par-let");
       } else {
-        const gSync = xaeSyncDepth(genv, d);
-        const [pairs, ng1] = xaeEvalLetBndsHd(sym("par-let"), head(args), lenv, gSync);
-        const nlenv = xaeBindPairs(pairs, lenv);
-        return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+        const [bodyEnv, ng1] = xaeEvalParLetBndsD(head(args), lenv, genv, d);
+        return xaeEvalSeqD(tail(args), bodyEnv, ng1, d);
       }
     }
     case sym("values"):
@@ -6226,9 +6214,8 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
       if (((!pairp(args)) || (!pairp(tail(args))))) {
         return xaeRaise("let* requires bindings and body");
       } else {
-        const gSync = xaeSyncDepth(genv, d);
-        const [nlenv, ng1] = xaeEvalLetstarBnds(head(args), lenv, gSync);
-        return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+        const [nlenv, ng1] = xaeEvalLetstarBndsD(head(args), lenv, genv, d);
+        return xaeEvalSeqD(tail(args), nlenv, ng1, d);
       }
     }
     case sym("future"):
@@ -14069,7 +14056,7 @@ export function xaePfoldElem(coll: unknown, kind: unknown, i: unknown): unknown 
     }
     case sym("f64"):
     {
-      return f64VecRef(coll, i);
+      return al_vec_ref(coll, i);
     }
     case sym("f32"):
     {
@@ -14159,7 +14146,7 @@ export function xaeBPfold(args: unknown, genv: unknown): unknown {
   } else if ((coll instanceof Uint8Array)) {
     return xaePfoldRun(fn, combine, init, coll, sym("u8"), al_len(coll), genv);
   } else if ((coll instanceof Float64Array)) {
-    return xaePfoldRun(fn, combine, init, coll, sym("f64"), f64VecLen(coll), genv);
+    return xaePfoldRun(fn, combine, init, coll, sym("f64"), al_len(coll), genv);
   } else if (((coll === null) || pairp(coll))) {
     xaeCheckProperList(coll, "pfold");
     return xaePfoldRun(fn, combine, init, vec(...coll), sym("vec"), al_len(coll), genv);
@@ -14292,7 +14279,7 @@ xaeDefB(xaeBF64Vecp, "f64-vecp", f64Vecp, any);
 export function xaeBF64VecFromList(args: unknown, genv: unknown): unknown {
   const xs = xaeArity1(args, "f64-vec-from-list");
   xaeCheckF64numList(xs, "f64-vec-from-list");
-  return f64VecFromList(xs);
+  return Float64Array.from(xs, Number);
 }
 
 xaeDefB(xaeBF64VecLen, "f64-vec-len", f64VecLen, f64vec);
@@ -14317,7 +14304,7 @@ export function xaeBF64VecAxpy(args: unknown, genv: unknown): unknown {
   const a = xaeExpectF64(head(args), "f64-vec-axpy");
   const x = xaeExpectF64vec(head(tail(args)), "f64-vec-axpy");
   const y = xaeExpectF64vec(head(tail(tail(args))), "f64-vec-axpy");
-  if ((!(f64VecLen(x) === f64VecLen(y)))) {
+  if ((!(al_len(x) === al_len(y)))) {
     return xaeRaise("Index out of bounds");
   } else {
     return f64VecAxpy(a, x, y);
@@ -14717,7 +14704,7 @@ export function xaeBLen(args: unknown, genv: unknown): unknown {
   } else if (Array.isArray(x)) {
     return al_len(x);
   } else if ((x instanceof Float64Array)) {
-    return f64VecLen(x);
+    return al_len(x);
   } else if ((x instanceof Float32Array)) {
     return al_len(x);
   } else if ((x instanceof Int32Array)) {
@@ -16484,7 +16471,7 @@ export function xaeTestVec(): unknown {
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeTestMv(): unknown {
   const env = xaeMakeEnv();
-  const [ok1, env1] = xaeAssertRunEx("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))", [
+  const [ok1, env1] = xaeAssertRunEx("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))\n           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))\n           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))\n           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))", [
   [3n, 2n],
   [10n, 11n, 12n, 13n],
   [null, null],
@@ -16506,7 +16493,10 @@ export function xaeTestMv(): unknown {
   [3n, 5n],
   [11n, 22n, 33n],
   [44n, 55n, 66n],
-  [0n, 200010000n, 200010001n]
+  [0n, 200010000n, 200010001n],
+  [2n, 1n],
+  [2n, 2n],
+  [2n, 1n]
 ], env);
   return (
     al_truthy(ok1)
@@ -17534,7 +17524,19 @@ export function xaeTestParity(): unknown {
                                                                                                   ? (
                                                                                                     al_truthy(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827n, 9223372036854775808n], xaeMakeEnv()))
                                                                                                       ? (
-                                                                                                        al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [5n, 1n, "a", f64_2("2.0"), null, [1n], 3n, "b", 1152921504606846976n, f64VecFromList(null), true], xaeMakeEnv()))
+                                                                                                        al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [
+                                                                                                          5n,
+                                                                                                          1n,
+                                                                                                          "a",
+                                                                                                          f64_2("2.0"),
+                                                                                                          null,
+                                                                                                          [1n],
+                                                                                                          3n,
+                                                                                                          "b",
+                                                                                                          1152921504606846976n,
+                                                                                                          Float64Array.from(null, Number),
+                                                                                                          true
+                                                                                                        ], xaeMakeEnv()))
                                                                                                           ? (
                                                                                                             al_truthy(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()))
                                                                                                               ? (

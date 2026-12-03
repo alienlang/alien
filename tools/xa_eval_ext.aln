@@ -86,7 +86,7 @@
 
 ;; Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 (def xae-single (v)
-  (if (xae-mvp v)
+  (if (and (pairp v) (eq (car v) xae-mv-sentinel))
     (list-head-or (cdr v) nil)
     v))
 
@@ -1177,9 +1177,9 @@
 ;;; 7. Core Evaluator (Full TCO, MultiVal Tail Propagation, Pure Special Forms)
 ;;; ============================================================================
 
-;; Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
-(def xae-max-depth (genv)
-  (if (at genv 4) 2500 12000))
+;; Skip the actor-state lookup below both non-tail stack limits.
+(def xae-depth-limit-p ((d i64) (genv vec)) -> bool
+  (and (fx>= d 2500) (or (fx>= d 12000) (at genv 4))))
 
 ;; Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
 (def xae-sync-depth ((genv vec) (d i64)) -> vec
@@ -1195,7 +1195,7 @@
 ;; Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression.
 (def xae-eval-nt-raw-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (pairp expr)
-    (if (fx>= d (xae-max-depth genv))
+    (if (xae-depth-limit-p d genv)
       (xae-raise "Maximum recursion depth exceeded")
       (xae-eval-raw-d expr lenv genv (fx+ d 1)))
     (xae-eval-raw-d expr lenv genv d)))
@@ -1210,7 +1210,7 @@
   (cond
     ((symbolp expr) (values (xae-env-lookup expr lenv genv) genv))
     ((pairp expr)
-     (if (fx>= d (xae-max-depth genv))
+     (if (xae-depth-limit-p d genv)
        (xae-raise "Maximum recursion depth exceeded")
        (bind (v ng) (xae-eval-raw-d expr lenv genv (fx+ d 1))
          (values (xae-single v) ng))))
@@ -1223,7 +1223,7 @@
 ;; Non-tail closure application from a builtin (pmap, xa-try, ...).
 (def xae-apply-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((d (xae-genv-depth genv)))
-    (if (fx>= d (xae-max-depth genv))
+    (if (xae-depth-limit-p d genv)
       (xae-raise "Maximum recursion depth exceeded")
       (bind (v ng) (xae-apply-tail-d fn args genv (fx+ d 1))
         (values (xae-single v) ng)))))
@@ -1240,7 +1240,7 @@
 ;; Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier.
 (def xae-apply-task-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((d (xae-genv-depth genv)))
-    (if (fx>= d (xae-max-depth genv))
+    (if (xae-depth-limit-p d genv)
       (xae-raise "Maximum recursion depth exceeded")
       (bind (v ng) (xae-apply-task fn args (xae-genv-with-depth genv (fx+ d 1)))
         (values (xae-single v) (xae-genv-with-depth ng d))))))
@@ -1304,10 +1304,11 @@
        (car lhs)))
     (t nil)))
 
-;; Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names.
-(def xae-eval-let-bnds (bnds lenv genv acc seen who) (!io !fs !net !exec !actors !jit !try)
+;; Bind parallel let initializers against the original lexical scope, while building
+;; the body scope directly in reverse binding order. Duplicate names are case-insensitive.
+(def xae-eval-let-bnds-d (bnds lenv genv (d i64) (body-env xae-lenv) seen who) (!io !fs !net !exec !actors !jit !try)
   (cond
-    ((null bnds) (values (reverse acc) genv))
+    ((null bnds) (values body-env genv))
     ((pairp bnds)
      (let* ((b (car bnds))
             (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
@@ -1315,21 +1316,19 @@
                     nil)))
        (if (not (null vsym))
          (let ((key (string-downcase (str vsym))))
-           (if (has seen key)
+           (if (and seen (has seen key))
              (xae-raise (cat "Duplicate binding " (str vsym) " in " who))
-             (bind (v ng) (xae-eval-nt (cadr b) lenv genv)
-               (xae-eval-let-bnds (cdr bnds) lenv ng (cons (cons vsym v) acc) (put seen key t) who))))
+             (bind (v ng) (xae-eval-nt-d (cadr b) lenv genv d)
+               (let ((rest (cdr bnds))
+                     (next-env (cons (cons vsym v) body-env)))
+                 (if (null rest)
+                   (values next-env ng)
+                   (xae-eval-let-bnds-d rest lenv ng d next-env (put (or seen (map)) key t) who))))))
          (xae-raise (cat "Invalid " who " binding: " (xae-format-sexp b))))))
     (t (xae-raise (cat "Malformed " who " bindings list")))))
 
-;; Prepends evaluated binding pairs in order, reusing the immutable entries.
-(def (xae-bind-pairs k v) ((pairs (list (pair k v))) (lenv (list (pair k v)))) -> (list (pair k v))
-  (if (null pairs)
-    lenv
-    (xae-bind-pairs (cdr pairs) (cons (car pairs) lenv))))
-
 ;; Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
-(def xae-eval-letstar-bnds (bnds lenv genv) (!io !fs !net !exec !actors !jit !try)
+(def xae-eval-letstar-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((null bnds) (values lenv genv))
     ((pairp bnds)
@@ -1338,8 +1337,8 @@
                     (xae-extract-bind-lhs (car b))
                     nil)))
        (if (not (null vsym))
-         (bind (v ng) (xae-eval-nt (cadr b) lenv genv)
-           (xae-eval-letstar-bnds (cdr bnds) (cons (cons vsym v) lenv) ng))
+         (bind (v ng) (xae-eval-nt-d (cadr b) lenv genv d)
+           (xae-eval-letstar-bnds-d (cdr bnds) (cons (cons vsym v) lenv) ng d))
          (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b))))))
     (t (xae-raise "Malformed let* bindings list"))))
 
@@ -1389,13 +1388,11 @@
           (not (has (xae-genv-bindings genv) tst))))
     (t nil)))
 
-;; par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return".
-(def xae-eval-let-bnds-hd (hd bnds lenv genv) (!io !fs !net !exec !actors !jit !try)
-  (if (eq hd 'par-let)
-    (let ((b0 (xae-genv-barrier genv)))
-      (bind (pairs ng) (xae-eval-let-bnds bnds lenv (xae-genv-with-barrier genv t) nil (map) (str hd))
-        (values pairs (xae-genv-with-barrier ng b0))))
-    (xae-eval-let-bnds bnds lenv genv nil (map) (str hd))))
+;; Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
+(def xae-eval-par-let-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let ((b0 (xae-genv-barrier genv)))
+    (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv (xae-genv-with-barrier genv t) d lenv nil "par-let")
+      (values body-env (xae-genv-with-barrier ng b0)))))
 
 ;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 (def xae-eval-catch (body lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -3046,7 +3043,7 @@
                     cgenv
                     (xae-genv-with-chk cgenv (cons d (cons rt (xae-pt-remove rt ps nil)))))))
          (xae-eval-seq-d body lenv g1 d)))
-      ((fx>= d (xae-max-depth cgenv))
+      ((xae-depth-limit-p d cgenv)
        (xae-raise "Maximum recursion depth exceeded"))
       (t
        (let* ((nd (fx+ d 1))
@@ -3741,17 +3738,13 @@
            (let ((b (car bnds)))
              (bind (v ng1) (xae-eval-nt-d (cadr b) lenv genv d)
                (xae-eval-seq-d (cdr args) (cons (cons (car b) v) lenv) ng1 d)))
-           (let ((g-sync (xae-sync-depth genv d)))
-             (bind (pairs ng1) (xae-eval-let-bnds-hd 'let bnds lenv g-sync)
-               (let ((nlenv (xae-bind-pairs pairs lenv)))
-                 (xae-eval-seq-d (cdr args) nlenv (xae-unsync-depth genv g-sync ng1) d))))))))
+           (bind (body-env ng1) (xae-eval-let-bnds-d bnds lenv genv d lenv nil "let")
+             (xae-eval-seq-d (cdr args) body-env ng1 d))))))
     (par-let
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "Malformed par-let")
-       (let ((g-sync (xae-sync-depth genv d)))
-         (bind (pairs ng1) (xae-eval-let-bnds-hd 'par-let (car args) lenv g-sync)
-           (let ((nlenv (xae-bind-pairs pairs lenv)))
-             (xae-eval-seq-d (cdr args) nlenv (xae-unsync-depth genv g-sync ng1) d))))))
+       (bind (body-env ng1) (xae-eval-par-let-bnds-d (car args) lenv genv d)
+         (xae-eval-seq-d (cdr args) body-env ng1 d))))
     (values
      (bind (vals ng1) (xae-eval-args-d args lenv genv d)
        (cond
@@ -3796,9 +3789,8 @@
     (let*
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "let* requires bindings and body")
-       (let ((g-sync (xae-sync-depth genv d)))
-         (bind (nlenv ng1) (xae-eval-letstar-bnds (car args) lenv g-sync)
-           (xae-eval-seq-d (cdr args) nlenv (xae-unsync-depth genv g-sync ng1) d)))))
+       (bind (nlenv ng1) (xae-eval-letstar-bnds-d (car args) lenv genv d)
+         (xae-eval-seq-d (cdr args) nlenv ng1 d))))
     (future
      (if (and (pairp args) (null (cdr args)))
        (let* ((fc (xae-genv-fcache genv))
@@ -9998,11 +9990,14 @@
            (mv-let (q r) (apply divmod '(23 6)) (list q r))
            (mv-let (x y z) (catch-mv 1) (list x y z))
            (mv-let (x y z) (catch-mv 0) (list x y z))
-           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))"
+           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))
+           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))
+           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))
+           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))"
         (list '(3 2) '(10 11 12 13) '(nil nil) '(42 nil nil) '(10 11)
               '(2 1 nil nil nil) '(99 nil) 'discarded 13 3 'good 'good 88 2 7
               '(5 0 5) '(-1 -2 -3) '(4 8 12) '(3 5) '(11 22 33) '(44 55 66)
-              '(0 200010000 200010001))
+              '(0 200010000 200010001) '(2 1) '(2 2) '(2 1))
         env)
       (and
         ok1

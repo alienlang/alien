@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 400 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 402 fns, 0 structs | 23 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -186,13 +186,17 @@ export function xaireFxWrap(n: unknown): unknown {
   }
 }
 
-/** Wraps an arbitrary integer into signed 64-bit two's-complement range for AIR-L i64 ops. */
+/** Host fixnums fit in signed i64. Keep the original modulo path for boxed integers. */
 export function xaireI64Wrap(n: unknown): unknown {
-  const r = al_mod(n, xaireU64Mod());
-  if ((r >= xaireI64Half())) {
-    return (r - xaireU64Mod());
+  if (al_truthy(xaireFixnumP(n))) {
+    return n;
   } else {
-    return r;
+    const r = al_mod(n, xaireU64Mod());
+    if ((r >= xaireI64Half())) {
+      return (r - xaireU64Mod());
+    } else {
+      return r;
+    }
   }
 }
 
@@ -2430,7 +2434,7 @@ export function xaireValLen(v: unknown, deadGens: XaaeGenSet): unknown {
   } else if (mapp(dv)) {
     return [true, al_len(dv)];
   } else if ((dv instanceof Float64Array)) {
-    return [true, f64VecLen(dv)];
+    return [true, al_len(dv)];
   } else if ((dv instanceof Float32Array)) {
     return [true, al_len(dv)];
   } else if (Array.isArray(dv)) {
@@ -2622,6 +2626,19 @@ export function xaireWord64ToVal(u64: unknown): unknown {
     return al_div(xaireI64Wrap(u64), 8n);
   } else {
     return xaireMkHref((u64 - tg), tg);
+  }
+}
+
+/**
+ * Decode as a signed word, then arithmetically shift past the three tag bits.
+ * This also discards nonzero tag bits on inputs that were not already aligned.
+ */
+export function xaireFixWordToVal(w: unknown): unknown {
+  const n = xaireI64Wrap(w);
+  if (al_truthy(xaireFixnumP(n))) {
+    return (n >> 3n);
+  } else {
+    return al_div(n, 8n);
   }
 }
 
@@ -4853,7 +4870,7 @@ export function xaireEvalOp(op: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMa
   }
 }
 
-/** Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap. */
+/** Collects long operand lists without growing the host stack, trapping at the first undefined operand. */
 export function xaireEvalOpsLoop(ops: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList): unknown {
   if ((ops === null)) {
     return [true, reverse(acc)];
@@ -4863,6 +4880,35 @@ export function xaireEvalOpsLoop(ops: XaaeAnyList, env: XaaeEnvMap, modData: Xaa
       return [null, v];
     } else {
       return xaireEvalOpsLoop(tail(ops), env, modData, valtypes, cons(v, acc));
+    }
+  }
+}
+
+/** Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps. */
+export function xaireEvalOps(ops: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMap, valtypes: XaaeStrMap): unknown {
+  if ((ops === null)) {
+    return [true, null];
+  } else {
+    const [ok, a] = xaireEvalOp(head(ops), env, modData, valtypes);
+    if ((ok === null)) {
+      return [null, a];
+    } else {
+      const rest = tail(ops);
+      if ((rest === null)) {
+        return [true, [a]];
+      } else {
+        const [ok2, b] = xaireEvalOp(head(rest), env, modData, valtypes);
+        if ((ok2 === null)) {
+          return [null, b];
+        } else {
+          const tail_2 = tail(rest);
+          if ((tail_2 === null)) {
+            return [true, [a, b]];
+          } else {
+            return xaireEvalOpsLoop(tail_2, env, modData, valtypes, [b, a]);
+          }
+        }
+      }
     }
   }
 }
@@ -4964,7 +5010,7 @@ export function xaireJumpToBlk(st: XaaeState, fn: XaaeAnyList, bname: string, ed
     const env = xaireStEnv(st);
     const vt = nth(6n, fn);
     const mdata = xaireStData(st);
-    const [ok, eargs] = xaireEvalOpsLoop(edgeArgOps, env, mdata, vt, null);
+    const [ok, eargs] = xaireEvalOps(edgeArgOps, env, mdata, vt);
     if ((ok === null)) {
       return [null, eargs];
     } else {
@@ -7539,7 +7585,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < need)) {
       return [null, [sym("trap"), "arity", (op + " missing args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7592,7 +7638,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "l.tag expects 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7618,7 +7664,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.addr expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7651,7 +7697,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects base and off")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7706,7 +7752,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 3n)) {
       return [null, [sym("trap"), "arity", (op + " expects base, off, val")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7746,7 +7792,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 2n)) {
       return [null, [sym("trap"), "arity", "l.loadx expects base and idx"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7800,7 +7846,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 3n)) {
       return [null, [sym("trap"), "arity", "l.storex expects base, idx, val"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7844,7 +7890,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 4n)) {
       return [null, [sym("trap"), "arity", "l.cas expects base, off, old, new"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7892,7 +7938,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 3n)) {
       return [null, [sym("trap"), "arity", (op + " expects base, off, val")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7955,7 +8001,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", "l.memcpy expects 3 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -7986,7 +8032,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", "l.memset expects 3 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8026,7 +8072,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     } else if (((!(nrem === 1n)) && (!(nrem === 2n)))) {
       return [null, [sym("trap"), "arity", "l.tc.load expects slot [idx]"]];
     } else {
-      const [ok, ivals] = xaireEvalOpsLoop(tail(rem), env, mdata, vt, null);
+      const [ok, ivals] = xaireEvalOps(tail(rem), env, mdata, vt);
       if ((ok === null)) {
         return [null, ivals];
       } else {
@@ -8057,7 +8103,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((sinfo === null)) {
       return [null, [sym("trap"), "user", ("unknown TC slot: " + sname)]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(tail(rem), env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(tail(rem), env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else if (((xaireListLen(vals) < 1n) || (xaireListLen(vals) > 2n))) {
@@ -8120,7 +8166,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       const ety = nth(1n, vty);
       const lanes = nth(2n, vty);
       const eb = xaireTypeBytes(ety);
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8156,7 +8202,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 3n)) {
       return [null, [sym("trap"), "arity", "v.store expects base, off, vec"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else if ((!(al_truthy(xaireTagHeadP(nth(2n, vals), sym("xaire-vec")))))) {
@@ -8194,7 +8240,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     } else {
       const ety = nth(1n, vty);
       const lanes = nth(2n, vty);
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
@@ -8231,7 +8277,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 vectors")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8258,7 +8304,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", "v.fma expects 3 vectors"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8290,7 +8336,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((!(xaireListLen(rem) === 1n))) {
       return [null, [sym("trap"), "arity", "v.movemask expects exactly 1 vector"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8320,7 +8366,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((!(xaireListLen(rem) === 1n))) {
       return [null, [sym("trap"), "arity", "v.reduce expects exactly 1 vector"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8353,7 +8399,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "v.or expects 2 vectors"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -8383,7 +8429,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
     if (((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (!(xaireListLen(rem) === 1n)))) {
       return [null, [sym("trap"), "type", "v.widen invalid vector type or args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9445,7 +9491,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
           return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
         }
       } else {
-        const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
@@ -9462,7 +9508,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.null? expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9484,7 +9530,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", "h.is expects kind and val"]];
     } else {
       const kname = nth(1n, nth(0n, args));
-      const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9506,7 +9552,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", "h.check expects kind and val"]];
     } else {
       const kname = nth(1n, nth(0n, args));
-      const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9559,7 +9605,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9599,7 +9645,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9637,7 +9683,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9663,7 +9709,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.f64.box expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9685,7 +9731,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9711,7 +9757,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "h.cons expects 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9728,7 +9774,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9756,7 +9802,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       }
     }
   } else if (al_equal(op, "h.vec.new")) {
-    const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
     if ((ok === null)) {
       return [null, vals];
     } else {
@@ -9772,7 +9818,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.vec.len expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9816,7 +9862,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "h.vec.ref expects 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9897,7 +9943,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9940,7 +9986,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.str.len expects 1 arg"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9963,7 +10009,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "h.str.byte expects 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -9988,7 +10034,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       }
     }
   } else if (al_equal(op, "h.str.cat")) {
-    const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
     if ((ok === null)) {
       return [null, vals];
     } else {
@@ -10011,7 +10057,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "h.map.get expects 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10044,7 +10090,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10078,7 +10124,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10101,7 +10147,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     const hasK = (pairp(args) && al_eq(head(nth(0n, args)), sym("imm-kind")));
     const kname = (al_truthy(hasK) ? nth(1n, nth(0n, args)) : "vec");
     const fargs = (al_truthy(hasK) ? tail(args) : args);
-    const [ok, vals] = xaireEvalOpsLoop(fargs, env, mdata, vt, null);
+    const [ok, vals] = xaireEvalOps(fargs, env, mdata, vt);
     if ((ok === null)) {
       return [null, vals];
     } else {
@@ -10120,7 +10166,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 2n)) {
       return [null, [sym("trap"), "arity", "h.struct.get expects struct and index"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10169,7 +10215,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", "h.clo.new expects closure fn name"]];
     } else {
       const cname = nth(1n, nth(0n, args));
-      const [ok, caps] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+      const [ok, caps] = xaireEvalOps(tail(args), env, mdata, vt);
       if ((ok === null)) {
         return [null, caps];
       } else {
@@ -10194,7 +10240,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       const bref = nth(0n, args);
       const hname = nth(1n, bref);
       const hargOps = nth(2n, bref);
-      const [ok, hargs] = xaireEvalOpsLoop(hargOps, env, mdata, vt, null);
+      const [ok, hargs] = xaireEvalOps(hargOps, env, mdata, vt);
       if ((ok === null)) {
         return [null, hargs];
       } else {
@@ -10232,7 +10278,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if (((kstk === null) || (!(nth(0n, head(kstk)) === xaireStCfid(st))))) {
       return [null, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10301,7 +10347,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if (((astk === null) || (!(tail(head(astk)) === xaireStCfid(st))))) {
       return [null, [sym("trap"), "user", "h.arena.exit without active arena in current frame"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10442,7 +10488,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       if ((callee === null)) {
         return [null, [sym("trap"), "user", ("unknown function: " + cname)]];
       } else {
-        const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
@@ -10454,7 +10500,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "call.clo expects closure"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10467,7 +10513,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     } else {
       const rname = nth(1n, nth(0n, args));
       const cfn = fmap.get(nth(1n, nth(0n, args)));
-      const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else if ((!(cfn === null))) {
@@ -10518,7 +10564,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         if ((callee === null)) {
           return [null, [sym("trap"), "user", ("h.mv.call unknown fn: " + cname)]];
         } else {
-          const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+          const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
           if ((ok === null)) {
             return [null, vals];
           } else {
@@ -10526,7 +10572,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
           }
         }
       } else {
-        const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
@@ -10554,7 +10600,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
       const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10589,7 +10635,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10626,7 +10672,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
     } else {
       const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10658,7 +10704,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10685,7 +10731,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 3n)) {
       return [null, [sym("trap"), "arity", "l.select expects 3 args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10707,7 +10753,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", (op + " expects 1 operand")]];
     } else {
       const sty = xaireOpValType(head(rem), vt);
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10737,7 +10783,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", "l.bitcast expects 1 operand"]];
     } else {
       const sty = xaireOpValType(head(rem), vt);
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10824,7 +10870,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.val.bits expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10860,7 +10906,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.fix.word expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10868,8 +10914,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         if ((oki === null)) {
           return [null, w];
         } else {
-          const masked = xaireU64And(xaireUwrap(w, 64n), (18446744073709551616n - 8n));
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireWord64ToVal(masked)], env, facts, chkf, dgen, mem, nth(1n, fn));
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireFixWordToVal(w)], env, facts, chkf, dgen, mem, nth(1n, fn));
           if ((ok2 === null)) {
             return [null, nenv];
           } else {
@@ -10889,7 +10934,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     al_equal(op, "l.cvt.f32.f64") ||
     al_equal(op, "l.cvt.f64.f32"))) {
     const d0ty = (pairp(dsts) ? nth(1n, head(dsts)) : "f64");
-    const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
     if ((ok === null)) {
       return [null, vals];
     } else {
@@ -10912,7 +10957,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(rem) < 2n)) {
       return [null, [sym("trap"), "arity", "l.fcmp expects 2 float args"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(rem, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10970,7 +11015,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -10991,7 +11036,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11012,7 +11057,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "l.ptr.add expects 2 operands"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11038,7 +11083,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11066,7 +11111,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.hp.set expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11103,7 +11148,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "l.hl.set expects 1 operand"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11173,7 +11218,7 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireListLen(args) < 2n)) {
       return [null, [sym("trap"), "arity", "l.icache.flush expects 2 operands"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11381,7 +11426,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
       }
     }
   } else if (al_equal(op, "ret")) {
-    const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
     if ((ok === null)) {
       return [null, vals];
     } else {
@@ -11463,7 +11508,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
       if ((callee === null)) {
         return [null, [sym("trap"), "user", ("tailcall unknown fn: " + cname)]];
       } else {
-        const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
@@ -11476,7 +11521,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
       return [null, [sym("trap"), "arity", "tailcall.clo expects closure"]];
     } else {
       const rg = xaireTermRetguard(nth(3n, term));
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11498,7 +11543,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
         const rname = nth(1n, nth(0n, args));
         const cfn = fmap.get(nth(1n, nth(0n, args)));
         const st1 = xairePushTailRg(rg, st);
-        const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else if ((!(cfn === null))) {
@@ -11538,7 +11583,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
     if ((xaireStKstk(st) === null)) {
       return [null, [sym("trap"), "user", "h.catch-ret with no active catch frame"]];
     } else {
-      const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
@@ -11614,7 +11659,7 @@ export function xaireExecTerm(term: XaaeAnyList, st: XaaeState): unknown {
     }
   } else if (al_equal(op, "trap")) {
     const kind = ((pairp(args) && stringp(nth(1n, nth(0n, args)))) ? nth(1n, nth(0n, args)) : "user");
-    const [ok, rvals] = (pairp(args) ? xaireEvalOpsLoop(tail(args), env, mdata, vt, null) : [true, null]);
+    const [ok, rvals] = (pairp(args) ? xaireEvalOps(tail(args), env, mdata, vt) : [true, null]);
     if ((ok === null)) {
       return [null, rvals];
     } else if ((rvals === null)) {
@@ -11995,8 +12040,8 @@ export function xaireRunAllSelfTests(): XaaeAnyList {
   const acc_17 = xaireStCheck("16.airl_tag_folded_mem", m16, "xa_main", null, 1000n, null, sym("done"), "(values 111 222 2056)", acc_16);
   const m17 = "(air-module m17\n                 (func xa_main () -> (i64 b1 i64 b1 i64 b1)\n                   (block entry ()\n                     (= ((s1 i64) (ov1 b1)) (l.add.ovf (i 9223372036854775807) (i 1)))\n                     (= ((p1 i64) (ov2 b1)) (l.mul.ovf (i 4294967296) (i 4294967296)))\n                     (= ((d1 i64) (bw b1)) (l.sub.c (i 1) (i 2)))\n                     (ret s1 ov1 p1 ov2 d1 bw))))";
   const acc_18 = xaireStCheck("17.airl_ovf_carry", m17, "xa_main", null, 1000n, null, sym("done"), "(values -9223372036854775808 t 0 t -1 t)", acc_17);
-  const m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (ret q r))))";
-  const acc_19 = xaireStCheck("18.airl_sdiv_min_neg1", m18, "xa_main", null, 1000n, null, sym("done"), "(values -9223372036854775808 0)", acc_18);
+  const m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64 val val val val)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (= lo (l.fix.word q) (facts fix))\n                     (= hi (l.fix.word (i 9223372036854775807)) (facts fix))\n                     (= neg (l.fix.word (i -7)) (facts fix))\n                     (= small (l.fix.word (i 15)) (facts fix))\n                     (ret q r lo hi neg small))))";
+  const acc_19 = xaireStCheck("18.airl_sdiv_min_neg1", m18, "xa_main", null, 1000n, true, sym("done"), "(values -9223372036854775808 0 -1152921504606846976 1152921504606846975 -1 1)", acc_18);
   const m18b = "(air-module m18b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (q i64) (l.sdiv (i 7) (i 0)))\n                      (ret q))))";
   const acc_20 = xaireStCheck("19.airl_sdiv_div0", m18b, "xa_main", null, 1000n, null, sym("trap"), "div0", acc_19);
   const m20 = "(air-module m20\n                 (func xa_main () -> (i64 i64 i64 i64)\n                   (block entry ()\n                     (= (z1 i64) (l.clz (i 0)))\n                     (= (z2 i64) (l.ctz (i 0)))\n                     (= (rr i64) (l.rotr32 (i 1) (i 1)))\n                     (= (pc i64) (l.popcnt (i 255)))\n                     (ret z1 z2 rr pc))))";

@@ -2533,7 +2533,7 @@ xa_rt_emit_insts_onto(Insts, Acc) ->
         true -> Acc;
         false ->
             Ins = al_car(Insts),
-            xa_rt_emit_insts_onto(al_cdr(Insts), [[xa_op_id(al_car(Ins)) | al_cdr(Ins)] | Acc])
+            xa_rt_emit_insts_onto(al_cdr(Insts), al_cons(al_cons(xa_op_id(al_car(Ins)), al_cdr(Ins)), Acc))
     end.
 
 %% Native f64 text conversion (no bignums, bounded work).
@@ -2941,6 +2941,9 @@ xa_rt_emit_f64_wrap_onto(Acc) ->
     ).
 
 %% Alien semantics helpers
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

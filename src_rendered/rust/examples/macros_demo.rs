@@ -14,8 +14,6 @@ use result as result;
 /// Map associating string keys with 64-bit integer scores for lookup demos.
 pub type ScoreMap = HashMap<String, i64>;
 
-newtype(score, i64);
-
 /// Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
 fn inc(n: i64) -> i64 {
@@ -105,7 +103,7 @@ pub fn demo() -> Val {
     let ls = let_some((x(lookup_pos_opt(scores, "alpha")))(y(result::some(5))), result::some((x + y)));
     let dw = do_with(
         result::option_and_then,
-        (x(lookup_pos_opt(scores, "alpha")))(_(result::some(0)), y(result::some(2))),
+        (x(lookup_pos_opt(scores, "alpha")))(_wild(result::some(0)), y(result::some(2))),
         result::some((x * y))
     );
     vec![
@@ -124,5 +122,9 @@ pub fn demo() -> Val {
             result::option_unwrap_or(dw, 0)
         ]
     ]
+}
+
+pub fn al_toplevel() {
+    newtype(score, i64);
 }
 

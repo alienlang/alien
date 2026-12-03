@@ -55,7 +55,7 @@ spawn_fib_workers(Parent, Ids, N, Acc) ->
                 Parent,
                 al_cdr(Ids),
                 N,
-                [spawn(fun() -> worker(Parent, al_car(Ids), N) end) | Acc]
+                al_cons(spawn(fun() -> worker(Parent, al_car(Ids), N) end), Acc)
             )
     end.
 
@@ -160,6 +160,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

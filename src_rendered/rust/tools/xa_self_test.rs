@@ -432,8 +432,10 @@ pub fn xat_preflight_loop(names: Val) -> Val {
 pub fn xat_preflight() -> Val {
     print("--- dependency preflight (kernel-only core; these tools are optional) ---");
     xat_preflight_loop(vec!["as", "ld", "objdump", "ldd", "python3", "node", "gcc"]);
-    let lp = xat_lean_path();
-    print(concat("  lean: ", (if (lp == "") { "MISSING (dependent checks will [SKIP])" } else { lp })));
+    {
+        let lp = xat_lean_path();
+        print(concat("  lean: ", (if (lp == "") { "MISSING (dependent checks will [SKIP])" } else { lp })));
+    }
     print("--- end preflight ---")
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 794 fns, 0 structs | 139 effectful]
+# [Alien pure view (python) | 793 fns, 0 structs | 139 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -152,7 +152,7 @@ def xae_mvp(v) -> bool:
 
 # Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 def xae_single(v):
-    if al_truthy(xae_mvp(v)):
+    if (pairp(v) and al_eq(head(v), xae_mv_sentinel)):
         return al_list_head_or(tail(v), None)
     else:
         return v
@@ -1151,7 +1151,7 @@ def xae_wrap_quotes(val, qs: list[int]):
 # A bare unescaped "." token is the dotted-pair marker (an f64 NaN: no token can produce one); the quoted tokens |.| and
 # (quote .) are ordinary symbols. A marker that is not the penultimate item of a list turns back into the symbol '.
 def xae_dot_marker() -> float:
-    return (f64(0) / f64(0))
+    return al_div(float(f64(0)), float(f64(0)))
 
 # Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token.
 def xae_dot_p(x) -> bool:
@@ -1544,12 +1544,9 @@ def xae_recv_loop(genv):
 def xae_recv_timeout_loop(ms, genv):
     return xae_recv_raw_timeout(ms, genv)
 
-# Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
-def xae_max_depth(genv):
-    if al_truthy(al_at(genv, 4)):
-        return 2500
-    else:
-        return 12000
+# Skip the actor-state lookup below both non-tail stack limits.
+def xae_depth_limit_p(d: int, genv: list[Any]) -> bool:
+    return ((True if (d >= 12000) else al_at(genv, 4)) if (d >= 2500) else None)
 
 # Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
 def xae_sync_depth(genv: list[Any], d: int) -> list[Any]:
@@ -1573,7 +1570,7 @@ def xae_unsync_depth(genv: list[Any], g_sync: list[Any], ng: list[Any]) -> list[
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_nt_raw_d(expr, lenv, genv, d: int):
     if pairp(expr):
-        if (d >= xae_max_depth(genv)):
+        if al_truthy(xae_depth_limit_p(d, genv)):
             return xae_raise("Maximum recursion depth exceeded")
         else:
             return xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)))
@@ -1592,7 +1589,7 @@ def xae_eval_nt_d(expr, lenv, genv, d: int):
     if symbolp(expr):
         return (xae_env_lookup(expr, lenv, genv), genv)
     elif pairp(expr):
-        if (d >= xae_max_depth(genv)):
+        if al_truthy(xae_depth_limit_p(d, genv)):
             return xae_raise("Maximum recursion depth exceeded")
         else:
             v, ng = xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)))
@@ -1609,7 +1606,7 @@ def xae_eval_nt(expr, lenv, genv):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_apply_nt(fn, args, genv):
     d = xae_genv_depth(genv)
-    if (d >= xae_max_depth(genv)):
+    if al_truthy(xae_depth_limit_p(d, genv)):
         return xae_raise("Maximum recursion depth exceeded")
     else:
         v, ng = xae_apply_tail_d(fn, args, genv, al_wrap((d + 1)))
@@ -1629,7 +1626,7 @@ def xae_apply_task(fn, args, genv):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_apply_task_nt(fn, args, genv):
     d = xae_genv_depth(genv)
-    if (d >= xae_max_depth(genv)):
+    if al_truthy(xae_depth_limit_p(d, genv)):
         return xae_raise("Maximum recursion depth exceeded")
     else:
         v, ng = xae_apply_task(fn, args, xae_genv_with_depth(genv, al_wrap((d + 1))))
@@ -1706,11 +1703,12 @@ def xae_extract_bind_lhs(lhs):
     else:
         return None
 
-# Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names.
+# Bind parallel let initializers against the original lexical scope, while building
+# the body scope directly in reverse binding order. Duplicate names are case-insensitive.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_eval_let_bnds(bnds, lenv, genv, acc, seen, who):
+def xae_eval_let_bnds_d(bnds, lenv, genv, d: int, body_env: XaeLenv, seen, who):
     if (bnds is None):
-        return (reverse(acc), genv)
+        return (body_env, genv)
     elif pairp(bnds):
         b = head(bnds)
         vsym = (
@@ -1720,26 +1718,24 @@ def xae_eval_let_bnds(bnds, lenv, genv, acc, seen, who):
         )
         if (not (vsym is None)):
             key = string_downcase(str(vsym))
-            if (key in seen):
+            if (al_truthy(seen) and (key in seen)):
                 return xae_raise(("Duplicate binding " + str(vsym) + " in " + who))
             else:
-                v, ng = xae_eval_nt(head(tail(b)), lenv, genv)
-                return xae_eval_let_bnds(tail(bnds), lenv, ng, cons(cons(vsym, v), acc), map_put(seen, key, True), who)
+                v, ng = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
+                rest = tail(bnds)
+                next_env = cons(cons(vsym, v), body_env)
+                if (rest is None):
+                    return (next_env, ng)
+                else:
+                    return xae_eval_let_bnds_d(rest, lenv, ng, d, next_env, map_put((seen if al_truthy(seen) else {}), key, True), who)
         else:
             return xae_raise(("Invalid " + who + " binding: " + xae_format_sexp(b)))
     else:
         return xae_raise(("Malformed " + who + " bindings list"))
 
-# Prepends evaluated binding pairs in order, reusing the immutable entries.
-def xae_bind_pairs[K, V](pairs: list[tuple[K, V]], lenv: list[tuple[K, V]]) -> list[tuple[K, V]]:
-    if (pairs is None):
-        return lenv
-    else:
-        return xae_bind_pairs(tail(pairs), cons(head(pairs), lenv))
-
 # Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_eval_letstar_bnds(bnds, lenv, genv):
+def xae_eval_letstar_bnds_d(bnds, lenv, genv, d: int):
     if (bnds is None):
         return (lenv, genv)
     elif pairp(bnds):
@@ -1750,8 +1746,8 @@ def xae_eval_letstar_bnds(bnds, lenv, genv):
             else None
         )
         if (not (vsym is None)):
-            v, ng = xae_eval_nt(head(tail(b)), lenv, genv)
-            return xae_eval_letstar_bnds(tail(bnds), cons(cons(vsym, v), lenv), ng)
+            v, ng = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
+            return xae_eval_letstar_bnds_d(tail(bnds), cons(cons(vsym, v), lenv), ng, d)
         else:
             return xae_raise(("Invalid let* binding: " + xae_format_sexp(b)))
     else:
@@ -1818,15 +1814,12 @@ def xae_cond_default_p(tst, lenv, genv):
     else:
         return None
 
-# par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return".
+# Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_eval_let_bnds_hd(hd, bnds, lenv, genv):
-    if al_eq(hd, sym("par-let")):
-        b0 = xae_genv_barrier(genv)
-        pairs, ng = xae_eval_let_bnds(bnds, lenv, xae_genv_with_barrier(genv, True), None, {}, str(hd))
-        return (pairs, xae_genv_with_barrier(ng, b0))
-    else:
-        return xae_eval_let_bnds(bnds, lenv, genv, None, {}, str(hd))
+def xae_eval_par_let_bnds_d(bnds, lenv, genv, d: int):
+    b0 = xae_genv_barrier(genv)
+    body_env, ng = xae_eval_let_bnds_d(bnds, lenv, xae_genv_with_barrier(genv, True), d, lenv, None, "par-let")
+    return (body_env, xae_genv_with_barrier(ng, b0))
 
 # Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -4180,7 +4173,7 @@ def xae_eval_seq_rt_d(body, lenv, cgenv, rt, cname, d: int):
             else xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None))))
         )
         return xae_eval_seq_d(body, lenv, g1, d)
-    elif (d >= xae_max_depth(cgenv)):
+    elif al_truthy(xae_depth_limit_p(d, cgenv)):
         return xae_raise("Maximum recursion depth exceeded")
     else:
         nd = al_wrap((d + 1))
@@ -5098,18 +5091,14 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
                 v, ng1 = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
                 return xae_eval_seq_d(tail(args), cons(cons(head(b), v), lenv), ng1, d)
             else:
-                g_sync = xae_sync_depth(genv, d)
-                pairs, ng1 = xae_eval_let_bnds_hd(sym("let"), bnds, lenv, g_sync)
-                nlenv = xae_bind_pairs(pairs, lenv)
-                return xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+                body_env, ng1 = xae_eval_let_bnds_d(bnds, lenv, genv, d, lenv, None, "let")
+                return xae_eval_seq_d(tail(args), body_env, ng1, d)
     elif al_equal(__xar_case_k, sym("par-let")):
         if ((not pairp(args)) or (not pairp(tail(args)))):
             return xae_raise("Malformed par-let")
         else:
-            g_sync = xae_sync_depth(genv, d)
-            pairs, ng1 = xae_eval_let_bnds_hd(sym("par-let"), head(args), lenv, g_sync)
-            nlenv = xae_bind_pairs(pairs, lenv)
-            return xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+            body_env, ng1 = xae_eval_par_let_bnds_d(head(args), lenv, genv, d)
+            return xae_eval_seq_d(tail(args), body_env, ng1, d)
     elif al_equal(__xar_case_k, sym("values")):
         vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
         if (vals is None):
@@ -5159,9 +5148,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         if ((not pairp(args)) or (not pairp(tail(args)))):
             return xae_raise("let* requires bindings and body")
         else:
-            g_sync = xae_sync_depth(genv, d)
-            nlenv, ng1 = xae_eval_letstar_bnds(head(args), lenv, g_sync)
-            return xae_eval_seq_d(tail(args), nlenv, xae_unsync_depth(genv, g_sync, ng1), d)
+            nlenv, ng1 = xae_eval_letstar_bnds_d(head(args), lenv, genv, d)
+            return xae_eval_seq_d(tail(args), nlenv, ng1, d)
     elif al_equal(__xar_case_k, sym("future")):
         if (pairp(args) and (tail(args) is None)):
             fc = xae_genv_fcache(genv)
@@ -6012,7 +6000,7 @@ def xae_b_mul(args, genv):
 def xae_b_div(args, genv):
     xae_arity2(args, "/")
     if (f64p(head(args)) and f64p(head(tail(args)))):
-        return (head(args) / head(tail(args)))
+        return al_div(float(head(args)), float(head(tail(args))))
     else:
         a = xae_expect_int(head(args), "/")
         b = xae_expect_int(head(tail(args)), "/")
@@ -11875,7 +11863,7 @@ def xae_pfold_elem(coll, kind, i):
     elif al_equal(__xar_case_k, sym("i64")):
         return al_vec_ref(coll, i)
     elif al_equal(__xar_case_k, sym("f64")):
-        return f64_vec_ref(coll, i)
+        return al_vec_ref(coll, i)
     elif al_equal(__xar_case_k, sym("f32")):
         return al_vec_ref(coll, i)
     elif al_equal(__xar_case_k, sym("i32")):
@@ -11947,7 +11935,7 @@ def xae_b_pfold(args, genv):
     elif isinstance(coll, list):
         return xae_pfold_run(fn, combine, init, coll, sym("u8"), al_len(coll), genv)
     elif isinstance(coll, list):
-        return xae_pfold_run(fn, combine, init, coll, sym("f64"), f64_vec_len(coll), genv)
+        return xae_pfold_run(fn, combine, init, coll, sym("f64"), al_len(coll), genv)
     elif ((coll is None) or pairp(coll)):
         xae_check_proper_list(coll, "pfold")
         return xae_pfold_run(fn, combine, init, vec(*coll), sym("vec"), al_len(coll), genv)
@@ -12060,7 +12048,7 @@ xae_def_b(xae_b_f64_vecp, "f64-vecp", f64_vecp, any)
 def xae_b_f64_vec_from_list(args, genv):
     xs = xae_arity1(args, "f64-vec-from-list")
     xae_check_f64num_list(xs, "f64-vec-from-list")
-    return f64_vec_from_list(xs)
+    return [float(_x) for _x in xs]
 
 xae_def_b(xae_b_f64_vec_len, "f64-vec-len", f64_vec_len, f64vec)
 
@@ -12084,7 +12072,7 @@ def xae_b_f64_vec_axpy(args, genv):
     a = xae_expect_f64(head(args), "f64-vec-axpy")
     x = xae_expect_f64vec(head(tail(args)), "f64-vec-axpy")
     y = xae_expect_f64vec(head(tail(tail(args))), "f64-vec-axpy")
-    if (not al_num_eq(f64_vec_len(x), f64_vec_len(y))):
+    if (not al_num_eq(al_len(x), al_len(y))):
         return xae_raise("Index out of bounds")
     else:
         return f64_vec_axpy(a, x, y)
@@ -12427,7 +12415,7 @@ def xae_b_len(args, genv):
     elif isinstance(x, list):
         return al_len(x)
     elif isinstance(x, list):
-        return f64_vec_len(x)
+        return al_len(x)
     elif isinstance(x, list):
         return al_len(x)
     elif isinstance(x, list):
@@ -13624,7 +13612,7 @@ def xae_test_vec():
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_test_mv():
     env = xae_make_env()
-    ok1, env1 = xae_assert_run_ex("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))", [
+    ok1, env1 = xae_assert_run_ex("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))\n           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))\n           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))\n           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))", [
     [3, 2],
     [10, 11, 12, 13],
     [None, None],
@@ -13646,7 +13634,10 @@ def xae_test_mv():
     [3, 5],
     [11, 22, 33],
     [44, 55, 66],
-    [0, 200010000, 200010001]
+    [0, 200010000, 200010001],
+    [2, 1],
+    [2, 2],
+    [2, 1]
 ], env)
     return (
         (
@@ -14873,7 +14864,7 @@ def xae_test_parity():
                                                                                                                 if al_truthy(xae_assert_err("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xae_make_env()))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [5, 1, "a", f64("2.0"), None, [1], 3, "b", 1152921504606846976, f64_vec_from_list(None), True], xae_make_env()))
+                                                                                                            if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [5, 1, "a", f64("2.0"), None, [1], 3, "b", 1152921504606846976, [float(_x) for _x in None], True], xae_make_env()))
                                                                                                             else None
                                                                                                         )
                                                                                                         if al_truthy(xae_assert_run("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827, 9223372036854775808], xae_make_env()))

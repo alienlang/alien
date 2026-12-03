@@ -496,8 +496,10 @@ function xatPreflightLoop(names) {
 function xatPreflight() {
   print("--- dependency preflight (kernel-only core; these tools are optional) ---");
   xatPreflightLoop(["as", "ld", "objdump", "ldd", "python3", "node", "gcc"]);
-  const lp = xatLeanPath();
-  print(("  lean: " + (al_equal(lp, "") ? "MISSING (dependent checks will [SKIP])" : lp)));
+  {
+    const lp = xatLeanPath();
+    print(("  lean: " + (al_equal(lp, "") ? "MISSING (dependent checks will [SKIP])" : lp)));
+  }
   return print("--- end preflight ---");
 }
 

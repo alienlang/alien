@@ -6,7 +6,7 @@
 xa_air_rt_w2s_rev_prepend(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xa_air_rt_w2s_rev_prepend(al_cdr(Xs), [al_car(Xs) | Acc])
+        false -> xa_air_rt_w2s_rev_prepend(al_cdr(Xs), al_cons(al_car(Xs), Acc))
     end.
 
 %% Tail-recursively flattens reversed routine-group lists while preserving routine order.
@@ -5787,6 +5787,9 @@ xa_air_rt_w2s_routines() ->
     ).
 
 %% Alien semantics helpers
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

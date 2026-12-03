@@ -12113,263 +12113,40 @@ xa_rt_bclo_step(Spec) ->
 xa_rt_bclo_steps(Specs, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_rt_bclo_steps(al_cdr(Specs), [xa_rt_bclo_step(al_car(Specs)) | Acc])
+        false -> xa_rt_bclo_steps(al_cdr(Specs), al_cons(xa_rt_bclo_step(al_car(Specs)), Acc))
     end.
 
 %% Macro generating a ->> chain of xa-rt-data-bclo emissions from compact builtin closure specifications.
 % @macro
 xa_rt_bclo_chain(Acc, Specs) ->
-    ['->>' | [Acc | xa_rt_bclo_steps(Specs, nil)]].
+    ['->>' | al_cons(Acc, xa_rt_bclo_steps(Specs, nil))].
 
 %% Emits static builtin closure descriptors for packed f32/i32/u8 vectors and parallel/future combinators.
 xa_rt_emit_builtin_clos_part4_onto(Acc) ->
     xa_rt_bclo_chain(
         Acc,
-        ("f32_vec_make")(2),
-        ("f32_vec_from_list")(1),
-        ("f32_vecp")(1),
-        ("f64_vecp")(1),
-        ("f32_vec_len")(1),
-        ("f32_vec_ref")(2),
-        ("f32_vec_set")(3),
-        ("f32_vec_dot")(2),
-        ("f32_vec_add")(2),
-        ("f32_vec_scale")(2),
-        ("f32_vec_sum")(1),
-        ("i32_vec_make")(2),
-        ("i32_vec_from_list")(1),
-        ("i32_vecp")(1),
-        ("i32_vec_len")(1),
-        ("i32_vec_ref")(2),
-        ("i32_vec_set")(3),
-        ("i32_vec_add")(2),
-        ("i32_vec_dot")(2),
-        ("i32_vec_sum")(1),
-        ("u8_vec_make")(2),
-        ("u8_vec_from_list")(1),
-        ("u8_vecp")(1),
-        ("u8_vec_len")(1),
-        ("u8_vec_ref")(2),
-        ("u8_vec_set")(3),
-        ("u8_vec_find")(3),
-        ("u8_vec_sum")(1),
-        ("pmap_vec")(2),
-        ("pfold")(4),
-        ("par_run")(1),
-        ("future")(1),
-        ("force")(1),
-        ("futurep")(1)
+        [("f32_vec_make")(2), ("f32_vec_from_list")(1), ("f32_vecp")(1), ("f64_vecp")(1), ("f32_vec_len")(1), ("f32_vec_ref")(2), ("f32_vec_set")(3), ("f32_vec_dot")(2), ("f32_vec_add")(2), ("f32_vec_scale")(2), ("f32_vec_sum")(1), ("i32_vec_make")(2), ("i32_vec_from_list")(1), ("i32_vecp")(1), ("i32_vec_len")(1), ("i32_vec_ref")(2), ("i32_vec_set")(3), ("i32_vec_add")(2), ("i32_vec_dot")(2), ("i32_vec_sum")(1), ("u8_vec_make")(2), ("u8_vec_from_list")(1), ("u8_vecp")(1), ("u8_vec_len")(1), ("u8_vec_ref")(2), ("u8_vec_set")(3), ("u8_vec_find")(3), ("u8_vec_sum")(1), ("pmap_vec")(2), ("pfold")(4), ("par_run")(1), ("future")(1), ("force")(1), ("futurep")(1)]
     ).
 
 %% Entry emitter for all static first-class builtin closure objects (core list, numeric, string, HOF, I/O, and chained parts 2..4).
 xa_rt_emit_builtin_clos_onto(Acc) ->
     xa_rt_bclo_chain(
         Acc,
-        ("cons")(2),
-        ("car")(1),
-        ("cdr")(1),
-        ("cadr")(1),
-        ("cddr")(1),
-        ("caar")(1),
-        ("cdar")(1),
-        ("list")(-1),
-        ("null")(1),
-        ("not")(1),
-        ("pairp")(1),
-        ("symbolp")(1),
-        ("stringp")(1),
-        ("numberp")(1),
-        ("functionp")(1),
-        ("eq")(2),
-        ("equal")(2),
-        ("append")(-1),
-        ("reverse")(1),
-        ("length")(1),
-        ("nth")(2),
-        ("elt")(2),
-        ("assoc")(2),
-        ("member")(2),
-        ("add")(-1),
-        ("sub")(-1),
-        ("mul")(-1),
-        ("div")(2, "rt_div2"),
-        ("mod")(2, "rt_mod2"),
-        ("lt")(2),
-        ("gt")(2),
-        ("le")(2),
-        ("ge")(2),
-        ("num_eq")(2),
-        ("string_length")(1),
-        ("string_ref")(2),
-        ("substring")(3),
-        ("string_append")(-1),
-        ("string_downcase")(1),
-        ("char_code")(1),
-        ("string_to_symbol")(1),
-        ("symbol_to_string")(1),
-        ("string_to_number")(1),
-        ("number_to_string")(1),
-        ("funcall")(-1),
-        ("apply")(-1),
-        ("read_file")(1),
-        ("write_file")(2),
-        ("write_stdout")(1),
-        ("read_line")(0),
-        ("cli_args")(0),
-        ("format_sexp")(1),
-        ("format_program")(1),
-        ("parse_lisp")(1),
-        ("print")(-1),
-        ("print_err")(-1),
-        ("xa_try")(1),
-        ("error")(-1),
-        fun xa_rt_emit_builtin_clos_part2_onto/1
+        [("cons")(2), ("car")(1), ("cdr")(1), ("cadr")(1), ("cddr")(1), ("caar")(1), ("cdar")(1), ("list")(-1), ("null")(1), ("not")(1), ("pairp")(1), ("symbolp")(1), ("stringp")(1), ("numberp")(1), ("functionp")(1), ("eq")(2), ("equal")(2), ("append")(-1), ("reverse")(1), ("length")(1), ("nth")(2), ("elt")(2), ("assoc")(2), ("member")(2), ("add")(-1), ("sub")(-1), ("mul")(-1), ("div")(2, "rt_div2"), ("mod")(2, "rt_mod2"), ("lt")(2), ("gt")(2), ("le")(2), ("ge")(2), ("num_eq")(2), ("string_length")(1), ("string_ref")(2), ("substring")(3), ("string_append")(-1), ("string_downcase")(1), ("char_code")(1), ("string_to_symbol")(1), ("symbol_to_string")(1), ("string_to_number")(1), ("number_to_string")(1), ("funcall")(-1), ("apply")(-1), ("read_file")(1), ("write_file")(2), ("write_stdout")(1), ("read_line")(0), ("cli_args")(0), ("format_sexp")(1), ("format_program")(1), ("parse_lisp")(1), ("print")(-1), ("print_err")(-1), ("xa_try")(1), ("error")(-1), fun xa_rt_emit_builtin_clos_part2_onto/1]
     ).
 
 %% Emits static builtin closure descriptors for vectors, maps, bytes, actors, fx* ops, OS syscalls, JIT, and Unix sockets.
 xa_rt_emit_builtin_clos_part2_onto(Acc) ->
     xa_rt_bclo_chain(
         Acc,
-        ("vec")(-1),
-        ("vec_ref")(2),
-        ("vec_set")(3),
-        ("vec_len")(1),
-        ("vecp")(1),
-        ("make_map")(0),
-        ("map_get")(2),
-        ("map_put")(3),
-        ("map_has")(2),
-        ("map_del")(2),
-        ("map_len")(1),
-        ("map_keys")(1),
-        ("mapp")(1),
-        ("bytes_byte")(1),
-        ("bytes_u32")(1),
-        ("bytes_u64")(1),
-        ("bytes_concat")(1),
-        ("bytes_patch_u32")(3),
-        ("bytes_write_file")(3),
-        ("spawn")(2),
-        ("self")(0),
-        ("pidp")(1),
-        ("send")(2),
-        ("recv")(0),
-        ("recv_timeout")(1),
-        ("recv_mbox_raw")(1),
-        ("recv_deadline")(1),
-        ("recv_stash_put")(1),
-        ("recv_stash_take")(0),
-        ("monitor")(1),
-        ("node_listen")(2),
-        ("node_connect")(3),
-        ("make_pid")(2),
-        ("char_code_at")(2),
-        ("string_eq_at")(3),
-        ("string_find")(3),
-        ("string_join")(2),
-        ("xa_jit_call")(3),
-        ("xa_jit_sandbox")(-1),
-        ("fx_add")(2),
-        ("fx_sub")(-1, "rt_b_fx_sub_v"),
-        ("fx_mul")(2),
-        ("fx_div")(2),
-        ("fx_mod")(2),
-        ("fx_lt")(2),
-        ("fx_gt")(2),
-        ("fx_le")(2),
-        ("fx_ge")(2),
-        ("fx_eq")(2),
-        ("fxand")(2),
-        ("fxor")(2),
-        ("fxxor")(2),
-        ("fxshl")(2),
-        ("fxshr")(2),
-        ("sys_argv")(0),
-        ("sys_stat")(1),
-        ("sys_lstat")(1),
-        ("sys_readlink")(1),
-        ("sys_getcwd")(0),
-        ("append_file")(2),
-        ("sys_mkdir")(1),
-        ("sys_rename")(2),
-        ("sys_unlink")(1),
-        ("sys_time_ns")(0),
-        ("sys_readdir")(1),
-        ("sys_exec")(2),
-        ("proc_spawn")(1),
-        ("proc_write")(2),
-        ("proc_read_line")(1),
-        ("proc_wait")(1),
-        ("bytes_u32_at")(2),
-        ("bytes_u64_at")(2),
-        ("mmap_file")(1),
-        ("f64_vec_axpy")(3),
-        ("xa_jit_sandbox_stats")(-1),
-        ("unix_listen")(1),
-        ("unix_accept")(1),
-        ("unix_connect")(1),
-        ("unix_read_line_bounded")(3),
-        ("unix_read_line")(1),
-        ("unix_write_bounded")(3),
-        ("unix_write")(2),
-        ("unix_close")(1),
-        ("write_elf_raw")(2),
-        fun xa_rt_emit_builtin_clos_part3_onto/1
+        [("vec")(-1), ("vec_ref")(2), ("vec_set")(3), ("vec_len")(1), ("vecp")(1), ("make_map")(0), ("map_get")(2), ("map_put")(3), ("map_has")(2), ("map_del")(2), ("map_len")(1), ("map_keys")(1), ("mapp")(1), ("bytes_byte")(1), ("bytes_u32")(1), ("bytes_u64")(1), ("bytes_concat")(1), ("bytes_patch_u32")(3), ("bytes_write_file")(3), ("spawn")(2), ("self")(0), ("pidp")(1), ("send")(2), ("recv")(0), ("recv_timeout")(1), ("recv_mbox_raw")(1), ("recv_deadline")(1), ("recv_stash_put")(1), ("recv_stash_take")(0), ("monitor")(1), ("node_listen")(2), ("node_connect")(3), ("make_pid")(2), ("char_code_at")(2), ("string_eq_at")(3), ("string_find")(3), ("string_join")(2), ("xa_jit_call")(3), ("xa_jit_sandbox")(-1), ("fx_add")(2), ("fx_sub")(-1, "rt_b_fx_sub_v"), ("fx_mul")(2), ("fx_div")(2), ("fx_mod")(2), ("fx_lt")(2), ("fx_gt")(2), ("fx_le")(2), ("fx_ge")(2), ("fx_eq")(2), ("fxand")(2), ("fxor")(2), ("fxxor")(2), ("fxshl")(2), ("fxshr")(2), ("sys_argv")(0), ("sys_stat")(1), ("sys_lstat")(1), ("sys_readlink")(1), ("sys_getcwd")(0), ("append_file")(2), ("sys_mkdir")(1), ("sys_rename")(2), ("sys_unlink")(1), ("sys_time_ns")(0), ("sys_readdir")(1), ("sys_exec")(2), ("proc_spawn")(1), ("proc_write")(2), ("proc_read_line")(1), ("proc_wait")(1), ("bytes_u32_at")(2), ("bytes_u64_at")(2), ("mmap_file")(1), ("f64_vec_axpy")(3), ("xa_jit_sandbox_stats")(-1), ("unix_listen")(1), ("unix_accept")(1), ("unix_connect")(1), ("unix_read_line_bounded")(3), ("unix_read_line")(1), ("unix_write_bounded")(3), ("unix_write")(2), ("unix_close")(1), ("write_elf_raw")(2), fun xa_rt_emit_builtin_clos_part3_onto/1]
     ).
 
 %% Emits static builtin closure descriptors for byte scanners, slices, f64/i64 vecs, pmap, and polymorphic len/at/put/str/sym/int.
 xa_rt_emit_builtin_clos_part3_onto(Acc) ->
     xa_rt_bclo_chain(
         Acc,
-        ("bytes_skip_ws")(2),
-        ("bytes_scan_atom")(2),
-        ("bytes_find_byte")(3),
-        ("bytes_i64_at")(2),
-        ("slice")(3),
-        ("slicep")(1),
-        ("slice_len")(1),
-        ("slice_ref")(2),
-        ("slice_to_string")(1),
-        ("slice_to_symbol")(1),
-        ("slice_eq")(2),
-        ("map_from_pairs")(1),
-        ("map_merge")(2),
-        ("f64_vec_from_list")(1),
-        ("f64_vec_len")(1),
-        ("f64_vec_ref")(2),
-        ("f64_vec_dot")(2),
-        ("f64")(1),
-        ("f64_to_int")(1),
-        ("f64_to_str")(1),
-        ("f64p")(1),
-        ("f64_add")(2),
-        ("f64_sub")(2),
-        ("f64_mul")(2),
-        ("f64_div")(2),
-        ("f64_sqrt")(1),
-        ("f64_lt")(2),
-        ("f64_gt")(2),
-        ("f64_eq")(2),
-        ("pmap")(2),
-        ("len")(1),
-        ("at")(2),
-        ("put")(3),
-        ("str")(1),
-        ("sym")(1),
-        ("int")(1),
-        ("i64_vecp")(1),
-        ("i64_vec_len")(1),
-        ("i64_vec_make")(2),
-        ("i64_vec_from_list")(1),
-        ("i64_vec_ref")(2),
-        ("i64_vec_set")(3),
-        ("i64_vec_sum")(1),
-        ("f64_vec_add")(2),
-        ("f64_vec_mul")(2),
-        ("f64_vec_scale")(2),
-        ("f64_vec_sum")(1),
-        ("f64_vec_set")(3),
-        fun xa_rt_emit_builtin_clos_part4_onto/1
+        [("bytes_skip_ws")(2), ("bytes_scan_atom")(2), ("bytes_find_byte")(3), ("bytes_i64_at")(2), ("slice")(3), ("slicep")(1), ("slice_len")(1), ("slice_ref")(2), ("slice_to_string")(1), ("slice_to_symbol")(1), ("slice_eq")(2), ("map_from_pairs")(1), ("map_merge")(2), ("f64_vec_from_list")(1), ("f64_vec_len")(1), ("f64_vec_ref")(2), ("f64_vec_dot")(2), ("f64")(1), ("f64_to_int")(1), ("f64_to_str")(1), ("f64p")(1), ("f64_add")(2), ("f64_sub")(2), ("f64_mul")(2), ("f64_div")(2), ("f64_sqrt")(1), ("f64_lt")(2), ("f64_gt")(2), ("f64_eq")(2), ("pmap")(2), ("len")(1), ("at")(2), ("put")(3), ("str")(1), ("sym")(1), ("int")(1), ("i64_vecp")(1), ("i64_vec_len")(1), ("i64_vec_make")(2), ("i64_vec_from_list")(1), ("i64_vec_ref")(2), ("i64_vec_set")(3), ("i64_vec_sum")(1), ("f64_vec_add")(2), ("f64_vec_mul")(2), ("f64_vec_scale")(2), ("f64_vec_sum")(1), ("f64_vec_set")(3), fun xa_rt_emit_builtin_clos_part4_onto/1]
     ).
 
 %% Macro helper expanding (:range pfx lo hi) into sequential numbered runtime symbol names.
@@ -12377,18 +12154,18 @@ xa_rt_emit_builtin_clos_part3_onto(Acc) ->
 xa_rt_jit_range(Pfx, Lo, Hi, Acc) ->
     case (Lo > Hi) of
         true -> Acc;
-        false -> xa_rt_jit_range(Pfx, al_wrap((Lo + 1)), Hi, [(Pfx ++ al_str(Lo)) | Acc])
+        false -> xa_rt_jit_range(Pfx, al_wrap((Lo + 1)), Hi, al_cons((Pfx ++ al_str(Lo)), Acc))
     end.
 
 %% Macro helper converting mixed literal strings and (:range ...) specs into a quoted (list ...) form.
 % local
 xa_rt_jit_exp_list(Specs, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
-        true -> [list | lists:reverse(Acc)];
+        true -> al_cons(list, lists:reverse(Acc));
         false ->
             S = al_car(Specs),
             case is_list(S) of
-                true -> xa_rt_jit_exp_list(al_cdr(Specs), [S | Acc]);
+                true -> xa_rt_jit_exp_list(al_cdr(Specs), al_cons(S, Acc));
                 false -> case ((is_list(S) andalso S =/= []) andalso
                     is_atom(al_car(S)) andalso
                     (string:lowercase(al_str(al_car(S))) =:= ":range") andalso
@@ -12414,11 +12191,11 @@ xa_rt_jit_sym_list(Specs) ->
 % local
 xa_rt_jit_bc_split(Specs, Bacc, Cacc) ->
     case (Specs =:= nil orelse Specs =:= []) of
-        true -> [[list | lists:reverse(Bacc)] | [list | lists:reverse(Cacc)]];
+        true -> [al_cons(list, lists:reverse(Bacc)) | al_cons(list, lists:reverse(Cacc))];
         false ->
             S = al_car(Specs),
             case is_list(S) of
-                true -> xa_rt_jit_bc_split(al_cdr(Specs), [("rt_b_" ++ S) | Bacc], [("rt_clo_" ++ S) | Cacc]);
+                true -> xa_rt_jit_bc_split(al_cdr(Specs), al_cons(("rt_b_" ++ S), Bacc), al_cons(("rt_clo_" ++ S), Cacc));
                 false -> case ((is_list(S) andalso S =/= []) andalso
                     is_atom(al_car(S)) andalso
                     al_pairp(al_cdr(S)) andalso
@@ -12427,13 +12204,13 @@ xa_rt_jit_bc_split(Specs, Bacc, Cacc) ->
                     true -> Tag = string:lowercase(al_str(al_car(S))),
                     Nm = al_car(al_cdr(S)),
                     case (Tag =:= ":b") of
-                        true -> xa_rt_jit_bc_split(al_cdr(Specs), [("rt_b_" ++ Nm) | Bacc], Cacc);
+                        true -> xa_rt_jit_bc_split(al_cdr(Specs), al_cons(("rt_b_" ++ Nm), Bacc), Cacc);
                         false -> case (Tag =:= ":c") of
-                            true -> xa_rt_jit_bc_split(al_cdr(Specs), Bacc, [("rt_clo_" ++ Nm) | Cacc]);
+                            true -> xa_rt_jit_bc_split(al_cdr(Specs), Bacc, al_cons(("rt_clo_" ++ Nm), Cacc));
                             false -> case (Tag =:= ":b-raw") of
-                                true -> xa_rt_jit_bc_split(al_cdr(Specs), [Nm | Bacc], Cacc);
+                                true -> xa_rt_jit_bc_split(al_cdr(Specs), al_cons(Nm, Bacc), Cacc);
                                 false -> case (Tag =:= ":c-raw") of
-                                    true -> xa_rt_jit_bc_split(al_cdr(Specs), Bacc, [Nm | Cacc]);
+                                    true -> xa_rt_jit_bc_split(al_cdr(Specs), Bacc, al_cons(Nm, Cacc));
                                     false -> error(("xa-rt-def-jit-bc-group: unknown tag " ++ Tag))
                                 end
                             end
@@ -12455,7 +12232,7 @@ xa_rt_def_jit_bc_group(Bname, Cname, Specs) ->
 xa_rt_jit_cat_pfx(Pfx, Sfxs, Acc) ->
     case (Sfxs =:= nil orelse Sfxs =:= []) of
         true -> Acc;
-        false -> xa_rt_jit_cat_pfx(Pfx, al_cdr(Sfxs), [(Pfx ++ al_car(Sfxs)) | Acc])
+        false -> xa_rt_jit_cat_pfx(Pfx, al_cdr(Sfxs), al_cons((Pfx ++ al_car(Sfxs)), Acc))
     end.
 
 %% Macro defining a single thunk returning both rt_b_* and rt_clo_* JIT symbol names for a suffix list.
@@ -12463,101 +12240,11 @@ xa_rt_jit_cat_pfx(Pfx, Sfxs, Acc) ->
 xa_rt_def_jit_bc_cat(Name, Sfxs) ->
     Acc1 = xa_rt_jit_cat_pfx("rt_b_", Sfxs, nil),
     Acc2 = xa_rt_jit_cat_pfx("rt_clo_", Sfxs, Acc1),
-    [def, Name, nil, [list | lists:reverse(Acc2)]].
+    [def, Name, nil, al_cons(list, lists:reverse(Acc2))].
 
 %% Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 xa_rt_jit_syms_core() ->
-    xa_rt_jit_sym_list(
-        "xa_bss_base",
-        "rt_val_t",
-        "rt_val_empty_str",
-        "rt_val_empty_map",
-        "rt_alloc",
-        "rt_cons_slow",
-        "rt_alloc_cell",
-        "rt_sandbox_fuel_err",
-        "rt_sandbox_mem_err",
-        "rt_sandbox_tick",
-        "rt_sb_stack_err",
-        "rt_sandbox_stack_err",
-        "rt_sb_cap_err",
-        "rt_sb_chk_cap",
-        "rt_cell_set",
-        "rt_rem_slot",
-        "rt_memcpy_fast",
-        "rt_alloc_clo",
-        "rt_call_clo",
-        "rt_tail_guard",
-        "rt_tail_guard_chk",
-        "rt_unwind_return",
-        "rt_intern_buf",
-        "rt_cstr_to_num",
-        "rt_add2",
-        "rt_sub2",
-        "rt_mul2",
-        "rt_div2",
-        "rt_mod2",
-        "rt_neg",
-        "rt_cmp",
-        "rt_cmp_i",
-        "rt_equal_bool",
-        "rt_str_append2",
-        "rt_parse_lisp",
-        "rt_parse_lisp_val",
-        "rt_val_to_i64",
-        "rt_val_to_raw_i64",
-        "rt_i64_to_val",
-        "rt_f64_box_slow",
-        "rt_map_get_str_range",
-        "rt_str_range_eq",
-        "rt_str_range_to_sym",
-        "rt_b_write_elf_raw",
-        "rt_clo_write_elf_raw",
-        "rt_err_type",
-        a__range("rt_err_i64_r", 0, 7),
-        "rt_err_i64raw_ovf",
-        a__range("rt_err_i64_r", 8, 15),
-        "rt_bytes_notstr",
-        "rt_ux_notnum",
-        "rt_str_range_to_str",
-        "rt_slice_chk",
-        "rt_err_unbound",
-        "rt_err_not_num",
-        "rt_prim_oob",
-        "rt_err_arity",
-        "rt_err_catch_depth",
-        "rt_err_arena_depth",
-        "rt_arena_enter",
-        "rt_arena_exit",
-        "rt_arena_exit_mv",
-        "rt_arena_unwind_to",
-        "rt_f64_xmm0_to_int",
-        "rt_f64_to_str_raw",
-        "rt_b_print_err",
-        "rt_clo_print_err",
-        "rt_b_xa_try",
-        "rt_clo_xa_try",
-        "xfn___xa_parse_lisp",
-        "xfn___xa_format_sexp",
-        "xfn___xa_format_program",
-        "xfn___xa_sort_keys",
-        "xfn___xa_f64_parse",
-        "rt_has_avx2_fma",
-        "rt_has_sha_ni",
-        "rt_pool_run_avx2",
-        "rt_b_f64_vec_set",
-        "rt_clo_f64_vec_set",
-        "rt_fbip_i64_vec_set",
-        "rt_fbip_vec_set",
-        "rt_fbip_f64_vec_set",
-        "rt_fbip_f32_vec_set",
-        "rt_fbip_i32_vec_set",
-        "rt_fbip_u8_vec_set",
-        "rt_fbip_f64_vec_axpy",
-        "rt_fbip_map_put",
-        "rt_fbip_reverse",
-        "rt_b_bytes_find_byte_raw"
-    ).
+    xa_rt_jit_sym_list(["xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", a__range("rt_err_i64_r", 0, 7), "rt_err_i64raw_ovf", a__range("rt_err_i64_r", 8, 15), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw"]).
 
 %% Tail-recursively concatenates reversed lists of JIT symbol names into one flat list.
 xa_rt_jit_concat_rev(Revlists, Acc) ->
@@ -19128,261 +18815,36 @@ al_toplevel() ->
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b1',
         'xa-rt-jit-syms-c1',
-        "cons",
-        "car",
-        "cdr",
-        "cadr",
-        "cddr",
-        "caar",
-        "cdar",
-        "list",
-        "null",
-        "not",
-        "pairp",
-        "symbolp",
-        "stringp",
-        "numberp",
-        "functionp",
-        "eq",
-        "equal",
-        "append",
-        "reverse",
-        "length",
-        "nth",
-        "elt",
-        "assoc",
-        "member",
-        "add",
-        "sub",
-        a__c("mul")
+        ["cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "add", "sub", a__c("mul")]
     ),
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b2',
         'xa-rt-jit-syms-c2',
-        a__b("mul"),
-        a__c("div"),
-        a__c("mod"),
-        "lt",
-        "gt",
-        "le",
-        "ge",
-        "num_eq",
-        "string_length",
-        "string_ref",
-        "substring",
-        "string_append",
-        "string_downcase",
-        "char_code",
-        "string_to_symbol",
-        "symbol_to_string",
-        "string_to_number",
-        "number_to_string",
-        "funcall",
-        "apply",
-        a__b_raw("rt_apply_tp"),
-        "read_file",
-        "write_file",
-        "write_stdout",
-        "read_line",
-        "cli_args",
-        "format_sexp",
-        "format_program",
-        "parse_lisp",
-        "print",
-        "error"
+        [a__b("mul"), a__c("div"), a__c("mod"), "lt", "gt", "le", "ge", "num_eq", "string_length", "string_ref", "substring", "string_append", "string_downcase", "char_code", "string_to_symbol", "symbol_to_string", "string_to_number", "number_to_string", "funcall", "apply", a__b_raw("rt_apply_tp"), "read_file", "write_file", "write_stdout", "read_line", "cli_args", "format_sexp", "format_program", "parse_lisp", "print", "error"]
     ),
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b3',
         'xa-rt-jit-syms-c3',
-        "vec",
-        "vec_ref",
-        "vec_set",
-        "vec_len",
-        "vecp",
-        "make_map",
-        "map_get",
-        "map_put",
-        "map_has",
-        "map_del",
-        "map_len",
-        "map_keys",
-        "mapp",
-        "bytes_byte",
-        "bytes_u32",
-        "bytes_u64",
-        "bytes_concat",
-        "bytes_patch_u32",
-        "bytes_write_file"
+        ["vec", "vec_ref", "vec_set", "vec_len", "vecp", "make_map", "map_get", "map_put", "map_has", "map_del", "map_len", "map_keys", "mapp", "bytes_byte", "bytes_u32", "bytes_u64", "bytes_concat", "bytes_patch_u32", "bytes_write_file"]
     ),
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b4',
         'xa-rt-jit-syms-c4',
-        "spawn",
-        "self",
-        "pidp",
-        "send",
-        "recv",
-        "recv_timeout",
-        "recv_stash_take",
-        "recv_stash_put",
-        "recv_deadline",
-        "recv_mbox_raw",
-        "monitor",
-        "node_listen",
-        "node_connect",
-        "make_pid",
-        "char_code_at",
-        "string_eq_at",
-        "string_find",
-        "string_join",
-        "xa_jit_call",
-        "xa_jit_sandbox",
-        "fx_add",
-        "fx_sub",
-        a__b("fx_sub_v"),
-        "fx_mul",
-        "fx_div",
-        "fx_mod",
-        "fx_lt",
-        "fx_gt",
-        "fx_le",
-        "fx_ge",
-        "fx_eq",
-        "fxand",
-        "fxor",
-        "fxxor",
-        "fxshl",
-        "fxshr",
-        "sys_argv",
-        "sys_stat",
-        "sys_lstat",
-        "sys_readlink",
-        "sys_getcwd",
-        "append_file",
-        "sys_mkdir",
-        "sys_rename",
-        "sys_unlink",
-        "sys_time_ns",
-        "sys_readdir",
-        "sys_exec",
-        "proc_spawn",
-        "proc_write",
-        "proc_read_line",
-        "proc_wait",
-        "bytes_u32_at",
-        "bytes_u64_at"
+        ["spawn", "self", "pidp", "send", "recv", "recv_timeout", "recv_stash_take", "recv_stash_put", "recv_deadline", "recv_mbox_raw", "monitor", "node_listen", "node_connect", "make_pid", "char_code_at", "string_eq_at", "string_find", "string_join", "xa_jit_call", "xa_jit_sandbox", "fx_add", "fx_sub", a__b("fx_sub_v"), "fx_mul", "fx_div", "fx_mod", "fx_lt", "fx_gt", "fx_le", "fx_ge", "fx_eq", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "sys_argv", "sys_stat", "sys_lstat", "sys_readlink", "sys_getcwd", "append_file", "sys_mkdir", "sys_rename", "sys_unlink", "sys_time_ns", "sys_readdir", "sys_exec", "proc_spawn", "proc_write", "proc_read_line", "proc_wait", "bytes_u32_at", "bytes_u64_at"]
     ),
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b5',
         'xa-rt-jit-syms-c5',
-        "bytes_skip_ws",
-        "bytes_scan_atom",
-        "bytes_find_byte",
-        "bytes_i64_at",
-        "slice",
-        "slicep",
-        "slice_len",
-        "slice_ref",
-        "slice_to_string",
-        "slice_to_symbol",
-        "slice_eq",
-        "map_from_pairs",
-        "map_merge",
-        "f64_vec_from_list",
-        "f64_vec_len",
-        "f64_vec_ref",
-        "f64_vec_dot",
-        "f64",
-        "f64_to_int",
-        "f64_to_str",
-        "f64p",
-        "f64_add",
-        "f64_sub",
-        "f64_mul",
-        "f64_div",
-        "f64_sqrt",
-        "f64_lt",
-        "f64_gt",
-        "f64_eq",
-        "pmap",
-        "len",
-        "at",
-        "put",
-        "str",
-        "sym",
-        "int",
-        a__b("map_get_raw"),
-        a__b("map_has_raw"),
-        a__b("map_get_sym_raw"),
-        a__b("map_has_sym_raw"),
-        "i64_vecp",
-        "i64_vec_len",
-        "i64_vec_make",
-        "i64_vec_from_list",
-        "i64_vec_ref",
-        "i64_vec_set",
-        "i64_vec_sum",
-        "f64_vec_add",
-        "f64_vec_mul",
-        "f64_vec_scale",
-        "f64_vec_sum",
-        "f64_vec_axpy",
-        "mmap_file",
-        "xa_jit_sandbox_stats",
-        "xa_jit_sandbox_isolated",
-        "unix_listen",
-        "unix_accept",
-        "unix_connect",
-        "unix_read_line",
-        "unix_read_line_bounded",
-        "unix_write",
-        "unix_write_bounded",
-        "unix_close",
-        a__b("sha256"),
-        a__b_raw("rt_clo_sha256"),
-        a__b("hmac_sha256"),
-        a__b_raw("rt_clo_hmac_sha256")
+        ["bytes_skip_ws", "bytes_scan_atom", "bytes_find_byte", "bytes_i64_at", "slice", "slicep", "slice_len", "slice_ref", "slice_to_string", "slice_to_symbol", "slice_eq", "map_from_pairs", "map_merge", "f64_vec_from_list", "f64_vec_len", "f64_vec_ref", "f64_vec_dot", "f64", "f64_to_int", "f64_to_str", "f64p", "f64_add", "f64_sub", "f64_mul", "f64_div", "f64_sqrt", "f64_lt", "f64_gt", "f64_eq", "pmap", "len", "at", "put", "str", "sym", "int", a__b("map_get_raw"), a__b("map_has_raw"), a__b("map_get_sym_raw"), a__b("map_has_sym_raw"), "i64_vecp", "i64_vec_len", "i64_vec_make", "i64_vec_from_list", "i64_vec_ref", "i64_vec_set", "i64_vec_sum", "f64_vec_add", "f64_vec_mul", "f64_vec_scale", "f64_vec_sum", "f64_vec_axpy", "mmap_file", "xa_jit_sandbox_stats", "xa_jit_sandbox_isolated", "unix_listen", "unix_accept", "unix_connect", "unix_read_line", "unix_read_line_bounded", "unix_write", "unix_write_bounded", "unix_close", a__b("sha256"), a__b_raw("rt_clo_sha256"), a__b("hmac_sha256"), a__b_raw("rt_clo_hmac_sha256")]
     ),
     xa_rt_def_jit_bc_group(
         'xa-rt-jit-syms-b6',
         'xa-rt-jit-syms-c6',
-        "f32_vec_make",
-        "f32_vec_from_list",
-        "f32_vecp",
-        "f64_vecp",
-        "f32_vec_len",
-        "f32_vec_ref",
-        "f32_vec_set",
-        "f32_vec_dot",
-        "f32_vec_add",
-        "f32_vec_scale",
-        "f32_vec_sum",
-        "i32_vec_make",
-        "i32_vec_from_list",
-        "i32_vecp",
-        "i32_vec_len",
-        "i32_vec_ref",
-        "i32_vec_set",
-        "i32_vec_add",
-        "i32_vec_dot",
-        "i32_vec_sum",
-        "u8_vec_make",
-        "u8_vec_from_list",
-        "u8_vecp",
-        "u8_vec_len",
-        "u8_vec_ref",
-        "u8_vec_set",
-        "u8_vec_find",
-        "u8_vec_sum"
+        ["f32_vec_make", "f32_vec_from_list", "f32_vecp", "f64_vecp", "f32_vec_len", "f32_vec_ref", "f32_vec_set", "f32_vec_dot", "f32_vec_add", "f32_vec_scale", "f32_vec_sum", "i32_vec_make", "i32_vec_from_list", "i32_vecp", "i32_vec_len", "i32_vec_ref", "i32_vec_set", "i32_vec_add", "i32_vec_dot", "i32_vec_sum", "u8_vec_make", "u8_vec_from_list", "u8_vecp", "u8_vec_len", "u8_vec_ref", "u8_vec_set", "u8_vec_find", "u8_vec_sum"]
     ),
     xa_rt_def_jit_bc_cat(
         'xa-rt-jit-syms-par',
-        "pmap_vec",
-        "pfold",
-        "par_run",
-        "future",
-        "force",
-        "futurep"
+        ["pmap_vec", "pfold", "par_run", "future", "force", "futurep"]
     ).
 
 %% Alien semantics helpers
@@ -19400,6 +18862,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

@@ -58,6 +58,8 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -66,6 +68,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -76,6 +93,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -427,62 +454,77 @@ func xaCmodSetO2(mod any, o2val any) any {
 
 // Updates the FBIP linear-ownership table inside `xcmo2` while preserving all sibling slots.
 func xaCmodSetLintbl(mod any, lintbl any) any {
-	return xaCmodSetO2(mod, []any{
-		xaCmodO2P(mod),
-		lintbl,
-		xaCmodTyptbl(mod),
-		xaCmodCflags(mod),
-		xaCmodRetguard(mod),
-		xaCmodExtra(mod),
-	})
+	return xaCmodSetO2(
+		mod,
+		[]any{
+			xaCmodO2P(mod),
+			lintbl,
+			xaCmodTyptbl(mod),
+			xaCmodCflags(mod),
+			xaCmodRetguard(mod),
+			xaCmodExtra(mod),
+		},
+	)
 }
 
 // Updates the gradual type table inside `xcmo2` while preserving all sibling slots.
 func xaCmodSetTyptbl(mod any, typtbl any) any {
-	return xaCmodSetO2(mod, []any{
-		xaCmodO2P(mod),
-		xaCmodLintbl(mod),
-		typtbl,
-		xaCmodCflags(mod),
-		xaCmodRetguard(mod),
-		xaCmodExtra(mod),
-	})
+	return xaCmodSetO2(
+		mod,
+		[]any{
+			xaCmodO2P(mod),
+			xaCmodLintbl(mod),
+			typtbl,
+			xaCmodCflags(mod),
+			xaCmodRetguard(mod),
+			xaCmodExtra(mod),
+		},
+	)
 }
 
 // Updates the compiler-flags tuple inside `xcmo2` while preserving all sibling slots.
 func xaCmodSetCflags(mod any, cflags any) any {
-	return xaCmodSetO2(mod, []any{
-		xaCmodO2P(mod),
-		xaCmodLintbl(mod),
-		xaCmodTyptbl(mod),
-		cflags,
-		xaCmodRetguard(mod),
-		xaCmodExtra(mod),
-	})
+	return xaCmodSetO2(
+		mod,
+		[]any{
+			xaCmodO2P(mod),
+			xaCmodLintbl(mod),
+			xaCmodTyptbl(mod),
+			cflags,
+			xaCmodRetguard(mod),
+			xaCmodExtra(mod),
+		},
+	)
 }
 
 // Updates the return-guard metadata inside `xcmo2` while preserving all sibling slots.
 func xaCmodSetRetguard(mod any, rg any) any {
-	return xaCmodSetO2(mod, []any{
-		xaCmodO2P(mod),
-		xaCmodLintbl(mod),
-		xaCmodTyptbl(mod),
-		xaCmodCflags(mod),
-		rg,
-		xaCmodExtra(mod),
-	})
+	return xaCmodSetO2(
+		mod,
+		[]any{
+			xaCmodO2P(mod),
+			xaCmodLintbl(mod),
+			xaCmodTyptbl(mod),
+			xaCmodCflags(mod),
+			rg,
+			xaCmodExtra(mod),
+		},
+	)
 }
 
 // Updates the extended analysis tuple `(utbl fncaps)` in slot 5 of `xcmo2`.
 func xaCmodSetExtra(mod any, extra any) any {
-	return xaCmodSetO2(mod, []any{
-		xaCmodO2P(mod),
-		xaCmodLintbl(mod),
-		xaCmodTyptbl(mod),
-		xaCmodCflags(mod),
-		xaCmodRetguard(mod),
-		extra,
-	})
+	return xaCmodSetO2(
+		mod,
+		[]any{
+			xaCmodO2P(mod),
+			xaCmodLintbl(mod),
+			xaCmodTyptbl(mod),
+			xaCmodCflags(mod),
+			xaCmodRetguard(mod),
+			extra,
+		},
+	)
 }
 
 // Extracts the affine/linear uniqueness (`!T`) ownership table from the module's extra payload.
@@ -758,9 +800,17 @@ func xaStrCaseClauses(v any, cls any, acc any) any {
 			} else if stringp(pat) {
 				return xaStrCaseClauses(v, alTail(cls), alCons(alCons([]any{alSym("equal"), v, pat}, body), acc))
 			} else if (pairp(pat) && (alTail(pat) == nil) && stringp(alHead(pat))) {
-				return xaStrCaseClauses(v, alTail(cls), alCons(alCons([]any{alSym("equal"), v, alHead(pat)}, body), acc))
+				return xaStrCaseClauses(
+					v,
+					alTail(cls),
+					alCons(alCons([]any{alSym("equal"), v, alHead(pat)}, body), acc),
+				)
 			} else if pairp(pat) {
-				return xaStrCaseClauses(v, alTail(cls), alCons(alCons(alCons(alSym("or"), xaStrEqList(v, pat, nil)), body), acc))
+				return xaStrCaseClauses(
+					v,
+					alTail(cls),
+					alCons(alCons(alCons(alSym("or"), xaStrEqList(v, pat, nil)), body), acc),
+				)
 			} else {
 				panic("xa-str-case: invalid key pattern")
 			}
@@ -806,7 +856,33 @@ func xaStrCase(v any, clauses ...any) any {
 
 // Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 func xaCmodNew() any {
-	return makeXaCmod(nil, nil, 1, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, "", true, nil)
+	return makeXaCmod(
+		nil,
+		nil,
+		1,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		"",
+		true,
+		nil,
+	)
 }
 
 // Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 22-slot metadata vector.
@@ -1809,7 +1885,45 @@ func xaBuiltinTypeCtorP(s any) any {
 
 // Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 func xaBuiltinTypeNameP(s any) any {
-	return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import")
+	return xaStrIn(
+		s,
+		"any",
+		"t",
+		"nil",
+		"_",
+		"i64",
+		"int",
+		"fixnum",
+		"f64",
+		"float",
+		"bool",
+		"boolean",
+		"str",
+		"string",
+		"sym",
+		"symbol",
+		"slice",
+		"f64-vec",
+		"i64-vec",
+		"f32-vec",
+		"i32-vec",
+		"u8-vec",
+		"vec",
+		"vector",
+		"pvec",
+		"map",
+		"pid",
+		"pair",
+		"list",
+		"fn",
+		"function",
+		"values",
+		"struct",
+		"data",
+		"type",
+		"module",
+		"import",
+	)
 }
 
 // Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
@@ -1821,7 +1935,11 @@ func xaSplitModPrefixLoop(s string, i int64, last int64) XaCompAnaStrPair {
 			return alCons(alSub(s, 0, (last + 1)), alSub(s, (last + 1), alLen(s)))
 		}
 	} else {
-		return xaSplitModPrefixLoop(s, (i + 1), func() any { if alEqual(alAt(s, i), 47) { return i }; return last }())
+		return xaSplitModPrefixLoop(
+			s,
+			(i + 1),
+			func() any { if alEqual(alAt(s, i), 47) { return i }; return last }(),
+		)
 	}
 }
 
@@ -2034,19 +2152,40 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 			td := xaLookupTdeclInfo(s, stbl, isstypes)
 			if ((!(td == nil)) && (nth(1, td) > 0)) {
 				if alEqual(nth(1, td), argc) {
-					return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+					return xaIsTypeExprLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						strict,
+					)
 				} else {
 					return nil
 				}
 			} else if alEqual(s, "!vec") {
 				if ((intarg == nil) && alEqual(argc, 1)) {
-					return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+					return xaIsTypeExprLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						strict,
+					)
 				} else {
 					return nil
 				}
 			} else if alEqual(s, "!map") {
 				if ((intarg == nil) && alEqual(argc, 2)) {
-					return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+					return xaIsTypeExprLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						strict,
+					)
 				} else {
 					return nil
 				}
@@ -2059,24 +2198,52 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 					}
 				} else if (alEqual(s, "vec") || alEqual(s, "list") || alEqual(s, "pvec")) {
 					if alEqual(argc, 1) {
-						return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+						return xaIsTypeExprLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+							strict,
+						)
 					} else {
 						return nil
 					}
 				} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 					if alEqual(argc, 2) {
-						return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+						return xaIsTypeExprLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+							strict,
+						)
 					} else {
 						return nil
 					}
 				} else if alEqual(s, "values") {
 					if (argc >= 1) {
-						return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
+						return xaIsTypeExprLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+							strict,
+						)
 					} else {
 						return nil
 					}
 				} else if (alEqual(argc, 2) && alTruthy(xaProperListP(alHead(args)))) {
-					return xaIsTypeExprLoop(xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)), stbl, isstypes, tpset, allow_alltp, strict)
+					return xaIsTypeExprLoop(
+						xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						strict,
+					)
 				} else {
 					return nil
 				}
@@ -2161,14 +2328,26 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else {
 					_ub := xaTypeUniqueBase(expr)
-					return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+					)
 				}
 			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
 				want := nth(1, td)
 				if (!(alEqual(want, got))) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
 				} else {
-					return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+					)
 				}
 			} else if alTruthy(xaBuiltinTypeCtorP(hs)) {
 				if alEqual(hs, "struct") {
@@ -2181,25 +2360,49 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 					if (!(alEqual(got, 1))) {
 						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 1 type argument, got ", alStr(got)))))
 					} else {
-						return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+						return xaNormTypeValidateLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+						)
 					}
 				} else if (alEqual(hs, "map") || alEqual(hs, "pair")) {
 					if (!(alEqual(got, 2))) {
 						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 2 type arguments, got ", alStr(got)))))
 					} else {
-						return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+						return xaNormTypeValidateLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+						)
 					}
 				} else if alEqual(hs, "values") {
 					if (got < 1) {
 						panic("Type error: Type values expects at least 1 type argument, got 0")
 					} else {
-						return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+						return xaNormTypeValidateLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+						)
 					}
 				} else if alEqual(hs, "fn") {
 					if ((!(alEqual(got, 2))) || (xaProperListP(alHead(args)) == nil)) {
 						panic("Type error: invalid fn type specifier")
 					} else {
-						return xaNormTypeValidateLoop(xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)), stbl, isstypes, tpset, allow_alltp)
+						return xaNormTypeValidateLoop(
+							xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+						)
 					}
 				} else {
 					panic(alCat("Type error: invalid type expression ", alStr(expr)))
@@ -2215,7 +2418,13 @@ func xaNormTypeValidateLoop(stk any, stbl any, isstypes any, tpset any, allow_al
 				if (!(alEqual(want, got))) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
 				} else {
-					return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+					return xaNormTypeValidateLoop(
+						xaPushTargsTag(reverse(args), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+					)
 				}
 			}
 		} else {
@@ -2560,13 +2769,49 @@ func xaTypStructAllI64P(st any, mod any) any {
 // Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 func xaTypBuiltinRetFix(hname any, argc any) any {
 	if alEqual(argc, 1) {
-		if alTruthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"fx-",
+			"string-length",
+			"char-code",
+			"length",
+			"vec-len",
+			"len",
+			"map-len",
+			"pvec-len",
+			"slice-len",
+			"f64-vec-len",
+			"i64-vec-len",
+			"f32-vec-len",
+			"i32-vec-len",
+			"u8-vec-len",
+			"u8-vec-sum",
+		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"fx-",
+			"fx+",
+			"fx*",
+			"fx/",
+			"fxmod",
+			"fxand",
+			"fxor",
+			"fxxor",
+			"fxshl",
+			"fxshr",
+			"char-code-at",
+			"byte",
+			"bytes-skip-ws",
+			"bytes-scan-atom",
+			"slice-ref",
+			"i32-vec-ref",
+			"u8-vec-ref",
+		)) {
 			return 1
 		} else {
 			return 0
@@ -2585,13 +2830,56 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
 	if alEqual(argc, 1) {
-		if alTruthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"null",
+			"not",
+			"pairp",
+			"numberp",
+			"stringp",
+			"symbolp",
+			"vecp",
+			"pvecp",
+			"mapp",
+			"pidp",
+			"slicep",
+			"f64p",
+			"i64-vecp",
+			"f64-vecp",
+			"f32-vecp",
+			"i32-vecp",
+			"u8-vecp",
+			"functionp",
+			"futurep",
+			"unix-close",
+		)) {
 			return "bool"
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(hname, "eq", "equal", "map-has", "has", "slice-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "=")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"eq",
+			"equal",
+			"map-has",
+			"has",
+			"slice-eq",
+			"unix-write",
+			"fx<",
+			"fx>",
+			"fx<=",
+			"fx>=",
+			"fx=",
+			"f64<",
+			"f64>",
+			"f64=",
+			"<",
+			">",
+			"<=",
+			">=",
+			"=",
+		)) {
 			return "bool"
 		} else {
 			return 0
@@ -2606,7 +2894,18 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 	if alTruthy(xaStrIn(hname, "string-append", "cat")) {
 		return "str"
 	} else if alEqual(argc, 1) {
-		if alTruthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"string-downcase",
+			"number-to-string",
+			"sha256",
+			"symbol-to-string",
+			"slice-to-string",
+			"f64->str",
+			"bytes-concat",
+			"str",
+			"mmap-file",
+		)) {
 			return "str"
 		} else {
 			return 0
@@ -2643,7 +2942,17 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return sr
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
 				(alEqual(argc, 2) &&
-					alTruthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot")))) {
+					alTruthy(xaStrIn(
+						hname,
+						"f64+",
+						"f64-",
+						"f64*",
+						"f64/",
+						"f64-vec-ref",
+						"f64-vec-dot",
+						"f32-vec-ref",
+						"f32-vec-dot",
+					)))) {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -2678,7 +2987,14 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 2) && alEqual(hname, "pvec-push")) ||
 				(alEqual(argc, 3) && alEqual(hname, "pvec-set"))) {
 				return "pvec"
-			} else if (alTruthy(xaStrIn(hname, "vec", "__xa_par_vec", "xa-jit-sandbox", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated")) ||
+			} else if (alTruthy(xaStrIn(
+					hname,
+					"vec",
+					"__xa_par_vec",
+					"xa-jit-sandbox",
+					"xa-jit-sandbox-stats",
+					"xa-jit-sandbox-isolated",
+				)) ||
 				(alEqual(argc, 1) && alEqual(hname, "try-parse-lisp")) ||
 				(alEqual(argc, 2) && alEqual(hname, "pmap-vec")) ||
 				(alEqual(argc, 1) && alEqual(hname, "__xa_par_run")) ||
@@ -2816,7 +3132,10 @@ func xaMacBuildMapPut(kvs any, acc any) any {
 	if ((kvs == nil) || (alTail(kvs) == nil)) {
 		return acc
 	} else {
-		return xaMacBuildMapPut(alTail(alTail(kvs)), []any{alSym("map-put"), acc, alHead(kvs), alHead(alTail(kvs))})
+		return xaMacBuildMapPut(
+			alTail(alTail(kvs)),
+			[]any{alSym("map-put"), acc, alHead(kvs), alHead(alTail(kvs))},
+		)
 	}
 }
 
@@ -2977,7 +3296,35 @@ func xaRetPredHeadP(p0 any) any {
 			return alAnd(
 				symbolp(alHead(p0)),
 				func() any {
-					return xaStrIn(stringDowncase(alStr(alHead(p0))), "=", "<", ">", "<=", ">=", "fx=", "fx<", "fx>", "fx<=", "fx>=", "f64=", "f64<", "f64>", "and", "or", "not", "eq", "equal", "null", "pairp", "vecp", "pvecp", "mapp", "numberp", "stringp", "symbolp")
+					return xaStrIn(
+						stringDowncase(alStr(alHead(p0))),
+						"=",
+						"<",
+						">",
+						"<=",
+						">=",
+						"fx=",
+						"fx<",
+						"fx>",
+						"fx<=",
+						"fx>=",
+						"f64=",
+						"f64<",
+						"f64>",
+						"and",
+						"or",
+						"not",
+						"eq",
+						"equal",
+						"null",
+						"pairp",
+						"vecp",
+						"pvecp",
+						"mapp",
+						"numberp",
+						"stringp",
+						"symbolp",
+					)
 				},
 			)
 		},
@@ -3183,7 +3530,11 @@ func xaContractResultNames(n any, idx any, acc any) any {
 	if (idx >= n) {
 		return reverse(acc)
 	} else {
-		return xaContractResultNames(n, alWrap((idx + 1)), alCons(func() any { if (idx == 0) { return alSym("result") }; return alSym(alCat("__xa_cr", alStr(idx))) }(), acc))
+		return xaContractResultNames(
+			n,
+			alWrap((idx + 1)),
+			alCons(func() any { if (idx == 0) { return alSym("result") }; return alSym(alCat("__xa_cr", alStr(idx))) }(), acc),
+		)
 	}
 }
 
@@ -3422,7 +3773,12 @@ func xaMacStructFtypesIn(fields any, stbl any, tpset any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		return xaMacStructFtypesIn(alTail(fields), stbl, tpset, alCons(xaMacFieldTypeIn(alHead(fields), stbl, tpset), acc))
+		return xaMacStructFtypesIn(
+			alTail(fields),
+			stbl,
+			tpset,
+			alCons(xaMacFieldTypeIn(alHead(fields), stbl, tpset), acc),
+		)
 	}
 }
 
@@ -3457,7 +3813,16 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 				ftypes := xaMacStructFtypesIn(fspecs, stbl, tpset, nil)
 				rawftypes := xaMacStructRawftypes(fspecs, nil)
 				entry := []any{vname, (base + idx), fnames, ftypes}
-				return xaMacDataBuildVmetaIn(tname, alTail(vars), base, (idx + 1), alCons(entry, acc), alCons(alCons(vname, rawftypes), racc), stbl, tpset)
+				return xaMacDataBuildVmetaIn(
+					tname,
+					alTail(vars),
+					base,
+					(idx + 1),
+					alCons(entry, acc),
+					alCons(alCons(vname, rawftypes), racc),
+					stbl,
+					tpset,
+				)
 			}
 		}
 	}
@@ -3636,7 +4001,12 @@ func xaMacRawI64UpdateFields(i any, count any, updated any, acc any) any {
 	if (i > count) {
 		return reverse(acc)
 	} else {
-		return xaMacRawI64UpdateFields((i + 1), count, updated, alCons(func() any { if alEqual(i, updated) { return alSym("nv") }; return []any{alSym("__xa_raw_i64_ref"), alSym("v"), i} }(), acc))
+		return xaMacRawI64UpdateFields(
+			(i + 1),
+			count,
+			updated,
+			alCons(func() any { if alEqual(i, updated) { return alSym("nv") }; return []any{alSym("__xa_raw_i64_ref"), alSym("v"), i} }(), acc),
+		)
 	}
 }
 
@@ -3686,7 +4056,16 @@ func xaMacStructFieldFns(nstr any, ptsym any, fields any, idx any, accop any, ta
 				}
 			}
 		}()
-		return xaMacStructFieldFns(nstr, ptsym, alTail(fields), (idx + 1), accop, tag, nf, alCons(updfn, alCons(accfn, acc)))
+		return xaMacStructFieldFns(
+			nstr,
+			ptsym,
+			alTail(fields),
+			(idx + 1),
+			accop,
+			tag,
+			nf,
+			alCons(updfn, alCons(accfn, acc)),
+		)
 	}
 }
 
@@ -3743,7 +4122,16 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 		},
 	}
 	predfn := []any{alSym("defun"), predsym, []any{alSym("v")}, alSym("->"), alSym("bool"), predbody}
-	return xaMacStructFieldFns(nstr, ptsym, fields, 1, accop, tag, nf, alCons(predfn, alCons(mkfn, alCons(metafn, acc))))
+	return xaMacStructFieldFns(
+		nstr,
+		ptsym,
+		fields,
+		1,
+		accop,
+		tag,
+		nf,
+		alCons(predfn, alCons(mkfn, alCons(metafn, acc))),
+	)
 }
 
 // Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
@@ -3877,7 +4265,14 @@ func xaMacExpandData(form any, stbl any, acc any) any {
 			nil,
 		},
 	}
-	return xaMacDataExpandVars(alTail(alTail(form)), tsym, base, 0, tpset, alCons(predfn, alCons(metafn, acc)))
+	return xaMacDataExpandVars(
+		alTail(alTail(form)),
+		tsym,
+		base,
+		0,
+		tpset,
+		alCons(predfn, alCons(metafn, acc)),
+	)
 }
 
 // Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
@@ -4006,7 +4401,12 @@ func xaMacPtVecItems(args any, vs any, idx any, acc any) any {
 	if (args == nil) {
 		return reverse(acc)
 	} else {
-		return xaMacPtVecItems(alTail(args), vs, (idx + 1), alCons(alCons(alHead(args), []any{alSym("__xa_b_vec-ref"), vs, idx}), acc))
+		return xaMacPtVecItems(
+			alTail(args),
+			vs,
+			(idx + 1),
+			alCons(alCons(alHead(args), []any{alSym("__xa_b_vec-ref"), vs, idx}), acc),
+		)
 	}
 }
 
@@ -4036,7 +4436,13 @@ func xaMacPtEval(pat any, vexpr any, allowAdt any, kstk any, stbl any, gid any) 
 	if (pat == nil) {
 		return xaMacPtCont([]any{alSym("__xa_b_null"), vexpr}, allowAdt, kstk, stbl, gid)
 	} else if alEq(pat, true) {
-		return xaMacPtCont([]any{alSym("__xa_b_eq"), vexpr, []any{alSym("quote"), true}}, allowAdt, kstk, stbl, gid)
+		return xaMacPtCont(
+			[]any{alSym("__xa_b_eq"), vexpr, []any{alSym("quote"), true}},
+			allowAdt,
+			kstk,
+			stbl,
+			gid,
+		)
 	} else if numberp(pat) {
 		if alTruthy(xaFixnumFits(pat)) {
 			return xaMacPtCont([]any{alSym("__xa_b_eq"), vexpr, pat}, allowAdt, kstk, stbl, gid)
@@ -4050,7 +4456,13 @@ func xaMacPtEval(pat any, vexpr any, allowAdt any, kstk any, stbl any, gid any) 
 		if alEqual(nm, "nil") {
 			return xaMacPtCont([]any{alSym("__xa_b_null"), vexpr}, allowAdt, kstk, stbl, gid)
 		} else if alEqual(nm, "t") {
-			return xaMacPtCont([]any{alSym("__xa_b_eq"), vexpr, []any{alSym("quote"), true}}, allowAdt, kstk, stbl, gid)
+			return xaMacPtCont(
+				[]any{alSym("__xa_b_eq"), vexpr, []any{alSym("quote"), true}},
+				allowAdt,
+				kstk,
+				stbl,
+				gid,
+			)
 		} else {
 			vhit := func() any { if alTruthy(allowAdt) { return xaAvlGet(alCat("__data_var:", nm), stbl) }; return nil }()
 			if (vhit == nil) {
@@ -4063,15 +4475,21 @@ func xaMacPtEval(pat any, vexpr any, allowAdt any, kstk any, stbl any, gid any) 
 				} else {
 					tagk := nth(2, vrec)
 					if symbolp(vexpr) {
-						return xaMacPtCont([]any{
-							alSym("and"),
-							[]any{alSym("__xa_b_vecp"), vexpr},
+						return xaMacPtCont(
 							[]any{
 								alSym("and"),
-								[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), vexpr}, 1},
-								[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), vexpr, 0}, tagk},
+								[]any{alSym("__xa_b_vecp"), vexpr},
+								[]any{
+									alSym("and"),
+									[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), vexpr}, 1},
+									[]any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), vexpr, 0}, tagk},
+								},
 							},
-						}, allowAdt, kstk, stbl, gid)
+							allowAdt,
+							kstk,
+							stbl,
+							gid,
+						)
 					} else {
 						gp := xaMacGensym(gid)
 						vs := alHead(gp)
@@ -4235,7 +4653,14 @@ func xaMacPtCont(val any, allowAdt any, kstk any, stbl any, gid any) any {
 				return xaMacPtCont(xaMacMkAnd(reverse(ndone)), allowAdt, rem, stbl, gid)
 			} else {
 				nxt := alHead(todo)
-				return xaMacPtEval(alHead(nxt), alTail(nxt), allowAdt, alCons([]any{0, ndone, alTail(todo)}, rem), stbl, gid)
+				return xaMacPtEval(
+					alHead(nxt),
+					alTail(nxt),
+					allowAdt,
+					alCons([]any{0, ndone, alTail(todo)}, rem),
+					stbl,
+					gid,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			done := nth(1, fr)
@@ -4245,7 +4670,14 @@ func xaMacPtCont(val any, allowAdt any, kstk any, stbl any, gid any) any {
 				return xaMacPtCont(xaMacMkOr(reverse(ndone)), allowAdt, rem, stbl, gid)
 			} else {
 				nxt := alHead(todo)
-				return xaMacPtEval(alHead(nxt), alTail(nxt), allowAdt, alCons([]any{1, ndone, alTail(todo)}, rem), stbl, gid)
+				return xaMacPtEval(
+					alHead(nxt),
+					alTail(nxt),
+					allowAdt,
+					alCons([]any{1, ndone, alTail(todo)}, rem),
+					stbl,
+					gid,
+				)
 			}
 		} else {
 			vs := nth(1, fr)
@@ -4684,7 +5116,12 @@ func xaMacVecPackBnds(vsyms any, pkgsym any, idx any, acc any) any {
 	if (vsyms == nil) {
 		return reverse(acc)
 	} else {
-		return xaMacVecPackBnds(alTail(vsyms), pkgsym, (idx + 1), alCons([]any{alHead(vsyms), []any{alSym("__xa_b_vec-ref"), pkgsym, idx}}, acc))
+		return xaMacVecPackBnds(
+			alTail(vsyms),
+			pkgsym,
+			(idx + 1),
+			alCons([]any{alHead(vsyms), []any{alSym("__xa_b_vec-ref"), pkgsym, idx}}, acc),
+		)
 	}
 }
 
@@ -4754,7 +5191,12 @@ func xaMacOrMvSlots(vars any, gid any, slots any, bnds any) any {
 		return []any{reverse(slots), reverse(bnds), gid}
 	} else {
 		gp := xaMacGensym(gid)
-		return xaMacOrMvSlots(alTail(vars), alTail(gp), alCons(alHead(gp), slots), alCons([]any{alHead(vars), alHead(gp)}, bnds))
+		return xaMacOrMvSlots(
+			alTail(vars),
+			alTail(gp),
+			alCons(alHead(gp), slots),
+			alCons([]any{alHead(vars), alHead(gp)}, bnds),
+		)
 	}
 }
 
@@ -4768,7 +5210,20 @@ func xaMacOrSelectedArm(ok any, bnds any, hasg any, guard any, body any, fallbac
 func xaMacOrBindOnce(disjs any, vsym any, allowAdt any, vnames any, hasg any, guard any, body any, nextAcc any, stbl any, gid any, isadt any) any {
 	vsyms := xaMacStrsToSyms(vnames, nil)
 	if (vsyms == nil) {
-		tr := func() any { if alTruthy(isadt) { return xaMacAdtOrTests(disjs, vsym, stbl, gid, nil) }; return xaMacPtEval(func() any { if (alTail(disjs) == nil) { return alHead(disjs) }; return alCons(alSym("or"), disjs) }(), vsym, allowAdt, nil, stbl, gid) }()
+		tr := func() any {
+			if alTruthy(isadt) {
+				return xaMacAdtOrTests(disjs, vsym, stbl, gid, nil)
+			} else {
+				return xaMacPtEval(
+					func() any { if (alTail(disjs) == nil) { return alHead(disjs) }; return alCons(alSym("or"), disjs) }(),
+					vsym,
+					allowAdt,
+					nil,
+					stbl,
+					gid,
+				)
+			}
+		}()
 		tst := alHead(tr)
 		gid1 := alTail(tr)
 		ft := func() any { if alTruthy(hasg) { return func() any { if alEq(tst, true) { return guard }; return []any{alSym("and"), tst, guard} }() }; return tst }()
@@ -4871,7 +5326,14 @@ func xaMacSplitAllClauses(clauses any, acc any) any {
 
 // Splits raw reversed `match` clauses and lowers them into a nested `if` cascade via `xa-mac-match-scls-loop`.
 func xaMacMatchClausesLoop(rcls any, vsym any, allowAdt any, stbl any, gid any, acc any) any {
-	return xaMacMatchSclsLoop(reverse(xaMacSplitAllClauses(reverse(rcls), nil)), vsym, allowAdt, stbl, gid, acc)
+	return xaMacMatchSclsLoop(
+		reverse(xaMacSplitAllClauses(reverse(rcls), nil)),
+		vsym,
+		allowAdt,
+		stbl,
+		gid,
+		acc,
+	)
 }
 
 // Tail-recursive proper-list predicate used across `match` and ADT pattern validation.
@@ -4895,10 +5357,13 @@ func xaMacAdtDetectPat(stk any, stbl any) any {
 		if (pairp(pat) && symbolp(alHead(pat))) {
 			hn := stringDowncase(alStr(alHead(pat)))
 			if alEqual(hn, "or") {
-				return xaMacAdtDetectPat(xaAppendFast(
-					func() any { if alTruthy(xaMacProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
-					rem,
-				), stbl)
+				return xaMacAdtDetectPat(
+					xaAppendFast(
+						func() any { if alTruthy(xaMacProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
+						rem,
+					),
+					stbl,
+				)
 			} else {
 				vhit := xaAvlGet(alCat("__data_var:", hn), stbl)
 				if (vhit == nil) {
@@ -4956,10 +5421,13 @@ func xaMacHasAnyAdtPat(stk any, stbl any) any {
 			} else if (!(xaSbHasP(alCat("__data_var:", hn), stbl) == nil)) {
 				return true
 			} else {
-				return xaMacHasAnyAdtPat(xaAppendFast(
-					func() any { if alTruthy(xaMacProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
-					rem,
-				), stbl)
+				return xaMacHasAnyAdtPat(
+					xaAppendFast(
+						func() any { if alTruthy(xaMacProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
+						rem,
+					),
+					stbl,
+				)
 			}
 		} else if symbolp(pat) {
 			sn := stringDowncase(alStr(pat))
@@ -5150,7 +5618,12 @@ func xaMacMatExpandColAlts(row any, c any, alts any, acc any) any {
 	if (alts == nil) {
 		return acc
 	} else {
-		return xaMacMatExpandColAlts(row, c, alTail(alts), alCons(xaMacMatReplaceCol(row, c, []any{alHead(alts)}, nil), acc))
+		return xaMacMatExpandColAlts(
+			row,
+			c,
+			alTail(alts),
+			alCons(xaMacMatReplaceCol(row, c, []any{alHead(alts)}, nil), acc),
+		)
 	}
 }
 
@@ -5251,7 +5724,12 @@ func xaMacMatTargFor(s any, rt any, tps any, targs any) any {
 			return 0
 		}
 	} else {
-		return xaMacMatTargFor(s, rt, alTail(tps), func() any { if pairp(targs) { return alTail(targs) }; return nil }())
+		return xaMacMatTargFor(
+			s,
+			rt,
+			alTail(tps),
+			func() any { if pairp(targs) { return alTail(targs) }; return nil }(),
+		)
 	}
 }
 
@@ -5261,7 +5739,12 @@ func xaMacMatSubstEval(rt any, tps any, targs any, kstk any) any {
 	if (symbolp(rt) && (!(rt == nil))) {
 		return xaMacMatSubstCont(xaMacMatTargFor(stringDowncase(alStr(rt)), rt, tps, targs), tps, targs, kstk)
 	} else if (pairp(rt) && pairp(alTail(rt)) && alTruthy(xaProperListP(rt))) {
-		return xaMacMatSubstEval(alHead(alTail(rt)), tps, targs, alCons([]any{alHead(rt), nil, alTail(alTail(rt))}, kstk))
+		return xaMacMatSubstEval(
+			alHead(alTail(rt)),
+			tps,
+			targs,
+			alCons([]any{alHead(rt), nil, alTail(alTail(rt))}, kstk),
+		)
 	} else {
 		return xaMacMatSubstCont(rt, tps, targs, kstk)
 	}
@@ -5278,7 +5761,12 @@ func xaMacMatSubstCont(val any, tps any, targs any, kstk any) any {
 		if (todo == nil) {
 			return xaMacMatSubstCont(alCons(nth(0, fr), reverse(ndone)), tps, targs, alTail(kstk))
 		} else {
-			return xaMacMatSubstEval(alHead(todo), tps, targs, alCons([]any{nth(0, fr), ndone, alTail(todo)}, alTail(kstk)))
+			return xaMacMatSubstEval(
+				alHead(todo),
+				tps,
+				targs,
+				alCons([]any{nth(0, fr), ndone, alTail(todo)}, alTail(kstk)),
+			)
 		}
 	}
 }
@@ -5289,7 +5777,13 @@ func xaMacMatFieldDomains(types any, raw any, tps any, targs any, acc any) any {
 	if (types == nil) {
 		return reverse(acc)
 	} else {
-		return xaMacMatFieldDomains(alTail(types), func() any { if pairp(raw) { return alTail(raw) }; return nil }(), tps, targs, alCons(func() any { if pairp(raw) { return xaMacMatSubstEval(alHead(raw), tps, targs, nil) }; return alHead(types) }(), acc))
+		return xaMacMatFieldDomains(
+			alTail(types),
+			func() any { if pairp(raw) { return alTail(raw) }; return nil }(),
+			tps,
+			targs,
+			alCons(func() any { if pairp(raw) { return xaMacMatSubstEval(alHead(raw), tps, targs, nil) }; return alHead(types) }(), acc),
+		)
 	}
 }
 
@@ -5332,7 +5826,16 @@ func xaMacMatPushVmeta(vmeta any, drec any, targs any, rows any, types any, c an
 		fields := xaMacMatFieldDomains(nth(3, vent), raw, nth(4, drec), targs, nil)
 		srows := xaMacMatSpecRows(rows, c, alHead(vent), xaListLen(fields), stbl, nil)
 		stypes := xaMacMatReplaceCol(types, c, fields, nil)
-		return xaMacMatPushVmeta(alTail(vmeta), drec, targs, rows, types, c, stbl, alCons(alCons(srows, stypes), work))
+		return xaMacMatPushVmeta(
+			alTail(vmeta),
+			drec,
+			targs,
+			rows,
+			types,
+			c,
+			stbl,
+			alCons(alCons(srows, stypes), work),
+		)
 	}
 }
 
@@ -5353,7 +5856,10 @@ func xaMacMatExhaustLoop(work any, stbl any) any {
 			erows := xaMacMatExpandColRows(rows, c, nil)
 			dr := xaMacMatResolve(nth(c, types), stbl)
 			if alTruthy(dr) {
-				return xaMacMatExhaustLoop(xaMacMatPushVmeta(nth(2, alHead(dr)), alHead(dr), alTail(dr), erows, types, c, stbl, rem), stbl)
+				return xaMacMatExhaustLoop(
+					xaMacMatPushVmeta(nth(2, alHead(dr)), alHead(dr), alTail(dr), erows, types, c, stbl, rem),
+					stbl,
+				)
 			} else {
 				defaults := xaMacMatSpecRows(erows, c, nil, 0, stbl, nil)
 				stypes := xaMacMatReplaceCol(types, c, nil, nil)
@@ -5447,7 +5953,17 @@ func xaMacAdtOrCheck2(stk any, tname any, stbl any, hasg any, preseen any, seen 
 				if (fargs == nil) {
 					panic("Match error: empty or-pattern in data match")
 				} else {
-					return xaMacAdtOrCheck2(xaAppendFast(fargs, rem), tname, stbl, hasg, preseen, seen, seenpats, owild, ohasvar)
+					return xaMacAdtOrCheck2(
+						xaAppendFast(fargs, rem),
+						tname,
+						stbl,
+						hasg,
+						preseen,
+						seen,
+						seenpats,
+						owild,
+						ohasvar,
+					)
 				}
 			} else {
 				vhit := xaAvlGet(alCat("__data_var:", hn), stbl)
@@ -5661,9 +6177,23 @@ func xaMacAdtCollectSubOr(alts any, vname any, hasg any, guard any, body any, ac
 		if (pairp(p) && symbolp(alHead(p)) && alEqual(stringDowncase(alStr(alHead(p))), "or")) {
 			return xaMacAdtCollectSubOr(xaAppendFast(alTail(p), alTail(alts)), vname, hasg, guard, body, acc)
 		} else if (pairp(p) && symbolp(alHead(p)) && alEqual(stringDowncase(alStr(alHead(p))), vname)) {
-			return xaMacAdtCollectSubOr(alTail(alts), vname, hasg, guard, body, alCons([]any{alTail(p), hasg, guard, body}, acc))
+			return xaMacAdtCollectSubOr(
+				alTail(alts),
+				vname,
+				hasg,
+				guard,
+				body,
+				alCons([]any{alTail(p), hasg, guard, body}, acc),
+			)
 		} else if (symbolp(p) && alEqual(stringDowncase(alStr(p)), vname)) {
-			return xaMacAdtCollectSubOr(alTail(alts), vname, hasg, guard, body, alCons([]any{nil, hasg, guard, body}, acc))
+			return xaMacAdtCollectSubOr(
+				alTail(alts),
+				vname,
+				hasg,
+				guard,
+				body,
+				alCons([]any{nil, hasg, guard, body}, acc),
+			)
 		} else {
 			return xaMacAdtCollectSubOr(alTail(alts), vname, hasg, guard, body, acc)
 		}
@@ -5683,7 +6213,11 @@ func xaMacAdtCollectSubs(vcls any, vname any, acc any) any {
 		if (pairp(pat) && symbolp(alHead(pat))) {
 			hn := stringDowncase(alStr(alHead(pat)))
 			if alEqual(hn, "or") {
-				return xaMacAdtCollectSubs(alTail(vcls), vname, xaMacAdtCollectSubOr(alTail(pat), vname, hasg, guard, body, acc))
+				return xaMacAdtCollectSubs(
+					alTail(vcls),
+					vname,
+					xaMacAdtCollectSubOr(alTail(pat), vname, hasg, guard, body, acc),
+				)
 			} else if alEqual(hn, vname) {
 				return xaMacAdtCollectSubs(alTail(vcls), vname, alCons([]any{alTail(pat), hasg, guard, body}, acc))
 			} else {
@@ -5908,7 +6442,13 @@ func xaMacPatDupPushOr(args any, rem any, seen any, alts any, brcnt any) any {
 		if (nb > 64) {
 			panic("Match error: pattern or-expansion limit exceeded")
 		} else {
-			return xaMacPatDupPushOr(alTail(args), rem, seen, alCons(alCons(alCons(alHead(args), rem), seen), alts), nb)
+			return xaMacPatDupPushOr(
+				alTail(args),
+				rem,
+				seen,
+				alCons(alCons(alCons(alHead(args), rem), seen), alts),
+				nb,
+			)
 		}
 	}
 }
@@ -5957,10 +6497,28 @@ func xaMacPatDupLoop(stk any, seen any, alts any, allowAdt any, stbl any, brcnt 
 							return xaMacPatDupLoop(rem, seen, alts, allowAdt, stbl, brcnt, nos, nsteps)
 						} else {
 							pr := xaMacPatDupPushOr(alTail(alTail(p)), rem, seen, alts, brcnt)
-							return xaMacPatDupLoop(alCons(alHead(alTail(p)), rem), seen, alHead(pr), allowAdt, stbl, alTail(pr), nos, nsteps)
+							return xaMacPatDupLoop(
+								alCons(alHead(alTail(p)), rem),
+								seen,
+								alHead(pr),
+								allowAdt,
+								stbl,
+								alTail(pr),
+								nos,
+								nsteps,
+							)
 						}
 					} else {
-						return xaMacPatDupLoop(xaRevPrepend(alTail(p), rem), seen, alts, allowAdt, stbl, brcnt, orsteps, nsteps)
+						return xaMacPatDupLoop(
+							xaRevPrepend(alTail(p), rem),
+							seen,
+							alts,
+							allowAdt,
+							stbl,
+							brcnt,
+							orsteps,
+							nsteps,
+						)
 					}
 				}
 			}
@@ -6111,7 +6669,14 @@ func xaMacExpandMatch(scrut any, clauses any, stbl any, gid any) any {
 			_ok := func() any { if (haswild == nil) { return xaMacAdtCheckExhaust(vmeta, seen, tname, scls, targs, stbl) }; return true }()
 			sp := func() any { if alTruthy(canjtbl) { return xaMacAdtSplitWilds(scls, stbl, nil) }; return nil }()
 			if ((canjtbl == nil) || alTruthy(xaMacAdtNeedsSequentialOrP(alHead(sp), stbl))) {
-				cr := xaMacMatchSclsLoop(reverse(scls), vsym, true, stbl, gid1, func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }())
+				cr := xaMacMatchSclsLoop(
+					reverse(scls),
+					vsym,
+					true,
+					stbl,
+					gid1,
+					func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }(),
+				)
 				return alCons([]any{alSym("let"), []any{[]any{vsym, scrut}}, alHead(cr)}, alTail(cr))
 			} else {
 				vcls := alHead(sp)
@@ -6121,10 +6686,30 @@ func xaMacExpandMatch(scrut any, clauses any, stbl any, gid any) any {
 				ar := xaMacAdtBuildArms(vmeta, vcls, vsym, stbl, esym, alTail(egp), nil)
 				scnt := xaMacCountSymLoop([]any{alHead(ar)}, esym, 0)
 				if ((scnt > 0) && (!(wcls == nil))) {
-					cr := xaMacMatchSclsLoop(reverse(scls), vsym, true, stbl, alTail(egp), func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }())
+					cr := xaMacMatchSclsLoop(
+						reverse(scls),
+						vsym,
+						true,
+						stbl,
+						alTail(egp),
+						func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }(),
+					)
 					return alCons([]any{alSym("let"), []any{[]any{vsym, scrut}}, alHead(cr)}, alTail(cr))
 				} else {
-					er := func() any { if (wcls == nil) { return alCons([]any{alSym("__xa_b_error"), "Match failure"}, alTail(ar)) }; return xaMacMatchSclsLoop(reverse(wcls), vsym, true, stbl, alTail(ar), func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }()) }()
+					er := func() any {
+						if (wcls == nil) {
+							return alCons([]any{alSym("__xa_b_error"), "Match failure"}, alTail(ar))
+						} else {
+							return xaMacMatchSclsLoop(
+								reverse(wcls),
+								vsym,
+								true,
+								stbl,
+								alTail(ar),
+								func() any { if alTruthy(haswild) { return nil }; return []any{alSym("__xa_b_error"), "Match failure"} }(),
+							)
+						}
+					}()
 					elsebody := alHead(er)
 					arms2 := func() any { if alEqual(scnt, 0) { return alHead(ar) }; return xaMacSubstSymEval(alHead(ar), esym, elsebody, nil) }()
 					tagexpr := []any{
@@ -6222,7 +6807,12 @@ func xaMacRwLet(hd any, args any, kstk any, stbl any, gid any) any {
 		return xaMacRwList(body, alCons([]any{1, []any{hd, nil}}, kstk), stbl, gid)
 	} else {
 		b0 := alHead(bnds)
-		return xaMacRwEval(nth(1, b0), alCons([]any{2, hd, nil, alTail(bnds), body, xaMacBndVar(b0), xaMacRwBndTypeIn(b0, stbl)}, kstk), stbl, gid)
+		return xaMacRwEval(
+			nth(1, b0),
+			alCons([]any{2, hd, nil, alTail(bnds), body, xaMacBndVar(b0), xaMacRwBndTypeIn(b0, stbl)}, kstk),
+			stbl,
+			gid,
+		)
 	}
 }
 
@@ -6527,7 +7117,20 @@ func xaMacRecvClausesLoop(rcls any, mgsym any, qsym any, sksym any, rssym any, d
 		gw := func() any { if alTruthy(hasg) { return xaMacRecvGuardWrap(rguard0, mgsym, qsym, sksym, stlsym, gid) }; return alCons(rguard0, gid) }()
 		mr := xaMacMatchClauseOne(pat, hasg, alHead(gw), act, mgsym, allowAdt, stbl, alTail(gw), nil)
 		clExpr := func() any { if alTruthy(anyG) { return []any{alSym("if"), stlsym, nil, alHead(mr)} }; return alHead(mr) }()
-		return xaMacRecvClausesLoop(alTail(rcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, anyG, allowAdt, stbl, alTail(mr), alCons(clExpr, acc))
+		return xaMacRecvClausesLoop(
+			alTail(rcls),
+			mgsym,
+			qsym,
+			sksym,
+			rssym,
+			dnsym,
+			stlsym,
+			anyG,
+			allowAdt,
+			stbl,
+			alTail(mr),
+			alCons(clExpr, acc),
+		)
 	}
 }
 
@@ -6562,7 +7165,20 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	gotsym := alHead(g7)
 	g8 := xaMacGensym(alTail(g7))
 	stlsym := alHead(g8)
-	cr := xaMacRecvClausesLoop(reverse(pcls), mgsym, qsym, sksym, rssym, dnsym, stlsym, anyG, allowAdt, stbl, alTail(g8), nil)
+	cr := xaMacRecvClausesLoop(
+		reverse(pcls),
+		mgsym,
+		qsym,
+		sksym,
+		rssym,
+		dnsym,
+		stlsym,
+		anyG,
+		allowAdt,
+		stbl,
+		alTail(g8),
+		nil,
+	)
 	matchExpr := alHead(cr)
 	gidF := alTail(cr)
 	ams := func() any { if alTruthy(hasafter) { return alHead(aspec) }; return nil }()
@@ -6689,7 +7305,12 @@ func xaMacParBuildThunks(lhss any, vals any, stbl any, acc any) any {
 		val0 := alHead(vals)
 		tinfo := xaMacRwBndTypeIn([]any{lhs, nil}, stbl)
 		tbody := func() any { if (tinfo == nil) { return val0 }; return []any{alSym("__xa_uniq"), alHead(tinfo), val0, []any{alSym("quote"), alTail(tinfo)}} }()
-		return xaMacParBuildThunks(alTail(lhss), alTail(vals), stbl, alCons([]any{alSym("lambda"), nil, tbody}, acc))
+		return xaMacParBuildThunks(
+			alTail(lhss),
+			alTail(vals),
+			stbl,
+			alCons([]any{alSym("lambda"), nil, tbody}, acc),
+		)
 	}
 }
 
@@ -6722,7 +7343,12 @@ func xaMacRwParLet(args any, kstk any, stbl any, gid any) any {
 			return xaMacRwList(body, alCons([]any{12, nil, nil}, kstk), stbl, gid)
 		} else {
 			b0 := alHead(bnds)
-			return xaMacRwEval(nth(1, b0), alCons([]any{11, nil, alTail(bnds), []any{alHead(b0)}, body}, kstk), stbl, gid)
+			return xaMacRwEval(
+				nth(1, b0),
+				alCons([]any{11, nil, alTail(bnds), []any{alHead(b0)}, body}, kstk),
+				stbl,
+				gid,
+			)
 		}
 	}
 }
@@ -6738,7 +7364,49 @@ func xaMacRwFuture(args any, kstk any, stbl any, gid any) any {
 
 // Rejects special forms and macro/definition heads as `->>` pipeline steps (preserving One Reader parity).
 func xaMacThreadBadHeadP(hn any) any {
-	return xaStrIn(hn, "quote", "__xa_vec_lit", "if", "cond", "case", "match", "recv-match", "let", "let*", "par-let", "mv-let", "bind", "lambda", "progn", "and", "or", "def", "defun", "def-", "defun-local", "struct", "defstruct", "data", "module", "import", "export", "setq", "defvar", "while", "with-arena", "catch-return", "return-val", "values", "future", "map", "->>", "quasiquote", "unquote", "unquote-splicing", "defmacro")
+	return xaStrIn(
+		hn,
+		"quote",
+		"__xa_vec_lit",
+		"if",
+		"cond",
+		"case",
+		"match",
+		"recv-match",
+		"let",
+		"let*",
+		"par-let",
+		"mv-let",
+		"bind",
+		"lambda",
+		"progn",
+		"and",
+		"or",
+		"def",
+		"defun",
+		"def-",
+		"defun-local",
+		"struct",
+		"defstruct",
+		"data",
+		"module",
+		"import",
+		"export",
+		"setq",
+		"defvar",
+		"while",
+		"with-arena",
+		"catch-return",
+		"return-val",
+		"values",
+		"future",
+		"map",
+		"->>",
+		"quasiquote",
+		"unquote",
+		"unquote-splicing",
+		"defmacro",
+	)
 }
 
 // Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.
@@ -6780,7 +7448,11 @@ func xaMacThreadBuild(steps any, tsym any, acc any) any {
 	if (alTail(steps) == nil) {
 		return []any{alSym("let*"), reverse(acc), xaMacThreadApply(alHead(steps), tsym)}
 	} else {
-		return xaMacThreadBuild(alTail(steps), tsym, alCons([]any{tsym, xaMacThreadApply(alHead(steps), tsym)}, acc))
+		return xaMacThreadBuild(
+			alTail(steps),
+			tsym,
+			alCons([]any{tsym, xaMacThreadApply(alHead(steps), tsym)}, acc),
+		)
 	}
 }
 
@@ -6923,7 +7595,10 @@ func xaQqCont(val any, kstk any) any {
 			return xaQqCont(xaQqMkCons(nth(1, fr), val), rem)
 		} else if alEqual(kind, 2) {
 			spl := xaQqSpliceChk(nth(1, fr))
-			return xaQqCont(func() any { if (val == nil) { return spl }; return []any{alSym("append"), spl, val} }(), rem)
+			return xaQqCont(
+				func() any { if (val == nil) { return spl }; return []any{alSym("append"), spl, val} }(),
+				rem,
+			)
 		} else if alEqual(kind, 4) {
 			vres := func() any { if alTruthy(xaQqConstP(val)) { return alCons(alSym("__xa_vec_lit"), xaQqConstVal(val)) }; return []any{alSym("apply"), alSym("vec"), val} }()
 			return xaQqCont(vres, rem)
@@ -7055,7 +7730,12 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 				return xaMacRwList(body, alCons([]any{1, []any{hd, reverse(ndone)}}, rem), stbl, gid)
 			} else {
 				bn := alHead(btodo)
-				return xaMacRwEval(nth(1, bn), alCons([]any{2, hd, ndone, alTail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, stbl)}, rem), stbl, gid)
+				return xaMacRwEval(
+					nth(1, bn),
+					alCons([]any{2, hd, ndone, alTail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, stbl)}, rem),
+					stbl,
+					gid,
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -7100,7 +7780,12 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 				return xaMacRwList(body, alCons([]any{12, reverse(lhss), reverse(ndone)}, rem), stbl, gid)
 			} else {
 				bn := alHead(btodo)
-				return xaMacRwEval(nth(1, bn), alCons([]any{11, ndone, alTail(btodo), alCons(alHead(bn), lhss), body}, rem), stbl, gid)
+				return xaMacRwEval(
+					nth(1, bn),
+					alCons([]any{11, ndone, alTail(btodo), alCons(alHead(bn), lhss), body}, rem),
+					stbl,
+					gid,
+				)
 			}
 		} else {
 			lhss := nth(1, fr)
@@ -7138,7 +7823,12 @@ func xaMacRwParamPreds(ps any, stbl any, gid any, acc any) any {
 			pred := nth(2, p)
 			if alTruthy(xaMacHasMatchLoop([]any{pred})) {
 				rw := xaMacRwEval(pred, nil, stbl, gid)
-				return xaMacRwParamPreds(alTail(ps), stbl, alTail(rw), alCons([]any{nth(0, p), nth(1, p), alHead(rw)}, acc))
+				return xaMacRwParamPreds(
+					alTail(ps),
+					stbl,
+					alTail(rw),
+					alCons([]any{nth(0, p), nth(1, p), alHead(rw)}, acc),
+				)
 			} else {
 				return xaMacRwParamPreds(alTail(ps), stbl, gid, alCons(p, acc))
 			}
@@ -7187,15 +7877,18 @@ func xaMacParamNamesAvl(ps any, acc any) any {
 		}
 	} else {
 		p := alHead(ps)
-		return xaMacParamNamesAvl(alTail(ps), func() any {
-			if (symbolp(p) && (!(p == nil))) {
-				return xaAvlPut(stringDowncase(alStr(p)), true, acc)
-			} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
-				return xaAvlPut(stringDowncase(alStr(alHead(p))), true, acc)
-			} else {
-				return acc
-			}
-		}())
+		return xaMacParamNamesAvl(
+			alTail(ps),
+			func() any {
+				if (symbolp(p) && (!(p == nil))) {
+					return xaAvlPut(stringDowncase(alStr(p)), true, acc)
+				} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
+					return xaAvlPut(stringDowncase(alStr(alHead(p))), true, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -7214,7 +7907,10 @@ func xaMacBndNamesAvl(bnds any, acc any) any {
 				return nil
 			}
 		}()
-		return xaMacBndNamesAvl(alTail(bnds), func() any { if (symbolp(v) && (!(v == nil))) { return xaAvlPut(stringDowncase(alStr(v)), true, acc) }; return acc }())
+		return xaMacBndNamesAvl(
+			alTail(bnds),
+			func() any { if (symbolp(v) && (!(v == nil))) { return xaAvlPut(stringDowncase(alStr(v)), true, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -7274,7 +7970,10 @@ func xaMacBodyBinders(stk any, acc any) any {
 						alEqual(hn, "def-") ||
 						alEqual(hn, "defun-local") ||
 						alEqual(hn, "defmacro")) {
-						return xaMacParamNamesAvl(func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }(), xaMacParamNamesAvl([]any{alHead(args)}, acc))
+						return xaMacParamNamesAvl(
+							func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }(),
+							xaMacParamNamesAvl([]any{alHead(args)}, acc),
+						)
 					} else if (alEqual(hn, "setq") || alEqual(hn, "defvar")) {
 						return xaMacParamNamesAvl([]any{alHead(args)}, acc)
 					} else if alEqual(hn, "match") {
@@ -7369,7 +8068,15 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 					return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 				} else {
 					rw := xaMacRwEval(inner, nil, stbl, gid)
-					return xaMacTopNext(rem, stbl, alTail(rw), alCons([]any{alSym("__xa_mod_top"), nth(1, f), alHead(rw)}, acc), acc, lim, cnt)
+					return xaMacTopNext(
+						rem,
+						stbl,
+						alTail(rw),
+						alCons([]any{alSym("__xa_mod_top"), nth(1, f), alHead(rw)}, acc),
+						acc,
+						lim,
+						cnt,
+					)
 				}
 			} else if (alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local") ||
@@ -7435,7 +8142,36 @@ func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
 
 // Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 func xaInternalOpNameP(hn any) any {
-	return xaStrIn(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref")
+	return xaStrIn(
+		hn,
+		"__xa_raw_f64_struct",
+		"__xa_raw_f64_ref",
+		"__xa_raw_i64_struct",
+		"__xa_raw_i64_ref",
+		"__xa_recv_stash_take",
+		"__xa_recv_stash_put",
+		"__xa_recv_deadline",
+		"__xa_recv_mbox_raw",
+		"__xa_uniq",
+		"__xa_while",
+		"__xa_setq",
+		"__xa_str_range_to_sym",
+		"__xa_map_get_str_range",
+		"__xa_mod_priv_meta",
+		"__xa_mod_top",
+		"__xa_contract_fail",
+		"__xa_contract_nonnegative",
+		"__xa_str_range_eq",
+		"__xa_str_range_to_str",
+		"__xa_slice_chk",
+		"__xa_struct_meta",
+		"__xa_data_meta",
+		"__xa_type_meta",
+		"__xa_par_run",
+		"__xa_future",
+		"__xa_par_vec",
+		"__xa_par_ref",
+	)
 }
 
 // Tests whether an identifier starts with the reserved `__xa_` compiler-internal prefix (case-insensitive).
@@ -7717,7 +8453,10 @@ func xaChkRecvCls(cls any, acc any) any {
 		} else {
 			pat := alHead(cl)
 			if (pairp(pat) && symbolp(alHead(pat)) && alEqual(stringDowncase(alStr(alHead(pat))), ":after")) {
-				return xaChkRecvCls(alTail(cls), xaChkPushExprs(alTail(cl), nil, xaChkPushExprs(alTail(pat), nil, acc)))
+				return xaChkRecvCls(
+					alTail(cls),
+					xaChkPushExprs(alTail(cl), nil, xaChkPushExprs(alTail(pat), nil, acc)),
+				)
 			} else {
 				_pok := xaChkPatLoop([]any{pat})
 				rest := alTail(cl)
@@ -7889,15 +8628,21 @@ func xaChkCaseDups(cls any, seen any) any {
 		cl := alHead(cls)
 		if (pairp(cl) && (xaCaseIsDefHeadP(alHead(cl)) == nil)) {
 			hd := alHead(cl)
-			return xaChkCaseDups(alTail(cls), xaChkCaseKeys(func() any {
-				if pairp(hd) {
-					return hd
-				} else if (hd == nil) {
-					return nil
-				} else {
-					return []any{hd}
-				}
-			}(), seen))
+			return xaChkCaseDups(
+				alTail(cls),
+				xaChkCaseKeys(
+					func() any {
+						if pairp(hd) {
+							return hd
+						} else if (hd == nil) {
+							return nil
+						} else {
+							return []any{hd}
+						}
+					}(),
+					seen,
+				),
+			)
 		} else {
 			return xaChkCaseDups(alTail(cls), seen)
 		}
@@ -7957,7 +8702,39 @@ func xaChkPlen(xs any, n any) any {
 
 // Identifies special forms whose argument list shape and arity are strictly checked before expansion.
 func xaChkShapeSpecialP(hn any) any {
-	return xaStrIn(hn, "if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>", "quasiquote", "unquote", "unquote-splicing")
+	return xaStrIn(
+		hn,
+		"if",
+		"let",
+		"par-let",
+		"let*",
+		"quote",
+		"setq",
+		"while",
+		"lambda",
+		"bind",
+		"mv-let",
+		"case",
+		"cond",
+		"defvar",
+		"match",
+		"def",
+		"defun",
+		"def-",
+		"defun-local",
+		"return-val",
+		"progn",
+		"and",
+		"or",
+		"with-arena",
+		"catch-return",
+		"values",
+		"future",
+		"->>",
+		"quasiquote",
+		"unquote",
+		"unquote-splicing",
+	)
 }
 
 // Validates that a `let`/`let*`/`par-let` binding list is a proper list of 2-element `(binder init)` pairs.
@@ -8326,7 +9103,10 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 		panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 	} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) {
 		if pairp(args) {
-			return xaCheckInternalLoop(xaChkPushExprs(alTail(args), nil, xaChkLetBnds(alHead(args), rem)), allowStash)
+			return xaCheckInternalLoop(
+				xaChkPushExprs(alTail(args), nil, xaChkLetBnds(alHead(args), rem)),
+				allowStash,
+			)
 		} else {
 			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
@@ -8334,13 +9114,19 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 		return xaCheckInternalLoop(xaChkCondCls(args, rem), allowStash)
 	} else if alEqual(hn, "case") {
 		if pairp(args) {
-			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkCaseCls(alTail(args), rem)), allowStash)
+			return xaCheckInternalLoop(
+				alCons(alCons(alHead(args), nil), xaChkCaseCls(alTail(args), rem)),
+				allowStash,
+			)
 		} else {
 			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
 	} else if alEqual(hn, "match") {
 		if pairp(args) {
-			return xaCheckInternalLoop(alCons(alCons(alHead(args), nil), xaChkMatchCls(alTail(args), rem)), allowStash)
+			return xaCheckInternalLoop(
+				alCons(alCons(alHead(args), nil), xaChkMatchCls(alTail(args), rem)),
+				allowStash,
+			)
 		} else {
 			return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
 		}
@@ -8608,7 +9394,12 @@ func xaSbCheckQqLoop(qstk any, astk any, nodes any, qcnt any) any {
 				} else if alEqual(qqd, 0) {
 					return xaSbCheckQqLoop(rem, alCons(alCons(alHead(tl), (d + 1)), astk), (nodes + 2), qcnt)
 				} else {
-					return xaSbCheckQqLoop(alCons([]any{alHead(tl), (d + 1), (qqd - 1)}, rem), astk, (nodes + 1), (qcnt + 1))
+					return xaSbCheckQqLoop(
+						alCons([]any{alHead(tl), (d + 1), (qqd - 1)}, rem),
+						astk,
+						(nodes + 1),
+						(qcnt + 1),
+					)
 				}
 			} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "unquote-splicing")) {
 				if (xaQqOneArgP(tl) == nil) {
@@ -8616,13 +9407,23 @@ func xaSbCheckQqLoop(qstk any, astk any, nodes any, qcnt any) any {
 				} else if alEqual(qqd, 0) {
 					panic("unquote-splicing (,@) only valid inside list quasiquote")
 				} else {
-					return xaSbCheckQqLoop(alCons([]any{alHead(tl), (d + 1), (qqd - 1)}, rem), astk, (nodes + 1), (qcnt + 1))
+					return xaSbCheckQqLoop(
+						alCons([]any{alHead(tl), (d + 1), (qqd - 1)}, rem),
+						astk,
+						(nodes + 1),
+						(qcnt + 1),
+					)
 				}
 			} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "quasiquote")) {
 				if (xaQqOneArgP(tl) == nil) {
 					panic("Sandbox improper list in code position")
 				} else {
-					return xaSbCheckQqLoop(alCons([]any{alHead(tl), (d + 1), (qqd + 1)}, rem), astk, (nodes + 1), (qcnt + 1))
+					return xaSbCheckQqLoop(
+						alCons([]any{alHead(tl), (d + 1), (qqd + 1)}, rem),
+						astk,
+						(nodes + 1),
+						(qcnt + 1),
+					)
 				}
 			} else if (alEqual(qqd, 0) &&
 				pairp(hd) &&
@@ -8631,7 +9432,12 @@ func xaSbCheckQqLoop(qstk any, astk any, nodes any, qcnt any) any {
 				if (xaQqOneArgP(alTail(hd)) == nil) {
 					panic("Sandbox improper list in code position")
 				} else {
-					return xaSbCheckQqLoop(alCons([]any{tl, d, 0}, rem), alCons(alCons(nth(1, hd), (d + 1)), astk), (nodes + 2), (qcnt + 1))
+					return xaSbCheckQqLoop(
+						alCons([]any{tl, d, 0}, rem),
+						alCons(alCons(nth(1, hd), (d + 1)), astk),
+						(nodes + 2),
+						(qcnt + 1),
+					)
 				}
 			} else {
 				s1 := alCons([]any{tl, d, qqd}, rem)
@@ -8751,7 +9557,14 @@ func xaSbPushPatArgs(xs any, depth any, ordepth any, pstk any, nodes any, arms a
 	} else if (pairp(xs) == nil) {
 		panic("Sandbox improper list in code position")
 	} else {
-		return xaSbPushPatArgs(alTail(xs), depth, ordepth, alCons([]any{alHead(xs), depth, ordepth}, pstk), (nodes + 1), (arms + 1))
+		return xaSbPushPatArgs(
+			alTail(xs),
+			depth,
+			ordepth,
+			alCons([]any{alHead(xs), depth, ordepth}, pstk),
+			(nodes + 1),
+			(arms + 1),
+		)
 	}
 }
 
@@ -8976,14 +9789,25 @@ func xaSbAstForm(hd any, hn any, args any, depth any, rem any, nodes any, ormult
 		if (pairp(args) == nil) {
 			panic("Sandbox improper list in code position")
 		} else {
-			cpr := xaSbCheckCaseCls(alTail(args), depth, alCons(alCons(alHead(args), (depth + 1)), rem), (nodes + 1))
+			cpr := xaSbCheckCaseCls(
+				alTail(args),
+				depth,
+				alCons(alCons(alHead(args), (depth + 1)), rem),
+				(nodes + 1),
+			)
 			return xaSbAstLoop(alHead(cpr), alTail(cpr), ormult)
 		}
 	} else if alEqual(hn, "match") {
 		if (pairp(args) == nil) {
 			panic("Sandbox improper list in code position")
 		} else {
-			mpr := xaSbCheckMatchCls(alTail(args), depth, alCons(alCons(alHead(args), (depth + 1)), rem), (nodes + 1), ormult)
+			mpr := xaSbCheckMatchCls(
+				alTail(args),
+				depth,
+				alCons(alCons(alHead(args), (depth + 1)), rem),
+				(nodes + 1),
+				ormult,
+			)
 			return xaSbAstLoop(nth(0, mpr), nth(1, mpr), nth(2, mpr))
 		}
 	} else if alEqual(hn, "recv-match") {
@@ -9041,7 +9865,12 @@ func xaSbAstForm(hd any, hn any, args any, depth any, rem any, nodes any, ormult
 				panic("Sandbox forbids redefining stdlib/internal functions")
 			} else {
 				_dok := func() any { if alEqual(hn, "data") { return xaSbCheckDataVars(alTail(args)) }; return true }()
-				dpr := xaSbPushListChecked(func() any { if pairp(alHead(args)) { return args }; return alTail(args) }(), (depth + 1), nil, (nodes + 1))
+				dpr := xaSbPushListChecked(
+					func() any { if pairp(alHead(args)) { return args }; return alTail(args) }(),
+					(depth + 1),
+					nil,
+					(nodes + 1),
+				)
 				nn := xaSbCheckDeclLoop(alHead(dpr), alTail(dpr))
 				return xaSbAstLoop(rem, nn, ormult)
 			}
@@ -9458,7 +10287,11 @@ func xaModLastSlash(s any, i any, last any) any {
 	if (i >= alLen(s)) {
 		return last
 	} else {
-		return xaModLastSlash(s, (i + 1), func() any { if alEqual(alAt(s, i), 47) { return i }; return last }())
+		return xaModLastSlash(
+			s,
+			(i + 1),
+			func() any { if alEqual(alAt(s, i), 47) { return i }; return last }(),
+		)
 	}
 }
 
@@ -9514,7 +10347,11 @@ func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
 		return defmap
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fspecs))))
-		return xaModAddDataVarDefs(vname, alTail(fspecs), xaAvlPut(alCat(vname, alCat("-", fnm)), true, defmap))
+		return xaModAddDataVarDefs(
+			vname,
+			alTail(fspecs),
+			xaAvlPut(alCat(vname, alCat("-", fnm)), true, defmap),
+		)
 	}
 }
 
@@ -9605,7 +10442,14 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 				if (xaProperListP(f) == nil) {
 					panic(alCat("Module error: invalid export form in module ", mname))
 				} else {
-					return xaModScanBody(alTail(body), mname, xaModAddExportsLoop(alTail(f), mname, exps), defmap, typmap, adtset)
+					return xaModScanBody(
+						alTail(body),
+						mname,
+						xaModAddExportsLoop(alTail(f), mname, exps),
+						defmap,
+						typmap,
+						adtset,
+					)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
@@ -9654,7 +10498,14 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 					_bchk := xaModChkTypeName(tname, mname)
 					d0 := xaAvlPut(tname, true, xaAvlPut(alCat(tname, "-p"), true, defmap))
 					res := xaModAddDataVars(tname, alTail(alTail(f)), d0, adtset, mname)
-					return xaModScanBody(alTail(body), mname, exps, alHead(res), xaAvlPut(tname, nth(1, hinfo), typmap), alTail(res))
+					return xaModScanBody(
+						alTail(body),
+						mname,
+						exps,
+						alHead(res),
+						xaAvlPut(tname, nth(1, hinfo), typmap),
+						alTail(res),
+					)
 				}
 			} else if alEqual(hn, "type") {
 				if ((xaProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
@@ -9664,7 +10515,14 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 					tname := nth(0, hinfo)
 					_chk := func() any { if (stringFind(tname, "/", 0) >= 0) { return func() any { panic(alCat("Module error: type alias name cannot contain '/': ", tname)) }() }; return true }()
 					_bchk := xaModChkTypeName(tname, mname)
-					return xaModScanBody(alTail(body), mname, exps, xaAvlPut(tname, true, defmap), xaAvlPut(tname, nth(1, hinfo), typmap), adtset)
+					return xaModScanBody(
+						alTail(body),
+						mname,
+						exps,
+						xaAvlPut(tname, true, defmap),
+						xaAvlPut(tname, nth(1, hinfo), typmap),
+						adtset,
+					)
 				}
 			} else {
 				return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset)
@@ -9757,13 +10615,25 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				sname := nth(0, hinfo)
 				_chk := func() any { if (stringFind(sname, "/", 0) >= 0) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", sname)) }() }; return true }()
-				return xaModCollectLoop(alTail(forms), modmap, topdefs, xaAvlPut(sname, nth(1, hinfo), toptypes), topadt)
+				return xaModCollectLoop(
+					alTail(forms),
+					modmap,
+					topdefs,
+					xaAvlPut(sname, nth(1, hinfo), toptypes),
+					topadt,
+				)
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
 				tname := nth(0, hinfo)
 				_chk := func() any { if (stringFind(tname, "/", 0) >= 0) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", tname)) }() }; return true }()
 				res := xaModAddDataVars(tname, alTail(alTail(f)), topdefs, topadt, "")
-				return xaModCollectLoop(alTail(forms), modmap, alHead(res), xaAvlPut(tname, nth(1, hinfo), toptypes), alTail(res))
+				return xaModCollectLoop(
+					alTail(forms),
+					modmap,
+					alHead(res),
+					xaAvlPut(tname, nth(1, hinfo), toptypes),
+					alTail(res),
+				)
 			} else if alEqual(hn, "type") {
 				if ((xaProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
 					panic("Type error: expected (type Name Target)")
@@ -9771,7 +10641,13 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 					hinfo := xaParseTypeHdr(nth(1, f), "Type error")
 					tname := nth(0, hinfo)
 					_chk := func() any { if (stringFind(tname, "/", 0) >= 0) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", tname)) }() }; return true }()
-					return xaModCollectLoop(alTail(forms), modmap, topdefs, xaAvlPut(tname, nth(1, hinfo), toptypes), topadt)
+					return xaModCollectLoop(
+						alTail(forms),
+						modmap,
+						topdefs,
+						xaAvlPut(tname, nth(1, hinfo), toptypes),
+						topadt,
+					)
 				}
 			} else {
 				return xaModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt)
@@ -9859,7 +10735,14 @@ func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual 
 			if ((!(prev == nil)) && (!(alEqual(alTail(alTail(prev)), nq)))) {
 				panic(alCat("Module error: ambiguous unqualified import of ", alCat(k, alCat(" from ", alCat(alHead(alTail(prev)), alCat(" and ", tname))))))
 			} else {
-				return xaModBindUnqualKeys(alTail(keys), tname, curmod, localdefs, xaAvlPut(k, alCons(tname, nq), unqual), macset)
+				return xaModBindUnqualKeys(
+					alTail(keys),
+					tname,
+					curmod,
+					localdefs,
+					xaAvlPut(k, alCons(tname, nq), unqual),
+					macset,
+				)
 			}
 		}
 	}
@@ -10414,13 +11297,24 @@ func xaMflAnyQuoteP(xs any) any {
 // probed by quotes.
 func xaMflLookupArgsIn(xs any, fl any, qp any, fv any, acc any) any {
 	if pairp(xs) {
-		return xaMflLookupArgsIn(alTail(xs), fl, qp, fv, xaMflSub(alHead(xs), alAnd(
+		return xaMflLookupArgsIn(
+			alTail(xs),
 			fl,
-			func() any {
-				return ((!alTruthy(xaMflQuoteFormP(alHead(xs)))) &&
-					(!(alTruthy(qp) && alTruthy(xaMflCallFormP(alHead(xs))))))
-			},
-		), fv, acc))
+			qp,
+			fv,
+			xaMflSub(
+				alHead(xs),
+				alAnd(
+					fl,
+					func() any {
+						return ((!alTruthy(xaMflQuoteFormP(alHead(xs)))) &&
+							(!(alTruthy(qp) && alTruthy(xaMflCallFormP(alHead(xs))))))
+					},
+				),
+				fv,
+				acc,
+			),
+		)
 	} else {
 		return acc
 	}
@@ -10434,7 +11328,12 @@ func xaMflLookupArgs(xs any, fl any, fv any, acc any) any {
 // (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
 func xaMflListArgs(xs any, fv any, acc any) any {
 	if (pairp(xs) && alTruthy(xaMflDefinerQuoteP(alHead(xs))) && pairp(alTail(xs))) {
-		return xaMflList(alTail(alTail(xs)), true, fv, xaMflSub(nth(1, xs), (!(alTruthy(xaMflQuoteFormP(nth(1, xs))))), fv, acc))
+		return xaMflList(
+			alTail(alTail(xs)),
+			true,
+			fv,
+			xaMflSub(nth(1, xs), (!(alTruthy(xaMflQuoteFormP(nth(1, xs))))), fv, acc),
+		)
 	} else {
 		return xaMflList(xs, true, fv, acc)
 	}
@@ -10490,15 +11389,20 @@ func xaMflClauses(cls any, fl any, fv any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		return xaMflClauses(alTail(cls), fl, fv, func() any {
-			if (pairp(cl) == nil) {
-				return acc
-			} else if (pairp(alTail(cl)) == nil) {
-				return xaMflSub(alHead(cl), fl, fv, acc)
-			} else {
-				return xaMflList(alTail(cl), fl, fv, xaMflSub(alHead(cl), nil, fv, acc))
-			}
-		}())
+		return xaMflClauses(
+			alTail(cls),
+			fl,
+			fv,
+			func() any {
+				if (pairp(cl) == nil) {
+					return acc
+				} else if (pairp(alTail(cl)) == nil) {
+					return xaMflSub(alHead(cl), fl, fv, acc)
+				} else {
+					return xaMflList(alTail(cl), fl, fv, xaMflSub(alHead(cl), nil, fv, acc))
+				}
+			}(),
+		)
 	}
 }
 
@@ -10508,7 +11412,12 @@ func xaMflBodyClauses(cls any, fl any, fv any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		return xaMflBodyClauses(alTail(cls), fl, fv, func() any { if pairp(cl) { return xaMflList(alTail(cl), fl, fv, acc) }; return acc }())
+		return xaMflBodyClauses(
+			alTail(cls),
+			fl,
+			fv,
+			func() any { if pairp(cl) { return xaMflList(alTail(cl), fl, fv, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -10518,7 +11427,25 @@ func xaMflLetBnds(bnds any, fv any, acc any) any {
 		return acc
 	} else {
 		b := alHead(bnds)
-		return xaMflLetBnds(alTail(bnds), fv, func() any { if (pairp(b) && pairp(alTail(b))) { return xaMflSub(nth(1, b), xaMflNameInP(func() any { if pairp(alHead(b)) { return alHead(alHead(b)) }; return alHead(b) }(), fv), fv, acc) }; return acc }())
+		return xaMflLetBnds(
+			alTail(bnds),
+			fv,
+			func() any {
+				if (pairp(b) && pairp(alTail(b))) {
+					return xaMflSub(
+						nth(1, b),
+						xaMflNameInP(
+							func() any { if pairp(alHead(b)) { return alHead(alHead(b)) }; return alHead(b) }(),
+							fv,
+						),
+						fv,
+						acc,
+					)
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -10574,7 +11501,12 @@ func xaMflExpr(e any, fl any, fv any, acc any) any {
 				}
 			} else if alEqual(hn, "quasiquote") {
 				if (pairp(tl) && (alTail(tl) == nil)) {
-					return xaMflQqLoop([]any{alCons(alHead(tl), 0)}, fl, fv, func() any { if alTruthy(fl) { return alCons(e, acc) }; return acc }())
+					return xaMflQqLoop(
+						[]any{alCons(alHead(tl), 0)},
+						fl,
+						fv,
+						func() any { if alTruthy(fl) { return alCons(e, acc) }; return acc }(),
+					)
 				} else {
 					return acc
 				}
@@ -10594,7 +11526,12 @@ func xaMflExpr(e any, fl any, fv any, acc any) any {
 				}
 			} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
 				if (pairp(tl) && pairp(alTail(tl))) {
-					return xaMflList(alTail(alTail(tl)), fl, fv, xaMflSub(nth(1, tl), xaMflNamesInP(alHead(tl), fv), fv, acc))
+					return xaMflList(
+						alTail(alTail(tl)),
+						fl,
+						fv,
+						xaMflSub(nth(1, tl), xaMflNamesInP(alHead(tl), fv), fv, acc),
+					)
 				} else {
 					return acc
 				}
@@ -10653,28 +11590,31 @@ func xaMflSpecs(forms any, acc any) any {
 		return reverse(acc)
 	} else {
 		f := alHead(forms)
-		return xaMflSpecs(alTail(forms), func() any {
-			if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
-				hn := stringDowncase(alStr(alHead(f)))
-				if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
-					return alCons([]any{true, "", alTail(alTail(alTail(f)))}, acc)
-				} else if ((alEqual(hn, "def") ||
-						alEqual(hn, "defun") ||
-						alEqual(hn, "def-") ||
-						alEqual(hn, "defun-local")) &&
-					(!(xaDefHdrName(nth(1, f)) == nil))) {
-					return alCons([]any{
-						nil,
-						stringDowncase(alStr(xaDefHdrName(nth(1, f)))),
-						nth(4, xaSplitDefunSig(alTail(alTail(alTail(f))))),
-					}, acc)
+		return xaMflSpecs(
+			alTail(forms),
+			func() any {
+				if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+					hn := stringDowncase(alStr(alHead(f)))
+					if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
+						return alCons([]any{true, "", alTail(alTail(alTail(f)))}, acc)
+					} else if ((alEqual(hn, "def") ||
+							alEqual(hn, "defun") ||
+							alEqual(hn, "def-") ||
+							alEqual(hn, "defun-local")) &&
+						(!(xaDefHdrName(nth(1, f)) == nil))) {
+						return alCons([]any{
+							nil,
+							stringDowncase(alStr(xaDefHdrName(nth(1, f)))),
+							nth(4, xaSplitDefunSig(alTail(alTail(alTail(f))))),
+						}, acc)
+					} else {
+						return acc
+					}
 				} else {
 					return acc
 				}
-			} else {
-				return acc
-			}
-		}())
+			}(),
+		)
 	}
 }
 
@@ -10695,7 +11635,11 @@ func xaMflPass(specs any, fv any, acc any) any {
 		return acc
 	} else {
 		sp := alHead(specs)
-		return xaMflPass(alTail(specs), fv, func() any { if (alTruthy(nth(0, sp)) || (!(xaSbHasP(nth(1, sp), fv) == nil))) { return xaMflBodyLoop(nth(2, sp), fv, acc) }; return acc }())
+		return xaMflPass(
+			alTail(specs),
+			fv,
+			func() any { if (alTruthy(nth(0, sp)) || (!(xaSbHasP(nth(1, sp), fv) == nil))) { return xaMflBodyLoop(nth(2, sp), fv, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -10826,7 +11770,14 @@ func xaMtpListLoop(xs any, sc any, mlex any, env any, tpset any, acc any) any {
 	} else if alTruthy(xaMtpHoleP(xs)) {
 		return xaMtpRevOnto(acc, xaMtpHole(xs, mlex, env))
 	} else {
-		return xaMtpListLoop(alTail(xs), sc, mlex, env, tpset, alCons(xaMtpSub(alHead(xs), sc, mlex, env, tpset), acc))
+		return xaMtpListLoop(
+			alTail(xs),
+			sc,
+			mlex,
+			env,
+			tpset,
+			alCons(xaMtpSub(alHead(xs), sc, mlex, env, tpset), acc),
+		)
 	}
 }
 
@@ -10937,23 +11888,30 @@ func xaMtpParamsLoop(ps any, sc any, mlex any, env any, tpset any, acc any) any 
 		return xaMtpRevOnto(acc, xaMtpHole(ps, mlex, env))
 	} else {
 		p := alHead(ps)
-		return xaMtpParamsLoop(alTail(ps), sc, mlex, env, tpset, alCons(func() any {
-			if alTruthy(xaMtpHoleP(p)) {
-				return xaMtpHole(p, mlex, env)
-			} else if pairp(p) {
-				if pairp(alTail(alTail(p))) {
-					return []any{
-						alHead(p),
-						xaMtpType(nth(1, p), tpset, mlex, env),
-						xaMtpSub(nth(2, p), sc, mlex, env, tpset),
+		return xaMtpParamsLoop(
+			alTail(ps),
+			sc,
+			mlex,
+			env,
+			tpset,
+			alCons(func() any {
+				if alTruthy(xaMtpHoleP(p)) {
+					return xaMtpHole(p, mlex, env)
+				} else if pairp(p) {
+					if pairp(alTail(alTail(p))) {
+						return []any{
+							alHead(p),
+							xaMtpType(nth(1, p), tpset, mlex, env),
+							xaMtpSub(nth(2, p), sc, mlex, env, tpset),
+						}
+					} else {
+						return []any{alHead(p), xaMtpType(nth(1, p), tpset, mlex, env)}
 					}
 				} else {
-					return []any{alHead(p), xaMtpType(nth(1, p), tpset, mlex, env)}
+					return p
 				}
-			} else {
-				return p
-			}
-		}(), acc))
+			}(), acc),
+		)
 	}
 }
 
@@ -11096,9 +12054,23 @@ func xaMtpContractsBody(xs any, sc any, mlex any, env any, tpset any, acc any) a
 		} else if ((!(alTail(xs) == nil)) && pairp(f) && symbolp(alHead(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "ensures") {
-				return xaMtpContractsBody(alTail(xs), sc, mlex, env, tpset, alCons(alCons(alHead(f), xaMtpList(alTail(f), xaAvlPut("result", true, sc), mlex, env, tpset)), acc))
+				return xaMtpContractsBody(
+					alTail(xs),
+					sc,
+					mlex,
+					env,
+					tpset,
+					alCons(alCons(alHead(f), xaMtpList(alTail(f), xaAvlPut("result", true, sc), mlex, env, tpset)), acc),
+				)
 			} else if (alEqual(hn, "requires") || alEqual(hn, "decreases")) {
-				return xaMtpContractsBody(alTail(xs), sc, mlex, env, tpset, alCons(alCons(alHead(f), xaMtpList(alTail(f), sc, mlex, env, tpset)), acc))
+				return xaMtpContractsBody(
+					alTail(xs),
+					sc,
+					mlex,
+					env,
+					tpset,
+					alCons(alCons(alHead(f), xaMtpList(alTail(f), sc, mlex, env, tpset)), acc),
+				)
 			} else {
 				return xaMtpListLoop(xs, sc, mlex, env, tpset, acc)
 			}
@@ -11221,10 +12193,25 @@ func xaMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, tps
 	} else {
 		b := alHead(bnds)
 		if alTruthy(xaMtpHoleP(b)) {
-			return xaMtpBndsLoop(alTail(bnds), sc, isstar, nsc, mlex, env, tpset, alCons(xaMtpHole(b, mlex, env), acc))
+			return xaMtpBndsLoop(
+				alTail(bnds),
+				sc,
+				isstar,
+				nsc,
+				mlex,
+				env,
+				tpset,
+				alCons(xaMtpHole(b, mlex, env), acc),
+			)
 		} else if pairp(b) {
 			lhs := alHead(b)
-			init := xaMtpSub(nth(1, b), func() any { if alTruthy(isstar) { return nsc }; return sc }(), mlex, env, tpset)
+			init := xaMtpSub(
+				nth(1, b),
+				func() any { if alTruthy(isstar) { return nsc }; return sc }(),
+				mlex,
+				env,
+				tpset,
+			)
 			nlhs := func() any {
 				if alTruthy(xaMtpHoleP(lhs)) {
 					return xaMtpHole(lhs, mlex, env)
@@ -11234,7 +12221,16 @@ func xaMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, tps
 					return lhs
 				}
 			}()
-			return xaMtpBndsLoop(alTail(bnds), sc, isstar, xaMtpBind(lhs, nsc), mlex, env, tpset, alCons([]any{nlhs, init}, acc))
+			return xaMtpBndsLoop(
+				alTail(bnds),
+				sc,
+				isstar,
+				xaMtpBind(lhs, nsc),
+				mlex,
+				env,
+				tpset,
+				alCons([]any{nlhs, init}, acc),
+			)
 		} else {
 			return xaMtpBndsLoop(alTail(bnds), sc, isstar, xaMtpBind(b, nsc), mlex, env, tpset, alCons(b, acc))
 		}
@@ -11278,7 +12274,14 @@ func xaMtpCondCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 		return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaMtpCondCls(alTail(cls), sc, mlex, env, tpset, alCons(func() any { if alTruthy(xaMtpHoleP(cl)) { return xaMtpHole(cl, mlex, env) }; return xaMtpList(cl, sc, mlex, env, tpset) }(), acc))
+		return xaMtpCondCls(
+			alTail(cls),
+			sc,
+			mlex,
+			env,
+			tpset,
+			alCons(func() any { if alTruthy(xaMtpHoleP(cl)) { return xaMtpHole(cl, mlex, env) }; return xaMtpList(cl, sc, mlex, env, tpset) }(), acc),
+		)
 	}
 }
 
@@ -11292,15 +12295,22 @@ func xaMtpCaseCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 		return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaMtpCaseCls(alTail(cls), sc, mlex, env, tpset, alCons(func() any {
-			if alTruthy(xaMtpHoleP(cl)) {
-				return xaMtpHole(cl, mlex, env)
-			} else if pairp(cl) {
-				return alCons(xaMtpOpaque(alHead(cl), mlex, env), xaMtpList(alTail(cl), sc, mlex, env, tpset))
-			} else {
-				return cl
-			}
-		}(), acc))
+		return xaMtpCaseCls(
+			alTail(cls),
+			sc,
+			mlex,
+			env,
+			tpset,
+			alCons(func() any {
+				if alTruthy(xaMtpHoleP(cl)) {
+					return xaMtpHole(cl, mlex, env)
+				} else if pairp(cl) {
+					return alCons(xaMtpOpaque(alHead(cl), mlex, env), xaMtpList(alTail(cl), sc, mlex, env, tpset))
+				} else {
+					return cl
+				}
+			}(), acc),
+		)
 	}
 }
 
@@ -11335,7 +12345,10 @@ func xaMtpPatSyms(stk any, sc any) any {
 				alEqual(stringDowncase(alStr(alHead(p))), "__xa_vec_lit"))) {
 			return xaMtpPatSyms(alTail(stk), sc)
 		} else {
-			return xaMtpPatSyms(alCons(func() any { if symbolp(alHead(p)) { return alTail(p) }; return alHead(p) }(), alCons(func() any { if symbolp(alHead(p)) { return nil }; return alTail(p) }(), alTail(stk))), sc)
+			return xaMtpPatSyms(
+				alCons(func() any { if symbolp(alHead(p)) { return alTail(p) }; return alHead(p) }(), alCons(func() any { if symbolp(alHead(p)) { return nil }; return alTail(p) }(), alTail(stk))),
+				sc,
+			)
 		}
 	} else {
 		return xaMtpPatSyms(alTail(stk), sc)
@@ -11352,24 +12365,32 @@ func xaMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, tpset any, ac
 		return xaMtpRevOnto(acc, xaMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaMtpMatchCls(alTail(cls), isrecv, sc, mlex, env, tpset, alCons(func() any {
-			if alTruthy(xaMtpHoleP(cl)) {
-				return xaMtpHole(cl, mlex, env)
-			} else if (pairp(cl) == nil) {
-				return cl
-			} else if (alTruthy(isrecv) &&
-				pairp(alHead(cl)) &&
-				symbolp(alHead(alHead(cl))) &&
-				alEqual(stringDowncase(alStr(alHead(alHead(cl)))), ":after") &&
-				pairp(alTail(alHead(cl)))) {
-				return alCons([]any{alHead(alHead(cl)), xaMtpSub(nth(1, alHead(cl)), sc, mlex, env, tpset)}, xaMtpList(alTail(cl), sc, mlex, env, tpset))
-			} else if alTruthy(xaMtpPatHasHole([]any{alHead(cl)})) {
-				return alCons(xaMtpOpaque(alHead(cl), mlex, env), xaMtpList(alTail(cl), xaMtpPatSyms([]any{alHead(cl)}, sc), mlex, env, tpset))
-			} else {
-				pr := xaModPatEval(alHead(cl), nil, env, sc, nil)
-				return alCons(alHead(pr), xaMtpList(alTail(cl), alTail(pr), mlex, env, tpset))
-			}
-		}(), acc))
+		return xaMtpMatchCls(
+			alTail(cls),
+			isrecv,
+			sc,
+			mlex,
+			env,
+			tpset,
+			alCons(func() any {
+				if alTruthy(xaMtpHoleP(cl)) {
+					return xaMtpHole(cl, mlex, env)
+				} else if (pairp(cl) == nil) {
+					return cl
+				} else if (alTruthy(isrecv) &&
+					pairp(alHead(cl)) &&
+					symbolp(alHead(alHead(cl))) &&
+					alEqual(stringDowncase(alStr(alHead(alHead(cl)))), ":after") &&
+					pairp(alTail(alHead(cl)))) {
+					return alCons([]any{alHead(alHead(cl)), xaMtpSub(nth(1, alHead(cl)), sc, mlex, env, tpset)}, xaMtpList(alTail(cl), sc, mlex, env, tpset))
+				} else if alTruthy(xaMtpPatHasHole([]any{alHead(cl)})) {
+					return alCons(xaMtpOpaque(alHead(cl), mlex, env), xaMtpList(alTail(cl), xaMtpPatSyms([]any{alHead(cl)}, sc), mlex, env, tpset))
+				} else {
+					pr := xaModPatEval(alHead(cl), nil, env, sc, nil)
+					return alCons(alHead(pr), xaMtpList(alTail(cl), alTail(pr), mlex, env, tpset))
+				}
+			}(), acc),
+		)
 	}
 }
 
@@ -11591,22 +12612,32 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 		} else {
 			hn := stringDowncase(alStr(hd))
 			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
-				return xaModRwExprCont(func() any {
-					if (alEqual(hn, "quote") &&
-						(!(nth(7, env) == nil)) &&
-						pairp(args) &&
-						alTruthy(xaMflMemq(expr, nth(8, env)))) {
-						return []any{hd, xaMtpSym(alHead(args), nil, env)}
-					} else {
-						return expr
-					}
-				}(), lex, env, kstk)
+				return xaModRwExprCont(
+					func() any {
+						if (alEqual(hn, "quote") &&
+							(!(nth(7, env) == nil)) &&
+							pairp(args) &&
+							alTruthy(xaMflMemq(expr, nth(8, env)))) {
+							return []any{hd, xaMtpSym(alHead(args), nil, env)}
+						} else {
+							return expr
+						}
+					}(),
+					lex,
+					env,
+					kstk,
+				)
 			} else if alEqual(hn, "quasiquote") {
 				if (pairp(args) && (alTail(args) == nil)) {
-					return xaModRwExprCont([]any{
-						hd,
-						func() any { if ((!(nth(7, env) == nil)) && alTruthy(xaMflMemq(expr, nth(8, env)))) { return xaModTplRoot(alHead(args), lex, env) }; return xaModRwQqEval(alHead(args), 0, lex, env, nil) }(),
-					}, lex, env, kstk)
+					return xaModRwExprCont(
+						[]any{
+							hd,
+							func() any { if ((!(nth(7, env) == nil)) && alTruthy(xaMflMemq(expr, nth(8, env)))) { return xaModTplRoot(alHead(args), lex, env) }; return xaModRwQqEval(alHead(args), 0, lex, env, nil) }(),
+						},
+						lex,
+						env,
+						kstk,
+					)
 				} else {
 					panic("Malformed quasiquote: expects 1 argument")
 				}
@@ -11624,14 +12655,24 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 				} else {
 					b0 := alHead(bnds)
 					nlhs := xaModRwBndPair(b0, lex, nil, env)
-					return xaModRwExprEval(nth(1, b0), lex, env, alCons([]any{2, hd, nil, alTail(bnds), body, nlhs, lex, alEqual(hn, "let*"), lex}, kstk))
+					return xaModRwExprEval(
+						nth(1, b0),
+						lex,
+						env,
+						alCons([]any{2, hd, nil, alTail(bnds), body, nlhs, lex, alEqual(hn, "let*"), lex}, kstk),
+					)
 				}
 			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) &&
 				pairp(args) &&
 				pairp(alTail(args)) &&
 				alTruthy(xaModProperListP(alHead(args)))) {
 				nlex := xaModLexAddList(alHead(args), lex)
-				return xaModRwExprEval(nth(1, args), lex, env, alCons([]any{3, hd, alHead(args), alTail(alTail(args)), nlex}, kstk))
+				return xaModRwExprEval(
+					nth(1, args),
+					lex,
+					env,
+					alCons([]any{3, hd, alHead(args), alTail(alTail(args)), nlex}, kstk),
+				)
 			} else if (alEqual(hn, "lambda") && pairp(args) && alTruthy(xaModProperListP(alHead(args)))) {
 				pr := xaModRwParams(alHead(args), lex, env)
 				return xaModRwExprList(alTail(args), nth(1, pr), env, alCons([]any{1, []any{hd, nth(0, pr)}}, kstk))
@@ -11681,7 +12722,12 @@ func xaModRwExprCond(cls any, lex any, env any, kstk any) any {
 	if (cls == nil) {
 		return xaModRwExprCont([]any{alSym("cond")}, lex, env, kstk)
 	} else {
-		return xaModRwExprList(alHead(cls), lex, env, alCons([]any{5, nil, alTail(cls), lex}, alCons([]any{1, []any{alSym("cond")}}, kstk)))
+		return xaModRwExprList(
+			alHead(cls),
+			lex,
+			env,
+			alCons([]any{5, nil, alTail(cls), lex}, alCons([]any{1, []any{alSym("cond")}}, kstk)),
+		)
 	}
 }
 
@@ -11691,7 +12737,12 @@ func xaModRwExprCasecls(cls any, lex any, env any, kstk any) any {
 		return xaModRwExprCont(nil, lex, env, kstk)
 	} else {
 		cl0 := alHead(cls)
-		return xaModRwExprList(alTail(cl0), lex, env, alCons([]any{7, nil, alTail(cls), alHead(cl0), lex}, kstk))
+		return xaModRwExprList(
+			alTail(cl0),
+			lex,
+			env,
+			alCons([]any{7, nil, alTail(cls), alHead(cl0), lex}, kstk),
+		)
 	}
 }
 
@@ -11706,12 +12757,22 @@ func xaModRwExprMatchcls(cls any, isrecv any, lex any, env any, kstk any) any {
 			symbolp(alHead(alHead(cl0))) &&
 			alEqual(stringDowncase(alStr(alHead(alHead(cl0)))), ":after")) {
 			a0 := alHead(cl0)
-			return xaModRwExprEval(nth(1, a0), lex, env, alCons([]any{9, nil, alTail(cls), alTail(cl0), isrecv, lex}, kstk))
+			return xaModRwExprEval(
+				nth(1, a0),
+				lex,
+				env,
+				alCons([]any{9, nil, alTail(cls), alTail(cl0), isrecv, lex}, kstk),
+			)
 		} else {
 			pr := xaModPatEval(alHead(cl0), nil, env, lex, nil)
 			npat := alHead(pr)
 			clex := alTail(pr)
-			return xaModRwExprList(alTail(cl0), clex, env, alCons([]any{8, nil, alTail(cls), npat, isrecv, lex}, kstk))
+			return xaModRwExprList(
+				alTail(cl0),
+				clex,
+				env,
+				alCons([]any{8, nil, alTail(cls), npat, isrecv, lex}, kstk),
+			)
 		}
 	}
 }
@@ -11731,7 +12792,12 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 			if (todo == nil) {
 				return xaModRwExprCont(reverse(ndone), lex, env, rem)
 			} else {
-				return xaModRwExprEval(alHead(todo), nth(3, fr), env, alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem))
+				return xaModRwExprEval(
+					alHead(todo),
+					nth(3, fr),
+					env,
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem),
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaModRwExprCont(xaAppendFast(nth(1, fr), val), lex, env, rem)
@@ -11752,10 +12818,20 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 			} else {
 				bn := alHead(btodo)
 				nlhs := xaModRwBndPair(bn, nextlex, nil, env)
-				return xaModRwExprEval(nth(1, bn), nextlex, env, alCons([]any{2, hd, ndone, alTail(btodo), body, nlhs, nextlex, isstar, baselex}, rem))
+				return xaModRwExprEval(
+					nth(1, bn),
+					nextlex,
+					env,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, nlhs, nextlex, isstar, baselex}, rem),
+				)
 			}
 		} else if alEqual(kind, 3) {
-			return xaModRwExprList(nth(3, fr), nth(4, fr), env, alCons([]any{1, []any{nth(1, fr), nth(2, fr), val}}, rem))
+			return xaModRwExprList(
+				nth(3, fr),
+				nth(4, fr),
+				env,
+				alCons([]any{1, []any{nth(1, fr), nth(2, fr), val}}, rem),
+			)
 		} else if alEqual(kind, 4) {
 			return xaModRwExprCasecls(nth(2, fr), nth(3, fr), env, alCons([]any{1, []any{nth(1, fr), val}}, rem))
 		} else if alEqual(kind, 5) {
@@ -11764,10 +12840,21 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 			if (todo == nil) {
 				return xaModRwExprCont(reverse(ndone), lex, env, rem)
 			} else {
-				return xaModRwExprList(alHead(todo), nth(3, fr), env, alCons([]any{5, ndone, alTail(todo), nth(3, fr)}, rem))
+				return xaModRwExprList(
+					alHead(todo),
+					nth(3, fr),
+					env,
+					alCons([]any{5, ndone, alTail(todo), nth(3, fr)}, rem),
+				)
 			}
 		} else if alEqual(kind, 6) {
-			return xaModRwExprMatchcls(nth(2, fr), nil, nth(3, fr), env, alCons([]any{1, []any{nth(1, fr), val}}, rem))
+			return xaModRwExprMatchcls(
+				nth(2, fr),
+				nil,
+				nth(3, fr),
+				env,
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+			)
 		} else if alEqual(kind, 7) {
 			ncl := alCons(nth(3, fr), val)
 			ndone := alCons(ncl, nth(1, fr))
@@ -11776,7 +12863,12 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 				return xaModRwExprCont(reverse(ndone), lex, env, rem)
 			} else {
 				nxt := alHead(todo)
-				return xaModRwExprList(alTail(nxt), nth(4, fr), env, alCons([]any{7, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem))
+				return xaModRwExprList(
+					alTail(nxt),
+					nth(4, fr),
+					env,
+					alCons([]any{7, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem),
+				)
 			}
 		} else if alEqual(kind, 8) {
 			ncl := alCons(nth(3, fr), val)
@@ -11790,10 +12882,20 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 					pairp(alHead(nxt)) &&
 					symbolp(alHead(alHead(nxt))) &&
 					alEqual(stringDowncase(alStr(alHead(alHead(nxt)))), ":after")) {
-					return xaModRwExprEval(nth(1, alHead(nxt)), nth(5, fr), env, alCons([]any{9, ndone, alTail(todo), alTail(nxt), true, nth(5, fr)}, rem))
+					return xaModRwExprEval(
+						nth(1, alHead(nxt)),
+						nth(5, fr),
+						env,
+						alCons([]any{9, ndone, alTail(todo), alTail(nxt), true, nth(5, fr)}, rem),
+					)
 				} else {
 					pr := xaModPatEval(alHead(nxt), nil, env, nth(5, fr), nil)
-					return xaModRwExprList(alTail(nxt), alTail(pr), env, alCons([]any{8, ndone, alTail(todo), alHead(pr), nth(4, fr), nth(5, fr)}, rem))
+					return xaModRwExprList(
+						alTail(nxt),
+						alTail(pr),
+						env,
+						alCons([]any{8, ndone, alTail(todo), alHead(pr), nth(4, fr), nth(5, fr)}, rem),
+					)
 				}
 			}
 		} else {
@@ -11806,7 +12908,12 @@ func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 			} else {
 				nxt := alHead(todo)
 				pr := xaModPatEval(alHead(nxt), nil, env, nth(5, fr), nil)
-				return xaModRwExprList(alTail(nxt), alTail(pr), env, alCons([]any{8, ndone, alTail(todo), alHead(pr), true, nth(5, fr)}, rem))
+				return xaModRwExprList(
+					alTail(nxt),
+					alTail(pr),
+					env,
+					alCons([]any{8, ndone, alTail(todo), alHead(pr), true, nth(5, fr)}, rem),
+				)
 			}
 		}
 	}
@@ -11884,9 +12991,19 @@ func xaModRwContractsBody(xs any, lex any, env any, acc any) any {
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "ensures") {
 				elex := xaAvlPut("result", true, lex)
-				return xaModRwContractsBody(alTail(xs), lex, env, alCons(alCons(alHead(f), xaModRwExprs(alTail(f), elex, env)), acc))
+				return xaModRwContractsBody(
+					alTail(xs),
+					lex,
+					env,
+					alCons(alCons(alHead(f), xaModRwExprs(alTail(f), elex, env)), acc),
+				)
 			} else if (alEqual(hn, "requires") || alEqual(hn, "decreases")) {
-				return xaModRwContractsBody(alTail(xs), lex, env, alCons(alCons(alHead(f), xaModRwExprs(alTail(f), lex, env)), acc))
+				return xaModRwContractsBody(
+					alTail(xs),
+					lex,
+					env,
+					alCons(alCons(alHead(f), xaModRwExprs(alTail(f), lex, env)), acc),
+				)
 			} else {
 				return xaModRwExprsRev(xs, lex, env, acc)
 			}
@@ -12057,7 +13174,11 @@ func xaModIsTypeLoop(stk any, typmap any, env any) any {
 						return nil
 					}
 				} else if (alEqual(argc, 2) && alTruthy(xaProperListP(alHead(args)))) {
-					return xaModIsTypeLoop(xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)), typmap, env)
+					return xaModIsTypeLoop(
+						xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), true), rem)),
+						typmap,
+						env,
+					)
 				} else {
 					return nil
 				}
@@ -12114,7 +13235,12 @@ func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
-			return xaModRwStructFields(alTail(fields), tpset, env, alCons([]any{alHead(sp), xaModRwType(nth(1, sp), tpset, env)}, acc))
+			return xaModRwStructFields(
+				alTail(fields),
+				tpset,
+				env,
+				alCons([]any{alHead(sp), xaModRwType(nth(1, sp), tpset, env)}, acc),
+			)
 		} else {
 			return xaModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
 		}
@@ -12207,7 +13333,11 @@ func xaModPutTdecls(ks any, typmap any, stbl any) any {
 		k := alHead(ks)
 		thit := xaAvlGet(k, typmap)
 		ar := func() any { if (thit == nil) { return 0 }; return alTail(thit) }()
-		return xaModPutTdecls(alTail(ks), typmap, xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl))
+		return xaModPutTdecls(
+			alTail(ks),
+			typmap,
+			xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl),
+		)
 	}
 }
 
@@ -12253,24 +13383,28 @@ func xaMflCopyset(forms any, fv any, acc any) any {
 	} else {
 		f := alHead(forms)
 		fn0 := func() any { if (pairp(f) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
-		return xaMflCopyset(alTail(forms), fv, func() any {
-			if (pairp(f) &&
-				symbolp(alHead(f)) &&
-				(!(fn0 == nil)) &&
-				pairp(alTail(alTail(f))) &&
-				alTruthy(func() any {
-					hn := stringDowncase(alStr(alHead(f)))
-					return (alEqual(hn, "def") ||
-						alEqual(hn, "defun") ||
-						alEqual(hn, "def-") ||
-						alEqual(hn, "defun-local"))
-				}()) &&
-				(!(xaSbHasP(stringDowncase(alStr(fn0)), fv) == nil))) {
-				return xaAvlPut(stringDowncase(alStr(fn0)), true, acc)
-			} else {
-				return acc
-			}
-		}())
+		return xaMflCopyset(
+			alTail(forms),
+			fv,
+			func() any {
+				if (pairp(f) &&
+					symbolp(alHead(f)) &&
+					(!(fn0 == nil)) &&
+					pairp(alTail(alTail(f))) &&
+					alTruthy(func() any {
+						hn := stringDowncase(alStr(alHead(f)))
+						return (alEqual(hn, "def") ||
+							alEqual(hn, "defun") ||
+							alEqual(hn, "def-") ||
+							alEqual(hn, "defun-local"))
+					}()) &&
+					(!(xaSbHasP(stringDowncase(alStr(fn0)), fv) == nil))) {
+					return xaAvlPut(stringDowncase(alStr(fn0)), true, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -12367,14 +13501,23 @@ func xaModRwTopList(forms any, env any, stk any, acc any) any {
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
 				cp := xaModRwDefCopy(f, env)
-				return xaModRwTopList(alTail(forms), env, stk, func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }())
+				return xaModRwTopList(
+					alTail(forms),
+					env,
+					stk,
+					func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }(),
+				)
 			} else if alEqual(hn, "defmacro") {
 				return xaModRwTopList(alTail(forms), env, stk, alCons(xaModRwDefmacroForm(f, env), acc))
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
 				alltypmap := xaModAllTypesEnv(env)
-				alltyps := xaModPutTdecls(xaAvlKeysStk([]any{alltypmap}, nil), alltypmap, xaAvlPut("__all_tparams", tpset, nil))
+				alltyps := xaModPutTdecls(
+					xaAvlKeysStk([]any{alltypmap}, nil),
+					alltypmap,
+					xaAvlPut("__all_tparams", tpset, nil),
+				)
 				fields := xaMacStructFieldsInWith(f, alltyps, tpset)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nfs := xaModRwStructFields(fields, tpset, env, nil)
@@ -12465,7 +13608,11 @@ func xaModStructFieldKeys(sname any, fields any, acc any) any {
 		return acc
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fields))))
-		return xaModStructFieldKeys(sname, alTail(fields), alCons(alCat("fn:", alCat(sname, alCat("-", fnm))), alCons(alCat("fn:", alCat(sname, alCat("-with-", fnm))), acc)))
+		return xaModStructFieldKeys(
+			sname,
+			alTail(fields),
+			alCons(alCat("fn:", alCat(sname, alCat("-", fnm))), alCons(alCat("fn:", alCat(sname, alCat("-with-", fnm))), acc)),
+		)
 	}
 }
 
@@ -12483,7 +13630,11 @@ func xaModDataFieldKeys(vname any, fspecs any, acc any) any {
 		return acc
 	} else {
 		fnm := stringDowncase(alStr(xaMacFieldName(alHead(fspecs))))
-		return xaModDataFieldKeys(vname, alTail(fspecs), alCons(alCat("fn:", alCat(vname, alCat("-", fnm))), acc))
+		return xaModDataFieldKeys(
+			vname,
+			alTail(fspecs),
+			alCons(alCat("fn:", alCat(vname, alCat("-", fnm))), acc),
+		)
 	}
 }
 
@@ -12629,7 +13780,14 @@ func xaModImpAddTypes(ks any, expmap any, typmap any, hasonly any, onlyset any, 
 		if ((!(xaSbHasP(k, expmap) == nil)) && ((hasonly == nil) || (!(xaSbHasP(k, onlyset) == nil)))) {
 			thit := xaAvlGet(k, typmap)
 			ar := func() any { if (thit == nil) { return 0 }; return alTail(thit) }()
-			return xaModImpAddTypes(alTail(ks), expmap, typmap, hasonly, onlyset, xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl))
+			return xaModImpAddTypes(
+				alTail(ks),
+				expmap,
+				typmap,
+				hasonly,
+				onlyset,
+				xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl),
+			)
 		} else {
 			return xaModImpAddTypes(alTail(ks), expmap, typmap, hasonly, onlyset, stbl)
 		}
@@ -12653,7 +13811,14 @@ func xaModImpTypesStep(impform any, modmap any, stbl any) any {
 			} else {
 				mrec := alTail(mhit)
 				typmap := nth(2, mrec)
-				return xaModImpAddTypes(xaAvlKeysStk([]any{typmap}, nil), nth(0, mrec), typmap, nth(1, opts), nth(2, opts), stbl)
+				return xaModImpAddTypes(
+					xaAvlKeysStk([]any{typmap}, nil),
+					nth(0, mrec),
+					typmap,
+					nth(1, opts),
+					nth(2, opts),
+					stbl,
+				)
 			}
 		}
 	}
@@ -12694,7 +13859,12 @@ func xaModTopDeclDefs(forms any, modmap any, stbl any, defs any) any {
 				return xaModTopDeclDefs(alTail(forms), modmap, stbl, d1)
 			} else if alEqual(hn, "data") {
 				tname := nth(0, xaParseTypeHdr(nth(1, f), "Data error"))
-				return xaModTopDeclDefs(alTail(forms), modmap, stbl, xaAvlPut(tname, true, xaAvlPut(alCat(tname, "-p"), true, defs)))
+				return xaModTopDeclDefs(
+					alTail(forms),
+					modmap,
+					stbl,
+					xaAvlPut(tname, true, xaAvlPut(alCat(tname, "-p"), true, defs)),
+				)
 			} else if alEqual(hn, "type") {
 				tname := nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
 				return xaModTopDeclDefs(alTail(forms), modmap, stbl, xaAvlPut(tname, true, defs))
@@ -12713,7 +13883,12 @@ func xaExpandModules(forms any) any {
 	modmap := nth(0, col)
 	toptypes := nth(2, col)
 	topadt := nth(3, col)
-	topdefs := xaModTopDeclDefs(forms, modmap, xaModPutTdecls(xaAvlKeysStk([]any{toptypes}, nil), toptypes, nil), nth(1, col))
+	topdefs := xaModTopDeclDefs(
+		forms,
+		modmap,
+		xaModPutTdecls(xaAvlKeysStk([]any{toptypes}, nil), toptypes, nil),
+		nth(1, col),
+	)
 	env0 := []any{nil, topdefs, toptypes, topadt, nil, nil, modmap}
 	rws := xaModRwTopList(forms, env0, nil, nil)
 	if (modmap == nil) {
@@ -12778,7 +13953,12 @@ func xaModChkExprLoop(stk any) any {
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaModChkExprLoop(rem)
 				} else if alEqual(hn, "quasiquote") {
-					return xaModChkExprLoop(xaChkPushQqUnqRaw(func() any { if pairp(args) { return []any{alCons(alHead(args), 0)} }; return nil }(), rem))
+					return xaModChkExprLoop(
+						xaChkPushQqUnqRaw(
+							func() any { if pairp(args) { return []any{alCons(alHead(args), 0)} }; return nil }(),
+							rem,
+						),
+					)
 				} else if alEqual(hn, "defmacro") {
 					mbody := func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(alTail(args)) }; return nil }()
 					return xaModChkExprLoop(xaModPushAny(mbody, rem))
@@ -12945,13 +14125,21 @@ func xaModChkPrivLoop(stk any, privmap any, ownmod any) any {
 					_qok := xaModChkPrivQuote(args, privmap, ownmod)
 					return xaModChkPrivLoop(rem, privmap, ownmod)
 				} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
-					return xaModChkPrivLoop(xaRevPrepend(alTail(args), xaPushMcRhssSafe(alHead(args), rem)), privmap, ownmod)
+					return xaModChkPrivLoop(
+						xaRevPrepend(alTail(args), xaPushMcRhssSafe(alHead(args), rem)),
+						privmap,
+						ownmod,
+					)
 				} else if alEqual(hn, "lambda") {
 					return xaModChkPrivLoop(xaRevPrepend(alTail(args), rem), privmap, ownmod)
 				} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 					return xaModChkPrivLoop(alCons(nth(1, args), xaRevPrepend(alTail(alTail(args)), rem)), privmap, ownmod)
 				} else if alEqual(hn, "case") {
-					return xaModChkPrivLoop(alCons(alHead(args), xaModPushClauseBodies(alTail(args), rem)), privmap, ownmod)
+					return xaModChkPrivLoop(
+						alCons(alHead(args), xaModPushClauseBodies(alTail(args), rem)),
+						privmap,
+						ownmod,
+					)
 				} else if alEqual(hn, "__xa_setq") {
 					return xaModChkPrivLoop(alCons(alHead(args), alCons(nth(1, args), rem)), privmap, ownmod)
 				} else {
@@ -13000,7 +14188,11 @@ func xaModChkDefunPrivIn(f any, privmap any, ownmod any) any {
 // Wrapper enforcing module privacy on a `defun` using the module prefix of its own function name.
 func xaModChkDefunPriv(f any, privmap any) any {
 	fn0 := xaDefHdrName(nth(1, f))
-	return xaModChkDefunPrivIn(f, privmap, func() any { if (fn0 == nil) { return nil }; return xaModPrivOfFn(alStr(fn0)) }())
+	return xaModChkDefunPrivIn(
+		f,
+		privmap,
+		func() any { if (fn0 == nil) { return nil }; return xaModPrivOfFn(alStr(fn0)) }(),
+	)
 }
 
 // Scans expanded forms for `__xa_mod_priv_meta` and `__xa_mod_top` markers to recover `privmap` and `authcounts`.
@@ -13046,15 +14238,18 @@ func xaModChkMtopInnerDef(inner any) any {
 			alEqual(hn, "defstruct") ||
 			alEqual(hn, "data") ||
 			alEqual(hn, "type")) {
-			hinfo := xaParseTypeHdr(nth(1, inner), func() any {
-				if alEqual(hn, "data") {
-					return "Data error"
-				} else if alEqual(hn, "type") {
-					return "Type error"
-				} else {
-					return "Struct error"
-				}
-			}())
+			hinfo := xaParseTypeHdr(
+				nth(1, inner),
+				func() any {
+					if alEqual(hn, "data") {
+						return "Data error"
+					} else if alEqual(hn, "type") {
+						return "Type error"
+					} else {
+						return "Struct error"
+					}
+				}(),
+			)
 			tname := nth(0, hinfo)
 			if (stringFind(tname, "/", 0) >= 0) {
 				panic(alCat("Module error: identifier cannot contain '/': ", tname))
@@ -13122,15 +14317,18 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, acc a
 				alEqual(hn, "data") ||
 				alEqual(hn, "type")) {
 				if pairp(alTail(f)) {
-					hinfo := xaParseTypeHdr(nth(1, f), func() any {
-						if alEqual(hn, "data") {
-							return "Data error"
-						} else if alEqual(hn, "type") {
-							return "Type error"
-						} else {
-							return "Struct error"
-						}
-					}())
+					hinfo := xaParseTypeHdr(
+						nth(1, f),
+						func() any {
+							if alEqual(hn, "data") {
+								return "Data error"
+							} else if alEqual(hn, "type") {
+								return "Type error"
+							} else {
+								return "Struct error"
+							}
+						}(),
+					)
 					tname := nth(0, hinfo)
 					hassl := (stringFind(tname, "/", 0) >= 0)
 					cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaModAcConsume(alCat("typ:", tname), authcounts) }; return alCons(true, authcounts) }()
@@ -13227,7 +14425,10 @@ func xaTaCollectSdLoop(forms any, acc any) any {
 		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
-				hinfo := xaParseTypeHdr(nth(1, f), func() any { if alEqual(hn, "data") { return "Data error" }; return "Struct error" }())
+				hinfo := xaParseTypeHdr(
+					nth(1, f),
+					func() any { if alEqual(hn, "data") { return "Data error" }; return "Struct error" }(),
+				)
 				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(0, hinfo), nth(1, hinfo), acc))
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
 				nt := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
@@ -13389,7 +14590,12 @@ func xaTaCollectAliases(forms any, sdmap any, tamap any, order any) any {
 				} else if (!(xaSbHasP(tname, sdmap) == nil)) {
 					panic(alCat("Type error: type alias ", alCat(tname, " conflicts with struct/data definition")))
 				} else {
-					return xaTaCollectAliases(alTail(forms), sdmap, xaAvlPut(tname, []any{ar, tps, tgt}, tamap), alCons(tname, order))
+					return xaTaCollectAliases(
+						alTail(forms),
+						sdmap,
+						xaAvlPut(tname, []any{ar, tps, tgt}, tamap),
+						alCons(tname, order),
+					)
 				}
 			}
 		} else {
@@ -13470,7 +14676,15 @@ func xaTaExpEvalAt(texpr any, submap any, vis any, sdmap any, tamap any, kstk an
 				if (fps == nil) {
 					return xaTaExpEval(fret, submap, vis, sdmap, tamap, alCons([]any{2, hd, nil}, kstk), steps)
 				} else {
-					return xaTaExpEval(alHead(fps), submap, vis, sdmap, tamap, alCons([]any{1, hd, nil, alTail(fps), fret, submap, vis}, kstk), steps)
+					return xaTaExpEval(
+						alHead(fps),
+						submap,
+						vis,
+						sdmap,
+						tamap,
+						alCons([]any{1, hd, nil, alTail(fps), fret, submap, vis}, kstk),
+						steps,
+					)
 				}
 			} else {
 				return xaTaExpCont(texpr, sdmap, tamap, kstk, steps)
@@ -13489,12 +14703,28 @@ func xaTaExpEvalAt(texpr any, submap any, vis any, sdmap any, tamap any, kstk an
 				} else if (args == nil) {
 					return xaTaExpEval(tgt, nil, xaAvlPut(hs, true, vis), sdmap, tamap, kstk, (steps + 1))
 				} else {
-					return xaTaExpEval(alHead(args), submap, vis, sdmap, tamap, alCons([]any{3, hs, tps, tgt, nil, alTail(args), submap, vis}, kstk), (steps + 1))
+					return xaTaExpEval(
+						alHead(args),
+						submap,
+						vis,
+						sdmap,
+						tamap,
+						alCons([]any{3, hs, tps, tgt, nil, alTail(args), submap, vis}, kstk),
+						(steps + 1),
+					)
 				}
 			} else if (args == nil) {
 				return xaTaExpCont(texpr, sdmap, tamap, kstk, steps)
 			} else {
-				return xaTaExpEval(alHead(args), submap, vis, sdmap, tamap, alCons([]any{0, hd, nil, alTail(args), submap, vis}, kstk), steps)
+				return xaTaExpEval(
+					alHead(args),
+					submap,
+					vis,
+					sdmap,
+					tamap,
+					alCons([]any{0, hd, nil, alTail(args), submap, vis}, kstk),
+					steps,
+				)
 			}
 		}
 	} else {
@@ -13517,15 +14747,39 @@ func xaTaExpCont(val any, sdmap any, tamap any, kstk any, steps any) any {
 			if (todo == nil) {
 				return xaTaExpCont(alCons(nth(1, fr), reverse(ndone)), sdmap, tamap, rem, steps)
 			} else {
-				return xaTaExpEval(alHead(todo), nth(4, fr), nth(5, fr), sdmap, tamap, alCons([]any{0, nth(1, fr), ndone, alTail(todo), nth(4, fr), nth(5, fr)}, rem), steps)
+				return xaTaExpEval(
+					alHead(todo),
+					nth(4, fr),
+					nth(5, fr),
+					sdmap,
+					tamap,
+					alCons([]any{0, nth(1, fr), ndone, alTail(todo), nth(4, fr), nth(5, fr)}, rem),
+					steps,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(2, fr))
 			todo := nth(3, fr)
 			if (todo == nil) {
-				return xaTaExpEval(nth(4, fr), nth(5, fr), nth(6, fr), sdmap, tamap, alCons([]any{2, nth(1, fr), reverse(ndone)}, rem), steps)
+				return xaTaExpEval(
+					nth(4, fr),
+					nth(5, fr),
+					nth(6, fr),
+					sdmap,
+					tamap,
+					alCons([]any{2, nth(1, fr), reverse(ndone)}, rem),
+					steps,
+				)
 			} else {
-				return xaTaExpEval(alHead(todo), nth(5, fr), nth(6, fr), sdmap, tamap, alCons([]any{1, nth(1, fr), ndone, alTail(todo), nth(4, fr), nth(5, fr), nth(6, fr)}, rem), steps)
+				return xaTaExpEval(
+					alHead(todo),
+					nth(5, fr),
+					nth(6, fr),
+					sdmap,
+					tamap,
+					alCons([]any{1, nth(1, fr), ndone, alTail(todo), nth(4, fr), nth(5, fr), nth(6, fr)}, rem),
+					steps,
+				)
 			}
 		} else if alEqual(kind, 2) {
 			return xaTaExpCont([]any{nth(1, fr), nth(2, fr), val}, sdmap, tamap, rem, steps)
@@ -13536,9 +14790,25 @@ func xaTaExpCont(val any, sdmap any, tamap any, kstk any, steps any) any {
 			todo := nth(5, fr)
 			if (todo == nil) {
 				sub1 := xaTaBindSubmap(nth(2, fr), reverse(ndone), nil)
-				return xaTaExpEval(nth(3, fr), sub1, xaAvlPut(nth(1, fr), true, nth(7, fr)), sdmap, tamap, rem, (steps + 1))
+				return xaTaExpEval(
+					nth(3, fr),
+					sub1,
+					xaAvlPut(nth(1, fr), true, nth(7, fr)),
+					sdmap,
+					tamap,
+					rem,
+					(steps + 1),
+				)
 			} else {
-				return xaTaExpEval(alHead(todo), nth(6, fr), nth(7, fr), sdmap, tamap, alCons([]any{3, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(todo), nth(6, fr), nth(7, fr)}, rem), steps)
+				return xaTaExpEval(
+					alHead(todo),
+					nth(6, fr),
+					nth(7, fr),
+					sdmap,
+					tamap,
+					alCons([]any{3, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(todo), nth(6, fr), nth(7, fr)}, rem),
+					steps,
+				)
 			}
 		}
 	}
@@ -13638,7 +14908,16 @@ func xaTaValidateAll(order any, sdmap any, declstbl any, tamap any, strict any, 
 		rest := (budget - used)
 		n := xaTaChkSize(etgt, func() any { if (rest < tlim) { return rest }; return tlim }())
 		_chk := func() any { if alTruthy(strict) { return xaTaCheckTarget(etgt, declstbl, tpset) }; return true }()
-		return xaTaValidateAll(alTail(order), sdmap, declstbl, tamap, strict, tlim, (rest - n), alCons([]any{alSym("__xa_type_meta"), nm, ar, tps, etgt}, acc))
+		return xaTaValidateAll(
+			alTail(order),
+			sdmap,
+			declstbl,
+			tamap,
+			strict,
+			tlim,
+			(rest - n),
+			alCons([]any{alSym("__xa_type_meta"), nm, ar, tps, etgt}, acc),
+		)
 	}
 }
 
@@ -13664,9 +14943,23 @@ func xaTaRwExprClauses(cls any, isrecv any, submap any, sdmap any, tamap any, tl
 			symbolp(alHead(alHead(cl0))) &&
 			alEqual(stringDowncase(alStr(alHead(alHead(cl0)))), ":after") &&
 			pairp(alTail(alHead(cl0)))) {
-			return xaTaRwExprEval(nth(1, alHead(cl0)), submap, sdmap, tamap, tlim, alCons([]any{5, nil, alTail(cls), alTail(cl0), isrecv}, kstk))
+			return xaTaRwExprEval(
+				nth(1, alHead(cl0)),
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons([]any{5, nil, alTail(cls), alTail(cl0), isrecv}, kstk),
+			)
 		} else {
-			return xaTaRwExprList(alTail(cl0), submap, sdmap, tamap, tlim, alCons([]any{4, nil, alTail(cls), alHead(cl0), isrecv}, kstk))
+			return xaTaRwExprList(
+				alTail(cl0),
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons([]any{4, nil, alTail(cls), alHead(cl0), isrecv}, kstk),
+			)
 		}
 	}
 }
@@ -13705,14 +14998,28 @@ func xaTaRwExprEval(expr any, submap any, sdmap any, tamap any, tlim any, kstk a
 				} else {
 					b0 := alHead(bnds)
 					nlhs := xaTaRwBndLhs(b0, submap, sdmap, tamap, tlim)
-					return xaTaRwExprEval(nth(1, b0), submap, sdmap, tamap, tlim, alCons([]any{2, hd, nil, alTail(bnds), body, nlhs}, kstk))
+					return xaTaRwExprEval(
+						nth(1, b0),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{2, hd, nil, alTail(bnds), body, nlhs}, kstk),
+					)
 				}
 			} else if (alEqual(hn, "lambda") ||
 				alEqual(hn, "mv-let") ||
 				alEqual(hn, "bind") ||
 				alEqual(hn, "__xa_setq")) {
 				if pairp(args) {
-					return xaTaRwExprList(alTail(args), submap, sdmap, tamap, tlim, alCons([]any{1, []any{hd, alHead(args)}}, kstk))
+					return xaTaRwExprList(
+						alTail(args),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+					)
 				} else {
 					return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
 				}
@@ -13720,11 +15027,25 @@ func xaTaRwExprEval(expr any, submap any, sdmap any, tamap any, tlim any, kstk a
 				if (args == nil) {
 					return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
 				} else {
-					return xaTaRwExprList(alHead(args), submap, sdmap, tamap, tlim, alCons([]any{3, nil, alTail(args)}, alCons([]any{1, []any{hd}}, kstk)))
+					return xaTaRwExprList(
+						alHead(args),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{3, nil, alTail(args)}, alCons([]any{1, []any{hd}}, kstk)),
+					)
 				}
 			} else if (alEqual(hn, "case") || alEqual(hn, "match")) {
 				if pairp(args) {
-					return xaTaRwExprEval(alHead(args), submap, sdmap, tamap, tlim, alCons([]any{6, hd, alTail(args)}, kstk))
+					return xaTaRwExprEval(
+						alHead(args),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{6, hd, alTail(args)}, kstk),
+					)
 				} else {
 					return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
 				}
@@ -13751,7 +15072,14 @@ func xaTaRwExprCont(val any, submap any, sdmap any, tamap any, tlim any, kstk an
 			if (todo == nil) {
 				return xaTaRwExprCont(reverse(ndone), submap, sdmap, tamap, tlim, rem)
 			} else {
-				return xaTaRwExprEval(alHead(todo), submap, sdmap, tamap, tlim, alCons([]any{0, ndone, alTail(todo)}, rem))
+				return xaTaRwExprEval(
+					alHead(todo),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{0, ndone, alTail(todo)}, rem),
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaTaRwExprCont(xaAppendFast(nth(1, fr), val), submap, sdmap, tamap, tlim, rem)
@@ -13761,11 +15089,25 @@ func xaTaRwExprCont(val any, submap any, sdmap any, tamap any, tlim any, kstk an
 			btodo := nth(3, fr)
 			body := nth(4, fr)
 			if (btodo == nil) {
-				return xaTaRwExprList(body, submap, sdmap, tamap, tlim, alCons([]any{1, []any{hd, reverse(ndone)}}, rem))
+				return xaTaRwExprList(
+					body,
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{1, []any{hd, reverse(ndone)}}, rem),
+				)
 			} else {
 				bn := alHead(btodo)
 				nlhs := xaTaRwBndLhs(bn, submap, sdmap, tamap, tlim)
-				return xaTaRwExprEval(nth(1, bn), submap, sdmap, tamap, tlim, alCons([]any{2, hd, ndone, alTail(btodo), body, nlhs}, rem))
+				return xaTaRwExprEval(
+					nth(1, bn),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, nlhs}, rem),
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -13773,7 +15115,14 @@ func xaTaRwExprCont(val any, submap any, sdmap any, tamap any, tlim any, kstk an
 			if (todo == nil) {
 				return xaTaRwExprCont(reverse(ndone), submap, sdmap, tamap, tlim, rem)
 			} else {
-				return xaTaRwExprList(alHead(todo), submap, sdmap, tamap, tlim, alCons([]any{3, ndone, alTail(todo)}, rem))
+				return xaTaRwExprList(
+					alHead(todo),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{3, ndone, alTail(todo)}, rem),
+				)
 			}
 		} else if alEqual(kind, 4) {
 			ndone := alCons(alCons(nth(3, fr), val), nth(1, fr))
@@ -13788,15 +15137,44 @@ func xaTaRwExprCont(val any, submap any, sdmap any, tamap any, tlim any, kstk an
 					symbolp(alHead(alHead(nxt))) &&
 					alEqual(stringDowncase(alStr(alHead(alHead(nxt)))), ":after") &&
 					pairp(alTail(alHead(nxt)))) {
-					return xaTaRwExprEval(nth(1, alHead(nxt)), submap, sdmap, tamap, tlim, alCons([]any{5, ndone, alTail(todo), alTail(nxt), isrecv}, rem))
+					return xaTaRwExprEval(
+						nth(1, alHead(nxt)),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{5, ndone, alTail(todo), alTail(nxt), isrecv}, rem),
+					)
 				} else {
-					return xaTaRwExprList(alTail(nxt), submap, sdmap, tamap, tlim, alCons([]any{4, ndone, alTail(todo), alHead(nxt), isrecv}, rem))
+					return xaTaRwExprList(
+						alTail(nxt),
+						submap,
+						sdmap,
+						tamap,
+						tlim,
+						alCons([]any{4, ndone, alTail(todo), alHead(nxt), isrecv}, rem),
+					)
 				}
 			}
 		} else if alEqual(kind, 5) {
-			return xaTaRwExprList(nth(3, fr), submap, sdmap, tamap, tlim, alCons([]any{4, nth(1, fr), nth(2, fr), []any{alSym(":after"), val}, nth(4, fr)}, rem))
+			return xaTaRwExprList(
+				nth(3, fr),
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons([]any{4, nth(1, fr), nth(2, fr), []any{alSym(":after"), val}, nth(4, fr)}, rem),
+			)
 		} else {
-			return xaTaRwExprClauses(nth(2, fr), nil, submap, sdmap, tamap, tlim, alCons([]any{1, []any{nth(1, fr), val}}, rem))
+			return xaTaRwExprClauses(
+				nth(2, fr),
+				nil,
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+			)
 		}
 	}
 }
@@ -13810,7 +15188,14 @@ func xaTaRwParams(ps any, submap any, sdmap any, tamap any, tlim any, acc any) a
 		if (pairp(p) && pairp(alTail(p))) {
 			nt := xaTaRwType(nth(1, p), submap, sdmap, tamap, tlim)
 			if pairp(alTail(alTail(p))) {
-				return xaTaRwParams(alTail(ps), submap, sdmap, tamap, tlim, alCons([]any{alHead(p), nt, xaTaRwExprEval(nth(2, p), submap, sdmap, tamap, tlim, nil)}, acc))
+				return xaTaRwParams(
+					alTail(ps),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{alHead(p), nt, xaTaRwExprEval(nth(2, p), submap, sdmap, tamap, tlim, nil)}, acc),
+				)
 			} else {
 				return xaTaRwParams(alTail(ps), submap, sdmap, tamap, tlim, alCons([]any{alHead(p), nt}, acc))
 			}
@@ -13888,7 +15273,14 @@ func xaTaRwStructFields(fields any, submap any, sdmap any, tamap any, tlim any, 
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
-			return xaTaRwStructFields(alTail(fields), submap, sdmap, tamap, tlim, alCons([]any{alHead(sp), xaTaRwType(nth(1, sp), submap, sdmap, tamap, tlim)}, acc))
+			return xaTaRwStructFields(
+				alTail(fields),
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons([]any{alHead(sp), xaTaRwType(nth(1, sp), submap, sdmap, tamap, tlim)}, acc),
+			)
 		} else {
 			return xaTaRwStructFields(alTail(fields), submap, sdmap, tamap, tlim, alCons(sp, acc))
 		}
@@ -13902,7 +15294,14 @@ func xaTaRwDataVars(vars any, submap any, sdmap any, tamap any, tlim any, acc an
 	} else {
 		v := alHead(vars)
 		if pairp(v) {
-			return xaTaRwDataVars(alTail(vars), submap, sdmap, tamap, tlim, alCons(alCons(alHead(v), xaTaRwStructFields(alTail(v), submap, sdmap, tamap, tlim, nil)), acc))
+			return xaTaRwDataVars(
+				alTail(vars),
+				submap,
+				sdmap,
+				tamap,
+				tlim,
+				alCons(alCons(alHead(v), xaTaRwStructFields(alTail(v), submap, sdmap, tamap, tlim, nil)), acc),
+			)
 		} else {
 			return xaTaRwDataVars(alTail(vars), submap, sdmap, tamap, tlim, alCons(v, acc))
 		}
@@ -13917,7 +15316,12 @@ func xaTaPutDecls(ks any, src any, ista any, stbl any) any {
 		k := alHead(ks)
 		v := alTail(xaAvlGet(k, src))
 		ar := func() any { if alTruthy(ista) { return nth(0, v) }; return v }()
-		return xaTaPutDecls(alTail(ks), src, ista, xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl))
+		return xaTaPutDecls(
+			alTail(ks),
+			src,
+			ista,
+			xaAvlPut(alCat("__typ_decl:", k), []any{true, ar, nil}, stbl),
+		)
 	}
 }
 
@@ -13938,7 +15342,14 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(f, acc))
 			} else if alEqual(hn, "__xa_mod_top") {
 				ni := xaTaRwExprEval(nth(2, f), nil, sdmap, tamap, tlim, nil)
-				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons([]any{alSym("__xa_mod_top"), nth(1, f), ni}, acc))
+				return xaTaRwTopLoop(
+					alTail(forms),
+					sdmap,
+					declstbl,
+					tamap,
+					tlim,
+					alCons([]any{alSym("__xa_mod_top"), nth(1, f), ni}, acc),
+				)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hdr := nth(1, f)
 				hinfo := xaParseTypeHdr(hdr, "Struct error")
@@ -13947,13 +15358,27 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				sub0 := xaTaTpsetSubmap(tps, nil)
 				fields := xaMacStructFieldsInWith(f, declstbl, tpset)
 				nfields := xaTaRwStructFields(fields, sub0, sdmap, tamap, tlim, nil)
-				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(alCons(alHead(f), alCons(hdr, nfields)), acc))
+				return xaTaRwTopLoop(
+					alTail(forms),
+					sdmap,
+					declstbl,
+					tamap,
+					tlim,
+					alCons(alCons(alHead(f), alCons(hdr, nfields)), acc),
+				)
 			} else if alEqual(hn, "data") {
 				hdr := nth(1, f)
 				hinfo := xaParseTypeHdr(hdr, "Data error")
 				sub0 := xaTaTpsetSubmap(nth(2, hinfo), nil)
 				nvs := xaTaRwDataVars(alTail(alTail(f)), sub0, sdmap, tamap, tlim, nil)
-				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(alCons(alHead(f), alCons(hdr, nvs)), acc))
+				return xaTaRwTopLoop(
+					alTail(forms),
+					sdmap,
+					declstbl,
+					tamap,
+					tlim,
+					alCons(alCons(alHead(f), alCons(hdr, nvs)), acc),
+				)
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
@@ -13970,9 +15395,23 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				nbody := xaTaRwExprList(nth(4, sig), sub0, sdmap, tamap, tlim, nil)
 				withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, nbody) }; return nbody }()
 				nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
-				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(alCons(alHead(f), alCons(hdr, alCons(nps, nrest))), acc))
+				return xaTaRwTopLoop(
+					alTail(forms),
+					sdmap,
+					declstbl,
+					tamap,
+					tlim,
+					alCons(alCons(alHead(f), alCons(hdr, alCons(nps, nrest))), acc),
+				)
 			} else {
-				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(xaTaRwExprEval(f, nil, sdmap, tamap, tlim, nil), acc))
+				return xaTaRwTopLoop(
+					alTail(forms),
+					sdmap,
+					declstbl,
+					tamap,
+					tlim,
+					alCons(xaTaRwExprEval(f, nil, sdmap, tamap, tlim, nil), acc),
+				)
 			}
 		} else {
 			return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(f, acc))
@@ -14116,9 +15555,17 @@ func xaMacSeedMetas(ms any, stbl any, alltp any) any {
 	} else {
 		f := alHead(ms)
 		if (pairp(f) && alEqual(alHead(f), alSym("__xa_struct_meta"))) {
-			return xaMacSeedMetas(alTail(ms), xaMacSeedStructMeta(f, stbl), xaStrListToAvl(xaMacMetaTparams(f), alltp))
+			return xaMacSeedMetas(
+				alTail(ms),
+				xaMacSeedStructMeta(f, stbl),
+				xaStrListToAvl(xaMacMetaTparams(f), alltp),
+			)
 		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
-			return xaMacSeedMetas(alTail(ms), xaMacSeedDataMeta(f, stbl), xaStrListToAvl(xaMacMetaTparams(f), alltp))
+			return xaMacSeedMetas(
+				alTail(ms),
+				xaMacSeedDataMeta(f, stbl),
+				xaStrListToAvl(xaMacMetaTparams(f), alltp),
+			)
 		} else {
 			return xaMacSeedMetas(alTail(ms), stbl, alltp)
 		}
@@ -14179,7 +15626,10 @@ func xaPrepStdPrivateNames(std any, acc any) any {
 			symbolp(nth(1, f)) &&
 			alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f)))))) {
 			nm := stringDowncase(alStr(nth(1, f)))
-			return xaPrepStdPrivateNames(alTail(std), func() any { if (alTruthy(xaPubStdNameP(nm)) || alTruthy(xaPrepStdNameP(nm))) { return acc }; return xaAvlPut(nm, true, acc) }())
+			return xaPrepStdPrivateNames(
+				alTail(std),
+				func() any { if (alTruthy(xaPubStdNameP(nm)) || alTruthy(xaPrepStdNameP(nm))) { return acc }; return xaAvlPut(nm, true, acc) }(),
+			)
 		} else {
 			return xaPrepStdPrivateNames(alTail(std), acc)
 		}
@@ -14226,7 +15676,10 @@ func xaPrepUserStdDefs(forms any, acc any) any {
 				pairp(alTail(f)) &&
 				(!(xaDefHdrName(nth(1, f)) == nil)) &&
 				alTruthy(xaPrepStdNameP(alStr(xaDefHdrName(nth(1, f)))))) {
-				return xaPrepUserStdDefs(alTail(forms), xaAvlPut(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), true, acc))
+				return xaPrepUserStdDefs(
+					alTail(forms),
+					xaAvlPut(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), true, acc),
+				)
 			} else {
 				return xaPrepUserStdDefs(alTail(forms), acc)
 			}
@@ -14311,7 +15764,12 @@ func xaPrepRenameLoop(txt any, pat any, pos any, acc any) any {
 	} else {
 		e := (p + alLen(pat))
 		if alTruthy(xaPrepDelimP(txt, e)) {
-			return xaPrepRenameLoop(txt, pat, e, alCons(alCat("(__xa_b_", alSub(pat, 1, alLen(pat))), alCons(alSub(txt, pos, p), acc)))
+			return xaPrepRenameLoop(
+				txt,
+				pat,
+				e,
+				alCons(alCat("(__xa_b_", alSub(pat, 1, alLen(pat))), alCons(alSub(txt, pos, p), acc)),
+			)
 		} else {
 			return xaPrepRenameLoop(txt, pat, e, alCons(alSub(txt, pos, e), acc))
 		}
@@ -14459,15 +15917,22 @@ func xaNvlPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
 	} else {
-		return xaNvlPk3(alTail(rev), (i - 1), ma, mb, mc, alCons(alCons(func() any {
-			if alEqual(i, 0) {
-				return ma
-			} else if alEqual(i, 1) {
-				return mb
-			} else {
-				return mc
-			}
-		}(), alHead(rev)), stk))
+		return xaNvlPk3(
+			alTail(rev),
+			(i - 1),
+			ma,
+			mb,
+			mc,
+			alCons(alCons(func() any {
+				if alEqual(i, 0) {
+					return ma
+				} else if alEqual(i, 1) {
+					return mb
+				} else {
+					return mc
+				}
+			}(), alHead(rev)), stk),
+		)
 	}
 }
 
@@ -14544,7 +16009,10 @@ func xaNvlVisitPair(kind any, x any, stk any, vals any) any {
 	hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
 	md := xaNvlModes(kind, hn)
 	stk1 := func() any { if ((!(tl == nil)) && (alEqual(kind, 4) || (alEqual(kind, 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
-	return xaNvlLoop(xaNvlPk3(xaNvlRevKids(x, nil), (n - 1), alHead(md), nth(1, md), nth(2, md), stk1), vals)
+	return xaNvlLoop(
+		xaNvlPk3(xaNvlRevKids(x, nil), (n - 1), alHead(md), nth(1, md), nth(2, md), stk1),
+		vals,
+	)
 }
 
 // Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
@@ -14889,7 +16357,11 @@ func xaFeScanExpr(stk any, flags any) any {
 func xaFeScanDefun(hn any, args any, rem any, flags any) any {
 	isgen := (pairp(args) && pairp(alHead(args)))
 	fn := func() any { if pairp(args) { return xaDefHdrName(alHead(args)) }; return nil }()
-	f0 := xaFeFlagSet(flags, 4, alOr(isgen, func() any { return (alEqual(hn, "def") || alEqual(hn, "def-")) }))
+	f0 := xaFeFlagSet(
+		flags,
+		4,
+		alOr(isgen, func() any { return (alEqual(hn, "def") || alEqual(hn, "def-")) }),
+	)
 	if ((!(fn == nil)) && pairp(alTail(args)) && alTruthy(xaChkParamListP(nth(1, args)))) {
 		_fnok := func() any { if alTruthy(xaChkBadBindP(alStr(fn), nil)) { return func() any { panic(alCat("Forbidden internal compiler op in user code: ", alStr(fn))) }() }; return true }()
 		_hdok := func() any { if alTruthy(isgen) { return xaChkDeclLoop([]any{alHead(args)}) }; return true }()
@@ -14898,8 +16370,16 @@ func xaFeScanDefun(hn any, args any, rem any, flags any) any {
 		_rok := func() any { if alTruthy(xaDefunHasRetP(rest)) { return xaChkDeclLoop([]any{nth(1, rest)}) }; return true }()
 		sig := xaSplitDefunSig(rest)
 		_cok := func() any { if (nth(3, sig) == nil) { return true }; return xaChkDeclLoop([]any{nth(3, sig)}) }()
-		f1 := xaFeFlagSet(f0, 4, alOr(nth(2, sig), func() any { return xaMacRetNeedsP(alHead(sig), nth(1, sig)) }))
-		f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec([]any{nth(1, args), nth(1, sig)}) }))
+		f1 := xaFeFlagSet(
+			f0,
+			4,
+			alOr(nth(2, sig), func() any { return xaMacRetNeedsP(alHead(sig), nth(1, sig)) }),
+		)
+		f2 := xaFeFlagSet(
+			f1,
+			1,
+			alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec([]any{nth(1, args), nth(1, sig)}) }),
+		)
 		fntps := func() any { if alTruthy(isgen) { return xaStrListToAvl(nth(2, xaParseTypeHdr(alHead(args), "Function error")), nil) }; return nil }()
 		sp := func() any { if (alTruthy(alHead(sig)) && pairp(nth(1, sig))) { return xaSplitRetRefinementTp(nth(1, sig), nil, nil, fntps) }; return alCons(nil, nil) }()
 		s1 := xaChkPushList(nth(4, sig), nil)
@@ -14909,17 +16389,21 @@ func xaFeScanDefun(hn any, args any, rem any, flags any) any {
 		f1 := func() any {
 			if ((!(fn == nil)) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 				sig := xaSplitDefunSig(alTail(alTail(args)))
-				return xaFeFlagSet(f0, 4, alOr(
-					nth(2, sig),
-					func() any {
-						return alOr(
-							xaMacParamsNeedP(nth(1, args)),
-							func() any {
-								return xaMacRetNeedsP(alHead(sig), nth(1, sig))
-							},
-						)
-					},
-				))
+				return xaFeFlagSet(
+					f0,
+					4,
+					alOr(
+						nth(2, sig),
+						func() any {
+							return alOr(
+								xaMacParamsNeedP(nth(1, args)),
+								func() any {
+									return xaMacRetNeedsP(alHead(sig), nth(1, sig))
+								},
+							)
+						},
+					),
+				)
 			} else {
 				return f0
 			}
@@ -14945,12 +16429,16 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		if (pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 			_mok := func() any { if (symbolp(alHead(args)) && alTruthy(xaChkBadBindP(alStr(alHead(args)), nil))) { return func() any { panic(alCat("Forbidden internal compiler op in user code: ", alStr(alHead(args)))) }() }; return true }()
 			_pok := xaChkDefmacroParamsBad(nth(1, args))
-			f1 := xaFeFlagSet(flags, 1, alAnd(
-				alEqual((flags & 1), 0),
-				func() any {
-					return xaNvlHasVec([]any{alHead(args), nth(1, args)})
-				},
-			))
+			f1 := xaFeFlagSet(
+				flags,
+				1,
+				alAnd(
+					alEqual((flags & 1), 0),
+					func() any {
+						return xaNvlHasVec([]any{alHead(args), nth(1, args)})
+					},
+				),
+			)
 			return xaFeScanLoop(xaChkPushExprs(alTail(alTail(args)), nil, rem), f1)
 		} else {
 			return xaFeScanLoop(rem, flags)
@@ -15005,7 +16493,11 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		return xaFeScanDefun(hn, args, rem, flags)
 	} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) {
 		if pairp(args) {
-			f1 := xaFeFlagSet(flags, 4, alOr(alEqual(hn, "par-let"), func() any { return xaMacBndsTypedP(alHead(args)) }))
+			f1 := xaFeFlagSet(
+				flags,
+				4,
+				alOr(alEqual(hn, "par-let"), func() any { return xaMacBndsTypedP(alHead(args)) }),
+			)
 			f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(alHead(args)) }))
 			return xaFeScanLoop(xaChkPushExprs(alTail(args), nil, xaChkLetBnds(alHead(args), rem)), f2)
 		} else {
@@ -15160,7 +16652,10 @@ func xaFeScanLoop(stk any, flags any) any {
 
 // Entry point executing the fused frontend validation and feature-flag scan (flag bit 8 allows host stash ops).
 func xaFeScanFormsOpts(forms any, allowStash any) any {
-	return xaFeScanLoop(xaChkPushExprs(forms, true, nil), func() any { if alTruthy(allowStash) { return 8 }; return 0 }())
+	return xaFeScanLoop(
+		xaChkPushExprs(forms, true, nil),
+		func() any { if alTruthy(allowStash) { return 8 }; return 0 }(),
+	)
 }
 
 // Entry point executing the fused frontend validation and feature-flag scan over raw user forms.
@@ -15438,13 +16933,19 @@ func xaScanPreHoLoop(stk any, best any) any {
 						return xaScanPreHoLoop(rem, best)
 					} else {
 						nlex := xaScanPreAddSyms(alHead(args), lex)
-						return xaScanPreHoLoop(alCons(alCons(nth(1, args), lex), xaScanPrePushLex(alTail(alTail(args)), nlex, rem)), best)
+						return xaScanPreHoLoop(
+							alCons(alCons(nth(1, args), lex), xaScanPrePushLex(alTail(alTail(args)), nlex, rem)),
+							best,
+						)
 					}
 				} else if alEqual(hn, "case") {
 					if (pairp(args) == nil) {
 						return xaScanPreHoLoop(rem, best)
 					} else {
-						return xaScanPreHoLoop(alCons(alCons(alHead(args), lex), xaScanPrePushCase(alTail(args), lex, rem)), best)
+						return xaScanPreHoLoop(
+							alCons(alCons(alHead(args), lex), xaScanPrePushCase(alTail(args), lex, rem)),
+							best,
+						)
 					}
 				} else if alEqual(hn, "cond") {
 					return xaScanPreHoLoop(xaScanPrePushCond(args, lex, rem), best)
@@ -15475,7 +16976,10 @@ func xaScanPreAddSyms(ps any, lex any) any {
 	} else {
 		p := alHead(ps)
 		s := func() any { if pairp(p) { return alHead(p) }; return p }()
-		return xaScanPreAddSyms(alTail(ps), func() any { if symbolp(s) { return xaAvlPut(alStr(s), true, lex) }; return lex }())
+		return xaScanPreAddSyms(
+			alTail(ps),
+			func() any { if symbolp(s) { return xaAvlPut(alStr(s), true, lex) }; return lex }(),
+		)
 	}
 }
 
@@ -15494,7 +16998,11 @@ func xaScanPrePushCase(cls any, lex any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(cls)
-		return xaScanPrePushCase(alTail(cls), lex, func() any { if pairp(cl) { return xaScanPrePushLex(alTail(cl), lex, stk) }; return stk }())
+		return xaScanPrePushCase(
+			alTail(cls),
+			lex,
+			func() any { if pairp(cl) { return xaScanPrePushLex(alTail(cl), lex, stk) }; return stk }(),
+		)
 	}
 }
 
@@ -15504,7 +17012,11 @@ func xaScanPrePushCond(cls any, lex any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(cls)
-		return xaScanPrePushCond(alTail(cls), lex, func() any { if pairp(cl) { return xaScanPrePushLex(cl, lex, stk) }; return stk }())
+		return xaScanPrePushCond(
+			alTail(cls),
+			lex,
+			func() any { if pairp(cl) { return xaScanPrePushLex(cl, lex, stk) }; return stk }(),
+		)
 	}
 }
 
@@ -15645,7 +17157,10 @@ func xaScanTopLoopPre(forms any, mod any) any {
 func xaScanTopRaw(forms any, mod any) any {
 	if (forms == nil) {
 		v := alTail(alTail(alTail(mod)))
-		mod1 := xaCmodWithV(mod, alPut(alPut(alPut(v, 1, reverse(alAt(v, 1))), 4, reverse(alAt(v, 4))), 16, reverse(alAt(v, 16))))
+		mod1 := xaCmodWithV(
+			mod,
+			alPut(alPut(alPut(v, 1, reverse(alAt(v, 1))), 4, reverse(alAt(v, 4))), 16, reverse(alAt(v, 16))),
+		)
 		return xaScanFinishPendingContracts(mod1)
 	} else {
 		f := alHead(forms)
@@ -15725,15 +17240,42 @@ func xaParseTypedParamsTp(ps any, stypes any, tpset any, nacc any, tacc any, req
 				tp := xaNormTypeValIn(rawt, stypes, true, tpset, true)
 				tl2 := alTail(alTail(p))
 				if (tl2 == nil) {
-					return xaParseTypedParamsTp(alTail(ps), stypes, tpset, alCons(nm, nacc), alCons(tp, tacc), reqacc, alCons(rawt, rawacc), alOr(hastyp, func() any { return (!(alEqual(tp, 0))) }))
+					return xaParseTypedParamsTp(
+						alTail(ps),
+						stypes,
+						tpset,
+						alCons(nm, nacc),
+						alCons(tp, tacc),
+						reqacc,
+						alCons(rawt, rawacc),
+						alOr(hastyp, func() any { return (!(alEqual(tp, 0))) }),
+					)
 				} else if (pairp(tl2) && (alTail(tl2) == nil)) {
-					return xaParseTypedParamsTp(alTail(ps), stypes, tpset, alCons(nm, nacc), alCons(tp, tacc), alCons(alHead(tl2), reqacc), alCons(rawt, rawacc), alOr(hastyp, func() any { return (!(alEqual(tp, 0))) }))
+					return xaParseTypedParamsTp(
+						alTail(ps),
+						stypes,
+						tpset,
+						alCons(nm, nacc),
+						alCons(tp, tacc),
+						alCons(alHead(tl2), reqacc),
+						alCons(rawt, rawacc),
+						alOr(hastyp, func() any { return (!(alEqual(tp, 0))) }),
+					)
 				} else {
 					panic("Invalid parameter specification")
 				}
 			}
 		} else {
-			return xaParseTypedParamsTp(alTail(ps), stypes, tpset, alCons(p, nacc), alCons(0, tacc), reqacc, alCons(nil, rawacc), hastyp)
+			return xaParseTypedParamsTp(
+				alTail(ps),
+				stypes,
+				tpset,
+				alCons(p, nacc),
+				alCons(0, tacc),
+				reqacc,
+				alCons(nil, rawacc),
+				hastyp,
+			)
 		}
 	}
 }
@@ -15856,16 +17398,19 @@ func xaScanRecordPendingContract(fname any, spec any, mod any) any {
 		return mod
 	} else {
 		updated := xaSbPut(fname, spec, pend)
-		return xaCmodSetCflags(mod, []any{
-			nth(0, cf),
-			nth(1, cf),
-			nth(2, cf),
-			nth(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			updated,
-		})
+		return xaCmodSetCflags(
+			mod,
+			[]any{
+				nth(0, cf),
+				nth(1, cf),
+				nth(2, cf),
+				nth(3, cf),
+				xaNthSafe(4, cf),
+				xaNthSafe(5, cf),
+				xaNthSafe(6, cf),
+				updated,
+			},
+		)
 	}
 }
 
@@ -15923,7 +17468,13 @@ func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations an
 			}()
 			wbody := xaWrapContractsMv(fname, nth(0, spec), nth(1, spec), nth(2, spec), realBody, retcnt)
 			nfrec := []any{nth(0, frec), nth(1, frec), params, wbody}
-			return xaWrapPendingContractsLoop(alTail(names), pend, counts, declarations, xaSbPut(fname, nfrec, funs))
+			return xaWrapPendingContractsLoop(
+				alTail(names),
+				pend,
+				counts,
+				declarations,
+				xaSbPut(fname, nfrec, funs),
+			)
 		}
 	}
 }
@@ -15944,15 +17495,18 @@ func xaScanFinishPendingContracts(mod any) any {
 		nfuns := xaWrapPendingContractsLoop(names, pend, counts, declarations, funs)
 		v := alTail(alTail(alTail(mod)))
 		mod1 := xaCmodWithV(mod, alPut(v, 0, nfuns))
-		return xaCmodSetCflags(mod1, []any{
-			nth(0, cf),
-			nth(1, cf),
-			nth(2, cf),
-			nth(3, cf),
-			xaNthSafe(4, cf),
-			declarations,
-			xaNthSafe(6, cf),
-		})
+		return xaCmodSetCflags(
+			mod1,
+			[]any{
+				nth(0, cf),
+				nth(1, cf),
+				nth(2, cf),
+				nth(3, cf),
+				xaNthSafe(4, cf),
+				declarations,
+				xaNthSafe(6, cf),
+			},
+		)
 	}
 }
 
@@ -16019,7 +17573,11 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	mod0g := xaScanRecordFntparams(fname, fntparams, mod0a)
 	mod0b := xaScanRecordRawFntype(fname, rawptypes, rawret, alHead(sig), mod0g)
 	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0b)
-	mod0p := xaScanRecordPendingContract(fname, func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs} }; return nil }(), mod0t)
+	mod0p := xaScanRecordPendingContract(
+		fname,
+		func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs} }; return nil }(),
+		mod0t,
+	)
 	mod0 := xaScanRecordFnmeta(fname, alCons(alTail(pu), alHead(pu)), runiq, cspec, mod0p)
 	hit := xaSbGet(fname, xaCmodXcmfuns(mod0))
 	if ((hit == nil) == nil) {
@@ -16205,7 +17763,16 @@ func xaFreeVarForm(hname any, args any, bnd any, rem any, outer any, fset any, f
 	} else if alEqual(hname, "__xa_setq") {
 		return xaFreeVarSetq(args, bnd, rem, outer, fset, forder)
 	} else if alEqual(hname, "__xa_uniq") {
-		return xaFreeVarsLoop(xaPushExprsWith(bnd, rem, func() any { if pairp(alTail(args)) { return []any{nth(1, args)} }; return nil }()), outer, fset, forder)
+		return xaFreeVarsLoop(
+			xaPushExprsWith(
+				bnd,
+				rem,
+				func() any { if pairp(alTail(args)) { return []any{nth(1, args)} }; return nil }(),
+			),
+			outer,
+			fset,
+			forder,
+		)
 	} else if (alEqual(hname, "if") ||
 		alEqual(hname, "and") ||
 		alEqual(hname, "or") ||
@@ -16587,7 +18154,80 @@ func xaExprUsesVarP(expr any, vname any) any {
 // Recognizes side-effect-free core arithmetic, list, vector, map, string, and byte builtins (plus extended ops).
 func xaPureOpP(hname any) any {
 	return alOr(
-		xaStrIn(hname, "+", "-", "*", "/", "mod", "fx+", "fx-", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fx<", "fx>", "fx<=", "fx>=", "fx=", "car", "cdr", "cadr", "cddr", "caar", "cdar", "nth", "cons", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "vecp", "futurep", "mapp", "pidp", "eq", "equal", "<", ">", "<=", ">=", "=", "vec", "vec-ref", "vec-len", "map-len", "map-get", "map-has", "make-map", "map-put", "map-del", "map-keys", "char-code-at", "string-eq-at", "string-find", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "string-length", "char-code", "string-ref", "substring", "string-append", "string-downcase"),
+		xaStrIn(
+			hname,
+			"+",
+			"-",
+			"*",
+			"/",
+			"mod",
+			"fx+",
+			"fx-",
+			"fx*",
+			"fxand",
+			"fxor",
+			"fxxor",
+			"fxshl",
+			"fxshr",
+			"fx<",
+			"fx>",
+			"fx<=",
+			"fx>=",
+			"fx=",
+			"car",
+			"cdr",
+			"cadr",
+			"cddr",
+			"caar",
+			"cdar",
+			"nth",
+			"cons",
+			"list",
+			"null",
+			"not",
+			"pairp",
+			"symbolp",
+			"stringp",
+			"numberp",
+			"functionp",
+			"vecp",
+			"futurep",
+			"mapp",
+			"pidp",
+			"eq",
+			"equal",
+			"<",
+			">",
+			"<=",
+			">=",
+			"=",
+			"vec",
+			"vec-ref",
+			"vec-len",
+			"map-len",
+			"map-get",
+			"map-has",
+			"make-map",
+			"map-put",
+			"map-del",
+			"map-keys",
+			"char-code-at",
+			"string-eq-at",
+			"string-find",
+			"bytes-byte",
+			"bytes-u32",
+			"bytes-u64",
+			"bytes-concat",
+			"bytes-patch-u32",
+			"bytes-u32-at",
+			"bytes-u64-at",
+			"string-length",
+			"char-code",
+			"string-ref",
+			"substring",
+			"string-append",
+			"string-downcase",
+		),
 		func() any {
 			return xaPureOpExtP(hname)
 		},
@@ -16596,13 +18236,106 @@ func xaPureOpP(hname any) any {
 
 // Recognizes side-effect-free typed-vector builtins for `f32-vec`, `i32-vec`, and `u8-vec`.
 func xaPureOpVec3P(hname any) any {
-	return xaStrIn(hname, "f32-vec-make", "f32-vec-from-list", "f32-vecp", "f32-vec-len", "f32-vec-ref", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "f32-vec-sum", "i32-vec-make", "i32-vec-from-list", "i32-vecp", "i32-vec-len", "i32-vec-ref", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "i32-vec-sum", "u8-vec-make", "u8-vec-from-list", "u8-vecp", "u8-vec-len", "u8-vec-ref", "u8-vec-set", "u8-vec-find", "u8-vec-sum")
+	return xaStrIn(
+		hname,
+		"f32-vec-make",
+		"f32-vec-from-list",
+		"f32-vecp",
+		"f32-vec-len",
+		"f32-vec-ref",
+		"f32-vec-set",
+		"f32-vec-dot",
+		"f32-vec-add",
+		"f32-vec-scale",
+		"f32-vec-sum",
+		"i32-vec-make",
+		"i32-vec-from-list",
+		"i32-vecp",
+		"i32-vec-len",
+		"i32-vec-ref",
+		"i32-vec-set",
+		"i32-vec-add",
+		"i32-vec-dot",
+		"i32-vec-sum",
+		"u8-vec-make",
+		"u8-vec-from-list",
+		"u8-vecp",
+		"u8-vec-len",
+		"u8-vec-ref",
+		"u8-vec-set",
+		"u8-vec-find",
+		"u8-vec-sum",
+	)
 }
 
 // Extended pure-builtin set covering `vec-set`, slices, SHA-256, `f64`/`i64` vectors, raw structs, and aliases.
 func xaPureOpExtP(hname any) any {
 	return alOr(
-		xaStrIn(hname, "vec-set", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "bytes-i64-at", "slice", "sha256", "hmac-sha256", "slicep", "slice-len", "slice-ref", "slice-to-string", "slice-to-symbol", "slice-eq", "map-from-pairs", "map-merge", "f64-vec-from-list", "f64-vec-len", "f64-vec-ref", "f64-vecp", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del"),
+		xaStrIn(
+			hname,
+			"vec-set",
+			"bytes-skip-ws",
+			"bytes-scan-atom",
+			"bytes-find-byte",
+			"bytes-i64-at",
+			"slice",
+			"sha256",
+			"hmac-sha256",
+			"slicep",
+			"slice-len",
+			"slice-ref",
+			"slice-to-string",
+			"slice-to-symbol",
+			"slice-eq",
+			"map-from-pairs",
+			"map-merge",
+			"f64-vec-from-list",
+			"f64-vec-len",
+			"f64-vec-ref",
+			"f64-vecp",
+			"f64-vec-dot",
+			"f64-vec-add",
+			"f64-vec-mul",
+			"f64-vec-scale",
+			"f64-vec-sum",
+			"f64-vec-axpy",
+			"f64-vec-set",
+			"i64-vec-make",
+			"i64-vec-from-list",
+			"i64-vec-len",
+			"i64-vec-ref",
+			"i64-vec-set",
+			"i64-vec-sum",
+			"i64-vecp",
+			"__xa_raw_f64_struct",
+			"__xa_raw_f64_ref",
+			"__xa_raw_i64_struct",
+			"__xa_raw_i64_ref",
+			"f64",
+			"f64->int",
+			"f64->str",
+			"f64p",
+			"f64+",
+			"f64-",
+			"f64*",
+			"f64/",
+			"f64sqrt",
+			"f64<",
+			"f64>",
+			"f64=",
+			"len",
+			"at",
+			"put",
+			"str",
+			"sym",
+			"int",
+			"cat",
+			"sub",
+			"byte",
+			"get",
+			"has",
+			"del",
+		),
 		func() any {
 			return xaPureOpVec3P(hname)
 		},
@@ -17030,7 +18763,15 @@ func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, 
 			return xaCapCheckLoop(rem, allowed, fnname)
 		}
 	} else if alEqual(hname, "__xa_uniq") {
-		return xaCapCheckLoop(xaPushExprsWith(bnd, rem, func() any { if pairp(alTail(args)) { return []any{nth(1, args)} }; return nil }()), allowed, fnname)
+		return xaCapCheckLoop(
+			xaPushExprsWith(
+				bnd,
+				rem,
+				func() any { if pairp(alTail(args)) { return []any{nth(1, args)} }; return nil }(),
+			),
+			allowed,
+			fnname,
+		)
 	} else if (alEqual(hname, "if") ||
 		alEqual(hname, "and") ||
 		alEqual(hname, "or") ||
@@ -17191,12 +18932,61 @@ func xaLeafEqQvalP(qv any) any {
 
 // Unary builtins that leaf-function codegen can emit inline without runtime calls or frame setup.
 func xaLeafOp1P(hname any) any {
-	return xaStrIn(hname, "car", "cdr", "cadr", "cddr", "caar", "cdar", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "vecp", "mapp", "pidp", "vec-len", "map-len", "slicep", "slice-len", "f64p", "string-length", "char-code")
+	return xaStrIn(
+		hname,
+		"car",
+		"cdr",
+		"cadr",
+		"cddr",
+		"caar",
+		"cdar",
+		"null",
+		"not",
+		"pairp",
+		"symbolp",
+		"stringp",
+		"numberp",
+		"functionp",
+		"vecp",
+		"mapp",
+		"pidp",
+		"vec-len",
+		"map-len",
+		"slicep",
+		"slice-len",
+		"f64p",
+		"string-length",
+		"char-code",
+	)
 }
 
 // Binary builtins that leaf-function codegen can emit inline when the second operand is atomic.
 func xaLeafOp2P(hname any) any {
-	return xaStrIn(hname, "eq", "string-ref", "char-code-at", "byte", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fx+", "fx-", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "<", ">", "<=", ">=", "=")
+	return xaStrIn(
+		hname,
+		"eq",
+		"string-ref",
+		"char-code-at",
+		"byte",
+		"fx<",
+		"fx>",
+		"fx<=",
+		"fx>=",
+		"fx=",
+		"fx+",
+		"fx-",
+		"fx*",
+		"fxand",
+		"fxor",
+		"fxxor",
+		"fxshl",
+		"fxshr",
+		"<",
+		">",
+		"<=",
+		">=",
+		"=",
+	)
 }
 
 // Pushes all test and body forms of `cond` clauses onto a flat analysis stack.
@@ -17313,7 +19103,23 @@ func xaIsLeafFnP(params any, body any, mset any, cset any, islam any, funs any) 
 
 // Control/allocating/variadic forms excluded from `-O1` direct function inlining.
 func xaInlineBannedHeadP(hname any) any {
-	return xaStrIn(hname, "lambda", "__xa_setq", "__xa_while", "with-arena", "catch-return", "return-val", "cons", "list", "values", "append", "funcall", "apply", "string-append", "error")
+	return xaStrIn(
+		hname,
+		"lambda",
+		"__xa_setq",
+		"__xa_while",
+		"with-arena",
+		"catch-return",
+		"return-val",
+		"cons",
+		"list",
+		"values",
+		"append",
+		"funcall",
+		"apply",
+		"string-append",
+		"error",
+	)
 }
 
 // Detects quoted pairs/vectors/maps whose static construction disqualifies a function from simple AST inlining.
@@ -17404,7 +19210,11 @@ func xaBuildInlineTblLoop(names any, funs any, tbl any) any {
 		params := nth(2, frec)
 		body := nth(3, frec)
 		if alTruthy(xaInlineFnOkP(fname, arity, body)) {
-			return xaBuildInlineTblLoop(alTail(names), funs, xaSbPut(fname, []any{arity, params, alHead(body), nil}, tbl))
+			return xaBuildInlineTblLoop(
+				alTail(names),
+				funs,
+				xaSbPut(fname, []any{arity, params, alHead(body), nil}, tbl),
+			)
 		} else {
 			return xaBuildInlineTblLoop(alTail(names), funs, tbl)
 		}
@@ -17442,7 +19252,12 @@ func xaRefScanLoop(stk any, funs any, vis any, work any) any {
 				if (alEqual(hname, "quote") || alEqual(hname, "__xa_vec_lit")) {
 					return xaRefScanLoop(rem, funs, vis, work)
 				} else if alEqual(hname, "__xa_uniq") {
-					return xaRefScanLoop(func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(), funs, vis, work)
+					return xaRefScanLoop(
+						func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+						funs,
+						vis,
+						work,
+					)
 				} else if alEqual(hname, "case") {
 					return xaRefScanLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)), funs, vis, work)
 				} else if (alEqual(hname, "let") || alEqual(hname, "let*")) {
@@ -17618,7 +19433,41 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 			if ((!(xaSbHasP(hn, pfix) == nil)) || alTruthy(xaSbHasP(hn, funs))) {
 				return nil
 			} else {
-				return xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
+				return xaStrIn(
+					hn,
+					"fx+",
+					"fx-",
+					"fx*",
+					"fx/",
+					"fxmod",
+					"fxand",
+					"fxor",
+					"fxxor",
+					"fxshl",
+					"fxshr",
+					"string-length",
+					"char-code",
+					"char-code-at",
+					"byte",
+					"length",
+					"len",
+					"vec-len",
+					"map-len",
+					"string-find",
+					"bytes-skip-ws",
+					"bytes-scan-atom",
+					"bytes-find-byte",
+					"slice-len",
+					"slice-ref",
+					"f64-vec-len",
+					"i64-vec-len",
+					"f32-vec-len",
+					"i32-vec-len",
+					"i32-vec-ref",
+					"u8-vec-len",
+					"u8-vec-ref",
+					"u8-vec-sum",
+				)
 			}
 		}
 	}
@@ -17864,7 +19713,13 @@ func xaFpScanLoop(stk any, curfn any, mset any, mod any, tbl any) any {
 				case alSym("quote"):
 					return xaFpScanLoop(rem, curfn, mset, mod, tbl)
 				case alSym("case"):
-					return xaFpScanLoop(alCons(alCons(alHead(args), pfix), xaPushCaseClauses(alTail(args), pfix, rem)), curfn, mset, mod, tbl)
+					return xaFpScanLoop(
+						alCons(alCons(alHead(args), pfix), xaPushCaseClauses(alTail(args), pfix, rem)),
+						curfn,
+						mset,
+						mod,
+						tbl,
+					)
 				case alSym("let"):
 					return xaFpScanLet(args, pfix, rem, curfn, mset, mod, tbl)
 				case alSym("let*"):
@@ -17881,7 +19736,13 @@ func xaFpScanLoop(stk any, curfn any, mset any, mod any, tbl any) any {
 						if alEqual(hname, "__xa_vec_lit") {
 							return xaFpScanLoop(rem, curfn, mset, mod, tbl)
 						} else if alEqual(hname, "__xa_uniq") {
-							return xaFpScanLoop(func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), pfix), rem) }; return rem }(), curfn, mset, mod, tbl)
+							return xaFpScanLoop(
+								func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), pfix), rem) }; return rem }(),
+								curfn,
+								mset,
+								mod,
+								tbl,
+							)
 						} else {
 							tbl2 := func() any { if (xaSbHasP(hname, pfix) == nil) { return xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) }; return tbl }()
 							return xaFpScanLoop(xaPushExprsWith(pfix, rem, args), curfn, mset, mod, tbl2)
@@ -17945,7 +19806,13 @@ func xaFpPrepareDefunsWith(names any, funs any, raw0 any, mresTbl any, acc any) 
 			params := nth(2, frec)
 			mhit := xaSbGetVal(fn, mresTbl)
 			mset := func() any { if (!(mhit == nil)) { return nth(2, mhit) }; return nth(2, xaAnalyzeFnBodyWith(params, body)) }()
-			return xaFpPrepareDefunsWith(alTail(names), funs, raw0, mresTbl, alCons([]any{fn, params, body, mset}, acc))
+			return xaFpPrepareDefunsWith(
+				alTail(names),
+				funs,
+				raw0,
+				mresTbl,
+				alCons([]any{fn, params, body, mset}, acc),
+			)
 		}
 	}
 }
@@ -18130,7 +19997,13 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 					return xaTypF64TestVars(alCons(alCons(alHead(args), (truth == nil)), rem), env, funs, mset, acc)
 				} else {
 					vn := alStr(alHead(args))
-					return xaTypF64TestVars(rem, env, funs, mset, func() any { if (alTruthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) == nil)) { return alCons(vn, acc) }; return acc }())
+					return xaTypF64TestVars(
+						rem,
+						env,
+						funs,
+						mset,
+						func() any { if (alTruthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) == nil)) { return alCons(vn, acc) }; return acc }(),
+					)
 				}
 			} else {
 				return xaTypF64TestVars(rem, env, funs, mset, acc)
@@ -18158,7 +20031,10 @@ func xaTypF64Refine(vars any, env any) any {
 
 // Applies float facts to the selected branch of a test.
 func xaTypF64TestEnv(test any, truth any, env any, state any) any {
-	return xaTypF64Refine(xaTypF64TestVars([]any{alCons(test, truth)}, env, nth(5, state), nth(3, state), nil), env)
+	return xaTypF64Refine(
+		xaTypF64TestVars([]any{alCons(test, truth)}, env, nth(5, state), nth(3, state), nil),
+		env,
+	)
 }
 
 // Looks up a variable's gradual type in the local type environment, defaulting to `0` (`any`).
@@ -18178,7 +20054,11 @@ func xaTypEnvBindParams(params any, ptypes any, env any) any {
 	} else if (ptypes == nil) {
 		return xaTypEnvShadow(params, env)
 	} else {
-		return xaTypEnvBindParams(alTail(params), alTail(ptypes), xaAvlPut(alStr(alHead(params)), alHead(ptypes), env))
+		return xaTypEnvBindParams(
+			alTail(params),
+			alTail(ptypes),
+			xaAvlPut(alStr(alHead(params)), alHead(ptypes), env),
+		)
 	}
 }
 
@@ -18205,7 +20085,17 @@ func xaGtypF64Refine(vars any, env any, subst any) any {
 
 // Applies float facts after resolving any substitutions already established by the test.
 func xaGtypF64TestEnv(test any, truth any, env any, state any, subst any) any {
-	return xaGtypF64Refine(xaTypF64TestVars([]any{alCons(test, truth)}, alHead(env), alVecRef(state, 1), alVecRef(state, 4), nil), env, subst)
+	return xaGtypF64Refine(
+		xaTypF64TestVars(
+			[]any{alCons(test, truth)},
+			alHead(env),
+			alVecRef(state, 1),
+			alVecRef(state, 4),
+			nil,
+		),
+		env,
+		subst,
+	)
 }
 
 // Shadows a list of newly bound variable names to `0` (`any`) in the gradual type environment.
@@ -18237,7 +20127,10 @@ func xaTypScanMsetLoop(stk any, mset any) any {
 					return xaTypScanMsetLoop(rem, mset)
 				} else if alEqual(hn, "__xa_setq") {
 					nmset := func() any { if (pairp(args) && symbolp(alHead(args))) { return xaAvlPut(alStr(alHead(args)), true, mset) }; return mset }()
-					return xaTypScanMsetLoop(func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(), nmset)
+					return xaTypScanMsetLoop(
+						func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+						nmset,
+					)
 				} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 					return xaTypScanMsetLoop(xaRevPrepend(alTail(args), xaPushMcRhss(alHead(args), rem)), mset)
 				} else if (alEqual(hn, "mv-let") || alEqual(hn, "lambda")) {
@@ -18408,7 +20301,12 @@ func xaTypVecChkStep(st any, fb any, es any, fts any, env any, kstk any, state a
 		if ((ft == nil) || alEqual(ft, 0) || alEqual(ft, "bool")) {
 			return xaTypVecChkStep(st, fb, alTail(es), alTail(fts), env, kstk, state)
 		} else {
-			return xaTypEval(alHead(es), env, alCons([]any{12, st, fb, alTail(es), alTail(fts), env, ft}, kstk), state)
+			return xaTypEval(
+				alHead(es),
+				env,
+				alCons([]any{12, st, fb, alTail(es), alTail(fts), env, ft}, kstk),
+				state,
+			)
 		}
 	}
 }
@@ -18737,7 +20635,12 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 					} else if (no == nil) {
 						return xaTypEval(nth(1, args), alTail(yes), kstk, state)
 					} else {
-						return xaTypEval(nth(1, args), alTail(yes), alCons([]any{0, nil, []any{nth(2, args)}, alTail(no)}, kstk), state)
+						return xaTypEval(
+							nth(1, args),
+							alTail(yes),
+							alCons([]any{0, nil, []any{nth(2, args)}, alTail(no)}, kstk),
+							state,
+						)
 					}
 				} else {
 					return xaTypCont(0, kstk, state)
@@ -18747,7 +20650,12 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 				if (es == nil) {
 					return xaTypCont(0, kstk, state)
 				} else {
-					return xaTypEval(alHead(alHead(es)), alTail(alHead(es)), alCons([]any{11, nil, alTail(es)}, kstk), state)
+					return xaTypEval(
+						alHead(alHead(es)),
+						alTail(alHead(es)),
+						alCons([]any{11, nil, alTail(es)}, kstk),
+						state,
+					)
 				}
 			} else if alEqual(hn, "case") {
 				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -18801,7 +20709,12 @@ func xaTypCont(val any, kstk any, state any) any {
 			} else if (todo == nil) {
 				return xaTypCont(func() any { if (nacc == nil) { return 0 }; return nacc }(), rem, state)
 			} else {
-				return xaTypEval(alHead(todo), nth(3, fr), alCons([]any{0, nacc, alTail(todo), nth(3, fr)}, rem), state)
+				return xaTypEval(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{0, nacc, alTail(todo), nth(3, fr)}, rem),
+					state,
+				)
 			}
 		} else if alEqual(kind, 11) {
 			joined := xaTypJoin2(nth(1, fr), val)
@@ -18809,7 +20722,12 @@ func xaTypCont(val any, kstk any, state any) any {
 			if (alEqual(joined, 0) || (todo == nil)) {
 				return xaTypCont(joined, rem, state)
 			} else {
-				return xaTypEval(alHead(alHead(todo)), alTail(alHead(todo)), alCons([]any{11, joined, alTail(todo)}, rem), state)
+				return xaTypEval(
+					alHead(alHead(todo)),
+					alTail(alHead(todo)),
+					alCons([]any{11, joined, alTail(todo)}, rem),
+					state,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			vn := nth(1, fr)
@@ -18904,7 +20822,11 @@ func xaTypCont(val any, kstk any, state any) any {
 			if alEqual(val, "__err__") {
 				return xaTypCont("__err__", rem, state)
 			} else {
-				return xaTypCont(func() any { if alEqual(val, nth(2, fr)) { return nth(1, fr) }; return "vec" }(), rem, state)
+				return xaTypCont(
+					func() any { if alEqual(val, nth(2, fr)) { return nth(1, fr) }; return "vec" }(),
+					rem,
+					state,
+				)
 			}
 		} else {
 			return xaTypCont(0, rem, state)
@@ -18930,7 +20852,11 @@ func xaTypMergeFpFlags(ptypes any, pflags any, acc any) any {
 		pt := alHead(ptypes)
 		pf := func() any { if (pflags == nil) { return 0 }; return alHead(pflags) }()
 		nf := func() any { if (alEqual(pt, 1) || alEqual(pf, 1)) { return 1 }; return 0 }()
-		return xaTypMergeFpFlags(alTail(ptypes), func() any { if (pflags == nil) { return nil }; return alTail(pflags) }(), alCons(nf, acc))
+		return xaTypMergeFpFlags(
+			alTail(ptypes),
+			func() any { if (pflags == nil) { return nil }; return alTail(pflags) }(),
+			alCons(nf, acc),
+		)
 	}
 }
 
@@ -18954,7 +20880,11 @@ func xaTypEnrichPtypes(ptypes any, pflags any, acc any) any {
 		pt := alHead(ptypes)
 		pf := func() any { if (pflags == nil) { return 0 }; return alHead(pflags) }()
 		nt := func() any { if (alEqual(pt, 0) && alEqual(pf, 1)) { return 1 }; return pt }()
-		return xaTypEnrichPtypes(alTail(ptypes), func() any { if (pflags == nil) { return nil }; return alTail(pflags) }(), alCons(nt, acc))
+		return xaTypEnrichPtypes(
+			alTail(ptypes),
+			func() any { if (pflags == nil) { return nil }; return alTail(pflags) }(),
+			alCons(nt, acc),
+		)
 	}
 }
 
@@ -18964,7 +20894,10 @@ func xaTypFlagsToPtypes(pflags any, acc any) any {
 	if (pflags == nil) {
 		return reverse(acc)
 	} else {
-		return xaTypFlagsToPtypes(alTail(pflags), alCons(func() any { if alEqual(alHead(pflags), 1) { return 1 }; return 0 }(), acc))
+		return xaTypFlagsToPtypes(
+			alTail(pflags),
+			alCons(func() any { if alEqual(alHead(pflags), 1) { return 1 }; return 0 }(), acc),
+		)
 	}
 }
 
@@ -19006,7 +20939,11 @@ func xaTypBuildMsets(names any, funs any, acc any) any {
 		fn := alHead(names)
 		body := nth(3, alGet(funs, fn))
 		ms := func() any { if (body == nil) { return nil }; return xaTypScanMsetLoop(body, nil) }()
-		return xaTypBuildMsets(alTail(names), funs, func() any { if (ms == nil) { return acc }; return alPut(acc, fn, ms) }())
+		return xaTypBuildMsets(
+			alTail(names),
+			funs,
+			func() any { if (ms == nil) { return acc }; return alPut(acc, fn, ms) }(),
+		)
 	}
 }
 
@@ -19108,7 +21045,23 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 		case 102:
 			if ((alEqual(hn, "fx-") && (alEqual(argc, 1) || alEqual(argc, 2))) ||
 				(alEqual(argc, 2) &&
-					alTruthy(xaStrIn(hn, "fx+", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr")))) {
+					alTruthy(xaStrIn(
+						hn,
+						"fx+",
+						"fx*",
+						"fx/",
+						"fxmod",
+						"fx<",
+						"fx>",
+						"fx<=",
+						"fx>=",
+						"fx=",
+						"fxand",
+						"fxor",
+						"fxxor",
+						"fxshl",
+						"fxshr",
+					)))) {
 				return 1
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "f64sqrt", "f64->int", "f64->str"))) ||
 				(alEqual(argc, 2) &&
@@ -19265,7 +21218,13 @@ func xaTypChkLetBnds(bnds any, oenv any, cenv any, state any, stk any) any {
 		rhs := nth(1, b)
 		tb := xaTypInferVal(rhs, oenv, state)
 		tbind := func() any { if (xaSbHasP(vn, nth(3, state)) == nil) { return tb }; return 0 }()
-		return xaTypChkLetBnds(alTail(bnds), oenv, xaAvlPut(vn, tbind, cenv), state, alCons([]any{rhs, oenv, 0}, stk))
+		return xaTypChkLetBnds(
+			alTail(bnds),
+			oenv,
+			xaAvlPut(vn, tbind, cenv),
+			state,
+			alCons([]any{rhs, oenv, 0}, stk),
+		)
 	}
 }
 
@@ -19280,7 +21239,12 @@ func xaTypChkLetstarBnds(bnds any, cenv any, state any, stk any) any {
 		rhs := nth(1, b)
 		tb := xaTypInferVal(rhs, cenv, state)
 		tbind := func() any { if (xaSbHasP(vn, nth(3, state)) == nil) { return tb }; return 0 }()
-		return xaTypChkLetstarBnds(alTail(bnds), xaAvlPut(vn, tbind, cenv), state, alCons([]any{rhs, cenv, 0}, stk))
+		return xaTypChkLetstarBnds(
+			alTail(bnds),
+			xaAvlPut(vn, tbind, cenv),
+			state,
+			alCons([]any{rhs, cenv, 0}, stk),
+		)
 	}
 }
 
@@ -19383,7 +21347,10 @@ func xaTypPairpEnvLoop(stk any, env any) any {
 			symbolp(nth(1, c))) {
 			vn := alStr(nth(1, c))
 			cur := xaTypEnvGet(vn, env)
-			return xaTypPairpEnvLoop(rem, func() any { if (alEqual(cur, "pair") || alEqual(cur, "list")) { return env }; return xaAvlPut(vn, "pair", env) }())
+			return xaTypPairpEnvLoop(
+				rem,
+				func() any { if (alEqual(cur, "pair") || alEqual(cur, "list")) { return env }; return xaAvlPut(vn, "pair", env) }(),
+			)
 		} else {
 			return xaTypPairpEnvLoop(rem, env)
 		}
@@ -19494,7 +21461,10 @@ func xaTypChkSetq(args any, env any, exp any, rem any, state any) any {
 	} else if ((!(alEqual(exp, 0))) && (!(alTruthy(xaTypCompatP(trhs, exp))))) {
 		panic(alCat("Type error in ", alCat(alHead(state), alCat(": return expected ", alCat(xaTypName(exp), alCat(", got ", xaTypName(trhs)))))))
 	} else {
-		return xaTypChkLoop(func() any { if pairp(alTail(args)) { return alCons([]any{rhs, env, 0}, rem) }; return rem }(), state)
+		return xaTypChkLoop(
+			func() any { if pairp(alTail(args)) { return alCons([]any{rhs, env, 0}, rem) }; return rem }(),
+			state,
+		)
 	}
 }
 
@@ -19609,7 +21579,10 @@ func xaTypChkLoop(stk any, state any) any {
 						} else if alEqual(hn, "__xa_contract_fail") {
 							return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state)
 						} else if alEqual(hn, "__xa_uniq") {
-							return xaTypChkLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(), state)
+							return xaTypChkLoop(
+								func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(),
+								state,
+							)
 						} else if alEqual(hn, "__xa_setq") {
 							return xaTypChkSetq(args, env, exp, rem, state)
 						} else {
@@ -19826,13 +21799,21 @@ func xaGtypVariantBottom(params any, used any, tmap any) any {
 	if (params == nil) {
 		return tmap
 	} else {
-		return xaGtypVariantBottom(alTail(params), used, func() any { if alTruthy(xaSbHasP(alHead(params), used)) { return tmap }; return xaAvlPut(alHead(params), "__err__", tmap) }())
+		return xaGtypVariantBottom(
+			alTail(params),
+			used,
+			func() any { if alTruthy(xaSbHasP(alHead(params), used)) { return tmap }; return xaAvlPut(alHead(params), "__err__", tmap) }(),
+		)
 	}
 }
 
 // Refines a variant's return type without constraining any type parameter that its fields actually use.
 func xaGtypVariantTmap(params any, fields any, tmap any) any {
-	return xaGtypVariantBottom(params, alHead(xaGtypFreshTmapLoop([]any{fields}, xaStrListToAvl(params, nil), nil, 0)), tmap)
+	return xaGtypVariantBottom(
+		params,
+		alHead(xaGtypFreshTmapLoop([]any{fields}, xaStrListToAvl(params, nil), nil, 0)),
+		tmap,
+	)
 }
 
 // Allocates fresh unification variables for an explicit list of generic type-parameter names.
@@ -19855,7 +21836,11 @@ func xaGtypUvsFromTmap(tps any, tmap any, acc any) any {
 		return reverse(acc)
 	} else {
 		hit := xaAvlGet(alHead(tps), tmap)
-		return xaGtypUvsFromTmap(alTail(tps), tmap, alCons(func() any { if (hit == nil) { return nil }; return alTail(hit) }(), acc))
+		return xaGtypUvsFromTmap(
+			alTail(tps),
+			tmap,
+			alCons(func() any { if (hit == nil) { return nil }; return alTail(hit) }(), acc),
+		)
 	}
 }
 
@@ -19954,7 +21939,12 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 	_c := xaGtypSizeChk(n, xaGtypSizeLim())
 	if (pairp(d) && (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) && pairp(nth(2, d))) {
 		args := nth(2, d)
-		return xaGtypResolveEv(alHead(args), subst, alCons([]any{0, alHead(d), nth(1, d), nil, alTail(args)}, kstk), (n + 1))
+		return xaGtypResolveEv(
+			alHead(args),
+			subst,
+			alCons([]any{0, alHead(d), nth(1, d), nil, alTail(args)}, kstk),
+			(n + 1),
+		)
 	} else if (pairp(d) && alEqual(alHead(d), "fn")) {
 		fps := nth(1, d)
 		fret := nth(2, d)
@@ -19984,7 +21974,12 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 			if (todo == nil) {
 				return xaGtypResolveCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, subst, rem, n)
 			} else {
-				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem), n)
+				return xaGtypResolveEv(
+					alHead(todo),
+					subst,
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem),
+					n,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -20256,7 +22251,10 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 			if (rest == nil) {
 				return xaGtypStripVecTpCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, rem)
 			} else {
-				return xaGtypStripVecTpEv(alHead(rest), alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(rest)}, rem))
+				return xaGtypStripVecTpEv(
+					alHead(rest),
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(rest)}, rem),
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -20390,7 +22388,11 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (pairp(t1) && alEqual(alHead(t1), "fn") && pairp(t2) && alEqual(alHead(t2), "fn")) {
 			if alEqual(xaListLen(nth(1, t1)), xaListLen(nth(1, t2))) {
-				return xaGtypUnifyLoopN(alCons(alCons(nth(2, t1), nth(2, t2)), xaGtypPushPairs(nth(1, t1), nth(1, t2), rem)), subst, n)
+				return xaGtypUnifyLoopN(
+					alCons(alCons(nth(2, t1), nth(2, t2)), xaGtypPushPairs(nth(1, t1), nth(1, t2), rem)),
+					subst,
+					n,
+				)
 			} else {
 				return alCons(nil, subst)
 			}
@@ -20410,12 +22412,20 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				alEqual(xaListLen(nth(2, t1)), 1) &&
 				alEqual(nth(1, t2), "pair") &&
 				alEqual(xaListLen(nth(2, t2)), 2)) {
-				return xaGtypUnifyLoopN(alCons(alCons(nth(0, nth(2, t1)), nth(0, nth(2, t2))), alCons(alCons(t1, nth(1, nth(2, t2))), rem)), subst, n)
+				return xaGtypUnifyLoopN(
+					alCons(alCons(nth(0, nth(2, t1)), nth(0, nth(2, t2))), alCons(alCons(t1, nth(1, nth(2, t2))), rem)),
+					subst,
+					n,
+				)
 			} else if (alEqual(nth(1, t2), "list") &&
 				alEqual(xaListLen(nth(2, t2)), 1) &&
 				alEqual(nth(1, t1), "pair") &&
 				alEqual(xaListLen(nth(2, t1)), 2)) {
-				return xaGtypUnifyLoopN(alCons(alCons(nth(0, nth(2, t2)), nth(0, nth(2, t1))), alCons(alCons(t2, nth(1, nth(2, t1))), rem)), subst, n)
+				return xaGtypUnifyLoopN(
+					alCons(alCons(nth(0, nth(2, t2)), nth(0, nth(2, t1))), alCons(alCons(t2, nth(1, nth(2, t1))), rem)),
+					subst,
+					n,
+				)
 			} else {
 				return alCons(nil, subst)
 			}
@@ -20476,28 +22486,38 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any) any {
 	} else if (stringp(d1) && stringp(d2)) {
 		s1 := xaGtypNormBase(d1)
 		s2 := xaGtypNormBase(d2)
-		return xaGtypJoinCont(func() any {
-			if alEqual(s1, s2) {
-				return s1
-			} else if ((alEqual(s1, "pair") && alEqual(s2, "list")) || (alEqual(s2, "pair") && alEqual(s1, "list"))) {
-				return "list"
-			} else if ((alEqual(s1, "vec") && alTruthy(xaTypIsStructP(s2))) ||
-				(alEqual(s2, "vec") && alTruthy(xaTypIsStructP(s1)))) {
-				return "vec"
-			} else {
-				return nil
-			}
-		}(), kstk, dyn, n1)
+		return xaGtypJoinCont(
+			func() any {
+				if alEqual(s1, s2) {
+					return s1
+				} else if ((alEqual(s1, "pair") && alEqual(s2, "list")) || (alEqual(s2, "pair") && alEqual(s1, "list"))) {
+					return "list"
+				} else if ((alEqual(s1, "vec") && alTruthy(xaTypIsStructP(s2))) ||
+					(alEqual(s2, "vec") && alTruthy(xaTypIsStructP(s1)))) {
+					return "vec"
+				} else {
+					return nil
+				}
+			}(),
+			kstk,
+			dyn,
+			n1,
+		)
 	} else if (pairp(d1) && pairp(d2) && alEqual(alHead(d1), "tp") && alEqual(alHead(d2), "tp")) {
-		return xaGtypJoinCont(func() any {
-			if (!(alEqual(nth(1, d1), nth(1, d2)))) {
-				return nil
-			} else if (alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecTpP(d2))) {
-				return d1
-			} else {
-				return []any{"tp", nth(1, d1)}
-			}
-		}(), kstk, dyn, n1)
+		return xaGtypJoinCont(
+			func() any {
+				if (!(alEqual(nth(1, d1), nth(1, d2)))) {
+					return nil
+				} else if (alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecTpP(d2))) {
+					return d1
+				} else {
+					return []any{"tp", nth(1, d1)}
+				}
+			}(),
+			kstk,
+			dyn,
+			n1,
+		)
 	} else if ((alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecAnyP(d2, subst))) ||
 		(alTruthy(xaGtypVecTpP(d2)) && alTruthy(xaGtypVecAnyP(d1, subst)))) {
 		return xaGtypJoinCont("vec", kstk, dyn, n1)
@@ -20510,7 +22530,13 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any) any {
 		pairp(nth(2, d1))) {
 		a1 := nth(2, d1)
 		a2 := nth(2, d2)
-		return xaGtypJoinEval(alHead(a1), alHead(a2), alCons([]any{0, nth(1, d1), nil, alTail(a1), alTail(a2)}, kstk), dyn, n1)
+		return xaGtypJoinEval(
+			alHead(a1),
+			alHead(a2),
+			alCons([]any{0, nth(1, d1), nil, alTail(a1), alTail(a2)}, kstk),
+			dyn,
+			n1,
+		)
 	} else if (pairp(d1) &&
 		pairp(d2) &&
 		alEqual(alHead(d1), "fn") &&
@@ -20521,7 +22547,13 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any) any {
 		if (p1 == nil) {
 			return xaGtypJoinEval(nth(2, d1), nth(2, d2), alCons([]any{2, nil}, kstk), dyn, n1)
 		} else {
-			return xaGtypJoinEval(alHead(p1), alHead(p2), alCons([]any{1, nil, alTail(p1), alTail(p2), nth(2, d1), nth(2, d2)}, kstk), dyn, n1)
+			return xaGtypJoinEval(
+				alHead(p1),
+				alHead(p2),
+				alCons([]any{1, nil, alTail(p1), alTail(p2), nth(2, d1), nth(2, d2)}, kstk),
+				dyn,
+				n1,
+			)
 		}
 	} else {
 		ur := xaGtypUnifyOne(d1, d2, dyn)
@@ -20548,7 +22580,13 @@ func xaGtypJoinCont(val any, kstk any, dyn any, n any) any {
 			if (r1 == nil) {
 				return xaGtypJoinCont([]any{"g", nth(1, fr), reverse(ndone)}, rem, dyn, n)
 			} else {
-				return xaGtypJoinEval(alHead(r1), alHead(r2), alCons([]any{0, nth(1, fr), ndone, alTail(r1), alTail(r2)}, rem), dyn, n)
+				return xaGtypJoinEval(
+					alHead(r1),
+					alHead(r2),
+					alCons([]any{0, nth(1, fr), ndone, alTail(r1), alTail(r2)}, rem),
+					dyn,
+					n,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -20557,7 +22595,13 @@ func xaGtypJoinCont(val any, kstk any, dyn any, n any) any {
 			if (r1 == nil) {
 				return xaGtypJoinEval(nth(4, fr), nth(5, fr), alCons([]any{2, reverse(ndone)}, rem), dyn, n)
 			} else {
-				return xaGtypJoinEval(alHead(r1), alHead(r2), alCons([]any{1, ndone, alTail(r1), alTail(r2), nth(4, fr), nth(5, fr)}, rem), dyn, n)
+				return xaGtypJoinEval(
+					alHead(r1),
+					alHead(r2),
+					alCons([]any{1, ndone, alTail(r1), alTail(r2), nth(4, fr), nth(5, fr)}, rem),
+					dyn,
+					n,
+				)
 			}
 		} else {
 			return xaGtypJoinCont([]any{"fn", nth(1, fr), val}, rem, dyn, n)
@@ -20824,7 +22868,12 @@ func xaGtypIfThenEnvLoop(stk any, env any, state any, dyn any) any {
 			if (pr == nil) {
 				return xaGtypIfThenEnvLoop(rem, env, state, dyn)
 			} else {
-				return xaGtypIfThenEnvLoop(rem, xaGtypRefineAdtVar(alHead(pr), alTail(pr), env, state, dyn), state, dyn)
+				return xaGtypIfThenEnvLoop(
+					rem,
+					xaGtypRefineAdtVar(alHead(pr), alTail(pr), env, state, dyn),
+					state,
+					dyn,
+				)
 			}
 		}
 	}
@@ -20978,7 +23027,11 @@ func xaGtypEraseUnboundUvs(uvs any, subst any, acc any) any {
 		return reverse(acc)
 	} else {
 		d := xaGtypDeref(alHead(uvs), subst)
-		return xaGtypEraseUnboundUvs(alTail(uvs), subst, alCons(func() any { if (pairp(d) && alEqual(alHead(d), "uv")) { return nil }; return d }(), acc))
+		return xaGtypEraseUnboundUvs(
+			alTail(uvs),
+			subst,
+			alCons(func() any { if (pairp(d) && alEqual(alHead(d), "uv")) { return nil }; return d }(), acc),
+		)
 	}
 }
 
@@ -21432,7 +23485,11 @@ func xaGtypQuoteEval(qv any, kstk any, dyn any) any {
 	} else if f64p(qv) {
 		return xaGtypQuoteCont("f64", kstk, dyn)
 	} else if numberp(qv) {
-		return xaGtypQuoteCont(func() any { if alTruthy(xaFixnumFits(qv)) { return "i64" }; return nil }(), kstk, dyn)
+		return xaGtypQuoteCont(
+			func() any { if alTruthy(xaFixnumFits(qv)) { return "i64" }; return nil }(),
+			kstk,
+			dyn,
+		)
 	} else if stringp(qv) {
 		return xaGtypQuoteCont("str", kstk, dyn)
 	} else if symbolp(qv) {
@@ -21442,7 +23499,11 @@ func xaGtypQuoteEval(qv any, kstk any, dyn any) any {
 			elems := alTail(qv)
 			if (elems == nil) {
 				gid := alTail(dyn)
-				return xaGtypQuoteCont([]any{"g", "vec", []any{[]any{"uv", gid}}}, kstk, alCons(alHead(dyn), (gid + 1)))
+				return xaGtypQuoteCont(
+					[]any{"g", "vec", []any{[]any{"uv", gid}}},
+					kstk,
+					alCons(alHead(dyn), (gid + 1)),
+				)
 			} else {
 				return xaGtypQuoteEval(alHead(elems), alCons([]any{0, "vec", nil, alTail(elems)}, kstk), dyn)
 			}
@@ -21672,7 +23733,16 @@ func xaGtypStdPolyP(hn any) any {
 		__xar_case_k := alAt(hn, 0)
 		switch __xar_case_k {
 		case 112:
-			return xaStrIn(hn, "pvec-empty", "pvecp", "pvec-len", "pvec-ref", "pvec-set", "pvec-push", "pvec-get-or")
+			return xaStrIn(
+				hn,
+				"pvec-empty",
+				"pvecp",
+				"pvec-len",
+				"pvec-ref",
+				"pvec-set",
+				"pvec-push",
+				"pvec-get-or",
+			)
 		case 109:
 			return alEqual(hn, "map-get-or")
 		case 103:
@@ -22167,7 +24237,13 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 			if (todo == nil) {
 				return xaGtypFreshUvsCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, tmap, uvmap, rem, gid)
 			} else {
-				return xaGtypFreshUvsEval(alHead(todo), tmap, uvmap, alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem), gid)
+				return xaGtypFreshUvsEval(
+					alHead(todo),
+					tmap,
+					uvmap,
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem),
+					gid,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -22175,7 +24251,13 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 			if (todo == nil) {
 				return xaGtypFreshUvsEval(nth(3, fr), tmap, uvmap, alCons([]any{2, reverse(ndone)}, rem), gid)
 			} else {
-				return xaGtypFreshUvsEval(alHead(todo), tmap, uvmap, alCons([]any{1, ndone, alTail(todo), nth(3, fr)}, rem), gid)
+				return xaGtypFreshUvsEval(
+					alHead(todo),
+					tmap,
+					uvmap,
+					alCons([]any{1, ndone, alTail(todo), nth(3, fr)}, rem),
+					gid,
+				)
 			}
 		} else if alEqual(kind, 2) {
 			return xaGtypFreshUvsCont([]any{"fn", nth(1, fr), val}, tmap, uvmap, rem, gid)
@@ -22191,7 +24273,13 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 	if (pairp(tp) && alEqual(alHead(tp), "tp") && (!(tmap == nil))) {
 		th := xaAvlGet(nth(1, tp), tmap)
-		return xaGtypFreshUvsCont(func() any { if (th == nil) { return tp }; return alTail(th) }(), tmap, uvmap, kstk, gid)
+		return xaGtypFreshUvsCont(
+			func() any { if (th == nil) { return tp }; return alTail(th) }(),
+			tmap,
+			uvmap,
+			kstk,
+			gid,
+		)
 	} else if (pairp(tp) && alEqual(alHead(tp), "uv")) {
 		uk := alStr(nth(1, tp))
 		uh := xaAvlGet(uk, uvmap)
@@ -22203,14 +24291,26 @@ func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 		}
 	} else if (pairp(tp) && (alEqual(alHead(tp), "g") || alEqual(alHead(tp), "m")) && pairp(nth(2, tp))) {
 		args := nth(2, tp)
-		return xaGtypFreshUvsEval(alHead(args), tmap, uvmap, alCons([]any{0, alHead(tp), nth(1, tp), nil, alTail(args)}, kstk), gid)
+		return xaGtypFreshUvsEval(
+			alHead(args),
+			tmap,
+			uvmap,
+			alCons([]any{0, alHead(tp), nth(1, tp), nil, alTail(args)}, kstk),
+			gid,
+		)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
 		fps := nth(1, tp)
 		fret := nth(2, tp)
 		if (fps == nil) {
 			return xaGtypFreshUvsEval(fret, tmap, uvmap, alCons([]any{2, nil}, kstk), gid)
 		} else {
-			return xaGtypFreshUvsEval(alHead(fps), tmap, uvmap, alCons([]any{1, nil, alTail(fps), fret}, kstk), gid)
+			return xaGtypFreshUvsEval(
+				alHead(fps),
+				tmap,
+				uvmap,
+				alCons([]any{1, nil, alTail(fps), fret}, kstk),
+				gid,
+			)
 		}
 	} else if (pairp(tp) && alEqual(alHead(tp), "u")) {
 		return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, alCons([]any{3, nth(2, tp)}, kstk), gid)
@@ -22233,7 +24333,13 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 			if (todo == nil) {
 				return xaGtypInstPolyCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, min_gid, uvmap, rem, gid)
 			} else {
-				return xaGtypInstPolyEval(alHead(todo), min_gid, uvmap, alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem), gid)
+				return xaGtypInstPolyEval(
+					alHead(todo),
+					min_gid,
+					uvmap,
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem),
+					gid,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -22241,7 +24347,13 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 			if (todo == nil) {
 				return xaGtypInstPolyEval(nth(3, fr), min_gid, uvmap, alCons([]any{2, reverse(ndone)}, rem), gid)
 			} else {
-				return xaGtypInstPolyEval(alHead(todo), min_gid, uvmap, alCons([]any{1, ndone, alTail(todo), nth(3, fr)}, rem), gid)
+				return xaGtypInstPolyEval(
+					alHead(todo),
+					min_gid,
+					uvmap,
+					alCons([]any{1, ndone, alTail(todo), nth(3, fr)}, rem),
+					gid,
+				)
 			}
 		} else if alEqual(kind, 2) {
 			return xaGtypInstPolyCont([]any{"fn", nth(1, fr), val}, min_gid, uvmap, rem, gid)
@@ -22266,14 +24378,26 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 		}
 	} else if (pairp(tp) && (alEqual(alHead(tp), "g") || alEqual(alHead(tp), "m")) && pairp(nth(2, tp))) {
 		args := nth(2, tp)
-		return xaGtypInstPolyEval(alHead(args), min_gid, uvmap, alCons([]any{0, alHead(tp), nth(1, tp), nil, alTail(args)}, kstk), gid)
+		return xaGtypInstPolyEval(
+			alHead(args),
+			min_gid,
+			uvmap,
+			alCons([]any{0, alHead(tp), nth(1, tp), nil, alTail(args)}, kstk),
+			gid,
+		)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
 		fps := nth(1, tp)
 		fret := nth(2, tp)
 		if (fps == nil) {
 			return xaGtypInstPolyEval(fret, min_gid, uvmap, alCons([]any{2, nil}, kstk), gid)
 		} else {
-			return xaGtypInstPolyEval(alHead(fps), min_gid, uvmap, alCons([]any{1, nil, alTail(fps), fret}, kstk), gid)
+			return xaGtypInstPolyEval(
+				alHead(fps),
+				min_gid,
+				uvmap,
+				alCons([]any{1, nil, alTail(fps), fret}, kstk),
+				gid,
+			)
 		}
 	} else if (pairp(tp) && alEqual(alHead(tp), "u")) {
 		return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, alCons([]any{3, nth(2, tp)}, kstk), gid)
@@ -22396,7 +24520,12 @@ func xaGtypBiArgTypes(bi any, arity any, idx any, acc any) any {
 	if (idx >= arity) {
 		return reverse(acc)
 	} else {
-		return xaGtypBiArgTypes(bi, arity, (idx + 1), alCons(xaGtypNormBase(xaTypBuiltinArgType(bi, arity, idx)), acc))
+		return xaGtypBiArgTypes(
+			bi,
+			arity,
+			(idx + 1),
+			alCons(xaGtypNormBase(xaTypBuiltinArgType(bi, arity, idx)), acc),
+		)
 	}
 }
 
@@ -22514,7 +24643,12 @@ func xaGtypAllocParamUvs(params any, env any, gid any, acc any) any {
 		return []any{env, reverse(acc), gid}
 	} else {
 		uv := []any{"uv", gid}
-		return xaGtypAllocParamUvs(alTail(params), xaGtypEnvPut(alStr(alHead(params)), uv, env), (gid + 1), alCons(uv, acc))
+		return xaGtypAllocParamUvs(
+			alTail(params),
+			xaGtypEnvPut(alStr(alHead(params)), uv, env),
+			(gid + 1),
+			alCons(uv, acc),
+		)
 	}
 }
 
@@ -22526,7 +24660,12 @@ func xaGtypCountUv(uid any, stk any, subst any, cnt any) any {
 		t0 := xaGtypDeref(alHead(stk), subst)
 		rem := alTail(stk)
 		if (pairp(t0) && alEqual(alHead(t0), "uv")) {
-			return xaGtypCountUv(uid, rem, subst, func() any { if alEqual(nth(1, t0), uid) { return (cnt + 1) }; return cnt }())
+			return xaGtypCountUv(
+				uid,
+				rem,
+				subst,
+				func() any { if alEqual(nth(1, t0), uid) { return (cnt + 1) }; return cnt }(),
+			)
 		} else if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m"))) {
 			return xaGtypCountUv(uid, xaRevPrepend(nth(2, t0), rem), subst, cnt)
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
@@ -22588,7 +24727,15 @@ func xaGtypRefineLambdaArgs(hn any, args_orig any, arg_vals any, exps any, env a
 				} else {
 					ur := xaGtypCompatOne(tr, fret, dyn1)
 					if alTruthy(alHead(ur)) {
-						return xaGtypRefineLambdaArgs(hn, alTail(args_orig), alTail(arg_vals), alTail(exps), env, state, alTail(ur))
+						return xaGtypRefineLambdaArgs(
+							hn,
+							alTail(args_orig),
+							alTail(arg_vals),
+							alTail(exps),
+							env,
+							state,
+							alTail(ur),
+						)
 					} else {
 						panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected return ", alCat(xaGtypFmtEval(fret, alHead(dyn1), nil), alCat(", got ", xaGtypFmtEval(tr, alHead(dyn1), nil)))))))))
 					}
@@ -22610,7 +24757,15 @@ func xaGtypRefineLambdaArgs(hn any, args_orig any, arg_vals any, exps any, env a
 // Polymorphic higher-order builtin checker for `funcall`, `pmap-vec`, `pmap`, and `pfold`; returns `nil` if unhandled.
 func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	if (alEqual(hn, "funcall") && pairp(arg_vals)) {
-		return xaGtypCallFnType("funcall", alHead(arg_vals), alTail(arg_vals), func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(), env, state, dyn)
+		return xaGtypCallFnType(
+			"funcall",
+			alHead(arg_vals),
+			alTail(arg_vals),
+			func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(),
+			env,
+			state,
+			dyn,
+		)
 	} else if ((alEqual(hn, "pmap-vec") || alEqual(hn, "pmap")) && alEqual(argc, 2)) {
 		ctor := func() any { if alEqual(hn, "pmap-vec") { return "vec" }; return "list" }()
 		gid := alTail(dyn)
@@ -22740,13 +24895,21 @@ func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
 	if (!pairp(t0)) {
 		return xaGtypEraseUvsetCont(t0, uvset, kstk)
 	} else if alEqual(alHead(t0), "uv") {
-		return xaGtypEraseUvsetCont(func() any { if alTruthy(xaSbHasP(alStr(nth(1, t0)), uvset)) { return nil }; return t0 }(), uvset, kstk)
+		return xaGtypEraseUvsetCont(
+			func() any { if alTruthy(xaSbHasP(alStr(nth(1, t0)), uvset)) { return nil }; return t0 }(),
+			uvset,
+			kstk,
+		)
 	} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
 		as := nth(2, t0)
 		if (as == nil) {
 			return xaGtypEraseUvsetCont(t0, uvset, kstk)
 		} else {
-			return xaGtypEraseUvsetEval(alHead(as), uvset, alCons([]any{0, alHead(t0), nth(1, t0), nil, alTail(as)}, kstk))
+			return xaGtypEraseUvsetEval(
+				alHead(as),
+				uvset,
+				alCons([]any{0, alHead(t0), nth(1, t0), nil, alTail(as)}, kstk),
+			)
 		}
 	} else if alEqual(alHead(t0), "fn") {
 		ps := nth(1, t0)
@@ -22777,7 +24940,11 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 			if (rest == nil) {
 				return xaGtypEraseUvsetCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, uvset, rem)
 			} else {
-				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(rest)}, rem))
+				return xaGtypEraseUvsetEval(
+					alHead(rest),
+					uvset,
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(rest)}, rem),
+				)
 			}
 		} else if alEqual(kind, 1) {
 			ndone := alCons(val, nth(1, fr))
@@ -22785,7 +24952,11 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 			if (rest == nil) {
 				return xaGtypEraseUvsetEval(nth(3, fr), uvset, alCons([]any{2, reverse(ndone)}, rem))
 			} else {
-				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{1, ndone, alTail(rest), nth(3, fr)}, rem))
+				return xaGtypEraseUvsetEval(
+					alHead(rest),
+					uvset,
+					alCons([]any{1, ndone, alTail(rest), nth(3, fr)}, rem),
+				)
 			}
 		} else if alEqual(kind, 2) {
 			return xaGtypEraseUvsetCont([]any{"fn", nth(1, fr), val}, uvset, rem)
@@ -22809,7 +24980,12 @@ func xaGtypOccBotLoop(stk any, uid any, subst any, st any) any {
 		rem := alTail(stk)
 		if (pairp(pt) && alEqual(alHead(pt), "uv")) {
 			if alEqual(nth(1, pt), uid) {
-				return xaGtypOccBotLoop(rem, uid, subst, func() any { if alEqual(xaGtypDeref(at, subst), "__err__") { return func() any { if alEqual(st, 0) { return 1 }; return st }() }; return 2 }())
+				return xaGtypOccBotLoop(
+					rem,
+					uid,
+					subst,
+					func() any { if alEqual(xaGtypDeref(at, subst), "__err__") { return func() any { if alEqual(st, 0) { return 1 }; return st }() }; return 2 }(),
+				)
 			} else {
 				return xaGtypOccBotLoop(rem, uid, subst, st)
 			}
@@ -22849,7 +25025,12 @@ func xaGtypBotQs(qs any, template any, inf any, acc any) any {
 	if (qs == nil) {
 		return reverse(acc)
 	} else {
-		return xaGtypBotQs(alTail(qs), template, inf, func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }())
+		return xaGtypBotQs(
+			alTail(qs),
+			template,
+			inf,
+			func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }(),
+		)
 	}
 }
 
@@ -22887,7 +25068,13 @@ func xaGtypProbeBody(fn any, funs any, ft2 any, st0 any, msets any, grtbl any, t
 	ptypes := xaGtypRawList(rawps, ptmap, st0, nil)
 	env0 := xaGtypEnvBindParams(nth(2, frec), ptypes, alCons(nil, nil))
 	state := xaGtypMakeState(fn, funs, ft2, st0, alGet(msets, fn), grtbl, true, sktmap, wlim)
-	er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
+	er := xaGtypEval(
+		xaTypLastExpr(body),
+		env0,
+		nil,
+		state,
+		alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()),
+	)
 	return alCons(xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil), func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }())
 }
 
@@ -22905,11 +25092,37 @@ func xaGtypPresQs(qs any, bot any, template any, fn any, funs any, ft2 any, st0 
 	if (qs == nil) {
 		return alCons(reverse(acc), w)
 	} else if alTruthy(member(alHead(qs), bot)) {
-		return xaGtypPresQs(alTail(qs), bot, template, fn, funs, ft2, st0, msets, grtbl, alCons(alHead(qs), acc), wlim, w)
+		return xaGtypPresQs(
+			alTail(qs),
+			bot,
+			template,
+			fn,
+			funs,
+			ft2,
+			st0,
+			msets,
+			grtbl,
+			alCons(alHead(qs), acc),
+			wlim,
+			w,
+		)
 	} else {
 		pr := xaGtypProbeBody(fn, funs, ft2, st0, msets, grtbl, xaAvlPut(alHead(qs), "__err__", nil), wlim, w)
 		inf := alHead(pr)
-		return xaGtypPresQs(alTail(qs), bot, template, fn, funs, ft2, st0, msets, grtbl, func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }(), wlim, alTail(pr))
+		return xaGtypPresQs(
+			alTail(qs),
+			bot,
+			template,
+			fn,
+			funs,
+			ft2,
+			st0,
+			msets,
+			grtbl,
+			func() any { if alEqual(xaGtypOccBotLoop([]any{alCons(template, inf)}, alCat("p:", alHead(qs)), nil, 0), 1) { return alCons(alHead(qs), acc) }; return acc }(),
+			wlim,
+			alTail(pr),
+		)
 	}
 }
 
@@ -22936,7 +25149,17 @@ func xaGtypFlagsRound(cands any, funs any, ft2 any, st0 any, msets any, grtbl an
 			pchg := (!(alEqual(pres0, pres1)))
 			gr1 := func() any { if alTruthy(bchg) { return xaSbPut(bkey, bot1, grtbl) }; return grtbl }()
 			gr2 := func() any { if alTruthy(pchg) { return xaSbPut(pkey, pres1, gr1) }; return gr1 }()
-			return xaGtypFlagsRound(alTail(cands), funs, ft2, st0, msets, gr2, alOr(changed, func() any { return alOr(bchg, func() any { return pchg }) }), wlim, alTail(pr))
+			return xaGtypFlagsRound(
+				alTail(cands),
+				funs,
+				ft2,
+				st0,
+				msets,
+				gr2,
+				alOr(changed, func() any { return alOr(bchg, func() any { return pchg }) }),
+				wlim,
+				alTail(pr),
+			)
 		}
 	}
 }
@@ -22971,7 +25194,10 @@ func xaGtypFlagsSeed(cands any, grtbl any) any {
 		return grtbl
 	} else {
 		c := alHead(cands)
-		return xaGtypFlagsSeed(alTail(cands), xaSbPut(nth(4, c), nth(2, c), xaSbPut(nth(3, c), nth(2, c), grtbl)))
+		return xaGtypFlagsSeed(
+			alTail(cands),
+			xaSbPut(nth(4, c), nth(2, c), xaSbPut(nth(3, c), nth(2, c), grtbl)),
+		)
 	}
 }
 
@@ -23007,7 +25233,14 @@ func xaGtypFlagCands(names any, funs any, st0 any, grtbl any, decl any, acc any)
 					return []any{fn, tpl, qs, alCat(" ?bot:", fn), alCat(" ?pres:", fn)}
 				}
 			}()
-			return xaGtypFlagCands(alTail(names), funs, st0, grtbl, decl, func() any { if (c == nil) { return acc }; return alCons(c, acc) }())
+			return xaGtypFlagCands(
+				alTail(names),
+				funs,
+				st0,
+				grtbl,
+				decl,
+				func() any { if (c == nil) { return acc }; return alCons(c, acc) }(),
+			)
 		}
 	}
 }
@@ -23041,7 +25274,13 @@ func xaGtypCallRetPres(qs any, iptypes any, arg_vals any, subst any, tmap any) a
 		allbot := (pairp(d) &&
 			alEqual(alHead(d), "uv") &&
 			alEqual(xaGtypOccBotLoop(xaGtypPushPairs(iptypes, arg_vals, nil), nth(1, u), subst, 0), 1))
-		return xaGtypCallRetPres(alTail(qs), iptypes, arg_vals, subst, func() any { if alTruthy(allbot) { return xaAvlPut(alHead(qs), "__err__", tmap) }; return tmap }())
+		return xaGtypCallRetPres(
+			alTail(qs),
+			iptypes,
+			arg_vals,
+			subst,
+			func() any { if alTruthy(allbot) { return xaAvlPut(alHead(qs), "__err__", tmap) }; return tmap }(),
+		)
 	}
 }
 
@@ -23075,7 +25314,15 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals any, env any, state any,
 		return alCons(nil, dyn)
 	} else if alEqual(hn, "") {
 		if pairp(arg_vals) {
-			return xaGtypCallFnType("<expr>", alHead(arg_vals), alTail(arg_vals), func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(), env, state, dyn)
+			return xaGtypCallFnType(
+				"<expr>",
+				alHead(arg_vals),
+				alTail(arg_vals),
+				func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(),
+				env,
+				state,
+				dyn,
+			)
 		} else {
 			return alCons(nil, dyn)
 		}
@@ -23209,7 +25456,14 @@ func xaGtypPushCaseItems(scrut any, cls any, env any, state any, dyn any, acc an
 			return xaGtypPushCaseItems(scrut, alTail(cls), env, state, dyn, acc)
 		} else {
 			aenv := xaGtypCaseArmEnv(scrut, cl, env, state, dyn)
-			return xaGtypPushCaseItems(scrut, alTail(cls), env, state, dyn, alCons(alCons(xaMacMkProgn(alTail(cl)), aenv), acc))
+			return xaGtypPushCaseItems(
+				scrut,
+				alTail(cls),
+				env,
+				state,
+				dyn,
+				alCons(alCons(xaMacMkProgn(alTail(cl)), aenv), acc),
+			)
 		}
 	}
 }
@@ -23245,7 +25499,13 @@ func xaGtypJoinCondArms(arms any, exhaustive any, env any, kstk any, state any, 
 	if (items == nil) {
 		return xaGtypCont(nil, env, kstk, state, dyn)
 	} else {
-		return xaGtypEval(alHead(alHead(items)), alTail(alHead(items)), alCons([]any{1, "__err__", alTail(items), exhaustive}, kstk), state, dyn)
+		return xaGtypEval(
+			alHead(alHead(items)),
+			alTail(alHead(items)),
+			alCons([]any{1, "__err__", alTail(items), exhaustive}, kstk),
+			state,
+			dyn,
+		)
 	}
 }
 
@@ -23307,7 +25567,12 @@ func xaGtypTailLambdaP(stk any) any {
 				}()
 				return xaGtypTailLambdaP(func() any { if pairp(body) { return alCons(xaGtypLastElt(body), rem) }; return rem }())
 			} else if (alEqual(hn, "cond") || alEqual(hn, "case")) {
-				return xaGtypTailLambdaP(xaGtypPushClauseTails(func() any { if alEqual(hn, "case") { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(), rem))
+				return xaGtypTailLambdaP(
+					xaGtypPushClauseTails(
+						func() any { if alEqual(hn, "case") { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(),
+						rem,
+					),
+				)
 			} else if alEqual(hn, "or") {
 				return xaGtypTailLambdaP(xaRevPrepend(args, rem))
 			} else if alEqual(hn, "and") {
@@ -23346,7 +25611,13 @@ func xaGtypEvalDiscardArgs(args any, env any, kstk any, state any, dyn any) any 
 	if (args == nil) {
 		return xaGtypCont(nil, env, kstk, state, dyn)
 	} else {
-		return xaGtypEval(alHead(args), env, alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), nil, nil}, kstk), state, dyn)
+		return xaGtypEval(
+			alHead(args),
+			env,
+			alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), nil, nil}, kstk),
+			state,
+			dyn,
+		)
 	}
 }
 
@@ -23397,7 +25668,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 	} else if f64p(expr) {
 		return xaGtypCont("f64", env, kstk, state, dyn)
 	} else if numberp(expr) {
-		return xaGtypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return "i64" }; return nil }(), env, kstk, state, dyn)
+		return xaGtypCont(
+			func() any { if alTruthy(xaFixnumFits(expr)) { return "i64" }; return nil }(),
+			env,
+			kstk,
+			state,
+			dyn,
+		)
 	} else if stringp(expr) {
 		return xaGtypCont("str", env, kstk, state, dyn)
 	} else if symbolp(expr) {
@@ -23434,7 +25711,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				} else if (alTail(args) == nil) {
 					return xaGtypEval(alHead(args), env, kstk, state, dyn)
 				} else {
-					return xaGtypEval(alHead(args), env, alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), true, nil}, kstk), state, dyn)
+					return xaGtypEval(
+						alHead(args),
+						env,
+						alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), true, nil}, kstk),
+						state,
+						dyn,
+					)
 				}
 			case alSym("let"), alSym("let*"):
 				bnds := alHead(args)
@@ -23460,7 +25743,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				if (body == nil) {
 					return xaGtypEval(nth(1, args), env, alCons([]any{4, nil, nil, nil}, kstk), state, dyn)
 				} else {
-					return xaGtypEval(nth(1, args), env, alCons([]any{4, []any{alCons(xaMacMkProgn(body), nenv)}, true, nil}, kstk), state, dyn)
+					return xaGtypEval(
+						nth(1, args),
+						env,
+						alCons([]any{4, []any{alCons(xaMacMkProgn(body), nenv)}, true, nil}, kstk),
+						state,
+						dyn,
+					)
 				}
 			case alSym("lambda"):
 				if (alTail(args) == nil) {
@@ -23478,7 +25767,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				} else if (args == nil) {
 					return xaGtypCont(nil, env, kstk, state, dyn)
 				} else {
-					return xaGtypEval(alHead(args), env, alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), nil, nil}, kstk), state, dyn)
+					return xaGtypEval(
+						alHead(args),
+						env,
+						alCons([]any{4, xaGtypPushPairsEnv(alTail(args), env), nil, nil}, kstk),
+						state,
+						dyn,
+					)
 				}
 			case alSym("cond"):
 				return xaGtypEvalCond(args, env, nil, kstk, state, dyn)
@@ -23497,14 +25792,26 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 					return xaGtypEval(alHead(args), env, alCons([]any{9, env}, kstk), state, dyn)
 				} else {
 					items := xaGtypShortCircuitItems(args, true, env, state, dyn, nil)
-					return xaGtypEval(alHead(args), env, alCons([]any{4, alTail(items), true, []any{9, env}}, kstk), state, dyn)
+					return xaGtypEval(
+						alHead(args),
+						env,
+						alCons([]any{4, alTail(items), true, []any{9, env}}, kstk),
+						state,
+						dyn,
+					)
 				}
 			case alSym("or"):
 				if (args == nil) {
 					return xaGtypCont(nil, env, kstk, state, dyn)
 				} else {
 					items := xaGtypShortCircuitItems(args, nil, env, state, dyn, nil)
-					return xaGtypEval(alHead(args), env, alCons([]any{1, "__err__", alTail(items), true}, kstk), state, dyn)
+					return xaGtypEval(
+						alHead(args),
+						env,
+						alCons([]any{1, "__err__", alTail(items), true}, kstk),
+						state,
+						dyn,
+					)
 				}
 			case alSym("catch-return"), alSym("return-val"), alSym("values"):
 				return xaGtypEvalDiscardArgs(args, env, kstk, state, dyn)
@@ -23540,7 +25847,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				} else if (args == nil) {
 					return xaGtypApplyCall(hn, nil, nil, env, kstk, state, dyn)
 				} else {
-					return xaGtypEval(alHead(args), env, alCons([]any{0, hn, args, nil, alTail(args), env}, kstk), state, dyn)
+					return xaGtypEval(
+						alHead(args),
+						env,
+						alCons([]any{0, hn, args, nil, alTail(args), env}, kstk),
+						state,
+						dyn,
+					)
 				}
 			}
 		}
@@ -23551,7 +25864,13 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 // arms, and `setq` checks; each result type is first charged to the sandbox work clock (`xa-gtyp-charge`).
 func xaGtypCont(val any, env any, kstk any, state any, dyn any) any {
 	wlim := alVecRef(state, 8)
-	return xaGtypContAt(val, env, kstk, state, func() any { if (wlim == nil) { return dyn }; return xaGtypCharge(val, wlim, dyn) }())
+	return xaGtypContAt(
+		val,
+		env,
+		kstk,
+		state,
+		func() any { if (wlim == nil) { return dyn }; return xaGtypCharge(val, wlim, dyn) }(),
+	)
 }
 
 // Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
@@ -23582,7 +25901,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 				}()
 				return xaGtypApplyCall(hn, args_orig, vals, oenv, rem, state, dyn)
 			} else {
-				return xaGtypEval(alHead(todo), oenv, alCons([]any{0, hn, args_orig, alCons(val, done), alTail(todo), oenv}, rem), state, dyn)
+				return xaGtypEval(
+					alHead(todo),
+					oenv,
+					alCons([]any{0, hn, args_orig, alCons(val, done), alTail(todo), oenv}, rem),
+					state,
+					dyn,
+				)
 			}
 		case 1:
 			jr := xaGtypJoin2(alVecRef(fr, 1), val, dyn)
@@ -23591,7 +25916,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			todo := alVecRef(fr, 2)
 			keep := alVecRef(fr, 3)
 			if (todo == nil) {
-				return xaGtypCont(func() any { if alTruthy(keep) { return func() any { if (nacc == nil) { return nil }; return nacc }() }; return nil }(), env, rem, state, dyn1)
+				return xaGtypCont(
+					func() any { if alTruthy(keep) { return func() any { if (nacc == nil) { return nil }; return nacc }() }; return nil }(),
+					env,
+					rem,
+					state,
+					dyn1,
+				)
 			} else {
 				nx := alHead(todo)
 				return xaGtypEval(alHead(nx), alTail(nx), alCons([]any{1, nacc, alTail(todo), keep}, rem), state, dyn1)
@@ -23613,7 +25944,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 				bn := alHead(btodo)
 				nvn := alStr(xaMacBndVar(bn))
 				nrhs := nth(1, bn)
-				return xaGtypEval(nrhs, oenv, alCons([]any{2, nvn, alTail(btodo), bprog, oenv, nenv, alTail(dyn), nrhs}, rem), state, dyn)
+				return xaGtypEval(
+					nrhs,
+					oenv,
+					alCons([]any{2, nvn, alTail(btodo), bprog, oenv, nenv, alTail(dyn), nrhs}, rem),
+					state,
+					dyn,
+				)
 			}
 		case 3:
 			vn := alVecRef(fr, 1)
@@ -23631,7 +25968,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 				bn := alHead(btodo)
 				nvn := alStr(xaMacBndVar(bn))
 				nrhs := nth(1, bn)
-				return xaGtypEval(nrhs, nenv, alCons([]any{3, nvn, alTail(btodo), bprog, nenv, alTail(dyn), nrhs}, rem), state, dyn)
+				return xaGtypEval(
+					nrhs,
+					nenv,
+					alCons([]any{3, nvn, alTail(btodo), bprog, nenv, alTail(dyn), nrhs}, rem),
+					state,
+					dyn,
+				)
 			}
 		case 4:
 			todo := alVecRef(fr, 1)
@@ -23669,7 +26012,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			} else if (no == nil) {
 				return xaGtypEval(e1, tenv, rem, state, dyn)
 			} else {
-				return xaGtypEval(e1, tenv, alCons([]any{1, "__err__", []any{alCons(e2, alTail(no))}, true}, rem), state, dyn)
+				return xaGtypEval(
+					e1,
+					tenv,
+					alCons([]any{1, "__err__", []any{alCons(e2, alTail(no))}, true}, rem),
+					state,
+					dyn,
+				)
 			}
 		case 6:
 			oenv := alVecRef(fr, 1)
@@ -23704,7 +26053,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 				return xaGtypCont(nil, oenv, rem, state, dyn)
 			} else {
 				a0 := alHead(arms)
-				return xaGtypEval(alHead(a0), alTail(a0), alCons([]any{1, "__err__", alTail(arms), hasdef}, rem), state, dyn)
+				return xaGtypEval(
+					alHead(a0),
+					alTail(a0),
+					alCons([]any{1, "__err__", alTail(arms), hasdef}, rem),
+					state,
+					dyn,
+				)
 			}
 		case 10:
 			vnm := alVecRef(fr, 1)
@@ -23739,7 +26094,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 		case 12:
 			return xaGtypCont(alVecRef(fr, 1), alVecRef(fr, 2), rem, state, dyn)
 		default:
-			return xaGtypCont(func() any { if alEqual(val, "bool") { return "bool" }; return nil }(), alVecRef(fr, 1), rem, state, dyn)
+			return xaGtypCont(
+				func() any { if alEqual(val, "bool") { return "bool" }; return nil }(),
+				alVecRef(fr, 1),
+				rem,
+				state,
+				dyn,
+			)
 		}
 	}
 }
@@ -23785,7 +26146,14 @@ func xaGtypChkLetBnds(bnds any, isstar any, oenv any, cenv any, state any, dyn a
 		tb := alHead(er)
 		dyn1 := alTail(er)
 		tbind := xaGtypBindValType(vn, tb, bgid, alVecRef(state, 4), alHead(dyn1))
-		return xaGtypChkLetBnds(alTail(bnds), isstar, oenv, xaGtypEnvPutAlias(vn, tbind, nth(1, b), evalenv, alVecRef(state, 4), cenv), state, dyn1)
+		return xaGtypChkLetBnds(
+			alTail(bnds),
+			isstar,
+			oenv,
+			xaGtypEnvPutAlias(vn, tbind, nth(1, b), evalenv, alVecRef(state, 4), cenv),
+			state,
+			dyn1,
+		)
 	}
 }
 
@@ -23877,7 +26245,11 @@ func xaGtypChkLoop(stk any, state any, dyn any) any {
 					if (pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 						return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn))
 					} else {
-						return xaGtypChkLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(), state, dyn)
+						return xaGtypChkLoop(
+							func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(),
+							state,
+							dyn,
+						)
 					}
 				} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 					lr := xaGtypChkLetBnds(alHead(args), alEqual(hn, "let*"), env, env, state, dyn)
@@ -23972,7 +26344,11 @@ func xaGtypAlphaEqLoop(stk any, m1 any, m2 any) any {
 				return nil
 			}
 		} else if (pairp(a) && pairp(b)) {
-			return xaGtypAlphaEqLoop(alCons(alCons(alHead(a), alHead(b)), alCons(alCons(alTail(a), alTail(b)), rem)), m1, m2)
+			return xaGtypAlphaEqLoop(
+				alCons(alCons(alHead(a), alHead(b)), alCons(alCons(alTail(a), alTail(b)), rem)),
+				m1,
+				m2,
+			)
 		} else if (pairp(a) || pairp(b)) {
 			return nil
 		} else if alEqual(a, b) {
@@ -24016,19 +26392,62 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 				},
 			)
 			selfr := alAnd(fresh, func() any { return xaSbHasP(fn, selfs) })
-			r2 := func() any { if alTruthy(selfr) { return xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, xaSbPut(fn, inf1, grtbl), wlim, alTail(r1)) }; return r1 }()
+			r2 := func() any {
+				if alTruthy(selfr) {
+					return xaGtypInferOne(
+						fn,
+						params,
+						body,
+						ptypes,
+						sktmap,
+						funs,
+						ft2,
+						st0,
+						mset,
+						xaSbPut(fn, inf1, grtbl),
+						wlim,
+						alTail(r1),
+					)
+				} else {
+					return r1
+				}
+			}()
 			w1 := alTail(r2)
 			inf := func() any { if (alTruthy(selfr) && (xaGtypAlphaEqLoop([]any{alCons(inf1, alHead(r2))}, nil, nil) == nil)) { return "__any__" }; return inf1 }()
 			if (good == nil) {
 				if (old == nil) {
 					return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w1, chg)
 				} else {
-					return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, xaSbPut(fn, "__any__", grtbl), wlim, w1, alCons(fn, chg))
+					return xaGtypInferRound(
+						alTail(names),
+						funs,
+						ft2,
+						st0,
+						hasGen,
+						msets,
+						selfs,
+						xaSbPut(fn, "__any__", grtbl),
+						wlim,
+						w1,
+						alCons(fn, chg),
+					)
 				}
 			} else if (fresh == nil) {
 				return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w1, chg)
 			} else {
-				return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, xaSbPut(fn, inf, grtbl), wlim, w1, alCons(fn, chg))
+				return xaGtypInferRound(
+					alTail(names),
+					funs,
+					ft2,
+					st0,
+					hasGen,
+					msets,
+					selfs,
+					xaSbPut(fn, inf, grtbl),
+					wlim,
+					w1,
+					alCons(fn, chg),
+				)
 			}
 		}
 	}
@@ -24039,7 +26458,13 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 func xaGtypInferOne(fn any, params any, body any, ptypes any, sktmap any, funs any, ft2 any, st0 any, mset any, grtbl any, wlim any, w any) any {
 	env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 	state := xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim)
-	er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
+	er := xaGtypEval(
+		xaTypLastExpr(body),
+		env0,
+		nil,
+		state,
+		alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()),
+	)
 	w1 := func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }()
 	inf0 := xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil)
 	inf := func() any {
@@ -24060,7 +26485,15 @@ func xaGtypBodyCallees(x any, stk any, nset any, self any, seen any, acc any, se
 	hd := func() any { if alTruthy(hasTail) { return alHead(x) }; return x }()
 	tl := func() any { if alTruthy(hasTail) { return alTail(x) }; return nil }()
 	if (alTruthy(hasTail) && pairp(hd)) {
-		return xaGtypBodyCallees(hd, func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(), nset, self, seen, acc, selfr)
+		return xaGtypBodyCallees(
+			hd,
+			func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(),
+			nset,
+			self,
+			seen,
+			acc,
+			selfr,
+		)
 	} else {
 		k := func() any { if (symbolp(hd) && (!(hd == nil))) { return stringDowncase(alStr(hd)) }; return nil }()
 		isSelf := alAnd(k, func() any { return alEqual(k, self) })
@@ -24069,11 +26502,27 @@ func xaGtypBodyCallees(x any, stk any, nset any, self any, seen any, acc any, se
 		a1 := func() any { if alTruthy(add) { return alCons(r, acc) }; return acc }()
 		s1 := alOr(selfr, func() any { return isSelf })
 		if alTruthy(tl) {
-			return xaGtypBodyCallees(tl, stk, nset, self, func() any { if alTruthy(add) { return xaSbPut(k, true, seen) }; return seen }(), a1, s1)
+			return xaGtypBodyCallees(
+				tl,
+				stk,
+				nset,
+				self,
+				func() any { if alTruthy(add) { return xaSbPut(k, true, seen) }; return seen }(),
+				a1,
+				s1,
+			)
 		} else if (stk == nil) {
 			return alCons(s1, a1)
 		} else {
-			return xaGtypBodyCallees(alHead(stk), alTail(stk), nset, self, func() any { if alTruthy(add) { return xaSbPut(k, true, seen) }; return seen }(), a1, s1)
+			return xaGtypBodyCallees(
+				alHead(stk),
+				alTail(stk),
+				nset,
+				self,
+				func() any { if alTruthy(add) { return xaSbPut(k, true, seen) }; return seen }(),
+				a1,
+				s1,
+			)
 		}
 	}
 }
@@ -24095,7 +26544,13 @@ func xaGtypInferNames(names any, funs any, st0 any, hasGen any, acc any) any {
 		fn := alHead(names)
 		body := nth(3, alGet(funs, fn))
 		rawret := func() any { if alTruthy(hasGen) { return alTail(xaSbGetVal(alCat(" ?gfn:", fn), st0)) }; return nil }()
-		return xaGtypInferNames(alTail(names), funs, st0, hasGen, func() any { if (alTruthy(body) && (rawret == nil)) { return alCons(fn, acc) }; return acc }())
+		return xaGtypInferNames(
+			alTail(names),
+			funs,
+			st0,
+			hasGen,
+			func() any { if (alTruthy(body) && (rawret == nil)) { return alCons(fn, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -24109,7 +26564,14 @@ func xaGtypCallGraph(ns any, nset any, funs any, deps any, rdeps any, selfs any)
 		body := nth(3, alGet(funs, fn))
 		rel := func() any { if alTruthy(body) { return xaGtypBodyCallees(body, nil, nset, stringDowncase(fn), nil, nil, nil) }; return nil }()
 		cs := func() any { if (rel == nil) { return nil }; return alTail(rel) }()
-		return xaGtypCallGraph(alTail(ns), nset, funs, func() any { if alTruthy(cs) { return alPut(deps, fn, cs) }; return deps }(), xaGtypAddCallers(cs, fn, rdeps), func() any { if (alTruthy(rel) && alTruthy(alHead(rel))) { return xaSbPut(fn, true, selfs) }; return selfs }())
+		return xaGtypCallGraph(
+			alTail(ns),
+			nset,
+			funs,
+			func() any { if alTruthy(cs) { return alPut(deps, fn, cs) }; return deps }(),
+			xaGtypAddCallers(cs, fn, rdeps),
+			func() any { if (alTruthy(rel) && alTruthy(alHead(rel))) { return xaSbPut(fn, true, selfs) }; return selfs }(),
+		)
 	}
 }
 
@@ -24118,7 +26580,11 @@ func xaGtypAddCallers(cs any, fn any, rdeps any) any {
 	if (cs == nil) {
 		return rdeps
 	} else {
-		return xaGtypAddCallers(alTail(cs), fn, xaSbPut(alHead(cs), alCons(fn, xaSbGetVal(alHead(cs), rdeps)), rdeps))
+		return xaGtypAddCallers(
+			alTail(cs),
+			fn,
+			xaSbPut(alHead(cs), alCons(fn, xaSbGetVal(alHead(cs), rdeps)), rdeps),
+		)
 	}
 }
 
@@ -24139,19 +26605,40 @@ func xaGtypTopoLoop(todo any, stk any, deps any, seen any, active any, acc any) 
 		rem := alTail(fr)
 		rest := alTail(stk)
 		if (rem == nil) {
-			return xaGtypTopoLoop(todo, rest, deps, seen, active, func() any { if ((active == nil) || alHas(active, fn)) { return alCons(fn, acc) }; return acc }())
+			return xaGtypTopoLoop(
+				todo,
+				rest,
+				deps,
+				seen,
+				active,
+				func() any { if ((active == nil) || alHas(active, fn)) { return alCons(fn, acc) }; return acc }(),
+			)
 		} else if alHas(seen, alHead(rem)) {
 			return xaGtypTopoLoop(todo, alCons(alCons(fn, alTail(rem)), rest), deps, seen, active, acc)
 		} else {
 			c := alHead(rem)
-			return xaGtypTopoLoop(todo, alCons(alCons(c, alGet(deps, c)), alCons(alCons(fn, alTail(rem)), rest)), deps, alPut(seen, c, true), active, acc)
+			return xaGtypTopoLoop(
+				todo,
+				alCons(alCons(c, alGet(deps, c)), alCons(alCons(fn, alTail(rem)), rest)),
+				deps,
+				alPut(seen, c, true),
+				active,
+				acc,
+			)
 		}
 	} else if (todo == nil) {
 		return reverse(acc)
 	} else if alHas(seen, alHead(todo)) {
 		return xaGtypTopoLoop(alTail(todo), stk, deps, seen, active, acc)
 	} else {
-		return xaGtypTopoLoop(alTail(todo), []any{alCons(alHead(todo), alGet(deps, alHead(todo)))}, deps, alPut(seen, alHead(todo), true), active, acc)
+		return xaGtypTopoLoop(
+			alTail(todo),
+			[]any{alCons(alHead(todo), alGet(deps, alHead(todo)))},
+			deps,
+			alPut(seen, alHead(todo), true),
+			active,
+			acc,
+		)
 	}
 }
 
@@ -24165,7 +26652,12 @@ func xaGtypWidenDeps(work any, rdeps any, grtbl any, seen any) any {
 	} else {
 		fn := alHead(work)
 		g2 := func() any { if (xaSbGetVal(fn, grtbl) == nil) { return grtbl }; return xaSbPut(fn, "__any__", grtbl) }()
-		return xaGtypWidenDeps(xaRevPrepend(xaSbGetVal(fn, rdeps), alTail(work)), rdeps, g2, xaSbPut(fn, true, seen))
+		return xaGtypWidenDeps(
+			xaRevPrepend(xaSbGetVal(fn, rdeps), alTail(work)),
+			rdeps,
+			g2,
+			xaSbPut(fn, true, seen),
+		)
 	}
 }
 
@@ -24180,7 +26672,21 @@ func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any
 		if (nth(2, r) == nil) {
 			return alCons(nth(0, r), nth(1, r))
 		} else {
-			return xaGtypInferFix(names, funs, ft2, st0, hasGen, msets, selfs, nth(0, r), wlim, nth(1, r), (left - 1), rdeps, nth(2, r))
+			return xaGtypInferFix(
+				names,
+				funs,
+				ft2,
+				st0,
+				hasGen,
+				msets,
+				selfs,
+				nth(0, r),
+				wlim,
+				nth(1, r),
+				(left - 1),
+				rdeps,
+				nth(2, r),
+			)
 		}
 	}
 }
@@ -24219,8 +26725,22 @@ func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets an
 			mset := alGet(msets, fn)
 			env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 			state := xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, nil, sktmap, wlim)
-			dyn := xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, nil), state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
-			return xaGtypChkDefuns(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, func() any { if (wlim == nil) { return w }; return alTail(dyn) }())
+			dyn := xaGtypChkLoop(
+				xaGtypChkPushSeq(body, env0, ret, nil),
+				state,
+				alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()),
+			)
+			return xaGtypChkDefuns(
+				alTail(names),
+				funs,
+				ft2,
+				st0,
+				hasGen,
+				msets,
+				grtbl,
+				wlim,
+				func() any { if (wlim == nil) { return w }; return alTail(dyn) }(),
+			)
 		}
 	}
 }
@@ -24257,7 +26777,11 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 		return true
 	} else {
 		tmset := xaTypScanMsetLoop(tops, nil)
-		_dyn := xaGtypChkLoop(xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil), xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, nil, nil, wlim), alCons(nil, func() any { if (wlim == nil) { return 1 }; return w3 }()))
+		_dyn := xaGtypChkLoop(
+			xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil),
+			xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, nil, nil, wlim),
+			alCons(nil, func() any { if (wlim == nil) { return 1 }; return w3 }()),
+		)
 		return true
 	}
 }
@@ -24269,21 +26793,79 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 	inames := xaGtypTopoLoop(names, nil, alHead(cg), map[any]any{}, active, nil)
 	rdeps := nth(1, cg)
 	selfs := nth(2, cg)
-	r1 := xaGtypInferRound(inames, funs, ft2, st0, hasGen, msets, selfs, alHead(f1), wlim, alTail(f1), nil)
+	r1 := xaGtypInferRound(
+		inames,
+		funs,
+		ft2,
+		st0,
+		hasGen,
+		msets,
+		selfs,
+		alHead(f1),
+		wlim,
+		alTail(f1),
+		nil,
+	)
 	gr1 := nth(0, r1)
 	ch1 := nth(2, r1)
-	r2 := func() any { if ((gr1 == nil) || ((wlim == nil) && (ch1 == nil))) { return alCons(gr1, nth(1, r1)) }; return xaGtypInferFix(inames, funs, ft2, st0, hasGen, msets, selfs, gr1, wlim, nth(1, r1), 4, rdeps, ch1) }()
+	r2 := func() any {
+		if ((gr1 == nil) || ((wlim == nil) && (ch1 == nil))) {
+			return alCons(gr1, nth(1, r1))
+		} else {
+			return xaGtypInferFix(
+				inames,
+				funs,
+				ft2,
+				st0,
+				hasGen,
+				msets,
+				selfs,
+				gr1,
+				wlim,
+				nth(1, r1),
+				4,
+				rdeps,
+				ch1,
+			)
+		}
+	}()
 	gr2 := alHead(r2)
 	c2 := func() any { if (alTruthy(hasGen) && alTruthy(gr2)) { return xaGtypFlagCands(eligible, funs, st0, gr2, nil, nil) }; return nil }()
 	if (c2 == nil) {
 		return r2
 	} else {
 		f2 := xaGtypFlagsFix(c2, funs, ft2, st0, msets, xaGtypFlagsSeed(c2, gr2), 0, wlim, alTail(r2))
-		r3a := xaGtypInferRound(inames, funs, ft2, st0, hasGen, msets, selfs, alHead(f2), wlim, alTail(f2), nil)
+		r3a := xaGtypInferRound(
+			inames,
+			funs,
+			ft2,
+			st0,
+			hasGen,
+			msets,
+			selfs,
+			alHead(f2),
+			wlim,
+			alTail(f2),
+			nil,
+		)
 		if (nth(2, r3a) == nil) {
 			return alCons(nth(0, r3a), nth(1, r3a))
 		} else {
-			return xaGtypInferFix(inames, funs, ft2, st0, hasGen, msets, selfs, nth(0, r3a), wlim, nth(1, r3a), 4, rdeps, nth(2, r3a))
+			return xaGtypInferFix(
+				inames,
+				funs,
+				ft2,
+				st0,
+				hasGen,
+				msets,
+				selfs,
+				nth(0, r3a),
+				wlim,
+				nth(1, r3a),
+				4,
+				rdeps,
+				nth(2, r3a),
+			)
 		}
 	}
 }
@@ -24405,7 +26987,10 @@ func xaStripLaEval(expr any, kstk any) any {
 				if (args == nil) {
 					return xaStripLaCont(expr, kstk)
 				} else {
-					return xaStripLaList(alHead(args), alCons([]any{3, nil, alTail(args)}, alCons([]any{1, []any{hd}}, kstk)))
+					return xaStripLaList(
+						alHead(args),
+						alCons([]any{3, nil, alTail(args)}, alCons([]any{1, []any{hd}}, kstk)),
+					)
 				}
 			} else if alEqual(hn, "case") {
 				if (pairp(args) == nil) {
@@ -24684,7 +27269,10 @@ func xaXifMergeExtftLoop(es any, ft any) any {
 		return ft
 	} else {
 		e := alHead(es)
-		return xaXifMergeExtftLoop(alTail(es), func() any { if (xaSbGet(alHead(e), ft) == nil) { return xaSbPut(alHead(e), alTail(e), ft) }; return ft }())
+		return xaXifMergeExtftLoop(
+			alTail(es),
+			func() any { if (xaSbGet(alHead(e), ft) == nil) { return xaSbPut(alHead(e), alTail(e), ft) }; return ft }(),
+		)
 	}
 }
 
@@ -24807,7 +27395,10 @@ func xaEuvLoop(stk any, vname any) any {
 						return xaEuvLoop(alCons(nth(1, args), rem), vname)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaEuvLoop(func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(), vname)
+					return xaEuvLoop(
+						func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+						vname,
+					)
 				} else if (alEqual(hn, "if") ||
 					alEqual(hn, "and") ||
 					alEqual(hn, "or") ||
@@ -24927,7 +27518,13 @@ func xaO2OrdCount(stk any, cnts any, fname any, pnames any, pcnt any) any {
 					nshad := xaSymSetAddList(alHead(args), shad)
 					return xaO2OrdCount(xaPushExprsWith(nshad, rem, alTail(args)), cnts, fname, pnames, pcnt)
 				} else if alEqual(hn, "case") {
-					return xaO2OrdCount(alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)), cnts, fname, pnames, pcnt)
+					return xaO2OrdCount(
+						alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)),
+						cnts,
+						fname,
+						pnames,
+						pcnt,
+					)
 				} else if alEqual(hn, "cond") {
 					return xaO2OrdCount(xaPushCondClauses(args, shad, rem), cnts, fname, pnames, pcnt)
 				} else if alEqual(hn, "__xa_setq") {
@@ -25024,7 +27621,13 @@ func xaLfo2PushCond(cls any, slots any, tail any, pset any, stk any) any {
 		} else if (alTail(cl) == nil) {
 			return xaLfo2PushCond(alTail(cls), slots, tail, pset, alCons([]any{alHead(cl), slots, nil, pset}, stk))
 		} else {
-			return xaLfo2PushCond(alTail(cls), slots, tail, pset, alCons([]any{alHead(cl), slots, nil, pset}, xaLfo2PushSeq(alTail(cl), slots, tail, pset, stk)))
+			return xaLfo2PushCond(
+				alTail(cls),
+				slots,
+				tail,
+				pset,
+				alCons([]any{alHead(cl), slots, nil, pset}, xaLfo2PushSeq(alTail(cl), slots, tail, pset, stk)),
+			)
 		}
 	}
 }
@@ -25035,7 +27638,13 @@ func xaLfo2PushCase(cls any, slots any, tail any, pset any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(cls)
-		return xaLfo2PushCase(alTail(cls), slots, tail, pset, xaLfo2PushSeq(alTail(cl), slots, tail, pset, stk))
+		return xaLfo2PushCase(
+			alTail(cls),
+			slots,
+			tail,
+			pset,
+			xaLfo2PushSeq(alTail(cl), slots, tail, pset, stk),
+		)
 	}
 }
 
@@ -25184,7 +27793,12 @@ func xaLfo2Builtin(hname any, args any, slots any, pset any, rem any, fname any,
 		if (xaLeafAtomP(a2) == nil) {
 			return nil
 		} else {
-			return xaLfo2Loop(alCons([]any{a1, slots, nil, pset}, alCons([]any{a2, slots, nil, pset}, rem)), fname, pcnt, funs)
+			return xaLfo2Loop(
+				alCons([]any{a1, slots, nil, pset}, alCons([]any{a2, slots, nil, pset}, rem)),
+				fname,
+				pcnt,
+				funs,
+			)
 		}
 	} else if (alEqual(argc, 2) && alEqual(hname, "equal")) {
 		a1 := alHead(args)
@@ -25301,7 +27915,11 @@ func xaTcoHasLoop(stk any, fname any, arity any) any {
 					if alEqual(argc, 2) {
 						return xaTcoHasLoop(alCons([]any{nth(1, args), tail, shad}, rem), fname, arity)
 					} else if alEqual(argc, 3) {
-						return xaTcoHasLoop(alCons([]any{nth(1, args), tail, shad}, alCons([]any{nth(2, args), tail, shad}, rem)), fname, arity)
+						return xaTcoHasLoop(
+							alCons([]any{nth(1, args), tail, shad}, alCons([]any{nth(2, args), tail, shad}, rem)),
+							fname,
+							arity,
+						)
 					} else {
 						return xaTcoHasLoop(rem, fname, arity)
 					}
@@ -25323,7 +27941,11 @@ func xaTcoHasLoop(stk any, fname any, arity any) any {
 						return xaTcoHasLoop(rem, fname, arity)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaTcoHasLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, shad}, rem) }; return rem }(), fname, arity)
+					return xaTcoHasLoop(
+						func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, shad}, rem) }; return rem }(),
+						fname,
+						arity,
+					)
 				} else if (alEqual(hn, fname) && (xaSbHasP(hn, shad) == nil) && alEqual(xaListLen(args), arity)) {
 					return true
 				} else {
@@ -25363,7 +27985,69 @@ func xaXmmCountF64Params(params any, ptypes any, mutset any, boxset any, cnt any
 
 // Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
 func xaXmmAllowedBuiltinP(hn any) any {
-	return xaStrIn(hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum")
+	return xaStrIn(
+		hn,
+		"+",
+		"-",
+		"*",
+		"<",
+		"<=",
+		">",
+		">=",
+		"=",
+		"fx+",
+		"fx-",
+		"fx*",
+		"fx<",
+		"fx<=",
+		"fx>",
+		"fx>=",
+		"fx=",
+		"fxand",
+		"fxor",
+		"fxxor",
+		"fxshl",
+		"fxshr",
+		"f64",
+		"f64+",
+		"f64-",
+		"f64*",
+		"f64/",
+		"f64sqrt",
+		"f64<",
+		"f64>",
+		"f64=",
+		"f64->int",
+		"f64-vec-ref",
+		"f64-vec-len",
+		"vec-ref",
+		"vec-len",
+		"at",
+		"len",
+		"byte",
+		"char-code-at",
+		"string-length",
+		"i64-vec-len",
+		"__xa_raw_f64_ref",
+		"car",
+		"cdr",
+		"null",
+		"not",
+		"eq",
+		"pairp",
+		"vecp",
+		"f64p",
+		"f32-vecp",
+		"i32-vecp",
+		"u8-vecp",
+		"f64-vecp",
+		"f32-vec-len",
+		"i32-vec-len",
+		"u8-vec-len",
+		"i32-vec-ref",
+		"u8-vec-ref",
+		"u8-vec-sum",
+	)
 }
 
 // Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
@@ -25464,7 +28148,12 @@ func xaXmmPushLetBnds(bnds any, outerpset any, curpset any, stk any) any {
 			return nil
 		} else {
 			vn := alStr(xaMacBndVar(b))
-			return xaXmmPushLetBnds(alTail(bnds), outerpset, xaAvlPut(vn, true, curpset), alCons([]any{nth(1, b), nil, outerpset}, stk))
+			return xaXmmPushLetBnds(
+				alTail(bnds),
+				outerpset,
+				xaAvlPut(vn, true, curpset),
+				alCons([]any{nth(1, b), nil, outerpset}, stk),
+			)
 		}
 	}
 }
@@ -25481,7 +28170,11 @@ func xaXmmPushLetstarBnds(bnds any, curpset any, stk any) any {
 			return nil
 		} else {
 			vn := alStr(xaMacBndVar(b))
-			return xaXmmPushLetstarBnds(alTail(bnds), xaAvlPut(vn, true, curpset), alCons([]any{nth(1, b), nil, curpset}, stk))
+			return xaXmmPushLetstarBnds(
+				alTail(bnds),
+				xaAvlPut(vn, true, curpset),
+				alCons([]any{nth(1, b), nil, curpset}, stk),
+			)
 		}
 	}
 }
@@ -25511,9 +28204,19 @@ func xaXmmBodyLoop(stk any, fname any, arity any, mod any) any {
 				} else if alEqual(hn, "if") {
 					argc := xaListLen(args)
 					if alEqual(argc, 2) {
-						return xaXmmBodyLoop(alCons([]any{alHead(args), nil, pset}, alCons([]any{nth(1, args), tail, pset}, rem)), fname, arity, mod)
+						return xaXmmBodyLoop(
+							alCons([]any{alHead(args), nil, pset}, alCons([]any{nth(1, args), tail, pset}, rem)),
+							fname,
+							arity,
+							mod,
+						)
 					} else if alEqual(argc, 3) {
-						return xaXmmBodyLoop(alCons([]any{alHead(args), nil, pset}, alCons([]any{nth(1, args), tail, pset}, alCons([]any{nth(2, args), tail, pset}, rem))), fname, arity, mod)
+						return xaXmmBodyLoop(
+							alCons([]any{alHead(args), nil, pset}, alCons([]any{nth(1, args), tail, pset}, alCons([]any{nth(2, args), tail, pset}, rem))),
+							fname,
+							arity,
+							mod,
+						)
 					} else {
 						return nil
 					}
@@ -25668,7 +28371,14 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 					s1 := xaPushMcRhss(alHead(args), rem)
 					return xaO2InlineAstLoop(xaRevPrepend(alTail(args), s1), fname, funs, nn, selfcnt, ucnt)
 				} else if alEqual(hname, "case") {
-					return xaO2InlineAstLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)), fname, funs, nn, selfcnt, ucnt)
+					return xaO2InlineAstLoop(
+						alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)),
+						fname,
+						funs,
+						nn,
+						selfcnt,
+						ucnt,
+					)
 				} else if alEqual(hname, "mv-let") {
 					return xaO2InlineAstLoop(xaRevPrepend(alTail(args), rem), fname, funs, nn, selfcnt, ucnt)
 				} else if alEqual(hname, "cond") {
@@ -25819,7 +28529,12 @@ func xaBuildInlineTblO2Loop(names any, funs any, cnts any, tbl any) any {
 		if (chk == nil) {
 			return xaBuildInlineTblO2Loop(alTail(names), funs, cnts, tbl)
 		} else {
-			return xaBuildInlineTblO2Loop(alTail(names), funs, cnts, xaSbPut(fname, []any{arity, params, alHead(body), alTail(chk)}, tbl))
+			return xaBuildInlineTblO2Loop(
+				alTail(names),
+				funs,
+				cnts,
+				xaSbPut(fname, []any{arity, params, alHead(body), alTail(chk)}, tbl),
+			)
 		}
 	}
 }
@@ -25979,7 +28694,16 @@ func xaO2ScSeq(xs any, acc any, shads any, inLam any, isCall any, isTf any, kstk
 		}()
 		return xaO2ScCont(res, kstk, slname, sn, in, jn)
 	} else {
-		return xaO2ScEval(alHead(xs), shads, inLam, alCons([]any{0, acc, alTail(xs), shads, inLam, isCall, isTf}, kstk), slname, sn, in, jn)
+		return xaO2ScEval(
+			alHead(xs),
+			shads,
+			inLam,
+			alCons([]any{0, acc, alTail(xs), shads, inLam, isCall, isTf}, kstk),
+			slname,
+			sn,
+			in,
+			jn,
+		)
 	}
 }
 
@@ -25998,7 +28722,16 @@ func xaO2ScCond(cls any, shads any, inLam any, kstk any, slname any, sn any, in 
 					return xaCondIsDefaultP(alHead(cl0), xaAvlGet("t", alTail(shads)))
 				},
 			)
-			return xaO2ScEval(alHead(cl0), shads, inLam, alCons([]any{7, alTail(cl0), alTail(cls), isdef, shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				alHead(cl0),
+				shads,
+				inLam,
+				alCons([]any{7, alTail(cl0), alTail(cls), isdef, shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	}
 }
@@ -26022,7 +28755,19 @@ func xaO2ScCaseCls(cls any, acc any, hasdef any, shads any, inLam any, kstk any,
 			return nil
 		} else {
 			nd := alOr(hasdef, func() any { return xaCaseIsDefHeadP(alHead(cl0)) })
-			return xaO2ScSeq(alTail(cl0), alCons(0, 1), shads, inLam, nil, nil, alCons([]any{10, acc, alTail(cls), nd, shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScSeq(
+				alTail(cl0),
+				alCons(0, 1),
+				shads,
+				inLam,
+				nil,
+				nil,
+				alCons([]any{10, acc, alTail(cls), nd, shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	}
 }
@@ -26030,14 +28775,35 @@ func xaO2ScCaseCls(cls any, acc any, hasdef any, shads any, inLam any, kstk any,
 // Threads sequential binding shadowing and escape counts across `let*` bindings and body during slice analysis.
 func xaO2ScLetstar(acc any, bnds any, body any, shads any, inLam any, kstk any, slname any, sn any, in any, jn any) any {
 	if (bnds == nil) {
-		return xaO2ScSeq(body, alCons(0, 1), shads, inLam, nil, nil, alCons([]any{4, acc}, kstk), slname, sn, in, jn)
+		return xaO2ScSeq(
+			body,
+			alCons(0, 1),
+			shads,
+			inLam,
+			nil,
+			nil,
+			alCons([]any{4, acc}, kstk),
+			slname,
+			sn,
+			in,
+			jn,
+		)
 	} else {
 		b0 := alHead(bnds)
 		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil) || (symbolp(xaMacBndVar(b0)) == nil)) {
 			return nil
 		} else {
 			nshads := xaO2ScAddOne(alStr(xaMacBndVar(b0)), shads)
-			return xaO2ScEval(nth(1, b0), shads, inLam, alCons([]any{11, acc, alTail(bnds), body, nshads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				nth(1, b0),
+				shads,
+				inLam,
+				alCons([]any{11, acc, alTail(bnds), body, nshads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	}
 }
@@ -26131,9 +28897,27 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 	if alEqual(hn, "if") {
 		argc := xaListLen(args)
 		if alEqual(argc, 2) {
-			return xaO2ScEval(alHead(args), shads, inLam, alCons([]any{1, nth(1, args), nil, nil, shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				alHead(args),
+				shads,
+				inLam,
+				alCons([]any{1, nth(1, args), nil, nil, shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else if alEqual(argc, 3) {
-			return xaO2ScEval(alHead(args), shads, inLam, alCons([]any{1, nth(1, args), nth(2, args), true, shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				alHead(args),
+				shads,
+				inLam,
+				alCons([]any{1, nth(1, args), nth(2, args), true, shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else {
 			return nil
 		}
@@ -26145,7 +28929,16 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 		} else if (alTail(args) == nil) {
 			return xaO2ScEval(alHead(args), shads, inLam, kstk, slname, sn, in, jn)
 		} else {
-			return xaO2ScEval(alHead(args), shads, inLam, alCons([]any{6, alCons(alSym(hn), alTail(args)), shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				alHead(args),
+				shads,
+				inLam,
+				alCons([]any{6, alCons(alSym(hn), alTail(args)), shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if alEqual(hn, "cond") {
 		return xaO2ScCond(args, shads, inLam, kstk, slname, sn, in, jn)
@@ -26153,7 +28946,16 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 		if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 			return nil
 		} else {
-			return xaO2ScEval(alHead(args), shads, inLam, alCons([]any{9, alTail(args), shads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				alHead(args),
+				shads,
+				inLam,
+				alCons([]any{9, alTail(args), shads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if alEqual(hn, "let") {
 		if ((pairp(args) == nil) ||
@@ -26163,7 +28965,19 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 		} else {
 			bnds := alHead(args)
 			nshads := xaO2ScAddList(xaO2LetBndNames(bnds, nil), shads)
-			return xaO2ScSeq(xaO2CollectRhss(bnds, nil), alCons(0, 1), shads, inLam, nil, nil, alCons([]any{5, alTail(args), nshads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScSeq(
+				xaO2CollectRhss(bnds, nil),
+				alCons(0, 1),
+				shads,
+				inLam,
+				nil,
+				nil,
+				alCons([]any{5, alTail(args), nshads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if alEqual(hn, "let*") {
 		if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -26179,14 +28993,35 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 			return nil
 		} else {
 			nshads := xaO2ScAddList(alHead(args), shads)
-			return xaO2ScEval(nth(1, args), shads, inLam, alCons([]any{5, alTail(alTail(args)), nshads, inLam}, kstk), slname, sn, in, jn)
+			return xaO2ScEval(
+				nth(1, args),
+				shads,
+				inLam,
+				alCons([]any{5, alTail(alTail(args)), nshads, inLam}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if alEqual(hn, "lambda") {
 		if ((pairp(args) == nil) || (xaO2ScAllSymsP(alHead(args)) == nil)) {
 			return nil
 		} else {
 			nshads := xaO2ScAddList(alHead(args), shads)
-			return xaO2ScSeq(alTail(args), alCons(0, 1), nshads, true, nil, nil, alCons([]any{13}, kstk), slname, sn, in, jn)
+			return xaO2ScSeq(
+				alTail(args),
+				alCons(0, 1),
+				nshads,
+				true,
+				nil,
+				nil,
+				alCons([]any{13}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if (alEqual(hn, "__xa_while") || alEqual(hn, "with-arena")) {
 		return nil
@@ -26200,7 +29035,19 @@ func xaO2ScForm(hn any, args any, shads any, inLam any, kstk any, slname any, sn
 		if (pairp(args) == nil) {
 			return nil
 		} else {
-			return xaO2ScSeq(alTail(args), alCons(0, 1), shads, true, nil, nil, alCons([]any{14}, kstk), slname, sn, in, jn)
+			return xaO2ScSeq(
+				alTail(args),
+				alCons(0, 1),
+				shads,
+				true,
+				nil,
+				nil,
+				alCons([]any{14}, kstk),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		}
 	} else if alEqual(hn, "__xa_setq") {
 		if ((pairp(args) == nil) || (symbolp(alHead(args)) == nil) || (pairp(alTail(args)) == nil)) {
@@ -26257,35 +29104,118 @@ func xaO2ScCont(val any, kstk any, slname any, sn any, in any, jn any) any {
 					}()
 					return xaO2ScCont(res, rem, slname, sn, in, jn)
 				} else {
-					return xaO2ScEval(alHead(todo), nth(3, fr), nth(4, fr), alCons([]any{0, nacc, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem), slname, sn, in, jn)
+					return xaO2ScEval(
+						alHead(todo),
+						nth(3, fr),
+						nth(4, fr),
+						alCons([]any{0, nacc, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem),
+						slname,
+						sn,
+						in,
+						jn,
+					)
 				}
 			}
 		} else if alEqual(kind, 1) {
 			if (nth(3, fr) == nil) {
 				return xaO2ScEval(nth(1, fr), nth(4, fr), nth(5, fr), alCons([]any{15, val}, rem), slname, sn, in, jn)
 			} else {
-				return xaO2ScEval(nth(1, fr), nth(4, fr), nth(5, fr), alCons([]any{2, val, nth(2, fr), nth(4, fr), nth(5, fr)}, rem), slname, sn, in, jn)
+				return xaO2ScEval(
+					nth(1, fr),
+					nth(4, fr),
+					nth(5, fr),
+					alCons([]any{2, val, nth(2, fr), nth(4, fr), nth(5, fr)}, rem),
+					slname,
+					sn,
+					in,
+					jn,
+				)
 			}
 		} else if alEqual(kind, 2) {
-			return xaO2ScEval(nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{3, nth(1, fr), val}, rem), slname, sn, in, jn)
+			return xaO2ScEval(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{3, nth(1, fr), val}, rem),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else if alEqual(kind, 3) {
 			return xaO2ScCont(xaO2ScSeqComb(nth(1, fr), xaO2ScBrComb(nth(2, fr), val)), rem, slname, sn, in, jn)
 		} else if alEqual(kind, 4) {
 			return xaO2ScCont(xaO2ScSeqComb(nth(1, fr), val), rem, slname, sn, in, jn)
 		} else if alEqual(kind, 5) {
-			return xaO2ScSeq(nth(1, fr), alCons(0, 1), nth(2, fr), nth(3, fr), nil, nil, alCons([]any{4, val}, rem), slname, sn, in, jn)
+			return xaO2ScSeq(
+				nth(1, fr),
+				alCons(0, 1),
+				nth(2, fr),
+				nth(3, fr),
+				nil,
+				nil,
+				alCons([]any{4, val}, rem),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else if alEqual(kind, 6) {
 			return xaO2ScEval(nth(1, fr), nth(2, fr), nth(3, fr), alCons([]any{15, val}, rem), slname, sn, in, jn)
 		} else if alEqual(kind, 7) {
 			if alTruthy(nth(3, fr)) {
-				return xaO2ScSeq(nth(1, fr), alCons(0, 1), nth(4, fr), nth(5, fr), nil, nil, alCons([]any{4, val}, rem), slname, sn, in, jn)
+				return xaO2ScSeq(
+					nth(1, fr),
+					alCons(0, 1),
+					nth(4, fr),
+					nth(5, fr),
+					nil,
+					nil,
+					alCons([]any{4, val}, rem),
+					slname,
+					sn,
+					in,
+					jn,
+				)
 			} else {
-				return xaO2ScSeq(nth(1, fr), alCons(0, 1), nth(4, fr), nth(5, fr), nil, nil, alCons([]any{8, val, nth(2, fr), nth(4, fr), nth(5, fr)}, rem), slname, sn, in, jn)
+				return xaO2ScSeq(
+					nth(1, fr),
+					alCons(0, 1),
+					nth(4, fr),
+					nth(5, fr),
+					nil,
+					nil,
+					alCons([]any{8, val, nth(2, fr), nth(4, fr), nth(5, fr)}, rem),
+					slname,
+					sn,
+					in,
+					jn,
+				)
 			}
 		} else if alEqual(kind, 8) {
-			return xaO2ScCond(nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{3, nth(1, fr), val}, rem), slname, sn, in, jn)
+			return xaO2ScCond(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{3, nth(1, fr), val}, rem),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else if alEqual(kind, 9) {
-			return xaO2ScCaseCls(nth(1, fr), nil, nil, nth(2, fr), nth(3, fr), alCons([]any{4, val}, rem), slname, sn, in, jn)
+			return xaO2ScCaseCls(
+				nth(1, fr),
+				nil,
+				nil,
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{4, val}, rem),
+				slname,
+				sn,
+				in,
+				jn,
+			)
 		} else if alEqual(kind, 10) {
 			nacc := func() any { if (nth(1, fr) == nil) { return val }; return xaO2ScBrComb(nth(1, fr), val) }()
 			if (nacc == nil) {
@@ -26327,7 +29257,15 @@ func xaO2SrwClauses(cls any, shads any, kstk any, slname any, s any, i any, j an
 		return xaO2SrwCont(nil, kstk, slname, s, i, j)
 	} else {
 		cl0 := alHead(cls)
-		return xaO2SrwList(alTail(cl0), shads, alCons([]any{4, nil, alTail(cls), alHead(cl0), shads}, kstk), slname, s, i, j)
+		return xaO2SrwList(
+			alTail(cl0),
+			shads,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), shads}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	}
 }
 
@@ -26337,7 +29275,15 @@ func xaO2SrwLetstar(bnds any, body any, shads any, kstk any, slname any, s any, 
 		return xaO2SrwList(body, shads, alCons([]any{1, []any{alSym("let*"), nil}}, kstk), slname, s, i, j)
 	} else {
 		b0 := alHead(bnds)
-		return xaO2SrwEval(nth(1, b0), shads, alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shads, true}, kstk), slname, s, i, j)
+		return xaO2SrwEval(
+			nth(1, b0),
+			shads,
+			alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shads, true}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	}
 }
 
@@ -26397,7 +29343,15 @@ func xaO2SrwForm(hd any, hn any, args any, shads any, kstk any, slname any, s an
 			return xaO2SrwList(alTail(args), shads, alCons([]any{1, []any{hd, nil}}, kstk), slname, s, i, j)
 		} else {
 			b0 := alHead(bnds)
-			return xaO2SrwEval(nth(1, b0), shads, alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shads, nil}, kstk), slname, s, i, j)
+			return xaO2SrwEval(
+				nth(1, b0),
+				shads,
+				alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shads, nil}, kstk),
+				slname,
+				s,
+				i,
+				j,
+			)
 		}
 	} else if alEqual(hn, "let*") {
 		return xaO2SrwLetstar(alHead(args), alTail(args), shads, kstk, slname, s, i, j)
@@ -26405,19 +29359,59 @@ func xaO2SrwForm(hd any, hn any, args any, shads any, kstk any, slname any, s an
 		if (args == nil) {
 			return xaO2SrwCont([]any{hd}, kstk, slname, s, i, j)
 		} else {
-			return xaO2SrwList(alHead(args), shads, alCons([]any{3, nil, alTail(args), shads}, alCons([]any{1, []any{hd}}, kstk)), slname, s, i, j)
+			return xaO2SrwList(
+				alHead(args),
+				shads,
+				alCons([]any{3, nil, alTail(args), shads}, alCons([]any{1, []any{hd}}, kstk)),
+				slname,
+				s,
+				i,
+				j,
+			)
 		}
 	} else if alEqual(hn, "case") {
-		return xaO2SrwEval(alHead(args), shads, alCons([]any{5, hd, alTail(args), shads}, kstk), slname, s, i, j)
+		return xaO2SrwEval(
+			alHead(args),
+			shads,
+			alCons([]any{5, hd, alTail(args), shads}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	} else if alEqual(hn, "mv-let") {
 		vars := alHead(args)
 		nshads := xaO2ScAddList(vars, shads)
-		return xaO2SrwEval(nth(1, args), shads, alCons([]any{8, vars, alTail(alTail(args)), nshads}, kstk), slname, s, i, j)
+		return xaO2SrwEval(
+			nth(1, args),
+			shads,
+			alCons([]any{8, vars, alTail(alTail(args)), nshads}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	} else if alEqual(hn, "lambda") {
 		nshads := xaO2ScAddList(alHead(args), shads)
-		return xaO2SrwList(alTail(args), nshads, alCons([]any{1, []any{hd, alHead(args)}}, kstk), slname, s, i, j)
+		return xaO2SrwList(
+			alTail(args),
+			nshads,
+			alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	} else if (alEqual(hn, "__xa_setq") || alEqual(hn, "__xa_uniq")) {
-		return xaO2SrwList(alTail(args), shads, alCons([]any{1, []any{hd, alHead(args)}}, kstk), slname, s, i, j)
+		return xaO2SrwList(
+			alTail(args),
+			shads,
+			alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+			slname,
+			s,
+			i,
+			j,
+		)
 	} else {
 		return xaO2SrwList(args, shads, alCons([]any{1, []any{hd}}, kstk), slname, s, i, j)
 	}
@@ -26438,7 +29432,15 @@ func xaO2SrwCont(val any, kstk any, slname any, s any, i any, j any) any {
 			if (todo == nil) {
 				return xaO2SrwCont(reverse(ndone), rem, slname, s, i, j)
 			} else {
-				return xaO2SrwEval(alHead(todo), nth(3, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem), slname, s, i, j)
+				return xaO2SrwEval(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem),
+					slname,
+					s,
+					i,
+					j,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaO2SrwCont(xaAppendFast(nth(1, fr), val), rem, slname, s, i, j)
@@ -26458,7 +29460,15 @@ func xaO2SrwCont(val any, kstk any, slname any, s any, i any, j any) any {
 				return xaO2SrwList(body, fshads, alCons([]any{1, []any{hd, rbnds}}, rem), slname, s, i, j)
 			} else {
 				bn := alHead(btodo)
-				return xaO2SrwEval(nth(1, bn), nshads, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshads, isstar}, rem), slname, s, i, j)
+				return xaO2SrwEval(
+					nth(1, bn),
+					nshads,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshads, isstar}, rem),
+					slname,
+					s,
+					i,
+					j,
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -26466,7 +29476,15 @@ func xaO2SrwCont(val any, kstk any, slname any, s any, i any, j any) any {
 			if (todo == nil) {
 				return xaO2SrwCont(reverse(ndone), rem, slname, s, i, j)
 			} else {
-				return xaO2SrwList(alHead(todo), nth(3, fr), alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem), slname, s, i, j)
+				return xaO2SrwList(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem),
+					slname,
+					s,
+					i,
+					j,
+				)
 			}
 		} else if alEqual(kind, 4) {
 			ncl := alCons(nth(3, fr), val)
@@ -26476,16 +29494,54 @@ func xaO2SrwCont(val any, kstk any, slname any, s any, i any, j any) any {
 				return xaO2SrwCont(reverse(ndone), rem, slname, s, i, j)
 			} else {
 				nxt := alHead(todo)
-				return xaO2SrwList(alTail(nxt), nth(4, fr), alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem), slname, s, i, j)
+				return xaO2SrwList(
+					alTail(nxt),
+					nth(4, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem),
+					slname,
+					s,
+					i,
+					j,
+				)
 			}
 		} else if alEqual(kind, 5) {
-			return xaO2SrwClauses(nth(2, fr), nth(3, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem), slname, s, i, j)
+			return xaO2SrwClauses(
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				slname,
+				s,
+				i,
+				j,
+			)
 		} else if alEqual(kind, 6) {
-			return xaO2SrwCont([]any{alSym("__xa_map_get_str_range"), val, nth(1, fr), nth(2, fr), nth(3, fr)}, rem, slname, s, i, j)
+			return xaO2SrwCont(
+				[]any{alSym("__xa_map_get_str_range"), val, nth(1, fr), nth(2, fr), nth(3, fr)},
+				rem,
+				slname,
+				s,
+				i,
+				j,
+			)
 		} else if alEqual(kind, 7) {
-			return xaO2SrwCont([]any{alSym("__xa_str_range_eq"), nth(1, fr), nth(2, fr), nth(3, fr), val}, rem, slname, s, i, j)
+			return xaO2SrwCont(
+				[]any{alSym("__xa_str_range_eq"), nth(1, fr), nth(2, fr), nth(3, fr), val},
+				rem,
+				slname,
+				s,
+				i,
+				j,
+			)
 		} else {
-			return xaO2SrwList(nth(2, fr), nth(3, fr), alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem), slname, s, i, j)
+			return xaO2SrwList(
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem),
+				slname,
+				s,
+				i,
+				j,
+			)
 		}
 	}
 }
@@ -26707,14 +29763,14 @@ func xaO2SimplifyFx2(hd any, hn any, a any, b any, shad any) any {
 	} else if (alEqual(hn, "fxshl") || alEqual(hn, "fxshr")) {
 		if (alTruthy(xaO2FixnumLitP(a)) && alTruthy(xaO2FixnumLitP(b)) && (b >= 0) && (b <= 60)) {
 			if alEqual(hn, "fxshl") {
-				r := alWrap((a << b))
-				if (alTruthy(xaFixnumFits(r)) && alEqual((r >> b), a)) {
+				r := alWrap(alShl(a, b))
+				if (alTruthy(xaFixnumFits(r)) && alEqual(alShr(r, b), a)) {
 					return r
 				} else {
 					return []any{hd, a, b}
 				}
 			} else {
-				r := (a >> b)
+				r := alShr(a, b)
 				if alTruthy(xaFixnumFits(r)) {
 					return r
 				} else {
@@ -26843,7 +29899,10 @@ func xaO2BshadNames(nms any, acc any) any {
 		return acc
 	} else {
 		p := alHead(nms)
-		return xaO2BshadNames(alTail(nms), xaO2BshadPut(alStr(func() any { if pairp(p) { return alHead(p) }; return p }()), acc))
+		return xaO2BshadNames(
+			alTail(nms),
+			xaO2BshadPut(alStr(func() any { if pairp(p) { return alHead(p) }; return p }()), acc),
+		)
 	}
 }
 
@@ -26884,9 +29943,15 @@ func xaO2BshadLoop(stk any, acc any) any {
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaO2BshadLoop(rem, acc)
 				} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
-					return xaO2BshadLoop(xaRevPrepend(alTail(args), xaPushMcRhss(alHead(args), rem)), xaO2BshadBnds(alHead(args), acc))
+					return xaO2BshadLoop(
+						xaRevPrepend(alTail(args), xaPushMcRhss(alHead(args), rem)),
+						xaO2BshadBnds(alHead(args), acc),
+					)
 				} else if alEqual(hn, "mv-let") {
-					return xaO2BshadLoop(alCons(nth(1, args), xaRevPrepend(alTail(alTail(args)), rem)), xaO2BshadNames(alHead(args), acc))
+					return xaO2BshadLoop(
+						alCons(nth(1, args), xaRevPrepend(alTail(alTail(args)), rem)),
+						xaO2BshadNames(alHead(args), acc),
+					)
 				} else if alEqual(hn, "lambda") {
 					return xaO2BshadLoop(xaRevPrepend(alTail(args), rem), xaO2BshadNames(alHead(args), acc))
 				} else if alEqual(hn, "cond") {
@@ -27289,7 +30354,21 @@ func xaO2TrapfreeOpP(hn any, argc any) any {
 	if alTruthy(xaStrIn(hn, "list", "vec")) {
 		return true
 	} else if alEqual(argc, 1) {
-		return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "vecp", "mapp", "f64p", "slicep", "pidp", "futurep")
+		return xaStrIn(
+			hn,
+			"null",
+			"not",
+			"pairp",
+			"symbolp",
+			"stringp",
+			"numberp",
+			"vecp",
+			"mapp",
+			"f64p",
+			"slicep",
+			"pidp",
+			"futurep",
+		)
 	} else {
 		return alAnd(alEqual(argc, 2), func() any { return xaStrIn(hn, "cons", "eq") })
 	}
@@ -27424,7 +30503,13 @@ func xaO2SfenvInitParams(params any, ptypes any, allowbig any, mset any, acc any
 		pt := func() any { if (ptypes == nil) { return 0 }; return alHead(ptypes) }()
 		rpt := func() any { if (ptypes == nil) { return nil }; return alTail(ptypes) }()
 		ok := ((allowbig == nil) && (xaSbHasP(pn, mset) == nil) && alEqual(pt, 1))
-		return xaO2SfenvInitParams(alTail(params), rpt, allowbig, mset, xaAvlPut(pn, func() any { if alTruthy(ok) { return true }; return nil }(), acc))
+		return xaO2SfenvInitParams(
+			alTail(params),
+			rpt,
+			allowbig,
+			mset,
+			xaAvlPut(pn, func() any { if alTruthy(ok) { return true }; return nil }(), acc),
+		)
 	}
 }
 
@@ -27450,7 +30535,19 @@ func xaO2SfenvShadow(syms any, sfenv any) any {
 // Length builtins guaranteed to return a non-negative 61-bit fixnum whenever their argument has the
 // matching container type.
 func xaO2SfLenOpP(hn any) any {
-	return xaStrIn(hn, "len", "string-length", "vec-len", "map-len", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len")
+	return xaStrIn(
+		hn,
+		"len",
+		"string-length",
+		"vec-len",
+		"map-len",
+		"slice-len",
+		"i64-vec-len",
+		"f64-vec-len",
+		"f32-vec-len",
+		"i32-vec-len",
+		"u8-vec-len",
+	)
 }
 
 // Fixnum arithmetic/bitwise ops whose outputs remain strict 61-bit fixnums when all operands are strict fixnums.
@@ -27513,7 +30610,11 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 	} else if symbolp(expr) {
 		nm := alStr(expr)
 		mset := nth(3, nth(1, sfctx))
-		return xaO2SfCont(alAnd((xaSbHasP(nm, mset) == nil), func() any { return xaO2BceAvlTrue(nm, sfenv) }), kstk, sfctx)
+		return xaO2SfCont(
+			alAnd((xaSbHasP(nm, mset) == nil), func() any { return xaO2BceAvlTrue(nm, sfenv) }),
+			kstk,
+			sfctx,
+		)
 	} else if ((pairp(expr) == nil) || (xaProperListP(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
 		return xaO2SfCont(nil, kstk, sfctx)
 	} else {
@@ -27521,12 +30622,16 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 		args := alTail(expr)
 		argc := xaListLen(args)
 		if alEqual(hn, "quote") {
-			return xaO2SfCont(alAnd(
-				alEqual(argc, 1),
-				func() any {
-					return alAnd(numberp(alHead(args)), func() any { return xaFixnumFits(alHead(args)) })
-				},
-			), kstk, sfctx)
+			return xaO2SfCont(
+				alAnd(
+					alEqual(argc, 1),
+					func() any {
+						return alAnd(numberp(alHead(args)), func() any { return xaFixnumFits(alHead(args)) })
+					},
+				),
+				kstk,
+				sfctx,
+			)
 		} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
 			if (args == nil) {
 				return xaO2SfCont(nil, kstk, sfctx)
@@ -27541,7 +30646,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 			}
 		} else if alEqual(hn, "if") {
 			if alEqual(argc, 3) {
-				return xaO2SfEval(nth(1, args), sfenv, lex, tenv, alCons([]any{0, []any{nth(2, args)}, sfenv, lex, tenv}, kstk), sfctx)
+				return xaO2SfEval(
+					nth(1, args),
+					sfenv,
+					lex,
+					tenv,
+					alCons([]any{0, []any{nth(2, args)}, sfenv, lex, tenv}, kstk),
+					sfctx,
+				)
 			} else {
 				return xaO2SfCont(nil, kstk, sfctx)
 			}
@@ -27551,7 +30663,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 			if (es == nil) {
 				return xaO2SfCont(nil, kstk, sfctx)
 			} else {
-				return xaO2SfEval(alHead(es), sfenv, lex, tenv, alCons([]any{0, alTail(es), sfenv, lex, tenv}, kstk), sfctx)
+				return xaO2SfEval(
+					alHead(es),
+					sfenv,
+					lex,
+					tenv,
+					alCons([]any{0, alTail(es), sfenv, lex, tenv}, kstk),
+					sfctx,
+				)
 			}
 		} else if alEqual(hn, "case") {
 			if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -27561,7 +30680,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 				if (es == nil) {
 					return xaO2SfCont(nil, kstk, sfctx)
 				} else {
-					return xaO2SfEval(alHead(es), sfenv, lex, tenv, alCons([]any{0, alTail(es), sfenv, lex, tenv}, kstk), sfctx)
+					return xaO2SfEval(
+						alHead(es),
+						sfenv,
+						lex,
+						tenv,
+						alCons([]any{0, alTail(es), sfenv, lex, tenv}, kstk),
+						sfctx,
+					)
 				}
 			}
 		} else if alEqual(hn, "let") {
@@ -27578,7 +30704,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 					b0 := alHead(bnds)
 					v0 := alStr(xaMacBndVar(b0))
 					rhs0 := nth(1, b0)
-					return xaO2SfEval(rhs0, sfenv, lex, tenv, alCons([]any{1, v0, rhs0, alTail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv}, kstk), sfctx)
+					return xaO2SfEval(
+						rhs0,
+						sfenv,
+						lex,
+						tenv,
+						alCons([]any{1, v0, rhs0, alTail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv}, kstk),
+						sfctx,
+					)
 				}
 			}
 		} else if alEqual(hn, "let*") {
@@ -27595,7 +30728,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 					b0 := alHead(bnds)
 					v0 := alStr(xaMacBndVar(b0))
 					rhs0 := nth(1, b0)
-					return xaO2SfEval(rhs0, sfenv, lex, tenv, alCons([]any{2, v0, rhs0, alTail(bnds), lastb, sfenv, lex, tenv}, kstk), sfctx)
+					return xaO2SfEval(
+						rhs0,
+						sfenv,
+						lex,
+						tenv,
+						alCons([]any{2, v0, rhs0, alTail(bnds), lastb, sfenv, lex, tenv}, kstk),
+						sfctx,
+					)
 				}
 			}
 		} else if alEqual(hn, "mv-let") {
@@ -27619,7 +30759,14 @@ func xaO2SfEval(expr any, sfenv any, lex any, tenv any, kstk any, sfctx any) any
 			if (args == nil) {
 				return xaO2SfCont(nil, kstk, sfctx)
 			} else {
-				return xaO2SfEval(alHead(args), sfenv, lex, tenv, alCons([]any{0, alTail(args), sfenv, lex, tenv}, kstk), sfctx)
+				return xaO2SfEval(
+					alHead(args),
+					sfenv,
+					lex,
+					tenv,
+					alCons([]any{0, alTail(args), sfenv, lex, tenv}, kstk),
+					sfctx,
+				)
 			}
 		} else if (alTruthy(xaO2SpecialHeadP(hn)) || (!(xaSbHasP(hn, lex) == nil))) {
 			return xaO2SfCont(nil, kstk, sfctx)
@@ -27675,7 +30822,14 @@ func xaO2SfCont(val any, kstk any, sfctx any) any {
 				if (todo == nil) {
 					return xaO2SfCont(true, rem, sfctx)
 				} else {
-					return xaO2SfEval(alHead(todo), nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{0, alTail(todo), nth(2, fr), nth(3, fr), nth(4, fr)}, rem), sfctx)
+					return xaO2SfEval(
+						alHead(todo),
+						nth(2, fr),
+						nth(3, fr),
+						nth(4, fr),
+						alCons([]any{0, alTail(todo), nth(2, fr), nth(3, fr), nth(4, fr)}, rem),
+						sfctx,
+					)
 				}
 			}
 		} else {
@@ -27709,7 +30863,14 @@ func xaO2SfCont(val any, kstk any, sfctx any) any {
 					bn := alHead(btodo)
 					nvn := alStr(xaMacBndVar(bn))
 					nrhs := nth(1, bn)
-					return xaO2SfEval(nrhs, osf, olex, otenv, alCons([]any{1, nvn, nrhs, alTail(btodo), allb, lastb, osf, olex, otenv, nsf, nlex, ntenv}, rem), sfctx)
+					return xaO2SfEval(
+						nrhs,
+						osf,
+						olex,
+						otenv,
+						alCons([]any{1, nvn, nrhs, alTail(btodo), allb, lastb, osf, olex, otenv, nsf, nlex, ntenv}, rem),
+						sfctx,
+					)
 				}
 			} else {
 				vn := nth(1, fr)
@@ -27734,7 +30895,14 @@ func xaO2SfCont(val any, kstk any, sfctx any) any {
 					bn := alHead(btodo)
 					nvn := alStr(xaMacBndVar(bn))
 					nrhs := nth(1, bn)
-					return xaO2SfEval(nrhs, nsf, nlex, ntenv, alCons([]any{2, nvn, nrhs, alTail(btodo), lastb, nsf, nlex, ntenv}, rem), sfctx)
+					return xaO2SfEval(
+						nrhs,
+						nsf,
+						nlex,
+						ntenv,
+						alCons([]any{2, nvn, nrhs, alTail(btodo), lastb, nsf, nlex, ntenv}, rem),
+						sfctx,
+					)
 				}
 			}
 		}
@@ -27781,7 +30949,21 @@ func xaO2TfFxOpP(hn any, argc any) any {
 		return alAnd(
 			alEqual(argc, 2),
 			func() any {
-				return xaStrIn(hn, "fx+", "fx*", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr")
+				return xaStrIn(
+					hn,
+					"fx+",
+					"fx*",
+					"fx<",
+					"fx>",
+					"fx<=",
+					"fx>=",
+					"fx=",
+					"fxand",
+					"fxor",
+					"fxxor",
+					"fxshl",
+					"fxshr",
+				)
 			},
 		)
 	}
@@ -27789,7 +30971,19 @@ func xaO2TfFxOpP(hn any, argc any) any {
 
 // Matches each `*-len`/`len` builtin to the container types for which it is guaranteed never to raise a type error.
 func xaO2TfLenTypP(hn any, ty any) any {
-	return xaStrCase(hn, "len"(xaStrIn(ty, "str", "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "map", "slice")), "string-length"(alEqual(ty, "str")), "vec-len"(alEqual(ty, "vec")), "map-len"(alEqual(ty, "map")), "slice-len"(alEqual(ty, "slice")), "i64-vec-len"(alEqual(ty, "i64-vec")), "f64-vec-len"(alEqual(ty, "f64-vec")), "f32-vec-len"(alEqual(ty, "f32-vec")), "i32-vec-len"(alEqual(ty, "i32-vec")), t((alEqual(hn, "u8-vec-len") && alEqual(ty, "u8-vec"))))
+	return xaStrCase(
+		hn,
+		"len"(xaStrIn(ty, "str", "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "map", "slice")),
+		"string-length"(alEqual(ty, "str")),
+		"vec-len"(alEqual(ty, "vec")),
+		"map-len"(alEqual(ty, "map")),
+		"slice-len"(alEqual(ty, "slice")),
+		"i64-vec-len"(alEqual(ty, "i64-vec")),
+		"f64-vec-len"(alEqual(ty, "f64-vec")),
+		"f32-vec-len"(alEqual(ty, "f32-vec")),
+		"i32-vec-len"(alEqual(ty, "i32-vec")),
+		t((alEqual(hn, "u8-vec-len") && alEqual(ty, "u8-vec"))),
+	)
 }
 
 // Structural equal may raise when it exceeds the comparison depth limit.
@@ -27894,7 +31088,21 @@ func xaO2TfBindLet(bnds any, allb any, olex any, otenv any, osf any, nlex any, n
 			isdup := (xaO2BceCountBnd(allb, vn, 0) > 1)
 			vt := func() any { if alTruthy(ismut) { return 0 }; return xaTypInferVal(rhs, otenv, tstate) }()
 			vsf := func() any { if (alTruthy(ismut) || alTruthy(isdup)) { return nil }; return xaO2StrictFixnumP(rhs, osf, olex, otenv, tstate, totalset, globs) }()
-			return xaO2TfBindLet(alTail(bnds), allb, olex, otenv, osf, xaAvlPut(vn, true, nlex), xaAvlPut(vn, vt, ntenv), xaAvlPut(vn, func() any { if alTruthy(vsf) { return true }; return nil }(), nsf), tstate, mset, totalset, globs, alCons([]any{rhs, olex, otenv, osf}, stk))
+			return xaO2TfBindLet(
+				alTail(bnds),
+				allb,
+				olex,
+				otenv,
+				osf,
+				xaAvlPut(vn, true, nlex),
+				xaAvlPut(vn, vt, ntenv),
+				xaAvlPut(vn, func() any { if alTruthy(vsf) { return true }; return nil }(), nsf),
+				tstate,
+				mset,
+				totalset,
+				globs,
+				alCons([]any{rhs, olex, otenv, osf}, stk),
+			)
 		}
 	}
 }
@@ -27918,7 +31126,18 @@ func xaO2TfPushLetstar(bnds any, body any, lex any, tenv any, sfenv any, tstate 
 			ismut := (!(xaSbHasP(vn, mset) == nil))
 			vt := func() any { if alTruthy(ismut) { return 0 }; return xaTypInferVal(rhs, tenv, tstate) }()
 			vsf := func() any { if alTruthy(ismut) { return nil }; return xaO2StrictFixnumP(rhs, sfenv, lex, tenv, tstate, totalset, globs) }()
-			return xaO2TfPushLetstar(alTail(bnds), body, xaAvlPut(vn, true, lex), xaAvlPut(vn, vt, tenv), xaAvlPut(vn, func() any { if alTruthy(vsf) { return true }; return nil }(), sfenv), tstate, mset, totalset, globs, alCons([]any{rhs, lex, tenv, sfenv}, stk))
+			return xaO2TfPushLetstar(
+				alTail(bnds),
+				body,
+				xaAvlPut(vn, true, lex),
+				xaAvlPut(vn, vt, tenv),
+				xaAvlPut(vn, func() any { if alTruthy(vsf) { return true }; return nil }(), sfenv),
+				tstate,
+				mset,
+				totalset,
+				globs,
+				alCons([]any{rhs, lex, tenv, sfenv}, stk),
+			)
 		}
 	}
 }
@@ -27955,13 +31174,31 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 					return xaO2TfLoop(rem, totalset, tstate, funs, ftypes, stypes, globs, mset)
 				}
 			} else if (alEqual(hn, "progn") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "values")) {
-				return xaO2TfLoop(xaO2TfPushXs(args, lex, tenv, sfenv, rem), totalset, tstate, funs, ftypes, stypes, globs, mset)
+				return xaO2TfLoop(
+					xaO2TfPushXs(args, lex, tenv, sfenv, rem),
+					totalset,
+					tstate,
+					funs,
+					ftypes,
+					stypes,
+					globs,
+					mset,
+				)
 			} else if alEqual(hn, "if") {
 				argc := xaListLen(args)
 				if ((argc < 2) || (argc > 3)) {
 					return nil
 				} else {
-					return xaO2TfLoop(xaO2TfPushXs(args, lex, tenv, sfenv, rem), totalset, tstate, funs, ftypes, stypes, globs, mset)
+					return xaO2TfLoop(
+						xaO2TfPushXs(args, lex, tenv, sfenv, rem),
+						totalset,
+						tstate,
+						funs,
+						ftypes,
+						stypes,
+						globs,
+						mset,
+					)
 				}
 			} else if alEqual(hn, "cond") {
 				cr := xaO2TfPushCond(args, lex, tenv, sfenv, funs, globs, rem)
@@ -27974,7 +31211,13 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 				if (pairp(args) == nil) {
 					return nil
 				} else {
-					cr := xaO2TfPushCase(alTail(args), lex, tenv, sfenv, alCons([]any{alHead(args), lex, tenv, sfenv}, rem))
+					cr := xaO2TfPushCase(
+						alTail(args),
+						lex,
+						tenv,
+						sfenv,
+						alCons([]any{alHead(args), lex, tenv, sfenv}, rem),
+					)
 					if (cr == nil) {
 						return nil
 					} else {
@@ -27985,18 +31228,52 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 				if ((pairp(args) == nil) || (xaProperListP(alHead(args)) == nil)) {
 					return nil
 				} else {
-					lr := xaO2TfBindLet(alHead(args), alHead(args), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem)
+					lr := xaO2TfBindLet(
+						alHead(args),
+						alHead(args),
+						lex,
+						tenv,
+						sfenv,
+						lex,
+						tenv,
+						sfenv,
+						tstate,
+						mset,
+						totalset,
+						globs,
+						rem,
+					)
 					if (lr == nil) {
 						return nil
 					} else {
-						return xaO2TfLoop(xaO2TfPushXs(alTail(args), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)), totalset, tstate, funs, ftypes, stypes, globs, mset)
+						return xaO2TfLoop(
+							xaO2TfPushXs(alTail(args), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)),
+							totalset,
+							tstate,
+							funs,
+							ftypes,
+							stypes,
+							globs,
+							mset,
+						)
 					}
 				}
 			} else if alEqual(hn, "let*") {
 				if ((pairp(args) == nil) || (xaProperListP(alHead(args)) == nil)) {
 					return nil
 				} else {
-					lr := xaO2TfPushLetstar(alHead(args), alTail(args), lex, tenv, sfenv, tstate, mset, totalset, globs, rem)
+					lr := xaO2TfPushLetstar(
+						alHead(args),
+						alTail(args),
+						lex,
+						tenv,
+						sfenv,
+						tstate,
+						mset,
+						totalset,
+						globs,
+						rem,
+					)
 					if (lr == nil) {
 						return nil
 					} else {
@@ -28014,7 +31291,16 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 					nlex := xaSymSetAddList(vars, lex)
 					ntenv := xaTypEnvShadow(vars, tenv)
 					nsf := xaO2SfenvShadow(vars, sfenv)
-					return xaO2TfLoop(alCons([]any{nth(1, args), lex, tenv, sfenv}, xaO2TfPushXs(alTail(alTail(args)), nlex, ntenv, nsf, rem)), totalset, tstate, funs, ftypes, stypes, globs, mset)
+					return xaO2TfLoop(
+						alCons([]any{nth(1, args), lex, tenv, sfenv}, xaO2TfPushXs(alTail(alTail(args)), nlex, ntenv, nsf, rem)),
+						totalset,
+						tstate,
+						funs,
+						ftypes,
+						stypes,
+						globs,
+						mset,
+					)
 				}
 			} else if (alEqual(hn, "lambda") ||
 				alEqual(hn, "funcall") ||
@@ -28042,14 +31328,32 @@ func xaO2TfLoop(stk any, totalset any, tstate any, funs any, ftypes any, stypes 
 						fthit := xaSbGetVal(hn, ftypes)
 						ptypes := func() any { if (fthit == nil) { return nil }; return alHead(fthit) }()
 						if alTruthy(xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, globs)) {
-							return xaO2TfLoop(xaO2TfPushXs(args, lex, tenv, sfenv, rem), totalset, tstate, funs, ftypes, stypes, globs, mset)
+							return xaO2TfLoop(
+								xaO2TfPushXs(args, lex, tenv, sfenv, rem),
+								totalset,
+								tstate,
+								funs,
+								ftypes,
+								stypes,
+								globs,
+								mset,
+							)
 						} else {
 							return nil
 						}
 					}
 				} else if ((xaO2ShadowedP(hn, lex) == nil) &&
 					alTruthy(xaO2TfSafeBiP(hn, args, argc, sfenv, lex, tenv, tstate, totalset, globs))) {
-					return xaO2TfLoop(xaO2TfPushXs(args, lex, tenv, sfenv, rem), totalset, tstate, funs, ftypes, stypes, globs, mset)
+					return xaO2TfLoop(
+						xaO2TfPushXs(args, lex, tenv, sfenv, rem),
+						totalset,
+						tstate,
+						funs,
+						ftypes,
+						stypes,
+						globs,
+						mset,
+					)
 				} else {
 					return nil
 				}
@@ -28071,7 +31375,16 @@ func xaO2TfPureInP(expr any, lex any, tenv any, sfenv any, mset any, ctxinfo any
 		ftypes := func() any { if (typtbl == nil) { return nil }; return alHead(typtbl) }()
 		stypes := func() any { if (typtbl == nil) { return nil }; return alHead(alTail(typtbl)) }()
 		tstate := []any{curfn, ftypes, stypes, mset, alSym("sound"), funs}
-		return xaO2TfLoop([]any{[]any{expr, lex, tenv, sfenv}}, totalset, tstate, funs, ftypes, stypes, globs, mset)
+		return xaO2TfLoop(
+			[]any{[]any{expr, lex, tenv, sfenv}},
+			totalset,
+			tstate,
+			funs,
+			ftypes,
+			stypes,
+			globs,
+			mset,
+		)
 	}
 }
 
@@ -28140,7 +31453,44 @@ func xaO2CtxHasrawP(ctxinfo any) any {
 
 // Unary pure builtins (`*-len`, `car`/`cdr`, predicates, `fx-`) eligible for dominating `-O2` CSE.
 func xaO2CseBi1P(hn any) any {
-	return xaStrIn(hn, "len", "string-length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "slice-len", "map-len", "car", "cdr", "cadr", "cddr", "caar", "cdar", "null", "not", "pairp", "symbolp", "stringp", "numberp", "vecp", "mapp", "f64p", "slicep", "pidp", "fx-", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep")
+	return xaStrIn(
+		hn,
+		"len",
+		"string-length",
+		"vec-len",
+		"i64-vec-len",
+		"f64-vec-len",
+		"f32-vec-len",
+		"i32-vec-len",
+		"u8-vec-len",
+		"slice-len",
+		"map-len",
+		"car",
+		"cdr",
+		"cadr",
+		"cddr",
+		"caar",
+		"cdar",
+		"null",
+		"not",
+		"pairp",
+		"symbolp",
+		"stringp",
+		"numberp",
+		"vecp",
+		"mapp",
+		"f64p",
+		"slicep",
+		"pidp",
+		"fx-",
+		"i64-vecp",
+		"f64-vecp",
+		"f32-vecp",
+		"i32-vecp",
+		"u8-vecp",
+		"functionp",
+		"futurep",
+	)
 }
 
 // Binary pure builtins and container reads (`at`/`vec-ref` on boxed types, `map-get`, `fx*`, comparisons)
@@ -28170,7 +31520,42 @@ func xaO2CseBi2P(hn any, args any, rtenv any, mset any, ctxinfo any) any {
 			},
 		)
 	} else {
-		return xaStrIn(hn, "char-code-at", "byte", "i32-vec-ref", "u8-vec-ref", "map-get", "get", "map-has", "has", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "eq", "equal", "<", ">", "<=", ">=", "=", "bytes-skip-ws", "bytes-scan-atom", "bytes-u32-at")
+		return xaStrIn(
+			hn,
+			"char-code-at",
+			"byte",
+			"i32-vec-ref",
+			"u8-vec-ref",
+			"map-get",
+			"get",
+			"map-has",
+			"has",
+			"fx+",
+			"fx-",
+			"fx*",
+			"fx/",
+			"fxmod",
+			"fx<",
+			"fx>",
+			"fx<=",
+			"fx>=",
+			"fx=",
+			"fxand",
+			"fxor",
+			"fxxor",
+			"fxshl",
+			"fxshr",
+			"eq",
+			"equal",
+			"<",
+			">",
+			"<=",
+			">=",
+			"=",
+			"bytes-skip-ws",
+			"bytes-scan-atom",
+			"bytes-u32-at",
+		)
 	}
 }
 
@@ -28342,7 +31727,11 @@ func xaO2CseOccursLoop(stk any, rhs any, watched any) any {
 					s2 := func() any { if alTruthy(xaO2CseAnyShadP(watched, nshad)) { return s1 }; return xaPushExprsWith(nshad, s1, alTail(args)) }()
 					return xaO2CseOccursLoop(s2, rhs, watched)
 				} else if alEqual(hn, "let*") {
-					return xaO2CseOccursLoop(xaO2CsePushLetstar(alHead(args), alTail(args), shad, rem, watched), rhs, watched)
+					return xaO2CseOccursLoop(
+						xaO2CsePushLetstar(alHead(args), alTail(args), shad, rem, watched),
+						rhs,
+						watched,
+					)
 				} else if alEqual(hn, "mv-let") {
 					nshad := xaSymSetAddList(alHead(args), shad)
 					s1 := alCons(alCons(nth(1, args), shad), rem)
@@ -28355,9 +31744,17 @@ func xaO2CseOccursLoop(stk any, rhs any, watched any) any {
 				} else if alEqual(hn, "cond") {
 					return xaO2CseOccursLoop(xaPushCondClauses(args, shad, rem), rhs, watched)
 				} else if alEqual(hn, "case") {
-					return xaO2CseOccursLoop(alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)), rhs, watched)
+					return xaO2CseOccursLoop(
+						alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)),
+						rhs,
+						watched,
+					)
 				} else if alEqual(hn, "__xa_setq") {
-					return xaO2CseOccursLoop(func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), shad), rem) }; return rem }(), rhs, watched)
+					return xaO2CseOccursLoop(
+						func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), shad), rem) }; return rem }(),
+						rhs,
+						watched,
+					)
 				} else {
 					return xaO2CseOccursLoop(xaPushExprsWith(shad, rem, args), rhs, watched)
 				}
@@ -28371,7 +31768,14 @@ func xaO2CseRwList(xs any, shad any, kstk any, rhs any, repl any, watched any) a
 	if (xs == nil) {
 		return xaO2CseRwCont(nil, kstk, rhs, repl, watched)
 	} else {
-		return xaO2CseRwEval(alHead(xs), shad, alCons([]any{0, nil, alTail(xs), shad}, kstk), rhs, repl, watched)
+		return xaO2CseRwEval(
+			alHead(xs),
+			shad,
+			alCons([]any{0, nil, alTail(xs), shad}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	}
 }
 
@@ -28381,7 +31785,14 @@ func xaO2CseRwClauses(cls any, shad any, kstk any, rhs any, repl any, watched an
 		return xaO2CseRwCont(nil, kstk, rhs, repl, watched)
 	} else {
 		cl0 := alHead(cls)
-		return xaO2CseRwList(alTail(cl0), shad, alCons([]any{4, nil, alTail(cls), alHead(cl0), shad}, kstk), rhs, repl, watched)
+		return xaO2CseRwList(
+			alTail(cl0),
+			shad,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), shad}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	}
 }
 
@@ -28395,7 +31806,14 @@ func xaO2CseRwLetstar(bnds any, body any, shad any, kstk any, rhs any, repl any,
 		}
 	} else {
 		b0 := alHead(bnds)
-		return xaO2CseRwEval(nth(1, b0), shad, alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shad, true}, kstk), rhs, repl, watched)
+		return xaO2CseRwEval(
+			nth(1, b0),
+			shad,
+			alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shad, true}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	}
 }
 
@@ -28431,7 +31849,14 @@ func xaO2CseRwForm(hd any, hn any, args any, shad any, kstk any, rhs any, repl a
 			return xaO2CseRwList(alTail(args), shad, alCons([]any{1, []any{hd, nil}}, kstk), rhs, repl, watched)
 		} else {
 			b0 := alHead(bnds)
-			return xaO2CseRwEval(nth(1, b0), shad, alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shad, nil}, kstk), rhs, repl, watched)
+			return xaO2CseRwEval(
+				nth(1, b0),
+				shad,
+				alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shad, nil}, kstk),
+				rhs,
+				repl,
+				watched,
+			)
 		}
 	} else if alEqual(hn, "let*") {
 		return xaO2CseRwLetstar(alHead(args), alTail(args), shad, kstk, rhs, repl, watched)
@@ -28439,23 +31864,58 @@ func xaO2CseRwForm(hd any, hn any, args any, shad any, kstk any, rhs any, repl a
 		if (args == nil) {
 			return xaO2CseRwCont([]any{hd}, kstk, rhs, repl, watched)
 		} else {
-			return xaO2CseRwList(alHead(args), shad, alCons([]any{3, nil, alTail(args), shad}, alCons([]any{1, []any{hd}}, kstk)), rhs, repl, watched)
+			return xaO2CseRwList(
+				alHead(args),
+				shad,
+				alCons([]any{3, nil, alTail(args), shad}, alCons([]any{1, []any{hd}}, kstk)),
+				rhs,
+				repl,
+				watched,
+			)
 		}
 	} else if alEqual(hn, "case") {
-		return xaO2CseRwEval(alHead(args), shad, alCons([]any{5, hd, alTail(args), shad}, kstk), rhs, repl, watched)
+		return xaO2CseRwEval(
+			alHead(args),
+			shad,
+			alCons([]any{5, hd, alTail(args), shad}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	} else if alEqual(hn, "mv-let") {
 		vars := alHead(args)
 		nshad := xaSymSetAddList(vars, shad)
-		return xaO2CseRwEval(nth(1, args), shad, alCons([]any{8, vars, alTail(alTail(args)), nshad}, kstk), rhs, repl, watched)
+		return xaO2CseRwEval(
+			nth(1, args),
+			shad,
+			alCons([]any{8, vars, alTail(alTail(args)), nshad}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	} else if alEqual(hn, "lambda") {
 		nshad := xaSymSetAddList(alHead(args), shad)
 		if alTruthy(xaO2CseAnyShadP(watched, nshad)) {
 			return xaO2CseRwCont(alCons(hd, args), kstk, rhs, repl, watched)
 		} else {
-			return xaO2CseRwList(alTail(args), nshad, alCons([]any{1, []any{hd, alHead(args)}}, kstk), rhs, repl, watched)
+			return xaO2CseRwList(
+				alTail(args),
+				nshad,
+				alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+				rhs,
+				repl,
+				watched,
+			)
 		}
 	} else if alEqual(hn, "__xa_setq") {
-		return xaO2CseRwList(alTail(args), shad, alCons([]any{1, []any{hd, alHead(args)}}, kstk), rhs, repl, watched)
+		return xaO2CseRwList(
+			alTail(args),
+			shad,
+			alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+			rhs,
+			repl,
+			watched,
+		)
 	} else {
 		return xaO2CseRwList(args, shad, alCons([]any{1, []any{hd}}, kstk), rhs, repl, watched)
 	}
@@ -28475,7 +31935,14 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 			if (todo == nil) {
 				return xaO2CseRwCont(reverse(ndone), rem, rhs, repl, watched)
 			} else {
-				return xaO2CseRwEval(alHead(todo), nth(3, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem), rhs, repl, watched)
+				return xaO2CseRwEval(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem),
+					rhs,
+					repl,
+					watched,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaO2CseRwCont(xaAppendFast(nth(1, fr), val), rem, rhs, repl, watched)
@@ -28498,7 +31965,14 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 				}
 			} else {
 				bn := alHead(btodo)
-				return xaO2CseRwEval(nth(1, bn), nshad, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar}, rem), rhs, repl, watched)
+				return xaO2CseRwEval(
+					nth(1, bn),
+					nshad,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar}, rem),
+					rhs,
+					repl,
+					watched,
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -28506,7 +31980,14 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 			if (todo == nil) {
 				return xaO2CseRwCont(reverse(ndone), rem, rhs, repl, watched)
 			} else {
-				return xaO2CseRwList(alHead(todo), nth(3, fr), alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem), rhs, repl, watched)
+				return xaO2CseRwList(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem),
+					rhs,
+					repl,
+					watched,
+				)
 			}
 		} else if alEqual(kind, 4) {
 			ncl := alCons(nth(3, fr), val)
@@ -28516,10 +31997,24 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 				return xaO2CseRwCont(reverse(ndone), rem, rhs, repl, watched)
 			} else {
 				nxt := alHead(todo)
-				return xaO2CseRwList(alTail(nxt), nth(4, fr), alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem), rhs, repl, watched)
+				return xaO2CseRwList(
+					alTail(nxt),
+					nth(4, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem),
+					rhs,
+					repl,
+					watched,
+				)
 			}
 		} else if alEqual(kind, 5) {
-			return xaO2CseRwClauses(nth(2, fr), nth(3, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem), rhs, repl, watched)
+			return xaO2CseRwClauses(
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				rhs,
+				repl,
+				watched,
+			)
 		} else {
 			vars := nth(1, fr)
 			body := nth(2, fr)
@@ -28527,7 +32022,14 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 			if alTruthy(xaO2CseAnyShadP(watched, nshad)) {
 				return xaO2CseRwCont(alCons(alSym("mv-let"), alCons(vars, alCons(val, body))), rem, rhs, repl, watched)
 			} else {
-				return xaO2CseRwList(body, nshad, alCons([]any{1, []any{alSym("mv-let"), vars, val}}, rem), rhs, repl, watched)
+				return xaO2CseRwList(
+					body,
+					nshad,
+					alCons([]any{1, []any{alSym("mv-let"), vars, val}}, rem),
+					rhs,
+					repl,
+					watched,
+				)
 			}
 		}
 	}
@@ -28600,7 +32102,28 @@ func xaO2CopyPropRhsP(rhs any, vname any, mset any, globs any, tshad any, lex an
 
 // Recognizes core special-form heads that cannot be treated as ordinary variables or call targets in `-O2` rewrites.
 func xaO2SpecialHeadP(hn any) any {
-	return xaStrIn(hn, "if", "and", "or", "progn", "__xa_while", "catch-return", "return-val", "values", "with-arena", "let", "let*", "cond", "case", "mv-let", "lambda", "__xa_setq", "quote", "__xa_vec_lit", "__xa_uniq")
+	return xaStrIn(
+		hn,
+		"if",
+		"and",
+		"or",
+		"progn",
+		"__xa_while",
+		"catch-return",
+		"return-val",
+		"values",
+		"with-arena",
+		"let",
+		"let*",
+		"cond",
+		"case",
+		"mv-let",
+		"lambda",
+		"__xa_setq",
+		"quote",
+		"__xa_vec_lit",
+		"__xa_uniq",
+	)
 }
 
 // Extracts the variable name of a symbol copy-prop RHS (returning nil for `nil` or non-symbols) for capture checking.
@@ -28630,7 +32153,11 @@ func xaO2UniqParamNames(params any, pu any, acc any) any {
 	if ((params == nil) || (pu == nil)) {
 		return acc
 	} else {
-		return xaO2UniqParamNames(alTail(params), alTail(pu), func() any { if (alHead(pu) == nil) { return acc }; return xaAvlPut(alStr(alHead(params)), true, acc) }())
+		return xaO2UniqParamNames(
+			alTail(params),
+			alTail(pu),
+			func() any { if (alHead(pu) == nil) { return acc }; return xaAvlPut(alStr(alHead(params)), true, acc) }(),
+		)
 	}
 }
 
@@ -28649,16 +32176,19 @@ func xaO2UniqBndsAdd(bnds any, acc any) any {
 		return acc
 	} else {
 		b := alHead(bnds)
-		return xaO2UniqBndsAdd(alTail(bnds), func() any {
-			if (pairp(b) &&
-				pairp(alTail(b)) &&
-				alTruthy(xaUqWrapP(nth(1, b))) &&
-				(!(nth(1, nth(1, b)) == nil))) {
-				return xaAvlPut(alStr(xaMacBndVar(b)), true, acc)
-			} else {
-				return acc
-			}
-		}())
+		return xaO2UniqBndsAdd(
+			alTail(bnds),
+			func() any {
+				if (pairp(b) &&
+					pairp(alTail(b)) &&
+					alTruthy(xaUqWrapP(nth(1, b))) &&
+					(!(nth(1, nth(1, b)) == nil))) {
+					return xaAvlPut(alStr(xaMacBndVar(b)), true, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -28677,7 +32207,10 @@ func xaO2UniqBindersLoop(stk any, acc any) any {
 		} else if (symbolp(alHead(x)) &&
 			(alEqual(alStr(alHead(x)), "let") || alEqual(alStr(alHead(x)), "let*")) &&
 			pairp(alTail(x))) {
-			return xaO2UniqBindersLoop(alCons(alHead(alTail(x)), alCons(alTail(alTail(x)), rem)), xaO2UniqBndsAdd(alHead(alTail(x)), acc))
+			return xaO2UniqBindersLoop(
+				alCons(alHead(alTail(x)), alCons(alTail(alTail(x)), rem)),
+				xaO2UniqBndsAdd(alHead(alTail(x)), acc),
+			)
 		} else {
 			return xaO2UniqBindersLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
 		}
@@ -28742,7 +32275,10 @@ func xaO2VarNotBoundLoop(stk any, yn any) any {
 					if (pairp(args) && symbolp(alHead(args)) && alEqual(alStr(alHead(args)), yn)) {
 						return nil
 					} else {
-						return xaO2VarNotBoundLoop(func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(), yn)
+						return xaO2VarNotBoundLoop(
+							func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+							yn,
+						)
 					}
 				} else {
 					return xaO2VarNotBoundLoop(xaRevPrepend(args, rem), yn)
@@ -28772,7 +32308,13 @@ func xaO2SubstClauses(cls any, shad any, kstk any, vname any, repl any) any {
 		return xaO2SubstCont(nil, kstk, vname, repl)
 	} else {
 		cl0 := alHead(cls)
-		return xaO2SubstList(alTail(cl0), shad, alCons([]any{4, nil, alTail(cls), alHead(cl0), shad}, kstk), vname, repl)
+		return xaO2SubstList(
+			alTail(cl0),
+			shad,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), shad}, kstk),
+			vname,
+			repl,
+		)
 	}
 }
 
@@ -28782,7 +32324,13 @@ func xaO2SubstLetstar(bnds any, body any, shad any, kstk any, vname any, repl an
 		return xaO2SubstList(body, shad, alCons([]any{1, []any{alSym("let*"), nil}}, kstk), vname, repl)
 	} else {
 		b0 := alHead(bnds)
-		return xaO2SubstEval(nth(1, b0), shad, alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shad, true}, kstk), vname, repl)
+		return xaO2SubstEval(
+			nth(1, b0),
+			shad,
+			alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), shad, true}, kstk),
+			vname,
+			repl,
+		)
 	}
 }
 
@@ -28816,7 +32364,18 @@ func xaO2SubstEval(expr any, shad any, kstk any, vname any, repl any) any {
 // call-position variables.
 func xaO2NoncallHeadP(hn any) any {
 	return alOr(
-		xaStrIn(hn, "if", "progn", "and", "or", "__xa_while", "values", "with-arena", "catch-return", "return-val"),
+		xaStrIn(
+			hn,
+			"if",
+			"progn",
+			"and",
+			"or",
+			"__xa_while",
+			"values",
+			"with-arena",
+			"catch-return",
+			"return-val",
+		),
 		func() any {
 			return xaInternalOpNameP(hn)
 		},
@@ -28832,7 +32391,13 @@ func xaO2SubstForm(hd any, hn any, args any, shad any, kstk any, vname any, repl
 			return xaO2SubstList(alTail(args), shad, alCons([]any{1, []any{hd, nil}}, kstk), vname, repl)
 		} else {
 			b0 := alHead(bnds)
-			return xaO2SubstEval(nth(1, b0), shad, alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shad, nil}, kstk), vname, repl)
+			return xaO2SubstEval(
+				nth(1, b0),
+				shad,
+				alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), shad, nil}, kstk),
+				vname,
+				repl,
+			)
 		}
 	} else if alEqual(hn, "let*") {
 		return xaO2SubstLetstar(alHead(args), alTail(args), shad, kstk, vname, repl)
@@ -28840,14 +32405,26 @@ func xaO2SubstForm(hd any, hn any, args any, shad any, kstk any, vname any, repl
 		if (args == nil) {
 			return xaO2SubstCont([]any{hd}, kstk, vname, repl)
 		} else {
-			return xaO2SubstList(alHead(args), shad, alCons([]any{3, nil, alTail(args), shad}, alCons([]any{1, []any{hd}}, kstk)), vname, repl)
+			return xaO2SubstList(
+				alHead(args),
+				shad,
+				alCons([]any{3, nil, alTail(args), shad}, alCons([]any{1, []any{hd}}, kstk)),
+				vname,
+				repl,
+			)
 		}
 	} else if alEqual(hn, "case") {
 		return xaO2SubstEval(alHead(args), shad, alCons([]any{5, hd, alTail(args), shad}, kstk), vname, repl)
 	} else if alEqual(hn, "mv-let") {
 		vars := alHead(args)
 		nshad := xaSymSetAddList(vars, shad)
-		return xaO2SubstEval(nth(1, args), shad, alCons([]any{8, vars, alTail(alTail(args)), nshad}, kstk), vname, repl)
+		return xaO2SubstEval(
+			nth(1, args),
+			shad,
+			alCons([]any{8, vars, alTail(alTail(args)), nshad}, kstk),
+			vname,
+			repl,
+		)
 	} else if alEqual(hn, "lambda") {
 		nshad := xaSymSetAddList(alHead(args), shad)
 		return xaO2SubstList(alTail(args), nshad, alCons([]any{1, []any{hd, alHead(args)}}, kstk), vname, repl)
@@ -28882,7 +32459,13 @@ func xaO2SubstCont(val any, kstk any, vname any, repl any) any {
 			if (todo == nil) {
 				return xaO2SubstCont(reverse(ndone), rem, vname, repl)
 			} else {
-				return xaO2SubstEval(alHead(todo), nth(3, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem), vname, repl)
+				return xaO2SubstEval(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem),
+					vname,
+					repl,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaO2SubstCont(xaAppendFast(nth(1, fr), val), rem, vname, repl)
@@ -28901,7 +32484,13 @@ func xaO2SubstCont(val any, kstk any, vname any, repl any) any {
 				return xaO2SubstList(body, fshad, alCons([]any{1, []any{hd, rbnds}}, rem), vname, repl)
 			} else {
 				bn := alHead(btodo)
-				return xaO2SubstEval(nth(1, bn), nshad, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar}, rem), vname, repl)
+				return xaO2SubstEval(
+					nth(1, bn),
+					nshad,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nshad, isstar}, rem),
+					vname,
+					repl,
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -28909,7 +32498,13 @@ func xaO2SubstCont(val any, kstk any, vname any, repl any) any {
 			if (todo == nil) {
 				return xaO2SubstCont(reverse(ndone), rem, vname, repl)
 			} else {
-				return xaO2SubstList(alHead(todo), nth(3, fr), alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem), vname, repl)
+				return xaO2SubstList(
+					alHead(todo),
+					nth(3, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr)}, rem),
+					vname,
+					repl,
+				)
 			}
 		} else if alEqual(kind, 4) {
 			ncl := alCons(nth(3, fr), val)
@@ -28919,12 +32514,30 @@ func xaO2SubstCont(val any, kstk any, vname any, repl any) any {
 				return xaO2SubstCont(reverse(ndone), rem, vname, repl)
 			} else {
 				nxt := alHead(todo)
-				return xaO2SubstList(alTail(nxt), nth(4, fr), alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem), vname, repl)
+				return xaO2SubstList(
+					alTail(nxt),
+					nth(4, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr)}, rem),
+					vname,
+					repl,
+				)
 			}
 		} else if alEqual(kind, 5) {
-			return xaO2SubstClauses(nth(2, fr), nth(3, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem), vname, repl)
+			return xaO2SubstClauses(
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				vname,
+				repl,
+			)
 		} else {
-			return xaO2SubstList(nth(2, fr), nth(3, fr), alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem), vname, repl)
+			return xaO2SubstList(
+				nth(2, fr),
+				nth(3, fr),
+				alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem),
+				vname,
+				repl,
+			)
 		}
 	}
 }
@@ -29084,7 +32697,16 @@ func xaO2SraMkSyms(elems any, ctr any, used any, eshad any, funs any, globs any,
 		s := alHead(fr)
 		nctr := alHead(alTail(fr))
 		nused := alTail(alTail(fr))
-		return xaO2SraMkSyms(alTail(elems), nctr, nused, eshad, funs, globs, alCons(s, syms_acc), alCons([]any{s, alHead(elems)}, rev_bnds))
+		return xaO2SraMkSyms(
+			alTail(elems),
+			nctr,
+			nused,
+			eshad,
+			funs,
+			globs,
+			alCons(s, syms_acc),
+			alCons([]any{s, alHead(elems)}, rev_bnds),
+		)
 	}
 }
 
@@ -29093,7 +32715,11 @@ func xaO2RwInferTyp(expr any, tenv any, mset any, ctxinfo any) any {
 	typtbl := nth(3, ctxinfo)
 	ftypes := func() any { if (typtbl == nil) { return nil }; return alHead(typtbl) }()
 	stypes := func() any { if (typtbl == nil) { return nil }; return alHead(alTail(typtbl)) }()
-	return xaTypInferVal(expr, tenv, []any{nth(0, ctxinfo), ftypes, stypes, mset, alSym("sound"), nth(1, ctxinfo)})
+	return xaTypInferVal(
+		expr,
+		tenv,
+		[]any{nth(0, ctxinfo), ftypes, stypes, mset, alSym("sound"), nth(1, ctxinfo)},
+	)
 }
 
 // Verifies every field expression of a raw-f64/raw-i64 struct has the exact required element type before
@@ -29218,7 +32844,13 @@ func xaO2SraPushCaseChk(cls any, imm any, op any, inLam any, stk any) any {
 	} else {
 		cl := alHead(cls)
 		if pairp(cl) {
-			return xaO2SraPushCaseChk(alTail(cls), imm, op, inLam, xaO2SraPushCheck(alTail(cl), imm, op, inLam, stk))
+			return xaO2SraPushCaseChk(
+				alTail(cls),
+				imm,
+				op,
+				inLam,
+				xaO2SraPushCheck(alTail(cl), imm, op, inLam, stk),
+			)
 		} else {
 			return xaO2SraPushCaseChk(alTail(cls), imm, op, inLam, stk)
 		}
@@ -29237,7 +32869,14 @@ func xaO2SraLetstarChk(bnds any, body any, imm any, op any, inLam any, stk any) 
 			bnm := alStr(alHead(b0))
 			nimm := xaAvlPut(bnm, true, imm)
 			nop := xaAvlPut(bnm, true, op)
-			return xaO2SraLetstarChk(alTail(bnds), body, nimm, nop, inLam, alCons([]any{nth(1, b0), imm, op, inLam}, stk))
+			return xaO2SraLetstarChk(
+				alTail(bnds),
+				body,
+				nimm,
+				nop,
+				inLam,
+				alCons([]any{nth(1, b0), imm, op, inLam}, stk),
+			)
 		}
 	}
 }
@@ -29279,7 +32918,13 @@ func xaO2SraCheckLoop(stk any, vname any, kind any, minidx any, nlen any) any {
 					} else {
 						nimm := xaSymSetAddList(alHead(args), imm)
 						nop := xaSymSetAddList(alHead(args), op)
-						return xaO2SraCheckLoop(xaO2SraPushCheck(alTail(args), nimm, nop, true, rem), vname, kind, minidx, nlen)
+						return xaO2SraCheckLoop(
+							xaO2SraPushCheck(alTail(args), nimm, nop, true, rem),
+							vname,
+							kind,
+							minidx,
+							nlen,
+						)
 					}
 				} else if alEqual(hn, "let") {
 					if ((pairp(args) == nil) ||
@@ -29292,7 +32937,13 @@ func xaO2SraCheckLoop(stk any, vname any, kind any, minidx any, nlen any) any {
 						nimm := xaSymSetAddList(bnames, imm)
 						nop := xaSymSetAddList(bnames, op)
 						s1 := xaO2SraPushCheck(alTail(args), nimm, nop, inLam, rem)
-						return xaO2SraCheckLoop(xaO2SraPushCheck(xaO2CollectRhss(bnds, nil), imm, op, inLam, s1), vname, kind, minidx, nlen)
+						return xaO2SraCheckLoop(
+							xaO2SraPushCheck(xaO2CollectRhss(bnds, nil), imm, op, inLam, s1),
+							vname,
+							kind,
+							minidx,
+							nlen,
+						)
 					}
 				} else if alEqual(hn, "let*") {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -29323,7 +32974,13 @@ func xaO2SraCheckLoop(stk any, vname any, kind any, minidx any, nlen any) any {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return nil
 					} else {
-						return xaO2SraCheckLoop(alCons([]any{alHead(args), imm, op, inLam}, xaO2SraPushCaseChk(alTail(args), imm, op, inLam, rem)), vname, kind, minidx, nlen)
+						return xaO2SraCheckLoop(
+							alCons([]any{alHead(args), imm, op, inLam}, xaO2SraPushCaseChk(alTail(args), imm, op, inLam, rem)),
+							vname,
+							kind,
+							minidx,
+							nlen,
+						)
 					}
 				} else if alEqual(hn, "__xa_setq") {
 					if ((pairp(args) == nil) || (symbolp(alHead(args)) == nil) || (pairp(alTail(args)) == nil)) {
@@ -29386,7 +33043,17 @@ func xaO2SraRwList(xs any, imm any, op any, kstk any, vname any, kind any, minid
 	if (xs == nil) {
 		return xaO2SraRwCont(nil, kstk, vname, kind, minidx, nlen, syms)
 	} else {
-		return xaO2SraRwEval(alHead(xs), imm, op, alCons([]any{0, nil, alTail(xs), imm, op}, kstk), vname, kind, minidx, nlen, syms)
+		return xaO2SraRwEval(
+			alHead(xs),
+			imm,
+			op,
+			alCons([]any{0, nil, alTail(xs), imm, op}, kstk),
+			vname,
+			kind,
+			minidx,
+			nlen,
+			syms,
+		)
 	}
 }
 
@@ -29396,17 +33063,47 @@ func xaO2SraRwClauses(cls any, imm any, op any, kstk any, vname any, kind any, m
 		return xaO2SraRwCont(nil, kstk, vname, kind, minidx, nlen, syms)
 	} else {
 		cl0 := alHead(cls)
-		return xaO2SraRwList(alTail(cl0), imm, op, alCons([]any{4, nil, alTail(cls), alHead(cl0), imm, op}, kstk), vname, kind, minidx, nlen, syms)
+		return xaO2SraRwList(
+			alTail(cl0),
+			imm,
+			op,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), imm, op}, kstk),
+			vname,
+			kind,
+			minidx,
+			nlen,
+			syms,
+		)
 	}
 }
 
 // Explicit-stack SRA rewriter threading shadow sets across `let*` bindings and body.
 func xaO2SraRwLetstar(bnds any, body any, imm any, op any, kstk any, vname any, kind any, minidx any, nlen any, syms any) any {
 	if (bnds == nil) {
-		return xaO2SraRwList(body, imm, op, alCons([]any{1, []any{alSym("let*"), nil}}, kstk), vname, kind, minidx, nlen, syms)
+		return xaO2SraRwList(
+			body,
+			imm,
+			op,
+			alCons([]any{1, []any{alSym("let*"), nil}}, kstk),
+			vname,
+			kind,
+			minidx,
+			nlen,
+			syms,
+		)
 	} else {
 		b0 := alHead(bnds)
-		return xaO2SraRwEval(nth(1, b0), imm, op, alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), imm, op, true}, kstk), vname, kind, minidx, nlen, syms)
+		return xaO2SraRwEval(
+			nth(1, b0),
+			imm,
+			op,
+			alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), imm, op, true}, kstk),
+			vname,
+			kind,
+			minidx,
+			nlen,
+			syms,
+		)
 	}
 }
 
@@ -29435,14 +33132,44 @@ func xaO2SraRwEval(expr any, imm any, op any, kstk any, vname any, kind any, min
 					alEqual(hn, "if") &&
 					(alEqual(argc, 2) || alEqual(argc, 3)) &&
 					alTruthy(xaO2IsVarP(alHead(args), vname))) {
-					return xaO2SraRwList(alTail(args), imm, op, alCons([]any{1, []any{alSym("if"), []any{alSym("quote"), true}}}, kstk), vname, kind, minidx, nlen, syms)
+					return xaO2SraRwList(
+						alTail(args),
+						imm,
+						op,
+						alCons([]any{1, []any{alSym("if"), []any{alSym("quote"), true}}}, kstk),
+						vname,
+						kind,
+						minidx,
+						nlen,
+						syms,
+					)
 				} else if alEqual(hn, "let") {
 					bnds := alHead(args)
 					if (bnds == nil) {
-						return xaO2SraRwList(alTail(args), imm, op, alCons([]any{1, []any{hd, nil}}, kstk), vname, kind, minidx, nlen, syms)
+						return xaO2SraRwList(
+							alTail(args),
+							imm,
+							op,
+							alCons([]any{1, []any{hd, nil}}, kstk),
+							vname,
+							kind,
+							minidx,
+							nlen,
+							syms,
+						)
 					} else {
 						b0 := alHead(bnds)
-						return xaO2SraRwEval(nth(1, b0), imm, op, alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), imm, op, nil}, kstk), vname, kind, minidx, nlen, syms)
+						return xaO2SraRwEval(
+							nth(1, b0),
+							imm,
+							op,
+							alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), imm, op, nil}, kstk),
+							vname,
+							kind,
+							minidx,
+							nlen,
+							syms,
+						)
 					}
 				} else if alEqual(hn, "let*") {
 					return xaO2SraRwLetstar(alHead(args), alTail(args), imm, op, kstk, vname, kind, minidx, nlen, syms)
@@ -29450,21 +33177,71 @@ func xaO2SraRwEval(expr any, imm any, op any, kstk any, vname any, kind any, min
 					if (args == nil) {
 						return xaO2SraRwCont([]any{hd}, kstk, vname, kind, minidx, nlen, syms)
 					} else {
-						return xaO2SraRwList(alHead(args), imm, op, alCons([]any{3, nil, alTail(args), imm, op}, alCons([]any{1, []any{hd}}, kstk)), vname, kind, minidx, nlen, syms)
+						return xaO2SraRwList(
+							alHead(args),
+							imm,
+							op,
+							alCons([]any{3, nil, alTail(args), imm, op}, alCons([]any{1, []any{hd}}, kstk)),
+							vname,
+							kind,
+							minidx,
+							nlen,
+							syms,
+						)
 					}
 				} else if alEqual(hn, "case") {
-					return xaO2SraRwEval(alHead(args), imm, op, alCons([]any{5, hd, alTail(args), imm, op}, kstk), vname, kind, minidx, nlen, syms)
+					return xaO2SraRwEval(
+						alHead(args),
+						imm,
+						op,
+						alCons([]any{5, hd, alTail(args), imm, op}, kstk),
+						vname,
+						kind,
+						minidx,
+						nlen,
+						syms,
+					)
 				} else if alEqual(hn, "mv-let") {
 					vars := alHead(args)
 					nimm := xaSymSetAddList(vars, imm)
 					nop := xaSymSetAddList(vars, op)
-					return xaO2SraRwEval(nth(1, args), imm, op, alCons([]any{8, vars, alTail(alTail(args)), nimm, nop}, kstk), vname, kind, minidx, nlen, syms)
+					return xaO2SraRwEval(
+						nth(1, args),
+						imm,
+						op,
+						alCons([]any{8, vars, alTail(alTail(args)), nimm, nop}, kstk),
+						vname,
+						kind,
+						minidx,
+						nlen,
+						syms,
+					)
 				} else if alEqual(hn, "lambda") {
 					nimm := xaSymSetAddList(alHead(args), imm)
 					nop := xaSymSetAddList(alHead(args), op)
-					return xaO2SraRwList(alTail(args), nimm, nop, alCons([]any{1, []any{hd, alHead(args)}}, kstk), vname, kind, minidx, nlen, syms)
+					return xaO2SraRwList(
+						alTail(args),
+						nimm,
+						nop,
+						alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+						vname,
+						kind,
+						minidx,
+						nlen,
+						syms,
+					)
 				} else if alEqual(hn, "__xa_setq") {
-					return xaO2SraRwList(alTail(args), imm, op, alCons([]any{1, []any{hd, alHead(args)}}, kstk), vname, kind, minidx, nlen, syms)
+					return xaO2SraRwList(
+						alTail(args),
+						imm,
+						op,
+						alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+						vname,
+						kind,
+						minidx,
+						nlen,
+						syms,
+					)
 				} else {
 					return xaO2SraRwList(args, imm, op, alCons([]any{1, []any{hd}}, kstk), vname, kind, minidx, nlen, syms)
 				}
@@ -29487,7 +33264,17 @@ func xaO2SraRwCont(val any, kstk any, vname any, kind any, minidx any, nlen any,
 			if (todo == nil) {
 				return xaO2SraRwCont(reverse(ndone), rem, vname, kind, minidx, nlen, syms)
 			} else {
-				return xaO2SraRwEval(alHead(todo), nth(3, fr), nth(4, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem), vname, kind, minidx, nlen, syms)
+				return xaO2SraRwEval(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem),
+					vname,
+					kind,
+					minidx,
+					nlen,
+					syms,
+				)
 			}
 		} else if alEqual(fk, 1) {
 			return xaO2SraRwCont(xaAppendFast(nth(1, fr), val), rem, vname, kind, minidx, nlen, syms)
@@ -29508,10 +33295,30 @@ func xaO2SraRwCont(val any, kstk any, vname any, kind any, minidx any, nlen any,
 				bnames := xaO2LetBndNames(rbnds, nil)
 				fimm := func() any { if alTruthy(isstar) { return nimm }; return xaSymSetAddList(bnames, cimm) }()
 				fop := func() any { if alTruthy(isstar) { return nop }; return xaSymSetAddList(bnames, cop) }()
-				return xaO2SraRwList(body, fimm, fop, alCons([]any{1, []any{hd, rbnds}}, rem), vname, kind, minidx, nlen, syms)
+				return xaO2SraRwList(
+					body,
+					fimm,
+					fop,
+					alCons([]any{1, []any{hd, rbnds}}, rem),
+					vname,
+					kind,
+					minidx,
+					nlen,
+					syms,
+				)
 			} else {
 				bn := alHead(btodo)
-				return xaO2SraRwEval(nth(1, bn), nimm, nop, alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nimm, nop, isstar}, rem), vname, kind, minidx, nlen, syms)
+				return xaO2SraRwEval(
+					nth(1, bn),
+					nimm,
+					nop,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nimm, nop, isstar}, rem),
+					vname,
+					kind,
+					minidx,
+					nlen,
+					syms,
+				)
 			}
 		} else if alEqual(fk, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -29519,7 +33326,17 @@ func xaO2SraRwCont(val any, kstk any, vname any, kind any, minidx any, nlen any,
 			if (todo == nil) {
 				return xaO2SraRwCont(reverse(ndone), rem, vname, kind, minidx, nlen, syms)
 			} else {
-				return xaO2SraRwList(alHead(todo), nth(3, fr), nth(4, fr), alCons([]any{3, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem), vname, kind, minidx, nlen, syms)
+				return xaO2SraRwList(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem),
+					vname,
+					kind,
+					minidx,
+					nlen,
+					syms,
+				)
 			}
 		} else if alEqual(fk, 4) {
 			ncl := alCons(nth(3, fr), val)
@@ -29529,12 +33346,42 @@ func xaO2SraRwCont(val any, kstk any, vname any, kind any, minidx any, nlen any,
 				return xaO2SraRwCont(reverse(ndone), rem, vname, kind, minidx, nlen, syms)
 			} else {
 				nxt := alHead(todo)
-				return xaO2SraRwList(alTail(nxt), nth(4, fr), nth(5, fr), alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr), nth(5, fr)}, rem), vname, kind, minidx, nlen, syms)
+				return xaO2SraRwList(
+					alTail(nxt),
+					nth(4, fr),
+					nth(5, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr), nth(5, fr)}, rem),
+					vname,
+					kind,
+					minidx,
+					nlen,
+					syms,
+				)
 			}
 		} else if alEqual(fk, 5) {
-			return xaO2SraRwClauses(nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem), vname, kind, minidx, nlen, syms)
+			return xaO2SraRwClauses(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				vname,
+				kind,
+				minidx,
+				nlen,
+				syms,
+			)
 		} else {
-			return xaO2SraRwList(nth(2, fr), nth(3, fr), nth(4, fr), alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem), vname, kind, minidx, nlen, syms)
+			return xaO2SraRwList(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem),
+				vname,
+				kind,
+				minidx,
+				nlen,
+				syms,
+			)
 		}
 	}
 }
@@ -29586,7 +33433,13 @@ func xaO2RwElemTypesLoop(xs any, tenv any, mset any, ctxinfo any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
-		return xaO2RwElemTypesLoop(alTail(xs), tenv, mset, ctxinfo, alCons(xaO2RwInferTyp(alHead(xs), tenv, mset, ctxinfo), acc))
+		return xaO2RwElemTypesLoop(
+			alTail(xs),
+			tenv,
+			mset,
+			ctxinfo,
+			alCons(xaO2RwInferTyp(alHead(xs), tenv, mset, ctxinfo), acc),
+		)
 	}
 }
 
@@ -29611,7 +33464,16 @@ func xaO2RwBindLetCvenv(rbnds any, allb any, oshad any, otenv any, ocv any, mset
 		b := alHead(rbnds)
 		bnm := alStr(xaMacBndVar(b))
 		cv := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || (xaO2BceCountBnd(allb, bnm, 0) > 1)) { return nil }; return xaO2RwVecElemTypes(nth(1, b), oshad, otenv, mset, ctxinfo) }()
-		return xaO2RwBindLetCvenv(alTail(rbnds), allb, oshad, otenv, ocv, mset, ctxinfo, xaAvlPut(bnm, cv, acc))
+		return xaO2RwBindLetCvenv(
+			alTail(rbnds),
+			allb,
+			oshad,
+			otenv,
+			ocv,
+			mset,
+			ctxinfo,
+			xaAvlPut(bnm, cv, acc),
+		)
 	}
 }
 
@@ -29635,7 +33497,16 @@ func xaO2RwBindLetSfenv(rbnds any, allb any, oshad any, otenv any, osf any, mset
 		b := alHead(rbnds)
 		bnm := alStr(xaMacBndVar(b))
 		ok := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || (xaO2BceCountBnd(allb, bnm, 0) > 1)) { return nil }; return xaO2RwStrictFixnumP(nth(1, b), osf, oshad, otenv, mset, ctxinfo) }()
-		return xaO2RwBindLetSfenv(alTail(rbnds), allb, oshad, otenv, osf, mset, ctxinfo, xaAvlPut(bnm, func() any { if alTruthy(ok) { return true }; return nil }(), acc))
+		return xaO2RwBindLetSfenv(
+			alTail(rbnds),
+			allb,
+			oshad,
+			otenv,
+			osf,
+			mset,
+			ctxinfo,
+			xaAvlPut(bnm, func() any { if alTruthy(ok) { return true }; return nil }(), acc),
+		)
 	}
 }
 
@@ -29666,7 +33537,14 @@ func xaO2RwBindLetstarSfenvFwd(bnds any, sh any, te any, sf any, mset any, ctxin
 		rhs := nth(1, b)
 		bt := func() any { if (!(xaSbHasP(bnm, mset) == nil)) { return 0 }; return xaO2RwInferTyp(rhs, te, mset, ctxinfo) }()
 		bsf := func() any { if (!(xaSbHasP(bnm, mset) == nil)) { return nil }; return xaO2RwStrictFixnumP(rhs, sf, sh, te, mset, ctxinfo) }()
-		return xaO2RwBindLetstarSfenvFwd(alTail(bnds), xaAvlPut(bnm, true, sh), xaAvlPut(bnm, bt, te), xaAvlPut(bnm, func() any { if alTruthy(bsf) { return true }; return nil }(), sf), mset, ctxinfo)
+		return xaO2RwBindLetstarSfenvFwd(
+			alTail(bnds),
+			xaAvlPut(bnm, true, sh),
+			xaAvlPut(bnm, bt, te),
+			xaAvlPut(bnm, func() any { if alTruthy(bsf) { return true }; return nil }(), sf),
+			mset,
+			ctxinfo,
+		)
 	}
 }
 
@@ -29718,7 +33596,20 @@ func xaO2SimplifyLetLoop(bnds any, allb any, idx any, body any, mset any, globs 
 		keep := alOr(pairp(alHead(b)), func() any { return xaO2LetOtherBindsP(allb, idx, 0, vname) })
 		sra := func() any { if alTruthy(keep) { return nil }; return xaO2TrySra(vname, rhs, body, allb, kept, mset, globs, shad, bshad, otenv, ctxinfo) }()
 		if (!(sra == nil)) {
-			return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), alTail(sra), mset, globs, shad, bshad, otenv, osf, ctxinfo, xaAppendFast(alHead(sra), kept))
+			return xaO2SimplifyLetLoop(
+				alTail(bnds),
+				allb,
+				(idx + 1),
+				alTail(sra),
+				mset,
+				globs,
+				shad,
+				bshad,
+				otenv,
+				osf,
+				ctxinfo,
+				xaAppendFast(alHead(sra), kept),
+			)
 		} else {
 			sl := func() any { if ((keep == nil) && alTruthy(xaO2AllTrapfreePureRhssP(alTail(bnds), shad))) { return xaO2SliceCallP(rhs) }; return nil }()
 			rw := func() any {
@@ -29733,22 +33624,87 @@ func xaO2SimplifyLetLoop(bnds any, allb any, idx any, body any, mset any, globs 
 				}
 			}()
 			if (!(rw == nil)) {
-				return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), rw, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+				return xaO2SimplifyLetLoop(
+					alTail(bnds),
+					allb,
+					(idx + 1),
+					rw,
+					mset,
+					globs,
+					shad,
+					bshad,
+					otenv,
+					osf,
+					ctxinfo,
+					kept,
+				)
 			} else {
 				cp := func() any { if (alTruthy(keep) || alTruthy(xaO2UniqSymP(rhs, ctxinfo))) { return nil }; return xaO2TryCopyPropLet(vname, rhs, allb, idx, body, mset, globs, xaSbHasP("t", shad), shad) }()
 				if (!(cp == nil)) {
-					return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), alTail(cp), mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+					return xaO2SimplifyLetLoop(
+						alTail(bnds),
+						allb,
+						(idx + 1),
+						alTail(cp),
+						mset,
+						globs,
+						shad,
+						bshad,
+						otenv,
+						osf,
+						ctxinfo,
+						kept,
+					)
 				} else {
 					cse := func() any { if alTruthy(keep) { return nil }; return xaO2TryCseIn(vname, rhs, body, allb, idx, nil, shad, otenv, mset, globs, ctxinfo) }()
 					if (!(cse == nil)) {
-						return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), cse, mset, globs, shad, bshad, otenv, osf, ctxinfo, alCons(b, kept))
+						return xaO2SimplifyLetLoop(
+							alTail(bnds),
+							allb,
+							(idx + 1),
+							cse,
+							mset,
+							globs,
+							shad,
+							bshad,
+							otenv,
+							osf,
+							ctxinfo,
+							alCons(b, kept),
+						)
 					} else if ((keep == nil) &&
 						(xaSbHasP(vname, mset) == nil) &&
 						alTruthy(xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo)) &&
 						(xaExprsUseVarP(body, vname) == nil)) {
-						return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), body, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept)
+						return xaO2SimplifyLetLoop(
+							alTail(bnds),
+							allb,
+							(idx + 1),
+							body,
+							mset,
+							globs,
+							shad,
+							bshad,
+							otenv,
+							osf,
+							ctxinfo,
+							kept,
+						)
 					} else {
-						return xaO2SimplifyLetLoop(alTail(bnds), allb, (idx + 1), body, mset, globs, shad, bshad, otenv, osf, ctxinfo, alCons(b, kept))
+						return xaO2SimplifyLetLoop(
+							alTail(bnds),
+							allb,
+							(idx + 1),
+							body,
+							mset,
+							globs,
+							shad,
+							bshad,
+							otenv,
+							osf,
+							ctxinfo,
+							alCons(b, kept),
+						)
 					}
 				}
 			}
@@ -29775,7 +33731,15 @@ func xaO2SimplifyLetstarLoop(rbnds any, renvs any, curbody any, kept any, mset a
 		rhsSfenv := nth(2, env)
 		sra := func() any { if pairp(alHead(b)) { return nil }; return xaO2TrySra(vname, rhs, scope, rbnds, kept, mset, globs, shad, shad, rhsTenv, ctxinfo) }()
 		if (!(sra == nil)) {
-			return xaO2SimplifyLetstarLoop(alTail(rbnds), alTail(renvs), alTail(sra), reverse(alHead(sra)), mset, globs, ctxinfo)
+			return xaO2SimplifyLetstarLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				alTail(sra),
+				reverse(alHead(sra)),
+				mset,
+				globs,
+				ctxinfo,
+			)
 		} else {
 			rw := func() any { if pairp(alHead(b)) { return nil }; return xaO2TrySinkSlice(vname, rhs, scope, mset, globs, shad, shad) }()
 			if (!(rw == nil)) {
@@ -29790,7 +33754,15 @@ func xaO2SimplifyLetstarLoop(rbnds any, renvs any, curbody any, kept any, mset a
 						if (kept == nil) {
 							return xaO2SimplifyLetstarLoop(alTail(rbnds), alTail(renvs), cse, []any{b}, mset, globs, ctxinfo)
 						} else {
-							return xaO2SimplifyLetstarLoop(alTail(rbnds), alTail(renvs), alTail(alTail(alHead(cse))), alCons(b, alHead(alTail(alHead(cse)))), mset, globs, ctxinfo)
+							return xaO2SimplifyLetstarLoop(
+								alTail(rbnds),
+								alTail(renvs),
+								alTail(alTail(alHead(cse))),
+								alCons(b, alHead(alTail(alHead(cse)))),
+								mset,
+								globs,
+								ctxinfo,
+							)
 						}
 					} else if ((pairp(alHead(b)) == nil) &&
 						(xaSbHasP(vname, mset) == nil) &&
@@ -29798,7 +33770,15 @@ func xaO2SimplifyLetstarLoop(rbnds any, renvs any, curbody any, kept any, mset a
 						(xaExprsUseVarP(scope, vname) == nil)) {
 						return xaO2SimplifyLetstarLoop(alTail(rbnds), alTail(renvs), curbody, kept, mset, globs, ctxinfo)
 					} else {
-						return xaO2SimplifyLetstarLoop(alTail(rbnds), alTail(renvs), curbody, alCons(b, kept), mset, globs, ctxinfo)
+						return xaO2SimplifyLetstarLoop(
+							alTail(rbnds),
+							alTail(renvs),
+							curbody,
+							alCons(b, kept),
+							mset,
+							globs,
+							ctxinfo,
+						)
 					}
 				}
 			}
@@ -29832,7 +33812,17 @@ func xaO2RwList(xs any, shad any, tenv any, sfenv any, cvenv any, kstk any, mset
 	if (xs == nil) {
 		return xaO2RwCont(nil, kstk, mset, globs, ctxinfo)
 	} else {
-		return xaO2RwEval(alHead(xs), shad, tenv, sfenv, cvenv, alCons([]any{0, nil, alTail(xs), shad, tenv, sfenv, cvenv}, kstk), mset, globs, ctxinfo)
+		return xaO2RwEval(
+			alHead(xs),
+			shad,
+			tenv,
+			sfenv,
+			cvenv,
+			alCons([]any{0, nil, alTail(xs), shad, tenv, sfenv, cvenv}, kstk),
+			mset,
+			globs,
+			ctxinfo,
+		)
 	}
 }
 
@@ -29842,7 +33832,17 @@ func xaO2RwClauses(cls any, shad any, tenv any, sfenv any, cvenv any, kstk any, 
 		return xaO2RwCont(nil, kstk, mset, globs, ctxinfo)
 	} else {
 		cl0 := alHead(cls)
-		return xaO2RwList(alTail(cl0), shad, tenv, sfenv, cvenv, alCons([]any{4, nil, alTail(cls), alHead(cl0), shad, tenv, sfenv, cvenv}, kstk), mset, globs, ctxinfo)
+		return xaO2RwList(
+			alTail(cl0),
+			shad,
+			tenv,
+			sfenv,
+			cvenv,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), shad, tenv, sfenv, cvenv}, kstk),
+			mset,
+			globs,
+			ctxinfo,
+		)
 	}
 }
 
@@ -29851,28 +33851,48 @@ func xaO2RwLet(hd any, args any, shad any, tenv any, sfenv any, cvenv any, kstk 
 	bnds := alHead(args)
 	body := alTail(args)
 	if (bnds == nil) {
-		return xaO2RwList(body, shad, tenv, sfenv, cvenv, alCons([]any{9, hd, nil, shad, tenv, sfenv, nil, nil}, kstk), mset, globs, ctxinfo)
+		return xaO2RwList(
+			body,
+			shad,
+			tenv,
+			sfenv,
+			cvenv,
+			alCons([]any{9, hd, nil, shad, tenv, sfenv, nil, nil}, kstk),
+			mset,
+			globs,
+			ctxinfo,
+		)
 	} else {
 		b0 := alHead(bnds)
 		isstar := alEqual(alStr(hd), "let*")
-		return xaO2RwEval(nth(1, b0), shad, tenv, sfenv, cvenv, alCons([]any{
-			2,
-			hd,
-			nil,
-			alTail(bnds),
-			body,
-			alHead(b0),
-			shad,
-			isstar,
+		return xaO2RwEval(
+			nth(1, b0),
 			shad,
 			tenv,
-			tenv,
-			sfenv,
 			sfenv,
 			cvenv,
-			cvenv,
-			nil,
-		}, kstk), mset, globs, ctxinfo)
+			alCons([]any{
+				2,
+				hd,
+				nil,
+				alTail(bnds),
+				body,
+				alHead(b0),
+				shad,
+				isstar,
+				shad,
+				tenv,
+				tenv,
+				sfenv,
+				sfenv,
+				cvenv,
+				cvenv,
+				nil,
+			}, kstk),
+			mset,
+			globs,
+			ctxinfo,
+		)
 	}
 }
 
@@ -29881,7 +33901,17 @@ func xaO2RwCond(hd any, args any, shad any, tenv any, sfenv any, cvenv any, kstk
 	if (args == nil) {
 		return xaO2RwCont([]any{hd}, kstk, mset, globs, ctxinfo)
 	} else {
-		return xaO2RwList(alHead(args), shad, tenv, sfenv, cvenv, alCons([]any{3, nil, alTail(args), shad, tenv, sfenv, cvenv}, kstk), mset, globs, ctxinfo)
+		return xaO2RwList(
+			alHead(args),
+			shad,
+			tenv,
+			sfenv,
+			cvenv,
+			alCons([]any{3, nil, alTail(args), shad, tenv, sfenv, cvenv}, kstk),
+			mset,
+			globs,
+			ctxinfo,
+		)
 	}
 }
 
@@ -29903,27 +33933,77 @@ func xaO2RwEval(expr any, shad any, tenv any, sfenv any, cvenv any, kstk any, ms
 			} else if alEqual(hn, "cond") {
 				return xaO2RwCond(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo)
 			} else if alEqual(hn, "mv-let") {
-				return xaO2RwEval(nth(1, args), shad, tenv, sfenv, cvenv, alCons([]any{
-					6,
-					alHead(args),
-					alTail(alTail(args)),
-					xaSymSetAddList(alHead(args), shad),
-					xaTypEnvShadow(alHead(args), tenv),
-					xaO2SfenvShadow(alHead(args), sfenv),
-					xaO2SfenvShadow(alHead(args), cvenv),
-				}, kstk), mset, globs, ctxinfo)
+				return xaO2RwEval(
+					nth(1, args),
+					shad,
+					tenv,
+					sfenv,
+					cvenv,
+					alCons([]any{
+						6,
+						alHead(args),
+						alTail(alTail(args)),
+						xaSymSetAddList(alHead(args), shad),
+						xaTypEnvShadow(alHead(args), tenv),
+						xaO2SfenvShadow(alHead(args), sfenv),
+						xaO2SfenvShadow(alHead(args), cvenv),
+					}, kstk),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			} else if alEqual(hn, "lambda") {
 				nshad := xaSymSetAddList(alHead(args), shad)
 				ntenv := xaTypEnvShadow(alHead(args), tenv)
 				nsf := xaO2SfenvShadow(alHead(args), sfenv)
 				ncv := xaO2SfenvShadow(alHead(args), cvenv)
-				return xaO2RwList(alTail(args), nshad, ntenv, nsf, ncv, alCons([]any{1, []any{hd, alHead(args)}}, kstk), mset, globs, ctxinfo)
+				return xaO2RwList(
+					alTail(args),
+					nshad,
+					ntenv,
+					nsf,
+					ncv,
+					alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			} else if alEqual(hn, "__xa_setq") {
-				return xaO2RwList(alTail(args), shad, tenv, sfenv, cvenv, alCons([]any{1, []any{hd, alHead(args)}}, kstk), mset, globs, ctxinfo)
+				return xaO2RwList(
+					alTail(args),
+					shad,
+					tenv,
+					sfenv,
+					cvenv,
+					alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			} else if alEqual(hn, "case") {
-				return xaO2RwEval(alHead(args), shad, tenv, sfenv, cvenv, alCons([]any{5, hd, alTail(args), shad, tenv, sfenv, cvenv}, kstk), mset, globs, ctxinfo)
+				return xaO2RwEval(
+					alHead(args),
+					shad,
+					tenv,
+					sfenv,
+					cvenv,
+					alCons([]any{5, hd, alTail(args), shad, tenv, sfenv, cvenv}, kstk),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			} else {
-				return xaO2RwList(args, shad, tenv, sfenv, cvenv, alCons([]any{8, hd, shad, tenv, cvenv}, kstk), mset, globs, ctxinfo)
+				return xaO2RwList(
+					args,
+					shad,
+					tenv,
+					sfenv,
+					cvenv,
+					alCons([]any{8, hd, shad, tenv, cvenv}, kstk),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			}
 		}
 	}
@@ -29943,7 +34023,17 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 			if (todo == nil) {
 				return xaO2RwCont(reverse(ndone), rem, mset, globs, ctxinfo)
 			} else {
-				return xaO2RwEval(alHead(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem), mset, globs, ctxinfo)
+				return xaO2RwEval(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					nth(5, fr),
+					nth(6, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			}
 		} else if alEqual(kind, 1) {
 			return xaO2RwCont(xaAppendFast(nth(1, fr), val), rem, mset, globs, ctxinfo)
@@ -29996,27 +34086,47 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 				ftenv := func() any { if alTruthy(isstar) { return ntenv }; return xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv) }()
 				fsf := func() any { if alTruthy(isstar) { return nsf }; return xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf) }()
 				fcv := func() any { if alTruthy(isstar) { return ncv }; return xaO2RwBindLetCvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv) }()
-				return xaO2RwList(body, fshad, ftenv, fsf, fcv, alCons([]any{9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs}, rem), mset, globs, ctxinfo)
+				return xaO2RwList(
+					body,
+					fshad,
+					ftenv,
+					fsf,
+					fcv,
+					alCons([]any{9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs}, rem),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			} else {
 				bn := alHead(btodo)
-				return xaO2RwEval(nth(1, bn), nshad, ntenv, nsf, ncv, alCons([]any{
-					2,
-					hd,
-					ndone,
-					alTail(btodo),
-					body,
-					alHead(bn),
+				return xaO2RwEval(
+					nth(1, bn),
 					nshad,
-					isstar,
-					oshad,
 					ntenv,
-					otenv,
 					nsf,
-					osf,
 					ncv,
-					ocv,
-					nrenvs,
-				}, rem), mset, globs, ctxinfo)
+					alCons([]any{
+						2,
+						hd,
+						ndone,
+						alTail(btodo),
+						body,
+						alHead(bn),
+						nshad,
+						isstar,
+						oshad,
+						ntenv,
+						otenv,
+						nsf,
+						osf,
+						ncv,
+						ocv,
+						nrenvs,
+					}, rem),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			}
 		} else if alEqual(kind, 3) {
 			ndone := alCons(val, nth(1, fr))
@@ -30024,7 +34134,17 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 			if (todo == nil) {
 				return xaO2RwCont(alCons(alSym("cond"), reverse(ndone)), rem, mset, globs, ctxinfo)
 			} else {
-				return xaO2RwList(alHead(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), alCons([]any{3, ndone, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem), mset, globs, ctxinfo)
+				return xaO2RwList(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					nth(5, fr),
+					nth(6, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			}
 		} else if alEqual(kind, 4) {
 			ncl := alCons(nth(3, fr), val)
@@ -30034,20 +34154,74 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 				return xaO2RwCont(reverse(ndone), rem, mset, globs, ctxinfo)
 			} else {
 				nxt := alHead(todo)
-				return xaO2RwList(alTail(nxt), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr)}, rem), mset, globs, ctxinfo)
+				return xaO2RwList(
+					alTail(nxt),
+					nth(4, fr),
+					nth(5, fr),
+					nth(6, fr),
+					nth(7, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr)}, rem),
+					mset,
+					globs,
+					ctxinfo,
+				)
 			}
 		} else if alEqual(kind, 5) {
-			return xaO2RwClauses(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), alCons([]any{10, nth(1, fr), val, nth(3, fr)}, rem), mset, globs, ctxinfo)
+			return xaO2RwClauses(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				nth(5, fr),
+				nth(6, fr),
+				alCons([]any{10, nth(1, fr), val, nth(3, fr)}, rem),
+				mset,
+				globs,
+				ctxinfo,
+			)
 		} else if alEqual(kind, 6) {
-			return xaO2RwList(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), alCons([]any{7, nth(1, fr), val}, rem), mset, globs, ctxinfo)
+			return xaO2RwList(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				nth(5, fr),
+				nth(6, fr),
+				alCons([]any{7, nth(1, fr), val}, rem),
+				mset,
+				globs,
+				ctxinfo,
+			)
 		} else if alEqual(kind, 7) {
 			return xaO2RwCont(xaO2SimplifyMvlet(nth(1, fr), nth(2, fr), val), rem, mset, globs, ctxinfo)
 		} else if alEqual(kind, 8) {
 			c1 := xaO2SimplifyCall(nth(1, fr), val, nth(2, fr))
 			exp := func() any { if (pairp(c1) && alEq(alHead(c1), nth(1, fr))) { return xaO2TryExpandCtorCall(alStr(nth(1, fr)), val, nth(2, fr), ctxinfo, nth(3, fr), nth(4, fr), mset) }; return nil }()
-			return xaO2RwCont(func() any { if (exp == nil) { return c1 }; return alTail(exp) }(), rem, mset, globs, ctxinfo)
+			return xaO2RwCont(
+				func() any { if (exp == nil) { return c1 }; return alTail(exp) }(),
+				rem,
+				mset,
+				globs,
+				ctxinfo,
+			)
 		} else if alEqual(kind, 9) {
-			return xaO2RwCont(xaO2SimplifyLetWith(nth(1, fr), nth(2, fr), nth(6, fr), nth(7, fr), val, mset, globs, nth(3, fr), nth(4, fr), nth(5, fr), ctxinfo), rem, mset, globs, ctxinfo)
+			return xaO2RwCont(
+				xaO2SimplifyLetWith(
+					nth(1, fr),
+					nth(2, fr),
+					nth(6, fr),
+					nth(7, fr),
+					val,
+					mset,
+					globs,
+					nth(3, fr),
+					nth(4, fr),
+					nth(5, fr),
+					ctxinfo,
+				),
+				rem,
+				mset,
+				globs,
+				ctxinfo,
+			)
 		} else {
 			return xaO2RwCont(xaO2SimplifyCase(nth(1, fr), nth(2, fr), val, nth(3, fr)), rem, mset, globs, ctxinfo)
 		}
@@ -30070,7 +34244,12 @@ func xaO2CtorParamIdx(s any, params any, idx any) any {
 func xaO2CtorSubstEval(expr any, params any, args any, kstk any) any {
 	if symbolp(expr) {
 		pi := xaO2CtorParamIdx(expr, params, 0)
-		return xaO2CtorSubstCont(func() any { if (pi == nil) { return expr }; return nth(pi, args) }(), kstk, params, args)
+		return xaO2CtorSubstCont(
+			func() any { if (pi == nil) { return expr }; return nth(pi, args) }(),
+			kstk,
+			params,
+			args,
+		)
 	} else if (pairp(expr) == nil) {
 		return xaO2CtorSubstCont(expr, kstk, params, args)
 	} else {
@@ -30347,7 +34526,10 @@ func xaO2AdtAccBodyP(b0 any, pname any, shad any) any {
 	} else {
 		args := alTail(b0)
 		if ((!(alEqual(xaListLen(args), 3))) ||
-			(xaO2CtorAllSymsUnshadP([]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"}, shad) == nil)) {
+			(xaO2CtorAllSymsUnshadP(
+				[]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"},
+				shad,
+			) == nil)) {
 			return nil
 		} else {
 			tst := nth(0, args)
@@ -30644,9 +34826,27 @@ func xaO2TryExpandCtorCall(hn any, args any, shad any, ctxinfo any, tenv any, cv
 						alEqual(xaListLen(ptypes), 1) &&
 						alTruthy(xaO2CtorLocalImmutSymP(alHead(args), tenv, mset)) &&
 						alTruthy(xaO2AdtAccBodyP(b0, alStr(alHead(params)), shad)) &&
-						alTruthy(xaO2CtorBodyHygienicP(b0, params, []any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"}, shad, tenv)) &&
+						alTruthy(xaO2CtorBodyHygienicP(
+							b0,
+							params,
+							[]any{"if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"},
+							shad,
+							tenv,
+						)) &&
 						alTruthy(xaO2CtorArgMatchP(alHead(args), alHead(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) &&
-						alTruthy(xaO2CtorFieldProvenP(alHead(args), nth(2, nth(2, b0)), rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs))) {
+						alTruthy(xaO2CtorFieldProvenP(
+							alHead(args),
+							nth(2, nth(2, b0)),
+							rtype,
+							shad,
+							tenv,
+							cvenv,
+							mset,
+							curfn,
+							ftypes,
+							stypes,
+							funs,
+						))) {
 						return alCons(alSym("expanded"), xaO2CtorSubstEval(b0, params, args, nil))
 					} else if (alEqual(arity, 1) &&
 						(!(fthit == nil)) &&
@@ -30660,14 +34860,41 @@ func xaO2TryExpandCtorCall(hn any, args any, shad any, ctxinfo any, tenv any, cv
 						alTruthy(xaO2CtorArgMatchP(alHead(args), alHead(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) &&
 						(alTruthy(xaO2CtorRetOkP(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs)) ||
 							(alEqual(bh, "vec-ref") &&
-								alTruthy(xaO2CtorFieldProvenP(alHead(args), nth(2, b0), rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs))))) {
+								alTruthy(xaO2CtorFieldProvenP(
+									alHead(args),
+									nth(2, b0),
+									rtype,
+									shad,
+									tenv,
+									cvenv,
+									mset,
+									curfn,
+									ftypes,
+									stypes,
+									funs,
+								))))) {
 						return alCons(alSym("expanded"), []any{alHead(b0), alHead(args), nth(2, b0)})
 					} else if (alEqual(arity, 1) &&
 						((fthit == nil) || alEqual(xaListLen(ptypes), 1)) &&
 						alTruthy(xaO2CtorLocalImmutSymP(alHead(args), tenv, mset)) &&
 						alTruthy(xaO2PredBodyP(b0, alStr(alHead(params)), shad)) &&
-						alTruthy(xaO2CtorBodyHygienicP(b0, params, []any{"and", "if", "vecp", "fx=", "vec-len", "eq", "vec-ref"}, shad, tenv)) &&
-						alTruthy(xaO2CtorArgMatchP(alHead(args), func() any { if (ptypes == nil) { return 0 }; return alHead(ptypes) }(), tenv, mset, curfn, ftypes, stypes, funs))) {
+						alTruthy(xaO2CtorBodyHygienicP(
+							b0,
+							params,
+							[]any{"and", "if", "vecp", "fx=", "vec-len", "eq", "vec-ref"},
+							shad,
+							tenv,
+						)) &&
+						alTruthy(xaO2CtorArgMatchP(
+							alHead(args),
+							func() any { if (ptypes == nil) { return 0 }; return alHead(ptypes) }(),
+							tenv,
+							mset,
+							curfn,
+							ftypes,
+							stypes,
+							funs,
+						))) {
 						return alCons(alSym("expanded"), xaO2CtorSubstEval(b0, params, args, nil))
 					} else {
 						return nil
@@ -30739,20 +34966,64 @@ func xaO2RwDefunsLoopMres(names any, funs any, globs any, fseed any, tfn any, ty
 		fchg := alTail(rw)
 		nfuns := func() any { if alTruthy(fchg) { return xaSbPut(fn, []any{nth(0, frec), nth(1, frec), params, nbody}, funs) }; return funs }()
 		nmres := func() any { if alTruthy(fchg) { return xaSbPut(fn, xaAnalyzeFnBodyWith(params, nbody), mresTbl) }; return mresTbl }()
-		return xaO2RwDefunsLoopMres(alTail(names), nfuns, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nmres, alOr(chg, func() any { return fchg }), utbl)
+		return xaO2RwDefunsLoopMres(
+			alTail(names),
+			nfuns,
+			globs,
+			fseed,
+			tfn,
+			typtbl,
+			totaltbl0,
+			noalloc0,
+			fncaps,
+			hasraw,
+			retcnts,
+			nmres,
+			alOr(chg, func() any { return fchg }),
+			utbl,
+		)
 	}
 }
 
 // Rewrites every module function under `-O2` and returns `(updated-funs . changed-p)` so unchanged modules
 // can reuse precomputed `noalloc`/`totaltbl` tables.
 func xaO2RwDefunsLoopChg(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, chg any, utbl any) any {
-	res := xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil, chg, utbl)
+	res := xaO2RwDefunsLoopMres(
+		names,
+		funs,
+		globs,
+		fseed,
+		tfn,
+		typtbl,
+		totaltbl0,
+		noalloc0,
+		fncaps,
+		hasraw,
+		retcnts,
+		nil,
+		chg,
+		utbl,
+	)
 	return alCons(nth(0, res), nth(1, res))
 }
 
 // Runs `-O2` AST simplification across every function in the module with initialized `tenv`, `sfenv`, and `ctxinfo`.
 func xaO2RwDefunsLoop(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, utbl any) any {
-	return alHead(xaO2RwDefunsLoopChg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, nil, nil, utbl))
+	return alHead(xaO2RwDefunsLoopChg(
+		names,
+		funs,
+		globs,
+		fseed,
+		tfn,
+		typtbl,
+		totaltbl0,
+		noalloc0,
+		fncaps,
+		hasraw,
+		nil,
+		nil,
+		utbl,
+	))
 }
 
 // Recognizes `(cdr vname)` when tracking FBIP linear-spine list traversal.
@@ -30787,7 +35058,13 @@ func xaO2LinPushSeq(xs any, tail any, active any, shad any, stk any) any {
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), tail, active, shad}, stk)
 	} else {
-		return xaO2LinPushSeq(alTail(xs), tail, active, shad, alCons([]any{alHead(xs), nil, active, shad}, stk))
+		return xaO2LinPushSeq(
+			alTail(xs),
+			tail,
+			active,
+			shad,
+			alCons([]any{alHead(xs), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -30796,7 +35073,12 @@ func xaO2LinPushAllNontail(xs any, active any, shad any, stk any) any {
 	if (xs == nil) {
 		return stk
 	} else {
-		return xaO2LinPushAllNontail(alTail(xs), active, shad, alCons([]any{alHead(xs), nil, active, shad}, stk))
+		return xaO2LinPushAllNontail(
+			alTail(xs),
+			active,
+			shad,
+			alCons([]any{alHead(xs), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -30809,9 +35091,21 @@ func xaO2LinPushCond(cls any, tail any, active any, shad any, stk any) any {
 		if (pairp(cl) == nil) {
 			return nil
 		} else if (alTail(cl) == nil) {
-			return xaO2LinPushCond(alTail(cls), tail, active, shad, alCons([]any{alHead(cl), nil, active, shad}, stk))
+			return xaO2LinPushCond(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				alCons([]any{alHead(cl), nil, active, shad}, stk),
+			)
 		} else {
-			return xaO2LinPushCond(alTail(cls), tail, active, shad, alCons([]any{alHead(cl), nil, active, shad}, xaO2LinPushSeq(alTail(cl), tail, active, shad, stk)))
+			return xaO2LinPushCond(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				alCons([]any{alHead(cl), nil, active, shad}, xaO2LinPushSeq(alTail(cl), tail, active, shad, stk)),
+			)
 		}
 	}
 }
@@ -30825,7 +35119,13 @@ func xaO2LinPushCase(cls any, tail any, active any, shad any, stk any) any {
 		if (pairp(cl) == nil) {
 			return nil
 		} else {
-			return xaO2LinPushCase(alTail(cls), tail, active, shad, xaO2LinPushSeq(alTail(cl), tail, active, shad, stk))
+			return xaO2LinPushCase(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				xaO2LinPushSeq(alTail(cl), tail, active, shad, stk),
+			)
 		}
 	}
 }
@@ -30955,7 +35255,14 @@ func xaO2LinPushOtherArgs(args any, idx any, k any, active any, shad any, stk an
 	} else if alEqual(idx, k) {
 		return xaO2LinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, stk)
 	} else {
-		return xaO2LinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, alCons([]any{alHead(args), nil, active, shad}, stk))
+		return xaO2LinPushOtherArgs(
+			alTail(args),
+			(idx + 1),
+			k,
+			active,
+			shad,
+			alCons([]any{alHead(args), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -30997,7 +35304,13 @@ func xaO2LinLoop(stk any, fname any, arity any, k any, hasReuse any) any {
 						return xaO2LinLoop(xaO2LinPushAllNontail(args, nil, shad, rem), fname, arity, k, hasReuse)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaO2LinLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(), fname, arity, k, hasReuse)
+					return xaO2LinLoop(
+						func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(),
+						fname,
+						arity,
+						k,
+						hasReuse,
+					)
 				} else if alEqual(hn, "if") {
 					return xaO2LinIf(args, tail, active, shad, rem, fname, arity, k, hasReuse)
 				} else if (alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "progn")) {
@@ -31013,7 +35326,13 @@ func xaO2LinLoop(stk any, fname any, arity any, k any, hasReuse any) any {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return nil
 					} else {
-						cr := xaO2LinPushCase(alTail(args), tail, active, shad, alCons([]any{alHead(args), nil, active, shad}, rem))
+						cr := xaO2LinPushCase(
+							alTail(args),
+							tail,
+							active,
+							shad,
+							alCons([]any{alHead(args), nil, active, shad}, rem),
+						)
 						if (cr == nil) {
 							return nil
 						} else {
@@ -31169,7 +35488,19 @@ func xaO2LinInitFlags(fname any, arity any, params any, idx any, allparams any, 
 		)
 		flg := func() any { if alTruthy(ok) { return 1 }; return 0 }()
 		nh := func() any { if alTruthy(ok) { return true }; return has1 }()
-		return xaO2LinInitFlags(fname, arity, alTail(params), (idx + 1), allparams, body, mset, cset, nh, alCons(flg, acc), bs)
+		return xaO2LinInitFlags(
+			fname,
+			arity,
+			alTail(params),
+			(idx + 1),
+			allparams,
+			body,
+			mset,
+			cset,
+			nh,
+			alCons(flg, acc),
+			bs,
+		)
 	}
 }
 
@@ -31400,7 +35731,12 @@ func xaO2LinScanLoop(stk any, curfn any, mod any, tbl any) any {
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaO2LinScanLoop(rem, curfn, mod, tbl)
 				} else if alEqual(hn, "case") {
-					return xaO2LinScanLoop(alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)), curfn, mod, tbl)
+					return xaO2LinScanLoop(
+						alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)),
+						curfn,
+						mod,
+						tbl,
+					)
 				} else if alEqual(hn, "let") {
 					bnds := alHead(args)
 					s1 := xaPushLetRhss(bnds, shad, rem)
@@ -31520,11 +35856,39 @@ func xaO2FreshVecP(expr any, shad any, mod any) any {
 			if alEqual(hn, "vec") {
 				return true
 			} else if alEqual(argc, 1) {
-				return xaStrIn(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list")
+				return xaStrIn(
+					hn,
+					"i64-vec-from-list",
+					"f64-vec-from-list",
+					"f32-vec-from-list",
+					"i32-vec-from-list",
+					"u8-vec-from-list",
+				)
 			} else if alEqual(argc, 2) {
-				return xaStrIn(hn, "i64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f32-vec-make", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-add", "u8-vec-make")
+				return xaStrIn(
+					hn,
+					"i64-vec-make",
+					"f64-vec-add",
+					"f64-vec-mul",
+					"f64-vec-scale",
+					"f32-vec-make",
+					"f32-vec-add",
+					"f32-vec-scale",
+					"i32-vec-make",
+					"i32-vec-add",
+					"u8-vec-make",
+				)
 			} else if alEqual(argc, 3) {
-				return xaStrIn(hn, "i64-vec-set", "vec-set", "f64-vec-set", "f64-vec-axpy", "f32-vec-set", "i32-vec-set", "u8-vec-set")
+				return xaStrIn(
+					hn,
+					"i64-vec-set",
+					"vec-set",
+					"f64-vec-set",
+					"f64-vec-axpy",
+					"f32-vec-set",
+					"i32-vec-set",
+					"u8-vec-set",
+				)
 			} else {
 				return nil
 			}
@@ -31539,7 +35903,13 @@ func xaO2VlinPushSeq(xs any, tail any, active any, shad any, stk any) any {
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), tail, active, shad}, stk)
 	} else {
-		return xaO2VlinPushSeq(alTail(xs), tail, active, shad, alCons([]any{alHead(xs), nil, active, shad}, stk))
+		return xaO2VlinPushSeq(
+			alTail(xs),
+			tail,
+			active,
+			shad,
+			alCons([]any{alHead(xs), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -31559,7 +35929,14 @@ func xaO2VlinPushOtherArgs(args any, idx any, k any, active any, shad any, stk a
 	} else if alEqual(idx, k) {
 		return xaO2VlinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, stk)
 	} else {
-		return xaO2VlinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, alCons([]any{alHead(args), nil, active, shad}, stk))
+		return xaO2VlinPushOtherArgs(
+			alTail(args),
+			(idx + 1),
+			k,
+			active,
+			shad,
+			alCons([]any{alHead(args), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -31573,7 +35950,13 @@ func xaO2VlinPushCond(cls any, tail any, active any, shad any, stk any) any {
 			return nil
 		} else {
 			s1 := func() any { if pairp(alTail(cl)) { return xaO2VlinPushSeq(alTail(cl), tail, active, shad, stk) }; return stk }()
-			return xaO2VlinPushCond(alTail(cls), tail, active, shad, alCons([]any{alHead(cl), nil, active, shad}, s1))
+			return xaO2VlinPushCond(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				alCons([]any{alHead(cl), nil, active, shad}, s1),
+			)
 		}
 	}
 }
@@ -31587,7 +35970,13 @@ func xaO2VlinPushCase(cls any, tail any, active any, shad any, stk any) any {
 		if (pairp(cl) == nil) {
 			return nil
 		} else {
-			return xaO2VlinPushCase(alTail(cls), tail, active, shad, xaO2VlinPushSeq(alTail(cl), tail, active, shad, stk))
+			return xaO2VlinPushCase(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				xaO2VlinPushSeq(alTail(cl), tail, active, shad, stk),
+			)
 		}
 	}
 }
@@ -31618,7 +36007,14 @@ func xaO2VlinLetstarStep(bnds any, lbody any, tail any, active any, shad any, re
 			v0 := alStr(alHead(b0))
 			nact := func() any { if (alTruthy(active) && alEqual(v0, active)) { return nil }; return active }()
 			nshad := xaAvlPut(v0, true, shad)
-			return xaO2VlinLetstarStep(alTail(bnds), lbody, tail, nact, nshad, alCons([]any{nth(1, b0), nil, active, shad}, rem))
+			return xaO2VlinLetstarStep(
+				alTail(bnds),
+				lbody,
+				tail,
+				nact,
+				nshad,
+				alCons([]any{nth(1, b0), nil, active, shad}, rem),
+			)
 		}
 	}
 }
@@ -31631,14 +36027,43 @@ func xaO2VlinSafeReadPush(hn any, args any, active any, shad any, funs any, rem 
 	} else {
 		argc := xaListLen(args)
 		if alEqual(argc, 1) {
-			if (alTruthy(xaStrIn(hn, "i64-vec-len", "i64-vec-sum", "vec-len", "f64-vec-len", "f64-vec-sum", "f64-vecp", "f32-vec-len", "f32-vec-sum", "f32-vecp", "i32-vec-len", "i32-vec-sum", "i32-vecp", "u8-vec-len", "u8-vec-sum", "u8-vecp", "len", "vecp", "i64-vecp")) &&
+			if (alTruthy(xaStrIn(
+					hn,
+					"i64-vec-len",
+					"i64-vec-sum",
+					"vec-len",
+					"f64-vec-len",
+					"f64-vec-sum",
+					"f64-vecp",
+					"f32-vec-len",
+					"f32-vec-sum",
+					"f32-vecp",
+					"i32-vec-len",
+					"i32-vec-sum",
+					"i32-vecp",
+					"u8-vec-len",
+					"u8-vec-sum",
+					"u8-vecp",
+					"len",
+					"vecp",
+					"i64-vecp",
+				)) &&
 				alTruthy(xaO2IsVarP(alHead(args), active))) {
 				return alCons(true, rem)
 			} else {
 				return nil
 			}
 		} else if alEqual(argc, 2) {
-			if alTruthy(xaStrIn(hn, "i64-vec-ref", "vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref", "at")) {
+			if alTruthy(xaStrIn(
+				hn,
+				"i64-vec-ref",
+				"vec-ref",
+				"f64-vec-ref",
+				"f32-vec-ref",
+				"i32-vec-ref",
+				"u8-vec-ref",
+				"at",
+			)) {
 				if alTruthy(xaO2IsVarP(alHead(args), active)) {
 					return alCons(true, alCons([]any{nth(1, args), nil, active, shad}, rem))
 				} else {
@@ -31745,16 +36170,37 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						return xaO2VlinLoop(xaO2VlinPushNontail(args, nil, shad, rem), fname, arity, k, funs, hasReuse)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaO2VlinLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(), fname, arity, k, funs, hasReuse)
+					return xaO2VlinLoop(
+						func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(),
+						fname,
+						arity,
+						k,
+						funs,
+						hasReuse,
+					)
 				} else if alEqual(hn, "if") {
 					argc := xaListLen(args)
 					if alEqual(argc, 2) {
 						s1 := alCons([]any{nth(1, args), tail, active, shad}, rem)
-						return xaO2VlinLoop(alCons([]any{alHead(args), nil, active, shad}, s1), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							alCons([]any{alHead(args), nil, active, shad}, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					} else if alEqual(argc, 3) {
 						s1 := alCons([]any{nth(2, args), tail, active, shad}, rem)
 						s2 := alCons([]any{nth(1, args), tail, active, shad}, s1)
-						return xaO2VlinLoop(alCons([]any{alHead(args), nil, active, shad}, s2), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							alCons([]any{alHead(args), nil, active, shad}, s2),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					} else {
 						return xaO2VlinLoop(xaO2VlinPushNontail(args, active, shad, rem), fname, arity, k, funs, hasReuse)
 					}
@@ -31771,7 +36217,13 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return nil
 					} else {
-						cr := xaO2VlinPushCase(alTail(args), tail, active, shad, alCons([]any{alHead(args), nil, active, shad}, rem))
+						cr := xaO2VlinPushCase(
+							alTail(args),
+							tail,
+							active,
+							shad,
+							alCons([]any{alHead(args), nil, active, shad}, rem),
+						)
 						if (cr == nil) {
 							return nil
 						} else {
@@ -31788,7 +36240,14 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						nact := func() any { if (alTruthy(active) && alTruthy(xaEuvBndsHasP(bnds, active))) { return nil }; return active }()
 						nshad := xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
 						s1 := xaO2VlinPushSeq(alTail(args), tail, nact, nshad, rem)
-						return xaO2VlinLoop(xaO2VlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, s1), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							xaO2VlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "let*") {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -31808,7 +36267,14 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						nact := func() any { if (alTruthy(active) && alTruthy(xaEuvSymInListP(alHead(args), active))) { return nil }; return active }()
 						nshad := xaSymSetAddList(alHead(args), shad)
 						s1 := xaO2VlinPushSeq(alTail(alTail(args)), tail, nact, nshad, rem)
-						return xaO2VlinLoop(alCons([]any{nth(1, args), nil, active, shad}, s1), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							alCons([]any{nth(1, args), nil, active, shad}, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "lambda") {
 					if ((pairp(args) == nil) ||
@@ -31818,7 +36284,14 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						return nil
 					} else {
 						nshad := xaSymSetAddList(alHead(args), shad)
-						return xaO2VlinLoop(xaO2VlinPushNontail(alTail(args), nil, nshad, rem), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							xaO2VlinPushNontail(alTail(args), nil, nshad, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "__xa_setq") {
 					if ((pairp(args) == nil) || (symbolp(alHead(args)) == nil) || (pairp(alTail(args)) == nil)) {
@@ -31826,7 +36299,14 @@ func xaO2VlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 					} else if (alTruthy(active) && alEqual(alStr(alHead(args)), active)) {
 						return nil
 					} else {
-						return xaO2VlinLoop(alCons([]any{nth(1, args), nil, active, shad}, rem), fname, arity, k, funs, hasReuse)
+						return xaO2VlinLoop(
+							alCons([]any{nth(1, args), nil, active, shad}, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else {
 					sr := func() any { if alTruthy(active) { return xaO2VlinSafeReadPush(hn, args, active, shad, funs, rem) }; return nil }()
@@ -31885,7 +36365,19 @@ func xaO2VlinInitFlags(fname any, arity any, params any, idx any, allparams any,
 		)
 		flg := func() any { if alTruthy(ok) { return 1 }; return 0 }()
 		nh := func() any { if alTruthy(ok) { return true }; return has1 }()
-		return xaO2VlinInitFlags(fname, arity, alTail(params), (idx + 1), allparams, body, mset, cset, nh, funs, alCons(flg, acc))
+		return xaO2VlinInitFlags(
+			fname,
+			arity,
+			alTail(params),
+			(idx + 1),
+			allparams,
+			body,
+			mset,
+			cset,
+			nh,
+			funs,
+			alCons(flg, acc),
+		)
 	}
 }
 
@@ -32012,7 +36504,12 @@ func xaO2VlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 				case alSym("quote"):
 					return xaO2VlinScanLoop(rem, curfn, mod, tbl)
 				case alSym("case"):
-					return xaO2VlinScanLoop(alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)), curfn, mod, tbl)
+					return xaO2VlinScanLoop(
+						alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)),
+						curfn,
+						mod,
+						tbl,
+					)
 				case alSym("let"):
 					bnds := alHead(args)
 					s1 := xaO2RlinPushRhss3(bnds, shad, lshad, rem)
@@ -32022,7 +36519,12 @@ func xaO2VlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 					return xaO2VlinScanLoop(xaO2RlinPush3(alTail(args), nshad, nlshad, s1), curfn, mod, tbl)
 				case alSym("let*"):
 					res := xaO2RlinScanLetstar(alHead(args), shad, lshad, rem)
-					return xaO2VlinScanLoop(xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)), curfn, mod, tbl)
+					return xaO2VlinScanLoop(
+						xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)),
+						curfn,
+						mod,
+						tbl,
+					)
 				case alSym("mv-let"):
 					s1 := alCons([]any{nth(1, args), shad, lshad}, rem)
 					nshad := xaSymSetAddList(alHead(args), shad)
@@ -32218,7 +36720,14 @@ func xaO2MlinPushSeq(xs any, tail any, active any, shad any, canread any, stk an
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), tail, active, shad, canread}, stk)
 	} else {
-		return xaO2MlinPushSeq(alTail(xs), tail, active, shad, canread, alCons([]any{alHead(xs), nil, active, shad, canread}, stk))
+		return xaO2MlinPushSeq(
+			alTail(xs),
+			tail,
+			active,
+			shad,
+			canread,
+			alCons([]any{alHead(xs), nil, active, shad, canread}, stk),
+		)
 	}
 }
 
@@ -32227,7 +36736,13 @@ func xaO2MlinPushNontail(xs any, active any, shad any, canread any, stk any) any
 	if (xs == nil) {
 		return stk
 	} else {
-		return xaO2MlinPushNontail(alTail(xs), active, shad, canread, alCons([]any{alHead(xs), nil, active, shad, canread}, stk))
+		return xaO2MlinPushNontail(
+			alTail(xs),
+			active,
+			shad,
+			canread,
+			alCons([]any{alHead(xs), nil, active, shad, canread}, stk),
+		)
 	}
 }
 
@@ -32238,9 +36753,21 @@ func xaO2MlinPushValues(args any, active any, shad any, stk any, seen any) any {
 	} else {
 		a := alHead(args)
 		if ((seen == nil) && alTruthy(xaO2IsVarP(a, active))) {
-			return xaO2MlinPushValues(alTail(args), active, shad, alCons([]any{a, true, active, shad, true}, stk), true)
+			return xaO2MlinPushValues(
+				alTail(args),
+				active,
+				shad,
+				alCons([]any{a, true, active, shad, true}, stk),
+				true,
+			)
 		} else {
-			return xaO2MlinPushValues(alTail(args), active, shad, alCons([]any{a, nil, active, shad, true}, stk), seen)
+			return xaO2MlinPushValues(
+				alTail(args),
+				active,
+				shad,
+				alCons([]any{a, nil, active, shad, true}, stk),
+				seen,
+			)
 		}
 	}
 }
@@ -32252,7 +36779,14 @@ func xaO2MlinPushOtherArgs(args any, idx any, k any, active any, shad any, stk a
 	} else if alEqual(idx, k) {
 		return xaO2MlinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, stk)
 	} else {
-		return xaO2MlinPushOtherArgs(alTail(args), (idx + 1), k, active, shad, alCons([]any{alHead(args), nil, active, shad, nil}, stk))
+		return xaO2MlinPushOtherArgs(
+			alTail(args),
+			(idx + 1),
+			k,
+			active,
+			shad,
+			alCons([]any{alHead(args), nil, active, shad, nil}, stk),
+		)
 	}
 }
 
@@ -32266,7 +36800,14 @@ func xaO2MlinPushCond(cls any, tail any, active any, shad any, canread any, stk 
 			return nil
 		} else {
 			s1 := func() any { if pairp(alTail(cl)) { return xaO2MlinPushSeq(alTail(cl), tail, active, shad, canread, stk) }; return stk }()
-			return xaO2MlinPushCond(alTail(cls), tail, active, shad, canread, alCons([]any{alHead(cl), nil, active, shad, canread}, s1))
+			return xaO2MlinPushCond(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				canread,
+				alCons([]any{alHead(cl), nil, active, shad, canread}, s1),
+			)
 		}
 	}
 }
@@ -32280,7 +36821,14 @@ func xaO2MlinPushCase(cls any, tail any, active any, shad any, canread any, stk 
 		if (pairp(cl) == nil) {
 			return nil
 		} else {
-			return xaO2MlinPushCase(alTail(cls), tail, active, shad, canread, xaO2MlinPushSeq(alTail(cl), tail, active, shad, canread, stk))
+			return xaO2MlinPushCase(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				canread,
+				xaO2MlinPushSeq(alTail(cl), tail, active, shad, canread, stk),
+			)
 		}
 	}
 }
@@ -32297,7 +36845,15 @@ func xaO2MlinLetstarStep(bnds any, lbody any, tail any, active any, shad any, ca
 			v0 := alStr(alHead(b0))
 			nact := func() any { if (alTruthy(active) && alEqual(v0, active)) { return nil }; return active }()
 			nshad := xaAvlPut(v0, true, shad)
-			return xaO2MlinLetstarStep(alTail(bnds), lbody, tail, nact, nshad, canread, alCons([]any{nth(1, b0), nil, active, shad, canread}, rem))
+			return xaO2MlinLetstarStep(
+				alTail(bnds),
+				lbody,
+				tail,
+				nact,
+				nshad,
+				canread,
+				alCons([]any{nth(1, b0), nil, active, shad, canread}, rem),
+			)
 		}
 	}
 }
@@ -32375,7 +36931,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 			hd := alHead(expr)
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
-				return xaO2MlinLoop(xaO2MlinPushNontail(expr, active, shad, canread, rem), fname, arity, k, funs, hasReuse)
+				return xaO2MlinLoop(
+					xaO2MlinPushNontail(expr, active, shad, canread, rem),
+					fname,
+					arity,
+					k,
+					funs,
+					hasReuse,
+				)
 			} else {
 				hn := alStr(hd)
 				if (alTruthy(active) && alEqual(hn, active)) {
@@ -32386,29 +36949,78 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 					if (alTruthy(active) && alTruthy(xaExprsUseVarP(args, active))) {
 						return nil
 					} else {
-						return xaO2MlinLoop(xaO2MlinPushNontail(args, nil, shad, canread, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(args, nil, shad, canread, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaO2MlinLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad, canread}, rem) }; return rem }(), fname, arity, k, funs, hasReuse)
+					return xaO2MlinLoop(
+						func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad, canread}, rem) }; return rem }(),
+						fname,
+						arity,
+						k,
+						funs,
+						hasReuse,
+					)
 				} else if alEqual(hn, "if") {
 					argc := xaListLen(args)
 					if alEqual(argc, 2) {
 						s1 := alCons([]any{nth(1, args), tail, active, shad, canread}, rem)
-						return xaO2MlinLoop(alCons([]any{alHead(args), nil, active, shad, canread}, s1), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							alCons([]any{alHead(args), nil, active, shad, canread}, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					} else if alEqual(argc, 3) {
 						s1 := alCons([]any{nth(2, args), tail, active, shad, canread}, rem)
 						s2 := alCons([]any{nth(1, args), tail, active, shad, canread}, s1)
-						return xaO2MlinLoop(alCons([]any{alHead(args), nil, active, shad, canread}, s2), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							alCons([]any{alHead(args), nil, active, shad, canread}, s2),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					} else {
-						return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(args, active, shad, canread, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if (alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "progn")) {
-					return xaO2MlinLoop(xaO2MlinPushSeq(args, tail, active, shad, canread, rem), fname, arity, k, funs, hasReuse)
+					return xaO2MlinLoop(
+						xaO2MlinPushSeq(args, tail, active, shad, canread, rem),
+						fname,
+						arity,
+						k,
+						funs,
+						hasReuse,
+					)
 				} else if alEqual(hn, "values") {
 					if (alTruthy(tail) && alTruthy(active) && alTruthy(canread)) {
 						return xaO2MlinLoop(xaO2MlinPushValues(args, active, shad, rem, nil), fname, arity, k, funs, hasReuse)
 					} else {
-						return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(args, active, shad, canread, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "cond") {
 					cr := xaO2MlinPushCond(args, tail, active, shad, canread, rem)
@@ -32421,7 +37033,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return nil
 					} else {
-						cr := xaO2MlinPushCase(alTail(args), tail, active, shad, canread, alCons([]any{alHead(args), nil, active, shad, canread}, rem))
+						cr := xaO2MlinPushCase(
+							alTail(args),
+							tail,
+							active,
+							shad,
+							canread,
+							alCons([]any{alHead(args), nil, active, shad, canread}, rem),
+						)
 						if (cr == nil) {
 							return nil
 						} else {
@@ -32438,7 +37057,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						nact := func() any { if (alTruthy(active) && alTruthy(xaEuvBndsHasP(bnds, active))) { return nil }; return active }()
 						nshad := xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
 						s1 := xaO2MlinPushSeq(alTail(args), tail, nact, nshad, canread, rem)
-						return xaO2MlinLoop(xaO2MlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, canread, s1), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, canread, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "let*") {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -32458,7 +37084,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						nact := func() any { if (alTruthy(active) && alTruthy(xaEuvSymInListP(alHead(args), active))) { return nil }; return active }()
 						nshad := xaSymSetAddList(alHead(args), shad)
 						s1 := xaO2MlinPushSeq(alTail(alTail(args)), tail, nact, nshad, canread, rem)
-						return xaO2MlinLoop(alCons([]any{nth(1, args), nil, active, shad, canread}, s1), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							alCons([]any{nth(1, args), nil, active, shad, canread}, s1),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "lambda") {
 					if ((pairp(args) == nil) ||
@@ -32468,7 +37101,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 						return nil
 					} else {
 						nshad := xaSymSetAddList(alHead(args), shad)
-						return xaO2MlinLoop(xaO2MlinPushNontail(alTail(args), nil, nshad, canread, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(alTail(args), nil, nshad, canread, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else if alEqual(hn, "__xa_setq") {
 					if ((pairp(args) == nil) || (symbolp(alHead(args)) == nil) || (pairp(alTail(args)) == nil)) {
@@ -32476,7 +37116,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 					} else if (alTruthy(active) && alEqual(alStr(alHead(args)), active)) {
 						return nil
 					} else {
-						return xaO2MlinLoop(alCons([]any{nth(1, args), nil, active, shad, canread}, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							alCons([]any{nth(1, args), nil, active, shad, canread}, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				} else {
 					sr := func() any { if alTruthy(active) { return xaO2MlinSafeReadPush(hn, args, active, shad, funs, canread, rem) }; return nil }()
@@ -32498,7 +37145,14 @@ func xaO2MlinLoop(stk any, fname any, arity any, k any, funs any, hasReuse any) 
 							}
 						}
 					} else {
-						return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse)
+						return xaO2MlinLoop(
+							xaO2MlinPushNontail(args, active, shad, canread, rem),
+							fname,
+							arity,
+							k,
+							funs,
+							hasReuse,
+						)
 					}
 				}
 			}
@@ -32535,7 +37189,19 @@ func xaO2MlinInitFlags(fname any, arity any, params any, idx any, allparams any,
 		)
 		flg := func() any { if alTruthy(ok) { return 1 }; return 0 }()
 		nh := func() any { if alTruthy(ok) { return true }; return has1 }()
-		return xaO2MlinInitFlags(fname, arity, alTail(params), (idx + 1), allparams, body, mset, cset, nh, funs, alCons(flg, acc))
+		return xaO2MlinInitFlags(
+			fname,
+			arity,
+			alTail(params),
+			(idx + 1),
+			allparams,
+			body,
+			mset,
+			cset,
+			nh,
+			funs,
+			alCons(flg, acc),
+		)
 	}
 }
 
@@ -32660,7 +37326,12 @@ func xaO2MlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaO2MlinScanLoop(rem, curfn, mod, tbl)
 				} else if alEqual(hn, "case") {
-					return xaO2MlinScanLoop(alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)), curfn, mod, tbl)
+					return xaO2MlinScanLoop(
+						alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)),
+						curfn,
+						mod,
+						tbl,
+					)
 				} else if alEqual(hn, "let") {
 					bnds := alHead(args)
 					s1 := xaO2RlinPushRhss3(bnds, shad, lshad, rem)
@@ -32670,7 +37341,12 @@ func xaO2MlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 					return xaO2MlinScanLoop(xaO2RlinPush3(alTail(args), nshad, nlshad, s1), curfn, mod, tbl)
 				} else if alEqual(hn, "let*") {
 					res := xaO2RlinScanLetstar(alHead(args), shad, lshad, rem)
-					return xaO2MlinScanLoop(xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)), curfn, mod, tbl)
+					return xaO2MlinScanLoop(
+						xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)),
+						curfn,
+						mod,
+						tbl,
+					)
 				} else if alEqual(hn, "mv-let") {
 					s1 := alCons([]any{nth(1, args), shad, lshad}, rem)
 					nshad := xaSymSetAddList(alHead(args), shad)
@@ -32773,7 +37449,13 @@ func xaO2RlinPushSeq(xs any, tail any, active any, shad any, stk any) any {
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), tail, active, shad}, stk)
 	} else {
-		return xaO2RlinPushSeq(alTail(xs), tail, active, shad, alCons([]any{alHead(xs), nil, active, shad}, stk))
+		return xaO2RlinPushSeq(
+			alTail(xs),
+			tail,
+			active,
+			shad,
+			alCons([]any{alHead(xs), nil, active, shad}, stk),
+		)
 	}
 }
 
@@ -32807,7 +37489,13 @@ func xaO2RlinPushCond(cls any, tail any, active any, shad any, stk any) any {
 			return nil
 		} else {
 			s1 := func() any { if pairp(alTail(cl)) { return xaO2RlinPushSeq(alTail(cl), tail, active, shad, stk) }; return stk }()
-			return xaO2RlinPushCond(alTail(cls), tail, active, shad, alCons([]any{alHead(cl), nil, active, shad}, s1))
+			return xaO2RlinPushCond(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				alCons([]any{alHead(cl), nil, active, shad}, s1),
+			)
 		}
 	}
 }
@@ -32821,7 +37509,13 @@ func xaO2RlinPushCase(cls any, tail any, active any, shad any, stk any) any {
 		if (pairp(cl) == nil) {
 			return nil
 		} else {
-			return xaO2RlinPushCase(alTail(cls), tail, active, shad, xaO2RlinPushSeq(alTail(cl), tail, active, shad, stk))
+			return xaO2RlinPushCase(
+				alTail(cls),
+				tail,
+				active,
+				shad,
+				xaO2RlinPushSeq(alTail(cl), tail, active, shad, stk),
+			)
 		}
 	}
 }
@@ -32838,7 +37532,14 @@ func xaO2RlinLetstarStep(bnds any, lbody any, tail any, active any, shad any, re
 			v0 := alStr(alHead(b0))
 			nact := func() any { if (alTruthy(active) && alEqual(v0, active)) { return nil }; return active }()
 			nshad := xaAvlPut(v0, true, shad)
-			return xaO2RlinLetstarStep(alTail(bnds), lbody, tail, nact, nshad, alCons([]any{nth(1, b0), nil, active, shad}, rem))
+			return xaO2RlinLetstarStep(
+				alTail(bnds),
+				lbody,
+				tail,
+				nact,
+				nshad,
+				alCons([]any{nth(1, b0), nil, active, shad}, rem),
+			)
 		}
 	}
 }
@@ -32978,7 +37679,13 @@ func xaO2RlinLoop(stk any, fname any, arity any, k any, hasRev any) any {
 						return xaO2RlinLoop(rem, fname, arity, k, hasRev)
 					}
 				} else if alEqual(hn, "__xa_uniq") {
-					return xaO2RlinLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(), fname, arity, k, hasRev)
+					return xaO2RlinLoop(
+						func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), tail, active, shad}, rem) }; return rem }(),
+						fname,
+						arity,
+						k,
+						hasRev,
+					)
 				} else if alEqual(hn, "if") {
 					argc := xaListLen(args)
 					if alEqual(argc, 2) {
@@ -33004,7 +37711,13 @@ func xaO2RlinLoop(stk any, fname any, arity any, k any, hasRev any) any {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return nil
 					} else {
-						cr := xaO2RlinPushCase(alTail(args), tail, active, shad, alCons([]any{alHead(args), nil, active, shad}, rem))
+						cr := xaO2RlinPushCase(
+							alTail(args),
+							tail,
+							active,
+							shad,
+							alCons([]any{alHead(args), nil, active, shad}, rem),
+						)
 						if (cr == nil) {
 							return nil
 						} else {
@@ -33022,7 +37735,13 @@ func xaO2RlinLoop(stk any, fname any, arity any, k any, hasRev any) any {
 						nact := func() any { if alTruthy(xaEuvSymInListP(bnames, active)) { return nil }; return active }()
 						nshad := xaSymSetAddList(bnames, shad)
 						s1 := xaO2RlinPushSeq(alTail(args), tail, nact, nshad, rem)
-						return xaO2RlinLoop(xaO2RlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, s1), fname, arity, k, hasRev)
+						return xaO2RlinLoop(
+							xaO2RlinPushNontail(xaO2CollectRhss(bnds, nil), active, shad, s1),
+							fname,
+							arity,
+							k,
+							hasRev,
+						)
 					}
 				} else if alEqual(hn, "let*") {
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -33176,7 +37895,18 @@ func xaO2RlinInitFlags(fname any, arity any, params any, idx any, allparams any,
 		)
 		flg := func() any { if alTruthy(ok) { return 1 }; return 0 }()
 		nh := func() any { if alTruthy(ok) { return true }; return has1 }()
-		return xaO2RlinInitFlags(fname, arity, alTail(params), (idx + 1), allparams, body, mset, cset, nh, alCons(flg, acc))
+		return xaO2RlinInitFlags(
+			fname,
+			arity,
+			alTail(params),
+			(idx + 1),
+			allparams,
+			body,
+			mset,
+			cset,
+			nh,
+			alCons(flg, acc),
+		)
 	}
 }
 
@@ -33357,7 +38087,12 @@ func xaO2RlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaO2RlinScanLoop(rem, curfn, mod, tbl)
 				} else if alEqual(hn, "case") {
-					return xaO2RlinScanLoop(alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)), curfn, mod, tbl)
+					return xaO2RlinScanLoop(
+						alCons([]any{alHead(args), shad, lshad}, xaO2RlinPushCase3(alTail(args), shad, lshad, rem)),
+						curfn,
+						mod,
+						tbl,
+					)
 				} else if alEqual(hn, "let") {
 					bnds := alHead(args)
 					s1 := xaO2RlinPushRhss3(bnds, shad, lshad, rem)
@@ -33367,7 +38102,12 @@ func xaO2RlinScanLoop(stk any, curfn any, mod any, tbl any) any {
 					return xaO2RlinScanLoop(xaO2RlinPush3(alTail(args), nshad, nlshad, s1), curfn, mod, tbl)
 				} else if alEqual(hn, "let*") {
 					res := xaO2RlinScanLetstar(alHead(args), shad, lshad, rem)
-					return xaO2RlinScanLoop(xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)), curfn, mod, tbl)
+					return xaO2RlinScanLoop(
+						xaO2RlinPush3(alTail(args), nth(0, res), nth(1, res), nth(2, res)),
+						curfn,
+						mod,
+						tbl,
+					)
 				} else if alEqual(hn, "mv-let") {
 					s1 := alCons([]any{nth(1, args), shad, lshad}, rem)
 					nshad := xaSymSetAddList(alHead(args), shad)
@@ -33489,7 +38229,47 @@ func xaO2ModHasRawStructP(mod any) any {
 
 // Unary builtins guaranteed never to allocate heap memory or trigger GC.
 func xaO2NoallocBuiltin1P(hn any) any {
-	return xaStrIn(hn, "car", "cdr", "cadr", "cddr", "caar", "cdar", "null", "not", "pairp", "symbolp", "stringp", "numberp", "vecp", "mapp", "slicep", "pidp", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "fx-", "string-length", "vec-len", "map-len", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "len", "length", "char-code")
+	return xaStrIn(
+		hn,
+		"car",
+		"cdr",
+		"cadr",
+		"cddr",
+		"caar",
+		"cdar",
+		"null",
+		"not",
+		"pairp",
+		"symbolp",
+		"stringp",
+		"numberp",
+		"vecp",
+		"mapp",
+		"slicep",
+		"pidp",
+		"f64p",
+		"i64-vecp",
+		"f64-vecp",
+		"f32-vecp",
+		"i32-vecp",
+		"u8-vecp",
+		"functionp",
+		"futurep",
+		"fx-",
+		"string-length",
+		"vec-len",
+		"map-len",
+		"slice-len",
+		"i64-vec-len",
+		"f64-vec-len",
+		"f32-vec-len",
+		"i32-vec-len",
+		"u8-vec-len",
+		"u8-vec-sum",
+		"len",
+		"length",
+		"char-code",
+	)
 }
 
 // Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
@@ -33498,7 +38278,31 @@ func xaO2NoallocBuiltin2P(hn any, args any, hasraw any) any {
 	if alEqual(hn, "vec-ref") {
 		return alEqual(nth(1, args), 0)
 	} else {
-		return xaStrIn(hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i32-vec-ref", "u8-vec-ref")
+		return xaStrIn(
+			hn,
+			"eq",
+			"fx+",
+			"fx-",
+			"fx*",
+			"fx/",
+			"fxmod",
+			"fx<",
+			"fx>",
+			"fx<=",
+			"fx>=",
+			"fx=",
+			"fxand",
+			"fxor",
+			"fxxor",
+			"fxshl",
+			"fxshr",
+			"char-code-at",
+			"byte",
+			"bytes-skip-ws",
+			"bytes-scan-atom",
+			"i32-vec-ref",
+			"u8-vec-ref",
+		)
 	}
 }
 
@@ -33722,7 +38526,14 @@ func xaO2NoallocSeedWith(names any, funs any, hasraw any, mresTbl any, cands any
 				if ((alHead(mres) == nil) &&
 					(nth(1, mres) == nil) &&
 					alTruthy(xaO2NoallocBodyOkP(params, body, funs, nil, hasraw))) {
-					return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, xaSbPut(fn, true, cands), alCons(fn, candlist))
+					return xaO2NoallocSeedWith(
+						alTail(names),
+						funs,
+						hasraw,
+						mresTbl,
+						xaSbPut(fn, true, cands),
+						alCons(fn, candlist),
+					)
 				} else {
 					return xaO2NoallocSeedWith(alTail(names), funs, hasraw, mresTbl, cands, candlist)
 				}
@@ -33749,7 +38560,15 @@ func xaO2NoallocFixptStep(todo any, funs any, curset any, hasraw any, nextset an
 		fn := alHead(todo)
 		frec := xaSbGetVal(fn, funs)
 		if alTruthy(xaO2NoallocBodyOkP(nth(2, frec), nth(3, frec), funs, curset, hasraw)) {
-			return xaO2NoallocFixptStep(alTail(todo), funs, curset, hasraw, xaSbPut(fn, true, nextset), alCons(fn, nextlist), changed)
+			return xaO2NoallocFixptStep(
+				alTail(todo),
+				funs,
+				curset,
+				hasraw,
+				xaSbPut(fn, true, nextset),
+				alCons(fn, nextlist),
+				changed,
+			)
 		} else {
 			return xaO2NoallocFixptStep(alTail(todo), funs, curset, hasraw, nextset, nextlist, true)
 		}
@@ -33801,14 +38620,34 @@ func xaO2TotalSeedCandsWith(names any, funs any, fncaps any, globs any, tfn any,
 					ptypes := func() any { if (fhit == nil) { return nil }; return alHead(fhit) }()
 					rtype := func() any { if (fhit == nil) { return 0 }; return alTail(fhit) }()
 					tenv0 := xaTypEnvBindParams(params, ptypes, nil)
-					retok := func() any { if ((rtype == nil) || alEqual(rtype, 0) || alEqual(rtype, "bool")) { return true }; return alEqual(xaTypInferVal(xaTypLastExpr(body), tenv0, []any{fn, ftypes, stypes, nth(2, mres), alSym("sound"), funs}), rtype) }()
+					retok := func() any {
+						if ((rtype == nil) || alEqual(rtype, 0) || alEqual(rtype, "bool")) {
+							return true
+						} else {
+							return alEqual(xaTypInferVal(
+								xaTypLastExpr(body),
+								tenv0,
+								[]any{fn, ftypes, stypes, nth(2, mres), alSym("sound"), funs},
+							), rtype)
+						}
+					}()
 					if (retok == nil) {
 						return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, acc)
 					} else {
 						lex0 := xaSymSetAddList(params, nil)
 						allowbig := xaO2RawI64CtorBodyP(fn, body, []any{ftypes, stypes})
 						sfenv0 := xaO2SfenvInitParams(params, ptypes, allowbig, nil, nil)
-						return xaO2TotalSeedCandsWith(alTail(names), funs, fncaps, globs, tfn, ftypes, stypes, mresTbl, alCons([]any{fn, body, lex0, tenv0, sfenv0, rtype}, acc))
+						return xaO2TotalSeedCandsWith(
+							alTail(names),
+							funs,
+							fncaps,
+							globs,
+							tfn,
+							ftypes,
+							stypes,
+							mresTbl,
+							alCons([]any{fn, body, lex0, tenv0, sfenv0, rtype}, acc),
+						)
 					}
 				}
 			}
@@ -33840,7 +38679,16 @@ func xaO2TotalCandOkP(it any, tset any, funs any, ftypes any, stypes any, globs 
 	rtype := nth(5, it)
 	tstate := []any{fn, ftypes, stypes, nil, alSym("sound"), funs}
 	return alAnd(
-		xaO2TfLoop(xaO2TfPushXs(body, lex0, tenv0, sfenv0, nil), tset, tstate, funs, ftypes, stypes, globs, nil),
+		xaO2TfLoop(
+			xaO2TfPushXs(body, lex0, tenv0, sfenv0, nil),
+			tset,
+			tstate,
+			funs,
+			ftypes,
+			stypes,
+			globs,
+			nil,
+		),
 		func() any {
 			return alOr(
 				(!(alEqual(rtype, 1))),
@@ -33876,9 +38724,29 @@ func xaO2TotalRoundStep(todo any, curset any, funs any, ftypes any, stypes any, 
 		it := alHead(todo)
 		fn := nth(0, it)
 		if alTruthy(xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs)) {
-			return xaO2TotalRoundStep(alTail(todo), curset, funs, ftypes, stypes, globs, xaSbPut(fn, true, nextset), remcands, true)
+			return xaO2TotalRoundStep(
+				alTail(todo),
+				curset,
+				funs,
+				ftypes,
+				stypes,
+				globs,
+				xaSbPut(fn, true, nextset),
+				remcands,
+				true,
+			)
 		} else {
-			return xaO2TotalRoundStep(alTail(todo), curset, funs, ftypes, stypes, globs, nextset, alCons(it, remcands), changed)
+			return xaO2TotalRoundStep(
+				alTail(todo),
+				curset,
+				funs,
+				ftypes,
+				stypes,
+				globs,
+				nextset,
+				alCons(it, remcands),
+				changed,
+			)
 		}
 	}
 }
@@ -33906,7 +38774,17 @@ func xaO2ComputeTotaltblWith(mod any, mresTbl any) any {
 	tt := xaCmodTyptbl(mod)
 	ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	cands := xaO2TotalSeedCandsWith(names, funs, xaCmodFncaps(mod), globs, xaCmodTraceFn(mod), ftypes, stypes, mresTbl, nil)
+	cands := xaO2TotalSeedCandsWith(
+		names,
+		funs,
+		xaCmodFncaps(mod),
+		globs,
+		xaCmodTraceFn(mod),
+		ftypes,
+		stypes,
+		mresTbl,
+		nil,
+	)
 	if (cands == nil) {
 		return nil
 	} else {
@@ -34197,7 +39075,14 @@ func xaO2BceNarrowCmpLt(cop any, isfx any, e1 any, e2 any, benv any, funs any, m
 		isfix := alOr(isfx, func() any { return xaO2BceKnownFixP(nm, benv) })
 		if (numberp(e2) && alTruthy(xaFixnumFits(e2))) {
 			ub := func() any { if alEq(cop, alSym("lt")) { return (e2 - 1) }; return e2 }()
-			return xaO2BceEnvMk(shad, ntenv, ge0, lelen, ltbnd, func() any { if alTruthy(isfix) { return xaO2BceAddMaxk(nm, ub, maxk) }; return maxk }())
+			return xaO2BceEnvMk(
+				shad,
+				ntenv,
+				ge0,
+				lelen,
+				ltbnd,
+				func() any { if alTruthy(isfix) { return xaO2BceAddMaxk(nm, ub, maxk) }; return maxk }(),
+			)
 		} else if symbolp(e2) {
 			nltb := func() any { if (xaSbHasP(alStr(e2), mset) == nil) { return xaO2BceAddLtbnd(nm, alCons(alSym("var"), alStr(e2)), ltbnd) }; return ltbnd }()
 			return xaO2BceEnvMk(shad, ntenv, ge0, lelen, nltb, maxk)
@@ -34205,7 +39090,14 @@ func xaO2BceNarrowCmpLt(cop any, isfx any, e1 any, e2 any, benv any, funs any, m
 			lc := xaO2BceLenCallVar(e2, shad, funs, mset)
 			if (!(lc == nil)) {
 				nlel := func() any { if alTruthy(isfix) { return xaO2BceAddLelen(nm, alTail(lc), lelen) }; return lelen }()
-				return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, alCons(alSym("len"), alTail(lc)), ltbnd), maxk)
+				return xaO2BceEnvMk(
+					shad,
+					ntenv,
+					ge0,
+					nlel,
+					xaO2BceAddLtbnd(nm, alCons(alSym("len"), alTail(lc)), ltbnd),
+					maxk,
+				)
 			} else if (pairp(e2) && symbolp(alHead(e2)) && alEqual(xaListLen(alTail(e2)), 2)) {
 				rhn := alStr(alHead(e2))
 				if ((alEqual(rhn, "fx-") || alEqual(rhn, "-")) && alTruthy(xaO2BceUnshadBiP(rhn, shad, funs))) {
@@ -34215,11 +39107,25 @@ func xaO2BceNarrowCmpLt(cop any, isfx any, e1 any, e2 any, benv any, funs any, m
 						rlc := xaO2BceLenCallVar(ra0, shad, funs, mset)
 						if (!(rlc == nil)) {
 							nlel := func() any { if alTruthy(isfix) { return xaO2BceAddLelen(nm, alTail(rlc), lelen) }; return lelen }()
-							return xaO2BceEnvMk(shad, ntenv, ge0, nlel, xaO2BceAddLtbnd(nm, alCons(alSym("len"), alTail(rlc)), ltbnd), maxk)
+							return xaO2BceEnvMk(
+								shad,
+								ntenv,
+								ge0,
+								nlel,
+								xaO2BceAddLtbnd(nm, alCons(alSym("len"), alTail(rlc)), ltbnd),
+								maxk,
+							)
 						} else if (symbolp(ra0) &&
 							(xaSbHasP(alStr(ra0), mset) == nil) &&
 							alTruthy(xaO2BceAvlTrue(alStr(ra0), ge0))) {
-							return xaO2BceEnvMk(shad, ntenv, ge0, lelen, xaO2BceAddLtbnd(nm, alCons(alSym("var"), alStr(ra0)), ltbnd), maxk)
+							return xaO2BceEnvMk(
+								shad,
+								ntenv,
+								ge0,
+								lelen,
+								xaO2BceAddLtbnd(nm, alCons(alSym("var"), alStr(ra0)), ltbnd),
+								maxk,
+							)
 						} else {
 							return xaO2BceEnvMk(shad, ntenv, ge0, lelen, ltbnd, maxk)
 						}
@@ -34251,7 +39157,14 @@ func xaO2BceNarrowCmpEq(isfx any, e1 any, e2 any, benv any, funs any, mset any) 
 		nm := alStr(e1)
 		ntenv := func() any { if alTruthy(isfx) { return xaAvlPut(nm, 1, tenv) }; return tenv }()
 		if (alTruthy(isfx) || alTruthy(xaO2BceKnownFixP(nm, benv))) {
-			return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), lelen, xaO2BceEnvLtbnd(benv), xaO2BceAddMaxk(nm, e2, maxk))
+			return xaO2BceEnvMk(
+				shad,
+				ntenv,
+				xaAvlPut(nm, true, ge0),
+				lelen,
+				xaO2BceEnvLtbnd(benv),
+				xaO2BceAddMaxk(nm, e2, maxk),
+			)
 		} else {
 			return benv
 		}
@@ -34263,7 +39176,14 @@ func xaO2BceNarrowCmpEq(isfx any, e1 any, e2 any, benv any, funs any, mset any) 
 		nm := alStr(e2)
 		ntenv := func() any { if alTruthy(isfx) { return xaAvlPut(nm, 1, tenv) }; return tenv }()
 		if (alTruthy(isfx) || alTruthy(xaO2BceKnownFixP(nm, benv))) {
-			return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), lelen, xaO2BceEnvLtbnd(benv), xaO2BceAddMaxk(nm, e1, maxk))
+			return xaO2BceEnvMk(
+				shad,
+				ntenv,
+				xaAvlPut(nm, true, ge0),
+				lelen,
+				xaO2BceEnvLtbnd(benv),
+				xaO2BceAddMaxk(nm, e1, maxk),
+			)
 		} else {
 			return benv
 		}
@@ -34273,7 +39193,14 @@ func xaO2BceNarrowCmpEq(isfx any, e1 any, e2 any, benv any, funs any, mset any) 
 			nm := alStr(e1)
 			ntenv := func() any { if alTruthy(isfx) { return xaAvlPut(nm, 1, tenv) }; return tenv }()
 			if (alTruthy(isfx) || alTruthy(xaO2BceKnownFixP(nm, benv))) {
-				return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), xaO2BceAddLelen(nm, alTail(lc2), lelen), xaO2BceEnvLtbnd(benv), maxk)
+				return xaO2BceEnvMk(
+					shad,
+					ntenv,
+					xaAvlPut(nm, true, ge0),
+					xaO2BceAddLelen(nm, alTail(lc2), lelen),
+					xaO2BceEnvLtbnd(benv),
+					maxk,
+				)
 			} else {
 				return benv
 			}
@@ -34283,7 +39210,14 @@ func xaO2BceNarrowCmpEq(isfx any, e1 any, e2 any, benv any, funs any, mset any) 
 				nm := alStr(e2)
 				ntenv := func() any { if alTruthy(isfx) { return xaAvlPut(nm, 1, tenv) }; return tenv }()
 				if (alTruthy(isfx) || alTruthy(xaO2BceKnownFixP(nm, benv))) {
-					return xaO2BceEnvMk(shad, ntenv, xaAvlPut(nm, true, ge0), xaO2BceAddLelen(nm, alTail(lc1), lelen), xaO2BceEnvLtbnd(benv), maxk)
+					return xaO2BceEnvMk(
+						shad,
+						ntenv,
+						xaAvlPut(nm, true, ge0),
+						xaO2BceAddLelen(nm, alTail(lc1), lelen),
+						xaO2BceEnvLtbnd(benv),
+						maxk,
+					)
 				} else {
 					return benv
 				}
@@ -34332,7 +39266,14 @@ func xaO2BceNarrowLoop(wl any, benv any, funs any, mset any) any {
 			} else {
 				pt := func() any { if (alTruthy(wt) && pairp(args) && (alTail(args) == nil)) { return xaO2BcePredTyp(hn) }; return nil }()
 				if ((!(pt == nil)) && symbolp(alHead(args)) && (xaSbHasP(alStr(alHead(args)), mset) == nil)) {
-					nbenv := xaO2BceEnvMk(shad, xaAvlPut(alStr(alHead(args)), pt, xaO2BceEnvTenv(benv)), xaO2BceEnvGe0(benv), xaO2BceEnvLelen(benv), xaO2BceEnvLtbnd(benv), xaO2BceEnvMaxk(benv))
+					nbenv := xaO2BceEnvMk(
+						shad,
+						xaAvlPut(alStr(alHead(args)), pt, xaO2BceEnvTenv(benv)),
+						xaO2BceEnvGe0(benv),
+						xaO2BceEnvLelen(benv),
+						xaO2BceEnvLtbnd(benv),
+						xaO2BceEnvMaxk(benv),
+					)
 					return xaO2BceNarrowLoop(rem, nbenv, funs, mset)
 				} else if alEqual(xaListLen(args), 2) {
 					cop := xaO2BceCmpOp(hn, wt)
@@ -34608,7 +39549,11 @@ func xaO2BceFilterLelenVals(vs any, badset any, acc any) any {
 		return reverse(acc)
 	} else {
 		v := alHead(vs)
-		return xaO2BceFilterLelenVals(alTail(vs), badset, func() any { if (xaSbHasP(v, badset) == nil) { return alCons(v, acc) }; return acc }())
+		return xaO2BceFilterLelenVals(
+			alTail(vs),
+			badset,
+			func() any { if (xaSbHasP(v, badset) == nil) { return alCons(v, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -34618,7 +39563,11 @@ func xaO2BceFilterLtbndVals(bs any, badset any, acc any) any {
 		return reverse(acc)
 	} else {
 		b := alHead(bs)
-		return xaO2BceFilterLtbndVals(alTail(bs), badset, func() any { if (xaSbHasP(alTail(b), badset) == nil) { return alCons(b, acc) }; return acc }())
+		return xaO2BceFilterLtbndVals(
+			alTail(bs),
+			badset,
+			func() any { if (xaSbHasP(alTail(b), badset) == nil) { return alCons(b, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -34678,7 +39627,14 @@ func xaO2BcePurgeTargetsBenv(names any, benv any) any {
 			if (alEq(nlel, olel) && alEq(nltb, oltb)) {
 				return benv
 			} else {
-				return xaO2BceEnvMk(xaO2BceEnvShad(benv), xaO2BceEnvTenv(benv), xaO2BceEnvGe0(benv), nlel, nltb, xaO2BceEnvMaxk(benv))
+				return xaO2BceEnvMk(
+					xaO2BceEnvShad(benv),
+					xaO2BceEnvTenv(benv),
+					xaO2BceEnvGe0(benv),
+					nlel,
+					nltb,
+					xaO2BceEnvMaxk(benv),
+				)
 			}
 		}
 	}
@@ -34961,7 +39917,16 @@ func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, l
 	} else {
 		flg := alHead(flags)
 		if alEqual(flg, 0) {
-			return xaO2BceMergeSelfGe0(alTail(flags), alTail(args), pnames, pshad, benv, lepairs, funs, alCons(0, acc))
+			return xaO2BceMergeSelfGe0(
+				alTail(flags),
+				alTail(args),
+				pnames,
+				pshad,
+				benv,
+				lepairs,
+				funs,
+				alCons(0, acc),
+			)
 		} else {
 			a0 := alHead(args)
 			pn := alHead(pnames)
@@ -34981,7 +39946,16 @@ func xaO2BceMergeSelfGe0(flags any, args any, pnames any, pshad any, benv any, l
 					)
 				},
 			)
-			return xaO2BceMergeSelfGe0(alTail(flags), alTail(args), alTail(pnames), pshad, benv, lepairs, funs, alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc))
+			return xaO2BceMergeSelfGe0(
+				alTail(flags),
+				alTail(args),
+				alTail(pnames),
+				pshad,
+				benv,
+				lepairs,
+				funs,
+				alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc),
+			)
 		}
 	}
 }
@@ -34996,7 +39970,14 @@ func xaO2BceMergeExtGe0(flags any, args any, benv any, funs any, mset any, acc a
 			return xaO2BceMergeExtGe0(alTail(flags), alTail(args), benv, funs, mset, alCons(0, acc))
 		} else {
 			ok := xaO2BceArgGe0P(alHead(args), benv, funs, mset)
-			return xaO2BceMergeExtGe0(alTail(flags), alTail(args), benv, funs, mset, alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc))
+			return xaO2BceMergeExtGe0(
+				alTail(flags),
+				alTail(args),
+				benv,
+				funs,
+				mset,
+				alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc),
+			)
 		}
 	}
 }
@@ -35099,7 +40080,15 @@ func xaO2BcePushAndor(args any, isand any, benv any, pshad any, funs any, mset a
 	} else {
 		a0 := alHead(args)
 		nb := xaO2BceNarrow(a0, isand, benv, funs, mset)
-		return xaO2BcePushAndor(alTail(args), isand, nb, pshad, funs, mset, alCons([]any{a0, benv, pshad}, stk))
+		return xaO2BcePushAndor(
+			alTail(args),
+			isand,
+			nb,
+			pshad,
+			funs,
+			mset,
+			alCons([]any{a0, benv, pshad}, stk),
+		)
 	}
 }
 
@@ -35181,7 +40170,17 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 			hd := alHead(expr)
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
-				return xaO2BceScanLoop(xaO2BcePushList(expr, benv, pshad, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+				return xaO2BceScanLoop(
+					xaO2BcePushList(expr, benv, pshad, rem),
+					curfn,
+					mode,
+					tstate,
+					funs,
+					globs,
+					mset,
+					finfo,
+					tbl,
+				)
 			} else {
 				__xar_case_k := hd
 				switch __xar_case_k {
@@ -35190,19 +40189,69 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 				case alSym("if"):
 					argc := xaListLen(args)
 					if ((argc < 2) || (argc > 3)) {
-						return xaO2BceScanLoop(xaO2BcePushList(args, benv, pshad, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+						return xaO2BceScanLoop(
+							xaO2BcePushList(args, benv, pshad, rem),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl,
+						)
 					} else {
 						tst := alHead(args)
 						s1 := func() any { if (argc == 3) { return alCons([]any{nth(2, args), xaO2BceNarrow(tst, nil, benv, funs, mset), pshad}, rem) }; return rem }()
 						s2 := alCons([]any{nth(1, args), xaO2BceNarrow(tst, true, benv, funs, mset), pshad}, s1)
-						return xaO2BceScanLoop(alCons([]any{tst, benv, pshad}, s2), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+						return xaO2BceScanLoop(
+							alCons([]any{tst, benv, pshad}, s2),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl,
+						)
 					}
 				case alSym("and"):
-					return xaO2BceScanLoop(xaO2BcePushAndor(args, true, benv, pshad, funs, mset, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+					return xaO2BceScanLoop(
+						xaO2BcePushAndor(args, true, benv, pshad, funs, mset, rem),
+						curfn,
+						mode,
+						tstate,
+						funs,
+						globs,
+						mset,
+						finfo,
+						tbl,
+					)
 				case alSym("or"):
-					return xaO2BceScanLoop(xaO2BcePushAndor(args, nil, benv, pshad, funs, mset, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+					return xaO2BceScanLoop(
+						xaO2BcePushAndor(args, nil, benv, pshad, funs, mset, rem),
+						curfn,
+						mode,
+						tstate,
+						funs,
+						globs,
+						mset,
+						finfo,
+						tbl,
+					)
 				case alSym("cond"):
-					return xaO2BceScanLoop(xaO2BcePushCond(args, benv, pshad, funs, globs, mset, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+					return xaO2BceScanLoop(
+						xaO2BcePushCond(args, benv, pshad, funs, globs, mset, rem),
+						curfn,
+						mode,
+						tstate,
+						funs,
+						globs,
+						mset,
+						finfo,
+						tbl,
+					)
 				case alSym("case"):
 					s1 := func() any { if pairp(args) { return alCons([]any{alHead(args), benv, pshad}, xaO2BcePushCase(alTail(args), benv, pshad, rem)) }; return rem }()
 					return xaO2BceScanLoop(s1, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
@@ -35218,13 +40267,33 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 						nb0 := xaO2BceBindLetFacts(bnds, bnds, benv, b1, tstate, funs, mset)
 						nb := xaO2BcePurgeTargetsBenv(bnames, nb0)
 						s1 := xaO2BcePushList(alTail(args), nb, xaSymSetAddList(bnames, pshad), rem)
-						return xaO2BceScanLoop(xaO2BcePushList(xaO2CollectRhss(bnds, nil), benv, pshad, s1), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+						return xaO2BceScanLoop(
+							xaO2BcePushList(xaO2CollectRhss(bnds, nil), benv, pshad, s1),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl,
+						)
 					}
 				case alSym("let*"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
 					} else {
-						return xaO2BceScanLoop(xaO2BcePushLetstar(alHead(args), alTail(args), benv, pshad, tstate, funs, mset, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+						return xaO2BceScanLoop(
+							xaO2BcePushLetstar(alHead(args), alTail(args), benv, pshad, tstate, funs, mset, rem),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl,
+						)
 					}
 				case alSym("mv-let"):
 					if ((pairp(args) == nil) ||
@@ -35246,7 +40315,17 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 					} else {
 						ps := alHead(args)
 						nb := xaO2BceShadowNamesBenv(ps, mset, benv)
-						return xaO2BceScanLoop(xaO2BcePushList(alTail(args), nb, xaSymSetAddList(ps, pshad), rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+						return xaO2BceScanLoop(
+							xaO2BcePushList(alTail(args), nb, xaSymSetAddList(ps, pshad), rem),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl,
+						)
 					}
 				default:
 					hn := alStr(hd)
@@ -35258,17 +40337,57 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 								return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
 							} else {
 								s1 := xaO2BcePushList(alTail(args), xaO2BceNarrow(alHead(args), true, benv, funs, mset), pshad, rem)
-								return xaO2BceScanLoop(alCons([]any{alHead(args), benv, pshad}, s1), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+								return xaO2BceScanLoop(
+									alCons([]any{alHead(args), benv, pshad}, s1),
+									curfn,
+									mode,
+									tstate,
+									funs,
+									globs,
+									mset,
+									finfo,
+									tbl,
+								)
 							}
 						} else if (alEqual(hn, "__xa_setq") || alEqual(hn, "__xa_uniq")) {
-							return xaO2BceScanLoop(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), benv, pshad}, rem) }; return rem }(), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
+							return xaO2BceScanLoop(
+								func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), benv, pshad}, rem) }; return rem }(),
+								curfn,
+								mode,
+								tstate,
+								funs,
+								globs,
+								mset,
+								finfo,
+								tbl,
+							)
 						} else {
 							tbl2 := func() any { if (xaSbHasP(hn, shad) == nil) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl) }; return tbl }()
-							return xaO2BceScanLoop(xaO2BcePushList(args, benv, pshad, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl2)
+							return xaO2BceScanLoop(
+								xaO2BcePushList(args, benv, pshad, rem),
+								curfn,
+								mode,
+								tstate,
+								funs,
+								globs,
+								mset,
+								finfo,
+								tbl2,
+							)
 						}
 					} else {
 						tbl2 := func() any { if (xaSbHasP(hn, shad) == nil) { return xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl) }; return tbl }()
-						return xaO2BceScanLoop(xaO2BcePushList(args, benv, pshad, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl2)
+						return xaO2BceScanLoop(
+							xaO2BcePushList(args, benv, pshad, rem),
+							curfn,
+							mode,
+							tstate,
+							funs,
+							globs,
+							mset,
+							finfo,
+							tbl2,
+						)
 					}
 				}
 			}
@@ -35291,7 +40410,16 @@ func xaO2BceSeedLelen(pnames any, ptypes any, idx any, allnames any, alltypes an
 			(xaSbHasP(pn, mset) == nil) &&
 			(alEqual(pt, 0) || alEqual(pt, 1)))
 		nacc := func() any { if alTruthy(okj) { return xaO2BceSeedLelenK(idx, pn, allnames, alltypes, 0, mset, acc) }; return acc }()
-		return xaO2BceSeedLelen(alTail(pnames), rpt, (idx + 1), allnames, alltypes, mset, xaAvlPut(pn, true, seen), nacc)
+		return xaO2BceSeedLelen(
+			alTail(pnames),
+			rpt,
+			(idx + 1),
+			allnames,
+			alltypes,
+			mset,
+			xaAvlPut(pn, true, seen),
+			nacc,
+		)
 	}
 }
 
@@ -35324,7 +40452,15 @@ func xaO2BceSeedLelenK(j any, pnj any, klist any, ktypes any, k any, mset any, a
 				)
 			},
 		)
-		return xaO2BceSeedLelenK(j, pnj, alTail(klist), rptk, (k + 1), mset, func() any { if alTruthy(okk) { return alCons(alCons(j, k), acc) }; return acc }())
+		return xaO2BceSeedLelenK(
+			j,
+			pnj,
+			alTail(klist),
+			rptk,
+			(k + 1),
+			mset,
+			func() any { if alTruthy(okk) { return alCons(alCons(j, k), acc) }; return acc }(),
+		)
 	}
 }
 
@@ -35341,7 +40477,13 @@ func xaO2BceSeedGe0(pnames any, ptypes any, mset any, seen any, acc any) any {
 			(xaSbHasP(pn, seen) == nil) &&
 			(xaSbHasP(pn, mset) == nil) &&
 			(alEqual(pt, 0) || alEqual(pt, 1)))
-		return xaO2BceSeedGe0(alTail(pnames), rpt, mset, xaAvlPut(pn, true, seen), alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc))
+		return xaO2BceSeedGe0(
+			alTail(pnames),
+			rpt,
+			mset,
+			xaAvlPut(pn, true, seen),
+			alCons(func() any { if alTruthy(ok) { return 1 }; return 0 }(), acc),
+		)
 	}
 }
 
@@ -35365,7 +40507,18 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
 		if (frec == nil) {
-			return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
+			return xaO2BceInitCandsWith(
+				alTail(names),
+				mod,
+				hasexps,
+				expset,
+				tfn,
+				funs,
+				ftypes,
+				mresTbl,
+				finfo,
+				tbl,
+			)
 		} else {
 			fid := alHead(frec)
 			arity := nth(1, frec)
@@ -35382,7 +40535,18 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 				alTruthy(xaTraceMatchesP(tfn, fn)) ||
 				alEqual(fn, "xa-std-lparen") ||
 				alEqual(fn, "xa-std-rparen")) {
-				return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
+				return xaO2BceInitCandsWith(
+					alTail(names),
+					mod,
+					hasexps,
+					expset,
+					tfn,
+					funs,
+					ftypes,
+					mresTbl,
+					finfo,
+					tbl,
+				)
 			} else {
 				mhit := xaSbGetVal(fn, mresTbl)
 				mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
@@ -35393,13 +40557,35 @@ func xaO2BceInitCandsWith(names any, mod any, hasexps any, expset any, tfn any, 
 				le0 := xaO2BceSeedLelen(pnames, ptypes, 0, pnames, ptypes, mset, nil, nil)
 				ge0 := xaO2BceSeedGe0(pnames, ptypes, mset, nil, nil)
 				if ((le0 == nil) && (xaO2BceAnyGe0P(ge0) == nil)) {
-					return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl)
+					return xaO2BceInitCandsWith(
+						alTail(names),
+						mod,
+						hasexps,
+						expset,
+						tfn,
+						funs,
+						ftypes,
+						mresTbl,
+						finfo,
+						tbl,
+					)
 				} else {
 					shad0 := xaSymSetAddList(params, nil)
 					tenv0 := xaTypEnvBindParams(params, ptypes, nil)
 					nfinfo := xaSbPut(fn, []any{pnames, ptypes, mset, shad0, tenv0}, finfo)
 					ntbl := xaSbPut(fn, []any{nil, nil, le0, ge0}, tbl)
-					return xaO2BceInitCandsWith(alTail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, nfinfo, ntbl)
+					return xaO2BceInitCandsWith(
+						alTail(names),
+						mod,
+						hasexps,
+						expset,
+						tfn,
+						funs,
+						ftypes,
+						mresTbl,
+						nfinfo,
+						ntbl,
+					)
 				}
 			}
 		}
@@ -35417,7 +40603,11 @@ func xaO2BceSeedFnLelen(pairs any, pnames any, lelen any) any {
 		return lelen
 	} else {
 		pr := alHead(pairs)
-		return xaO2BceSeedFnLelen(alTail(pairs), pnames, xaO2BceAddLelen(nth(alHead(pr), pnames), nth(alTail(pr), pnames), lelen))
+		return xaO2BceSeedFnLelen(
+			alTail(pairs),
+			pnames,
+			xaO2BceAddLelen(nth(alHead(pr), pnames), nth(alTail(pr), pnames), lelen),
+		)
 	}
 }
 
@@ -35483,7 +40673,17 @@ func xaO2BceScanDefunsWith(names any, mode any, funs any, globs any, ftypes any,
 			}()
 			benv0 := xaO2BceFnBenv0(fn, funs, ftypes, tbl, finfo)
 			tstate := []any{fn, ftypes, stypes, mset, alSym("sound"), funs}
-			ntbl := xaO2BceScanLoop(xaO2BcePushList(body, benv0, nil, nil), fn, mode, tstate, funs, globs, mset, finfo, tbl)
+			ntbl := xaO2BceScanLoop(
+				xaO2BcePushList(body, benv0, nil, nil),
+				fn,
+				mode,
+				tstate,
+				funs,
+				globs,
+				mset,
+				finfo,
+				tbl,
+			)
 			return xaO2BceScanDefunsWith(alTail(names), mode, funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
 		}
 	}
@@ -35503,7 +40703,17 @@ func xaO2BceRunPassWith(names any, tops any, mode any, funs any, globs any, ftyp
 		tmset := xaTypScanMsetLoop(tops, nil)
 		benv0 := xaO2BceEnvMk(nil, nil, nil, nil, nil, nil)
 		tstate := []any{"", ftypes, stypes, tmset, alSym("sound"), funs}
-		return xaO2BceScanLoop(xaO2BcePushList(tops, benv0, nil, nil), "", mode, tstate, funs, globs, tmset, finfo, t1)
+		return xaO2BceScanLoop(
+			xaO2BcePushList(tops, benv0, nil, nil),
+			"",
+			mode,
+			tstate,
+			funs,
+			globs,
+			tmset,
+			finfo,
+			t1,
+		)
 	}
 }
 
@@ -35560,7 +40770,19 @@ func xaO2BceFixptDirtyWith(allnames any, dirty any, mode any, round any, funs an
 		if (ndirty == nil) {
 			return ntbl
 		} else {
-			return xaO2BceFixptDirtyWith(allnames, ndirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
+			return xaO2BceFixptDirtyWith(
+				allnames,
+				ndirty,
+				mode,
+				(round + 1),
+				funs,
+				globs,
+				ftypes,
+				stypes,
+				finfo,
+				mresTbl,
+				ntbl,
+			)
 		}
 	}
 }
@@ -35568,7 +40790,19 @@ func xaO2BceFixptDirtyWith(allnames any, dirty any, mode any, round any, funs an
 // Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), returning
 // the converged table or `nil` on cap overflow.
 func xaO2BceFixptDirty(allnames any, dirty any, mode any, round any, funs any, globs any, ftypes any, stypes any, finfo any, tbl any) any {
-	return xaO2BceFixptDirtyWith(allnames, dirty, mode, round, funs, globs, ftypes, stypes, finfo, nil, tbl)
+	return xaO2BceFixptDirtyWith(
+		allnames,
+		dirty,
+		mode,
+		round,
+		funs,
+		globs,
+		ftypes,
+		stypes,
+		finfo,
+		nil,
+		tbl,
+	)
 }
 
 // Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
@@ -35581,7 +40815,19 @@ func xaO2BceFixptWith(names any, tops any, mode any, round any, funs any, globs 
 		if (dirty == nil) {
 			return ntbl
 		} else {
-			return xaO2BceFixptDirtyWith(names, dirty, mode, (round + 1), funs, globs, ftypes, stypes, finfo, mresTbl, ntbl)
+			return xaO2BceFixptDirtyWith(
+				names,
+				dirty,
+				mode,
+				(round + 1),
+				funs,
+				globs,
+				ftypes,
+				stypes,
+				finfo,
+				mresTbl,
+				ntbl,
+			)
 		}
 	}
 }
@@ -35596,7 +40842,11 @@ func xaO2BceCollectGe0(pnames any, flags any, acc any) any {
 	if ((pnames == nil) || (flags == nil)) {
 		return reverse(acc)
 	} else {
-		return xaO2BceCollectGe0(alTail(pnames), alTail(flags), func() any { if alEqual(alHead(flags), 1) { return alCons(alHead(pnames), acc) }; return acc }())
+		return xaO2BceCollectGe0(
+			alTail(pnames),
+			alTail(flags),
+			func() any { if alEqual(alHead(flags), 1) { return alCons(alHead(pnames), acc) }; return acc }(),
+		)
 	}
 }
 
@@ -35606,7 +40856,11 @@ func xaO2BceCollectLelen(pnames any, pairs any, acc any) any {
 		return reverse(acc)
 	} else {
 		pr := alHead(pairs)
-		return xaO2BceCollectLelen(pnames, alTail(pairs), alCons(alCons(nth(alHead(pr), pnames), nth(alTail(pr), pnames)), acc))
+		return xaO2BceCollectLelen(
+			pnames,
+			alTail(pairs),
+			alCons(alCons(nth(alHead(pr), pnames), nth(alTail(pr), pnames)), acc),
+		)
 	}
 }
 
@@ -35642,14 +40896,37 @@ func xaO2ComputeBcetblWith(mod any, hasexps any, expset any, mresTbl any) any {
 	tt := xaCmodTyptbl(mod)
 	ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	sr := xaO2BceInitCandsWith(names, mod, hasexps, expset, xaCmodTraceFn(mod), funs, ftypes, mresTbl, nil, nil)
+	sr := xaO2BceInitCandsWith(
+		names,
+		mod,
+		hasexps,
+		expset,
+		xaCmodTraceFn(mod),
+		funs,
+		ftypes,
+		mresTbl,
+		nil,
+		nil,
+	)
 	finfo := alHead(sr)
 	tbl0 := alTail(sr)
 	if (tbl0 == nil) {
 		return nil
 	} else {
 		tops := xaCmodXcmtops(mod)
-		tbl1 := xaO2BceFixptWith(names, tops, alSym("both"), 0, funs, globs, ftypes, stypes, finfo, mresTbl, tbl0)
+		tbl1 := xaO2BceFixptWith(
+			names,
+			tops,
+			alSym("both"),
+			0,
+			funs,
+			globs,
+			ftypes,
+			stypes,
+			finfo,
+			mresTbl,
+			tbl0,
+		)
 		if (tbl1 == nil) {
 			return nil
 		} else {
@@ -35672,12 +40949,40 @@ func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fsee
 	} else {
 		fn := alHead(names)
 		if (xaFpCanSeedP(fn, mod, hasexps, expset) == nil) {
-			return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
+			return xaO2FbipSeedAll(
+				alTail(names),
+				mod,
+				funs,
+				hasexps,
+				expset,
+				fseed,
+				doC,
+				doR,
+				mresTbl,
+				c0,
+				v0,
+				m0,
+				r0,
+			)
 		} else {
 			frec := xaSbGetVal(fn, funs)
 			arity := nth(1, frec)
 			if alEqual(arity, 0) {
-				return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
+				return xaO2FbipSeedAll(
+					alTail(names),
+					mod,
+					funs,
+					hasexps,
+					expset,
+					fseed,
+					doC,
+					doR,
+					mresTbl,
+					c0,
+					v0,
+					m0,
+					r0,
+				)
 			} else {
 				params := nth(2, frec)
 				body := nth(3, frec)
@@ -35692,7 +40997,21 @@ func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fsee
 						return alOr(needV, func() any { return alOr(needM, func() any { return needR }) })
 					},
 				) == nil) {
-					return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, c0, v0, m0, r0)
+					return xaO2FbipSeedAll(
+						alTail(names),
+						mod,
+						funs,
+						hasexps,
+						expset,
+						fseed,
+						doC,
+						doR,
+						mresTbl,
+						c0,
+						v0,
+						m0,
+						r0,
+					)
 				} else {
 					mhit := xaSbGetVal(fn, mresTbl)
 					mres := func() any { if (!(mhit == nil)) { return mhit }; return xaAnalyzeFnBodyWith(params, body) }()
@@ -35747,7 +41066,21 @@ func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fsee
 							return r0
 						}
 					}()
-					return xaO2FbipSeedAll(alTail(names), mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, nc, nv, nm, nr)
+					return xaO2FbipSeedAll(
+						alTail(names),
+						mod,
+						funs,
+						hasexps,
+						expset,
+						fseed,
+						doC,
+						doR,
+						mresTbl,
+						nc,
+						nv,
+						nm,
+						nr,
+					)
 				}
 			}
 		}
@@ -35805,7 +41138,18 @@ func xaO2ComputeLintblMres(mod any, reuse any, noalloc0 any, totaltbl0 any, fsee
 	mcand := nth(2, seeds)
 	rcand := nth(3, seeds)
 	nActive := alWrap((func() any { if (ccand == nil) { return 0 }; return 1 }() + alWrap((func() any { if (vcand == nil) { return 0 }; return 1 }() + alWrap((func() any { if (mcand == nil) { return 0 }; return 1 }() + func() any { if (rcand == nil) { return 0 }; return 1 }()))))))
-	scanNames := func() any { if (nActive >= 2) { return xaO2FbipFilterCallers(names, funs, xaO2FbipUnionCands(names, ccand, vcand, mcand, rcand, nil), nil) }; return names }()
+	scanNames := func() any {
+		if (nActive >= 2) {
+			return xaO2FbipFilterCallers(
+				names,
+				funs,
+				xaO2FbipUnionCands(names, ccand, vcand, mcand, rcand, nil),
+				nil,
+			)
+		} else {
+			return names
+		}
+	}()
 	ctbl := func() any {
 		if (ccand == nil) {
 			return nil
@@ -35878,7 +41222,10 @@ func xaO2ModuleShadow(names any, shad any) any {
 		return shad
 	} else {
 		name := alHead(names)
-		return xaO2ModuleShadow(alTail(names), func() any { if alTruthy(xaBuiltinInfo(name)) { return xaAvlPut(name, true, shad) }; return shad }())
+		return xaO2ModuleShadow(
+			alTail(names),
+			func() any { if alTruthy(xaBuiltinInfo(name)) { return xaAvlPut(name, true, shad) }; return shad }(),
+		)
 	}
 }
 
@@ -36054,7 +41401,13 @@ func xaO2RwCollectItems(names any, funs any, mresTbl any, safe any, deep any) an
 		} else if alTruthy(xaAstExceedsDepthP(body, 200)) {
 			return xaO2RwCollectItems(alTail(names), funs, mresTbl, safe, alCons(fn, deep))
 		} else {
-			return xaO2RwCollectItems(alTail(names), funs, mresTbl, alCons([]any{fn, frec, xaSbGetVal(fn, mresTbl)}, safe), deep)
+			return xaO2RwCollectItems(
+				alTail(names),
+				funs,
+				mresTbl,
+				alCons([]any{fn, frec, xaSbGetVal(fn, mresTbl)}, safe),
+				deep,
+			)
 		}
 	}
 }
@@ -36111,33 +41464,8 @@ func xaO2RwChunkLoop(items any, stubs any, globs any, fseed any, tfn any, typtbl
 				return acc
 			}
 		}()
-		return xaO2RwChunkLoop(alTail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, utbl, nacc)
-	}
-}
-
-// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
-func xaO2RwChunkWorker(task any) any {
-	return xaO2RwChunkLoop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), nil)
-}
-
-// Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
-func xaO2SplitNamesLoop(names any, remk any, q any, r any, acc any) any {
-	if (remk <= 0) {
-		return reverse(acc)
-	} else {
-		sz := alWrap((q + func() any { if (r > 0) { return 1 }; return 0 }()))
-		sp := xaTakeDrop(names, sz, nil)
-		return xaO2SplitNamesLoop(alTail(sp), alWrap((remk - 1)), q, func() any { if (r > 0) { return alWrap((r - 1)) }; return 0 }(), alCons(alHead(sp), acc))
-	}
-}
-
-// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
-func xaO2MkRwTasksLoop(chunks any, stubs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, utbl any, acc any) any {
-	if (chunks == nil) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		return xaO2MkRwTasksLoop(alTail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, utbl, alCons([]any{
-			alHead(chunks),
+		return xaO2RwChunkLoop(
+			alTail(items),
 			stubs,
 			globs,
 			fseed,
@@ -36149,7 +41477,80 @@ func xaO2MkRwTasksLoop(chunks any, stubs any, globs any, fseed any, tfn any, typ
 			hasraw,
 			retcnts,
 			utbl,
-		}, acc))
+			nacc,
+		)
+	}
+}
+
+// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
+func xaO2RwChunkWorker(task any) any {
+	return xaO2RwChunkLoop(
+		nth(0, task),
+		nth(1, task),
+		nth(2, task),
+		nth(3, task),
+		nth(4, task),
+		nth(5, task),
+		nth(6, task),
+		nth(7, task),
+		nth(8, task),
+		nth(9, task),
+		nth(10, task),
+		nth(11, task),
+		nil,
+	)
+}
+
+// Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
+func xaO2SplitNamesLoop(names any, remk any, q any, r any, acc any) any {
+	if (remk <= 0) {
+		return reverse(acc)
+	} else {
+		sz := alWrap((q + func() any { if (r > 0) { return 1 }; return 0 }()))
+		sp := xaTakeDrop(names, sz, nil)
+		return xaO2SplitNamesLoop(
+			alTail(sp),
+			alWrap((remk - 1)),
+			q,
+			func() any { if (r > 0) { return alWrap((r - 1)) }; return 0 }(),
+			alCons(alHead(sp), acc),
+		)
+	}
+}
+
+// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+func xaO2MkRwTasksLoop(chunks any, stubs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, utbl any, acc any) any {
+	if (chunks == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaO2MkRwTasksLoop(
+			alTail(chunks),
+			stubs,
+			globs,
+			fseed,
+			tfn,
+			typtbl,
+			totaltbl0,
+			noalloc0,
+			fncaps,
+			hasraw,
+			retcnts,
+			utbl,
+			alCons([]any{
+				alHead(chunks),
+				stubs,
+				globs,
+				fseed,
+				tfn,
+				typtbl,
+				totaltbl0,
+				noalloc0,
+				fncaps,
+				hasraw,
+				retcnts,
+				utbl,
+			}, acc),
+		)
 	}
 }
 
@@ -36191,7 +41592,22 @@ func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typ
 		deep0 := alTail(pr)
 		ns := xaListLen(safe)
 		if (ns < 80) {
-			return xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nil, utbl)
+			return xaO2RwDefunsLoopMres(
+				names,
+				funs,
+				globs,
+				fseed,
+				tfn,
+				typtbl,
+				totaltbl0,
+				noalloc0,
+				fncaps,
+				hasraw,
+				retcnts,
+				mresTbl,
+				nil,
+				utbl,
+			)
 		} else {
 			stubs := xaO2RwBuildStubs(names, funs, nil)
 			retcnts1 := func() any { if (noalloc0 == nil) { return retcnts }; return xaO2PrecomputeNoallocRetcnts(names, noalloc0, funs, globs, retcnts) }()
@@ -36205,7 +41621,21 @@ func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typ
 				}
 			}()
 			chunks := xaO2SplitNamesLoop(safe, nw, alWrap(alDiv(ns, nw)), alMod(ns, nw), nil)
-			tasks := xaO2MkRwTasksLoop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, utbl, nil)
+			tasks := xaO2MkRwTasksLoop(
+				chunks,
+				stubs,
+				globs,
+				fseed,
+				tfn,
+				typtbl,
+				totaltbl0,
+				noalloc0,
+				fncaps,
+				hasraw,
+				retcnts1,
+				utbl,
+				nil,
+			)
 			resVec := pmapVec(xaO2RwChunkWorker, tasks)
 			mr := xaO2MergeRwVecMres(resVec, 0, alLen(resVec), funs, mresTbl, nil, nil)
 			funs1 := nth(0, mr)
@@ -36215,17 +41645,62 @@ func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typ
 			if (deep == nil) {
 				return []any{funs1, chg1, mres1}
 			} else {
-				return xaO2RwDefunsLoopMres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1, utbl)
+				return xaO2RwDefunsLoopMres(
+					deep,
+					funs1,
+					globs,
+					fseed,
+					tfn,
+					typtbl,
+					totaltbl0,
+					noalloc0,
+					fncaps,
+					hasraw,
+					retcnts1,
+					mres1,
+					chg1,
+					utbl,
+				)
 			}
 		}
 	} else {
-		return xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nil, utbl)
+		return xaO2RwDefunsLoopMres(
+			names,
+			funs,
+			globs,
+			fseed,
+			tfn,
+			typtbl,
+			totaltbl0,
+			noalloc0,
+			fncaps,
+			hasraw,
+			retcnts,
+			mresTbl,
+			nil,
+			utbl,
+		)
 	}
 }
 
 // Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
 func xaO2RwDefunsPar(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, sb any, utbl any) any {
-	res := xaO2RwDefunsParMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nil, sb, utbl)
+	res := xaO2RwDefunsParMres(
+		names,
+		funs,
+		globs,
+		fseed,
+		tfn,
+		typtbl,
+		totaltbl0,
+		noalloc0,
+		fncaps,
+		hasraw,
+		retcnts,
+		nil,
+		sb,
+		utbl,
+	)
 	return alCons(nth(0, res), nth(1, res))
 }
 
@@ -36276,7 +41751,22 @@ func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 	hasraw := xaO2ModHasRawStructP(mod)
 	sr0 := xaO2NoallocSeedWith(names, funs0, hasraw, mr0, nil, nil)
 	noalloc0 := xaO2NoallocFixpt(alTail(sr0), funs0, alHead(sr0), hasraw)
-	rwr := xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), func() any { if alTruthy(notc) { return nil }; return xaCmodTyptbl(mod) }(), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5, xaCmodCflags(mod)), mr0, sb, xaCmodUtbl(mod))
+	rwr := xaO2RwDefunsParMres(
+		names,
+		funs0,
+		xaCmodXcmglobs(mod),
+		fseed,
+		xaCmodTraceFn(mod),
+		func() any { if alTruthy(notc) { return nil }; return xaCmodTyptbl(mod) }(),
+		totaltbl0,
+		noalloc0,
+		xaCmodFncaps(mod),
+		hasraw,
+		xaNthSafe(5, xaCmodCflags(mod)),
+		mr0,
+		sb,
+		xaCmodUtbl(mod),
+	)
 	nfuns := nth(0, rwr)
 	rwchg := nth(1, rwr)
 	mres1 := nth(2, rwr)
@@ -36286,14 +41776,20 @@ func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 	st1 := func() any { if (tt1 == nil) { return nil }; return alHead(alTail(tt1)) }()
 	mod1 := func() any { if ((!(st1 == nil)) && alTruthy(hasgen0)) { return xaCmodSetTyptbl(mod1a, []any{alHead(tt1), xaSbPut(" ?o2_transformed", true, st1)}) }; return mod1a }()
 	lintbl := xaO2ComputeLintblMres(mod1, (rwchg == nil), noalloc0, totaltbl0, fseed, hasraw, mres1)
-	mod2 := xaCmodSetLintbl(xaCmodSetO2(mod1, []any{
-		true,
-		nil,
-		xaCmodTyptbl(mod1),
-		xaCmodCflags(mod1),
-		xaCmodRetguard(mod1),
-		xaCmodExtra(mod1),
-	}), lintbl)
+	mod2 := xaCmodSetLintbl(
+		xaCmodSetO2(
+			mod1,
+			[]any{
+				true,
+				nil,
+				xaCmodTyptbl(mod1),
+				xaCmodCflags(mod1),
+				xaCmodRetguard(mod1),
+				xaCmodExtra(mod1),
+			},
+		),
+		lintbl,
+	)
 	return []any{mod2, rwchg, mres1}
 }
 
@@ -36408,7 +41904,13 @@ func xaO2FnTotalP(fname any, mod any) any {
 
 // Queries whether a function satisfies raw purity (defined, untraced, zero capability mask, no declared caps).
 func xaO2FnPureP(fname any, mod any) any {
-	return xaO2FunsPureRawP(fname, xaCmodXcmfuns(mod), xaCmodFncaps(mod), xaCmodXcmglobs(mod), xaCmodTraceFn(mod))
+	return xaO2FunsPureRawP(
+		fname,
+		xaCmodXcmfuns(mod),
+		xaCmodFncaps(mod),
+		xaCmodXcmglobs(mod),
+		xaCmodTraceFn(mod),
+	)
 }
 
 // Looks up a function's proven `(ge0-params . lelen-pairs)` BCE invariants from `lintbl`.
@@ -36646,7 +42148,13 @@ func xaO2PreLoop(stk any, funs any, globs any, cspec any, intop any) any {
 						panic("Malformed mv-let form")
 					} else {
 						nlex := xaSymSetAddList(alHead(args), lex)
-						return xaO2PreLoop(alCons(alCons(nth(1, args), lex), xaPushExprsWith(nlex, rem, alTail(alTail(args)))), funs, globs, cspec, intop)
+						return xaO2PreLoop(
+							alCons(alCons(nth(1, args), lex), xaPushExprsWith(nlex, rem, alTail(alTail(args)))),
+							funs,
+							globs,
+							cspec,
+							intop,
+						)
 					}
 				case alSym("lambda"):
 					if ((argc < 1) || (xaProperListP(alHead(args)) == nil) || (xaO2ScAllSymsP(alHead(args)) == nil)) {
@@ -36666,7 +42174,13 @@ func xaO2PreLoop(stk any, funs any, globs any, cspec any, intop any) any {
 					if (argc < 1) {
 						panic("Malformed case form")
 					} else {
-						return xaO2PreLoop(xaO2PrePushCase(alTail(args), lex, alCons(alCons(alHead(args), lex), rem)), funs, globs, cspec, intop)
+						return xaO2PreLoop(
+							xaO2PrePushCase(alTail(args), lex, alCons(alCons(alHead(args), lex), rem)),
+							funs,
+							globs,
+							cspec,
+							intop,
+						)
 					}
 				case alSym("cond"):
 					return xaO2PreLoop(xaO2PrePushCond(args, lex, funs, globs, rem), funs, globs, cspec, intop)
@@ -36677,7 +42191,13 @@ func xaO2PreLoop(stk any, funs any, globs any, cspec any, intop any) any {
 				case alSym("defvar"):
 					panic("Pure error: Alien is strictly pure; defvar is not supported")
 				case alSym("return-val"):
-					return xaO2PreLoop(func() any { if pairp(args) { return alCons(alCons(alHead(args), lex), rem) }; return rem }(), funs, globs, cspec, intop)
+					return xaO2PreLoop(
+						func() any { if pairp(args) { return alCons(alCons(alHead(args), lex), rem) }; return rem }(),
+						funs,
+						globs,
+						cspec,
+						intop,
+					)
 				case alSym("progn"), alSym("and"), alSym("or"), alSym("values"), alSym("with-arena"), alSym("catch-return"):
 					return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
 				default:
@@ -36843,11 +42363,16 @@ func xaO2F64abiBindParams(params any, ptypes any, kenv any, tenv any) any {
 		p := alStr(alHead(params))
 		pt := func() any { if (ptypes == nil) { return 0 }; return alHead(ptypes) }()
 		rpt := func() any { if (ptypes == nil) { return nil }; return alTail(ptypes) }()
-		return xaO2F64abiBindParams(alTail(params), rpt, xaAvlPut(
-			p,
-			func() any { if alEqual(pt, "f64") { return alSym("f64") }; return alSym("gpr") }(),
-			kenv,
-		), xaAvlPut(p, pt, tenv))
+		return xaO2F64abiBindParams(
+			alTail(params),
+			rpt,
+			xaAvlPut(
+				p,
+				func() any { if alEqual(pt, "f64") { return alSym("f64") }; return alSym("gpr") }(),
+				kenv,
+			),
+			xaAvlPut(p, pt, tenv),
+		)
 	}
 }
 
@@ -37072,10 +42597,62 @@ func xaO2F64abiIsF64ExprP(expr any, kenv any, tenv any, ftypes any, stypes any, 
 // Builtins that execute strictly in GPRs without boxing or clobbering `$f64` dual-entry invariants.
 func xaO2F64abiGprBiP(hn any, args any, argc any, kenv any, tenv any, ftypes any, stypes any, funs any, fn any, hasraw any) any {
 	if alEqual(argc, 1) {
-		return xaStrIn(hn, "fx-", "not", "null", "car", "cdr", "pairp", "symbolp", "stringp", "numberp", "vecp", "mapp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "string-length", "vec-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "slice-len", "len")
+		return xaStrIn(
+			hn,
+			"fx-",
+			"not",
+			"null",
+			"car",
+			"cdr",
+			"pairp",
+			"symbolp",
+			"stringp",
+			"numberp",
+			"vecp",
+			"mapp",
+			"slicep",
+			"f64p",
+			"i64-vecp",
+			"f64-vecp",
+			"f32-vecp",
+			"i32-vecp",
+			"u8-vecp",
+			"string-length",
+			"vec-len",
+			"f64-vec-len",
+			"i64-vec-len",
+			"f32-vec-len",
+			"i32-vec-len",
+			"u8-vec-len",
+			"u8-vec-sum",
+			"slice-len",
+			"len",
+		)
 	} else if alEqual(argc, 2) {
 		return alOr(
-			xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fx<", "fx>", "fx<=", "fx>=", "fx=", "eq", "u8-vec-ref", "i32-vec-ref", "char-code-at", "byte"),
+			xaStrIn(
+				hn,
+				"fx+",
+				"fx-",
+				"fx*",
+				"fx/",
+				"fxmod",
+				"fxand",
+				"fxor",
+				"fxxor",
+				"fxshl",
+				"fxshr",
+				"fx<",
+				"fx>",
+				"fx<=",
+				"fx>=",
+				"fx=",
+				"eq",
+				"u8-vec-ref",
+				"i32-vec-ref",
+				"char-code-at",
+				"byte",
+			),
 			func() any {
 				return alOr(
 					alAnd(
@@ -37116,7 +42693,14 @@ func xaO2F64abiPushAll(xs any, dem any, tail any, kenv any, tenv any, stk any) a
 	if (xs == nil) {
 		return stk
 	} else {
-		return xaO2F64abiPushAll(alTail(xs), dem, tail, kenv, tenv, alCons([]any{alHead(xs), dem, tail, kenv, tenv}, stk))
+		return xaO2F64abiPushAll(
+			alTail(xs),
+			dem,
+			tail,
+			kenv,
+			tenv,
+			alCons([]any{alHead(xs), dem, tail, kenv, tenv}, stk),
+		)
 	}
 }
 
@@ -37127,7 +42711,14 @@ func xaO2F64abiPushSeq(xs any, dem any, tail any, kenv any, tenv any, stk any) a
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), dem, tail, kenv, tenv}, stk)
 	} else {
-		return xaO2F64abiPushSeq(alTail(xs), dem, tail, kenv, tenv, alCons([]any{alHead(xs), alSym("stmt"), nil, kenv, tenv}, stk))
+		return xaO2F64abiPushSeq(
+			alTail(xs),
+			dem,
+			tail,
+			kenv,
+			tenv,
+			alCons([]any{alHead(xs), alSym("stmt"), nil, kenv, tenv}, stk),
+		)
 	}
 }
 
@@ -37138,7 +42729,13 @@ func xaO2F64abiPushAndor(xs any, dem any, kenv any, tenv any, stk any) any {
 	} else if (alTail(xs) == nil) {
 		return alCons([]any{alHead(xs), dem, nil, kenv, tenv}, stk)
 	} else {
-		return xaO2F64abiPushAndor(alTail(xs), dem, kenv, tenv, alCons([]any{alHead(xs), alSym("cond"), nil, kenv, tenv}, stk))
+		return xaO2F64abiPushAndor(
+			alTail(xs),
+			dem,
+			kenv,
+			tenv,
+			alCons([]any{alHead(xs), alSym("cond"), nil, kenv, tenv}, stk),
+		)
 	}
 }
 
@@ -37158,7 +42755,15 @@ func xaO2F64abiPushCond(cls any, dem any, tail any, kenv any, tenv any, stk any,
 			isdef := xaCondIsDefaultP(alHead(cl), xaAvlGet("t", kenv))
 			s1 := xaO2F64abiPushSeq(alTail(cl), dem, tail, kenv, tenv, stk)
 			s2 := func() any { if alTruthy(isdef) { return s1 }; return alCons([]any{alHead(cl), alSym("cond"), nil, kenv, tenv}, s1) }()
-			return xaO2F64abiPushCond(alTail(cls), dem, tail, kenv, tenv, s2, alOr(hasdef, func() any { return alAnd(isdef, func() any { return (alTail(cls) == nil) }) }))
+			return xaO2F64abiPushCond(
+				alTail(cls),
+				dem,
+				tail,
+				kenv,
+				tenv,
+				s2,
+				alOr(hasdef, func() any { return alAnd(isdef, func() any { return (alTail(cls) == nil) }) }),
+			)
 		}
 	}
 }
@@ -37184,7 +42789,19 @@ func xaO2F64abiBindLet(bnds any, okv any, otenv any, ckv any, ctenv any, stk any
 				isf := xaO2F64abiIsF64ExprP(rhs, okv, otenv, ftypes, stypes, funs, fn, curset)
 				rdem := func() any { if alTruthy(isf) { return alSym("f64") }; return alSym("gpr") }()
 				rt := func() any { if alTruthy(isf) { return "f64" }; return xaO2F64abiExprTyp(rhs, otenv, ftypes, stypes, funs, fn) }()
-				return xaO2F64abiBindLet(alTail(bnds), okv, otenv, xaAvlPut(vnm, rdem, ckv), xaAvlPut(vnm, rt, ctenv), alCons([]any{rhs, rdem, nil, okv, otenv}, stk), ftypes, stypes, funs, fn, curset)
+				return xaO2F64abiBindLet(
+					alTail(bnds),
+					okv,
+					otenv,
+					xaAvlPut(vnm, rdem, ckv),
+					xaAvlPut(vnm, rt, ctenv),
+					alCons([]any{rhs, rdem, nil, okv, otenv}, stk),
+					ftypes,
+					stypes,
+					funs,
+					fn,
+					curset,
+				)
 			}
 		}
 	}
@@ -37210,7 +42827,17 @@ func xaO2F64abiBindLetstar(bnds any, ckv any, ctenv any, stk any, ftypes any, st
 				isf := xaO2F64abiIsF64ExprP(rhs, ckv, ctenv, ftypes, stypes, funs, fn, curset)
 				rdem := func() any { if alTruthy(isf) { return alSym("f64") }; return alSym("gpr") }()
 				rt := func() any { if alTruthy(isf) { return "f64" }; return xaO2F64abiExprTyp(rhs, ctenv, ftypes, stypes, funs, fn) }()
-				return xaO2F64abiBindLetstar(alTail(bnds), xaAvlPut(vnm, rdem, ckv), xaAvlPut(vnm, rt, ctenv), alCons([]any{rhs, rdem, nil, ckv, ctenv}, stk), ftypes, stypes, funs, fn, curset)
+				return xaO2F64abiBindLetstar(
+					alTail(bnds),
+					xaAvlPut(vnm, rdem, ckv),
+					xaAvlPut(vnm, rt, ctenv),
+					alCons([]any{rhs, rdem, nil, ckv, ctenv}, stk),
+					ftypes,
+					stypes,
+					funs,
+					fn,
+					curset,
+				)
 			}
 		}
 	}
@@ -37224,9 +42851,29 @@ func xaO2F64abiPushCallArgs(args any, ptypes any, kenv any, tenv any, stk any, f
 		pt := func() any { if (ptypes == nil) { return 0 }; return alHead(ptypes) }()
 		rpt := func() any { if (ptypes == nil) { return nil }; return alTail(ptypes) }()
 		if alEqual(pt, "f64") {
-			return xaO2F64abiPushCallArgs(alTail(args), rpt, kenv, tenv, alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, stk), ftypes, stypes, funs, fn)
+			return xaO2F64abiPushCallArgs(
+				alTail(args),
+				rpt,
+				kenv,
+				tenv,
+				alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, stk),
+				ftypes,
+				stypes,
+				funs,
+				fn,
+			)
 		} else if alTruthy(xaO2F64abiGprArgOkP(alHead(args), pt, kenv, tenv, ftypes, stypes, funs, fn)) {
-			return xaO2F64abiPushCallArgs(alTail(args), rpt, kenv, tenv, alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, stk), ftypes, stypes, funs, fn)
+			return xaO2F64abiPushCallArgs(
+				alTail(args),
+				rpt,
+				kenv,
+				tenv,
+				alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, stk),
+				ftypes,
+				stypes,
+				funs,
+				fn,
+			)
 		} else {
 			return nil
 		}
@@ -37317,14 +42964,32 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 						return xaO2F64abiBodyLoop(rem, fn, arity, ftypes, stypes, funs, curset, hasraw)
 					}
 				} else {
-					return xaO2F64abiBodyLoop(xaO2F64abiPushSeq(args, dem, tail, kenv, tenv, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+					return xaO2F64abiBodyLoop(
+						xaO2F64abiPushSeq(args, dem, tail, kenv, tenv, rem),
+						fn,
+						arity,
+						ftypes,
+						stypes,
+						funs,
+						curset,
+						hasraw,
+					)
 				}
 			} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
 				if alEq(dem, alSym("f64")) {
 					return nil
 				} else {
 					ad := func() any { if alEq(dem, alSym("stmt")) { return alSym("cond") }; return dem }()
-					return xaO2F64abiBodyLoop(xaO2F64abiPushAndor(args, ad, kenv, tenv, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+					return xaO2F64abiBodyLoop(
+						xaO2F64abiPushAndor(args, ad, kenv, tenv, rem),
+						fn,
+						arity,
+						ftypes,
+						stypes,
+						funs,
+						curset,
+						hasraw,
+					)
 				}
 			} else if alEqual(hn, "cond") {
 				cr := xaO2F64abiPushCond(args, dem, tail, kenv, tenv, rem, nil)
@@ -37341,7 +43006,16 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 					if (lr == nil) {
 						return nil
 					} else {
-						return xaO2F64abiBodyLoop(xaO2F64abiPushSeq(alTail(args), dem, tail, nth(0, lr), nth(1, lr), nth(2, lr)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							xaO2F64abiPushSeq(alTail(args), dem, tail, nth(0, lr), nth(1, lr), nth(2, lr)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					}
 				}
 			} else if alEqual(hn, "let*") {
@@ -37352,7 +43026,16 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 					if (lr == nil) {
 						return nil
 					} else {
-						return xaO2F64abiBodyLoop(xaO2F64abiPushSeq(alTail(args), dem, tail, nth(0, lr), nth(1, lr), nth(2, lr)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							xaO2F64abiPushSeq(alTail(args), dem, tail, nth(0, lr), nth(1, lr), nth(2, lr)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					}
 				}
 			} else if (!(xaSbHasP(hn, kenv) == nil)) {
@@ -37376,28 +43059,82 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 						if (alEq(dem, alSym("f64")) &&
 							(!(rai == nil)) &&
 							alTruthy(xaO2F64abiGprArgOkP(alHead(args), alHead(rai), kenv, tenv, ftypes, stypes, funs, fn))) {
-							return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+							return xaO2F64abiBodyLoop(
+								alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem),
+								fn,
+								arity,
+								ftypes,
+								stypes,
+								funs,
+								curset,
+								hasraw,
+							)
 						} else {
 							return nil
 						}
 					}
 				} else if alEq(dem, alSym("f64")) {
 					if (alEqual(argc, 1) && alEqual(hn, "f64sqrt")) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, rem),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else if (alEqual(argc, 1) && alEqual(hn, "f64")) {
 						if alTruthy(xaO2F64abiIsF64ExprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn, curset)) {
-							return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+							return xaO2F64abiBodyLoop(
+								alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, rem),
+								fn,
+								arity,
+								ftypes,
+								stypes,
+								funs,
+								curset,
+								hasraw,
+							)
 						} else if alTruthy(xaO2F64abiFixexprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn)) {
-							return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+							return xaO2F64abiBodyLoop(
+								alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem),
+								fn,
+								arity,
+								ftypes,
+								stypes,
+								funs,
+								curset,
+								hasraw,
+							)
 						} else {
 							return nil
 						}
 					} else if (alEqual(argc, 2) &&
 						(alEqual(hn, "f64+") || alEqual(hn, "f64-") || alEqual(hn, "f64*") || alEqual(hn, "f64/"))) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else if ((argc >= 2) && (alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/"))) {
 						if (alEqual(argc, 2) || alEqual(hn, "+") || alEqual(hn, "*")) {
-							return xaO2F64abiBodyLoop(xaO2F64abiPushAll(args, alSym("f64"), nil, kenv, tenv, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+							return xaO2F64abiBodyLoop(
+								xaO2F64abiPushAll(args, alSym("f64"), nil, kenv, tenv, rem),
+								fn,
+								arity,
+								ftypes,
+								stypes,
+								funs,
+								curset,
+								hasraw,
+							)
 						} else {
 							return nil
 						}
@@ -37406,7 +43143,16 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 						if (numberp(ci) && (ci >= 1) && (ci <= 6)) {
 							at := xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn)
 							if (stringp(at) && (xaO2F64abiStRawF64Nf(at, stypes) >= ci)) {
-								return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+								return xaO2F64abiBodyLoop(
+									alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, rem),
+									fn,
+									arity,
+									ftypes,
+									stypes,
+									funs,
+									curset,
+									hasraw,
+								)
 							} else {
 								return nil
 							}
@@ -37419,31 +43165,85 @@ func xaO2F64abiBodyLoop(stk any, fn any, arity any, ftypes any, stypes any, funs
 								alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))) &&
 						alEqual(xaO2F64abiExprTyp(alHead(args), tenv, ftypes, stypes, funs, fn), "f64-vec") &&
 						alTruthy(xaO2F64abiFixexprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn))) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else {
 						return nil
 					}
 				} else if (alEqual(argc, 2) && (alEqual(hn, "f64<") || alEqual(hn, "f64>") || alEqual(hn, "f64="))) {
-					return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+					return xaO2F64abiBodyLoop(
+						alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)),
+						fn,
+						arity,
+						ftypes,
+						stypes,
+						funs,
+						curset,
+						hasraw,
+					)
 				} else if (alEqual(argc, 2) && (alEqual(hn, "<") || alEqual(hn, ">") || alEqual(hn, "="))) {
 					if (alTruthy(xaO2F64abiIsF64ExprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn, curset)) &&
 						alTruthy(xaO2F64abiIsF64ExprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn, curset))) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("f64"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("f64"), nil, kenv, tenv}, rem)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else if (alTruthy(xaO2F64abiFixexprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn)) &&
 						alTruthy(xaO2F64abiFixexprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn))) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else {
 						return nil
 					}
 				} else if (alEqual(argc, 2) && (alEqual(hn, "<=") || alEqual(hn, ">="))) {
 					if (alTruthy(xaO2F64abiFixexprP(alHead(args), kenv, tenv, ftypes, stypes, funs, fn)) &&
 						alTruthy(xaO2F64abiFixexprP(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn))) {
-						return xaO2F64abiBodyLoop(alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)), fn, arity, ftypes, stypes, funs, curset, hasraw)
+						return xaO2F64abiBodyLoop(
+							alCons([]any{alHead(args), alSym("gpr"), nil, kenv, tenv}, alCons([]any{nth(1, args), alSym("gpr"), nil, kenv, tenv}, rem)),
+							fn,
+							arity,
+							ftypes,
+							stypes,
+							funs,
+							curset,
+							hasraw,
+						)
 					} else {
 						return nil
 					}
 				} else if alTruthy(xaO2F64abiGprBiP(hn, args, argc, kenv, tenv, ftypes, stypes, funs, fn, hasraw)) {
-					return xaO2F64abiBodyLoop(xaO2F64abiPushAll(args, alSym("gpr"), nil, kenv, tenv, rem), fn, arity, ftypes, stypes, funs, curset, hasraw)
+					return xaO2F64abiBodyLoop(
+						xaO2F64abiPushAll(args, alSym("gpr"), nil, kenv, tenv, rem),
+						fn,
+						arity,
+						ftypes,
+						stypes,
+						funs,
+						curset,
+						hasraw,
+					)
 				} else {
 					return nil
 				}
@@ -37461,7 +43261,16 @@ func xaO2F64abiFnOkP(fn any, ftypes any, stypes any, funs any, curset any, hasra
 	fhit := xaSbGetVal(fn, ftypes)
 	ptypes := func() any { if (fhit == nil) { return nil }; return alHead(fhit) }()
 	ep := xaO2F64abiBindParams(params, ptypes, nil, nil)
-	return xaO2F64abiBodyLoop(xaO2F64abiPushSeq(body, alSym("f64"), true, alHead(ep), alTail(ep), nil), fn, arity, ftypes, stypes, funs, curset, hasraw)
+	return xaO2F64abiBodyLoop(
+		xaO2F64abiPushSeq(body, alSym("f64"), true, alHead(ep), alTail(ep), nil),
+		fn,
+		arity,
+		ftypes,
+		stypes,
+		funs,
+		curset,
+		hasraw,
+	)
 }
 
 // Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
@@ -37511,7 +43320,17 @@ func xaO2F64abiFixptStep(todo any, ftypes any, stypes any, funs any, curset any,
 	} else {
 		fn := alHead(todo)
 		if alTruthy(xaO2F64abiFnOkP(fn, ftypes, stypes, funs, curset, hasraw)) {
-			return xaO2F64abiFixptStep(alTail(todo), ftypes, stypes, funs, curset, hasraw, xaSbPut(fn, true, nextset), alCons(fn, nextlist), changed)
+			return xaO2F64abiFixptStep(
+				alTail(todo),
+				ftypes,
+				stypes,
+				funs,
+				curset,
+				hasraw,
+				xaSbPut(fn, true, nextset),
+				alCons(fn, nextlist),
+				changed,
+			)
 		} else {
 			return xaO2F64abiFixptStep(alTail(todo), ftypes, stypes, funs, curset, hasraw, nextset, nextlist, true)
 		}
@@ -37686,14 +43505,22 @@ func xaO2ExactMvLoop(stk any, nvals any, mod any) any {
 					return nil
 				} else {
 					nshad := xaSymSetAddList(xaO2LetBndNames(alHead(args), nil), shad)
-					return xaO2ExactMvLoop(alCons([]any{xaO2MvLastExpr(alTail(args)), curfn, depth, nshad}, rem), nvals, mod)
+					return xaO2ExactMvLoop(
+						alCons([]any{xaO2MvLastExpr(alTail(args)), curfn, depth, nshad}, rem),
+						nvals,
+						mod,
+					)
 				}
 			} else if alEqual(hn, "mv-let") {
 				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
 					return nil
 				} else {
 					nshad := xaSymSetAddList(alHead(args), shad)
-					return xaO2ExactMvLoop(alCons([]any{xaO2MvLastExpr(alTail(alTail(args))), curfn, depth, nshad}, rem), nvals, mod)
+					return xaO2ExactMvLoop(
+						alCons([]any{xaO2MvLastExpr(alTail(alTail(args))), curfn, depth, nshad}, rem),
+						nvals,
+						mod,
+					)
 				}
 			} else if alEqual(hn, "cond") {
 				res := xaO2MvPushCond(args, curfn, depth, shad, rem)
@@ -37751,7 +43578,10 @@ func xaO2MvLexicalShadow(env any, shad any) any {
 		return shad
 	} else {
 		nm := alHead(alHead(env))
-		return xaO2MvLexicalShadow(alTail(env), func() any { if stringp(nm) { return xaAvlPut(nm, true, shad) }; return shad }())
+		return xaO2MvLexicalShadow(
+			alTail(env),
+			func() any { if stringp(nm) { return xaAvlPut(nm, true, shad) }; return shad }(),
+		)
 	}
 }
 
@@ -37799,7 +43629,11 @@ func xaO2SingleRetCallTarget(hn any, checkArity any, argc any, stk any, seen any
 	} else if (!(xaSbHasP(hn, seen) == nil)) {
 		return xaO2SingleRetLoop(stk, seen, tables)
 	} else if (((checkArity == nil) || alEqual(argc, nth(1, frec))) && pairp(nth(3, frec))) {
-		return xaO2SingleRetLoop(alCons([]any{xaO2MvLastExpr(nth(3, frec)), hn, 0, xaSymSetAddList(nth(2, frec), nil)}, stk), xaAvlPut(hn, true, seen), tables)
+		return xaO2SingleRetLoop(
+			alCons([]any{xaO2MvLastExpr(nth(3, frec)), hn, 0, xaSymSetAddList(nth(2, frec), nil)}, stk),
+			xaAvlPut(hn, true, seen),
+			tables,
+		)
 	} else {
 		return nil
 	}
@@ -37906,14 +43740,22 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 					return nil
 				} else {
 					nshad := xaSymSetAddList(xaO2LetBndNames(alHead(args), nil), shad)
-					return xaO2SingleRetLoop(alCons([]any{xaO2MvLastExpr(alTail(args)), curfn, 0, nshad}, rem), seen, tables)
+					return xaO2SingleRetLoop(
+						alCons([]any{xaO2MvLastExpr(alTail(args)), curfn, 0, nshad}, rem),
+						seen,
+						tables,
+					)
 				}
 			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
 					return nil
 				} else {
 					nshad := xaSymSetAddList(alHead(args), shad)
-					return xaO2SingleRetLoop(alCons([]any{xaO2MvLastExpr(alTail(alTail(args))), curfn, 0, nshad}, rem), seen, tables)
+					return xaO2SingleRetLoop(
+						alCons([]any{xaO2MvLastExpr(alTail(alTail(args))), curfn, 0, nshad}, rem),
+						seen,
+						tables,
+					)
 				}
 			} else if alEqual(hn, "cond") {
 				res := xaO2MvPushCond(args, curfn, 0, shad, rem)
@@ -37978,19 +43820,41 @@ func xaO2FunctionSingleRetP(callee any, funs any, globs any, retcnts any) any {
 	} else if ((frec == nil) || (pairp(nth(3, frec)) == nil)) {
 		return nil
 	} else {
-		return xaO2SingleRetLoop([]any{[]any{xaO2MvLastExpr(nth(3, frec)), callee, 0, xaSymSetAddList(nth(2, frec), nil)}}, xaAvlPut(callee, true, nil), []any{funs, globs, retcnts})
+		return xaO2SingleRetLoop(
+			[]any{[]any{xaO2MvLastExpr(nth(3, frec)), callee, 0, xaSymSetAddList(nth(2, frec), nil)}},
+			xaAvlPut(callee, true, nil),
+			[]any{funs, globs, retcnts},
+		)
 	}
 }
 
 // Uses the module's arity and function tables to guard scalar tail calls and LICM.
 func xaO2CalleeSingleRetP(callee any, mod any) any {
-	return xaO2FunctionSingleRetP(callee, xaCmodXcmfuns(mod), xaCmodXcmglobs(mod), xaNthSafe(5, xaCmodCflags(mod)))
+	return xaO2FunctionSingleRetP(
+		callee,
+		xaCmodXcmfuns(mod),
+		xaCmodXcmglobs(mod),
+		xaNthSafe(5, xaCmodCflags(mod)),
+	)
 }
 
 // Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 // `actors`=32, `jit`=64, `try`=128, `dyn`=256).
 func xaCapOneMask(c any) any {
-	return xaStrCase(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), t(0))
+	return xaStrCase(
+		c,
+		"io"(1),
+		"fs-ro"(2),
+		"fs-rw"(4),
+		"fs"(6),
+		"net"(8),
+		"exec"(16),
+		"actors"(32),
+		"jit"(64),
+		"try"(128),
+		"dyn"(256),
+		t(0),
+	)
 }
 
 // Folds a list of capability names into a combined capability bitmask.
@@ -38456,7 +44320,11 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any) any {
 			pr := xaFncapScanParVec(alTail(a0), kind, bnd, funs, st0, rem)
 			return xaFncapScanLoop(alTail(pr), funs, alHead(pr))
 		} else {
-			return xaFncapScanLoop(xaPushExprsWith(bnd, rem, args), funs, xaFncapStPmaplam(st0, bnd, []any{[]any{alSym("funcall"), nil}}))
+			return xaFncapScanLoop(
+				xaPushExprsWith(bnd, rem, args),
+				funs,
+				xaFncapStPmaplam(st0, bnd, []any{[]any{alSym("funcall"), nil}}),
+			)
 		}
 	} else if alEqual(kind, 5) {
 		rest1 := alTail(args)
@@ -38677,7 +44545,19 @@ func xaFncapAnalyzeLamWork(work any, funs any, caps any, ind any, effesc any, ca
 		lbody := nth(1, lam)
 		lst := xaFncapScanLoop(xaPushExprsWith(nbnd, nil, lbody), funs, xaFncapStNew(0))
 		nwork := xaAppendFast(nth(6, lst), alTail(work))
-		return xaFncapAnalyzeLamWork(nwork, funs, (nth(0, lst) | caps), alOr(ind, func() any { return nth(3, lst) }), alOr(effesc, func() any { return nth(4, lst) }), xaFncapUnionCaps(nth(2, lst), callist), xaFncapUnionCaps(nth(5, lst), escfns), xaFncapUnionCaps(nth(7, lst), pmapfns), xaAppendFast(nth(8, lst), pmaplams), xaFncapUnionCaps(nth(9, lst), escbis), (hasu | nth(10, lst)))
+		return xaFncapAnalyzeLamWork(
+			nwork,
+			funs,
+			(nth(0, lst) | caps),
+			alOr(ind, func() any { return nth(3, lst) }),
+			alOr(effesc, func() any { return nth(4, lst) }),
+			xaFncapUnionCaps(nth(2, lst), callist),
+			xaFncapUnionCaps(nth(5, lst), escfns),
+			xaFncapUnionCaps(nth(7, lst), pmapfns),
+			xaAppendFast(nth(8, lst), pmaplams),
+			xaFncapUnionCaps(nth(9, lst), escbis),
+			(hasu | nth(10, lst)),
+		)
 	}
 }
 
@@ -38688,7 +44568,18 @@ func xaFncapAnalyzeLams(lams any, funs any, caps any, ind any, callist any, escf
 		return []any{caps, ind, callist, escfns, pmapfns, pmaplams, hasu, reverse(acc)}
 	} else {
 		r := xaFncapAnalyzeLamWork([]any{alHead(lams)}, funs, 0, nil, nil, nil, nil, nil, nil, nil, 0)
-		return xaFncapAnalyzeLams(alTail(lams), funs, (nth(0, r) | caps), alOr(ind, func() any { return nth(1, r) }), xaFncapUnionCaps(nth(3, r), callist), xaFncapUnionCaps(nth(4, r), escfns), xaFncapUnionCaps(nth(5, r), pmapfns), xaAppendFast(nth(6, r), pmaplams), (hasu | nth(8, r)), alCons(r, acc))
+		return xaFncapAnalyzeLams(
+			alTail(lams),
+			funs,
+			(nth(0, r) | caps),
+			alOr(ind, func() any { return nth(1, r) }),
+			xaFncapUnionCaps(nth(3, r), callist),
+			xaFncapUnionCaps(nth(4, r), escfns),
+			xaFncapUnionCaps(nth(5, r), pmapfns),
+			xaAppendFast(nth(6, r), pmaplams),
+			(hasu | nth(8, r)),
+			alCons(r, acc),
+		)
 	}
 }
 
@@ -38714,7 +44605,14 @@ func xaFncapCollectPlamsLoop(todo any, funs any, ind any, pmapfns any, pelams an
 		return []any{ind, pmapfns, pelams, hasu}
 	} else {
 		pr := xaFncapAnalyzeLams(todo, funs, 0, nil, nil, nil, nil, nil, 0, nil)
-		return xaFncapCollectPlamsLoop(nth(5, pr), funs, alOr(ind, func() any { return nth(1, pr) }), xaFncapUnionCaps(nth(4, pr), pmapfns), xaAppendFast(nth(7, pr), pelams), (hasu | nth(6, pr)))
+		return xaFncapCollectPlamsLoop(
+			nth(5, pr),
+			funs,
+			alOr(ind, func() any { return nth(1, pr) }),
+			xaFncapUnionCaps(nth(4, pr), pmapfns),
+			xaAppendFast(nth(7, pr), pelams),
+			(hasu | nth(6, pr)),
+		)
 	}
 }
 
@@ -38740,7 +44638,10 @@ func xaFncapScanExprs(exprs any, bnd0 any, funs any, globs any) any {
 		er := xaFncapAnalyzeLams(nth(6, st0), funs, 0, nil, nil, nil, nil, nil, 0, nil)
 		allPlams := xaAppendFast(nth(8, st0), nth(5, er))
 		pr := xaFncapCollectPlamsLoop(allPlams, funs, nil, nil, nil, 0)
-		prop0 := xaFncapUnionCaps(nth(3, er), xaFncapUnionCaps(nth(2, er), xaFncapUnionCaps(nth(5, st0), nth(2, st0))))
+		prop0 := xaFncapUnionCaps(
+			nth(3, er),
+			xaFncapUnionCaps(nth(2, er), xaFncapUnionCaps(nth(5, st0), nth(2, st0))),
+		)
 		ownInd := alOr(
 			nth(3, st0),
 			func() any {
@@ -39132,7 +45033,17 @@ func xaFncapPass1Loop(names any, fncaps any, funs any, info any, globs any, chec
 		fn := alHead(names)
 		rec := xaSbGetVal(fn, info)
 		if (rec == nil) {
-			return xaFncapPass1Loop(alTail(names), fncaps, funs, info, globs, checkModP, allowedMod, hasModcaps, hasEe)
+			return xaFncapPass1Loop(
+				alTail(names),
+				fncaps,
+				funs,
+				info,
+				globs,
+				checkModP,
+				allowedMod,
+				hasModcaps,
+				hasEe,
+			)
 		} else {
 			chit := xaSbGet(fn, fncaps)
 			cspec := func() any { if ((chit == nil) || (alTail(chit) == nil)) { return nil }; return alTail(chit) }()
@@ -39150,7 +45061,17 @@ func xaFncapPass1Loop(names any, fncaps any, funs any, info any, globs any, chec
 			_cck := func() any { if alEqual(imask, 0) { return true }; return xaFncapChkInfCaps(fn, xaMaskToCaps(imask), dcaps, hasdecl, rawstr) }()
 			ee4 := alOr(ee3, func() any { return xaFncapDepsExtDyneffP(nth(2, rec), info, globs) })
 			globs1 := xaSbPut(alCat(" ?xf ", stringDowncase(fn)), imask, globs)
-			return xaFncapPass1Loop(alTail(names), fncaps, funs, info, globs1, checkModP, allowedMod, hasModcaps, ee4)
+			return xaFncapPass1Loop(
+				alTail(names),
+				fncaps,
+				funs,
+				info,
+				globs1,
+				checkModP,
+				allowedMod,
+				hasModcaps,
+				ee4,
+			)
 		}
 	}
 }
@@ -39246,14 +45167,30 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 						bnds := alHead(args)
 						s1 := xaFncapPushLetRhss(bnds, sh, rem)
 						nsh := xaSymSetAddList(xaO2LetBndNames(bnds, nil), sh)
-						return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(args)), pmap, pset, funs, info, globs, pidxs)
+						return xaFncapParamIndLoop(
+							xaPushExprsWith(nsh, s1, alTail(args)),
+							pmap,
+							pset,
+							funs,
+							info,
+							globs,
+							pidxs,
+						)
 					}
 				case alSym("let*"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
 						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
 					} else {
 						lr := xaFncapPushLetstar(alHead(args), sh, rem)
-						return xaFncapParamIndLoop(xaPushExprsWith(alHead(lr), alTail(lr), alTail(args)), pmap, pset, funs, info, globs, pidxs)
+						return xaFncapParamIndLoop(
+							xaPushExprsWith(alHead(lr), alTail(lr), alTail(args)),
+							pmap,
+							pset,
+							funs,
+							info,
+							globs,
+							pidxs,
+						)
 					}
 				case alSym("mv-let"), alSym("bind"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
@@ -39268,7 +45205,19 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
 					} else {
 						allb := xaSymSetAddList(xaPureParamNames(alHead(args), nil), xaSymSetAddList(pset, sh))
-						lr := xaFncapAnalyzeLamWork([]any{[]any{allb, alTail(args)}}, funs, 0, nil, nil, nil, nil, nil, nil, nil, 0)
+						lr := xaFncapAnalyzeLamWork(
+							[]any{[]any{allb, alTail(args)}},
+							funs,
+							0,
+							nil,
+							nil,
+							nil,
+							nil,
+							nil,
+							nil,
+							nil,
+							0,
+						)
 						if (alTruthy(nth(1, lr)) || alTruthy(xaFncapHasUnknownExtP(nth(3, lr), funs, globs))) {
 							return alSym("bad")
 						} else {
@@ -39281,7 +45230,15 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 					if (pairp(args) == nil) {
 						return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, pidxs)
 					} else {
-						return xaFncapParamIndLoop(alCons(alCons(alHead(args), sh), xaFncapPushCase(alTail(args), sh, rem)), pmap, pset, funs, info, globs, pidxs)
+						return xaFncapParamIndLoop(
+							alCons(alCons(alHead(args), sh), xaFncapPushCase(alTail(args), sh, rem)),
+							pmap,
+							pset,
+							funs,
+							info,
+							globs,
+							pidxs,
+						)
 					}
 				case alSym("if"), alSym("and"), alSym("or"), alSym("progn"), alSym("catch-return"), alSym("return-val"), alSym("values"), alSym("with-arena"):
 					return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, pidxs)
@@ -39333,7 +45290,15 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 									}
 								} else if alTruthy(xaFncapIsInlineLamP(t0)) {
 									nsh := xaSymSetAddList(xaPureParamNames(alHead(alTail(t0)), nil), sh)
-									return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(alTail(t0))), pmap, pset, funs, info, globs, pidxs)
+									return xaFncapParamIndLoop(
+										xaPushExprsWith(nsh, s1, alTail(alTail(t0))),
+										pmap,
+										pset,
+										funs,
+										info,
+										globs,
+										pidxs,
+									)
 								} else {
 									return alSym("bad")
 								}
@@ -39346,7 +45311,15 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 								s1 := xaPushExprsWith(sh, rem, alTail(args))
 								if alTruthy(xaFncapIsInlineLamP(t0)) {
 									nsh := xaSymSetAddList(xaPureParamNames(alHead(alTail(t0)), nil), sh)
-									return xaFncapParamIndLoop(xaPushExprsWith(nsh, s1, alTail(alTail(t0))), pmap, pset, funs, info, globs, pidxs)
+									return xaFncapParamIndLoop(
+										xaPushExprsWith(nsh, s1, alTail(alTail(t0))),
+										pmap,
+										pset,
+										funs,
+										info,
+										globs,
+										pidxs,
+									)
 								} else if (symbolp(t0) &&
 									(xaSbHasP(alStr(t0), sh) == nil) &&
 									alTruthy(xaSbHasP(alStr(t0), funs)) &&
@@ -39389,11 +45362,26 @@ func xaFncapInitCands(names any, fncaps any, funs any, info any, globs any, acc 
 				} else {
 					pnames := xaPureParamNames(nth(2, frec), nil)
 					pmap := xaFncapParamIdxMap(pnames, 0, nil)
-					pidxs := xaFncapParamIndLoop(xaPushExprsWith(nil, nil, nth(3, frec)), pmap, pnames, funs, info, globs, nil)
+					pidxs := xaFncapParamIndLoop(
+						xaPushExprsWith(nil, nil, nth(3, frec)),
+						pmap,
+						pnames,
+						funs,
+						info,
+						globs,
+						nil,
+					)
 					if (alEq(pidxs, alSym("bad")) || (pidxs == nil)) {
 						return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, acc)
 					} else {
-						return xaFncapInitCands(alTail(names), fncaps, funs, info, globs, xaSbPut(fn, alCons(true, pidxs), acc))
+						return xaFncapInitCands(
+							alTail(names),
+							fncaps,
+							funs,
+							info,
+							globs,
+							xaSbPut(fn, alCons(true, pidxs), acc),
+						)
 					}
 				}
 			}
@@ -39467,7 +45455,19 @@ func xaFncapPureHoArgP(arg any, sh any, allLex any, curFn any, curPmap any, targ
 		return ((!(ph == nil)) && alEqual(alTail(ph), targetIdx))
 	} else if alTruthy(xaFncapIsInlineLamP(arg)) {
 		nbnd := xaSymSetAddList(xaPureParamNames(alHead(alTail(arg)), nil), allLex)
-		lr := xaFncapAnalyzeLamWork([]any{[]any{nbnd, alTail(alTail(arg))}}, funs, 0, nil, nil, nil, nil, nil, nil, nil, 0)
+		lr := xaFncapAnalyzeLamWork(
+			[]any{[]any{nbnd, alTail(alTail(arg))}},
+			funs,
+			0,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			0,
+		)
 		return ((nth(1, lr) == nil) &&
 			(xaFncapLamEffP(lr, funs, info, globs, fncaps) == nil) &&
 			(xaFncapHasUnknownExtP(nth(3, lr), funs, globs) == nil))
@@ -39494,8 +45494,32 @@ func xaFncapPureHoArgP(arg any, sh any, allLex any, curFn any, curPmap any, targ
 func xaFncapCandArgsOkP(pidxs any, args any, sh any, allLex any, curFn any, curPmap any, targetFn any, funs any, info any, globs any, fncaps any) any {
 	if (pidxs == nil) {
 		return true
-	} else if alTruthy(xaFncapPureHoArgP(nth(alHead(pidxs), args), sh, allLex, curFn, curPmap, targetFn, alHead(pidxs), funs, info, globs, fncaps)) {
-		return xaFncapCandArgsOkP(alTail(pidxs), args, sh, allLex, curFn, curPmap, targetFn, funs, info, globs, fncaps)
+	} else if alTruthy(xaFncapPureHoArgP(
+		nth(alHead(pidxs), args),
+		sh,
+		allLex,
+		curFn,
+		curPmap,
+		targetFn,
+		alHead(pidxs),
+		funs,
+		info,
+		globs,
+		fncaps,
+	)) {
+		return xaFncapCandArgsOkP(
+			alTail(pidxs),
+			args,
+			sh,
+			allLex,
+			curFn,
+			curPmap,
+			targetFn,
+			funs,
+			info,
+			globs,
+			fncaps,
+		)
 	} else {
 		return nil
 	}
@@ -39524,7 +45548,16 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 			hd := alHead(expr)
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
-				return xaFncapVerifySitesLoop(xaFncapSPush(expr, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+				return xaFncapVerifySitesLoop(
+					xaFncapSPush(expr, sh, allLex, rem),
+					curFn,
+					curPmap,
+					funs,
+					info,
+					globs,
+					fncaps,
+					cands,
+				)
 			} else {
 				__xar_case_k := hd
 				switch __xar_case_k {
@@ -39539,7 +45572,16 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 						bns := xaO2LetBndNames(bnds, nil)
 						nsh := xaSymSetAddList(bns, sh)
 						nlex := xaSymSetAddList(bns, allLex)
-						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, s1), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(alTail(args), nsh, nlex, s1),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					}
 				case alSym("let*"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -39548,7 +45590,16 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 						lr := xaFncapSPushLetstar(alHead(args), sh, allLex, rem)
 						nsh := alHead(alHead(lr))
 						nlex := alTail(alHead(lr))
-						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, alTail(lr)), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(alTail(args), nsh, nlex, alTail(lr)),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					}
 				case alSym("mv-let"), alSym("bind"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
@@ -39567,18 +45618,54 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 						pns := xaPureParamNames(alHead(args), nil)
 						nsh := xaSymSetAddList(pns, sh)
 						nlex := xaSymSetAddList(pns, allLex)
-						return xaFncapVerifySitesLoop(xaFncapSPush(alTail(args), nsh, nlex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(alTail(args), nsh, nlex, rem),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					}
 				case alSym("cond"):
-					return xaFncapVerifySitesLoop(xaFncapSPushCond(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+					return xaFncapVerifySitesLoop(
+						xaFncapSPushCond(args, sh, allLex, rem),
+						curFn,
+						curPmap,
+						funs,
+						info,
+						globs,
+						fncaps,
+						cands,
+					)
 				case alSym("case"):
 					if (pairp(args) == nil) {
 						return xaFncapVerifySitesLoop(rem, curFn, curPmap, funs, info, globs, fncaps, cands)
 					} else {
-						return xaFncapVerifySitesLoop(alCons([]any{alHead(args), sh, allLex}, xaFncapSPushCase(alTail(args), sh, allLex, rem)), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							alCons([]any{alHead(args), sh, allLex}, xaFncapSPushCase(alTail(args), sh, allLex, rem)),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					}
 				case alSym("if"), alSym("and"), alSym("or"), alSym("progn"), alSym("catch-return"), alSym("return-val"), alSym("values"), alSym("with-arena"):
-					return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+					return xaFncapVerifySitesLoop(
+						xaFncapSPush(args, sh, allLex, rem),
+						curFn,
+						curPmap,
+						funs,
+						info,
+						globs,
+						fncaps,
+						cands,
+					)
 				default:
 					hn := alStr(hd)
 					if alEqual(hn, "__xa_vec_lit") {
@@ -39587,7 +45674,16 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 						s1 := func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), sh, allLex}, rem) }; return rem }()
 						return xaFncapVerifySitesLoop(s1, curFn, curPmap, funs, info, globs, fncaps, cands)
 					} else if alEqual(hn, "__xa_while") {
-						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(args, sh, allLex, rem),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					} else if ((xaSbHasP(hn, allLex) == nil) && (!(xaSbGetVal(hn, cands) == nil))) {
 						ce := xaSbGetVal(hn, cands)
 						frec := xaSbGetVal(hn, funs)
@@ -39603,9 +45699,27 @@ func xaFncapVerifySitesLoop(stk any, curFn any, curPmap any, funs any, info any,
 							},
 						)
 						cands1 := func() any { if alTruthy(ok) { return cands }; return xaSbPut(hn, nil, cands) }()
-						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands1)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(args, sh, allLex, rem),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands1,
+						)
 					} else {
-						return xaFncapVerifySitesLoop(xaFncapSPush(args, sh, allLex, rem), curFn, curPmap, funs, info, globs, fncaps, cands)
+						return xaFncapVerifySitesLoop(
+							xaFncapSPush(args, sh, allLex, rem),
+							curFn,
+							curPmap,
+							funs,
+							info,
+							globs,
+							fncaps,
+							cands,
+						)
 					}
 				}
 			}
@@ -39626,7 +45740,16 @@ func xaFncapVerifyAllFns(names any, funs any, info any, globs any, fncaps any, c
 			pnames := xaPureParamNames(nth(2, frec), nil)
 			pmap := xaFncapParamIdxMap(pnames, 0, nil)
 			plex := xaSymSetAddList(pnames, nil)
-			cands1 := xaFncapVerifySitesLoop(xaFncapSPush(nth(3, frec), nil, plex, nil), fn, pmap, funs, info, globs, fncaps, cands)
+			cands1 := xaFncapVerifySitesLoop(
+				xaFncapSPush(nth(3, frec), nil, plex, nil),
+				fn,
+				pmap,
+				funs,
+				info,
+				globs,
+				fncaps,
+				cands,
+			)
 			return xaFncapVerifyAllFns(alTail(names), funs, info, globs, fncaps, cands1)
 		}
 	}
@@ -39638,7 +45761,16 @@ func xaFncapSafeIndInfo(names any, funs any, info any, globs any, fncaps any, xc
 	__th_1 := nil
 	__th_2 := xaFncapInitCands(names, fncaps, funs, info, globs, __th_1)
 	__th_3 := xaFncapVerifyAllFns(names, funs, info, globs, fncaps, __th_2)
-	return xaFncapVerifySitesLoop(xaFncapSPush(xcmtops, nil, nil, nil), nil, nil, funs, info, globs, fncaps, __th_3)
+	return xaFncapVerifySitesLoop(
+		xaFncapSPush(xcmtops, nil, nil, nil),
+		nil,
+		nil,
+		funs,
+		info,
+		globs,
+		fncaps,
+		__th_3,
+	)
 }
 
 // Pass 2 of capability enforcement: requires `!dyn` on any function making dynamic closure calls when `has-ee` is set.
@@ -39666,7 +45798,14 @@ func xaFncapPass2Loop(names any, fncaps any, info any, hasEe any, hasPi any, saf
 						panic(alCat("Capability error in ", alCat(fn, ": dynamic closure call requires !dyn when module has escaping effectful closures")))
 					}
 				} else {
-					return xaFncapPass2Loop(alTail(names), fncaps, info, hasEe, alOr(pi0, func() any { return (hasdyn == nil) }), safeInfo)
+					return xaFncapPass2Loop(
+						alTail(names),
+						fncaps,
+						info,
+						hasEe,
+						alOr(pi0, func() any { return (hasdyn == nil) }),
+						safeInfo,
+					)
 				}
 			}
 		}
@@ -39884,13 +46023,68 @@ func xaUqJoinVals(v1 any, v2 any) any {
 
 // Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 func xaUqRo1argP(hn any) any {
-	return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
+	return xaStrIn(
+		hn,
+		"null",
+		"not",
+		"pairp",
+		"symbolp",
+		"stringp",
+		"numberp",
+		"functionp",
+		"futurep",
+		"vecp",
+		"mapp",
+		"pidp",
+		"slicep",
+		"f64p",
+		"i64-vecp",
+		"f64-vecp",
+		"f32-vecp",
+		"i32-vecp",
+		"u8-vecp",
+		"len",
+		"length",
+		"vec-len",
+		"i64-vec-len",
+		"f64-vec-len",
+		"f32-vec-len",
+		"i32-vec-len",
+		"u8-vec-len",
+		"map-len",
+		"i64-vec-sum",
+		"f64-vec-sum",
+		"f32-vec-sum",
+		"i32-vec-sum",
+		"u8-vec-sum",
+	)
 }
 
 // Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
 // without consuming ownership.
 func xaUqRo2argP(hn any) any {
-	return xaStrIn(hn, "vec-ref", "__xa_par_ref", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref", "at", "get", "has", "map-get", "map-has", "eq", "equal", "f64-vec-dot", "f32-vec-dot", "i32-vec-dot", "__xa_raw_f64_ref", "__xa_raw_i64_ref")
+	return xaStrIn(
+		hn,
+		"vec-ref",
+		"__xa_par_ref",
+		"i64-vec-ref",
+		"f64-vec-ref",
+		"f32-vec-ref",
+		"i32-vec-ref",
+		"u8-vec-ref",
+		"at",
+		"get",
+		"has",
+		"map-get",
+		"map-has",
+		"eq",
+		"equal",
+		"f64-vec-dot",
+		"f32-vec-dot",
+		"i32-vec-dot",
+		"__xa_raw_f64_ref",
+		"__xa_raw_i64_ref",
+	)
 }
 
 // Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
@@ -40059,7 +46253,15 @@ func xaUqEvalSeq(forms any, env any, dead any, uid any, kstk any, state any) any
 	} else if (alTail(forms) == nil) {
 		return xaUqEval(alHead(forms), nil, env, dead, uid, kstk, state)
 	} else {
-		return xaUqEval(alHead(forms), nil, env, dead, uid, alCons([]any{alSym("seq"), alTail(forms), env}, kstk), state)
+		return xaUqEval(
+			alHead(forms),
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("seq"), alTail(forms), env}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40115,7 +46317,14 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 			}
 		} else if (pairp(alTail(args)) && alTruthy(xaUqParRefFormP(rhs))) {
-			return xaUqEvalRoArgs(alTail(rhs), env, dead, uid, alCons([]any{alSym("ret-fresh"), ubase}, kstk), state)
+			return xaUqEvalRoArgs(
+				alTail(rhs),
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("ret-fresh"), ubase}, kstk),
+				state,
+			)
 		} else {
 			return xaUqEval(rhs, nil, env, dead, uid, alCons([]any{alSym("uniq-cast"), ubase, env}, kstk), state)
 		}
@@ -40140,7 +46349,15 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 		if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
 			return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 		} else {
-			return xaUqEval(nth(1, args), nil, env, dead, uid, alCons([]any{alSym("mvlet"), alHead(args), alTail(alTail(args)), env}, kstk), state)
+			return xaUqEval(
+				nth(1, args),
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("mvlet"), alHead(args), alTail(alTail(args)), env}, kstk),
+				state,
+			)
 		}
 	} else if alEqual(hn, "lambda") {
 		if (pairp(args) == nil) {
@@ -40151,7 +46368,14 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			pnames := xaParamNamesList(ps, nil)
 			pr := xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
 			lenv := []any{alHead(pr), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid}
-			return xaUqEvalSeq(alTail(args), lenv, dead, alTail(pr), alCons([]any{alSym("lambda-done")}, kstk), state)
+			return xaUqEvalSeq(
+				alTail(args),
+				lenv,
+				dead,
+				alTail(pr),
+				alCons([]any{alSym("lambda-done")}, kstk),
+				state,
+			)
 		}
 	} else if alEqual(hn, "__xa_while") {
 		wenv := []any{xaUqEnvVars(env), (xaUqEnvLdepth(env) + 1), xaUqEnvAdepth(env), xaUqEnvLamfloor(env)}
@@ -40159,7 +46383,15 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 		} else {
 			tst := alHead(args)
-			return xaUqEval(tst, symbolp(tst), wenv, dead, uid, alCons([]any{alSym("while-body"), alTail(args), wenv}, kstk), state)
+			return xaUqEval(
+				tst,
+				symbolp(tst),
+				wenv,
+				dead,
+				uid,
+				alCons([]any{alSym("while-body"), alTail(args), wenv}, kstk),
+				state,
+			)
 		}
 	} else if alEqual(hn, "if") {
 		return xaUqEvalIf(args, env, dead, uid, kstk, state)
@@ -40180,7 +46412,17 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 		if alEqual(hn, "return-val") {
 			return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
 		} else {
-			return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("drop-shared"), env}, kstk), state)
+			return xaUqEvalFnArgs(
+				args,
+				0,
+				nil,
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("drop-shared"), env}, kstk),
+				state,
+			)
 		}
 	} else {
 		return xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state)
@@ -40197,7 +46439,15 @@ func xaUqEvalLet(bnds any, body any, env any, dead any, uid any, kstk any, state
 		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil)) {
 			return xaUqEvalLet(alTail(bnds), body, env, dead, uid, kstk, state)
 		} else {
-			return xaUqEval(nth(1, b0), nil, env, dead, uid, alCons([]any{alSym("let-bnd"), b0, nil, alTail(bnds), body, env}, kstk), state)
+			return xaUqEval(
+				nth(1, b0),
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("let-bnd"), b0, nil, alTail(bnds), body, env}, kstk),
+				state,
+			)
 		}
 	}
 }
@@ -40211,7 +46461,15 @@ func xaUqEvalLetstar(bnds any, body any, env any, dead any, uid any, kstk any, s
 		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil)) {
 			return xaUqEvalLetstar(alTail(bnds), body, env, dead, uid, kstk, state)
 		} else {
-			return xaUqEval(nth(1, b0), nil, env, dead, uid, alCons([]any{alSym("letstar-bnd"), b0, alTail(bnds), body, env}, kstk), state)
+			return xaUqEval(
+				nth(1, b0),
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("letstar-bnd"), b0, alTail(bnds), body, env}, kstk),
+				state,
+			)
 		}
 	}
 }
@@ -40220,11 +46478,29 @@ func xaUqEvalLetstar(bnds any, body any, env any, dead any, uid any, kstk any, s
 func xaUqEvalIf(args any, env any, dead any, uid any, kstk any, state any) any {
 	argc := xaListLen(args)
 	if ((argc < 2) || (argc > 3)) {
-		return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("drop-shared"), env}, kstk), state)
+		return xaUqEvalFnArgs(
+			args,
+			0,
+			nil,
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("drop-shared"), env}, kstk),
+			state,
+		)
 	} else {
 		tst := alHead(args)
 		els := func() any { if alEqual(argc, 3) { return nth(2, args) }; return nil }()
-		return xaUqEval(tst, symbolp(tst), env, dead, uid, alCons([]any{alSym("if-thn"), nth(1, args), els, alEqual(argc, 3), env}, kstk), state)
+		return xaUqEval(
+			tst,
+			symbolp(tst),
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("if-thn"), nth(1, args), els, alEqual(argc, 3), env}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40232,7 +46508,13 @@ func xaUqEvalIf(args any, env any, dead any, uid any, kstk any, state any) any {
 func xaUqEvalCond(cls any, env any, tdead any, rootuids any, accdead any, accval any, uid any, kstk any, state any) any {
 	if (cls == nil) {
 		fdead := func() any { if (accdead == nil) { return tdead }; return xaUqDeadJoin(alTail(tdead), rootuids, accdead) }()
-		return xaUqCont(func() any { if (accdead == nil) { return alSym("shared") }; return xaUqJoinVals(accval, alSym("shared")) }(), fdead, uid, kstk, state)
+		return xaUqCont(
+			func() any { if (accdead == nil) { return alSym("shared") }; return xaUqJoinVals(accval, alSym("shared")) }(),
+			fdead,
+			uid,
+			kstk,
+			state,
+		)
 	} else {
 		cl := alHead(cls)
 		if (pairp(cl) == nil) {
@@ -40251,7 +46533,15 @@ func xaUqEvalCond(cls any, env any, tdead any, rootuids any, accdead any, accval
 					)
 				},
 			)
-			return xaUqEval(tst, func() any { if alTruthy(hasb) { return symbolp(tst) }; return nil }(), env, tdead, uid, alCons([]any{alSym("cond-tst"), cl, alTail(cls), isdef, env, rootuids, accdead, accval}, kstk), state)
+			return xaUqEval(
+				tst,
+				func() any { if alTruthy(hasb) { return symbolp(tst) }; return nil }(),
+				env,
+				tdead,
+				uid,
+				alCons([]any{alSym("cond-tst"), cl, alTail(cls), isdef, env, rootuids, accdead, accval}, kstk),
+				state,
+			)
 		}
 	}
 }
@@ -40262,7 +46552,15 @@ func xaUqEvalCase(args any, env any, dead any, uid any, kstk any, state any) any
 		return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 	} else {
 		keye := alHead(args)
-		return xaUqEval(keye, symbolp(keye), env, dead, uid, alCons([]any{alSym("case-key"), alTail(args), env}, kstk), state)
+		return xaUqEval(
+			keye,
+			symbolp(keye),
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("case-key"), alTail(args), env}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40294,7 +46592,14 @@ func xaUqEvalCaseCls(cls any, hasdef any, predead any, accdead any, accval any, 
 			return xaUqEvalCaseCls(alTail(cls), hasdef, predead, accdead, accval, env, uid, kstk, state)
 		} else {
 			nd := alOr(hasdef, func() any { return xaCaseIsDefHeadP(alHead(cl)) })
-			return xaUqEvalSeq(alTail(cl), env, predead, uid, alCons([]any{alSym("case-cl"), alTail(cls), nd, predead, accdead, accval, env}, kstk), state)
+			return xaUqEvalSeq(
+				alTail(cl),
+				env,
+				predead,
+				uid,
+				alCons([]any{alSym("case-cl"), alTail(cls), nd, predead, accdead, accval, env}, kstk),
+				state,
+			)
 		}
 	}
 }
@@ -40305,16 +46610,32 @@ func xaUqEvalAndor(isand any, args any, borrowP any, env any, dead any, uid any,
 	if (args == nil) {
 		return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 	} else if (alTail(args) == nil) {
-		return xaUqEval(alHead(args), func() any { if alTruthy(isand) { return borrowP }; return nil }(), env, dead, uid, kstk, state)
-	} else {
-		e0 := alHead(args)
-		return xaUqEval(e0, func() any { if alTruthy(isand) { return symbolp(e0) }; return nil }(), env, dead, uid, alCons([]any{
-			alSym("andor"),
-			isand,
-			alTail(args),
+		return xaUqEval(
+			alHead(args),
 			func() any { if alTruthy(isand) { return borrowP }; return nil }(),
 			env,
-		}, kstk), state)
+			dead,
+			uid,
+			kstk,
+			state,
+		)
+	} else {
+		e0 := alHead(args)
+		return xaUqEval(
+			e0,
+			func() any { if alTruthy(isand) { return symbolp(e0) }; return nil }(),
+			env,
+			dead,
+			uid,
+			alCons([]any{
+				alSym("andor"),
+				isand,
+				alTail(args),
+				func() any { if alTruthy(isand) { return borrowP }; return nil }(),
+				env,
+			}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40332,12 +46653,28 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 			} else if ((!(hit == nil)) && (!(nth(0, alTail(hit)) == nil))) {
 				panic(alCat("Uniqueness error: cannot assign to unique variable ", vn))
 			} else if pairp(alTail(args)) {
-				return xaUqEval(nth(1, args), nil, env, dead, uid, alCons([]any{alSym("drop-shared"), env}, kstk), state)
+				return xaUqEval(
+					nth(1, args),
+					nil,
+					env,
+					dead,
+					uid,
+					alCons([]any{alSym("drop-shared"), env}, kstk),
+					state,
+				)
 			} else {
 				return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 			}
 		} else if pairp(alTail(args)) {
-			return xaUqEval(nth(1, args), nil, env, dead, uid, alCons([]any{alSym("drop-shared"), env}, kstk), state)
+			return xaUqEval(
+				nth(1, args),
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("drop-shared"), env}, kstk),
+				state,
+			)
 		} else {
 			return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 		}
@@ -40351,7 +46688,15 @@ func xaUqEvalFnArgs(args any, idx any, pu any, fname any, env any, dead any, uid
 	} else {
 		pt := func() any { if (pu == nil) { return nil }; return alHead(pu) }()
 		rpu := func() any { if (pu == nil) { return nil }; return alTail(pu) }()
-		return xaUqEval(alHead(args), nil, env, dead, uid, alCons([]any{alSym("call-arg"), pt, alTail(args), (idx + 1), rpu, fname, env}, kstk), state)
+		return xaUqEval(
+			alHead(args),
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("call-arg"), pt, alTail(args), (idx + 1), rpu, fname, env}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40395,35 +46740,90 @@ func xaUqEvalRoArgsLoop(args any, env any, dead any, uid any, kstk any, state an
 		return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 	} else {
 		a0 := alHead(args)
-		return xaUqEval(a0, symbolp(a0), env, dead, uid, alCons([]any{alSym("ro-arg"), alTail(args), env}, kstk), state)
+		return xaUqEval(
+			a0,
+			symbolp(a0),
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("ro-arg"), alTail(args), env}, kstk),
+			state,
+		)
 	}
 }
 
 // Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 func xaUqEvalRoArgs(args any, env any, dead any, uid any, kstk any, state any) any {
 	bs := xaUqCollectRoBorrows(args, env, nil)
-	return xaUqEvalRoArgsLoop(args, env, dead, uid, func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }(), state)
+	return xaUqEvalRoArgsLoop(
+		args,
+		env,
+		dead,
+		uid,
+		func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }(),
+		state,
+	)
 }
 
 // Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 // read-only borrows, updaters, and fresh constructors.
 func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kstk any, state any) any {
 	if alEqual(hn, "__xa_par_vec") {
-		return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-fresh"), "vec"}, kstk), state)
+		return xaUqEvalFnArgs(
+			args,
+			0,
+			nil,
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("ret-fresh"), "vec"}, kstk),
+			state,
+		)
 	} else if alEqual(hn, "__xa_par_ref") {
 		if alEqual(xaListLen(args), 2) {
 			return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
 		} else {
-			return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-shared")}, kstk), state)
+			return xaUqEvalFnArgs(
+				args,
+				0,
+				nil,
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("ret-shared")}, kstk),
+				state,
+			)
 		}
 	} else if (alEqual(hn, "__xa_par_run") || alEqual(hn, "__xa_future")) {
-		return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-shared")}, kstk), state)
+		return xaUqEvalFnArgs(
+			args,
+			0,
+			nil,
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("ret-shared")}, kstk),
+			state,
+		)
 	} else {
 		vars := xaUqEnvVars(env)
 		funs := nth(0, state)
 		if (!(xaSbHasP(hn, vars) == nil)) {
 			_chk := xaUqSymReadableEnt(hn, nil, env, dead)
-			return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-shared")}, kstk), state)
+			return xaUqEvalFnArgs(
+				args,
+				0,
+				nil,
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("ret-shared")}, kstk),
+				state,
+			)
 		} else {
 			stypes := xaNthSafe(4, state)
 			if ((alEqual(hn, "map-get-or") || alEqual(hn, "get-or") || alEqual(hn, "vec-get-or")) &&
@@ -40433,7 +46833,14 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				bs := xaUqCollectRoBorrows(roPair, env, nil)
 				k1 := alCons([]any{alSym("ret-shared")}, kstk)
 				k2 := func() any { if (bs == nil) { return k1 }; return alCons([]any{alSym("chk-borrows"), bs}, k1) }()
-				return xaUqEvalRoArgsLoop(roPair, env, dead, uid, alCons([]any{alSym("call-arg"), nil, []any{nth(2, args)}, 2, nil, hn, env}, k2), state)
+				return xaUqEvalRoArgsLoop(
+					roPair,
+					env,
+					dead,
+					uid,
+					alCons([]any{alSym("call-arg"), nil, []any{nth(2, args)}, 2, nil, hn, env}, k2),
+					state,
+				)
 			} else {
 				frec := func() any {
 					fh0 := xaSbGetVal(hn, funs)
@@ -40464,10 +46871,30 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						} else {
 							fprod := xaUqFreshProdType(hn, argc)
 							if (!(fprod == nil)) {
-								return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-fresh"), fprod}, kstk), state)
+								return xaUqEvalFnArgs(
+									args,
+									0,
+									nil,
+									nil,
+									env,
+									dead,
+									uid,
+									alCons([]any{alSym("ret-fresh"), fprod}, kstk),
+									state,
+								)
 							} else {
 								_qchk := func() any { if ((alEqual(hn, "funcall") || alEqual(hn, "apply")) && pairp(args)) { return xaUqChkQuoteFn(alHead(args), env, state) }; return true }()
-								return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-shared")}, kstk), state)
+								return xaUqEvalFnArgs(
+									args,
+									0,
+									nil,
+									nil,
+									env,
+									dead,
+									uid,
+									alCons([]any{alSym("ret-shared")}, kstk),
+									state,
+								)
 							}
 						}
 					}
@@ -40485,14 +46912,48 @@ func xaUqEvalUpd(hn any, args any, argc any, tidx any, env any, dead any, uid an
 		_fchk := xaUqChkFnVal(targ, env, state)
 		_alive := xaUqSymReadableEnt(alStr(targ), nil, env, dead)
 		if alEqual(hn, "f64-vec-axpy") {
-			return xaUqEval(nth(0, args), nil, env, dead, uid, alCons([]any{alSym("upd-sym-axpy"), targ, nth(1, args), env}, kstk), state)
+			return xaUqEval(
+				nth(0, args),
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("upd-sym-axpy"), targ, nth(1, args), env}, kstk),
+				state,
+			)
 		} else {
-			return xaUqEvalFnArgs(alTail(args), 0, nil, nil, env, dead, uid, alCons([]any{alSym("upd-sym-finish"), hn, targ, env}, kstk), state)
+			return xaUqEvalFnArgs(
+				alTail(args),
+				0,
+				nil,
+				nil,
+				env,
+				dead,
+				uid,
+				alCons([]any{alSym("upd-sym-finish"), hn, targ, env}, kstk),
+				state,
+			)
 		}
 	} else if alEqual(hn, "f64-vec-axpy") {
-		return xaUqEval(nth(0, args), nil, env, dead, uid, alCons([]any{alSym("upd-cmpd-axpy"), nth(1, args), nth(2, args), env}, kstk), state)
+		return xaUqEval(
+			nth(0, args),
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("upd-cmpd-axpy"), nth(1, args), nth(2, args), env}, kstk),
+			state,
+		)
 	} else {
-		return xaUqEval(alHead(args), nil, env, dead, uid, alCons([]any{alSym("upd-cmpd-target"), hn, alTail(args), env}, kstk), state)
+		return xaUqEval(
+			alHead(args),
+			nil,
+			env,
+			dead,
+			uid,
+			alCons([]any{alSym("upd-cmpd-target"), hn, alTail(args), env}, kstk),
+			state,
+		)
 	}
 }
 
@@ -40530,7 +46991,15 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 				return xaUqEvalSeq(body, xaUqEnvSetVars(env, alHead(pr)), alTail(c), alTail(pr), rem, state)
 			} else {
 				bn := alHead(btodo)
-				return xaUqEval(nth(1, bn), nil, env, alTail(c), uid, alCons([]any{alSym("let-bnd"), bn, ndone, alTail(btodo), body, env}, rem), state)
+				return xaUqEval(
+					nth(1, bn),
+					nil,
+					env,
+					alTail(c),
+					uid,
+					alCons([]any{alSym("let-bnd"), bn, ndone, alTail(btodo), body, env}, rem),
+					state,
+				)
 			}
 		} else if alEq(kind, alSym("letstar-bnd")) {
 			b0 := nth(1, fr)
@@ -40554,7 +47023,14 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 		} else if alEq(kind, alSym("while-body")) {
 			wenv := nth(2, fr)
 			c := xaUqConsumeAny(val, wenv, dead, nth(3, state))
-			return xaUqEvalSeq(nth(1, fr), wenv, alTail(c), uid, alCons([]any{alSym("drop-shared"), wenv}, rem), state)
+			return xaUqEvalSeq(
+				nth(1, fr),
+				wenv,
+				alTail(c),
+				uid,
+				alCons([]any{alSym("drop-shared"), wenv}, rem),
+				state,
+			)
 		} else if alEq(kind, alSym("drop-shared")) {
 			c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
 			return xaUqCont(alSym("shared"), alTail(c), uid, rem, state)
@@ -40571,13 +47047,29 @@ func xaUqCont2(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		env := nth(4, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		predead := alTail(c)
-		return xaUqEval(nth(1, fr), nil, env, predead, uid, alCons([]any{alSym("if-els"), nth(2, fr), nth(3, fr), predead, env}, rem), state)
+		return xaUqEval(
+			nth(1, fr),
+			nil,
+			env,
+			predead,
+			uid,
+			alCons([]any{alSym("if-els"), nth(2, fr), nth(3, fr), predead, env}, rem),
+			state,
+		)
 	} else if alEq(kind, alSym("if-els")) {
 		env := nth(4, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		predead := nth(3, fr)
 		if alTruthy(nth(2, fr)) {
-			return xaUqEval(nth(1, fr), nil, env, predead, uid, alCons([]any{alSym("if-done"), alHead(c), alTail(c), predead, env}, rem), state)
+			return xaUqEval(
+				nth(1, fr),
+				nil,
+				env,
+				predead,
+				uid,
+				alCons([]any{alSym("if-done"), alHead(c), alTail(c), predead, env}, rem),
+				state,
+			)
 		} else {
 			return xaUqCont(xaUqJoinVals(alHead(c), alSym("shared")), alTail(c), uid, rem, state)
 		}
@@ -40599,7 +47091,14 @@ func xaUqCont2(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		ctst := func() any { if alTruthy(hasb) { return alCons(val, dead) }; return xaUqConsumeAny(val, env, dead, nth(3, state)) }()
 		ntdead := alTail(ctst)
 		if alTruthy(hasb) {
-			return xaUqEvalSeq(alTail(cl), env, ntdead, uid, alCons([]any{alSym("cond-arm"), rest, isdef, ntdead, rootuids, accdead, accval, env}, rem), state)
+			return xaUqEvalSeq(
+				alTail(cl),
+				env,
+				ntdead,
+				uid,
+				alCons([]any{alSym("cond-arm"), rest, isdef, ntdead, rootuids, accdead, accval, env}, rem),
+				state,
+			)
 		} else {
 			naccdead := func() any { if (accdead == nil) { return ntdead }; return xaUqDeadJoin(alTail(ntdead), rootuids, accdead) }()
 			naccval := func() any { if (accdead == nil) { return alSym("shared") }; return xaUqJoinVals(accval, alSym("shared")) }()
@@ -40650,7 +47149,15 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		env := nth(4, fr)
 		c := func() any { if alTruthy(isand) { return alCons(val, dead) }; return xaUqConsumeAny(val, env, dead, nth(3, state)) }()
 		if (alTail(rest) == nil) {
-			return xaUqEval(alHead(rest), borrowP, env, alTail(c), uid, func() any { if alTruthy(borrowP) { return rem }; return alCons([]any{alSym("drop-shared"), env}, rem) }(), state)
+			return xaUqEval(
+				alHead(rest),
+				borrowP,
+				env,
+				alTail(c),
+				uid,
+				func() any { if alTruthy(borrowP) { return rem }; return alCons([]any{alSym("drop-shared"), env}, rem) }(),
+				state,
+			)
 		} else {
 			return xaUqEvalAndor(isand, rest, borrowP, env, alTail(c), uid, rem, state)
 		}
@@ -40686,7 +47193,13 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		return xaUqCont([]any{alSym("ufresh"), nth(1, fr)}, dead, uid, rem, state)
 	} else if alEq(kind, alSym("ret-fn")) {
 		ru := nth(1, fr)
-		return xaUqCont(func() any { if (ru == nil) { return alSym("shared") }; return []any{alSym("ufresh"), ru} }(), dead, uid, rem, state)
+		return xaUqCont(
+			func() any { if (ru == nil) { return alSym("shared") }; return []any{alSym("ufresh"), ru} }(),
+			dead,
+			uid,
+			rem,
+			state,
+		)
 	} else {
 		return xaUqCont4(kind, fr, val, dead, uid, rem, state)
 	}
@@ -40700,7 +47213,15 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		a1 := nth(2, fr)
 		env := nth(3, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
-		return xaUqEval(a1, symbolp(a1), env, alTail(c), uid, alCons([]any{alSym("upd-sym-finish"), "f64-vec-axpy", targ, env}, rem), state)
+		return xaUqEval(
+			a1,
+			symbolp(a1),
+			env,
+			alTail(c),
+			uid,
+			alCons([]any{alSym("upd-sym-finish"), "f64-vec-axpy", targ, env}, rem),
+			state,
+		)
 	} else if alEq(kind, alSym("upd-sym-finish")) {
 		hn := nth(1, fr)
 		targ := nth(2, fr)
@@ -40719,18 +47240,40 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		env := nth(3, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		bs := xaUqCollectRoBorrows([]any{a1}, env, nil)
-		return xaUqEval(a1, symbolp(a1), env, alTail(c), uid, alCons([]any{alSym("upd-cmpd-axpy2"), a2, env, bs}, rem), state)
+		return xaUqEval(
+			a1,
+			symbolp(a1),
+			env,
+			alTail(c),
+			uid,
+			alCons([]any{alSym("upd-cmpd-axpy2"), a2, env, bs}, rem),
+			state,
+		)
 	} else if alEq(kind, alSym("upd-cmpd-axpy2")) {
 		env := nth(2, fr)
 		bs := nth(3, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		k3 := alCons([]any{alSym("upd-cmpd-axpy3"), env}, rem)
-		return xaUqEval(nth(1, fr), nil, env, alTail(c), uid, func() any { if (bs == nil) { return k3 }; return alCons([]any{alSym("chk-borrows"), bs}, k3) }(), state)
+		return xaUqEval(
+			nth(1, fr),
+			nil,
+			env,
+			alTail(c),
+			uid,
+			func() any { if (bs == nil) { return k3 }; return alCons([]any{alSym("chk-borrows"), bs}, k3) }(),
+			state,
+		)
 	} else if alEq(kind, alSym("upd-cmpd-axpy3")) {
 		env := nth(1, fr)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		wasu := (pairp(alHead(c)) && alEq(alHead(alHead(c)), alSym("ufresh")))
-		return xaUqCont(func() any { if alTruthy(wasu) { return []any{alSym("ufresh"), "f64-vec"} }; return alSym("shared") }(), alTail(c), uid, rem, state)
+		return xaUqCont(
+			func() any { if alTruthy(wasu) { return []any{alSym("ufresh"), "f64-vec"} }; return alSym("shared") }(),
+			alTail(c),
+			uid,
+			rem,
+			state,
+		)
 	} else if alEq(kind, alSym("upd-cmpd-target")) {
 		hn := nth(1, fr)
 		rest := nth(2, fr)
@@ -40738,10 +47281,26 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		v0 := alHead(c)
 		resbase := func() any { if (pairp(v0) && alEq(alHead(v0), alSym("ufresh"))) { return xaUqUpdResultBase(hn, nth(1, v0)) }; return nil }()
-		return xaUqEvalFnArgs(rest, 0, nil, nil, env, alTail(c), uid, alCons([]any{alSym("upd-cmpd-done"), resbase}, rem), state)
+		return xaUqEvalFnArgs(
+			rest,
+			0,
+			nil,
+			nil,
+			env,
+			alTail(c),
+			uid,
+			alCons([]any{alSym("upd-cmpd-done"), resbase}, rem),
+			state,
+		)
 	} else {
 		resbase := nth(1, fr)
-		return xaUqCont(func() any { if (resbase == nil) { return alSym("shared") }; return []any{alSym("ufresh"), resbase} }(), dead, uid, rem, state)
+		return xaUqCont(
+			func() any { if (resbase == nil) { return alSym("shared") }; return []any{alSym("ufresh"), resbase} }(),
+			dead,
+			uid,
+			rem,
+			state,
+		)
 	}
 }
 
@@ -40780,7 +47339,19 @@ func xaUqCheckFunsLoop(names any, funs any, utbl any, globs any, stypes any) any
 				bp := xaUqBindParams(params, pu, nil, 1)
 				env0 := []any{alHead(bp), 0, 0, 0}
 				res := xaUqEvalSeq(body, env0, alCons(nil, nil), alTail(bp), nil, []any{funs, utbl, globs, fn, stypes})
-				_rchk := func() any { if (ru == nil) { return true }; return xaUqConsumeToUniq(nth(0, res), ru, alCat("Uniqueness error in ", alCat(fn, alCat(": return must be unique !", ru))), env0, nth(1, res)) }()
+				_rchk := func() any {
+					if (ru == nil) {
+						return true
+					} else {
+						return xaUqConsumeToUniq(
+							nth(0, res),
+							ru,
+							alCat("Uniqueness error in ", alCat(fn, alCat(": return must be unique !", ru))),
+							env0,
+							nth(1, res),
+						)
+					}
+				}()
 				return xaUqCheckFunsLoop(alTail(names), funs, utbl, globs, stypes)
 			}
 		}
@@ -40793,7 +47364,15 @@ func xaUqCheckTopsLoop(tops any, funs any, utbl any, globs any, stypes any, dead
 		return true
 	} else {
 		e := alHead(tops)
-		res := xaUqEval(e, nil, []any{nil, 0, 0, 0}, dead, uid, nil, []any{funs, utbl, globs, "<top-level>", stypes})
+		res := xaUqEval(
+			e,
+			nil,
+			[]any{nil, 0, 0, 0},
+			dead,
+			uid,
+			nil,
+			[]any{funs, utbl, globs, "<top-level>", stypes},
+		)
 		c := xaUqConsumeAny(nth(0, res), []any{nil, 0, 0, 0}, nth(1, res), "<top-level>")
 		return xaUqCheckTopsLoop(alTail(tops), funs, utbl, globs, stypes, alTail(c), nth(2, res))
 	}
@@ -40804,8 +47383,13 @@ func xaUqMaskToPu(umask any, idx any, ar any, acc any) any {
 	if (idx >= ar) {
 		return reverse(acc)
 	} else {
-		isU := func() any { if (idx < 60) { return (!(alEqual((umask & alWrap((1 << idx))), 0))) }; return nil }()
-		return xaUqMaskToPu(umask, (idx + 1), ar, alCons(func() any { if alTruthy(isU) { return "!any" }; return nil }(), acc))
+		isU := func() any { if (idx < 60) { return (!(alEqual((umask & alWrap(alShl(1, idx))), 0))) }; return nil }()
+		return xaUqMaskToPu(
+			umask,
+			(idx + 1),
+			ar,
+			alCons(func() any { if alTruthy(isU) { return "!any" }; return nil }(), acc),
+		)
 	}
 }
 
@@ -40826,7 +47410,12 @@ func xaUqBuildTblLoop(ks any, globs any, funs any, utbl any) any {
 					ar := nth(1, alTail(fhit))
 					if (ar > 0) {
 						pu := xaUqMaskToPu(umask, 0, ar, nil)
-						return xaUqBuildTblLoop(alTail(ks), globs, funs, xaSbPut(" ?has_uniq", true, xaSbPut(nm, alCons(pu, nil), utbl)))
+						return xaUqBuildTblLoop(
+							alTail(ks),
+							globs,
+							funs,
+							xaSbPut(" ?has_uniq", true, xaSbPut(nm, alCons(pu, nil), utbl)),
+						)
 					} else {
 						return xaUqBuildTblLoop(alTail(ks), globs, funs, utbl)
 					}

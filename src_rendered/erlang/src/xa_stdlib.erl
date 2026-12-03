@@ -15,9 +15,9 @@ xa_std_join_pass(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Xs)) of
-            true -> lists:reverse([al_car(Xs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Xs), Acc));
             false -> M = (al_car(Xs) ++ al_nth(1, Xs)),
-            xa_std_join_pass(al_cdr(al_cdr(Xs)), [M | Acc])
+            xa_std_join_pass(al_cdr(al_cdr(Xs)), al_cons(M, Acc))
         end
     end.
 
@@ -34,8 +34,8 @@ xa_std_spaces_loop(N, Acc) ->
     case (N =< 0) of
         true -> xa_std_join_rev(Acc);
         false -> case (N >= 8) of
-            true -> xa_std_spaces_loop((N - 8), ["        " | Acc]);
-            false -> xa_std_spaces_loop((N - 1), [" " | Acc])
+            true -> xa_std_spaces_loop((N - 8), al_cons("        ", Acc));
+            false -> xa_std_spaces_loop((N - 1), al_cons(" ", Acc))
         end
     end.
 
@@ -95,12 +95,12 @@ xa_std_esc_run(S, Idx, Lim) ->
 xa_std_esc_loop(S, Idx, Lim, Acc) ->
     E = xa_std_esc_run(S, Idx, Lim),
     Acc2 = case (E > Idx) of
-        true -> [al_sub(S, Idx, E) | Acc];
+        true -> al_cons(al_sub(S, Idx, E), Acc);
         false -> Acc
     end,
     case (E >= Lim) of
-        true -> xa_std_join_rev(["\"" | Acc2]);
-        false -> xa_std_esc_loop(S, al_wrap((E + 1)), Lim, [xa_std_esc_char(al_at(S, E), nil) | Acc2])
+        true -> xa_std_join_rev(al_cons("\"", Acc2));
+        false -> xa_std_esc_loop(S, al_wrap((E + 1)), Lim, al_cons(xa_std_esc_char(al_at(S, E), nil), Acc2))
     end.
 
 %% Formats a string as a double-quoted, backslash-escaped Lisp literal.
@@ -127,8 +127,8 @@ xa_std_is_quote_form(V) ->
 %% Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
 xa_std_collect_list(Cur, Acc) ->
     case (is_list(Cur) andalso Cur =/= []) of
-        true -> xa_std_collect_list(al_cdr(Cur), [al_car(Cur) | Acc]);
-        false -> [Acc | Cur]
+        true -> xa_std_collect_list(al_cdr(Cur), al_cons(al_car(Cur), Acc));
+        false -> al_cons(Acc, Cur)
     end.
 
 %% Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
@@ -139,23 +139,23 @@ xa_std_push_rev_elems(Relems, Stk) ->
             Itm = al_car(Relems),
             Nxt = al_cdr(Relems),
             case (Nxt =:= nil orelse Nxt =:= []) of
-                true -> [[1 | Itm] | Stk];
-                false -> xa_std_push_rev_elems(Nxt, [[2 | Itm] | Stk])
+                true -> al_cons(al_cons(1, Itm), Stk);
+                false -> xa_std_push_rev_elems(Nxt, al_cons(al_cons(2, Itm), Stk))
             end
     end.
 
 %% Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 xa_std_fmt_pair(Item, Stk, Out, Lp, Rp) ->
     case al_truthy(xa_std_is_quote_form(Item)) of
-        true -> xa_std_fmt_loop([[1 | al_nth(1, Item)] | Stk], ["'" | Out], Lp, Rp);
+        true -> xa_std_fmt_loop(al_cons(al_cons(1, al_nth(1, Item)), Stk), al_cons("'", Out), Lp, Rp);
         false ->
             Col = xa_std_collect_list(Item, nil),
             Relems = al_car(Col),
             Tail = al_cdr(Col),
-            S1 = [[0 | Rp] | Stk],
+            S1 = al_cons(al_cons(0, Rp), Stk),
             S2 = xa_std_fmt_pair_tail(Tail, S1),
             S3 = xa_std_push_rev_elems(Relems, S2),
-            xa_std_fmt_loop(S3, [Lp | Out], Lp, Rp)
+            xa_std_fmt_loop(S3, al_cons(Lp, Out), Lp, Rp)
     end.
 
 %% Pushes " . " and a non-nil dotted tail onto the formatter worklist before the closing paren.
@@ -163,8 +163,8 @@ xa_std_fmt_pair_tail(Tail, Stk) ->
     case (Tail =:= nil orelse Tail =:= []) of
         true -> Stk;
         false ->
-            S1 = [[1 | Tail] | Stk],
-            [[0 | " . "] | S1]
+            S1 = al_cons(al_cons(1, Tail), Stk),
+            al_cons(al_cons(0, " . "), S1)
     end.
 
 %% Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
@@ -178,22 +178,22 @@ xa_std_fmt_loop(Stk, Out, Lp, Rp) ->
             Tag = al_car(Top),
             Item = al_cdr(Top),
             Out1 = case (Tag =:= 2) of
-                true -> [" " | Out];
+                true -> al_cons(" ", Out);
                 false -> Out
             end,
             case (Tag =:= 0) of
-                true -> xa_std_fmt_loop(Rem, [Item | Out1], Lp, Rp);
+                true -> xa_std_fmt_loop(Rem, al_cons(Item, Out1), Lp, Rp);
                 false -> case (Item =:= nil orelse Item =:= []) of
-                    true -> xa_std_fmt_loop(Rem, ["nil" | Out1], Lp, Rp);
+                    true -> xa_std_fmt_loop(Rem, al_cons("nil", Out1), Lp, Rp);
                     false -> case is_atom(Item) of
-                        true -> xa_std_fmt_loop(Rem, [xa_std_sym_repr(al_str(Item)) | Out1], Lp, Rp);
+                        true -> xa_std_fmt_loop(Rem, al_cons(xa_std_sym_repr(al_str(Item)), Out1), Lp, Rp);
                         false -> case is_number(Item) of
-                            true -> xa_std_fmt_loop(Rem, [al_str(Item) | Out1], Lp, Rp);
+                            true -> xa_std_fmt_loop(Rem, al_cons(al_str(Item), Out1), Lp, Rp);
                             false -> case is_list(Item) of
-                                true -> xa_std_fmt_loop(Rem, [xa_std_escape_str(Item) | Out1], Lp, Rp);
+                                true -> xa_std_fmt_loop(Rem, al_cons(xa_std_escape_str(Item), Out1), Lp, Rp);
                                 false -> case (is_list(Item) andalso Item =/= []) of
                                     true -> xa_std_fmt_pair(Item, Rem, Out1, Lp, Rp);
-                                    false -> xa_std_fmt_loop(Rem, [format_sexp(Item) | Out1], Lp, Rp)
+                                    false -> xa_std_fmt_loop(Rem, al_cons(format_sexp(Item), Out1), Lp, Rp)
                                 end
                             end
                         end
@@ -206,7 +206,7 @@ xa_std_fmt_loop(Stk, Out, Lp, Rp) ->
 xa_std_format_sexp(Val) ->
     Lp = xa_std_lparen(),
     Rp = xa_std_rparen(),
-    Job = [1 | Val],
+    Job = al_cons(1, Val),
     xa_std_fmt_loop([Job], nil, Lp, Rp).
 
 %% Pushes reversed subforms onto the pretty-printer stack with a shared column indent and separator.
@@ -216,8 +216,8 @@ xa_std_push_pretty_rev(Ritems, Ind, Sep, Stk) ->
         false ->
             Itm = al_car(Ritems),
             _Th1 = Stk,
-            _Th2 = [[1, Itm, Ind] | _Th1],
-            _Th3 = [[0, Sep, 0] | _Th2],
+            _Th2 = al_cons([1, Itm, Ind], _Th1),
+            _Th3 = al_cons([0, Sep, 0], _Th2),
             xa_std_push_pretty_rev(al_cdr(Ritems), Ind, Sep, _Th3)
     end.
 
@@ -229,8 +229,8 @@ xa_std_fmt_defun_flat(Xs, Acc) ->
             S = xa_std_format_sexp(al_car(Xs)),
             Nxt = al_cdr(Xs),
             case (Nxt =:= nil orelse Nxt =:= []) of
-                true -> xa_std_join_rev([S | Acc]);
-                false -> xa_std_fmt_defun_flat(Nxt, [" " | [S | Acc]])
+                true -> xa_std_join_rev(al_cons(S, Acc));
+                false -> xa_std_fmt_defun_flat(Nxt, [" " | al_cons(S, Acc)])
             end
     end.
 
@@ -245,13 +245,13 @@ xa_std_pr_defun(Val, Ind, Stk, Out, Lp, Rp) ->
     Flat = (Hdr ++ (" " ++ (Bflat ++ Rp))),
     Totlen = (al_len(Flat) + Ind),
     case (Totlen =< 88) of
-        true -> xa_std_pr_loop(Stk, [Flat | Out], Lp, Rp);
+        true -> xa_std_pr_loop(Stk, al_cons(Flat, Out), Lp, Rp);
         false ->
             Nind = (Ind + 2),
             Pad = ("\n" ++ xa_std_spaces(Nind)),
-            S1 = [[0, Rp, 0] | Stk],
+            S1 = al_cons([0, Rp, 0], Stk),
             S2 = xa_std_push_pretty_rev(lists:reverse(Body), Nind, Pad, S1),
-            xa_std_pr_loop(S2, [Hdr | Out], Lp, Rp)
+            xa_std_pr_loop(S2, al_cons(Hdr, Out), Lp, Rp)
     end.
 
 %% Formats a defun parameter list as () when empty instead of nil.
@@ -269,13 +269,13 @@ xa_std_pr_let(Val, Ind, Stk, Out, Lp, Rp) ->
     Bodyind = (Ind + 2),
     Bpad = ("\n" ++ xa_std_spaces(Bindind)),
     Pad = ("\n" ++ xa_std_spaces(Bodyind)),
-    S1 = [[0, Rp, 0] | Stk],
+    S1 = al_cons([0, Rp, 0], Stk),
     S2 = xa_std_push_pretty_rev(lists:reverse(Body), Bodyind, Pad, S1),
-    S3 = [[0, Rp, 0] | S2],
+    S3 = al_cons([0, Rp, 0], S2),
     S4 = xa_std_push_pretty_rev(lists:reverse(al_cdr(Bnds)), Bindind, Bpad, S3),
-    S5 = [[1, al_car(Bnds), Bindind] | S4],
+    S5 = al_cons([1, al_car(Bnds), Bindind], S4),
     Open = (Lp ++ ("let " ++ Lp)),
-    xa_std_pr_loop(S5, [Open | Out], Lp, Rp).
+    xa_std_pr_loop(S5, al_cons(Open, Out), Lp, Rp).
 
 %% Multi-line layout for if placing the test at ind + 4 and then/else branches at ind + 2.
 xa_std_pr_if(Val, Ind, Stk, Out, Lp, Rp) ->
@@ -283,31 +283,31 @@ xa_std_pr_if(Val, Ind, Stk, Out, Lp, Rp) ->
     Thn = al_nth(2, Val),
     R3 = al_cdr(al_cdr(al_cdr(Val))),
     Pad = ("\n" ++ xa_std_spaces((Ind + 2))),
-    S1 = [[0, Rp, 0] | Stk],
+    S1 = al_cons([0, Rp, 0], Stk),
     S2 = xa_std_pr_if_alt(R3, (Ind + 2), Pad, S1),
-    S3 = [[1, Thn, (Ind + 2)] | S2],
-    S4 = [[0, Pad, 0] | S3],
-    S5 = [[1, Tst, (Ind + 4)] | S4],
+    S3 = al_cons([1, Thn, (Ind + 2)], S2),
+    S4 = al_cons([0, Pad, 0], S3),
+    S5 = al_cons([1, Tst, (Ind + 4)], S4),
     Open = (Lp ++ "if "),
-    xa_std_pr_loop(S5, [Open | Out], Lp, Rp).
+    xa_std_pr_loop(S5, al_cons(Open, Out), Lp, Rp).
 
 %% Pushes the optional else branch of an if form onto the pretty-printer worklist when present.
 xa_std_pr_if_alt(R3, Ind, Pad, Stk) ->
     case (R3 =:= nil orelse R3 =:= []) of
         true -> Stk;
         false ->
-            S1 = [[1, al_car(R3), Ind] | Stk],
-            [[0, Pad, 0] | S1]
+            S1 = al_cons([1, al_car(R3), Ind], Stk),
+            al_cons([0, Pad, 0], S1)
     end.
 
 %% Generic multi-line layout placing each argument of a head form (progn/list/and/or/catch-return) at ind + 2.
 xa_std_pr_block(Name, Items, Ind, Stk, Out, Lp, Rp) ->
     Nind = (Ind + 2),
     Pad = ("\n" ++ xa_std_spaces(Nind)),
-    S1 = [[0, Rp, 0] | Stk],
+    S1 = al_cons([0, Rp, 0], Stk),
     S2 = xa_std_push_pretty_rev(lists:reverse(Items), Nind, Pad, S1),
     Open = (Lp ++ Name),
-    xa_std_pr_loop(S2, [Open | Out], Lp, Rp).
+    xa_std_pr_loop(S2, al_cons(Open, Out), Lp, Rp).
 
 %% Multi-line layout for while keeping the condition inline at ind + 7 and indenting body forms at ind + 2.
 xa_std_pr_while(Val, Ind, Stk, Out, Lp, Rp) ->
@@ -315,11 +315,11 @@ xa_std_pr_while(Val, Ind, Stk, Out, Lp, Rp) ->
     Body = al_cdr(al_cdr(Val)),
     Nind = (Ind + 2),
     Pad = ("\n" ++ xa_std_spaces(Nind)),
-    S1 = [[0, Rp, 0] | Stk],
+    S1 = al_cons([0, Rp, 0], Stk),
     S2 = xa_std_push_pretty_rev(lists:reverse(Body), Nind, Pad, S1),
-    S3 = [[1, Cond, (Ind + 7)] | S2],
+    S3 = al_cons([1, Cond, (Ind + 7)], S2),
     Open = (Lp ++ "while "),
-    xa_std_pr_loop(S3, [Open | Out], Lp, Rp).
+    xa_std_pr_loop(S3, al_cons(Open, Out), Lp, Rp).
 
 %% Chooses between 88-column single-line output and form-specific multi-line layouts.
 xa_std_pr_dispatch(Val, Ind, Stk, Out, Lp, Rp) ->
@@ -331,7 +331,7 @@ xa_std_pr_dispatch(Val, Ind, Stk, Out, Lp, Rp) ->
             Flat = xa_std_format_sexp(Val),
             Totlen = (al_len(Flat) + Ind),
             case (Totlen =< 88) of
-                true -> xa_std_pr_loop(Stk, [Flat | Out], Lp, Rp);
+                true -> xa_std_pr_loop(Stk, al_cons(Flat, Out), Lp, Rp);
                 false -> case ((Hd =:= 'let') andalso (N >= 3) andalso al_pairp(al_nth(1, Val))) of
                     true -> xa_std_pr_let(Val, Ind, Stk, Out, Lp, Rp);
                     false -> case ((Hd =:= 'if') andalso (N =:= 3)) of
@@ -350,7 +350,7 @@ xa_std_pr_dispatch(Val, Ind, Stk, Out, Lp, Rp) ->
                                                 true -> xa_std_pr_block("and", al_cdr(Val), Ind, Stk, Out, Lp, Rp);
                                                 false -> case ((Hd =:= 'or') andalso (N >= 3)) of
                                                     true -> xa_std_pr_block("or", al_cdr(Val), Ind, Stk, Out, Lp, Rp);
-                                                    false -> xa_std_pr_loop(Stk, [Flat | Out], Lp, Rp)
+                                                    false -> xa_std_pr_loop(Stk, al_cons(Flat, Out), Lp, Rp)
                                                 end
                                             end
                                         end
@@ -374,11 +374,11 @@ xa_std_pr_loop(Stk, Out, Lp, Rp) ->
             Val = al_nth(1, Top),
             Ind = al_nth(2, Top),
             case (Tag =:= 0) of
-                true -> xa_std_pr_loop(Rem, [Val | Out], Lp, Rp);
+                true -> xa_std_pr_loop(Rem, al_cons(Val, Out), Lp, Rp);
                 false -> case al_null((is_list(Val) andalso Val =/= [])) of
-                    true -> xa_std_pr_loop(Rem, [xa_std_format_sexp(Val) | Out], Lp, Rp);
+                    true -> xa_std_pr_loop(Rem, al_cons(xa_std_format_sexp(Val), Out), Lp, Rp);
                     false -> case al_null(xa_std_proper_list_p(Val)) of
-                        true -> xa_std_pr_loop(Rem, [xa_std_format_sexp(Val) | Out], Lp, Rp);
+                        true -> xa_std_pr_loop(Rem, al_cons(xa_std_format_sexp(Val), Out), Lp, Rp);
                         false -> xa_std_pr_dispatch(Val, Ind, Rem, Out, Lp, Rp)
                     end
                 end
@@ -388,14 +388,14 @@ xa_std_pr_loop(Stk, Out, Lp, Rp) ->
 %% Pretty-prints top-level forms separated by blank lines with a single trailing newline.
 xa_std_format_prog_loop(Forms, Acc, Lp, Rp) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> xa_std_join_rev(["\n" | Acc]);
+        true -> xa_std_join_rev(al_cons("\n", Acc));
         false ->
             Job = [1, al_car(Forms), 0],
             Fstr = xa_std_pr_loop([Job], nil, Lp, Rp),
             Nxt = al_cdr(Forms),
             case (Nxt =:= nil orelse Nxt =:= []) of
-                true -> xa_std_format_prog_loop(Nxt, [Fstr | Acc], Lp, Rp);
-                false -> xa_std_format_prog_loop(Nxt, ["\n\n" | [Fstr | Acc]], Lp, Rp)
+                true -> xa_std_format_prog_loop(Nxt, al_cons(Fstr, Acc), Lp, Rp);
+                false -> xa_std_format_prog_loop(Nxt, ["\n\n" | al_cons(Fstr, Acc)], Lp, Rp)
             end
     end.
 
@@ -416,7 +416,8 @@ xa_std_is_ws(Cc) ->
 %% Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 %% 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 xa_std_is_delim(Cc) ->
-    (((Cc < 60) andalso (not (((576482214255011328 bsr Cc) band 1) =:= 0))) orelse (Cc =:= 96)).
+    (((Cc < 60) andalso (not (((576482214255011328 bsr (Cc band 63)) band 1) =:= 0))) orelse
+        (Cc =:= 96)).
 
 %% Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 xa_std_skip_comment(S, Idx, N) ->
@@ -468,20 +469,20 @@ xa_std_scan_run(S, Idx, N, Term) ->
 xa_std_scan_str(S, Idx, N, Acc, Term) ->
     E = xa_std_scan_run(S, Idx, N, Term),
     Acc2 = case (E > Idx) of
-        true -> [al_sub(S, Idx, E) | Acc];
+        true -> al_cons(al_sub(S, Idx, E), Acc);
         false -> Acc
     end,
     case ((E + 1) >= N) of
         true -> case ((E < N) andalso (al_at(S, E) =:= Term)) of
-            true -> [(E + 1) | xa_std_join_rev(Acc2)];
+            true -> al_cons((E + 1), xa_std_join_rev(Acc2));
             false ->
-                [nil | case (Term =:= 34) of
+                al_cons(nil, case (Term =:= 34) of
     true -> "Unterminated string literal";
     false -> "Unterminated |symbol|"
-end]
+end)
         end;
         false -> case (al_at(S, E) =:= Term) of
-            true -> [(E + 1) | xa_std_join_rev(Acc2)];
+            true -> al_cons((E + 1), xa_std_join_rev(Acc2));
             false -> xa_std_scan_str_esc(S, E, N, Acc2, Term)
         end
     end.
@@ -490,7 +491,7 @@ end]
 xa_std_scan_str_esc(S, Idx, N, Acc, Term) ->
     Nxtch = string_ref(S, (Idx + 1)),
     Rep = xa_std_unesc(Nxtch),
-    xa_std_scan_str(S, (Idx + 2), N, [Rep | Acc], Term).
+    xa_std_scan_str(S, (Idx + 2), N, al_cons(Rep, Acc), Term).
 
 %% Slices one delimited token with no temporary chunk list on the common unescaped path.
 xa_std_read_delimited(S, Idx, N, Term) ->
@@ -498,7 +499,7 @@ xa_std_read_delimited(S, Idx, N, Term) ->
     case (End >= N) of
         true -> xa_std_unclosed_token(Term);
         false -> case (al_at(S, End) =:= Term) of
-            true -> [al_wrap((End + 1)) | al_sub(S, Idx, End)];
+            true -> al_cons(al_wrap((End + 1)), al_sub(S, Idx, End));
             false -> case (al_wrap((End + 1)) >= N) of
                 true -> xa_std_unclosed_token(Term);
                 false -> xa_std_scan_str_esc(
@@ -533,10 +534,10 @@ xa_std_tok_comment(S, Idx, N) ->
 
 %% Selects the same diagnostic at EOF whether or not the token contained escapes.
 xa_std_unclosed_token(Term) ->
-    [nil | case (Term =:= 34) of
+    al_cons(nil, case (Term =:= 34) of
     true -> "Unterminated string literal";
     false -> "Unterminated |symbol|"
-end].
+end).
 
 %% Checks the suffix for lexical errors, which take precedence over an earlier structural error.
 %% Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
@@ -697,14 +698,14 @@ xa_std_undot(X) ->
 xa_std_fix_dots(Ritems, Acc) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Acc;
-        false -> xa_std_fix_dots(al_cdr(Ritems), [xa_std_undot(al_car(Ritems)) | Acc])
+        false -> xa_std_fix_dots(al_cdr(Ritems), al_cons(xa_std_undot(al_car(Ritems)), Acc))
     end.
 
 %% Folds reversed head items onto an explicit dotted tail while normalizing any stray dot sentinels.
 xa_std_build_list_rev(Ritems, Acc) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Acc;
-        false -> xa_std_build_list_rev(al_cdr(Ritems), [xa_std_undot(al_car(Ritems)) | Acc])
+        false -> xa_std_build_list_rev(al_cdr(Ritems), al_cons(xa_std_undot(al_car(Ritems)), Acc))
     end.
 
 %% Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
@@ -754,7 +755,7 @@ xa_std_attach(Val, S, Idx, N, Items, Pfx, Kind, Parents) ->
         true -> Val;
         false -> xa_std_wrap_quotes(xa_std_undot(Val), Pfx)
     end,
-    xa_std_parse_loop(S, Idx, N, [V | Items], nil, Kind, Parents).
+    xa_std_parse_loop(S, Idx, N, al_cons(V, Items), nil, Kind, Parents).
 
 %% Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
 xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
@@ -806,21 +807,29 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
             case al_truthy(xa_std_is_ws(Cc)) of
                 true -> xa_std_parse_loop(S, Next, N, Items, Pfx, Kind, Parents);
                 false -> case (Cc =:= 40) of
-                    true -> xa_std_parse_loop(S, Next, N, nil, nil, 1, [[[Kind | Items] | Pfx] | Parents]);
+                    true -> xa_std_parse_loop(S, Next, N, nil, nil, 1, al_cons(al_cons(al_cons(Kind, Items), Pfx), Parents));
                     false -> case (Cc =:= 41) of
                         true -> xa_std_parse_rparen(S, Next, N, Items, Pfx, Kind, Parents);
                         false -> case (Cc =:= 59) of
                             true -> xa_std_parse_loop(S, xa_std_skip_comment(S, Next, N), N, Items, Pfx, Kind, Parents);
                             false -> case ((Cc =:= 35) andalso (Next < N) andalso (al_at(S, Next) =:= 40)) of
-                                true -> xa_std_parse_loop(S, al_wrap((Next + 1)), N, nil, nil, 2, [[[Kind | Items] | Pfx] | Parents]);
+                                true -> xa_std_parse_loop(
+                                    S,
+                                    al_wrap((Next + 1)),
+                                    N,
+                                    nil,
+                                    nil,
+                                    2,
+                                    al_cons(al_cons(al_cons(Kind, Items), Pfx), Parents)
+                                );
                                 false -> case (Cc =:= 39) of
-                                    true -> xa_std_parse_loop(S, Next, N, Items, [quote | Pfx], Kind, Parents);
+                                    true -> xa_std_parse_loop(S, Next, N, Items, al_cons(quote, Pfx), Kind, Parents);
                                     false -> case (Cc =:= 96) of
-                                        true -> xa_std_parse_loop(S, Next, N, Items, [quasiquote | Pfx], Kind, Parents);
+                                        true -> xa_std_parse_loop(S, Next, N, Items, al_cons(quasiquote, Pfx), Kind, Parents);
                                         false -> case (Cc =:= 44) of
                                             true -> case ((Next < N) andalso (al_at(S, Next) =:= 64)) of
-                                                true -> xa_std_parse_loop(S, al_wrap((Next + 1)), N, Items, ['unquote-splicing' | Pfx], Kind, Parents);
-                                                false -> xa_std_parse_loop(S, Next, N, Items, [unquote | Pfx], Kind, Parents)
+                                                true -> xa_std_parse_loop(S, al_wrap((Next + 1)), N, Items, al_cons('unquote-splicing', Pfx), Kind, Parents);
+                                                false -> xa_std_parse_loop(S, Next, N, Items, al_cons(unquote, Pfx), Kind, Parents)
                                             end;
                                             false -> case ((Cc =:= 34) orelse (Cc =:= 124)) of
                                                 true -> xa_std_parse_delimited(S, Next, N, Items, Pfx, Kind, Parents, Cc);
@@ -830,7 +839,7 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
                                                     true -> Val;
                                                     false -> xa_std_wrap_quotes(xa_std_undot(Val), Pfx)
                                                 end,
-                                                xa_std_parse_loop(S, End, N, [V | Items], nil, Kind, Parents)
+                                                xa_std_parse_loop(S, End, N, al_cons(V, Items), nil, Kind, Parents)
                                             end
                                         end
                                     end
@@ -934,20 +943,20 @@ xa_std_sym_bar_run(S, I, N) ->
 xa_std_sym_bar_esc(S, I, N, Acc) ->
     E = xa_std_sym_bar_run(S, I, N),
     Acc2 = case (E > I) of
-        true -> [al_sub(S, I, E) | Acc];
+        true -> al_cons(al_sub(S, I, E), Acc);
         false -> Acc
     end,
     case (E >= N) of
-        true -> xa_std_join_rev(["|" | Acc2]);
+        true -> xa_std_join_rev(al_cons("|", Acc2));
         false ->
             xa_std_sym_bar_esc(
                 S,
                 (E + 1),
                 N,
-                [case (al_at(S, E) =:= 124) of
+                al_cons(case (al_at(S, E) =:= 124) of
                     true -> "\\|";
                     false -> "\\\\"
-                end | Acc2]
+                end, Acc2)
             )
     end.
 
@@ -994,8 +1003,8 @@ xa_std_bitlen(N, Acc, P64) ->
 %% Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
 xa_std_nd_scaled(Num, Den, K) ->
     case (K >= 0) of
-        true -> [(Num * xa_std_pow(2, K, 1)) | Den];
-        false -> [Num | (Den * xa_std_pow(2, (0 - K), 1))]
+        true -> al_cons((Num * xa_std_pow(2, K, 1)), Den);
+        false -> al_cons(Num, (Den * xa_std_pow(2, (0 - K), 1)))
     end.
 
 %% Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
@@ -1331,12 +1340,12 @@ xa_std_jx_loop(S, I, N, Acc) ->
         false ->
             C = al_at(S, I),
             case (C < 128) of
-                true -> xa_std_jx_loop(S, al_wrap((I + 1)), N, [xa_std_jx_ascii(S, I, C) | Acc]);
+                true -> xa_std_jx_loop(S, al_wrap((I + 1)), N, al_cons(xa_std_jx_ascii(S, I, C), Acc));
                 false ->
                     K = xa_std_jx_seq(S, I, N, C),
                     case (K > 0) of
-                        true -> xa_std_jx_loop(S, al_wrap((I + K)), N, [al_sub(S, I, al_wrap((I + K))) | Acc]);
-                        false -> xa_std_jx_loop(S, al_wrap((I + 1)), N, [xa_std_jx_u00(C) | Acc])
+                        true -> xa_std_jx_loop(S, al_wrap((I + K)), N, al_cons(al_sub(S, I, al_wrap((I + K))), Acc));
+                        false -> xa_std_jx_loop(S, al_wrap((I + 1)), N, al_cons(xa_std_jx_u00(C), Acc))
                     end
             end
     end.
@@ -1577,14 +1586,14 @@ xa_std_atom_cmp(R, A, B) ->
 xa_std_push_elems(A, B, I, Acc) ->
     case (I < 0) of
         true -> Acc;
-        false -> xa_std_push_elems(A, B, al_wrap((I - 1)), [[al_at(A, I) | al_at(B, I)] | Acc])
+        false -> xa_std_push_elems(A, B, al_wrap((I - 1)), al_cons(al_cons(al_at(A, I), al_at(B, I)), Acc))
     end.
 
 %% Collects map values aligned with its sorted key list for canonical map-to-map comparison.
 xa_std_map_vals(M, Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_std_map_vals(M, al_cdr(Ks), [maps:get(al_car(Ks), M, nil) | Acc])
+        false -> xa_std_map_vals(M, al_cdr(Ks), al_cons(maps:get(al_car(Ks), M, nil), Acc))
     end.
 
 %% Compares two vectors by length first, then schedules element pairs on the comparison stack.
@@ -1607,7 +1616,7 @@ xa_std_kcmp_map(A, B, Rest) ->
             true -> 1;
             false -> Ka = maps:keys(A),
             Kb = maps:keys(B),
-            xa_std_kcmp_loop([[Ka | Kb] | [[xa_std_map_vals(A, Ka, nil) | xa_std_map_vals(B, Kb, nil)] | Rest]])
+            xa_std_kcmp_loop([al_cons(Ka, Kb) | al_cons(al_cons(xa_std_map_vals(A, Ka, nil), xa_std_map_vals(B, Kb, nil)), Rest)])
         end
     end.
 
@@ -1617,11 +1626,11 @@ xa_std_fv_loop(R, A, B, I, N) ->
         true -> 0;
         false ->
             Va = case (R =:= 11) of
-                true -> f64_vec_ref(A, I);
+                true -> al_at(A, I);
                 false -> al_at(A, I)
             end,
             Vb = case (R =:= 11) of
-                true -> f64_vec_ref(B, I);
+                true -> al_at(B, I);
                 false -> al_at(B, I)
             end,
             C = xa_std_cmp_f64(Va, Vb),
@@ -1634,11 +1643,11 @@ xa_std_fv_loop(R, A, B, I, N) ->
 %% Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 xa_std_fv_cmp(R, A, B) ->
     La = case (R =:= 11) of
-        true -> f64_vec_len(A);
+        true -> al_len(A);
         false -> al_len(A)
     end,
     Lb = case (R =:= 11) of
-        true -> f64_vec_len(B);
+        true -> al_len(B);
         false -> al_len(B)
     end,
     case (La < Lb) of
@@ -1666,7 +1675,7 @@ xa_std_kcmp_raw(R, A, B, Rest) ->
 %% Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
 xa_std_kcmp_step(R, A, B, Rest) ->
     case (R =:= 5) of
-        true -> xa_std_kcmp_loop([[al_car(A) | al_car(B)] | [[al_cdr(A) | al_cdr(B)] | Rest]]);
+        true -> xa_std_kcmp_loop([al_cons(al_car(A), al_car(B)) | al_cons(al_cons(al_cdr(A), al_cdr(B)), Rest)]);
         false -> case (R =:= 6) of
             true -> xa_std_kcmp_vec(A, B, al_len(A), al_len(B), Rest);
             false -> case (R =:= 7) of
@@ -1715,7 +1724,7 @@ xa_std_kcmp_loop(Stk) ->
 %% merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
 xa_std_deco(K) ->
     R = xa_std_kr(K),
-    [R | [case (R =:= 3) of
+    [R | al_cons(case (R =:= 3) of
     true -> al_str(K);
     false -> case (R =:= 8) of
         true -> al_str(K);
@@ -1724,7 +1733,7 @@ xa_std_deco(K) ->
             false -> K
         end
     end
-end | K]].
+end, K)].
 
 %% Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
 xa_std_dcmp_aux(R, X, Y) ->
@@ -1744,7 +1753,7 @@ xa_std_dcmp_aux(R, X, Y) ->
                             true -> xa_std_cmp_str(A, B);
                             false -> case (R =:= 10) of
                                 true -> xa_std_cmp_str(A, B);
-                                false -> xa_std_kcmp_loop([[al_cdr(al_cdr(X)) | al_cdr(al_cdr(Y))]])
+                                false -> xa_std_kcmp_loop([al_cons(al_cdr(al_cdr(X)), al_cdr(al_cdr(Y)))])
                             end
                         end
                     end
@@ -1771,7 +1780,7 @@ xa_std_dcmp(X, Y) ->
 xa_std_ms_rev_onto(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xa_std_ms_rev_onto(al_cdr(Xs), [al_car(Xs) | Acc])
+        false -> xa_std_ms_rev_onto(al_cdr(Xs), al_cons(al_car(Xs), Acc))
     end.
 
 %% Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing.
@@ -1787,8 +1796,8 @@ xa_std_ms_merge(A, B, Acc, Dir) ->
                     false -> (C >= 0)
                 end
             end) of
-                true -> xa_std_ms_merge(al_cdr(A), B, [al_car(A) | Acc], Dir);
-                false -> xa_std_ms_merge(A, al_cdr(B), [al_car(B) | Acc], Dir)
+                true -> xa_std_ms_merge(al_cdr(A), B, al_cons(al_car(A), Acc), Dir);
+                false -> xa_std_ms_merge(A, al_cdr(B), al_cons(al_car(B), Acc), Dir)
             end
         end
     end.
@@ -1798,11 +1807,11 @@ xa_std_ms_pass(Runs, Dir, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
-            true -> [lists:reverse(al_car(Runs)) | Acc];
+            true -> al_cons(lists:reverse(al_car(Runs)), Acc);
             false -> xa_std_ms_pass(
                 al_cdr(al_cdr(Runs)),
                 Dir,
-                [xa_std_ms_merge(al_car(Runs), al_car(al_cdr(Runs)), nil, Dir) | Acc]
+                al_cons(xa_std_ms_merge(al_car(Runs), al_car(al_cdr(Runs)), nil, Dir), Acc)
             )
         end
     end.
@@ -1811,7 +1820,7 @@ xa_std_ms_pass(Runs, Dir, Acc) ->
 xa_std_undeco_rev(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xa_std_undeco_rev(al_cdr(Xs), [al_cdr(al_cdr(al_car(Xs))) | Acc])
+        false -> xa_std_undeco_rev(al_cdr(Xs), al_cons(al_cdr(al_cdr(al_car(Xs))), Acc))
     end.
 
 %% Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
@@ -1832,7 +1841,7 @@ xa_std_ms_loop(Runs, Dir) ->
 xa_std_ms_singles(Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
-        false -> xa_std_ms_singles(al_cdr(Ks), [[xa_std_deco(al_car(Ks))] | Acc])
+        false -> xa_std_ms_singles(al_cdr(Ks), al_cons([xa_std_deco(al_car(Ks))], Acc))
     end.
 
 %% Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
@@ -1847,7 +1856,7 @@ xa_std_ms_pairs(Ks, Acc) ->
                 true -> [A, B];
                 false -> [B, A]
             end,
-            xa_std_ms_pairs(al_cdr(Tail), [Run | Acc])
+            xa_std_ms_pairs(al_cdr(Tail), al_cons(Run, Acc))
     end.
 
 %% With an odd count, the first merge pass would leave the original first key as a singleton.
@@ -1880,7 +1889,7 @@ xa_std_sort2(A, B, Ks) ->
                 true -> Ks;
                 false -> [B | [A]]
             end;
-            false -> case (xa_std_kcmp_loop([[A | B]]) =< 0) of
+            false -> case (xa_std_kcmp_loop([al_cons(A, B)]) =< 0) of
                 true -> Ks;
                 false -> [B | [A]]
             end
@@ -2006,8 +2015,8 @@ xa_std_sms_merge_asc(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_std_ms_rev_onto(A, Acc);
             false -> case (xa_std_cmp_str(al_car(A), al_car(B)) =< 0) of
-                true -> xa_std_sms_merge_asc(al_cdr(A), B, [al_car(A) | Acc]);
-                false -> xa_std_sms_merge_asc(A, al_cdr(B), [al_car(B) | Acc])
+                true -> xa_std_sms_merge_asc(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_std_sms_merge_asc(A, al_cdr(B), al_cons(al_car(B), Acc))
             end
         end
     end.
@@ -2019,8 +2028,8 @@ xa_std_sms_merge_desc(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_std_ms_rev_onto(A, Acc);
             false -> case (xa_std_cmp_str(al_car(A), al_car(B)) >= 0) of
-                true -> xa_std_sms_merge_desc(al_cdr(A), B, [al_car(A) | Acc]);
-                false -> xa_std_sms_merge_desc(A, al_cdr(B), [al_car(B) | Acc])
+                true -> xa_std_sms_merge_desc(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_std_sms_merge_desc(A, al_cdr(B), al_cons(al_car(B), Acc))
             end
         end
     end.
@@ -2030,10 +2039,10 @@ xa_std_sms_pass_asc(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
-            true -> [lists:reverse(al_car(Runs)) | Acc];
+            true -> al_cons(lists:reverse(al_car(Runs)), Acc);
             false -> xa_std_sms_pass_asc(
                 al_cdr(al_cdr(Runs)),
-                [xa_std_sms_merge_asc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xa_std_sms_merge_asc(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -2043,10 +2052,10 @@ xa_std_sms_pass_desc(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> Acc;
         false -> case al_null(al_cdr(Runs)) of
-            true -> [lists:reverse(al_car(Runs)) | Acc];
+            true -> al_cons(lists:reverse(al_car(Runs)), Acc);
             false -> xa_std_sms_pass_desc(
                 al_cdr(al_cdr(Runs)),
-                [xa_std_sms_merge_desc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xa_std_sms_merge_desc(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -2072,22 +2081,22 @@ xa_std_sms_runs4(Ks, Acc) ->
             A = al_car(Ks),
             T1 = al_cdr(Ks),
             case (T1 =:= nil orelse T1 =:= []) of
-                true -> [Ks | Acc];
+                true -> al_cons(Ks, Acc);
                 false ->
                     B = al_car(T1),
                     T2 = al_cdr(T1),
                     case (T2 =:= nil orelse T2 =:= []) of
                         true ->
-                            [case (xa_std_cmp_str(A, B) =< 0) of
+                            al_cons(case (xa_std_cmp_str(A, B) =< 0) of
     true -> Ks;
     false -> [B | [A]]
-end | Acc];
+end, Acc);
                         false ->
                             C = al_car(T2),
                             T3 = al_cdr(T2),
                             case (T3 =:= nil orelse T3 =:= []) of
-                                true -> [xa_std_sort3_str(A, B, C, Ks) | Acc];
-                                false -> xa_std_sms_runs4(al_cdr(T3), [xa_std_sort4_str(A, B, C, al_car(T3)) | Acc])
+                                true -> al_cons(xa_std_sort3_str(A, B, C, Ks), Acc);
+                                false -> xa_std_sms_runs4(al_cdr(T3), al_cons(xa_std_sort4_str(A, B, C, al_car(T3)), Acc))
                             end
                     end
             end
@@ -2227,6 +2236,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
     end;
 al_nth(_, _) -> nil.
 
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
 al_car([H | _]) -> H;
 al_car(_) -> nil.
 
@@ -2248,11 +2260,16 @@ al_int(S) when is_list(S) ->
     end.
 
 al_f64(X) when is_float(X) -> X;
-al_f64(X) when is_integer(X) -> float(X);
+al_f64(X) when is_integer(X) ->
+    try float(X)
+    catch
+        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;
+        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end
+    end;
 al_f64(S) when is_list(S) ->
     case string:to_float(S) of
         {F, _} when is_float(F) -> F;
-        _ -> float(al_int(S))
+        _ -> al_f64(al_int(S))
     end.
 
 al_sym(S) when is_list(S) -> list_to_atom(S);

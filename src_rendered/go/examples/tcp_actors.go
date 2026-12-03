@@ -36,6 +36,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -45,6 +60,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -127,7 +152,9 @@ func runServer(serverPort Port, clientPort Port) any {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(TcpReq); ok {
 			n := __xar_v.N
+			_ = n
 			vals := __xar_v.Values
+			_ = vals
 			if alTruthy(validTcpReqP(n, vals)) {
 				nodeConnect(2, "127.0.0.1", clientPort)
 				return send(makePid(2, 1), buildTcpReply(n, vals))
@@ -152,13 +179,16 @@ func runClient(serverPort Port) []any {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(TcpOk); ok {
 			tag := __xar_v.Tag
+			_ = tag
 			doubled := __xar_v.Doubled
+			_ = doubled
 			count := __xar_v.Count
+			_ = count
 			if alEq(tag, alSym("tcp-actors-ok")) {
 				return []any{tag, doubled, count}
 			}
 		}
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
@@ -200,8 +230,11 @@ func demo() any {
 				(alIsPair(alTail(__xar_m)) &&
 					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 				rc := alHead(__xar_m)
+				_ = rc
 				_out := alHead(alTail(__xar_m))
+				_ = _out
 				_err := alHead(alTail(alTail(__xar_m)))
+				_ = _err
 				panic(alCat("Actor server exited early with code ", alStr(rc)))
 			}
 			return nil
@@ -218,8 +251,11 @@ func demo() any {
 				(alIsPair(alTail(__xar_m)) &&
 					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 				rc := alHead(__xar_m)
+				_ = rc
 				_out := alHead(alTail(__xar_m))
+				_ = _out
 				_err := alHead(alTail(alTail(__xar_m)))
+				_ = _err
 				return rc
 			}
 			return nil

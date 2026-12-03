@@ -65,6 +65,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -74,6 +89,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -350,7 +375,15 @@ func xrtFilterDirFiles(absDir any, relDir any, entries any, pfx any, sfx any, ex
 			((alLen(sfx) == 0) || alTruthy(s.endsWith(nm, sfx))) &&
 			((excl == nil) || (!(alEqual(nm, excl)))) &&
 			alTruthy(sh.fileP(sh.pathJoin(absDir, nm)))) {
-			return xrtFilterDirFiles(absDir, relDir, alTail(entries), pfx, sfx, excl, alCons(sh.pathJoin(relDir, nm), acc))
+			return xrtFilterDirFiles(
+				absDir,
+				relDir,
+				alTail(entries),
+				pfx,
+				sfx,
+				excl,
+				alCons(sh.pathJoin(relDir, nm), acc),
+			)
 		} else {
 			return xrtFilterDirFiles(absDir, relDir, alTail(entries), pfx, sfx, excl, acc)
 		}
@@ -706,7 +739,11 @@ func xrtAppendSkiplines(label any, skips any, skiplinesRev any) any {
 	if (skips == nil) {
 		return skiplinesRev
 	} else {
-		return xrtAppendSkiplines(label, alTail(skips), alCons(alCat("  (", label, ") ", alHead(skips)), skiplinesRev))
+		return xrtAppendSkiplines(
+			label,
+			alTail(skips),
+			alCons(alCat("  (", label, ") ", alHead(skips)), skiplinesRev),
+		)
 	}
 }
 
@@ -811,7 +848,10 @@ func xrtSummary(st any) any {
 	st1 := xrtEmitLine(st, "=== alien-runner summary ===")
 	st2 := func() any {
 		if (nsteps > 0) {
-			sa := xrtEmitLine(st1, alCat("SKIPPED: ", alStr(nskips), " skipped check(s) in ", alStr(nsteps), " step(s) (optional tools missing; NOT verified):"))
+			sa := xrtEmitLine(
+				st1,
+				alCat("SKIPPED: ", alStr(nskips), " skipped check(s) in ", alStr(nsteps), " step(s) (optional tools missing; NOT verified):"),
+			)
 			sb := xrtEmitList(sa, skipped)
 			return xrtEmitList(sb, skiplines)
 		} else {
@@ -823,7 +863,10 @@ func xrtSummary(st any) any {
 		st4 := xrtEmitFails(st3, fails)
 		return alCons(1, st4)
 	} else if (nsteps > 0) {
-		st3 := xrtEmitLine(st2, alCat("PASSED-WITH-SKIPS: all executed steps passed, but ", alStr(nskips), " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"))
+		st3 := xrtEmitLine(
+			st2,
+			alCat("PASSED-WITH-SKIPS: all executed steps passed, but ", alStr(nskips), " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"),
+		)
 		return alCons(0, st3)
 	} else {
 		st3 := xrtEmitLine(st2, "all steps passed (0 checks skipped)")
@@ -978,7 +1021,10 @@ func xrtCollectDefNamesLines(lines any, acc any) any {
 		return acc
 	} else {
 		nm := xrtExtractDefName(alHead(lines))
-		return xrtCollectDefNamesLines(alTail(lines), func() any { if (nm == nil) { return acc }; return alCons(nm, acc) }())
+		return xrtCollectDefNamesLines(
+			alTail(lines),
+			func() any { if (nm == nil) { return acc }; return alCons(nm, acc) }(),
+		)
 	}
 }
 
@@ -1489,7 +1535,12 @@ func xrtVerifySummarySelftest(repoRoot any, needCd any, scriptPath any) any {
 	if (!alTruthy(sh.fileP(alnAbs))) {
 		return []any{1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"}
 	} else {
-		return xrtExecInRepo(repoRoot, needCd, envp, xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", []any{"--summary-selftest"}))
+		return xrtExecInRepo(
+			repoRoot,
+			needCd,
+			envp,
+			xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", []any{"--summary-selftest"}),
+		)
 	}
 }
 
@@ -1501,7 +1552,12 @@ func xrtRunVerifyCmd(repoRoot any, needCd any, scriptPath any, extraArgs any) an
 	if (!alTruthy(sh.fileP(alnAbs))) {
 		return []any{1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"}
 	} else {
-		return xrtExecInRepo(repoRoot, needCd, envp, xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", extraArgs))
+		return xrtExecInRepo(
+			repoRoot,
+			needCd,
+			envp,
+			xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", extraArgs),
+		)
 	}
 }
 
@@ -1519,7 +1575,12 @@ func xrtTcpCheck(repoRoot any, needCd any, scriptPath any, kind any, be any) any
 		if (td == nil) {
 			return []any{1, "", alCat(labelBase, ": failed to create temp dir\n")}
 		} else {
-			res := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("BACKEND", be)}, xrtShScript(shRel, []any{td}))
+			res := xrtExecInRepo(
+				repoRoot,
+				needCd,
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", be)},
+				xrtShScript(shRel, []any{td}),
+			)
 			sh.rmRf(td)
 			return res
 		}
@@ -1544,12 +1605,22 @@ func xrtTempCmd(repoRoot any, needCd any, pfx any, argvPrefix any, envPairs any)
 func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
 	bin := sh.pathJoin(work, "ex_remote_jit")
 	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{"build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin})
+	r1 := xrtExecInRepo(
+		repoRoot,
+		needCd,
+		env0,
+		[]any{"build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin},
+	)
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
 		ck := sh.randHex(24)
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)}, []any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"})
+		r2 := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)},
+			[]any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"},
+		)
 		return []any{
 			alAt(r2, 0),
 			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
@@ -1564,19 +1635,29 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 	want := "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
 	bin := sh.pathJoin(work, "ex_remote_jit_m4b")
 	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{
-		"build/alien",
-		"--backend",
-		"air-m4b",
-		"--file",
-		"examples/remote_jit_tcp.aln",
-		"--out-elf",
-		bin,
-	})
+	r1 := xrtExecInRepo(
+		repoRoot,
+		needCd,
+		env0,
+		[]any{
+			"build/alien",
+			"--backend",
+			"air-m4b",
+			"--file",
+			"examples/remote_jit_tcp.aln",
+			"--out-elf",
+			bin,
+		},
+	)
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"})
+		r2 := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
+			[]any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"},
+		)
 		out2 := s.rstripNl(alAt(r2, 1))
 		baseOut := xrtCombineOutput(alAt(r1, 1), alCat(out2, "\n"))
 		baseErr := xrtCombineOutput(alAt(r1, 2), alAt(r2, 2))
@@ -1612,15 +1693,20 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 					}
 				} else {
 					m4bComp := sh.pathJoin(rjd, "air_comp_m4b")
-					r3 := xrtExecInRepo(repoRoot, needCd, env0, []any{
-						"build/alien",
-						"--backend",
-						"air-m4b",
-						"--file",
-						"src/xa_compiler_all.aln",
-						"--out-elf",
-						m4bComp,
-					})
+					r3 := xrtExecInRepo(
+						repoRoot,
+						needCd,
+						env0,
+						[]any{
+							"build/alien",
+							"--backend",
+							"air-m4b",
+							"--file",
+							"src/xa_compiler_all.aln",
+							"--out-elf",
+							m4bComp,
+						},
+					)
 					if (!(alAt(r3, 0) == 0)) {
 						sh.rmRf(rjd)
 						return []any{
@@ -1629,7 +1715,12 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 							xrtCombineOutput(baseErr, alAt(r3, 2)),
 						}
 					} else {
-						r4 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo", "--args", formatSexp([]any{m4bComp})})
+						r4 := xrtExecInRepo(
+							repoRoot,
+							needCd,
+							[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
+							[]any{bin, "--call", "demo", "--args", formatSexp([]any{m4bComp})},
+						)
 						out4 := s.rstripNl(alAt(r4, 1))
 						err4 := xrtCombineOutput(xrtCombineOutput(baseErr, alAt(r3, 2)), alAt(r4, 2))
 						sh.rmRf(rjd)
@@ -1656,11 +1747,21 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 func xrtExTcpActors(repoRoot any, needCd any, scriptPath any, work any) any {
 	bin := sh.pathJoin(work, "ex_tcp_actors")
 	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{"build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin})
+	r1 := xrtExecInRepo(
+		repoRoot,
+		needCd,
+		env0,
+		[]any{"build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin},
+	)
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo"})
+		r2 := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			[]any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))},
+			[]any{bin, "--call", "demo"},
+		)
 		return []any{
 			alAt(r2, 0),
 			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
@@ -1786,7 +1887,10 @@ func xrtJobsToShSpecs(jobs any, acc any) any {
 	} else {
 		j := alHead(jobs)
 		pay := alAt(j, 3)
-		return xrtJobsToShSpecs(alTail(jobs), alCons([]any{alAt(j, 1), alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3)}, acc))
+		return xrtJobsToShSpecs(
+			alTail(jobs),
+			alCons([]any{alAt(j, 1), alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3)}, acc),
+		)
 	}
 }
 
@@ -1890,8 +1994,11 @@ func xrtWaveCoordLoop(remItems any, pending any, results any, active any, live a
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("xrt-done")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				idx := alAt(__xar_msg, 2)
+				_ = idx
 				res := alAt(__xar_msg, 3)
+				_ = res
 				if alHas(live, wpid) {
 					return []any{alSym("done"), wpid, idx, res}
 				}
@@ -1901,7 +2008,9 @@ func xrtWaveCoordLoop(remItems any, pending any, results any, active any, live a
 				(alIsPair(alTail(__xar_msg)) &&
 					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
 				wpid := alHead(alTail(__xar_msg))
+				_ = wpid
 				reason := alHead(alTail(alTail(__xar_msg)))
+				_ = reason
 				if alHas(live, wpid) {
 					return []any{alSym("down"), wpid, reason}
 				}
@@ -1963,6 +2072,7 @@ func xrtDrainDowns(live any) any {
 				(alIsPair(alTail(__xar_msg)) &&
 					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
 				p := alHead(alTail(__xar_msg))
+				_ = p
 				if alHas(live, p) {
 					return p
 				}
@@ -2127,104 +2237,367 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 	envM5b := []any{alCons("PATH", scriptPath), alCons("FULL_A64_COMPILER", alGet(cfg, "full-a64"))}
 	fmtFiles := xrtFmtCheckFiles(repo)
 	return []any{
-		xrtCmdJob("alien-runner summary-selftest", "", []any{selfExe, "summary-selftest"}, []any{alCons("PATH", scriptPath), alCons("ALIEN_TEST_JOBS", nil)}, wd, nil),
-		xrtMkJob(alSym("verify-selftest"), "run_verify --summary-selftest", "", []any{repo, needCd, scriptPath}),
+		xrtCmdJob(
+			"alien-runner summary-selftest",
+			"",
+			[]any{selfExe, "summary-selftest"},
+			[]any{alCons("PATH", scriptPath), alCons("ALIEN_TEST_JOBS", nil)},
+			wd,
+			nil,
+		),
+		xrtMkJob(
+			alSym("verify-selftest"),
+			"run_verify --summary-selftest",
+			"",
+			[]any{repo, needCd, scriptPath},
+		),
 		xrtMkJob(alSym("dup-defs"), "no-duplicate-toplevel-defs", "", repo),
-		xrtCmdJob("legacy-callgraph-gate", "", xrtAlnScript(repo, "tests/legacy_callgraph_check.aln", []any{"--live"}), envS, wd, nil),
-		xrtCmdJob("cli-flag-handling", "", xrtAlnScript(repo, "tests/t2_cli_flags.aln", nil), envS, wd, nil),
-		xrtMkJob(alSym("tcp-check"), "tcp-wire-and-mailbox-cap", "", []any{repo, needCd, scriptPath, "wire", "elf"}),
-		xrtMkJob(alSym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", []any{repo, needCd, scriptPath, "wire", "air-m4b"}),
-		xrtMkJob(alSym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", []any{repo, needCd, scriptPath, "wire", "aarch64"}),
-		xrtMkJob(alSym("tcp-check"), "tcp-handshake-negative-auth", "", []any{repo, needCd, scriptPath, "auth", "elf"}),
-		xrtMkJob(alSym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", []any{repo, needCd, scriptPath, "auth", "air-m4b"}),
-		xrtMkJob(alSym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", []any{repo, needCd, scriptPath, "auth", "aarch64"}),
-		xrtMkJob(alSym("temp-cmd"), "actor-oom-isolation", "", []any{
-			repo,
-			needCd,
-			"actoom",
-			xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
-		}),
-		xrtMkJob(alSym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", []any{
-			repo,
-			needCd,
-			"actoom",
-			xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
-		}),
-		xrtMkJob(alSym("temp-cmd"), "actor-oom-isolation (aarch64)", "", []any{
-			repo,
-			needCd,
-			"actoom",
-			xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
-		}),
-		xrtMkJob(alSym("temp-cmd"), "tls-layout-sandbox", "", []any{repo, needCd, "tlschk", xrtAlnScript(repo, "tests/rt3_tls_check.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "alien-s-selftest", "", []any{repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", nil), envS}),
-		xrtCmdJob("alien-s-num-selftest", "", xrtAlnScript(repo, "tests/run_alien_s_num_selftest.aln", []any{"--use-compiler", "build/alien-compiler"}), envS, wd, nil),
-		xrtMkJob(alSym("temp-cmd"), "air-selftest", "", []any{repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m1-selftest", "", []any{repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m2-selftest", "", []any{repo, needCd, "air-m2", xrtAlnScript(repo, "tests/run_air_m2_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m3-selftest", "", []any{repo, needCd, "air-m3", xrtAlnScript(repo, "tests/run_air_m3_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m4a-selftest", "", []any{repo, needCd, "air-m4a", xrtAlnScript(repo, "tests/run_air_m4a_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m4b-selftest", "", []any{repo, needCd, "air-m4b", xrtAlnScript(repo, "tests/run_air_m4b_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m4b-jit-selftest", "", []any{
-			repo,
-			needCd,
-			"air-m4b-jit",
-			xrtAlnScript(repo, "tests/run_air_m4b_jit_selftest.aln", nil),
+		xrtCmdJob(
+			"legacy-callgraph-gate",
+			"",
+			xrtAlnScript(repo, "tests/legacy_callgraph_check.aln", []any{"--live"}),
 			envS,
-		}),
-		xrtMkJob(alSym("temp-cmd"), "air-m5a-selftest", "", []any{repo, needCd, "air-m5a", xrtAlnScript(repo, "tests/run_air_m5a_selftest.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m5b-selftest", "", []any{
-			repo,
-			needCd,
-			"air-m5b",
-			xrtAlnScript(repo, "tests/run_air_m5b_selftest.aln", nil),
-			envM5b,
-		}),
-		xrtMkJob(alSym("temp-cmd"), "air-m6-features", "", []any{repo, needCd, "air-m6f", xrtAlnScript(repo, "tests/air_m6_features_test.aln", nil), envS}),
-		xrtMkJob(alSym("temp-cmd"), "air-m6-selfhost", "", []any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS}),
-		xrtCmdJob("exp-pkg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pkg"}), envS, wd, nil),
-		xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", nil), envS, wd, nil),
-		xrtCmdJob("exp-script-pure-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pure"}), envS, wd, nil),
-		xrtCmdJob("exp-script-os-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"os"}), envS, wd, nil),
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"cli-flag-handling",
+			"",
+			xrtAlnScript(repo, "tests/t2_cli_flags.aln", nil),
+			envS,
+			wd,
+			nil,
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-wire-and-mailbox-cap",
+			"",
+			[]any{repo, needCd, scriptPath, "wire", "elf"},
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-wire-and-mailbox-cap (air-m4b)",
+			"",
+			[]any{repo, needCd, scriptPath, "wire", "air-m4b"},
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-wire-and-mailbox-cap (aarch64)",
+			"",
+			[]any{repo, needCd, scriptPath, "wire", "aarch64"},
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-handshake-negative-auth",
+			"",
+			[]any{repo, needCd, scriptPath, "auth", "elf"},
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-handshake-negative-auth (air-m4b)",
+			"",
+			[]any{repo, needCd, scriptPath, "auth", "air-m4b"},
+		),
+		xrtMkJob(
+			alSym("tcp-check"),
+			"tcp-handshake-negative-auth (aarch64)",
+			"",
+			[]any{repo, needCd, scriptPath, "auth", "aarch64"},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"actor-oom-isolation",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"actoom",
+				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"actor-oom-isolation (air-m4b)",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"actoom",
+				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"actor-oom-isolation (aarch64)",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"actoom",
+				xrtAlnScript(repo, "tests/act2_oom_check.aln", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"tls-layout-sandbox",
+			"",
+			[]any{repo, needCd, "tlschk", xrtAlnScript(repo, "tests/rt3_tls_check.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"alien-s-selftest",
+			"",
+			[]any{repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", nil), envS},
+		),
+		xrtCmdJob(
+			"alien-s-num-selftest",
+			"",
+			xrtAlnScript(
+				repo,
+				"tests/run_alien_s_num_selftest.aln",
+				[]any{"--use-compiler", "build/alien-compiler"},
+			),
+			envS,
+			wd,
+			nil,
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-selftest",
+			"",
+			[]any{repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m1-selftest",
+			"",
+			[]any{repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m2-selftest",
+			"",
+			[]any{repo, needCd, "air-m2", xrtAlnScript(repo, "tests/run_air_m2_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m3-selftest",
+			"",
+			[]any{repo, needCd, "air-m3", xrtAlnScript(repo, "tests/run_air_m3_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m4a-selftest",
+			"",
+			[]any{repo, needCd, "air-m4a", xrtAlnScript(repo, "tests/run_air_m4a_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m4b-selftest",
+			"",
+			[]any{repo, needCd, "air-m4b", xrtAlnScript(repo, "tests/run_air_m4b_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m4b-jit-selftest",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"air-m4b-jit",
+				xrtAlnScript(repo, "tests/run_air_m4b_jit_selftest.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m5a-selftest",
+			"",
+			[]any{repo, needCd, "air-m5a", xrtAlnScript(repo, "tests/run_air_m5a_selftest.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m5b-selftest",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"air-m5b",
+				xrtAlnScript(repo, "tests/run_air_m5b_selftest.aln", nil),
+				envM5b,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m6-features",
+			"",
+			[]any{repo, needCd, "air-m6f", xrtAlnScript(repo, "tests/air_m6_features_test.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"air-m6-selfhost",
+			"",
+			[]any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS},
+		),
+		xrtCmdJob(
+			"exp-pkg-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pkg"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-fs-safe-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", nil),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-script-pure-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pure"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-script-os-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"os"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob("alien-run --self-test", "", []any{"build/alien-run", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-air-eval --self-test", "", []any{"build/alien-air-eval", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-s-lowered-native-vs-vm", "", xrtShScript("tests/alien_s_gen_lowered.sh", []any{"--check"}), envS, wd, nil),
-		xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", nil), envS, wd, nil),
-		xrtCmdJob("alien-s-gen-fresh-after-one-run", "", xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", nil), envS, wd, nil),
-		xrtMkJob(alSym("temp-cmd"), "node-auth-negative", "", []any{
-			repo,
-			needCd,
-			"nodeauth",
-			xrtShScript("tests/node_auth_check.sh", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
-		}),
-		xrtMkJob(alSym("temp-cmd"), "node-auth-negative (air-m4b)", "", []any{
-			repo,
-			needCd,
-			"nodeauth",
-			xrtShScript("tests/node_auth_check.sh", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
-		}),
-		xrtMkJob(alSym("temp-cmd"), "node-auth-negative (aarch64)", "", []any{
-			repo,
-			needCd,
-			"nodeauth",
-			xrtShScript("tests/node_auth_check.sh", nil),
-			[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
-		}),
-		xrtMkJob(alSym("assemble-atomicity"), "assemble-atomicity", "", []any{repo, alGet(cfg, "make"), augPath}),
+		xrtCmdJob(
+			"alien-air-eval --self-test",
+			"",
+			[]any{"build/alien-air-eval", "--self-test"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-s-lowered-native-vs-vm",
+			"",
+			xrtShScript("tests/alien_s_gen_lowered.sh", []any{"--check"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"tooling-harness-check",
+			"",
+			xrtAlnScript(repo, "tests/tooling_harness_check.aln", nil),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-s-gen-fresh-after-one-run",
+			"",
+			xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", nil),
+			envS,
+			wd,
+			nil,
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"node-auth-negative",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"nodeauth",
+				xrtShScript("tests/node_auth_check.sh", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "elf")},
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"node-auth-negative (air-m4b)",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"nodeauth",
+				xrtShScript("tests/node_auth_check.sh", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "air-m4b")},
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"node-auth-negative (aarch64)",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"nodeauth",
+				xrtShScript("tests/node_auth_check.sh", nil),
+				[]any{alCons("PATH", scriptPath), alCons("BACKEND", "aarch64")},
+			},
+		),
+		xrtMkJob(
+			alSym("assemble-atomicity"),
+			"assemble-atomicity",
+			"",
+			[]any{repo, alGet(cfg, "make"), augPath},
+		),
 		xrtMkJob(alSym("stage0-map"), "stage0-map-vs-vm", "", repo),
-		xrtMkJob(alSym("stage0-vm"), "stage0_vm --self-test", "", []any{repo, alGet(cfg, "cc"), augPath}),
+		xrtMkJob(
+			alSym("stage0-vm"),
+			"stage0_vm --self-test",
+			"",
+			[]any{repo, alGet(cfg, "cc"), augPath},
+		),
 		xrtCmdJob("alien-opt --self-test", "", []any{"build/alien-opt", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-render --self-test", "", []any{"build/alien-render", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien --reader-self-test", "", []any{"build/alien", "--reader-self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-ir-verify --self-test", irvLog, []any{"build/alien-ir-verify", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-verify --self-test", "", []any{"build/alien-verify", "--self-test"}, envS, wd, nil),
+		xrtCmdJob(
+			"alien-render --self-test",
+			"",
+			[]any{"build/alien-render", "--self-test"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien --reader-self-test",
+			"",
+			[]any{"build/alien", "--reader-self-test"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-ir-verify --self-test",
+			irvLog,
+			[]any{"build/alien-ir-verify", "--self-test"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-verify --self-test",
+			"",
+			[]any{"build/alien-verify", "--self-test"},
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob("alien-fmt --self-test", "", []any{"build/alien-fmt", "--self-test"}, envS, wd, nil),
-		xrtCmdJob("alien-fmt --check", "", alCons("build/alien-fmt", alCons("--check", fmtFiles)), envS, wd, nil),
+		xrtCmdJob(
+			"alien-fmt --check",
+			"",
+			alCons("build/alien-fmt", alCons("--check", fmtFiles)),
+			envS,
+			wd,
+			nil,
+		),
 	}
 }
 
@@ -2243,23 +2616,44 @@ func xrtWave2Jobs(cfg any, testConfig any, subJobs any, leanLog any) any {
 		alCons("ALIEN_NODE_COOKIE", sh.randHex(24)),
 	}
 	return []any{
-		xrtCmdJob("alien-test", "", []any{
-			"build/alien-test",
-			"--jobs",
-			sjStr,
-			"--dir",
-			"src",
-			"--compiler",
-			"build/alien-compiler",
-			"--eval",
-			"build/alien-eval",
-			"--linker",
-			"build/alien-link",
-			"--cli",
-			"build/alien",
-		}, envTest, wd, nil),
-		xrtCmdJob("alien-lean --self-test", leanLog, []any{"build/alien-lean", "--self-test", "--jobs", sjStr}, envS, wd, nil),
-		xrtCmdJob("alien-fuzz --self-test --ir-verify", "", []any{"build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sjStr}, envS, wd, nil),
+		xrtCmdJob(
+			"alien-test",
+			"",
+			[]any{
+				"build/alien-test",
+				"--jobs",
+				sjStr,
+				"--dir",
+				"src",
+				"--compiler",
+				"build/alien-compiler",
+				"--eval",
+				"build/alien-eval",
+				"--linker",
+				"build/alien-link",
+				"--cli",
+				"build/alien",
+			},
+			envTest,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-lean --self-test",
+			leanLog,
+			[]any{"build/alien-lean", "--self-test", "--jobs", sjStr},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"alien-fuzz --self-test --ir-verify",
+			"",
+			[]any{"build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sjStr},
+			envS,
+			wd,
+			nil,
+		),
 	}
 }
 
@@ -2295,12 +2689,48 @@ func xrtRunExamplesWork(st any, cfg any, work any) any {
 	scriptPath := alGet(cfg, "script-path")
 	envS := []any{alCons("PATH", scriptPath)}
 	jobs := []any{
-		xrtCmdJob("example: hello_pure.aln", "", []any{"build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"}, envS, wd, nil),
-		xrtCmdJob("example: macros_demo.aln", "", []any{"build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"}, envS, wd, nil),
-		xrtCmdJob("example: multicore_actors.aln", "", []any{"build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"}, envS, wd, nil),
-		xrtMkJob(alSym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", []any{repo, needCd, scriptPath, work}),
-		xrtMkJob(alSym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", []any{repo, needCd, scriptPath, work}),
-		xrtMkJob(alSym("ex-tcp-actors"), "example: tcp_actors.aln", "", []any{repo, needCd, scriptPath, work}),
+		xrtCmdJob(
+			"example: hello_pure.aln",
+			"",
+			[]any{"build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"example: macros_demo.aln",
+			"",
+			[]any{"build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"example: multicore_actors.aln",
+			"",
+			[]any{"build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtMkJob(
+			alSym("ex-remote-jit"),
+			"example: remote_jit_tcp.aln",
+			"",
+			[]any{repo, needCd, scriptPath, work},
+		),
+		xrtMkJob(
+			alSym("ex-remote-jit-m4b"),
+			"example: remote_jit_tcp.aln (air-m4b)",
+			"",
+			[]any{repo, needCd, scriptPath, work},
+		),
+		xrtMkJob(
+			alSym("ex-tcp-actors"),
+			"example: tcp_actors.aln",
+			"",
+			[]any{repo, needCd, scriptPath, work},
+		),
 	}
 	return xrtRunSerialList(st, jobs)
 }
@@ -2458,7 +2888,12 @@ func xrtCmdVerify(cfg any) any {
 	if (!(drc == 0)) {
 		return drc
 	} else {
-		job := xrtMkJob(alSym("verify-cmd"), "bench/verify/run_verify", "", []any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), nil})
+		job := xrtMkJob(
+			alSym("verify-cmd"),
+			"bench/verify/run_verify",
+			"",
+			[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), nil},
+		)
 		st := xrtRunSerialStep(xrtNewState(nil), job)
 		return alHead(xrtSummary(st))
 	}
@@ -2482,7 +2917,12 @@ func xrtCmdAll(cfg any, jobs any) any {
 			st2 := xrtDoExamplesBody(st1, cfg)
 			vargs1 := func() any { if alTruthy(xrtLeanLogReusableP(leanLog)) { return []any{"--lean-selftest-log", leanLog} }; return nil }()
 			vargs2 := func() any { if alTruthy(xrtIrvLogReusableP(irvLog)) { return append(vargs1, []any{"--ir-verify-log", irvLog}) }; return vargs1 }()
-			vjob := xrtMkJob(alSym("verify-cmd"), "bench/verify/run_verify", "", []any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), vargs2})
+			vjob := xrtMkJob(
+				alSym("verify-cmd"),
+				"bench/verify/run_verify",
+				"",
+				[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), vargs2},
+			)
 			st3 := xrtRunSerialStep(st2, vjob)
 			sh.rmRf(vdir)
 			return alHead(xrtSummary(st3))
@@ -2499,14 +2939,21 @@ func xrtCmdFuzz(cfg any, jobs any) any {
 	} else {
 		wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return alGet(cfg, "repo") }; return nil }()
 		envS := []any{alCons("PATH", alGet(cfg, "script-path"))}
-		job := xrtCmdJob("alien-fuzz --self-test --lean-oracle --ir-verify", "", []any{
-			"build/alien-fuzz",
-			"--self-test",
-			"--lean-oracle",
-			"--ir-verify",
-			"--jobs",
-			alStr(xrtCap16(jobs)),
-		}, envS, wd, nil)
+		job := xrtCmdJob(
+			"alien-fuzz --self-test --lean-oracle --ir-verify",
+			"",
+			[]any{
+				"build/alien-fuzz",
+				"--self-test",
+				"--lean-oracle",
+				"--ir-verify",
+				"--jobs",
+				alStr(xrtCap16(jobs)),
+			},
+			envS,
+			wd,
+			nil,
+		)
 		st := xrtRunSerialStep(xrtNewState(nil), job)
 		return alHead(xrtSummary(st))
 	}
@@ -2631,8 +3078,12 @@ func xrtStBadCliLoop(selfExe any, cases any, fail any) any {
 		comb := xrtCombineOutput(alAt(res, 1), alAt(res, 2))
 		__th_1 := fail
 		__th_2 := xrtStCheck((rc == 2), alCat("'", desc, "' must exit 2 (got ", alStr(rc), ")"), __th_1)
-		__th_3 := xrtStCheck(((!(alTruthy(s.contains(comb, "Illegal number")))) &&
-			(!(alTruthy(s.contains(comb, "integer expression"))))), alCat("no arithmetic noise for '", desc, "'"), __th_2)
+		__th_3 := xrtStCheck(
+			((!(alTruthy(s.contains(comb, "Illegal number")))) &&
+				(!(alTruthy(s.contains(comb, "integer expression"))))),
+			alCat("no arithmetic noise for '", desc, "'"),
+			__th_2,
+		)
 		return xrtStBadCliLoop(selfExe, alTail(cases), __th_3)
 	}
 }
@@ -2646,28 +3097,78 @@ func xrtCmdSummarySelftest(cfg any) any {
 		return 1
 	} else {
 		selfExe := alGet(cfg, "self-exe")
-		s1a := xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-clean", "", []any{"/bin/sh", "-c", "echo ok"}, nil, nil, nil))
+		s1a := xrtRunSerialStep(
+			xrtNewState(true),
+			xrtCmdJob("fake-clean", "", []any{"/bin/sh", "-c", "echo ok"}, nil, nil, nil),
+		)
 		r1 := xrtSummary(s1a)
 		l1 := s.splitLines(xrtCapturedText(alTail(r1)))
 		f0 := xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", 0)
-		f1 := xrtStCheck(xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0)
+		f1 := xrtStCheck(
+			xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"),
+			"case1 clean headline",
+			f0,
+		)
 		f2 := xrtStCheck((alHead(r1) == 0), "case1 clean rc", f1)
-		s2a := xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-ir", "", []any{"/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""}, nil, nil, nil))
-		s2b := xrtRunSerialStep(s2a, xrtCmdJob("fake-skip", "", []any{
-			"/bin/sh",
-			"-c",
-			"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
-		}, nil, nil, nil))
+		s2a := xrtRunSerialStep(
+			xrtNewState(true),
+			xrtCmdJob(
+				"fake-ir",
+				"",
+				[]any{"/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""},
+				nil,
+				nil,
+				nil,
+			),
+		)
+		s2b := xrtRunSerialStep(
+			s2a,
+			xrtCmdJob(
+				"fake-skip",
+				"",
+				[]any{
+					"/bin/sh",
+					"-c",
+					"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
+				},
+				nil,
+				nil,
+				nil,
+			),
+		)
 		r2 := xrtSummary(s2b)
 		l2 := s.splitLines(xrtCapturedText(alTail(r2)))
-		f3 := xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2)
-		f4 := xrtStCheck((!(alTruthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir")))), "case2 ir plain PASS absent", f3)
-		f5 := xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4)
-		f6 := xrtStCheck(xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5)
+		f3 := xrtStCheck(
+			xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"),
+			"case2 ir skip not PASS",
+			f2,
+		)
+		f4 := xrtStCheck(
+			(!(alTruthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir")))),
+			"case2 ir plain PASS absent",
+			f3,
+		)
+		f5 := xrtStCheck(
+			xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"),
+			"case2 count and tools",
+			f4,
+		)
+		f6 := xrtStCheck(
+			xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
+			"case2 SKIPPED list",
+			f5,
+		)
 		f7 := xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
-		f8 := xrtStCheck((!(alTruthy(xrtHasPrefixLineP(l2, "all steps passed")))), "case2 no plain all-passed", f7)
+		f8 := xrtStCheck(
+			(!(alTruthy(xrtHasPrefixLineP(l2, "all steps passed")))),
+			"case2 no plain all-passed",
+			f7,
+		)
 		f9 := xrtStCheck((alHead(r2) == 0), "case2 skip rc must stay 0", f8)
-		s3a := xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-bad", "", []any{"/bin/sh", "-c", "exit 3"}, nil, nil, nil))
+		s3a := xrtRunSerialStep(
+			xrtNewState(true),
+			xrtCmdJob("fake-bad", "", []any{"/bin/sh", "-c", "exit 3"}, nil, nil, nil),
+		)
 		r3 := xrtSummary(s3a)
 		l3 := s.splitLines(xrtCapturedText(alTail(r3)))
 		f10 := xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
@@ -2685,32 +3186,73 @@ func xrtCmdSummarySelftest(cfg any) any {
 		f12 := xrtStCheck((alAt(dd1, 0) == 0), "case3b dup_defs_check rejected a clean tree", f11)
 		_w5 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
 		dd2 := xrtDupDefsCheck(ddRoot)
-		f13 := xrtStCheck((!(alAt(dd2, 0) == 0)), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
+		f13 := xrtStCheck(
+			(!(alAt(dd2, 0) == 0)),
+			"case3b dup_defs_check missed a def/defmacro repeat in tools/",
+			f12,
+		)
 		_w6 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
 		dd2b := xrtDupDefsCheck(ddRoot)
-		f13b := xrtStCheck((!(alAt(dd2b, 0) == 0)), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13)
+		f13b := xrtStCheck(
+			(!(alAt(dd2b, 0) == 0)),
+			"case3b dup_defs_check missed generic def / defun-local repeat in tools/",
+			f13,
+		)
 		_w6b := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
 		_w7 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
 		dd3 := xrtDupDefsCheck(ddRoot)
-		f14a := xrtStCheck((!(alAt(dd3, 0) == 0)), "case3b dup_defs_check missed a cross-module repeat in src/", f13b)
+		f14a := xrtStCheck(
+			(!(alAt(dd3, 0) == 0)),
+			"case3b dup_defs_check missed a cross-module repeat in src/",
+			f13b,
+		)
 		_w7b := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
 		dd3b := xrtDupDefsCheck(ddRoot)
-		f14 := xrtStCheck((!(alAt(dd3b, 0) == 0)), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a)
+		f14 := xrtStCheck(
+			(!(alAt(dd3b, 0) == 0)),
+			"case3b dup_defs_check missed a generic cross-module repeat in src/",
+			f14a,
+		)
 		p4Log := sh.pathJoin(tdir, "p4.log")
-		s4a := xrtRunWave(xrtNewState(true), 2, []any{
-			xrtCmdJob("fake-p1", "", []any{"/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"}, nil, nil, nil),
-			xrtCmdJob("fake-p2", "", []any{
-				"/bin/sh",
-				"-c",
-				"sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"",
-			}, nil, nil, nil),
-			xrtCmdJob("fake-p3", "", []any{
-				"/bin/sh",
-				"-c",
-				"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
-			}, nil, nil, nil),
-			xrtCmdJob("fake-p4", p4Log, []any{"/bin/sh", "-c", "echo saved-line; exit 0"}, nil, nil, nil),
-		})
+		s4a := xrtRunWave(
+			xrtNewState(true),
+			2,
+			[]any{
+				xrtCmdJob(
+					"fake-p1",
+					"",
+					[]any{"/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"},
+					nil,
+					nil,
+					nil,
+				),
+				xrtCmdJob(
+					"fake-p2",
+					"",
+					[]any{
+						"/bin/sh",
+						"-c",
+						"sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"",
+					},
+					nil,
+					nil,
+					nil,
+				),
+				xrtCmdJob(
+					"fake-p3",
+					"",
+					[]any{
+						"/bin/sh",
+						"-c",
+						"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
+					},
+					nil,
+					nil,
+					nil,
+				),
+				xrtCmdJob("fake-p4", p4Log, []any{"/bin/sh", "-c", "echo saved-line; exit 0"}, nil, nil, nil),
+			},
+		)
 		r4 := xrtSummary(s4a)
 		l4 := s.splitLines(xrtCapturedText(alTail(r4)))
 		i4a := xrtLineIndex(l4, ">>> fake-p1", 0)
@@ -2718,14 +3260,34 @@ func xrtCmdSummarySelftest(cfg any) any {
 		i4c := xrtLineIndex(l4, ">>> fake-p3", 0)
 		i4d := xrtLineIndex(l4, ">>> fake-p4", 0)
 		f15 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14)
-		f16 := xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15)
-		f17 := xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16)
+		f16 := xrtStCheck(
+			xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"),
+			"case4 wave ir skip",
+			f15,
+		)
+		f17 := xrtStCheck(
+			xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"),
+			"case4 wave two skips",
+			f16,
+		)
 		f18 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
-		f19 := xrtStCheck(xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18)
+		f19 := xrtStCheck(
+			xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
+			"case4 wave SKIPPED list",
+			f18,
+		)
 		f20 := xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
-		f21 := xrtStCheck((!(alTruthy(xrtHasPrefixLineP(l4, "all steps passed")))), "case4 wave no plain all-passed", f20)
+		f21 := xrtStCheck(
+			(!(alTruthy(xrtHasPrefixLineP(l4, "all steps passed")))),
+			"case4 wave no plain all-passed",
+			f20,
+		)
 		f22 := xrtStCheck((alHead(r4) == 0), "case4 wave skip rc must stay 0", f21)
-		f23 := xrtStCheck(((i4a >= 0) && (i4b > i4a) && (i4c > i4b) && (i4d > i4c)), "case4 wave ordering broken", f22)
+		f23 := xrtStCheck(
+			((i4a >= 0) && (i4b > i4a) && (i4c > i4b) && (i4d > i4c)),
+			"case4 wave ordering broken",
+			f22,
+		)
 		p4Body := sh.readFileOr(p4Log, nil)
 		p4Rc := sh.readFileOr(alCat(p4Log, ".rc"), nil)
 		p4Ok := alAnd(
@@ -2745,11 +3307,29 @@ func xrtCmdSummarySelftest(cfg any) any {
 			},
 		)
 		f24 := xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23)
-		s5a := xrtRunWave(xrtNewState(true), 3, []any{
-			xrtCmdJob("fake-ok1", "", []any{"/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"}, nil, nil, nil),
-			xrtCmdJob("fake-bad2", "", []any{"/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"}, nil, nil, nil),
-			xrtCmdJob("fake-ok3", "", []any{"/bin/sh", "-c", "echo ok3"}, nil, nil, nil),
-		})
+		s5a := xrtRunWave(
+			xrtNewState(true),
+			3,
+			[]any{
+				xrtCmdJob(
+					"fake-ok1",
+					"",
+					[]any{"/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"},
+					nil,
+					nil,
+					nil,
+				),
+				xrtCmdJob(
+					"fake-bad2",
+					"",
+					[]any{"/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"},
+					nil,
+					nil,
+					nil,
+				),
+				xrtCmdJob("fake-ok3", "", []any{"/bin/sh", "-c", "echo ok3"}, nil, nil, nil),
+			},
+		)
 		r5 := xrtSummary(s5a)
 		l5 := s.splitLines(xrtCapturedText(alTail(r5)))
 		i5a := xrtLineIndex(l5, ">>> fake-ok1", 0)
@@ -2761,37 +3341,56 @@ func xrtCmdSummarySelftest(cfg any) any {
 		f28 := xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27)
 		f29 := xrtStCheck((alHead(r5) == 1), "case5 wave fail rc must be 1", f28)
 		f30 := xrtStCheck(((i5a >= 0) && (i5b > i5a) && (i5c > i5b)), "case5 wave ordering broken", f29)
-		s6a := xrtRunWave(xrtNewState(true), 0, []any{
-			xrtCmdJob("fake-killed", "", []any{"/bin/sh", "-c", "kill -9 $$"}, nil, nil, nil),
-			xrtCmdJob("fake-ok6", "", []any{"/bin/sh", "-c", "echo ok6"}, nil, nil, nil),
-		})
+		s6a := xrtRunWave(
+			xrtNewState(true),
+			0,
+			[]any{
+				xrtCmdJob("fake-killed", "", []any{"/bin/sh", "-c", "kill -9 $$"}, nil, nil, nil),
+				xrtCmdJob("fake-ok6", "", []any{"/bin/sh", "-c", "echo ok6"}, nil, nil, nil),
+			},
+		)
 		r6 := xrtSummary(s6a)
 		l6 := s.splitLines(xrtCapturedText(alTail(r6)))
 		f31 := xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30)
 		f32 := xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31)
 		f33 := xrtStCheck((alHead(r6) == 1), "case6 SIGKILLed job rc must be 1", f32)
 		_w8 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
-		s6b := xrtRunWave(xrtNewState(true), 2, []any{
-			xrtCmdJob("actor-cmd1", "", []any{"/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"}, nil, nil, nil),
-			xrtMkJob(alSym("dup-defs"), "actor-dup-clean", "", ddRoot),
-			xrtCmdJob("actor-cmd2", "", []any{"/bin/sh", "-c", "echo a2"}, nil, nil, nil),
-		})
+		s6b := xrtRunWave(
+			xrtNewState(true),
+			2,
+			[]any{
+				xrtCmdJob(
+					"actor-cmd1",
+					"",
+					[]any{"/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"},
+					nil,
+					nil,
+					nil,
+				),
+				xrtMkJob(alSym("dup-defs"), "actor-dup-clean", "", ddRoot),
+				xrtCmdJob("actor-cmd2", "", []any{"/bin/sh", "-c", "echo a2"}, nil, nil, nil),
+			},
+		)
 		r6b := xrtSummary(s6b)
 		l6b := s.splitLines(xrtCapturedText(alTail(r6b)))
 		i6a := xrtLineIndex(l6b, ">>> actor-cmd1", 0)
 		i6b := xrtLineIndex(l6b, ">>> actor-dup-clean", 0)
 		i6c := xrtLineIndex(l6b, ">>> actor-cmd2", 0)
-		f34 := xrtStCheck(alAnd(
-			(alHead(r6b) == 0),
-			func() any {
-				return alAnd(
-					xrtHasPassDurLineP(l6b, "actor-dup-clean"),
-					func() any {
-						return ((i6a >= 0) && (i6b > i6a) && (i6c > i6b))
-					},
-				)
-			},
-		), "case6b heterogeneous actor wave", f33)
+		f34 := xrtStCheck(
+			alAnd(
+				(alHead(r6b) == 0),
+				func() any {
+					return alAnd(
+						xrtHasPassDurLineP(l6b, "actor-dup-clean"),
+						func() any {
+							return ((i6a >= 0) && (i6b > i6a) && (i6c > i6b))
+						},
+					)
+				},
+			),
+			"case6b heterogeneous actor wave",
+			f33,
+		)
 		badCases := []any{
 			alCons("-j ''", []any{"-j", "", "deps"}),
 			alCons("--jobs ''", []any{"--jobs", "", "deps"}),
@@ -2809,8 +3408,16 @@ func xrtCmdSummarySelftest(cfg any) any {
 		}
 		f35 := xrtStBadCliLoop(selfExe, badCases, f34)
 		r7Env := sh.execEnv([]any{alCons("ALIEN_TEST_JOBS", "")}, []any{selfExe, "deps"}, "")
-		f36 := xrtStCheck((alAt(r7Env, 0) == 2), alCat("case7 empty ALIEN_TEST_JOBS must exit 2 (got ", alStr(alAt(r7Env, 0)), ")"), f35)
-		f37 := xrtStCheck(((xrtCap16(34) == 16) && (xrtCap16(3) == 3) && (xrtCap16(0) == 1) && (xrtCap16(-5) == 1)), "case7 cap16 broken", f36)
+		f36 := xrtStCheck(
+			(alAt(r7Env, 0) == 2),
+			alCat("case7 empty ALIEN_TEST_JOBS must exit 2 (got ", alStr(alAt(r7Env, 0)), ")"),
+			f35,
+		)
+		f37 := xrtStCheck(
+			((xrtCap16(34) == 16) && (xrtCap16(3) == 3) && (xrtCap16(0) == 1) && (xrtCap16(-5) == 1)),
+			"case7 cap16 broken",
+			f36,
+		)
 		sh.rmRf(tdir)
 		if (f37 == 0) {
 			print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")

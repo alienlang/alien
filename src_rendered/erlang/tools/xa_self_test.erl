@@ -183,7 +183,7 @@ xat_list_len(Xs) ->
 xat_rev_prepend(Xs, Tail) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Tail;
-        false -> xat_rev_prepend(al_cdr(Xs), [al_car(Xs) | Tail])
+        false -> xat_rev_prepend(al_cdr(Xs), al_cons(al_car(Xs), Tail))
     end.
 
 %% Concatenate two lists tail-recursively without deep call stacks.
@@ -210,14 +210,14 @@ xat_trunc(S, Maxn) ->
 xat_gen_prefixed_loop(Pfx, Cur, Lim, Acc) ->
     case (Cur >= Lim) of
         true -> string_join(lists:reverse(Acc), " ");
-        false -> xat_gen_prefixed_loop(Pfx, al_wrap((Cur + 1)), Lim, [(Pfx ++ al_str(Cur)) | Acc])
+        false -> xat_gen_prefixed_loop(Pfx, al_wrap((Cur + 1)), Lim, al_cons((Pfx ++ al_str(Cur)), Acc))
     end.
 
 %% Generate space-separated integer literals `cur..lim` for generated call sites.
 xat_gen_range_loop(Cur, Lim, Acc) ->
     case (Cur > Lim) of
         true -> string_join(lists:reverse(Acc), " ");
-        false -> xat_gen_range_loop(al_wrap((Cur + 1)), Lim, [al_str(Cur) | Acc])
+        false -> xat_gen_range_loop(al_wrap((Cur + 1)), Lim, al_cons(al_str(Cur), Acc))
     end.
 
 %% Verify every required substring appears in output, returning a diagnostic for the first missing token.
@@ -556,7 +556,7 @@ xat_dm_escape_loop(S, I, N, Seg, Acc) ->
     case (I >= N) of
         true ->
             Acc2 = case (I > Seg) of
-                true -> [al_sub(S, Seg, I) | Acc];
+                true -> al_cons(al_sub(S, Seg, I), Acc);
                 false -> Acc
             end,
             bytes_concat(lists:reverse(Acc2));
@@ -565,7 +565,7 @@ xat_dm_escape_loop(S, I, N, Seg, Acc) ->
             case ((C =:= 34) orelse (C =:= 92)) of
                 true ->
                     Acc2_1 = case (I > Seg) of
-                        true -> [al_sub(S, Seg, I) | Acc];
+                        true -> al_cons(al_sub(S, Seg, I), Acc);
                         false -> Acc
                     end,
                     xat_dm_escape_loop(
@@ -573,10 +573,10 @@ xat_dm_escape_loop(S, I, N, Seg, Acc) ->
                         al_wrap((I + 1)),
                         N,
                         al_wrap((I + 1)),
-                        [case (C =:= 34) of
+                        al_cons(case (C =:= 34) of
                             true -> "\\\"";
                             false -> "\\\\"
-                        end | Acc2_1]
+                        end, Acc2_1)
                     );
                 false -> xat_dm_escape_loop(S, al_wrap((I + 1)), N, Seg, Acc)
             end
@@ -920,7 +920,7 @@ xat_read_mods_loop(Dir, Mods, Acc) ->
             end;
         false ->
             P = xat_path_join(Dir, (al_car(Mods) ++ ".aln")),
-            xat_read_mods_loop(Dir, al_cdr(Mods), [read_file(P) | Acc])
+            xat_read_mods_loop(Dir, al_cdr(Mods), al_cons(read_file(P), Acc))
     end.
 
 %% Names the compiler source may call that bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
@@ -1279,7 +1279,7 @@ xat_add_struct_field_arities(Nstr, Fields, Arities, Names) ->
                     AccNm = (Nstr ++ "-" ++ Fnm),
                     UpdNm = (Nstr ++ "-with-" ++ Fnm),
                     A1 = al_put(al_put(Arities, AccNm, 1), UpdNm, 2),
-                    xat_add_struct_field_arities(Nstr, al_cdr(Fields), A1, [UpdNm | [AccNm | Names]]);
+                    xat_add_struct_field_arities(Nstr, al_cdr(Fields), A1, [UpdNm | al_cons(AccNm, Names)]);
                 false -> xat_add_struct_field_arities(Nstr, al_cdr(Fields), Arities, Names)
             end
     end.
@@ -1395,7 +1395,7 @@ xat_collect_arities_loop(Forms, Arities, Names, Tdecls) ->
                                 Nm = al_str(Hsym),
                                 Ps = al_nth(2, F),
                                 Ar = xat_list_len(Ps),
-                                xat_collect_arities_loop(al_cdr(Forms), al_put(Arities, Nm, Ar), [Nm | Names], Tdecls);
+                                xat_collect_arities_loop(al_cdr(Forms), al_put(Arities, Nm, Ar), al_cons(Nm, Names), Tdecls);
                             false -> xat_collect_arities_loop(al_cdr(Forms), Arities, Names, Tdecls)
                         end;
                         false -> case (al_truthy(xat_is_struct_head(al_car(F))) andalso al_pairp(al_cdr(F))) of
@@ -1408,7 +1408,7 @@ xat_collect_arities_loop(Forms, Arities, Names, Tdecls) ->
                                     MkNm = ("make-" ++ Nstr),
                                     PrNm = (Nstr ++ "-p"),
                                     A0 = al_put(al_put(Arities, MkNm, xat_list_len(Fields)), PrNm, 1),
-                                    N0 = [PrNm | [MkNm | Names]],
+                                    N0 = [PrNm | al_cons(MkNm, Names)],
                                     {values, A1, N1} = xat_add_struct_field_arities(Nstr, Fields, A0, N0),
                                     xat_collect_arities_loop(al_cdr(Forms), A1, N1, Tdecls);
                                 false -> xat_collect_arities_loop(al_cdr(Forms), Arities, Names, Tdecls)
@@ -1434,13 +1434,13 @@ xat_collect_type_names_loop(Forms, Acc) ->
                         al_null(al_cdr(al_cdr(al_cdr(F))))) of
                         true -> Hsym = xat_def_hdr_sym(al_car(al_cdr(F))),
                         case (not (Hsym =:= nil orelse Hsym =:= [])) of
-                            true -> xat_collect_type_names_loop(al_cdr(Forms), [string:lowercase(al_str(Hsym)) | Acc]);
+                            true -> xat_collect_type_names_loop(al_cdr(Forms), al_cons(string:lowercase(al_str(Hsym)), Acc));
                             false -> xat_collect_type_names_loop(al_cdr(Forms), Acc)
                         end;
                         false -> case (al_truthy(xat_is_struct_head(al_car(F))) andalso al_pairp(al_cdr(F))) of
                             true -> Hsym_1 = xat_def_hdr_sym(al_car(al_cdr(F))),
                             case (not (Hsym_1 =:= nil orelse Hsym_1 =:= [])) of
-                                true -> xat_collect_type_names_loop(al_cdr(Forms), [string:lowercase(al_str(Hsym_1)) | Acc]);
+                                true -> xat_collect_type_names_loop(al_cdr(Forms), al_cons(string:lowercase(al_str(Hsym_1)), Acc));
                                 false -> xat_collect_type_names_loop(al_cdr(Forms), Acc)
                             end;
                             false -> xat_collect_type_names_loop(al_cdr(Forms), Acc)
@@ -1457,7 +1457,7 @@ xat_find_dup_names_loop(Names, Seen, Bad) ->
         false ->
             Nm = al_car(Names),
             case maps:is_key(Nm, Seen) of
-                true -> xat_find_dup_names_loop(al_cdr(Names), Seen, [Nm | Bad]);
+                true -> xat_find_dup_names_loop(al_cdr(Names), Seen, al_cons(Nm, Bad));
                 false -> xat_find_dup_names_loop(al_cdr(Names), al_put(Seen, Nm, true), Bad)
             end
     end.
@@ -1467,10 +1467,10 @@ xat_audit_params(Params, Bmap, Fn, Issues) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> {values, Bmap, Issues};
         false -> case al_null((is_list(Params) andalso Params =/= [])) of
-            true -> {values, Bmap, [(Fn ++ ":bad_params") | Issues]};
+            true -> {values, Bmap, al_cons((Fn ++ ":bad_params"), Issues)};
             false -> Ps = xat_param_sym(al_car(Params)),
             case (Ps =:= nil orelse Ps =:= []) of
-                true -> xat_audit_params(al_cdr(Params), Bmap, Fn, [(Fn ++ ":bad_param") | Issues]);
+                true -> xat_audit_params(al_cdr(Params), Bmap, Fn, al_cons((Fn ++ ":bad_param"), Issues));
                 false -> xat_audit_params(al_cdr(Params), al_put(Bmap, al_str(Ps), true), Fn, Issues)
             end
         end
@@ -1480,7 +1480,7 @@ xat_audit_params(Params, Bmap, Fn, Issues) ->
 xat_push_same_bound(Exprs, Bmap, Stk) ->
     case al_null((is_list(Exprs) andalso Exprs =/= [])) of
         true -> Stk;
-        false -> xat_push_same_bound(al_cdr(Exprs), Bmap, [[al_car(Exprs) | Bmap] | Stk])
+        false -> xat_push_same_bound(al_cdr(Exprs), Bmap, al_cons(al_cons(al_car(Exprs), Bmap), Stk))
     end.
 
 %% Validate parallel `let` binding pairs (bare or typed), scheduling RHSs under the outer scope while building the body scope.
@@ -1488,18 +1488,25 @@ xat_audit_let_binds(Bnds, Oldb, Newb, Fn, Stk, Issues) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> {values, Newb, Stk, Issues};
         false -> case al_null((is_list(Bnds) andalso Bnds =/= [])) of
-            true -> {values, Newb, Stk, [(Fn ++ ":bad_let") | Issues]};
+            true -> {values, Newb, Stk, al_cons((Fn ++ ":bad_let"), Issues)};
             false -> B = al_car(Bnds),
             Vsym = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
                 true -> xat_let_bind_sym(al_car(B));
                 false -> nil
             end,
             case (Vsym =:= nil orelse Vsym =:= []) of
-                true -> xat_audit_let_binds(al_cdr(Bnds), Oldb, Newb, Fn, Stk, [(Fn ++ ":bad_let") | Issues]);
+                true -> xat_audit_let_binds(al_cdr(Bnds), Oldb, Newb, Fn, Stk, al_cons((Fn ++ ":bad_let"), Issues));
                 false ->
                     Vnm = al_str(Vsym),
                     Rhs = al_car(al_cdr(B)),
-                    xat_audit_let_binds(al_cdr(Bnds), Oldb, al_put(Newb, Vnm, true), Fn, [[Rhs | Oldb] | Stk], Issues)
+                    xat_audit_let_binds(
+                        al_cdr(Bnds),
+                        Oldb,
+                        al_put(Newb, Vnm, true),
+                        Fn,
+                        al_cons(al_cons(Rhs, Oldb), Stk),
+                        Issues
+                    )
             end
         end
     end.
@@ -1509,18 +1516,24 @@ xat_audit_letstar_binds(Bnds, Curb, Fn, Stk, Issues) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> {values, Curb, Stk, Issues};
         false -> case al_null((is_list(Bnds) andalso Bnds =/= [])) of
-            true -> {values, Curb, Stk, [(Fn ++ ":bad_let*") | Issues]};
+            true -> {values, Curb, Stk, al_cons((Fn ++ ":bad_let*"), Issues)};
             false -> B = al_car(Bnds),
             Vsym = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
                 true -> xat_let_bind_sym(al_car(B));
                 false -> nil
             end,
             case (Vsym =:= nil orelse Vsym =:= []) of
-                true -> xat_audit_letstar_binds(al_cdr(Bnds), Curb, Fn, Stk, [(Fn ++ ":bad_let*") | Issues]);
+                true -> xat_audit_letstar_binds(al_cdr(Bnds), Curb, Fn, Stk, al_cons((Fn ++ ":bad_let*"), Issues));
                 false ->
                     Vnm = al_str(Vsym),
                     Rhs = al_car(al_cdr(B)),
-                    xat_audit_letstar_binds(al_cdr(Bnds), al_put(Curb, Vnm, true), Fn, [[Rhs | Curb] | Stk], Issues)
+                    xat_audit_letstar_binds(
+                        al_cdr(Bnds),
+                        al_put(Curb, Vnm, true),
+                        Fn,
+                        al_cons(al_cons(Rhs, Curb), Stk),
+                        Issues
+                    )
             end
         end
     end.
@@ -1554,9 +1567,9 @@ xat_audit_mv_vars(Vars, Bmap, Fn, Issues) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> {values, Bmap, Issues};
         false -> case al_null((is_list(Vars) andalso Vars =/= [])) of
-            true -> {values, Bmap, [(Fn ++ ":bad_mv_let") | Issues]};
+            true -> {values, Bmap, al_cons((Fn ++ ":bad_mv_let"), Issues)};
             false -> case al_null(is_atom(al_car(Vars))) of
-                true -> xat_audit_mv_vars(al_cdr(Vars), Bmap, Fn, [(Fn ++ ":bad_mv_let") | Issues]);
+                true -> xat_audit_mv_vars(al_cdr(Vars), Bmap, Fn, al_cons((Fn ++ ":bad_mv_let"), Issues));
                 false -> xat_audit_mv_vars(al_cdr(Vars), al_put(Bmap, al_str(al_car(Vars)), true), Fn, Issues)
             end
         end
@@ -1616,22 +1629,22 @@ xat_audit_thread_steps(Fn, Steps, Bound, Arities, Builtins, Stk, Issues) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> {values, Stk, Issues};
         false -> case (not (is_list(Steps) andalso Steps =/= [])) of
-            true -> {values, Stk, [(Fn ++ ":bad_thread") | Issues]};
+            true -> {values, Stk, al_cons((Fn ++ ":bad_thread"), Issues)};
             false -> St = al_car(Steps),
             case is_atom(St) of
                 true -> Sh = al_str(St),
                 Iss1 = case ((St =:= nil orelse St =:= []) orelse al_truthy(xat_thread_bad_head_p(Sh))) of
-                    true -> [(Fn ++ ":bad_thread:" ++ Sh) | Issues];
+                    true -> al_cons((Fn ++ ":bad_thread:" ++ Sh), Issues);
                     false -> case maps:is_key(Sh, Bound) of
-                        true -> [(Fn ++ ":call_local:" ++ Sh) | Issues];
+                        true -> al_cons((Fn ++ ":call_local:" ++ Sh), Issues);
                         false -> case maps:is_key(Sh, Arities) of
                             true -> case (maps:get(Sh, Arities, nil) =:= 1) of
                                 true -> Issues;
-                                false -> [(Fn ++ ":arity:" ++ Sh) | Issues]
+                                false -> al_cons((Fn ++ ":arity:" ++ Sh), Issues)
                             end;
                             false -> case maps:is_key(Sh, Builtins) of
                                 true -> Issues;
-                                false -> [(Fn ++ ":unknown:" ++ Sh) | Issues]
+                                false -> al_cons((Fn ++ ":unknown:" ++ Sh), Issues)
                             end
                         end
                     end
@@ -1649,24 +1662,24 @@ xat_audit_thread_steps(Fn, Steps, Bound, Arities, Builtins, Stk, Issues) ->
                                 Arities,
                                 Builtins,
                                 xat_push_same_bound(Sargs, Bound, Stk),
-                                [(Fn ++ ":non_sym_head") | Issues]
+                                al_cons((Fn ++ ":non_sym_head"), Issues)
                             );
                         false ->
                             Sh_1 = al_str(Shd),
                             Iss1_1 = case ((Shd =:= nil orelse Shd =:= []) orelse al_truthy(xat_thread_bad_head_p(Sh_1))) of
-                                true -> [(Fn ++ ":bad_thread:" ++ Sh_1) | Issues];
+                                true -> al_cons((Fn ++ ":bad_thread:" ++ Sh_1), Issues);
                                 false -> case maps:is_key(Sh_1, Bound) of
-                                    true -> [(Fn ++ ":call_local:" ++ Sh_1) | Issues];
+                                    true -> al_cons((Fn ++ ":call_local:" ++ Sh_1), Issues);
                                     false -> case maps:is_key(Sh_1, Arities) of
                                         true -> Exp = maps:get(Sh_1, Arities, nil),
                                         Got = al_wrap((xat_list_len(Sargs) + 1)),
                                         case (Got =:= Exp) of
                                             true -> Issues;
-                                            false -> [(Fn ++ ":arity:" ++ Sh_1) | Issues]
+                                            false -> al_cons((Fn ++ ":arity:" ++ Sh_1), Issues)
                                         end;
                                         false -> case maps:is_key(Sh_1, Builtins) of
                                             true -> Issues;
-                                            false -> [(Fn ++ ":unknown:" ++ Sh_1) | Issues]
+                                            false -> al_cons((Fn ++ ":unknown:" ++ Sh_1), Issues)
                                         end
                                     end
                                 end
@@ -1688,7 +1701,7 @@ xat_audit_thread_steps(Fn, Steps, Bound, Arities, Builtins, Stk, Issues) ->
                         Arities,
                         Builtins,
                         Stk,
-                        [(Fn ++ ":bad_thread") | Issues]
+                        al_cons((Fn ++ ":bad_thread"), Issues)
                     )
                 end
             end
@@ -1714,15 +1727,15 @@ xat_push_qq_unq(Qstk, Bound, Out) ->
                         (is_list(Tl) andalso Tl =/= []) andalso
                         al_null(al_cdr(Tl))) of
                         true -> case (D =:= 0) of
-                            true -> xat_push_qq_unq(Rem, Bound, [[al_car(Tl) | Bound] | Out]);
-                            false -> xat_push_qq_unq([[al_car(Tl) | al_wrap((D - 1))] | Rem], Bound, Out)
+                            true -> xat_push_qq_unq(Rem, Bound, al_cons(al_cons(al_car(Tl), Bound), Out));
+                            false -> xat_push_qq_unq(al_cons(al_cons(al_car(Tl), al_wrap((D - 1))), Rem), Bound, Out)
                         end;
                         false -> case (is_atom(Hd) andalso
                             (al_str(Hd) =:= "quasiquote") andalso
                             (is_list(Tl) andalso Tl =/= []) andalso
                             al_null(al_cdr(Tl))) of
-                            true -> xat_push_qq_unq([[al_car(Tl) | al_wrap((D + 1))] | Rem], Bound, Out);
-                            false -> xat_push_qq_unq([[Hd | D] | [[Tl | D] | Rem]], Bound, Out)
+                            true -> xat_push_qq_unq(al_cons(al_cons(al_car(Tl), al_wrap((D + 1))), Rem), Bound, Out);
+                            false -> xat_push_qq_unq([al_cons(Hd, D) | al_cons(al_cons(Tl, D), Rem)], Bound, Out)
                         end
                     end
             end
@@ -1750,21 +1763,21 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                         (Nm =:= "t") orelse
                         (Nm =:= "nil")) of
                         true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, Issues);
-                        false -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":unbound:" ++ Nm) | Issues])
+                        false -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":unbound:" ++ Nm), Issues))
                     end;
                     false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
                         true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, Issues);
                         false -> Hd = al_car(Expr),
                         Args = al_cdr(Expr),
                         case al_null(is_atom(Hd)) of
-                            true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":non_sym_head") | Issues]);
+                            true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":non_sym_head"), Issues));
                             false ->
                                 H = al_str(Hd),
                                 case (H =:= "quote") of
                                     true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, Issues);
                                     false -> case (H =:= "quasiquote") of
                                         true -> S1 = case (is_list(Args) andalso Args =/= []) of
-                                            true -> xat_push_qq_unq([[al_car(Args) | 0]], Bound, Rem);
+                                            true -> xat_push_qq_unq([al_cons(al_car(Args), 0)], Bound, Rem);
                                             false -> Rem
                                         end,
                                         xat_audit_walk(Fn, S1, Arities, Builtins, Specials, Issues);
@@ -1772,7 +1785,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                             true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
                                                 al_null(al_pairp(al_cdr(Args))) orelse
                                                 (not al_truthy(xat_proper_list_p(al_cdr(Args))))) of
-                                                true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_" ++ H) | Issues]);
+                                                true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_" ++ H), Issues));
                                                 false ->
                                                     {values, Nb, Stk1, Iss1} = xat_audit_let_binds(al_car(Args), Bound, Bound, Fn, Rem, Issues),
                                                     xat_audit_walk(Fn, xat_push_same_bound(al_cdr(Args), Nb, Stk1), Arities, Builtins, Specials, Iss1)
@@ -1781,7 +1794,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                 true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
                                                     al_null(al_pairp(al_cdr(Args))) orelse
                                                     (not al_truthy(xat_proper_list_p(al_cdr(Args))))) of
-                                                    true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_let*") | Issues]);
+                                                    true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_let*"), Issues));
                                                     false ->
                                                         {values, Nb_1, Stk1_1, Iss1_1} = xat_audit_letstar_binds(al_car(Args), Bound, Fn, Rem, Issues),
                                                         xat_audit_walk(
@@ -1798,12 +1811,12 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                         al_null(al_pairp(al_cdr(Args))) orelse
                                                         al_null(al_pairp(al_cdr(al_cdr(Args)))) orelse
                                                         (not al_truthy(xat_proper_list_p(al_cdr(al_cdr(Args)))))) of
-                                                        true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_mv_let") | Issues]);
+                                                        true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_mv_let"), Issues));
                                                         false ->
                                                             {values, Nb_2, Iss1_2} = xat_audit_mv_vars(al_car(Args), Bound, Fn, Issues),
                                                             xat_audit_walk(
                                                                 Fn,
-                                                                [[al_car(al_cdr(Args)) | Bound] | xat_push_same_bound(al_cdr(al_cdr(Args)), Nb_2, Rem)],
+                                                                al_cons(al_cons(al_car(al_cdr(Args)), Bound), xat_push_same_bound(al_cdr(al_cdr(Args)), Nb_2, Rem)),
                                                                 Arities,
                                                                 Builtins,
                                                                 Specials,
@@ -1814,7 +1827,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                         true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse
                                                             al_null(al_pairp(al_cdr(Args))) orelse
                                                             (not al_truthy(xat_proper_list_p(al_cdr(Args))))) of
-                                                            true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_lambda") | Issues]);
+                                                            true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_lambda"), Issues));
                                                             false ->
                                                                 {values, Nb_3, Iss1_3} = xat_audit_params(al_car(Args), Bound, Fn, Issues),
                                                                 xat_audit_walk(
@@ -1830,11 +1843,11 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                             true -> xat_audit_walk(Fn, xat_audit_cond_push(Args, Bound, Rem), Arities, Builtins, Specials, Issues);
                                                             false -> case (H =:= "case") of
                                                                 true -> case al_null((is_list(Args) andalso Args =/= [])) of
-                                                                    true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_case") | Issues]);
+                                                                    true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_case"), Issues));
                                                                     false ->
                                                                         xat_audit_walk(
                                                                             Fn,
-                                                                            [[al_car(Args) | Bound] | xat_audit_case_push(al_cdr(Args), Bound, Rem)],
+                                                                            al_cons(al_cons(al_car(Args), Bound), xat_audit_case_push(al_cdr(Args), Bound, Rem)),
                                                                             Arities,
                                                                             Builtins,
                                                                             Specials,
@@ -1843,7 +1856,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                                 end;
                                                                 false -> case (H =:= "->>") of
                                                                     true -> case (al_null((is_list(Args) andalso Args =/= [])) orelse (not al_truthy(xat_proper_list_p(Args)))) of
-                                                                        true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, [(Fn ++ ":bad_thread") | Issues]);
+                                                                        true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_thread"), Issues));
                                                                         false ->
                                                                             {values, Stk1_2, Iss1_4} = xat_audit_thread_steps(
                                                                                 Fn,
@@ -1851,7 +1864,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                                                 Bound,
                                                                                 Arities,
                                                                                 Builtins,
-                                                                                [[al_car(Args) | Bound] | Rem],
+                                                                                al_cons(al_cons(al_car(Args), Bound), Rem),
                                                                                 Issues
                                                                             ),
                                                                             xat_audit_walk(Fn, Stk1_2, Arities, Builtins, Specials, Iss1_4)
@@ -1860,15 +1873,15 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                                         true -> xat_audit_walk(Fn, xat_push_same_bound(Args, Bound, Rem), Arities, Builtins, Specials, Issues);
                                                                         false -> Arity = maps:get(H, Arities, nil),
                                                                         Iss1_5 = case maps:is_key(H, Bound) of
-                                                                            true -> [(Fn ++ ":call_local:" ++ H) | Issues];
+                                                                            true -> al_cons((Fn ++ ":call_local:" ++ H), Issues);
                                                                             false -> case (not (Arity =:= nil orelse Arity =:= [])) of
                                                                                 true -> case (xat_list_len(Args) =:= Arity) of
                                                                                     true -> Issues;
-                                                                                    false -> [(Fn ++ ":arity:" ++ H) | Issues]
+                                                                                    false -> al_cons((Fn ++ ":arity:" ++ H), Issues)
                                                                                 end;
                                                                                 false -> case maps:is_key(H, Builtins) of
                                                                                     true -> Issues;
-                                                                                    false -> [(Fn ++ ":unknown:" ++ H) | Issues]
+                                                                                    false -> al_cons((Fn ++ ":unknown:" ++ H), Issues)
                                                                                 end
                                                                             end
                                                                         end,
@@ -1905,14 +1918,14 @@ xat_static_audit_loop(Forms, Arities, Builtins, Specials, Issues) ->
                             false -> nil
                         end,
                         case (Hsym =:= nil orelse Hsym =:= []) of
-                            true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, ["def:bad_hdr" | Issues]);
+                            true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, al_cons("def:bad_hdr", Issues));
                             false ->
                                 Fn = al_str(Hsym),
                                 {values, B0, Iss0} = xat_audit_params(al_nth(2, F), #{}, Fn, Issues),
                                 Body = xat_defun_body(F),
                                 Iss0b = case al_truthy(xat_proper_list_p(Body)) of
                                     true -> Iss0;
-                                    false -> [(Fn ++ ":bad_body") | Iss0]
+                                    false -> al_cons((Fn ++ ":bad_body"), Iss0)
                                 end,
                                 Stk = xat_push_same_bound(Body, B0, nil),
                                 Iss1 = xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Iss0b),
@@ -1924,7 +1937,7 @@ xat_static_audit_loop(Forms, Arities, Builtins, Specials, Issues) ->
                                 al_null(al_cdr(al_cdr(al_cdr(F)))) andalso
                                 (not al_null(xat_def_hdr_sym(al_car(al_cdr(F)))))) of
                                 true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues);
-                                false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, ["type:bad_decl" | Issues])
+                                false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, al_cons("type:bad_decl", Issues))
                             end;
                             false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues)
                         end
@@ -1947,7 +1960,7 @@ xat_tr_push_all(Xs, Flag, Stk) ->
                 al_cdr(Xs),
                 Flag,
                 case (is_list(Expr) andalso Expr =/= []) of
-                    true -> [[Expr | Flag] | Stk];
+                    true -> al_cons(al_cons(Expr, Flag), Stk);
                     false -> Stk
                 end
             )
@@ -1958,8 +1971,8 @@ xat_tr_push_seq(Xs, TailFlag, Stk) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> Stk;
         false -> case al_null(al_pairp(al_cdr(Xs))) of
-            true -> [[al_car(Xs) | TailFlag] | Stk];
-            false -> xat_tr_push_seq(al_cdr(Xs), TailFlag, [[al_car(Xs)] | Stk])
+            true -> al_cons(al_cons(al_car(Xs), TailFlag), Stk);
+            false -> xat_tr_push_seq(al_cdr(Xs), TailFlag, al_cons([al_car(Xs)], Stk))
         end
     end.
 
@@ -1972,7 +1985,7 @@ xat_tr_push_let_rhss(Bnds, Stk) ->
             xat_tr_push_let_rhss(
                 al_cdr(Bnds),
                 case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                    true -> [[al_car(al_cdr(B))] | Stk];
+                    true -> al_cons([al_car(al_cdr(B))], Stk);
                     false -> Stk
                 end
             )
@@ -1988,7 +2001,7 @@ xat_tr_push_cond(Cls, TailFlag, Stk) ->
                 true -> xat_tr_push_cond(al_cdr(Cls), TailFlag, Stk);
                 false ->
                     _Th1 = Stk,
-                    _Th2 = [[al_car(Cl)] | _Th1],
+                    _Th2 = al_cons([al_car(Cl)], _Th1),
                     _Th3 = xat_tr_push_seq(al_cdr(Cl), TailFlag, _Th2),
                     xat_tr_push_cond(al_cdr(Cls), TailFlag, _Th3)
             end
@@ -2020,7 +2033,7 @@ xat_tr_push_thread_steps(Steps, TailFlag, Stk) ->
                 true -> TailFlag;
                 false -> nil
             end,
-            xat_tr_push_thread_steps(al_cdr(Steps), TailFlag, [[Form | Tf] | Stk])
+            xat_tr_push_thread_steps(al_cdr(Steps), TailFlag, al_cons(al_cons(Form, Tf), Stk))
     end.
 
 %% Push the initial expression and steps of a `->>` pipeline onto the tail-recursion audit stack.
@@ -2028,8 +2041,8 @@ xat_tr_push_thread(Args, TailFlag, Stk) ->
     case al_null((is_list(Args) andalso Args =/= [])) of
         true -> Stk;
         false -> case al_null(al_pairp(al_cdr(Args))) of
-            true -> [[al_car(Args) | TailFlag] | Stk];
-            false -> xat_tr_push_thread_steps(al_cdr(Args), TailFlag, [[al_car(Args)] | Stk])
+            true -> al_cons(al_cons(al_car(Args), TailFlag), Stk);
+            false -> xat_tr_push_thread_steps(al_cdr(Args), TailFlag, al_cons([al_car(Args)], Stk))
         end
     end.
 
@@ -2055,18 +2068,18 @@ xat_tr_walk(Fn, Stk) ->
                                 true -> xat_tr_walk(Fn, Rem);
                                 false -> case (H =:= "quasiquote") of
                                     true -> S1 = case (is_list(Args) andalso Args =/= []) of
-                                        true -> xat_push_qq_unq([[al_car(Args) | 0]], nil, Rem);
+                                        true -> xat_push_qq_unq([al_cons(al_car(Args), 0)], nil, Rem);
                                         false -> Rem
                                     end,
                                     xat_tr_walk(Fn, S1);
                                     false -> case (H =:= "if") of
-                                        true -> S1_1 = [[al_car(Args)] | Rem],
+                                        true -> S1_1 = al_cons([al_car(Args)], Rem),
                                         S2 = case al_pairp(al_cdr(Args)) of
-                                            true -> [[al_car(al_cdr(Args)) | InTail] | S1_1];
+                                            true -> al_cons(al_cons(al_car(al_cdr(Args)), InTail), S1_1);
                                             false -> S1_1
                                         end,
                                         S3 = case al_pairp(al_cdr(al_cdr(Args))) of
-                                            true -> [[al_nth(2, Args) | InTail] | S2];
+                                            true -> al_cons(al_cons(al_nth(2, Args), InTail), S2);
                                             false -> S2
                                         end,
                                         xat_tr_walk(Fn, S3);
@@ -2077,7 +2090,7 @@ xat_tr_walk(Fn, Stk) ->
                                             xat_tr_walk(Fn, _Th3);
                                             false -> case ((H =:= "mv-let") orelse (H =:= "bind")) of
                                                 true -> S1_2 = case al_pairp(al_cdr(Args)) of
-                                                    true -> [[al_car(al_cdr(Args))] | Rem];
+                                                    true -> al_cons([al_car(al_cdr(Args))], Rem);
                                                     false -> Rem
                                                 end,
                                                 S2_1 = case al_pairp(al_cdr(Args)) of
@@ -2091,7 +2104,7 @@ xat_tr_walk(Fn, Stk) ->
                                                         true -> xat_tr_walk(Fn, xat_tr_push_cond(Args, InTail, Rem));
                                                         false -> case (H =:= "case") of
                                                             true -> S1_3 = case (is_list(Args) andalso Args =/= []) of
-                                                                true -> [[al_car(Args)] | Rem];
+                                                                true -> al_cons([al_car(Args)], Rem);
                                                                 false -> Rem
                                                             end,
                                                             S2_2 = case (is_list(Args) andalso Args =/= []) of
@@ -2140,7 +2153,7 @@ xat_audit_tail_rec_loop(Forms, Bad) ->
                             Body = xat_defun_body(F),
                             Stk = xat_tr_push_seq(Body, true, nil),
                             case al_truthy(xat_tr_walk(Fn, Stk)) of
-                                true -> xat_audit_tail_rec_loop(al_cdr(Forms), [Fn | Bad]);
+                                true -> xat_audit_tail_rec_loop(al_cdr(Forms), al_cons(Fn, Bad));
                                 false -> xat_audit_tail_rec_loop(al_cdr(Forms), Bad)
                             end
                     end;
@@ -2160,7 +2173,7 @@ xat_check_ns_loop(Names, Bad) ->
             D = al_car(Names),
             case (al_truthy(xat_startswith(D, "xa-")) orelse al_truthy(xat_startswith(D, "make-xa-"))) of
                 true -> xat_check_ns_loop(al_cdr(Names), Bad);
-                false -> xat_check_ns_loop(al_cdr(Names), [D | Bad])
+                false -> xat_check_ns_loop(al_cdr(Names), al_cons(D, Bad))
             end
     end.
 
@@ -2172,7 +2185,7 @@ xat_check_type_ns_loop(Tnames, Bad) ->
             D = al_car(Tnames),
             case al_truthy(xat_startswith(D, "xa-")) of
                 true -> xat_check_type_ns_loop(al_cdr(Tnames), Bad);
-                false -> xat_check_type_ns_loop(al_cdr(Tnames), [D | Bad])
+                false -> xat_check_type_ns_loop(al_cdr(Tnames), al_cons(D, Bad))
             end
     end.
 
@@ -2287,7 +2300,12 @@ xat_find_collisions_loop(Names, SibMap, Acc) ->
         false ->
             D = al_car(Names),
             case maps:is_key(D, SibMap) of
-                true -> xat_find_collisions_loop(al_cdr(Names), SibMap, [(D ++ "@" ++ maps:get(D, SibMap, nil)) | Acc]);
+                true ->
+                    xat_find_collisions_loop(
+                        al_cdr(Names),
+                        SibMap,
+                        al_cons((D ++ "@" ++ maps:get(D, SibMap, nil)), Acc)
+                    );
                 false -> xat_find_collisions_loop(al_cdr(Names), SibMap, Acc)
             end
     end.
@@ -2298,7 +2316,7 @@ xat_find_collisions_loop(Names, SibMap, Acc) ->
 %% Recursively collect all string literals inside a parsed `xa-std-*-chunks` definition form.
 xat_collect_strs(F, Acc) ->
     case is_list(F) of
-        true -> [F | Acc];
+        true -> al_cons(F, Acc);
         false -> case (is_list(F) andalso F =/= []) of
             true -> xat_collect_strs(al_cdr(F), xat_collect_strs(al_car(F), Acc));
             false -> Acc
@@ -2334,14 +2352,14 @@ xat_decode_emb(S, I, N, Tick, Dollar, Acc) ->
         end
     end,
     case (Hit < 0) of
-        true -> bytes_concat(lists:reverse([al_sub(S, I, N) | Acc]));
+        true -> bytes_concat(lists:reverse(al_cons(al_sub(S, I, N), Acc)));
         false ->
             Next = al_wrap((Hit + 1)),
             TickP = (Hit =:= Tick),
             Acc2 = [case al_truthy(TickP) of
     true -> "(";
     false -> ")"
-end | [al_sub(S, I, Hit) | Acc]],
+end | al_cons(al_sub(S, I, Hit), Acc)],
             xat_decode_emb(
                 S,
                 Next,
@@ -2372,7 +2390,7 @@ xat_std_def_names(Forms, Acc) ->
                     Hsym = xat_def_hdr_sym(al_nth(1, F)),
                     case ((not (Hsym =:= nil orelse Hsym =:= [])) andalso
                         al_truthy(xat_startswith(al_str(Hsym), "xa-std-"))) of
-                        true -> xat_std_def_names(al_cdr(Forms), [al_str(Hsym) | Acc]);
+                        true -> xat_std_def_names(al_cdr(Forms), al_cons(al_str(Hsym), Acc));
                         false -> xat_std_def_names(al_cdr(Forms), Acc)
                     end;
                 false -> xat_std_def_names(al_cdr(Forms), Acc)
@@ -2563,16 +2581,16 @@ xat_run_phase0(Cfg) ->
                     ExpRes = case al_truthy(HasMac) of
                         true ->
                             case (Existing =:= "") of
-                                true -> [nil | ("Phase 0: missing " ++ AllPath ++ " (run make assemble first)")];
+                                true -> al_cons(nil, ("Phase 0: missing " ++ AllPath ++ " (run make assemble first)"));
                                 false ->
                                     Ex = sys_exec([Comp, "--call", "xa-expand-program", "--aln-file-arg", AllPath, "--format-program"], ""),
                                     Rc = al_nth(0, Ex),
                                     case (Rc =:= 0) of
-                                        true -> [true | xa_std_parse_lisp(al_nth(1, Ex))];
-                                        false -> [nil | ("Phase 0 defmacro expansion failed: " ++ xat_trim(al_nth(2, Ex)))]
+                                        true -> al_cons(true, xa_std_parse_lisp(al_nth(1, Ex)));
+                                        false -> al_cons(nil, ("Phase 0 defmacro expansion failed: " ++ xat_trim(al_nth(2, Ex))))
                                     end
                             end;
-                        false -> [true | RawForms]
+                        false -> al_cons(true, RawForms)
                     end,
                     case al_null(al_car(ExpRes)) of
                         true -> al_cdr(ExpRes);
@@ -3154,8 +3172,8 @@ xat_json_unesc_loop(S, Idx, N, Acc) ->
                             end
                         end
                     end,
-                    xat_json_unesc_loop(S, al_wrap((Idx + 2)), N, [Rep | Acc]);
-                    false -> xat_json_unesc_loop(S, al_wrap((Idx + 1)), N, [al_sub(S, Idx, al_wrap((Idx + 1))) | Acc])
+                    xat_json_unesc_loop(S, al_wrap((Idx + 2)), N, al_cons(Rep, Acc));
+                    false -> xat_json_unesc_loop(S, al_wrap((Idx + 1)), N, al_cons(al_sub(S, Idx, al_wrap((Idx + 1))), Acc))
                 end
             end
     end.
@@ -4508,7 +4526,7 @@ xat_sec_net_src() ->
 
 %% Build an `env` command invoking a binary with controlled `ALIEN_NODE_COOKIE` and cleared/overridden `ALIEN_NODE_BIND`.
 xat_sec_net_argv(Cookie, Extra, Bin, Args) ->
-    ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_BIND" | [("ALIEN_NODE_COOKIE=" ++ Cookie) | (Extra ++ [Bin | Args])]]]].
+    ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_BIND" | al_cons(("ALIEN_NODE_COOKIE=" ++ Cookie), (Extra ++ al_cons(Bin, Args)))]]].
 
 %% Actor wrapper executing a SecNet server or fake peer subprocess and sending its tagged result back.
 % !caps: (!actors !exec)
@@ -4626,7 +4644,7 @@ xat_sec_net_collect(Needs, Acc) ->
             M = receive AlMsg_1 -> AlMsg_1 after 30000 -> nil end,
             case (M =:= nil orelse M =:= []) of
                 true -> Acc;
-                false -> xat_sec_net_collect(Needs, [al_cdr(M) | Acc])
+                false -> xat_sec_net_collect(Needs, al_cons(al_cdr(M), Acc))
             end
     end.
 
@@ -4654,7 +4672,7 @@ xat_sec_net_neg(Bin, EvalBin, Lp) ->
     xat_first_err(
         [
             xat_expect_fail_tokens(
-                ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_COOKIE" | [Bin | Arg]]]],
+                ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_COOKIE" | al_cons(Bin, Arg)]]],
                 ["ALIEN_NODE_COOKIE"],
                 "SecNet node-listen without cookie"
             ),
@@ -4669,7 +4687,7 @@ xat_sec_net_neg(Bin, EvalBin, Lp) ->
                 "SecNet node-listen 15-byte cookie"
             ),
             xat_expect_fail_tokens(
-                ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_COOKIE" | [Bin | Carg]]]],
+                ["/usr/bin/env" | ["-u" | ["ALIEN_NODE_COOKIE" | al_cons(Bin, Carg)]]],
                 ["ALIEN_NODE_COOKIE"],
                 "SecNet node-connect without cookie"
             ),
@@ -4914,7 +4932,7 @@ xat_sec_kat_expect_lens_loop(Ns, Acc) ->
         false ->
             Res = sys_exec(["sha256sum"], xat_sec_kat_rep("a", al_car(Ns))),
             Hex = al_sub(al_car(al_cdr(Res)), 0, 64),
-            xat_sec_kat_expect_lens_loop(al_cdr(Ns), [("\"" ++ Hex ++ "\"") | Acc])
+            xat_sec_kat_expect_lens_loop(al_cdr(Ns), al_cons(("\"" ++ Hex ++ "\""), Acc))
     end.
 
 %% Repeat a string `n` times via doubling for SHA-256 boundary-length test inputs.
@@ -5209,7 +5227,7 @@ xat_sec_net_esc_loop(S, I, N, Acc) ->
                 S,
                 al_wrap((I + 1)),
                 N,
-                [("\\x" ++ xat_sec_net_hexd((C bsr 4)) ++ xat_sec_net_hexd((C band 15))) | Acc]
+                al_cons(("\\x" ++ xat_sec_net_hexd((C bsr 4)) ++ xat_sec_net_hexd((C band 15))), Acc)
             )
     end.
 
@@ -6828,7 +6846,7 @@ xat_sec_fn_defs_caps(Cases, Idx, ForceCaps, Acc) ->
                 al_cdr(Cases),
                 al_wrap((Idx + 1)),
                 ForceCaps,
-                [("(def s" ++ al_str(Idx) ++ " ()" ++ Caps ++ " " ++ Body ++ ")") | Acc]
+                al_cons(("(def s" ++ al_str(Idx) ++ " ()" ++ Caps ++ " " ++ Body ++ ")"), Acc)
             )
     end.
 
@@ -8042,7 +8060,7 @@ xat_sec_sh_entries() ->
 xat_sec_sh_plist(K, I, Acc) ->
     case (I >= K) of
         true -> string_join(lists:reverse(Acc), " ");
-        false -> xat_sec_sh_plist(K, al_wrap((I + 1)), [("p" ++ al_str(I)) | Acc])
+        false -> xat_sec_sh_plist(K, al_wrap((I + 1)), al_cons(("p" ++ al_str(I)), Acc))
     end.
 
 %% Build a side-effecting `k`-arg lambda printing `"S"` to prove -O2 calls the shadowed binding instead of folding the builtin.
@@ -8086,7 +8104,7 @@ xat_sec_sh_batch_exprs(Name, K, Exprs, Idx, Pdefs, CasesRev) ->
                 K,
                 al_cdr(Exprs),
                 al_wrap((Idx + 1)),
-                [Pd | Pdefs],
+                al_cons(Pd, Pdefs),
                 xat_rev_prepend(Cs, CasesRev)
             )
     end.
@@ -8109,7 +8127,7 @@ xat_sec_sh_udef_cases(Name, Exprs, Acc) ->
             xat_sec_sh_udef_cases(
                 Name,
                 al_cdr(Exprs),
-                [[(Name ++ " user-def"), ("(let ((x 3)) " ++ al_car(Exprs) ++ ")"), "USHAD"] | Acc]
+                al_cons([(Name ++ " user-def"), ("(let ((x 3)) " ++ al_car(Exprs) ++ ")"), "USHAD"], Acc)
             )
     end.
 
@@ -8150,7 +8168,7 @@ xat_sec_sh_driver_calls(I, N, Acc) ->
             xat_sec_sh_driver_calls(
                 al_wrap((I + 1)),
                 N,
-                [("(progn (print \"B\") (xa-try (lambda () (s" ++ al_str(I) ++ "))))") | Acc]
+                al_cons(("(progn (print \"B\") (xa-try (lambda () (s" ++ al_str(I) ++ "))))"), Acc)
             )
     end.
 
@@ -12731,7 +12749,7 @@ xat_p14_pmap_round_exp_loop(R, I, Acc) ->
             xat_p14_pmap_round_exp_loop(
                 R,
                 al_wrap((I + 1)),
-                [("(" ++ al_str(I) ++ " 80 " ++ al_str(S) ++ " 32 " ++ al_str(al_wrap((I + 17))) ++ " t)") | Acc]
+                al_cons(("(" ++ al_str(I) ++ " 80 " ++ al_str(S) ++ " 32 " ++ al_str(al_wrap((I + 17))) ++ " t)"), Acc)
             )
     end.
 
@@ -13889,7 +13907,7 @@ xat_run_p15b_aot(Comp, Td) ->
 xat_p15_repeat_chunk(N, Chunk, Acc) ->
     case (N =< 0) of
         true -> bytes_concat(Acc);
-        false -> xat_p15_repeat_chunk(al_wrap((N - 1)), Chunk, [Chunk | Acc])
+        false -> xat_p15_repeat_chunk(al_wrap((N - 1)), Chunk, al_cons(Chunk, Acc))
     end.
 
 %% Probe `/proc/<pid>/status` of `--sandbox-worker` to verify the kernel actually activates `Seccomp: 2` and `NoNewPrivs: 1`.
@@ -16605,8 +16623,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-vec",
                 [
-                    ["ov.aln" | "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"],
-                    ["caller.aln" | "(def leak ((v (!vec i64))) -> (list i64)\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n"]
+                    al_cons("ov.aln", "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"),
+                    al_cons("caller.aln", "(def leak ((v (!vec i64))) -> (list i64)\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n")
                 ],
                 true,
                 "Uniqueness error"
@@ -16617,8 +16635,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-map",
                 [
-                    ["ov.aln" | "(def map-get-or ((m (map str i64)) (k str) (d i64)) -> (pair (map str i64) i64) (cons m d))\n"],
-                    ["caller.aln" | "(def leak ((m (!map str i64))) -> (list i64)\n  (let* ((p (map-get-or m \"k\" 0)) (a (map-put m \"k\" 99))) (list (map-get (car p) \"k\") (map-get a \"k\"))))\n(def main () (leak (map \"k\" 1)))\n"]
+                    al_cons("ov.aln", "(def map-get-or ((m (map str i64)) (k str) (d i64)) -> (pair (map str i64) i64) (cons m d))\n"),
+                    al_cons("caller.aln", "(def leak ((m (!map str i64))) -> (list i64)\n  (let* ((p (map-get-or m \"k\" 0)) (a (map-put m \"k\" 99))) (list (map-get (car p) \"k\") (map-get a \"k\"))))\n(def main () (leak (map \"k\" 1)))\n")
                 ],
                 true,
                 "Uniqueness error"
@@ -16629,8 +16647,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-get",
                 [
-                    ["ov.aln" | "(def get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"],
-                    ["caller.aln" | "(def leak ((v (!vec i64))) -> (list i64)\n  (let* ((p (get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n"]
+                    al_cons("ov.aln", "(def get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"),
+                    al_cons("caller.aln", "(def leak ((v (!vec i64))) -> (list i64)\n  (let* ((p (get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n")
                 ],
                 true,
                 "Uniqueness error"
@@ -16641,8 +16659,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-untyped",
                 [
-                    ["ov.aln" | "(def vec-get-or (v idx d) (cons v idx))\n"],
-                    ["caller.aln" | "(def leak ((v (!vec i64))) -> list\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list p (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n"]
+                    al_cons("ov.aln", "(def vec-get-or (v idx d) (cons v idx))\n"),
+                    al_cons("caller.aln", "(def leak ((v (!vec i64))) -> list\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list p (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))\n")
                 ],
                 true,
                 "Uniqueness error"
@@ -16653,8 +16671,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-shared-ok",
                 [
-                    ["ov.aln" | "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"],
-                    ["caller.aln" | "(def use-shared ((v (vec i64))) -> (list i64)\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0) (cdr p))))\n(def main () (use-shared (vec 1 2 3)))\n"]
+                    al_cons("ov.aln", "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))\n"),
+                    al_cons("caller.aln", "(def use-shared ((v (vec i64))) -> (list i64)\n  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0) (cdr p))))\n(def main () (use-shared (vec 1 2 3)))\n")
                 ],
                 nil,
                 "(1 99 0)"
@@ -16665,8 +16683,8 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u4-builtin-ok",
                 [
-                    ["lib.aln" | "(def helper ((x i64)) -> i64 (+ x 1))\n"],
-                    ["main.aln" | "(def rd ((v (!vec i64))) -> (list i64)\n  (let* ((x (vec-get-or v 0 0)) (m (map-get-or (map \"k\" 5) \"k\" 0)) (a (vec-set v 0 (helper x)))) (list x m (vec-ref a 0))))\n(def main () (rd (vec 1 2 3)))\n"]
+                    al_cons("lib.aln", "(def helper ((x i64)) -> i64 (+ x 1))\n"),
+                    al_cons("main.aln", "(def rd ((v (!vec i64))) -> (list i64)\n  (let* ((x (vec-get-or v 0 0)) (m (map-get-or (map \"k\" 5) \"k\" 0)) (a (vec-set v 0 (helper x)))) (list x m (vec-ref a 0))))\n(def main () (rd (vec 1 2 3)))\n")
                 ],
                 nil,
                 "(1 5 2)"
@@ -16677,9 +16695,9 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u7-alias",
                 [
-                    ["u_types.aln" | "(type U (!vec i64))\n"],
-                    ["u_ops.aln" | "(def mut-u ((v U) (x i64)) -> U (vec-set v 0 x))\n"],
-                    ["u_main.aln" | "(def main ()\n  (let* (((v (!vec i64)) (vec 1 2 3)) ((a (!vec i64)) (mut-u v 99))) (vec-ref a 0)))\n"]
+                    al_cons("u_types.aln", "(type U (!vec i64))\n"),
+                    al_cons("u_ops.aln", "(def mut-u ((v U) (x i64)) -> U (vec-set v 0 x))\n"),
+                    al_cons("u_main.aln", "(def main ()\n  (let* (((v (!vec i64)) (vec 1 2 3)) ((a (!vec i64)) (mut-u v 99))) (vec-ref a 0)))\n")
                 ],
                 nil,
                 "99"
@@ -16690,9 +16708,9 @@ xat_check_p17a_xao_ovr(LinkerBin, Comp, Td) ->
                 Xd,
                 "u7-generic-alias",
                 [
-                    ["g_types.aln" | "(type (UV a) (!vec a))\n"],
-                    ["g_ops.aln" | "(def mut-uv ((v (UV i64)) (x i64)) -> (UV i64) (vec-set v 0 x))\n"],
-                    ["g_main.aln" | "(def main () (let* (((v (!vec i64)) (vec 1 2 3)) (a (mut-uv v 77))) (vec-ref a 0)))\n"]
+                    al_cons("g_types.aln", "(type (UV a) (!vec a))\n"),
+                    al_cons("g_ops.aln", "(def mut-uv ((v (UV i64)) (x i64)) -> (UV i64) (vec-set v 0 x))\n"),
+                    al_cons("g_main.aln", "(def main () (let* (((v (!vec i64)) (vec 1 2 3)) (a (mut-uv v 77))) (vec-ref a 0)))\n")
                 ],
                 nil,
                 "77"
@@ -16716,9 +16734,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n01-f64",
                 [
-                    ["u1.aln" | "(type Real f64)\n"],
-                    ["u2.aln" | "(struct Pt (x Real) (y Real))\n(def make-real-pt () -> Pt (make-pt 1.5 2.5))\n"],
-                    ["u3.aln" | (Rd ++ "(def read-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-pt (make-real-pt)))) (ok-err (lambda () (read-pt (dyn-id (vec '__struct_pt \"F\" \"S\")))))))\n")]
+                    al_cons("u1.aln", "(type Real f64)\n"),
+                    al_cons("u2.aln", "(struct Pt (x Real) (y Real))\n(def make-real-pt () -> Pt (make-pt 1.5 2.5))\n"),
+                    al_cons("u3.aln", (Rd ++ "(def read-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-pt (make-real-pt)))) (ok-err (lambda () (read-pt (dyn-id (vec '__struct_pt \"F\" \"S\")))))))\n"))
                 ],
                 nil,
                 "((ok (1.5 2.5)) (err \"Runtime type error\\n\"))"
@@ -16729,9 +16747,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n01-i64",
                 [
-                    ["u1.aln" | "(type Num i64)\n"],
-                    ["u2.aln" | "(struct Pair2 (x Num) (y Num))\n(def make-num-pair () -> Pair2 (make-pair2 1 2))\n"],
-                    ["u3.aln" | (Rd ++ "(def read-p ((p Pair2)) (match p ((Pair2 a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-p (make-num-pair)))) (ok-err (lambda () (read-p (dyn-id (vec '__struct_pair2 \"F\" \"S\")))))))\n")]
+                    al_cons("u1.aln", "(type Num i64)\n"),
+                    al_cons("u2.aln", "(struct Pair2 (x Num) (y Num))\n(def make-num-pair () -> Pair2 (make-pair2 1 2))\n"),
+                    al_cons("u3.aln", (Rd ++ "(def read-p ((p Pair2)) (match p ((Pair2 a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-p (make-num-pair)))) (ok-err (lambda () (read-p (dyn-id (vec '__struct_pair2 \"F\" \"S\")))))))\n"))
                 ],
                 nil,
                 "((ok (1 2)) (err \"Runtime type error\\n\"))"
@@ -16742,9 +16760,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n01-one-field",
                 [
-                    ["u1.aln" | "(type Score i64)\n"],
-                    ["u2.aln" | "(struct Wrap (x Score))\n(def make-w () -> Wrap (make-wrap 7))\n"],
-                    ["u3.aln" | "(def read-w ((w Wrap)) (match w ((Wrap a) (+ a 1))))\n(def main () (read-w (make-w)))\n"]
+                    al_cons("u1.aln", "(type Score i64)\n"),
+                    al_cons("u2.aln", "(struct Wrap (x Score))\n(def make-w () -> Wrap (make-wrap 7))\n"),
+                    al_cons("u3.aln", "(def read-w ((w Wrap)) (match w ((Wrap a) (+ a 1))))\n(def main () (read-w (make-w)))\n")
                 ],
                 nil,
                 "8"
@@ -16755,9 +16773,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n01-one-field-struct",
                 [
-                    ["u1.aln" | "(struct Pt (x f64) (y f64))\n"],
-                    ["u2.aln" | "(struct Hold (p Pt))\n(def mk-h () -> Hold (make-hold (make-pt 1.5 2.5)))\n"],
-                    ["u3.aln" | "(def rd ((h Hold)) (match h ((Hold p) (pt-y p))))\n(def main () (rd (mk-h)))\n"]
+                    al_cons("u1.aln", "(struct Pt (x f64) (y f64))\n"),
+                    al_cons("u2.aln", "(struct Hold (p Pt))\n(def mk-h () -> Hold (make-hold (make-pt 1.5 2.5)))\n"),
+                    al_cons("u3.aln", "(def rd ((h Hold)) (match h ((Hold p) (pt-y p))))\n(def main () (rd (mk-h)))\n")
                 ],
                 nil,
                 "2.5"
@@ -16768,8 +16786,8 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-self-struct",
                 [
-                    ["u1.aln" | "(def get-i ((b (Box i64))) -> i64 (box-val b))\n"],
-                    ["u2.aln" | "(struct (Box a) (val a))\n(def main () -> i64 (get-i \"nope\"))\n"]
+                    al_cons("u1.aln", "(def get-i ((b (Box i64))) -> i64 (box-val b))\n"),
+                    al_cons("u2.aln", "(struct (Box a) (val a))\n(def main () -> i64 (get-i \"nope\"))\n")
                 ],
                 true,
                 "argument to get-i expected struct:box, got str"
@@ -16780,8 +16798,8 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-self-alias",
                 [
-                    ["u1.aln" | "(def get-s ((s Score)) -> Score (+ s 1))\n"],
-                    ["u2.aln" | "(type Score i64)\n(def main () -> i64 (get-s 41))\n"]
+                    al_cons("u1.aln", "(def get-s ((s Score)) -> Score (+ s 1))\n"),
+                    al_cons("u2.aln", "(type Score i64)\n(def main () -> i64 (get-s 41))\n")
                 ],
                 nil,
                 "42"
@@ -16792,9 +16810,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-generic-struct",
                 [
-                    ["u1.aln" | "(struct (Box a) (val a))\n"],
-                    ["u2.aln" | "(def get-i ((b (Box i64))) -> i64 (box-val b))\n"],
-                    ["u3.aln" | "(def main () -> i64 (get-i \"nope\"))\n"]
+                    al_cons("u1.aln", "(struct (Box a) (val a))\n"),
+                    al_cons("u2.aln", "(def get-i ((b (Box i64))) -> i64 (box-val b))\n"),
+                    al_cons("u3.aln", "(def main () -> i64 (get-i \"nope\"))\n")
                 ],
                 true,
                 "argument to get-i expected struct:box, got str"
@@ -16805,9 +16823,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-param-alias",
                 [
-                    ["u1.aln" | "(type (MyFn a) (fn (a) a))\n"],
-                    ["u2.aln" | "(def call-f ((f (MyFn i64))) -> i64 (funcall f 1))\n"],
-                    ["u3.aln" | "(def main () -> i64 (call-f 42))\n"]
+                    al_cons("u1.aln", "(type (MyFn a) (fn (a) a))\n"),
+                    al_cons("u2.aln", "(def call-f ((f (MyFn i64))) -> i64 (funcall f 1))\n"),
+                    al_cons("u3.aln", "(def main () -> i64 (call-f 42))\n")
                 ],
                 true,
                 "argument to call-f expected fn, got i64"
@@ -16818,9 +16836,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-ret-alias",
                 [
-                    ["u1.aln" | "(type (MyL a) (list a))\n"],
-                    ["u2.aln" | "(def mk () -> (MyL i64) (list 1))\n"],
-                    ["u3.aln" | "(def main () -> str (car (mk)))\n"]
+                    al_cons("u1.aln", "(type (MyL a) (list a))\n"),
+                    al_cons("u2.aln", "(def mk () -> (MyL i64) (list 1))\n"),
+                    al_cons("u3.aln", "(def main () -> str (car (mk)))\n")
                 ],
                 true,
                 "return expected str, got i64"
@@ -16831,9 +16849,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "n02-zero-arity-alias",
                 [
-                    ["u1.aln" | "(type Score i64)\n"],
-                    ["u2.aln" | "(def inc-score ((s Score)) -> Score (+ s 1))\n"],
-                    ["u3.aln" | "(def main () -> i64 (inc-score 41))\n"]
+                    al_cons("u1.aln", "(type Score i64)\n"),
+                    al_cons("u2.aln", "(def inc-score ((s Score)) -> Score (+ s 1))\n"),
+                    al_cons("u3.aln", "(def main () -> i64 (inc-score 41))\n")
                 ],
                 nil,
                 "42"
@@ -16844,9 +16862,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "br04-fn-alias-f64",
                 [
-                    ["u1.aln" | "(type Real f64)\n"],
-                    ["u2.aln" | "(def real (x) x)\n(struct Pt (x Real) (y Real))\n(def mk-pt-dyn (a b) (make-pt a b))\n"],
-                    ["u3.aln" | (Rd ++ "(def rd-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (rd-pt (make-pt 1.5 2.5)))) (ok-err (lambda () (rd-pt (dyn-id (vec '__struct_pt \"FORGED\" \"BAD\")))))))\n")]
+                    al_cons("u1.aln", "(type Real f64)\n"),
+                    al_cons("u2.aln", "(def real (x) x)\n(struct Pt (x Real) (y Real))\n(def mk-pt-dyn (a b) (make-pt a b))\n"),
+                    al_cons("u3.aln", (Rd ++ "(def rd-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (rd-pt (make-pt 1.5 2.5)))) (ok-err (lambda () (rd-pt (dyn-id (vec '__struct_pt \"FORGED\" \"BAD\")))))))\n"))
                 ],
                 nil,
                 "((ok (1.5 2.5)) (err \"Runtime type error\\n\"))"
@@ -16857,9 +16875,9 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "br04-fn-alias-one-field",
                 [
-                    ["u1.aln" | "(type Score i64)\n"],
-                    ["u2.aln" | "(def score (x) x)\n(struct Wrap (x Score))\n(def mk-w () -> Wrap (make-wrap 42))\n"],
-                    ["u3.aln" | "(def main () -> i64 (match (mk-w) ((Wrap x) x)))\n"]
+                    al_cons("u1.aln", "(type Score i64)\n"),
+                    al_cons("u2.aln", "(def score (x) x)\n(struct Wrap (x Score))\n(def mk-w () -> Wrap (make-wrap 42))\n"),
+                    al_cons("u3.aln", "(def main () -> i64 (match (mk-w) ((Wrap x) x)))\n")
                 ],
                 nil,
                 "42"
@@ -16870,8 +16888,8 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "br01-gen-stub-any",
                 [
-                    ["u1.aln" | "(def (id a) ((x a)) -> a x)\n"],
-                    ["u2.aln" | "(def dyn-box () -> any 42)\n(def take-str ((s str)) -> i64 (string-length s))\n(def main () -> i64 (let ((v (id (dyn-box)))) (if (stringp v) (take-str v) 0)))\n"]
+                    al_cons("u1.aln", "(def (id a) ((x a)) -> a x)\n"),
+                    al_cons("u2.aln", "(def dyn-box () -> any 42)\n(def take-str ((s str)) -> i64 (string-length s))\n(def main () -> i64 (let ((v (id (dyn-box)))) (if (stringp v) (take-str v) 0)))\n")
                 ],
                 nil,
                 "0"
@@ -16882,8 +16900,8 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "br02-ret-refinement",
                 [
-                    ["u1.aln" | "(def my-ok (x) (> x 0))\n(def f ((x i64)) -> (i64 (my-ok x)) (+ x 1))\n"],
-                    ["u2.aln" | "(def main () -> i64 (f 41))\n"]
+                    al_cons("u1.aln", "(def my-ok (x) (> x 0))\n(def f ((x i64)) -> (i64 (my-ok x)) (+ x 1))\n"),
+                    al_cons("u2.aln", "(def main () -> i64 (f 41))\n")
                 ],
                 nil,
                 "42"
@@ -16894,8 +16912,8 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
                 Xd,
                 "ar04-reserved-private",
                 [
-                    ["u1.aln" | "(def main () (pvec-len (pvec-push (pvec-empty) 1)))\n"],
-                    ["u2.aln" | "(def xa-pvec-len (pv) 1000)\n"]
+                    al_cons("u1.aln", "(def main () (pvec-len (pvec-push (pvec-empty) 1)))\n"),
+                    al_cons("u2.aln", "(def xa-pvec-len (pv) 1000)\n")
                 ],
                 true,
                 "Reserved internal name: xa-pvec-len"
@@ -17203,16 +17221,16 @@ xat_p16e_jit_src() ->
 % -spec xat_p16e_mk_180_defuns(integer(), integer(), list()) -> list().
 xat_p16e_mk_180_defuns(I, N, Acc) ->
     case (I >= N) of
-        true -> lists:reverse(["(def p16e-parcg-main () (list (+ (f0 1) (+ (f59 1) (+ (f119 1) (f178 1)))) (eq (s0) (s178)) (eq (b0) (b178))))" | ["(def b178 () 100000000000000000000)" | ["(def s178 () \"shared-parcg-lit\")" | Acc]]]);
+        true -> lists:reverse(["(def p16e-parcg-main () (list (+ (f0 1) (+ (f59 1) (+ (f119 1) (f178 1)))) (eq (s0) (s178)) (eq (b0) (b178))))" | ["(def b178 () 100000000000000000000)" | al_cons("(def s178 () \"shared-parcg-lit\")", Acc)]]);
         false ->
             Acc1 = case (I =:= 0) of
-                true -> ["(def b0 () 100000000000000000000)" | ["(def s0 () \"shared-parcg-lit\")" | Acc]];
+                true -> ["(def b0 () 100000000000000000000)" | al_cons("(def s0 () \"shared-parcg-lit\")", Acc)];
                 false -> Acc
             end,
             xat_p16e_mk_180_defuns(
                 al_wrap((I + 1)),
                 N,
-                [("(def f" ++ al_str(I) ++ " ((x i64)) -> i64 (+ x " ++ al_str(I) ++ "))") | Acc1]
+                al_cons(("(def f" ++ al_str(I) ++ " ((x i64)) -> i64 (+ x " ++ al_str(I) ++ "))"), Acc1)
             )
     end.
 
@@ -18789,7 +18807,7 @@ xat_run_phase18(Cfg, Td) ->
 xat_p19_nums(I, N, Acc) ->
     case (I >= N) of
         true -> string_join(lists:reverse(Acc), " ");
-        false -> xat_p19_nums(al_wrap((I + 1)), N, [al_str(I) | Acc])
+        false -> xat_p19_nums(al_wrap((I + 1)), N, al_cons(al_str(I), Acc))
     end.
 
 %% Return the Phase 19 parity fixture (quoted/1500-elem `#(...)`, `pvec`, dynamic `f64` matrix vs typed, 1M tail `apply`, `f32-vec` f64 accum, raw i64 struct edges).
@@ -19010,7 +19028,7 @@ xat_p19_collect_names(Txt, Pos, Lim, Acc) ->
                 Lim,
                 case ((al_len(Nm) >= 2) andalso (al_sub(Nm, 0, 2) =:= "__")) of
                     true -> Acc;
-                    false -> [Nm | Acc]
+                    false -> al_cons(Nm, Acc)
                 end
             )
     end.
@@ -19030,7 +19048,7 @@ xat_p19_collect_std(Txt, Pos, Acc) ->
                 case ((string_find(Nm, "\"", 0) >= 0) orelse
                     ((al_len(Nm) >= 3) andalso (al_sub(Nm, 0, 3) =:= "xa-"))) of
                     true -> Acc;
-                    false -> [Nm | Acc]
+                    false -> al_cons(Nm, Acc)
                 end
             )
     end.
@@ -19051,14 +19069,14 @@ xat_p19_builtin_defs(Names, Caps, I, Acc) ->
                     end
                 end
             end,
-            xat_p19_builtin_defs(al_cdr(Names), Caps, al_wrap((I + 1)), [Form | Acc])
+            xat_p19_builtin_defs(al_cdr(Names), Caps, al_wrap((I + 1)), al_cons(Form, Acc))
     end.
 
 %% Generate `pb-all` summing all generated builtin-reference probes so every entry is compiled and reachable.
 xat_p19_builtin_sum(N, Caps, I, Acc) ->
     case (I >= N) of
         true -> ("(def pb-all () " ++ Caps ++ " (+ " ++ string_join(lists:reverse(Acc), " ") ++ "))");
-        false -> xat_p19_builtin_sum(N, Caps, al_wrap((I + 1)), [("(pb" ++ al_str(I) ++ ")") | Acc])
+        false -> xat_p19_builtin_sum(N, Caps, al_wrap((I + 1)), al_cons(("(pb" ++ al_str(I) ++ ")"), Acc))
     end.
 
 %% Filter out `xa-jit-*` names for the Tier-1 sandbox parity check (since sandboxes can never hold `!jit`).
@@ -19070,7 +19088,7 @@ xat_p19_drop_jit(Names, Acc) ->
                 al_cdr(Names),
                 case ((al_len(al_car(Names)) >= 6) andalso (al_sub(al_car(Names), 0, 6) =:= "xa-jit")) of
                     true -> Acc;
-                    false -> [al_car(Names) | Acc]
+                    false -> al_cons(al_car(Names), Acc)
                 end
             )
     end.
@@ -19462,7 +19480,7 @@ xat_run_phase19(Cfg, Td) ->
 xat_p20_params(I, N, Acc) ->
     case (I >= N) of
         true -> string_join(lists:reverse(Acc), " ");
-        false -> xat_p20_params(al_wrap((I + 1)), N, [("a" ++ al_str(I)) | Acc])
+        false -> xat_p20_params(al_wrap((I + 1)), N, al_cons(("a" ++ al_str(I)), Acc))
     end.
 
 %% Return the Phase 20 adversarial-review fixture (chained boxed-f64 comparisons, NaN, `xa-try` stack overflow, `/proc` UUID read, 4-actor error race, 200-arg TLS).
@@ -21591,20 +21609,20 @@ xat_rg_run_compiled(Comp, Bin, Entry, Lp, Bp, Exp, Label, Gc) ->
 
 %% Format one executed case/mode result as (err . log-line).
 xat_rg_note_line(Name, Mode, E) ->
-    [E | ("    regress " ++ Name ++ " [" ++ Mode ++ "] " ++ case (E =:= nil orelse E =:= []) of
+    al_cons(E, ("    regress " ++ Name ++ " [" ++ Mode ++ "] " ++ case (E =:= nil orelse E =:= []) of
     true -> "ok";
     false -> ("FAIL: " ++ xat_trunc(xat_first_line(E), 220))
-end)].
+end)).
 
 %% Combine per-mode `(err . log-line)` results into `(first-err . ordered-log-lines)`.
 xat_rg_collect_loop(Rs, Errs, Logs) ->
     case (Rs =:= nil orelse Rs =:= []) of
-        true -> [xat_first_err(lists:reverse(Errs)) | lists:reverse(Logs)];
+        true -> al_cons(xat_first_err(lists:reverse(Errs)), lists:reverse(Logs));
         false ->
             R = al_car(Rs),
             case (R =:= nil orelse R =:= []) of
                 true -> xat_rg_collect_loop(al_cdr(Rs), Errs, Logs);
-                false -> xat_rg_collect_loop(al_cdr(Rs), [al_car(R) | Errs], [al_cdr(R) | Logs])
+                false -> xat_rg_collect_loop(al_cdr(Rs), al_cons(al_car(R), Errs), al_cons(al_cdr(R), Logs))
             end
     end.
 
@@ -21632,7 +21650,7 @@ xat_rg_drop_noair(Modes, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (al_car(Modes) =:= "noair") of
             true -> xat_rg_drop_noair(al_cdr(Modes), Acc);
-            false -> xat_rg_drop_noair(al_cdr(Modes), [al_car(Modes) | Acc])
+            false -> xat_rg_drop_noair(al_cdr(Modes), al_cons(al_car(Modes), Acc))
         end
     end.
 
@@ -21663,8 +21681,8 @@ xat_rg_tok(S) ->
     Tt = xat_trim(S),
     Sp = string_find(Tt, " ", 0),
     case (Sp < 0) of
-        true -> [Tt | ""];
-        false -> [al_sub(Tt, 0, Sp) | xat_trim(al_sub(Tt, al_wrap((Sp + 1)), al_len(Tt)))]
+        true -> al_cons(Tt, "");
+        false -> al_cons(al_sub(Tt, 0, Sp), xat_trim(al_sub(Tt, al_wrap((Sp + 1)), al_len(Tt))))
     end.
 
 %% Parse KNOWN_AIR_DIVERGENCES text -> list of (case mode id).
@@ -21679,7 +21697,7 @@ xat_rg_known_parse_loop(Lines, Acc) ->
                     A = xat_rg_tok(Ln),
                     B = xat_rg_tok(al_cdr(A)),
                     C = xat_rg_tok(al_cdr(B)),
-                    xat_rg_known_parse_loop(al_cdr(Lines), [[al_car(A), al_car(B), al_car(C)] | Acc])
+                    xat_rg_known_parse_loop(al_cdr(Lines), al_cons([al_car(A), al_car(B), al_car(C)], Acc))
             end
     end.
 
@@ -21699,7 +21717,11 @@ xat_rg_known_for(All, Name, Acc) ->
     case (All =:= nil orelse All =:= []) of
         true -> lists:reverse(Acc);
         false -> case (al_car(al_car(All)) =:= Name) of
-            true -> xat_rg_known_for(al_cdr(All), Name, [[al_nth(1, al_car(All)) | al_nth(2, al_car(All))] | Acc]);
+            true -> xat_rg_known_for(
+                al_cdr(All),
+                Name,
+                al_cons(al_cons(al_nth(1, al_car(All)), al_nth(2, al_car(All))), Acc)
+            );
             false -> xat_rg_known_for(al_cdr(All), Name, Acc)
         end
     end.
@@ -21756,7 +21778,7 @@ xat_rg_air_argv(Comp, Mode, Lp, Bp) ->
 
 %% Wrap an argv with `/usr/bin/timeout -k 5 <secs>` so hanging regression cases fail bounded.
 xat_rg_timeout(Secs, Argv) ->
-    ["/usr/bin/timeout" | ["-k" | ["5" | [Secs | Argv]]]].
+    ["/usr/bin/timeout" | ["-k" | ["5" | al_cons(Secs, Argv)]]].
 
 %% One AIR-mode run: compile via the same compiler entry the CLI uses for that backend, then run
 %% (a64: under qemu-aarch64). Unlinks bp immediately after execution. Returns nil on success, else an error string.
@@ -21802,8 +21824,8 @@ xat_rg_air_result(Comp, Qemu, Mode, Name, Lp, Bp, Exp, Cerr, Sub, Known) ->
             case (Kid =:= nil orelse Kid =:= []) of
                 true -> xat_rg_note_line(Name, Mode, E);
                 false -> case (E =:= nil orelse E =:= []) of
-                    true -> [("regress " ++ Name ++ " [" ++ Mode ++ "] [FIXED-KNOWN] " ++ Kid ++ ": now passes; remove it from KNOWN_AIR_DIVERGENCES") | ("    [FIXED-KNOWN] regress " ++ Name ++ " [" ++ Mode ++ "] " ++ Kid)];
-                    false -> [nil | ("    [KNOWN] regress " ++ Name ++ " [" ++ Mode ++ "] " ++ Kid ++ ": " ++ xat_trunc(E, 110))]
+                    true -> al_cons(("regress " ++ Name ++ " [" ++ Mode ++ "] [FIXED-KNOWN] " ++ Kid ++ ": now passes; remove it from KNOWN_AIR_DIVERGENCES"), ("    [FIXED-KNOWN] regress " ++ Name ++ " [" ++ Mode ++ "] " ++ Kid));
+                    false -> al_cons(nil, ("    [KNOWN] regress " ++ Name ++ " [" ++ Mode ++ "] " ++ Kid ++ ": " ++ xat_trunc(E, 110)))
                 end
             end
     end.
@@ -21813,7 +21835,7 @@ xat_rg_air_filter(Modes, Acc) ->
     case (Modes =:= nil orelse Modes =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_truthy(xat_rg_air_mode_p(al_car(Modes))) of
-            true -> xat_rg_air_filter(al_cdr(Modes), [al_car(Modes) | Acc]);
+            true -> xat_rg_air_filter(al_cdr(Modes), al_cons(al_car(Modes), Acc));
             false -> xat_rg_air_filter(al_cdr(Modes), Acc)
         end
     end.
@@ -21854,7 +21876,7 @@ xat_str_lt(A, B) ->
 xat_sort_strs_split(Xs, N, Left) ->
     case (N =:= 0) of
         true -> {values, Left, Xs};
-        false -> xat_sort_strs_split(al_cdr(Xs), al_wrap((N - 1)), [al_car(Xs) | Left])
+        false -> xat_sort_strs_split(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Left))
     end.
 
 %% Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
@@ -21864,8 +21886,8 @@ xat_sort_strs_merge(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xat_rev_prepend(Acc, A);
             false -> case al_truthy(xat_str_lt(al_car(B), al_car(A))) of
-                true -> xat_sort_strs_merge(A, al_cdr(B), [al_car(B) | Acc]);
-                false -> xat_sort_strs_merge(al_cdr(A), B, [al_car(A) | Acc])
+                true -> xat_sort_strs_merge(A, al_cdr(B), al_cons(al_car(B), Acc));
+                false -> xat_sort_strs_merge(al_cdr(A), B, al_cons(al_car(A), Acc))
             end
         end
     end.
@@ -21915,8 +21937,8 @@ xat_rg_modes_loop(S, Acc) ->
     case (not al_truthy(xat_rg_mode_valid(Tok))) of
         true -> [("unknown or empty mode '" ++ xat_trunc(Tok, 40) ++ "' (valid: o1,o2,gc64k,eval,air,air-o2,m4b,a64,noair, lowercase)")];
         false -> case (C < 0) of
-            true -> [nil | lists:reverse([Tok | Acc])];
-            false -> xat_rg_modes_loop(al_sub(S, al_wrap((C + 1)), al_len(S)), [Tok | Acc])
+            true -> al_cons(nil, lists:reverse(al_cons(Tok, Acc)));
+            false -> xat_rg_modes_loop(al_sub(S, al_wrap((C + 1)), al_len(S)), al_cons(Tok, Acc))
         end
     end.
 
@@ -21937,7 +21959,7 @@ xat_rg_collect_files(Files, Acc) ->
         false ->
             F = al_car(Files),
             case (al_truthy(xat_endswith(F, ".aln")) andalso (al_len(F) > 4)) of
-                true -> xat_rg_collect_files(al_cdr(Files), [F | Acc]);
+                true -> xat_rg_collect_files(al_cdr(Files), al_cons(F, Acc));
                 false -> xat_rg_collect_files(al_cdr(Files), Acc)
             end
     end.
@@ -21949,14 +21971,14 @@ xat_rg_known_index_loop(All, M) ->
         false ->
             Ent = al_car(All),
             Cname = al_car(Ent),
-            Pair = [al_nth(1, Ent) | al_nth(2, Ent)],
+            Pair = al_cons(al_nth(1, Ent), al_nth(2, Ent)),
             Prev = maps:get(Cname, M, nil),
             xat_rg_known_index_loop(
                 al_cdr(All),
-                al_put(M, Cname, [Pair | case (Prev =:= nil orelse Prev =:= []) of
+                al_put(M, Cname, al_cons(Pair, case (Prev =:= nil orelse Prev =:= []) of
                     true -> nil;
                     false -> Prev
-                end])
+                end))
             )
     end.
 
@@ -22008,7 +22030,7 @@ xat_rg_heavy_src_p(Src) ->
 
 %% Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
 xat_rg_push_bkt(Bkts, Bidx, Unit) ->
-    al_put(Bkts, Bidx, [Unit | al_at(Bkts, Bidx)]).
+    al_put(Bkts, Bidx, al_cons(Unit, al_at(Bkts, Bidx))).
 
 %% Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
 xat_rg_flatten_bkts(Bkts, Idx, Acc) ->
@@ -22037,7 +22059,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                     Dir,
                     Kmap,
                     Qemu,
-                    [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe]) | SpecsRev],
+                    al_cons(al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe]), SpecsRev),
                     Bkts
                 );
                 false -> case (not al_truthy(xat_stat_exists(Ep))) of
@@ -22047,7 +22069,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                         Dir,
                         Kmap,
                         Qemu,
-                        [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe_1]) | SpecsRev],
+                        al_cons(al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe_1]), SpecsRev),
                         Bkts
                     );
                     false -> Mpos = string_find(Hdr, "modes=", 0),
@@ -22066,7 +22088,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                             Dir,
                             Kmap,
                             Qemu,
-                            [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_2]) | SpecsRev],
+                            al_cons(al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_2]), SpecsRev),
                             Bkts
                         );
                         false -> case al_null(al_cdr(Mres)) of
@@ -22076,7 +22098,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                                 Dir,
                                 Kmap,
                                 Qemu,
-                                [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_3]) | SpecsRev],
+                                al_cons(al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_3]), SpecsRev),
                                 Bkts
                             );
                             false -> Modes = xat_rg_effective_modes(al_cdr(Mres)),
@@ -22100,7 +22122,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                                         Dir,
                                         Kmap,
                                         Qemu,
-                                        [al_vec([F, Name, Lp, Modes, Exp, Cerr, Sub, Known, Stale]) | SpecsRev],
+                                        al_cons(al_vec([F, Name, Lp, Modes, Exp, Cerr, Sub, Known, Stale]), SpecsRev),
                                         Bkts
                                     );
                                 false ->
@@ -22195,7 +22217,7 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
                                             );
                                         false -> B6
                                     end,
-                                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [Spec | SpecsRev], B7)
+                                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, al_cons(Spec, SpecsRev), B7)
                             end
                         end
                     end
@@ -22255,7 +22277,7 @@ xat_rg_check_cerr_res(Ok, Comb, Sub, Label) ->
 % !caps: (!fs !exec)
 xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub) ->
     [
-        ["eval" | xat_rg_note_line(
+        al_cons("eval", xat_rg_note_line(
             Name,
             "eval",
             case ((EvalBin =:= "") orelse al_null(xat_stat_exists(EvalBin))) of
@@ -22273,7 +22295,7 @@ xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub) ->
                     )
                 end
             end
-        )]
+        ))
     ].
 
 %% Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
@@ -22295,7 +22317,7 @@ xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
             end,
             RO1 = case al_truthy(MO1) of
                 true ->
-                    ["o1" | xat_rg_note_line(
+                    al_cons("o1", xat_rg_note_line(
     Name,
     "O1",
     case al_truthy(Cerr) of
@@ -22305,12 +22327,12 @@ xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
             false -> xat_rg_expect_line([B1, "--call", "main"], Exp, ("regress " ++ Name ++ " -O1"))
         end
     end
-)];
+));
                 false -> nil
             end,
             RGc = case al_truthy(MGc) of
                 true ->
-                    ["gc64k" | xat_rg_note_line(
+                    al_cons("gc64k", xat_rg_note_line(
     Name,
     "GC64K",
     case al_truthy(Cerr) of
@@ -22324,7 +22346,7 @@ xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
             )
         end
     end
-)];
+));
                 false -> nil
             end,
             xat_safe_unlink(B1),
@@ -22334,7 +22356,7 @@ xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
             end,
             {values, case (RO1 =:= nil orelse RO1 =:= []) of
     true -> Acc1;
-    false -> [RO1 | Acc1]
+    false -> al_cons(RO1, Acc1)
 end, Dmh};
         false -> {values, nil, (not (Dm =:= nil orelse Dm =:= []))}
     end.
@@ -22359,7 +22381,7 @@ xat_rg_exec_o2(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub) ->
         end
     end,
     xat_safe_unlink(B2),
-    {values, [["o2" | xat_rg_note_line(Name, "O2", E2)]], Dmh}.
+    {values, [al_cons("o2", xat_rg_note_line(Name, "O2", E2))], Dmh}.
 
 %% Map an internal regression work-unit kind symbol (`'air`, `'air-o2`, `'m4b`, or AArch64) to its mode label string.
 xat_rg_kind_to_air_mode(Kind) ->
@@ -22391,20 +22413,20 @@ xat_rg_exec_unit(Dm, Comp, EvalBin, Qemu, Td, Unit) ->
     Modes = al_at(Unit, 8),
     Known = al_at(Unit, 9),
     case (Kind =:= eval) of
-        true -> [xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub) | (not (Dm =:= nil orelse Dm =:= []))];
+        true -> al_cons(xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub), (not (Dm =:= nil orelse Dm =:= [])));
         false -> case (Kind =:= leg) of
             true -> {values, Ps, H} = xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes),
-            [Ps | H];
+            al_cons(Ps, H);
             false -> case (Kind =:= o2) of
                 true -> {values, Ps_1, H_1} = xat_rg_exec_o2(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub),
-                [Ps_1 | H_1];
+                al_cons(Ps_1, H_1);
                 false -> M = xat_rg_kind_to_air_mode(Kind),
                 Bp = xat_path_join(Td, ("rg_" ++ Name ++ "_" ++ M)),
                 R = xat_rg_air_result(Comp, Qemu, M, Name, Lp, Bp, Exp, Cerr, Sub, Known),
-                [case (R =:= nil orelse R =:= []) of
+                al_cons(case (R =:= nil orelse R =:= []) of
     true -> nil;
-    false -> [[M | R]]
-end | (not (Dm =:= nil orelse Dm =:= []))]
+    false -> [al_cons(M, R)]
+end, (not (Dm =:= nil orelse Dm =:= [])))
             end
         end
     end.
@@ -22430,7 +22452,7 @@ xat_rg_unit_fail_pairs(Unit, Msg) ->
                 false -> nil
             end,
             case al_truthy(xat_rg_has(Modes, "o1")) of
-                true -> [["o1" | [Msg]] | B];
+                true -> al_cons(["o1" | [Msg]], B);
                 false -> B
             end;
             false -> case (Kind =:= o2) of
@@ -22516,8 +22538,8 @@ xat_rg_spawn_workers(Parent, Comp, EvalBin, Qemu, Td, N, Acc) ->
         true -> Acc;
         false ->
             Pid = spawn(fun() -> xat_rg_worker(Parent, N, Comp, EvalBin, Qemu, Td, nil, nil) end),
-            monitor(Pid),
-            xat_rg_spawn_workers(Parent, Comp, EvalBin, Qemu, Td, al_wrap((N - 1)), [Pid | Acc])
+            erlang:monitor(process, Pid),
+            xat_rg_spawn_workers(Parent, Comp, EvalBin, Qemu, Td, al_wrap((N - 1)), al_cons(Pid, Acc))
     end.
 
 %% Seed each spawned regression pool worker with its initial case (or nil shutdown sentinel).
@@ -22605,7 +22627,7 @@ xat_rg_filter_air_run(Modes, Qemu, Acc) ->
         false -> case ((al_car(Modes) =:= "a64") andalso (Qemu =:= "")) of
             true -> xat_rg_filter_air_run(al_cdr(Modes), Qemu, Acc);
             false -> case al_truthy(xat_rg_air_mode_p(al_car(Modes))) of
-                true -> xat_rg_filter_air_run(al_cdr(Modes), Qemu, [al_car(Modes) | Acc]);
+                true -> xat_rg_filter_air_run(al_cdr(Modes), Qemu, al_cons(al_car(Modes), Acc));
                 false -> xat_rg_filter_air_run(al_cdr(Modes), Qemu, Acc)
             end
         end
@@ -22615,42 +22637,42 @@ xat_rg_filter_air_run(Modes, Qemu, Acc) ->
 xat_rg_display_modes(Modes, Qemu) ->
     Tail = xat_rg_filter_air_run(Modes, Qemu, nil),
     A = case al_truthy(xat_rg_has(Modes, "eval")) of
-        true -> ["eval" | Tail];
+        true -> al_cons("eval", Tail);
         false -> Tail
     end,
     B = case al_truthy(xat_rg_has(Modes, "gc64k")) of
-        true -> ["gc64k" | A];
+        true -> al_cons("gc64k", A);
         false -> A
     end,
     C = case al_truthy(xat_rg_has(Modes, "o2")) of
-        true -> ["o2" | B];
+        true -> al_cons("o2", B);
         false -> B
     end,
     case al_truthy(xat_rg_has(Modes, "o1")) of
-        true -> ["o1" | C];
+        true -> al_cons("o1", C);
         false -> C
     end.
 
 %% Gather per-mode errors and log lines for a single regression case in display order, flagging any missing worker result.
 xat_rg_collect_case_modes(Name, Dmodes, ResMap, Errs, Logs) ->
     case (Dmodes =:= nil orelse Dmodes =:= []) of
-        true -> [xat_first_err(lists:reverse(Errs)) | lists:reverse(Logs)];
+        true -> al_cons(xat_first_err(lists:reverse(Errs)), lists:reverse(Logs));
         false ->
             M = al_car(Dmodes),
             R = maps:get((Name ++ ":" ++ M), ResMap, nil),
             case (R =:= nil orelse R =:= []) of
                 true ->
                     Me = ("regress " ++ Name ++ " [" ++ M ++ "]: missing worker result"),
-                    xat_rg_collect_case_modes(Name, al_cdr(Dmodes), ResMap, [Me | Errs], Logs);
+                    xat_rg_collect_case_modes(Name, al_cdr(Dmodes), ResMap, al_cons(Me, Errs), Logs);
                 false ->
                     xat_rg_collect_case_modes(
                         Name,
                         al_cdr(Dmodes),
                         ResMap,
-                        [al_car(R) | Errs],
+                        al_cons(al_car(R), Errs),
                         case al_null(al_cdr(R)) of
                             true -> Logs;
-                            false -> [al_cdr(R) | Logs]
+                            false -> al_cons(al_cdr(R), Logs)
                         end
                     )
             end
@@ -22842,8 +22864,8 @@ xat_parse_phases_loop(S, Acc) ->
             case al_truthy(xat_int_in_list(P, Acc)) of
                 true -> [("--phases contains duplicate phase " ++ al_str(P))];
                 false -> case (C < 0) of
-                    true -> [nil | lists:reverse([P | Acc])];
-                    false -> xat_parse_phases_loop(al_sub(S, al_wrap((C + 1)), al_len(S)), [P | Acc])
+                    true -> al_cons(nil, lists:reverse(al_cons(P, Acc)));
+                    false -> xat_parse_phases_loop(al_sub(S, al_wrap((C + 1)), al_len(S)), al_cons(P, Acc))
                 end
             end
     end.
@@ -22966,8 +22988,8 @@ xat_mktemp_dir(Parent) ->
     Rc = al_nth(0, Ex),
     Td = xat_rstrip_nl(al_nth(1, Ex)),
     case ((Rc =:= 0) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
-        true -> [true | Td];
-        false -> [nil | ("Could not create private temp dir: " ++ xat_trim(al_nth(2, Ex)))]
+        true -> al_cons(true, Td);
+        false -> al_cons(nil, ("Could not create private temp dir: " ++ xat_trim(al_nth(2, Ex))))
     end.
 
 %% Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output.
@@ -23065,12 +23087,12 @@ xat_order_phase_deps(Phases, Defer3) ->
         true -> nil;
         false -> case (al_car(Phases) =:= 1) of
             true -> case al_truthy(Defer3) of
-                true -> [1 | [3 | al_cdr(Phases)]];
+                true -> [1 | al_cons(3, al_cdr(Phases))];
                 false -> Phases
             end;
             false -> case ((al_car(Phases) =:= 3) andalso al_truthy(xat_int_in_list(1, al_cdr(Phases)))) of
                 true -> xat_order_phase_deps(al_cdr(Phases), true);
-                false -> [al_car(Phases) | xat_order_phase_deps(al_cdr(Phases), Defer3)]
+                false -> al_cons(al_car(Phases), xat_order_phase_deps(al_cdr(Phases), Defer3))
             end
         end
     end.
@@ -23146,7 +23168,7 @@ xat_run_phase_list(Phases, Cfg, Td, Pexp, Npass, Fails, Nws, Nps) ->
                     true -> print(("  [SKIP] Phase " ++ al_str(N) ++ " executed nothing (prerequisite phase did not pass)")),
                     xat_run_phase_list(al_cdr(Phases), Cfg, Td, Pexp2, Npass, Fails, Nws, al_wrap((Nps + 1)));
                     false -> print(("  [FAIL] " ++ E)),
-                    xat_run_phase_list(al_cdr(Phases), Cfg, Td, Pexp2, Npass, [E | Fails], Nws, Nps)
+                    xat_run_phase_list(al_cdr(Phases), Cfg, Td, Pexp2, Npass, al_cons(E, Fails), Nws, Nps)
                 end
             end
     end.
@@ -23182,7 +23204,7 @@ xat_run_all(N, Cfg, Td, Pexp, Npass, Fails, Nws, Nps) ->
                     true -> print(("  [SKIP] Phase " ++ al_str(N) ++ " executed nothing (prerequisite phase did not pass)")),
                     xat_run_all(al_wrap((N + 1)), Cfg, Td, Pexp2, Npass, Fails, Nws, al_wrap((Nps + 1)));
                     false -> print(("  [FAIL] " ++ E)),
-                    xat_run_all(al_wrap((N + 1)), Cfg, Td, Pexp2, Npass, [E | Fails], Nws, Nps)
+                    xat_run_all(al_wrap((N + 1)), Cfg, Td, Pexp2, Npass, al_cons(E, Fails), Nws, Nps)
                 end
             end
         end
@@ -23205,8 +23227,8 @@ xat_flatten_str_loop(S, Idx, N, Acc) ->
         false ->
             Nl = string_find(S, "\n", Idx),
             case (Nl < 0) of
-                true -> string_join(lists:reverse([al_sub(S, Idx, N) | Acc]), " ");
-                false -> xat_flatten_str_loop(S, al_wrap((Nl + 1)), N, [al_sub(S, Idx, Nl) | Acc])
+                true -> string_join(lists:reverse(al_cons(al_sub(S, Idx, N), Acc)), " ");
+                false -> xat_flatten_str_loop(S, al_wrap((Nl + 1)), N, al_cons(al_sub(S, Idx, Nl), Acc))
             end
     end.
 
@@ -23217,8 +23239,8 @@ xat_strip_cr_loop(S, Idx, N, Acc) ->
         false ->
             Cr = string_find(S, "\r", Idx),
             case (Cr < 0) of
-                true -> string_join(lists:reverse([al_sub(S, Idx, N) | Acc]), "");
-                false -> xat_strip_cr_loop(S, al_wrap((Cr + 1)), N, [al_sub(S, Idx, Cr) | Acc])
+                true -> string_join(lists:reverse(al_cons(al_sub(S, Idx, N), Acc)), "");
+                false -> xat_strip_cr_loop(S, al_wrap((Cr + 1)), N, al_cons(al_sub(S, Idx, Cr), Acc))
             end
     end.
 
@@ -23235,7 +23257,7 @@ xat_flatten_fail(S) ->
 xat_map_flatten_fails(Fails, Acc) ->
     case (Fails =:= nil orelse Fails =:= []) of
         true -> lists:reverse(Acc);
-        false -> xat_map_flatten_fails(al_cdr(Fails), [xat_flatten_fail(al_car(Fails)) | Acc])
+        false -> xat_map_flatten_fails(al_cdr(Fails), al_cons(xat_flatten_fail(al_car(Fails)), Acc))
     end.
 
 %% Persist a parallel phase worker's skips and pass/skip/fail summary to `--skip-out` and `--summary-out`.
@@ -23423,7 +23445,7 @@ xat_unified_worker(Parent, Wid, SelfExe, BaseArgs, Comp, EvalBin, Qemu, Td, Dm, 
                 "--summary-out",
                 SumP
             ],
-            Argv = [SelfExe | xat_append_list(BaseArgs, WArgs)],
+            Argv = al_cons(SelfExe, xat_append_list(BaseArgs, WArgs)),
             Tr = al_try(fun() -> sys_exec(Argv, "") end),
             Res = case ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok)) of
                 true -> al_at(Tr, 1);
@@ -23476,7 +23498,7 @@ xat_unified_spawn_workers(Parent, SelfExe, BaseArgs, Comp, EvalBin, Qemu, Td, N,
         true -> Acc;
         false ->
             Pid = spawn(fun() -> xat_unified_worker(Parent, N, SelfExe, BaseArgs, Comp, EvalBin, Qemu, Td, nil, nil) end),
-            monitor(Pid),
+            erlang:monitor(process, Pid),
             xat_unified_spawn_workers(
                 Parent,
                 SelfExe,
@@ -23486,7 +23508,7 @@ xat_unified_spawn_workers(Parent, SelfExe, BaseArgs, Comp, EvalBin, Qemu, Td, N,
                 Qemu,
                 Td,
                 al_wrap((N - 1)),
-                [Pid | Acc]
+                al_cons(Pid, Acc)
             )
     end.
 
@@ -23653,8 +23675,8 @@ xat_split_lines_loop(S, Idx, N, Acc) ->
         false ->
             Nl = string_find(S, "\n", Idx),
             case (Nl < 0) of
-                true -> lists:reverse([al_sub(S, Idx, N) | Acc]);
-                false -> xat_split_lines_loop(S, al_wrap((Nl + 1)), N, [al_sub(S, Idx, Nl) | Acc])
+                true -> lists:reverse(al_cons(al_sub(S, Idx, N), Acc));
+                false -> xat_split_lines_loop(S, al_wrap((Nl + 1)), N, al_cons(al_sub(S, Idx, Nl), Acc))
             end
     end.
 
@@ -23674,7 +23696,7 @@ xat_filter_nonempty(Xs, Acc) ->
             X = al_car(Xs),
             case (X =:= "") of
                 true -> xat_filter_nonempty(al_cdr(Xs), Acc);
-                false -> xat_filter_nonempty(al_cdr(Xs), [X | Acc])
+                false -> xat_filter_nonempty(al_cdr(Xs), al_cons(X, Acc))
             end
     end.
 
@@ -23720,7 +23742,7 @@ xat_aggregate_buckets(Idx, Specs, Td, ResMap, Npass, FailsRev, Nws, Nps) ->
                         Td,
                         ResMap,
                         Npass,
-                        [Syn | FailsRev],
+                        al_cons(Syn, FailsRev),
                         Nws,
                         Nps
                     );
@@ -23750,7 +23772,7 @@ xat_aggregate_buckets(Idx, Specs, Td, ResMap, Npass, FailsRev, Nws, Nps) ->
                                 Td,
                                 ResMap,
                                 Npass,
-                                [Syn_1 | FailsRev],
+                                al_cons(Syn_1, FailsRev),
                                 Nws,
                                 Nps
                             );
@@ -23778,7 +23800,7 @@ xat_aggregate_buckets(Idx, Specs, Td, ResMap, Npass, FailsRev, Nws, Nps) ->
                                 false -> nil
                             end,
                             Nfails = case al_truthy(SynNeeded) of
-                                true -> [Syn_2 | FailsRev];
+                                true -> al_cons(Syn_2, FailsRev);
                                 false -> xat_rev_prepend(CFails, FailsRev)
                             end,
                             xat_aggregate_buckets(
@@ -24064,6 +24086,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

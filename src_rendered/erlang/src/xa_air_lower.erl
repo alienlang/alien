@@ -70,7 +70,7 @@ xa_air_l_join_errs(Errs, Acc) ->
 xa_air_l_n_vals(N, Acc) ->
     case (N =< 0) of
         true -> Acc;
-        false -> xa_air_l_n_vals(al_wrap((N - 1)), ["val" | Acc])
+        false -> xa_air_l_n_vals(al_wrap((N - 1)), al_cons("val", Acc))
     end.
 
 %% Take the first N elements of a list, padding missing tail slots with nil.
@@ -79,8 +79,8 @@ xa_air_l_take_n(Xs, N, Acc) ->
     case (N =< 0) of
         true -> lists:reverse(Acc);
         false -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> xa_air_l_take_n(nil, al_wrap((N - 1)), [nil | Acc]);
-            false -> xa_air_l_take_n(al_cdr(Xs), al_wrap((N - 1)), [al_car(Xs) | Acc])
+            true -> xa_air_l_take_n(nil, al_wrap((N - 1)), al_cons(nil, Acc));
+            false -> xa_air_l_take_n(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -89,7 +89,7 @@ xa_air_l_take_n(Xs, N, Acc) ->
 xa_air_l_map_vars(Vnames, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_map_vars(al_cdr(Vnames), [[var, al_car(Vnames)] | Acc])
+        false -> xa_air_l_map_vars(al_cdr(Vnames), al_cons([var, al_car(Vnames)], Acc))
     end.
 
 %% Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
@@ -330,7 +330,7 @@ xa_air_l_st_reset_fn(St, Fname, Arity, Retcnt, Used, FnCaps, RetGuards, SelfTgt,
             0,
             FnCaps,
             RetGuards,
-            [SelfTgt | Pguards],
+            al_cons(SelfTgt, Pguards),
             al_at(C, 16),
             al_at(C, 17),
             al_at(C, 18),
@@ -356,7 +356,7 @@ xa_air_l_st_set_blk(St, Bname, Bparams, Binsts, Battrs) ->
 
 %% Prepend a closed raw block to the function's finished block list and clear the open block.
 xa_air_l_st_add_fblk(St, Fblk) ->
-    al_vec([al_at(St, 0), nil, nil, [Fblk | al_at(St, 3)], al_at(St, 4)]).
+    al_vec([al_at(St, 0), nil, nil, al_cons(Fblk, al_at(St, 3)), al_at(St, 4)]).
 
 %% Update both the next SSA value counter and the reserved-names map.
 xa_air_l_st_set_vid(St, Vid, Used) ->
@@ -402,11 +402,11 @@ xa_air_l_st_set_vid_only(St, Vid) ->
 
 %% Atomically advance the SSA value counter and prepend an emitted instruction to the open block.
 xa_air_l_st_set_vid_inst(St, Vid, Ins) ->
-    al_vec([Vid, [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3), al_at(St, 4)]).
+    al_vec([Vid, al_cons(Ins, al_at(St, 1)), al_at(St, 2), al_at(St, 3), al_at(St, 4)]).
 
 %% Prepend an instruction onto the currently open basic block's reversed instruction list.
 xa_air_l_st_push_inst(St, Ins) ->
-    al_vec([al_at(St, 0), [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3), al_at(St, 4)]).
+    al_vec([al_at(St, 0), al_cons(Ins, al_at(St, 1)), al_at(St, 2), al_at(St, 3), al_at(St, 4)]).
 
 %% Update the next basic-block ID counter in the cold lowering state.
 xa_air_l_st_set_bid(St, Bid) ->
@@ -784,7 +784,7 @@ xa_air_l_st_mk_lam(St, LamName, Arity, Retcnt, FnSigs0, SelfTgt, Pguards, NlamId
             0,
             al_at(C, 13),
             nil,
-            [SelfTgt | Pguards],
+            al_cons(SelfTgt, Pguards),
             al_at(C, 16),
             nil,
             NlamId,
@@ -838,22 +838,22 @@ xa_air_l_st_restore_lam(St, StEnd, FnSigs1, Nlifted) ->
 xa_air_l_fresh_val_loop(Pfx, Vid, Used) ->
     Cand = (Pfx ++ number_to_string(Vid)),
     case al_null(maps:is_key(Cand, Used)) of
-        true -> [Cand | al_wrap((Vid + 1))];
+        true -> al_cons(Cand, al_wrap((Vid + 1)));
         false -> xa_air_l_fresh_val_loop(Pfx, al_wrap((Vid + 1)), Used)
     end.
 
 %% Allocate a single fresh SSA variable name and advance the lowering state's value counter.
 xa_air_l_fresh_val(Pfx, St) ->
     R = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
-    [al_car(R) | xa_air_l_st_set_vid_only(St, al_cdr(R))].
+    al_cons(al_car(R), xa_air_l_st_set_vid_only(St, al_cdr(R))).
 
 %% Allocate a sequence of fresh SSA variable names for multi-value destinations or block parameters.
 xa_air_l_fresh_vals_loop(Pfx, N, St, Acc) ->
     case (N =< 0) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false ->
             Vr = xa_air_l_fresh_val(Pfx, St),
-            xa_air_l_fresh_vals_loop(Pfx, al_wrap((N - 1)), al_cdr(Vr), [al_car(Vr) | Acc])
+            xa_air_l_fresh_vals_loop(Pfx, al_wrap((N - 1)), al_cdr(Vr), al_cons(al_car(Vr), Acc))
     end.
 
 %% Allocate a fresh basic-block label and advance the lowering state's block counter.
@@ -861,36 +861,36 @@ xa_air_l_fresh_blk(Pfx, St) ->
     Bid = xa_air_l_st_bid(St),
     Nm = (Pfx ++ number_to_string(Bid)),
     St1 = xa_air_l_st_set_bid(St, al_wrap((Bid + 1))),
-    [Nm | St1].
+    al_cons(Nm, St1).
 
 %% Deduplicate a constant payload into module data, returning an existing label on hit or allocating a new entry.
 xa_air_l_intern_data(Pfx, Kind, Key, Payload, St) ->
     Tbl = xa_air_l_st_datatbl(St),
     Lbl0 = maps:get(Key, Tbl, nil),
     case (not (Lbl0 =:= nil orelse Lbl0 =:= [])) of
-        true -> [Lbl0 | St];
+        true -> al_cons(Lbl0, St);
         false ->
             Did = xa_air_l_st_dataid(St),
             Lbl = (Pfx ++ number_to_string(Did)),
             Ntbl = al_put(Tbl, Key, Lbl),
-            Ndata = [[Lbl, Kind, Payload] | xa_air_l_st_datarev(St)],
+            Ndata = al_cons([Lbl, Kind, Payload], xa_air_l_st_datarev(St)),
             St1 = xa_air_l_st_set_data(St, Ntbl, Ndata, al_wrap((Did + 1))),
-            [Lbl | St1]
+            al_cons(Lbl, St1)
     end.
 
 %% Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
 xa_air_l_alloc_data(Pfx, Kind, Payload, St) ->
     Did = xa_air_l_st_dataid(St),
     Lbl = (Pfx ++ number_to_string(Did)),
-    Ndata = [[Lbl, Kind, Payload] | xa_air_l_st_datarev(St)],
+    Ndata = al_cons([Lbl, Kind, Payload], xa_air_l_st_datarev(St)),
     St1 = xa_air_l_st_set_data(St, xa_air_l_st_datatbl(St), Ndata, al_wrap((Did + 1))),
-    [Lbl | St1].
+    al_cons(Lbl, St1).
 
 %% Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
 xa_air_l_small_vec_push(V, I, N, Stk) ->
     case (I >= N) of
         true -> Stk;
-        false -> xa_air_l_small_vec_push(V, al_wrap((I + 1)), N, [al_at(V, I) | Stk])
+        false -> xa_air_l_small_vec_push(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Stk))
     end.
 
 %% Tail-recursively check whether an S-expression datum (pairs and vectors) contains at most `rem` nodes.
@@ -898,7 +898,7 @@ xa_air_l_small_sexp_p(Cur, Stk, Rem) ->
     case (Rem =< 0) of
         true -> nil;
         false -> case (is_list(Cur) andalso Cur =/= []) of
-            true -> xa_air_l_small_sexp_p(al_car(Cur), [al_cdr(Cur) | Stk], al_wrap((Rem - 1)));
+            true -> xa_air_l_small_sexp_p(al_car(Cur), al_cons(al_cdr(Cur), Stk), al_wrap((Rem - 1)));
             false -> case (is_tuple(Cur) andalso element(1, Cur) =:= al_vec) of
                 true -> N = al_len(Cur),
                 case (N >= Rem) of
@@ -957,27 +957,27 @@ xa_air_l_emit1(Pfx, Ty, Op, Args, St) ->
     Vr = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, nil),
-    [Vn | xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+    al_cons(Vn, xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)).
 
 %% Emit a single-result AIR instruction with a fresh SSA destination and explicit attributes.
 xa_air_l_emit1_attrs(Pfx, Ty, Op, Args, Attrs, St) ->
     Vr = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, Attrs),
-    [Vn | xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+    al_cons(Vn, xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)).
 
 %% Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
 xa_air_l_emit1_facts(Pfx, Ty, Op, Args, Facts, St) ->
     Vr = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, Facts, nil, nil),
-    [Vn | xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+    al_cons(Vn, xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)).
 
 %% Convert SSA variable names into `(name "val")` instruction destination descriptors.
 xa_air_l_mk_dst_specs(Vns, Acc) ->
     case (Vns =:= nil orelse Vns =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_mk_dst_specs(al_cdr(Vns), [[al_car(Vns), "val"] | Acc])
+        false -> xa_air_l_mk_dst_specs(al_cdr(Vns), al_cons([al_car(Vns), "val"], Acc))
     end.
 
 %% Emit a multi-value AIR instruction producing multiple fresh `val` SSA destinations.
@@ -987,7 +987,7 @@ xa_air_l_emit_mv(Pfx, N, Op, Args, Attrs, St) ->
     St1 = al_cdr(Vr),
     Dsts = xa_air_l_mk_dst_specs(Vns, nil),
     Ins = xa_air_mk_inst(Dsts, Op, Args, nil, nil, Attrs),
-    [Vns | xa_air_l_emit_inst(Ins, St1)].
+    al_cons(Vns, xa_air_l_emit_inst(Ins, St1)).
 
 %% Emit a zero-result side-effecting AIR instruction (e.g. region enter/exit or store).
 xa_air_l_emit_0(Op, Args, St) ->
@@ -1017,7 +1017,7 @@ xa_air_l_emit_int(N, St) ->
 
 %% Intern an `f64` constant in module data and emit an `h.const` referencing its label.
 xa_air_l_emit_f64(F, St) ->
-    Dr = xa_air_l_intern_data("f64_", "f64", ("F:" ++ f64_to_str(F)), F, St),
+    Dr = xa_air_l_intern_data("f64_", "f64", ("F:" ++ al_str(F)), F, St),
     xa_air_l_emit1("v", "val", "h.const", [['imm-data', al_car(Dr)]], al_cdr(Dr)).
 
 %% Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
@@ -1068,16 +1068,16 @@ xa_air_l_b1_to_val(Cvar, St) ->
         al_cdr(Rf)
     ),
     _Th2 = xa_air_l_open_blk(Bj, [[Rnm, "val", nil]], nil, _Th1),
-    [Rnm | _Th2].
+    al_cons(Rnm, _Th2).
 
 %% Normalize a list of SSA values to a target arity by truncating or padding trailing slots with `nil`.
 xa_air_l_pad_vals_loop(Vns, TargetN, St, Acc) ->
     case (TargetN =< 0) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false -> case (is_list(Vns) andalso Vns =/= []) of
-            true -> xa_air_l_pad_vals_loop(al_cdr(Vns), al_wrap((TargetN - 1)), St, [al_car(Vns) | Acc]);
+            true -> xa_air_l_pad_vals_loop(al_cdr(Vns), al_wrap((TargetN - 1)), St, al_cons(al_car(Vns), Acc));
             false -> Nr = xa_air_l_emit_nil(St),
-            xa_air_l_pad_vals_loop(nil, al_wrap((TargetN - 1)), al_cdr(Nr), [al_car(Nr) | Acc])
+            xa_air_l_pad_vals_loop(nil, al_wrap((TargetN - 1)), al_cdr(Nr), al_cons(al_car(Nr), Acc))
         end
     end.
 
@@ -1181,7 +1181,7 @@ xa_air_l_valid_ssa_nm_p(Nm) ->
 xa_air_l_fresh_param_name(RawNm, Idx, Seen) ->
     Cand = xa_cat4("p_", RawNm, "_", number_to_string(Idx)),
     case (al_truthy(xa_air_l_valid_ssa_nm_p(Cand)) andalso al_null(xa_sb_has_p(Cand, Seen))) of
-        true -> [Cand | al_wrap((Idx + 1))];
+        true -> al_cons(Cand, al_wrap((Idx + 1)));
         false -> xa_air_l_fresh_param_name(RawNm, al_wrap((Idx + 1)), Seen)
     end.
 
@@ -1206,7 +1206,7 @@ xa_air_l_parse_param(P) ->
             true -> Nm_1 = xa_air_l_var_sym_str(al_car(P)),
             case (Nm_1 =:= nil orelse Nm_1 =:= []) of
                 true -> xa_air_err("air-lower: invalid typed parameter name");
-                false -> xa_air_ok([Nm_1 | xa_air_l_guard_kind(al_nth(1, P))])
+                false -> xa_air_ok(al_cons(Nm_1, xa_air_l_guard_kind(al_nth(1, P))))
             end;
             false -> xa_air_err("air-lower: malformed parameter")
         end
@@ -1215,7 +1215,7 @@ xa_air_l_parse_param(P) ->
 %% Validate parameter forms in order, rejecting malformed entries and duplicate names.
 xa_air_l_parse_params_collect(Ps, Seen, RawsRev) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> xa_air_ok([lists:reverse(RawsRev) | Seen]);
+        true -> xa_air_ok(al_cons(lists:reverse(RawsRev), Seen));
         false ->
             Pr = xa_air_l_parse_param(al_car(Ps)),
             case al_truthy(xa_air_err_p(Pr)) of
@@ -1225,7 +1225,12 @@ xa_air_l_parse_params_collect(Ps, Seen, RawsRev) ->
                     Gk = al_cdr(al_cdr(Pr)),
                     case al_truthy(xa_sb_has_p(Nm, Seen)) of
                         true -> xa_air_err(("air-lower: duplicate parameter " ++ Nm));
-                        false -> xa_air_l_parse_params_collect(al_cdr(Ps), xa_sb_put(Nm, true, Seen), [[Nm | Gk] | RawsRev])
+                        false ->
+                            xa_air_l_parse_params_collect(
+                                al_cdr(Ps),
+                                xa_sb_put(Nm, true, Seen),
+                                al_cons(al_cons(Nm, Gk), RawsRev)
+                            )
                     end
             end
     end.
@@ -1244,9 +1249,9 @@ xa_air_l_finalize_params_loop(Raws, Seen, Idx, Pacc, Gacc, Rnacc) ->
                         al_cdr(Raws),
                         Seen,
                         Idx,
-                        [[RawNm, "val", nil] | Pacc],
-                        [Gk | Gacc],
-                        [RawNm | Rnacc]
+                        al_cons([RawNm, "val", nil], Pacc),
+                        al_cons(Gk, Gacc),
+                        al_cons(RawNm, Rnacc)
                     );
                 false ->
                     Fr = xa_air_l_fresh_param_name(RawNm, Idx, Seen),
@@ -1255,9 +1260,9 @@ xa_air_l_finalize_params_loop(Raws, Seen, Idx, Pacc, Gacc, Rnacc) ->
                         al_cdr(Raws),
                         xa_sb_put(SsaNm, true, Seen),
                         al_cdr(Fr),
-                        [[SsaNm, "val", nil] | Pacc],
-                        [Gk | Gacc],
-                        [RawNm | Rnacc]
+                        al_cons([SsaNm, "val", nil], Pacc),
+                        al_cons(Gk, Gacc),
+                        al_cons(RawNm, Rnacc)
                     )
             end
     end.
@@ -1278,7 +1283,7 @@ xa_air_l_parse_params_loop(Ps, Seen, Acc, Gacc) ->
     Fr = xa_air_l_parse_params_full(Ps),
     case al_truthy(xa_air_err_p(Fr)) of
         true -> Fr;
-        false -> xa_air_ok([al_nth(0, al_cdr(Fr)) | al_nth(1, al_cdr(Fr))])
+        false -> xa_air_ok(al_cons(al_nth(0, al_cdr(Fr)), al_nth(1, al_cdr(Fr))))
     end.
 
 %% Parse a single `!cap` symbol into its capability bitmask, rejecting removed `!pure` and unknown caps.
@@ -1361,7 +1366,7 @@ xa_air_l_ret_guards_list(Ts, HasAny, Acc) ->
                     _ ->
                         (not (Gk =:= nil orelse Gk =:= []))
                 end,
-                [Gk | Acc]
+                al_cons(Gk, Acc)
             )
     end.
 
@@ -1443,7 +1448,7 @@ xa_air_l_push_all_mode(Exprs, Mode, Env, InCatch, Stk) ->
                 Mode,
                 Env,
                 InCatch,
-                [[Mode, al_car(Exprs), Env, InCatch] | Stk]
+                al_cons([Mode, al_car(Exprs), Env, InCatch], Stk)
             )
     end.
 
@@ -1453,14 +1458,14 @@ xa_air_l_push_seq_mode(Exprs, Mode, Env, InCatch, Stk) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> Stk;
         false -> case al_null(al_cdr(Exprs)) of
-            true -> [[Mode, al_car(Exprs), Env, InCatch] | Stk];
+            true -> al_cons([Mode, al_car(Exprs), Env, InCatch], Stk);
             false -> case al_truthy(InCatch) of
                 true -> xa_air_l_push_seq_mode(
                     al_cdr(Exprs),
                     Mode,
                     Env,
                     InCatch,
-                    [['scan-ret', al_car(Exprs), Env, true] | Stk]
+                    al_cons(['scan-ret', al_car(Exprs), Env, true], Stk)
                 );
                 false -> xa_air_l_push_seq_mode(al_cdr(Exprs), Mode, Env, InCatch, Stk)
             end
@@ -1495,11 +1500,11 @@ xa_air_l_bind_sym_names(Vs, Env) ->
 %% updating sequential shadowing.
 xa_air_l_push_let_binds(Bs, SeqP, ModeRhs, Env, InCatch, Stk) ->
     case (Bs =:= nil orelse Bs =:= []) of
-        true -> [Env | Stk];
+        true -> al_cons(Env, Stk);
         false ->
             Bn = xa_air_l_let_bind_name(al_car(Bs)),
             S1 = case (al_truthy(InCatch) andalso (not (Bn =:= nil orelse Bn =:= []))) of
-                true -> [['scan-ret', al_nth(1, Bn), Env, true] | Stk];
+                true -> al_cons(['scan-ret', al_nth(1, Bn), Env, true], Stk);
                 false -> Stk
             end,
             Nenv = case (al_truthy(SeqP) andalso (not (Bn =:= nil orelse Bn =:= []))) of
@@ -1521,10 +1526,10 @@ xa_air_l_push_cond_clauses(Cls, Mode, Env, InCatch, Stk) ->
                     Tst = al_car(Cl),
                     Cbdy = al_cdr(Cl),
                     case (Cbdy =:= nil orelse Cbdy =:= []) of
-                        true -> xa_air_l_push_cond_clauses(al_cdr(Cls), Mode, Env, InCatch, [[Mode, Tst, Env, InCatch] | Stk]);
+                        true -> xa_air_l_push_cond_clauses(al_cdr(Cls), Mode, Env, InCatch, al_cons([Mode, Tst, Env, InCatch], Stk));
                         false ->
                             _Th1 = case al_truthy(InCatch) of
-                                true -> [['scan-ret', Tst, Env, true] | Stk];
+                                true -> al_cons(['scan-ret', Tst, Env, true], Stk);
                                 false -> Stk
                             end,
                             _Th2 = xa_air_l_push_seq_mode(Cbdy, Mode, Env, InCatch, _Th1),
@@ -1536,7 +1541,7 @@ xa_air_l_push_cond_clauses(Cls, Mode, Env, InCatch, Stk) ->
 %% Push `case` clause bodies onto the return-count worklist and track whether any clause has an empty body.
 xa_air_l_push_case_clauses(Cls, Mode, Env, InCatch, Stk, HasEmpty) ->
     case (Cls =:= nil orelse Cls =:= []) of
-        true -> [HasEmpty | Stk];
+        true -> al_cons(HasEmpty, Stk);
         false ->
             Cl = al_car(Cls),
             case (not ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xa_air_proper_list_p(Cl)))) of
@@ -1712,7 +1717,7 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                 xa_air_l_infer_retcnt_loop(S1, FnRetMap, HasMv, Nc_2);
                                 false -> case (Hn =:= "__xa_setq") of
                                     true -> S1_1 = case (al_truthy(InCatch) andalso al_pairp(al_cdr(Args))) of
-                                        true -> [['scan-ret', al_nth(1, Args), Env, true] | Rem];
+                                        true -> al_cons(['scan-ret', al_nth(1, Args), Env, true], Rem);
                                         false -> Rem
                                     end,
                                     Nc_3 = case ((Mode =:= tail) andalso (MaxCnt < 1)) of
@@ -1722,7 +1727,13 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                     xa_air_l_infer_retcnt_loop(S1_1, FnRetMap, HasMv, Nc_3);
                                     false -> case (Hn =:= "__xa_uniq") of
                                         true -> case al_pairp(al_cdr(Args)) of
-                                            true -> xa_air_l_infer_retcnt_loop([[Mode, al_nth(1, Args), Env, InCatch] | Rem], FnRetMap, HasMv, MaxCnt);
+                                            true ->
+                                                xa_air_l_infer_retcnt_loop(
+                                                    al_cons([Mode, al_nth(1, Args), Env, InCatch], Rem),
+                                                    FnRetMap,
+                                                    HasMv,
+                                                    MaxCnt
+                                                );
                                             false -> xa_air_l_infer_retcnt_loop(Rem, FnRetMap, HasMv, MaxCnt)
                                         end;
                                         false -> case (Hn =:= "values") of
@@ -1785,7 +1796,7 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                                         true -> case al_truthy(InCatch) of
                                                             true ->
                                                                 case (is_list(Args) andalso Args =/= []) of
-                                                                    true -> xa_air_l_infer_retcnt_loop([[tail, al_car(Args), Env, true] | Rem], FnRetMap, HasMv, MaxCnt);
+                                                                    true -> xa_air_l_infer_retcnt_loop(al_cons([tail, al_car(Args), Env, true], Rem), FnRetMap, HasMv, MaxCnt);
                                                                     false ->
                                                                         xa_air_l_infer_retcnt_loop(
                                                                             Rem,
@@ -1838,7 +1849,7 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                                                         Bdy_1 = al_cdr(al_cdr(Args)),
                                                                         Nenv_1 = xa_air_l_bind_sym_names(Vars, Env),
                                                                         S1_4 = case al_truthy(InCatch) of
-                                                                            true -> [['scan-ret', Prod, Env, true] | Rem];
+                                                                            true -> al_cons(['scan-ret', Prod, Env, true], Rem);
                                                                             false -> Rem
                                                                         end,
                                                                         case (Bdy_1 =:= nil orelse Bdy_1 =:= []) of
@@ -1862,13 +1873,13 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                                                         true -> xa_air_l_infer_retcnt_loop(Rem, FnRetMap, HasMv, MaxCnt);
                                                                         false ->
                                                                             S1_5 = case al_truthy(InCatch) of
-                                                                                true -> [['scan-ret', al_nth(0, Args), Env, true] | Rem];
+                                                                                true -> al_cons(['scan-ret', al_nth(0, Args), Env, true], Rem);
                                                                                 false -> Rem
                                                                             end,
-                                                                            S2 = [[Mode, al_nth(1, Args), Env, InCatch] | S1_5],
+                                                                            S2 = al_cons([Mode, al_nth(1, Args), Env, InCatch], S1_5),
                                                                             HasEls = al_pairp(al_cdr(al_cdr(Args))),
                                                                             S3 = case al_truthy(HasEls) of
-                                                                                true -> [[Mode, al_nth(2, Args), Env, InCatch] | S2];
+                                                                                true -> al_cons([Mode, al_nth(2, Args), Env, InCatch], S2);
                                                                                 false -> S2
                                                                             end,
                                                                             Nc_7 = case ((not al_truthy(HasEls)) andalso (Mode =:= tail) andalso (MaxCnt < 1)) of
@@ -1898,7 +1909,7 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                                                                 true -> xa_air_l_infer_retcnt_loop(Rem, FnRetMap, HasMv, MaxCnt);
                                                                                 false ->
                                                                                     S1_6 = case al_truthy(InCatch) of
-                                                                                        true -> [['scan-ret', al_car(Args), Env, true] | Rem];
+                                                                                        true -> al_cons(['scan-ret', al_car(Args), Env, true], Rem);
                                                                                         false -> Rem
                                                                                     end,
                                                                                     Cr = xa_air_l_push_case_clauses(al_cdr(Args), Mode, Env, InCatch, S1_6, nil),
@@ -1935,10 +1946,10 @@ xa_air_l_infer_retcnt_loop(Stk, FnRetMap, HasMv, MaxCnt) ->
                                                                                                 Init = al_car(Args),
                                                                                                 Steps = al_cdr(Args),
                                                                                                 case (Steps =:= nil orelse Steps =:= []) of
-                                                                                                    true -> xa_air_l_infer_retcnt_loop([[Mode, Init, Env, InCatch] | Rem], FnRetMap, HasMv, MaxCnt);
+                                                                                                    true -> xa_air_l_infer_retcnt_loop(al_cons([Mode, Init, Env, InCatch], Rem), FnRetMap, HasMv, MaxCnt);
                                                                                                     false ->
                                                                                                         S1_7 = case al_truthy(InCatch) of
-                                                                                                            true -> [['scan-ret', Init, Env, true] | Rem];
+                                                                                                            true -> al_cons(['scan-ret', Init, Env, true], Rem);
                                                                                                             false -> Rem
                                                                                                         end,
                                                                                                         S2_1 = case al_truthy(InCatch) of
@@ -2186,7 +2197,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                             false -> case (Hn =:= "__xa_setq") of
                                 true -> xa_air_l_expr_can_mv_loop(
                                     case (al_truthy(InCatch) andalso al_pairp(al_cdr(Args))) of
-                                        true -> [['scan-ret', al_nth(1, Args), Env, true] | Rem];
+                                        true -> al_cons(['scan-ret', al_nth(1, Args), Env, true], Rem);
                                         false -> Rem
                                     end,
                                     MvSet,
@@ -2195,7 +2206,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                 false -> case (Hn =:= "__xa_uniq") of
                                     true -> xa_air_l_expr_can_mv_loop(
                                         case al_pairp(al_cdr(Args)) of
-                                            true -> [[Mode, al_nth(1, Args), Env, InCatch] | Rem];
+                                            true -> al_cons([Mode, al_nth(1, Args), Env, InCatch], Rem);
                                             false -> Rem
                                         end,
                                         MvSet,
@@ -2231,7 +2242,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                                 false -> case (Hn =:= "return-val") of
                                                     true -> xa_air_l_expr_can_mv_loop(
                                                         case (al_truthy(InCatch) andalso (is_list(Args) andalso Args =/= [])) of
-                                                            true -> [[tail, al_car(Args), Env, true] | Rem];
+                                                            true -> al_cons([tail, al_car(Args), Env, true], Rem);
                                                             false -> Rem
                                                         end,
                                                         MvSet,
@@ -2266,7 +2277,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                                                 false ->
                                                                     Nenv_1 = xa_air_l_bind_sym_names(al_car(Args), Env),
                                                                     S1_1 = case al_truthy(InCatch) of
-                                                                        true -> [['scan-ret', al_nth(1, Args), Env, true] | Rem];
+                                                                        true -> al_cons(['scan-ret', al_nth(1, Args), Env, true], Rem);
                                                                         false -> Rem
                                                                     end,
                                                                     Bdy_1 = al_cdr(al_cdr(Args)),
@@ -2284,12 +2295,12 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                                                     true -> xa_air_l_expr_can_mv_loop(Rem, MvSet, FnRetMap);
                                                                     false ->
                                                                         S1_2 = case al_truthy(InCatch) of
-                                                                            true -> [['scan-ret', al_nth(0, Args), Env, true] | Rem];
+                                                                            true -> al_cons(['scan-ret', al_nth(0, Args), Env, true], Rem);
                                                                             false -> Rem
                                                                         end,
-                                                                        S2 = [[Mode, al_nth(1, Args), Env, InCatch] | S1_2],
+                                                                        S2 = al_cons([Mode, al_nth(1, Args), Env, InCatch], S1_2),
                                                                         S3 = case al_pairp(al_cdr(al_cdr(Args))) of
-                                                                            true -> [[Mode, al_nth(2, Args), Env, InCatch] | S2];
+                                                                            true -> al_cons([Mode, al_nth(2, Args), Env, InCatch], S2);
                                                                             false -> S2
                                                                         end,
                                                                         xa_air_l_expr_can_mv_loop(S3, MvSet, FnRetMap)
@@ -2308,7 +2319,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                                                             true -> xa_air_l_expr_can_mv_loop(Rem, MvSet, FnRetMap);
                                                                             false ->
                                                                                 S1_3 = case al_truthy(InCatch) of
-                                                                                    true -> [['scan-ret', al_car(Args), Env, true] | Rem];
+                                                                                    true -> al_cons(['scan-ret', al_car(Args), Env, true], Rem);
                                                                                     false -> Rem
                                                                                 end,
                                                                                 Cr = xa_air_l_push_case_clauses(al_cdr(Args), Mode, Env, InCatch, S1_3, nil),
@@ -2318,7 +2329,7 @@ xa_air_l_expr_can_mv_loop(Stk, MvSet, FnRetMap) ->
                                                                             true -> case (Args =:= nil orelse Args =:= []) of
                                                                                 true -> xa_air_l_expr_can_mv_loop(Rem, MvSet, FnRetMap);
                                                                                 false -> case al_null(al_cdr(Args)) of
-                                                                                    true -> xa_air_l_expr_can_mv_loop([[Mode, al_car(Args), Env, InCatch] | Rem], MvSet, FnRetMap);
+                                                                                    true -> xa_air_l_expr_can_mv_loop(al_cons([Mode, al_car(Args), Env, InCatch], Rem), MvSet, FnRetMap);
                                                                                     false -> case al_truthy(InCatch) of
                                                                                         true -> true;
                                                                                         false -> case (Mode =:= tail) of
@@ -2425,7 +2436,7 @@ xa_air_l_filter_mv_defs(Defs, MvSet, FnRetMap, Acc) ->
                         MvSet,
                         FnRetMap,
                         case al_truthy(Keep) of
-                            true -> [D | Acc];
+                            true -> al_cons(D, Acc);
                             false -> Acc
                         end
                     )
@@ -2435,7 +2446,7 @@ xa_air_l_filter_mv_defs(Defs, MvSet, FnRetMap, Acc) ->
 %% Run one fixpoint pass updating inferred return counts across candidate multi-value definitions.
 xa_air_l_retcnt_fp_pass(Defs, FnRetMap, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [FnRetMap | Changed];
+        true -> al_cons(FnRetMap, Changed);
         false ->
             D = al_car(Defs),
             Fname = al_nth(0, D),
@@ -2503,7 +2514,7 @@ xa_air_l_apply_retcnt_defs(Defs, FnRetMap, ExactM, FnSigs, Acc) ->
                 [xa_list_len(Params), Rc, Caps, al_nth(7, D), xa_sb_get_val(Fname, ExactM)],
                 FnSigs
             ),
-            xa_air_l_apply_retcnt_defs(al_cdr(Defs), FnRetMap, ExactM, Nsigs, [Nd | Acc])
+            xa_air_l_apply_retcnt_defs(al_cdr(Defs), FnRetMap, ExactM, Nsigs, al_cons(Nd, Acc))
     end.
 
 %% Optional trailing fields of a def record from index `k` on (`kst` at 11, struct guard info at 12), or nil.
@@ -2653,7 +2664,7 @@ xa_air_l_exact_mv_loop(Stk, N, FnRetMap, Sigs, ExactM) ->
                         false -> case (Hn =:= "__xa_uniq") of
                             true -> xa_air_l_exact_mv_loop(
                                 case al_pairp(al_cdr(Args)) of
-                                    true -> [[tail, al_nth(1, Args), Env, nil] | Rem];
+                                    true -> al_cons([tail, al_nth(1, Args), Env, nil], Rem);
                                     false -> Rem
                                 end,
                                 N,
@@ -2699,11 +2710,11 @@ xa_air_l_exact_mv_loop(Stk, N, FnRetMap, Sigs, ExactM) ->
                                             end;
                                             false -> case (Hn =:= "if") of
                                                 true -> S1 = case al_pairp(al_cdr(Args)) of
-                                                    true -> [[tail, al_nth(1, Args), Env, nil] | Rem];
+                                                    true -> al_cons([tail, al_nth(1, Args), Env, nil], Rem);
                                                     false -> Rem
                                                 end,
                                                 S2 = case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
-                                                    true -> [[tail, al_nth(2, Args), Env, nil] | S1];
+                                                    true -> al_cons([tail, al_nth(2, Args), Env, nil], S1);
                                                     false -> S1
                                                 end,
                                                 xa_air_l_exact_mv_loop(S2, N, FnRetMap, Sigs, ExactM);
@@ -2782,7 +2793,7 @@ xa_air_l_exact_cands(Defs, FnRetMap, Acc) ->
 %% One pass dropping candidates that have an inexact tail position under the current exact set.
 xa_air_l_exact_fp_pass(Defs, FnRetMap, Sigs, ExactM, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [ExactM | Changed];
+        true -> al_cons(ExactM, Changed);
         false ->
             D = al_car(Defs),
             Fname = al_nth(0, D),
@@ -2832,7 +2843,7 @@ xa_air_l_scan_top_loop(Forms, FnSigs, DefsRev, TopsRev, TopFnName) ->
                     true -> xa_air_err(("air-lower: top-level expressions conflict with existing " ++ (Tfn ++ " definition")));
                     false -> MainDef = [Tfn, nil, 1, 0, lists:reverse(TopsRev), true, nil, nil, true, nil],
                     Nsigs = xa_sb_put(Tfn, [0, 1, 0], FnSigs),
-                    xa_air_ok([Nsigs, lists:reverse([MainDef | DefsRev])])
+                    xa_air_ok([Nsigs, lists:reverse(al_cons(MainDef, DefsRev))])
                 end
             end,
             case al_truthy(xa_air_err_p(BaseRes)) of
@@ -2856,15 +2867,15 @@ xa_air_l_scan_top_loop(Forms, FnSigs, DefsRev, TopsRev, TopFnName) ->
                                     true -> xa_air_err(("air-lower: duplicate function " ++ Fnm));
                                     false ->
                                         Nsigs_1 = xa_sb_put(Fnm, [xa_list_len(al_nth(1, D)), al_nth(2, D), al_nth(3, D), al_nth(7, D)], FnSigs),
-                                        xa_air_l_scan_top_loop(Rem, Nsigs_1, [D | DefsRev], TopsRev, TopFnName)
+                                        xa_air_l_scan_top_loop(Rem, Nsigs_1, al_cons(D, DefsRev), TopsRev, TopFnName)
                                 end
                         end;
                         false -> case ((Hn =:= "export") orelse (Hn =:= "module") orelse (Hn =:= "import") orelse (Hn =:= "declare")) of
                             true -> xa_air_l_scan_top_loop(Rem, FnSigs, DefsRev, TopsRev, TopFnName);
-                            false -> xa_air_l_scan_top_loop(Rem, FnSigs, DefsRev, [F | TopsRev], TopFnName)
+                            false -> xa_air_l_scan_top_loop(Rem, FnSigs, DefsRev, al_cons(F, TopsRev), TopFnName)
                         end
                     end;
-                false -> xa_air_l_scan_top_loop(Rem, FnSigs, DefsRev, [F | TopsRev], TopFnName)
+                false -> xa_air_l_scan_top_loop(Rem, FnSigs, DefsRev, al_cons(F, TopsRev), TopFnName)
             end
     end.
 
@@ -2903,10 +2914,10 @@ xa_air_l_const_vec_loop(Stk) ->
                 true ->
                     V = xa_air_list_to_vec(lists:reverse(Acc)),
                     case (Rem =:= nil orelse Rem =:= []) of
-                        true -> [true | V];
+                        true -> al_cons(true, V);
                         false ->
                             Pfr = al_car(Rem),
-                            xa_air_l_const_vec_loop([[al_car(Pfr) | [V | al_cdr(Pfr)]] | al_cdr(Rem)])
+                            xa_air_l_const_vec_loop(al_cons([al_car(Pfr) | al_cons(V, al_cdr(Pfr))], al_cdr(Rem)))
                     end;
                 false ->
                     E = al_car(Todo),
@@ -2917,16 +2928,16 @@ xa_air_l_const_vec_loop(Stk) ->
                         is_float(E) orelse
                         is_list(E) orelse
                         (is_tuple(E) andalso element(1, E) =:= al_vec)) of
-                        true -> xa_air_l_const_vec_loop([[Rest | [E | Acc]] | Rem]);
+                        true -> xa_air_l_const_vec_loop(al_cons([Rest | al_cons(E, Acc)], Rem));
                         false -> case ((is_list(E) andalso E =/= []) andalso
                             al_truthy(xa_air_proper_list_p(E)) andalso
                             is_atom(al_car(E))) of
                             true -> Hn = symbol_to_string(al_car(E)),
                             Args = al_cdr(E),
                             case ((Hn =:= "quote") andalso (xa_list_len(Args) =:= 1)) of
-                                true -> xa_air_l_const_vec_loop([[Rest | [al_car(Args) | Acc]] | Rem]);
+                                true -> xa_air_l_const_vec_loop(al_cons([Rest | al_cons(al_car(Args), Acc)], Rem));
                                 false -> case (Hn =:= "__xa_vec_lit") of
-                                    true -> xa_air_l_const_vec_loop([[Args] | [[Rest | Acc] | Rem]]);
+                                    true -> xa_air_l_const_vec_loop([[Args] | al_cons(al_cons(Rest, Acc), Rem)]);
                                     false -> nil
                                 end
                             end;
@@ -3084,13 +3095,13 @@ xa_air_l_unary_h_op(Hn) ->
 % -spec xa_air_l_compound_pair_ops(string()) -> any().
 xa_air_l_compound_pair_ops(Hn) ->
     case (Hn =:= "cadr") of
-        true -> ["h.cdr" | "h.car"];
+        true -> al_cons("h.cdr", "h.car");
         false -> case (Hn =:= "cddr") of
-            true -> ["h.cdr" | "h.cdr"];
+            true -> al_cons("h.cdr", "h.cdr");
             false -> case (Hn =:= "caar") of
-                true -> ["h.car" | "h.car"];
+                true -> al_cons("h.car", "h.car");
                 false -> case (Hn =:= "cdar") of
-                    true -> ["h.car" | "h.cdr"];
+                    true -> al_cons("h.car", "h.cdr");
                     false -> nil
                 end
             end
@@ -3383,7 +3394,7 @@ xa_air_l_rt_builtin(Hn) ->
 %% Left-fold a variadic arithmetic operator over evaluated SSA operands using binary AIR-H instructions.
 xa_air_l_fold_binop_loop(Op, Acc, Vnames, St) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
-        true -> [Acc | St];
+        true -> al_cons(Acc, St);
         false ->
             R = xa_air_l_emit1("v", "val", Op, [[var, Acc], [var, al_car(Vnames)]], St),
             xa_air_l_fold_binop_loop(Op, al_car(R), al_cdr(Vnames), al_cdr(R))
@@ -3392,7 +3403,7 @@ xa_air_l_fold_binop_loop(Op, Acc, Vnames, St) ->
 %% Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions.
 xa_air_l_build_list_loop(RevVs, TailV, St) ->
     case (RevVs =:= nil orelse RevVs =:= []) of
-        true -> [TailV | St];
+        true -> al_cons(TailV, St);
         false ->
             R = xa_air_l_emit1("p", "val", "h.cons", [[var, al_car(RevVs)], [var, TailV]], St),
             xa_air_l_build_list_loop(al_cdr(RevVs), al_car(R), al_cdr(R))
@@ -3401,7 +3412,7 @@ xa_air_l_build_list_loop(RevVs, TailV, St) ->
 %% Sequentially insert evaluated key/value SSA pairs into a map via `h.map.put` instructions.
 xa_air_l_build_map_loop(Vs, CurM, St) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [CurM | St];
+        true -> al_cons(CurM, St);
         false ->
             K = al_car(Vs),
             V = al_nth(1, Vs),
@@ -3462,7 +3473,7 @@ xa_air_l_bind_lex(Nm, SsaVar, Env, St0) ->
     end,
     Sq = xa_air_l_st_setqnames(St),
     case ((Sq =:= nil orelse Sq =:= []) orelse al_null(xa_sb_has_p(Nm, Sq))) of
-        true -> [xa_sb_put(Nm, SsaVar, Env) | St];
+        true -> al_cons(xa_sb_put(Nm, SsaVar, Env), St);
         false ->
             Mid = xa_air_l_st_mutid(St),
             Mkey = (Nm ++ ("@" ++ number_to_string(Mid))),
@@ -3473,13 +3484,13 @@ xa_air_l_bind_lex(Nm, SsaVar, Env, St0) ->
                 xa_sb_put(Mkey, SsaVar, xa_air_l_st_mutvals(St)),
                 al_wrap((Mid + 1))
             ),
-            [Nenv | St1]
+            al_cons(Nenv, St1)
     end.
 
 %% Commit all evaluated parallel `let` bindings into the lexical environment and mutable-variable state.
 xa_air_l_bind_parallel_env_st(Pairs, Env, St) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> [Env | St];
+        true -> al_cons(Env, St);
         false ->
             P = al_car(Pairs),
             Br = xa_air_l_bind_lex(al_car(P), al_cdr(P), Env, St),
@@ -3489,7 +3500,7 @@ xa_air_l_bind_parallel_env_st(Pairs, Env, St) ->
 %% Bind `mv-let`/`bind` target variables to produced SSA values, threading mutable slots for `setq`-assigned names.
 xa_air_l_bind_mv_env_st(Vars, Vnames, Env, St) ->
     case (Vars =:= nil orelse Vars =:= []) of
-        true -> [Env | St];
+        true -> al_cons(Env, St);
         false ->
             Nm = xa_air_l_var_sym_str(al_car(Vars)),
             case (Nm =:= nil orelse Nm =:= []) of
@@ -3530,13 +3541,13 @@ xa_air_l_mut_blk_args_keys(Mkeys, Mvals, Acc) ->
             xa_air_l_mut_blk_args_keys(
                 al_cdr(Mkeys),
                 Mvals,
-                [[
+                al_cons([
                     var,
                     case (Mv =:= nil orelse Mv =:= []) of
                         true -> "";
                         false -> Mv
                     end
-                ] | Acc]
+                ], Acc)
             )
     end.
 
@@ -3609,19 +3620,19 @@ xa_air_l_apply_refine(Bname, RefInfo, Env, St) ->
             OrigV = al_nth(2, RefInfo),
             Kind = al_nth(3, RefInfo),
             Rr = xa_air_l_emit1((Sym ++ "_r"), "val", "h.refine", [[var, OrigV], ['imm-fact', ["kind", Kind]]], St),
-            [xa_sb_put(Sym, al_car(Rr), Env) | al_cdr(Rr)];
-        false -> [Env | St]
+            al_cons(xa_sb_put(Sym, al_car(Rr), Env), al_cdr(Rr));
+        false -> al_cons(Env, St)
     end.
 
 %% Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
 %% recursive iterations enforce declared scalar parameter types identically to function entry.
 xa_air_l_apply_pguards_loop(Vnames, Pguards, St, Acc) ->
     case ((Vnames =:= nil orelse Vnames =:= []) orelse (Pguards =:= nil orelse Pguards =:= [])) of
-        true -> [xa_rev_prepend(Acc, Vnames) | St];
+        true -> al_cons(xa_rev_prepend(Acc, Vnames), St);
         false -> case al_null(al_car(Pguards)) of
-            true -> xa_air_l_apply_pguards_loop(al_cdr(Vnames), al_cdr(Pguards), St, [al_car(Vnames) | Acc]);
+            true -> xa_air_l_apply_pguards_loop(al_cdr(Vnames), al_cdr(Pguards), St, al_cons(al_car(Vnames), Acc));
             false -> R = xa_air_l_emit1("pg", "val", "h.check", [['imm-kind', al_car(Pguards)], [var, al_car(Vnames)]], St),
-            xa_air_l_apply_pguards_loop(al_cdr(Vnames), al_cdr(Pguards), al_cdr(R), [al_car(R) | Acc])
+            xa_air_l_apply_pguards_loop(al_cdr(Vnames), al_cdr(Pguards), al_cdr(R), al_cons(al_car(R), Acc))
         end
     end.
 
@@ -3667,7 +3678,7 @@ xa_air_l_emit_one_retguard(V, Gk, St) ->
             _Th2 = xa_air_l_open_blk(al_car(Btr), nil, ["cold"], _Th1),
             _Th3 = xa_air_l_close_blk(xa_air_mk_term("trap", [['imm-sym', "type"]], nil, nil), _Th2),
             _Th4 = xa_air_l_open_blk(al_car(Bok), nil, nil, _Th3),
-            [al_car(Vvr) | _Th4];
+            al_cons(al_car(Vvr), _Th4);
             false -> case ((is_list(Gk) andalso Gk =/= []) andalso
                 ((al_car(Gk) =:= struct) orelse
                     (al_car(Gk) =:= 'raw-f64-struct') orelse
@@ -3722,10 +3733,10 @@ xa_air_l_emit_one_retguard(V, Gk, St) ->
                 _Th2_1 = xa_air_l_open_blk(al_car(Btr_1), nil, ["cold"], _Th1_1),
                 _Th3_1 = xa_air_l_close_blk(xa_air_mk_term("trap", [['imm-sym', "type"]], nil, nil), _Th2_1),
                 _Th4_1 = xa_air_l_open_blk(al_car(Bok_1), nil, nil, _Th3_1),
-                [V | _Th4_1];
+                al_cons(V, _Th4_1);
                 false -> case ((is_list(Gk) andalso Gk =/= []) andalso (al_car(Gk) =:= pvec)) of
                     true -> xa_air_l_emit_pvec_retguard(V, St);
-                    false -> [V | St]
+                    false -> al_cons(V, St)
                 end
             end
         end
@@ -3823,16 +3834,16 @@ xa_air_l_emit_pvec_retguard(V, St) ->
     _Th2 = xa_air_l_open_blk(al_car(Btr), nil, ["cold"], _Th1),
     _Th3 = xa_air_l_close_blk(xa_air_mk_term("trap", [['imm-sym', "type"]], nil, nil), _Th2),
     _Th4 = xa_air_l_open_blk(al_car(Bok), nil, nil, _Th3),
-    [V | _Th4].
+    al_cons(V, _Th4).
 
 %% Emit return type guards for each non-nil guard slot before a function returns.
 xa_air_l_apply_retguards_loop(Rvars, Rguards, St, Acc) ->
     case ((Rvars =:= nil orelse Rvars =:= []) orelse (Rguards =:= nil orelse Rguards =:= [])) of
-        true -> [xa_rev_prepend(Acc, Rvars) | St];
+        true -> al_cons(xa_rev_prepend(Acc, Rvars), St);
         false -> case al_null(al_car(Rguards)) of
-            true -> xa_air_l_apply_retguards_loop(al_cdr(Rvars), al_cdr(Rguards), St, [al_car(Rvars) | Acc]);
+            true -> xa_air_l_apply_retguards_loop(al_cdr(Rvars), al_cdr(Rguards), St, al_cons(al_car(Rvars), Acc));
             false -> R = xa_air_l_emit_one_retguard(al_car(Rvars), al_car(Rguards), St),
-            xa_air_l_apply_retguards_loop(al_cdr(Rvars), al_cdr(Rguards), al_cdr(R), [al_car(R) | Acc])
+            xa_air_l_apply_retguards_loop(al_cdr(Rvars), al_cdr(Rguards), al_cdr(R), al_cons(al_car(R), Acc))
         end
     end.
 
@@ -3893,21 +3904,21 @@ xa_air_l_emit_catch_exit(Handler, Vres, St) ->
 %% close the block with `ret` in tail position.
 xa_air_l_finish_val(Vres, InTail, WantMv, St) ->
     case ((al_car(Vres) =:= err) orelse (al_car(Vres) =:= term)) of
-        true -> [Vres | St];
+        true -> al_cons(Vres, St);
         false -> case (InTail =:= nil orelse InTail =:= []) of
             true -> Tag = al_car(Vres),
             case ((Tag =:= ok) andalso (WantMv > 1)) of
                 true -> Pr = xa_air_l_pad_vals_loop([al_nth(1, Vres)], WantMv, St, nil),
-                [[mv, al_car(Pr), nil, 1] | al_cdr(Pr)];
+                al_cons([mv, al_car(Pr), nil, 1], al_cdr(Pr));
                 false -> case ((Tag =:= mv) andalso (WantMv =:= 1)) of
                     true -> Vs = al_nth(1, Vres),
                     case (is_list(Vs) andalso Vs =/= []) of
-                        true -> [[ok, al_car(Vs)] | St];
+                        true -> al_cons([ok, al_car(Vs)], St);
                         false ->
                             Nr = xa_air_l_emit_nil(St),
-                            [[ok, al_car(Nr)] | al_cdr(Nr)]
+                            al_cons([ok, al_car(Nr)], al_cdr(Nr))
                     end;
-                    false -> [Vres | St]
+                    false -> al_cons(Vres, St)
                 end
             end;
             false -> Rcnt = xa_air_l_st_retcnt(St),
@@ -3916,10 +3927,10 @@ xa_air_l_finish_val(Vres, InTail, WantMv, St) ->
                 false -> al_nth(1, Vres)
             end,
             Pr_1 = case (Rcnt < 0) of
-                true -> [Vs_1 | St];
+                true -> al_cons(Vs_1, St);
                 false -> case (xa_list_len(Vs_1) < Rcnt) of
                     true -> xa_air_l_pad_vals_loop(Vs_1, Rcnt, St, nil);
-                    false -> [xa_air_l_take_n(Vs_1, Rcnt, nil) | St]
+                    false -> al_cons(xa_air_l_take_n(Vs_1, Rcnt, nil), St)
                 end
             end,
             Rguards = xa_air_l_st_retguards(St),
@@ -3932,7 +3943,7 @@ xa_air_l_finish_val(Vres, InTail, WantMv, St) ->
                 (xa_air_l_rcc_cur_rty(al_cdr(Gr0)) =:= "f64")) of
                 true ->
                     U = xa_air_l_emit1("ur", "f64", "h.f64.unbox", [[var, al_car(al_car(Gr0))]], al_cdr(Gr0)),
-                    [[al_car(U)] | al_cdr(U)];
+                    al_cons([al_car(U)], al_cdr(U));
                 false -> Gr0
             end,
             Rvars = al_car(Gr),
@@ -3946,7 +3957,7 @@ xa_air_l_finish_val(Vres, InTail, WantMv, St) ->
                 false -> nil
             end,
             Term = xa_air_mk_term("ret", xa_air_l_map_vars(Rvars, nil), nil, Attrs),
-            [[term] | xa_air_l_close_blk(Term, St1)]
+            al_cons([term], xa_air_l_close_blk(Term, St1))
         end
     end.
 
@@ -4011,10 +4022,10 @@ xa_air_l_res_to_vars(Vres, WantN, St) ->
     end,
     N = xa_list_len(Vs),
     case (N =:= WantN) of
-        true -> [Vs | St];
+        true -> al_cons(Vs, St);
         false -> case (N < WantN) of
             true -> xa_air_l_pad_vals_loop(Vs, WantN, St, nil);
-            false -> [xa_air_l_take_n(Vs, WantN, nil) | St]
+            false -> al_cons(xa_air_l_take_n(Vs, WantN, nil), St)
         end
     end.
 
@@ -4066,7 +4077,7 @@ xa_air_l_is_cond_default_p(Tst, Env, FnSigs) ->
 %% result values out of each arena.
 xa_air_l_unwind_arenas_loop(N, Vars, St) ->
     case (N =< 0) of
-        true -> [Vars | St];
+        true -> al_cons(Vars, St);
         false -> case (Vars =:= nil orelse Vars =:= []) of
             true -> Nr = xa_air_l_emit_nil(St),
             Er = xa_air_l_emit1("ev", "val", "h.arena.exit", [[var, al_car(Nr)]], al_cdr(Nr)),
@@ -4084,7 +4095,14 @@ xa_air_l_eval_seq(Exprs, Env, InTail, WantMv, Kstk, St) ->
         xa_air_l_return([ok, al_car(Nr)], InTail, WantMv, Kstk, al_cdr(Nr));
         false -> case al_null(al_cdr(Exprs)) of
             true -> xa_air_l_eval(al_car(Exprs), Env, InTail, WantMv, Kstk, St);
-            false -> xa_air_l_eval(al_car(Exprs), Env, nil, 1, [[seq, al_cdr(Exprs), Env, InTail, WantMv] | Kstk], St)
+            false -> xa_air_l_eval(
+                al_car(Exprs),
+                Env,
+                nil,
+                1,
+                al_cons([seq, al_cdr(Exprs), Env, InTail, WantMv], Kstk),
+                St
+            )
         end
     end.
 
@@ -4094,7 +4112,7 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
     case (not ((is_list(Test) andalso Test =/= []) andalso
         al_truthy(xa_air_proper_list_p(Test)) andalso
         is_atom(al_car(Test)))) of
-        true -> xa_air_l_eval(Test, Env, nil, 1, [['cond-val', TrueBlk, FalseBlk, Env] | Kstk], St);
+        true -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St);
         false ->
             Hn0 = symbol_to_string(al_car(Test)),
             IsAlias = xa_bi_alias_p(Hn0),
@@ -4120,7 +4138,7 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                             FalseBlk,
                             true,
                             nil,
-                            [['cond-and-next', Nxt, al_cdr(Args), Env, TrueBlk, FalseBlk, AllowT, AllowF] | Kstk],
+                            al_cons(['cond-and-next', Nxt, al_cdr(Args), Env, TrueBlk, FalseBlk, AllowT, AllowF], Kstk),
                             St1_1
                         )
                     end
@@ -4141,17 +4159,26 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                                 Nxt_1,
                                 nil,
                                 true,
-                                [['cond-or-next', Nxt_1, al_cdr(Args), Env, TrueBlk, FalseBlk, AllowT, AllowF] | Kstk],
+                                al_cons(['cond-or-next', Nxt_1, al_cdr(Args), Env, TrueBlk, FalseBlk, AllowT, AllowF], Kstk),
                                 St1_3
                             )
                         end
                     end;
                     false -> case ((not al_truthy(IsAlias)) andalso (not al_truthy(xa_air_l_kw_free_p(Hn, Env, FnSigs)))) of
-                        true -> xa_air_l_eval(Test, Env, nil, 1, [['cond-val', TrueBlk, FalseBlk, Env] | Kstk], St);
+                        true -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St);
                         false -> case ((Hn =:= "not") andalso (xa_list_len(Args) =:= 1)) of
-                            true -> xa_air_l_eval_cond(al_car(Args), Env, FalseBlk, TrueBlk, AllowF, AllowT, [['cond-swap'] | Kstk], St);
+                            true -> xa_air_l_eval_cond(
+                                al_car(Args),
+                                Env,
+                                FalseBlk,
+                                TrueBlk,
+                                AllowF,
+                                AllowT,
+                                al_cons(['cond-swap'], Kstk),
+                                St
+                            );
                             false -> case ((Hn =:= "null") andalso (xa_list_len(Args) =:= 1)) of
-                                true -> xa_air_l_eval(al_car(Args), Env, nil, 1, [['cond-null', TrueBlk, FalseBlk, Env] | Kstk], St);
+                                true -> xa_air_l_eval(al_car(Args), Env, nil, 1, al_cons(['cond-null', TrueBlk, FalseBlk, Env], Kstk), St);
                                 false -> case ((not al_null(xa_air_l_cmp_op(Hn))) andalso (xa_list_len(Args) =:= 2)) of
                                     true -> Cop = xa_air_l_cmp_op(Hn),
                                     xa_air_l_eval(
@@ -4159,7 +4186,7 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                                         Env,
                                         nil,
                                         1,
-                                        [['cond-cmp-l', Cop, al_nth(1, Args), Env, TrueBlk, FalseBlk] | Kstk],
+                                        al_cons(['cond-cmp-l', Cop, al_nth(1, Args), Env, TrueBlk, FalseBlk], Kstk),
                                         St
                                     );
                                     false -> case ((not al_null(xa_air_l_pred_kind(Hn))) andalso (xa_list_len(Args) =:= 1)) of
@@ -4175,8 +4202,8 @@ xa_air_l_eval_cond(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                                                 end;
                                             false -> nil
                                         end,
-                                        xa_air_l_eval(A0, Env, nil, 1, [['cond-is', Pk, RefSym, TrueBlk, FalseBlk, Env] | Kstk], St);
-                                        false -> xa_air_l_eval(Test, Env, nil, 1, [['cond-val', TrueBlk, FalseBlk, Env] | Kstk], St)
+                                        xa_air_l_eval(A0, Env, nil, 1, al_cons(['cond-is', Pk, RefSym, TrueBlk, FalseBlk, Env], Kstk), St);
+                                        false -> xa_air_l_eval(Test, Env, nil, 1, al_cons(['cond-val', TrueBlk, FalseBlk, Env], Kstk), St)
                                     end
                                 end
                             end
@@ -4242,7 +4269,7 @@ xa_air_l_step_case_clause(Cls, Subj, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) 
                 [ok, al_car(Nr)],
                 InTail,
                 WantMv,
-                [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                 al_cdr(Nr)
             );
         false ->
@@ -4259,7 +4286,7 @@ xa_air_l_step_case_clause(Cls, Subj, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) 
                             Env,
                             InTail,
                             WantMv,
-                            [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                            al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                             St
                         );
                         false -> case ((is_list(Hd) andalso Hd =/= []) andalso (not al_truthy(xa_air_proper_list_p(Hd)))) of
@@ -4285,7 +4312,7 @@ xa_air_l_step_case_clause(Cls, Subj, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) 
                                         HitB,
                                         NxtB,
                                         Env,
-                                        [['case-after-keys', HitB, NxtB, Body, Rem, Subj, Env, InTail, WantMv, Jblk, Jcnt] | Kstk],
+                                        al_cons(['case-after-keys', HitB, NxtB, Body, Rem, Subj, Env, InTail, WantMv, Jblk, Jcnt], Kstk),
                                         St1
                                     )
                             end
@@ -4304,7 +4331,7 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                 [ok, al_car(Nr)],
                 InTail,
                 WantMv,
-                [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                 al_cdr(Nr)
             );
         false ->
@@ -4323,7 +4350,7 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                                     [ok, al_car(Tr)],
                                     InTail,
                                     WantMv,
-                                    [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                                    al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                                     al_cdr(Tr)
                                 );
                             false ->
@@ -4332,7 +4359,7 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                                     Env,
                                     InTail,
                                     WantMv,
-                                    [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                                    al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                                     St
                                 )
                         end;
@@ -4342,11 +4369,18 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                                 Env,
                                 InTail,
                                 WantMv,
-                                [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                                al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                                 St
                             );
                             false -> case (Body =:= nil orelse Body =:= []) of
-                                true -> xa_air_l_eval(Tst, Env, nil, 1, [['cond-1test', Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk], St);
+                                true -> xa_air_l_eval(
+                                    Tst,
+                                    Env,
+                                    nil,
+                                    1,
+                                    al_cons(['cond-1test', Rem, Env, InTail, WantMv, Jblk, Jcnt], Kstk),
+                                    St
+                                );
                                 false -> Brt = xa_air_l_fresh_blk("cth_", St),
                                 ThnB = al_car(Brt),
                                 Bre = xa_air_l_fresh_blk("cel_", al_cdr(Brt)),
@@ -4359,7 +4393,7 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                                     ElsB,
                                     true,
                                     true,
-                                    [['cond-after-test', ThnB, ElsB, Body, Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk],
+                                    al_cons(['cond-after-test', ThnB, ElsB, Body, Rem, Env, InTail, WantMv, Jblk, Jcnt], Kstk),
                                     St1
                                 )
                             end
@@ -4486,7 +4520,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                     true -> xa_air_l_retcnt_capacity(Rcnt);
                                                                     false -> WantMv_1
                                                                 end,
-                                                                CallArgs = [['imm-sym', RtName] | xa_air_l_map_vars(Vnames, nil)],
+                                                                CallArgs = al_cons(['imm-sym', RtName], xa_air_l_map_vars(Vnames, nil)),
                                                                 Tg = xa_air_l_tail_retguard_kind(St1),
                                                                 TgOk = ((Tg =:= nil orelse Tg =:= []) orelse is_list(Tg)),
                                                                 case ((RtName =:= "rt_b_funcall") andalso
@@ -4504,7 +4538,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                             false -> nil
                                                                         end,
                                                                         A1 = case is_list(Tg) of
-                                                                            true -> [["ret-guard", Tg] | A0];
+                                                                            true -> al_cons(["ret-guard", Tg], A0);
                                                                             false -> A0
                                                                         end,
                                                                         St2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", xa_air_l_map_vars(Vnames, nil), nil, A1), St1),
@@ -4515,7 +4549,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                             (xa_air_l_st_adepth(St1) =:= 0) andalso
                                                                             al_null(xa_air_l_st_cstack(St1))) of
                                                                             true -> A1_1 = case is_list(Tg) of
-                                                                                true -> [["ret-guard", Tg] | Attrs];
+                                                                                true -> al_cons(["ret-guard", Tg], Attrs);
                                                                                 false -> Attrs
                                                                             end,
                                                                             St2_1 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", CallArgs, nil, A1_1), St1),
@@ -4543,7 +4577,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                             xa_air_l_cont([term], Kstk, St1_1);
                                                                         false ->
                                                                             St1_2 = xa_air_l_close_blk(
-                                                                                xa_air_mk_term("trap", [['imm-sym', "user"] | xa_air_l_map_vars(Vnames, nil)], nil, nil),
+                                                                                xa_air_mk_term("trap", al_cons(['imm-sym', "user"], xa_air_l_map_vars(Vnames, nil)), nil, nil),
                                                                                 St
                                                                             ),
                                                                             xa_air_l_cont([term], Kstk, St1_2)
@@ -4568,7 +4602,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                             "rr",
                                                                                             "val",
                                                                                             "call.rt",
-                                                                                            [['imm-sym', "rt_b_vec_ref"] | xa_air_l_map_vars(Vnames, nil)],
+                                                                                            al_cons(['imm-sym', "rt_b_vec_ref"], xa_air_l_map_vars(Vnames, nil)),
                                                                                             St
                                                                                         ),
                                                                                         xa_air_l_return([ok, al_car(R_19)], al_nth(1, Data), al_nth(2, Data), Kstk, al_cdr(R_19))
@@ -4587,7 +4621,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                                 "rr",
                                                                                                 "val",
                                                                                                 "call.rt",
-                                                                                                [['imm-sym', "rt_b_vec_ref"] | xa_air_l_map_vars(Vnames, nil)],
+                                                                                                al_cons(['imm-sym', "rt_b_vec_ref"], xa_air_l_map_vars(Vnames, nil)),
                                                                                                 St
                                                                                             ),
                                                                                             xa_air_l_return([ok, al_car(R_21)], al_nth(1, Data), al_nth(2, Data), Kstk, al_cdr(R_21))
@@ -4614,7 +4648,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                             false -> nil
                                                                                         end,
                                                                                         Cvr = case ((Rcc =:= nil orelse Rcc =:= []) orelse al_truthy(SelfP)) of
-                                                                                            true -> [xa_air_l_map_vars(Vnames, nil) | St00];
+                                                                                            true -> al_cons(xa_air_l_map_vars(Vnames, nil), St00);
                                                                                             false -> xa_air_l_rcc_conv_args(Vnames, al_car(Rcc), St00, nil)
                                                                                         end,
                                                                                         Vargs = al_car(Cvr),
@@ -4632,11 +4666,11 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                                 false -> case al_truthy(SelfP) of
                                                                                                     true -> Pguards = xa_air_l_st_pguards(St0),
                                                                                                     Pgr = case (Pguards =:= nil orelse Pguards =:= []) of
-                                                                                                        true -> [Vnames | St0];
+                                                                                                        true -> al_cons(Vnames, St0);
                                                                                                         false -> xa_air_l_apply_pguards_loop(Vnames, Pguards, St0, nil)
                                                                                                     end,
                                                                                                     Sr = case (Rcc =:= nil orelse Rcc =:= []) of
-                                                                                                        true -> [xa_air_l_map_vars(al_car(Pgr), nil) | al_cdr(Pgr)];
+                                                                                                        true -> al_cons(xa_air_l_map_vars(al_car(Pgr), nil), al_cdr(Pgr));
                                                                                                         false -> xa_air_l_rcc_conv_args(al_car(Pgr), al_car(Rcc), al_cdr(Pgr), nil)
                                                                                                     end,
                                                                                                     Cvargs = al_car(Sr),
@@ -4650,19 +4684,19 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                                         ((Retcnt =:= xa_air_l_st_retcnt(St0)) orelse
                                                                                                             ((Retcnt >= 0) andalso
                                                                                                                 ((xa_air_l_st_retcnt(St0) < 0) orelse (Retcnt =< xa_air_l_st_retcnt(St0)))))) of
-                                                                                                        true -> St1_3 = xa_air_l_close_blk(xa_air_mk_term("tailcall", [['imm-sym', Fname] | Vargs], nil, nil), St0),
+                                                                                                        true -> St1_3 = xa_air_l_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, nil), St0),
                                                                                                         xa_air_l_cont([term], Kstk, St1_3);
                                                                                                         false -> case (al_truthy(EffTail) andalso is_list(Tg_1) andalso al_truthy(RtyOk)) of
                                                                                                             true -> St1_4 = xa_air_l_close_blk(
-                                                                                                                xa_air_mk_term("tailcall", [['imm-sym', Fname] | Vargs], nil, [["ret-guard", Tg_1]]),
+                                                                                                                xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, [["ret-guard", Tg_1]]),
                                                                                                                 St0
                                                                                                             ),
                                                                                                             xa_air_l_cont([term], Kstk, St1_4);
                                                                                                             false -> case (Retcnt =:= 0) of
-                                                                                                                true -> St1_5 = xa_air_l_emit_0("call", [['imm-sym', Fname] | Vargs], St0),
+                                                                                                                true -> St1_5 = xa_air_l_emit_0("call", al_cons(['imm-sym', Fname], Vargs), St0),
                                                                                                                 xa_air_l_return([mv, nil], InTail_2, WantMv_2, Kstk, St1_5);
                                                                                                                 false -> case ((Retcnt =:= 1) andalso (CalleeRty =:= "f64")) of
-                                                                                                                    true -> R_22 = xa_air_l_emit1("rf", "f64", "call", [['imm-sym', Fname] | Vargs], St0),
+                                                                                                                    true -> R_22 = xa_air_l_emit1("rf", "f64", "call", al_cons(['imm-sym', Fname], Vargs), St0),
                                                                                                                     B = xa_air_l_emit1_facts(
                                                                                                                         "r",
                                                                                                                         "val",
@@ -4687,15 +4721,15 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                                                             false -> nil
                                                                                                                         end,
                                                                                                                         R_23 = case (Rfact =:= nil orelse Rfact =:= []) of
-                                                                                                                            true -> xa_air_l_emit1("r", "val", "call", [['imm-sym', Fname] | Vargs], St0);
-                                                                                                                            false -> xa_air_l_emit1_facts("r", "val", "call", [['imm-sym', Fname] | Vargs], [Rfact], St0)
+                                                                                                                            true -> xa_air_l_emit1("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), St0);
+                                                                                                                            false -> xa_air_l_emit1_facts("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), [Rfact], St0)
                                                                                                                         end,
                                                                                                                         xa_air_l_return([ok, al_car(R_23)], InTail_2, WantMv_2, Kstk, al_cdr(R_23));
                                                                                                                         false -> R_24 = xa_air_l_emit_mv(
                                                                                                                             "r",
                                                                                                                             xa_air_l_retcnt_capacity(Retcnt),
                                                                                                                             "call",
-                                                                                                                            [['imm-sym', Fname] | Vargs],
+                                                                                                                            al_cons(['imm-sym', Fname], Vargs),
                                                                                                                             case (al_truthy(al_nth(6, Data)) andalso (Retcnt >= 2)) of
                                                                                                                                 true -> [["mv-exact", true]];
                                                                                                                                 false -> nil
@@ -4746,7 +4780,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                                                 true -> xa_air_l_cont([err, "air-lower: h.mv.call exceeds max 8 return values"], Kstk, St0_1);
                                                                                                 false -> case (al_truthy(EffTail_1) andalso ((Tg_2 =:= nil orelse Tg_2 =:= []) orelse is_list(Tg_2))) of
                                                                                                     true -> Tattrs = case is_list(Tg_2) of
-                                                                                                        true -> [["ret-guard", Tg_2] | Cattrs];
+                                                                                                        true -> al_cons(["ret-guard", Tg_2], Cattrs);
                                                                                                         false -> Cattrs
                                                                                                     end,
                                                                                                     St1_6 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", Vargs_1, nil, Tattrs), St0_1),
@@ -4793,7 +4827,7 @@ xa_air_l_eval_args_last(Exprs, LastVs, Env, Tag, Data, Kstk, St) ->
                 Env,
                 nil,
                 1,
-                [['args-next', al_cdr(Exprs), Env, nil, Tag, Data, LastVs] | Kstk],
+                al_cons(['args-next', al_cdr(Exprs), Env, nil, Tag, Data, LastVs], Kstk),
                 St
             )
     end.
@@ -5057,7 +5091,16 @@ xa_air_l_eval_thread_step(Step, LastV, Env, InTail, WantMv, Kstk, St) ->
     end,
     Argc = al_wrap((xa_list_len(ExplicitArgs) + 1)),
     case (not is_atom(Hd)) of
-        true -> xa_air_l_eval_args_last([Hd | ExplicitArgs], [LastV], Env, 'call-clo', [InTail, WantMv], Kstk, St);
+        true ->
+            xa_air_l_eval_args_last(
+                al_cons(Hd, ExplicitArgs),
+                [LastV],
+                Env,
+                'call-clo',
+                [InTail, WantMv],
+                Kstk,
+                St
+            );
         false ->
             FnName = symbol_to_string(Hd),
             Pr = xa_air_l_plan_call_opts(
@@ -5077,7 +5120,7 @@ xa_air_l_eval_thread_step(Step, LastV, Env, InTail, WantMv, Kstk, St) ->
                     Tag = al_nth(0, Plan),
                     Data = al_nth(1, Plan),
                     case (Tag =:= 'call-clo-sym') of
-                        true -> xa_air_l_eval_args_last([Hd | ExplicitArgs], [LastV], Env, 'call-clo', Data, Kstk, St);
+                        true -> xa_air_l_eval_args_last(al_cons(Hd, ExplicitArgs), [LastV], Env, 'call-clo', Data, Kstk, St);
                         false -> xa_air_l_eval_args_last(ExplicitArgs, [LastV], Env, Tag, Data, Kstk, St)
                     end
             end
@@ -5093,10 +5136,10 @@ xa_air_l_push_list_items(Xs, ItemTag, Extra, Acc) ->
                 al_cdr(Xs),
                 ItemTag,
                 Extra,
-                [case (ItemTag =:= nil orelse ItemTag =:= []) of
+                al_cons(case (ItemTag =:= nil orelse ItemTag =:= []) of
                     true -> al_car(Xs);
                     false -> [al_car(Xs), Extra]
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -5111,7 +5154,7 @@ xa_air_l_push_cond_scan(Cls, Acc) ->
                 false ->
                     xa_air_l_push_cond_scan(
                         al_cdr(Cls),
-                        xa_air_l_push_list_items(al_cdr(Cl), nil, nil, [al_car(Cl) | Acc])
+                        xa_air_l_push_list_items(al_cdr(Cl), nil, nil, al_cons(al_car(Cl), Acc))
                     )
             end
     end.
@@ -5154,13 +5197,13 @@ xa_air_l_scan_setq_loop(Stk, Acc) ->
                                 false -> xa_sb_put(Nm, true, Acc)
                             end,
                             Nstk = case al_pairp(al_cdr(Args)) of
-                                true -> [al_nth(1, Args) | Rem];
+                                true -> al_cons(al_nth(1, Args), Rem);
                                 false -> Rem
                             end,
                             xa_air_l_scan_setq_loop(Nstk, Nacc);
                             false -> case (Hn =:= "case") of
                                 true -> Nstk_1 = case (is_list(Args) andalso Args =/= []) of
-                                    true -> [al_car(Args) | xa_air_l_push_case_scan(al_cdr(Args), Rem)];
+                                    true -> al_cons(al_car(Args), xa_air_l_push_case_scan(al_cdr(Args), Rem));
                                     false -> Rem
                                 end,
                                 xa_air_l_scan_setq_loop(Nstk_1, Acc);
@@ -5188,20 +5231,20 @@ xa_air_l_scan_setq_names(Body) ->
 xa_air_l_push_bound_all(Xs, Bnd, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xa_air_l_push_bound_all(al_cdr(Xs), Bnd, [[al_car(Xs), Bnd] | Acc])
+        false -> xa_air_l_push_bound_all(al_cdr(Xs), Bnd, al_cons([al_car(Xs), Bnd], Acc))
     end.
 
 %% Queue `let`/`let*` RHS expressions with their active bound-name set and return the extended sequential
 %% binding set.
 xa_air_l_push_let_bnd(Bs, SeqP, Bnd, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
-        true -> [Bnd | Acc];
+        true -> al_cons(Bnd, Acc);
         false ->
             Bn = xa_air_l_let_bind_name(al_car(Bs)),
             case (Bn =:= nil orelse Bn =:= []) of
                 true -> xa_air_l_push_let_bnd(al_cdr(Bs), SeqP, Bnd, Acc);
                 false ->
-                    S1 = [[al_nth(1, Bn), Bnd] | Acc],
+                    S1 = al_cons([al_nth(1, Bn), Bnd], Acc),
                     Nb = case al_truthy(SeqP) of
                         true -> xa_sb_put(al_car(Bn), true, Bnd);
                         false -> Bnd
@@ -5222,7 +5265,7 @@ xa_air_l_push_cond_bnd(Cls, Bnd, Acc) ->
                     xa_air_l_push_cond_bnd(
                         al_cdr(Cls),
                         Bnd,
-                        xa_air_l_push_bound_all(al_cdr(Cl), Bnd, [[al_car(Cl), Bnd] | Acc])
+                        xa_air_l_push_bound_all(al_cdr(Cl), Bnd, al_cons([al_car(Cl), Bnd], Acc))
                     )
             end
     end.
@@ -5275,11 +5318,11 @@ xa_air_l_collect_mkeys_loop(Stk, Env, Seen, AccRev) ->
                                 false -> Seen
                             end,
                             Nacc = case al_truthy(AddP) of
-                                true -> [Mkey | AccRev];
+                                true -> al_cons(Mkey, AccRev);
                                 false -> AccRev
                             end,
                             Nstk = case al_pairp(al_cdr(Args)) of
-                                true -> [[al_nth(1, Args), Bnd] | Rem];
+                                true -> al_cons([al_nth(1, Args), Bnd], Rem);
                                 false -> Rem
                             end,
                             xa_air_l_collect_mkeys_loop(Nstk, Env, Nseen, Nacc);
@@ -5307,7 +5350,7 @@ xa_air_l_collect_mkeys_loop(Stk, Env, Seen, AccRev) ->
                                         true -> xa_air_l_collect_mkeys_loop(Rem, Env, Seen, AccRev);
                                         false ->
                                             Nbnd_1 = xa_air_l_bind_sym_names(al_car(Args), Bnd),
-                                            S1 = [[al_nth(1, Args), Bnd] | Rem],
+                                            S1 = al_cons([al_nth(1, Args), Bnd], Rem),
                                             xa_air_l_collect_mkeys_loop(
                                                 xa_air_l_push_bound_all(al_cdr(al_cdr(Args)), Nbnd_1, S1),
                                                 Env,
@@ -5317,7 +5360,7 @@ xa_air_l_collect_mkeys_loop(Stk, Env, Seen, AccRev) ->
                                     end;
                                     false -> case (Hn =:= "case") of
                                         true -> Nstk_1 = case (is_list(Args) andalso Args =/= []) of
-                                            true -> [[al_car(Args), Bnd] | xa_air_l_push_case_bnd(al_cdr(Args), Bnd, Rem)];
+                                            true -> al_cons([al_car(Args), Bnd], xa_air_l_push_case_bnd(al_cdr(Args), Bnd, Rem));
                                             false -> Rem
                                         end,
                                         xa_air_l_collect_mkeys_loop(Nstk_1, Env, Seen, AccRev);
@@ -5342,7 +5385,7 @@ xa_air_l_union_mkeys_loop(Xs, Seen, AccRev) ->
             K = al_car(Xs),
             case al_truthy(xa_sb_has_p(K, Seen)) of
                 true -> xa_air_l_union_mkeys_loop(al_cdr(Xs), Seen, AccRev);
-                false -> xa_air_l_union_mkeys_loop(al_cdr(Xs), xa_sb_put(K, true, Seen), [K | AccRev])
+                false -> xa_air_l_union_mkeys_loop(al_cdr(Xs), xa_sb_put(K, true, Seen), al_cons(K, AccRev))
             end
     end.
 
@@ -5364,7 +5407,7 @@ xa_air_l_push_thread_bnd(Steps, Bnd, Acc) ->
         false ->
             S = al_car(Steps),
             S1 = case is_atom(S) of
-                true -> [[S, Bnd] | Acc];
+                true -> al_cons([S, Bnd], Acc);
                 false -> case ((is_list(S) andalso S =/= []) andalso al_truthy(xa_air_proper_list_p(S))) of
                     true -> xa_air_l_push_bound_all(S, Bnd, Acc);
                     false -> Acc
@@ -5392,7 +5435,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
                         case (not (Ev =:= nil orelse Ev =:= [])) of
                             true ->
                                 Ssa = xa_air_l_lookup_var(Ev, St),
-                                xa_air_l_free_vars_loop(Rem, Env, St, xa_sb_put(Nm, true, Seen), [[Nm | Ssa] | AccRev]);
+                                xa_air_l_free_vars_loop(Rem, Env, St, xa_sb_put(Nm, true, Seen), al_cons(al_cons(Nm, Ssa), AccRev));
                             false -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev)
                         end;
                     false -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev)
@@ -5443,7 +5486,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
                                             true -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev);
                                             false ->
                                                 Nbnd_2 = xa_air_l_bind_sym_names(al_car(Args), Bnd),
-                                                S1 = [[al_nth(1, Args), Bnd] | Rem],
+                                                S1 = al_cons([al_nth(1, Args), Bnd], Rem),
                                                 xa_air_l_free_vars_loop(
                                                     xa_air_l_push_bound_all(al_cdr(al_cdr(Args)), Nbnd_2, S1),
                                                     Env,
@@ -5454,7 +5497,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
                                         end;
                                         false -> case (Hn =:= "case") of
                                             true -> Nstk = case (is_list(Args) andalso Args =/= []) of
-                                                true -> [[al_car(Args), Bnd] | xa_air_l_push_case_bnd(al_cdr(Args), Bnd, Rem)];
+                                                true -> al_cons([al_car(Args), Bnd], xa_air_l_push_case_bnd(al_cdr(Args), Bnd, Rem));
                                                 false -> Rem
                                             end,
                                             xa_air_l_free_vars_loop(Nstk, Env, St, Seen, AccRev);
@@ -5465,7 +5508,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
                                                         true -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev);
                                                         false ->
                                                             xa_air_l_free_vars_loop(
-                                                                [[al_car(Args), Bnd] | xa_air_l_push_thread_bnd(al_cdr(Args), Bnd, Rem)],
+                                                                al_cons([al_car(Args), Bnd], xa_air_l_push_thread_bnd(al_cdr(Args), Bnd, Rem)),
                                                                 Env,
                                                                 St,
                                                                 Seen,
@@ -5525,7 +5568,7 @@ xa_air_l_bind_body_params_mut(RawPnames, Bnames, Env, BparamsAcc, St) ->
                 al_cdr(RawPnames),
                 al_cdr(Bnames),
                 al_car(Br),
-                [[Bnm, "val", nil] | BparamsAcc],
+                al_cons([Bnm, "val", nil], BparamsAcc),
                 al_cdr(Br)
             )
     end.
@@ -5534,7 +5577,7 @@ xa_air_l_bind_body_params_mut(RawPnames, Bnames, Env, BparamsAcc, St) ->
 %% variables into the lambda entry environment.
 xa_air_l_emit_lam_caps_loop(Caps, SelfClo, Idx, Env, St) ->
     case (Caps =:= nil orelse Caps =:= []) of
-        true -> [Env | St];
+        true -> al_cons(Env, St);
         false ->
             OrigNm = al_car(al_car(Caps)),
             Off = al_wrap((36 + al_wrap((8 * Idx)))),
@@ -5547,7 +5590,7 @@ xa_air_l_emit_lam_caps_loop(Caps, SelfClo, Idx, Env, St) ->
 xa_air_l_fresh_lam_name(RootFn, LamId, FnSigs) ->
     Cand = xa_cat4("__air_lam_", RootFn, "_", number_to_string(LamId)),
     case al_null(xa_sb_has_p(Cand, FnSigs)) of
-        true -> [Cand | al_wrap((LamId + 1))];
+        true -> al_cons(Cand, al_wrap((LamId + 1)));
         false -> xa_air_l_fresh_lam_name(RootFn, al_wrap((LamId + 1)), FnSigs)
     end.
 
@@ -5555,18 +5598,18 @@ xa_air_l_fresh_lam_name(RootFn, LamId, FnSigs) ->
 xa_air_l_cap_vars_loop(Caps, Acc) ->
     case (Caps =:= nil orelse Caps =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cap_vars_loop(al_cdr(Caps), [[var, al_cdr(al_car(Caps))] | Acc])
+        false -> xa_air_l_cap_vars_loop(al_cdr(Caps), al_cons([var, al_cdr(al_car(Caps))], Acc))
     end.
 
 %% Lambda-lift an anonymous `(lambda params body...)` into a top-level AIR function, record it in module
 %% state, and emit `h.clo.new` with its captures.
 xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
     case (not al_truthy(xa_air_proper_list_p(Pforms))) of
-        true -> [xa_air_err("air-lower: lambda params must be proper list") | St];
+        true -> al_cons(xa_air_err("air-lower: lambda params must be proper list"), St);
         false ->
             Pr = xa_air_l_parse_params_full(Pforms),
             case al_truthy(xa_air_err_p(Pr)) of
-                true -> [Pr | St];
+                true -> al_cons(Pr, St);
                 false ->
                     Pinfo = al_cdr(Pr),
                     Params = al_nth(0, Pinfo),
@@ -5574,9 +5617,9 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                     RawPnames = al_nth(2, Pinfo),
                     Body = xa_air_l_strip_contracts(Body0),
                     case (xa_list_len(Params) > 1030) of
-                        true -> [xa_air_err("air-lower: Too many call arguments (max 1030)") | St];
+                        true -> al_cons(xa_air_err("air-lower: Too many call arguments (max 1030)"), St);
                         false -> case (Body =:= nil orelse Body =:= []) of
-                            true -> [xa_air_err("air-lower: empty lambda body") | St];
+                            true -> al_cons(xa_air_err("air-lower: empty lambda body"), St);
                             false -> Bnd0 = xa_air_l_seed_param_names_set(RawPnames, #{}),
                             Caps = xa_air_l_free_vars_loop(xa_air_l_push_bound_all(Body, Bnd0, nil), Env, St, #{}, nil),
                             FnSigs0 = xa_air_l_st_fnsigs(St),
@@ -5597,7 +5640,7 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                             NlamId = al_cdr(Lnr),
                             Retcnt = xa_air_l_infer_fn_retcnt(Body, xa_append_fast(RawPnames, Caps), xa_air_l_fnsigs_to_retmap(FnSigs0)),
                             case (Retcnt > 8) of
-                                true -> [xa_air_err("values: more than 8 return values not supported") | St];
+                                true -> al_cons(xa_air_err("values: more than 8 return values not supported"), St);
                                 false ->
                                     HasPguards = xa_air_l_has_nonnil_p(Pguards),
                                     SelfTgt = case al_truthy(HasPguards) of
@@ -5625,7 +5668,7 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                                     ),
                                     StEnt0 = xa_air_l_open_blk("entry", Params, nil, StLam1),
                                     CapRes = case (Caps =:= nil orelse Caps =:= []) of
-                                        true -> [#{} | StEnt0];
+                                        true -> al_cons(#{}, StEnt0);
                                         false ->
                                             Scr = xa_air_l_emit1("sclo", "val", "l.clo.self", nil, StEnt0),
                                             xa_air_l_emit_lam_caps_loop(Caps, al_car(Scr), 0, #{}, al_cdr(Scr))
@@ -5635,7 +5678,7 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                                     Prep = case (not al_truthy(HasPguards)) of
                                         true ->
                                             Se = xa_air_l_seed_param_env_mut(Params, RawPnames, Env1, Used0, StEnt1),
-                                            [al_nth(0, Se) | al_nth(2, Se)];
+                                            al_cons(al_nth(0, Se), al_nth(2, Se));
                                         false ->
                                             Gr = xa_air_l_emit_param_guards_loop(Params, Pguards, StEnt1, nil),
                                             Gvars = al_car(Gr),
@@ -5645,13 +5688,13 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                                             BpSpecs = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(Bpnames, nil), nil),
                                             St2 = xa_air_l_open_blk_mut("body_0", BpSpecs, nil, al_cdr(Bvr)),
                                             Bb = xa_air_l_bind_body_params_mut(RawPnames, Bpnames, Env1, nil, St2),
-                                            [al_nth(0, Bb) | al_nth(2, Bb)]
+                                            al_cons(al_nth(0, Bb), al_nth(2, Bb))
                                     end,
                                     Res = xa_air_l_eval_seq(Body, al_car(Prep), true, xa_air_l_retcnt_capacity(Retcnt), nil, al_cdr(Prep)),
                                     Vres = al_car(Res),
                                     StEnd = al_cdr(Res),
                                     case (al_car(Vres) =:= err) of
-                                        true -> [xa_air_err(al_nth(1, Vres)) | St];
+                                        true -> al_cons(xa_air_err(al_nth(1, Vres)), St);
                                         false ->
                                             RawBlks = lists:reverse(xa_air_l_st_fblks(StEnd)),
                                             Bi = xa_air_l_build_blks_loop(RawBlks, 0, xa_air_l_st_loophdr(StEnd), SelfTgt, nil, #{}, nil, 0, #{}),
@@ -5673,13 +5716,13 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                                                 end
                                             ),
                                             FnSigs1 = xa_sb_put(LamName, [xa_list_len(Params), Retcnt, LamCaps], xa_air_l_st_fnsigs(StEnd)),
-                                            Nlifted = [LamFn | xa_air_l_st_lifted(StEnd)],
+                                            Nlifted = al_cons(LamFn, xa_air_l_st_lifted(StEnd)),
                                             StBack = xa_air_l_st_restore_lam(St, StEnd, FnSigs1, Nlifted),
                                             Cattrs = xa_air_l_caps_attrs(LamCaps),
                                             StCap = xa_air_l_st_add_cap(StBack, LamCaps),
-                                            CloArgs = [['imm-sym', LamName] | xa_air_l_cap_vars_loop(Caps, nil)],
+                                            CloArgs = al_cons(['imm-sym', LamName], xa_air_l_cap_vars_loop(Caps, nil)),
                                             Cr = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", CloArgs, Cattrs, StCap),
-                                            [xa_air_ok(al_car(Cr)) | al_cdr(Cr)]
+                                            al_cons(xa_air_ok(al_car(Cr)), al_cdr(Cr))
                                     end
                             end
                         end
@@ -5692,12 +5735,12 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
 %% whose box H->L lowering then elides.
 xa_air_l_unbox_f64_loop(Vnames, St, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false ->
             V = al_car(Vnames),
             Cr = xa_air_l_emit1("fc", "val", "h.check", [['imm-kind', "f64"], [var, V]], St),
             Ur = xa_air_l_emit1("fu", "f64", "h.f64.unbox", [[var, al_car(Cr)]], al_cdr(Cr)),
-            xa_air_l_unbox_f64_loop(al_cdr(Vnames), al_cdr(Ur), [al_car(Ur) | Acc])
+            xa_air_l_unbox_f64_loop(al_cdr(Vnames), al_cdr(Ur), al_cons(al_car(Ur), Acc))
     end.
 
 %% Store unboxed `f64` or `i64` field values sequentially at byte offsets `16 + 8*i` of a freshly
@@ -5746,7 +5789,7 @@ xa_air_l_emit_raw_f64_struct(TagQ, Vnames, St) ->
 %% raw-i64-struct fields.
 xa_air_l_unbox_i64_loop(Vnames, St, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false ->
             V = al_car(Vnames),
             Wr = xa_air_l_emit1("iw", "i64", "l.val.bits", [[var, V]], St),
@@ -5794,7 +5837,7 @@ xa_air_l_unbox_i64_loop(Vnames, St, Acc) ->
             ),
             Rvr = xa_air_l_fresh_val("iru_", St5),
             St6 = xa_air_l_open_blk(al_car(Bd), [[al_car(Rvr), "i64", nil]], nil, al_cdr(Rvr)),
-            xa_air_l_unbox_i64_loop(al_cdr(Vnames), St6, [al_car(Rvr) | Acc])
+            xa_air_l_unbox_i64_loop(al_cdr(Vnames), St6, al_cons(al_car(Rvr), Acc))
     end.
 
 %% Lower `__xa_raw_i64_struct`: unbox i64 fields, allocate a subtag-152 object, store its tag and unboxed
@@ -5886,7 +5929,7 @@ xa_air_l_emit_raw_known_i64_ref(ObjV, Ci, St) ->
         al_cdr(Bvr)
     ),
     Resr = xa_air_l_fresh_val("rr_", St4),
-    [al_car(Resr) | xa_air_l_open_blk(al_car(Bj), [[al_car(Resr), "val", nil]], nil, al_cdr(Resr))].
+    al_cons(al_car(Resr), xa_air_l_open_blk(al_car(Bj), [[al_car(Resr), "val", nil]], nil, al_cdr(Resr))).
 
 %% Field count of the raw struct (subtag `sub`) that symbol `e` names in `env` when it is a struct parameter whose
 %% guard dominates the whole body (or was elided as proven): the third table of the function's FBIP slot. Else nil.
@@ -5920,7 +5963,7 @@ xa_air_l_known_struct_map(Kst, Env, Acc) ->
                 al_cdr(Kst),
                 Env,
                 case (is_list(Vh) andalso is_number(al_nth(1, al_car(Kst)))) of
-                    true -> xa_sb_put(Vh, [al_nth(1, al_car(Kst)) | al_nth(2, al_car(Kst))], Acc);
+                    true -> xa_sb_put(Vh, al_cons(al_nth(1, al_car(Kst)), al_nth(2, al_car(Kst))), Acc);
                     false -> Acc
                 end
             )
@@ -5937,7 +5980,7 @@ xa_air_l_uniq_param_map(Kst, Env, Acc) ->
                 al_cdr(Kst),
                 Env,
                 case (is_list(Vh) andalso (al_nth(1, al_car(Kst)) =:= uniq)) of
-                    true -> xa_sb_put(xa_air_l_uniq_key(al_nth(0, al_car(Kst)), Vh), [al_nth(2, al_car(Kst)) | 0], Acc);
+                    true -> xa_sb_put(xa_air_l_uniq_key(al_nth(0, al_car(Kst)), Vh), al_cons(al_nth(2, al_car(Kst)), 0), Acc);
                     false -> Acc
                 end
             )
@@ -6061,7 +6104,7 @@ xa_air_l_emit_raw_checked_ref(Sub, ObjV, Ci, St) ->
     ),
     Resr = xa_air_l_fresh_val("rr_", St9),
     St10 = xa_air_l_open_blk(al_car(Bj), [[al_car(Resr), "val", nil]], nil, al_cdr(Resr)),
-    [al_car(Resr) | St10].
+    al_cons(al_car(Resr), St10).
 
 %% Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
 xa_air_l_symcase_ascii_p(S, I, N) ->
@@ -6115,22 +6158,22 @@ xa_air_l_symcase_key3(S, Sel1, Sel2, Sel3) ->
 %% Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint).
 xa_air_l_symcase_cands_loop(Cur, Lim, Acc) ->
     case (Cur >= Lim) of
-        true -> lists:reverse([-2 | [-1 | Acc]]);
-        false -> xa_air_l_symcase_cands_loop(al_wrap((Cur + 1)), Lim, [Cur | Acc])
+        true -> lists:reverse([-2 | al_cons(-1, Acc)]);
+        false -> xa_air_l_symcase_cands_loop(al_wrap((Cur + 1)), Lim, al_cons(Cur, Acc))
     end.
 
 %% Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names.
 xa_air_l_symcase_clamp_cands_loop(Cur, Lim, Acc) ->
     case (Cur >= Lim) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_symcase_clamp_cands_loop(al_wrap((Cur + 1)), Lim, [al_wrap((-100 - Cur)) | Acc])
+        false -> xa_air_l_symcase_clamp_cands_loop(al_wrap((Cur + 1)), Lim, al_cons(al_wrap((-100 - Cur)), Acc))
     end.
 
 %% Take at most `n` leading elements of `xs` to bound the 3-byte selector triple search.
 xa_air_l_symcase_take(Xs, N, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_symcase_take(al_cdr(Xs), al_wrap((N - 1)), [al_car(Xs) | Acc])
+        false -> xa_air_l_symcase_take(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
     end.
 
 %% Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry.
@@ -6142,7 +6185,14 @@ xa_air_l_symcase_pair_keys(Syms, Sel1, Sel2, Seen, Acc) ->
             K = xa_air_l_symcase_key(al_car(It), Sel1, Sel2),
             case al_truthy(xa_sb_has_p(K, Seen)) of
                 true -> nil;
-                false -> xa_air_l_symcase_pair_keys(al_cdr(Syms), Sel1, Sel2, xa_sb_put(K, true, Seen), [[K | It] | Acc])
+                false ->
+                    xa_air_l_symcase_pair_keys(
+                        al_cdr(Syms),
+                        Sel1,
+                        Sel2,
+                        xa_sb_put(K, true, Seen),
+                        al_cons(al_cons(K, It), Acc)
+                    )
             end
     end.
 
@@ -6162,7 +6212,7 @@ xa_air_l_symcase_pair_keys3(Syms, Sel1, Sel2, Sel3, Seen, Acc) ->
                         Sel2,
                         Sel3,
                         xa_sb_put(K, true, Seen),
-                        [[K | It] | Acc]
+                        al_cons(al_cons(K, It), Acc)
                     )
             end
     end.
@@ -6293,7 +6343,7 @@ xa_air_l_symcase_try_slots(Klist, Mask, Mult, Sh, Smap) ->
         false ->
             It = al_car(Klist),
             Key = al_car(It),
-            Slot = ((al_wrap((Key * Mult)) bsr Sh) band Mask),
+            Slot = ((al_wrap((Key * Mult)) bsr (Sh band 63)) band Mask),
             case al_truthy(xa_sb_has_p(Slot, Smap)) of
                 true -> nil;
                 false -> xa_air_l_symcase_try_slots(al_cdr(Klist), Mask, Mult, Sh, xa_sb_put(Slot, al_cdr(It), Smap))
@@ -6308,7 +6358,7 @@ xa_air_l_symcase_try_shifts(Klist, Mask, Mult, Shifts) ->
             Sh = al_car(Shifts),
             Hit = xa_air_l_symcase_try_slots(Klist, Mask, Mult, Sh, nil),
             case (not (Hit =:= nil orelse Hit =:= [])) of
-                true -> [Sh | Hit];
+                true -> al_cons(Sh, Hit);
                 false -> xa_air_l_symcase_try_shifts(Klist, Mask, Mult, al_cdr(Shifts))
             end
     end.
@@ -6321,7 +6371,7 @@ xa_air_l_symcase_try_mults(Klist, Mask, Mults, Shifts) ->
             Mult = al_car(Mults),
             Hit = xa_air_l_symcase_try_shifts(Klist, Mask, Mult, Shifts),
             case (not (Hit =:= nil orelse Hit =:= [])) of
-                true -> [Mult | Hit];
+                true -> al_cons(Mult, Hit);
                 false -> xa_air_l_symcase_try_mults(Klist, Mask, al_cdr(Mults), Shifts)
             end
     end.
@@ -6400,7 +6450,7 @@ xa_air_l_symcase_solve(Syms, Cnt, Minlen, Maxlen) ->
 %% Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
 xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
     case (Keys =:= nil orelse Keys =:= []) of
-        true -> [KeptP | Pst];
+        true -> al_cons(KeptP, Pst);
         false ->
             K = al_car(Keys),
             Rem = al_cdr(Keys),
@@ -6419,7 +6469,7 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                         xa_air_l_case_scan_keys(
                             Rem,
                             ArmIdx,
-                            [SeenSym, SeenFx, true, TArm, Pi, Nonphf, Fi, [[nil, nil, ArmIdx] | AllRev]],
+                            [SeenSym, SeenFx, true, TArm, Pi, Nonphf, Fi, al_cons([nil, nil, ArmIdx], AllRev)],
                             true
                         )
                 end;
@@ -6430,7 +6480,7 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                             xa_air_l_case_scan_keys(
                                 Rem,
                                 ArmIdx,
-                                [SeenSym, SeenFx, SeenNil, ArmIdx, Pi, Nonphf, Fi, [[true, true, ArmIdx] | AllRev]],
+                                [SeenSym, SeenFx, SeenNil, ArmIdx, Pi, Nonphf, Fi, al_cons([true, true, ArmIdx], AllRev)],
                                 true
                             )
                     end;
@@ -6459,11 +6509,11 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                                                 false -> al_nth(3, Pi)
                                             end
                                         end,
-                                        Npi = [[[Low, Orig, ArmIdx] | al_nth(0, Pi)], al_wrap((Pc + 1)), Nmin, Nmax],
+                                        Npi = [al_cons([Low, Orig, ArmIdx], al_nth(0, Pi)), al_wrap((Pc + 1)), Nmin, Nmax],
                                         xa_air_l_case_scan_keys(
                                             Rem,
                                             ArmIdx,
-                                            [Nsym, SeenFx, SeenNil, TArm, Npi, Nonphf, Fi, [['phf-sym', Orig, ArmIdx] | AllRev]],
+                                            [Nsym, SeenFx, SeenNil, TArm, Npi, Nonphf, Fi, al_cons(['phf-sym', Orig, ArmIdx], AllRev)],
                                             true
                                         );
                                     false ->
@@ -6476,9 +6526,9 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                                                 SeenNil,
                                                 TArm,
                                                 Pi,
-                                                [[Orig, ArmIdx] | Nonphf],
+                                                al_cons([Orig, ArmIdx], Nonphf),
                                                 Fi,
-                                                [['nonphf-sym', Orig, ArmIdx] | AllRev]
+                                                al_cons(['nonphf-sym', Orig, ArmIdx], AllRev)
                                             ],
                                             true
                                         )
@@ -6504,18 +6554,18 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                                             false -> al_nth(3, Fi)
                                         end
                                     end,
-                                    Nfi = [[[K | ArmIdx] | al_nth(0, Fi)], al_wrap((Fc + 1)), Nmin_1, Nmax_1],
+                                    Nfi = [al_cons(al_cons(K, ArmIdx), al_nth(0, Fi)), al_wrap((Fc + 1)), Nmin_1, Nmax_1],
                                     xa_air_l_case_scan_keys(
                                         Rem,
                                         ArmIdx,
-                                        [SeenSym, Nfx, SeenNil, TArm, Pi, Nonphf, Nfi, [[fix, K, ArmIdx] | AllRev]],
+                                        [SeenSym, Nfx, SeenNil, TArm, Pi, Nonphf, Nfi, al_cons([fix, K, ArmIdx], AllRev)],
                                         true
                                     )
                             end;
                             false -> xa_air_l_case_scan_keys(
                                 Rem,
                                 ArmIdx,
-                                [SeenSym, SeenFx, SeenNil, TArm, Pi, Nonphf, Fi, [[other, K, ArmIdx] | AllRev]],
+                                [SeenSym, SeenFx, SeenNil, TArm, Pi, Nonphf, Fi, al_cons([other, K, ArmIdx], AllRev)],
                                 true
                             )
                         end
@@ -6552,7 +6602,13 @@ xa_air_l_case_scan_clauses(Cls, Pst, ArmsRev, NextArm) ->
                                 false ->
                                     Kr = xa_air_l_case_scan_keys(Keys, NextArm, Pst, nil),
                                     case al_truthy(al_car(Kr)) of
-                                        true -> xa_air_l_case_scan_clauses(Rem, al_cdr(Kr), [[NextArm | Body] | ArmsRev], al_wrap((NextArm + 1)));
+                                        true ->
+                                            xa_air_l_case_scan_clauses(
+                                                Rem,
+                                                al_cdr(Kr),
+                                                al_cons(al_cons(NextArm, Body), ArmsRev),
+                                                al_wrap((NextArm + 1))
+                                            );
                                         false -> xa_air_l_case_scan_clauses(Rem, al_cdr(Kr), ArmsRev, NextArm)
                                     end
                             end
@@ -6572,19 +6628,19 @@ xa_air_l_case_filter_rem(Items, UseSym, UseFx, Acc) ->
             case ((Kd =:= 'phf-sym') orelse (Kd =:= 'nonphf-sym')) of
                 true -> case al_truthy(UseSym) of
                     true -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, Acc);
-                    false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, [[sym, al_nth(1, It), al_nth(2, It)] | Acc])
+                    false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, al_cons([sym, al_nth(1, It), al_nth(2, It)], Acc))
                 end;
                 false -> case (Kd =:= true) of
                     true -> case al_truthy(UseSym) of
                         true -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, Acc);
-                        false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, [It | Acc])
+                        false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, al_cons(It, Acc))
                     end;
                     false -> case (Kd =:= fix) of
                         true -> case al_truthy(UseFx) of
                             true -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, Acc);
-                            false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, [It | Acc])
+                            false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, al_cons(It, Acc))
                         end;
-                        false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, [It | Acc])
+                        false -> xa_air_l_case_filter_rem(Rem, UseSym, UseFx, al_cons(It, Acc))
                     end
                 end
             end
@@ -6646,7 +6702,7 @@ xa_air_l_case_alloc_arms(Arms, AbMap, AbAcc, St) ->
             xa_air_l_case_alloc_arms(
                 al_cdr(Arms),
                 xa_sb_put(al_car(A), Ab, AbMap),
-                [[Ab | al_cdr(A)] | AbAcc],
+                al_cons(al_cons(Ab, al_cdr(A)), AbAcc),
                 al_cdr(Br)
             )
     end.
@@ -6665,7 +6721,7 @@ xa_air_l_symcase_emit_byte(Nm, Ln, Lm1Opt, Sel, St) ->
         false -> case (Sel =:= -1) of
             true -> Ri = case (Lm1Opt =:= nil orelse Lm1Opt =:= []) of
                 true -> xa_air_l_emit1("csi", "i64", "l.sub", [[var, Ln], ['imm-i', 1]], St);
-                false -> [Lm1Opt | St]
+                false -> al_cons(Lm1Opt, St)
             end,
             Rb_1 = xa_air_l_emit1(
                 "csb",
@@ -6679,7 +6735,7 @@ xa_air_l_symcase_emit_byte(Nm, Ln, Lm1Opt, Sel, St) ->
                 true -> K = al_wrap((-100 - Sel)),
                 Rl = case (Lm1Opt =:= nil orelse Lm1Opt =:= []) of
                     true -> xa_air_l_emit1("csl", "i64", "l.sub", [[var, Ln], ['imm-i', 1]], St);
-                    false -> [Lm1Opt | St]
+                    false -> al_cons(Lm1Opt, St)
                 end,
                 Rc = xa_air_l_emit1("csc", "b1", "l.ult", [[var, al_car(Rl)], ['imm-i', K]], al_cdr(Rl)),
                 Ri_1 = xa_air_l_emit1(
@@ -6755,7 +6811,7 @@ xa_air_l_symcase_build_slots(Idx, Lim, Smap, AbMap, MissB, Margs, SwAcc, SbAcc, 
                         AbMap,
                         MissB,
                         Margs,
-                        [['sw-arm', Idx, ['blk-ref', MissB, Margs]] | SwAcc],
+                        al_cons(['sw-arm', Idx, ['blk-ref', MissB, Margs]], SwAcc),
                         SbAcc,
                         St
                     );
@@ -6770,8 +6826,8 @@ xa_air_l_symcase_build_slots(Idx, Lim, Smap, AbMap, MissB, Margs, SwAcc, SbAcc, 
                         AbMap,
                         MissB,
                         Margs,
-                        [['sw-arm', Idx, ['blk-ref', Sb, Margs]] | SwAcc],
-                        [[Sb, al_nth(1, Hit), Ab] | SbAcc],
+                        al_cons(['sw-arm', Idx, ['blk-ref', Sb, Margs]], SwAcc),
+                        al_cons([Sb, al_nth(1, Hit), Ab], SbAcc),
                         al_cdr(Br)
                     )
             end
@@ -6827,7 +6883,7 @@ xa_air_l_symcase_emit(SymB, Subj, SymSpec, AbMap, DefB, St) ->
     Smap = al_nth(5, Sol),
     Sel3 = al_nth(6, Sol),
     Mr = case (Nonphf =:= nil orelse Nonphf =:= []) of
-        true -> [DefB | St];
+        true -> al_cons(DefB, St);
         false -> xa_air_l_fresh_blk("csnp_", St)
     end,
     MissB = al_car(Mr),
@@ -6884,7 +6940,7 @@ xa_air_l_symcase_emit(SymB, Subj, SymSpec, AbMap, DefB, St) ->
         (Sel3 =:= nil orelse Sel3 =:= []) andalso
         (Mult =:= 1) andalso
         (Sh =:= 16)) of
-        true -> [Ln | St2];
+        true -> al_cons(Ln, St2);
         false ->
             Kr = xa_air_l_symcase_emit_key(Nm, Ln, Lm1Opt, Sel1, Sel2, Sel3, St2),
             Pr = case (Mult =:= 1) of
@@ -6909,7 +6965,7 @@ xa_air_l_symcase_emit(SymB, Subj, SymSpec, AbMap, DefB, St) ->
     Sblks = al_nth(1, Slb),
     SwTerm = xa_air_mk_term(
         "switch",
-        [[var, al_car(Slr)] | xa_append_fast(SwArms, [['blk-ref', MissB, Margs]])],
+        al_cons([var, al_car(Slr)], xa_append_fast(SwArms, [['blk-ref', MissB, Margs]])),
         nil,
         nil
     ),
@@ -6924,7 +6980,7 @@ xa_air_l_symcase_emit(SymB, Subj, SymSpec, AbMap, DefB, St) ->
 xa_air_l_case_fx_runs(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_case_fx_runs(al_cdr(Xs), [[al_car(Xs)] | Acc])
+        false -> xa_air_l_case_fx_runs(al_cdr(Xs), al_cons([al_car(Xs)], Acc))
     end.
 
 %% Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key.
@@ -6934,8 +6990,8 @@ xa_air_l_case_fx_merge(A, B, Acc) ->
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_rev_prepend(Acc, A);
             false -> case (al_car(al_car(A)) < al_car(al_car(B))) of
-                true -> xa_air_l_case_fx_merge(al_cdr(A), B, [al_car(A) | Acc]);
-                false -> xa_air_l_case_fx_merge(A, al_cdr(B), [al_car(B) | Acc])
+                true -> xa_air_l_case_fx_merge(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_air_l_case_fx_merge(A, al_cdr(B), al_cons(al_car(B), Acc))
             end
         end
     end.
@@ -6945,10 +7001,10 @@ xa_air_l_case_fx_merge_pass(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Runs)) of
-            true -> lists:reverse([al_car(Runs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
             false -> xa_air_l_case_fx_merge_pass(
                 al_cdr(al_cdr(Runs)),
-                [xa_air_l_case_fx_merge(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc]
+                al_cons(xa_air_l_case_fx_merge(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
             )
         end
     end.
@@ -6974,7 +7030,7 @@ xa_air_l_case_fx_mk_arms(Items, AbMap, Margs, Acc) ->
                 al_cdr(Items),
                 AbMap,
                 Margs,
-                [['sw-arm', al_car(It), ['blk-ref', Ab, Margs]] | Acc]
+                al_cons(['sw-arm', al_car(It), ['blk-ref', Ab, Margs]], Acc)
             )
     end.
 
@@ -7007,7 +7063,7 @@ xa_air_l_case_fx_emit_bst(Work, Arr, Kv, AbMap, DefB, St) ->
                     Cr_1 = xa_air_l_emit1("csbe", "b1", "l.eq", [[var, Kv], ['imm-i', al_car(E0_1)]], al_cdr(Br1)),
                     St1_1 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Cr_1), Ab0_1, al_car(Br1), al_cdr(Cr_1)), al_cdr(Cr_1)),
                     xa_air_l_case_fx_emit_bst(
-                        [[al_car(Br1), al_wrap((Lo + 1)), Hi, nil] | Rem],
+                        al_cons([al_car(Br1), al_wrap((Lo + 1)), Hi, nil], Rem),
                         Arr,
                         Kv,
                         AbMap,
@@ -7024,7 +7080,7 @@ xa_air_l_case_fx_emit_bst(Work, Arr, Kv, AbMap, DefB, St) ->
                         al_cdr(Cr_2)
                     ),
                     xa_air_l_case_fx_emit_bst(
-                        [[al_car(Brl), Lo, Mid, nil] | [[al_car(Brr), Mid, Hi, nil] | Rem]],
+                        [[al_car(Brl), Lo, Mid, nil] | al_cons([al_car(Brr), Mid, Hi, nil], Rem)],
                         Arr,
                         Kv,
                         AbMap,
@@ -7046,7 +7102,7 @@ xa_air_l_case_fx_emit(IntB, Subj, BitsOpt, FxSpec, AbMap, DefB, St) ->
     St0 = xa_air_l_open_blk_mut(IntB, nil, nil, St),
     Wr = case (BitsOpt =:= nil orelse BitsOpt =:= []) of
         true -> xa_air_l_emit1("sww", "i64", "l.val.bits", [[var, Subj]], St0);
-        false -> [BitsOpt | St0]
+        false -> al_cons(BitsOpt, St0)
     end,
     Kr = xa_air_l_emit1("swk", "i64", "l.sar", [[var, al_car(Wr)], ['imm-i', 3]], al_cdr(Wr)),
     case (al_truthy(DenseP) orelse (FxCnt < 8)) of
@@ -7055,7 +7111,7 @@ xa_air_l_case_fx_emit(IntB, Subj, BitsOpt, FxSpec, AbMap, DefB, St) ->
             SwArms = xa_air_l_case_fx_mk_arms(FxItems, AbMap, Margs, nil),
             SwTerm = xa_air_mk_term(
                 "switch",
-                [[var, al_car(Kr)] | xa_append_fast(SwArms, [['blk-ref', DefB, Margs]])],
+                al_cons([var, al_car(Kr)], xa_append_fast(SwArms, [['blk-ref', DefB, Margs]])),
                 nil,
                 nil
             ),
@@ -7118,7 +7174,7 @@ xa_air_l_step_sw_arm(ArmBlks, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt, Ks
                         [ok, al_car(Nr)],
                         InTail,
                         WantMv,
-                        [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                        al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                         al_cdr(Nr)
                     );
                 false ->
@@ -7127,7 +7183,7 @@ xa_air_l_step_sw_arm(ArmBlks, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt, Ks
                         Env,
                         InTail,
                         WantMv,
-                        [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk],
+                        al_cons(['cond-def-end', InTail, WantMv, Jblk, Jcnt], Kstk),
                         St1
                     )
             end;
@@ -7144,7 +7200,7 @@ xa_air_l_step_sw_arm(ArmBlks, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt, Ks
                         [ok, al_car(Nr_1)],
                         InTail,
                         WantMv,
-                        [['switch-after-arm', Rem, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt] | Kstk],
+                        al_cons(['switch-after-arm', Rem, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt], Kstk),
                         al_cdr(Nr_1)
                     );
                 false ->
@@ -7153,7 +7209,7 @@ xa_air_l_step_sw_arm(ArmBlks, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt, Ks
                         Env,
                         InTail,
                         WantMv,
-                        [['switch-after-arm', Rem, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt] | Kstk],
+                        al_cons(['switch-after-arm', Rem, DefB, DefBody, Env, InTail, WantMv, Jblk, Jcnt], Kstk),
                         St1_1
                     )
             end
@@ -7178,17 +7234,17 @@ xa_air_l_emit_case_plan(Subj, Plan, Env, InTail, WantMv, Kstk, St) ->
     Jblk = al_car(Brj),
     Brn = case al_truthy(HasRem) of
         true -> xa_air_l_fresh_blk("csn_", al_cdr(Brj));
-        false -> [DefB | al_cdr(Brj)]
+        false -> al_cons(DefB, al_cdr(Brj))
     end,
     NextB = al_car(Brn),
     Brs = case al_truthy(HasSym) of
         true -> xa_air_l_fresh_blk("cssy_", al_cdr(Brn));
-        false -> [nil | al_cdr(Brn)]
+        false -> al_cons(nil, al_cdr(Brn))
     end,
     SymB = al_car(Brs),
     Bri = case al_truthy(HasFx) of
         true -> xa_air_l_fresh_blk("csi_", al_cdr(Brs));
-        false -> [nil | al_cdr(Brs)]
+        false -> al_cons(nil, al_cdr(Brs))
     end,
     IntB = al_car(Bri),
     St1 = al_cdr(Bri),
@@ -7238,7 +7294,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                 true ->
                     case (xa_list_len(Args) > 1030) of
                         true -> xa_air_l_cont([err, "air-lower: Too many call arguments (max 1030)"], Kstk, St);
-                        false -> xa_air_l_eval_args([Hd | Args], Env, 'call-clo', [InTail, WantMv], Kstk, St)
+                        false -> xa_air_l_eval_args(al_cons(Hd, Args), Env, 'call-clo', [InTail, WantMv], Kstk, St)
                     end;
                 false ->
                     Hn = symbol_to_string(Hd),
@@ -7264,7 +7320,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                     true -> xa_air_l_cont([err, "air-lower: malformed __xa_uniq"], Kstk, St);
                                     false -> case (al_truthy(InTail) orelse (not (WantMv =:= 1)) orelse (not is_list(al_car(Args)))) of
                                         true -> xa_air_l_eval(al_nth(1, Args), Env, InTail, WantMv, Kstk, St);
-                                        false -> xa_air_l_eval(al_nth(1, Args), Env, nil, 1, [['uniq-mark', al_car(Args)] | Kstk], St)
+                                        false -> xa_air_l_eval(al_nth(1, Args), Env, nil, 1, al_cons(['uniq-mark', al_car(Args)], Kstk), St)
                                     end
                                 end;
                                 false -> case (Hn =:= "lambda") of
@@ -7298,7 +7354,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                     ExitB,
                                                     true,
                                                     true,
-                                                    [['while-after-cond', BodyB, ExitB, al_cdr(Args), Env, InTail, WantMv, HdrB] | Kstk],
+                                                    al_cons(['while-after-cond', BodyB, ExitB, al_cdr(Args), Env, InTail, WantMv, HdrB], Kstk),
                                                     _Th3
                                                 )
                                         end;
@@ -7316,7 +7372,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                 Env,
                                                                 nil,
                                                                 1,
-                                                                [['setq-val', al_nth(1, Vh), InTail, WantMv] | Kstk],
+                                                                al_cons(['setq-val', al_nth(1, Vh), InTail, WantMv], Kstk),
                                                                 St
                                                             )
                                                     end
@@ -7405,7 +7461,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                     Env,
                                                                                     nil,
                                                                                     1,
-                                                                                    [['raw-struct-p', Sub, Nf, TagSym, InTail, WantMv] | Kstk],
+                                                                                    al_cons(['raw-struct-p', Sub, Nf, TagSym, InTail, WantMv], Kstk),
                                                                                     St
                                                                                 )
                                                                             end
@@ -7425,7 +7481,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                         Env,
                                                                                         nil,
                                                                                         1,
-                                                                                        [['thread-step', al_cdr(Args), Env, InTail, WantMv] | Kstk],
+                                                                                        al_cons(['thread-step', al_cdr(Args), Env, InTail, WantMv], Kstk),
                                                                                         St
                                                                                     )
                                                                                 end
@@ -7449,7 +7505,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                 Env,
                                                                                                 nil,
                                                                                                 1,
-                                                                                                [['let-rhs', al_car(B0), al_cdr(al_car(Args)), nil, al_cdr(Args), Env, InTail, WantMv] | Kstk],
+                                                                                                al_cons(['let-rhs', al_car(B0), al_cdr(al_car(Args)), nil, al_cdr(Args), Env, InTail, WantMv], Kstk),
                                                                                                 St
                                                                                             )
                                                                                         end
@@ -7469,14 +7525,14 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                 false ->
                                                                                                     K1 = case al_null(xa_air_l_st_setqnames(St)) of
                                                                                                         true -> Kstk;
-                                                                                                        false -> [['restore-mkeys', xa_air_l_st_mutkeys(St)] | Kstk]
+                                                                                                        false -> al_cons(['restore-mkeys', xa_air_l_st_mutkeys(St)], Kstk)
                                                                                                     end,
                                                                                                     xa_air_l_eval(
                                                                                                         al_nth(1, B0_1),
                                                                                                         Env,
                                                                                                         nil,
                                                                                                         1,
-                                                                                                        [['letstar-rhs', al_car(B0_1), al_cdr(al_car(Args)), al_cdr(Args), Env, InTail, WantMv] | K1],
+                                                                                                        al_cons(['letstar-rhs', al_car(B0_1), al_cdr(al_car(Args)), al_cdr(Args), Env, InTail, WantMv], K1),
                                                                                                         St
                                                                                                     )
                                                                                             end
@@ -7505,7 +7561,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                 ElsB,
                                                                                                 true,
                                                                                                 true,
-                                                                                                [['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv] | Kstk],
+                                                                                                al_cons(['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv], Kstk),
                                                                                                 St1_1
                                                                                             )
                                                                                     end;
@@ -7529,7 +7585,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                         Env,
                                                                                                         nil,
                                                                                                         1,
-                                                                                                        [['case-subj', al_cdr(Args), Env, InTail, WantMv] | Kstk],
+                                                                                                        al_cons(['case-subj', al_cdr(Args), Env, InTail, WantMv], Kstk),
                                                                                                         St
                                                                                                     )
                                                                                             end;
@@ -7547,7 +7603,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                             Env,
                                                                                                             nil,
                                                                                                             1,
-                                                                                                            [['and-next', al_cdr(Args), Env, InTail, WantMv, Jblk_1, 0] | Kstk],
+                                                                                                            al_cons(['and-next', al_cdr(Args), Env, InTail, WantMv, Jblk_1, 0], Kstk),
                                                                                                             St1_3
                                                                                                         )
                                                                                                     end
@@ -7566,7 +7622,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                 Env,
                                                                                                                 nil,
                                                                                                                 1,
-                                                                                                                [['or-next', al_cdr(Args), Env, InTail, WantMv, Jblk_2, 0] | Kstk],
+                                                                                                                al_cons(['or-next', al_cdr(Args), Env, InTail, WantMv, Jblk_2, 0], Kstk),
                                                                                                                 St1_4
                                                                                                             )
                                                                                                         end
@@ -7599,7 +7655,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                                             true -> Nv;
                                                                                                                                             false -> 1
                                                                                                                                         end,
-                                                                                                                                        [['mvlet-prod', Vars, Nv, Body, Env, InTail, WantMv] | Kstk],
+                                                                                                                                        al_cons(['mvlet-prod', Vars, Nv, Body, Env, InTail, WantMv], Kstk),
                                                                                                                                         St
                                                                                                                                     )
                                                                                                                             end
@@ -7618,7 +7674,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                             true -> xa_air_l_retcnt_capacity(xa_air_l_st_retcnt(St2));
                                                                                                                             false -> WantMv
                                                                                                                         end,
-                                                                                                                        xa_air_l_eval_seq(Args, Env, nil, Bmv, [['arena-end', OldAd, InTail, WantMv] | Kstk], St2)
+                                                                                                                        xa_air_l_eval_seq(Args, Env, nil, Bmv, al_cons(['arena-end', OldAd, InTail, WantMv], Kstk), St2)
                                                                                                                 end;
                                                                                                                 false -> case (Hn =:= "catch-return") of
                                                                                                                     true -> case (Args =:= nil orelse Args =:= []) of
@@ -7647,13 +7703,13 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                                         true -> Hblk;
                                                                                                                                         false -> nil
                                                                                                                                     end,
-                                                                                                                                    St3 = xa_air_l_st_set_cstack(St2_1, [[Jblk_3, CurAd, Bmv_1, CatchMkeys, Handler] | OldCs]),
+                                                                                                                                    St3 = xa_air_l_st_set_cstack(St2_1, al_cons([Jblk_3, CurAd, Bmv_1, CatchMkeys, Handler], OldCs)),
                                                                                                                                     xa_air_l_eval_seq(
                                                                                                                                         Args,
                                                                                                                                         Env,
                                                                                                                                         nil,
                                                                                                                                         Bmv_1,
-                                                                                                                                        [['catch-end', Hblk, Jblk_3, Bmv_1, OldCs, InTail, WantMv, CatchMkeys, PreMvals] | Kstk],
+                                                                                                                                        al_cons(['catch-end', Hblk, Jblk_3, Bmv_1, OldCs, InTail, WantMv, CatchMkeys, PreMvals], Kstk),
                                                                                                                                         St3
                                                                                                                                     )
                                                                                                                             end
@@ -7664,15 +7720,15 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                             true -> xa_air_l_cont([err, "air-lower: return-val expects at most 1 arg"], Kstk, St);
                                                                                                                             false -> case (Args =:= nil orelse Args =:= []) of
                                                                                                                                 true -> Nr_4 = xa_air_l_emit_nil(St),
-                                                                                                                                xa_air_l_cont([ok, al_car(Nr_4)], [['ret-val-done'] | Kstk], al_cdr(Nr_4));
+                                                                                                                                xa_air_l_cont([ok, al_car(Nr_4)], al_cons(['ret-val-done'], Kstk), al_cdr(Nr_4));
                                                                                                                                 false -> case (not (Cs =:= nil orelse Cs =:= [])) of
                                                                                                                                     true -> Cmv = al_nth(2, al_car(Cs)),
-                                                                                                                                    xa_air_l_eval(al_car(Args), Env, nil, Cmv, [['ret-val-done'] | Kstk], St);
+                                                                                                                                    xa_air_l_eval(al_car(Args), Env, nil, Cmv, al_cons(['ret-val-done'], Kstk), St);
                                                                                                                                     false -> Retm = xa_air_l_fnsigs_to_retmap(FnSigs),
                                                                                                                                     Rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(al_car(Args), Env, Retm)),
                                                                                                                                     case (Rmv > 8) of
                                                                                                                                         true -> xa_air_l_cont([err, "air-lower: return-val exceeds max 8 return values"], Kstk, St);
-                                                                                                                                        false -> xa_air_l_eval(al_car(Args), Env, nil, Rmv, [['ret-val-done'] | Kstk], St)
+                                                                                                                                        false -> xa_air_l_eval(al_car(Args), Env, nil, Rmv, al_cons(['ret-val-done'], Kstk), St)
                                                                                                                                     end
                                                                                                                                 end
                                                                                                                             end
@@ -7685,7 +7741,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                                 Tag = al_nth(0, Plan),
                                                                                                                                 Data = al_nth(1, Plan),
                                                                                                                                 case (Tag =:= 'call-clo-sym') of
-                                                                                                                                    true -> xa_air_l_eval_args([Hd | Args], Env, 'call-clo', Data, Kstk, St);
+                                                                                                                                    true -> xa_air_l_eval_args(al_cons(Hd, Args), Env, 'call-clo', Data, Kstk, St);
                                                                                                                                     false -> case ((Tag =:= 'prim-call-rt') andalso
                                                                                                                                         (al_nth(0, Data) =:= "rt_b_funcall") andalso
                                                                                                                                         (is_list(Args) andalso Args =/= []) andalso
@@ -7715,7 +7771,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                                                                                                             al_truthy(InTail) andalso
                                                                                                                                             al_truthy(xa_air_l_apply_spread_p(Args, Env, FnSigs))) of
                                                                                                                                             true -> xa_air_l_eval(
-                                                                                                                                                [al_sym("__xa_b_funcall") | xa_air_l_apply_spread_args(Args, nil)],
+                                                                                                                                                al_cons(al_sym("__xa_b_funcall"), xa_air_l_apply_spread_args(Args, nil)),
                                                                                                                                                 Env,
                                                                                                                                                 InTail,
                                                                                                                                                 WantMv,
@@ -7895,7 +7951,7 @@ xa_air_l_uniq_pend(St, V, Base) ->
         4,
         xa_sb_put(
             V,
-            [Base | xa_air_l_st_adepth(St)],
+            al_cons(Base, xa_air_l_st_adepth(St)),
             case (Pm =:= nil orelse Pm =:= []) of
                 true -> #{};
                 false -> Pm
@@ -8127,11 +8183,11 @@ xa_air_l_cmod_fbip_pnames_loop(Fname, Pnames, Cmod, RAcc, MAcc) ->
                 al_cdr(Pnames),
                 Cmod,
                 case al_truthy(xa_o2_param_rlin_p(Fname, Pn, Cmod)) of
-                    true -> [Pn | RAcc];
+                    true -> al_cons(Pn, RAcc);
                     false -> RAcc
                 end,
                 case al_truthy(xa_o2_param_mlin_p(Fname, Pn, Cmod)) of
-                    true -> [Pn | MAcc];
+                    true -> al_cons(Pn, MAcc);
                     false -> MAcc
                 end
             )
@@ -8146,14 +8202,14 @@ xa_air_l_ap_sym(Pfx, I) ->
 xa_air_l_ap_names(Pfx, I, N, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_ap_names(Pfx, al_wrap((I + 1)), N, [xa_air_l_ap_sym(Pfx, I) | Acc])
+        false -> xa_air_l_ap_names(Pfx, al_wrap((I + 1)), N, al_cons(xa_air_l_ap_sym(Pfx, I), Acc))
     end.
 
 %% Pair temporary symbols with prefix argument expressions into `let*` binding forms.
 xa_air_l_ap_binds(Names, Exprs, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_ap_binds(al_cdr(Names), al_cdr(Exprs), [[al_car(Names), al_car(Exprs)] | Acc])
+        false -> xa_air_l_ap_binds(al_cdr(Names), al_cdr(Exprs), al_cons([al_car(Names), al_car(Exprs)], Acc))
     end.
 
 %% (cdr^i lv)
@@ -8173,7 +8229,7 @@ xa_air_l_ap_elems(Lv, I, N, Acc) ->
                 Lv,
                 al_wrap((I + 1)),
                 N,
-                [[al_sym("__xa_b_car"), xa_air_l_ap_tail_expr(Lv, I)] | Acc]
+                al_cons([al_sym("__xa_b_car"), xa_air_l_ap_tail_expr(Lv, I)], Acc)
             )
     end.
 
@@ -8186,15 +8242,15 @@ xa_air_l_ap_pairs(Lv, I, N, Acc) ->
                 Lv,
                 al_wrap((I + 1)),
                 N,
-                [[al_sym("__xa_b_pairp"), xa_air_l_ap_tail_expr(Lv, I)] | Acc]
+                al_cons([al_sym("__xa_b_pairp"), xa_air_l_ap_tail_expr(Lv, I)], Acc)
             )
     end.
 
 %% Construct one `cond` branch matching an exact `n`-element runtime list and tail-calling via `__xa_b_funcall`.
 xa_air_l_ap_clause(Fv, Pnames, Lv, N) ->
     [
-        [al_sym("and") | (xa_air_l_ap_pairs(Lv, 0, N, nil) ++ [[al_sym("__xa_b_null"), xa_air_l_ap_tail_expr(Lv, N)]])],
-        [al_sym("__xa_b_funcall") | [Fv | (Pnames ++ xa_air_l_ap_elems(Lv, 0, N, nil))]]
+        al_cons(al_sym("and"), (xa_air_l_ap_pairs(Lv, 0, N, nil) ++ [[al_sym("__xa_b_null"), xa_air_l_ap_tail_expr(Lv, N)]])),
+        [al_sym("__xa_b_funcall") | al_cons(Fv, (Pnames ++ xa_air_l_ap_elems(Lv, 0, N, nil)))]
     ].
 
 %% Generate `cond` dispatch clauses for runtime `apply` list lengths from `n` up to `max`.
@@ -8208,7 +8264,7 @@ xa_air_l_ap_clauses(Fv, Pnames, Lv, N, Max, Acc) ->
                 Lv,
                 al_wrap((N + 1)),
                 Max,
-                [xa_air_l_ap_clause(Fv, Pnames, Lv, N) | Acc]
+                al_cons(xa_air_l_ap_clause(Fv, Pnames, Lv, N), Acc)
             )
     end.
 
@@ -8232,8 +8288,8 @@ xa_air_l_apply_dispatch(Args, Env, FnSigs) ->
     false -> [[Fsym, F]]
 end ++ (xa_air_l_ap_binds(Pnames, Ps, nil) ++ [[Lv, Lexpr]])),
     Clauses = xa_air_l_ap_clauses(Fv, Pnames, Lv, 0, al_wrap((6 - K)), nil),
-    Fallback = [1, [al_sym("__xa_b_apply") | [Fv | (Pnames ++ [Lv])]]],
-    [al_sym("let*"), Binds, [al_sym("cond") | (Clauses ++ [Fallback])]].
+    Fallback = [1, [al_sym("__xa_b_apply") | al_cons(Fv, (Pnames ++ [Lv]))]],
+    [al_sym("let*"), Binds, al_cons(al_sym("cond"), (Clauses ++ [Fallback]))].
 
 %% (apply f p... (list e...)) whose last argument is a literal (list ...) call of the builtin list
 xa_air_l_apply_spread_p(Args, Env, FnSigs) ->
@@ -8270,7 +8326,7 @@ xa_air_l_apply_spread_p(Args, Env, FnSigs) ->
 xa_air_l_apply_spread_args(Args, Acc) ->
     case al_null(al_cdr(Args)) of
         true -> (lists:reverse(Acc) ++ al_cdr(al_car(Args)));
-        false -> xa_air_l_apply_spread_args(al_cdr(Args), [al_car(Args) | Acc])
+        false -> xa_air_l_apply_spread_args(al_cdr(Args), al_cons(al_car(Args), Acc))
     end.
 
 %% Populate a `name -> retcnt` map by iterating over all keys of the module function signature table.
@@ -8466,9 +8522,9 @@ xa_air_l_emit_raw_struct_p(V, Sub, Nf, TagSym, InTail, WantMv, Rem, St) ->
 %% (`seq`, args, `->>`, bindings, `setq`, `while`, conditionals, `with-arena`, `catch-return`).
 xa_air_l_cont(Vres, Kstk, St) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
-        true -> [Vres | St];
+        true -> al_cons(Vres, St);
         false -> case (al_car(Vres) =:= err) of
-            true -> [Vres | St];
+            true -> al_cons(Vres, St);
             false -> Fr = al_car(Kstk),
             Rem = al_cdr(Kstk),
             Tag = al_car(Fr),
@@ -8491,7 +8547,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                             false -> case (Tag =:= 'args-next') of
                                 true -> Todo = al_nth(1, Fr),
                                 Env = al_nth(2, Fr),
-                                Done = [al_nth(1, Vres) | al_nth(3, Fr)],
+                                Done = al_cons(al_nth(1, Vres), al_nth(3, Fr)),
                                 Ctag = al_nth(4, Fr),
                                 Cdata = al_nth(5, Fr),
                                 LastVs = al_nth(6, Fr),
@@ -8503,7 +8559,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                             Env,
                                             nil,
                                             1,
-                                            [['args-next', al_cdr(Todo), Env, Done, Ctag, Cdata, LastVs] | Rem],
+                                            al_cons(['args-next', al_cdr(Todo), Env, Done, Ctag, Cdata, LastVs], Rem),
                                             St
                                         )
                                 end;
@@ -8523,14 +8579,14 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                 Env_1,
                                                 nil,
                                                 1,
-                                                [['thread-step', Rsteps, Env_1, InTail, WantMv] | Rem],
+                                                al_cons(['thread-step', Rsteps, Env_1, InTail, WantMv], Rem),
                                                 St
                                             )
                                     end;
                                     false -> case (Tag =:= 'let-rhs') of
                                         true -> Nm = al_nth(1, Fr),
                                         Todo_1 = al_nth(2, Fr),
-                                        Done_1 = [[Nm | al_nth(1, Vres)] | al_nth(3, Fr)],
+                                        Done_1 = al_cons(al_cons(Nm, al_nth(1, Vres)), al_nth(3, Fr)),
                                         Body = al_nth(4, Fr),
                                         Env_2 = al_nth(5, Fr),
                                         InTail_1 = al_nth(6, Fr),
@@ -8543,7 +8599,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                 St1_1 = al_cdr(Br),
                                                 Rem1 = case (xa_list_len(xa_air_l_st_mutkeys(St1_1)) =:= xa_list_len(OldMkeys)) of
                                                     true -> Rem;
-                                                    false -> [['restore-mkeys', OldMkeys] | Rem]
+                                                    false -> al_cons(['restore-mkeys', OldMkeys], Rem)
                                                 end,
                                                 xa_air_l_eval_seq(Body, Nenv, InTail_1, WantMv_1, Rem1, St1_1);
                                             false ->
@@ -8553,7 +8609,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                     Env_2,
                                                     nil,
                                                     1,
-                                                    [['let-rhs', al_car(Bn), al_cdr(Todo_1), Done_1, Body, Env_2, InTail_1, WantMv_1] | Rem],
+                                                    al_cons(['let-rhs', al_car(Bn), al_cdr(Todo_1), Done_1, Body, Env_2, InTail_1, WantMv_1], Rem),
                                                     St
                                                 )
                                         end;
@@ -8578,7 +8634,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                 Nenv_1,
                                                                 nil,
                                                                 1,
-                                                                [['letstar-rhs', al_car(Bn_1), al_cdr(Todo_2), Body_1, Nenv_1, InTail_2, WantMv_2] | Rem],
+                                                                al_cons(['letstar-rhs', al_car(Bn_1), al_cdr(Todo_2), Body_1, Nenv_1, InTail_2, WantMv_2], Rem),
                                                                 St1_2
                                                             )
                                                     end
@@ -8597,7 +8653,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                 St1_3 = al_cdr(Br_2),
                                                 Rem1_1 = case (xa_list_len(xa_air_l_st_mutkeys(St1_3)) =:= xa_list_len(OldMkeys_1)) of
                                                     true -> Rem;
-                                                    false -> [['restore-mkeys', OldMkeys_1] | Rem]
+                                                    false -> al_cons(['restore-mkeys', OldMkeys_1], Rem)
                                                 end,
                                                 xa_air_l_eval_seq(Body_2, Nenv_2, InTail_3, WantMv_3, Rem1_1, St1_3);
                                                 false -> case (Tag =:= 'setq-val') of
@@ -8635,7 +8691,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                         al_car(Ar),
                                                                         nil,
                                                                         1,
-                                                                        [['while-after-body', HdrB, ExitB, Hf, InTail_5, WantMv_5, Fenv, Rinfo] | Rem],
+                                                                        al_cons(['while-after-body', HdrB, ExitB, Hf, InTail_5, WantMv_5, Fenv, Rinfo], Rem),
                                                                         al_cdr(Ar)
                                                                     );
                                                                     false -> case al_truthy(Hf) of
@@ -8701,7 +8757,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                 Env_6,
                                                                                 nil,
                                                                                 1,
-                                                                                [['cond-cmp-r', Cop, al_nth(1, Vres), Tb_2, Fb_2, Env_6] | Rem],
+                                                                                al_cons(['cond-cmp-r', Cop, al_nth(1, Vres), Tb_2, Fb_2, Env_6], Rem),
                                                                                 St
                                                                             );
                                                                             false -> case (Tag =:= 'cond-cmp-r') of
@@ -8755,7 +8811,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                             Fb_5,
                                                                                                             At,
                                                                                                             nil,
-                                                                                                            [['cond-join-hf', HadF, Env_9] | Rem],
+                                                                                                            al_cons(['cond-join-hf', HadF, Env_9], Rem),
                                                                                                             St2_1
                                                                                                         );
                                                                                                     false ->
@@ -8768,7 +8824,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                             Fb_5,
                                                                                                             true,
                                                                                                             nil,
-                                                                                                            [['cond-and-next', Nxt2, al_cdr(Args), Env1, Tb_5, Fb_5, At, Af] | [['cond-join-hf', HadF, Env_9] | Rem]],
+                                                                                                            [['cond-and-next', Nxt2, al_cdr(Args), Env1, Tb_5, Fb_5, At, Af] | al_cons(['cond-join-hf', HadF, Env_9], Rem)],
                                                                                                             al_cdr(Br_3)
                                                                                                         )
                                                                                                 end
@@ -8801,7 +8857,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                 Fb_6,
                                                                                                                 nil,
                                                                                                                 Af_1,
-                                                                                                                [['cond-join-ht', HadT, Env_10] | Rem],
+                                                                                                                al_cons(['cond-join-ht', HadT, Env_10], Rem),
                                                                                                                 St2_2
                                                                                                             );
                                                                                                         false ->
@@ -8814,7 +8870,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                 Nxt2_1,
                                                                                                                 nil,
                                                                                                                 true,
-                                                                                                                [['cond-or-next', Nxt2_1, al_cdr(Args_1), Env1_1, Tb_6, Fb_6, At_1, Af_1] | [['cond-join-ht', HadT, Env_10] | Rem]],
+                                                                                                                [['cond-or-next', Nxt2_1, al_cdr(Args_1), Env1_1, Tb_6, Fb_6, At_1, Af_1] | al_cons(['cond-join-ht', HadT, Env_10], Rem)],
                                                                                                                 al_cdr(Br_4)
                                                                                                             )
                                                                                                     end
@@ -8889,7 +8945,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                         al_car(Ar_4),
                                                                                                                         InTail_7,
                                                                                                                         WantMv_7,
-                                                                                                                        [['if-after-then', ElsB, Els, Fenv_1, Rinfo_4, InTail_7, WantMv_7] | Rem],
+                                                                                                                        al_cons(['if-after-then', ElsB, Els, Fenv_1, Rinfo_4, InTail_7, WantMv_7], Rem),
                                                                                                                         al_cdr(Ar_4)
                                                                                                                     );
                                                                                                                     false -> case al_truthy(Ht_1) of
@@ -8921,7 +8977,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                         al_car(Ar_7),
                                                                                                                         InTail_8,
                                                                                                                         WantMv_8,
-                                                                                                                        [['if-after-else', nil, nil, WantMv_8] | Rem],
+                                                                                                                        al_cons(['if-after-else', nil, nil, WantMv_8], Rem),
                                                                                                                         al_cdr(Ar_7)
                                                                                                                     );
                                                                                                                 false ->
@@ -8937,7 +8993,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                         al_car(Ar_8),
                                                                                                                         nil,
                                                                                                                         WantMv_8,
-                                                                                                                        [['if-after-else', Jblk, true, WantMv_8] | Rem],
+                                                                                                                        al_cons(['if-after-else', Jblk, true, WantMv_8], Rem),
                                                                                                                         al_cdr(Ar_8)
                                                                                                                     )
                                                                                                             end;
@@ -8988,7 +9044,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                     al_car(Ar_9),
                                                                                                                                     InTail_10,
                                                                                                                                     WantMv_11,
-                                                                                                                                    [['cond-after-body', ElsB_2, Remcls, Fenv_2, Rinfo_6, InTail_10, WantMv_11, Jblk_3, Jcnt_1] | Rem],
+                                                                                                                                    al_cons(['cond-after-body', ElsB_2, Remcls, Fenv_2, Rinfo_6, InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
                                                                                                                                     al_cdr(Ar_9)
                                                                                                                                 );
                                                                                                                                 false -> case al_truthy(Ht_2) of
@@ -8999,7 +9055,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                         al_car(Ar_10),
                                                                                                                                         InTail_10,
                                                                                                                                         WantMv_11,
-                                                                                                                                        [['cond-def-end', InTail_10, WantMv_11, Jblk_3, Jcnt_1] | Rem],
+                                                                                                                                        al_cons(['cond-def-end', InTail_10, WantMv_11, Jblk_3, Jcnt_1], Rem),
                                                                                                                                         al_cdr(Ar_10)
                                                                                                                                     );
                                                                                                                                     false -> case al_truthy(Hf_3) of
@@ -9224,7 +9280,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                         [ok, al_car(Nr_3)],
                                                                                                                                                         InTail_16,
                                                                                                                                                         WantMv_17,
-                                                                                                                                                        [['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6] | Rem],
+                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
                                                                                                                                                         al_cdr(Nr_3)
                                                                                                                                                     );
                                                                                                                                                 false ->
@@ -9233,7 +9289,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                         Env_16,
                                                                                                                                                         InTail_16,
                                                                                                                                                         WantMv_17,
-                                                                                                                                                        [['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6] | Rem],
+                                                                                                                                                        al_cons(['case-after-body', NxtB, Remcls_3, Subj_1, Env_16, InTail_16, WantMv_17, Jblk_8, Jcnt_6], Rem),
                                                                                                                                                         St1_28
                                                                                                                                                     )
                                                                                                                                             end;
@@ -9313,7 +9369,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                 Env_18,
                                                                                                                                                                                 nil,
                                                                                                                                                                                 1,
-                                                                                                                                                                                [['and-next', al_cdr(Todo_3), Env_18, true, WantMv_19, Jblk_10, Jcnt_8] | Rem],
+                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_3), Env_18, true, WantMv_19, Jblk_10, Jcnt_8], Rem),
                                                                                                                                                                                 St3
                                                                                                                                                                             )
                                                                                                                                                                     end;
@@ -9331,7 +9387,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                 Env_18,
                                                                                                                                                                                 nil,
                                                                                                                                                                                 WantMv_19,
-                                                                                                                                                                                [['cond-def-end', nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))] | Rem],
+                                                                                                                                                                                al_cons(['cond-def-end', nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
                                                                                                                                                                                 St4
                                                                                                                                                                             );
                                                                                                                                                                         false ->
@@ -9340,7 +9396,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                 Env_18,
                                                                                                                                                                                 nil,
                                                                                                                                                                                 1,
-                                                                                                                                                                                [['and-next', al_cdr(Todo_3), Env_18, nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))] | Rem],
+                                                                                                                                                                                al_cons(['and-next', al_cdr(Todo_3), Env_18, nil, WantMv_19, Jblk_10, al_wrap((Jcnt_8 + 1))], Rem),
                                                                                                                                                                                 St4
                                                                                                                                                                             )
                                                                                                                                                                     end
@@ -9380,7 +9436,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                     Env_19,
                                                                                                                                                                                     nil,
                                                                                                                                                                                     1,
-                                                                                                                                                                                    [['or-next', al_cdr(Todo_4), Env_19, true, WantMv_20, Jblk_11, Jcnt_9] | Rem],
+                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_4), Env_19, true, WantMv_20, Jblk_11, Jcnt_9], Rem),
                                                                                                                                                                                     St3_2
                                                                                                                                                                                 )
                                                                                                                                                                         end;
@@ -9398,7 +9454,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                     Env_19,
                                                                                                                                                                                     nil,
                                                                                                                                                                                     WantMv_20,
-                                                                                                                                                                                    [['cond-def-end', nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))] | Rem],
+                                                                                                                                                                                    al_cons(['cond-def-end', nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
                                                                                                                                                                                     St4_1
                                                                                                                                                                                 );
                                                                                                                                                                             false ->
@@ -9407,7 +9463,7 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                     Env_19,
                                                                                                                                                                                     nil,
                                                                                                                                                                                     1,
-                                                                                                                                                                                    [['or-next', al_cdr(Todo_4), Env_19, nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))] | Rem],
+                                                                                                                                                                                    al_cons(['or-next', al_cdr(Todo_4), Env_19, nil, WantMv_20, Jblk_11, al_wrap((Jcnt_9 + 1))], Rem),
                                                                                                                                                                                     St4_1
                                                                                                                                                                                 )
                                                                                                                                                                         end
@@ -9616,7 +9672,7 @@ xa_air_l_params_add_nil_facts(Dsts, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             D = al_car(Dsts),
-            xa_air_l_params_add_nil_facts(al_cdr(Dsts), [[al_nth(0, D), al_nth(1, D), nil] | Acc])
+            xa_air_l_params_add_nil_facts(al_cdr(Dsts), al_cons([al_nth(0, D), al_nth(1, D), nil], Acc))
     end.
 
 %% Register a basic block's SSA parameters into the function value table (`valtbl`) and definition-order
@@ -9633,7 +9689,7 @@ xa_air_l_reg_params_vt(Params, BlkId, Valtbl, ValordRev, Vid) ->
                 al_cdr(Params),
                 BlkId,
                 al_put(Valtbl, Pname, [Vid, Pty, Pfacts, BlkId, -1, "param"]),
-                [Pname | ValordRev],
+                al_cons(Pname, ValordRev),
                 al_wrap((Vid + 1))
             )
     end.
@@ -9653,7 +9709,7 @@ xa_air_l_reg_dsts_vt(Dsts, Op, Facts, BlkId, Idx, Valtbl, ValordRev, Vid) ->
                 BlkId,
                 Idx,
                 al_put(Valtbl, Dname, [Vid, Dty, Facts, BlkId, Idx, Op]),
-                [Dname | ValordRev],
+                al_cons(Dname, ValordRev),
                 al_wrap((Vid + 1))
             )
     end.
@@ -9677,7 +9733,7 @@ xa_air_l_reg_insts_vt(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
                         N,
                         BlkId,
                         al_put(Valtbl, Dname, [Vid, al_car(al_cdr(D)), xa_air_inst_facts(Ins), BlkId, I, xa_air_inst_op(Ins)]),
-                        [Dname | ValordRev],
+                        al_cons(Dname, ValordRev),
                         al_wrap((Vid + 1))
                     );
                     false -> St = xa_air_l_reg_dsts_vt(
@@ -9716,7 +9772,7 @@ xa_air_l_build_blks_loop(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Valtbl, Valor
             Term = al_nth(3, Rb),
             Battrs0 = al_nth(4, Rb),
             Battrs = case (al_truthy(Loophdr) andalso (Bname =:= SelfTgt)) of
-                true -> ["loop-header" | Battrs0];
+                true -> al_cons("loop-header", Battrs0);
                 false -> Battrs0
             end,
             Blk = xa_air_mk_blk(BlkId, Bname, Bparams, InstsVec, Term, Battrs),
@@ -9739,7 +9795,7 @@ xa_air_l_build_blks_loop(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Valtbl, Valor
                 al_wrap((BlkId + 1)),
                 Loophdr,
                 SelfTgt,
-                [Blk | BlkAcc],
+                al_cons(Blk, BlkAcc),
                 al_nth(0, Sti),
                 al_nth(1, Sti),
                 al_nth(2, Sti),
@@ -9750,7 +9806,7 @@ xa_air_l_build_blks_loop(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Valtbl, Valor
 %% Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.
 xa_air_l_seed_param_env(Params, Env, Used) ->
     case (Params =:= nil orelse Params =:= []) of
-        true -> [Env | Used];
+        true -> al_cons(Env, Used);
         false ->
             Nm = al_nth(0, al_car(Params)),
             xa_air_l_seed_param_env(al_cdr(Params), al_put(Env, Nm, Nm), al_put(Used, Nm, true))
@@ -9770,15 +9826,20 @@ xa_air_l_has_nonnil_p(Xs) ->
 %% values into `body_0`.
 xa_air_l_emit_param_guards_loop(Params, Pguards, St, ArgAcc) ->
     case (Params =:= nil orelse Params =:= []) of
-        true -> [lists:reverse(ArgAcc) | St];
+        true -> al_cons(lists:reverse(ArgAcc), St);
         false ->
             Pnm = al_nth(0, al_car(Params)),
             Gk = al_car(Pguards),
             case (Gk =:= nil orelse Gk =:= []) of
-                true -> xa_air_l_emit_param_guards_loop(al_cdr(Params), al_cdr(Pguards), St, [Pnm | ArgAcc]);
+                true -> xa_air_l_emit_param_guards_loop(al_cdr(Params), al_cdr(Pguards), St, al_cons(Pnm, ArgAcc));
                 false ->
                     R = xa_air_l_emit1((Pnm ++ "_g"), "val", "h.check", [['imm-kind', Gk], [var, Pnm]], St),
-                    xa_air_l_emit_param_guards_loop(al_cdr(Params), al_cdr(Pguards), al_cdr(R), [al_car(R) | ArgAcc])
+                    xa_air_l_emit_param_guards_loop(
+                        al_cdr(Params),
+                        al_cdr(Pguards),
+                        al_cdr(R),
+                        al_cons(al_car(R), ArgAcc)
+                    )
             end
     end.
 
@@ -9786,7 +9847,7 @@ xa_air_l_emit_param_guards_loop(Params, Pguards, St, ArgAcc) ->
 %% block-parameter specs.
 xa_air_l_bind_body_params_loop(Params, Bnames, Env, BparamsAcc) ->
     case (Params =:= nil orelse Params =:= []) of
-        true -> [Env | lists:reverse(BparamsAcc)];
+        true -> al_cons(Env, lists:reverse(BparamsAcc));
         false ->
             Pnm = al_nth(0, al_car(Params)),
             Bnm = al_car(Bnames),
@@ -9794,7 +9855,7 @@ xa_air_l_bind_body_params_loop(Params, Bnames, Env, BparamsAcc) ->
                 al_cdr(Params),
                 al_cdr(Bnames),
                 xa_sb_put(Pnm, Bnm, Env),
-                [[Bnm, "val", nil] | BparamsAcc]
+                al_cons([Bnm, "val", nil], BparamsAcc)
             )
     end.
 
@@ -9825,10 +9886,10 @@ xa_air_l_copy_param_facts(Bparams, Params, Acc) ->
                     true -> al_cdr(Params);
                     false -> nil
                 end,
-                [case (Pf =:= nil orelse Pf =:= []) of
+                al_cons(case (Pf =:= nil orelse Pf =:= []) of
                     true -> Bp;
                     false -> [al_nth(0, Bp), al_nth(1, Bp), Pf]
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -9844,10 +9905,10 @@ xa_air_l_rcc_param_specs(Params, Ptys, Acc) ->
                     true -> al_cdr(Ptys);
                     false -> nil
                 end,
-                [case ((is_list(Ptys) andalso Ptys =/= []) andalso (al_car(Ptys) =:= "f64")) of
+                al_cons(case ((is_list(Ptys) andalso Ptys =/= []) andalso (al_car(Ptys) =:= "f64")) of
                     true -> [al_nth(0, P), "f64", nil];
                     false -> P
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -9862,14 +9923,14 @@ xa_air_l_rcc_bp_specs(Bpnames, Bspecs, Acc) ->
                     true -> al_cdr(Bspecs);
                     false -> nil
                 end,
-                [[
+                al_cons([
                     al_car(Bpnames),
                     "val",
                     case (is_list(Bspecs) andalso Bspecs =/= []) of
                         true -> al_nth(2, al_car(Bspecs));
                         false -> nil
                     end
-                ] | Acc]
+                ], Acc)
             )
     end.
 
@@ -9877,10 +9938,10 @@ xa_air_l_rcc_bp_specs(Bpnames, Bspecs, Acc) ->
 %% parameter itself. Returns `(names . st)`.
 xa_air_l_rcc_box_names(Bpnames, Ptys, St, Acc) ->
     case (Bpnames =:= nil orelse Bpnames =:= []) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false -> case ((is_list(Ptys) andalso Ptys =/= []) andalso (al_car(Ptys) =:= "f64")) of
             true -> R = xa_air_l_fresh_val("pb_", St),
-            xa_air_l_rcc_box_names(al_cdr(Bpnames), al_cdr(Ptys), al_cdr(R), [al_car(R) | Acc]);
+            xa_air_l_rcc_box_names(al_cdr(Bpnames), al_cdr(Ptys), al_cdr(R), al_cons(al_car(R), Acc));
             false -> xa_air_l_rcc_box_names(
                 al_cdr(Bpnames),
                 case (is_list(Ptys) andalso Ptys =/= []) of
@@ -9888,7 +9949,7 @@ xa_air_l_rcc_box_names(Bpnames, Ptys, St, Acc) ->
                     false -> nil
                 end,
                 St,
-                [al_car(Bpnames) | Acc]
+                al_cons(al_car(Bpnames), Acc)
             )
         end
     end.
@@ -9930,10 +9991,10 @@ xa_air_l_rcc_emit_boxes(Bpnames, Bxnames, Ptys, St) ->
 %% `(arg-operands . st)`.
 xa_air_l_rcc_conv_args(Vnames, Ptys, St, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false -> case ((is_list(Ptys) andalso Ptys =/= []) andalso (al_car(Ptys) =:= "f64")) of
             true -> R = xa_air_l_emit1("ua", "f64", "h.f64.unbox", [[var, al_car(Vnames)]], St),
-            xa_air_l_rcc_conv_args(al_cdr(Vnames), al_cdr(Ptys), al_cdr(R), [[var, al_car(R)] | Acc]);
+            xa_air_l_rcc_conv_args(al_cdr(Vnames), al_cdr(Ptys), al_cdr(R), al_cons([var, al_car(R)], Acc));
             false -> xa_air_l_rcc_conv_args(
                 al_cdr(Vnames),
                 case (is_list(Ptys) andalso Ptys =/= []) of
@@ -9941,7 +10002,7 @@ xa_air_l_rcc_conv_args(Vnames, Ptys, St, Acc) ->
                     false -> nil
                 end,
                 St,
-                [[var, al_car(Vnames)] | Acc]
+                al_cons([var, al_car(Vnames)], Acc)
             )
         end
     end.
@@ -9975,9 +10036,9 @@ xa_air_l_lower_def(DefItem, St) ->
         false -> nil
     end,
     case (xa_list_len(Params) > 1030) of
-        true -> [xa_air_err(("air-lower: Too many call arguments (max 1030) in " ++ Fname)) | St];
+        true -> al_cons(xa_air_err(("air-lower: Too many call arguments (max 1030) in " ++ Fname)), St);
         false -> case (Retcnt > 8) of
-            true -> [xa_air_err("values: more than 8 return values not supported") | St];
+            true -> al_cons(xa_air_err("values: more than 8 return values not supported"), St);
             false -> Rcc = xa_air_l_rcc_of(Fname, xa_air_l_st_fnsigs(St)),
             Ptys = case (Rcc =:= nil orelse Rcc =:= []) of
                 true -> nil;
@@ -10024,7 +10085,7 @@ xa_air_l_lower_def(DefItem, St) ->
             Prep = case (not al_truthy(UseBody0)) of
                 true ->
                     Eu = xa_air_l_seed_param_env_mut(Params, RawPnames, #{}, Used0, StEnt),
-                    [al_nth(0, Eu) | al_nth(2, Eu)];
+                    al_cons(al_nth(0, Eu), al_nth(2, Eu));
                 false ->
                     Gr = xa_air_l_emit_param_guards_loop(Params, Pguards, StEnt, nil),
                     Gvars = al_car(Gr),
@@ -10036,7 +10097,7 @@ xa_air_l_lower_def(DefItem, St) ->
                     Bpnames = al_car(Bvr),
                     Bxr = case al_truthy(RawP) of
                         true -> xa_air_l_rcc_box_names(Bpnames, Ptys, al_cdr(Bvr), nil);
-                        false -> [Bpnames | al_cdr(Bvr)]
+                        false -> al_cons(Bpnames, al_cdr(Bvr))
                     end,
                     St2 = al_cdr(Bxr),
                     Bb = xa_air_l_bind_body_params_mut(RawPnames, al_car(Bxr), #{}, nil, St2),
@@ -10054,7 +10115,7 @@ xa_air_l_lower_def(DefItem, St) ->
                         true -> xa_air_l_rcc_emit_boxes(Bpnames, al_car(Bxr), Ptys, St3);
                         false -> St3
                     end,
-                    [al_nth(0, Bb) | St4]
+                    al_cons(al_nth(0, Bb), St4)
             end,
             StBody = case ((FbipPnames =:= nil orelse FbipPnames =:= []) andalso (Kst =:= nil orelse Kst =:= [])) of
                 true -> al_cdr(Prep);
@@ -10082,7 +10143,7 @@ xa_air_l_lower_def(DefItem, St) ->
             Vres = al_car(Res),
             St2_1 = al_cdr(Res),
             case (al_car(Vres) =:= err) of
-                true -> [xa_air_err(al_nth(1, Vres)) | St2_1];
+                true -> al_cons(xa_air_err(al_nth(1, Vres)), St2_1);
                 false ->
                     RawBlks = lists:reverse(xa_air_l_st_fblks(St2_1)),
                     Bi = xa_air_l_build_blks_loop(RawBlks, 0, xa_air_l_st_loophdr(St2_1), SelfTgt, nil, #{}, nil, 0, #{}),
@@ -10109,7 +10170,7 @@ xa_air_l_lower_def(DefItem, St) ->
                             false -> nil
                         end
                     ),
-                    [xa_air_ok(Fn) | St2_1]
+                    al_cons(xa_air_ok(Fn), St2_1)
             end
         end
     end.
@@ -10121,14 +10182,14 @@ xa_air_l_lower_defs_loop(Defs, St, Acc) ->
         true ->
             Lifted = lists:reverse(xa_air_l_st_lifted(St)),
             AllFns = xa_append_fast(lists:reverse(Acc), Lifted),
-            xa_air_ok([AllFns | lists:reverse(xa_air_l_st_datarev(St))]);
+            xa_air_ok(al_cons(AllFns, lists:reverse(xa_air_l_st_datarev(St))));
         false ->
             R = xa_air_l_lower_def(al_car(Defs), St),
             Fres = al_car(R),
             St1 = al_cdr(R),
             case al_truthy(xa_air_err_p(Fres)) of
                 true -> Fres;
-                false -> xa_air_l_lower_defs_loop(al_cdr(Defs), St1, [al_cdr(Fres) | Acc])
+                false -> xa_air_l_lower_defs_loop(al_cdr(Defs), St1, al_cons(al_cdr(Fres), Acc))
             end
     end.
 
@@ -10161,8 +10222,8 @@ end bor RgTrap),
             false -> xa_sb_has_p(Cname, FnMap)
         end,
         case (Ch =:= nil orelse Ch =:= []) of
-            true -> [(((AccEff bor OpEff) bor AttrEff) bor CallTrap) | Callees];
-            false -> [(((AccEff bor AttrEff) bor CallTrap) bor RecDiv) | [Cname | Callees]]
+            true -> al_cons((((AccEff bor OpEff) bor AttrEff) bor CallTrap), Callees);
+            false -> [(((AccEff bor AttrEff) bor CallTrap) bor RecDiv) | al_cons(Cname, Callees)]
         end;
         false -> case ((Opstr =:= "call.rt") orelse (Opstr =:= "tailcall.rt")) of
             true -> CallTrap_1 = (case (Opstr =:= "call.rt") of
@@ -10174,10 +10235,10 @@ end bor RgTrap),
                 true -> al_cdr(Ae);
                 false -> (OpEff bor al_cdr(Ae))
             end,
-            [((AccEff bor UseEff) bor CallTrap_1) | Callees];
+            al_cons(((AccEff bor UseEff) bor CallTrap_1), Callees);
             false -> case ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")) of
-                true -> [(((AccEff bor OpEff) bor AttrEff) bor 32) | Callees];
-                false -> [(((AccEff bor OpEff) bor AttrEff) bor RgTrap) | Callees]
+                true -> al_cons((((AccEff bor OpEff) bor AttrEff) bor 32), Callees);
+                false -> al_cons((((AccEff bor OpEff) bor AttrEff) bor RgTrap), Callees)
             end
         end
     end.
@@ -10185,7 +10246,7 @@ end bor RgTrap),
 %% Scan a block's instruction vector to aggregate local effects and intra-module call targets.
 xa_air_l_scan_insts_eff(Insts, I, N, FnName, FnMap, PrivP, Eff, Callees) ->
     case (I >= N) of
-        true -> [Eff | Callees];
+        true -> al_cons(Eff, Callees);
         false ->
             Ins = al_at(Insts, I),
             R = xa_air_l_op_local_eff(
@@ -10204,7 +10265,7 @@ xa_air_l_scan_insts_eff(Insts, I, N, FnName, FnMap, PrivP, Eff, Callees) ->
 %% Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
 xa_air_l_scan_blks_eff(Blocks, B, Nb, FnName, FnMap, PrivP, Eff, Callees) ->
     case (B >= Nb) of
-        true -> [Eff | Callees];
+        true -> al_cons(Eff, Callees);
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
@@ -10241,7 +10302,7 @@ xa_air_l_term_succs(Args, Blkidx, Acc) ->
                     Blkidx,
                     case (B =:= nil orelse B =:= []) of
                         true -> Acc;
-                        false -> [B | Acc]
+                        false -> al_cons(B, Acc)
                     end
                 );
                 false -> case (Tag =:= 'sw-arm') of
@@ -10254,7 +10315,7 @@ xa_air_l_term_succs(Args, Blkidx, Acc) ->
                                 Blkidx,
                                 case (B_1 =:= nil orelse B_1 =:= []) of
                                     true -> Acc;
-                                    false -> [B_1 | Acc]
+                                    false -> al_cons(B_1, Acc)
                                 end
                             );
                         false -> xa_air_l_term_succs(al_cdr(Args), Blkidx, Acc)
@@ -10291,7 +10352,7 @@ xa_air_l_catch_succs(Insts, I, N, Blkidx, Acc) ->
                         Blkidx,
                         case (B =:= nil orelse B =:= []) of
                             true -> Acc;
-                            false -> [B | Acc]
+                            false -> al_cons(B, Acc)
                         end
                     );
                 false -> xa_air_l_catch_succs(Insts, al_wrap((I + 1)), N, Blkidx, Acc)
@@ -10320,12 +10381,12 @@ xa_air_l_has_back_edge_dfs(Stk, Vis, OnStk, Blocks, Blkidx) ->
                 true -> xa_air_l_has_back_edge_dfs(al_cdr(Stk), Vis, maps:remove(B, OnStk), Blocks, Blkidx);
                 false ->
                     S = al_car(Rem),
-                    Nstk = [[B | al_cdr(Rem)] | al_cdr(Stk)],
+                    Nstk = al_cons(al_cons(B, al_cdr(Rem)), al_cdr(Stk)),
                     case al_truthy(xa_sb_has_p(S, OnStk)) of
                         true -> true;
                         false -> case al_null(xa_sb_has_p(S, Vis)) of
                             true -> xa_air_l_has_back_edge_dfs(
-                                [[S | xa_air_l_blk_succs(al_at(Blocks, S), Blkidx)] | Nstk],
+                                al_cons(al_cons(S, xa_air_l_blk_succs(al_at(Blocks, S), Blkidx)), Nstk),
                                 xa_sb_put(S, true, Vis),
                                 xa_sb_put(S, true, OnStk),
                                 Blocks,
@@ -10344,7 +10405,7 @@ xa_air_l_has_back_edge_fast_p(Blocks, Blkidx) ->
         true -> nil;
         false ->
             xa_air_l_has_back_edge_dfs(
-                [[0 | S0]],
+                [al_cons(0, S0)],
                 xa_sb_put(0, true, #{}),
                 xa_sb_put(0, true, #{}),
                 Blocks,
@@ -10388,14 +10449,14 @@ xa_air_l_collect_local_infos(Fns, FnMap, PrivP, InfoAcc) ->
                 al_cdr(Fns),
                 FnMap,
                 PrivP,
-                [xa_air_l_fn_local_info(al_car(Fns), FnMap, PrivP) | InfoAcc]
+                al_cons(xa_air_l_fn_local_info(al_car(Fns), FnMap, PrivP), InfoAcc)
             )
     end.
 
 %% Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
 xa_air_l_build_leff_adj(Infos, LeffM, AdjM) ->
     case (Infos =:= nil orelse Infos =:= []) of
-        true -> [LeffM | AdjM];
+        true -> al_cons(LeffM, AdjM);
         false ->
             Info = al_car(Infos),
             xa_air_l_build_leff_adj(
@@ -10425,7 +10486,7 @@ xa_air_l_tarjan_pop_scc(SccStk, OnScc, Root, SccAcc) ->
             X = al_car(SccStk),
             RemStk = al_cdr(SccStk),
             On1 = maps:remove(X, OnScc),
-            Acc1 = [X | SccAcc],
+            Acc1 = al_cons(X, SccAcc),
             case (X =:= Root) of
                 true -> [Acc1, RemStk, On1];
                 false -> xa_air_l_tarjan_pop_scc(RemStk, On1, Root, Acc1)
@@ -10488,7 +10549,7 @@ xa_air_l_tarjan_dfs(DfsStk, LeffM, AdjM, IdxM, LowM, NextIdx, SccStk, OnScc, Eff
             case (is_list(Rem) andalso Rem =/= []) of
                 true ->
                     V = al_car(Rem),
-                    Dfs1 = [[U, al_cdr(Rem)] | al_cdr(DfsStk)],
+                    Dfs1 = al_cons([U, al_cdr(Rem)], al_cdr(DfsStk)),
                     VIdx = xa_sb_get_val(V, IdxM),
                     case (VIdx =:= nil orelse VIdx =:= []) of
                         true -> Ah = xa_sb_get(V, AdjM),
@@ -10497,13 +10558,13 @@ xa_air_l_tarjan_dfs(DfsStk, LeffM, AdjM, IdxM, LowM, NextIdx, SccStk, OnScc, Eff
                             false -> al_cdr(Ah)
                         end,
                         xa_air_l_tarjan_dfs(
-                            [[V, Vc] | Dfs1],
+                            al_cons([V, Vc], Dfs1),
                             LeffM,
                             AdjM,
                             xa_sb_put(V, NextIdx, IdxM),
                             xa_sb_put(V, NextIdx, LowM),
                             al_wrap((NextIdx + 1)),
-                            [V | SccStk],
+                            al_cons(V, SccStk),
                             xa_sb_put(V, true, OnScc),
                             EffM
                         );
@@ -10582,7 +10643,7 @@ xa_air_l_tarjan_outer(Infos, LeffM, AdjM, IdxM, LowM, NextIdx, SccStk, OnScc, Ef
                         xa_sb_put(U, NextIdx, IdxM),
                         xa_sb_put(U, NextIdx, LowM),
                         al_wrap((NextIdx + 1)),
-                        [U | SccStk],
+                        al_cons(U, SccStk),
                         xa_sb_put(U, true, OnScc),
                         EffM
                     ),
@@ -10620,7 +10681,7 @@ xa_air_l_apply_effs(Fns, EffM, Acc) ->
                 xa_air_fn_blkidx(Fn),
                 xa_air_fn_attrs(Fn)
             ),
-            xa_air_l_apply_effs(al_cdr(Fns), EffM, [Nfn | Acc])
+            xa_air_l_apply_effs(al_cdr(Fns), EffM, al_cons(Nfn, Acc))
     end.
 
 %% Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
@@ -10719,7 +10780,7 @@ xa_air_l_cmod_body_expr(Body) ->
         true -> nil;
         false -> case al_null(al_cdr(Body)) of
             true -> al_car(Body);
-            false -> [progn | Body]
+            false -> al_cons(progn, Body)
         end
     end.
 
@@ -10840,7 +10901,7 @@ xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) ->
 % -spec xa_air_l_cmod_rev_param_types(list(), list(), list(), list()) -> {list(), list()}.
 xa_air_l_cmod_rev_param_types(Params, Ptypes, Pacc, Tacc) ->
     case (Params =:= nil orelse Params =:= []) of
-        true -> [Pacc | Tacc];
+        true -> al_cons(Pacc, Tacc);
         false ->
             Pt = case (is_list(Ptypes) andalso Ptypes =/= []) of
                 true -> al_car(Ptypes);
@@ -10850,7 +10911,7 @@ xa_air_l_cmod_rev_param_types(Params, Ptypes, Pacc, Tacc) ->
                 true -> al_cdr(Ptypes);
                 false -> nil
             end,
-            xa_air_l_cmod_rev_param_types(al_cdr(Params), Npt, [al_car(Params) | Pacc], [Pt | Tacc])
+            xa_air_l_cmod_rev_param_types(al_cdr(Params), Npt, al_cons(al_car(Params), Pacc), al_cons(Pt, Tacc))
     end.
 
 %% Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order.
@@ -10927,7 +10988,7 @@ xa_air_l_cmod_guard_fresh_params(Params, Idx, Acc) ->
             xa_air_l_cmod_guard_fresh_params(
                 al_cdr(Params),
                 (Idx + 1),
-                [al_sym(("__xa_gp" ++ al_str(Idx))) | Acc]
+                al_cons(al_sym(("__xa_gp" ++ al_str(Idx))), Acc)
             )
     end.
 
@@ -11001,7 +11062,7 @@ xa_air_l_cmod_guard_kind_str(S) ->
 %% Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
 xa_air_l_cmod_collect_params(Ps, Ptypes, Allowbig, Seen, RawsRev) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> xa_air_ok([lists:reverse(RawsRev) | Seen]);
+        true -> xa_air_ok(al_cons(lists:reverse(RawsRev), Seen));
         false ->
             P = al_car(Ps),
             case (not is_atom(P)) of
@@ -11030,7 +11091,7 @@ xa_air_l_cmod_collect_params(Ps, Ptypes, Allowbig, Seen, RawsRev) ->
                                 Npt,
                                 Allowbig,
                                 xa_sb_put(Nm, true, Seen),
-                                [[Nm | Gk] | RawsRev]
+                                al_cons(al_cons(Nm, Gk), RawsRev)
                             )
                         end
                     end
@@ -11121,7 +11182,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
                 false -> Oparams0
             end,
             Body1 = case al_truthy(RenameP) of
-                true -> [['let' | [xa_trace_param_bnds(Oparams0, Params0, nil) | Obody1]]];
+                true -> [['let' | al_cons(xa_trace_param_bnds(Oparams0, Params0, nil), Obody1)]];
                 false -> Obody1
             end,
             TracedP = case (not (Tfn =:= nil orelse Tfn =:= [])) of
@@ -11131,7 +11192,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
             end,
             Tr = case al_truthy(TracedP) of
                 true -> xa_maybe_trace_fn(Fname, Params0, Body1, Cmod);
-                false -> [Params0 | Body1]
+                false -> al_cons(Params0, Body1)
             end,
             UseParams = al_car(Tr),
             Body3 = al_cdr(Tr),
@@ -11172,7 +11233,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
                             false -> nil
                         end,
                         Dcaps = case (al_truthy(NeedIo) andalso al_null(xa_air_l_cmod_in_str_list_p("io", Dcaps0))) of
-                            true -> ["io" | Dcaps0];
+                            true -> al_cons("io", Dcaps0);
                             false -> Dcaps0
                         end,
                         Cr = case (Dcaps =:= nil orelse Dcaps =:= []) of
@@ -11267,7 +11328,7 @@ xa_air_l_cmod_uniq_params_loop(Params, Puniqs, Acc) ->
                 al_cdr(Params),
                 al_cdr(Puniqs),
                 case (is_list(Pn) andalso is_list(al_car(Puniqs))) of
-                    true -> [[Pn, uniq, al_car(Puniqs)] | Acc];
+                    true -> al_cons([Pn, uniq, al_car(Puniqs)], Acc);
                     false -> Acc
                 end
             )
@@ -11285,10 +11346,10 @@ xa_air_l_cmod_param_descs(Params, Ptypes, Cmod, Acc) ->
                     false -> nil
                 end,
                 Cmod,
-                [case (is_list(Ptypes) andalso Ptypes =/= []) of
+                al_cons(case (is_list(Ptypes) andalso Ptypes =/= []) of
                     true -> xa_air_l_cmod_struct_ret_guard(al_car(Ptypes), Cmod);
                     false -> nil
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -11310,9 +11371,9 @@ xa_air_l_cmod_raw_struct_params(Params, Ptypes, Cmod, Acc) ->
                 case (not ((is_list(D) andalso D =/= []) andalso is_list(Pn))) of
                     true -> Acc;
                     false -> case (al_car(D) =:= 'raw-f64-struct') of
-                        true -> [[Pn, 120, al_nth(1, D)] | Acc];
+                        true -> al_cons([Pn, 120, al_nth(1, D)], Acc);
                         false -> case (al_car(D) =:= 'raw-i64-struct') of
-                            true -> [[Pn, 152, al_nth(1, D)] | Acc];
+                            true -> al_cons([Pn, 152, al_nth(1, D)], Acc);
                             false -> Acc
                         end
                     end
@@ -11324,7 +11385,7 @@ xa_air_l_cmod_raw_struct_params(Params, Ptypes, Cmod, Acc) ->
 %% signature entries.
 xa_air_l_cmod_scan_defs_loop(Names, Funs, Cmod, Ftypes, Fncaps, Tfn, FnSigs, DefsRev) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> xa_air_ok([FnSigs | DefsRev]);
+        true -> xa_air_ok(al_cons(FnSigs, DefsRev));
         false ->
             Fname = al_car(Names),
             Fhit = xa_sb_get(Fname, Funs),
@@ -11338,7 +11399,16 @@ xa_air_l_cmod_scan_defs_loop(Names, Funs, Cmod, Ftypes, Fncaps, Tfn, FnSigs, Def
                         false ->
                             D = al_cdr(Dr),
                             Nsigs = xa_sb_put(Fname, [xa_list_len(al_nth(1, D)), al_nth(2, D), al_nth(3, D), al_nth(7, D)], FnSigs),
-                            xa_air_l_cmod_scan_defs_loop(al_cdr(Names), Funs, Cmod, Ftypes, Fncaps, Tfn, Nsigs, [D | DefsRev])
+                            xa_air_l_cmod_scan_defs_loop(
+                                al_cdr(Names),
+                                Funs,
+                                Cmod,
+                                Ftypes,
+                                Fncaps,
+                                Tfn,
+                                Nsigs,
+                                al_cons(D, DefsRev)
+                            )
                     end
                 end
             end
@@ -11449,7 +11519,7 @@ xa_air_l_cw_desc_kind(D) ->
             (al_car(D) =:= struct) orelse
             (al_car(D) =:= adt) orelse
             (al_car(D) =:= pvec))) of
-        true -> [s | D];
+        true -> al_cons(s, D);
         false -> none
     end.
 
@@ -11528,7 +11598,7 @@ xa_air_l_cw_k1(K) ->
 %% Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
 xa_air_l_cw_join_slots(As, Bs, Acc) ->
     case ((As =:= nil orelse As =:= []) andalso (Bs =:= nil orelse Bs =:= [])) of
-        true -> [mv | lists:reverse(Acc)];
+        true -> al_cons(mv, lists:reverse(Acc));
         false -> case ((As =:= nil orelse As =:= []) orelse (Bs =:= nil orelse Bs =:= [])) of
             true -> xa_air_l_cw_join_slots(
                 case (is_list(As) andalso As =/= []) of
@@ -11539,9 +11609,13 @@ xa_air_l_cw_join_slots(As, Bs, Acc) ->
                     true -> al_cdr(Bs);
                     false -> nil
                 end,
-                [none | Acc]
+                al_cons(none, Acc)
             );
-            false -> xa_air_l_cw_join_slots(al_cdr(As), al_cdr(Bs), [xa_air_l_cw_join(al_car(As), al_car(Bs)) | Acc])
+            false -> xa_air_l_cw_join_slots(
+                al_cdr(As),
+                al_cdr(Bs),
+                al_cons(xa_air_l_cw_join(al_car(As), al_car(Bs)), Acc)
+            )
         end
     end.
 
@@ -11903,19 +11977,19 @@ xa_air_l_cw_note_call(Nm, Ctx) ->
 %% candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 xa_air_l_cw_bind(Nm, K, Env, Ctx) ->
     Sq = al_cdr(Env),
-    [[xa_sb_put(
+    al_cons(al_cons(xa_sb_put(
     Nm,
     case ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Nm, Sq))) of
         true -> none;
         false -> xa_air_l_cw_k1(K)
     end,
     al_car(Env)
-) | Sq] | xa_air_l_cw_escape(Nm, Ctx)].
+), Sq), xa_air_l_cw_escape(Nm, Ctx)).
 
 %% Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
 xa_air_l_cw_bind_all(Names, Kinds, Env, Ctx) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [Env | Ctx];
+        true -> al_cons(Env, Ctx);
         false ->
             Br = xa_air_l_cw_bind(
                 al_car(Names),
@@ -11940,7 +12014,7 @@ xa_air_l_cw_bind_all(Names, Kinds, Env, Ctx) ->
 %% Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
 xa_air_l_cw_bind_unknown(Ps, Env, Ctx) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
-        true -> [Env | Ctx];
+        true -> al_cons(Env, Ctx);
         false ->
             P = al_car(Ps),
             Nm = case is_atom(P) of
@@ -11962,7 +12036,7 @@ xa_air_l_cw_bind_unknown(Ps, Env, Ctx) ->
 %% value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
 xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
     case (not (is_list(Vars) andalso Vars =/= [])) of
-        true -> [Env | Ctx];
+        true -> al_cons(Env, Ctx);
         false ->
             V = al_car(Vars),
             Nm = case is_atom(V) of
@@ -11983,14 +12057,14 @@ xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
                 true -> bot;
                 false -> case al_truthy(xa_air_l_cw_mv_p(P)) of
                     true -> case al_pairp(al_cdr(P)) of
-                        true -> [mv | al_cdr(al_cdr(P))];
+                        true -> al_cons(mv, al_cdr(al_cdr(P)));
                         false -> none
                     end;
                     false -> none
                 end
             end,
             Br = case (Nm =:= nil orelse Nm =:= []) of
-                true -> [Env | Ctx];
+                true -> al_cons(Env, Ctx);
                 false -> xa_air_l_cw_bind(Nm, K, Env, Ctx)
             end,
             xa_air_l_cw_bind_mv(al_cdr(Vars), Np, al_car(Br), al_cdr(Br))
@@ -12012,20 +12086,20 @@ xa_air_l_cw_sym_kind(E, Env, Ctx) ->
     Nm = symbol_to_string(E),
     Vm = al_car(Env),
     case al_truthy(xa_bi_alias_p(Nm)) of
-        true -> ["closure" | Ctx];
+        true -> al_cons("closure", Ctx);
         false -> case al_truthy(xa_sb_has_p(Nm, Vm)) of
-            true -> [xa_sb_get_val(Nm, Vm) | Ctx];
+            true -> al_cons(xa_sb_get_val(Nm, Vm), Ctx);
             false -> case (E =:= true) of
-                true -> ["symbol" | Ctx];
+                true -> al_cons("symbol", Ctx);
                 false -> case al_truthy(xa_sb_has_p(Nm, al_nth(0, Ctx))) of
-                    true -> ["closure" | xa_air_l_cw_escape(Nm, Ctx)];
+                    true -> al_cons("closure", xa_air_l_cw_escape(Nm, Ctx));
                     false -> case al_truthy(xa_sb_has_p(Nm, al_nth(1, Ctx))) of
-                        true -> ["closure" | Ctx];
+                        true -> al_cons("closure", Ctx);
                         false -> case (Nm =:= "nil") of
-                            true -> ["nil" | Ctx];
+                            true -> al_cons("nil", Ctx);
                             false -> case (Nm =:= "t") of
-                                true -> ["symbol" | Ctx];
-                                false -> [none | Ctx]
+                                true -> al_cons("symbol", Ctx);
+                                false -> al_cons(none, Ctx)
                             end
                         end
                     end
@@ -12042,14 +12116,14 @@ xa_air_l_cw_push_args(Exprs, Env, Ks) ->
 xa_air_l_cw_push_args_rev(Rexprs, Env, Ks) ->
     case (Rexprs =:= nil orelse Rexprs =:= []) of
         true -> Ks;
-        false -> xa_air_l_cw_push_args_rev(al_cdr(Rexprs), Env, [[ev, al_car(Rexprs), Env] | Ks])
+        false -> xa_air_l_cw_push_args_rev(al_cdr(Rexprs), Env, al_cons([ev, al_car(Rexprs), Env], Ks))
     end.
 
 %% Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 %% body yields `nil`.
 xa_air_l_cw_push_seq(Body, Env, Ks) ->
     case (Body =:= nil orelse Body =:= []) of
-        true -> [[push, "nil"] | Ks];
+        true -> al_cons([push, "nil"], Ks);
         false -> xa_air_l_cw_push_seq_rev(lists:reverse(Body), Env, Ks, true)
     end.
 
@@ -12062,8 +12136,8 @@ xa_air_l_cw_push_seq_rev(Rbody, Env, Ks, LastP) ->
                 al_cdr(Rbody),
                 Env,
                 case al_truthy(LastP) of
-                    true -> [[ev, al_car(Rbody), Env] | Ks];
-                    false -> [[ev, al_car(Rbody), Env] | [[pop] | Ks]]
+                    true -> al_cons([ev, al_car(Rbody), Env], Ks);
+                    false -> [[ev, al_car(Rbody), Env] | al_cons([pop], Ks)]
                 end,
                 nil
             )
@@ -12072,8 +12146,8 @@ xa_air_l_cw_push_seq_rev(Rbody, Env, Ks, LastP) ->
 %% Pop `n` kinds, returning `(kinds-in-push-order . rest)`.
 xa_air_l_cw_take(Vs, N, Acc) ->
     case ((N =< 0) orelse (Vs =:= nil orelse Vs =:= [])) of
-        true -> [Acc | Vs];
-        false -> xa_air_l_cw_take(al_cdr(Vs), al_wrap((N - 1)), [al_car(Vs) | Acc])
+        true -> al_cons(Acc, Vs);
+        false -> xa_air_l_cw_take(al_cdr(Vs), al_wrap((N - 1)), al_cons(al_car(Vs), Acc))
     end.
 
 %% Drop `n` kinds from the kind stack.
@@ -12086,7 +12160,7 @@ xa_air_l_cw_drop(Vs, N) ->
 %% Pop `n` kinds and push their join.
 xa_air_l_cw_pop_join(Vs, N, Acc) ->
     case ((N =< 0) orelse (Vs =:= nil orelse Vs =:= [])) of
-        true -> [Acc | Vs];
+        true -> al_cons(Acc, Vs);
         false -> xa_air_l_cw_pop_join(al_cdr(Vs), al_wrap((N - 1)), xa_air_l_cw_join(Acc, al_car(Vs)))
     end.
 
@@ -12115,7 +12189,7 @@ xa_air_l_cw_narrow(X, K, Env) ->
         ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Nm, Sq))) orelse
         al_truthy(xa_air_l_cw_sat_p(xa_sb_get_val(Nm, Vm), K))) of
         true -> Env;
-        false -> [xa_sb_put(Nm, K, Vm) | Sq]
+        false -> al_cons(xa_sb_put(Nm, K, Vm), Sq)
     end.
 
 %% Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
@@ -12136,7 +12210,7 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
         (al_nth(2, Tst) >= 1) andalso
         is_atom(xa_air_l_unwrap_tag_sym(al_nth(3, Tst))) andalso
         (not al_null(xa_air_l_unwrap_tag_sym(al_nth(3, Tst))))) of
-        true -> [xa_air_l_cw_narrow(
+        true -> al_cons(xa_air_l_cw_narrow(
     al_nth(1, Tst),
     [
         s,
@@ -12148,12 +12222,12 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
         symbol_to_string(xa_air_l_unwrap_tag_sym(al_nth(3, Tst)))
     ],
     Env
-) | Env];
+), Env);
         false -> case (is_atom(Tst) andalso
             (not (Tst =:= nil orelse Tst =:= [])) andalso
             (not (Tst =:= true)) andalso
             (xa_sb_get_val(symbol_to_string(Tst), al_car(Env)) =:= "list")) of
-            true -> [xa_air_l_cw_narrow(Tst, "pair", Env) | Env];
+            true -> al_cons(xa_air_l_cw_narrow(Tst, "pair", Env), Env);
             false -> case ((is_list(Tst) andalso Tst =/= []) andalso
                 al_pairp(al_cdr(Tst)) andalso
                 al_null(al_cdr(al_cdr(Tst))) andalso
@@ -12166,10 +12240,10 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
                     false -> xa_air_l_pred_kind(Bn)
                 end,
                 case (K =:= nil orelse K =:= []) of
-                    true -> [Env | Env];
-                    false -> [xa_air_l_cw_narrow(al_nth(1, Tst), K, Env) | Env]
+                    true -> al_cons(Env, Env);
+                    false -> al_cons(xa_air_l_cw_narrow(al_nth(1, Tst), K, Env), Env)
                 end;
-                false -> [Env | Env]
+                false -> al_cons(Env, Env)
             end
         end
     end.
@@ -12191,9 +12265,9 @@ xa_air_l_cw_refine(Tst, Env, Ctx) ->
         al_pairp(al_cdr(Tst)) andalso
         al_null(al_cdr(al_cdr(Tst)))) of
         true -> R = xa_air_l_cw_refine_atom(al_nth(1, Tst), Env, Ctx),
-        [al_cdr(R) | al_car(R)];
+        al_cons(al_cdr(R), al_car(R));
         false -> case (Bn =:= "and") of
-            true -> [xa_air_l_cw_refine_and(al_cdr(Tst), Env, Ctx) | Env];
+            true -> al_cons(xa_air_l_cw_refine_and(al_cdr(Tst), Env, Ctx), Env);
             false -> xa_air_l_cw_refine_atom(Tst, Env, Ctx)
         end
     end.
@@ -12207,7 +12281,7 @@ xa_air_l_cw_and_scopes(Args, Env, Ctx, Acc) ->
                 al_cdr(Args),
                 al_car(xa_air_l_cw_refine_atom(al_car(Args), Env, Ctx)),
                 Ctx,
-                [[al_car(Args) | Env] | Acc]
+                al_cons(al_cons(al_car(Args), Env), Acc)
             )
     end.
 
@@ -12219,8 +12293,8 @@ xa_air_l_cw_push_scoped_rev(Rpairs, Ks, LastP) ->
             xa_air_l_cw_push_scoped_rev(
                 al_cdr(Rpairs),
                 case al_truthy(LastP) of
-                    true -> [[ev, al_car(al_car(Rpairs)), al_cdr(al_car(Rpairs))] | Ks];
-                    false -> [[ev, al_car(al_car(Rpairs)), al_cdr(al_car(Rpairs))] | [[pop] | Ks]]
+                    true -> al_cons([ev, al_car(al_car(Rpairs)), al_cdr(al_car(Rpairs))], Ks);
+                    false -> [[ev, al_car(al_car(Rpairs)), al_cdr(al_car(Rpairs))] | al_cons([pop], Ks)]
                 end,
                 nil
             )
@@ -12257,7 +12331,7 @@ xa_air_l_cw_push_cond_rev(Rcls, Env, Ctx, Ks) ->
                 Env,
                 Ctx,
                 case (not ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xa_air_proper_list_p(Cl)))) of
-                    true -> [[push, none] | Ks];
+                    true -> al_cons([push, none], Ks);
                     false ->
                         Tst = al_car(Cl),
                         Body = al_cdr(Cl),
@@ -12267,12 +12341,12 @@ xa_air_l_cw_push_cond_rev(Rcls, Env, Ctx, Ks) ->
                                 ((not (Body =:= nil orelse Body =:= [])) andalso (is_number(Tst) orelse is_list(Tst)))
                         end,
                         case (al_truthy(Dflt) andalso (Body =:= nil orelse Body =:= [])) of
-                            true -> [[push, "symbol"] | Ks];
+                            true -> al_cons([push, "symbol"], Ks);
                             false -> case al_truthy(Dflt) of
                                 true -> xa_air_l_cw_push_seq(Body, Env, Ks);
                                 false -> case (Body =:= nil orelse Body =:= []) of
-                                    true -> [[ev, Tst, Env] | Ks];
-                                    false -> [[ev, Tst, Env] | [[pop] | xa_air_l_cw_push_seq(Body, al_car(xa_air_l_cw_refine(Tst, Env, Ctx)), Ks)]]
+                                    true -> al_cons([ev, Tst, Env], Ks);
+                                    false -> [[ev, Tst, Env] | al_cons([pop], xa_air_l_cw_push_seq(Body, al_car(xa_air_l_cw_refine(Tst, Env, Ctx)), Ks))]
                                 end
                             end
                         end
@@ -12290,7 +12364,7 @@ xa_air_l_cw_push_case_rev(Rcls, Env, Ks) ->
                 al_cdr(Rcls),
                 Env,
                 case (not ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xa_air_proper_list_p(Cl)))) of
-                    true -> [[push, none] | Ks];
+                    true -> al_cons([push, none], Ks);
                     false -> xa_air_l_cw_push_seq(al_cdr(Cl), Env, Ks)
                 end
             )
@@ -12315,7 +12389,7 @@ xa_air_l_cw_let_pairs(Bs, Acc) ->
             false -> B0 = xa_air_l_let_bind_name(al_car(Bs)),
             case (B0 =:= nil orelse B0 =:= []) of
                 true -> bad;
-                false -> xa_air_l_cw_let_pairs(al_cdr(Bs), [B0 | Acc])
+                false -> xa_air_l_cw_let_pairs(al_cdr(Bs), al_cons(B0, Acc))
             end
         end
     end.
@@ -12324,7 +12398,7 @@ xa_air_l_cw_let_pairs(Bs, Acc) ->
 xa_air_l_cw_pair_col(Ps, Which, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cw_pair_col(al_cdr(Ps), Which, [al_nth(Which, al_car(Ps)) | Acc])
+        false -> xa_air_l_cw_pair_col(al_cdr(Ps), Which, al_cons(al_nth(Which, al_car(Ps)), Acc))
     end.
 
 %% Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
@@ -12337,8 +12411,8 @@ xa_air_l_cw_lets_step(Bs, Body, Env, Ks, Vs, Ctx) ->
                 false -> nil
             end,
             case (B0 =:= nil orelse B0 =:= []) of
-                true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
-                false -> xa_air_l_cw_ev(al_nth(1, B0), Env, [[lets, al_car(B0), al_cdr(Bs), Body, Env] | Ks], Vs, Ctx)
+                true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                false -> xa_air_l_cw_ev(al_nth(1, B0), Env, al_cons([lets, al_car(B0), al_cdr(Bs), Body, Env], Ks), Vs, Ctx)
             end
     end.
 
@@ -12358,31 +12432,35 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
                 false -> nil
             end,
             Argc = al_wrap((xa_list_len(Eargs) + 1)),
-            K1 = [[thread, al_cdr(Steps), Env] | Ks],
+            K1 = al_cons([thread, al_cdr(Steps), Env], Ks),
             case ((Hd =:= nil orelse Hd =:= []) orelse (not is_atom(Hd))) of
                 true ->
                     xa_air_l_cw_run(
-                        xa_air_l_cw_push_args([Hd | Eargs], Env, [[popn, al_wrap((Argc + 1)), none] | K1]),
+                        xa_air_l_cw_push_args(al_cons(Hd, Eargs), Env, al_cons([popn, al_wrap((Argc + 1)), none], K1)),
                         Vs,
                         Ctx
                     );
                 false ->
                     Hn = symbol_to_string(Hd),
                     case al_truthy(xa_bi_alias_p(Hn)) of
-                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, [[bit, xa_bi_name(Hn), Argc] | K1]), Vs, Ctx);
+                        true -> xa_air_l_cw_run(
+                            xa_air_l_cw_push_args(Eargs, Env, al_cons([bit, xa_bi_name(Hn), Argc], K1)),
+                            Vs,
+                            Ctx
+                        );
                         false -> case al_truthy(xa_sb_has_p(Hn, al_car(Env))) of
-                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, [[popn, Argc, none] | K1]), Vs, Ctx);
+                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([popn, Argc, none], K1)), Vs, Ctx);
                             false -> case al_truthy(xa_sb_has_p(Hn, al_nth(1, Ctx))) of
                                 true -> case (Argc =:= al_nth(0, xa_sb_get_val(Hn, al_nth(1, Ctx)))) of
-                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, [[callt, Hn, Argc] | K1]), Vs, Ctx);
+                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([callt, Hn, Argc], K1)), Vs, Ctx);
                                     false ->
                                         xa_air_l_cw_run(
-                                            xa_air_l_cw_push_args(Eargs, Env, [[popn, Argc, none] | K1]),
+                                            xa_air_l_cw_push_args(Eargs, Env, al_cons([popn, Argc, none], K1)),
                                             Vs,
                                             xa_air_l_cw_escape(Hn, Ctx)
                                         )
                                 end;
-                                false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, [[bit, Hn, Argc] | K1]), Vs, Ctx)
+                                false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([bit, Hn, Argc], K1)), Vs, Ctx)
                             end
                         end
                     end
@@ -12397,25 +12475,25 @@ xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx) ->
         (al_truthy(xa_bi_alias_p(Hn)) orelse (not al_truthy(xa_sb_has_p(Hn, al_nth(1, Ctx))))) andalso
         (not al_null(xa_air_l_cw_vec_lit_kind(Args, Argc)))) of
         true -> xa_air_l_cw_run(
-            xa_air_l_cw_push_args(Args, Env, [[popn, Argc, xa_air_l_cw_vec_lit_kind(Args, Argc)] | Ks]),
+            xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, xa_air_l_cw_vec_lit_kind(Args, Argc)], Ks)),
             Vs,
             Ctx
         );
         false -> case al_truthy(xa_bi_alias_p(Hn)) of
-            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[bi, xa_bi_name(Hn), Argc] | Ks]), Vs, Ctx);
+            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([bi, xa_bi_name(Hn), Argc], Ks)), Vs, Ctx);
             false -> case al_truthy(xa_sb_has_p(Hn, al_car(Env))) of
-                true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[popn, Argc, none] | Ks]), Vs, Ctx);
+                true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
                 false -> case al_truthy(xa_sb_has_p(Hn, al_nth(1, Ctx))) of
                     true -> case (Argc =:= al_nth(0, xa_sb_get_val(Hn, al_nth(1, Ctx)))) of
-                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[call, Hn, Argc] | Ks]), Vs, Ctx);
+                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([call, Hn, Argc], Ks)), Vs, Ctx);
                         false ->
                             xa_air_l_cw_run(
-                                xa_air_l_cw_push_args(Args, Env, [[popn, Argc, none] | Ks]),
+                                xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)),
                                 Vs,
                                 xa_air_l_cw_escape(Hn, Ctx)
                             )
                     end;
-                    false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[bi, Hn, Argc] | Ks]), Vs, Ctx)
+                    false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([bi, Hn, Argc], Ks)), Vs, Ctx)
                 end
             end
         end
@@ -12425,7 +12503,7 @@ xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx) ->
 %% lowering rejects it anyway).
 xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
     case (not al_truthy(xa_air_proper_list_p(E))) of
-        true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
         false ->
             Hd = al_car(E),
             Args = al_cdr(E),
@@ -12435,57 +12513,61 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                 false -> ""
             end,
             case (not is_atom(Hd)) of
-                true -> xa_air_l_cw_run(xa_air_l_cw_push_args(E, Env, [[popn, al_wrap((Argc + 1)), none] | Ks]), Vs, Ctx);
+                true -> xa_air_l_cw_run(
+                    xa_air_l_cw_push_args(E, Env, al_cons([popn, al_wrap((Argc + 1)), none], Ks)),
+                    Vs,
+                    Ctx
+                );
                 false -> case (Hn =:= "quote") of
                     true -> xa_air_l_cw_run(
                         Ks,
-                        [case (Argc =:= 1) of
+                        al_cons(case (Argc =:= 1) of
                             true -> xa_air_l_cw_datum_kind(al_car(Args));
                             false -> none
-                        end | Vs],
+                        end, Vs),
                         Ctx
                     );
                     false -> case (Hn =:= "__xa_vec_lit") of
-                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[popn, Argc, "vec"] | Ks]), Vs, Ctx);
+                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, "vec"], Ks)), Vs, Ctx);
                         false -> case (Hn =:= "__xa_uniq") of
                             true -> case (Argc >= 2) of
                                 true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);
-                                false -> xa_air_l_cw_run(Ks, [none | Vs], Ctx)
+                                false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                             end;
                             false -> case (Hn =:= "lambda") of
                                 true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
-                                    true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                    true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                     false ->
                                         Lsq = xa_air_l_scan_setq_names(al_cdr(Args)),
                                         Lvm = case (Lsq =:= nil orelse Lsq =:= []) of
                                             true -> al_car(Env);
                                             false -> xa_air_l_cw_forget(maps:keys(Lsq), al_car(Env))
                                         end,
-                                        Br = xa_air_l_cw_bind_unknown(al_car(Args), [Lvm | Lsq], Ctx),
+                                        Br = xa_air_l_cw_bind_unknown(al_car(Args), al_cons(Lvm, Lsq), Ctx),
                                         xa_air_l_cw_run(
-                                            xa_air_l_cw_push_seq(al_cdr(Args), al_car(Br), [[popn, 1, "closure"] | Ks]),
+                                            xa_air_l_cw_push_seq(al_cdr(Args), al_car(Br), al_cons([popn, 1, "closure"], Ks)),
                                             Vs,
                                             al_cdr(Br)
                                         )
                                 end;
                                 false -> case (Hn =:= "__xa_while") of
-                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[popn, Argc, none] | Ks]), Vs, Ctx);
+                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
                                     false -> case (Hn =:= "values") of
-                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[values, Argc] | Ks]), Vs, Ctx);
+                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([values, Argc], Ks)), Vs, Ctx);
                                         false -> case (Hn =:= "__xa_setq") of
                                             true -> case (Argc =:= 2) of
-                                                true -> xa_air_l_cw_ev(al_nth(1, Args), Env, [[popn, 1, none] | Ks], Vs, Ctx);
-                                                false -> xa_air_l_cw_run(Ks, [none | Vs], Ctx)
+                                                true -> xa_air_l_cw_ev(al_nth(1, Args), Env, al_cons([popn, 1, none], Ks), Vs, Ctx);
+                                                false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                                             end;
                                             false -> case ((Hn =:= "__xa_raw_f64_struct") orelse (Hn =:= "__xa_raw_i64_struct")) of
                                                 true -> case (Argc < 1) of
-                                                    true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                    true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                     false ->
                                                         xa_air_l_cw_run(
                                                             xa_air_l_cw_push_args(
                                                                 al_cdr(Args),
                                                                 Env,
-                                                                [[popn, al_wrap((Argc - 1)), xa_air_l_cw_raw_ctor_kind((Hn =:= "__xa_raw_f64_struct"), Args, Argc)] | Ks]
+                                                                al_cons([popn, al_wrap((Argc - 1)), xa_air_l_cw_raw_ctor_kind((Hn =:= "__xa_raw_f64_struct"), Args, Argc)], Ks)
                                                             ),
                                                             Vs,
                                                             Ctx
@@ -12493,17 +12575,17 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                 end;
                                                 false -> case (Hn =:= "__xa_raw_f64_ref") of
                                                     true -> case (Argc =:= 2) of
-                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[rawref, al_nth(1, Args)] | Ks]), Vs, Ctx);
-                                                        false -> xa_air_l_cw_run(Ks, [none | Vs], Ctx)
+                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([rawref, al_nth(1, Args)], Ks)), Vs, Ctx);
+                                                        false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                                                     end;
                                                     false -> case ((Hn =:= "__xa_raw_i64_ref") orelse
                                                         (Hn =:= "__xa_raw_f64_struct_p") orelse
                                                         (Hn =:= "__xa_raw_i64_struct_p")) of
-                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[popn, Argc, none] | Ks]), Vs, Ctx);
+                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
                                                         false -> case (Hn =:= "->>") of
                                                             true -> case (Argc < 1) of
-                                                                true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
-                                                                false -> xa_air_l_cw_ev(al_car(Args), Env, [[thread, al_cdr(Args), Env] | Ks], Vs, Ctx)
+                                                                true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                                                                false -> xa_air_l_cw_ev(al_car(Args), Env, al_cons([thread, al_cdr(Args), Env], Ks), Vs, Ctx)
                                                             end;
                                                             false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
                                                                 true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, Ks), Vs, Ctx);
@@ -12513,13 +12595,13 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                                         false -> bad
                                                                     end,
                                                                     case (Ps =:= bad) of
-                                                                        true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                                        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                         false ->
                                                                             xa_air_l_cw_run(
                                                                                 xa_air_l_cw_push_args(
                                                                                     xa_air_l_cw_pair_col(Ps, 1, nil),
                                                                                     Env,
-                                                                                    [[letb, xa_air_l_cw_pair_col(Ps, 0, nil), al_cdr(Args), Env] | Ks]
+                                                                                    al_cons([letb, xa_air_l_cw_pair_col(Ps, 0, nil), al_cdr(Args), Env], Ks)
                                                                                 ),
                                                                                 Vs,
                                                                                 Ctx
@@ -12528,11 +12610,11 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                                     false -> case (Hn =:= "let*") of
                                                                         true -> case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xa_air_proper_list_p(al_car(Args)))) of
                                                                             true -> xa_air_l_cw_lets_step(al_car(Args), al_cdr(Args), Env, Ks, Vs, Ctx);
-                                                                            false -> xa_air_l_cw_run(Ks, [none | Vs], Ctx)
+                                                                            false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                                                                         end;
                                                                         false -> case (Hn =:= "if") of
                                                                             true -> case ((Argc < 2) orelse (Argc > 3)) of
-                                                                                true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                                                true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                                 false ->
                                                                                     Rf = xa_air_l_cw_refine(al_nth(0, Args), Env, Ctx),
                                                                                     xa_air_l_cw_ev(
@@ -12541,7 +12623,7 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                                                         [[pop] | [[ev, al_nth(1, Args), al_car(Rf)] | [case (Argc =:= 3) of
                                                                                             true -> [ev, al_nth(2, Args), al_cdr(Rf)];
                                                                                             false -> [push, "nil"]
-                                                                                        end | [[join, 2] | Ks]]]],
+                                                                                        end | al_cons([join, 2], Ks)]]],
                                                                                         Vs,
                                                                                         Ctx
                                                                                     )
@@ -12549,37 +12631,37 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                                             false -> case (Hn =:= "cond") of
                                                                                 true -> Hasdef = xa_air_l_cw_cond_has_def(Args, Env, al_nth(1, Ctx)),
                                                                                 Tail = case al_truthy(Hasdef) of
-                                                                                    true -> [[join, Argc] | Ks];
-                                                                                    false -> [[push, "nil"] | [[join, al_wrap((Argc + 1))] | Ks]]
+                                                                                    true -> al_cons([join, Argc], Ks);
+                                                                                    false -> [[push, "nil"] | al_cons([join, al_wrap((Argc + 1))], Ks)]
                                                                                 end,
                                                                                 xa_air_l_cw_run(xa_air_l_cw_push_cond_rev(lists:reverse(Args), Env, Ctx, Tail), Vs, Ctx);
                                                                                 false -> case (Hn =:= "case") of
                                                                                     true -> case (Argc < 1) of
-                                                                                        true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                                                        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                                         false ->
                                                                                             Cls = al_cdr(Args),
                                                                                             Ncl = xa_list_len(Cls),
                                                                                             Tail_1 = case al_truthy(xa_air_l_cw_case_has_def(Cls)) of
-                                                                                                true -> [[join, Ncl] | Ks];
-                                                                                                false -> [[push, "nil"] | [[join, al_wrap((Ncl + 1))] | Ks]]
+                                                                                                true -> al_cons([join, Ncl], Ks);
+                                                                                                false -> [[push, "nil"] | al_cons([join, al_wrap((Ncl + 1))], Ks)]
                                                                                             end,
                                                                                             xa_air_l_cw_ev(
                                                                                                 al_car(Args),
                                                                                                 Env,
-                                                                                                [[pop] | xa_air_l_cw_push_case_rev(lists:reverse(Cls), Env, Tail_1)],
+                                                                                                al_cons([pop], xa_air_l_cw_push_case_rev(lists:reverse(Cls), Env, Tail_1)),
                                                                                                 Vs,
                                                                                                 Ctx
                                                                                             )
                                                                                     end;
                                                                                     false -> case (Hn =:= "and") of
                                                                                         true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                            true -> xa_air_l_cw_run(Ks, ["symbol" | Vs], Ctx);
+                                                                                            true -> xa_air_l_cw_run(Ks, al_cons("symbol", Vs), Ctx);
                                                                                             false -> case al_null(al_cdr(Args)) of
                                                                                                 true -> xa_air_l_cw_ev(al_car(Args), Env, Ks, Vs, Ctx);
                                                                                                 false -> xa_air_l_cw_run(
                                                                                                     xa_air_l_cw_push_scoped_rev(
                                                                                                         xa_air_l_cw_and_scopes(Args, Env, Ctx, nil),
-                                                                                                        [[push, "nil"] | [[join, 2] | Ks]],
+                                                                                                        [[push, "nil"] | al_cons([join, 2], Ks)],
                                                                                                         true
                                                                                                     ),
                                                                                                     Vs,
@@ -12589,31 +12671,31 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
                                                                                         end;
                                                                                         false -> case (Hn =:= "or") of
                                                                                             true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                                true -> xa_air_l_cw_run(Ks, ["nil" | Vs], Ctx);
-                                                                                                false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[join, Argc] | Ks]), Vs, Ctx)
+                                                                                                true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
+                                                                                                false -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([join, Argc], Ks)), Vs, Ctx)
                                                                                             end;
                                                                                             false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
                                                                                                 true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
-                                                                                                    true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                                                                    true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                                                     false ->
                                                                                                         xa_air_l_cw_ev(
                                                                                                             al_nth(1, Args),
                                                                                                             Env,
-                                                                                                            [[mvbind, al_car(Args), al_cdr(al_cdr(Args)), Env] | Ks],
+                                                                                                            al_cons([mvbind, al_car(Args), al_cdr(al_cdr(Args)), Env], Ks),
                                                                                                             Vs,
                                                                                                             Ctx
                                                                                                         )
                                                                                                 end;
                                                                                                 false -> case (Hn =:= "catch-return") of
-                                                                                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, [[popn, 1, none] | Ks]), Vs, Ctx);
+                                                                                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, al_cons([popn, 1, none], Ks)), Vs, Ctx);
                                                                                                     false -> case (Hn =:= "return-val") of
-                                                                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, [[popn, Argc, bot] | Ks]), Vs, Ctx);
+                                                                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, bot], Ks)), Vs, Ctx);
                                                                                                         false -> case ((Hn =:= "def") orelse
                                                                                                             (Hn =:= "def-") orelse
                                                                                                             (Hn =:= "defun") orelse
                                                                                                             (Hn =:= "defun-local") orelse
                                                                                                             (Hn =:= "export")) of
-                                                                                                            true -> xa_air_l_cw_run(Ks, [none | Vs], Ctx);
+                                                                                                            true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                                                             false -> xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx)
                                                                                                         end
                                                                                                     end
@@ -12644,13 +12726,13 @@ xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
 %% Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
 xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
     case (E =:= nil orelse E =:= []) of
-        true -> xa_air_l_cw_run(Ks, ["nil" | Vs], Ctx);
+        true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
         false -> case is_atom(E) of
             true -> R = xa_air_l_cw_sym_kind(E, Env, Ctx),
-            xa_air_l_cw_run(Ks, [al_car(R) | Vs], al_cdr(R));
+            xa_air_l_cw_run(Ks, al_cons(al_car(R), Vs), al_cdr(R));
             false -> case (is_list(E) andalso E =/= []) of
                 true -> xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx);
-                false -> xa_air_l_cw_run(Ks, [xa_air_l_cw_datum_kind(E) | Vs], Ctx)
+                false -> xa_air_l_cw_run(Ks, al_cons(xa_air_l_cw_datum_kind(E), Vs), Ctx)
             end
         end
     end.
@@ -12689,10 +12771,10 @@ xa_air_l_cw_and_proofs(Pg, Kinds, Old, Acc) ->
                     true -> al_cdr(Old);
                     false -> nil
                 end,
-                [case al_truthy(Ok) of
+                al_cons(case al_truthy(Ok) of
                     true -> true;
                     false -> nil
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -12717,14 +12799,14 @@ xa_air_l_cw_record(Nm, Kinds, Ctx) ->
 xa_air_l_cw_k1_all(Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cw_k1_all(al_cdr(Ks), [xa_air_l_cw_k1(al_car(Ks)) | Acc])
+        false -> xa_air_l_cw_k1_all(al_cdr(Ks), al_cons(xa_air_l_cw_k1(al_car(Ks)), Acc))
     end.
 
 %% Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 %% `(vs . ctx)`; `ctx` is `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
 xa_air_l_cw_run(Ks, Vs, Ctx) ->
     case (Ks =:= nil orelse Ks =:= []) of
-        true -> [Vs | Ctx];
+        true -> al_cons(Vs, Ctx);
         false ->
             Fr = al_car(Ks),
             Rem = al_cdr(Ks),
@@ -12734,17 +12816,17 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                 false -> case (Tag =:= pop) of
                     true -> xa_air_l_cw_run(Rem, al_cdr(Vs), Ctx);
                     false -> case (Tag =:= push) of
-                        true -> xa_air_l_cw_run(Rem, [al_nth(1, Fr) | Vs], Ctx);
+                        true -> xa_air_l_cw_run(Rem, al_cons(al_nth(1, Fr), Vs), Ctx);
                         false -> case (Tag =:= popn) of
-                            true -> xa_air_l_cw_run(Rem, [al_nth(2, Fr) | xa_air_l_cw_drop(Vs, al_nth(1, Fr))], Ctx);
+                            true -> xa_air_l_cw_run(Rem, al_cons(al_nth(2, Fr), xa_air_l_cw_drop(Vs, al_nth(1, Fr))), Ctx);
                             false -> case (Tag =:= join) of
                                 true -> Pr = xa_air_l_cw_pop_join(Vs, al_nth(1, Fr), bot),
-                                xa_air_l_cw_run(Rem, [al_car(Pr) | al_cdr(Pr)], Ctx);
+                                xa_air_l_cw_run(Rem, al_cons(al_car(Pr), al_cdr(Pr)), Ctx);
                                 false -> case (Tag =:= bi) of
                                     true -> Pr_1 = xa_air_l_cw_take(Vs, al_nth(2, Fr), nil),
                                     xa_air_l_cw_run(
                                         Rem,
-                                        [xa_air_l_cw_bi_kind(al_nth(1, Fr), al_nth(2, Fr), xa_air_l_cw_k1_all(al_car(Pr_1), nil)) | al_cdr(Pr_1)],
+                                        al_cons(xa_air_l_cw_bi_kind(al_nth(1, Fr), al_nth(2, Fr), xa_air_l_cw_k1_all(al_car(Pr_1), nil)), al_cdr(Pr_1)),
                                         Ctx
                                     );
                                     false -> case (Tag =:= bit) of
@@ -12755,18 +12837,18 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                         end,
                                         xa_air_l_cw_run(
                                             Rem,
-                                            [xa_air_l_cw_bi_kind(
+                                            al_cons(xa_air_l_cw_bi_kind(
                                                 al_nth(1, Fr),
                                                 al_nth(2, Fr),
                                                 xa_air_l_cw_k1_all(xa_append_fast(al_car(Pr_2), [Prev]), nil)
-                                            ) | xa_air_l_cw_drop(al_cdr(Pr_2), 1)],
+                                            ), xa_air_l_cw_drop(al_cdr(Pr_2), 1)),
                                             Ctx
                                         );
                                         false -> case (Tag =:= call) of
                                             true -> Pr_3 = xa_air_l_cw_take(Vs, al_nth(2, Fr), nil),
                                             xa_air_l_cw_run(
                                                 Rem,
-                                                [xa_air_l_cw_ret_kind(al_nth(1, Fr), Ctx) | al_cdr(Pr_3)],
+                                                al_cons(xa_air_l_cw_ret_kind(al_nth(1, Fr), Ctx), al_cdr(Pr_3)),
                                                 xa_air_l_cw_note_call(al_nth(1, Fr), xa_air_l_cw_record(al_nth(1, Fr), al_car(Pr_3), Ctx))
                                             );
                                             false -> case (Tag =:= callt) of
@@ -12777,7 +12859,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                 end,
                                                 xa_air_l_cw_run(
                                                     Rem,
-                                                    [xa_air_l_cw_ret_kind(al_nth(1, Fr), Ctx) | xa_air_l_cw_drop(al_cdr(Pr_4), 1)],
+                                                    al_cons(xa_air_l_cw_ret_kind(al_nth(1, Fr), Ctx), xa_air_l_cw_drop(al_cdr(Pr_4), 1)),
                                                     xa_air_l_cw_note_call(
                                                         al_nth(1, Fr),
                                                         xa_air_l_cw_record(al_nth(1, Fr), xa_append_fast(al_car(Pr_4), [Prev_1]), Ctx)
@@ -12785,13 +12867,13 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                 );
                                                 false -> case (Tag =:= values) of
                                                     true -> Pr_5 = xa_air_l_cw_take(Vs, al_nth(1, Fr), nil),
-                                                    xa_air_l_cw_run(Rem, [[mv | xa_air_l_cw_k1_all(al_car(Pr_5), nil)] | al_cdr(Pr_5)], Ctx);
+                                                    xa_air_l_cw_run(Rem, al_cons(al_cons(mv, xa_air_l_cw_k1_all(al_car(Pr_5), nil)), al_cdr(Pr_5)), Ctx);
                                                     false -> case (Tag =:= rawref) of
                                                         true -> Obj = xa_air_l_cw_k1(al_nth(1, Vs)),
                                                         Idx = al_nth(1, Fr),
                                                         xa_air_l_cw_run(
                                                             Rem,
-                                                            [case (Obj =:= bot) of
+                                                            al_cons(case (Obj =:= bot) of
                                                                 true -> bot;
                                                                 false -> case (not (is_number(Idx) andalso
                                                                     (not is_float(Idx)) andalso
@@ -12804,7 +12886,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                                         false -> none
                                                                     end
                                                                 end
-                                                            end | xa_air_l_cw_drop(Vs, 2)],
+                                                            end, xa_air_l_cw_drop(Vs, 2)),
                                                             Ctx
                                                         );
                                                         false -> case (Tag =:= letb) of
@@ -12883,18 +12965,18 @@ xa_air_l_cw_walk_def(D, Ctx) ->
     Body = al_nth(4, D),
     Rnames = al_nth(9, D),
     Sq = xa_air_l_scan_setq_names(Body),
-    Env = [xa_air_l_cw_param_env(Rnames, xa_air_l_cw_guards(D), Sq, #{}) | Sq],
+    Env = al_cons(xa_air_l_cw_param_env(Rnames, xa_air_l_cw_guards(D), Sq, #{}), Sq),
     R = xa_air_l_cw_run(xa_air_l_cw_push_seq(Body, Env, nil), nil, xa_air_l_cw_mark_names(Rnames, Ctx)),
-    [case al_pairp(al_car(R)) of
+    al_cons(case al_pairp(al_car(R)) of
     true -> al_car(al_car(R));
     false -> none
-end | al_cdr(R)].
+end, al_cdr(R)).
 
 %% Record every definition's direct calls and escapes (the final pass, with converged return kinds); returns
 %% `(ctx . body-kinds)` (a name defined twice gets the unknown kind).
 xa_air_l_cw_scan_defs(Defs, Ctx, Bks) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [Ctx | Bks];
+        true -> al_cons(Ctx, Bks);
         false ->
             R = xa_air_l_cw_walk_def(al_car(Defs), Ctx),
             Nm = al_nth(0, al_car(Defs)),
@@ -12915,13 +12997,13 @@ xa_air_l_cw_scan_defs(Defs, Ctx, Bks) ->
 xa_air_l_cw_strip_defs(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cw_strip_defs(al_cdr(Defs), [xa_air_l_cw_first_n(al_car(Defs), 12, nil) | Acc])
+        false -> xa_air_l_cw_strip_defs(al_cdr(Defs), al_cons(xa_air_l_cw_first_n(al_car(Defs), 12, nil), Acc))
     end.
 
 %% Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 xa_air_l_cw_infer_defs(Defs, Dm, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [Dm | lists:reverse(Acc)];
+        true -> al_cons(Dm, lists:reverse(Acc));
         false ->
             D = al_car(Defs),
             case ((not al_null(al_nth(5, D))) orelse
@@ -12929,7 +13011,7 @@ xa_air_l_cw_infer_defs(Defs, Dm, Acc) ->
                 (not is_list(al_nth(0, D))) orelse
                 al_truthy(xa_sb_has_p(al_nth(0, D), Dm))) of
                 true -> xa_air_l_cw_infer_defs(al_cdr(Defs), Dm, Acc);
-                false -> xa_air_l_cw_infer_defs(al_cdr(Defs), xa_sb_put(al_nth(0, D), D, Dm), [al_nth(0, D) | Acc])
+                false -> xa_air_l_cw_infer_defs(al_cdr(Defs), xa_sb_put(al_nth(0, D), D, Dm), al_cons(al_nth(0, D), Acc))
             end
     end.
 
@@ -12943,10 +13025,10 @@ xa_air_l_cw_bot_kinds(Names, Acc) ->
 %% Queue each caller in a caller set that is not already queued; returns `(queue . queued-set)`.
 xa_air_l_cw_enqueue(Names, Q, Qs) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [Q | Qs];
+        true -> al_cons(Q, Qs);
         false -> case al_truthy(xa_sb_has_p(al_car(Names), Qs)) of
             true -> xa_air_l_cw_enqueue(al_cdr(Names), Q, Qs);
-            false -> xa_air_l_cw_enqueue(al_cdr(Names), [al_car(Names) | Q], xa_sb_put(al_car(Names), true, Qs))
+            false -> xa_air_l_cw_enqueue(al_cdr(Names), al_cons(al_car(Names), Q), xa_sb_put(al_car(Names), true, Qs))
         end
     end.
 
@@ -13045,7 +13127,7 @@ xa_air_l_cw_guards_loop(Pg, Sd, Acc) ->
                     true -> al_cdr(Sd);
                     false -> nil
                 end,
-                [K | Acc]
+                al_cons(K, Acc)
             )
     end.
 
@@ -13109,7 +13191,7 @@ xa_air_l_cw_init_proofs(Names, Cands, Acc) ->
 xa_air_l_cw_trues(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false -> xa_air_l_cw_trues(al_cdr(Xs), [true | Acc])
+        false -> xa_air_l_cw_trues(al_cdr(Xs), al_cons(true, Acc))
     end.
 
 %% Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions.
@@ -13126,7 +13208,7 @@ xa_air_l_cw_kind_fact(G) ->
 %% `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact; returns `(params . pguards)`.
 xa_air_l_cw_rewrite_params(Ps, Cg, Pg, Proofs, Pacc, Gacc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [lists:reverse(Pacc) | lists:reverse(Gacc)];
+        true -> al_cons(lists:reverse(Pacc), lists:reverse(Gacc));
         false ->
             P = al_car(Ps),
             G = case (is_list(Cg) andalso Cg =/= []) of
@@ -13159,14 +13241,14 @@ xa_air_l_cw_rewrite_params(Ps, Cg, Pg, Proofs, Pacc, Gacc) ->
                     true -> al_cdr(Proofs);
                     false -> nil
                 end,
-                [case (F =:= nil orelse F =:= []) of
+                al_cons(case (F =:= nil orelse F =:= []) of
                     true -> P;
                     false -> [al_nth(0, P), al_nth(1, P), [F]]
-                end | Pacc],
-                [case (al_truthy(Ok) orelse (not (is_list(Pg) andalso Pg =/= []))) of
+                end, Pacc),
+                al_cons(case (al_truthy(Ok) orelse (not (is_list(Pg) andalso Pg =/= []))) of
                     true -> nil;
                     false -> al_car(Pg)
-                end | Gacc]
+                end, Gacc)
             )
     end.
 
@@ -13181,7 +13263,7 @@ xa_air_l_cw_st_drops(Cg, Proofs, Acc) ->
                     true -> al_cdr(Proofs);
                     false -> nil
                 end,
-                [case al_truthy(xa_air_l_cw_st_p(al_car(Cg))) of
+                al_cons(case al_truthy(xa_air_l_cw_st_p(al_car(Cg))) of
                     true ->
                         case (is_list(Proofs) andalso Proofs =/= []) of
                             true ->
@@ -13189,7 +13271,7 @@ xa_air_l_cw_st_drops(Cg, Proofs, Acc) ->
                             false -> nil
                         end;
                     false -> nil
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -13204,10 +13286,10 @@ xa_air_l_cw_drop_types(Pts, Drops, Acc) ->
                     true -> al_cdr(Drops);
                     false -> nil
                 end,
-                [case ((is_list(Drops) andalso Drops =/= []) andalso al_truthy(al_car(Drops))) of
+                al_cons(case ((is_list(Drops) andalso Drops =/= []) andalso al_truthy(al_car(Drops))) of
                     true -> 0;
                     false -> al_car(Pts)
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -13252,7 +13334,7 @@ xa_air_l_cw_ret_proven_p(Rg, Rc, Bk) ->
 xa_air_l_cw_first_n(Xs, N, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
         true -> lists:reverse(Acc);
-        false -> xa_air_l_cw_first_n(al_cdr(Xs), al_wrap((N - 1)), [al_car(Xs) | Acc])
+        false -> xa_air_l_cw_first_n(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
     end.
 
 %% Rewrite the definitions of non-escaped candidates with their proven parameter guards (scalar and struct) and
@@ -13307,7 +13389,7 @@ xa_air_l_cw_rewrite_defs(Defs, Ctx, Bks, Cmod, Acc) ->
                         xa_air_l_def_tail(D12, 10)
                     )
             end,
-            xa_air_l_cw_rewrite_defs(al_cdr(Defs), Ctx, Bks, Cmod, [Nd | Acc])
+            xa_air_l_cw_rewrite_defs(al_cdr(Defs), Ctx, Bks, Cmod, al_cons(Nd, Acc))
     end.
 
 %% True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
@@ -13337,14 +13419,14 @@ xa_air_l_rcc_body_bad_p(Stk) ->
 %% Push the elements of a (possibly improper) list onto a worklist.
 xa_air_l_rcc_push_items(E, Stk) ->
     case (is_list(E) andalso E =/= []) of
-        true -> xa_air_l_rcc_push_items(al_cdr(E), [al_car(E) | Stk]);
+        true -> xa_air_l_rcc_push_items(al_cdr(E), al_cons(al_car(E), Stk));
         false -> Stk
     end.
 
 %% Possibly-tail positions of an expression list body: push its last form.
 xa_air_l_rcc_push_last(Body, Stk) ->
     case (is_list(Body) andalso Body =/= []) of
-        true -> [al_car(lists:reverse(Body)) | Stk];
+        true -> al_cons(al_car(lists:reverse(Body)), Stk);
         false -> Stk
     end.
 
@@ -13458,7 +13540,7 @@ xa_air_l_rcc_lambdas(Stk, Acc) ->
             xa_air_l_rcc_lambdas(
                 xa_air_l_rcc_push_items(E, al_cdr(Stk)),
                 case (is_atom(al_car(E)) andalso (symbol_to_string(al_car(E)) =:= "lambda")) of
-                    true -> [E | Acc];
+                    true -> al_cons(E, Acc);
                     false -> Acc
                 end
             )
@@ -13551,7 +13633,7 @@ xa_air_l_rcc_bad_caller_p(Callers, Self, Rset) ->
 %% One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
 xa_air_l_rcc_ret_pass(Names, Tmap, Rset, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [Rset | Changed];
+        true -> al_cons(Rset, Changed);
         false ->
             Nm = al_car(Names),
             Cs = xa_sb_get_val(Nm, Tmap),
@@ -13608,10 +13690,10 @@ xa_air_l_rcc_ptys(Cg, Proofs, Rnames, Sq, Acc) ->
                     false -> nil
                 end,
                 Sq,
-                [case al_truthy(Ok) of
+                al_cons(case al_truthy(Ok) of
                     true -> "f64";
                     false -> "val"
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -13630,7 +13712,7 @@ xa_air_l_rcc_any_f64_p(Ptys) ->
 %% Returns `(ptys-map . rset)`.
 xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [Pm | Rset];
+        true -> al_cons(Pm, Rset);
         false ->
             D = al_car(Defs),
             Nm = al_nth(0, D),
@@ -13737,15 +13819,15 @@ xa_air_l_rcc_push_body(Forms, Ctx, Stk) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> Stk;
         false -> case (not al_pairp(al_cdr(Forms))) of
-            true -> [[al_car(Forms) | Ctx] | Stk];
-            false -> xa_air_l_rcc_push_body(al_cdr(Forms), Ctx, [[al_car(Forms) | none] | Stk])
+            true -> al_cons(al_cons(al_car(Forms), Ctx), Stk);
+            false -> xa_air_l_rcc_push_body(al_cdr(Forms), Ctx, al_cons(al_cons(al_car(Forms), none), Stk))
         end
     end.
 
 %% Push every element of a (possibly improper) list with context 'none.
 xa_air_l_rcc_push_none(Xs, Stk) ->
     case (is_list(Xs) andalso Xs =/= []) of
-        true -> xa_air_l_rcc_push_none(al_cdr(Xs), [[al_car(Xs) | none] | Stk]);
+        true -> xa_air_l_rcc_push_none(al_cdr(Xs), al_cons(al_cons(al_car(Xs), none), Stk));
         false -> Stk
     end.
 
@@ -13759,7 +13841,7 @@ xa_air_l_rcc_push_clauses_ctx(Cls, Ctx, CaseP, Stk) ->
             false -> C = al_car(Cls),
             S1 = case al_truthy(CaseP) of
                 true -> Stk;
-                false -> [[al_car(C) | none] | Stk]
+                false -> al_cons(al_cons(al_car(C), none), Stk)
             end,
             xa_air_l_rcc_push_clauses_ctx(al_cdr(Cls), Ctx, CaseP, xa_air_l_rcc_push_body(al_cdr(C), Ctx, S1))
         end
@@ -13778,11 +13860,11 @@ xa_air_l_rcc_push_f64_args(Args, P, Cls, Fpar, FnSigs, Stk) ->
         Bp = (is_atom(B) andalso (symbol_to_string(B) =:= P)),
         S1 = case (al_truthy(Ap) andalso al_truthy(xa_air_l_rcc_known_f64_p(B, Fpar, FnSigs))) of
             true -> Stk;
-            false -> [[A | none] | Stk]
+            false -> al_cons(al_cons(A, none), Stk)
         end,
         case (al_truthy(Bp) andalso al_truthy(xa_air_l_rcc_known_f64_p(A, Fpar, FnSigs))) of
             true -> S1;
-            false -> [[B | none] | S1]
+            false -> al_cons(al_cons(B, none), S1)
         end;
         false -> case ((Cls =:= 1) andalso
             (is_list(Args) andalso Args =/= []) andalso
@@ -13811,7 +13893,7 @@ xa_air_l_rcc_push_call_args(Args, Ptys, P, Stk) ->
                     is_atom(al_car(Args)) andalso
                     (symbol_to_string(al_car(Args)) =:= P)) of
                     true -> Stk;
-                    false -> [[al_car(Args) | none] | Stk]
+                    false -> al_cons(al_cons(al_car(Args), none), Stk)
                 end
             )
     end.
@@ -13846,19 +13928,19 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
                                 true -> Rem;
                                 false -> case (Hn0 =:= "if") of
                                     true -> case (is_list(Args) andalso Args =/= []) of
-                                        true -> [[al_car(Args) | none] | xa_air_l_rcc_push_none_ctx(al_cdr(Args), Tl, Rem)];
+                                        true -> al_cons(al_cons(al_car(Args), none), xa_air_l_rcc_push_none_ctx(al_cdr(Args), Tl, Rem));
                                         false -> Rem
                                     end;
                                     false -> case (Hn0 =:= "cond") of
                                         true -> xa_air_l_rcc_push_clauses_ctx(Args, Tl, nil, Rem);
                                         false -> case (Hn0 =:= "case") of
                                             true -> case (is_list(Args) andalso Args =/= []) of
-                                                true -> [[al_car(Args) | none] | xa_air_l_rcc_push_clauses_ctx(al_cdr(Args), Tl, true, Rem)];
+                                                true -> al_cons(al_cons(al_car(Args), none), xa_air_l_rcc_push_clauses_ctx(al_cdr(Args), Tl, true, Rem));
                                                 false -> Rem
                                             end;
                                             false -> case ((Hn0 =:= "let") orelse (Hn0 =:= "let*") orelse (Hn0 =:= "bind") orelse (Hn0 =:= "mv-let")) of
                                                 true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true -> [[al_car(Args) | none] | xa_air_l_rcc_push_body(al_cdr(Args), Tl, Rem)];
+                                                    true -> al_cons(al_cons(al_car(Args), none), xa_air_l_rcc_push_body(al_cdr(Args), Tl, Rem));
                                                     false -> Rem
                                                 end;
                                                 false -> case ((Hn0 =:= "progn") orelse (Hn0 =:= "and") orelse (Hn0 =:= "or")) of
@@ -13893,7 +13975,7 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
 %% Push every element of a list with context `ctx` (the branches of an `if`).
 xa_air_l_rcc_push_none_ctx(Xs, Ctx, Stk) ->
     case (is_list(Xs) andalso Xs =/= []) of
-        true -> xa_air_l_rcc_push_none_ctx(al_cdr(Xs), Ctx, [[al_car(Xs) | Ctx] | Stk]);
+        true -> xa_air_l_rcc_push_none_ctx(al_cdr(Xs), Ctx, al_cons(al_cons(al_car(Xs), Ctx), Stk));
         false -> Stk
     end.
 
@@ -13937,17 +14019,17 @@ xa_air_l_rcc_recheck(Names, Ptys, Body, Rraw, Fpar, Pm, FnSigs, Acc) ->
                 Fpar,
                 Pm,
                 FnSigs,
-                [case al_truthy(Ok) of
+                al_cons(case al_truthy(Ok) of
                     true -> al_car(Ptys);
                     false -> "val"
-                end | Acc]
+                end, Acc)
             )
     end.
 
 %% One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
 xa_air_l_rcc_param_pass(Defs, Pm0, Pm, Rset, Fpars, FnSigs, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
-        true -> [Pm | Changed];
+        true -> al_cons(Pm, Changed);
         false ->
             D = al_car(Defs),
             Nm = al_nth(0, D),
@@ -14052,7 +14134,7 @@ xa_air_l_rcc_attach(Names, Pm, Rset, Arities, FnSigs) ->
                     false ->
                         xa_sb_put(
                             Nm,
-                            [al_nth(0, Sig), al_nth(1, Sig), al_nth(2, Sig), al_nth(3, Sig), al_nth(4, Sig), [Ptys | Rty]],
+                            [al_nth(0, Sig), al_nth(1, Sig), al_nth(2, Sig), al_nth(3, Sig), al_nth(4, Sig), al_cons(Ptys, Rty)],
                             FnSigs
                         )
                 end
@@ -14118,7 +14200,7 @@ xa_air_l_rcc_union_loop(Ks, Seen, Acc) ->
         true -> Acc;
         false -> case al_truthy(xa_sb_has_p(al_car(Ks), Seen)) of
             true -> xa_air_l_rcc_union_loop(al_cdr(Ks), Seen, Acc);
-            false -> xa_air_l_rcc_union_loop(al_cdr(Ks), xa_sb_put(al_car(Ks), true, Seen), [al_car(Ks) | Acc])
+            false -> xa_air_l_rcc_union_loop(al_cdr(Ks), xa_sb_put(al_car(Ks), true, Seen), al_cons(al_car(Ks), Acc))
         end
     end.
 
@@ -14426,11 +14508,11 @@ xa_air_h2l_st_set_vid(St, Vid) ->
 
 %% Atomically advance the `l_*` SSA value counter and prepend an emitted AIR-L instruction.
 xa_air_h2l_st_set_vid_inst(St, Vid, Ins) ->
-    al_vec([Vid, [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3)]).
+    al_vec([Vid, al_cons(Ins, al_at(St, 1)), al_at(St, 2), al_at(St, 3)]).
 
 %% Prepend a lowered AIR-L instruction onto the currently open block's reversed instruction list.
 xa_air_h2l_st_push_inst(St, Ins) ->
-    al_vec([al_at(St, 0), [Ins | al_at(St, 1)], al_at(St, 2), al_at(St, 3)]).
+    al_vec([al_at(St, 0), al_cons(Ins, al_at(St, 1)), al_at(St, 2), al_at(St, 3)]).
 
 %% Update the next `lb_*` basic-block ID counter in the cold H->L state.
 xa_air_h2l_st_set_bid(St, Bid) ->
@@ -14498,7 +14580,7 @@ xa_air_h2l_st_add_fblk(St, Fblk) ->
         al_at(C, 11),
         al_at(C, 12)
     ]),
-    al_vec([al_at(St, 0), nil, [Fblk | al_at(St, 2)], Nc]).
+    al_vec([al_at(St, 0), nil, al_cons(Fblk, al_at(St, 2)), Nc]).
 
 %% Set the current source-location tag propagated to all AIR-L instructions emitted for the active H instruction.
 xa_air_h2l_st_set_src(St, Src) ->
@@ -14687,12 +14769,12 @@ xa_air_h2l_st_set_vs(St, Vs) ->
 %% Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 xa_air_h2l_fresh_val(St) ->
     R = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(St), xa_air_h2l_st_uvals(St)),
-    [al_car(R) | xa_air_h2l_st_set_vid(St, al_cdr(R))].
+    al_cons(al_car(R), xa_air_h2l_st_set_vid(St, al_cdr(R))).
 
 %% Allocate a fresh `lb_*` basic-block label avoiding all pre-existing block labels in the function.
 xa_air_h2l_fresh_blk(St) ->
     R = xa_air_l_fresh_val_loop("lb_", xa_air_h2l_st_bid(St), xa_air_h2l_st_ublks(St)),
-    [al_car(R) | xa_air_h2l_st_set_bid(St, al_cdr(R))].
+    al_cons(al_car(R), xa_air_h2l_st_set_bid(St, al_cdr(R))).
 
 %% Look up an existing shared trap block entry by trap kind in the function's trap alist.
 xa_air_h2l_trap_find(Kind, Lst) ->
@@ -14712,12 +14794,12 @@ xa_air_h2l_ensure_type_trap_blk(Kind, Src, St) ->
         false -> nil
     end,
     case (is_list(Ent) andalso Ent =/= []) of
-        true -> [al_car(al_cdr(Ent)) | St];
+        true -> al_cons(al_car(al_cdr(Ent)), St);
         false -> case (Cur =:= 'no-share') of
             true -> xa_air_h2l_fresh_blk(St);
             false -> Brt = xa_air_h2l_fresh_blk(St),
             Tblk = al_car(Brt),
-            [Tblk | xa_air_h2l_st_set_traptype(al_cdr(Brt), [[Kind | [Tblk | Src]] | Cur])]
+            al_cons(Tblk, xa_air_h2l_st_set_traptype(al_cdr(Brt), al_cons([Kind | al_cons(Tblk, Src)], Cur)))
         end
     end.
 
@@ -14771,14 +14853,14 @@ xa_air_h2l_emit_fresh(Ty, Op, Args, St) ->
     Vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(St), xa_air_h2l_st_uvals(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, xa_air_h2l_st_src(St), nil),
-    [Vn | xa_air_h2l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+    al_cons(Vn, xa_air_h2l_st_set_vid_inst(St, al_cdr(Vr), Ins)).
 
 %% Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with explicit attributes.
 xa_air_h2l_emit_fresh_attrs(Ty, Op, Args, Attrs, St) ->
     Vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(St), xa_air_h2l_st_uvals(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, xa_air_h2l_st_src(St), Attrs),
-    [Vn | xa_air_h2l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+    al_cons(Vn, xa_air_h2l_st_set_vid_inst(St, al_cdr(Vr), Ins)).
 
 %% Construct an unconditional AIR-L `jump` terminator forwarding SSA variable arguments.
 xa_air_h2l_jump_term(Target, ArgVars, Src) ->
@@ -14993,7 +15075,7 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
 %% Record block/function parameter names in `used-vals` and seed `kind-map` from any parameter type facts.
 xa_air_h2l_seed_params(Ps, Uvals, KindMap) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [Uvals | KindMap];
+        true -> al_cons(Uvals, KindMap);
         false ->
             P = al_car(Ps),
             Pnm = al_nth(0, P),
@@ -15072,7 +15154,7 @@ xa_air_h2l_seed_blks(Blocks, B, Nb, Uvals, Ublks, Subst, KindMap, DataMap) ->
             Bname = xa_air_blk_name(Blk),
             Bps = xa_air_blk_params(Blk),
             Pr = case (Bps =:= nil orelse Bps =:= []) of
-                true -> [Uvals | KindMap];
+                true -> al_cons(Uvals, KindMap);
                 false -> xa_air_h2l_seed_params(Bps, Uvals, KindMap)
             end,
             U1 = al_car(Pr),
@@ -15096,7 +15178,7 @@ xa_air_h2l_seed_blks(Blocks, B, Nb, Uvals, Ublks, Subst, KindMap, DataMap) ->
 %% first predecessor's edge arguments.
 xa_air_h2l_rec_term_preds(Ops, PredB, Pcnts, Pinfo) ->
     case (Ops =:= nil orelse Ops =:= []) of
-        true -> [Pcnts | Pinfo];
+        true -> al_cons(Pcnts, Pinfo);
         false ->
             Opnd = al_car(Ops),
             case (xa_air_v_op_tag(Opnd) =:= 'blk-ref') of
@@ -15112,13 +15194,13 @@ xa_air_h2l_rec_term_preds(Ops, PredB, Pcnts, Pinfo) ->
                     PredB,
                     al_put(Pcnts, Tname, Nc),
                     case (Nc =:= 1) of
-                        true -> al_put(Pinfo, Tname, [PredB | Targs]);
+                        true -> al_put(Pinfo, Tname, al_cons(PredB, Targs));
                         false -> Pinfo
                     end
                 );
                 false -> case ((is_list(Opnd) andalso Opnd =/= []) andalso (al_car(Opnd) =:= 'sw-arm')) of
                     true -> Bref = al_nth(2, Opnd),
-                    xa_air_h2l_rec_term_preds([Bref | al_cdr(Ops)], PredB, Pcnts, Pinfo);
+                    xa_air_h2l_rec_term_preds(al_cons(Bref, al_cdr(Ops)), PredB, Pcnts, Pinfo);
                     false -> xa_air_h2l_rec_term_preds(al_cdr(Ops), PredB, Pcnts, Pinfo)
                 end
             end
@@ -15128,12 +15210,12 @@ xa_air_h2l_rec_term_preds(Ops, PredB, Pcnts, Pinfo) ->
 %% single-predecessor edge arguments.
 xa_air_h2l_scan_preds(Blocks, B, Nb, Pcnts, Pinfo) ->
     case (B >= Nb) of
-        true -> [Pcnts | Pinfo];
+        true -> al_cons(Pcnts, Pinfo);
         false ->
             Blk = al_at(Blocks, B),
             Term = xa_air_blk_term(Blk),
             Pr = case (Term =:= nil orelse Term =:= []) of
-                true -> [Pcnts | Pinfo];
+                true -> al_cons(Pcnts, Pinfo);
                 false -> xa_air_h2l_rec_term_preds(xa_air_term_args(Term), B, Pcnts, Pinfo)
             end,
             xa_air_h2l_scan_preds(Blocks, al_wrap((B + 1)), Nb, al_car(Pr), al_cdr(Pr))
@@ -15201,10 +15283,10 @@ xa_air_h2l_rec_edge_args(Ops, Emap) ->
                 true -> Tname = al_nth(1, Opnd),
                 xa_air_h2l_rec_edge_args(
                     al_cdr(Ops),
-                    xa_sb_put(Tname, [al_nth(2, Opnd) | xa_sb_get_val(Tname, Emap)], Emap)
+                    xa_sb_put(Tname, al_cons(al_nth(2, Opnd), xa_sb_get_val(Tname, Emap)), Emap)
                 );
                 false -> case ((is_list(Opnd) andalso Opnd =/= []) andalso (al_car(Opnd) =:= 'sw-arm')) of
-                    true -> xa_air_h2l_rec_edge_args([al_nth(2, Opnd) | al_cdr(Ops)], Emap);
+                    true -> xa_air_h2l_rec_edge_args(al_cons(al_nth(2, Opnd), al_cdr(Ops)), Emap);
                     false -> xa_air_h2l_rec_edge_args(al_cdr(Ops), Emap)
                 end
             end
@@ -15220,7 +15302,7 @@ xa_air_h2l_mark_inst_blkrefs(Ops, Acc) ->
             case (xa_air_v_op_tag(O) =:= 'blk-ref') of
                 true -> xa_air_h2l_mark_inst_blkrefs(al_cdr(Ops), xa_sb_put(al_nth(1, O), true, Acc));
                 false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
-                    true -> xa_air_h2l_mark_inst_blkrefs([al_nth(2, O) | al_cdr(Ops)], Acc);
+                    true -> xa_air_h2l_mark_inst_blkrefs(al_cons(al_nth(2, O), al_cdr(Ops)), Acc);
                     false -> xa_air_h2l_mark_inst_blkrefs(al_cdr(Ops), Acc)
                 end
             end
@@ -15242,7 +15324,7 @@ xa_air_h2l_scan_inst_blkrefs(Insts, I, N, Acc) ->
 %% One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
 xa_air_h2l_scan_edges(Blocks, B, Nb, Emap, Irefs) ->
     case (B >= Nb) of
-        true -> [Emap | Irefs];
+        true -> al_cons(Emap, Irefs);
         false ->
             Blk = al_at(Blocks, B),
             Term = xa_air_blk_term(Blk),
@@ -15299,7 +15381,7 @@ xa_air_h2l_mp_cands(Blocks, B, Nb, Emap, Irefs, Acc) ->
                 Emap,
                 Irefs,
                 case al_truthy(Ok) of
-                    true -> [[Bname, Ps, Edges] | Acc];
+                    true -> al_cons([Bname, Ps, Edges], Acc);
                     false -> Acc
                 end
             )
@@ -15396,7 +15478,7 @@ xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, Acc) ->
 %% Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
 xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> [Pk | Changed];
+        true -> al_cons(Pk, Changed);
         false ->
             Pnm = al_nth(0, al_car(Ps)),
             case (not al_truthy(xa_sb_has_p(Pnm, Cset))) of
@@ -15426,7 +15508,7 @@ xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
 %% One pass over all candidate blocks; returns (pk . changed).
 xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, Changed) ->
     case (Cands =:= nil orelse Cands =:= []) of
-        true -> [Pk | Changed];
+        true -> al_cons(Pk, Changed);
         false ->
             C = al_car(Cands),
             R = xa_air_h2l_mp_update_params(al_nth(1, C), 0, al_nth(2, C), KindMap, Cset, Pk, Changed),
@@ -15515,7 +15597,7 @@ xa_air_h2l_subst_op(Opnd, Subst) ->
 xa_air_h2l_subst_ops(Ops, Subst, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_h2l_subst_ops(al_cdr(Ops), Subst, [xa_air_h2l_subst_op(al_car(Ops), Subst) | Acc])
+        false -> xa_air_h2l_subst_ops(al_cdr(Ops), Subst, al_cons(xa_air_h2l_subst_op(al_car(Ops), Subst), Acc))
     end.
 
 %% Kind classification for h.is / h.check
@@ -15523,19 +15605,19 @@ xa_air_h2l_subst_ops(Ops, Subst, Acc) ->
 %% heap header subtag list, `list`, or `number`.
 xa_air_h2l_kind_spec(K) ->
     case (K =:= "nil") of
-        true -> [word | 7];
+        true -> al_cons(word, 7);
         false -> case (K =:= "fix") of
-            true -> [tag | 0];
+            true -> al_cons(tag, 0);
             false -> case (K =:= "pair") of
-                true -> [tag | 1];
+                true -> al_cons(tag, 1);
                 false -> case ((K =:= "string") orelse (K =:= "str")) of
-                    true -> [tag | 2];
+                    true -> al_cons(tag, 2);
                     false -> case ((K =:= "symbol") orelse (K =:= "sym")) of
-                        true -> [tag | 3];
+                        true -> al_cons(tag, 3);
                         false -> case ((K =:= "closure") orelse (K =:= "clo")) of
-                            true -> [tag | 4];
+                            true -> al_cons(tag, 4);
                             false -> case (K =:= "bigint") of
-                                true -> [tag | 6];
+                                true -> al_cons(tag, 6);
                                 false -> case (K =:= "number") of
                                     true -> [number];
                                     false -> case (K =:= "list") of
@@ -15623,7 +15705,7 @@ xa_air_h2l_emit_subtag_loop(Subv, Subtags, Jblk, Src, St) ->
 xa_air_h2l_emit_is_join_res(DstOpt, St) ->
     case (DstOpt =:= nil orelse DstOpt =:= []) of
         true -> xa_air_h2l_fresh_val(St);
-        false -> [DstOpt | St]
+        false -> al_cons(DstOpt, St)
     end.
 
 %% Lower an `h.is` / `h.check` runtime kind test into AIR-L low-tag, word, or tag-5 header subtag comparisons.
@@ -15636,12 +15718,12 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
     case (Spec =:= nil orelse Spec =:= []) of
         true -> case (DstOpt =:= nil orelse DstOpt =:= []) of
             true -> xa_air_h2l_emit_fresh("b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], St1);
-            false -> [DstOpt | xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], nil, St1)]
+            false -> al_cons(DstOpt, xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], nil, St1))
         end;
         false -> case (al_car(Spec) =:= word) of
             true -> case (DstOpt =:= nil orelse DstOpt =:= []) of
                 true -> xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Wv], ['imm-i', al_cdr(Spec)]], St1);
-                false -> [DstOpt | xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [[var, Wv], ['imm-i', al_cdr(Spec)]], nil, St1)]
+                false -> al_cons(DstOpt, xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [[var, Wv], ['imm-i', al_cdr(Spec)]], nil, St1))
             end;
             false -> case (al_car(Spec) =:= tag) of
                 true -> Tr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, Wv], ['imm-i', 7]], St1),
@@ -15649,7 +15731,7 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
                 St2 = al_cdr(Tr),
                 case (DstOpt =:= nil orelse DstOpt =:= []) of
                     true -> xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Tv], ['imm-i', al_cdr(Spec)]], St2);
-                    false -> [DstOpt | xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [[var, Tv], ['imm-i', al_cdr(Spec)]], nil, St2)]
+                    false -> al_cons(DstOpt, xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [[var, Tv], ['imm-i', al_cdr(Spec)]], nil, St2))
                 end;
                 false -> case (al_car(Spec) =:= list) of
                     true -> Nr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Wv], ['imm-i', 7]], St1),
@@ -15665,7 +15747,7 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
                     St4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Pr)], Src), al_cdr(Pr)),
                     Rr = xa_air_h2l_emit_is_join_res(DstOpt, St4),
                     Rv = al_car(Rr),
-                    [Rv | xa_air_h2l_open_blk(Jblk, [[Rv, "b1", nil]], nil, al_cdr(Rr))];
+                    al_cons(Rv, xa_air_h2l_open_blk(Jblk, [[Rv, "b1", nil]], nil, al_cdr(Rr)));
                     false -> case (al_car(Spec) =:= subtags) of
                         true -> Tr_2 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, Wv], ['imm-i', 7]], St1),
                         T5r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tr_2)], ['imm-i', 5]], al_cdr(Tr_2)),
@@ -15681,7 +15763,7 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
                         St4_1 = xa_air_h2l_emit_subtag_loop(al_car(Sr), al_cdr(Spec), Jblk_1, Src, al_cdr(Sr)),
                         Rr_1 = xa_air_h2l_emit_is_join_res(DstOpt, St4_1),
                         Rv_1 = al_car(Rr_1),
-                        [Rv_1 | xa_air_h2l_open_blk(Jblk_1, [[Rv_1, "b1", nil]], nil, al_cdr(Rr_1))];
+                        al_cons(Rv_1, xa_air_h2l_open_blk(Jblk_1, [[Rv_1, "b1", nil]], nil, al_cdr(Rr_1)));
                         false -> Tr_3 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, Wv], ['imm-i', 7]], St1),
                         Tg = al_car(Tr_3),
                         Fr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Tg], ['imm-i', 0]], al_cdr(Tr_3)),
@@ -15714,7 +15796,7 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
                         St8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_2, [al_car(F64r)], Src), al_cdr(F64r)),
                         Rr_2 = xa_air_h2l_emit_is_join_res(DstOpt, St8),
                         Rv_2 = al_car(Rr_2),
-                        [Rv_2 | xa_air_h2l_open_blk(Jblk_2, [[Rv_2, "b1", nil]], nil, al_cdr(Rr_2))]
+                        al_cons(Rv_2, xa_air_h2l_open_blk(Jblk_2, [[Rv_2, "b1", nil]], nil, al_cdr(Rr_2)))
                     end
                 end
             end
@@ -15744,7 +15826,7 @@ xa_air_h2l_const_fixnum(Opnd, Valtbl, Blocks) ->
                                 true ->
                                     N = xa_air_v_op_arg1(al_car(Iargs)),
                                     case (is_number(N) andalso (not is_float(N)) andalso al_truthy(xa_air_l_fixnum_fits(N))) of
-                                        true -> [true | N];
+                                        true -> al_cons(true, N);
                                         false -> nil
                                     end;
                                 false -> nil
@@ -15816,28 +15898,28 @@ xa_air_h2l_pow2_val_loop(K, Acc) ->
 %% Extract a tagged fixnum operand's 64-bit bit pattern (folded to `n * 8` when constant, or via `l.val.bits`).
 xa_air_h2l_fx_unbox(Opnd, Cnst, St) ->
     case (not (Cnst =:= nil orelse Cnst =:= [])) of
-        true -> [['imm-i', (al_cdr(Cnst) * 8)] | St];
+        true -> al_cons(['imm-i', (al_cdr(Cnst) * 8)], St);
         false ->
             R = xa_air_h2l_emit_fresh("i64", "l.val.bits", [Opnd], St),
-            [[var, al_car(R)] | al_cdr(R)]
+            al_cons([var, al_car(R)], al_cdr(R))
     end.
 
 %% Emit the minimal low-3-bit tag-zero check covering only operands not statically proven to be fixnums.
 xa_air_h2l_fx_tag_cond(WaOp, WbOp, AFix, BFix, St) ->
     case (al_truthy(AFix) andalso al_truthy(BFix)) of
-        true -> [nil | St];
+        true -> al_cons(nil, St);
         false -> case al_truthy(AFix) of
             true -> Andr = xa_air_h2l_emit_fresh("i64", "l.and", [WbOp, ['imm-i', 7]], St),
             Okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Andr)], ['imm-i', 0]], al_cdr(Andr)),
-            [al_car(Okr) | al_cdr(Okr)];
+            al_cons(al_car(Okr), al_cdr(Okr));
             false -> case al_truthy(BFix) of
                 true -> Andr_1 = xa_air_h2l_emit_fresh("i64", "l.and", [WaOp, ['imm-i', 7]], St),
                 Okr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Andr_1)], ['imm-i', 0]], al_cdr(Andr_1)),
-                [al_car(Okr_1) | al_cdr(Okr_1)];
+                al_cons(al_car(Okr_1), al_cdr(Okr_1));
                 false -> Orr = xa_air_h2l_emit_fresh("i64", "l.or", [WaOp, WbOp], St),
                 Andr_2 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Orr)], ['imm-i', 7]], al_cdr(Orr)),
                 Okr_2 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Andr_2)], ['imm-i', 0]], al_cdr(Andr_2)),
-                [al_car(Okr_2) | al_cdr(Okr_2)]
+                al_cons(al_car(Okr_2), al_cdr(Okr_2))
             end
         end
     end.
@@ -15919,7 +16001,7 @@ xa_air_h2l_emit_pow2_divmod_body(IsDiv, WaOp, K, DstOpt, Attrs, St) ->
     end,
     Fattrs = case al_truthy(xa_air_v_has_attr_p(Attrs, "tag0")) of
         true -> Attrs;
-        false -> [["tag0", true] | Attrs]
+        false -> al_cons(["tag0", true], Attrs)
     end,
     case (DstOpt =:= nil orelse DstOpt =:= []) of
         true -> xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Rr)]], Fattrs, al_cdr(Rr));
@@ -15941,7 +16023,7 @@ xa_air_h2l_floor_adjust_cond(Rem, BuOp, St) ->
 %% (|rem| < |d|, no overflow); the floored result is q + m or rem + (m & d). Returns (i64-var . st).
 xa_air_h2l_floor_adjust_const(IsDiv, Q, Rem, D, St) ->
     Tr = case (D > 0) of
-        true -> [Rem | St];
+        true -> al_cons(Rem, St);
         false -> xa_air_h2l_emit_fresh("i64", "l.sub", [['imm-i', 0], [var, Rem]], St)
     end,
     Mr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Tr)], ['imm-i', 63]], al_cdr(Tr)),
@@ -15956,17 +16038,17 @@ xa_air_h2l_floor_adjust_const(IsDiv, Q, Rem, D, St) ->
 %% sign-mismatch floor adjustment.
 xa_air_h2l_emit_floored_divmod_body(IsDiv, WaOp, WbOp, AConst, BConst, DstOpt, Attrs, St) ->
     Aur = case (not (AConst =:= nil orelse AConst =:= [])) of
-        true -> [['imm-i', al_cdr(AConst)] | St];
+        true -> al_cons(['imm-i', al_cdr(AConst)], St);
         false ->
             R = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St),
-            [[var, al_car(R)] | al_cdr(R)]
+            al_cons([var, al_car(R)], al_cdr(R))
     end,
     AuOp = al_car(Aur),
     Bur = case (not (BConst =:= nil orelse BConst =:= [])) of
-        true -> [['imm-i', al_cdr(BConst)] | al_cdr(Aur)];
+        true -> al_cons(['imm-i', al_cdr(BConst)], al_cdr(Aur));
         false ->
             R_1 = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], al_cdr(Aur)),
-            [[var, al_car(R_1)] | al_cdr(R_1)]
+            al_cons([var, al_car(R_1)], al_cdr(R_1))
     end,
     BuOp = al_car(Bur),
     Qrr = case al_truthy(IsDiv) of
@@ -16004,7 +16086,7 @@ xa_air_h2l_emit_floored_divmod_body(IsDiv, WaOp, WbOp, AConst, BConst, DstOpt, A
     Shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Selr)], ['imm-i', 3]], al_cdr(Selr)),
     Fattrs = case al_truthy(xa_air_v_has_attr_p(Attrs, "tag0")) of
         true -> Attrs;
-        false -> [["tag0", true] | Attrs]
+        false -> al_cons(["tag0", true], Attrs)
     end,
     case (DstOpt =:= nil orelse DstOpt =:= []) of
         true -> xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Shr)]], Fattrs, al_cdr(Shr));
@@ -16056,7 +16138,7 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
     Cmpop = xa_air_h2l_fx_cmp_l_op(Op),
     T0Attrs = case al_truthy(xa_air_v_has_attr_p(Attrs, "tag0")) of
         true -> Attrs;
-        false -> [["tag0", true] | Attrs]
+        false -> al_cons(["tag0", true], Attrs)
     end,
     case (not (Binop =:= nil orelse Binop =:= [])) of
         true -> Rr = xa_air_h2l_emit_fresh("i64", Binop, [WaOp, WbOp], St1),
@@ -16075,25 +16157,25 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
                 xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_1)]], T0Attrs, al_cdr(Rr_1));
                 false -> case (Op =:= "h.fx.shl") of
                     true -> Sr = case (not (BConst =:= nil orelse BConst =:= [])) of
-                        true -> [['imm-i', al_cdr(BConst)] | St1];
+                        true -> al_cons(['imm-i', al_cdr(BConst)], St1);
                         false ->
                             R = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], St1),
-                            [[var, al_car(R)] | al_cdr(R)]
+                            al_cons([var, al_car(R)], al_cdr(R))
                     end,
                     Rr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [WaOp, al_car(Sr)], al_cdr(Sr)),
                     xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_2)]], T0Attrs, al_cdr(Rr_2));
                     false -> case (Op =:= "h.fx.shr") of
                         true -> Aur_1 = case (not (AConst =:= nil orelse AConst =:= [])) of
-                            true -> [['imm-i', al_cdr(AConst)] | St1];
+                            true -> al_cons(['imm-i', al_cdr(AConst)], St1);
                             false ->
                                 R_1 = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
-                                [[var, al_car(R_1)] | al_cdr(R_1)]
+                                al_cons([var, al_car(R_1)], al_cdr(R_1))
                         end,
                         Sr_1 = case (not (BConst =:= nil orelse BConst =:= [])) of
-                            true -> [['imm-i', al_cdr(BConst)] | al_cdr(Aur_1)];
+                            true -> al_cons(['imm-i', al_cdr(BConst)], al_cdr(Aur_1));
                             false ->
                                 R_2 = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], al_cdr(Aur_1)),
-                                [[var, al_car(R_2)] | al_cdr(R_2)]
+                                al_cons([var, al_car(R_2)], al_cdr(R_2))
                         end,
                         Rur = xa_air_h2l_emit_fresh("i64", "l.sar", [al_car(Aur_1), al_car(Sr_1)], al_cdr(Sr_1)),
                         Rr_3 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Rur)], ['imm-i', 3]], al_cdr(Rur)),
@@ -16161,7 +16243,7 @@ xa_air_h2l_emit_gen_arith_body(OvfOp, IsMul, WaOp, WbOp, AConst, BConst, Oblk, S
     Ovf = al_car(Ovfr),
     _Th1 = xa_air_h2l_emit([[Rw, "i64"], [Ovf, "b1"]], OvfOp, [Lhs, Rhs], nil, al_cdr(Ovfr)),
     _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Ovf, Sblk, nil, Oblk, nil, Src), _Th1),
-    [Rw | _Th2].
+    al_cons(Rw, _Th2).
 
 %% Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
 %% runtime fallback (`rt_add2`/`sub2`/`mul2`).
@@ -16529,11 +16611,11 @@ xa_air_h2l_emit_at_fast(XOp, IOp, ConstK, KnownFix, Dst, St) ->
             xa_air_h2l_open_blk(al_car(Bri), nil, nil, _Th2_2)
     end,
     Uir = case (not (ConstK =:= nil orelse ConstK =:= [])) of
-        true -> [['imm-i', ConstK] | St3];
+        true -> al_cons(['imm-i', ConstK], St3);
         false ->
             Wir_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St3),
             Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir_1)], ['imm-i', 3]], al_cdr(Wir_1)),
-            [[var, al_car(Sr)] | al_cdr(Sr)]
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
     end,
     UiOp = al_car(Uir),
     Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Uir)),
@@ -16595,7 +16677,7 @@ xa_air_h2l_nth_steps(K, CurOp, Nblk, Src, St) ->
         xa_air_h2l_open_blk(al_car(Brp), nil, nil, _Th2)
     end,
     case (K =:= 0) of
-        true -> [CurOp | St1];
+        true -> al_cons(CurOp, St1);
         false ->
             Dr = xa_air_h2l_emit_fresh("val", "l.load", [['imm-type', "val"], CurOp, ['imm-i', 15]], St1),
             xa_air_h2l_nth_steps(al_wrap((K - 1)), [var, al_car(Dr)], Nblk, Src, al_cdr(Dr))
@@ -16787,7 +16869,7 @@ xa_air_h2l_box_i64_idx(IdxOp, St) ->
                 false -> 1152921504606846975
             end,
             Cr = xa_air_h2l_emit_fresh("val", "h.const", [['imm-i', Sn]], St),
-            [[var, al_car(Cr)] | al_cdr(Cr)];
+            al_cons([var, al_car(Cr)], al_cdr(Cr));
         false ->
             Shvr = xa_air_h2l_fresh_val(St),
             Ovvr = xa_air_h2l_fresh_val(al_cdr(Shvr)),
@@ -16811,7 +16893,7 @@ xa_air_h2l_box_i64_idx(IdxOp, St) ->
                 [["tag0", true]],
                 al_cdr(Selr)
             ),
-            [[var, al_car(Fwr)] | al_cdr(Fwr)]
+            al_cons([var, al_car(Fwr)], al_cdr(Fwr))
     end.
 
 %% Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (skipping tag-5 checks
@@ -16842,7 +16924,7 @@ xa_air_h2l_emit_vec_ref(VOp, IdxOp, IsI64Idx, KnownFixIdx, KnownVecNew, KnownVec
     Brf = xa_air_h2l_fresh_blk(St),
     Fblk = al_car(Brf),
     Brs = case al_truthy(NoSblk) of
-        true -> [nil | al_cdr(Brf)];
+        true -> al_cons(nil, al_cdr(Brf));
         false -> xa_air_h2l_fresh_blk(al_cdr(Brf))
     end,
     Sblk = al_car(Brs),
@@ -16940,12 +17022,12 @@ xa_air_h2l_emit_vec_ref(VOp, IdxOp, IsI64Idx, KnownFixIdx, KnownVecNew, KnownVec
         end
     end,
     Uir = case al_truthy(HasConstK) of
-        true -> [['imm-i', ConstK] | St4];
+        true -> al_cons(['imm-i', ConstK], St4);
         false -> case al_truthy(IsI64Idx) of
-            true -> [IdxOp | St4];
+            true -> al_cons(IdxOp, St4);
             false -> Wir_3 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], St4),
             Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir_3)], ['imm-i', 3]], al_cdr(Wir_3)),
-            [[var, al_car(Sr)] | al_cdr(Sr)]
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
         end
     end,
     UiOp = al_car(Uir),
@@ -16987,7 +17069,7 @@ xa_air_h2l_emit_vec_ref(VOp, IdxOp, IsI64Idx, KnownFixIdx, KnownVecNew, KnownVec
             St8 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St7),
             Boxr = case al_truthy(IsI64Idx) of
                 true -> xa_air_h2l_box_i64_idx(IdxOp, St8);
-                false -> [IdxOp | St8]
+                false -> al_cons(IdxOp, St8)
             end,
             Svr = xa_air_h2l_emit_fresh(
                 "val",
@@ -17084,12 +17166,12 @@ xa_air_h2l_emit_str_byte(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ds
         end
     end,
     Uir = case al_truthy(HasConstK) of
-        true -> [['imm-i', ConstK] | St4];
+        true -> al_cons(['imm-i', ConstK], St4);
         false -> case al_truthy(IsI64Idx) of
-            true -> [IdxOp | St4];
+            true -> al_cons(IdxOp, St4);
             false -> Wir_2 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], St4),
             Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir_2)], ['imm-i', 3]], al_cdr(Wir_2)),
-            [[var, al_car(Sr)] | al_cdr(Sr)]
+            al_cons([var, al_car(Sr)], al_cdr(Sr))
         end
     end,
     UiOp = al_car(Uir),
@@ -17120,7 +17202,7 @@ xa_air_h2l_emit_str_byte(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ds
     St8 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St7),
     Boxr = case al_truthy(IsI64Idx) of
         true -> xa_air_h2l_box_i64_idx(IdxOp, St8);
-        false -> [IdxOp | St8]
+        false -> al_cons(IdxOp, St8)
     end,
     Svr = xa_air_h2l_emit_fresh(
         "val",
@@ -17261,7 +17343,7 @@ xa_air_h2l_equal_str_words(XOp, S, Off, N, Cv, Jblk, Src, St) ->
                     xa_air_h2l_emit_fresh(
                         "i64",
                         "l.and",
-                        [[var, al_car(Wr)], ['imm-i', al_wrap((al_wrap((1 bsl al_wrap((8 * Rem)))) - 1))]],
+                        [[var, al_car(Wr)], ['imm-i', al_wrap((al_wrap((1 bsl (al_wrap((8 * Rem)) band 63))) - 1))]],
                         al_cdr(Wr)
                     )
             end,
@@ -17535,7 +17617,7 @@ xa_air_h2l_lookup_unboxed_f64(XOp, St) ->
 xa_air_h2l_unbox_f64_chk(XOp, KnownF64, FailBlk, Src, St) ->
     Uv = xa_air_h2l_lookup_unboxed_f64(XOp, St),
     case (not (Uv =:= nil orelse Uv =:= [])) of
-        true -> [Uv | St];
+        true -> al_cons(Uv, St);
         false -> case al_truthy(KnownF64) of
             true -> xa_air_h2l_emit_fresh("f64", "l.load", [['imm-type', "f64"], XOp, ['imm-i', 3]], St);
             false -> Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
@@ -17574,7 +17656,7 @@ xa_air_h2l_box_f64_to(Fvar, Dst, Facts, Attrs, St) ->
         false ->
             StRec = xa_air_h2l_st_set_f64map(St, xa_sb_put(Dst, Fvar, xa_air_h2l_st_f64map(St))),
             case al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(StRec))) of
-                true -> [Dst | StRec];
+                true -> al_cons(Dst, StRec);
                 false ->
                     Pr_1 = xa_air_h2l_emit_fresh("ptr", "l.alloc", [['imm-i', 16], ['imm-i', 4312]], StRec),
                     P_1 = al_car(Pr_1),
@@ -17585,7 +17667,7 @@ xa_air_h2l_box_f64_to(Fvar, Dst, Facts, Attrs, St) ->
                         nil,
                         al_cdr(Pr_1)
                     ),
-                    [Dst | xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P_1], ['imm-i', 5]], Facts, Attrs, St1_1)]
+                    al_cons(Dst, xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P_1], ['imm-i', 5]], Facts, Attrs, St1_1))
             end
     end.
 
@@ -17803,11 +17885,11 @@ xa_air_h2l_box_i64_idx_op(Op, Args, Valtbl, St) ->
             Br = xa_air_h2l_box_i64_idx(al_nth(1, Args), St),
             Vop = al_car(Br),
             Nargs = case al_pairp(al_cdr(al_cdr(Args))) of
-                true -> [al_nth(0, Args) | [Vop | al_cdr(al_cdr(Args))]];
+                true -> [al_nth(0, Args) | al_cons(Vop, al_cdr(al_cdr(Args)))];
                 false -> [al_nth(0, Args), Vop]
             end,
-            [Nargs | al_cdr(Br)];
-        false -> [Args | St]
+            al_cons(Nargs, al_cdr(Br));
+        false -> al_cons(Args, St)
     end.
 
 %% Ensure FBIP in-place reuse ops (`*.reuse`) retain a `("reuse" t)` attribute when lowered to `call.rt`.
@@ -17815,7 +17897,7 @@ xa_air_h2l_reuse_attrs(Op, Attrs) ->
     case (((Op =:= "h.vec.set.reuse") orelse (Op =:= "h.map.put.reuse") orelse (Op =:= "h.rev.reuse")) andalso
         al_null(xa_air_v_get_attr(Attrs, "reuse")) andalso
         (not al_truthy(xa_air_v_in_list_p("reuse", Attrs)))) of
-        true -> [["reuse", true] | Attrs];
+        true -> al_cons(["reuse", true], Attrs);
         false -> Attrs
     end.
 
@@ -17949,7 +18031,7 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                     XOp = al_nth(1, Args),
                     IsVar = (xa_air_v_op_tag(XOp) =:= var),
                     Imr = case al_truthy(IsVar) of
-                        true -> [nil | St0];
+                        true -> al_cons(nil, St0);
                         false -> xa_air_h2l_emit_fresh("val", "h.const", [XOp], St0)
                     end,
                     ChkOp = case al_truthy(IsVar) of
@@ -18061,7 +18143,7 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                                                         al_truthy(HasA1) andalso
                                                         (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
                                                         true -> xa_air_h2l_emit_equal_str(al_nth(1, Args), S0, Dst_3, St0);
-                                                        false -> Srr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_equal"] | Args], St0),
+                                                        false -> Srr = xa_air_h2l_emit_fresh("val", "call.rt", al_cons(['imm-sym', "rt_b_equal"], Args), St0),
                                                         Swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[var, al_car(Srr)]], al_cdr(Srr)),
                                                         xa_air_h2l_emit_dst(Dst_3, "b1", "l.ne", [[var, al_car(Swr)], ['imm-i', 7]], Attrs, al_cdr(Swr))
                                                     end
@@ -18435,7 +18517,7 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                             false -> nil
                                                         end,
                                                         case (Fv =:= nil orelse Fv =:= []) of
-                                                            true -> xa_air_h2l_emit_facts(Dsts, "call.rt", [['imm-sym', "rt_f64_box"] | Args], Facts, Attrs, St0);
+                                                            true -> xa_air_h2l_emit_facts(Dsts, "call.rt", al_cons(['imm-sym', "rt_f64_box"], Args), Facts, Attrs, St0);
                                                             false -> al_cdr(xa_air_h2l_box_f64_to(Fv, Dst, Facts, Attrs, St0))
                                                         end;
                                                         false -> case ((Op =:= "h.f64.unbox") andalso
@@ -18740,7 +18822,7 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                                     Rargs = al_car(Br),
                                                                     St1 = al_cdr(Br),
                                                                     Rattrs = xa_air_h2l_reuse_attrs(Op, Attrs),
-                                                                    xa_air_h2l_emit_facts(Dsts, "call.rt", [['imm-sym', Rtn] | Rargs], Facts, Rattrs, St1);
+                                                                    xa_air_h2l_emit_facts(Dsts, "call.rt", al_cons(['imm-sym', Rtn], Rargs), Facts, Rattrs, St1);
                                                                     false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
                                                                 end
                                                             end
@@ -18859,7 +18941,7 @@ xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Km
 %% Record each single-dest instruction's defining block index and collect candidate f64-boxing SSA names.
 xa_air_h2l_scan_f64_defs_insts(Insts, I, N, B, Valtbl, Blocks, Subst, Kmap, DefBlk, Cands) ->
     case (I >= N) of
-        true -> [DefBlk | Cands];
+        true -> al_cons(DefBlk, Cands);
         false ->
             Ins = al_at(Insts, I),
             Dsts = xa_air_inst_dsts(Ins),
@@ -18871,7 +18953,7 @@ xa_air_h2l_scan_f64_defs_insts(Insts, I, N, B, Valtbl, Blocks, Subst, Kmap, DefB
                     Args = xa_air_h2l_subst_ops(OrigArgs, Subst, nil),
                     Ndb = xa_sb_put(Dst, B, DefBlk),
                     Ncands = case al_truthy(xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, xa_air_inst_attrs(Ins), Valtbl, Blocks, Kmap)) of
-                        true -> [Dst | Cands];
+                        true -> al_cons(Dst, Cands);
                         false -> Cands
                     end,
                     xa_air_h2l_scan_f64_defs_insts(
@@ -18905,7 +18987,7 @@ xa_air_h2l_scan_f64_defs_insts(Insts, I, N, B, Valtbl, Blocks, Subst, Kmap, DefB
 %% Scan all blocks of a function to map SSA definitions to block indices and gather f64 box-elision candidates.
 xa_air_h2l_scan_f64_defs_blks(Blocks, B, Nb, Valtbl, Subst, Kmap, DefBlk, Cands) ->
     case (B >= Nb) of
-        true -> [DefBlk | Cands];
+        true -> al_cons(DefBlk, Cands);
         false ->
             Insts = xa_air_blk_insts(al_at(Blocks, B)),
             R = xa_air_h2l_scan_f64_defs_insts(
@@ -18959,7 +19041,7 @@ xa_air_h2l_mark_vars_stk(Stk, Subst, MustBox) ->
                         false -> case (Tag =:= 'blk-ref') of
                             true -> xa_air_h2l_mark_vars_stk(xa_append_fast(al_nth(2, Opnd), Rem), Subst, MustBox);
                             false -> case (Tag =:= 'sw-arm') of
-                                true -> xa_air_h2l_mark_vars_stk([al_nth(2, Opnd) | Rem], Subst, MustBox);
+                                true -> xa_air_h2l_mark_vars_stk(al_cons(al_nth(2, Opnd), Rem), Subst, MustBox);
                                 false -> xa_air_h2l_mark_vars_stk(Rem, Subst, MustBox)
                             end
                         end
@@ -19158,7 +19240,7 @@ xa_air_h2l_fp_mark_term(Ops, B, Subst, DefBlk, Conv, Bpm, MustBox) ->
                     )
                 );
                 false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
-                    true -> xa_air_h2l_fp_mark_term([al_nth(2, O) | al_cdr(Ops)], B, Subst, DefBlk, Conv, Bpm, MustBox);
+                    true -> xa_air_h2l_fp_mark_term(al_cons(al_nth(2, O), al_cdr(Ops)), B, Subst, DefBlk, Conv, Bpm, MustBox);
                     false -> xa_air_h2l_fp_mark_term(
                         al_cdr(Ops),
                         B,
@@ -19386,7 +19468,7 @@ xa_air_h2l_localf_prune_ops(Ops, B, Cands) ->
                     false -> case (al_car(O) =:= 'blk-ref') of
                         true -> xa_air_h2l_localf_prune_ops(xa_append_fast(al_nth(2, O), al_cdr(Ops)), B, Cands);
                         false -> case (al_car(O) =:= 'sw-arm') of
-                            true -> xa_air_h2l_localf_prune_ops([al_nth(2, O) | al_cdr(Ops)], B, Cands);
+                            true -> xa_air_h2l_localf_prune_ops(al_cons(al_nth(2, O), al_cdr(Ops)), B, Cands);
                             false -> xa_air_h2l_localf_prune_ops(al_cdr(Ops), B, Cands)
                         end
                     end
@@ -19542,7 +19624,7 @@ xa_air_h2l_fp_bad_ops(Stk, Cands, Bad) ->
                     false -> case (al_car(O) =:= 'blk-ref') of
                         true -> xa_air_h2l_fp_bad_ops(xa_append_fast(al_nth(2, O), Rem), Cands, Bad);
                         false -> case (al_car(O) =:= 'sw-arm') of
-                            true -> xa_air_h2l_fp_bad_ops([al_nth(2, O) | Rem], Cands, Bad);
+                            true -> xa_air_h2l_fp_bad_ops(al_cons(al_nth(2, O), Rem), Cands, Bad);
                             false -> xa_air_h2l_fp_bad_ops(Rem, Cands, Bad)
                         end
                     end
@@ -19595,7 +19677,7 @@ xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
 %% else it is bad. Returns `(bad . deps)`.
 xa_air_h2l_fp_edge_uses(Args, Qs, Cands, Bad, Deps) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [Bad | Deps];
+        true -> al_cons(Bad, Deps);
         false ->
             A = al_car(Args),
             Q = case (is_list(Qs) andalso Qs =/= []) of
@@ -19623,7 +19705,7 @@ xa_air_h2l_fp_edge_uses(Args, Qs, Cands, Bad, Deps) ->
                         al_cdr(Qs),
                         Cands,
                         Bad,
-                        xa_sb_put(V, [al_nth(0, Q) | xa_sb_get_val(V, Deps)], Deps)
+                        xa_sb_put(V, al_cons(al_nth(0, Q), xa_sb_get_val(V, Deps)), Deps)
                     );
                     false -> xa_air_h2l_fp_edge_uses(
                         al_cdr(Args),
@@ -19643,14 +19725,14 @@ xa_air_h2l_fp_edge_uses(Args, Qs, Cands, Bad, Deps) ->
 %% bad. Returns `(bad . deps)`.
 xa_air_h2l_fp_scan_term(Ops, Cands, Bpm, Bad, Deps) ->
     case (Ops =:= nil orelse Ops =:= []) of
-        true -> [Bad | Deps];
+        true -> al_cons(Bad, Deps);
         false ->
             O = al_car(Ops),
             case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'blk-ref')) of
                 true -> R = xa_air_h2l_fp_edge_uses(al_nth(2, O), xa_sb_get_val(al_nth(1, O), Bpm), Cands, Bad, Deps),
                 xa_air_h2l_fp_scan_term(al_cdr(Ops), Cands, Bpm, al_car(R), al_cdr(R));
                 false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
-                    true -> xa_air_h2l_fp_scan_term([al_nth(2, O) | al_cdr(Ops)], Cands, Bpm, Bad, Deps);
+                    true -> xa_air_h2l_fp_scan_term(al_cons(al_nth(2, O), al_cdr(Ops)), Cands, Bpm, Bad, Deps);
                     false -> xa_air_h2l_fp_scan_term(al_cdr(Ops), Cands, Bpm, xa_air_h2l_fp_bad_ops([O], Cands, Bad), Deps)
                 end
             end
@@ -19660,7 +19742,7 @@ xa_air_h2l_fp_scan_term(Ops, Cands, Bpm, Bad, Deps) ->
 %% single-value `ret` returns.
 xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Deps, Rets) ->
     case (B >= Nb) of
-        true -> [[Bad | Deps] | Rets];
+        true -> al_cons(al_cons(Bad, Deps), Rets);
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
@@ -19679,12 +19761,12 @@ xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Dep
                 al_null(al_cdr(Targs)) andalso
                 (xa_air_v_op_tag(al_car(Targs)) =:= var)),
             R = case (Term =:= nil orelse Term =:= []) of
-                true -> [Bad1 | Deps];
+                true -> al_cons(Bad1, Deps);
                 false -> case al_truthy(Ret1) of
-                    true -> [Bad1 | Deps];
+                    true -> al_cons(Bad1, Deps);
                     false -> case ((Top =:= "jump") orelse (Top =:= "br") orelse (Top =:= "switch")) of
                         true -> xa_air_h2l_fp_scan_term(Targs, Cands, Bpm, Bad1, Deps);
-                        false -> [xa_air_h2l_fp_bad_ops(Targs, Cands, Bad1) | Deps]
+                        false -> al_cons(xa_air_h2l_fp_bad_ops(Targs, Cands, Bad1), Deps)
                     end
                 end
             end,
@@ -19725,7 +19807,7 @@ xa_air_h2l_fp_keep(Names, Bad, Deps, Acc) ->
 %% Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
 xa_air_h2l_fp_prune(Names, Deps, Keep, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [Keep | Changed];
+        true -> al_cons(Keep, Changed);
         false ->
             V = al_car(Names),
             Ds = xa_sb_get_val(V, Deps),
@@ -19765,7 +19847,7 @@ xa_air_h2l_fp_memo_fix(Names, Deps, Keep, Memo) ->
 %% One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
 xa_air_h2l_fp_memo_pass(Names, Deps, Keep, Memo, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [Memo | Changed];
+        true -> al_cons(Memo, Changed);
         false ->
             V = al_car(Names),
             case (al_truthy(xa_sb_has_p(V, Memo)) orelse
@@ -19815,13 +19897,13 @@ xa_air_h2l_fp_select(Blocks, Nb, Escan, Kmap, Subst, Valtbl, Bpm) ->
         #{}
     ),
     case (al_len(Cands) =:= 0) of
-        true -> [Cands | #{}];
+        true -> al_cons(Cands, #{});
         false ->
             R = xa_air_h2l_fp_scan_blks(Blocks, 0, Nb, Subst, Valtbl, Cands, Kmap, Bpm, #{}, #{}, #{}),
             Deps = al_cdr(al_car(R)),
             Keep = xa_air_h2l_fp_prune_fix(Deps, xa_air_h2l_fp_keep(maps:keys(Cands), al_car(al_car(R)), Deps, #{})),
             Names = maps:keys(Keep),
-            [Keep | xa_air_h2l_fp_memo_fix(Names, Deps, Keep, xa_air_h2l_fp_only_kept(maps:keys(al_cdr(R)), Keep, #{}))]
+            al_cons(Keep, xa_air_h2l_fp_memo_fix(Names, Deps, Keep, xa_air_h2l_fp_only_kept(maps:keys(al_cdr(R)), Keep, #{})))
     end.
 
 %% Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
@@ -19829,17 +19911,17 @@ xa_air_h2l_fp_select(Blocks, Nb, Escan, Kmap, Subst, Valtbl, Bpm) ->
 %% block starts with).
 xa_air_h2l_fp_names(Names, Memo, Conv, Seed, St) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> [[Conv | Seed] | St];
+        true -> al_cons(al_cons(Conv, Seed), St);
         false ->
             Rr = xa_air_h2l_fresh_val(St),
             Mr = case al_truthy(xa_sb_has_p(al_car(Names), Memo)) of
                 true -> xa_air_h2l_fresh_val(al_cdr(Rr));
-                false -> [nil | al_cdr(Rr)]
+                false -> al_cons(nil, al_cdr(Rr))
             end,
             xa_air_h2l_fp_names(
                 al_cdr(Names),
                 Memo,
-                xa_sb_put(al_car(Names), [al_car(Rr) | al_car(Mr)], Conv),
+                xa_sb_put(al_car(Names), al_cons(al_car(Rr), al_car(Mr)), Conv),
                 xa_sb_put(al_car(Names), al_car(Rr), Seed),
                 al_cdr(Mr)
             )
@@ -19854,15 +19936,15 @@ xa_air_h2l_fp_block_params(Ps, Conv, Pacc, Macc) ->
             P = al_car(Ps),
             C = xa_sb_get_val(al_nth(0, P), Conv),
             case (C =:= nil orelse C =:= []) of
-                true -> xa_air_h2l_fp_block_params(al_cdr(Ps), Conv, [P | Pacc], Macc);
+                true -> xa_air_h2l_fp_block_params(al_cdr(Ps), Conv, al_cons(P, Pacc), Macc);
                 false ->
                     xa_air_h2l_fp_block_params(
                         al_cdr(Ps),
                         Conv,
-                        [[al_car(C), "f64", nil] | Pacc],
+                        al_cons([al_car(C), "f64", nil], Pacc),
                         case al_null(al_cdr(C)) of
                             true -> Macc;
-                            false -> [[al_cdr(C), "val", nil] | Macc]
+                            false -> al_cons([al_cdr(C), "val", nil], Macc)
                         end
                     )
             end
@@ -19876,22 +19958,22 @@ xa_air_h2l_fp_edge_arg(A, Conv, WantMemo, St) ->
     C = xa_sb_get_val(V, Conv),
     Uv = xa_sb_get_val(V, xa_air_h2l_st_f64map(St)),
     case (not (C =:= nil orelse C =:= [])) of
-        true -> [[[var, al_car(C)] | case al_truthy(WantMemo) of
+        true -> al_cons(al_cons([var, al_car(C)], case al_truthy(WantMemo) of
     true -> [var, al_cdr(C)];
     false -> nil
-end] | St];
+end), St);
         false -> case ((not (Uv =:= nil orelse Uv =:= [])) andalso
             al_truthy(xa_sb_has_p(V, xa_air_h2l_st_elidebox(St)))) of
             true -> case al_truthy(WantMemo) of
                 true ->
                     Nr = xa_air_h2l_emit_fresh("val", "h.const", [['imm-nil']], St),
-                    [[[var, Uv] | [var, al_car(Nr)]] | al_cdr(Nr)];
-                false -> [[[var, Uv]] | St]
+                    al_cons([[var, Uv] | [var, al_car(Nr)]], al_cdr(Nr));
+                false -> al_cons([[var, Uv]], St)
             end;
             false -> case (not (Uv =:= nil orelse Uv =:= [])) of
-                true -> [[[var, Uv] | A] | St];
+                true -> al_cons(al_cons([var, Uv], A), St);
                 false -> Lr = xa_air_h2l_emit_fresh("f64", "l.load", [['imm-type', "f64"], A, ['imm-i', 3]], St),
-                [[[var, al_car(Lr)] | A] | al_cdr(Lr)]
+                al_cons(al_cons([var, al_car(Lr)], A), al_cdr(Lr))
             end
         end
     end.
@@ -19900,7 +19982,7 @@ end] | St];
 %% Returns `(args . st)`.
 xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [xa_append_fast(lists:reverse(Racc), lists:reverse(Macc)) | St];
+        true -> al_cons(xa_append_fast(lists:reverse(Racc), lists:reverse(Macc)), St);
         false ->
             A = al_car(Args),
             Q = case (is_list(Qs) andalso Qs =/= []) of
@@ -19915,9 +19997,9 @@ xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
                         al_cdr(Args),
                         al_cdr(Qs),
                         Conv,
-                        [al_car(al_car(R)) | Racc],
+                        al_cons(al_car(al_car(R)), Racc),
                         case al_truthy(Wm) of
-                            true -> [al_cdr(al_car(R)) | Macc];
+                            true -> al_cons(al_cdr(al_car(R)), Macc);
                             false -> Macc
                         end,
                         al_cdr(R)
@@ -19930,7 +20012,7 @@ xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
                             false -> nil
                         end,
                         Conv,
-                        [A | Racc],
+                        al_cons(A, Racc),
                         Macc,
                         St
                     )
@@ -19940,7 +20022,7 @@ xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
 %% Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
 xa_air_h2l_fp_term_ops(Ops, Conv, Bpm, Acc, St) ->
     case (Ops =:= nil orelse Ops =:= []) of
-        true -> [lists:reverse(Acc) | St];
+        true -> al_cons(lists:reverse(Acc), St);
         false ->
             O = al_car(Ops),
             case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'blk-ref')) of
@@ -19949,7 +20031,7 @@ xa_air_h2l_fp_term_ops(Ops, Conv, Bpm, Acc, St) ->
                     al_cdr(Ops),
                     Conv,
                     Bpm,
-                    [['blk-ref', al_nth(1, O), al_car(R)] | Acc],
+                    al_cons(['blk-ref', al_nth(1, O), al_car(R)], Acc),
                     al_cdr(R)
                 );
                 false -> case ((is_list(O) andalso O =/= []) andalso
@@ -19962,10 +20044,10 @@ xa_air_h2l_fp_term_ops(Ops, Conv, Bpm, Acc, St) ->
                         al_cdr(Ops),
                         Conv,
                         Bpm,
-                        [['sw-arm', al_nth(1, O), ['blk-ref', al_nth(1, B), al_car(R_1)]] | Acc],
+                        al_cons(['sw-arm', al_nth(1, O), ['blk-ref', al_nth(1, B), al_car(R_1)]], Acc),
                         al_cdr(R_1)
                     );
-                    false -> xa_air_h2l_fp_term_ops(al_cdr(Ops), Conv, Bpm, [O | Acc], St)
+                    false -> xa_air_h2l_fp_term_ops(al_cdr(Ops), Conv, Bpm, al_cons(O, Acc), St)
                 end
             end
     end.
@@ -20425,7 +20507,7 @@ xa_air_h2l_vs_edge_fact(P, B, Blocks, Valtbl, Lenof, Ml) ->
 %% Returns `((avail . ml) . acc)`.
 xa_air_h2l_vs_insts(Insts, I, Subst, Valtbl, Blocks, CseOk, Avail, Ml, Acc) ->
     case (I >= al_len(Insts)) of
-        true -> [[Avail | Ml] | Acc];
+        true -> al_cons(al_cons(Avail, Ml), Acc);
         false ->
             Ins = al_at(Insts, I),
             D = xa_air_h2l_vs_desc(Ins, Subst, Valtbl, Blocks),
@@ -20592,7 +20674,7 @@ xa_air_h2l_vs_analyze(Fn, Subst, Valtbl) ->
                 al_vec([#{}, #{}, #{}])
             ),
             Cse = al_at(Acc, 0),
-            [Cse | al_vec([Cse, al_at(Acc, 1), #{}, #{}, Idom])]
+            al_cons(Cse, al_vec([Cse, al_at(Acc, 1), #{}, #{}, Idom]))
     end.
 
 %% Published header subtag of vector root `v-op` visible in the current block, or nil.
@@ -20609,12 +20691,12 @@ xa_air_h2l_vs_hdr_get(VOp, St) ->
 xa_air_h2l_vs_hdr(VOp, St) ->
     Hit = xa_air_h2l_vs_hdr_get(VOp, St),
     case (not (Hit =:= nil orelse Hit =:= [])) of
-        true -> [Hit | St];
+        true -> al_cons(Hit, St);
         false ->
             Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St),
             Subr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Hdrr)], ['imm-i', 248]], al_cdr(Hdrr)),
             Vs = xa_air_h2l_st_vs(al_cdr(Subr)),
-            [al_car(Subr) | case ((Vs =:= nil orelse Vs =:= []) orelse (not (xa_air_v_op_tag(VOp) =:= var))) of
+            al_cons(al_car(Subr), case ((Vs =:= nil orelse Vs =:= []) orelse (not (xa_air_v_op_tag(VOp) =:= var))) of
     true -> al_cdr(Subr);
     false ->
         xa_air_h2l_st_set_vs(
@@ -20627,7 +20709,7 @@ xa_air_h2l_vs_hdr(VOp, St) ->
                 al_at(Vs, 4)
             ])
         )
-end]
+end)
     end.
 
 %% True when element read `dst` was proven in bounds of the plain-vector length.
@@ -20756,7 +20838,7 @@ xa_air_h2l_fn_with_data(Fn, DataMap) ->
     end,
     Bpm = xa_air_h2l_fp_bparams(Blocks, 0, Nb, #{}),
     Fsel = case al_truthy(HasReg) of
-        true -> [#{} | #{}];
+        true -> al_cons(#{}, #{});
         false -> xa_air_h2l_fp_select(Blocks, Nb, Escan, Kmap1, Subst0, Valtbl, Bpm)
     end,
     Conv0 = al_car(Fsel),
@@ -20826,7 +20908,12 @@ xa_air_h2l_fn(Fn) ->
 xa_air_h2l_fns_loop(Fns, DataMap, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_h2l_fns_loop(al_cdr(Fns), DataMap, [xa_air_h2l_fn_with_data(al_car(Fns), DataMap) | Acc])
+        false ->
+            xa_air_h2l_fns_loop(
+                al_cdr(Fns),
+                DataMap,
+                al_cons(xa_air_h2l_fn_with_data(al_car(Fns), DataMap), Acc)
+            )
     end.
 
 %% Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
@@ -20940,6 +21027,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
     end;
 al_nth(_, _) -> nil.
 
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
 al_car([H | _]) -> H;
 al_car(_) -> nil.
 
@@ -20961,11 +21051,16 @@ al_int(S) when is_list(S) ->
     end.
 
 al_f64(X) when is_float(X) -> X;
-al_f64(X) when is_integer(X) -> float(X);
+al_f64(X) when is_integer(X) ->
+    try float(X)
+    catch
+        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;
+        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end
+    end;
 al_f64(S) when is_list(S) ->
     case string:to_float(S) of
         {F, _} when is_float(F) -> F;
-        _ -> float(al_int(S))
+        _ -> al_f64(al_int(S))
     end.
 
 al_sym(S) when is_list(S) -> list_to_atom(S);

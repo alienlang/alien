@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 794 fns, 0 structs | 139 effectful]
+// [Alien pure view (go) | 793 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -68,11 +69,39 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alVecFromList(xs any) []any {
+	if s, ok := xs.([]any); ok {
+		out := make([]any, len(s))
+		copy(out, s)
+		return out
+	}
+	var out []any
+	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
+		out = append(out, p.Head)
+		xs = p.Tail
+	}
+	return out
+}
 func alVecGetOr(v any, i any, d any) any {
 	xs, ok := v.([]any)
 	if !ok {
@@ -100,6 +129,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -278,7 +317,7 @@ func xaeMvp(v any) bool {
 
 // Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 func xaeSingle(v any) any {
-	if alTruthy(xaeMvp(v)) {
+	if (pairp(v) && alEq(alHead(v), xaeMvSentinel)) {
 		return alListHeadOr(alTail(v), nil)
 	} else {
 		return v
@@ -1041,7 +1080,10 @@ func xaeFmtLoop(stk XaeTaggedList, out XaeStrList) string {
 		} else if alTruthy(slicep(item)) {
 			return xaeFmtLoop(rem, alCons(xaeEscapeStr(alStr(item)), out))
 		} else if alTruthy(functionp(item)) {
-			return xaeFmtLoop(rem, alCons(func() any { if alTruthy(xaeFuturep(item)) { return "#<future>" }; return "#<fn>" }(), out))
+			return xaeFmtLoop(
+				rem,
+				alCons(func() any { if alTruthy(xaeFuturep(item)) { return "#<future>" }; return "#<fn>" }(), out),
+			)
 		} else if pairp(item) {
 			if alTruthy(xaeIsQuoteForm(item)) {
 				return xaeFmtLoop(alCons(alCons(1, alHead(alTail(item))), rem), alCons("'", out))
@@ -1714,7 +1756,11 @@ func xaeSnapLenv(lenv XaeLenv, depth int64, acc XaeLenv) XaeLenv {
 			if (depth > 0) {
 				tdesc := (alAt(v(), 1))()
 				sub := xaeSnapLenv(alAt(tdesc, 3), alWrap((depth - 1)), nil)
-				return xaeSnapLenv(alTail(lenv), depth, alCons(alCons(sym, []any{alSym("sfut"), xaeSnapClo(tdesc, sub)}), acc))
+				return xaeSnapLenv(
+					alTail(lenv),
+					depth,
+					alCons(alCons(sym, []any{alSym("sfut"), xaeSnapClo(tdesc, sub)}), acc),
+				)
 			} else {
 				return xaeSnapLenv(alTail(lenv), depth, acc)
 			}
@@ -1812,7 +1858,18 @@ func xaeRestoreVal(sval []any, genv []any) any {
 		rlenv := xaeRestoreLenv(alAt(sval, 3), genv, nil)
 		reqs := alVecGetOr(sval, 5, nil)
 		ens := alVecGetOr(sval, 6, nil)
-		return xaeMakeCloT(alAt(sval, 1), alAt(sval, 2), rlenv, genv, alAt(sval, 4), reqs, ens, nil, alVecGetOr(sval, 7, nil), alVecGetOr(sval, 8, nil))
+		return xaeMakeCloT(
+			alAt(sval, 1),
+			alAt(sval, 2),
+			rlenv,
+			genv,
+			alAt(sval, 4),
+			reqs,
+			ens,
+			nil,
+			alVecGetOr(sval, 7, nil),
+			alVecGetOr(sval, 8, nil),
+		)
 	}
 }
 
@@ -1899,13 +1956,14 @@ func xaeRecvTimeoutLoop(ms any, genv any) any {
 	return xaeRecvRawTimeout(ms, genv)
 }
 
-// Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
-func xaeMaxDepth(genv any) any {
-	if alTruthy(alAt(genv, 4)) {
-		return 2500
-	} else {
-		return 12000
-	}
+// Skip the actor-state lookup below both non-tail stack limits.
+func xaeDepthLimitP(d int64, genv []any) bool {
+	return alAnd(
+		(d >= 2500),
+		func() any {
+			return alOr((d >= 12000), func() any { return alAt(genv, 4) })
+		},
+	)
 }
 
 // Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
@@ -1935,7 +1993,7 @@ func xaeUnsyncDepth(genv []any, gSync []any, ng []any) []any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNtRawD(expr any, lenv any, genv any, d int64) any {
 	if pairp(expr) {
-		if (d >= xaeMaxDepth(genv)) {
+		if alTruthy(xaeDepthLimitP(d, genv)) {
 			return xaeRaise("Maximum recursion depth exceeded")
 		} else {
 			return xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
@@ -1958,7 +2016,7 @@ func xaeEvalNtD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
 		return alValues(xaeEnvLookup(expr, lenv, genv), genv)
 	} else if pairp(expr) {
-		if (d >= xaeMaxDepth(genv)) {
+		if alTruthy(xaeDepthLimitP(d, genv)) {
 			return xaeRaise("Maximum recursion depth exceeded")
 		} else {
 			v, ng := xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
@@ -1979,7 +2037,7 @@ func xaeEvalNt(expr any, lenv any, genv any) any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeApplyNt(fn any, args any, genv any) (any, any) {
 	d := xaeGenvDepth(genv)
-	if (d >= xaeMaxDepth(genv)) {
+	if alTruthy(xaeDepthLimitP(d, genv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
 		v, ng := xaeApplyTailD(fn, args, genv, alWrap((d + 1)))
@@ -2002,7 +2060,7 @@ func xaeApplyTask(fn any, args any, genv any) (any, any) {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeApplyTaskNt(fn any, args any, genv any) (any, any) {
 	d := xaeGenvDepth(genv)
-	if (d >= xaeMaxDepth(genv)) {
+	if alTruthy(xaeDepthLimitP(d, genv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
 		v, ng := xaeApplyTask(fn, args, xaeGenvWithDepth(genv, alWrap((d + 1))))
@@ -2094,21 +2152,36 @@ func xaeExtractBindLhs(lhs any) any {
 	}
 }
 
-// Evaluates parallel let/par-let binding initializers while rejecting case-insensitive duplicate binding names.
+// Bind parallel let initializers against the original lexical scope, while building
+// the body scope directly in reverse binding order. Duplicate names are case-insensitive.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalLetBnds(bnds any, lenv any, genv any, acc any, seen any, who any) any {
+func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, seen any, who any) any {
 	if (bnds == nil) {
-		return alValues(reverse(acc), genv)
+		return alValues(bodyEnv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
 		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaeExtractBindLhs(alHead(b)) }; return nil }()
 		if (!(vsym == nil)) {
 			key := stringDowncase(alStr(vsym))
-			if alHas(seen, key) {
+			if (alTruthy(seen) && alHas(seen, key)) {
 				return xaeRaise(alCat("Duplicate binding ", alStr(vsym), " in ", who))
 			} else {
-				v, ng := xaeEvalNt(alHead(alTail(b)), lenv, genv)
-				return xaeEvalLetBnds(alTail(bnds), lenv, ng, alCons(alCons(vsym, v), acc), alPut(seen, key, true), who)
+				v, ng := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+				rest := alTail(bnds)
+				nextEnv := alCons(alCons(vsym, v), bodyEnv)
+				if (rest == nil) {
+					return alValues(nextEnv, ng)
+				} else {
+					return xaeEvalLetBndsD(
+						rest,
+						lenv,
+						ng,
+						d,
+						nextEnv,
+						alPut(alOr(seen, func() any { return map[any]any{} }), key, true),
+						who,
+					)
+				}
 			}
 		} else {
 			return xaeRaise(alCat("Invalid ", who, " binding: ", xaeFormatSexp(b)))
@@ -2118,26 +2191,17 @@ func xaeEvalLetBnds(bnds any, lenv any, genv any, acc any, seen any, who any) an
 	}
 }
 
-// Prepends evaluated binding pairs in order, reusing the immutable entries.
-func xaeBindPairs[K any, V any](pairs []struct{ Head K; Tail V }, lenv []struct{ Head K; Tail V }) []struct{ Head K; Tail V } {
-	if (pairs == nil) {
-		return lenv
-	} else {
-		return xaeBindPairs(alTail(pairs), alCons(alHead(pairs), lenv))
-	}
-}
-
 // Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalLetstarBnds(bnds any, lenv any, genv any) any {
+func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 	if (bnds == nil) {
 		return alValues(lenv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
 		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaeExtractBindLhs(alHead(b)) }; return nil }()
 		if (!(vsym == nil)) {
-			v, ng := xaeEvalNt(alHead(alTail(b)), lenv, genv)
-			return xaeEvalLetstarBnds(alTail(bnds), alCons(alCons(vsym, v), lenv), ng)
+			v, ng := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+			return xaeEvalLetstarBndsD(alTail(bnds), alCons(alCons(vsym, v), lenv), ng, d)
 		} else {
 			return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
 		}
@@ -2218,16 +2282,12 @@ func xaeCondDefaultP(tst any, lenv any, genv any) any {
 	}
 }
 
-// par-let bindings are tasks in the compiled runtime: a (return-val ...) inside one raises "return-val outside catch-return".
+// Preserve the task barrier for par-let and use the same parallel lexical binding rules as let.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalLetBndsHd(hd any, bnds any, lenv any, genv any) (any, any) {
-	if alEq(hd, alSym("par-let")) {
-		b0 := xaeGenvBarrier(genv)
-		pairs, ng := xaeEvalLetBnds(bnds, lenv, xaeGenvWithBarrier(genv, true), nil, map[any]any{}, alStr(hd))
-		return pairs, xaeGenvWithBarrier(ng, b0)
-	} else {
-		return xaeEvalLetBnds(bnds, lenv, genv, nil, map[any]any{}, alStr(hd))
-	}
+func xaeEvalParLetBndsD(bnds any, lenv any, genv any, d int64) (any, any) {
+	b0 := xaeGenvBarrier(genv)
+	bodyEnv, ng := xaeEvalLetBndsD(bnds, lenv, xaeGenvWithBarrier(genv, true), d, lenv, nil, "par-let")
+	return bodyEnv, xaeGenvWithBarrier(ng, b0)
 }
 
 // Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
@@ -2244,7 +2304,10 @@ func xaeEvalCatch(body any, lenv any, genv any) (any, any) {
 	if (vecp(caught) &&
 		(alLen(caught) == 3) &&
 		(alEq(alAt(caught, 0), xaeOkSentinel) || alEq(alAt(caught, 0), xaeRetSentinel))) {
-		return alAt(caught, 1), xaeGenvWithArenaDepth(xaeGenvWithBarrier(xaeGenvWithChk(xaeGenvWithDepth(alAt(caught, 2), d0), c0), b0), a0)
+		return alAt(caught, 1), xaeGenvWithArenaDepth(
+			xaeGenvWithBarrier(xaeGenvWithChk(xaeGenvWithDepth(alAt(caught, 2), d0), c0), b0),
+			a0,
+		)
 	} else {
 		alReturnVal(caught)
 	}
@@ -2280,7 +2343,13 @@ func xaeBindParamsLoop(params XaeSymList, args []any, lenv XaeLenv, fnName any, 
 	} else if (args == nil) {
 		return xaeRaiseArity(fnName, alWrap((nDone + xaeProperListLenLoop(params, 0))), nDone)
 	} else {
-		return xaeBindParamsLoop(alTail(params), alTail(args), alCons(alCons(alHead(params), alHead(args)), lenv), fnName, alWrap((nDone + 1)))
+		return xaeBindParamsLoop(
+			alTail(params),
+			alTail(args),
+			alCons(alCons(alHead(params), alHead(args)), lenv),
+			fnName,
+			alWrap((nDone + 1)),
+		)
 	}
 }
 
@@ -2305,7 +2374,7 @@ func xaeLargeApplyBuiltinP(fn any) bool {
 				alEq(bn, alSym("string-append")) ||
 				alEq(bn, alSym("cat")))
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -2549,7 +2618,22 @@ func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 				decs := alAt(desc, 8)
 				ptypes := alAt(desc, 9)
 				rt := alAt(desc, 10)
-				useGenv := func() any { if alTruthy(sameEnv) { return genv }; return xaeGenvWithArenaDepth(xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv)), xaeGenvArenaDepth(genv)) }()
+				useGenv := func() any {
+					if alTruthy(sameEnv) {
+						return genv
+					} else {
+						return xaeGenvWithArenaDepth(
+							xaeGenvWithNestTry(
+								xaeGenvWithTryDepth(
+									xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)),
+									xaeGenvTryDepth(genv),
+								),
+								xaeGenvNestTry(genv),
+							),
+							xaeGenvArenaDepth(genv),
+						)
+					}
+				}()
 				chkCtr := xaeGenvCtr(useGenv)
 				hasRt := (!((flags & 4) == 0))
 				callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
@@ -2599,7 +2683,12 @@ func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 				if ((argVals == nil) || (alTail(argVals) == nil)) {
 					return xaeRaiseArityMin("apply", 2, xaeProperListLenLoop(argVals, 0))
 				} else {
-					return xaeApplyTailD(alHead(argVals), xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0), genv, d)
+					return xaeApplyTailD(
+						alHead(argVals),
+						xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0),
+						genv,
+						d,
+					)
 				}
 			} else {
 				return xaeDispatchBuiltinD(bname, argVals, genv, d)
@@ -2984,7 +3073,11 @@ func xaePatCheckOrs(pat any, genv any) any {
 			if ((alTail(pat) == nil) || (xaeProperListLenLoop(alTail(pat), 0) < 0)) {
 				xaeRaise("Match error: invalid or-pattern")
 			} else {
-				xaePatCheckOrAlts(alTail(alTail(pat)), genv, xaePatOrVars(alHead(alTail(pat)), genv, map[any]any{}))
+				xaePatCheckOrAlts(
+					alTail(alTail(pat)),
+					genv,
+					xaePatOrVars(alHead(alTail(pat)), genv, map[any]any{}),
+				)
 			}
 		} else {
 			_ = true
@@ -3464,7 +3557,11 @@ func xaeSplitModPrefixLoop(s string, i int64, last int64) XaeStrPair {
 			return alCons(alSub(s, 0, alWrap((last + 1))), alSub(s, alWrap((last + 1)), alLen(s)))
 		}
 	} else {
-		return xaeSplitModPrefixLoop(s, alWrap((i + 1)), func() any { if (alAt(s, i) == 47) { return i }; return last }())
+		return xaeSplitModPrefixLoop(
+			s,
+			alWrap((i + 1)),
+			func() any { if (alAt(s, i) == 47) { return i }; return last }(),
+		)
 	}
 }
 
@@ -3524,7 +3621,12 @@ func xaeAliasRefsLoop(texpr any, tpset XaeStrSet, smap XaeSymMap, acc XaeStrList
 			pairp(args) &&
 			pairp(alTail(args)) &&
 			(alTail(alTail(args)) == nil)) {
-			return xaeAliasRefsLoop(alHead(alTail(args)), tpset, smap, xaeAliasRefsList(alHead(args), tpset, smap, acc1))
+			return xaeAliasRefsLoop(
+				alHead(alTail(args)),
+				tpset,
+				smap,
+				xaeAliasRefsList(alHead(args), tpset, smap, acc1),
+			)
 		} else {
 			return xaeAliasRefsList(args, tpset, smap, acc1)
 		}
@@ -3540,7 +3642,12 @@ func xaeAliasCheckDfsList(refs XaeStrList, visiting XaeStrSet, done XaeStrSet, s
 	if (refs == nil) {
 		return done
 	} else {
-		return xaeAliasCheckDfsList(alTail(refs), visiting, xaeAliasCheckDfs(alHead(refs), visiting, done, smap), smap)
+		return xaeAliasCheckDfsList(
+			alTail(refs),
+			visiting,
+			xaeAliasCheckDfs(alHead(refs), visiting, done, smap),
+			smap,
+		)
 	}
 }
 
@@ -3569,7 +3676,11 @@ func xaeAliasCheckAll(names XaeStrList, done XaeStrSet, smap XaeSymMap) XaeStrSe
 	if (names == nil) {
 		return done
 	} else {
-		return xaeAliasCheckAll(alTail(names), xaeAliasCheckDfs(alHead(names), map[any]any{}, done, smap), smap)
+		return xaeAliasCheckAll(
+			alTail(names),
+			xaeAliasCheckDfs(alHead(names), map[any]any{}, done, smap),
+			smap,
+		)
 	}
 }
 
@@ -3703,7 +3814,12 @@ func xaeBindTparamSub(tps any, args any, szs any, acc any) any {
 	if ((tps == nil) || (args == nil)) {
 		return acc
 	} else {
-		return xaeBindTparamSub(alTail(tps), alTail(args), alTail(szs), alPut(acc, alHead(tps), alCons(alHead(args), alHead(szs))))
+		return xaeBindTparamSub(
+			alTail(tps),
+			alTail(args),
+			alTail(szs),
+			alPut(acc, alHead(tps), alCons(alHead(args), alHead(szs))),
+		)
 	}
 }
 
@@ -3713,7 +3829,17 @@ func xaeExpandTypeListIn(xs any, smap any, tpset any, submap any, visiting any, 
 		return reverse(eacc), reverse(szacc), totSz, budget
 	} else {
 		et, sz, b1 := xaeExpandTypeIn(alHead(xs), smap, tpset, submap, visiting, budget)
-		return xaeExpandTypeListIn(alTail(xs), smap, tpset, submap, visiting, b1, alCons(et, eacc), alCons(sz, szacc), alWrap((totSz + sz)))
+		return xaeExpandTypeListIn(
+			alTail(xs),
+			smap,
+			tpset,
+			submap,
+			visiting,
+			b1,
+			alCons(et, eacc),
+			alCons(sz, szacc),
+			alWrap((totSz + sz)),
+		)
 	}
 }
 
@@ -3794,7 +3920,14 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 						if alHas(visiting, hs) {
 							return xaeRaise(alCat("Type error: cyclic type alias ", hs))
 						} else {
-							return xaeExpandTypeIn(rhs, smap, map[any]any{}, xaeBindTparamSub(tps, eargs, eszs, map[any]any{}), alPut(visiting, hs, true), b1)
+							return xaeExpandTypeIn(
+								rhs,
+								smap,
+								map[any]any{},
+								xaeBindTparamSub(tps, eargs, eszs, map[any]any{}),
+								alPut(visiting, hs, true),
+								b1,
+							)
 						}
 					}
 				}
@@ -4374,11 +4507,26 @@ func xaeSplitContractsLoop(forms any, reqsRev any, ensRev any, decsRev any) any 
 	if (pairp(forms) && pairp(alTail(forms)) && pairp(alHead(forms)) && symbolp(alHead(alHead(forms)))) {
 		hd := stringDowncase(alStr(alHead(alHead(forms))))
 		if alEqual(hd, "requires") {
-			return xaeSplitContractsLoop(alTail(forms), xaeRevAppend(alTail(alHead(forms)), reqsRev), ensRev, decsRev)
+			return xaeSplitContractsLoop(
+				alTail(forms),
+				xaeRevAppend(alTail(alHead(forms)), reqsRev),
+				ensRev,
+				decsRev,
+			)
 		} else if alEqual(hd, "ensures") {
-			return xaeSplitContractsLoop(alTail(forms), reqsRev, xaeRevAppend(alTail(alHead(forms)), ensRev), decsRev)
+			return xaeSplitContractsLoop(
+				alTail(forms),
+				reqsRev,
+				xaeRevAppend(alTail(alHead(forms)), ensRev),
+				decsRev,
+			)
 		} else if alEqual(hd, "decreases") {
-			return xaeSplitContractsLoop(alTail(forms), reqsRev, ensRev, xaeRevAppend(alTail(alHead(forms)), decsRev))
+			return xaeSplitContractsLoop(
+				alTail(forms),
+				reqsRev,
+				ensRev,
+				xaeRevAppend(alTail(alHead(forms)), decsRev),
+			)
 		} else {
 			return []any{reverse(reqsRev), reverse(ensRev), reverse(decsRev), forms}
 		}
@@ -4428,7 +4576,14 @@ func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, pacc any, 
 			pairp(alTail(alTail(p))) &&
 			(alTail(alTail(alTail(p))) == nil)) {
 			xaeValidateAndExpandType(alHead(alTail(p)), smap, tpset)
-			return xaeParseParamsWithReqsLoop(alTail(xs), who, smap, tpset, alCons(alHead(p), pacc), alCons(nth(2, p), racc))
+			return xaeParseParamsWithReqsLoop(
+				alTail(xs),
+				who,
+				smap,
+				tpset,
+				alCons(alHead(p), pacc),
+				alCons(nth(2, p), racc),
+			)
 		} else {
 			return xaeRaise(alCat(who, " expects symbol, (name type), or (name type pred), got ", xaeFormatSexp(p)))
 		}
@@ -4720,7 +4875,7 @@ func xaeEvalSeqRtD(body any, lenv any, cgenv any, rt any, cname any, d int64) an
 		ps := alTail(cur)
 		g1 := func() any { if (pairp(ps) && alEqual(rt, alHead(ps))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, xaePtRemove(rt, ps, nil)))) }()
 		return xaeEvalSeqD(body, lenv, g1, d)
-	} else if (d >= xaeMaxDepth(cgenv)) {
+	} else if alTruthy(xaeDepthLimitP(d, cgenv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
 		nd := alWrap((d + 1))
@@ -4751,9 +4906,12 @@ func xaeParamsPtypes(xs any, tpset any, smap any) any {
 
 // Checks whether every parameter type descriptor is untyped (0) so call-time type checks can be skipped.
 func xaeAllTrivialP(pts []any) bool {
-	return xaeListAllP(func(pt any) any {
-		return alEqual(pt, 0)
-	}, pts)
+	return xaeListAllP(
+		func(pt any) any {
+			return alEqual(pt, 0)
+		},
+		pts,
+	)
 }
 
 // Heuristic distinguishing a single typed struct field (f T) from a list of untyped field names.
@@ -4809,16 +4967,23 @@ func xaeFieldPts(rawFields any, tpset any, smap any) any {
 
 // Detects unboxed all-i64 structs (1..6 fields, non-generic) whose fields accept full 64-bit raw i64s in AOT.
 func xaeAllI64PtsP(pts []any) bool {
-	return xaeListAllP(func(pt any) any {
-		return alEqual(pt, 1)
-	}, pts)
+	return xaeListAllP(
+		func(pt any) any {
+			return alEqual(pt, 1)
+		},
+		pts,
+	)
 }
 
 // Replaces fixnum-i64 descriptors with "i64raw" descriptors for unboxed all-i64 struct constructors and updaters.
 func xaeRawI64Pts(pts []any) XaeStrList {
-	return xaeListMapAcc(func(_p any) any {
-		return "i64raw"
-	}, pts, nil)
+	return xaeListMapAcc(
+		func(_p any) any {
+			return "i64raw"
+		},
+		pts,
+		nil,
+	)
 }
 
 // Returns nil when all parameter descriptors are trivial so closures omit unnecessary runtime type checks.
@@ -4869,9 +5034,47 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 		accsym := alSym(alCat(nstr, "-", fstr))
 		updsym := alSym(alCat(nstr, "-with-", fstr))
 		stpt := xaeStructPt(nstr)
-		g1 := xaeEnvDefineGlobal(accsym, xaeMakeCloT([]any{alSym("v")}, []any{[]any{alSym("vec-ref"), alSym("v"), idx}}, nil, genv, alStr(accsym), nil, nil, nil, []any{stpt}, func() any { if alTruthy(rawi64) { return "i64raw" }; return alHead(pts) }()), genv)
-		g2 := xaeEnvDefineGlobal(updsym, xaeMakeCloT([]any{alSym("v"), alSym("nv")}, []any{[]any{alSym("vec-set"), alSym("v"), idx, alSym("nv")}}, nil, g1, alStr(updsym), nil, nil, nil, []any{stpt, alHead(cpts)}, nil), g1)
-		return xaeDefstructFieldsLoop(nstr, alTail(fields), alWrap((idx + 1)), g2, alTail(pts), alTail(cpts), rawi64)
+		g1 := xaeEnvDefineGlobal(
+			accsym,
+			xaeMakeCloT(
+				[]any{alSym("v")},
+				[]any{[]any{alSym("vec-ref"), alSym("v"), idx}},
+				nil,
+				genv,
+				alStr(accsym),
+				nil,
+				nil,
+				nil,
+				[]any{stpt},
+				func() any { if alTruthy(rawi64) { return "i64raw" }; return alHead(pts) }(),
+			),
+			genv,
+		)
+		g2 := xaeEnvDefineGlobal(
+			updsym,
+			xaeMakeCloT(
+				[]any{alSym("v"), alSym("nv")},
+				[]any{[]any{alSym("vec-set"), alSym("v"), idx, alSym("nv")}},
+				nil,
+				g1,
+				alStr(updsym),
+				nil,
+				nil,
+				nil,
+				[]any{stpt, alHead(cpts)},
+				nil,
+			),
+			g1,
+		)
+		return xaeDefstructFieldsLoop(
+			nstr,
+			alTail(fields),
+			alWrap((idx + 1)),
+			g2,
+			alTail(pts),
+			alTail(cpts),
+			rawi64,
+		)
 	}
 }
 
@@ -4911,18 +5114,43 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		predsym := alSym(alCat(nstr, "-p"))
 		smap1 := alPut(smap0, sname, alCons(tag, nf))
 		g1 := xaeGenvWithStructs(genv, smap1)
-		g2 := xaeEnvDefineGlobal(mksym, xaeMakeCloT(fields, []any{alCons(alSym("vec"), alCons([]any{alSym("quote"), tag}, fields))}, nil, g1, alStr(mksym), nil, nil, nil, xaeOptPts(cpts), nil), g1)
-		g3 := xaeEnvDefineGlobal(predsym, xaeMakeClo([]any{alSym("v")}, []any{
-			[]any{
-				alSym("and"),
-				[]any{alSym("vecp"), alSym("v")},
+		g2 := xaeEnvDefineGlobal(
+			mksym,
+			xaeMakeCloT(
+				fields,
+				[]any{alCons(alSym("vec"), alCons([]any{alSym("quote"), tag}, fields))},
+				nil,
+				g1,
+				alStr(mksym),
+				nil,
+				nil,
+				nil,
+				xaeOptPts(cpts),
+				nil,
+			),
+			g1,
+		)
+		g3 := xaeEnvDefineGlobal(
+			predsym,
+			xaeMakeClo(
+				[]any{alSym("v")},
 				[]any{
-					alSym("and"),
-					[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
-					[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("v"), 0}, []any{alSym("quote"), tag}},
+					[]any{
+						alSym("and"),
+						[]any{alSym("vecp"), alSym("v")},
+						[]any{
+							alSym("and"),
+							[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
+							[]any{alSym("eq"), []any{alSym("vec-ref"), alSym("v"), 0}, []any{alSym("quote"), tag}},
+						},
+					},
 				},
-			},
-		}, nil, g2, alStr(predsym)), g2)
+				nil,
+				g2,
+				alStr(predsym),
+			),
+			g2,
+		)
 		g4 := xaeDefstructFieldsLoop(nstr, fields, 1, g3, pts, cpts, rawi64)
 		return sname, g4
 	}
@@ -4969,7 +5197,22 @@ func xaeDataFieldsLoop(vlow any, fields any, idx any, nf any, vtag any, genv any
 			[]any{alSym("vec-ref"), alSym("v"), idx},
 			[]any{alSym("error"), alCat(vlow, "-", fstr, ": wrong variant")},
 		}
-		g1 := xaeEnvDefineGlobal(accsym, xaeMakeCloT([]any{alSym("v")}, []any{body}, nil, genv, alStr(accsym), nil, nil, nil, []any{tpt}, alHead(pts)), genv)
+		g1 := xaeEnvDefineGlobal(
+			accsym,
+			xaeMakeCloT(
+				[]any{alSym("v")},
+				[]any{body},
+				nil,
+				genv,
+				alStr(accsym),
+				nil,
+				nil,
+				nil,
+				[]any{tpt},
+				alHead(pts),
+			),
+			genv,
+		)
 		return xaeDataFieldsLoop(vlow, alTail(fields), alWrap((idx + 1)), nf, vtag, g1, alTail(pts), tpt)
 	}
 }
@@ -4995,7 +5238,15 @@ func xaeDataValidateLoop(tstr any, variants any, k any, smap any, seen any, acc 
 			} else {
 				rawFields := func() any { if pairp(v) { return alTail(v) }; return nil }()
 				fields := xaeStripParamTypes(rawFields, "data", smap, tpset)
-				return xaeDataValidateLoop(tstr, alTail(variants), alWrap((k + 1)), smap, alPut(seen, vlow, true), alCons([]any{vsym, fields, xaeFieldPts(rawFields, tpset, smap)}, acc), tpset)
+				return xaeDataValidateLoop(
+					tstr,
+					alTail(variants),
+					alWrap((k + 1)),
+					smap,
+					alPut(seen, vlow, true),
+					alCons([]any{vsym, fields, xaeFieldPts(rawFields, tpset, smap)}, acc),
+					tpset,
+				)
 			}
 		}
 	}
@@ -5016,22 +5267,47 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 		vtag := (baseTag + k)
 		vpredsym := alSym(alCat(vlow, "-p"))
 		g1 := xaeGenvWithStructs(genv, alPut(xaeGenvStructs(genv), vsym, alCons(vtag, nf)))
-		g2 := xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, []any{alCons(alSym("vec"), alCons(vtag, fields))}, nil, g1, vlow, nil, nil, nil, xaeOptPts(fpts), nil), g1)
-		g3 := xaeEnvDefineGlobal(vpredsym, xaeMakeClo([]any{alSym("v")}, []any{
-			[]any{
-				alSym("and"),
-				[]any{alSym("vecp"), alSym("v")},
+		g2 := xaeEnvDefineGlobal(
+			vsym,
+			xaeMakeCloT(
+				fields,
+				[]any{alCons(alSym("vec"), alCons(vtag, fields))},
+				nil,
+				g1,
+				vlow,
+				nil,
+				nil,
+				nil,
+				xaeOptPts(fpts),
+				nil,
+			),
+			g1,
+		)
+		g3 := xaeEnvDefineGlobal(
+			vpredsym,
+			xaeMakeClo(
+				[]any{alSym("v")},
 				[]any{
-					alSym("and"),
-					[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
 					[]any{
 						alSym("and"),
-						[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
-						[]any{alSym("fx="), []any{alSym("vec-ref"), alSym("v"), 0}, vtag},
+						[]any{alSym("vecp"), alSym("v")},
+						[]any{
+							alSym("and"),
+							[]any{alSym("fx="), []any{alSym("vec-len"), alSym("v")}, alWrap((nf + 1))},
+							[]any{
+								alSym("and"),
+								[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
+								[]any{alSym("fx="), []any{alSym("vec-ref"), alSym("v"), 0}, vtag},
+							},
+						},
 					},
 				},
-			},
-		}, nil, g2, alStr(vpredsym)), g2)
+				nil,
+				g2,
+				alStr(vpredsym),
+			),
+			g2,
+		)
 		g4 := xaeDataFieldsLoop(vlow, fields, 1, nf, vtag, g3, fpts, tpt)
 		return xaeDataCommitLoop(alTail(vspecs), baseTag, alWrap((k + 1)), g4, alCons(nf, aritiesRev), tpt)
 	}
@@ -5058,47 +5334,72 @@ func xaeEvalData(args any, genv any) (any, any) {
 			}
 		} else {
 			smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alAt(hinfo, 2))
-			vspecs := xaeDataValidateLoop(tlow, alTail(args), 0, smap0, map[any]any{}, nil, xaeTparamSet(alAt(hinfo, 2), map[any]any{}))
-			g1 := xaeGenvWithStructs(genv, alPut(alPut(smap0, bkey, tlow), alSym(alCat("__dtype:", tlow)), alCons(baseTag, xaeProperListLenLoop(vspecs, 0))))
+			vspecs := xaeDataValidateLoop(
+				tlow,
+				alTail(args),
+				0,
+				smap0,
+				map[any]any{},
+				nil,
+				xaeTparamSet(alAt(hinfo, 2), map[any]any{}),
+			)
+			g1 := xaeGenvWithStructs(
+				genv,
+				alPut(alPut(smap0, bkey, tlow), alSym(alCat("__dtype:", tlow)), alCons(baseTag, xaeProperListLenLoop(vspecs, 0))),
+			)
 			arities, g2 := xaeDataCommitLoop(vspecs, baseTag, 0, g1, nil, xaeStructPt(tlow))
 			nv := xaeProperListLenLoop(arities, 0)
 			tpredsym := alSym(alCat(tlow, "-p"))
 			g3 := func() any {
 				if (nv == 0) {
-					return xaeEnvDefineGlobal(tpredsym, xaeMakeClo([]any{alSym("v")}, []any{nil}, nil, g2, alStr(tpredsym)), g2)
+					return xaeEnvDefineGlobal(
+						tpredsym,
+						xaeMakeClo([]any{alSym("v")}, []any{nil}, nil, g2, alStr(tpredsym)),
+						g2,
+					)
 				} else {
 					avec := alApply(vec, arities)
-					return xaeEnvDefineGlobal(tpredsym, xaeMakeClo([]any{alSym("v")}, []any{
-						[]any{
-							alSym("and"),
-							[]any{alSym("vecp"), alSym("v")},
+					return xaeEnvDefineGlobal(
+						tpredsym,
+						xaeMakeClo(
+							[]any{alSym("v")},
 							[]any{
-								alSym("and"),
-								[]any{alSym("fx>="), []any{alSym("vec-len"), alSym("v")}, 1},
 								[]any{
 									alSym("and"),
-									[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
+									[]any{alSym("vecp"), alSym("v")},
 									[]any{
-										alSym("let"),
-										[]any{[]any{alSym("idx"), []any{alSym("fx-"), []any{alSym("vec-ref"), alSym("v"), 0}, baseTag}}},
+										alSym("and"),
+										[]any{alSym("fx>="), []any{alSym("vec-len"), alSym("v")}, 1},
 										[]any{
 											alSym("and"),
-											[]any{alSym("fx>="), alSym("idx"), 0},
+											[]any{alSym("numberp"), []any{alSym("vec-ref"), alSym("v"), 0}},
 											[]any{
-												alSym("and"),
-												[]any{alSym("fx<"), alSym("idx"), nv},
+												alSym("let"),
+												[]any{[]any{alSym("idx"), []any{alSym("fx-"), []any{alSym("vec-ref"), alSym("v"), 0}, baseTag}}},
 												[]any{
-													alSym("fx="),
-													[]any{alSym("vec-len"), alSym("v")},
-													[]any{alSym("fx+"), []any{alSym("vec-ref"), []any{alSym("quote"), avec}, alSym("idx")}, 1},
+													alSym("and"),
+													[]any{alSym("fx>="), alSym("idx"), 0},
+													[]any{
+														alSym("and"),
+														[]any{alSym("fx<"), alSym("idx"), nv},
+														[]any{
+															alSym("fx="),
+															[]any{alSym("vec-len"), alSym("v")},
+															[]any{alSym("fx+"), []any{alSym("vec-ref"), []any{alSym("quote"), avec}, alSym("idx")}, 1},
+														},
+													},
 												},
 											},
 										},
 									},
 								},
 							},
-						},
-					}, nil, g2, alStr(tpredsym)), g2)
+							nil,
+							g2,
+							alStr(tpredsym),
+						),
+						g2,
+					)
 				}
 			}()
 			return tname, g3
@@ -5213,7 +5514,13 @@ func xaeRecvReconcile(post any, saved any, skRev any, msg any, q any) (any, any,
 	if alEq(post, saved) {
 		return skRev, q, nil
 	} else {
-		return xaeRecvReconcileLoop(func() any { if (skRev == nil) { return nil }; return reverse(skRev) }(), nil, post, msg, post)
+		return xaeRecvReconcileLoop(
+			func() any { if (skRev == nil) { return nil }; return reverse(skRev) }(),
+			nil,
+			post,
+			msg,
+			post,
+		)
 	}
 }
 
@@ -5267,7 +5574,18 @@ func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasA
 				return xaeEvalSeqD(alTail(hit), alHead(hit), ng, d)
 			}
 		} else {
-			return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(), hasAfter, abody, lenv, ng, d)
+			return xaeRecvMatchLoopD(
+				pcls,
+				isAdt,
+				deadline,
+				nq2,
+				func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(),
+				hasAfter,
+				abody,
+				lenv,
+				ng,
+				d,
+			)
 		}
 	} else {
 		got, ng1 := xaeRecvMboxUntil(deadline, genv)
@@ -5289,7 +5607,18 @@ func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasA
 					return xaeEvalSeqD(alTail(hit), alHead(hit), ng2, d)
 				}
 			} else {
-				return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(), hasAfter, abody, lenv, ng2, d)
+				return xaeRecvMatchLoopD(
+					pcls,
+					isAdt,
+					deadline,
+					nq2,
+					func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(),
+					hasAfter,
+					abody,
+					lenv,
+					ng2,
+					d,
+				)
 			}
 		}
 	}
@@ -5762,20 +6091,16 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 				v, ng1 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				return xaeEvalSeqD(alTail(args), alCons(alCons(alHead(b), v), lenv), ng1, d)
 			} else {
-				gSync := xaeSyncDepth(genv, d)
-				pairs, ng1 := xaeEvalLetBndsHd(alSym("let"), bnds, lenv, gSync)
-				nlenv := xaeBindPairs(pairs, lenv)
-				return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+				bodyEnv, ng1 := xaeEvalLetBndsD(bnds, lenv, genv, d, lenv, nil, "let")
+				return xaeEvalSeqD(alTail(args), bodyEnv, ng1, d)
 			}
 		}
 	case alSym("par-let"):
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
 			return xaeRaise("Malformed par-let")
 		} else {
-			gSync := xaeSyncDepth(genv, d)
-			pairs, ng1 := xaeEvalLetBndsHd(alSym("par-let"), alHead(args), lenv, gSync)
-			nlenv := xaeBindPairs(pairs, lenv)
-			return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+			bodyEnv, ng1 := xaeEvalParLetBndsD(alHead(args), lenv, genv, d)
+			return xaeEvalSeqD(alTail(args), bodyEnv, ng1, d)
 		}
 	case alSym("values"):
 		vals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
@@ -5833,9 +6158,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
 			return xaeRaise("let* requires bindings and body")
 		} else {
-			gSync := xaeSyncDepth(genv, d)
-			nlenv, ng1 := xaeEvalLetstarBnds(alHead(args), lenv, gSync)
-			return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+			nlenv, ng1 := xaeEvalLetstarBndsD(alHead(args), lenv, genv, d)
+			return xaeEvalSeqD(alTail(args), nlenv, ng1, d)
 		}
 	case alSym("future"):
 		if (pairp(args) && (alTail(args) == nil)) {
@@ -5911,7 +6235,18 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			_qchk := xaeValidateExprsTypes(reqs, smap, tpset)
 			_echk := xaeValidateExprsTypes(ens, smap, tpset)
 			_dchk := xaeValidateExprsTypes(decs, smap, tpset)
-			clo := xaeMakeCloT(params, body, lenv, genv, alStr(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap)), func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }())
+			clo := xaeMakeCloT(
+				params,
+				body,
+				lenv,
+				genv,
+				alStr(fname),
+				reqs,
+				ens,
+				decs,
+				xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap)),
+				func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }(),
+			)
 			ng := xaeEnvDefineGlobal(fname, clo, genv)
 			return alValues(fname, ng)
 		}
@@ -6407,7 +6742,15 @@ func xaeDefB(fname any, bname any, op any, kinds ...any) any {
 // Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
 // macro
 func xaeDefBCap(fname any, bname any, caps any, op any, kinds ...any) any {
-	return xaeBmacBuild(fname, bname, caps, op, kinds, alQuasiquote(alSym("a#")), alQuasiquote(alSym("g#")))
+	return xaeBmacBuild(
+		fname,
+		bname,
+		caps,
+		op,
+		kinds,
+		alQuasiquote(alSym("a#")),
+		alQuasiquote(alSym("g#")),
+	)
 }
 
 // Defines a 2-arg indexed-read builtin supporting negative indexing and caller-specific out-of-bounds errors.
@@ -7443,7 +7786,11 @@ func xaeModLastSlash(s string, i int64, last int64) int64 {
 	if (i >= alLen(s)) {
 		return last
 	} else {
-		return xaeModLastSlash(s, alWrap((i + 1)), func() any { if (alAt(s, i) == 47) { return i }; return last }())
+		return xaeModLastSlash(
+			s,
+			alWrap((i + 1)),
+			func() any { if (alAt(s, i) == 47) { return i }; return last }(),
+		)
 	}
 }
 
@@ -7599,7 +7946,14 @@ func xaeModScanBody(body any, mname any, exps any, defmap any, typmap any, adtse
 				if (xaeProperListLenLoop(f, 0) < 0) {
 					return xaeRaise(alCat("Module error: invalid export form in module ", mname))
 				} else {
-					return xaeModScanBody(alTail(body), mname, xaeModAddExportsLoop(alTail(f), mname, exps), defmap, typmap, adtset)
+					return xaeModScanBody(
+						alTail(body),
+						mname,
+						xaeModAddExportsLoop(alTail(f), mname, exps),
+						defmap,
+						typmap,
+						adtset,
+					)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
@@ -7627,7 +7981,14 @@ func xaeModScanBody(body any, mname any, exps any, defmap any, typmap any, adtse
 					aname := alAt(hinfo, 0)
 					ntparams := alAt(hinfo, 1)
 					_chk := func() any { if (stringFind(aname, "/", 0) >= 0) { return xaeRaise(alCat("Module error: type alias name cannot contain '/': ", aname)) }; return true }()
-					return xaeModScanBody(alTail(body), mname, exps, alPut(defmap, aname, true), alPut(typmap, aname, ntparams), adtset)
+					return xaeModScanBody(
+						alTail(body),
+						mname,
+						exps,
+						alPut(defmap, aname, true),
+						alPut(typmap, aname, ntparams),
+						adtset,
+					)
 				}
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
@@ -7656,7 +8017,14 @@ func xaeModScanBody(body any, mname any, exps any, defmap any, typmap any, adtse
 					_chk := func() any { if (stringFind(tname, "/", 0) >= 0) { return xaeRaise(alCat("Module error: data name cannot contain '/': ", tname)) }; return true }()
 					d0 := alPut(alPut(defmap, tname, true), alCat(tname, "-p"), true)
 					res := xaeModAddDataVars(tname, alTail(alTail(f)), d0, adtset)
-					return xaeModScanBody(alTail(body), mname, exps, alHead(res), alPut(typmap, tname, ntparams), alTail(res))
+					return xaeModScanBody(
+						alTail(body),
+						mname,
+						exps,
+						alHead(res),
+						alPut(typmap, tname, ntparams),
+						alTail(res),
+					)
 				}
 			} else {
 				return xaeModScanBody(alTail(body), mname, exps, defmap, typmap, adtset)
@@ -7778,7 +8146,13 @@ func xaeModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt 
 					ntparams := alAt(hinfo, 1)
 					_chk := func() any { if (stringFind(tname, "/", 0) >= 0) { return xaeRaise(alCat("Module error: identifier cannot contain '/': ", tname)) }; return true }()
 					res := xaeModAddDataVars(tname, alTail(alTail(f)), topdefs, topadt)
-					return xaeModCollectLoop(alTail(forms), modmap, alHead(res), alPut(toptypes, tname, ntparams), alTail(res))
+					return xaeModCollectLoop(
+						alTail(forms),
+						modmap,
+						alHead(res),
+						alPut(toptypes, tname, ntparams),
+						alTail(res),
+					)
 				}
 			} else {
 				return xaeModCollectLoop(alTail(forms), modmap, topdefs, toptypes, topadt)
@@ -7863,7 +8237,14 @@ func xaeModBindUnqualKeys(keys XaeStrList, tname string, curmod any, localdefs X
 			if ((!(prev == nil)) && (!(alEqual(alTail(prev), nq)))) {
 				return xaeRaise(alCat("Module error: ambiguous unqualified import of ", k, " from ", alHead(prev), " and ", tname))
 			} else {
-				return xaeModBindUnqualKeys(alTail(keys), tname, curmod, localdefs, alPut(unqual, k, alCons(tname, nq)), macset)
+				return xaeModBindUnqualKeys(
+					alTail(keys),
+					tname,
+					curmod,
+					localdefs,
+					alPut(unqual, k, alCons(tname, nq)),
+					macset,
+				)
 			}
 		}
 	}
@@ -8184,7 +8565,12 @@ func xaeModRwCaseCls(cls any, lex any, env any, acc any) any {
 		return reverse(acc)
 	} else {
 		cl := alHead(cls)
-		return xaeModRwCaseCls(alTail(cls), lex, env, alCons(alCons(alHead(cl), xaeModRwExprs(alTail(cl), lex, env)), acc))
+		return xaeModRwCaseCls(
+			alTail(cls),
+			lex,
+			env,
+			alCons(alCons(alHead(cl), xaeModRwExprs(alTail(cl), lex, env)), acc),
+		)
 	}
 }
 
@@ -8201,7 +8587,13 @@ func xaeModRwMatchCls(cls any, isrecv any, lex any, env any, acc any) any {
 			a0 := alHead(cl)
 			nt := xaeModRwExpr(alHead(alTail(a0)), lex, env)
 			nb := xaeModRwExprs(alTail(cl), lex, env)
-			return xaeModRwMatchCls(alTail(cls), isrecv, lex, env, alCons(alCons([]any{alSym(":after"), nt}, nb), acc))
+			return xaeModRwMatchCls(
+				alTail(cls),
+				isrecv,
+				lex,
+				env,
+				alCons(alCons([]any{alSym(":after"), nt}, nb), acc),
+			)
 		} else {
 			pr := xaeModPatEval(alHead(cl), nil, env, lex)
 			npat := alHead(pr)
@@ -8397,13 +8789,24 @@ func xaeMflAnyQuoteP(xs any) any {
 // Analyzes lookup arguments so quoted probes and computed tables probed by quoted keys do not flow as templates.
 func xaeMflLookupArgsIn(xs any, fl any, qp any, fv any, acc any) any {
 	if pairp(xs) {
-		return xaeMflLookupArgsIn(alTail(xs), fl, qp, fv, xaeMflSub(alHead(xs), alAnd(
+		return xaeMflLookupArgsIn(
+			alTail(xs),
 			fl,
-			func() any {
-				return ((!alTruthy(xaeMflQuoteFormP(alHead(xs)))) &&
-					(!(alTruthy(qp) && alTruthy(xaeMflCallFormP(alHead(xs))))))
-			},
-		), fv, acc))
+			qp,
+			fv,
+			xaeMflSub(
+				alHead(xs),
+				alAnd(
+					fl,
+					func() any {
+						return ((!alTruthy(xaeMflQuoteFormP(alHead(xs)))) &&
+							(!(alTruthy(qp) && alTruthy(xaeMflCallFormP(alHead(xs))))))
+					},
+				),
+				fv,
+				acc,
+			),
+		)
 	} else {
 		return acc
 	}
@@ -8417,7 +8820,12 @@ func xaeMflLookupArgs(xs any, fl any, fv any, acc any) any {
 // (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
 func xaeMflListArgs(xs any, fv any, acc any) any {
 	if (pairp(xs) && alTruthy(xaeMflDefinerQuoteP(alHead(xs))) && pairp(alTail(xs))) {
-		return xaeMflList(alTail(alTail(xs)), true, fv, xaeMflSub(nth(1, xs), (!(alTruthy(xaeMflQuoteFormP(nth(1, xs))))), fv, acc))
+		return xaeMflList(
+			alTail(alTail(xs)),
+			true,
+			fv,
+			xaeMflSub(nth(1, xs), (!(alTruthy(xaeMflQuoteFormP(nth(1, xs))))), fv, acc),
+		)
 	} else {
 		return xaeMflList(xs, true, fv, acc)
 	}
@@ -8472,15 +8880,20 @@ func xaeMflClauses(cls any, fl any, fv any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		return xaeMflClauses(alTail(cls), fl, fv, func() any {
-			if (pairp(cl) == nil) {
-				return acc
-			} else if (pairp(alTail(cl)) == nil) {
-				return xaeMflSub(alHead(cl), fl, fv, acc)
-			} else {
-				return xaeMflList(alTail(cl), fl, fv, xaeMflSub(alHead(cl), nil, fv, acc))
-			}
-		}())
+		return xaeMflClauses(
+			alTail(cls),
+			fl,
+			fv,
+			func() any {
+				if (pairp(cl) == nil) {
+					return acc
+				} else if (pairp(alTail(cl)) == nil) {
+					return xaeMflSub(alHead(cl), fl, fv, acc)
+				} else {
+					return xaeMflList(alTail(cl), fl, fv, xaeMflSub(alHead(cl), nil, fv, acc))
+				}
+			}(),
+		)
 	}
 }
 
@@ -8490,7 +8903,12 @@ func xaeMflBodyClauses(cls any, fl any, fv any, acc any) any {
 		return acc
 	} else {
 		cl := alHead(cls)
-		return xaeMflBodyClauses(alTail(cls), fl, fv, func() any { if pairp(cl) { return xaeMflList(alTail(cl), fl, fv, acc) }; return acc }())
+		return xaeMflBodyClauses(
+			alTail(cls),
+			fl,
+			fv,
+			func() any { if pairp(cl) { return xaeMflList(alTail(cl), fl, fv, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -8500,7 +8918,25 @@ func xaeMflLetBnds(bnds any, fv any, acc any) any {
 		return acc
 	} else {
 		b := alHead(bnds)
-		return xaeMflLetBnds(alTail(bnds), fv, func() any { if (pairp(b) && pairp(alTail(b))) { return xaeMflSub(nth(1, b), xaeMflNameInP(func() any { if pairp(alHead(b)) { return alHead(alHead(b)) }; return alHead(b) }(), fv), fv, acc) }; return acc }())
+		return xaeMflLetBnds(
+			alTail(bnds),
+			fv,
+			func() any {
+				if (pairp(b) && pairp(alTail(b))) {
+					return xaeMflSub(
+						nth(1, b),
+						xaeMflNameInP(
+							func() any { if pairp(alHead(b)) { return alHead(alHead(b)) }; return alHead(b) }(),
+							fv,
+						),
+						fv,
+						acc,
+					)
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -8554,7 +8990,12 @@ func xaeMflExpr(e any, fl any, fv any, acc any) any {
 				}
 			} else if alEqual(hn, "quasiquote") {
 				if (pairp(tl) && (alTail(tl) == nil)) {
-					return xaeMflQqLoop([]any{alCons(alHead(tl), 0)}, fl, fv, func() any { if alTruthy(fl) { return alCons(e, acc) }; return acc }())
+					return xaeMflQqLoop(
+						[]any{alCons(alHead(tl), 0)},
+						fl,
+						fv,
+						func() any { if alTruthy(fl) { return alCons(e, acc) }; return acc }(),
+					)
 				} else {
 					return acc
 				}
@@ -8574,7 +9015,12 @@ func xaeMflExpr(e any, fl any, fv any, acc any) any {
 				}
 			} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
 				if (pairp(tl) && pairp(alTail(tl))) {
-					return xaeMflList(alTail(alTail(tl)), fl, fv, xaeMflSub(nth(1, tl), xaeMflNamesInP(alHead(tl), fv), fv, acc))
+					return xaeMflList(
+						alTail(alTail(tl)),
+						fl,
+						fv,
+						xaeMflSub(nth(1, tl), xaeMflNamesInP(alHead(tl), fv), fv, acc),
+					)
 				} else {
 					return acc
 				}
@@ -8661,24 +9107,27 @@ func xaeMflSpecs(forms any, acc any) any {
 		return reverse(acc)
 	} else {
 		f := alHead(forms)
-		return xaeMflSpecs(alTail(forms), func() any {
-			if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
-				hn := stringDowncase(alStr(alHead(f)))
-				if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
-					return alCons([]any{true, "", alTail(alTail(alTail(f)))}, acc)
-				} else if ((alEqual(hn, "def") ||
-						alEqual(hn, "defun") ||
-						alEqual(hn, "def-") ||
-						alEqual(hn, "defun-local")) &&
-					(!(xaeDefHdrName(nth(1, f)) == nil))) {
-					return alCons([]any{nil, stringDowncase(alStr(xaeDefHdrName(nth(1, f)))), xaeMflDefBody(f)}, acc)
+		return xaeMflSpecs(
+			alTail(forms),
+			func() any {
+				if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+					hn := stringDowncase(alStr(alHead(f)))
+					if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
+						return alCons([]any{true, "", alTail(alTail(alTail(f)))}, acc)
+					} else if ((alEqual(hn, "def") ||
+							alEqual(hn, "defun") ||
+							alEqual(hn, "def-") ||
+							alEqual(hn, "defun-local")) &&
+						(!(xaeDefHdrName(nth(1, f)) == nil))) {
+						return alCons([]any{nil, stringDowncase(alStr(xaeDefHdrName(nth(1, f)))), xaeMflDefBody(f)}, acc)
+					} else {
+						return acc
+					}
 				} else {
 					return acc
 				}
-			} else {
-				return acc
-			}
-		}())
+			}(),
+		)
 	}
 }
 
@@ -8699,7 +9148,11 @@ func xaeMflPass(specs any, fv any, acc any) any {
 		return acc
 	} else {
 		sp := alHead(specs)
-		return xaeMflPass(alTail(specs), fv, func() any { if (alTruthy(nth(0, sp)) || (!(alGet(fv, nth(1, sp)) == nil))) { return xaeMflBodyLoop(nth(2, sp), fv, acc) }; return acc }())
+		return xaeMflPass(
+			alTail(specs),
+			fv,
+			func() any { if (alTruthy(nth(0, sp)) || (!(alGet(fv, nth(1, sp)) == nil))) { return xaeMflBodyLoop(nth(2, sp), fv, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -8957,7 +9410,12 @@ func xaeMtpRwHdrList(xs any, mlex any, env any, acc any) any {
 		return reverse(acc)
 	} else {
 		x := alHead(xs)
-		return xaeMtpRwHdrList(alTail(xs), mlex, env, alCons(func() any { if alTruthy(xaeMtpHoleP(x)) { return xaeMtpHole(x, mlex, env) }; return x }(), acc))
+		return xaeMtpRwHdrList(
+			alTail(xs),
+			mlex,
+			env,
+			alCons(func() any { if alTruthy(xaeMtpHoleP(x)) { return xaeMtpHole(x, mlex, env) }; return x }(), acc),
+		)
 	}
 }
 
@@ -9054,19 +9512,25 @@ func xaeMtpParamsLoop(ps any, sc any, mlex any, env any, acc any) any {
 		return xaeMtpRevOnto(acc, xaeMtpHole(ps, mlex, env))
 	} else {
 		p := alHead(ps)
-		return xaeMtpParamsLoop(alTail(ps), sc, mlex, env, alCons(func() any {
-			if alTruthy(xaeMtpHoleP(p)) {
-				return xaeMtpHole(p, mlex, env)
-			} else if pairp(p) {
-				if pairp(alTail(alTail(p))) {
-					return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env), xaeMtpSub(nth(2, p), sc, mlex, env)}
+		return xaeMtpParamsLoop(
+			alTail(ps),
+			sc,
+			mlex,
+			env,
+			alCons(func() any {
+				if alTruthy(xaeMtpHoleP(p)) {
+					return xaeMtpHole(p, mlex, env)
+				} else if pairp(p) {
+					if pairp(alTail(alTail(p))) {
+						return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env), xaeMtpSub(nth(2, p), sc, mlex, env)}
+					} else {
+						return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env)}
+					}
 				} else {
-					return []any{alHead(p), xaeMtpRwType(nth(1, p), mlex, env)}
+					return p
 				}
-			} else {
-				return p
-			}
-		}(), acc))
+			}(), acc),
+		)
 	}
 }
 
@@ -9101,9 +9565,21 @@ func xaeMtpContractsBody(xs any, sc any, mlex any, env any, acc any) any {
 		} else if ((!(alTail(xs) == nil)) && pairp(f) && symbolp(alHead(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "ensures") {
-				return xaeMtpContractsBody(alTail(xs), sc, mlex, env, alCons(alCons(alHead(f), xaeMtpList(alTail(f), alPut(sc, "result", true), mlex, env)), acc))
+				return xaeMtpContractsBody(
+					alTail(xs),
+					sc,
+					mlex,
+					env,
+					alCons(alCons(alHead(f), xaeMtpList(alTail(f), alPut(sc, "result", true), mlex, env)), acc),
+				)
 			} else if (alEqual(hn, "requires") || alEqual(hn, "decreases")) {
-				return xaeMtpContractsBody(alTail(xs), sc, mlex, env, alCons(alCons(alHead(f), xaeMtpList(alTail(f), sc, mlex, env)), acc))
+				return xaeMtpContractsBody(
+					alTail(xs),
+					sc,
+					mlex,
+					env,
+					alCons(alCons(alHead(f), xaeMtpList(alTail(f), sc, mlex, env)), acc),
+				)
 			} else {
 				return xaeMtpListLoop(xs, sc, mlex, env, acc)
 			}
@@ -9217,7 +9693,15 @@ func xaeMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, ac
 					return lhs
 				}
 			}()
-			return xaeMtpBndsLoop(alTail(bnds), sc, isstar, xaeMtpBind(lhs, nsc), mlex, env, alCons([]any{nlhs, init}, acc))
+			return xaeMtpBndsLoop(
+				alTail(bnds),
+				sc,
+				isstar,
+				xaeMtpBind(lhs, nsc),
+				mlex,
+				env,
+				alCons([]any{nlhs, init}, acc),
+			)
 		} else {
 			return xaeMtpBndsLoop(alTail(bnds), sc, isstar, xaeMtpBind(b, nsc), mlex, env, alCons(b, acc))
 		}
@@ -9260,7 +9744,13 @@ func xaeMtpCondCls(cls any, sc any, mlex any, env any, acc any) any {
 		return xaeMtpRevOnto(acc, xaeMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaeMtpCondCls(alTail(cls), sc, mlex, env, alCons(func() any { if alTruthy(xaeMtpHoleP(cl)) { return xaeMtpHole(cl, mlex, env) }; return xaeMtpList(cl, sc, mlex, env) }(), acc))
+		return xaeMtpCondCls(
+			alTail(cls),
+			sc,
+			mlex,
+			env,
+			alCons(func() any { if alTruthy(xaeMtpHoleP(cl)) { return xaeMtpHole(cl, mlex, env) }; return xaeMtpList(cl, sc, mlex, env) }(), acc),
+		)
 	}
 }
 
@@ -9274,15 +9764,21 @@ func xaeMtpCaseCls(cls any, sc any, mlex any, env any, acc any) any {
 		return xaeMtpRevOnto(acc, xaeMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaeMtpCaseCls(alTail(cls), sc, mlex, env, alCons(func() any {
-			if alTruthy(xaeMtpHoleP(cl)) {
-				return xaeMtpHole(cl, mlex, env)
-			} else if pairp(cl) {
-				return alCons(xaeMtpOpaque(alHead(cl), mlex, env), xaeMtpList(alTail(cl), sc, mlex, env))
-			} else {
-				return cl
-			}
-		}(), acc))
+		return xaeMtpCaseCls(
+			alTail(cls),
+			sc,
+			mlex,
+			env,
+			alCons(func() any {
+				if alTruthy(xaeMtpHoleP(cl)) {
+					return xaeMtpHole(cl, mlex, env)
+				} else if pairp(cl) {
+					return alCons(xaeMtpOpaque(alHead(cl), mlex, env), xaeMtpList(alTail(cl), sc, mlex, env))
+				} else {
+					return cl
+				}
+			}(), acc),
+		)
 	}
 }
 
@@ -9317,7 +9813,10 @@ func xaeMtpPatSyms(stk any, sc any) any {
 				alEqual(stringDowncase(alStr(alHead(p))), "__xa_vec_lit"))) {
 			return xaeMtpPatSyms(alTail(stk), sc)
 		} else {
-			return xaeMtpPatSyms(alCons(func() any { if symbolp(alHead(p)) { return alTail(p) }; return alHead(p) }(), alCons(func() any { if symbolp(alHead(p)) { return nil }; return alTail(p) }(), alTail(stk))), sc)
+			return xaeMtpPatSyms(
+				alCons(func() any { if symbolp(alHead(p)) { return alTail(p) }; return alHead(p) }(), alCons(func() any { if symbolp(alHead(p)) { return nil }; return alTail(p) }(), alTail(stk))),
+				sc,
+			)
 		}
 	} else {
 		return xaeMtpPatSyms(alTail(stk), sc)
@@ -9334,24 +9833,31 @@ func xaeMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, acc any) any
 		return xaeMtpRevOnto(acc, xaeMtpHole(cls, mlex, env))
 	} else {
 		cl := alHead(cls)
-		return xaeMtpMatchCls(alTail(cls), isrecv, sc, mlex, env, alCons(func() any {
-			if alTruthy(xaeMtpHoleP(cl)) {
-				return xaeMtpHole(cl, mlex, env)
-			} else if (pairp(cl) == nil) {
-				return cl
-			} else if (alTruthy(isrecv) &&
-				pairp(alHead(cl)) &&
-				symbolp(alHead(alHead(cl))) &&
-				alEqual(stringDowncase(alStr(alHead(alHead(cl)))), ":after") &&
-				pairp(alTail(alHead(cl)))) {
-				return alCons([]any{alHead(alHead(cl)), xaeMtpSub(nth(1, alHead(cl)), sc, mlex, env)}, xaeMtpList(alTail(cl), sc, mlex, env))
-			} else if alTruthy(xaeMtpPatHasHole([]any{alHead(cl)})) {
-				return alCons(xaeMtpOpaque(alHead(cl), mlex, env), xaeMtpList(alTail(cl), xaeMtpPatSyms([]any{alHead(cl)}, sc), mlex, env))
-			} else {
-				pr := xaeModPatEval(alHead(cl), nil, env, sc)
-				return alCons(alHead(pr), xaeMtpList(alTail(cl), alTail(pr), mlex, env))
-			}
-		}(), acc))
+		return xaeMtpMatchCls(
+			alTail(cls),
+			isrecv,
+			sc,
+			mlex,
+			env,
+			alCons(func() any {
+				if alTruthy(xaeMtpHoleP(cl)) {
+					return xaeMtpHole(cl, mlex, env)
+				} else if (pairp(cl) == nil) {
+					return cl
+				} else if (alTruthy(isrecv) &&
+					pairp(alHead(cl)) &&
+					symbolp(alHead(alHead(cl))) &&
+					alEqual(stringDowncase(alStr(alHead(alHead(cl)))), ":after") &&
+					pairp(alTail(alHead(cl)))) {
+					return alCons([]any{alHead(alHead(cl)), xaeMtpSub(nth(1, alHead(cl)), sc, mlex, env)}, xaeMtpList(alTail(cl), sc, mlex, env))
+				} else if alTruthy(xaeMtpPatHasHole([]any{alHead(cl)})) {
+					return alCons(xaeMtpOpaque(alHead(cl), mlex, env), xaeMtpList(alTail(cl), xaeMtpPatSyms([]any{alHead(cl)}, sc), mlex, env))
+				} else {
+					pr := xaeModPatEval(alHead(cl), nil, env, sc)
+					return alCons(alHead(pr), xaeMtpList(alTail(cl), alTail(pr), mlex, env))
+				}
+			}(), acc),
+		)
 	}
 }
 
@@ -9484,7 +9990,15 @@ func xaeModRwQqVec(v any, i any, n any, depth any, lex any, env any, acc any) an
 	if (i >= n) {
 		return alApply(vec, reverse(acc))
 	} else {
-		return xaeModRwQqVec(v, alWrap((i + 1)), n, depth, lex, env, alCons(xaeModRwQq(alAt(v, i), depth, lex, env), acc))
+		return xaeModRwQqVec(
+			v,
+			alWrap((i + 1)),
+			n,
+			depth,
+			lex,
+			env,
+			alCons(xaeModRwQq(alAt(v, i), depth, lex, env), acc),
+		)
 	}
 }
 
@@ -9858,9 +10372,19 @@ func xaeModRwContractsBody(xs any, lex any, env any, acc any) any {
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "ensures") {
-				return xaeModRwContractsBody(alTail(xs), lex, env, alCons(alCons(alHead(f), xaeModRwExprs(alTail(f), alPut(lex, "result", true), env)), acc))
+				return xaeModRwContractsBody(
+					alTail(xs),
+					lex,
+					env,
+					alCons(alCons(alHead(f), xaeModRwExprs(alTail(f), alPut(lex, "result", true), env)), acc),
+				)
 			} else if (alEqual(hn, "requires") || alEqual(hn, "decreases")) {
-				return xaeModRwContractsBody(alTail(xs), lex, env, alCons(alCons(alHead(f), xaeModRwExprs(alTail(f), lex, env)), acc))
+				return xaeModRwContractsBody(
+					alTail(xs),
+					lex,
+					env,
+					alCons(alCons(alHead(f), xaeModRwExprs(alTail(f), lex, env)), acc),
+				)
 			} else {
 				return append(reverse(acc), xaeModRwExprs(xs, lex, env))
 			}
@@ -9894,30 +10418,34 @@ func xaeMflCopyset(forms any, fv any, acc any) any {
 		return acc
 	} else {
 		f := alHead(forms)
-		return xaeMflCopyset(alTail(forms), fv, func() any {
-			dnm := func() any {
-				if (pairp(f) &&
-					symbolp(alHead(f)) &&
-					pairp(alTail(f)) &&
-					pairp(alTail(alTail(f))) &&
-					alTruthy(func() any {
-						hn := stringDowncase(alStr(alHead(f)))
-						return (alEqual(hn, "def") ||
-							alEqual(hn, "defun") ||
-							alEqual(hn, "def-") ||
-							alEqual(hn, "defun-local"))
-					}())) {
-					return xaeDefHdrName(alHead(alTail(f)))
+		return xaeMflCopyset(
+			alTail(forms),
+			fv,
+			func() any {
+				dnm := func() any {
+					if (pairp(f) &&
+						symbolp(alHead(f)) &&
+						pairp(alTail(f)) &&
+						pairp(alTail(alTail(f))) &&
+						alTruthy(func() any {
+							hn := stringDowncase(alStr(alHead(f)))
+							return (alEqual(hn, "def") ||
+								alEqual(hn, "defun") ||
+								alEqual(hn, "def-") ||
+								alEqual(hn, "defun-local"))
+						}())) {
+						return xaeDefHdrName(alHead(alTail(f)))
+					} else {
+						return nil
+					}
+				}()
+				if ((!(dnm == nil)) && alHas(fv, stringDowncase(alStr(dnm)))) {
+					return alPut(acc, stringDowncase(alStr(dnm)), true)
 				} else {
-					return nil
+					return acc
 				}
-			}()
-			if ((!(dnm == nil)) && alHas(fv, stringDowncase(alStr(dnm)))) {
-				return alPut(acc, stringDowncase(alStr(dnm)), true)
-			} else {
-				return acc
-			}
-		}())
+			}(),
+		)
 	}
 }
 
@@ -9970,7 +10498,12 @@ func xaeModRwStructFields(fields any, tpset any, env any, acc any) any {
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
-			return xaeModRwStructFields(alTail(fields), tpset, env, alCons([]any{alHead(sp), xaeModRwType(alHead(alTail(sp)), tpset, env)}, acc))
+			return xaeModRwStructFields(
+				alTail(fields),
+				tpset,
+				env,
+				alCons([]any{alHead(sp), xaeModRwType(alHead(alTail(sp)), tpset, env)}, acc),
+			)
 		} else {
 			return xaeModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
 		}
@@ -10082,7 +10615,12 @@ func xaeModRwTopList(forms any, env any, stk any, acc any) any {
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
 				cp := xaeModRwDefCopy(f, env)
-				return xaeModRwTopList(alTail(forms), env, stk, func() any { if (cp == nil) { return alCons(xaeModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaeModRwDefForm(f, env), acc)) }())
+				return xaeModRwTopList(
+					alTail(forms),
+					env,
+					stk,
+					func() any { if (cp == nil) { return alCons(xaeModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaeModRwDefForm(f, env), acc)) }(),
+				)
 			} else if alEqual(hn, "defmacro") {
 				if ((!alTruthy(xaeProperListP(f))) ||
 					(xaeProperListLenLoop(f, 0) < 4) ||
@@ -10095,7 +10633,12 @@ func xaeModRwTopList(forms any, env any, stk any, acc any) any {
 					mlex := xaeMacBindPs(ps, map[any]any{})
 					menv2 := func() any { if (curmod == nil) { return env }; return xaeModEnvMt(env) }()
 					nbody := xaeModRwExprs(alTail(alTail(alTail(f))), mlex, menv2)
-					return xaeModRwTopList(alTail(forms), env, stk, alCons(alCons(alSym("defmacro"), alCons(nfnm, alCons(ps, nbody))), acc))
+					return xaeModRwTopList(
+						alTail(forms),
+						env,
+						stk,
+						alCons(alCons(alSym("defmacro"), alCons(nfnm, alCons(ps, nbody))), acc),
+					)
 				}
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
 				hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Struct error")
@@ -10352,7 +10895,12 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, d1)
 			} else if alEqual(hn, "data") {
 				tname := alAt(xaeParseTypeHdr(alHead(alTail(f)), "Data error"), 0)
-				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, alPut(alPut(defs, tname, true), alCat(tname, "-p"), true))
+				return xaeModTopDeclDefs(
+					alTail(forms),
+					modmap,
+					toptypes,
+					alPut(alPut(defs, tname, true), alCat(tname, "-p"), true),
+				)
 			} else if alEqual(hn, "type") {
 				aname := alAt(xaeParseTypeAliasHdr(alHead(alTail(f))), 0)
 				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, alPut(defs, aname, true))
@@ -10411,7 +10959,13 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					if alHas(alSeen, nm) {
 						return xaeRaise(alCat("Type error: duplicate type definition ", nm))
 					} else {
-						return xaePrescanCollectLoop(alTail(forms), alPut(smap, alSym(alCat("__typ_decl:", nm)), 0), alPut(sdSeen, nm, true), alSeen, alNames)
+						return xaePrescanCollectLoop(
+							alTail(forms),
+							alPut(smap, alSym(alCat("__typ_decl:", nm)), 0),
+							alPut(sdSeen, nm, true),
+							alSeen,
+							alNames,
+						)
 					}
 				} else if (pairp(hdr) &&
 					symbolp(alHead(hdr)) &&
@@ -10423,7 +10977,13 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					if alHas(alSeen, nm) {
 						return xaeRaise(alCat("Type error: duplicate type definition ", nm))
 					} else {
-						return xaePrescanCollectLoop(alTail(forms), xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), tps), alPut(sdSeen, nm, true), alSeen, alNames)
+						return xaePrescanCollectLoop(
+							alTail(forms),
+							xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), tps),
+							alPut(sdSeen, nm, true),
+							alSeen,
+							alNames,
+						)
 					}
 				} else {
 					return xaePrescanCollectLoop(alTail(forms), smap, sdSeen, alSeen, alNames)
@@ -10512,41 +11072,47 @@ func xaePvPlen(xs any, n any) any {
 
 // String-equality membership check over small fixed keyword and internal-op lists.
 func xaePvMember(s string, names XaeStrList) bool {
-	return xaeListAnyP(func(nm any) any {
-		return alEqual(s, nm)
-	}, names)
+	return xaeListAnyP(
+		func(nm any) any {
+			return alEqual(s, nm)
+		},
+		names,
+	)
 }
 
 // Recognizes compiler-internal __xa_* operator names forbidden in user code.
 func xaePvInternalOpP(hn any) any {
-	return xaePvMember(hn, []any{
-		"__xa_raw_f64_struct",
-		"__xa_raw_f64_ref",
-		"__xa_raw_i64_struct",
-		"__xa_raw_i64_ref",
-		"__xa_recv_stash_take",
-		"__xa_recv_stash_put",
-		"__xa_recv_deadline",
-		"__xa_recv_mbox_raw",
-		"__xa_uniq",
-		"__xa_while",
-		"__xa_setq",
-		"__xa_str_range_to_sym",
-		"__xa_map_get_str_range",
-		"__xa_mod_priv_meta",
-		"__xa_mod_top",
-		"__xa_contract_fail",
-		"__xa_contract_nonnegative",
-		"__xa_str_range_eq",
-		"__xa_str_range_to_str",
-		"__xa_slice_chk",
-		"__xa_struct_meta",
-		"__xa_data_meta",
-		"__xa_par_run",
-		"__xa_future",
-		"__xa_par_vec",
-		"__xa_par_ref",
-	})
+	return xaePvMember(
+		hn,
+		[]any{
+			"__xa_raw_f64_struct",
+			"__xa_raw_f64_ref",
+			"__xa_raw_i64_struct",
+			"__xa_raw_i64_ref",
+			"__xa_recv_stash_take",
+			"__xa_recv_stash_put",
+			"__xa_recv_deadline",
+			"__xa_recv_mbox_raw",
+			"__xa_uniq",
+			"__xa_while",
+			"__xa_setq",
+			"__xa_str_range_to_sym",
+			"__xa_map_get_str_range",
+			"__xa_mod_priv_meta",
+			"__xa_mod_top",
+			"__xa_contract_fail",
+			"__xa_contract_nonnegative",
+			"__xa_str_range_eq",
+			"__xa_str_range_to_str",
+			"__xa_slice_chk",
+			"__xa_struct_meta",
+			"__xa_data_meta",
+			"__xa_par_run",
+			"__xa_future",
+			"__xa_par_vec",
+			"__xa_par_ref",
+		},
+	)
 }
 
 // Checks whether a symbol name carries the reserved __xa_ compiler prefix.
@@ -10638,35 +11204,38 @@ func xaePvCaseElseP(hd any) any {
 
 // Identifies special forms whose argument list shape is validated up front before execution.
 func xaePvShapeSpecialP(hn any) any {
-	return xaePvMember(hn, []any{
-		"if",
-		"let",
-		"par-let",
-		"let*",
-		"quote",
-		"setq",
-		"while",
-		"lambda",
-		"bind",
-		"mv-let",
-		"case",
-		"cond",
-		"defvar",
-		"match",
-		"def",
-		"defun",
-		"def-",
-		"defun-local",
-		"return-val",
-		"progn",
-		"and",
-		"or",
-		"with-arena",
-		"catch-return",
-		"values",
-		"future",
-		"->>",
-	})
+	return xaePvMember(
+		hn,
+		[]any{
+			"if",
+			"let",
+			"par-let",
+			"let*",
+			"quote",
+			"setq",
+			"while",
+			"lambda",
+			"bind",
+			"mv-let",
+			"case",
+			"cond",
+			"defvar",
+			"match",
+			"def",
+			"defun",
+			"def-",
+			"defun-local",
+			"return-val",
+			"progn",
+			"and",
+			"or",
+			"with-arena",
+			"catch-return",
+			"values",
+			"future",
+			"->>",
+		},
+	)
 }
 
 // Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
@@ -10961,7 +11530,10 @@ func xaePvRecvClauses(cls any) any {
 					return xaePvExprs(alTail(cl), nil)
 				} else {
 					rest := alTail(cl)
-					return xaePvExprs(func() any { if (pairp(rest) && symbolp(alHead(rest)) && alEqual(stringDowncase(alStr(alHead(rest))), ":when")) { return alTail(rest) }; return rest }(), nil)
+					return xaePvExprs(
+						func() any { if (pairp(rest) && symbolp(alHead(rest)) && alEqual(stringDowncase(alStr(alHead(rest))), ":when")) { return alTail(rest) }; return rest }(),
+						nil,
+					)
 				}
 			}
 		}()
@@ -11293,15 +11865,21 @@ func xaePvCaseDups(cls any, seen any) any {
 		cl := alHead(cls)
 		if (pairp(cl) && (xaePvCaseElseP(alHead(cl)) == nil)) {
 			hd := alHead(cl)
-			return xaePvCaseDups(alTail(cls), xaePvCaseKeys(func() any {
-				if pairp(hd) {
-					return hd
-				} else if (hd == nil) {
-					return nil
-				} else {
-					return []any{hd}
-				}
-			}(), seen))
+			return xaePvCaseDups(
+				alTail(cls),
+				xaePvCaseKeys(
+					func() any {
+						if pairp(hd) {
+							return hd
+						} else if (hd == nil) {
+							return nil
+						} else {
+							return []any{hd}
+						}
+					}(),
+					seen,
+				),
+			)
 		} else {
 			return xaePvCaseDups(alTail(cls), seen)
 		}
@@ -12222,7 +12800,13 @@ func xaeMacUsesLetBnds(bnds any, lex any, blex any, isStar any, stk any) any {
 	} else {
 		b := alHead(bnds)
 		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
-			return xaeMacUsesLetBnds(alTail(bnds), lex, xaeMacBindOne(alHead(b), blex), isStar, alCons(alCons(alHead(alTail(b)), func() any { if alTruthy(isStar) { return blex }; return lex }()), stk))
+			return xaeMacUsesLetBnds(
+				alTail(bnds),
+				lex,
+				xaeMacBindOne(alHead(b), blex),
+				isStar,
+				alCons(alCons(alHead(alTail(b)), func() any { if alTruthy(isStar) { return blex }; return lex }()), stk),
+			)
 		} else {
 			nb := func() any { if pairp(b) { return xaeMacBindOne(alHead(b), blex) }; return xaeMacBindOne(b, blex) }()
 			return xaeMacUsesLetBnds(alTail(bnds), lex, nb, isStar, stk)
@@ -12236,7 +12820,11 @@ func xaeMacUsesCaseCls(cls any, lex any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(cls)
-		return xaeMacUsesCaseCls(alTail(cls), lex, func() any { if pairp(cl) { return xaeMacPushLex(alTail(cl), lex, stk) }; return stk }())
+		return xaeMacUsesCaseCls(
+			alTail(cls),
+			lex,
+			func() any { if pairp(cl) { return xaeMacPushLex(alTail(cl), lex, stk) }; return stk }(),
+		)
 	}
 }
 
@@ -12256,7 +12844,12 @@ func xaeMacUsesMatchCls(cls any, isrecv any, lex any, stk any) any {
 				symbolp(alHead(pat)) &&
 				alEqual(stringDowncase(alStr(alHead(pat))), ":after") &&
 				pairp(alTail(pat))) {
-				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, alCons(alCons(alHead(alTail(pat)), lex), xaeMacPushLex(crem, lex, stk)))
+				return xaeMacUsesMatchCls(
+					alTail(cls),
+					isrecv,
+					lex,
+					alCons(alCons(alHead(alTail(pat)), lex), xaeMacPushLex(crem, lex, stk)),
+				)
 			} else {
 				nlex := xaeMacClausePatLex(pat, lex)
 				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, xaeMacPushLex(crem, nlex, stk))
@@ -12302,13 +12895,19 @@ func xaeMacUsesCode(stk any, mset any) any {
 				return xaeMacUsesCode(xaeMacPushLex(alTail(tl), alTail(pr), alHead(pr)), mset)
 			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && pairp(tl) && pairp(alTail(tl))) {
 				nlex := xaeMacBindPs(alHead(tl), lex)
-				return xaeMacUsesCode(alCons(alCons(alHead(alTail(tl)), lex), xaeMacPushLex(alTail(alTail(tl)), nlex, rem)), mset)
+				return xaeMacUsesCode(
+					alCons(alCons(alHead(alTail(tl)), lex), xaeMacPushLex(alTail(alTail(tl)), nlex, rem)),
+					mset,
+				)
 			} else if (alEqual(hn, "lambda") && pairp(tl)) {
 				return xaeMacUsesCode(xaeMacPushLex(alTail(tl), xaeMacBindPs(alHead(tl), lex), rem), mset)
 			} else if (alEqual(hn, "case") && pairp(tl)) {
 				return xaeMacUsesCode(alCons(alCons(alHead(tl), lex), xaeMacUsesCaseCls(alTail(tl), lex, rem)), mset)
 			} else if (alEqual(hn, "match") && pairp(tl)) {
-				return xaeMacUsesCode(alCons(alCons(alHead(tl), lex), xaeMacUsesMatchCls(alTail(tl), nil, lex, rem)), mset)
+				return xaeMacUsesCode(
+					alCons(alCons(alHead(tl), lex), xaeMacUsesMatchCls(alTail(tl), nil, lex, rem)),
+					mset,
+				)
 			} else if alEqual(hn, "recv-match") {
 				return xaeMacUsesCode(xaeMacUsesMatchCls(tl, true, lex, rem), mset)
 			} else {
@@ -12387,7 +12986,13 @@ func xaeMacBindArgs(fixed any, restSym any, args any, lenv any, mname any) any {
 	} else if (!pairp(args)) {
 		return xaeRaise(alCat("Macro ", mname, " expects more arguments"))
 	} else {
-		return xaeMacBindArgs(alTail(fixed), restSym, alTail(args), alCons(alCons(alHead(fixed), alHead(args)), lenv), mname)
+		return xaeMacBindArgs(
+			alTail(fixed),
+			restSym,
+			alTail(args),
+			alCons(alCons(alHead(fixed), alHead(args)), lenv),
+			mname,
+		)
 	}
 }
 
@@ -12486,12 +13091,50 @@ func xaeMacExpLetBnds(bnds any, mmap any, lex any, blex any, isStar any, mid any
 	} else {
 		b := alHead(bnds)
 		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
-			v, m1, t1 := xaeMacExpExpr(alHead(alTail(b)), mmap, func() any { if alTruthy(isStar) { return blex }; return lex }(), 0, mid, tot, menv)
-			return xaeMacExpLetBnds(alTail(bnds), mmap, lex, xaeMacBindOne(alHead(b), blex), isStar, m1, t1, menv, alCons([]any{alHead(b), v}, acc))
+			v, m1, t1 := xaeMacExpExpr(
+	alHead(alTail(b)),
+	mmap,
+	func() any { if alTruthy(isStar) { return blex }; return lex }(),
+	0,
+	mid,
+	tot,
+	menv,
+)
+			return xaeMacExpLetBnds(
+				alTail(bnds),
+				mmap,
+				lex,
+				xaeMacBindOne(alHead(b), blex),
+				isStar,
+				m1,
+				t1,
+				menv,
+				alCons([]any{alHead(b), v}, acc),
+			)
 		} else if (pairp(b) && (alTail(b) == nil)) {
-			return xaeMacExpLetBnds(alTail(bnds), mmap, lex, xaeMacBindOne(alHead(b), blex), isStar, mid, tot, menv, alCons(b, acc))
+			return xaeMacExpLetBnds(
+				alTail(bnds),
+				mmap,
+				lex,
+				xaeMacBindOne(alHead(b), blex),
+				isStar,
+				mid,
+				tot,
+				menv,
+				alCons(b, acc),
+			)
 		} else if symbolp(b) {
-			return xaeMacExpLetBnds(alTail(bnds), mmap, lex, xaeMacBindOne(b, blex), isStar, mid, tot, menv, alCons(b, acc))
+			return xaeMacExpLetBnds(
+				alTail(bnds),
+				mmap,
+				lex,
+				xaeMacBindOne(b, blex),
+				isStar,
+				mid,
+				tot,
+				menv,
+				alCons(b, acc),
+			)
 		} else {
 			return xaeMacExpLetBnds(alTail(bnds), mmap, lex, blex, isStar, mid, tot, menv, alCons(b, acc))
 		}
@@ -12599,7 +13242,16 @@ func xaeMacExpMatch(cls any, isrecv any, mmap any, lex any, mid any, tot any, me
 				pairp(alTail(pat))) {
 				nt, m1, t1 := xaeMacExpExpr(alHead(alTail(pat)), mmap, lex, 0, mid, tot, menv)
 				nb, m2, t2 := xaeMacExpList(crem, mmap, lex, m1, t1, menv, nil)
-				return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m2, t2, menv, alCons(alCons([]any{alHead(pat), nt}, nb), acc))
+				return xaeMacExpMatch(
+					alTail(cls),
+					isrecv,
+					mmap,
+					lex,
+					m2,
+					t2,
+					menv,
+					alCons(alCons([]any{alHead(pat), nt}, nb), acc),
+				)
 			} else {
 				nlex := xaeMacClausePatLex(pat, lex)
 				if (symbolp(alHead(crem)) &&
@@ -12608,7 +13260,16 @@ func xaeMacExpMatch(cls any, isrecv any, mmap any, lex any, mid any, tot any, me
 					pairp(alTail(alTail(crem)))) {
 					ng, m1, t1 := xaeMacExpExpr(alHead(alTail(crem)), mmap, nlex, 0, mid, tot, menv)
 					nb, m2, t2 := xaeMacExpList(alTail(alTail(crem)), mmap, nlex, m1, t1, menv, nil)
-					return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m2, t2, menv, alCons(alCons(pat, alCons(alHead(crem), alCons(ng, nb))), acc))
+					return xaeMacExpMatch(
+						alTail(cls),
+						isrecv,
+						mmap,
+						lex,
+						m2,
+						t2,
+						menv,
+						alCons(alCons(pat, alCons(alHead(crem), alCons(ng, nb))), acc),
+					)
 				} else {
 					nb, m1, t1 := xaeMacExpList(crem, mmap, nlex, mid, tot, menv, nil)
 					return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m1, t1, menv, alCons(alCons(pat, nb), acc))
@@ -12702,7 +13363,15 @@ func xaeMacExpExpr(expr any, mmap any, lex any, step any, mid any, tot any, menv
 					return xaeRaise("Macro expansion count limit exceeded")
 				} else {
 					ex, gm2 := xaeMacApply(alGet(mmap, hn), args, mid, menv, alTail(tot))
-					return xaeMacExpExpr(ex, mmap, lex, alWrap((step + 1)), (mid + 1), alCons(alWrap((alHead(tot) + 1)), gm2), menv)
+					return xaeMacExpExpr(
+						ex,
+						mmap,
+						lex,
+						alWrap((step + 1)),
+						(mid + 1),
+						alCons(alWrap((alHead(tot) + 1)), gm2),
+						menv,
+					)
 				}
 			} else {
 				na, m1, t1 := xaeMacExpList(args, mmap, lex, mid, tot, menv, nil)
@@ -12725,7 +13394,14 @@ func xaeMacExpTopMac(f any, mmap any, step any, mid any, tot any, menv any) (any
 			return xaeRaise("Macro expansion count limit exceeded")
 		} else {
 			ex, gm2 := xaeMacApply(alGet(mmap, hn), alTail(f), mid, menv, alTail(tot))
-			return xaeMacExpTopMac(ex, mmap, alWrap((step + 1)), (mid + 1), alCons(alWrap((alHead(tot) + 1)), gm2), menv)
+			return xaeMacExpTopMac(
+				ex,
+				mmap,
+				alWrap((step + 1)),
+				(mid + 1),
+				alCons(alWrap((alHead(tot) + 1)), gm2),
+				menv,
+			)
 		}
 	} else {
 		return f, mid, tot
@@ -12741,7 +13417,15 @@ func xaeMacExpParams(ps any, mmap any, lex any, mid any, tot any, menv any, acc 
 		p := alHead(ps)
 		if (pairp(p) && (xaeProperListLenLoop(p, 0) == 3)) {
 			np, m1, t1 := xaeMacExpExpr(nth(2, p), mmap, lex, 0, mid, tot, menv)
-			return xaeMacExpParams(alTail(ps), mmap, lex, m1, t1, menv, alCons([]any{alHead(p), alHead(alTail(p)), np}, acc))
+			return xaeMacExpParams(
+				alTail(ps),
+				mmap,
+				lex,
+				m1,
+				t1,
+				menv,
+				alCons([]any{alHead(p), alHead(alTail(p)), np}, acc),
+			)
 		} else {
 			return xaeMacExpParams(alTail(ps), mmap, lex, mid, tot, menv, alCons(p, acc))
 		}
@@ -12777,7 +13461,14 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				} else if (alTruthy(xaeMacUsesAny([]any{f}, mmap)) && (xaeProperListLenLoop(f, 0) >= 4)) {
 					mlex := xaeMacBindPs(nth(2, f), map[any]any{})
 					nb, m1, t1 := xaeMacExpList(alTail(alTail(alTail(f))), mmap, mlex, mid, tot, menv, nil)
-					return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, alCons(alCons(alHead(f), alCons(alHead(alTail(f)), alCons(nth(2, f), nb))), acc))
+					return xaeMacExpTopLoop(
+						rem,
+						mmap,
+						m1,
+						t1,
+						menv,
+						alCons(alCons(alHead(f), alCons(alHead(alTail(f)), alCons(nth(2, f), nb))), acc),
+					)
 				} else {
 					return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
 				}
@@ -12811,7 +13502,14 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				lex := xaeMacBindPs(nth(2, f), map[any]any{})
 				e1, m1, t1 := xaeMacExpExpr(nth(3, f), mmap, lex, 0, mid, tot, menv)
 				e2, m2, t2 := xaeMacExpExpr(nth(4, f), mmap, lex, 0, m1, t1, menv)
-				return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, alCons([]any{alHead(f), alHead(alTail(f)), nth(2, f), e1, e2}, acc))
+				return xaeMacExpTopLoop(
+					rem,
+					mmap,
+					m2,
+					t2,
+					menv,
+					alCons([]any{alHead(f), alHead(alTail(f)), nth(2, f), e1, e2}, acc),
+				)
 			} else if ((alEqual(hn, "def") ||
 					alEqual(hn, "defun") ||
 					alEqual(hn, "def-") ||
@@ -12841,7 +13539,15 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 		pairp(alHead(alTail(after))) &&
 		(xaeProperListLenLoop(alHead(alTail(after)), 0) == 2) &&
 		pairp(alHead(alTail(alHead(alTail(after)))))) {
-		rp, mr, tr := xaeMacExpExpr(alHead(alTail(alHead(alTail(after)))), mmap, alPut(lex, "result", true), 0, m0, t0, menv)
+		rp, mr, tr := xaeMacExpExpr(
+	alHead(alTail(alHead(alTail(after)))),
+	mmap,
+	alPut(lex, "result", true),
+	0,
+	m0,
+	t0,
+	menv,
+)
 		return alValues([]any{alHead(alHead(alTail(after))), rp}, mr, tr)
 	} else {
 		return alValues(func() any { if alTruthy(hasRet) { return alHead(alTail(after)) }; return nil }(), m0, t0)
@@ -12957,7 +13663,12 @@ func xaeMacPrepWave(forms any, blocked any, menv any, mmap any) (any, any) {
 					_nx := xaeMacChkNoXam([]any{f})
 					ps := xaeMacParseParams(nth(2, f), map[any]any{}, nil, mname)
 					body1 := xaeMacRwGs(body0, nil, 0)
-					return xaeMacPrepWave(alTail(forms), blocked, menv, alPut(mmap, mname, []any{mname, alHead(ps), alTail(ps), body1, xaeMacMgIds([]any{body0}, nil)}))
+					return xaeMacPrepWave(
+						alTail(forms),
+						blocked,
+						menv,
+						alPut(mmap, mname, []any{mname, alHead(ps), alTail(ps), body1, xaeMacMgIds([]any{body0}, nil)}),
+					)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "defun") ||
@@ -12969,7 +13680,10 @@ func xaeMacPrepWave(forms any, blocked any, menv any, mmap any) (any, any) {
 					alTruthy(xaeMacDefHasCapP(f)) ||
 					(pairp(alTail(alTail(f))) &&
 						pairp(alTail(alTail(alTail(f)))) &&
-						alTruthy(xaeMacUsesCode(xaeMacPushLex(alTail(alTail(alTail(f))), xaeMacBindPs(nth(2, f), map[any]any{}), nil), blocked)))) {
+						alTruthy(xaeMacUsesCode(
+							xaeMacPushLex(alTail(alTail(alTail(f))), xaeMacBindPs(nth(2, f), map[any]any{}), nil),
+							blocked,
+						)))) {
 					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
 				} else {
 					return xaeMacPrepWave(alTail(forms), blocked, xaeMacTryEval(f, menv), mmap)
@@ -13036,7 +13750,14 @@ func xaeMacRunWaves(forms any, startId any, passNum any) any {
 		if (alLen(mmap) == 0) {
 			return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro")
 		} else {
-			nforms, nid, _tot := xaeMacExpTopLoop(forms, mmap, startId, alCons(0, xaeMacMgCollect([]any{forms}, map[any]any{})), menv, nil)
+			nforms, nid, _tot := xaeMacExpTopLoop(
+	forms,
+	mmap,
+	startId,
+	alCons(0, xaeMacMgCollect([]any{forms}, map[any]any{})),
+	menv,
+	nil,
+)
 			return xaeMacRunWaves(nforms, nid, alWrap((passNum + 1)))
 		}
 	}
@@ -13063,10 +13784,18 @@ func xaeModChkAllPrivsPre(forms any, privmap any) any {
 					alEqual(hn, "defmacro")) &&
 				pairp(alTail(f)) &&
 				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				xaeModChkPrivStk(alTail(alTail(f)), privmap, xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))))
+				xaeModChkPrivStk(
+					alTail(alTail(f)),
+					privmap,
+					xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))),
+				)
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
 			} else if (alEqual(hn, "type") && pairp(alTail(f)) && (!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				xaeModChkPrivStk(alTail(alTail(f)), privmap, xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))))
+				xaeModChkPrivStk(
+					alTail(alTail(f)),
+					privmap,
+					xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))),
+				)
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
 			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
@@ -13124,15 +13853,22 @@ func xaeNflPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
 	} else {
-		return xaeNflPk3(alTail(rev), alWrap((i - 1)), ma, mb, mc, alCons(alCons(func() any {
-			if (i == 0) {
-				return ma
-			} else if (i == 1) {
-				return mb
-			} else {
-				return mc
-			}
-		}(), alHead(rev)), stk))
+		return xaeNflPk3(
+			alTail(rev),
+			alWrap((i - 1)),
+			ma,
+			mb,
+			mc,
+			alCons(alCons(func() any {
+				if (i == 0) {
+					return ma
+				} else if (i == 1) {
+					return mb
+				} else {
+					return mc
+				}
+			}(), alHead(rev)), stk),
+		)
 	}
 }
 
@@ -13209,7 +13945,10 @@ func xaeNflVisitPair(kind any, x any, stk any, vals any) any {
 	hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
 	md := xaeNflModes(kind, hn)
 	stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
-	return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1), vals)
+	return xaeNflLoop(
+		xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1),
+		vals,
+	)
 }
 
 // Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
@@ -13218,7 +13957,10 @@ func xaeNflVisit(kind any, x any, stk any, vals any) any {
 		return xaeNflVisitPair(kind, x, stk, vals)
 	} else if vecp(x) {
 		n := alLen(x)
-		return xaeNflLoop(xaeNflPushVecElems(x, alWrap((n - 1)), xaeNflVecMode(kind), alCons(alCons(3, n), stk)), vals)
+		return xaeNflLoop(
+			xaeNflPushVecElems(x, alWrap((n - 1)), xaeNflVecMode(kind), alCons(alCons(3, n), stk)),
+			vals,
+		)
 	} else if f64p(x) {
 		return xaeNflLoop(stk, alCons(xaeNflF64Atom(kind, x), vals))
 	} else {
@@ -13321,7 +14063,10 @@ func xaeBXaJitCall(args any, genv any) any {
 	callArgs := nth(2, args)
 	xaeCheckProperList(forms, "xa-jit-call")
 	xaeCheckProperList(callArgs, "xa-jit-call")
-	jitEnv0 := xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeMakeEnv(), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv))
+	jitEnv0 := xaeGenvWithNestTry(
+		xaeGenvWithTryDepth(xaeMakeEnv(), xaeGenvTryDepth(genv)),
+		xaeGenvNestTry(genv),
+	)
 	fnSym := alSym(fnName)
 	bm0 := xaeGenvBindings(jitEnv0)
 	preVal := alMapGetOr(bm0, fnSym, xaeOkSentinel)
@@ -13531,7 +14276,7 @@ func xaePfoldElem(coll any, kind any, i any) any {
 	case alSym("i64"):
 		return alVecRef(coll, i)
 	case alSym("f64"):
-		return f64VecRef(coll, i)
+		return alVecRef(coll, i)
 	case alSym("f32"):
 		return alVecRef(coll, i)
 	case alSym("i32"):
@@ -13614,7 +14359,7 @@ func xaeBPfold(args any, genv any) any {
 	} else if u8Vecp(coll) {
 		return xaePfoldRun(fn, combine, init, coll, alSym("u8"), alLen(coll), genv)
 	} else if f64Vecp(coll) {
-		return xaePfoldRun(fn, combine, init, coll, alSym("f64"), f64VecLen(coll), genv)
+		return xaePfoldRun(fn, combine, init, coll, alSym("f64"), alLen(coll), genv)
 	} else if ((coll == nil) || pairp(coll)) {
 		xaeCheckProperList(coll, "pfold")
 		return xaePfoldRun(fn, combine, init, alApply(vec, coll), alSym("vec"), alLen(coll), genv)
@@ -13771,7 +14516,7 @@ func init() {
 func xaeBF64VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "f64-vec-from-list")
 	xaeCheckF64numList(xs, "f64-vec-from-list")
-	return f64VecFromList(xs)
+	return alVecFromList(xs)
 }
 
 func init() {
@@ -13812,7 +14557,7 @@ func xaeBF64VecAxpy(args any, genv any) any {
 	a := xaeExpectF64(alHead(args), "f64-vec-axpy")
 	x := xaeExpectF64vec(alHead(alTail(args)), "f64-vec-axpy")
 	y := xaeExpectF64vec(alHead(alTail(alTail(args))), "f64-vec-axpy")
-	if (!(f64VecLen(x) == f64VecLen(y))) {
+	if (!(alLen(x) == alLen(y))) {
 		return xaeRaise("Index out of bounds")
 	} else {
 		return f64VecAxpy(a, x, y)
@@ -13873,7 +14618,7 @@ func xaeBI64VecMake(args any, genv any) any {
 func xaeBI64VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "i64-vec-from-list")
 	xaeCheckI64List(xs)
-	return i64VecFromList(xs)
+	return alVecFromList(xs)
 }
 
 func init() {
@@ -14018,7 +14763,7 @@ func xaeBF32VecMake(args any, genv any) any {
 func xaeBF32VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "f32-vec-from-list")
 	xaeCheckF32List(xs, "f32-vec-from-list", 0)
-	return f32VecFromList(xs)
+	return alVecFromList(xs)
 }
 
 func init() {
@@ -14069,7 +14814,7 @@ func xaeBI32VecMake(args any, genv any) any {
 func xaeBI32VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "i32-vec-from-list")
 	xaeCheckI32List(xs, "i32-vec-from-list", 0)
-	return i32VecFromList(xs)
+	return alVecFromList(xs)
 }
 
 func init() {
@@ -14133,7 +14878,7 @@ func xaeBU8VecMake(args any, genv any) any {
 func xaeBU8VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "u8-vec-from-list")
 	xaeCheckU8List(xs, "u8-vec-from-list", 0)
-	return u8VecFromList(xs)
+	return alVecFromList(xs)
 }
 
 func init() {
@@ -14292,7 +15037,7 @@ func xaeBLen(args any, genv any) any {
 	} else if i64Vecp(x) {
 		return alLen(x)
 	} else if f64Vecp(x) {
-		return f64VecLen(x)
+		return alLen(x)
 	} else if f32Vecp(x) {
 		return alLen(x)
 	} else if i32Vecp(x) {
@@ -14518,7 +15263,10 @@ func xaeTryUnwrap(r any, genv any) (any, any) {
 	if alEq(alAt(r, 0), alSym("ok")) {
 		res := alAt(r, 1)
 		if (vecp(res) && (alLen(res) == 3) && alEq(alAt(res, 0), xaeOkSentinel)) {
-			return []any{alSym("ok"), alAt(res, 1)}, xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithChk(xaeGenvWithDepth(alAt(res, 2), d0), c0), b0), td0)
+			return []any{alSym("ok"), alAt(res, 1)}, xaeGenvWithTryDepth(
+				xaeGenvWithBarrier(xaeGenvWithChk(xaeGenvWithDepth(alAt(res, 2), d0), c0), b0),
+				td0,
+			)
 		} else if (pairp(res) && alEq(alHead(res), xaeErrSentinel)) {
 			return []any{
 				alSym("err"),
@@ -14547,22 +15295,28 @@ func xaeBXaTry(args any, genv any) any {
 		g0 := func() any { if (nc == nc0) { return genv }; return xaeGenvWithNestTry(genv, nc) }()
 		igenv := xaeGenvWithTryDepth(xaeGenvWithBarrier(g0, nil), alWrap((td + 1)))
 		if ((td > 0) && (!(nc == 1))) {
-			return xaeTryUnwrap([]any{
-				alSym("ok"),
-				alCatchReturn(func() any {
-					v, ng := xaeApplyNt(f, nil, igenv)
-					return []any{xaeOkSentinel, v, ng}
-				}),
-			}, g0)
-		} else {
-			return xaeTryUnwrap(xaTry(
-				func() any {
-					return alCatchReturn(func() any {
-							v, ng := xaeApplyNt(f, nil, igenv)
-							return []any{xaeOkSentinel, v, ng}
-						})
+			return xaeTryUnwrap(
+				[]any{
+					alSym("ok"),
+					alCatchReturn(func() any {
+						v, ng := xaeApplyNt(f, nil, igenv)
+						return []any{xaeOkSentinel, v, ng}
+					}),
 				},
-			), g0)
+				g0,
+			)
+		} else {
+			return xaeTryUnwrap(
+				xaTry(
+					func() any {
+						return alCatchReturn(func() any {
+								v, ng := xaeApplyNt(f, nil, igenv)
+								return []any{xaeOkSentinel, v, ng}
+							})
+					},
+				),
+				g0,
+			)
 		}
 	}
 }
@@ -15072,242 +15826,248 @@ func xaeRegBuiltins(m XaeSymMap, specs XaeSymList) XaeSymMap {
 // Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
 func xaeMakeEnvEx(isChild bool) []any {
 	m0 := map[any]any{}
-	m1 := xaeRegBuiltins(m0, []any{
-		alSym("cons"),
-		alSym("car"),
-		alSym("cdr"),
-		alSym("cadr"),
-		alSym("cddr"),
-		alSym("caar"),
-		alSym("cdar"),
-		alSym("list"),
-		alSym("null"),
-		alSym("not"),
-		alSym("pairp"),
-		alSym("symbolp"),
-		alSym("stringp"),
-		alSym("numberp"),
-		alSym("functionp"),
-		alSym("eq"),
-		alSym("equal"),
-		alSym("append"),
-		alSym("reverse"),
-		alSym("length"),
-		alSym("nth"),
-		alSym("elt"),
-		alSym("assoc"),
-		alSym("member"),
-		alSym("+"),
-		alSym("-"),
-		alSym("*"),
-		alSym("/"),
-		alSym("mod"),
-		alSym("<"),
-		alSym(">"),
-		alSym("<="),
-		alSym(">="),
-		alSym("="),
-		alSym("string-length"),
-		alSym("string-ref"),
-		alSym("substring"),
-		alSym("string-append"),
-		alSym("string-downcase"),
-		alSym("sha256"),
-		alSym("hmac-sha256"),
-		alSym("char-code"),
-		alSym("string-to-symbol"),
-		alSym("symbol-to-string"),
-		alSym("string-to-number"),
-		alSym("number-to-string"),
-		alSym("funcall"),
-		alSym("apply"),
-		alSym("read-file"),
-		alSym("mmap-file"),
-		alSym("write-file"),
-		alSym("write-stdout"),
-		alSym("append-file"),
-		alSym("read-line"),
-		alSym("cli-args"),
-		alSym("format-sexp"),
-		alSym("format-program"),
-		alSym("parse-lisp"),
-		alSym("print"),
-		alSym("print-err"),
-		alSym("error"),
-	})
-	m2 := xaeRegBuiltins(m1, []any{
-		alSym("vec"),
-		alSym("vec-ref"),
-		alSym("vec-set"),
-		alSym("vec-len"),
-		alSym("vecp"),
-		alSym("make-map"),
-		alSym("map-get"),
-		alSym("map-put"),
-		alSym("map-del"),
-		alSym("map-has"),
-		alSym("map-len"),
-		alSym("map-keys"),
-		alSym("mapp"),
-		alSym("bytes-byte"),
-		alSym("bytes-u32"),
-		alSym("bytes-u64"),
-		alSym("bytes-concat"),
-		alSym("bytes-patch-u32"),
-		alSym("bytes-write-file"),
-		alSym("bytes-u32-at"),
-		alSym("bytes-u64-at"),
-		alSym("char-code-at"),
-		alSym("string-eq-at"),
-		alSym("string-find"),
-		alSym("string-join"),
-		alSym("fx+"),
-		alSym("fx-"),
-		alSym("fx*"),
-		alSym("fx/"),
-		alSym("fxmod"),
-		alSym("fx<"),
-		alSym("fx>"),
-		alSym("fx<="),
-		alSym("fx>="),
-		alSym("fx="),
-		alSym("fxand"),
-		alSym("fxor"),
-		alSym("fxxor"),
-		alSym("fxshl"),
-		alSym("fxshr"),
-		alSym("spawn"),
-		alSym("self"),
-		alSym("pidp"),
-		alSym("make-pid"),
-		alSym("send"),
-		alSym("recv"),
-		alSym("recv-timeout"),
-		alSym("monitor"),
-		alSym("node-listen"),
-		alSym("node-connect"),
-		alSym("xa-jit-call"),
-		alSym("sys-argv"),
-		alSym("sys-stat"),
-		alSym("sys-lstat"),
-		alSym("sys-readlink"),
-		alSym("sys-getcwd"),
-		alSym("sys-mkdir"),
-		alSym("sys-rename"),
-		alSym("sys-unlink"),
-		alSym("sys-time-ns"),
-		alSym("sys-readdir"),
-		alSym("sys-exec"),
-		alSym("proc-spawn"),
-		alSym("proc-write"),
-		alSym("proc-read-line"),
-		alSym("proc-wait"),
-		alSym("pmap"),
-		alSym("pmap-vec"),
-		alSym("pfold"),
-		alSym("force"),
-		alSym("futurep"),
-		alSym("bytes-skip-ws"),
-		alSym("bytes-scan-atom"),
-		alSym("bytes-find-byte"),
-		alSym("bytes-i64-at"),
-		alSym("slice"),
-		alSym("slicep"),
-		alSym("slice-len"),
-		alSym("slice-ref"),
-		alSym("slice-to-string"),
-		alSym("slice-to-symbol"),
-		alSym("slice-eq"),
-		alSym("map-from-pairs"),
-		alSym("map-merge"),
-		alSym("f64-vec-from-list"),
-		alSym("f64-vec-len"),
-		alSym("f64-vec-ref"),
-		alSym("f64-vec-set"),
-		alSym("f64-vec-dot"),
-		alSym("f64-vec-add"),
-		alSym("f64-vec-mul"),
-		alSym("f64-vec-scale"),
-		alSym("f64-vec-sum"),
-		alSym("f64-vecp"),
-		alSym("f64-vec-axpy"),
-		alSym("i64-vec-make"),
-		alSym("i64-vec-from-list"),
-		alSym("i64-vec-len"),
-		alSym("i64-vec-ref"),
-		alSym("i64-vec-set"),
-		alSym("i64-vec-sum"),
-		alSym("i64-vecp"),
-		alSym("f32-vec-make"),
-		alSym("f32-vec-from-list"),
-		alSym("f32-vecp"),
-		alSym("f32-vec-len"),
-		alSym("f32-vec-ref"),
-		alSym("f32-vec-set"),
-		alSym("f32-vec-dot"),
-		alSym("f32-vec-add"),
-		alSym("f32-vec-scale"),
-		alSym("f32-vec-sum"),
-		alSym("i32-vec-make"),
-		alSym("i32-vec-from-list"),
-		alSym("i32-vecp"),
-		alSym("i32-vec-len"),
-		alSym("i32-vec-ref"),
-		alSym("i32-vec-set"),
-		alSym("i32-vec-add"),
-		alSym("i32-vec-dot"),
-		alSym("i32-vec-sum"),
-		alSym("u8-vec-make"),
-		alSym("u8-vec-from-list"),
-		alSym("u8-vecp"),
-		alSym("u8-vec-len"),
-		alSym("u8-vec-ref"),
-		alSym("u8-vec-set"),
-		alSym("u8-vec-find"),
-		alSym("u8-vec-sum"),
-		alSym("f64"),
-		alSym("f64->int"),
-		alSym("f64->str"),
-		alSym("f64p"),
-		alSym("f64+"),
-		alSym("f64-"),
-		alSym("f64*"),
-		alSym("f64/"),
-		alSym("f64sqrt"),
-		alSym("f64<"),
-		alSym("f64>"),
-		alSym("f64="),
-		alSym("pvec-empty"),
-		alSym("pvecp"),
-		alSym("pvec-len"),
-		alSym("pvec-ref"),
-		alSym("pvec-set"),
-		alSym("pvec-push"),
-		alSym("xa-pvec-ok-p"),
-		alSym("xa-pvec-len"),
-		alSym("xa-pvec-ref"),
-		alSym("xa-std-parse-lisp-try"),
-		alSym("map"),
-		alSym("len"),
-		alSym("at"),
-		alSym("put"),
-		alSym("str"),
-		alSym("sym"),
-		alSym("int"),
-		alSym("cat"),
-		alSym("sub"),
-		alSym("byte"),
-		alSym("xa-try"),
-		alSym("get"),
-		alSym("has"),
-		alSym("del"),
-		alSym("map-get-or"),
-		alSym("get-or"),
-		alSym("vec-get-or"),
-		alSym("pvec-get-or"),
-		alSym("list-head-or"),
-		alSym("try-parse-lisp"),
-	})
+	m1 := xaeRegBuiltins(
+		m0,
+		[]any{
+			alSym("cons"),
+			alSym("car"),
+			alSym("cdr"),
+			alSym("cadr"),
+			alSym("cddr"),
+			alSym("caar"),
+			alSym("cdar"),
+			alSym("list"),
+			alSym("null"),
+			alSym("not"),
+			alSym("pairp"),
+			alSym("symbolp"),
+			alSym("stringp"),
+			alSym("numberp"),
+			alSym("functionp"),
+			alSym("eq"),
+			alSym("equal"),
+			alSym("append"),
+			alSym("reverse"),
+			alSym("length"),
+			alSym("nth"),
+			alSym("elt"),
+			alSym("assoc"),
+			alSym("member"),
+			alSym("+"),
+			alSym("-"),
+			alSym("*"),
+			alSym("/"),
+			alSym("mod"),
+			alSym("<"),
+			alSym(">"),
+			alSym("<="),
+			alSym(">="),
+			alSym("="),
+			alSym("string-length"),
+			alSym("string-ref"),
+			alSym("substring"),
+			alSym("string-append"),
+			alSym("string-downcase"),
+			alSym("sha256"),
+			alSym("hmac-sha256"),
+			alSym("char-code"),
+			alSym("string-to-symbol"),
+			alSym("symbol-to-string"),
+			alSym("string-to-number"),
+			alSym("number-to-string"),
+			alSym("funcall"),
+			alSym("apply"),
+			alSym("read-file"),
+			alSym("mmap-file"),
+			alSym("write-file"),
+			alSym("write-stdout"),
+			alSym("append-file"),
+			alSym("read-line"),
+			alSym("cli-args"),
+			alSym("format-sexp"),
+			alSym("format-program"),
+			alSym("parse-lisp"),
+			alSym("print"),
+			alSym("print-err"),
+			alSym("error"),
+		},
+	)
+	m2 := xaeRegBuiltins(
+		m1,
+		[]any{
+			alSym("vec"),
+			alSym("vec-ref"),
+			alSym("vec-set"),
+			alSym("vec-len"),
+			alSym("vecp"),
+			alSym("make-map"),
+			alSym("map-get"),
+			alSym("map-put"),
+			alSym("map-del"),
+			alSym("map-has"),
+			alSym("map-len"),
+			alSym("map-keys"),
+			alSym("mapp"),
+			alSym("bytes-byte"),
+			alSym("bytes-u32"),
+			alSym("bytes-u64"),
+			alSym("bytes-concat"),
+			alSym("bytes-patch-u32"),
+			alSym("bytes-write-file"),
+			alSym("bytes-u32-at"),
+			alSym("bytes-u64-at"),
+			alSym("char-code-at"),
+			alSym("string-eq-at"),
+			alSym("string-find"),
+			alSym("string-join"),
+			alSym("fx+"),
+			alSym("fx-"),
+			alSym("fx*"),
+			alSym("fx/"),
+			alSym("fxmod"),
+			alSym("fx<"),
+			alSym("fx>"),
+			alSym("fx<="),
+			alSym("fx>="),
+			alSym("fx="),
+			alSym("fxand"),
+			alSym("fxor"),
+			alSym("fxxor"),
+			alSym("fxshl"),
+			alSym("fxshr"),
+			alSym("spawn"),
+			alSym("self"),
+			alSym("pidp"),
+			alSym("make-pid"),
+			alSym("send"),
+			alSym("recv"),
+			alSym("recv-timeout"),
+			alSym("monitor"),
+			alSym("node-listen"),
+			alSym("node-connect"),
+			alSym("xa-jit-call"),
+			alSym("sys-argv"),
+			alSym("sys-stat"),
+			alSym("sys-lstat"),
+			alSym("sys-readlink"),
+			alSym("sys-getcwd"),
+			alSym("sys-mkdir"),
+			alSym("sys-rename"),
+			alSym("sys-unlink"),
+			alSym("sys-time-ns"),
+			alSym("sys-readdir"),
+			alSym("sys-exec"),
+			alSym("proc-spawn"),
+			alSym("proc-write"),
+			alSym("proc-read-line"),
+			alSym("proc-wait"),
+			alSym("pmap"),
+			alSym("pmap-vec"),
+			alSym("pfold"),
+			alSym("force"),
+			alSym("futurep"),
+			alSym("bytes-skip-ws"),
+			alSym("bytes-scan-atom"),
+			alSym("bytes-find-byte"),
+			alSym("bytes-i64-at"),
+			alSym("slice"),
+			alSym("slicep"),
+			alSym("slice-len"),
+			alSym("slice-ref"),
+			alSym("slice-to-string"),
+			alSym("slice-to-symbol"),
+			alSym("slice-eq"),
+			alSym("map-from-pairs"),
+			alSym("map-merge"),
+			alSym("f64-vec-from-list"),
+			alSym("f64-vec-len"),
+			alSym("f64-vec-ref"),
+			alSym("f64-vec-set"),
+			alSym("f64-vec-dot"),
+			alSym("f64-vec-add"),
+			alSym("f64-vec-mul"),
+			alSym("f64-vec-scale"),
+			alSym("f64-vec-sum"),
+			alSym("f64-vecp"),
+			alSym("f64-vec-axpy"),
+			alSym("i64-vec-make"),
+			alSym("i64-vec-from-list"),
+			alSym("i64-vec-len"),
+			alSym("i64-vec-ref"),
+			alSym("i64-vec-set"),
+			alSym("i64-vec-sum"),
+			alSym("i64-vecp"),
+			alSym("f32-vec-make"),
+			alSym("f32-vec-from-list"),
+			alSym("f32-vecp"),
+			alSym("f32-vec-len"),
+			alSym("f32-vec-ref"),
+			alSym("f32-vec-set"),
+			alSym("f32-vec-dot"),
+			alSym("f32-vec-add"),
+			alSym("f32-vec-scale"),
+			alSym("f32-vec-sum"),
+			alSym("i32-vec-make"),
+			alSym("i32-vec-from-list"),
+			alSym("i32-vecp"),
+			alSym("i32-vec-len"),
+			alSym("i32-vec-ref"),
+			alSym("i32-vec-set"),
+			alSym("i32-vec-add"),
+			alSym("i32-vec-dot"),
+			alSym("i32-vec-sum"),
+			alSym("u8-vec-make"),
+			alSym("u8-vec-from-list"),
+			alSym("u8-vecp"),
+			alSym("u8-vec-len"),
+			alSym("u8-vec-ref"),
+			alSym("u8-vec-set"),
+			alSym("u8-vec-find"),
+			alSym("u8-vec-sum"),
+			alSym("f64"),
+			alSym("f64->int"),
+			alSym("f64->str"),
+			alSym("f64p"),
+			alSym("f64+"),
+			alSym("f64-"),
+			alSym("f64*"),
+			alSym("f64/"),
+			alSym("f64sqrt"),
+			alSym("f64<"),
+			alSym("f64>"),
+			alSym("f64="),
+			alSym("pvec-empty"),
+			alSym("pvecp"),
+			alSym("pvec-len"),
+			alSym("pvec-ref"),
+			alSym("pvec-set"),
+			alSym("pvec-push"),
+			alSym("xa-pvec-ok-p"),
+			alSym("xa-pvec-len"),
+			alSym("xa-pvec-ref"),
+			alSym("xa-std-parse-lisp-try"),
+			alSym("map"),
+			alSym("len"),
+			alSym("at"),
+			alSym("put"),
+			alSym("str"),
+			alSym("sym"),
+			alSym("int"),
+			alSym("cat"),
+			alSym("sub"),
+			alSym("byte"),
+			alSym("xa-try"),
+			alSym("get"),
+			alSym("has"),
+			alSym("del"),
+			alSym("map-get-or"),
+			alSym("get-or"),
+			alSym("vec-get-or"),
+			alSym("pvec-get-or"),
+			alSym("list-head-or"),
+			alSym("try-parse-lisp"),
+		},
+	)
 	return []any{
 		m2,
 		0,
@@ -15341,44 +16101,47 @@ func xaeDelSyms[K any, V any](m map[K]V, syms []K) map[K]V {
 // Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
 func xaeMakePureEnv() []any {
 	env := xaeMakeEnvEx(nil)
-	bm := xaeDelSyms(xaeGenvBindings(env), []any{
-		alSym("read-file"),
-		alSym("mmap-file"),
-		alSym("write-file"),
-		alSym("write-stdout"),
-		alSym("append-file"),
-		alSym("read-line"),
-		alSym("cli-args"),
-		alSym("print"),
-		alSym("print-err"),
-		alSym("bytes-write-file"),
-		alSym("spawn"),
-		alSym("self"),
-		alSym("make-pid"),
-		alSym("send"),
-		alSym("recv"),
-		alSym("recv-timeout"),
-		alSym("monitor"),
-		alSym("node-listen"),
-		alSym("node-connect"),
-		alSym("xa-jit-call"),
-		alSym("sys-argv"),
-		alSym("sys-stat"),
-		alSym("sys-lstat"),
-		alSym("sys-readlink"),
-		alSym("sys-getcwd"),
-		alSym("sys-mkdir"),
-		alSym("sys-rename"),
-		alSym("sys-unlink"),
-		alSym("sys-time-ns"),
-		alSym("sys-readdir"),
-		alSym("sys-exec"),
-		alSym("proc-spawn"),
-		alSym("proc-write"),
-		alSym("proc-read-line"),
-		alSym("proc-wait"),
-		alSym("xa-try"),
-	})
+	bm := xaeDelSyms(
+		xaeGenvBindings(env),
+		[]any{
+			alSym("read-file"),
+			alSym("mmap-file"),
+			alSym("write-file"),
+			alSym("write-stdout"),
+			alSym("append-file"),
+			alSym("read-line"),
+			alSym("cli-args"),
+			alSym("print"),
+			alSym("print-err"),
+			alSym("bytes-write-file"),
+			alSym("spawn"),
+			alSym("self"),
+			alSym("make-pid"),
+			alSym("send"),
+			alSym("recv"),
+			alSym("recv-timeout"),
+			alSym("monitor"),
+			alSym("node-listen"),
+			alSym("node-connect"),
+			alSym("xa-jit-call"),
+			alSym("sys-argv"),
+			alSym("sys-stat"),
+			alSym("sys-lstat"),
+			alSym("sys-readlink"),
+			alSym("sys-getcwd"),
+			alSym("sys-mkdir"),
+			alSym("sys-rename"),
+			alSym("sys-unlink"),
+			alSym("sys-time-ns"),
+			alSym("sys-readdir"),
+			alSym("sys-exec"),
+			alSym("proc-spawn"),
+			alSym("proc-write"),
+			alSym("proc-read-line"),
+			alSym("proc-wait"),
+			alSym("xa-try"),
+		},
+	)
 	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))
 }
 
@@ -15500,41 +16263,50 @@ func xaeAssertErr(label any, src any, genv any) any {
 func xaeTestVec() any {
 	env := xaeMakeEnv()
 	return alAnd(
-		xaeAssertRun("vec-main", "(let* ((v0 #())\n                (v1 #(1 2 3))\n                (v2 (vec 1 2 3))\n                (v3 (vec-set v1 1 99))\n                (v4 (vec-set v1 -1 77))\n                (nested #(1 (a #(2 3)) \"hi\")))\n           (list\n             (vecp v0) (vecp v1) (vecp '(1 2)) (vecp nil)\n             (if v0 'truthy 'falsy)\n             (vec-len v0) (vec-len v1)\n             (length v1) (elt v1 1) (elt v1 -1)\n             (vec-ref v1 0) (vec-ref v1 2) (vec-ref v1 -1) (vec-ref v1 -3)\n             (vec-ref v3 1) (vec-ref v1 1)\n             (vec-ref v4 2) (vec-ref v1 2)\n             (equal v1 v2) (eq v1 v2) (eq v1 v1)\n             (equal nested (vec 1 (list 'a (vec 2 3)) \"hi\"))\n             (equal '#(a b) (vec 'a 'b))\n             (format-sexp v0)\n             (format-sexp v1)\n             (format-sexp nested)\n             (format-sexp (list v0 v1))\n             (format-sexp (cons v1 v0))\n             (car (cdr (assoc #(1 2) (list (list #(1 2) 'found) (list #(3 4) 'other)))))\n             (not (null (member #(2 3) (list #(1 2) #(2 3)))))))", []any{
-			true,
-			true,
-			nil,
-			nil,
-			alSym("truthy"),
-			0,
-			3,
-			3,
-			2,
-			3,
-			1,
-			3,
-			3,
-			1,
-			99,
-			2,
-			77,
-			3,
-			true,
-			nil,
-			true,
-			true,
-			true,
-			"#()",
-			"#(1 2 3)",
-			"#(1 (a #(2 3)) \"hi\")",
-			"(#() #(1 2 3))",
-			"(#(1 2 3) . #())",
-			alSym("found"),
-			true,
-		}, env),
+		xaeAssertRun(
+			"vec-main",
+			"(let* ((v0 #())\n                (v1 #(1 2 3))\n                (v2 (vec 1 2 3))\n                (v3 (vec-set v1 1 99))\n                (v4 (vec-set v1 -1 77))\n                (nested #(1 (a #(2 3)) \"hi\")))\n           (list\n             (vecp v0) (vecp v1) (vecp '(1 2)) (vecp nil)\n             (if v0 'truthy 'falsy)\n             (vec-len v0) (vec-len v1)\n             (length v1) (elt v1 1) (elt v1 -1)\n             (vec-ref v1 0) (vec-ref v1 2) (vec-ref v1 -1) (vec-ref v1 -3)\n             (vec-ref v3 1) (vec-ref v1 1)\n             (vec-ref v4 2) (vec-ref v1 2)\n             (equal v1 v2) (eq v1 v2) (eq v1 v1)\n             (equal nested (vec 1 (list 'a (vec 2 3)) \"hi\"))\n             (equal '#(a b) (vec 'a 'b))\n             (format-sexp v0)\n             (format-sexp v1)\n             (format-sexp nested)\n             (format-sexp (list v0 v1))\n             (format-sexp (cons v1 v0))\n             (car (cdr (assoc #(1 2) (list (list #(1 2) 'found) (list #(3 4) 'other)))))\n             (not (null (member #(2 3) (list #(1 2) #(2 3)))))))",
+			[]any{
+				true,
+				true,
+				nil,
+				nil,
+				alSym("truthy"),
+				0,
+				3,
+				3,
+				2,
+				3,
+				1,
+				3,
+				3,
+				1,
+				99,
+				2,
+				77,
+				3,
+				true,
+				nil,
+				true,
+				true,
+				true,
+				"#()",
+				"#(1 2 3)",
+				"#(1 (a #(2 3)) \"hi\")",
+				"(#() #(1 2 3))",
+				"(#(1 2 3) . #())",
+				alSym("found"),
+				true,
+			},
+			env,
+		),
 		func() any {
 			return alAnd(
-				xaeAssertOk("vec-quote-fmt", xaeFormatSexp(alHead(xaeParseLisp("'#(1 2 #(3))"))), "'#(1 2 #(3))"),
+				xaeAssertOk(
+					"vec-quote-fmt",
+					xaeFormatSexp(alHead(xaeParseLisp("'#(1 2 #(3))"))),
+					"'#(1 2 #(3))",
+				),
 				func() any {
 					return alAnd(
 						xaeAssertRun("vec-quote-eval", "'#(1 2 #(3))", []any{1, 2, []any{3}}, xaeMakeEnv()),
@@ -15582,30 +16354,38 @@ func xaeTestVec() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestMv() any {
 	env := xaeMakeEnv()
-	ok1, env1 := xaeAssertRunEx("mv-main", "(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1)))", []any{
-	[]any{3, 2},
-	[]any{10, 11, 12, 13},
-	[]any{nil, nil},
-	[]any{42, nil, nil},
-	[]any{10, 11},
-	[]any{2, 1, nil, nil, nil},
-	[]any{99, nil},
-	alSym("discarded"),
-	13,
-	3,
-	alSym("good"),
-	alSym("good"),
-	88,
-	2,
-	7,
-	[]any{5, 0, 5},
-	[]any{-1, -2, -3},
-	[]any{4, 8, 12},
-	[]any{3, 5},
-	[]any{11, 22, 33},
-	[]any{44, 55, 66},
-	[]any{0, 200010000, 200010001},
-}, env)
+	ok1, env1 := xaeAssertRunEx(
+	"mv-main",
+	"(defun divmod (a b) (values (/ a b) (mod a b)))\n         (defun quad (x) (values x (+ x 1) (+ x 2) (+ x 3)))\n         (defun tail-chain (flag x)\n           (if flag\n             (let ((y (+ x 10)))\n               (let* ((z (+ y 5)))\n                 (progn\n                   (+ 1 1)\n                   (cond\n                     ((= x 0) (values 0 0 0))\n                     (t (mv-let (q r) (divmod z 4) (values q r (+ q r))))))))\n             (values -1 -2 -3)))\n         (defun tco-mv (n acc)\n           (if (= n 0)\n             (values n acc (+ acc 1))\n             (tco-mv (- n 1) (+ acc n))))\n         (defun catch-mv (k)\n           (catch-return\n             (if (= k 1) (return-val (values 11 22 33)) nil)\n             (values 44 55 66)))\n         (list\n           (mv-let (q r) (divmod 17 5) (list q r))\n           (mv-let (a b c d) (quad 10) (list a b c d))\n           (mv-let (a b) (values) (list a b))\n           (mv-let (a b c) (values 42) (list a b c))\n           (mv-let (a b) (quad 10) (list a b))\n           (mv-let (a b c d e) (divmod 7 3) (list a b c d e))\n           (mv-let (a b) 99 (list a b))\n           (mv-let () (divmod 9 2) 'discarded)\n           (+ (divmod 17 5) 10)\n           (let ((x (divmod 17 5))) x)\n           (if (values nil 123) 'bad 'good)\n           (if (values 1 nil) 'good 'bad)\n           ((lambda (s) s) (values 88 99))\n           (and (values 1 nil) (values 2 3))\n           (or (values nil 5) (values 7 8))\n           (mv-let (a b c) (tail-chain t 5) (list a b c))\n           (mv-let (a b c) (tail-chain nil 5) (list a b c))\n           (mv-let (a b c) (funcall (lambda (k) (values k (* k 2) (* k 3))) 4) (list a b c))\n           (mv-let (q r) (apply divmod '(23 6)) (list q r))\n           (mv-let (x y z) (catch-mv 1) (list x y z))\n           (mv-let (x y z) (catch-mv 0) (list x y z))\n           (mv-let (z s s1) (tco-mv 20000 0) (list z s s1))\n           (let ((x 1)) (let ((x (values 2 3)) (y x)) (list x y)))\n           (let* ((x 1) (y (values (+ x 1) 3)) (x y)) (list x y))\n           (let ((x 1)) (par-let ((x (values 2 3)) (y x)) (list x y))))",
+	[]any{
+		[]any{3, 2},
+		[]any{10, 11, 12, 13},
+		[]any{nil, nil},
+		[]any{42, nil, nil},
+		[]any{10, 11},
+		[]any{2, 1, nil, nil, nil},
+		[]any{99, nil},
+		alSym("discarded"),
+		13,
+		3,
+		alSym("good"),
+		alSym("good"),
+		88,
+		2,
+		7,
+		[]any{5, 0, 5},
+		[]any{-1, -2, -3},
+		[]any{4, 8, 12},
+		[]any{3, 5},
+		[]any{11, 22, 33},
+		[]any{44, 55, 66},
+		[]any{0, 200010000, 200010001},
+		[]any{2, 1},
+		[]any{2, 2},
+		[]any{2, 1},
+	},
+	env,
+)
 	return alAnd(
 		ok1,
 		func() any {
@@ -15633,42 +16413,47 @@ func xaeTestFx() any {
 	max61 := 1152921504606846975
 	min61 := -1152921504606846976
 	return alAnd(
-		xaeAssertRun("fx-main", "(list\n           (fx+ 10 25)\n           (fx+ 1152921504606846975 1)\n           (fx- -1152921504606846976 1)\n           (fx- 42)\n           (fx- -1152921504606846976)\n           (fx* 1152921504606846975 2)\n           (fx/ -7 2)\n           (fxmod -7 2)\n           (fx/ 7 -2)\n           (fxmod 7 -2)\n           (fx< -5 3) (fx< 3 -5)\n           (fx> 5 3) (fx> 3 5)\n           (fx<= 3 3) (fx<= 4 3)\n           (fx>= 3 3) (fx>= 2 3)\n           (fx= 7 7) (fx= 7 8)\n           (fxand -1 255)\n           (fxand 12 10)\n           (fxor 12 10)\n           (fxxor 12 10)\n           (fxxor -1 0)\n           (fxshl 1 60)\n           (fxshl 1 61)\n           (fxshl 1 64)\n           (fxshr -16 2)\n           (fxshr -1 60)\n           (fxshr -1152921504606846976 60)\n           (fxshr 1152921504606846975 59)\n           (funcall fx- 19)\n           (funcall fx- 19 7))", []any{
-			35,
-			min61,
-			max61,
-			-42,
-			min61,
-			-2,
-			-4,
-			1,
-			-4,
-			-1,
-			true,
-			nil,
-			true,
-			nil,
-			true,
-			nil,
-			true,
-			nil,
-			true,
-			nil,
-			255,
-			8,
-			14,
-			6,
-			-1,
-			min61,
-			0,
-			1,
-			-4,
-			-1,
-			-1,
-			1,
-			-19,
-			12,
-		}, xaeMakeEnv()),
+		xaeAssertRun(
+			"fx-main",
+			"(list\n           (fx+ 10 25)\n           (fx+ 1152921504606846975 1)\n           (fx- -1152921504606846976 1)\n           (fx- 42)\n           (fx- -1152921504606846976)\n           (fx* 1152921504606846975 2)\n           (fx/ -7 2)\n           (fxmod -7 2)\n           (fx/ 7 -2)\n           (fxmod 7 -2)\n           (fx< -5 3) (fx< 3 -5)\n           (fx> 5 3) (fx> 3 5)\n           (fx<= 3 3) (fx<= 4 3)\n           (fx>= 3 3) (fx>= 2 3)\n           (fx= 7 7) (fx= 7 8)\n           (fxand -1 255)\n           (fxand 12 10)\n           (fxor 12 10)\n           (fxxor 12 10)\n           (fxxor -1 0)\n           (fxshl 1 60)\n           (fxshl 1 61)\n           (fxshl 1 64)\n           (fxshr -16 2)\n           (fxshr -1 60)\n           (fxshr -1152921504606846976 60)\n           (fxshr 1152921504606846975 59)\n           (funcall fx- 19)\n           (funcall fx- 19 7))",
+			[]any{
+				35,
+				min61,
+				max61,
+				-42,
+				min61,
+				-2,
+				-4,
+				1,
+				-4,
+				-1,
+				true,
+				nil,
+				true,
+				nil,
+				true,
+				nil,
+				true,
+				nil,
+				true,
+				nil,
+				255,
+				8,
+				14,
+				6,
+				-1,
+				min61,
+				0,
+				1,
+				-4,
+				-1,
+				-1,
+				1,
+				-19,
+				12,
+			},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
 				xaeAssertErr("fx-div0", "(fx/ 1 0)", xaeMakeEnv()),
@@ -15688,65 +16473,80 @@ func xaeTestFx() any {
 // Suite 4: Dispatch Special Form (case)
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestCase() any {
-	return xaeAssertRun("case-main", "(defun bump (x) (send (self) 'key-eval) x)\n     (let ((r1 (case (bump 2) ((1) 'one) ((2 3) 'two-or-three) (else 'other)))\n           (eval-count (if (and (equal (recv-timeout 0) '(ok . key-eval)) (null (recv-timeout 0))) 1 0))\n           (r2 (case 'beta ((alpha) 1) ((beta gamma) 2) (t 3)))\n           (r3 (case \"hi\" ((\"lo\") 10) ((\"mid\" \"hi\") 20) (else 30)))\n           (r4 (case 999 ((1 2) 'a) (else 'fallback-else)))\n           (r5 (case 999 ((1 2) 'a) (t 'fallback-t)))\n           (r6 (case 999 ((1 2) 'a) ((3 4) 'b)))\n           (r7 (case #(1 2) ((#(1 2)) 'vec-hit) (else 'miss)))\n           (r8 (case 't (((1) 2) 'no) ((t) 'matched-t-sym) (else 'miss)))\n           (r9 (mv-let (a b) (case 1 ((1) (values 10 20)) (else (values 0 0))) (list a b)))\n           (r10 (case nil (() 'empty-list-no-match) ((nil) 'matched-nil) (else 'miss)))\n           (r11 (case 0 (0 'single-zero) (1 'single-one) (else 'miss))))\n       (list eval-count r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11))", []any{
-		1,
-		alSym("two-or-three"),
-		2,
-		20,
-		alSym("fallback-else"),
-		alSym("fallback-t"),
-		nil,
-		alSym("vec-hit"),
-		alSym("matched-t-sym"),
-		[]any{10, 20},
-		alSym("matched-nil"),
-		alSym("single-zero"),
-	}, xaeMakeEnv())
+	return xaeAssertRun(
+		"case-main",
+		"(defun bump (x) (send (self) 'key-eval) x)\n     (let ((r1 (case (bump 2) ((1) 'one) ((2 3) 'two-or-three) (else 'other)))\n           (eval-count (if (and (equal (recv-timeout 0) '(ok . key-eval)) (null (recv-timeout 0))) 1 0))\n           (r2 (case 'beta ((alpha) 1) ((beta gamma) 2) (t 3)))\n           (r3 (case \"hi\" ((\"lo\") 10) ((\"mid\" \"hi\") 20) (else 30)))\n           (r4 (case 999 ((1 2) 'a) (else 'fallback-else)))\n           (r5 (case 999 ((1 2) 'a) (t 'fallback-t)))\n           (r6 (case 999 ((1 2) 'a) ((3 4) 'b)))\n           (r7 (case #(1 2) ((#(1 2)) 'vec-hit) (else 'miss)))\n           (r8 (case 't (((1) 2) 'no) ((t) 'matched-t-sym) (else 'miss)))\n           (r9 (mv-let (a b) (case 1 ((1) (values 10 20)) (else (values 0 0))) (list a b)))\n           (r10 (case nil (() 'empty-list-no-match) ((nil) 'matched-nil) (else 'miss)))\n           (r11 (case 0 (0 'single-zero) (1 'single-one) (else 'miss))))\n       (list eval-count r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11))",
+		[]any{
+			1,
+			alSym("two-or-three"),
+			2,
+			20,
+			alSym("fallback-else"),
+			alSym("fallback-t"),
+			nil,
+			alSym("vec-hit"),
+			alSym("matched-t-sym"),
+			[]any{10, 20},
+			alSym("matched-nil"),
+			alSym("single-zero"),
+		},
+		xaeMakeEnv(),
+	)
 }
 
 // Suite 5: Pure Immutable Persistent Maps (pmap)
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestPmap() any {
 	return alAnd(
-		xaeAssertRun("pmap-main", "(let* ((m0 (make-map))\n              (m1 (map-put m0 42 \"forty-two\"))\n              (m2 (map-put m1 \"str-key\" 100))\n              (m3 (map-put m2 'sym-key 'sym-val))\n              (m4 (map-put m3 (list 1 2) 'pair-val))\n              (m5 (map-put m4 #(3 4) 'vec-val))\n              (m6 (map-put m5 'nil-val-key nil))\n              (m7 (map-put m6 (list 1 2) 'pair-val-2))\n              (m8 (map-del m7 'sym-key))\n              (m9 (map-del m8 'sym-key))\n              (branch-a (map-put m1 'k 'a))\n              (branch-b (map-put m1 'k 'b))\n              (ord1 (map-put (map-put (map-put (make-map) 'a 1) 'b 2) #(9) '(x y)))\n              (ord2 (map-del (map-put (map-put (map-put (map-put (make-map) #(9) '(x y)) 'b 2) 'tmp 99) 'a 1) 'tmp))\n              (outer (map-put (make-map) ord1 'found-map-key))\n              (pid-map (map-put (make-map) (make-pid 2 7) 'pid-val))\n              (ks (map-keys m8)))\n         (list\n           (mapp m0) (mapp nil) (mapp '(1 2)) (if m0 'truthy 'falsy)\n           (format-sexp m0) (format-sexp m6) (format-sexp (list m8))\n           (map-len m0) (map-has m0 42)\n           (map-len m1) (map-get m1 \"str-key\")\n           (map-get m6 (list 1 2)) (map-get m7 (list 1 2))\n           (map-get branch-a 'k) (map-get branch-b 'k) (map-has m1 'k)\n           (map-get m7 42)\n           (map-get m7 \"str-key\")\n           (map-get m7 (vec 3 4))\n           (map-has m7 'nil-val-key) (map-get m7 'nil-val-key)\n           (map-has m7 'absent) (map-get m7 'absent)\n           (map-len m7) (map-len m8) (map-len m9)\n           (map-has m7 'sym-key) (map-has m8 'sym-key)\n           (length ks) (not (null (member #(3 4) ks)))\n           (equal ord1 ord2)\n           (equal branch-a branch-b)\n           (map-get outer ord2)\n           (map-get pid-map (make-pid 2 7))))", []any{
-			true,
-			nil,
-			nil,
-			alSym("truthy"),
-			"#<map:0>",
-			"#<map:6>",
-			"(#<map:5>)",
-			0,
-			nil,
-			1,
-			nil,
-			alSym("pair-val"),
-			alSym("pair-val-2"),
-			alSym("a"),
-			alSym("b"),
-			nil,
-			"forty-two",
-			100,
-			alSym("vec-val"),
-			true,
-			nil,
-			nil,
-			nil,
-			6,
-			5,
-			5,
-			true,
-			nil,
-			5,
-			true,
-			true,
-			nil,
-			alSym("found-map-key"),
-			alSym("pid-val"),
-		}, xaeMakeEnv()),
+		xaeAssertRun(
+			"pmap-main",
+			"(let* ((m0 (make-map))\n              (m1 (map-put m0 42 \"forty-two\"))\n              (m2 (map-put m1 \"str-key\" 100))\n              (m3 (map-put m2 'sym-key 'sym-val))\n              (m4 (map-put m3 (list 1 2) 'pair-val))\n              (m5 (map-put m4 #(3 4) 'vec-val))\n              (m6 (map-put m5 'nil-val-key nil))\n              (m7 (map-put m6 (list 1 2) 'pair-val-2))\n              (m8 (map-del m7 'sym-key))\n              (m9 (map-del m8 'sym-key))\n              (branch-a (map-put m1 'k 'a))\n              (branch-b (map-put m1 'k 'b))\n              (ord1 (map-put (map-put (map-put (make-map) 'a 1) 'b 2) #(9) '(x y)))\n              (ord2 (map-del (map-put (map-put (map-put (map-put (make-map) #(9) '(x y)) 'b 2) 'tmp 99) 'a 1) 'tmp))\n              (outer (map-put (make-map) ord1 'found-map-key))\n              (pid-map (map-put (make-map) (make-pid 2 7) 'pid-val))\n              (ks (map-keys m8)))\n         (list\n           (mapp m0) (mapp nil) (mapp '(1 2)) (if m0 'truthy 'falsy)\n           (format-sexp m0) (format-sexp m6) (format-sexp (list m8))\n           (map-len m0) (map-has m0 42)\n           (map-len m1) (map-get m1 \"str-key\")\n           (map-get m6 (list 1 2)) (map-get m7 (list 1 2))\n           (map-get branch-a 'k) (map-get branch-b 'k) (map-has m1 'k)\n           (map-get m7 42)\n           (map-get m7 \"str-key\")\n           (map-get m7 (vec 3 4))\n           (map-has m7 'nil-val-key) (map-get m7 'nil-val-key)\n           (map-has m7 'absent) (map-get m7 'absent)\n           (map-len m7) (map-len m8) (map-len m9)\n           (map-has m7 'sym-key) (map-has m8 'sym-key)\n           (length ks) (not (null (member #(3 4) ks)))\n           (equal ord1 ord2)\n           (equal branch-a branch-b)\n           (map-get outer ord2)\n           (map-get pid-map (make-pid 2 7))))",
+			[]any{
+				true,
+				nil,
+				nil,
+				alSym("truthy"),
+				"#<map:0>",
+				"#<map:6>",
+				"(#<map:5>)",
+				0,
+				nil,
+				1,
+				nil,
+				alSym("pair-val"),
+				alSym("pair-val-2"),
+				alSym("a"),
+				alSym("b"),
+				nil,
+				"forty-two",
+				100,
+				alSym("vec-val"),
+				true,
+				nil,
+				nil,
+				nil,
+				6,
+				5,
+				5,
+				true,
+				nil,
+				5,
+				true,
+				true,
+				nil,
+				alSym("found-map-key"),
+				alSym("pid-val"),
+			},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
-				xaeAssertRun("pmap-stress", "(defun pmap-put-loop (m i n)\n         (if (fx>= i n) m\n           (pmap-put-loop (map-put m (list 'k i) (fx* i i)) (fx+ i 1) n)))\n       (defun pmap-del-loop (m j n)\n         (if (fx>= j n) m\n           (pmap-del-loop (map-del m (list 'k (fx* j 2))) (fx+ j 1) n)))\n       (let* ((snap (pmap-put-loop (make-map) 0 500))\n              (m (pmap-del-loop snap 0 250)))\n         (list (map-len snap) (map-len m)\n               (map-get snap '(k 0)) (map-has m '(k 0))\n               (map-get snap '(k 498)) (map-has m '(k 498))\n               (map-get m '(k 499)) (map-get snap '(k 499))\n               (length (map-keys m))))", []any{500, 250, 0, nil, 248004, nil, 249001, 249001, 250}, xaeMakeEnv()),
+				xaeAssertRun(
+					"pmap-stress",
+					"(defun pmap-put-loop (m i n)\n         (if (fx>= i n) m\n           (pmap-put-loop (map-put m (list 'k i) (fx* i i)) (fx+ i 1) n)))\n       (defun pmap-del-loop (m j n)\n         (if (fx>= j n) m\n           (pmap-del-loop (map-del m (list 'k (fx* j 2))) (fx+ j 1) n)))\n       (let* ((snap (pmap-put-loop (make-map) 0 500))\n              (m (pmap-del-loop snap 0 250)))\n         (list (map-len snap) (map-len m)\n               (map-get snap '(k 0)) (map-has m '(k 0))\n               (map-get snap '(k 498)) (map-has m '(k 498))\n               (map-get m '(k 499)) (map-get snap '(k 499))\n               (length (map-keys m))))",
+					[]any{500, 250, 0, nil, 248004, nil, 249001, 249001, 250},
+					xaeMakeEnv(),
+				),
 				func() any {
 					return alAnd(
 						xaeAssertErr("pmap-badtype", "(map-get '(1) 'a)", xaeMakeEnv()),
@@ -15771,28 +16571,33 @@ func xaeTestBytes() any {
 	tmp := alCat("/tmp/xae_bytes_", alStr(sysTimeNs()), ".bin")
 	code := alCat("(let* ((orig (bytes-concat (list (bytes-byte 127) \"ELF\" (bytes-u32 0) (bytes-u64 72623859790382856))))\n                         (patched (bytes-patch-u32 orig 4 -1))\n                         (w (bytes-write-file patched \"", tmp, "\" 493))\n                         (st (sys-stat \"", tmp, "\"))\n                         (raw (read-file \"", tmp, "\"))\n                         (code (bytes-concat (list (bytes-byte 72) (bytes-byte 137) (bytes-byte 229) (bytes-byte 195))))\n                         (raw-c3a9 (bytes-concat (list (bytes-byte 195) (bytes-byte 169)))))\n                    (list\n                      (string-length orig)\n                      (string-length patched)\n                      (char-code-at orig 4) (char-code-at orig 7)\n                      (char-code-at patched 4) (char-code-at patched 7)\n                      (equal orig patched)\n                      (bytes-u32-at orig 4)\n                      (bytes-u32-at patched 4)\n                      (bytes-u64-at patched 8)\n                      (equal raw patched)\n                      (fxand (nth 2 st) 511)\n                      (string-length code) (char-code-at code 0) (char-code-at code 3)\n                      (string-length raw-c3a9) (char-code-at raw-c3a9 0) (char-code-at raw-c3a9 1)\n                      (bytes-concat nil)\n                      w))")
 	ok := alAnd(
-		xaeAssertRun("bytes-main", code, []any{
-			16,
-			16,
-			0,
-			0,
-			255,
-			255,
-			nil,
-			0,
-			4294967295,
-			72623859790382856,
-			true,
-			493,
-			4,
-			72,
-			195,
-			2,
-			195,
-			169,
-			"",
-			true,
-		}, xaeMakeEnv()),
+		xaeAssertRun(
+			"bytes-main",
+			code,
+			[]any{
+				16,
+				16,
+				0,
+				0,
+				255,
+				255,
+				nil,
+				0,
+				4294967295,
+				72623859790382856,
+				true,
+				493,
+				4,
+				72,
+				195,
+				2,
+				195,
+				169,
+				"",
+				true,
+			},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
 				xaeAssertErr("bytes-patch-short", "(bytes-patch-u32 \"abc\" 0 1)", xaeMakeEnv()),
@@ -15835,7 +16640,12 @@ func xaeTestBytes() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestStr() any {
 	return alAnd(
-		xaeAssertRun("str-main", "(list\n         (char-code-at \"ABC\" 0)\n         (char-code-at \"ABC\" 2)\n         (char-code-at \"ABC\" -1)\n         (char-code-at \"ABC\" -3)\n         (string-eq-at \"hello world\" 0 \"hello\")\n         (string-eq-at \"hello world\" 6 \"world\")\n         (string-eq-at \"hello world\" 6 \"worlds\")\n         (string-eq-at \"hello world\" -1 \"h\")\n         (string-eq-at \"hello\" 5 \"\")\n         (string-eq-at \"hello\" 6 \"\")\n         (string-find \"abracadabra\" \"abra\" 0)\n         (string-find \"abracadabra\" \"abra\" 1)\n         (string-find \"abracadabra\" \"abra\" -10)\n         (string-find \"abracadabra\" \"xyz\" 0)\n         (string-find \"abracadabra\" \"abra\" 8)\n         (string-join '(\"a\" \"b\" \"c\") \"-\")\n         (string-join '(\"solo\") \",\")\n         (string-join nil \",\"))", []any{65, 67, 67, 65, true, true, nil, nil, true, nil, 0, 7, 0, -1, -1, "a-b-c", "solo", ""}, xaeMakeEnv()),
+		xaeAssertRun(
+			"str-main",
+			"(list\n         (char-code-at \"ABC\" 0)\n         (char-code-at \"ABC\" 2)\n         (char-code-at \"ABC\" -1)\n         (char-code-at \"ABC\" -3)\n         (string-eq-at \"hello world\" 0 \"hello\")\n         (string-eq-at \"hello world\" 6 \"world\")\n         (string-eq-at \"hello world\" 6 \"worlds\")\n         (string-eq-at \"hello world\" -1 \"h\")\n         (string-eq-at \"hello\" 5 \"\")\n         (string-eq-at \"hello\" 6 \"\")\n         (string-find \"abracadabra\" \"abra\" 0)\n         (string-find \"abracadabra\" \"abra\" 1)\n         (string-find \"abracadabra\" \"abra\" -10)\n         (string-find \"abracadabra\" \"xyz\" 0)\n         (string-find \"abracadabra\" \"abra\" 8)\n         (string-join '(\"a\" \"b\" \"c\") \"-\")\n         (string-join '(\"solo\") \",\")\n         (string-join nil \",\"))",
+			[]any{65, 67, 67, 65, true, true, nil, nil, true, nil, 0, 7, 0, -1, -1, "a-b-c", "solo", ""},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
 				xaeAssertErr("str-oob-pos", "(char-code-at \"ab\" 2)", xaeMakeEnv()),
@@ -15851,7 +16661,12 @@ func xaeTestStr() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestVis() any {
 	env := xaeMakeEnv()
-	ok1, env1 := xaeAssertRunEx("vis-main", "(export public-fn another-fn)\n         (defun-local secret-helper (x) (+ x 100))\n         (defun public-fn (x) (secret-helper (* x 2)))\n         (list (export foo bar) (public-fn 7) (secret-helper 5))", []any{nil, 114, 105}, env)
+	ok1, env1 := xaeAssertRunEx(
+	"vis-main",
+	"(export public-fn another-fn)\n         (defun-local secret-helper (x) (+ x 100))\n         (defun public-fn (x) (secret-helper (* x 2)))\n         (list (export foo bar) (public-fn 7) (secret-helper 5))",
+	[]any{nil, 114, 105},
+	env,
+)
 	return alAnd(
 		ok1,
 		func() any {
@@ -15891,21 +16706,51 @@ func xaeAssertErrMsg(label any, src any, substr any, genv any) any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestJit() any {
 	return alAnd(
-		xaeAssertRun("jit-main", "(defun outer-val () 999)\n       (let* ((prog '((defun outer-val () 1)\n                      (defun-local helper (a b) (fx+ a b))\n                      (export entry)\n                      (defun entry (v k)\n                        (mv-let (x y) (values (vec-ref v 0) (helper (vec-ref v 1) k))\n                          (let ((m (map-put (make-map) 'sum (fx+ x y))))\n                            (list x y (outer-val) (map-get m 'sum)))))))\n              (jit-res (xa-jit-call prog \"entry\" (list #(10 20) 5)))\n              (nested-jit (xa-jit-call\n                            '((defun run (n)\n                                (xa-jit-call '((defun sq (z) (* z z))) \"sq\" (list n))))\n                            \"run\"\n                            '(9)))\n              (sym-arg-jit (xa-jit-call '((defun id (x) x)) \"id\" '(hello))))\n         (list jit-res (outer-val) nested-jit sym-arg-jit))", []any{[]any{10, 25, 1, 35}, 999, 81, alSym("hello")}, xaeMakeEnv()),
+		xaeAssertRun(
+			"jit-main",
+			"(defun outer-val () 999)\n       (let* ((prog '((defun outer-val () 1)\n                      (defun-local helper (a b) (fx+ a b))\n                      (export entry)\n                      (defun entry (v k)\n                        (mv-let (x y) (values (vec-ref v 0) (helper (vec-ref v 1) k))\n                          (let ((m (map-put (make-map) 'sum (fx+ x y))))\n                            (list x y (outer-val) (map-get m 'sum)))))))\n              (jit-res (xa-jit-call prog \"entry\" (list #(10 20) 5)))\n              (nested-jit (xa-jit-call\n                            '((defun run (n)\n                                (xa-jit-call '((defun sq (z) (* z z))) \"sq\" (list n))))\n                            \"run\"\n                            '(9)))\n              (sym-arg-jit (xa-jit-call '((defun id (x) x)) \"id\" '(hello))))\n         (list jit-res (outer-val) nested-jit sym-arg-jit))",
+			[]any{[]any{10, 25, 1, 35}, 999, 81, alSym("hello")},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
-				xaeAssertErrMsg("jit-no-host-sys-exec", "(xa-jit-call '() \"sys-exec\" '((\"/bin/sh\" \"-c\" \"echo pwn\") \"\"))", "Unknown user function in xa-jit-call", xaeMakeEnv()),
+				xaeAssertErrMsg(
+					"jit-no-host-sys-exec",
+					"(xa-jit-call '() \"sys-exec\" '((\"/bin/sh\" \"-c\" \"echo pwn\") \"\"))",
+					"Unknown user function in xa-jit-call",
+					xaeMakeEnv(),
+				),
 				func() any {
 					return alAnd(
-						xaeAssertErrMsg("jit-no-host-read-file", "(xa-jit-call '() \"read-file\" '(\"/etc/passwd\"))", "Unknown user function in xa-jit-call", xaeMakeEnv()),
+						xaeAssertErrMsg(
+							"jit-no-host-read-file",
+							"(xa-jit-call '() \"read-file\" '(\"/etc/passwd\"))",
+							"Unknown user function in xa-jit-call",
+							xaeMakeEnv(),
+						),
 						func() any {
 							return alAnd(
-								xaeAssertErrMsg("jit-no-host-write-file", "(xa-jit-call '() \"write-file\" '(\"/tmp/xae_pwn_blocked\" \"x\"))", "Unknown user function in xa-jit-call", xaeMakeEnv()),
+								xaeAssertErrMsg(
+									"jit-no-host-write-file",
+									"(xa-jit-call '() \"write-file\" '(\"/tmp/xae_pwn_blocked\" \"x\"))",
+									"Unknown user function in xa-jit-call",
+									xaeMakeEnv(),
+								),
 								func() any {
 									return alAnd(
-										xaeAssertErrMsg("jit-no-defvar", "(xa-jit-call '((defvar myexec sys-exec)) \"myexec\" '((\"/bin/sh\" \"-c\" \"echo pwn\") \"\"))", "Pure error", xaeMakeEnv()),
+										xaeAssertErrMsg(
+											"jit-no-defvar",
+											"(xa-jit-call '((defvar myexec sys-exec)) \"myexec\" '((\"/bin/sh\" \"-c\" \"echo pwn\") \"\"))",
+											"Pure error",
+											xaeMakeEnv(),
+										),
 										func() any {
-											return xaeAssertErrMsg("jit-unknown-user-fn", "(xa-jit-call '((defun foo (x) x)) \"bar\" '(1))", "Unknown user function in xa-jit-call", xaeMakeEnv())
+											return xaeAssertErrMsg(
+												"jit-unknown-user-fn",
+												"(xa-jit-call '((defun foo (x) x)) \"bar\" '(1))",
+												"Unknown user function in xa-jit-call",
+												xaeMakeEnv(),
+											)
 										},
 									)
 								},
@@ -15923,38 +16768,43 @@ func xaeTestJit() any {
 func xaeTestActor() any {
 	env := xaeMakeEnv()
 	return alAnd(
-		xaeAssertRun("actor-main", "(defun worker-sq (reply-to tag n)\n           (send reply-to (list tag (self) (map-put (make-map) 'sq (fx* n n)))))\n         (defun waiter-normal (parent)\n           (send parent (cons 'ready (self)))\n           (let ((cmd (recv)))\n             (send parent (cons 'done cmd))))\n         (defun waiter-crash (parent)\n           (send parent (cons 'ready-crash (self)))\n           (recv)\n           (error \"intentional-actor-crash\"))\n         (defun collect-sq (cnt acc)\n           (if (fx>= cnt 4)\n             acc\n             (let ((msg (recv)))\n               (collect-sq (fx+ cnt 1)\n                 (map-put acc (car msg) (map-get (car (cdr (cdr msg))) 'sq))))))\n         (let* ((me (self))\n                (p-manual (make-pid 0 1))\n                (p-other (make-pid 3 42))\n                (s1 (send me 'ping))\n                (r1 (recv))\n                (s2 (send me nil))\n                (r2 (recv-timeout 500))\n                (s3 (send me 123))\n                (r3 (recv-timeout 500))\n                (r-to (recv-timeout 15))\n                (w1 (spawn worker-sq (list me 'w1 3)))\n                (w2 (spawn worker-sq (list me 'w2 4)))\n                (w3 (spawn worker-sq (list me 'w3 5)))\n                (w4 (spawn worker-sq (list me 'w4 6)))\n                (acc (collect-sq 0 (make-map))))\n           (let* ((pn (spawn waiter-normal (list me)))\n                  (rdy-n (recv))\n                  (m-ok-n (monitor pn)))\n             (send pn 'go)\n             (let* ((done-n (recv))\n                    (down-n (recv))\n                    (pe (spawn waiter-crash (list me)))\n                    (rdy-e (recv))\n                    (m-ok-e (monitor pe)))\n               (send pe 'boom)\n               (let* ((down-e (recv))\n                      (m-ok-dead (monitor pn))\n                      (down-dead (recv))\n                      (ghost (make-pid 0 9999))\n                      (m-ok-ghost (monitor ghost))\n                      (down-ghost (recv)))\n                 (list\n                   (pidp me) (pidp nil) (if me 'truthy 'falsy)\n                   (equal me p-manual) (equal me p-other)\n                   (format-sexp me) (format-sexp p-other)\n                   s1 r1 s2 r2 s3 r3 (format-sexp r3) r-to\n                   (map-get acc 'w1) (map-get acc 'w2) (map-get acc 'w3) (map-get acc 'w4)\n                   (equal (cdr rdy-n) pn) m-ok-n done-n\n                   (equal down-n (list 'down pn 'normal))\n                   (equal (cdr rdy-e) pe) m-ok-e\n                   (equal down-e (list 'down pe 'error))\n                   m-ok-dead (equal down-dead (list 'down pn 'noproc))\n                   m-ok-ghost (equal down-ghost (list 'down ghost 'noproc)))))))", []any{
-			true,
-			nil,
-			alSym("truthy"),
-			true,
-			nil,
-			"#<pid:0.1>",
-			"#<pid:3.42>",
-			alSym("ping"),
-			alSym("ping"),
-			nil,
-			alCons(alSym("ok"), nil),
-			123,
-			alCons(alSym("ok"), 123),
-			"(ok . 123)",
-			nil,
-			9,
-			16,
-			25,
-			36,
-			true,
-			true,
-			alCons(alSym("done"), alSym("go")),
-			true,
-			true,
-			true,
-			true,
-			true,
-			true,
-			true,
-			true,
-		}, env),
+		xaeAssertRun(
+			"actor-main",
+			"(defun worker-sq (reply-to tag n)\n           (send reply-to (list tag (self) (map-put (make-map) 'sq (fx* n n)))))\n         (defun waiter-normal (parent)\n           (send parent (cons 'ready (self)))\n           (let ((cmd (recv)))\n             (send parent (cons 'done cmd))))\n         (defun waiter-crash (parent)\n           (send parent (cons 'ready-crash (self)))\n           (recv)\n           (error \"intentional-actor-crash\"))\n         (defun collect-sq (cnt acc)\n           (if (fx>= cnt 4)\n             acc\n             (let ((msg (recv)))\n               (collect-sq (fx+ cnt 1)\n                 (map-put acc (car msg) (map-get (car (cdr (cdr msg))) 'sq))))))\n         (let* ((me (self))\n                (p-manual (make-pid 0 1))\n                (p-other (make-pid 3 42))\n                (s1 (send me 'ping))\n                (r1 (recv))\n                (s2 (send me nil))\n                (r2 (recv-timeout 500))\n                (s3 (send me 123))\n                (r3 (recv-timeout 500))\n                (r-to (recv-timeout 15))\n                (w1 (spawn worker-sq (list me 'w1 3)))\n                (w2 (spawn worker-sq (list me 'w2 4)))\n                (w3 (spawn worker-sq (list me 'w3 5)))\n                (w4 (spawn worker-sq (list me 'w4 6)))\n                (acc (collect-sq 0 (make-map))))\n           (let* ((pn (spawn waiter-normal (list me)))\n                  (rdy-n (recv))\n                  (m-ok-n (monitor pn)))\n             (send pn 'go)\n             (let* ((done-n (recv))\n                    (down-n (recv))\n                    (pe (spawn waiter-crash (list me)))\n                    (rdy-e (recv))\n                    (m-ok-e (monitor pe)))\n               (send pe 'boom)\n               (let* ((down-e (recv))\n                      (m-ok-dead (monitor pn))\n                      (down-dead (recv))\n                      (ghost (make-pid 0 9999))\n                      (m-ok-ghost (monitor ghost))\n                      (down-ghost (recv)))\n                 (list\n                   (pidp me) (pidp nil) (if me 'truthy 'falsy)\n                   (equal me p-manual) (equal me p-other)\n                   (format-sexp me) (format-sexp p-other)\n                   s1 r1 s2 r2 s3 r3 (format-sexp r3) r-to\n                   (map-get acc 'w1) (map-get acc 'w2) (map-get acc 'w3) (map-get acc 'w4)\n                   (equal (cdr rdy-n) pn) m-ok-n done-n\n                   (equal down-n (list 'down pn 'normal))\n                   (equal (cdr rdy-e) pe) m-ok-e\n                   (equal down-e (list 'down pe 'error))\n                   m-ok-dead (equal down-dead (list 'down pn 'noproc))\n                   m-ok-ghost (equal down-ghost (list 'down ghost 'noproc)))))))",
+			[]any{
+				true,
+				nil,
+				alSym("truthy"),
+				true,
+				nil,
+				"#<pid:0.1>",
+				"#<pid:3.42>",
+				alSym("ping"),
+				alSym("ping"),
+				nil,
+				alCons(alSym("ok"), nil),
+				123,
+				alCons(alSym("ok"), 123),
+				"(ok . 123)",
+				nil,
+				9,
+				16,
+				25,
+				36,
+				true,
+				true,
+				alCons(alSym("done"), alSym("go")),
+				true,
+				true,
+				true,
+				true,
+				true,
+				true,
+				true,
+				true,
+			},
+			env,
+		),
 		func() any {
 			return alAnd(
 				xaeAssertErr("actor-send-clo", "(send (self) (lambda (x) x))", env),
@@ -16018,7 +16868,7 @@ func xaeTestDist() any {
 // Retries Suite 11 distributed loopback TCP tests up to left times on fresh non-ephemeral port pairs.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestDistTry(left any) any {
-	if alTruthy(xaeTestDistAt(alWrap((19000 + alMod((sysTimeNs() >> 7), 990))))) {
+	if alTruthy(xaeTestDistAt(alWrap((19000 + alMod(alShr(sysTimeNs(), 7), 990))))) {
 		return true
 	} else if (left > 1) {
 		return xaeTestDistTry(alWrap((left - 1)))
@@ -16036,7 +16886,10 @@ func xaeTestDistAt(base any) any {
 	p1S := alStr(p1)
 	p2S := alStr(p2)
 	env1 := xaeMakeEnv()
-	initOk, initVal, env2 := xaeTryRunEx(alCat("(defun remote-echo ()\n             (let ((msg (recv)))\n               (let ((reply-to (car msg))\n                     (payload (cdr msg)))\n                 (send reply-to (list 'echo-from (self) payload)))))\n           (let* ((ok-l (node-listen 1 ", p1S, "))\n                  (me1 (self))\n                  (echo-pid (spawn remote-echo nil)))\n             (list ok-l (format-sexp me1) echo-pid))"), env1)
+	initOk, initVal, env2 := xaeTryRunEx(
+	alCat("(defun remote-echo ()\n             (let ((msg (recv)))\n               (let ((reply-to (car msg))\n                     (payload (cdr msg)))\n                 (send reply-to (list 'echo-from (self) payload)))))\n           (let* ((ok-l (node-listen 1 ", p1S, "))\n                  (me1 (self))\n                  (echo-pid (spawn remote-echo nil)))\n             (list ok-l (format-sexp me1) echo-pid))"),
+	env1,
+)
 	if (!alTruthy(initOk)) {
 		print("FAIL dist-init", initVal)
 		return nil
@@ -16046,7 +16899,10 @@ func xaeTestDistAt(base any) any {
 		echoPid := nth(2, initVal)
 		elidS := alStr(xaePidLocalId(echoPid))
 		driver := spawn(xaeDistChildRunner, []any{self(), exe, p1S, p2S, elidS})
-		n2Ok, n2Val, env3 := xaeTryRunEx("(let ((m1 (recv-timeout 5000)))\n                 (if (and (pairp m1) (pairp (cdr m1)) (eq (car (cdr m1)) 'ready-n2))\n                   (let* ((rpid (nth 1 (cdr m1)))\n                          (rport (nth 2 (cdr m1)))\n                          (ok-c (node-connect 2 \"127.0.0.1\" rport)))\n                     (send rpid 'go-n2)\n                     (let ((direct (recv-timeout 5000)))\n                       (list ok-c direct)))\n                   (list 'bad-m1 m1)))", env2)
+		n2Ok, n2Val, env3 := xaeTryRunEx(
+	"(let ((m1 (recv-timeout 5000)))\n                 (if (and (pairp m1) (pairp (cdr m1)) (eq (car (cdr m1)) 'ready-n2))\n                   (let* ((rpid (nth 1 (cdr m1)))\n                          (rport (nth 2 (cdr m1)))\n                          (ok-c (node-connect 2 \"127.0.0.1\" rport)))\n                     (send rpid 'go-n2)\n                     (let ((direct (recv-timeout 5000)))\n                       (list ok-c direct)))\n                   (list 'bad-m1 m1)))",
+	env2,
+)
 		childMsg := recvTimeout(5000)
 		cOk := (pairp(childMsg) &&
 			pairp(alTail(childMsg)) &&
@@ -16061,7 +16917,11 @@ func xaeTestDistAt(base any) any {
 					xaeAssertOk("dist-me1", me1S, "#<pid:1.1>"),
 					func() any {
 						return alAnd(
-							xaeAssertOk("dist-n1-rx", alAnd(n2Ok, func() any { return n2Val }), []any{true, alCons(alSym("ok"), []any{alSym("direct-hi"), makePid(2, 1), 777})}),
+							xaeAssertOk(
+								"dist-n1-rx",
+								alAnd(n2Ok, func() any { return n2Val }),
+								[]any{true, alCons(alSym("ok"), []any{alSym("direct-hi"), makePid(2, 1), 777})},
+							),
 							func() any {
 								return alAnd(
 									xaeAssertOk("dist-child-rc", cRc, 0),
@@ -16090,23 +16950,28 @@ func xaeTestSys() any {
 	f1 := alCat(dir, "/alpha.txt")
 	f2 := alCat(dir, "/beta.txt")
 	code := alCat("(let* ((av (sys-argv))\n                         (t0 (sys-time-ns))\n                         (mk (sys-mkdir \"", dir, "\"))\n                         (st-d (sys-stat \"", dir, "\"))\n                         (wf (write-file \"", f1, "\" \"hello-sys\"))\n                         (st-f (sys-stat \"", f1, "\"))\n                         (rd1 (sys-readdir \"", dir, "\"))\n                         (rn (sys-rename \"", f1, "\" \"", f2, "\"))\n                         (st-old (sys-stat \"", f1, "\"))\n                         (st-new (sys-stat \"", f2, "\"))\n                         (rd2 (sys-readdir \"", dir, "\"))\n                         (ex (sys-exec '(\"/bin/cat\") \"pipe-ok\"))\n                         (ul (sys-unlink \"", f2, "\"))\n                         (st-gone (sys-stat \"", f2, "\"))\n                         (t1 (sys-time-ns)))\n                    (list\n                      (and (pairp av) (stringp (car av)))\n                      mk\n                      (nth 3 st-d)\n                      wf\n                      (nth 0 st-f)\n                      (nth 3 st-f)\n                      (not (null (member \"alpha.txt\" rd1)))\n                      rn\n                      st-old\n                      (nth 0 st-new)\n                      (not (null (member \"beta.txt\" rd2)))\n                      ex\n                      ul\n                      st-gone\n                      (>= t1 t0)))")
-	ok := xaeAssertRun("sys-main", code, []any{
-		true,
-		true,
-		true,
-		true,
-		9,
-		nil,
-		true,
-		true,
-		nil,
-		9,
-		true,
-		[]any{0, "pipe-ok", ""},
-		true,
-		nil,
-		true,
-	}, xaeMakeEnv())
+	ok := xaeAssertRun(
+		"sys-main",
+		code,
+		[]any{
+			true,
+			true,
+			true,
+			true,
+			9,
+			nil,
+			true,
+			true,
+			nil,
+			9,
+			true,
+			[]any{0, "pipe-ok", ""},
+			true,
+			nil,
+			true,
+		},
+		xaeMakeEnv(),
+	)
 	sysUnlink(f1)
 	sysUnlink(f2)
 	sysExec([]any{"/bin/rmdir", dir}, "")
@@ -16117,141 +16982,183 @@ func xaeTestSys() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestV2() any {
 	return alAnd(
-		xaeAssertRun("v2-main", "(defstruct xpt x y)\n       (defstruct tpt (x i64) (y i64))\n       (defstruct tbox (val i64))\n       (defstruct lpt (a b))\n       (defun typed-add ((x i64) (y i64)) -> i64 (+ x y))\n       (defun-local typed-scale ((p tpt) (k i64)) -> i64 (fx* (tpt-x p) k))\n       (defun msum (xs acc)\n         (match xs\n           (nil acc)\n           ((cons h tl) (msum tl (fx+ acc h)))))\n       (let* ((sl (slice (slice \"xxFooBarzz\" 2 8) 3 6))\n              (mp (map-from-pairs '((a . 1) (b . 2))))\n              (mm (map-merge mp (map-from-pairs '((b . 9) (c . 3)))))\n              (va (f64-vec-from-list (list (f64 \"1.5\") 2)))\n              (vb (f64-vec-from-list '(4 5)))\n              (pv (pvec-push (pvec-push (pvec-empty) 10) 20))\n              (pv2 (pvec-set pv 0 99))\n              (pt (make-xpt 3 4))\n              (tp (make-tpt 5 6))\n              (tb (make-tbox 42))\n              (lp (make-lpt 8 9)))\n         (list\n           (bytes-skip-ws \"  \\tfoo\" 0)\n           (bytes-scan-atom \"foo(bar)\" 0)\n           (bytes-find-byte \"hello\" 0 108)\n           (bytes-find-byte \"hello\" 0 122)\n           (bytes-i64-at (bytes-u64 -7) 0)\n           (slicep sl) (slice-len sl) (slice-ref sl -1)\n           (slice-to-string sl) (slice-to-symbol sl) (slice-eq sl \"Bar\")\n           (map-get mm 'a) (map-get mm 'b) (map-get mm 'c)\n           (f64p (f64 1)) (f64->int (f64 \"3.9\")) (f64->str (f64sqrt (f64 \"2.25\")))\n           (f64->str (f64/ (f64- (f64* (f64+ (f64 1) (f64 2)) (f64 3)) (f64 1)) (f64 4)))\n           (f64< (f64 1) (f64 2)) (f64> (f64 2) (f64 1)) (f64= (f64 2) (f64 \"2.0\"))\n           (f64-vec-len va) (f64->str (f64-vec-ref va 0)) (f64->str (f64-vec-dot va vb))\n           (pvecp pv) (pvec-len pv) (pvec-ref pv 0) (pvec-ref pv2 0) (pvec-ref pv2 -1)\n           (pmap (lambda (x) (fx* x x)) '(1 2 3 4))\n           (xpt-p pt) (xpt-x (xpt-with-x pt 7))\n           (tpt-p tp) (tpt-y tp) (tbox-p tb) (tbox-val tb) (lpt-p lp) (lpt-b lp)\n           (typed-add 10 20) (typed-scale tp 3)\n           (match pt ((xpt a b) (fx+ a b)) (_ 0))\n           (msum '(1 2 3 4 5) 0)))", []any{
-			3,
-			3,
-			2,
-			-1,
-			-7,
-			true,
-			3,
-			114,
-			"Bar",
-			alSym("bar"),
-			true,
-			1,
-			9,
-			3,
-			true,
-			3,
-			"1.5",
-			"2.0",
-			true,
-			true,
-			true,
-			2,
-			"1.5",
-			"16.0",
-			true,
-			2,
-			10,
-			99,
-			20,
-			[]any{1, 4, 9, 16},
-			true,
-			7,
-			true,
-			6,
-			true,
-			42,
-			true,
-			9,
-			30,
-			15,
-			7,
-			15,
-		}, xaeMakeEnv()),
+		xaeAssertRun(
+			"v2-main",
+			"(defstruct xpt x y)\n       (defstruct tpt (x i64) (y i64))\n       (defstruct tbox (val i64))\n       (defstruct lpt (a b))\n       (defun typed-add ((x i64) (y i64)) -> i64 (+ x y))\n       (defun-local typed-scale ((p tpt) (k i64)) -> i64 (fx* (tpt-x p) k))\n       (defun msum (xs acc)\n         (match xs\n           (nil acc)\n           ((cons h tl) (msum tl (fx+ acc h)))))\n       (let* ((sl (slice (slice \"xxFooBarzz\" 2 8) 3 6))\n              (mp (map-from-pairs '((a . 1) (b . 2))))\n              (mm (map-merge mp (map-from-pairs '((b . 9) (c . 3)))))\n              (va (f64-vec-from-list (list (f64 \"1.5\") 2)))\n              (vb (f64-vec-from-list '(4 5)))\n              (pv (pvec-push (pvec-push (pvec-empty) 10) 20))\n              (pv2 (pvec-set pv 0 99))\n              (pt (make-xpt 3 4))\n              (tp (make-tpt 5 6))\n              (tb (make-tbox 42))\n              (lp (make-lpt 8 9)))\n         (list\n           (bytes-skip-ws \"  \\tfoo\" 0)\n           (bytes-scan-atom \"foo(bar)\" 0)\n           (bytes-find-byte \"hello\" 0 108)\n           (bytes-find-byte \"hello\" 0 122)\n           (bytes-i64-at (bytes-u64 -7) 0)\n           (slicep sl) (slice-len sl) (slice-ref sl -1)\n           (slice-to-string sl) (slice-to-symbol sl) (slice-eq sl \"Bar\")\n           (map-get mm 'a) (map-get mm 'b) (map-get mm 'c)\n           (f64p (f64 1)) (f64->int (f64 \"3.9\")) (f64->str (f64sqrt (f64 \"2.25\")))\n           (f64->str (f64/ (f64- (f64* (f64+ (f64 1) (f64 2)) (f64 3)) (f64 1)) (f64 4)))\n           (f64< (f64 1) (f64 2)) (f64> (f64 2) (f64 1)) (f64= (f64 2) (f64 \"2.0\"))\n           (f64-vec-len va) (f64->str (f64-vec-ref va 0)) (f64->str (f64-vec-dot va vb))\n           (pvecp pv) (pvec-len pv) (pvec-ref pv 0) (pvec-ref pv2 0) (pvec-ref pv2 -1)\n           (pmap (lambda (x) (fx* x x)) '(1 2 3 4))\n           (xpt-p pt) (xpt-x (xpt-with-x pt 7))\n           (tpt-p tp) (tpt-y tp) (tbox-p tb) (tbox-val tb) (lpt-p lp) (lpt-b lp)\n           (typed-add 10 20) (typed-scale tp 3)\n           (match pt ((xpt a b) (fx+ a b)) (_ 0))\n           (msum '(1 2 3 4 5) 0)))",
+			[]any{
+				3,
+				3,
+				2,
+				-1,
+				-7,
+				true,
+				3,
+				114,
+				"Bar",
+				alSym("bar"),
+				true,
+				1,
+				9,
+				3,
+				true,
+				3,
+				"1.5",
+				"2.0",
+				true,
+				true,
+				true,
+				2,
+				"1.5",
+				"16.0",
+				true,
+				2,
+				10,
+				99,
+				20,
+				[]any{1, 4, 9, 16},
+				true,
+				7,
+				true,
+				6,
+				true,
+				42,
+				true,
+				9,
+				30,
+				15,
+				7,
+				15,
+			},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
-				xaeAssertRun("v2-short-syntax", "(struct dpt (x i64) (y i64))\n       (def dadd ((a i64) (b i64)) -> i64 (+ a b))\n       (def- dmul2 (x) (* x 2))\n       (bind (q r) (values 7 8)\n         (let* ((dp (make-dpt q r))\n                (m0 (map 'a 10 'b 20))\n                (m1 (put m0 'c 30))\n                (m2 (del m1 'a))\n                (v0 (put #(1 2 3) 1 99))\n                (sl (slice \"hello\" 1 4)))\n           (list\n             (dpt-p dp) (dpt-x (dpt-with-x dp 9)) (dadd (dpt-x dp) (dpt-y dp)) (dmul2 6)\n             (len (map)) (len m0) (get m0 'a) (has m0 'b) (get m1 'c) (has m2 'a)\n             (at v0 1) (at v0 -1)\n             (len \"hello\") (len #(1 2 3 4)) (len '(1 2)) (len nil) (len sl)\n             (at \"hello\" 1) (at \"hello\" -1) (at '(10 20 30) 1) (at sl 0)\n             (str 42) (str (f64 \"1.5\")) (str 'abc) (str \"hi\") (str sl)\n             (sym \"foo\") (sym sl) (sym 'bar)\n             (int \"42\") (int (f64 \"3.9\")) (int 7)\n             (cat \"ab\" \"cd\") (sub \"abcdef\" 1 4) (byte \"ABC\" 1) (byte \"ABC\" -1)\n             (str (+ (f64 \"1.5\") (f64 \"2.5\")))\n             (str (- (f64 \"5.0\") (f64 \"1.5\")))\n             (str (f64- (f64 \"0.0\") (f64 \"2.5\")))\n             (str (* (f64 \"2.0\") (f64 \"3.5\")))\n             (str (/ (f64 \"7.0\") (f64 \"2.0\")))\n             (< (f64 \"1.5\") (f64 \"2.5\"))\n             (> (f64 \"2.5\") (f64 \"1.5\"))\n             (= (f64 \"2.0\") (f64 2)))))", []any{
-					true,
-					9,
-					15,
-					12,
-					0,
-					2,
-					10,
-					true,
-					30,
-					nil,
-					99,
-					3,
-					5,
-					4,
-					2,
-					0,
-					3,
-					101,
-					111,
-					20,
-					101,
-					"42",
-					"1.5",
-					"abc",
-					"hi",
-					"ell",
-					alSym("foo"),
-					alSym("ell"),
-					alSym("bar"),
-					42,
-					3,
-					7,
-					"abcd",
-					"bcd",
-					66,
-					67,
-					"4.0",
-					"3.5",
-					"-2.5",
-					"7.0",
-					"3.5",
-					true,
-					true,
-					true,
-				}, xaeMakeEnv()),
+				xaeAssertRun(
+					"v2-short-syntax",
+					"(struct dpt (x i64) (y i64))\n       (def dadd ((a i64) (b i64)) -> i64 (+ a b))\n       (def- dmul2 (x) (* x 2))\n       (bind (q r) (values 7 8)\n         (let* ((dp (make-dpt q r))\n                (m0 (map 'a 10 'b 20))\n                (m1 (put m0 'c 30))\n                (m2 (del m1 'a))\n                (v0 (put #(1 2 3) 1 99))\n                (sl (slice \"hello\" 1 4)))\n           (list\n             (dpt-p dp) (dpt-x (dpt-with-x dp 9)) (dadd (dpt-x dp) (dpt-y dp)) (dmul2 6)\n             (len (map)) (len m0) (get m0 'a) (has m0 'b) (get m1 'c) (has m2 'a)\n             (at v0 1) (at v0 -1)\n             (len \"hello\") (len #(1 2 3 4)) (len '(1 2)) (len nil) (len sl)\n             (at \"hello\" 1) (at \"hello\" -1) (at '(10 20 30) 1) (at sl 0)\n             (str 42) (str (f64 \"1.5\")) (str 'abc) (str \"hi\") (str sl)\n             (sym \"foo\") (sym sl) (sym 'bar)\n             (int \"42\") (int (f64 \"3.9\")) (int 7)\n             (cat \"ab\" \"cd\") (sub \"abcdef\" 1 4) (byte \"ABC\" 1) (byte \"ABC\" -1)\n             (str (+ (f64 \"1.5\") (f64 \"2.5\")))\n             (str (- (f64 \"5.0\") (f64 \"1.5\")))\n             (str (f64- (f64 \"0.0\") (f64 \"2.5\")))\n             (str (* (f64 \"2.0\") (f64 \"3.5\")))\n             (str (/ (f64 \"7.0\") (f64 \"2.0\")))\n             (< (f64 \"1.5\") (f64 \"2.5\"))\n             (> (f64 \"2.5\") (f64 \"1.5\"))\n             (= (f64 \"2.0\") (f64 2)))))",
+					[]any{
+						true,
+						9,
+						15,
+						12,
+						0,
+						2,
+						10,
+						true,
+						30,
+						nil,
+						99,
+						3,
+						5,
+						4,
+						2,
+						0,
+						3,
+						101,
+						111,
+						20,
+						101,
+						"42",
+						"1.5",
+						"abc",
+						"hi",
+						"ell",
+						alSym("foo"),
+						alSym("ell"),
+						alSym("bar"),
+						42,
+						3,
+						7,
+						"abcd",
+						"bcd",
+						66,
+						67,
+						"4.0",
+						"3.5",
+						"-2.5",
+						"7.0",
+						"3.5",
+						true,
+						true,
+						true,
+					},
+					xaeMakeEnv(),
+				),
 				func() any {
 					return alAnd(
-						xaeAssertRun("v2-contracts-and-wave1", "(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (def abs-val ((x i64)) -> i64\n         (ensures (>= result 0))\n         (if (< x 0) (- 0 x) x))\n       (let* ((iv0 (i64-vec-make 3 10))\n              (iv1 (i64-vec-from-list '(1 2 3 4)))\n              (iv2 (i64-vec-set iv0 1 25))\n              (fv1 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))\n              (fv2 (f64-vec-from-list (list (f64 \"2.0\") (f64 \"4.0\"))))\n              (fv-add (f64-vec-add fv1 fv2))\n              (fv-mul (f64-vec-mul fv1 fv2))\n              (fv-sc (f64-vec-scale fv1 (f64 \"2.0\")))\n              (fv-set (f64-vec-set fv1 1 5))\n              (fv-put (put fv1 -1 9)))\n         (list\n           (clamp 5 1 10) (clamp -3 1 10) (clamp 99 1 10)\n           (abs-val -7) (abs-val 4)\n           (i64-vecp iv0) (i64-vecp '(1 2))\n           (i64-vec-len iv0) (i64-vec-ref iv2 1) (i64-vec-ref iv0 1) (i64-vec-ref iv1 -1)\n           (i64-vec-sum iv1) (i64-vec-sum iv2)\n           (len iv1) (at iv1 2) (i64-vec-ref (put iv1 0 99) 0)\n           (f64->str (f64-vec-sum fv-add))\n           (f64->str (f64-vec-sum fv-mul))\n           (f64->str (f64-vec-sum fv-sc))\n           (f64->str (f64-vec-sum fv-set))\n           (f64->str (f64-vec-ref fv-put 1))))", []any{
-							5,
-							1,
-							10,
-							7,
-							4,
-							true,
-							nil,
-							3,
-							25,
-							10,
-							4,
-							10,
-							45,
-							4,
-							3,
-							99,
-							"10.0",
-							"13.0",
-							"8.0",
-							"6.5",
-							"9.0",
-						}, xaeMakeEnv()),
+						xaeAssertRun(
+							"v2-contracts-and-wave1",
+							"(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (def abs-val ((x i64)) -> i64\n         (ensures (>= result 0))\n         (if (< x 0) (- 0 x) x))\n       (let* ((iv0 (i64-vec-make 3 10))\n              (iv1 (i64-vec-from-list '(1 2 3 4)))\n              (iv2 (i64-vec-set iv0 1 25))\n              (fv1 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))\n              (fv2 (f64-vec-from-list (list (f64 \"2.0\") (f64 \"4.0\"))))\n              (fv-add (f64-vec-add fv1 fv2))\n              (fv-mul (f64-vec-mul fv1 fv2))\n              (fv-sc (f64-vec-scale fv1 (f64 \"2.0\")))\n              (fv-set (f64-vec-set fv1 1 5))\n              (fv-put (put fv1 -1 9)))\n         (list\n           (clamp 5 1 10) (clamp -3 1 10) (clamp 99 1 10)\n           (abs-val -7) (abs-val 4)\n           (i64-vecp iv0) (i64-vecp '(1 2))\n           (i64-vec-len iv0) (i64-vec-ref iv2 1) (i64-vec-ref iv0 1) (i64-vec-ref iv1 -1)\n           (i64-vec-sum iv1) (i64-vec-sum iv2)\n           (len iv1) (at iv1 2) (i64-vec-ref (put iv1 0 99) 0)\n           (f64->str (f64-vec-sum fv-add))\n           (f64->str (f64-vec-sum fv-mul))\n           (f64->str (f64-vec-sum fv-sc))\n           (f64->str (f64-vec-sum fv-set))\n           (f64->str (f64-vec-ref fv-put 1))))",
+							[]any{
+								5,
+								1,
+								10,
+								7,
+								4,
+								true,
+								nil,
+								3,
+								25,
+								10,
+								4,
+								10,
+								45,
+								4,
+								3,
+								99,
+								"10.0",
+								"13.0",
+								"8.0",
+								"6.5",
+								"9.0",
+							},
+							xaeMakeEnv(),
+						),
 						func() any {
 							return alAnd(
-								xaeAssertErr("v2-contract-requires-err", "(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (clamp 5 10 1)", xaeMakeEnvCt()),
+								xaeAssertErr(
+									"v2-contract-requires-err",
+									"(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (clamp 5 10 1)",
+									xaeMakeEnvCt(),
+								),
 								func() any {
 									return alAnd(
-										xaeAssertRun("v2-contract-off-by-default", "(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (def bad-dec ((n i64)) -> i64 (decreases n) n)\n       (def pos ((x i64 (> x 0))) -> (i64 (> result 0)) (- x 5))\n       (list (clamp 5 10 1) (bad-dec -1) (pos 1))", []any{10, -1, -4}, xaeMakeEnv()),
+										xaeAssertRun(
+											"v2-contract-off-by-default",
+											"(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n         (requires (<= lo hi))\n         (ensures (and (>= result lo) (<= result hi)))\n         (if (< x lo) lo (if (> x hi) hi x)))\n       (def bad-dec ((n i64)) -> i64 (decreases n) n)\n       (def pos ((x i64 (> x 0))) -> (i64 (> result 0)) (- x 5))\n       (list (clamp 5 10 1) (bad-dec -1) (pos 1))",
+											[]any{10, -1, -4},
+											xaeMakeEnv(),
+										),
 										func() any {
 											return alAnd(
-												xaeAssertErr("v2-contract-ensures-err", "(def bad-abs ((x i64)) -> i64\n         (ensures (>= result 0))\n         x)\n       (bad-abs -5)", xaeMakeEnvCt()),
+												xaeAssertErr(
+													"v2-contract-ensures-err",
+													"(def bad-abs ((x i64)) -> i64\n         (ensures (>= result 0))\n         x)\n       (bad-abs -5)",
+													xaeMakeEnvCt(),
+												),
 												func() any {
 													return alAnd(
-														xaeAssertRun("v2-data-decreases-axpy", "(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n       (def eval-expr ((e Expr)) -> i64\n         (match e\n           ((Lit n) n)\n           ((Add a b) (+ (eval-expr a) (eval-expr b)))))\n       (def sum-to ((n i64)) -> i64\n         (requires (>= n 0))\n         (decreases n)\n         (ensures (>= result 0))\n         (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n       (let* ((e (Add (Lit 10) (Add (Lit 20) (Lit 12))))\n              (fv1 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))\n              (fv2 (f64-vec-from-list (list (f64 \"2.0\") (f64 \"4.0\"))))\n              (ax (f64-vec-axpy (f64 \"2.0\") fv1 fv2)))\n         (list\n           (expr-p e) (expr-p (Lit 1)) (expr-p #(1 2))\n           (lit-p (Lit 5)) (add-p (Lit 5)) (add-p e)\n           (lit-n (Lit 7)) (lit-n (add-a e))\n           (eval-expr e)\n           (sum-to 5)\n           (f64->str (f64-vec-sum ax))\n           (mmap-file \"/dev/null\")))", []any{true, true, nil, true, nil, true, 7, 10, 42, 15, "14.0", ""}, xaeMakeEnv()),
+														xaeAssertRun(
+															"v2-data-decreases-axpy",
+															"(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n       (def eval-expr ((e Expr)) -> i64\n         (match e\n           ((Lit n) n)\n           ((Add a b) (+ (eval-expr a) (eval-expr b)))))\n       (def sum-to ((n i64)) -> i64\n         (requires (>= n 0))\n         (decreases n)\n         (ensures (>= result 0))\n         (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n       (let* ((e (Add (Lit 10) (Add (Lit 20) (Lit 12))))\n              (fv1 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))\n              (fv2 (f64-vec-from-list (list (f64 \"2.0\") (f64 \"4.0\"))))\n              (ax (f64-vec-axpy (f64 \"2.0\") fv1 fv2)))\n         (list\n           (expr-p e) (expr-p (Lit 1)) (expr-p #(1 2))\n           (lit-p (Lit 5)) (add-p (Lit 5)) (add-p e)\n           (lit-n (Lit 7)) (lit-n (add-a e))\n           (eval-expr e)\n           (sum-to 5)\n           (f64->str (f64-vec-sum ax))\n           (mmap-file \"/dev/null\")))",
+															[]any{true, true, nil, true, nil, true, 7, 10, 42, 15, "14.0", ""},
+															xaeMakeEnv(),
+														),
 														func() any {
 															return alAnd(
-																xaeAssertErr("v2-contract-decreases-err", "(def bad-dec ((n i64)) -> i64\n         (decreases n)\n         n)\n       (bad-dec -1)", xaeMakeEnvCt()),
+																xaeAssertErr(
+																	"v2-contract-decreases-err",
+																	"(def bad-dec ((n i64)) -> i64\n         (decreases n)\n         n)\n       (bad-dec -1)",
+																	xaeMakeEnvCt(),
+																),
 																func() any {
 																	return alAnd(
-																		xaeAssertRun("v2-adt-0field-match", "(data Opt (None) (Some (val i64)))\n       (def opt-or ((o Opt) (d i64)) -> i64\n         (match o (None d) ((Some v) v)))\n       (list (opt-or (Some 42) 77) (opt-or (None) 77))", []any{42, 77}, xaeMakeEnv()),
+																		xaeAssertRun(
+																			"v2-adt-0field-match",
+																			"(data Opt (None) (Some (val i64)))\n       (def opt-or ((o Opt) (d i64)) -> i64\n         (match o (None d) ((Some v) v)))\n       (list (opt-or (Some 42) 77) (opt-or (None) 77))",
+																			[]any{42, 77},
+																			xaeMakeEnv(),
+																		),
 																		func() any {
 																			return alAnd(
 																				xaeAssertErr("v2-match-dup-pvar", "(match (cons 1 2) ((cons x x) x))", xaeMakeEnv()),
@@ -16260,7 +17167,12 @@ func xaeTestV2() any {
 																						xaeAssertErr("v2-match-dup-or-pvar", "(match (cons 1 2) ((cons (or x y) x) x))", xaeMakeEnv()),
 																						func() any {
 																							return alAnd(
-																								xaeAssertRun("v2-match-valid-or-pvar", "(match (cons 7 2) ((or (cons x 1) (cons x 2)) x) (_ 0))", 7, xaeMakeEnv()),
+																								xaeAssertRun(
+																									"v2-match-valid-or-pvar",
+																									"(match (cons 7 2) ((or (cons x 1) (cons x 2)) x) (_ 0))",
+																									7,
+																									xaeMakeEnv(),
+																								),
 																								func() any {
 																									return alAnd(
 																										xaeAssertErr("v2-data-dup-variant", "(data Dup (A) (A))", xaeMakeEnv()),
@@ -16272,12 +17184,21 @@ func xaeTestV2() any {
 																														xaeAssertErr("v2-data-redef-same-name", "(data Redef (R1)) (data Redef (R2))", xaeMakeEnv()),
 																														func() any {
 																															return alAnd(
-																																xaeAssertRun("v2-adt-top-t-wildcard-vs-nested", "(data FlagBox (FB (v any)) (FBEmpty))\n       (list\n         (match (FB 42) ((FBEmpty) 1) (t 2))\n         (match (FB nil) ((FB t) 1) (t 2))\n         (match (FB t) ((FB t) 1) (t 2))\n         (match 5 (t 1) (_ 2)))", []any{2, 2, 1, 2}, xaeMakeEnv()),
+																																xaeAssertRun(
+																																	"v2-adt-top-t-wildcard-vs-nested",
+																																	"(data FlagBox (FB (v any)) (FBEmpty))\n       (list\n         (match (FB 42) ((FBEmpty) 1) (t 2))\n         (match (FB nil) ((FB t) 1) (t 2))\n         (match (FB t) ((FB t) 1) (t 2))\n         (match 5 (t 1) (_ 2)))",
+																																	[]any{2, 2, 1, 2},
+																																	xaeMakeEnv(),
+																																),
 																																func() any {
 																																	return alAnd(
 																																		xaeAssertErr("v2-data-hash-collision", "(data aaaa (V1)) (data dlbz (V2))", xaeMakeEnv()),
 																																		func() any {
-																																			return xaeAssertErr("v2-data-over-64-variants", "(data TooMany\n         v0 v1 v2 v3 v4 v5 v6 v7 v8 v9\n         v10 v11 v12 v13 v14 v15 v16 v17 v18 v19\n         v20 v21 v22 v23 v24 v25 v26 v27 v28 v29\n         v30 v31 v32 v33 v34 v35 v36 v37 v38 v39\n         v40 v41 v42 v43 v44 v45 v46 v47 v48 v49\n         v50 v51 v52 v53 v54 v55 v56 v57 v58 v59\n         v60 v61 v62 v63 v64)", xaeMakeEnv())
+																																			return xaeAssertErr(
+																																				"v2-data-over-64-variants",
+																																				"(data TooMany\n         v0 v1 v2 v3 v4 v5 v6 v7 v8 v9\n         v10 v11 v12 v13 v14 v15 v16 v17 v18 v19\n         v20 v21 v22 v23 v24 v25 v26 v27 v28 v29\n         v30 v31 v32 v33 v34 v35 v36 v37 v38 v39\n         v40 v41 v42 v43 v44 v45 v46 v47 v48 v49\n         v50 v51 v52 v53 v54 v55 v56 v57 v58 v59\n         v60 v61 v62 v63 v64)",
+																																				xaeMakeEnv(),
+																																			)
 																																		},
 																																	)
 																																},
@@ -16318,44 +17239,49 @@ func xaeTestV2() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestSprint234() any {
 	return alAnd(
-		xaeAssertRun("sp234-packed-vecs", "(let* ((fv0 (f32-vec-make 3 (f64 \"1.5\")))\n              (fv1 (f32-vec-from-list (list 2 (f64 \"3.5\") -1)))\n              (fv2 (f32-vec-set fv1 -1 (f64 \"4.0\")))\n              (fva (f32-vec-add fv0 fv2))\n              (fvs (f32-vec-scale fv1 (f64 \"2.0\")))\n              (iv0 (i32-vec-make 2 2147483647))\n              (iv1 (i32-vec-from-list '(1 2)))\n              (iv-wrap (i32-vec-add iv0 iv1))\n              (iv-big (i32-vec-from-list '(2147483647 2147483647)))\n              (iv-d1 (i32-vec-from-list '(46341 46341)))\n              (iv-set (i32-vec-set iv1 -1 -5))\n              (uv0 (u8-vec-make 4 65))\n              (uv1 (u8-vec-from-list '(10 65 200 65 255)))\n              (uv2 (u8-vec-set uv1 -1 0)))\n         (list\n           (f32-vecp fv0) (f32-vecp uv0) (f32-vec-len fv0)\n           (f64->str (f32-vec-ref fv0 1)) (f64->str (f32-vec-ref fv2 -1))\n           (f64->str (f32-vec-ref fv1 2))\n           (f64->str (f32-vec-dot fv0 fv2))\n           (f64->str (f32-vec-sum fva))\n           (f64->str (f32-vec-sum fvs))\n           (i32-vecp iv0) (i32-vec-len iv-wrap)\n           (i32-vec-ref iv-wrap 0) (i32-vec-ref iv-wrap -1)\n           (i32-vec-ref iv-set 1)\n           (i32-vec-sum iv-big)\n           (i32-vec-dot iv-d1 iv-d1)\n           (u8-vecp uv1) (u8-vec-len uv1)\n           (u8-vec-ref uv1 -1) (u8-vec-ref uv2 4)\n           (u8-vec-find uv1 65 0) (u8-vec-find uv1 65 2) (u8-vec-find uv1 99 0)\n           (u8-vec-sum uv1)\n           (len fv0) (len iv1) (len uv1)\n           (f64->str (at fv1 1)) (at iv-set -1) (at uv1 2)\n           (i32-vec-ref (put iv1 0 77) 0) (u8-vec-ref (put uv2 0 123) 0)\n           (equal (f32-vec-from-list '(1 2)) (f32-vec-from-list '(1 2)))\n           (equal (i32-vec-from-list '(1 2)) (i32-vec-from-list '(1 3)))\n           (equal (u8-vec-from-list '(1 2)) (u8-vec-from-list '(1 2)))\n           (progn (send (self) (list fv0 iv1 uv1))\n                  (let ((m (recv)))\n                    (list (f32-vecp (nth 0 m)) (i32-vec-sum (nth 1 m)) (u8-vec-sum (nth 2 m)))))))", []any{
-			true,
-			nil,
-			3,
-			"1.5",
-			"4.0",
-			"-1.0",
-			"14.25",
-			"14.0",
-			"9.0",
-			true,
-			2,
-			-2147483648,
-			-2147483647,
-			-5,
-			4294967294,
-			4294976562,
-			true,
-			5,
-			255,
-			0,
-			1,
-			3,
-			-1,
-			595,
-			3,
-			2,
-			5,
-			"3.5",
-			-5,
-			200,
-			77,
-			123,
-			true,
-			nil,
-			true,
-			[]any{true, 3, 595},
-		}, xaeMakeEnv()),
+		xaeAssertRun(
+			"sp234-packed-vecs",
+			"(let* ((fv0 (f32-vec-make 3 (f64 \"1.5\")))\n              (fv1 (f32-vec-from-list (list 2 (f64 \"3.5\") -1)))\n              (fv2 (f32-vec-set fv1 -1 (f64 \"4.0\")))\n              (fva (f32-vec-add fv0 fv2))\n              (fvs (f32-vec-scale fv1 (f64 \"2.0\")))\n              (iv0 (i32-vec-make 2 2147483647))\n              (iv1 (i32-vec-from-list '(1 2)))\n              (iv-wrap (i32-vec-add iv0 iv1))\n              (iv-big (i32-vec-from-list '(2147483647 2147483647)))\n              (iv-d1 (i32-vec-from-list '(46341 46341)))\n              (iv-set (i32-vec-set iv1 -1 -5))\n              (uv0 (u8-vec-make 4 65))\n              (uv1 (u8-vec-from-list '(10 65 200 65 255)))\n              (uv2 (u8-vec-set uv1 -1 0)))\n         (list\n           (f32-vecp fv0) (f32-vecp uv0) (f32-vec-len fv0)\n           (f64->str (f32-vec-ref fv0 1)) (f64->str (f32-vec-ref fv2 -1))\n           (f64->str (f32-vec-ref fv1 2))\n           (f64->str (f32-vec-dot fv0 fv2))\n           (f64->str (f32-vec-sum fva))\n           (f64->str (f32-vec-sum fvs))\n           (i32-vecp iv0) (i32-vec-len iv-wrap)\n           (i32-vec-ref iv-wrap 0) (i32-vec-ref iv-wrap -1)\n           (i32-vec-ref iv-set 1)\n           (i32-vec-sum iv-big)\n           (i32-vec-dot iv-d1 iv-d1)\n           (u8-vecp uv1) (u8-vec-len uv1)\n           (u8-vec-ref uv1 -1) (u8-vec-ref uv2 4)\n           (u8-vec-find uv1 65 0) (u8-vec-find uv1 65 2) (u8-vec-find uv1 99 0)\n           (u8-vec-sum uv1)\n           (len fv0) (len iv1) (len uv1)\n           (f64->str (at fv1 1)) (at iv-set -1) (at uv1 2)\n           (i32-vec-ref (put iv1 0 77) 0) (u8-vec-ref (put uv2 0 123) 0)\n           (equal (f32-vec-from-list '(1 2)) (f32-vec-from-list '(1 2)))\n           (equal (i32-vec-from-list '(1 2)) (i32-vec-from-list '(1 3)))\n           (equal (u8-vec-from-list '(1 2)) (u8-vec-from-list '(1 2)))\n           (progn (send (self) (list fv0 iv1 uv1))\n                  (let ((m (recv)))\n                    (list (f32-vecp (nth 0 m)) (i32-vec-sum (nth 1 m)) (u8-vec-sum (nth 2 m)))))))",
+			[]any{
+				true,
+				nil,
+				3,
+				"1.5",
+				"4.0",
+				"-1.0",
+				"14.25",
+				"14.0",
+				"9.0",
+				true,
+				2,
+				-2147483648,
+				-2147483647,
+				-5,
+				4294967294,
+				4294976562,
+				true,
+				5,
+				255,
+				0,
+				1,
+				3,
+				-1,
+				595,
+				3,
+				2,
+				5,
+				"3.5",
+				-5,
+				200,
+				77,
+				123,
+				true,
+				nil,
+				true,
+				[]any{true, 3, 595},
+			},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
 				xaeAssertErr("sp234-u8-find-neg", "(u8-vec-find (u8-vec-from-list '(1 2)) 1 -1)", xaeMakeEnv()),
@@ -16370,16 +17296,33 @@ func xaeTestSprint234() any {
 										xaeAssertErr("sp234-i32-oob-val", "(i32-vec-from-list '(2147483648))", xaeMakeEnv()),
 										func() any {
 											return alAnd(
-												xaeAssertErr("sp234-f32-len-mis", "(f32-vec-dot (f32-vec-make 2 1) (f32-vec-make 3 1))", xaeMakeEnv()),
+												xaeAssertErr(
+													"sp234-f32-len-mis",
+													"(f32-vec-dot (f32-vec-make 2 1) (f32-vec-make 3 1))",
+													xaeMakeEnv(),
+												),
 												func() any {
 													return alAnd(
-														xaeAssertRun("sp234-arena-caps-gen-ref-when", "(data (Option a) (None) (Some (val a)))\n       (data (Result a e) (Ok (val a)) (Err (err e)))\n       (struct (Box a) (val a))\n       (def mk-pos ((x i64 (> x 0))) -> (i64 (> result 0))\n         (+ x 1))\n       (def safe-opt ((o (Option i64))) -> ((Option i64) (some-p result)) (!io !fs-ro)\n         o)\n       (def dyn-apply ((f (fn (i64) i64)) (x i64)) -> i64 !dyn\n         (funcall f x))\n       (def fall ((o (Option i64))) -> i64\n         (match o\n           ((Some v) :when (> v 10) v)\n           ((Some v) (+ v 100))\n           (None -1)))\n       (def var-fall ((x i64)) -> i64\n         (match x\n           (n :when (> n 5) (* n 2))\n           (_ 0)))\n       (with-arena\n         (let (((v !f32-vec) (f32-vec-make 2 3))\n               ((bx (Box (Option i64))) (make-box (Some 12))))\n           (list\n             (mk-pos 4)\n             (some-val (safe-opt (box-val bx)))\n             (fall (box-val bx))\n             (fall (Some 3))\n             (fall (None))\n             (var-fall 7)\n             (var-fall 3)\n             (ok-p (Ok 1)) (err-p (Err \"e\"))\n             (box-p bx) (f64->int (f32-vec-sum v)))))", []any{5, 12, 12, 103, -1, 14, 0, true, true, true, 6}, xaeMakeEnv()),
+														xaeAssertRun(
+															"sp234-arena-caps-gen-ref-when",
+															"(data (Option a) (None) (Some (val a)))\n       (data (Result a e) (Ok (val a)) (Err (err e)))\n       (struct (Box a) (val a))\n       (def mk-pos ((x i64 (> x 0))) -> (i64 (> result 0))\n         (+ x 1))\n       (def safe-opt ((o (Option i64))) -> ((Option i64) (some-p result)) (!io !fs-ro)\n         o)\n       (def dyn-apply ((f (fn (i64) i64)) (x i64)) -> i64 !dyn\n         (funcall f x))\n       (def fall ((o (Option i64))) -> i64\n         (match o\n           ((Some v) :when (> v 10) v)\n           ((Some v) (+ v 100))\n           (None -1)))\n       (def var-fall ((x i64)) -> i64\n         (match x\n           (n :when (> n 5) (* n 2))\n           (_ 0)))\n       (with-arena\n         (let (((v !f32-vec) (f32-vec-make 2 3))\n               ((bx (Box (Option i64))) (make-box (Some 12))))\n           (list\n             (mk-pos 4)\n             (some-val (safe-opt (box-val bx)))\n             (fall (box-val bx))\n             (fall (Some 3))\n             (fall (None))\n             (var-fall 7)\n             (var-fall 3)\n             (ok-p (Ok 1)) (err-p (Err \"e\"))\n             (box-p bx) (f64->int (f32-vec-sum v)))))",
+															[]any{5, 12, 12, 103, -1, 14, 0, true, true, true, 6},
+															xaeMakeEnv(),
+														),
 														func() any {
 															return alAnd(
-																xaeAssertErr("sp234-bad-param-ref", "(def mk-pos ((x i64 (> x 0))) -> i64 x) (mk-pos 0)", xaeMakeEnvCt()),
+																xaeAssertErr(
+																	"sp234-bad-param-ref",
+																	"(def mk-pos ((x i64 (> x 0))) -> i64 x) (mk-pos 0)",
+																	xaeMakeEnvCt(),
+																),
 																func() any {
 																	return alAnd(
-																		xaeAssertErr("sp234-bad-ret-ref", "(def mk-bad ((x i64)) -> (i64 (> result 0)) (- x 10)) (mk-bad 5)", xaeMakeEnvCt()),
+																		xaeAssertErr(
+																			"sp234-bad-ret-ref",
+																			"(def mk-bad ((x i64)) -> (i64 (> result 0)) (- x 10)) (mk-bad 5)",
+																			xaeMakeEnvCt(),
+																		),
 																		func() any {
 																			return alAnd(
 																				xaeAssertErr("sp234-bad-cap", "(def f (x) (!pure !io) x)", xaeMakeEnv()),
@@ -16397,54 +17340,83 @@ func xaeTestSprint234() any {
 																												xaeAssertErr("sp234-reject-while", "(while nil 1)", xaeMakeEnv()),
 																												func() any {
 																													return alAnd(
-																														xaeAssertRun("sp234-accept-dyn-cap", "(def f (g x) (!io !dyn) (funcall g x)) (f (lambda (u) (+ u 1)) 41)", 42, xaeMakeEnv()),
+																														xaeAssertRun(
+																															"sp234-accept-dyn-cap",
+																															"(def f (g x) (!io !dyn) (funcall g x)) (f (lambda (u) (+ u 1)) 41)",
+																															42,
+																															xaeMakeEnv(),
+																														),
 																														func() any {
 																															return alAnd(
 																																xaeAssertErr("sp234-bad-bang", "(def f ((x !i64)) x)", xaeMakeEnv()),
 																																func() any {
 																																	return alAnd(
-																																		xaeAssertRun("sp234-bigint-str-idx-and-arena-depth", "(def arena-n (n) (if (= n 0) 7 (with-arena (arena-n (- n 1)))))\n       (def arena-esc (n) (if (= n 0) (return-val 9) (with-arena (arena-esc (- n 1)))))\n       (list\n         (xa-try (lambda () (string-ref \"abc\" 18446744073709551616)))\n         (xa-try (lambda () (char-code-at \"abc\" -9223372036854775809)))\n         (arena-n 64)\n         (xa-try (lambda () (arena-n 65)))\n         (catch-return (arena-esc 40))\n         (arena-n 64))", []any{
-																																			[]any{alSym("err"), "Expected integer\n"},
-																																			[]any{alSym("err"), "Expected integer\n"},
-																																			7,
-																																			[]any{alSym("err"), "with-arena nesting depth exceeded"},
-																																			9,
-																																			7,
-																																		}, xaeMakeEnv()),
+																																		xaeAssertRun(
+																																			"sp234-bigint-str-idx-and-arena-depth",
+																																			"(def arena-n (n) (if (= n 0) 7 (with-arena (arena-n (- n 1)))))\n       (def arena-esc (n) (if (= n 0) (return-val 9) (with-arena (arena-esc (- n 1)))))\n       (list\n         (xa-try (lambda () (string-ref \"abc\" 18446744073709551616)))\n         (xa-try (lambda () (char-code-at \"abc\" -9223372036854775809)))\n         (arena-n 64)\n         (xa-try (lambda () (arena-n 65)))\n         (catch-return (arena-esc 40))\n         (arena-n 64))",
+																																			[]any{
+																																				[]any{alSym("err"), "Expected integer\n"},
+																																				[]any{alSym("err"), "Expected integer\n"},
+																																				7,
+																																				[]any{alSym("err"), "with-arena nesting depth exceeded"},
+																																				9,
+																																				7,
+																																			},
+																																			xaeMakeEnv(),
+																																		),
 																																		func() any {
 																																			return alAnd(
-																																				xaeAssertRun("sp234-recv-match", "(data Msg (Ping (n i64)) (Pong (s str)))\n       (defun sender (p)\n         (send p (Pong \"hi\"))\n         (send p (Ping 42)))\n       (let ((me (self)))\n         (send me 1)\n         (send me 20)\n         (send me 3)\n         (let* ((a (recv-match\n                     (n :when (> n 10) n)))\n                (b (recv-match\n                     ((:after 0) 'empty)))\n                (c (recv-match\n                     (x :when (< x 5) (* x 10))\n                     ((:after 0) 'none)))\n                (d (recv-timeout 100)))\n           (spawn sender (list me))\n           (let* ((p1 (recv-match\n                        ((Ping v) :when (> v 10) v)\n                        ((:after 2000) -1)))\n                  (s1 (recv-match\n                        ((Pong s) s)\n                        ((:after 2000) \"miss\"))))\n             (list a b c d p1 s1))))", []any{20, alSym("empty"), 10, alCons(alSym("ok"), 3), 42, "hi"}, xaeMakeEnv()),
+																																				xaeAssertRun(
+																																					"sp234-recv-match",
+																																					"(data Msg (Ping (n i64)) (Pong (s str)))\n       (defun sender (p)\n         (send p (Pong \"hi\"))\n         (send p (Ping 42)))\n       (let ((me (self)))\n         (send me 1)\n         (send me 20)\n         (send me 3)\n         (let* ((a (recv-match\n                     (n :when (> n 10) n)))\n                (b (recv-match\n                     ((:after 0) 'empty)))\n                (c (recv-match\n                     (x :when (< x 5) (* x 10))\n                     ((:after 0) 'none)))\n                (d (recv-timeout 100)))\n           (spawn sender (list me))\n           (let* ((p1 (recv-match\n                        ((Ping v) :when (> v 10) v)\n                        ((:after 2000) -1)))\n                  (s1 (recv-match\n                        ((Pong s) s)\n                        ((:after 2000) \"miss\"))))\n             (list a b c d p1 s1))))",
+																																					[]any{20, alSym("empty"), 10, alCons(alSym("ok"), 3), 42, "hi"},
+																																					xaeMakeEnv(),
+																																				),
 																																				func() any {
 																																					return alAnd(
-																																						xaeAssertRun("sp234-module-import", "(module Core\n         (export Pair make-pair pair-a Option None Some box-it Box make-box box-val)\n         (data (Option a) (None) (Some (val a)))\n         (struct (Box a) (val a))\n         (struct Pair (a i64) (b i64))\n         (def box-it ((x i64)) -> (Box i64) (make-box x)))\n       (module Use\n         (export run-use)\n         (import Core :only (make-pair pair-a Some None box-it box-val) :as c)\n         (import Core)\n         (def run-use ((k i64)) -> i64\n           (let* ((p (c/make-pair k 9))\n                  (bx (c/box-it (c/pair-a p)))\n                  (o (Some (box-val bx))))\n             (match o\n               ((Some v) :when (> v 0) v)\n               ((Some _) 0)\n               (None -1)))))\n       (import Use :as u)\n       (list (u/run-use 7) (u/run-use -2))", []any{7, 0}, xaeMakeEnv()),
+																																						xaeAssertRun(
+																																							"sp234-module-import",
+																																							"(module Core\n         (export Pair make-pair pair-a Option None Some box-it Box make-box box-val)\n         (data (Option a) (None) (Some (val a)))\n         (struct (Box a) (val a))\n         (struct Pair (a i64) (b i64))\n         (def box-it ((x i64)) -> (Box i64) (make-box x)))\n       (module Use\n         (export run-use)\n         (import Core :only (make-pair pair-a Some None box-it box-val) :as c)\n         (import Core)\n         (def run-use ((k i64)) -> i64\n           (let* ((p (c/make-pair k 9))\n                  (bx (c/box-it (c/pair-a p)))\n                  (o (Some (box-val bx))))\n             (match o\n               ((Some v) :when (> v 0) v)\n               ((Some _) 0)\n               (None -1)))))\n       (import Use :as u)\n       (list (u/run-use 7) (u/run-use -2))",
+																																							[]any{7, 0},
+																																							xaeMakeEnv(),
+																																						),
 																																						func() any {
 																																							return alAnd(
-																																								xaeAssertErr("sp234-mod-unexported", "(module A (export pub) (def priv () 1) (def pub () (priv)))\n       (module B (import A) (def f () (A/priv)))", xaeMakeEnv()),
+																																								xaeAssertErr(
+																																									"sp234-mod-unexported",
+																																									"(module A (export pub) (def priv () 1) (def pub () (priv)))\n       (module B (import A) (def f () (A/priv)))",
+																																									xaeMakeEnv(),
+																																								),
 																																								func() any {
 																																									return alAnd(
-																																										xaeAssertRun("sp234-parlet-future-pmapvec-pfold", "(module ParMod\n         (export compute)\n         (def compute ((x i64)) -> (list any)\n           (par-let (((x i64) (+ x 10))\n                     (y x))\n             (let* ((f1 (future (+ x y)))\n                    (f2 (future (+ x y)))\n                    (flazy (future (/ 1 0)))\n                    (v (pmap-vec (lambda (n) (* n 2)) #(1 2 3)))\n                    (f64s (pfold (lambda (k) k) (lambda (a b) (f64+ a b)) (f64 \"0.0\")\n                                 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\")))))\n                    (f32s (pfold (lambda (k) k) (lambda (a b) (f64+ a b)) (f64 \"0.0\")\n                                 (f32-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))))\n               (list\n                 (+ x y)\n                 (futurep f1)\n                 (futurep flazy)\n                 (futurep 42)\n                 (functionp f1)\n                 (vecp f1)\n                 (format-sexp f1)\n                 (equal f1 f1)\n                 (equal f1 f2)\n                 (force f1)\n                 (force f1)\n                 (pfold (lambda (k) k) (lambda (a b) (cons b a)) nil '(1 2 3))\n                 (pfold (lambda (k) (+ k 1)) (lambda (a b) (+ a b)) 0 v)\n                 (pfold (lambda (k) k) (lambda (a b) (- a b)) 100 (i64-vec-from-list '(10 20 30)))\n                 (pfold (lambda (k) k) (lambda (a b) (+ a b)) 0 (i32-vec-from-list '(4 5)))\n                 (pfold (lambda (k) k) (lambda (a b) (+ a b)) 0 (u8-vec-from-list '(1 2 3)))\n                 (f64->str f64s)\n                 (f64->str f32s))))))\n       (import ParMod :only (compute))\n       (list (let ((f (future (/ 1 0)))) 42) (compute 5))", []any{
-																																											42,
+																																										xaeAssertRun(
+																																											"sp234-parlet-future-pmapvec-pfold",
+																																											"(module ParMod\n         (export compute)\n         (def compute ((x i64)) -> (list any)\n           (par-let (((x i64) (+ x 10))\n                     (y x))\n             (let* ((f1 (future (+ x y)))\n                    (f2 (future (+ x y)))\n                    (flazy (future (/ 1 0)))\n                    (v (pmap-vec (lambda (n) (* n 2)) #(1 2 3)))\n                    (f64s (pfold (lambda (k) k) (lambda (a b) (f64+ a b)) (f64 \"0.0\")\n                                 (f64-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\")))))\n                    (f32s (pfold (lambda (k) k) (lambda (a b) (f64+ a b)) (f64 \"0.0\")\n                                 (f32-vec-from-list (list (f64 \"1.5\") (f64 \"2.5\"))))))\n               (list\n                 (+ x y)\n                 (futurep f1)\n                 (futurep flazy)\n                 (futurep 42)\n                 (functionp f1)\n                 (vecp f1)\n                 (format-sexp f1)\n                 (equal f1 f1)\n                 (equal f1 f2)\n                 (force f1)\n                 (force f1)\n                 (pfold (lambda (k) k) (lambda (a b) (cons b a)) nil '(1 2 3))\n                 (pfold (lambda (k) (+ k 1)) (lambda (a b) (+ a b)) 0 v)\n                 (pfold (lambda (k) k) (lambda (a b) (- a b)) 100 (i64-vec-from-list '(10 20 30)))\n                 (pfold (lambda (k) k) (lambda (a b) (+ a b)) 0 (i32-vec-from-list '(4 5)))\n                 (pfold (lambda (k) k) (lambda (a b) (+ a b)) 0 (u8-vec-from-list '(1 2 3)))\n                 (f64->str f64s)\n                 (f64->str f32s))))))\n       (import ParMod :only (compute))\n       (list (let ((f (future (/ 1 0)))) 42) (compute 5))",
 																																											[]any{
-																																												20,
-																																												true,
-																																												true,
-																																												nil,
-																																												nil,
-																																												nil,
-																																												"#<future>",
-																																												true,
-																																												nil,
-																																												20,
-																																												20,
-																																												[]any{3, 2, 1},
-																																												15,
-																																												40,
-																																												9,
-																																												6,
-																																												"4.0",
-																																												"4.0",
+																																												42,
+																																												[]any{
+																																													20,
+																																													true,
+																																													true,
+																																													nil,
+																																													nil,
+																																													nil,
+																																													"#<future>",
+																																													true,
+																																													nil,
+																																													20,
+																																													20,
+																																													[]any{3, 2, 1},
+																																													15,
+																																													40,
+																																													9,
+																																													6,
+																																													"4.0",
+																																													"4.0",
+																																												},
 																																											},
-																																										}, xaeMakeEnv()),
+																																											xaeMakeEnv(),
+																																										),
 																																										func() any {
 																																											return alAnd(
 																																												xaeAssertErr("sp234-force-non-future", "(force 42)", xaeMakeEnv()),
@@ -16462,13 +17434,23 @@ func xaeTestSprint234() any {
 																																																				xaeAssertErr("sp234-pfold-dotted", "(pfold (lambda (x) x) + 0 '(1 . 2))", xaeMakeEnv()),
 																																																				func() any {
 																																																					return alAnd(
-																																																						xaeAssertRun("sp234-future-memo", "(let ((f (future (vec 1 2)))) (eq (force f) (force f)))", true, xaeMakeEnv()),
+																																																						xaeAssertRun(
+																																																							"sp234-future-memo",
+																																																							"(let ((f (future (vec 1 2)))) (eq (force f) (force f)))",
+																																																							true,
+																																																							xaeMakeEnv(),
+																																																						),
 																																																						func() any {
 																																																							return alAnd(
 																																																								xaeAssertErr("sp234-future-send-reject", "(send (self) (future 42))", xaeMakeEnv()),
 																																																								func() any {
 																																																									return alAnd(
-																																																										xaeAssertRun("sp234-future-spawn-capture", "(let ((me (self)) (f (future 42))) (spawn (lambda () (send me (force f))) nil) (recv))", 42, xaeMakeEnv()),
+																																																										xaeAssertRun(
+																																																											"sp234-future-spawn-capture",
+																																																											"(let ((me (self)) (f (future 42))) (spawn (lambda () (send me (force f))) nil) (recv))",
+																																																											42,
+																																																											xaeMakeEnv(),
+																																																										),
 																																																										func() any {
 																																																											return alAnd(
 																																																												xaeAssertErr("sp234-parlet-dup", "(par-let ((x 1) (x 2)) x)", xaeMakeEnv()),
@@ -16578,7 +17560,10 @@ func xaeRunSuiteByName(nm any) any {
 // pending-return-check state behind in a reused environment.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeParityStateReuse() any {
-	ok, _v, env := xaeTryRunEx("(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (def tt ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (tt (- n 1)))))", xaeMakeEnv())
+	ok, _v, env := xaeTryRunEx(
+	"(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (def tt ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (tt (- n 1)))))",
+	xaeMakeEnv(),
+)
 	return alAnd(
 		ok,
 		func() any {
@@ -16591,7 +17576,12 @@ func xaeParityStateReuse() any {
 							return alAnd(
 								xaeAssertErr("par-state-3", "(tt \"x\")", env),
 								func() any {
-									return xaeAssertRun("par-state-4", "(list (deep 3000) (tt 3000) (catch-return (+ 1 (return-val 5))))", []any{3000, 3000, 5}, env)
+									return xaeAssertRun(
+										"par-state-4",
+										"(list (deep 3000) (tt 3000) (catch-return (+ 1 (return-val 5))))",
+										[]any{3000, 3000, 5},
+										env,
+									)
 								},
 							)
 						},
@@ -16606,69 +17596,89 @@ func xaeParityStateReuse() any {
 // Error-message wording parity with the compiled runtime (DF-7 / DF-11 / apply limit / arity / string-append).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeParityErrorWording() any {
-	return xaeAssertRun("par-err-wording", "(def id (x) x)\n     (def two (a b) (+ a b))\n     (def ti ((x i64)) (+ x 1))\n     (def il (n acc) (if (<= n 0) acc (il (- n 1) (cons n acc))))\n     (def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))\n     (list\n       (rt-msg (xa-try (lambda () (parse-lisp (id nil)))))\n       (rt-msg (xa-try (lambda () (apply two (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply (lambda (x) x) 1 (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply (id car) (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply string-append (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (apply cat (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (apply append (il 1 nil) (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (string-append (id 5) \"a\"))))\n       (rt-msg (xa-try (lambda () (cat (id 5)))))\n       (rt-msg (xa-try (lambda () (funcall (id two) 1))))\n       (rt-msg (xa-try (lambda () (funcall (id two) 1 2 3))))\n       (rt-msg (xa-try (lambda () (funcall (lambda (a) a)))))\n       (rt-msg (xa-try (lambda () ((id (lambda (a) a)) 1 2))))\n       (rt-msg (xa-try (lambda () (apply (id two) (cons 1 2)))))\n       (rt-msg (xa-try (lambda () ((id 5) 1))))\n       (rt-msg (xa-try (lambda () (ti (id \"s\")))))\n       (rt-msg (xa-try (lambda () (vec-ref (vec 1 2) (id 5)))))\n       (rt-msg (xa-try (lambda () (+ 1 (id \"a\")))))\n       (rt-msg (xa-try (lambda () (map-get (id 5) 1))))\n       (rt-msg (xa-try (lambda () (i64-vec-make (id -1) 0))))\n       (rt-msg (xa-try (lambda () (u8-vec-make (id 999999999) 0))))\n       (rt-msg (xa-try (lambda () (i64-vec-ref (id (vec 1)) 0))))\n       (rt-msg (xa-try (lambda () (f64-vec-sum (id 5)))))\n       (rt-msg (xa-try (lambda () (u8-vec-ref (id \"s\") 0))))\n       (rt-msg (xa-try (lambda () (f64-vec-scale (f64-vec-from-list (list 1.5)) (id 2)))))\n       (rt-msg (xa-try (lambda () (f64-vec-axpy (id \"s\") (f64-vec-from-list (list 1.5)) (f64-vec-from-list (list 1.5))))))\n       (rt-msg (xa-try (lambda () (len (id 5)))))\n       (rt-msg (xa-try (lambda () (error \"user boom\")))))", []any{
-		"Expected string\n",
-		"Arity mismatch: apply of two with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
-		"Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
-		"Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
-		"string-append expects strings, got integer\n",
-		"string-append expects strings, got integer\n",
-		"append expects lists, got integer\n",
-		"Expected string\n",
-		"Expected string\n",
-		"Arity mismatch: two expects 2 arguments, got 1\n",
-		"Arity mismatch: two expects 2 arguments, got 3\n",
-		"Arity mismatch: function expects 1 argument, got 0\n",
-		"Arity mismatch: function expects 1 argument, got 2\n",
-		"apply expects a proper list as its last argument, got integer\n",
-		"Not callable\n",
-		"Type error: expected i64, got string\n",
-		"Index out of bounds\n",
-		"Expected integer\n",
-		"Expected map\n",
-		"Vector size out of range (valid sizes are 0 to 33554432 elements)\n",
-		"Vector size out of range (valid sizes are 0 to 268435456 elements)\n",
-		"i64-vec operation expects an i64-vec, got vec\n",
-		"f64-vec operation expects an f64-vec, got integer\n",
-		"u8-vec operation expects a u8-vec, got string\n",
-		"expected an f64 value, got integer\n",
-		"expected an f64 value, got string\n",
-		"len expects str, vec, map, slice, or list, got integer\n",
-		"user boom",
-	}, xaeMakeEnv())
+	return xaeAssertRun(
+		"par-err-wording",
+		"(def id (x) x)\n     (def two (a b) (+ a b))\n     (def ti ((x i64)) (+ x 1))\n     (def il (n acc) (if (<= n 0) acc (il (- n 1) (cons n acc))))\n     (def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))\n     (list\n       (rt-msg (xa-try (lambda () (parse-lisp (id nil)))))\n       (rt-msg (xa-try (lambda () (apply two (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply (lambda (x) x) 1 (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply (id car) (il 1031 nil)))))\n       (rt-msg (xa-try (lambda () (apply string-append (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (apply cat (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (apply append (il 1 nil) (il 1100 nil)))))\n       (rt-msg (xa-try (lambda () (string-append (id 5) \"a\"))))\n       (rt-msg (xa-try (lambda () (cat (id 5)))))\n       (rt-msg (xa-try (lambda () (funcall (id two) 1))))\n       (rt-msg (xa-try (lambda () (funcall (id two) 1 2 3))))\n       (rt-msg (xa-try (lambda () (funcall (lambda (a) a)))))\n       (rt-msg (xa-try (lambda () ((id (lambda (a) a)) 1 2))))\n       (rt-msg (xa-try (lambda () (apply (id two) (cons 1 2)))))\n       (rt-msg (xa-try (lambda () ((id 5) 1))))\n       (rt-msg (xa-try (lambda () (ti (id \"s\")))))\n       (rt-msg (xa-try (lambda () (vec-ref (vec 1 2) (id 5)))))\n       (rt-msg (xa-try (lambda () (+ 1 (id \"a\")))))\n       (rt-msg (xa-try (lambda () (map-get (id 5) 1))))\n       (rt-msg (xa-try (lambda () (i64-vec-make (id -1) 0))))\n       (rt-msg (xa-try (lambda () (u8-vec-make (id 999999999) 0))))\n       (rt-msg (xa-try (lambda () (i64-vec-ref (id (vec 1)) 0))))\n       (rt-msg (xa-try (lambda () (f64-vec-sum (id 5)))))\n       (rt-msg (xa-try (lambda () (u8-vec-ref (id \"s\") 0))))\n       (rt-msg (xa-try (lambda () (f64-vec-scale (f64-vec-from-list (list 1.5)) (id 2)))))\n       (rt-msg (xa-try (lambda () (f64-vec-axpy (id \"s\") (f64-vec-from-list (list 1.5)) (f64-vec-from-list (list 1.5))))))\n       (rt-msg (xa-try (lambda () (len (id 5)))))\n       (rt-msg (xa-try (lambda () (error \"user boom\")))))",
+		[]any{
+			"Expected string\n",
+			"Arity mismatch: apply of two with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
+			"Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
+			"Arity mismatch: apply of function with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)\n",
+			"string-append expects strings, got integer\n",
+			"string-append expects strings, got integer\n",
+			"append expects lists, got integer\n",
+			"Expected string\n",
+			"Expected string\n",
+			"Arity mismatch: two expects 2 arguments, got 1\n",
+			"Arity mismatch: two expects 2 arguments, got 3\n",
+			"Arity mismatch: function expects 1 argument, got 0\n",
+			"Arity mismatch: function expects 1 argument, got 2\n",
+			"apply expects a proper list as its last argument, got integer\n",
+			"Not callable\n",
+			"Type error: expected i64, got string\n",
+			"Index out of bounds\n",
+			"Expected integer\n",
+			"Expected map\n",
+			"Vector size out of range (valid sizes are 0 to 33554432 elements)\n",
+			"Vector size out of range (valid sizes are 0 to 268435456 elements)\n",
+			"i64-vec operation expects an i64-vec, got vec\n",
+			"f64-vec operation expects an f64-vec, got integer\n",
+			"u8-vec operation expects a u8-vec, got string\n",
+			"expected an f64 value, got integer\n",
+			"expected an f64 value, got string\n",
+			"len expects str, vec, map, slice, or list, got integer\n",
+			"user boom",
+		},
+		xaeMakeEnv(),
+	)
 }
 
 // Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestParity() any {
 	return alAnd(
-		xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", []any{97, 99, nil, 2, 1, 0, 3, 0, []any{2}, []any{1, 3}, []any{1}, nil, 0, 65, 1}, xaeMakeEnv()),
+		xaeAssertRun(
+			"par-seq-nonlist",
+			"(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))",
+			[]any{97, 99, nil, 2, 1, 0, 3, 0, []any{2}, []any{1, 3}, []any{1}, nil, 0, 65, 1},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
-				xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", []any{
-					12,
-					0,
-					0,
-					12,
-					12,
-					0,
-					1,
-					5,
-					0,
-					12,
-					0,
-					alBigInt("99999999999999999999999"),
-					alBigInt("-123456789012345678901234567890"),
-					12,
-					0,
-					-5,
-					5,
-					1,
-					0,
-				}, xaeMakeEnv()),
+				xaeAssertRun(
+					"par-int-lenient",
+					"(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))",
+					[]any{
+						12,
+						0,
+						0,
+						12,
+						12,
+						0,
+						1,
+						5,
+						0,
+						12,
+						0,
+						alBigInt("99999999999999999999999"),
+						alBigInt("-123456789012345678901234567890"),
+						12,
+						0,
+						-5,
+						5,
+						1,
+						0,
+					},
+					xaeMakeEnv(),
+				),
 				func() any {
 					return alAnd(
-						xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", []any{"1.0", 7, f64_2("3.0"), true, true, true, nil}, xaeMakeEnv()),
+						xaeAssertRun(
+							"par-lenient-lists",
+							"(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))",
+							[]any{"1.0", 7, f64_2("3.0"), true, true, true, nil},
+							xaeMakeEnv(),
+						),
 						func() any {
 							return alAnd(
 								xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv()),
@@ -16680,7 +17690,11 @@ func xaeTestParity() any {
 												xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv()),
 												func() any {
 													return alAnd(
-														xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv()),
+														xaeAssertErr(
+															"par-df10-string-join-improper",
+															"(string-join (cons \"a\" 5) \",\")",
+															xaeMakeEnv(),
+														),
 														func() any {
 															return alAnd(
 																xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv()),
@@ -16695,10 +17709,18 @@ func xaeTestParity() any {
 																						xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv()),
 																						func() any {
 																							return alAnd(
-																								xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv()),
+																								xaeAssertErr(
+																									"par-bigidx-substring",
+																									"(substring \"hello\" 100000000000000000000 2)",
+																									xaeMakeEnv(),
+																								),
 																								func() any {
 																									return alAnd(
-																										xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv()),
+																										xaeAssertErr(
+																											"par-bigidx-string-find",
+																											"(string-find \"hello\" \"l\" 100000000000000000000)",
+																											xaeMakeEnv(),
+																										),
 																										func() any {
 																											return alAnd(
 																												xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv()),
@@ -16710,124 +17732,271 @@ func xaeTestParity() any {
 																																xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv()),
 																																func() any {
 																																	return alAnd(
-																																		xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv()),
+																																		xaeAssertErr(
+																																			"par-bigidx-fxshl-dynamic",
+																																			"(let ((n 100000000000000000000)) (fxshl 1 n))",
+																																			xaeMakeEnv(),
+																																		),
 																																		func() any {
 																																			return alAnd(
-																																				xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8, xaeMakeEnv()),
+																																				xaeAssertRun(
+																																					"par-bigidx-fxshl-literal-masked",
+																																					"(fxshl 1 100000000000000000003)",
+																																					8,
+																																					xaeMakeEnv(),
+																																				),
 																																				func() any {
 																																					return alAnd(
-																																						xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1, xaeMakeEnv()),
+																																						xaeAssertRun(
+																																							"par-bigidx-fxshr-literal-neg-masked",
+																																							"(fxshr -1024 -100000000000000000001)",
+																																							-1,
+																																							xaeMakeEnv(),
+																																						),
 																																						func() any {
 																																							return alAnd(
 																																								xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv()),
 																																								func() any {
 																																									return alAnd(
-																																										xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv()),
+																																										xaeAssertErr(
+																																											"par-bigidx-bytes-find-byte",
+																																											"(bytes-find-byte \"hello\" 100000000000000000000 1)",
+																																											xaeMakeEnv(),
+																																										),
 																																										func() any {
 																																											return alAnd(
-																																												xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv()),
+																																												xaeAssertErr(
+																																													"par-bigidx-bytes-skip-ws",
+																																													"(bytes-skip-ws \"hello\" 100000000000000000000)",
+																																													xaeMakeEnv(),
+																																												),
 																																												func() any {
 																																													return alAnd(
-																																														xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv()),
+																																														xaeAssertErr(
+																																															"par-f64-vec-scale-int",
+																																															"(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)",
+																																															xaeMakeEnv(),
+																																														),
 																																														func() any {
 																																															return alAnd(
-																																																xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv()),
+																																																xaeAssertErr(
+																																																	"par-f64-vec-axpy-int",
+																																																	"(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))",
+																																																	xaeMakeEnv(),
+																																																),
 																																																func() any {
 																																																	return alAnd(
-																																																		xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", []any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")}, xaeMakeEnv()),
+																																																		xaeAssertRun(
+																																																			"par-i32-dot-exact",
+																																																			"(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
+																																																			[]any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")},
+																																																			xaeMakeEnv(),
+																																																		),
 																																																		func() any {
 																																																			return alAnd(
-																																																				xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", []any{
-																																																					5,
-																																																					1,
-																																																					"a",
-																																																					f64_2("2.0"),
-																																																					nil,
-																																																					[]any{1},
-																																																					3,
-																																																					"b",
-																																																					1152921504606846976,
-																																																					f64VecFromList(nil),
-																																																					true,
-																																																				}, xaeMakeEnv()),
+																																																				xaeAssertRun(
+																																																					"par-typed-ok",
+																																																					"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))",
+																																																					[]any{
+																																																						5,
+																																																						1,
+																																																						"a",
+																																																						f64_2("2.0"),
+																																																						nil,
+																																																						[]any{1},
+																																																						3,
+																																																						"b",
+																																																						1152921504606846976,
+																																																						alVecFromList(nil),
+																																																						true,
+																																																					},
+																																																					xaeMakeEnv(),
+																																																				),
 																																																				func() any {
 																																																					return alAnd(
-																																																						xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()),
+																																																						xaeAssertErr(
+																																																							"par-typed-data-ctor-str",
+																																																							"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))",
+																																																							xaeMakeEnv(),
+																																																						),
 																																																						func() any {
 																																																							return alAnd(
-																																																								xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv()),
+																																																								xaeAssertErr(
+																																																									"par-typed-data-ctor-nil",
+																																																									"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))",
+																																																									xaeMakeEnv(),
+																																																								),
 																																																								func() any {
 																																																									return alAnd(
-																																																										xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv()),
+																																																										xaeAssertErr(
+																																																											"par-typed-data-ctor-big",
+																																																											"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))",
+																																																											xaeMakeEnv(),
+																																																										),
 																																																										func() any {
 																																																											return alAnd(
-																																																												xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv()),
+																																																												xaeAssertErr(
+																																																													"par-typed-data-ctor-nested",
+																																																													"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))",
+																																																													xaeMakeEnv(),
+																																																												),
 																																																												func() any {
 																																																													return alAnd(
-																																																														xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv()),
+																																																														xaeAssertErr(
+																																																															"par-typed-data-ctor-str-field",
+																																																															"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))",
+																																																															xaeMakeEnv(),
+																																																														),
 																																																														func() any {
 																																																															return alAnd(
-																																																																xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv()),
+																																																																xaeAssertErr(
+																																																																	"par-typed-data-ctor-f64",
+																																																																	"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))",
+																																																																	xaeMakeEnv(),
+																																																																),
 																																																																func() any {
 																																																																	return alAnd(
-																																																																		xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv()),
+																																																																		xaeAssertErr(
+																																																																			"par-typed-data-ctor-list",
+																																																																			"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))",
+																																																																			xaeMakeEnv(),
+																																																																		),
 																																																																		func() any {
 																																																																			return alAnd(
-																																																																				xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv()),
+																																																																				xaeAssertErr(
+																																																																					"par-typed-struct-ctor",
+																																																																					"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")",
+																																																																					xaeMakeEnv(),
+																																																																				),
 																																																																				func() any {
 																																																																					return alAnd(
-																																																																						xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv()),
+																																																																						xaeAssertErr(
+																																																																							"par-typed-struct-ctor2",
+																																																																							"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))",
+																																																																							xaeMakeEnv(),
+																																																																						),
 																																																																						func() any {
 																																																																							return alAnd(
-																																																																								xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv()),
+																																																																								xaeAssertErr(
+																																																																									"par-typed-struct-with",
+																																																																									"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))",
+																																																																									xaeMakeEnv(),
+																																																																								),
 																																																																								func() any {
 																																																																									return alAnd(
-																																																																										xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv()),
+																																																																										xaeAssertErr(
+																																																																											"par-typed-raw-i64-big",
+																																																																											"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))",
+																																																																											xaeMakeEnv(),
+																																																																										),
 																																																																										func() any {
 																																																																											return alAnd(
-																																																																												xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv()),
+																																																																												xaeAssertErr(
+																																																																													"par-typed-f64vec-field",
+																																																																													"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))",
+																																																																													xaeMakeEnv(),
+																																																																												),
 																																																																												func() any {
 																																																																													return alAnd(
-																																																																														xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv()),
+																																																																														xaeAssertErr(
+																																																																															"par-typed-forged-accessor",
+																																																																															"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))",
+																																																																															xaeMakeEnv(),
+																																																																														),
 																																																																														func() any {
 																																																																															return alAnd(
-																																																																																xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv()),
+																																																																																xaeAssertErr(
+																																																																																	"par-typed-forged-add",
+																																																																																	"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))",
+																																																																																	xaeMakeEnv(),
+																																																																																),
 																																																																																func() any {
 																																																																																	return alAnd(
-																																																																																		xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv()),
+																																																																																		xaeAssertErr(
+																																																																																			"par-typed-forged-struct",
+																																																																																			"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))",
+																																																																																			xaeMakeEnv(),
+																																																																																		),
 																																																																																		func() any {
 																																																																																			return alAnd(
-																																																																																				xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv()),
+																																																																																				xaeAssertErr(
+																																																																																					"par-typed-wrong-struct",
+																																																																																					"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))",
+																																																																																					xaeMakeEnv(),
+																																																																																				),
 																																																																																				func() any {
 																																																																																					return alAnd(
-																																																																																						xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv()),
+																																																																																						xaeAssertErr(
+																																																																																							"par-typed-wrong-data",
+																																																																																							"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))",
+																																																																																							xaeMakeEnv(),
+																																																																																						),
 																																																																																						func() any {
 																																																																																							return alAnd(
-																																																																																								xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv()),
+																																																																																								xaeAssertErr(
+																																																																																									"par-typed-param",
+																																																																																									"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))",
+																																																																																									xaeMakeEnv(),
+																																																																																								),
 																																																																																								func() any {
 																																																																																									return alAnd(
-																																																																																										xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv()),
+																																																																																										xaeAssertErr(
+																																																																																											"par-typed-param-struct",
+																																																																																											"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))",
+																																																																																											xaeMakeEnv(),
+																																																																																										),
 																																																																																										func() any {
 																																																																																											return alAnd(
-																																																																																												xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv()),
+																																																																																												xaeAssertErr(
+																																																																																													"par-typed-param-data",
+																																																																																													"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))",
+																																																																																													xaeMakeEnv(),
+																																																																																												),
 																																																																																												func() any {
 																																																																																													return alAnd(
-																																																																																														xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv()),
+																																																																																														xaeAssertErr(
+																																																																																															"par-typed-return",
+																																																																																															"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))",
+																																																																																															xaeMakeEnv(),
+																																																																																														),
 																																																																																														func() any {
 																																																																																															return alAnd(
-																																																																																																xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv()),
+																																																																																																xaeAssertErr(
+																																																																																																	"par-typed-return-tail",
+																																																																																																	"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))",
+																																																																																																	xaeMakeEnv(),
+																																																																																																),
 																																																																																																func() any {
 																																																																																																	return alAnd(
-																																																																																																		xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", []any{"evil", 7}, xaeMakeEnv()),
+																																																																																																		xaeAssertRun(
+																																																																																																			"par-typed-match-unchecked",
+																																																																																																			"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))",
+																																																																																																			[]any{"evil", 7},
+																																																																																																			xaeMakeEnv(),
+																																																																																																		),
 																																																																																																		func() any {
 																																																																																																			return alAnd(
-																																																																																																				xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", []any{300000, 1}, xaeMakeEnv()),
+																																																																																																				xaeAssertRun(
+																																																																																																					"par-typed-tco",
+																																																																																																					"(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))",
+																																																																																																					[]any{300000, 1},
+																																																																																																					xaeMakeEnv(),
+																																																																																																				),
 																																																																																																				func() any {
 																																																																																																					return alAnd(
-																																																																																																						xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000, xaeMakeEnv()),
+																																																																																																						xaeAssertRun(
+																																																																																																							"par-deep-ok",
+																																																																																																							"(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)",
+																																																																																																							3000,
+																																																																																																							xaeMakeEnv(),
+																																																																																																						),
 																																																																																																						func() any {
 																																																																																																							return alAnd(
-																																																																																																								xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()),
+																																																																																																								xaeAssertErr(
+																																																																																																									"par-deep-overflow",
+																																																																																																									"(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)",
+																																																																																																									xaeMakeEnv(),
+																																																																																																								),
 																																																																																																								func() any {
 																																																																																																									return alAnd(
 																																																																																																										xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv()),
@@ -16836,49 +18005,108 @@ func xaeTestParity() any {
 																																																																																																												xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv()),
 																																																																																																												func() any {
 																																																																																																													return alAnd(
-																																																																																																														xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv()),
+																																																																																																														xaeAssertErr(
+																																																																																																															"par-deep-overflow-let",
+																																																																																																															"(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)",
+																																																																																																															xaeMakeEnv(),
+																																																																																																														),
 																																																																																																														func() any {
 																																																																																																															return alAnd(
-																																																																																																																xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()),
+																																																																																																																xaeAssertErr(
+																																																																																																																	"par-deep-overflow-typed",
+																																																																																																																	"(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)",
+																																																																																																																	xaeMakeEnv(),
+																																																																																																																),
 																																																																																																																func() any {
 																																																																																																																	return alAnd(
-																																																																																																																		xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv()),
+																																																																																																																		xaeAssertErr(
+																																																																																																																			"par-deep-overflow-pmap",
+																																																																																																																			"(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)",
+																																																																																																																			xaeMakeEnv(),
+																																																																																																																		),
 																																																																																																																		func() any {
 																																																																																																																			return alAnd(
-																																																																																																																				xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", []any{alSym("err"), 100}, xaeMakeEnv()),
+																																																																																																																				xaeAssertRun(
+																																																																																																																					"par-deep-recovers",
+																																																																																																																					"(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))",
+																																																																																																																					[]any{alSym("err"), 100},
+																																																																																																																					xaeMakeEnv(),
+																																																																																																																				),
 																																																																																																																				func() any {
 																																																																																																																					return alAnd(
-																																																																																																																						xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", []any{alSym("err"), []any{alSym("ok"), 7}, alSym("err"), alSym("err")}, xaeMakeEnv()),
+																																																																																																																						xaeAssertRun(
+																																																																																																																							"par-xa-try",
+																																																																																																																							"(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))",
+																																																																																																																							[]any{alSym("err"), []any{alSym("ok"), 7}, alSym("err"), alSym("err")},
+																																																																																																																							xaeMakeEnv(),
+																																																																																																																						),
 																																																																																																																						func() any {
 																																																																																																																							return alAnd(
 																																																																																																																								xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv()),
 																																																																																																																								func() any {
 																																																																																																																									return alAnd(
-																																																																																																																										xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv()),
+																																																																																																																										xaeAssertErr(
+																																																																																																																											"par-mac-vec-out-mtop",
+																																																																																																																											"(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)",
+																																																																																																																											xaeMakeEnv(),
+																																																																																																																										),
 																																																																																																																										func() any {
 																																																																																																																											return alAnd(
-																																																																																																																												xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv()),
+																																																																																																																												xaeAssertErr(
+																																																																																																																													"par-mac-vec-out-vlit",
+																																																																																																																													"(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)",
+																																																																																																																													xaeMakeEnv(),
+																																																																																																																												),
 																																																																																																																												func() any {
 																																																																																																																													return alAnd(
-																																																																																																																														xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", []any{true, true, true, 20, 10}, xaeMakeEnv()),
+																																																																																																																														xaeAssertRun(
+																																																																																																																															"par-mac-vec-rw-gs",
+																																																																																																																															"(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))",
+																																																																																																																															[]any{true, true, true, 20, 10},
+																																																																																																																															xaeMakeEnv(),
+																																																																																																																														),
 																																																																																																																														func() any {
 																																																																																																																															return alAnd(
-																																																																																																																																xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", []any{42, true, 99}, xaeMakeEnv()),
+																																																																																																																																xaeAssertRun(
+																																																																																																																																	"par-mac-max-mg-bigint",
+																																																																																																																																	"(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))",
+																																																																																																																																	[]any{42, true, 99},
+																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																),
 																																																																																																																																func() any {
 																																																																																																																																	return alAnd(
-																																																																																																																																		xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", []any{42}, xaeMakeEnv()),
+																																																																																																																																		xaeAssertRun(
+																																																																																																																																			"par-mac-uses-code-qq-vec",
+																																																																																																																																			"(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)",
+																																																																																																																																			[]any{42},
+																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																		),
 																																																																																																																																		func() any {
 																																																																																																																																			return alAnd(
-																																																																																																																																				xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", []any{1, 42, 3}, xaeMakeEnv()),
+																																																																																																																																				xaeAssertRun(
+																																																																																																																																					"par-mac-uses-any-vec",
+																																																																																																																																					"(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))",
+																																																																																																																																					[]any{1, 42, 3},
+																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																				),
 																																																																																																																																				func() any {
 																																																																																																																																					return alAnd(
-																																																																																																																																						xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", []any{42}, xaeMakeEnv()),
+																																																																																																																																						xaeAssertRun(
+																																																																																																																																							"par-mod-rw-qq-vec",
+																																																																																																																																							"(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)",
+																																																																																																																																							[]any{42},
+																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																						),
 																																																																																																																																						func() any {
 																																																																																																																																							return alAnd(
 																																																																																																																																								xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv()),
 																																																																																																																																								func() any {
 																																																																																																																																									return alAnd(
-																																																																																																																																										xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv()),
+																																																																																																																																										xaeAssertErr(
+																																																																																																																																											"par-preval-drop-mac",
+																																																																																																																																											"(defmacro drop (x) 42) (drop __xa_raw_i64_ref)",
+																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																										),
 																																																																																																																																										func() any {
 																																																																																																																																											return alAnd(
 																																																																																																																																												xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv()),
@@ -16902,97 +18130,173 @@ func xaeTestParity() any {
 																																																																																																																																																								xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv()),
 																																																																																																																																																								func() any {
 																																																																																																																																																									return alAnd(
-																																																																																																																																																										xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", []any{nil, nil}, xaeMakeEnv()),
+																																																																																																																																																										xaeAssertRun(
+																																																																																																																																																											"par-mac-f64-ast",
+																																																																																																																																																											"(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))",
+																																																																																																																																																											[]any{nil, nil},
+																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																										),
 																																																																																																																																																										func() any {
 																																																																																																																																																											return alAnd(
-																																																																																																																																																												xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", []any{nil, true, true}, xaeMakeEnv()),
+																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																													"par-qq-f64",
+																																																																																																																																																													"(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))",
+																																																																																																																																																													[]any{nil, true, true},
+																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																												),
 																																																																																																																																																												func() any {
 																																																																																																																																																													return alAnd(
-																																																																																																																																																														xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", []any{
-																																																																																																																																																															1,
-																																																																																																																																																															nil,
-																																																																																																																																																															99,
-																																																																																																																																																															1,
-																																																																																																																																																															nil,
-																																																																																																																																																															99,
-																																																																																																																																																															10,
-																																																																																																																																																															30,
-																																																																																																																																																															-1,
-																																																																																																																																																															-1,
-																																																																																																																																																															-1,
-																																																																																																																																																															-1,
-																																																																																																																																																															7,
-																																																																																																																																																															8,
-																																																																																																																																																															-1,
-																																																																																																																																																															-1,
-																																																																																																																																																															-1,
-																																																																																																																																																															5,
-																																																																																																																																																															-1,
-																																																																																																																																																															9,
-																																																																																																																																																															[]any{alSym("ok"), []any{[]any{alSym("+"), 1, 2}, 3}},
-																																																																																																																																																															alSym("err"),
-																																																																																																																																																														}, xaeMakePureEnv()),
+																																																																																																																																																														xaeAssertRun(
+																																																																																																																																																															"par-stdlib-get-or",
+																																																																																																																																																															"(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))",
+																																																																																																																																																															[]any{
+																																																																																																																																																																1,
+																																																																																																																																																																nil,
+																																																																																																																																																																99,
+																																																																																																																																																																1,
+																																																																																																																																																																nil,
+																																																																																																																																																																99,
+																																																																																																																																																																10,
+																																																																																																																																																																30,
+																																																																																																																																																																-1,
+																																																																																																																																																																-1,
+																																																																																																																																																																-1,
+																																																																																																																																																																-1,
+																																																																																																																																																																7,
+																																																																																																																																																																8,
+																																																																																																																																																																-1,
+																																																																																																																																																																-1,
+																																																																																																																																																																-1,
+																																																																																																																																																																5,
+																																																																																																																																																																-1,
+																																																																																																																																																																9,
+																																																																																																																																																																[]any{alSym("ok"), []any{[]any{alSym("+"), 1, 2}, 3}},
+																																																																																																																																																																alSym("err"),
+																																																																																																																																																															},
+																																																																																																																																																															xaeMakePureEnv(),
+																																																																																																																																																														),
 																																																																																																																																																														func() any {
 																																																																																																																																																															return alAnd(
-																																																																																																																																																																xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", []any{
-																																																																																																																																																																	[]any{alSym("err"), "map-get-or: expected map"},
-																																																																																																																																																																	[]any{alSym("err"), "map-get-or: expected map"},
-																																																																																																																																																																	[]any{alSym("err"), "vec-get-or: expected vec"},
-																																																																																																																																																																	[]any{alSym("err"), "vec-get-or: expected integer index"},
-																																																																																																																																																																	[]any{alSym("err"), "pvec-get-or: expected pvec"},
-																																																																																																																																																																	[]any{alSym("err"), "pvec-get-or: expected integer index"},
-																																																																																																																																																																	[]any{alSym("err"), "list-head-or: expected list"},
-																																																																																																																																																																	[]any{alSym("err"), "Expected string\n"},
-																																																																																																																																																																	true,
-																																																																																																																																																																}, xaeMakeEnv()),
+																																																																																																																																																																xaeAssertRun(
+																																																																																																																																																																	"par-stdlib-get-or-errs",
+																																																																																																																																																																	"(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))",
+																																																																																																																																																																	[]any{
+																																																																																																																																																																		[]any{alSym("err"), "map-get-or: expected map"},
+																																																																																																																																																																		[]any{alSym("err"), "map-get-or: expected map"},
+																																																																																																																																																																		[]any{alSym("err"), "vec-get-or: expected vec"},
+																																																																																																																																																																		[]any{alSym("err"), "vec-get-or: expected integer index"},
+																																																																																																																																																																		[]any{alSym("err"), "pvec-get-or: expected pvec"},
+																																																																																																																																																																		[]any{alSym("err"), "pvec-get-or: expected integer index"},
+																																																																																																																																																																		[]any{alSym("err"), "list-head-or: expected list"},
+																																																																																																																																																																		[]any{alSym("err"), "Expected string\n"},
+																																																																																																																																																																		true,
+																																																																																																																																																																	},
+																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																),
 																																																																																																																																																																func() any {
 																																																																																																																																																																	return alAnd(
-																																																																																																																																																																		xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", []any{
-																																																																																																																																																																			[]any{alSym("ok"), []any{alSym("err"), "inner"}},
-																																																																																																																																																																			[]any{alSym("ok"), []any{alSym("ok"), []any{alSym("ok"), 42}}},
-																																																																																																																																																																			[]any{alSym("ok"), []any{[]any{alSym("err"), "e1"}, []any{alSym("ok"), 7}}},
-																																																																																																																																																																			[]any{alSym("err"), "outer"},
-																																																																																																																																																																			[]any{alSym("ok"), []any{alSym("err"), "return-val outside catch-return\n"}},
-																																																																																																																																																																		}, xaeMakeEnv()),
+																																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																																			"par-xa-try-nested",
+																																																																																																																																																																			"(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))",
+																																																																																																																																																																			[]any{
+																																																																																																																																																																				[]any{alSym("ok"), []any{alSym("err"), "inner"}},
+																																																																																																																																																																				[]any{alSym("ok"), []any{alSym("ok"), []any{alSym("ok"), 42}}},
+																																																																																																																																																																				[]any{alSym("ok"), []any{[]any{alSym("err"), "e1"}, []any{alSym("ok"), 7}}},
+																																																																																																																																																																				[]any{alSym("err"), "outer"},
+																																																																																																																																																																				[]any{alSym("ok"), []any{alSym("err"), "return-val outside catch-return\n"}},
+																																																																																																																																																																			},
+																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																		),
 																																																																																																																																																																		func() any {
 																																																																																																																																																																			return alAnd(
-																																																																																																																																																																				xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", []any{99, 7, 2, alCons("x", 10), true, true, true}, xaeMakeEnv()),
+																																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																																					"par-param-containers",
+																																																																																																																																																																					"(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))",
+																																																																																																																																																																					[]any{99, 7, 2, alCons("x", 10), true, true, true},
+																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																				),
 																																																																																																																																																																				func() any {
 																																																																																																																																																																					return alAnd(
-																																																																																																																																																																						xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv()),
+																																																																																																																																																																						xaeAssertErr(
+																																																																																																																																																																							"par-param-container-bad-uv",
+																																																																																																																																																																							"(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))",
+																																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																																						),
 																																																																																																																																																																						func() any {
 																																																																																																																																																																							return alAnd(
-																																																																																																																																																																								xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv()),
+																																																																																																																																																																								xaeAssertErr(
+																																																																																																																																																																									"par-param-container-bad-um",
+																																																																																																																																																																									"(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))",
+																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																								),
 																																																																																																																																																																								func() any {
 																																																																																																																																																																									return alAnd(
-																																																																																																																																																																										xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv()),
+																																																																																																																																																																										xaeAssertErr(
+																																																																																																																																																																											"par-param-container-bad-pv",
+																																																																																																																																																																											"(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))",
+																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																										),
 																																																																																																																																																																										func() any {
 																																																																																																																																																																											return alAnd(
-																																																																																																																																																																												xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv()),
+																																																																																																																																																																												xaeAssertErr(
+																																																																																																																																																																													"par-param-container-bad-bang-list",
+																																																																																																																																																																													"(def f ((xs (!list i64))) xs) (f '(1))",
+																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																												),
 																																																																																																																																																																												func() any {
 																																																																																																																																																																													return alAnd(
-																																																																																																																																																																														xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv()),
+																																																																																																																																																																														xaeAssertErr(
+																																																																																																																																																																															"par-param-container-bad-arity-uvec",
+																																																																																																																																																																															"(def f ((v (!vec i64 str))) v) (f #(1 2))",
+																																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																																														),
 																																																																																																																																																																														func() any {
 																																																																																																																																																																															return alAnd(
-																																																																																																																																																																																xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv()),
+																																																																																																																																																																																xaeAssertErr(
+																																																																																																																																																																																	"par-param-container-bad-arity-umap",
+																																																																																																																																																																																	"(def f ((m (!map i64))) m) (f (map 'a 1))",
+																																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																																),
 																																																																																																																																																																																func() any {
 																																																																																																																																																																																	return alAnd(
-																																																																																																																																																																																		xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv()),
+																																																																																																																																																																																		xaeAssertErr(
+																																																																																																																																																																																			"par-param-container-bad-bang-i64vec",
+																																																																																																																																																																																			"(def f ((v (!i64-vec i64))) v) (f \"bad\")",
+																																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																																		),
 																																																																																																																																																																																		func() any {
 																																																																																																																																																																																			return alAnd(
-																																																																																																																																																																																				xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv()),
+																																																																																																																																																																																				xaeAssertErr(
+																																																																																																																																																																																					"par-param-container-bad-arity-vec",
+																																																																																																																																																																																					"(def f ((v (vec i64 str))) v) (f #(1 2))",
+																																																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																																																				),
 																																																																																																																																																																																				func() any {
 																																																																																																																																																																																					return alAnd(
 																																																																																																																																																																																						xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv()),
 																																																																																																																																																																																						func() any {
 																																																																																																																																																																																							return alAnd(
-																																																																																																																																																																																								xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv()),
+																																																																																																																																																																																								xaeAssertErr(
+																																																																																																																																																																																									"par-param-function-type-check",
+																																																																																																																																																																																									"(def f ((g (function (i64) i64))) g) (f 123)",
+																																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																																								),
 																																																																																																																																																																																								func() any {
 																																																																																																																																																																																									return alAnd(
-																																																																																																																																																																																										xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", []any{15, 17}, xaeMakeEnv()),
+																																																																																																																																																																																										xaeAssertRun(
+																																																																																																																																																																																											"par-mod-mac-map-get-or-default",
+																																																																																																																																																																																											"(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))",
+																																																																																																																																																																																											[]any{15, 17},
+																																																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																																																										),
 																																																																																																																																																																																										func() any {
 																																																																																																																																																																																											return alAnd(
-																																																																																																																																																																																												xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", []any{alSym("ok"), []any{alSym("err"), "inner"}}, xaeMakeEnv()),
+																																																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																																																													"par-xa-try-nested-jit-call",
+																																																																																																																																																																																													"(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))",
+																																																																																																																																																																																													[]any{alSym("ok"), []any{alSym("err"), "inner"}},
+																																																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																																																												),
 																																																																																																																																																																																												func() any {
 																																																																																																																																																																																													return alAnd(
 																																																																																																																																																																																														xaeParityStateReuse(),
@@ -17194,25 +18498,59 @@ func xaeTestParity() any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeParityWave2Typing() any {
 	return alAnd(
-		xaeAssertRun("w2-generic-defs", "(def (swap a b) ((p (pair a b))) -> (pair b a)\n         (let (((fst a) (car p))\n               ((snd b) (cdr p)))\n           (cons snd fst)))\n       (def- (id a) ((x a)) -> a x)\n       (defun (wrap-pair a b) ((x a) (y b)) -> (pair a b) (cons x y))\n       (defun-local (second-of a b) ((p (pair a b))) -> b (cdr p))\n       (list\n         (swap (cons 1 \"hi\"))\n         (id 42)\n         (id \"ok\")\n         (wrap-pair 'k 9)\n         (second-of (cons \"a\" 7)))", []any{alCons("hi", 1), 42, "ok", alCons(alSym("k"), 9), 7}, xaeMakeEnv()),
+		xaeAssertRun(
+			"w2-generic-defs",
+			"(def (swap a b) ((p (pair a b))) -> (pair b a)\n         (let (((fst a) (car p))\n               ((snd b) (cdr p)))\n           (cons snd fst)))\n       (def- (id a) ((x a)) -> a x)\n       (defun (wrap-pair a b) ((x a) (y b)) -> (pair a b) (cons x y))\n       (defun-local (second-of a b) ((p (pair a b))) -> b (cdr p))\n       (list\n         (swap (cons 1 \"hi\"))\n         (id 42)\n         (id \"ok\")\n         (wrap-pair 'k 9)\n         (second-of (cons \"a\" 7)))",
+			[]any{alCons("hi", 1), 42, "ok", alCons(alSym("k"), 9), 7},
+			xaeMakeEnv(),
+		),
 		func() any {
 			return alAnd(
-				xaeAssertErr("w2-generic-swap-param-guard", "(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n       (swap 42)", xaeMakeEnv()),
+				xaeAssertErr(
+					"w2-generic-swap-param-guard",
+					"(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n       (swap 42)",
+					xaeMakeEnv(),
+				),
 				func() any {
 					return alAnd(
-						xaeAssertErrMsg("w2-tparam-no-leak-param", "(def (fn1 a) ((x a)) -> a x)\n       (def fn2 ((x a)) -> a x)\n       (fn2 1)", "Type error:", xaeMakeEnv()),
+						xaeAssertErrMsg(
+							"w2-tparam-no-leak-param",
+							"(def (fn1 a) ((x a)) -> a x)\n       (def fn2 ((x a)) -> a x)\n       (fn2 1)",
+							"Type error:",
+							xaeMakeEnv(),
+						),
 						func() any {
 							return alAnd(
-								xaeAssertErrMsg("w2-tparam-no-leak-ret", "(def (fn1 a) ((x a)) -> a x)\n       (def fn2 (x) -> a x)\n       (fn2 1)", "Type error:", xaeMakeEnv()),
+								xaeAssertErrMsg(
+									"w2-tparam-no-leak-ret",
+									"(def (fn1 a) ((x a)) -> a x)\n       (def fn2 (x) -> a x)\n       (fn2 1)",
+									"Type error:",
+									xaeMakeEnv(),
+								),
 								func() any {
 									return alAnd(
-										xaeAssertErrMsg("w2-tparam-no-leak-body-let", "(def (fn1 a) ((x a)) -> a (let (((y a) x)) y))\n       (def fn2 (x) (let (((y a) x)) y))\n       (fn1 1)", "Type error:", xaeMakeEnv()),
+										xaeAssertErrMsg(
+											"w2-tparam-no-leak-body-let",
+											"(def (fn1 a) ((x a)) -> a (let (((y a) x)) y))\n       (def fn2 (x) (let (((y a) x)) y))\n       (fn1 1)",
+											"Type error:",
+											xaeMakeEnv(),
+										),
 										func() any {
 											return alAnd(
-												xaeAssertErrMsg("w2-tparam-unbound-in-own-let", "(def (fn1 a) ((x a)) -> a (let (((y b) x)) y))\n       (fn1 1)", "Type error:", xaeMakeEnv()),
+												xaeAssertErrMsg(
+													"w2-tparam-unbound-in-own-let",
+													"(def (fn1 a) ((x a)) -> a (let (((y b) x)) y))\n       (fn1 1)",
+													"Type error:",
+													xaeMakeEnv(),
+												),
 												func() any {
 													return alAnd(
-														xaeAssertErrMsg("w2-tparam-no-leak-top-let", "(def (fn1 a) ((x a)) -> a x)\n       (let (((y a) 1)) y)", "Type error:", xaeMakeEnv()),
+														xaeAssertErrMsg(
+															"w2-tparam-no-leak-top-let",
+															"(def (fn1 a) ((x a)) -> a x)\n       (let (((y a) 1)) y)",
+															"Type error:",
+															xaeMakeEnv(),
+														),
 														func() any {
 															return alAnd(
 																xaeAssertErrMsg("w2-bad-hdr-empty", "(def (f) (x) x)", "Type error:", xaeMakeEnv()),
@@ -17224,10 +18562,20 @@ func xaeParityWave2Typing() any {
 																				xaeAssertErrMsg("w2-bad-hdr-dup-case", "(def (f a A) ((x a)) x)", "Type error:", xaeMakeEnv()),
 																				func() any {
 																					return alAnd(
-																						xaeAssertErrMsg("w2-bad-hdr-builtin-i64", "(def (f i64) ((x i64)) x)", "Type error:", xaeMakeEnv()),
+																						xaeAssertErrMsg(
+																							"w2-bad-hdr-builtin-i64",
+																							"(def (f i64) ((x i64)) x)",
+																							"Type error:",
+																							xaeMakeEnv(),
+																						),
 																						func() any {
 																							return alAnd(
-																								xaeAssertErrMsg("w2-bad-hdr-builtin-type", "(def (f type) ((x type)) x)", "Type error:", xaeMakeEnv()),
+																								xaeAssertErrMsg(
+																									"w2-bad-hdr-builtin-type",
+																									"(def (f type) ((x type)) x)",
+																									"Type error:",
+																									xaeMakeEnv(),
+																								),
 																								func() any {
 																									return alAnd(
 																										xaeAssertErrMsg("w2-bad-hdr-bang", "(def (f !vec) (x) x)", "Type error:", xaeMakeEnv()),
@@ -17245,207 +18593,541 @@ func xaeParityWave2Typing() any {
 																																		xaeAssertRun("w2-type-alias-noop", "(type Score i64)", nil, xaeMakeEnv()),
 																																		func() any {
 																																			return alAnd(
-																																				xaeAssertRun("w2-type-aliases-core", "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))", []any{7, 10, alCons(8, 8), 1, 99, 7, 10}, xaeMakeEnv()),
+																																				xaeAssertRun(
+																																					"w2-type-aliases-core",
+																																					"(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
+																																					[]any{7, 10, alCons(8, 8), 1, 99, 7, 10},
+																																					xaeMakeEnv(),
+																																				),
 																																				func() any {
 																																					return alAnd(
-																																						xaeAssertErrMsg("w2-alias-param-guard", "(type Score i64)\n       (def inc-score ((s Score)) -> Score (+ s 1))\n       (inc-score \"bad\")", "Type error: expected i64", xaeMakeEnv()),
+																																						xaeAssertErrMsg(
+																																							"w2-alias-param-guard",
+																																							"(type Score i64)\n       (def inc-score ((s Score)) -> Score (+ s 1))\n       (inc-score \"bad\")",
+																																							"Type error: expected i64",
+																																							xaeMakeEnv(),
+																																						),
 																																						func() any {
 																																							return alAnd(
-																																								xaeAssertErrMsg("w2-alias-ret-guard", "(type Score i64)\n       (def bad-ret (x) -> Score x)\n       (bad-ret \"nope\")", "Type error: expected i64", xaeMakeEnv()),
+																																								xaeAssertErrMsg(
+																																									"w2-alias-ret-guard",
+																																									"(type Score i64)\n       (def bad-ret (x) -> Score x)\n       (bad-ret \"nope\")",
+																																									"Type error: expected i64",
+																																									xaeMakeEnv(),
+																																								),
 																																								func() any {
 																																									return alAnd(
-																																										xaeAssertErr("w2-alias-env-param-guard", "(type Env (map str i64))\n       (def f ((e Env)) -> Env e)\n       (f '(1 2))", xaeMakeEnv()),
+																																										xaeAssertErr(
+																																											"w2-alias-env-param-guard",
+																																											"(type Env (map str i64))\n       (def f ((e Env)) -> Env e)\n       (f '(1 2))",
+																																											xaeMakeEnv(),
+																																										),
 																																										func() any {
 																																											return alAnd(
-																																												xaeAssertErrMsg("w2-alias-struct-field-guard", "(type Score i64)\n       (struct S (x Score))\n       (make-s \"bad\")", "Type error: expected i64", xaeMakeEnv()),
+																																												xaeAssertErrMsg(
+																																													"w2-alias-struct-field-guard",
+																																													"(type Score i64)\n       (struct S (x Score))\n       (make-s \"bad\")",
+																																													"Type error: expected i64",
+																																													xaeMakeEnv(),
+																																												),
 																																												func() any {
 																																													return alAnd(
-																																														xaeAssertErrMsg("w2-alias-data-field-guard", "(type Score i64)\n       (data D (DS (x Score)))\n       (DS \"bad\")", "Type error: expected i64", xaeMakeEnv()),
+																																														xaeAssertErrMsg(
+																																															"w2-alias-data-field-guard",
+																																															"(type Score i64)\n       (data D (DS (x Score)))\n       (DS \"bad\")",
+																																															"Type error: expected i64",
+																																															xaeMakeEnv(),
+																																														),
 																																														func() any {
 																																															return alAnd(
-																																																xaeAssertErrMsg("w2-alias-cycle-direct", "(type Loop (list Loop))\n       1", "Type error: cyclic type alias", xaeMakeEnv()),
+																																																xaeAssertErrMsg(
+																																																	"w2-alias-cycle-direct",
+																																																	"(type Loop (list Loop))\n       1",
+																																																	"Type error: cyclic type alias",
+																																																	xaeMakeEnv(),
+																																																),
 																																																func() any {
 																																																	return alAnd(
-																																																		xaeAssertErrMsg("w2-alias-cycle-self", "(type A A)\n       1", "Type error: cyclic type alias", xaeMakeEnv()),
+																																																		xaeAssertErrMsg(
+																																																			"w2-alias-cycle-self",
+																																																			"(type A A)\n       1",
+																																																			"Type error: cyclic type alias",
+																																																			xaeMakeEnv(),
+																																																		),
 																																																		func() any {
 																																																			return alAnd(
-																																																				xaeAssertErrMsg("w2-alias-cycle-mutual", "(type A (vec B))\n       (type B (map str A))\n       1", "Type error: cyclic type alias", xaeMakeEnv()),
+																																																				xaeAssertErrMsg(
+																																																					"w2-alias-cycle-mutual",
+																																																					"(type A (vec B))\n       (type B (map str A))\n       1",
+																																																					"Type error: cyclic type alias",
+																																																					xaeMakeEnv(),
+																																																				),
 																																																				func() any {
 																																																					return alAnd(
-																																																						xaeAssertErrMsg("w2-alias-cycle-param", "(type (F a) (G a))\n       (type (G b) (pair b (F b)))\n       1", "Type error: cyclic type alias", xaeMakeEnv()),
+																																																						xaeAssertErrMsg(
+																																																							"w2-alias-cycle-param",
+																																																							"(type (F a) (G a))\n       (type (G b) (pair b (F b)))\n       1",
+																																																							"Type error: cyclic type alias",
+																																																							xaeMakeEnv(),
+																																																						),
 																																																						func() any {
 																																																							return alAnd(
-																																																								xaeAssertErrMsg("w2-alias-arity-too-many", "(type (Table v) (map str v))\n       (def f ((t (Table i64 str))) t)\n       1", "Type error:", xaeMakeEnv()),
+																																																								xaeAssertErrMsg(
+																																																									"w2-alias-arity-too-many",
+																																																									"(type (Table v) (map str v))\n       (def f ((t (Table i64 str))) t)\n       1",
+																																																									"Type error:",
+																																																									xaeMakeEnv(),
+																																																								),
 																																																								func() any {
 																																																									return alAnd(
-																																																										xaeAssertErrMsg("w2-alias-arity-bare", "(type (Table v) (map str v))\n       (def f ((t Table)) t)\n       1", "Type error:", xaeMakeEnv()),
+																																																										xaeAssertErrMsg(
+																																																											"w2-alias-arity-bare",
+																																																											"(type (Table v) (map str v))\n       (def f ((t Table)) t)\n       1",
+																																																											"Type error:",
+																																																											xaeMakeEnv(),
+																																																										),
 																																																										func() any {
 																																																											return alAnd(
-																																																												xaeAssertErrMsg("w2-alias-arity-on-zero", "(type Score i64)\n       (def f ((s (Score i64))) s)\n       1", "Type error:", xaeMakeEnv()),
+																																																												xaeAssertErrMsg(
+																																																													"w2-alias-arity-on-zero",
+																																																													"(type Score i64)\n       (def f ((s (Score i64))) s)\n       1",
+																																																													"Type error:",
+																																																													xaeMakeEnv(),
+																																																												),
 																																																												func() any {
 																																																													return alAnd(
-																																																														xaeAssertErrMsg("w2-alias-unbound-rhs", "(type (Bad a) (pair a b))\n       1", "Type error:", xaeMakeEnv()),
+																																																														xaeAssertErrMsg(
+																																																															"w2-alias-unbound-rhs",
+																																																															"(type (Bad a) (pair a b))\n       1",
+																																																															"Type error:",
+																																																															xaeMakeEnv(),
+																																																														),
 																																																														func() any {
 																																																															return alAnd(
-																																																																xaeAssertErrMsg("w2-alias-malformed-arity", "(type OnlyName)\n       1", "Type error:", xaeMakeEnv()),
+																																																																xaeAssertErrMsg(
+																																																																	"w2-alias-malformed-arity",
+																																																																	"(type OnlyName)\n       1",
+																																																																	"Type error:",
+																																																																	xaeMakeEnv(),
+																																																																),
 																																																																func() any {
 																																																																	return alAnd(
-																																																																		xaeAssertErrMsg("w2-alias-empty-tparams", "(type (Bad) i64)\n       1", "Type error:", xaeMakeEnv()),
+																																																																		xaeAssertErrMsg(
+																																																																			"w2-alias-empty-tparams",
+																																																																			"(type (Bad) i64)\n       1",
+																																																																			"Type error:",
+																																																																			xaeMakeEnv(),
+																																																																		),
 																																																																		func() any {
 																																																																			return alAnd(
-																																																																				xaeAssertErrMsg("w2-alias-builtin-name", "(type i64 str)\n       1", "Type error:", xaeMakeEnv()),
+																																																																				xaeAssertErrMsg(
+																																																																					"w2-alias-builtin-name",
+																																																																					"(type i64 str)\n       1",
+																																																																					"Type error:",
+																																																																					xaeMakeEnv(),
+																																																																				),
 																																																																				func() any {
 																																																																					return alAnd(
-																																																																						xaeAssertRun("w2-module-aliases-and-generic-defs", "(module M\n         (export Env Table Score swap put-tbl bump)\n         (type PrivInt i64)\n         (type Score PrivInt)\n         (type Env (map str Score))\n         (type (Table v) (map str v))\n         (def (swap a b) ((p (pair a b))) -> (pair b a)\n           (cons (cdr p) (car p)))\n         (def (put-tbl v) ((t (Table v)) (k str) (x v)) -> (Table v)\n           (map-put t k x))\n         (def bump ((s PrivInt)) -> Score (+ s 1)))\n       (import M :as m)\n       (import M :only (Env swap))\n       (def read-env ((e m/Env) (k str)) -> m/Score (map-get e k))\n       (let* (((e Env) (m/put-tbl (map) \"a\" 10))\n              (sw1 (m/swap (cons 1 \"x\")))\n              (sw2 (swap (cons \"y\" 2))))\n         (list (read-env e \"a\") (m/bump 41) sw1 sw2))", []any{10, 42, alCons("x", 1), alCons(2, "y")}, xaeMakeEnv()),
+																																																																						xaeAssertRun(
+																																																																							"w2-module-aliases-and-generic-defs",
+																																																																							"(module M\n         (export Env Table Score swap put-tbl bump)\n         (type PrivInt i64)\n         (type Score PrivInt)\n         (type Env (map str Score))\n         (type (Table v) (map str v))\n         (def (swap a b) ((p (pair a b))) -> (pair b a)\n           (cons (cdr p) (car p)))\n         (def (put-tbl v) ((t (Table v)) (k str) (x v)) -> (Table v)\n           (map-put t k x))\n         (def bump ((s PrivInt)) -> Score (+ s 1)))\n       (import M :as m)\n       (import M :only (Env swap))\n       (def read-env ((e m/Env) (k str)) -> m/Score (map-get e k))\n       (let* (((e Env) (m/put-tbl (map) \"a\" 10))\n              (sw1 (m/swap (cons 1 \"x\")))\n              (sw2 (swap (cons \"y\" 2))))\n         (list (read-env e \"a\") (m/bump 41) sw1 sw2))",
+																																																																							[]any{10, 42, alCons("x", 1), alCons(2, "y")},
+																																																																							xaeMakeEnv(),
+																																																																						),
 																																																																						func() any {
 																																																																							return alAnd(
-																																																																								xaeAssertErrMsg("w2-module-alias-guard", "(module M\n         (export Score bump)\n         (type Score i64)\n         (def bump ((s Score)) -> Score (+ s 1)))\n       (import M :as m)\n       (m/bump \"bad\")", "Type error: expected i64", xaeMakeEnv()),
+																																																																								xaeAssertErrMsg(
+																																																																									"w2-module-alias-guard",
+																																																																									"(module M\n         (export Score bump)\n         (type Score i64)\n         (def bump ((s Score)) -> Score (+ s 1)))\n       (import M :as m)\n       (m/bump \"bad\")",
+																																																																									"Type error: expected i64",
+																																																																									xaeMakeEnv(),
+																																																																								),
 																																																																								func() any {
 																																																																									return alAnd(
-																																																																										xaeAssertErrMsg("w2-module-private-alias-blocked", "(module M\n         (export pub)\n         (type Priv i64)\n         (def pub () 1))\n       (import M :as m)\n       (def f ((x m/Priv)) x)\n       1", "Module error:", xaeMakeEnv()),
+																																																																										xaeAssertErrMsg(
+																																																																											"w2-module-private-alias-blocked",
+																																																																											"(module M\n         (export pub)\n         (type Priv i64)\n         (def pub () 1))\n       (import M :as m)\n       (def f ((x m/Priv)) x)\n       1",
+																																																																											"Module error:",
+																																																																											xaeMakeEnv(),
+																																																																										),
 																																																																										func() any {
 																																																																											return alAnd(
-																																																																												xaeAssertRun("w2-fn-types-with-tparams-and-aliases", "(type Score i64)\n       (type (Mapper a b) (fn (a) b))\n       (type (Thunk a) (fn () a))\n       (def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (def (apply-mapper a b) ((f (Mapper a b)) (x a)) -> b (f x))\n       (def (run-thunk a) ((f (fn () a))) -> a (f))\n       (def (run-thunk-alias a) ((f (Thunk a))) -> a (f))\n       (def (combine a b c) ((f (fn (a b) c)) (x a) (y b)) -> c (f x y))\n       (def apply-nested ((f (fn ((pair Score str)) (list Score))) (p (pair Score str))) -> (list Score)\n         (f p))\n       (list\n         (apply-fn (lambda (n) (+ n 1)) 41)\n         (apply-mapper (lambda (s) (len s)) \"hello\")\n         (run-thunk (lambda () 99))\n         (run-thunk-alias (lambda () \"ok\"))\n         (combine (lambda (x y) (cons y x)) 1 \"a\")\n         (apply-nested (lambda (p) (list (car p) (+ (car p) 1))) (cons 10 \"k\")))", []any{42, 5, 99, "ok", alCons("a", 1), []any{10, 11}}, xaeMakeEnv()),
+																																																																												xaeAssertRun(
+																																																																													"w2-fn-types-with-tparams-and-aliases",
+																																																																													"(type Score i64)\n       (type (Mapper a b) (fn (a) b))\n       (type (Thunk a) (fn () a))\n       (def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (def (apply-mapper a b) ((f (Mapper a b)) (x a)) -> b (f x))\n       (def (run-thunk a) ((f (fn () a))) -> a (f))\n       (def (run-thunk-alias a) ((f (Thunk a))) -> a (f))\n       (def (combine a b c) ((f (fn (a b) c)) (x a) (y b)) -> c (f x y))\n       (def apply-nested ((f (fn ((pair Score str)) (list Score))) (p (pair Score str))) -> (list Score)\n         (f p))\n       (list\n         (apply-fn (lambda (n) (+ n 1)) 41)\n         (apply-mapper (lambda (s) (len s)) \"hello\")\n         (run-thunk (lambda () 99))\n         (run-thunk-alias (lambda () \"ok\"))\n         (combine (lambda (x y) (cons y x)) 1 \"a\")\n         (apply-nested (lambda (p) (list (car p) (+ (car p) 1))) (cons 10 \"k\")))",
+																																																																													[]any{42, 5, 99, "ok", alCons("a", 1), []any{10, 11}},
+																																																																													xaeMakeEnv(),
+																																																																												),
 																																																																												func() any {
 																																																																													return alAnd(
-																																																																														xaeAssertErr("w2-fn-type-param-guard", "(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (apply-fn 123 1)", xaeMakeEnv()),
+																																																																														xaeAssertErr(
+																																																																															"w2-fn-type-param-guard",
+																																																																															"(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (apply-fn 123 1)",
+																																																																															xaeMakeEnv(),
+																																																																														),
 																																																																														func() any {
 																																																																															return alAnd(
-																																																																																xaeAssertErr("w2-fn-thunk-param-guard", "(def (run-thunk a) ((f (fn () a))) -> a (f))\n       (run-thunk 123)", xaeMakeEnv()),
+																																																																																xaeAssertErr(
+																																																																																	"w2-fn-thunk-param-guard",
+																																																																																	"(def (run-thunk a) ((f (fn () a))) -> a (f))\n       (run-thunk 123)",
+																																																																																	xaeMakeEnv(),
+																																																																																),
 																																																																																func() any {
 																																																																																	return alAnd(
-																																																																																		xaeAssertErrMsg("w2-fn-type-malformed-noparen", "(def f ((g (fn i64 i64))) g)\n       1", "Type error:", xaeMakeEnv()),
+																																																																																		xaeAssertErrMsg(
+																																																																																			"w2-fn-type-malformed-noparen",
+																																																																																			"(def f ((g (fn i64 i64))) g)\n       1",
+																																																																																			"Type error:",
+																																																																																			xaeMakeEnv(),
+																																																																																		),
 																																																																																		func() any {
 																																																																																			return alAnd(
-																																																																																				xaeAssertErrMsg("w2-fn-type-malformed-arity", "(def f ((g (fn (i64)))) g)\n       1", "Type error:", xaeMakeEnv()),
+																																																																																				xaeAssertErrMsg(
+																																																																																					"w2-fn-type-malformed-arity",
+																																																																																					"(def f ((g (fn (i64)))) g)\n       1",
+																																																																																					"Type error:",
+																																																																																					xaeMakeEnv(),
+																																																																																				),
 																																																																																				func() any {
 																																																																																					return alAnd(
-																																																																																						xaeAssertErrMsg("w2-m5-nested-bang-uvec-umap", "(def f ((v (!vec (!map str i64)))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																						xaeAssertErrMsg(
+																																																																																							"w2-m5-nested-bang-uvec-umap",
+																																																																																							"(def f ((v (!vec (!map str i64)))) v) 1",
+																																																																																							"Type error:",
+																																																																																							xaeMakeEnv(),
+																																																																																						),
 																																																																																						func() any {
 																																																																																							return alAnd(
-																																																																																								xaeAssertErrMsg("w2-m5-nested-bang-vec-uvec", "(def f ((v (vec (!vec i64)))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																								xaeAssertErrMsg(
+																																																																																									"w2-m5-nested-bang-vec-uvec",
+																																																																																									"(def f ((v (vec (!vec i64)))) v) 1",
+																																																																																									"Type error:",
+																																																																																									xaeMakeEnv(),
+																																																																																								),
 																																																																																								func() any {
 																																																																																									return alAnd(
-																																																																																										xaeAssertErrMsg("w2-m5-nested-bang-vec-bare", "(def f ((v (vec !vec))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																										xaeAssertErrMsg(
+																																																																																											"w2-m5-nested-bang-vec-bare",
+																																																																																											"(def f ((v (vec !vec))) v) 1",
+																																																																																											"Type error:",
+																																																																																											xaeMakeEnv(),
+																																																																																										),
 																																																																																										func() any {
 																																																																																											return alAnd(
-																																																																																												xaeAssertErrMsg("w2-m5-nested-bang-let", "(let (((v (vec !vec)) #(1))) v)", "Type error:", xaeMakeEnv()),
+																																																																																												xaeAssertErrMsg(
+																																																																																													"w2-m5-nested-bang-let",
+																																																																																													"(let (((v (vec !vec)) #(1))) v)",
+																																																																																													"Type error:",
+																																																																																													xaeMakeEnv(),
+																																																																																												),
 																																																																																												func() any {
 																																																																																													return alAnd(
-																																																																																														xaeAssertErrMsg("w2-m5-nested-bang-via-alias", "(type UVec (!vec i64)) (def f ((xs (list UVec))) xs) 1", "Type error:", xaeMakeEnv()),
+																																																																																														xaeAssertErrMsg(
+																																																																																															"w2-m5-nested-bang-via-alias",
+																																																																																															"(type UVec (!vec i64)) (def f ((xs (list UVec))) xs) 1",
+																																																																																															"Type error:",
+																																																																																															xaeMakeEnv(),
+																																																																																														),
 																																																																																														func() any {
 																																																																																															return alAnd(
-																																																																																																xaeAssertErrMsg("w2-m5-container-arg-int", "(def f ((v (vec 1))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																																xaeAssertErrMsg(
+																																																																																																	"w2-m5-container-arg-int",
+																																																																																																	"(def f ((v (vec 1))) v) 1",
+																																																																																																	"Type error:",
+																																																																																																	xaeMakeEnv(),
+																																																																																																),
 																																																																																																func() any {
 																																																																																																	return alAnd(
-																																																																																																		xaeAssertErrMsg("w2-m5-container-arg-str", "(def f ((xs (list \"foo\"))) xs) 1", "Type error:", xaeMakeEnv()),
+																																																																																																		xaeAssertErrMsg(
+																																																																																																			"w2-m5-container-arg-str",
+																																																																																																			"(def f ((xs (list \"foo\"))) xs) 1",
+																																																																																																			"Type error:",
+																																																																																																			xaeMakeEnv(),
+																																																																																																		),
 																																																																																																		func() any {
 																																																																																																			return alAnd(
-																																																																																																				xaeAssertErrMsg("w2-m5-container-arg-values", "(def f ((v (vec values))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																																				xaeAssertErrMsg(
+																																																																																																					"w2-m5-container-arg-values",
+																																																																																																					"(def f ((v (vec values))) v) 1",
+																																																																																																					"Type error:",
+																																																																																																					xaeMakeEnv(),
+																																																																																																				),
 																																																																																																				func() any {
 																																																																																																					return alAnd(
-																																																																																																						xaeAssertErrMsg("w2-m5-container-arg-wild", "(def f ((xs (list _))) xs) 1", "Type error:", xaeMakeEnv()),
+																																																																																																						xaeAssertErrMsg(
+																																																																																																							"w2-m5-container-arg-wild",
+																																																																																																							"(def f ((xs (list _))) xs) 1",
+																																																																																																							"Type error:",
+																																																																																																							xaeMakeEnv(),
+																																																																																																						),
 																																																																																																						func() any {
 																																																																																																							return alAnd(
-																																																																																																								xaeAssertErrMsg("w2-m5-container-arg-nil", "(def f ((p (pair nil i64))) p) 1", "Type error:", xaeMakeEnv()),
+																																																																																																								xaeAssertErrMsg(
+																																																																																																									"w2-m5-container-arg-nil",
+																																																																																																									"(def f ((p (pair nil i64))) p) 1",
+																																																																																																									"Type error:",
+																																																																																																									xaeMakeEnv(),
+																																																																																																								),
 																																																																																																								func() any {
 																																																																																																									return alAnd(
-																																																																																																										xaeAssertErrMsg("w2-m5-container-arg-t", "(def f ((v (vec t))) v) 1", "Type error:", xaeMakeEnv()),
+																																																																																																										xaeAssertErrMsg(
+																																																																																																											"w2-m5-container-arg-t",
+																																																																																																											"(def f ((v (vec t))) v) 1",
+																																																																																																											"Type error:",
+																																																																																																											xaeMakeEnv(),
+																																																																																																										),
 																																																																																																										func() any {
 																																																																																																											return alAnd(
-																																																																																																												xaeAssertErrMsg("w2-m5-ret-vec-bogus", "(def f () -> (vec (Bogus)) #(1)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																												xaeAssertErrMsg(
+																																																																																																													"w2-m5-ret-vec-bogus",
+																																																																																																													"(def f () -> (vec (Bogus)) #(1)) (f)",
+																																																																																																													"Type error:",
+																																																																																																													xaeMakeEnv(),
+																																																																																																												),
 																																																																																																												func() any {
 																																																																																																													return alAnd(
-																																																																																																														xaeAssertErrMsg("w2-m5-ret-vec-bad-arity", "(def f () -> (vec (vec i64 str)) #(1)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																														xaeAssertErrMsg(
+																																																																																																															"w2-m5-ret-vec-bad-arity",
+																																																																																																															"(def f () -> (vec (vec i64 str)) #(1)) (f)",
+																																																																																																															"Type error:",
+																																																																																																															xaeMakeEnv(),
+																																																																																																														),
 																																																																																																														func() any {
 																																																																																																															return alAnd(
-																																																																																																																xaeAssertErrMsg("w2-m5-ret-pvec-bogus", "(def f () -> (pvec (Bogus)) (pvec-empty)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																xaeAssertErrMsg(
+																																																																																																																	"w2-m5-ret-pvec-bogus",
+																																																																																																																	"(def f () -> (pvec (Bogus)) (pvec-empty)) (f)",
+																																																																																																																	"Type error:",
+																																																																																																																	xaeMakeEnv(),
+																																																																																																																),
 																																																																																																																func() any {
 																																																																																																																	return alAnd(
-																																																																																																																		xaeAssertErrMsg("w2-m5-ret-uvec-bogus", "(def f () -> (!vec (Bogus)) #(1)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																		xaeAssertErrMsg(
+																																																																																																																			"w2-m5-ret-uvec-bogus",
+																																																																																																																			"(def f () -> (!vec (Bogus)) #(1)) (f)",
+																																																																																																																			"Type error:",
+																																																																																																																			xaeMakeEnv(),
+																																																																																																																		),
 																																																																																																																		func() any {
 																																																																																																																			return alAnd(
-																																																																																																																				xaeAssertErrMsg("w2-m5-mod-ret-vec-bogus", "(module M (export f) (def f () -> (vec (Bogus)) #(1))) (import M) (M/f)", "Type error:", xaeMakeEnv()),
+																																																																																																																				xaeAssertErrMsg(
+																																																																																																																					"w2-m5-mod-ret-vec-bogus",
+																																																																																																																					"(module M (export f) (def f () -> (vec (Bogus)) #(1))) (import M) (M/f)",
+																																																																																																																					"Type error:",
+																																																																																																																					xaeMakeEnv(),
+																																																																																																																				),
 																																																																																																																				func() any {
 																																																																																																																					return alAnd(
-																																																																																																																						xaeAssertRun("w2-m5-ret-refinement-still-works", "(def f ((x i64)) -> (list (= x 5)) (list x))\n       (def g () -> (vec (> (vec-len result) 0)) #(1 2))\n       (list (f 5) (vec-len (g)))", []any{[]any{5}, 2}, xaeMakeEnvCt()),
+																																																																																																																						xaeAssertRun(
+																																																																																																																							"w2-m5-ret-refinement-still-works",
+																																																																																																																							"(def f ((x i64)) -> (list (= x 5)) (list x))\n       (def g () -> (vec (> (vec-len result) 0)) #(1 2))\n       (list (f 5) (vec-len (g)))",
+																																																																																																																							[]any{[]any{5}, 2},
+																																																																																																																							xaeMakeEnvCt(),
+																																																																																																																						),
 																																																																																																																						func() any {
 																																																																																																																							return alAnd(
-																																																																																																																								xaeAssertErr("w2-m5-ret-refinement-enforced", "(def f ((x i64)) -> (list (= x 5)) (list x)) (f 6)", xaeMakeEnvCt()),
+																																																																																																																								xaeAssertErr(
+																																																																																																																									"w2-m5-ret-refinement-enforced",
+																																																																																																																									"(def f ((x i64)) -> (list (= x 5)) (list x)) (f 6)",
+																																																																																																																									xaeMakeEnvCt(),
+																																																																																																																								),
 																																																																																																																								func() any {
 																																																																																																																									return alAnd(
-																																																																																																																										xaeAssertRun("w2-macro-emitted-alias", "(defmacro mk-alias (n ty) `(type ,n ,ty))\n       (mk-alias Score i64)\n       (def (id a) ((x a)) -> a x)\n       (def f ((s Score)) -> Score (+ (id s) 1))\n       (f 41)", 42, xaeMakeEnv()),
+																																																																																																																										xaeAssertRun(
+																																																																																																																											"w2-macro-emitted-alias",
+																																																																																																																											"(defmacro mk-alias (n ty) `(type ,n ,ty))\n       (mk-alias Score i64)\n       (def (id a) ((x a)) -> a x)\n       (def f ((s Score)) -> Score (+ (id s) 1))\n       (f 41)",
+																																																																																																																											42,
+																																																																																																																											xaeMakeEnv(),
+																																																																																																																										),
 																																																																																																																										func() any {
 																																																																																																																											return alAnd(
-																																																																																																																												xaeAssertRun("w2-h1-tparam-named-result", "(struct (Box a) (val a))\n       (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n       (def (g result) ((x (list result))) -> (list result) x)\n       (list (vec-ref (box-val (f (make-box #(10 20)))) 1) (car (g '(7 8))))", []any{20, 7}, xaeMakeEnvCt()),
+																																																																																																																												xaeAssertRun(
+																																																																																																																													"w2-h1-tparam-named-result",
+																																																																																																																													"(struct (Box a) (val a))\n       (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n       (def (g result) ((x (list result))) -> (list result) x)\n       (list (vec-ref (box-val (f (make-box #(10 20)))) 1) (car (g '(7 8))))",
+																																																																																																																													[]any{20, 7},
+																																																																																																																													xaeMakeEnvCt(),
+																																																																																																																												),
 																																																																																																																												func() any {
 																																																																																																																													return alAnd(
-																																																																																																																														xaeAssertRun("w2-h1-mod-tparam-named-result", "(module M\n         (export Box make-box box-val f g)\n         (struct (Box a) (val a))\n         (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n         (def (g result) ((x (list result))) -> (list result) x))\n       (import M)\n       (list (vec-ref (box-val (f (make-box #(3 4)))) 0) (cadr (g '(5 6))))", []any{3, 6}, xaeMakeEnvCt()),
+																																																																																																																														xaeAssertRun(
+																																																																																																																															"w2-h1-mod-tparam-named-result",
+																																																																																																																															"(module M\n         (export Box make-box box-val f g)\n         (struct (Box a) (val a))\n         (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n         (def (g result) ((x (list result))) -> (list result) x))\n       (import M)\n       (list (vec-ref (box-val (f (make-box #(3 4)))) 0) (cadr (g '(5 6))))",
+																																																																																																																															[]any{3, 6},
+																																																																																																																															xaeMakeEnvCt(),
+																																																																																																																														),
 																																																																																																																														func() any {
 																																																																																																																															return alAnd(
-																																																																																																																																xaeAssertRun("w2-h2-mod-macro-generic-def-hygiene", "(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (type a str)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (let (((fst a) (car p))\n                    ((snd b) (cdr p))\n                    ((n Score) (helper s)))\n                (cons snd n)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 99 \"ok\") 41)", alCons("ok", 42), xaeMakeEnv()),
+																																																																																																																																xaeAssertRun(
+																																																																																																																																	"w2-h2-mod-macro-generic-def-hygiene",
+																																																																																																																																	"(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (type a str)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (let (((fst a) (car p))\n                    ((snd b) (cdr p))\n                    ((n Score) (helper s)))\n                (cons snd n)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 99 \"ok\") 41)",
+																																																																																																																																	alCons("ok", 42),
+																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																),
 																																																																																																																																func() any {
 																																																																																																																																	return alAnd(
-																																																																																																																																		xaeAssertErrMsg("w2-h2-mod-macro-generic-def-alias-guard", "(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (cons (cdr p) (helper s)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 1 \"ok\") \"bad\")", "Type error: expected i64", xaeMakeEnv()),
+																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																			"w2-h2-mod-macro-generic-def-alias-guard",
+																																																																																																																																			"(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (cons (cdr p) (helper s)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 1 \"ok\") \"bad\")",
+																																																																																																																																			"Type error: expected i64",
+																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																		),
 																																																																																																																																		func() any {
 																																																																																																																																			return alAnd(
-																																																																																																																																				xaeAssertErrMsg("w2-m1-ret-map-bogus", "(def f () -> (map (Bogus)) (map)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																					"w2-m1-ret-map-bogus",
+																																																																																																																																					"(def f () -> (map (Bogus)) (map)) (f)",
+																																																																																																																																					"Type error:",
+																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																				),
 																																																																																																																																				func() any {
 																																																																																																																																					return alAnd(
-																																																																																																																																						xaeAssertErrMsg("w2-m1-ret-pair-bogus", "(def f () -> (pair (Bogus)) (cons 1 2)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																							"w2-m1-ret-pair-bogus",
+																																																																																																																																							"(def f () -> (pair (Bogus)) (cons 1 2)) (f)",
+																																																																																																																																							"Type error:",
+																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																						),
 																																																																																																																																						func() any {
 																																																																																																																																							return alAnd(
-																																																																																																																																								xaeAssertErrMsg("w2-m1-ret-umap-bogus", "(def f () -> (!map (Bogus)) (map)) (f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																									"w2-m1-ret-umap-bogus",
+																																																																																																																																									"(def f () -> (!map (Bogus)) (map)) (f)",
+																																																																																																																																									"Type error:",
+																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																								),
 																																																																																																																																								func() any {
 																																																																																																																																									return alAnd(
-																																																																																																																																										xaeAssertErrMsg("w2-m1-mod-ret-map-bogus", "(module M (export f) (def f () -> (map (Bogus)) (map))) (import M) (M/f)", "Type error:", xaeMakeEnv()),
+																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																											"w2-m1-mod-ret-map-bogus",
+																																																																																																																																											"(module M (export f) (def f () -> (map (Bogus)) (map))) (import M) (M/f)",
+																																																																																																																																											"Type error:",
+																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																										),
 																																																																																																																																										func() any {
 																																																																																																																																											return alAnd(
-																																																																																																																																												xaeAssertRun("w2-m1-ret-map-refinement-ok", "(def f () -> (map (> (len result) 0)) (map \"k\" 1)) (map-get (f) \"k\")", 1, xaeMakeEnvCt()),
+																																																																																																																																												xaeAssertRun(
+																																																																																																																																													"w2-m1-ret-map-refinement-ok",
+																																																																																																																																													"(def f () -> (map (> (len result) 0)) (map \"k\" 1)) (map-get (f) \"k\")",
+																																																																																																																																													1,
+																																																																																																																																													xaeMakeEnvCt(),
+																																																																																																																																												),
 																																																																																																																																												func() any {
 																																																																																																																																													return alAnd(
-																																																																																																																																														xaeAssertErr("w2-m1-ret-map-refinement-enforced", "(def f () -> (map (> (len result) 0)) (map)) (f)", xaeMakeEnvCt()),
+																																																																																																																																														xaeAssertErr(
+																																																																																																																																															"w2-m1-ret-map-refinement-enforced",
+																																																																																																																																															"(def f () -> (map (> (len result) 0)) (map)) (f)",
+																																																																																																																																															xaeMakeEnvCt(),
+																																																																																																																																														),
 																																																																																																																																														func() any {
 																																																																																																																																															return alAnd(
-																																																																																																																																																xaeAssertErrMsg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Unbound symbol: type", xaeMakeEnv()),
+																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																	"w2-m2-nontop-type-in-def",
+																																																																																																																																																	"(def f () (type Bad i64) 1) (f)",
+																																																																																																																																																	"Unbound symbol: type",
+																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																),
 																																																																																																																																																func() any {
 																																																																																																																																																	return alAnd(
-																																																																																																																																																		xaeAssertErrMsg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Unbound symbol: type", xaeMakeEnv()),
+																																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																																			"w2-m2-nontop-type-in-let",
+																																																																																																																																																			"(let ((x 1)) (type Bad i64) x)",
+																																																																																																																																																			"Unbound symbol: type",
+																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																		),
 																																																																																																																																																		func() any {
 																																																																																																																																																			return alAnd(
-																																																																																																																																																				xaeAssertErrMsg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Unbound symbol: type", xaeMakeEnv()),
+																																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																																					"w2-m2-nontop-type-in-mod-def",
+																																																																																																																																																					"(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)",
+																																																																																																																																																					"Unbound symbol: type",
+																																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																																				),
 																																																																																																																																																				func() any {
 																																																																																																																																																					return alAnd(
-																																																																																																																																																						xaeAssertRun("w2-m2-def-and-shadow-type-ok", "(type Score i64)\n       (def type ((x Score)) -> Score (+ x 1))\n       (def f () -> (list i64)\n         (list (type 10)\n               (->> 10 type)\n               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))\n       (f)", []any{11, 11, 30}, xaeMakeEnv()),
+																																																																																																																																																						xaeAssertRun(
+																																																																																																																																																							"w2-m2-def-and-shadow-type-ok",
+																																																																																																																																																							"(type Score i64)\n       (def type ((x Score)) -> Score (+ x 1))\n       (def f () -> (list i64)\n         (list (type 10)\n               (->> 10 type)\n               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))\n       (f)",
+																																																																																																																																																							[]any{11, 11, 30},
+																																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																																						),
 																																																																																																																																																						func() any {
 																																																																																																																																																							return alAnd(
-																																																																																																																																																								xaeAssertRun("w2-m2-mod-def-type-ok", "(module M\n         (export type call-t)\n         (def type ((x i64)) -> i64 (+ x 1))\n         (def call-t () -> i64 (type 10)))\n       (import M)\n       (+ (M/call-t) (M/type 20))", 32, xaeMakeEnv()),
+																																																																																																																																																								xaeAssertRun(
+																																																																																																																																																									"w2-m2-mod-def-type-ok",
+																																																																																																																																																									"(module M\n         (export type call-t)\n         (def type ((x i64)) -> i64 (+ x 1))\n         (def call-t () -> i64 (type 10)))\n       (import M)\n       (+ (M/call-t) (M/type 20))",
+																																																																																																																																																									32,
+																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																								),
 																																																																																																																																																								func() any {
 																																																																																																																																																									return alAnd(
-																																																																																																																																																										xaeAssertErrMsg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xaeMakeEnv()),
+																																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																																											"w2-m2-progn-struct-type-collision",
+																																																																																																																																																											"(progn (struct Foo (x i64)) (type Foo str)) 1",
+																																																																																																																																																											"Type error:",
+																																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																																										),
 																																																																																																																																																										func() any {
 																																																																																																																																																											return alAnd(
-																																																																																																																																																												xaeAssertRun("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xaeMakeEnv()),
+																																																																																																																																																												xaeAssertRun(
+																																																																																																																																																													"w2-m2-progn-top-type-ok",
+																																																																																																																																																													"(progn (type Score i64) (let (((x Score) 42)) x))",
+																																																																																																																																																													42,
+																																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																																												),
 																																																																																																																																																												func() any {
 																																																																																																																																																													return alAnd(
-																																																																																																																																																														xaeAssertErrMsg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xaeMakeEnv()),
+																																																																																																																																																														xaeAssertErrMsg(
+																																																																																																																																																															"w2-m3-cond-def-clause-type",
+																																																																																																																																																															"(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))",
+																																																																																																																																																															"Type error:",
+																																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																																														),
 																																																																																																																																																														func() any {
 																																																																																																																																																															return alAnd(
-																																																																																																																																																																xaeAssertErrMsg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xaeMakeEnv()),
+																																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																																	"w2-m3-qq-vec-unquote-type",
+																																																																																																																																																																	"`#(,(let (((y UnknownType) 1)) y))",
+																																																																																																																																																																	"Type error:",
+																																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																																),
 																																																																																																																																																																func() any {
 																																																																																																																																																																	return alAnd(
-																																																																																																																																																																		xaeAssertRun("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", []any{7}, xaeMakeEnv()),
+																																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																																			"w2-m3-qq-vec-generic-tparam-ok",
+																																																																																																																																																																			"(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)",
+																																																																																																																																																																			[]any{7},
+																																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																																		),
 																																																																																																																																																																		func() any {
 																																																																																																																																																																			return alAnd(
-																																																																																																																																																																				xaeAssertRun("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", []any{1, 2}, xaeMakeEnvCt()),
+																																																																																																																																																																				xaeAssertRun(
+																																																																																																																																																																					"w2-l1-ret-pred-f64-le-ge",
+																																																																																																																																																																					"(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))",
+																																																																																																																																																																					[]any{1, 2},
+																																																																																																																																																																					xaeMakeEnvCt(),
+																																																																																																																																																																				),
 																																																																																																																																																																				func() any {
 																																																																																																																																																																					return alAnd(
-																																																																																																																																																																						xaeAssertErr("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xaeMakeEnvCt()),
+																																																																																																																																																																						xaeAssertErr(
+																																																																																																																																																																							"w2-l1-ret-pred-f64-le-enforced",
+																																																																																																																																																																							"(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)",
+																																																																																																																																																																							xaeMakeEnvCt(),
+																																																																																																																																																																						),
 																																																																																																																																																																						func() any {
 																																																																																																																																																																							return alAnd(
-																																																																																																																																																																								xaeAssertErrMsg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xaeMakeEnv()),
+																																																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																																																									"w2-alias-exp-blowup-budget",
+																																																																																																																																																																									"(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1",
+																																																																																																																																																																									"Type error: type alias expansion limit exceeded",
+																																																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																																																								),
 																																																																																																																																																																								func() any {
-																																																																																																																																																																									return xaeAssertRun("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", []any{23, 15}, xaeMakeEnv())
+																																																																																																																																																																									return xaeAssertRun(
+																																																																																																																																																																										"thread-compound-head-macro-parity",
+																																																																																																																																																																										"(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))",
+																																																																																																																																																																										[]any{23, 15},
+																																																																																																																																																																										xaeMakeEnv(),
+																																																																																																																																																																									)
 																																																																																																																																																																								},
 																																																																																																																																																																							)
 																																																																																																																																																																						},
@@ -17641,23 +19323,27 @@ func xaeRunAllSuites(suites XaeStrList, passed XaeStrList, failed XaeStrList) in
 // Runs all 15 built-in reference-evaluator verification suites for CLI --self-test.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRunSelfTest() int64 {
-	return xaeRunAllSuites([]any{
-		"vec",
-		"mv",
-		"fx",
-		"case",
-		"pmap",
-		"bytes",
-		"str",
-		"vis",
-		"jit",
-		"actor",
-		"dist",
-		"sys",
-		"v2",
-		"sprint234",
-		"parity",
-	}, nil, nil)
+	return xaeRunAllSuites(
+		[]any{
+			"vec",
+			"mv",
+			"fx",
+			"case",
+			"pmap",
+			"bytes",
+			"str",
+			"vis",
+			"jit",
+			"actor",
+			"dist",
+			"sys",
+			"v2",
+			"sprint234",
+			"parity",
+		},
+		nil,
+		nil,
+	)
 }
 
 // Parse flags once so a path or argument that spells --check-contracts stays data.
@@ -17671,7 +19357,17 @@ func xaeCliParse(argv XaeStrList, mode any, evalFile any, callFn any, argsStr an
 			return []any{mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts}
 		} else if (alEqual(a, "--gc-size") || alEqual(a, "--gc-thresh")) {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
+				return xaeCliParse(
+					alTail(rem),
+					mode,
+					evalFile,
+					callFn,
+					argsStr,
+					rawFlag,
+					evalExpr,
+					distArgs,
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), alCat("Missing value for ", a)}
 			}
@@ -17682,36 +19378,96 @@ func xaeCliParse(argv XaeStrList, mode any, evalFile any, callFn any, argsStr an
 		} else if (alEqual(a, "--help") || alEqual(a, "-h")) {
 			return []any{alSym("help")}
 		} else if alEqual(a, "--self-test") {
-			return xaeCliParse(rem, alSym("self-test"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
+			return xaeCliParse(
+				rem,
+				alSym("self-test"),
+				evalFile,
+				callFn,
+				argsStr,
+				rawFlag,
+				evalExpr,
+				distArgs,
+				contracts,
+			)
 		} else if alEqual(a, "--raw") {
 			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, true, evalExpr, distArgs, contracts)
 		} else if alEqual(a, "--eval-file") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), alSym("eval-file"), alHead(rem), callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
+				return xaeCliParse(
+					alTail(rem),
+					alSym("eval-file"),
+					alHead(rem),
+					callFn,
+					argsStr,
+					rawFlag,
+					evalExpr,
+					distArgs,
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), "Missing path for --eval-file"}
 			}
 		} else if alEqual(a, "--call") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, alHead(rem), argsStr, rawFlag, evalExpr, distArgs, contracts)
+				return xaeCliParse(
+					alTail(rem),
+					mode,
+					evalFile,
+					alHead(rem),
+					argsStr,
+					rawFlag,
+					evalExpr,
+					distArgs,
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), "Missing fn for --call"}
 			}
 		} else if alEqual(a, "--args") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, callFn, alHead(rem), rawFlag, evalExpr, distArgs, contracts)
+				return xaeCliParse(
+					alTail(rem),
+					mode,
+					evalFile,
+					callFn,
+					alHead(rem),
+					rawFlag,
+					evalExpr,
+					distArgs,
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), "Missing sexp for --args"}
 			}
 		} else if alEqual(a, "--eval") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), alSym("eval-expr"), evalFile, callFn, argsStr, rawFlag, alHead(rem), distArgs, contracts)
+				return xaeCliParse(
+					alTail(rem),
+					alSym("eval-expr"),
+					evalFile,
+					callFn,
+					argsStr,
+					rawFlag,
+					alHead(rem),
+					distArgs,
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), "Missing expr for --eval"}
 			}
 		} else if alEqual(a, "--dist-node2") {
 			if (pairp(rem) && pairp(alTail(rem)) && pairp(alTail(alTail(rem)))) {
-				return xaeCliParse(alTail(alTail(alTail(rem))), alSym("dist-node2"), evalFile, callFn, argsStr, rawFlag, evalExpr, []any{alHead(rem), alHead(alTail(rem)), nth(2, rem)}, contracts)
+				return xaeCliParse(
+					alTail(alTail(alTail(rem))),
+					alSym("dist-node2"),
+					evalFile,
+					callFn,
+					argsStr,
+					rawFlag,
+					evalExpr,
+					[]any{alHead(rem), alHead(alTail(rem)), nth(2, rem)},
+					contracts,
+				)
 			} else {
 				return []any{alSym("err"), "Missing args for --dist-node2"}
 			}

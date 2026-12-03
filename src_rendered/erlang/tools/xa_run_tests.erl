@@ -236,7 +236,7 @@ xrt_filter_dir_files(AbsDir, RelDir, Entries, Pfx, Sfx, Excl, Acc) ->
                         Pfx,
                         Sfx,
                         Excl,
-                        [exp_sh:path_join(RelDir, Nm) | Acc]
+                        al_cons(exp_sh:path_join(RelDir, Nm), Acc)
                     );
                 false -> xrt_filter_dir_files(AbsDir, RelDir, al_cdr(Entries), Pfx, Sfx, Excl, Acc)
             end
@@ -521,7 +521,7 @@ xrt_deps_bins_loop(RepoRoot, Bins, MissingRev) ->
                 true -> xrt_deps_bins_loop(RepoRoot, al_cdr(Bins), MissingRev);
                 false ->
                     print(("  MISSING  build/" ++ B ++ " (REQUIRED: build it first, see Makefile)")),
-                    xrt_deps_bins_loop(RepoRoot, al_cdr(Bins), [B | MissingRev])
+                    xrt_deps_bins_loop(RepoRoot, al_cdr(Bins), al_cons(B, MissingRev))
             end
     end.
 
@@ -548,7 +548,7 @@ xrt_new_state(CaptureP) ->
 % !caps: !io
 xrt_emit_line(St, Line) ->
     case al_truthy(al_at(St, 3)) of
-        true -> al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), true, [Line | al_at(St, 4)]]);
+        true -> al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), true, al_cons(Line, al_at(St, 4))]);
         false ->
             print(Line),
             St
@@ -558,7 +558,7 @@ xrt_emit_line(St, Line) ->
 xrt_emit_output_lines(Lines, CapRev) ->
     case (Lines =:= nil orelse Lines =:= []) of
         true -> CapRev;
-        false -> xrt_emit_output_lines(al_cdr(Lines), [al_car(Lines) | CapRev])
+        false -> xrt_emit_output_lines(al_cdr(Lines), al_cons(al_car(Lines), CapRev))
     end.
 
 %% Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines.
@@ -591,7 +591,7 @@ xrt_append_skiplines(Label, Skips, SkiplinesRev) ->
             xrt_append_skiplines(
                 Label,
                 al_cdr(Skips),
-                [("  (" ++ Label ++ ") " ++ al_car(Skips)) | SkiplinesRev]
+                al_cons(("  (" ++ Label ++ ") " ++ al_car(Skips)), SkiplinesRev)
             )
     end.
 
@@ -643,7 +643,7 @@ xrt_record_step(St, Label, Combined, Rc, DurStr, LogSave) ->
     end,
     case (not (Rc =:= 0)) of
         true -> St3 = xrt_emit_line(St2, ("[FAIL] " ++ Label ++ " (rc=" ++ al_str(Rc) ++ ")")),
-        al_vec([[Label | al_at(St3, 0)], al_at(St3, 1), al_at(St3, 2), al_at(St3, 3), al_at(St3, 4)]);
+        al_vec([al_cons(Label, al_at(St3, 0)), al_at(St3, 1), al_at(St3, 2), al_at(St3, 3), al_at(St3, 4)]);
         false -> case (Nsk > 0) of
             true -> Tools = exp_testkit:skip_tools(Skips),
             ToolsDisp = case (al_len(Tools) > 0) of
@@ -659,7 +659,7 @@ xrt_record_step(St, Label, Combined, Rc, DurStr, LogSave) ->
             St3_1 = xrt_emit_line(St2, Verdict),
             al_vec([
                 al_at(St3_1, 0),
-                [StepRec | al_at(St3_1, 1)],
+                al_cons(StepRec, al_at(St3_1, 1)),
                 xrt_append_skiplines(Label, Skips, al_at(St3_1, 2)),
                 al_at(St3_1, 3),
                 al_at(St3_1, 4)
@@ -706,15 +706,15 @@ xrt_summary(St) ->
     case (not (Fails =:= nil orelse Fails =:= [])) of
         true -> St3 = xrt_emit_line(St2, "FAILED steps:"),
         St4 = xrt_emit_fails(St3, Fails),
-        [1 | St4];
+        al_cons(1, St4);
         false -> case (Nsteps > 0) of
             true -> St3_1 = xrt_emit_line(
                 St2,
                 ("PASSED-WITH-SKIPS: all executed steps passed, but " ++ al_str(Nskips) ++ " check(s) were skipped (see SKIPPED list above); this is NOT a full pass")
             ),
-            [0 | St3_1];
+            al_cons(0, St3_1);
             false -> St3_2 = xrt_emit_line(St2, "all steps passed (0 checks skipped)"),
-            [0 | St3_2]
+            al_cons(0, St3_2)
         end
     end.
 
@@ -854,7 +854,7 @@ xrt_collect_def_names_lines(Lines, Acc) ->
                 al_cdr(Lines),
                 case (Nm =:= nil orelse Nm =:= []) of
                     true -> Acc;
-                    false -> [Nm | Acc]
+                    false -> al_cons(Nm, Acc)
                 end
             )
     end.
@@ -883,7 +883,7 @@ xrt_find_sorted_dups(Xs, Prev, PrevDup, Allow, Acc) ->
             case (is_list(Prev) andalso (Cur =:= Prev)) of
                 true -> case (al_truthy(PrevDup) orelse (not al_null(member(Cur, Allow)))) of
                     true -> xrt_find_sorted_dups(al_cdr(Xs), Cur, true, Allow, Acc);
-                    false -> xrt_find_sorted_dups(al_cdr(Xs), Cur, true, Allow, [Cur | Acc])
+                    false -> xrt_find_sorted_dups(al_cdr(Xs), Cur, true, Allow, al_cons(Cur, Acc))
                 end;
                 false -> xrt_find_sorted_dups(al_cdr(Xs), Cur, nil, Allow, Acc)
             end
@@ -897,7 +897,7 @@ xrt_dup_names_only(Names) ->
 % !caps: !fs-ro
 xrt_dup_defs_tools_loop(RootDir, Files, OutRev, FailP) ->
     case (Files =:= nil orelse Files =:= []) of
-        true -> [FailP | OutRev];
+        true -> al_cons(FailP, OutRev);
         false ->
             Rel = al_car(Files),
             Names = xrt_collect_def_names_files(RootDir, [Rel], nil),
@@ -906,7 +906,7 @@ xrt_dup_defs_tools_loop(RootDir, Files, OutRev, FailP) ->
                 true -> xrt_dup_defs_tools_loop(RootDir, al_cdr(Files), OutRev, FailP);
                 false ->
                     Msg = ("duplicate top-level definition in " ++ Rel ++ ":\n" ++ string_join(Dups, "\n") ++ "\n"),
-                    xrt_dup_defs_tools_loop(RootDir, al_cdr(Files), [Msg | OutRev], true)
+                    xrt_dup_defs_tools_loop(RootDir, al_cdr(Files), al_cons(Msg, OutRev), true)
             end
     end.
 
@@ -927,7 +927,7 @@ xrt_dup_defs_check(RootDir) ->
     end,
     Out2 = case (SrcDups =:= nil orelse SrcDups =:= []) of
         true -> Out1;
-        false -> [("duplicate top-level definition across src/xa_*.aln:\n" ++ string_join(SrcDups, "\n") ++ "\n") | Out1]
+        false -> al_cons(("duplicate top-level definition across src/xa_*.aln:\n" ++ string_join(SrcDups, "\n") ++ "\n"), Out1)
     end,
     al_vec([
         case al_truthy(Fail2) of
@@ -1000,15 +1000,15 @@ xrt_lisp_comment_cut(Ln, I, N, InStr, Esc) ->
 xrt_extract_quoted_loop(Ln, Pos, N, Seen, AccRev) ->
     Q1 = bytes_find_byte(Ln, Pos, 34),
     case ((Q1 < 0) orelse (al_wrap((Q1 + 1)) >= N)) of
-        true -> [Seen | AccRev];
+        true -> al_cons(Seen, AccRev);
         false ->
             Q2 = bytes_find_byte(Ln, al_wrap((Q1 + 1)), 34),
             case (Q2 < 0) of
-                true -> [Seen | AccRev];
+                true -> al_cons(Seen, AccRev);
                 false ->
                     Nm = al_sub(Ln, al_wrap((Q1 + 1)), Q2),
                     case ((al_len(Nm) > 0) andalso (not maps:is_key(Nm, Seen))) of
-                        true -> xrt_extract_quoted_loop(Ln, al_wrap((Q2 + 1)), N, al_put(Seen, Nm, true), [Nm | AccRev]);
+                        true -> xrt_extract_quoted_loop(Ln, al_wrap((Q2 + 1)), N, al_put(Seen, Nm, true), al_cons(Nm, AccRev));
                         false -> xrt_extract_quoted_loop(Ln, al_wrap((Q2 + 1)), N, Seen, AccRev)
                     end
             end
@@ -1017,7 +1017,7 @@ xrt_extract_quoted_loop(Ln, Pos, N, Seen, AccRev) ->
 %% Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines.
 xrt_parse_stage0_lists(Lines, Sec, SeenV, VmnRev, SeenN, NatRev) ->
     case (Lines =:= nil orelse Lines =:= []) of
-        true -> [lists:reverse(VmnRev) | lists:reverse(NatRev)];
+        true -> al_cons(lists:reverse(VmnRev), lists:reverse(NatRev));
         false ->
             Ln = al_car(Lines),
             Sec2 = case al_truthy(exp_str:contains(Ln, "(def xat-stage0-vm-names")) of
@@ -1061,7 +1061,7 @@ xrt_filter_have(Names, Have, WantPresent, Acc) ->
                 true -> InH;
                 false -> (not al_truthy(InH))
             end) of
-                true -> xrt_filter_have(al_cdr(Names), Have, WantPresent, [Nm | Acc]);
+                true -> xrt_filter_have(al_cdr(Names), Have, WantPresent, al_cons(Nm, Acc));
                 false -> xrt_filter_have(al_cdr(Names), Have, WantPresent, Acc)
             end
     end.
@@ -1140,8 +1140,8 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
                 false ->
                     OutBin = exp_sh:path_join(S0d, "stage0_vm"),
                     SrcC = exp_sh:path_join(RepoRoot, "bootstrap/stage0_vm.c"),
-                    Envp = [["PATH" | AugPath]],
-                    CompileArgv = ([Resolved | al_cdr(Parts)] ++ ["-O2", "-std=c11", "-Wall", "-Wextra", "-o", OutBin, SrcC, "-lm"]),
+                    Envp = [al_cons("PATH", AugPath)],
+                    CompileArgv = (al_cons(Resolved, al_cdr(Parts)) ++ ["-O2", "-std=c11", "-Wall", "-Wextra", "-o", OutBin, SrcC, "-lm"]),
                     Cr = exp_sh:exec_env(Envp, CompileArgv, ""),
                     case (not (al_at(Cr, 0) =:= 0)) of
                         true ->
@@ -1210,8 +1210,8 @@ xrt_files_eq_raw(P1, P2) ->
 %% Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
 % !caps: (!fs !exec)
 xrt_assemble_make_checks(RepoRoot, D, Out, Expected, Last, MakeParts, MakeResolved, ToResolved, AugPath) ->
-    Envp = [["PATH" | AugPath], ["MAKEFLAGS"], ["MFLAGS"], ["MAKELEVEL"]],
-    MkArgv = ([MakeResolved | al_cdr(MakeParts)] ++ ["--no-print-directory", "-s", "-C", D, "assemble"]),
+    Envp = [al_cons("PATH", AugPath), ["MAKEFLAGS"], ["MFLAGS"], ["MAKELEVEL"]],
+    MkArgv = (al_cons(MakeResolved, al_cdr(MakeParts)) ++ ["--no-print-directory", "-s", "-C", D, "assemble"]),
     CpOk = exp_sh:cp_file(exp_sh:path_join(RepoRoot, "Makefile"), exp_sh:path_join(D, "Makefile")),
     case (not al_truthy(CpOk)) of
         true -> al_vec([1, "", "assemble-atomicity: failed to copy Makefile\n"]);
@@ -1355,11 +1355,11 @@ end),
 
 %% Build argv invoking a ported executable Alien script through build/alien-run.
 xrt_aln_script(RepoRoot, AlnRel, ExtraArgs) ->
-    [exp_sh:path_join(RepoRoot, "build/alien-run") | [AlnRel | ExtraArgs]].
+    [exp_sh:path_join(RepoRoot, "build/alien-run") | al_cons(AlnRel, ExtraArgs)].
 
 %% Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
 xrt_sh_script(ShRel, ExtraArgs) ->
-    ["/bin/sh" | [ShRel | ExtraArgs]].
+    ["/bin/sh" | al_cons(ShRel, ExtraArgs)].
 
 %% Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 % !caps: !exec
@@ -1373,7 +1373,7 @@ xrt_exec_in_repo(RepoRoot, NeedCd, EnvPairs, Argv) ->
 % !caps: (!fs-ro !exec)
 xrt_verify_summary_selftest(RepoRoot, NeedCd, ScriptPath) ->
     AlnAbs = exp_sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
-    Envp = [["PATH" | ScriptPath]],
+    Envp = [al_cons("PATH", ScriptPath)],
     case (not al_truthy(exp_sh:file_p(AlnAbs))) of
         true -> al_vec([1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]);
         false ->
@@ -1389,7 +1389,7 @@ xrt_verify_summary_selftest(RepoRoot, NeedCd, ScriptPath) ->
 % !caps: (!fs-ro !exec)
 xrt_run_verify_cmd(RepoRoot, NeedCd, ScriptPath, ExtraArgs) ->
     AlnAbs = exp_sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
-    Envp = [["PATH" | ScriptPath]],
+    Envp = [al_cons("PATH", ScriptPath)],
     case (not al_truthy(exp_sh:file_p(AlnAbs))) of
         true -> al_vec([1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]);
         false ->
@@ -1427,7 +1427,7 @@ xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
                     Res = xrt_exec_in_repo(
                         RepoRoot,
                         NeedCd,
-                        [["PATH" | ScriptPath], ["BACKEND" | Be]],
+                        [al_cons("PATH", ScriptPath), al_cons("BACKEND", Be)],
                         xrt_sh_script(ShRel, [Td])
                     ),
                     exp_sh:rm_rf(Td),
@@ -1451,7 +1451,7 @@ xrt_temp_cmd(RepoRoot, NeedCd, Pfx, ArgvPrefix, EnvPairs) ->
 % !caps: (!fs-ro !exec)
 xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
     Bin = exp_sh:path_join(Work, "ex_remote_jit"),
-    Env0 = [["PATH" | ScriptPath]],
+    Env0 = [al_cons("PATH", ScriptPath)],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
@@ -1465,7 +1465,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
             R2 = xrt_exec_in_repo(
                 RepoRoot,
                 NeedCd,
-                [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | Ck]],
+                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", Ck)],
                 [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
             ),
             al_vec([
@@ -1480,7 +1480,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
 xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath, Work) ->
     Want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))",
     Bin = exp_sh:path_join(Work, "ex_remote_jit_m4b"),
-    Env0 = [["PATH" | ScriptPath]],
+    Env0 = [al_cons("PATH", ScriptPath)],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
@@ -1493,7 +1493,7 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath, Work) ->
             R2 = xrt_exec_in_repo(
                 RepoRoot,
                 NeedCd,
-                [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
+                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))],
                 [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
             ),
             Out2 = exp_str:rstrip_nl(al_at(R2, 1)),
@@ -1549,7 +1549,7 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath, Work) ->
                                             R4 = xrt_exec_in_repo(
                                                 RepoRoot,
                                                 NeedCd,
-                                                [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
+                                                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))],
                                                 [Bin, "--call", "demo", "--args", format_sexp([M4bComp])]
                                             ),
                                             Out4 = exp_str:rstrip_nl(al_at(R4, 1)),
@@ -1577,7 +1577,7 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath, Work) ->
 % !caps: (!fs-ro !exec)
 xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
     Bin = exp_sh:path_join(Work, "ex_tcp_actors"),
-    Env0 = [["PATH" | ScriptPath]],
+    Env0 = [al_cons("PATH", ScriptPath)],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
@@ -1590,7 +1590,7 @@ xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
             R2 = xrt_exec_in_repo(
                 RepoRoot,
                 NeedCd,
-                [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
+                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))],
                 [Bin, "--call", "demo"]
             ),
             al_vec([
@@ -1625,7 +1625,7 @@ xrt_exec_job(Job) ->
                 true -> exp_sh:exec_timeout(Tsecs, Envp, Argv, "");
                 false -> case (Tsecs =:= nil orelse Tsecs =:= []) of
                     true -> exp_sh:exec_in_dir(Dir, Envp, Argv, "");
-                    false -> ShArgv = ["/bin/sh" | ["-c" | ["CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"" | ["_" | [Dir | Argv]]]]],
+                    false -> ShArgv = ["/bin/sh" | ["-c" | ["CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"" | ["_" | al_cons(Dir, Argv)]]]],
                     exp_sh:exec_timeout(Tsecs, Envp, ShArgv, "")
                 end
             end
@@ -1722,7 +1722,7 @@ xrt_jobs_to_sh_specs(Jobs, Acc) ->
             Pay = al_at(J, 3),
             xrt_jobs_to_sh_specs(
                 al_cdr(Jobs),
-                [al_vec([al_at(J, 1), al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3)]) | Acc]
+                al_cons(al_vec([al_at(J, 1), al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3)]), Acc)
             )
     end.
 
@@ -1757,8 +1757,8 @@ xrt_wave_worker_loop(Parent) ->
 %% Tag each job with its 0-based submission index, returning (cons total indexed-items).
 xrt_index_jobs(Jobs, Idx, Acc) ->
     case (Jobs =:= nil orelse Jobs =:= []) of
-        true -> [Idx | lists:reverse(Acc)];
-        false -> xrt_index_jobs(al_cdr(Jobs), al_wrap((Idx + 1)), [al_vec([Idx, al_car(Jobs)]) | Acc])
+        true -> al_cons(Idx, lists:reverse(Acc));
+        false -> xrt_index_jobs(al_cdr(Jobs), al_wrap((Idx + 1)), al_cons(al_vec([Idx, al_car(Jobs)]), Acc))
     end.
 
 %% Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
@@ -1768,8 +1768,8 @@ xrt_spawn_workers(Parent, Nw, Acc) ->
         true -> Acc;
         false ->
             Pid = spawn(fun() -> xrt_wave_worker_loop(Parent) end),
-            monitor(Pid),
-            xrt_spawn_workers(Parent, al_wrap((Nw - 1)), [Pid | Acc])
+            erlang:monitor(process, Pid),
+            xrt_spawn_workers(Parent, al_wrap((Nw - 1)), al_cons(Pid, Acc))
     end.
 
 %% Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
@@ -1811,7 +1811,7 @@ xrt_fail_remaining(RemItems, Reason, Results) ->
 % !caps: !actors
 xrt_wave_coord_loop(RemItems, Pending, Results, Active, Live) ->
     case (Pending =< 0) of
-        true -> [Results | Live];
+        true -> al_cons(Results, Live);
         false ->
             Ev = receive
                 {al_vec, ['xrt-done', Wpid, Idx, Res]} ->
@@ -1863,7 +1863,7 @@ xrt_wave_coord_loop(RemItems, Pending, Results, Active, Live) ->
                             Active1_1 = maps:remove(Wpid_3, Active),
                             Pending1 = al_wrap((Pending - 1)),
                             case ((Pending1 =< 0) andalso (is_list(RemItems) andalso RemItems =/= [])) of
-                                true -> [xrt_fail_remaining(RemItems, Reason_1, Results1_1) | Live1];
+                                true -> al_cons(xrt_fail_remaining(RemItems, Reason_1, Results1_1), Live1);
                                 false -> xrt_wave_coord_loop(RemItems, Pending1, Results1_1, Active1_1, Live1)
                             end
                     end
@@ -2043,15 +2043,15 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
     SelfExe = maps:get("self-exe", Cfg, nil),
     AugPath = maps:get("aug-path", Cfg, nil),
     ScriptPath = maps:get("script-path", Cfg, nil),
-    EnvS = [["PATH" | ScriptPath]],
-    EnvM5b = [["PATH" | ScriptPath], ["FULL_A64_COMPILER" | maps:get("full-a64", Cfg, nil)]],
+    EnvS = [al_cons("PATH", ScriptPath)],
+    EnvM5b = [al_cons("PATH", ScriptPath), al_cons("FULL_A64_COMPILER", maps:get("full-a64", Cfg, nil))],
     FmtFiles = xrt_fmt_check_files(Repo),
     [
         xrt_cmd_job(
             "alien-runner summary-selftest",
             "",
             [SelfExe, "summary-selftest"],
-            [["PATH" | ScriptPath], ["ALIEN_TEST_JOBS"]],
+            [al_cons("PATH", ScriptPath), ["ALIEN_TEST_JOBS"]],
             Wd,
             nil
         ),
@@ -2123,7 +2123,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "actoom",
                 xrt_aln_script(Repo, "tests/act2_oom_check.aln", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "elf"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "elf")]
             ])
         ),
         xrt_mk_job(
@@ -2135,7 +2135,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "actoom",
                 xrt_aln_script(Repo, "tests/act2_oom_check.aln", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "air-m4b"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "air-m4b")]
             ])
         ),
         xrt_mk_job(
@@ -2147,7 +2147,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "actoom",
                 xrt_aln_script(Repo, "tests/act2_oom_check.aln", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "aarch64"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "aarch64")]
             ])
         ),
         xrt_mk_job(
@@ -2326,7 +2326,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "nodeauth",
                 xrt_sh_script("tests/node_auth_check.sh", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "elf"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "elf")]
             ])
         ),
         xrt_mk_job(
@@ -2338,7 +2338,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "nodeauth",
                 xrt_sh_script("tests/node_auth_check.sh", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "air-m4b"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "air-m4b")]
             ])
         ),
         xrt_mk_job(
@@ -2350,7 +2350,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
                 NeedCd,
                 "nodeauth",
                 xrt_sh_script("tests/node_auth_check.sh", nil),
-                [["PATH" | ScriptPath], ["BACKEND" | "aarch64"]]
+                [al_cons("PATH", ScriptPath), al_cons("BACKEND", "aarch64")]
             ])
         ),
         xrt_mk_job(
@@ -2379,7 +2379,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
         ),
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], EnvS, Wd, nil),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], EnvS, Wd, nil),
-        xrt_cmd_job("alien-fmt --check", "", ["build/alien-fmt" | ["--check" | FmtFiles]], EnvS, Wd, nil)
+        xrt_cmd_job(
+            "alien-fmt --check",
+            "",
+            ["build/alien-fmt" | al_cons("--check", FmtFiles)],
+            EnvS,
+            Wd,
+            nil
+        )
     ].
 
 %% Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
@@ -2392,12 +2399,12 @@ xrt_wave2_jobs(Cfg, TestConfig, SubJobs, LeanLog) ->
     end,
     ScriptPath = maps:get("script-path", Cfg, nil),
     SjStr = al_str(xrt_cap16(SubJobs)),
-    EnvS = [["PATH" | ScriptPath]],
+    EnvS = [al_cons("PATH", ScriptPath)],
     EnvTest = [
-        ["PATH" | ScriptPath],
-        ["XDG_CONFIG_HOME" | TestConfig],
-        ["ALIEN_XAO_KEY_FILE" | ""],
-        ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]
+        al_cons("PATH", ScriptPath),
+        al_cons("XDG_CONFIG_HOME", TestConfig),
+        al_cons("ALIEN_XAO_KEY_FILE", ""),
+        al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))
     ],
     [
         xrt_cmd_job(
@@ -2473,7 +2480,7 @@ xrt_run_examples_work(St, Cfg, Work) ->
         false -> nil
     end,
     ScriptPath = maps:get("script-path", Cfg, nil),
-    EnvS = [["PATH" | ScriptPath]],
+    EnvS = [al_cons("PATH", ScriptPath)],
     Jobs = [
         xrt_cmd_job(
             "example: hello_pure.aln",
@@ -2720,7 +2727,7 @@ xrt_cmd_fuzz(Cfg, Jobs) ->
                 true -> maps:get("repo", Cfg, nil);
                 false -> nil
             end,
-            EnvS = [["PATH" | maps:get("script-path", Cfg, nil)]],
+            EnvS = [al_cons("PATH", maps:get("script-path", Cfg, nil))],
             Job = xrt_cmd_job(
                 "alien-fuzz --self-test --lean-oracle --ir-verify",
                 "",
@@ -2841,7 +2848,7 @@ xrt_st_bad_cli_loop(SelfExe, Cases, Fail) ->
         false ->
             C = al_car(Cases),
             Desc = al_car(C),
-            Argv = [SelfExe | al_cdr(C)],
+            Argv = al_cons(SelfExe, al_cdr(C)),
             Res = exp_sh:exec_cmd(Argv, ""),
             Rc = al_at(Res, 0),
             Comb = xrt_combine_output(al_at(Res, 1), al_at(Res, 2)),
@@ -3181,7 +3188,7 @@ xrt_cmd_summary_selftest(Cfg) ->
                 ["--gc-size=65536" | ["--gc-size=65536", "deps"]]
             ],
             F35 = xrt_st_bad_cli_loop(SelfExe, BadCases, F34),
-            R7Env = exp_sh:exec_env([["ALIEN_TEST_JOBS" | ""]], [SelfExe, "deps"], ""),
+            R7Env = exp_sh:exec_env([al_cons("ALIEN_TEST_JOBS", "")], [SelfExe, "deps"], ""),
             F36 = xrt_st_check(
                 (al_at(R7Env, 0) =:= 2),
                 ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " ++ al_str(al_at(R7Env, 0)) ++ ")"),
@@ -3360,6 +3367,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

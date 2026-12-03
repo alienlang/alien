@@ -60,6 +60,8 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -68,6 +70,21 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
 	}
@@ -99,6 +116,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -285,7 +312,7 @@ func xalRepeatChunk(chunk string, cnt int64, acc XalStrList) string {
 		return bytesConcat(acc)
 	} else {
 		nacc := func() any { if ((cnt & 1) == 1) { return alCons(chunk, acc) }; return acc }()
-		nh := (cnt >> 1)
+		nh := alShr(cnt, 1)
 		if (nh <= 0) {
 			return bytesConcat(nacc)
 		} else {
@@ -299,7 +326,7 @@ func xalZeros(n int64) string {
 	if (n <= 0) {
 		return ""
 	} else {
-		q := (n >> 3)
+		q := alShr(n, 3)
 		r := (n & 7)
 		qstr := func() any { if (q > 0) { return xalRepeatChunk(bytesU64(0), q, nil) }; return "" }()
 		rstr := func() any { if (r > 0) { return xalRepeatChunk(bytesByte(0), r, nil) }; return "" }()
@@ -329,7 +356,7 @@ func xalA64Nops(n int64) string {
 	} else if (!((n & 3) == 0)) {
 		panic("AArch64 NOP padding must be a multiple of 4")
 	} else {
-		return xalRepeatChunk(bytesU32(3573751839), (n >> 2), nil)
+		return xalRepeatChunk(bytesU32(3573751839), alShr(n, 2), nil)
 	}
 }
 
@@ -431,7 +458,7 @@ func xalListToV256[A any](xs []A) [][]A {
 
 // Bounds-checked O(1) lookup into a 2-level 256-way vector by flat index.
 func xalV256Ref[A any](v [][]A, idx int64) A {
-	hi := (idx >> 8)
+	hi := alShr(idx, 8)
 	lo := (idx & 255)
 	if ((idx < 0) || (hi >= alLen(v))) {
 		panic("Relocation symbol index out of bounds")
@@ -505,7 +532,10 @@ func xalMergeStrPass[V any](runs [][]struct{ Head string; Tail V }, acc [][]stru
 	} else if (alTail(runs) == nil) {
 		return reverse(alCons(alHead(runs), acc))
 	} else {
-		return xalMergeStrPass(alTail(alTail(runs)), alCons(xalMergeStrCar(alHead(runs), alHead(alTail(runs)), nil), acc))
+		return xalMergeStrPass(
+			alTail(alTail(runs)),
+			alCons(xalMergeStrCar(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
 	}
 }
 
@@ -563,7 +593,10 @@ func xalMergeStrListPass(runs []XalStrList, acc []XalStrList) []XalStrList {
 	} else if (alTail(runs) == nil) {
 		return reverse(alCons(alHead(runs), acc))
 	} else {
-		return xalMergeStrListPass(alTail(alTail(runs)), alCons(xalMergeStrList(alHead(runs), alHead(alTail(runs)), nil), acc))
+		return xalMergeStrListPass(
+			alTail(alTail(runs)),
+			alCons(xalMergeStrList(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
 	}
 }
 
@@ -621,7 +654,10 @@ func xalMergeFxPass[V any](runs [][]struct{ Head int64; Tail V }, acc [][]struct
 	} else if (alTail(runs) == nil) {
 		return reverse(alCons(alHead(runs), acc))
 	} else {
-		return xalMergeFxPass(alTail(alTail(runs)), alCons(xalMergeFxCar(alHead(runs), alHead(alTail(runs)), nil), acc))
+		return xalMergeFxPass(
+			alTail(alTail(runs)),
+			alCons(xalMergeFxCar(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
 	}
 }
 
@@ -680,7 +716,11 @@ func xalMergeVdescPass(runs []XalVecList, slot int64, acc []XalVecList) []XalVec
 	} else if (alTail(runs) == nil) {
 		return reverse(alCons(alHead(runs), acc))
 	} else {
-		return xalMergeVdescPass(alTail(alTail(runs)), slot, alCons(xalMergeVdesc(alHead(runs), alHead(alTail(runs)), slot, nil), acc))
+		return xalMergeVdescPass(
+			alTail(alTail(runs)),
+			slot,
+			alCons(xalMergeVdesc(alHead(runs), alHead(alTail(runs)), slot, nil), acc),
+		)
 	}
 }
 
@@ -950,6 +990,7 @@ func xalPlanObjWorker(parent any, key any) any {
 			return nil
 		}
 		job := __xar_msg
+		_ = job
 		r := xaTry(
 			func() any {
 				return xalReadAuthenticNotry(key, alTail(job))
@@ -972,7 +1013,12 @@ func xalSpawnPlanWorkers(parent any, key any, n any, acc any) any {
 	if (n <= 0) {
 		return acc
 	} else {
-		return xalSpawnPlanWorkers(parent, key, alWrap((n - 1)), alCons(spawn(xalPlanObjWorker, []any{parent, key}), acc))
+		return xalSpawnPlanWorkers(
+			parent,
+			key,
+			alWrap((n - 1)),
+			alCons(spawn(xalPlanObjWorker, []any{parent, key}), acc),
+		)
 	}
 }
 
@@ -986,8 +1032,11 @@ func xalPlanPoolLoop(remJobs any, pending any, resMap any) any {
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				idx := alAt(__xar_msg, 2)
+				_ = idx
 				raw := alAt(__xar_msg, 3)
+				_ = raw
 				return []any{wpid, idx, raw}
 			}
 			return nil
@@ -1049,9 +1098,15 @@ func xalReadPlanObjectsPar(key any, paths any, workers any) any {
 // !caps: (!io !fs)
 func xalAtomicWriteAuthTs(key string, data string, path string, mode int64, tag string, ts string) bool {
 	if alTruthy(xalAtomicWriteTs(data, path, mode, tag, ts)) {
-		return xalAtomicWriteTs(hmacSha256(key, xalMacMsg(path, data)), xalMacPath(path), 384, alCat(tag, "m"), ts)
+		return xalAtomicWriteTs(
+			hmacSha256(key, xalMacMsg(path, data)),
+			xalMacPath(path),
+			384,
+			alCat(tag, "m"),
+			ts,
+		)
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
@@ -1232,13 +1287,13 @@ func xalHexCh(n int64) string {
 func xalU32Hex8(u int64) string {
 	return bytesConcat(
 		[]any{
-			xalHexCh(((u >> 28) & 15)),
-			xalHexCh(((u >> 24) & 15)),
-			xalHexCh(((u >> 20) & 15)),
-			xalHexCh(((u >> 16) & 15)),
-			xalHexCh(((u >> 12) & 15)),
-			xalHexCh(((u >> 8) & 15)),
-			xalHexCh(((u >> 4) & 15)),
+			xalHexCh((alShr(u, 28) & 15)),
+			xalHexCh((alShr(u, 24) & 15)),
+			xalHexCh((alShr(u, 20) & 15)),
+			xalHexCh((alShr(u, 16) & 15)),
+			xalHexCh((alShr(u, 12) & 15)),
+			xalHexCh((alShr(u, 8) & 15)),
+			xalHexCh((alShr(u, 4) & 15)),
 			xalHexCh((u & 15)),
 		},
 	)
@@ -1250,7 +1305,12 @@ func xalHexBytesLoop(d string, i int64, n int64, acc XalStrList) string {
 		return bytesConcat(reverse(acc))
 	} else {
 		b := alAt(d, i)
-		return xalHexBytesLoop(d, alWrap((i + 1)), n, alCons(xalHexCh((b & 15)), alCons(xalHexCh(((b >> 4) & 15)), acc)))
+		return xalHexBytesLoop(
+			d,
+			alWrap((i + 1)),
+			n,
+			alCons(xalHexCh((b & 15)), alCons(xalHexCh((alShr(b, 4) & 15)), acc)),
+		)
 	}
 }
 
@@ -1284,7 +1344,12 @@ func xalBytesHexLoop(b string, i int64, n int64, acc XalStrList) string {
 		return bytesConcat(reverse(acc))
 	} else {
 		v := alAt(b, i)
-		return xalBytesHexLoop(b, alWrap((i + 1)), n, alCons(xalHexCh((v & 15)), alCons(xalHexCh(((v >> 4) & 15)), acc)))
+		return xalBytesHexLoop(
+			b,
+			alWrap((i + 1)),
+			n,
+			alCons(xalHexCh((v & 15)), alCons(xalHexCh((alShr(v, 4) & 15)), acc)),
+		)
 	}
 }
 
@@ -1300,7 +1365,10 @@ func xalFramePartsLoop(xs XalStrList, acc XalStrList) string {
 		return bytesConcat(reverse(acc))
 	} else {
 		x := alHead(xs)
-		return xalFramePartsLoop(alTail(xs), alCons("\n", alCons(x, alCons(":", alCons(alStr(alLen(x)), acc)))))
+		return xalFramePartsLoop(
+			alTail(xs),
+			alCons("\n", alCons(x, alCons(":", alCons(alStr(alLen(x)), acc)))),
+		)
 	}
 }
 
@@ -1332,7 +1400,7 @@ func xalHexDecTail(s string, i int64, end int64, acc XalStrList) (any, any) {
 		if ((hi < 0) || (lo < 0)) {
 			return nil, "Invalid hex digit"
 		} else {
-			return xalHexDecTail(s, alWrap((i + 2)), end, alCons(bytesByte((alWrap((hi << 4)) | lo)), acc))
+			return xalHexDecTail(s, alWrap((i + 2)), end, alCons(bytesByte((alWrap(alShl(hi, 4)) | lo)), acc))
 		}
 	}
 }
@@ -1353,11 +1421,11 @@ func xalHexDecU32(s string, i int64, lim int64, end int64, acc XalStrList) (any,
 		if ((((n0 | n1) | (n2 | n3)) | ((n4 | n5) | (n6 | n7))) < 0) {
 			return nil, "Invalid hex digit"
 		} else {
-			b0 := (alWrap((n0 << 4)) | n1)
-			b1 := (alWrap((n2 << 4)) | n3)
-			b2 := (alWrap((n4 << 4)) | n5)
-			b3 := (alWrap((n6 << 4)) | n7)
-			w := (b0 | (alWrap((b1 << 8)) | (alWrap((b2 << 16)) | alWrap((b3 << 24)))))
+			b0 := (alWrap(alShl(n0, 4)) | n1)
+			b1 := (alWrap(alShl(n2, 4)) | n3)
+			b2 := (alWrap(alShl(n4, 4)) | n5)
+			b3 := (alWrap(alShl(n6, 4)) | n7)
+			w := (b0 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(b2, 16)) | alWrap(alShl(b3, 24)))))
 			return xalHexDecU32(s, alWrap((i + 8)), lim, end, alCons(bytesU32(w), acc))
 		}
 	}
@@ -1381,7 +1449,12 @@ func xalHexEncLoop(s string, i int64, n int64, acc XalStrList) string {
 		return bytesConcat(reverse(acc))
 	} else {
 		b := alAt(s, i)
-		return xalHexEncLoop(s, alWrap((i + 1)), n, alCons(xalHexCh((b & 15)), alCons(xalHexCh((b >> 4)), acc)))
+		return xalHexEncLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			alCons(xalHexCh((b & 15)), alCons(xalHexCh(alShr(b, 4)), acc)),
+		)
 	}
 }
 
@@ -1437,7 +1510,7 @@ func xalAllDigitsSlice(s string, i int64, end int64) bool {
 		if ((c >= 48) && (c <= 57)) {
 			return xalAllDigitsSlice(s, alWrap((i + 1)), end)
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -1508,7 +1581,10 @@ func xalBodyNameClosures(defs []XalStrIntPair, acc XalStrSet) XalStrSet {
 		return acc
 	} else {
 		sym := alHead(alHead(defs))
-		return xalBodyNameClosures(alTail(defs), func() any { if (alTruthy(stringEqAt(sym, 0, "xclo:")) && alTruthy(xalBodySuffixP(sym))) { return alPut(acc, sym, true) }; return acc }())
+		return xalBodyNameClosures(
+			alTail(defs),
+			func() any { if (alTruthy(stringEqAt(sym, 0, "xclo:")) && alTruthy(xalBodySuffixP(sym))) { return alPut(acc, sym, true) }; return acc }(),
+		)
 	}
 }
 
@@ -1555,10 +1631,28 @@ func xalSplitDefsLoop(defs []XalStrIntPair, objId string, hasPfx bool, sec int64
 			panic(alCat("Object ", objId, ": def ", sym, " offset ", alStr(off), " out of range"))
 		} else if (alTruthy(xalIsPrivateSym(sym, objId, hasPfx)) ||
 			((sec == 0) && alTruthy(xalIsPrivateTextSym(sym, bodyClosures)))) {
-			code := (2147483648 | (alWrap((sec << 29)) | off))
-			return xalSplitDefsLoop(alTail(defs), objId, hasPfx, sec, secLen, alPut(locMap, sym, code), bodyClosures, gacc)
+			code := (2147483648 | (alWrap(alShl(sec, 29)) | off))
+			return xalSplitDefsLoop(
+				alTail(defs),
+				objId,
+				hasPfx,
+				sec,
+				secLen,
+				alPut(locMap, sym, code),
+				bodyClosures,
+				gacc,
+			)
 		} else {
-			return xalSplitDefsLoop(alTail(defs), objId, hasPfx, sec, secLen, locMap, bodyClosures, alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), gacc))))
+			return xalSplitDefsLoop(
+				alTail(defs),
+				objId,
+				hasPfx,
+				sec,
+				secLen,
+				locMap,
+				bodyClosures,
+				alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), gacc))),
+			)
 		}
 	}
 }
@@ -1586,18 +1680,54 @@ func xalSplitCdataDefsLoop(defs []XalStrIntPair, objId string, hasPfx bool, clen
 			panic(alCat("Object ", objId, ": CDATA_DEF ", sym, " offset ", alStr(off), " out of range"))
 		} else if alTruthy(xalIsPrivateSym(sym, objId, hasPfx)) {
 			code := (2147483648 | (1610612736 | off))
-			return xalSplitCdataDefsLoop(alTail(defs), objId, hasPfx, clen, alPut(locMap, sym, code), xcloMap, gacc, xacc)
+			return xalSplitCdataDefsLoop(
+				alTail(defs),
+				objId,
+				hasPfx,
+				clen,
+				alPut(locMap, sym, code),
+				xcloMap,
+				gacc,
+				xacc,
+			)
 		} else if ((alLen(sym) >= 5) && alTruthy(stringEqAt(sym, 0, "xclo:"))) {
-			return xalSplitCdataDefsLoop(alTail(defs), objId, hasPfx, clen, locMap, alPut(xcloMap, sym, off), gacc, alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), xacc))))
+			return xalSplitCdataDefsLoop(
+				alTail(defs),
+				objId,
+				hasPfx,
+				clen,
+				locMap,
+				alPut(xcloMap, sym, off),
+				gacc,
+				alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), xacc))),
+			)
 		} else {
-			return xalSplitCdataDefsLoop(alTail(defs), objId, hasPfx, clen, locMap, xcloMap, alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), gacc))), xacc)
+			return xalSplitCdataDefsLoop(
+				alTail(defs),
+				objId,
+				hasPfx,
+				clen,
+				locMap,
+				xcloMap,
+				alCons(sym, alCons(bytesU32(alLen(sym)), alCons(bytesU32(off), gacc))),
+				xacc,
+			)
 		}
 	}
 }
 
 // Partition .cdata defs into global defs, deferred xclo:* closure defs, and unit-local offset maps.
 func xalSplitCdataDefs(defs []XalStrIntPair, meta []any, locMap XalIntMap) (any, any, any, any) {
-	r := xalSplitCdataDefsLoop(defs, alAt(meta, 0), alAt(meta, 1), alAt(meta, 2), locMap, map[any]any{}, nil, nil)
+	r := xalSplitCdataDefsLoop(
+		defs,
+		alAt(meta, 0),
+		alAt(meta, 1),
+		alAt(meta, 2),
+		locMap,
+		map[any]any{},
+		nil,
+		nil,
+	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
@@ -1617,7 +1747,14 @@ func xalInternRelsLoop(rels []XalIntStrPair, locMap XalIntMap, smap XalIntMap, s
 			if alTruthy(sv) {
 				return xalInternRelsLoop(alTail(rels), locMap, smap, srev, cnt, alCons(alCons(off, sv), out))
 			} else {
-				return xalInternRelsLoop(alTail(rels), locMap, alPut(smap, sym, cnt), alCons(sym, srev), alWrap((cnt + 1)), alCons(alCons(off, cnt), out))
+				return xalInternRelsLoop(
+					alTail(rels),
+					locMap,
+					alPut(smap, sym, cnt),
+					alCons(sym, srev),
+					alWrap((cnt + 1)),
+					alCons(alCons(off, cnt), out),
+				)
 			}
 		}
 	}
@@ -1725,16 +1862,34 @@ func xalPackExportsLoop(exps XalVecList, locMap XalIntMap, xcloMap XalIntMap, cl
 		coff0 := xalParseCdataRef(cstr, clen, 8)
 		lv := func() any { if (coff0 == nil) { return alGet(locMap, cstr) }; return nil }()
 		if (!(coff0 == nil)) {
-			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(bytesU32(coff0), a1)))
-		} else if (alTruthy(lv) && (((lv >> 29) & 3) == 3)) {
+			return xalPackExportsLoop(
+				alTail(exps),
+				locMap,
+				xcloMap,
+				clen,
+				alCons(bytesU32(ar), alCons(bytesU32(coff0), a1)),
+			)
+		} else if (alTruthy(lv) && ((alShr(lv, 29) & 3) == 3)) {
 			coff := (lv & 536870911)
 			if ((coff >= 0) && (alWrap((coff + 8)) <= clen)) {
-				return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(bytesU32(coff), a1)))
+				return xalPackExportsLoop(
+					alTail(exps),
+					locMap,
+					xcloMap,
+					clen,
+					alCons(bytesU32(ar), alCons(bytesU32(coff), a1)),
+				)
 			} else {
 				panic(alCat("Malformed EXPORT local cstring offset: ", cstr))
 			}
 		} else {
-			return xalPackExportsLoop(alTail(exps), locMap, xcloMap, clen, alCons(bytesU32(ar), alCons(cstr, alCons(bytesU32(alLen(cstr)), alCons(bytesU32(4294967295), a1)))))
+			return xalPackExportsLoop(
+				alTail(exps),
+				locMap,
+				xcloMap,
+				clen,
+				alCons(bytesU32(ar), alCons(cstr, alCons(bytesU32(alLen(cstr)), alCons(bytesU32(4294967295), a1)))),
+			)
 		}
 	}
 }
@@ -1760,7 +1915,11 @@ func xalPackU64MapLoop(keys XalStrList, mp XalIntMap, acc XalStrList) string {
 		}
 	} else {
 		k := alHead(keys)
-		return xalPackU64MapLoop(alTail(keys), mp, alCons(bytesU64(alMapGetOr(mp, k, 0)), alCons(k, alCons(bytesU32(alLen(k)), acc))))
+		return xalPackU64MapLoop(
+			alTail(keys),
+			mp,
+			alCons(bytesU64(alMapGetOr(mp, k, 0)), alCons(k, alCons(bytesU32(alLen(k)), acc))),
+		)
 	}
 }
 
@@ -1865,7 +2024,15 @@ func xalBuildObjFull(objId string, initSym any, isRt bool, textB string, textDef
 	hasPfx := alAnd((!alTruthy(rt)), func() any { return xalObjHasLocalPfx(objId) })
 	clen := alLen(cdataB)
 	cmap := func() any { if (btbl == nil) { return map[any]any{} }; return xalBuildCdataOffMap(cdataDefs, map[any]any{}) }()
-	tdBin, lm1 := xalSplitDefs(textDefs, objId, hasPfx, 0, alLen(textB), map[any]any{}, xalBodyNameClosures(cdataDefs, map[any]any{}))
+	tdBin, lm1 := xalSplitDefs(
+	textDefs,
+	objId,
+	hasPfx,
+	0,
+	alLen(textB),
+	map[any]any{},
+	xalBodyNameClosures(cdataDefs, map[any]any{}),
+)
 	gdBin, lm2 := xalSplitDefs(gdataDefs, objId, hasPfx, 1, alLen(gdataB), lm1, nil)
 	mdBin, lm3 := xalSplitDefs(mdataDefs, objId, hasPfx, 2, alLen(mdataB), lm2, nil)
 	cdBin, xcBin, lm4, xcloMap := xalSplitCdataDefs(cdataDefs, []any{objId, hasPfx, clen}, lm3)
@@ -1902,12 +2069,48 @@ func xalBuildObjFull(objId string, initSym any, isRt bool, textB string, textDef
 
 // Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
 func xalBuildObjArch(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList, isA64 bool) []any {
-	return xalBuildObjFull(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, isA64, nil, nil)
+	return xalBuildObjFull(
+		objId,
+		initSym,
+		isRt,
+		textB,
+		textDefs,
+		textRel32,
+		gdataB,
+		gdataDefs,
+		mdataB,
+		mdataDefs,
+		cdataB,
+		cdataDefs,
+		cdataRel64,
+		exports,
+		isA64,
+		nil,
+		nil,
+	)
 }
 
 // Assemble an x86-64 XaoObject vector from raw parsed XAO1 sections.
 func xalBuildObj(objId string, initSym any, isRt bool, textB string, textDefs []XalStrIntPair, textRel32 []XalIntStrPair, gdataB string, gdataDefs []XalStrIntPair, mdataB string, mdataDefs []XalStrIntPair, cdataB string, cdataDefs []XalStrIntPair, cdataRel64 []XalIntStrPair, exports XalVecList) []any {
-	return xalBuildObjFull(objId, initSym, isRt, textB, textDefs, textRel32, gdataB, gdataDefs, mdataB, mdataDefs, cdataB, cdataDefs, cdataRel64, exports, nil, nil, nil)
+	return xalBuildObjFull(
+		objId,
+		initSym,
+		isRt,
+		textB,
+		textDefs,
+		textRel32,
+		gdataB,
+		gdataDefs,
+		mdataB,
+		mdataDefs,
+		cdataB,
+		cdataDefs,
+		cdataRel64,
+		exports,
+		nil,
+		nil,
+		nil,
+	)
 }
 
 // XAO2 (wire magic "XAO7" with pre-resolved local relocs, local export clo/cstr offsets, lazy xclo defs, !unique & effect cap tables, arch flag, BTBL & user_text_end)
@@ -2228,7 +2431,13 @@ func xalUnescLoop(s string, i int64, b int64, start int64, acc XalStrList) any {
 		if (rep == nil) {
 			return nil
 		} else {
-			return xalUnescLoop(s, alWrap((i + 2)), b, alWrap((i + 2)), alCons(rep, alCons(alSub(s, start, i), acc)))
+			return xalUnescLoop(
+				s,
+				alWrap((i + 2)),
+				b,
+				alWrap((i + 2)),
+				alCons(rep, alCons(alSub(s, start, i), acc)),
+			)
 		}
 	}
 }
@@ -2341,7 +2550,7 @@ func xalSerA64RelsLoop(bin string, pos int64, n int64, sv256 XalStrV256, acc Xal
 		return acc
 	} else {
 		rawOff := xalReadU32At(bin, pos)
-		kind := ((rawOff >> 29) & 7)
+		kind := (alShr(rawOff, 29) & 7)
 		off := (rawOff & 536870911)
 		idx := xalReadU32At(bin, alWrap((pos + 4)))
 		sym := xalV256Ref(sv256, idx)
@@ -2790,7 +2999,25 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 	} else if alTruthy(defErr) {
 		return alValues(nil, defErr)
 	} else {
-		obj0 := xalBuildObjFull(objId, initSym, nil, tb, tdefs, reverse(alAt(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(alAt(st, 15)), exps, isA64, btbl, ute)
+		obj0 := xalBuildObjFull(
+			objId,
+			initSym,
+			nil,
+			tb,
+			tdefs,
+			reverse(alAt(st, 5)),
+			gb,
+			gdefs,
+			mb,
+			mdefs,
+			cb,
+			cdefs,
+			reverse(alAt(st, 15)),
+			exps,
+			isA64,
+			btbl,
+			ute,
+		)
 		obj1 := alPut(alPut(alPut(alPut(alPut(alPut(obj0, 16, xalPackU64Map(alAt(st, 17))), 17, xalPackU64Map(alAt(st, 18))), 18, xalPackU64Map(alAt(st, 19))), 19, xalPackU64Map(alAt(st, 20))), 20, alAt(st, 21)), 21, alAt(st, 22))
 		return alValues(obj1, nil)
 	}
@@ -2805,7 +3032,7 @@ func xalXao1SecLenOk(v int64, ok bool) bool {
 func xalParseA64RelLine(text string, r0 int64, l1 int64, lineno int64, st []any, kind int64, tag string) (any, any, any) {
 	off, sym, ok := xalParseRelArgs(text, r0, l1)
 	if (alTruthy(ok) && (off >= 0) && (off < 536870912) && ((kind == 3) || ((off & 3) == 0))) {
-		packed := (alWrap((kind << 29)) | off)
+		packed := (alWrap(alShl(kind, 29)) | off)
 		st1 := alPut(st, 5, alCons(alCons(packed, sym), alAt(st, 5)))
 		return alPut(st1, 24, true), nil, nil
 	} else {
@@ -3086,38 +3313,44 @@ func xalParseXao1Loop(text string, pos int64, n int64, lineno int64, st []any) a
 func xalParseXao1(text string) (any, any) {
 	r := func() any {
 		// with-arena
-		obj, err := xalParseXao1Loop(text, 0, alLen(text), 1, []any{
-		nil,
-		nil,
-		-1,
-		"",
-		nil,
-		nil,
-		-1,
-		"",
-		nil,
-		-1,
-		"",
-		nil,
-		-1,
-		"",
-		nil,
-		nil,
-		nil,
-		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-	})
+		obj, err := xalParseXao1Loop(
+		text,
+		0,
+		alLen(text),
+		1,
+		[]any{
+			nil,
+			nil,
+			-1,
+			"",
+			nil,
+			nil,
+			-1,
+			"",
+			nil,
+			-1,
+			"",
+			nil,
+			-1,
+			"",
+			nil,
+			nil,
+			nil,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+		},
+	)
 		return []any{obj, err}
 	}()
 	return alAt(r, 0), alAt(r, 1)
@@ -3191,7 +3424,12 @@ func xalScanLispAtom(s string, i int64, n int64, hasUp bool) (any, any) {
 		if alTruthy(xalIsLispDelim(c)) {
 			return i, hasUp
 		} else {
-			return xalScanLispAtom(s, alWrap((i + 1)), n, alOr(hasUp, func() any { return ((c >= 65) && (c <= 90)) }))
+			return xalScanLispAtom(
+				s,
+				alWrap((i + 1)),
+				n,
+				alOr(hasUp, func() any { return ((c >= 65) && (c <= 90)) }),
+			)
 		}
 	}
 }
@@ -3272,9 +3510,27 @@ func xalFinalizeModDefsLoop(curMod string, mexp XalStrSet, mdefs XalVecList, def
 		mangled := alCat(curMod, "/", raw)
 		isExp := (alHas(mexp, raw) || alHas(mexp, "*") || alHas(mexp, ":all"))
 		if ((kind == 1) && alTruthy(isExp)) {
-			return xalFinalizeModDefsLoop(curMod, mexp, alTail(mdefs), alPut(defuns, mangled, ar), ldefuns, alCons(alCons(mangled, ar), topOrd), xalPutNonzeroMask(uniqs, mangled, umask), xalPutNonzeroMask(caps, mangled, cmask))
+			return xalFinalizeModDefsLoop(
+				curMod,
+				mexp,
+				alTail(mdefs),
+				alPut(defuns, mangled, ar),
+				ldefuns,
+				alCons(alCons(mangled, ar), topOrd),
+				xalPutNonzeroMask(uniqs, mangled, umask),
+				xalPutNonzeroMask(caps, mangled, cmask),
+			)
 		} else {
-			return xalFinalizeModDefsLoop(curMod, mexp, alTail(mdefs), defuns, alPut(ldefuns, mangled, ar), topOrd, uniqs, caps)
+			return xalFinalizeModDefsLoop(
+				curMod,
+				mexp,
+				alTail(mdefs),
+				defuns,
+				alPut(ldefuns, mangled, ar),
+				topOrd,
+				uniqs,
+				caps,
+			)
 		}
 	}
 }
@@ -3294,7 +3550,11 @@ func xalFlushModRefsLoop(ks XalStrList, mraw XalStrSet, tr XalStrSet) XalStrSet 
 		return tr
 	} else {
 		k := alHead(ks)
-		return xalFlushModRefsLoop(alTail(ks), mraw, func() any { if alHas(mraw, k) { return tr }; return alPut(tr, k, true) }())
+		return xalFlushModRefsLoop(
+			alTail(ks),
+			mraw,
+			func() any { if alHas(mraw, k) { return tr }; return alPut(tr, k, true) }(),
+		)
 	}
 }
 
@@ -3368,7 +3628,16 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 	bdepth := func() any { if alTruthy(inMod) { return 1 }; return 0 }()
 	if (i >= n) {
 		if alTruthy(inMod) {
-			d2, ld2, to2, u2, c2 := xalFinalizeModDefsLoop(curMod, alAt(mst, 1), reverse(alAt(mst, 2)), defuns, ldefuns, topOrd, alAt(mst, 9), alAt(mst, 11))
+			d2, ld2, to2, u2, c2 := xalFinalizeModDefsLoop(
+	curMod,
+	alAt(mst, 1),
+	reverse(alAt(mst, 2)),
+	defuns,
+	ldefuns,
+	topOrd,
+	alAt(mst, 9),
+	alAt(mst, 11),
+)
 			dh16 := xalFinishScanDecls(u2, c2, mst)
 			tr2 := xalFlushModRefs(mst)
 			return []any{d2, ld2, reverse(to2), refs, alAt(mst, 4), alAt(mst, 5), alAt(mst, 3), dh16, u2, c2, tr2}
@@ -3393,7 +3662,22 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 	} else {
 		c := alAt(s, i)
 		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
-			return xalScanLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst)
+			return xalScanLoop(
+				s,
+				bytesSkipWs(s, alWrap((i + 1))),
+				n,
+				depth,
+				tq,
+				hst,
+				hkind,
+				hname,
+				pc,
+				defuns,
+				ldefuns,
+				topOrd,
+				refs,
+				mst,
+			)
 		} else if (c == 59) {
 			nl := bytesFindByte(s, alWrap((i + 1)), 10)
 			ni := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
@@ -3403,7 +3687,17 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 			if (depth == bdepth) {
 				return xalScanLoop(s, ni, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, refs, mst)
 			} else if alTruthy(xalScanInHdrP(hst)) {
-				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mst, 7), func() any { if (hst == 14) { return alAt(mst, 10) }; return 0 }(), mst, defuns, ldefuns, topOrd)
+				d2, ld2, to2, nmst := xalRecFormDef(
+	hkind,
+	hname,
+	pc,
+	alAt(mst, 7),
+	func() any { if (hst == 14) { return alAt(mst, 10) }; return 0 }(),
+	mst,
+	defuns,
+	ldefuns,
+	topOrd,
+)
 				return xalScanLoop(s, ni, n, depth, nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
 			} else {
 				nmst0 := func() any { if ((hst == 8) || (hst == 7)) { return xalPushDeclTok(mst, alSub(s, i, ni)) }; return mst }()
@@ -3417,7 +3711,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 							(k >= 0) &&
 							(k < 60))
 						um0 := alAt(nmst0, 7)
-						um1 := func() any { if (alTruthy(isBang) && ((um0 & alWrap((1 << k))) == 0)) { return (um0 | alWrap((1 << k))) }; return um0 }()
+						um1 := func() any { if (alTruthy(isBang) && ((um0 & alWrap(alShl(1, k))) == 0)) { return (um0 | alWrap(alShl(1, k))) }; return um0 }()
 						return alPut(alPut(nmst0, 7, um1), 8, alWrap((ptok + 1)))
 					} else {
 						return nmst0
@@ -3432,9 +3726,34 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 			var nrefs XalUniqStrSet = func() any { if alTruthy(isSpl) { return alPut(refs, "xa-std-proper-list-p", true) }; return refs }()
 			mstS := func() any { if alTruthy(isSpl) { return func() any { if alTruthy(inMod) { return alPut(mst, 13, alPut(alAt(mst, 13), "xa-std-proper-list-p", true)) }; return alPut(mst, 12, alPut(alAt(mst, 12), "xa-std-proper-list-p", true)) }() }; return mst }()
 			if (depth == bdepth) {
-				return xalScanLoop(s, ni, n, depth, ((c == 39) || (c == 96)), 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstS)
+				return xalScanLoop(
+					s,
+					ni,
+					n,
+					depth,
+					((c == 39) || (c == 96)),
+					0,
+					0,
+					"",
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					nrefs,
+					mstS,
+				)
 			} else if alTruthy(xalScanInHdrP(hst)) {
-				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mstS, 7), func() any { if (hst == 14) { return alAt(mstS, 10) }; return 0 }(), mstS, defuns, ldefuns, topOrd)
+				d2, ld2, to2, nmst := xalRecFormDef(
+	hkind,
+	hname,
+	pc,
+	alAt(mstS, 7),
+	func() any { if (hst == 14) { return alAt(mstS, 10) }; return 0 }(),
+	mstS,
+	defuns,
+	ldefuns,
+	topOrd,
+)
 				return xalScanLoop(s, ni, n, depth, nil, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
 			} else {
 				nmst0 := func() any { if ((hst == 8) || (hst == 7)) { return xalPushDeclTok(mstS, alSub(s, i, ni)) }; return mstS }()
@@ -3444,61 +3763,310 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 			}
 		} else if ((c == 35) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 40)) {
 			if (depth == bdepth) {
-				return xalScanLoop(s, alWrap((i + 2)), n, alWrap((depth + 1)), nil, 0, 0, "", 0, defuns, ldefuns, topOrd, refs, mst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 2)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					0,
+					0,
+					"",
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					mst,
+				)
 			} else if alTruthy(xalScanInHdrP(hst)) {
 				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mst, 7), 0, mst, defuns, ldefuns, topOrd)
-				return xalScanLoop(s, alWrap((i + 2)), n, alWrap((depth + 1)), nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 2)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					0,
+					0,
+					"",
+					0,
+					d2,
+					ld2,
+					to2,
+					refs,
+					nmst,
+				)
 			} else {
 				nmst0 := func() any { if ((hst == 7) || (hst == 8)) { return xalPushDeclTok(mst, "#(") }; return mst }()
 				nmst := func() any { if ((hst == 4) && (depth == alWrap((bdepth + 3)))) { return alPut(nmst0, 8, alWrap((alAt(nmst0, 8) + 1))) }; return nmst0 }()
 				nhst := func() any { if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { return hst }; return 0 }()
-				return xalScanLoop(s, alWrap((i + 2)), n, alWrap((depth + 1)), nil, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 2)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					nhst,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					nmst,
+				)
 			}
 		} else if (c == 40) {
 			if (depth == bdepth) {
 				if alTruthy(tq) {
-					return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 0, 0, "", 0, defuns, ldefuns, topOrd, refs, mst)
+					return xalScanLoop(
+						s,
+						alWrap((i + 1)),
+						n,
+						alWrap((depth + 1)),
+						nil,
+						0,
+						0,
+						"",
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						refs,
+						mst,
+					)
 				} else {
-					return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 1, 0, "", 0, defuns, ldefuns, topOrd, refs, mst)
+					return xalScanLoop(
+						s,
+						alWrap((i + 1)),
+						n,
+						alWrap((depth + 1)),
+						nil,
+						1,
+						0,
+						"",
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						refs,
+						mst,
+					)
 				}
 			} else if ((depth == alWrap((bdepth + 1))) && (hst == 2)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 15, hkind, "", 0, defuns, ldefuns, topOrd, refs, alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					15,
+					hkind,
+					"",
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 1))) && (hst == 3)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 4, hkind, hname, 0, defuns, ldefuns, topOrd, refs, alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					4,
+					hkind,
+					hname,
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 2))) && (hst == 4)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 4, hkind, hname, alWrap((pc + 1)), defuns, ldefuns, topOrd, refs, alPut(mst, 8, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					4,
+					hkind,
+					hname,
+					alWrap((pc + 1)),
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(mst, 8, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 1))) && ((hst == 9) || (hst == 12))) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 13, hkind, hname, pc, defuns, ldefuns, topOrd, refs, alPut(mst, 10, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					13,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(mst, 10, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 1))) && (hst == 10)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 11, hkind, hname, pc, defuns, ldefuns, topOrd, refs, mst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					11,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					mst,
+				)
 			} else if ((hst == 13) || (hst == 14)) {
 				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mst, 7), 0, mst, defuns, ldefuns, topOrd)
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					0,
+					0,
+					"",
+					0,
+					d2,
+					ld2,
+					to2,
+					refs,
+					nmst,
+				)
 			} else {
 				nmst0 := func() any { if ((hst == 7) || (hst == 8)) { return xalPushDeclTok(mst, "(") }; return mst }()
 				nmst := func() any { if ((hst == 4) && (depth == alWrap((bdepth + 3)))) { return alPut(nmst0, 8, alWrap((alAt(nmst0, 8) + 1))) }; return nmst0 }()
 				nhst := func() any { if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { return hst }; return 0 }()
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), nil, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					nil,
+					nhst,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					nmst,
+				)
 			}
 		} else if (c == 41) {
 			if (depth == 0) {
 				return xalScanLoop(s, alWrap((i + 1)), n, 0, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, refs, mst)
 			} else if ((depth == 1) && alTruthy(inMod)) {
-				d2, ld2, to2, u2, c2 := xalFinalizeModDefsLoop(curMod, alAt(mst, 1), reverse(alAt(mst, 2)), defuns, ldefuns, topOrd, alAt(mst, 9), alAt(mst, 11))
+				d2, ld2, to2, u2, c2 := xalFinalizeModDefsLoop(
+	curMod,
+	alAt(mst, 1),
+	reverse(alAt(mst, 2)),
+	defuns,
+	ldefuns,
+	topOrd,
+	alAt(mst, 9),
+	alAt(mst, 11),
+)
 				tr2 := xalFlushModRefs(mst)
 				nmst := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(mst, 0, ""), 1, map[any]any{}), 2, nil), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, map[any]any{})
 				return xalScanLoop(s, alWrap((i + 1)), n, 0, nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
 			} else if ((depth == alWrap((bdepth + 2))) && (hst == 4)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), nil, 9, hkind, hname, pc, defuns, ldefuns, topOrd, refs, alPut(mst, 10, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					9,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(mst, 10, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 1))) && ((hst == 9) || (hst == 10) || (hst == 12))) {
 				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mst, 7), 0, mst, defuns, ldefuns, topOrd)
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					0,
+					0,
+					"",
+					0,
+					d2,
+					ld2,
+					to2,
+					refs,
+					nmst,
+				)
 			} else if ((depth == alWrap((bdepth + 2))) && ((hst == 13) || (hst == 14))) {
 				cm := func() any { if (hst == 14) { return alAt(mst, 10) }; return 0 }()
 				d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mst, 7), cm, mst, defuns, ldefuns, topOrd)
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					0,
+					0,
+					"",
+					0,
+					d2,
+					ld2,
+					to2,
+					refs,
+					nmst,
+				)
 			} else if ((depth == alWrap((bdepth + 2))) && (hst == 16)) {
-				return xalScanLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), nil, 3, hkind, hname, 0, defuns, ldefuns, topOrd, refs, alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0))
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					3,
+					hkind,
+					hname,
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
+				)
 			} else {
 				nd := alWrap((depth - 1))
 				inDecl := ((hst == 6) || (hst == 7) || (hst == 8))
@@ -3520,7 +4088,22 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 						return 0
 					}
 				}()
-				return xalScanLoop(s, alWrap((i + 1)), n, nd, nil, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst)
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					nd,
+					nil,
+					nhst,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					nmst,
+				)
 			}
 		} else {
 			e, hasUp := func() any { if (c == 124) { return alValues(xalSkipBarSym(s, alWrap((i + 1)), n), nil) }; return xalScanLispAtom(s, alWrap((i + 1)), n, ((c >= 65) && (c <= 90))) }()
@@ -3549,15 +4132,60 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				} else if ((!alTruthy(inMod)) && alEqual(tok, "module")) {
 					return xalScanLoop(s, e, n, depth, nil, 5, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				} else if alEqual(tok, "import") {
-					return xalScanLoop(s, e, n, depth, nil, 6, 0, "", 0, defuns, ldefuns, topOrd, nrefs, xalDeclStart(mstTr, "import"))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						6,
+						0,
+						"",
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						xalDeclStart(mstTr, "import"),
+					)
 				} else if (alTruthy(inMod) && alEqual(tok, "export")) {
-					return xalScanLoop(s, e, n, depth, nil, 7, 0, "", 0, defuns, ldefuns, topOrd, nrefs, xalDeclStart(mstTr, "export"))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						7,
+						0,
+						"",
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						xalDeclStart(mstTr, "export"),
+					)
 				} else if (alEqual(tok, "struct") ||
 					alEqual(tok, "defstruct") ||
 					alEqual(tok, "data") ||
 					alEqual(tok, "type") ||
 					alEqual(tok, "defmacro")) {
-					return xalScanLoop(s, e, n, depth, nil, 8, 0, "", 0, defuns, ldefuns, topOrd, nrefs, xalDeclStart(mstTr, tok))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						8,
+						0,
+						"",
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						xalDeclStart(mstTr, tok),
+					)
 				} else {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				}
@@ -3565,11 +4193,41 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				if alTruthy(isInt) {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				} else {
-					return xalScanLoop(s, e, n, depth, nil, 3, hkind, tok, 0, defuns, ldefuns, topOrd, nrefs, alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						3,
+						hkind,
+						tok,
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0),
+					)
 				}
 			} else if (hst == 3) {
 				if ((!(c == 124)) && alEqual(tok, "nil")) {
-					return xalScanLoop(s, e, n, depth, nil, 9, hkind, hname, 0, defuns, ldefuns, topOrd, nrefs, alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						9,
+						hkind,
+						hname,
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0),
+					)
 				} else {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				}
@@ -3594,7 +4252,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 								},
 							)
 							um0 := alAt(mstTr, 7)
-							um1 := func() any { if (alTruthy(isBang) && ((um0 & alWrap((1 << k))) == 0)) { return (um0 | alWrap((1 << k))) }; return um0 }()
+							um1 := func() any { if (alTruthy(isBang) && ((um0 & alWrap(alShl(1, k))) == 0)) { return (um0 | alWrap(alShl(1, k))) }; return um0 }()
 							return alPut(alPut(mstTr, 7, um1), 8, alWrap((ptok + 1)))
 						} else if ((depth == alWrap((bdepth + 4))) &&
 							alTruthy(isSym) &&
@@ -3602,7 +4260,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 							(alAt(mstTr, 8) == 2)) {
 							k := alWrap((pc - 1))
 							um0 := alAt(mstTr, 7)
-							um1 := func() any { if ((k >= 0) && (k < 60) && ((um0 & alWrap((1 << k))) == 0)) { return (um0 | alWrap((1 << k))) }; return um0 }()
+							um1 := func() any { if ((k >= 0) && (k < 60) && ((um0 & alWrap(alShl(1, k))) == 0)) { return (um0 | alWrap(alShl(1, k))) }; return um0 }()
 							return alPut(mstTr, 7, um1)
 						} else {
 							return mstTr
@@ -3635,7 +4293,22 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				}()
 				return xalScanLoop(s, e, n, depth, nil, 7, 0, "", 0, defuns, ldefuns, topOrd, nrefs, nmst)
 			} else if (hst == 8) {
-				return xalScanLoop(s, e, n, depth, nil, 8, 0, "", 0, defuns, ldefuns, topOrd, nrefs, xalPushDeclTok(mstTr, tok))
+				return xalScanLoop(
+					s,
+					e,
+					n,
+					depth,
+					nil,
+					8,
+					0,
+					"",
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					nrefs,
+					xalPushDeclTok(mstTr, tok),
+				)
 			} else if (hst == 9) {
 				if (alTruthy(isSym) && alEqual(tok, "->")) {
 					return xalScanLoop(s, e, n, depth, nil, 10, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mstTr)
@@ -3655,19 +4328,64 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 			} else if (hst == 13) {
 				cm := func() any { if (alTruthy(isSym) && (alLen(tok) >= 2) && (alAt(tok, 0) == 33)) { return xalCapTokMask(tok) }; return -1 }()
 				if (cm >= 0) {
-					return xalScanLoop(s, e, n, depth, nil, 14, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, alPut(mstTr, 10, cm))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						14,
+						hkind,
+						hname,
+						pc,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						alPut(mstTr, 10, cm),
+					)
 				} else {
 					d2, ld2, to2, nmst := xalRecFormDef(hkind, hname, pc, alAt(mstTr, 7), 0, mstTr, defuns, ldefuns, topOrd)
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
 				}
 			} else if (hst == 14) {
 				cm := func() any { if alTruthy(isSym) { return (alAt(mstTr, 10) | xalCapTokMask(tok)) }; return alAt(mstTr, 10) }()
-				return xalScanLoop(s, e, n, depth, nil, 14, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, alPut(mstTr, 10, cm))
+				return xalScanLoop(
+					s,
+					e,
+					n,
+					depth,
+					nil,
+					14,
+					hkind,
+					hname,
+					pc,
+					defuns,
+					ldefuns,
+					topOrd,
+					nrefs,
+					alPut(mstTr, 10, cm),
+				)
 			} else if (hst == 15) {
 				if alTruthy(isInt) {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				} else {
-					return xalScanLoop(s, e, n, depth, nil, 16, hkind, tok, 0, defuns, ldefuns, topOrd, nrefs, alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0))
+					return xalScanLoop(
+						s,
+						e,
+						n,
+						depth,
+						nil,
+						16,
+						hkind,
+						tok,
+						0,
+						defuns,
+						ldefuns,
+						topOrd,
+						nrefs,
+						alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0),
+					)
 				}
 			} else if (hst == 16) {
 				return xalScanLoop(s, e, n, depth, nil, 16, hkind, hname, 0, defuns, ldefuns, topOrd, nrefs, mstTr)
@@ -3695,22 +4413,37 @@ func xalSkipShebang(s string, n int64) int64 {
 // Run the single-pass signature scanner over a source string to produce module/signature metadata.
 func xalScanSigs(src string) []any {
 	n := alLen(src)
-	return xalScanLoop(src, xalSkipShebang(src, n), n, 0, nil, 0, 0, "", 0, map[any]any{}, map[any]any{}, nil, map[any]any{}, []any{
+	return xalScanLoop(
+		src,
+		xalSkipShebang(src, n),
+		n,
+		0,
+		nil,
+		0,
+		0,
 		"",
+		0,
+		map[any]any{},
 		map[any]any{},
 		nil,
 		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-		nil,
-		0,
-		0,
-		map[any]any{},
-		0,
-		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-	})
+		[]any{
+			"",
+			map[any]any{},
+			nil,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
+			0,
+			0,
+			map[any]any{},
+			0,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+		},
+	)
 }
 
 // Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
@@ -3725,7 +4458,10 @@ func xalPackTopOrdLoop(xs []XalStrIntPair, acc XalStrList) string {
 		p := alHead(xs)
 		nm := alHead(p)
 		ar := alTail(p)
-		return xalPackTopOrdLoop(alTail(xs), alCons(bytesU32(ar), alCons(nm, alCons(bytesU32(alLen(nm)), acc))))
+		return xalPackTopOrdLoop(
+			alTail(xs),
+			alCons(bytesU32(ar), alCons(nm, alCons(bytesU32(alLen(nm)), acc))),
+		)
 	}
 }
 
@@ -3742,7 +4478,14 @@ func xalPackExtCandsLoop(keys XalStrList, defuns XalIntMap, ldefuns XalIntMap, m
 		if (alHas(defuns, k) || alHas(ldefuns, k) || (alHas(modRaw, k) && (!(alHas(topRefs, k))))) {
 			return xalPackExtCandsLoop(alTail(keys), defuns, ldefuns, modRaw, topRefs, acc)
 		} else {
-			return xalPackExtCandsLoop(alTail(keys), defuns, ldefuns, modRaw, topRefs, alCons(k, alCons(bytesU32(alLen(k)), acc)))
+			return xalPackExtCandsLoop(
+				alTail(keys),
+				defuns,
+				ldefuns,
+				modRaw,
+				topRefs,
+				alCons(k, alCons(bytesU32(alLen(k)), acc)),
+			)
 		}
 	}
 }
@@ -3758,7 +4501,14 @@ func xalPackPrunedRefsLoop(keys XalStrList, defuns XalIntMap, ldefuns XalIntMap,
 	} else {
 		k := alHead(keys)
 		if (alHas(defuns, k) || alHas(ldefuns, k) || (alHas(modRaw, k) && (!(alHas(topRefs, k))))) {
-			return xalPackPrunedRefsLoop(alTail(keys), defuns, ldefuns, modRaw, topRefs, alCons(k, alCons(bytesU32(alLen(k)), acc)))
+			return xalPackPrunedRefsLoop(
+				alTail(keys),
+				defuns,
+				ldefuns,
+				modRaw,
+				topRefs,
+				alCons(k, alCons(bytesU32(alLen(k)), acc)),
+			)
 		} else {
 			return xalPackPrunedRefsLoop(alTail(keys), defuns, ldefuns, modRaw, topRefs, acc)
 		}
@@ -3910,7 +4660,13 @@ func xalDecSigEntries(buf string, pos int64, n int64, rem int64, cmap XalUniqVec
 		p0 := alWrap((cp1 + 4))
 		pbin := xalReadSliceAt(buf, p0, pl, "XSG8 pruned-refs")
 		p2 := alWrap((p0 + pl))
-		return xalDecSigEntries(buf, p2, n, alWrap((rem - 1)), alPut(cmap, p, []any{sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin}))
+		return xalDecSigEntries(
+			buf,
+			p2,
+			n,
+			alWrap((rem - 1)),
+			alPut(cmap, p, []any{sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin}),
+		)
 	}
 }
 
@@ -4049,7 +4805,12 @@ func xalDupScanForms(forms []any, path string, seen map[string]struct{ Head stri
 		} else if (alTruthy(alTail(d)) && alTruthy(pubPath) && (!(alEqual(pubPath, path)))) {
 			return alCat("Duplicate definition of ", nm, " (in ", pubPath, " and ", path, ")")
 		} else {
-			return xalDupScanForms(alTail(forms), path, alPut(seen, nm, alCons(func() any { if alTruthy(prev) { return alHead(prev) }; return path }(), func() any { if alTruthy(alTail(d)) { return func() any { if alTruthy(pubPath) { return pubPath }; return path }() }; return pubPath }())), strict)
+			return xalDupScanForms(
+				alTail(forms),
+				path,
+				alPut(seen, nm, alCons(func() any { if alTruthy(prev) { return alHead(prev) }; return path }(), func() any { if alTruthy(alTail(d)) { return func() any { if alTruthy(pubPath) { return pubPath }; return path }() }; return pubPath }())),
+				strict,
+			)
 		}
 	}
 }
@@ -4086,7 +4847,10 @@ func xalDupExtractDefs(forms any, acc any) any {
 		return reverse(acc)
 	} else {
 		d := xalDupDefName(alHead(forms))
-		return xalDupExtractDefs(alTail(forms), func() any { if alTruthy(d) { return alCons(d, acc) }; return acc }())
+		return xalDupExtractDefs(
+			alTail(forms),
+			func() any { if alTruthy(d) { return alCons(d, acc) }; return acc }(),
+		)
 	}
 }
 
@@ -4147,13 +4911,31 @@ func xalDupFastLoop(s any, i any, n any, depth any, st any, isPub any, qp any, a
 			return alCons(nil, nil)
 		} else if (c == 59) {
 			nl := bytesFindByte(s, alWrap((i + 1)), 10)
-			return xalDupFastLoop(s, func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(), n, depth, st, isPub, qp, acc)
+			return xalDupFastLoop(
+				s,
+				func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(),
+				n,
+				depth,
+				st,
+				isPub,
+				qp,
+				acc,
+			)
 		} else if (c == 34) {
 			ni := xalDupSkipStr(s, alWrap((i + 1)), n)
 			if (ni < 0) {
 				return alCons(nil, nil)
 			} else {
-				return xalDupFastLoop(s, ni, n, depth, func() any { if ((st == 1) || (st == 2)) { return 0 }; return st }(), func() any { if ((st == 1) || (st == 2)) { return nil }; return isPub }(), nil, acc)
+				return xalDupFastLoop(
+					s,
+					ni,
+					n,
+					depth,
+					func() any { if ((st == 1) || (st == 2)) { return 0 }; return st }(),
+					func() any { if ((st == 1) || (st == 2)) { return nil }; return isPub }(),
+					nil,
+					acc,
+				)
 			}
 		} else if (c == 124) {
 			if ((st == 1) || (st == 2)) {
@@ -4257,6 +5039,7 @@ func xalDupWorkerLoop(parent any) any {
 			return nil
 		}
 		job := __xar_msg
+		_ = job
 		src := xalReadInput(alTail(job))
 		if (src == nil) {
 			send(parent, []any{alSym("err"), self(), alHead(job), alCat("Cannot read ", alTail(job))})
@@ -4292,14 +5075,20 @@ func xalDupPoolLoop(remJobs any, pending any, resMap any, firstErr any) (any, an
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				idx := alAt(__xar_msg, 2)
+				_ = idx
 				defs := alAt(__xar_msg, 3)
+				_ = defs
 				return []any{alSym("ok"), wpid, idx, defs}
 			}
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("err")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				idx := alAt(__xar_msg, 2)
+				_ = idx
 				err := alAt(__xar_msg, 3)
+				_ = err
 				return []any{alSym("err"), wpid, idx, err}
 			}
 			return nil
@@ -4334,7 +5123,12 @@ func xalDupMergeOne(defs any, path any, seen any, strict any) any {
 		} else if (alTruthy(alTail(d)) && alTruthy(pubPath) && (!(alEqual(pubPath, path)))) {
 			return alCat("Duplicate definition of ", nm, " (in ", pubPath, " and ", path, ")")
 		} else {
-			return xalDupMergeOne(alTail(defs), path, alPut(seen, nm, alCons(func() any { if alTruthy(prev) { return alHead(prev) }; return path }(), func() any { if alTruthy(alTail(d)) { return func() any { if alTruthy(pubPath) { return pubPath }; return path }() }; return pubPath }())), strict)
+			return xalDupMergeOne(
+				alTail(defs),
+				path,
+				alPut(seen, nm, alCons(func() any { if alTruthy(prev) { return alHead(prev) }; return path }(), func() any { if alTruthy(alTail(d)) { return func() any { if alTruthy(pubPath) { return pubPath }; return path }() }; return pubPath }())),
+				strict,
+			)
 		}
 	}
 }
@@ -4492,7 +5286,16 @@ func xalRegDefsLoop(defsBin string, pos int64, n int64, baseVa int64, secLen int
 					bytesConcat([]any{"Object ", objId, ": ", kind, " ", sym, " offset ", alStr(defOff), " out of range"}),
 				}
 			} else {
-				return xalRegDefsLoop(defsBin, s1, n, baseVa, secLen, objId, kind, alPut(symVa, sym, alWrap((baseVa + defOff))))
+				return xalRegDefsLoop(
+					defsBin,
+					s1,
+					n,
+					baseVa,
+					secLen,
+					objId,
+					kind,
+					alPut(symVa, sym, alWrap((baseVa + defOff))),
+				)
 			}
 		}
 	}
@@ -4548,7 +5351,11 @@ func xalCollectTopSyms(initSyms any, symVa any, acc any) any {
 		n := alLen(isym)
 		if ((n >= 8) && alTruthy(stringEqAt(isym, 0, "xa_init_"))) {
 			tsym := alCat("xa_top_", alSub(isym, 8, n))
-			return xalCollectTopSyms(alTail(initSyms), symVa, func() any { if alTruthy(alGet(symVa, tsym)) { return alCons(tsym, acc) }; return acc }())
+			return xalCollectTopSyms(
+				alTail(initSyms),
+				symVa,
+				func() any { if alTruthy(alGet(symVa, tsym)) { return alCons(tsym, acc) }; return acc }(),
+			)
 		} else {
 			return xalCollectTopSyms(alTail(initSyms), symVa, acc)
 		}
@@ -4655,7 +5462,17 @@ func xalP1Text(iobjs []XalIdxObjPair, curOff int64, symVa XalIntMap, toffsMap Xa
 				}()
 				nRt := func() any { if alTruthy(isRt) { return alCons(pair, rtRev) }; return rtRev }()
 				nNrt := func() any { if alTruthy(isRt) { return nonrtRev }; return alCons(pair, nonrtRev) }()
-				return xalP1Text(alTail(iobjs), alWrap((objOff + alWrap((tlen + vbytes)))), symVa2, alPut(toffsMap, idx, objOff), nInits, nRt, nNrt, isA64, venCounts)
+				return xalP1Text(
+					alTail(iobjs),
+					alWrap((objOff + alWrap((tlen + vbytes)))),
+					symVa2,
+					alPut(toffsMap, idx, objOff),
+					nInits,
+					nRt,
+					nNrt,
+					isA64,
+					venCounts,
+				)
 			}
 		}
 	}
@@ -4689,7 +5506,13 @@ func xalA64TextVasLoop(bin string, pos int64, n int64, symVa XalIntMap, chunks X
 	} else {
 		sym, next := xalReadStrAt(bin, pos)
 		va := alGet(symVa, sym)
-		return xalA64TextVasLoop(bin, next, n, symVa, alCons(bytesU64(func() any { if alTruthy(va) { return va }; return 0 }()), chunks))
+		return xalA64TextVasLoop(
+			bin,
+			next,
+			n,
+			symVa,
+			alCons(bytesU64(func() any { if alTruthy(va) { return va }; return 0 }()), chunks),
+		)
 	}
 }
 
@@ -4706,8 +5529,8 @@ func xalA64ScanObjRels(tr string, pos int64, rlen int64, textVa int64, textVas s
 					return 0
 				} else if (tc >= 2147483648) {
 					return alWrap((textVa + (tc & 536870911)))
-				} else if (tc < (alLen(textVas) >> 3)) {
-					return bytesU64At(textVas, alWrap((tc << 3)))
+				} else if (tc < alShr(alLen(textVas), 3)) {
+					return bytesU64At(textVas, alWrap(alShl(tc, 3)))
 				} else {
 					panic("Relocation symbol index out of bounds")
 				}
@@ -4717,10 +5540,30 @@ func xalA64ScanObjRels(tr string, pos int64, rlen int64, textVa int64, textVas s
 				vm2, vl2, nv2 := xalA64AddVeneer(tva, vmap, vlistRev, nextVoff)
 				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vm2, vl2, nv2)
 			} else {
-				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vmap, vlistRev, nextVoff)
+				return xalA64ScanObjRels(
+					tr,
+					alWrap((pos + 8)),
+					rlen,
+					textVa,
+					textVas,
+					thresh,
+					vmap,
+					vlistRev,
+					nextVoff,
+				)
 			}
 		} else {
-			return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vmap, vlistRev, nextVoff)
+			return xalA64ScanObjRels(
+				tr,
+				alWrap((pos + 8)),
+				rlen,
+				textVa,
+				textVas,
+				thresh,
+				vmap,
+				vlistRev,
+				nextVoff,
+			)
 		}
 	}
 }
@@ -4742,12 +5585,30 @@ func xalA64ScanObjs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symVa XalIntMa
 			textVas := xalA64TextVasLoop(rs, 0, alLen(rs), symVa, nil)
 			objOff := alGet(toffsMap, idx)
 			venStart := alWrap((objOff + alLen(alAt(obj, 3))))
-			vm2, vlRev, _nv2 := xalA64ScanObjRels(tr, 0, rlen, alWrap((4194304 + objOff)), textVas, thresh, map[any]any{}, nil, venStart)
+			vm2, vlRev, _nv2 := xalA64ScanObjRels(
+	tr,
+	0,
+	rlen,
+	alWrap((4194304 + objOff)),
+	textVas,
+	thresh,
+	map[any]any{},
+	nil,
+	venStart,
+)
 			if (vlRev == nil) {
 				return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, objVmaps, objVlists, venCounts)
 			} else {
 				vl := reverse(vlRev)
-				return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, alPut(objVmaps, idx, vm2), alPut(objVlists, idx, vl), alPut(venCounts, idx, xalListLen(vl)))
+				return xalA64ScanObjs(
+					alTail(iobjs),
+					toffsMap,
+					symVa,
+					thresh,
+					alPut(objVmaps, idx, vm2),
+					alPut(objVlists, idx, vl),
+					alPut(venCounts, idx, xalListLen(vl)),
+				)
 			}
 		}
 	}
@@ -4787,7 +5648,7 @@ func xalMapFxKeysEq(ks XalIntList, m1 XalIdxIntMap, m2 XalIdxIntMap) bool {
 		if alEqual(alGet(m1, k), alGet(m2, k)) {
 			return xalMapFxKeysEq(alTail(ks), m1, m2)
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -4924,7 +5785,16 @@ func xalP1GmdataLoop(iobjs []XalIdxObjPair, byteSlot int64, defSlot int64, kind 
 		slen := alLen(alAt(obj, byteSlot))
 		defs := alAt(obj, defSlot)
 		if ((slen == 0) && (alLen(defs) == 0)) {
-			return xalP1GmdataLoop(alTail(iobjs), byteSlot, defSlot, kind, curDlen, datavaddr, symVa, alPut(vaMap, idx, 0))
+			return xalP1GmdataLoop(
+				alTail(iobjs),
+				byteSlot,
+				defSlot,
+				kind,
+				curDlen,
+				datavaddr,
+				symVa,
+				alPut(vaMap, idx, 0),
+			)
 		} else {
 			base := alWrap((curDlen + xalAlignPad(curDlen, 8)))
 			bva := alWrap((datavaddr + base))
@@ -4932,7 +5802,16 @@ func xalP1GmdataLoop(iobjs []XalIdxObjPair, byteSlot int64, defSlot int64, kind 
 			if alTruthy(err) {
 				return []any{0, nil, nil, err}
 			} else {
-				return xalP1GmdataLoop(alTail(iobjs), byteSlot, defSlot, kind, alWrap((base + slen)), datavaddr, symVa2, alPut(vaMap, idx, bva))
+				return xalP1GmdataLoop(
+					alTail(iobjs),
+					byteSlot,
+					defSlot,
+					kind,
+					alWrap((base + slen)),
+					datavaddr,
+					symVa2,
+					alPut(vaMap, idx, bva),
+				)
 			}
 		}
 	}
@@ -4940,7 +5819,16 @@ func xalP1GmdataLoop(iobjs []XalIdxObjPair, byteSlot int64, defSlot int64, kind 
 
 // Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
 func xalP1GmdataStart(iobjs []XalIdxObjPair, spec []any, curDlen int64, datavaddr int64, symVa XalIntMap) (any, any, any, any) {
-	r := xalP1GmdataLoop(iobjs, alAt(spec, 0), alAt(spec, 1), alAt(spec, 2), curDlen, datavaddr, symVa, map[any]any{})
+	r := xalP1GmdataLoop(
+		iobjs,
+		alAt(spec, 0),
+		alAt(spec, 1),
+		alAt(spec, 2),
+		curDlen,
+		datavaddr,
+		symVa,
+		map[any]any{},
+	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
@@ -4971,7 +5859,17 @@ func xalCollectExpsObj(bin string, pos int64, n int64, cinfo XalIntPair, seen Xa
 		np := alWrap((p3 + 4))
 		extNow := alOr(hasExt, func() any { return (stringp(cloV) || stringp(cstrV)) })
 		if alTruthy(alGet(seen, fn)) {
-			return xalCollectExpsObj(bin, np, n, cinfo, seen, alPut(dups, fn, []any{cloV, cstrV, ar}), extNow, nExps, nil)
+			return xalCollectExpsObj(
+				bin,
+				np,
+				n,
+				cinfo,
+				seen,
+				alPut(dups, fn, []any{cloV, cstrV, ar}),
+				extNow,
+				nExps,
+				nil,
+			)
 		} else {
 			nseen := alPut(seen, fn, true)
 			nch := func() any { if (alTruthy(extNow) || (alLen(dups) > 0)) { return nil }; return alCons(bytesU64(ar), alCons(bytesU64(cloV), alCons(bytesU64(cstrV), chunks))) }()
@@ -5003,8 +5901,27 @@ func xalCollectExpsAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, hasBtbl bool,
 		if (elen == 0) {
 			return xalCollectExpsAll(alTail(iobjs), cvaMap, hasBtbl, seen, dups, hasExt, nExps, chunks)
 		} else {
-			r := xalCollectExpsObj(ebin, 0, elen, alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))), seen, dups, hasExt, nExps, chunks)
-			return xalCollectExpsAll(alTail(iobjs), cvaMap, hasBtbl, alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4))
+			r := xalCollectExpsObj(
+				ebin,
+				0,
+				elen,
+				alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))),
+				seen,
+				dups,
+				hasExt,
+				nExps,
+				chunks,
+			)
+			return xalCollectExpsAll(
+				alTail(iobjs),
+				cvaMap,
+				hasBtbl,
+				alAt(r, 0),
+				alAt(r, 1),
+				alAt(r, 2),
+				alAt(r, 3),
+				alAt(r, 4),
+			)
 		}
 	}
 }
@@ -5156,11 +6073,29 @@ func xalResolveObjSymsLoop(bin string, pos int64, n int64, symVa XalIntMap, miss
 		sym, npos := xalReadStrAt(bin, pos)
 		va := alGet(symVa, sym)
 		if alTruthy(va) {
-			return xalResolveObjSymsLoop(bin, npos, n, symVa, missMap, missRev, alCons(bytesU64(va), vasRev), hadMiss)
+			return xalResolveObjSymsLoop(
+				bin,
+				npos,
+				n,
+				symVa,
+				missMap,
+				missRev,
+				alCons(bytesU64(va), vasRev),
+				hadMiss,
+			)
 		} else if alTruthy(alGet(missMap, sym)) {
 			return xalResolveObjSymsLoop(bin, npos, n, symVa, missMap, missRev, alCons(bytesU64(0), vasRev), true)
 		} else {
-			return xalResolveObjSymsLoop(bin, npos, n, symVa, alPut(missMap, sym, true), alCons(sym, missRev), alCons(bytesU64(0), vasRev), true)
+			return xalResolveObjSymsLoop(
+				bin,
+				npos,
+				n,
+				symVa,
+				alPut(missMap, sym, true),
+				alCons(sym, missRev),
+				alCons(bytesU64(0), vasRev),
+				true,
+			)
 		}
 	}
 }
@@ -5183,7 +6118,14 @@ func xalResolveAllObjsLoop(iobjs []XalIdxObjPair, symVa XalIntMap, missMap XalSt
 			return xalResolveAllObjsLoop(alTail(iobjs), symVa, missMap, missRev, alPut(vasMap, idx, ""), missIobjs)
 		} else {
 			vbin, mm2, mr2, hmiss := xalResolveObj(rbin, symVa, missMap, missRev)
-			return xalResolveAllObjsLoop(alTail(iobjs), symVa, mm2, mr2, alPut(vasMap, idx, vbin), func() any { if alTruthy(hmiss) { return alCons(pair, missIobjs) }; return missIobjs }())
+			return xalResolveAllObjsLoop(
+				alTail(iobjs),
+				symVa,
+				mm2,
+				mr2,
+				alPut(vasMap, idx, vbin),
+				func() any { if alTruthy(hmiss) { return alCons(pair, missIobjs) }; return missIobjs }(),
+			)
 		}
 	}
 }
@@ -5241,7 +6183,12 @@ func xalResolveLazyXclo(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, needMap XalS
 		if (xlen == 0) {
 			return xalResolveLazyXclo(alTail(iobjs), cvaMap, needMap, symVa)
 		} else {
-			return xalResolveLazyXclo(alTail(iobjs), cvaMap, needMap, xalScanXcloDefsLoop(xbin, 0, xlen, alGet(cvaMap, idx), alLen(alAt(obj, 6)), needMap, symVa))
+			return xalResolveLazyXclo(
+				alTail(iobjs),
+				cvaMap,
+				needMap,
+				xalScanXcloDefsLoop(xbin, 0, xlen, alGet(cvaMap, idx), alLen(alAt(obj, 6)), needMap, symVa),
+			)
 		}
 	}
 }
@@ -5305,7 +6252,15 @@ func xalCollectExtExpAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, symVa XalIn
 		if (elen == 0) {
 			return xalCollectExtExpAll(alTail(iobjs), cvaMap, symVa, mm, mr)
 		} else {
-			r := xalCollectExtExpObj(ebin, 0, elen, alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))), symVa, mm, mr)
+			r := xalCollectExtExpObj(
+				ebin,
+				0,
+				elen,
+				alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))),
+				symVa,
+				mm,
+				mr,
+			)
 			return xalCollectExtExpAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
 		}
 	}
@@ -5335,7 +6290,18 @@ func xalBuildExpsSlowObj(bin string, pos int64, n int64, cinfo XalIntPair, dups 
 			cloVa := func() any { if stringp(cv) { return alGet(symVa, cv) }; return cv }()
 			cstrVa := func() any { if stringp(sv) { return alGet(symVa, sv) }; return sv }()
 			if (alTruthy(cloVa) && alTruthy(cstrVa)) {
-				return xalBuildExpsSlowObj(bin, np, n, cinfo, dups, ndone, symVa, mm, mr, func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(av), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }())
+				return xalBuildExpsSlowObj(
+					bin,
+					np,
+					n,
+					cinfo,
+					dups,
+					ndone,
+					symVa,
+					mm,
+					mr,
+					func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(av), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }(),
+				)
 			} else {
 				mm1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, sv))) { return mm }; return alPut(mm, sv, true) }()
 				mr1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, sv))) { return mr }; return alCons(sv, mr) }()
@@ -5364,15 +6330,46 @@ func xalBuildExpsSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, hasBtbl boo
 		if (elen == 0) {
 			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, hasBtbl, dups, dupDone, symVa, mm, mr, chunks)
 		} else {
-			r := xalBuildExpsSlowObj(ebin, 0, elen, alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))), dups, dupDone, symVa, mm, mr, chunks)
-			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, hasBtbl, dups, alAt(r, 0), symVa, alAt(r, 1), alAt(r, 2), alAt(r, 3))
+			r := xalBuildExpsSlowObj(
+				ebin,
+				0,
+				elen,
+				alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6))),
+				dups,
+				dupDone,
+				symVa,
+				mm,
+				mr,
+				chunks,
+			)
+			return xalBuildExpsSlowAll(
+				alTail(iobjs),
+				cvaMap,
+				hasBtbl,
+				dups,
+				alAt(r, 0),
+				symVa,
+				alAt(r, 1),
+				alAt(r, 2),
+				alAt(r, 3),
+			)
 		}
 	}
 }
 
 // Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 func xalBuildExpsSlow(iobjs []XalIdxObjPair, cfg []any, symVa XalIntMap, mm XalStrSet, mr XalStrList) (any, any, any) {
-	r := xalBuildExpsSlowAll(iobjs, alAt(cfg, 0), alAt(cfg, 2), alAt(cfg, 1), map[any]any{}, symVa, mm, mr, nil)
+	r := xalBuildExpsSlowAll(
+		iobjs,
+		alAt(cfg, 0),
+		alAt(cfg, 2),
+		alAt(cfg, 1),
+		map[any]any{},
+		symVa,
+		mm,
+		mr,
+		nil,
+	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
 }
 
@@ -5430,7 +6427,16 @@ func xalBuildBtblSlowBin(bin string, pos int64, n int64, cinfo XalIntPair, symVa
 		cloVa := func() any { if stringp(cloV) { return alGet(symVa, cloV) }; return cloV }()
 		cstrVa := func() any { if stringp(cstrV) { return alGet(symVa, cstrV) }; return cstrV }()
 		if (alTruthy(cloVa) && alTruthy(cstrVa)) {
-			return xalBuildBtblSlowBin(bin, p2, n, cinfo, symVa, mm, mr, func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }())
+			return xalBuildBtblSlowBin(
+				bin,
+				p2,
+				n,
+				cinfo,
+				symVa,
+				mm,
+				mr,
+				func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }(),
+			)
 		} else {
 			mm1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mm }; return alPut(mm, cstrV, true) }()
 			mr1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mr }; return alCons(cstrV, mr) }()
@@ -5456,7 +6462,16 @@ func xalBuildBtblSlowExp(bin string, pos int64, n int64, cinfo XalIntPair, symVa
 		cloVa := func() any { if stringp(cloV) { return alGet(symVa, cloV) }; return cloV }()
 		cstrVa := func() any { if stringp(cstrV) { return alGet(symVa, cstrV) }; return cstrV }()
 		if (alTruthy(cloVa) && alTruthy(cstrVa)) {
-			return xalBuildBtblSlowExp(bin, np, n, cinfo, symVa, mm, mr, func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }())
+			return xalBuildBtblSlowExp(
+				bin,
+				np,
+				n,
+				cinfo,
+				symVa,
+				mm,
+				mr,
+				func() any { if alTruthy(mr) { return chunks }; return alCons(bytesU64(0), alCons(bytesU64(cloVa), alCons(bytesU64(cstrVa), chunks))) }(),
+			)
 		} else {
 			mm1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mm }; return alPut(mm, cstrV, true) }()
 			mr1 := func() any { if (alTruthy(cstrVa) || alTruthy(alGet(mm, cstrV))) { return mr }; return alCons(cstrV, mr) }()
@@ -5504,7 +6519,17 @@ func xalBuildBtblSlowAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, toffsMap Xa
 
 // Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
 func xalBuildBtblSlow(iobjs []XalIdxObjPair, cfg []any, symVa XalIntMap, mm XalStrSet, mr XalStrList) (any, any, any) {
-	r := xalBuildBtblSlowAll(iobjs, alAt(cfg, 0), alAt(cfg, 1), alAt(cfg, 2), alAt(cfg, 3), symVa, mm, mr, nil)
+	r := xalBuildBtblSlowAll(
+		iobjs,
+		alAt(cfg, 0),
+		alAt(cfg, 1),
+		alAt(cfg, 2),
+		alAt(cfg, 3),
+		symVa,
+		mm,
+		mr,
+		nil,
+	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
 }
 
@@ -5529,14 +6554,14 @@ func xalFormatMissing(missList XalStrList) string {
 // Resolve a local relocation from its section VA, or index the packed external VA table directly.
 func xalResolveTarget(tc int64, baseVas []int64, vasBin string) any {
 	if (tc >= 2147483648) {
-		bva := alAt(baseVas, ((tc >> 29) & 3))
+		bva := alAt(baseVas, (alShr(tc, 29) & 3))
 		if (bva == 0) {
 			return nil
 		} else {
 			return alWrap((bva + (tc & 536870911)))
 		}
-	} else if (tc < (alLen(vasBin) >> 3)) {
-		return bytesU64At(vasBin, alWrap((tc << 3)))
+	} else if (tc < alShr(alLen(vasBin), 3)) {
+		return bytesU64At(vasBin, alWrap(alShl(tc, 3)))
 	} else {
 		panic("Relocation symbol index out of bounds")
 	}
@@ -5566,7 +6591,20 @@ func xalPatchTextLoop(tbytes string, tlim int64, pcBase int64, relBin string, po
 				} else {
 					c1 := func() any { if (relOff > prev) { return alCons(alSub(tbytes, prev, relOff), chunks) }; return chunks }()
 					c2 := alCons(bytesU32(rel), c1)
-					return xalPatchTextLoop(tbytes, tlim, pcBase, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, bias, end, c2, objId)
+					return xalPatchTextLoop(
+						tbytes,
+						tlim,
+						pcBase,
+						relBin,
+						alWrap((pos + 8)),
+						rend,
+						baseVas,
+						vasBin,
+						bias,
+						end,
+						c2,
+						objId,
+					)
 				}
 			}
 		}
@@ -5580,7 +6618,7 @@ func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string,
 		return []any{bytesConcat(reverse(c2)), nil}
 	} else {
 		rawOff := bytesU32At(relBin, pos)
-		kind := (rawOff >> 29)
+		kind := alShr(rawOff, 29)
 		relOff := alWrap(((rawOff & 536870911) - bias))
 		end := alWrap((relOff + func() any { if (kind >= 2) { return 8 }; return 4 }()))
 		if (kind > 3) {
@@ -5611,9 +6649,24 @@ func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string,
 							return []any{nil, alCat("Object ", objId, ": AArch64 CALL26/JUMP26 overflow")}
 						} else {
 							baseOp := func() any { if (kind == 0) { return 2483027968 }; return 335544320 }()
-							word := (baseOp | ((delta >> 2) & 67108863))
+							word := (baseOp | (alShr(delta, 2) & 67108863))
 							c2 := alCons(bytesU32(word), c1)
-							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
+							return xalPatchTextA64Loop(
+								tbytes,
+								tlim,
+								textVa,
+								relBin,
+								alWrap((pos + 8)),
+								rend,
+								baseVas,
+								vasBin,
+								veneerMap,
+								thresh,
+								bias,
+								end,
+								c2,
+								objId,
+							)
 						}
 					}
 				} else if (kind == 2) {
@@ -5623,26 +6676,56 @@ func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string,
 					if (!(((w0 & 2667577344) == 2415919104) &&
 						((w1 & 4290772992) == 2432696320) &&
 						((w1 & 31) == rd) &&
-						(((w1 >> 5) & 31) == rd) &&
+						((alShr(w1, 5) & 31) == rd) &&
 						(!(rd == 31)))) {
 						return []any{nil, alCat("Object ", objId, ": invalid AArch64 ADR21 template or rd=31")}
 					} else {
-						pdelta := alWrap(((tva >> 12) - (pc >> 12)))
+						pdelta := alWrap((alShr(tva, 12) - alShr(pc, 12)))
 						if ((pdelta < -1048576) || (pdelta > 1048575)) {
 							return []any{nil, alCat("Object ", objId, ": AArch64 ADR21 overflow")}
 						} else {
 							immlo := (pdelta & 3)
-							immhi := ((pdelta >> 2) & 524287)
-							adrpW := (2415919104 | (alWrap((immlo << 29)) | (alWrap((immhi << 5)) | rd)))
+							immhi := (alShr(pdelta, 2) & 524287)
+							adrpW := (2415919104 | (alWrap(alShl(immlo, 29)) | (alWrap(alShl(immhi, 5)) | rd)))
 							lo12 := (tva & 4095)
-							addW := (2432696320 | (alWrap((lo12 << 10)) | (alWrap((rd << 5)) | rd)))
+							addW := (2432696320 | (alWrap(alShl(lo12, 10)) | (alWrap(alShl(rd, 5)) | rd)))
 							c2 := alCons(alCat(bytesU32(adrpW), bytesU32(addW)), c1)
-							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
+							return xalPatchTextA64Loop(
+								tbytes,
+								tlim,
+								textVa,
+								relBin,
+								alWrap((pos + 8)),
+								rend,
+								baseVas,
+								vasBin,
+								veneerMap,
+								thresh,
+								bias,
+								end,
+								c2,
+								objId,
+							)
 						}
 					}
 				} else {
 					c2 := alCons(bytesU64(tva), c1)
-					return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
+					return xalPatchTextA64Loop(
+						tbytes,
+						tlim,
+						textVa,
+						relBin,
+						alWrap((pos + 8)),
+						rend,
+						baseVas,
+						vasBin,
+						veneerMap,
+						thresh,
+						bias,
+						end,
+						c2,
+						objId,
+					)
 				}
 			}
 		}
@@ -5668,7 +6751,18 @@ func xalPatchCdataLoop(cbytes string, clen int64, relBin string, pos int64, rlen
 			} else {
 				c1 := func() any { if (relOff > prev) { return alCons(alSub(cbytes, prev, relOff), chunks) }; return chunks }()
 				c2 := alCons(bytesU64(tva), c1)
-				return xalPatchCdataLoop(cbytes, clen, relBin, alWrap((pos + 8)), rlen, baseVas, vasBin, alWrap((relOff + 8)), c2, objId)
+				return xalPatchCdataLoop(
+					cbytes,
+					clen,
+					relBin,
+					alWrap((pos + 8)),
+					rlen,
+					baseVas,
+					vasBin,
+					alWrap((relOff + 8)),
+					c2,
+					objId,
+				)
 			}
 		}
 	}
@@ -5682,9 +6776,37 @@ func xalPatchJobText(tb string, tr string, rstart int64, rend int64, bias int64,
 		textVa := alWrap((alAt(bvas, 0) + bias))
 		tlim := alLen(tb)
 		if alTruthy(a64Cfg) {
-			return xalPatchTextA64Loop(tb, tlim, textVa, tr, rstart, rend, bvas, vasBin, alAt(a64Cfg, 0), alAt(a64Cfg, 1), bias, 0, nil, oid)
+			return xalPatchTextA64Loop(
+				tb,
+				tlim,
+				textVa,
+				tr,
+				rstart,
+				rend,
+				bvas,
+				vasBin,
+				alAt(a64Cfg, 0),
+				alAt(a64Cfg, 1),
+				bias,
+				0,
+				nil,
+				oid,
+			)
 		} else {
-			return xalPatchTextLoop(tb, tlim, alWrap((textVa + 4)), tr, rstart, rend, bvas, vasBin, bias, 0, nil, oid)
+			return xalPatchTextLoop(
+				tb,
+				tlim,
+				alWrap((textVa + 4)),
+				tr,
+				rstart,
+				rend,
+				bvas,
+				vasBin,
+				bias,
+				0,
+				nil,
+				oid,
+			)
 		}
 	}
 }
@@ -5750,6 +6872,7 @@ func xalPatchWorkerLoop(parent AlPid) any {
 			return nil
 		}
 		job := __xar_msg
+		_ = job
 		send(parent, alCons(self(), xalExecPatchJob(job)))
 		return true
 	}()
@@ -5803,7 +6926,11 @@ func xalSpawnPatchWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
 	if (n <= 0) {
 		return acc
 	} else {
-		return xalSpawnPatchWorkers(parent, alWrap((n - 1)), alCons(spawn(xalPatchWorkerLoop, []any{parent}), acc))
+		return xalSpawnPatchWorkers(
+			parent,
+			alWrap((n - 1)),
+			alCons(spawn(xalPatchWorkerLoop, []any{parent}), acc),
+		)
 	}
 }
 
@@ -5858,12 +6985,12 @@ func xalBuildPatchJobs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, gvaMap XalI
 			cb := alAt(obj, 6)
 			vbin := alGet(vasMap, idx)
 			oid := alAt(obj, 0)
-			basek := alWrap((idx << 3))
+			basek := alWrap(alShl(idx, 3))
 			jobA64 := func() any { if alTruthy(a64Cfg) { return []any{alGet(alAt(a64Cfg, 0), idx), alAt(a64Cfg, 1)} }; return nil }()
 			if ((workers > 1) && (trlen >= 32768)) {
 				tlen := alLen(tb)
-				q1 := ((trlen >> 2) & -8)
-				q2 := ((trlen >> 1) & -8)
+				q1 := (alShr(trlen, 2) & -8)
+				q2 := (alShr(trlen, 1) & -8)
 				q3 := (alWrap((q2 + q1)) & -8)
 				r1 := xalReadU32At(tr, q1)
 				r2 := xalReadU32At(tr, q2)
@@ -5929,11 +7056,31 @@ func xalBuildPatchJobs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, gvaMap XalI
 					return xalBuildPatchJobs(alTail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, a2)
 				} else {
 					job := []any{0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, jobA64}
-					return xalBuildPatchJobs(alTail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, alCons(job, acc))
+					return xalBuildPatchJobs(
+						alTail(iobjs),
+						toffsMap,
+						gvaMap,
+						mvaMap,
+						cvaMap,
+						vasMap,
+						workers,
+						a64Cfg,
+						alCons(job, acc),
+					)
 				}
 			} else {
 				job := []any{0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, jobA64}
-				return xalBuildPatchJobs(alTail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, alCons(job, acc))
+				return xalBuildPatchJobs(
+					alTail(iobjs),
+					toffsMap,
+					gvaMap,
+					mvaMap,
+					cvaMap,
+					vasMap,
+					workers,
+					a64Cfg,
+					alCons(job, acc),
+				)
 			}
 		}
 	}
@@ -5951,7 +7098,7 @@ func xalEmitTextsPatched(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, curOff in
 		objOff := alGet(toffsMap, idx)
 		pad := alWrap((objOff - curOff))
 		c0 := func() any { if (pad > 0) { return alCons(func() any { if alTruthy(isA64) { return xalA64Nops(pad) }; return xalNops(pad) }(), chunks) }; return chunks }()
-		basek := alWrap((idx << 3))
+		basek := alWrap(alShl(idx, 3))
 		s0 := alGet(pmap, alWrap((basek + 1)))
 		tlen := alLen(alAt(obj, 3))
 		c1 := func() any {
@@ -5997,7 +7144,12 @@ func xalEmitInitCalls(initSyms XalStrList, curOff int64, symVa XalIntMap, chunks
 		if ((rel < -2147483648) || (rel > 2147483647)) {
 			return 0, nil, alCat("xa_init_program TEXT_REL32 overflow for ", isym)
 		} else {
-			return xalEmitInitCalls(alTail(initSyms), alWrap((curOff + 5)), symVa, alCons(bytesU32(rel), alCons(bytesByte(232), chunks)))
+			return xalEmitInitCalls(
+				alTail(initSyms),
+				alWrap((curOff + 5)),
+				symVa,
+				alCons(bytesU32(rel), alCons(bytesByte(232), chunks)),
+			)
 		}
 	}
 }
@@ -6022,8 +7174,15 @@ func xalEmitInitCallsA64(initSyms XalStrList, curOff int64, symVa XalIntMap, ven
 			if ((!((delta & 3) == 0)) || (delta < -134217728) || (delta > 134217724)) {
 				return 0, nil, alCat("xa_init_program AArch64 CALL26 overflow for ", isym)
 			} else {
-				word := (2483027968 | ((delta >> 2) & 67108863))
-				return xalEmitInitCallsA64(alTail(initSyms), alWrap((curOff + 4)), symVa, veneerMap, veneerThresh, alCons(bytesU32(word), chunks))
+				word := (2483027968 | (alShr(delta, 2) & 67108863))
+				return xalEmitInitCallsA64(
+					alTail(initSyms),
+					alWrap((curOff + 4)),
+					symVa,
+					veneerMap,
+					veneerThresh,
+					alCons(bytesU32(word), chunks),
+				)
 			}
 		}
 	}
@@ -6035,9 +7194,9 @@ func xalEmitA64Veneers(tvas XalIntList, curOff int64, chunks XalStrList) (any, a
 		return curOff, chunks
 	} else {
 		tva := alHead(tvas)
-		w0 := (3531603984 | alWrap(((tva & 65535) << 5)))
-		w1 := (4070572048 | alWrap((((tva >> 16) & 65535) << 5)))
-		w2 := (4072669200 | alWrap((((tva >> 32) & 65535) << 5)))
+		w0 := (3531603984 | alWrap(alShl((tva & 65535), 5)))
+		w1 := (4070572048 | alWrap(alShl((alShr(tva, 16) & 65535), 5)))
+		w2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
 		w3 := 3592356352
 		c1 := alCons(bytesU32(w3), alCons(bytesU32(w2), alCons(bytesU32(w1), alCons(bytesU32(w0), chunks))))
 		return xalEmitA64Veneers(alTail(tvas), alWrap((curOff + 16)), c1)
@@ -6052,7 +7211,7 @@ func xalEmitCdatasPatched(iobjs []XalIdxObjPair, curDlen int64, pmap map[int64]a
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		obj := alTail(pair)
-		basek := alWrap((idx << 3))
+		basek := alWrap(alShl(idx, 3))
 		cOnly := alGet(pmap, alWrap((basek + 5)))
 		pr := func() any { if alTruthy(cOnly) { return nil }; return alGet(pmap, basek) }()
 		cb := func() any {
@@ -6104,7 +7263,7 @@ func xalCountRelsLoop(objs XalVecList, slot int64, acc int64) int64 {
 	if (objs == nil) {
 		return acc
 	} else {
-		return xalCountRelsLoop(alTail(objs), slot, alWrap((acc + (alLen(alAt(alHead(objs), slot)) >> 3))))
+		return xalCountRelsLoop(alTail(objs), slot, alWrap((acc + alShr(alLen(alAt(alHead(objs), slot)), 3))))
 	}
 }
 
@@ -6128,7 +7287,10 @@ func xalCollectAllUexp(iobjs []XalIdxObjPair, mp XalUniqOwnerMaskMap) XalUniqOwn
 		oi := alHead(pair)
 		ue := alAt(alTail(pair), 16)
 		ulen := alLen(ue)
-		return xalCollectAllUexp(alTail(iobjs), func() any { if (ulen == 0) { return mp }; return xalCollectAllUexpBin(ue, 0, ulen, oi, mp) }())
+		return xalCollectAllUexp(
+			alTail(iobjs),
+			func() any { if (ulen == 0) { return mp }; return xalCollectAllUexpBin(ue, 0, ulen, oi, mp) }(),
+		)
 	}
 }
 
@@ -6480,34 +7642,36 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVecList, outElf string, bssSize i
 											if alTruthy(perr) {
 												return alValues(nil, perr)
 											} else {
-												return xalLinkEmitElf64([]any{
-													startVa,
-													codeend,
-													dataoff,
-													datavaddr,
-													datasz,
-													dmemsz,
-													iobjs,
-													toffsMap,
-													pmap,
-													initOff,
-													initSyms,
-													symVa,
-													rtIobjs,
-													nonrtIobjs,
-													elfTables,
-													nExps,
-													needProf,
-													objs,
-													bssSize,
-													outElf,
-													isA64,
-													objVlists,
-													initVmap,
-													initVlist,
-													veneerThresh,
-													stageInfo,
-												})
+												return xalLinkEmitElf64(
+													[]any{
+														startVa,
+														codeend,
+														dataoff,
+														datavaddr,
+														datasz,
+														dmemsz,
+														iobjs,
+														toffsMap,
+														pmap,
+														initOff,
+														initSyms,
+														symVa,
+														rtIobjs,
+														nonrtIobjs,
+														elfTables,
+														nExps,
+														needProf,
+														objs,
+														bssSize,
+														outElf,
+														isA64,
+														objVlists,
+														initVmap,
+														initVlist,
+														veneerThresh,
+														stageInfo,
+													},
+												)
 											}
 										}
 									}
@@ -6704,7 +7868,12 @@ func xalSplitBatchesLoop(paths XalStrList, idx int64, nw int64, bvec [][]XalIntS
 		return bvec
 	} else {
 		bi := alMod(idx, nw)
-		return xalSplitBatchesLoop(alTail(paths), alWrap((idx + 1)), nw, xalBucketAdd(bvec, bi, alCons(idx, alHead(paths))))
+		return xalSplitBatchesLoop(
+			alTail(paths),
+			alWrap((idx + 1)),
+			nw,
+			xalBucketAdd(bvec, bi, alCons(idx, alHead(paths))),
+		)
 	}
 }
 
@@ -6748,10 +7917,12 @@ func xalRecvHashBatches(rem int64, hmap XalIdxVecMap, firstErr any) (any, any) {
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 2) && (alAt(__xar_msg, 0) == alSym("err")) && true) {
 				msg := alAt(__xar_msg, 1)
+				_ = msg
 				return alCons(nil, msg)
 			}
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 2) && (alAt(__xar_msg, 0) == alSym("ok")) && true) {
 				items := alAt(__xar_msg, 1)
+				_ = items
 				return alCons(true, items)
 			}
 			return nil
@@ -6759,7 +7930,11 @@ func xalRecvHashBatches(rem int64, hmap XalIdxVecMap, firstErr any) (any, any) {
 		if alTruthy(alHead(res)) {
 			return xalRecvHashBatches(alWrap((rem - 1)), xalInsertHashBatch(alTail(res), hmap), firstErr)
 		} else {
-			return xalRecvHashBatches(alWrap((rem - 1)), hmap, func() any { if alTruthy(firstErr) { return firstErr }; return alTail(res) }())
+			return xalRecvHashBatches(
+				alWrap((rem - 1)),
+				hmap,
+				func() any { if alTruthy(firstErr) { return firstErr }; return alTail(res) }(),
+			)
 		}
 	}
 }
@@ -6792,7 +7967,13 @@ func xalHashSeqFstatsSrcs(paths XalStrList, idx int64, acc XalVecList, srcMap an
 			} else {
 				ntot := alWrap((totSz + sz))
 				nsmap := func() any { if ((!(srcMap == nil)) && (ntot <= 4194304)) { return alPut(srcMap, idx, src) }; return nil }()
-				return xalHashSeqFstatsSrcs(alTail(paths), alWrap((idx + 1)), alCons([]any{idx, p, sz, mt, xalHash16(src)}, acc), nsmap, ntot)
+				return xalHashSeqFstatsSrcs(
+					alTail(paths),
+					alWrap((idx + 1)),
+					alCons([]any{idx, p, sz, mt, xalHash16(src)}, acc),
+					nsmap,
+					ntot,
+				)
 			}
 		}
 	}
@@ -6881,6 +8062,7 @@ func xalScanWorkerLoop(parent AlPid) any {
 			return nil
 		}
 		job := __xar_msg
+		_ = job
 		send(parent, []any{alSym("ok"), self(), alAt(job, 0), xalScanMatchingSource(job)})
 		return true
 	}()
@@ -6901,8 +8083,11 @@ func xalScanPoolLoop(remJobs XalVecList, pending int64, resMap map[int64]any) ma
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				idx := alAt(__xar_msg, 2)
+				_ = idx
 				sum := alAt(__xar_msg, 3)
+				_ = sum
 				return []any{wpid, idx, sum}
 			}
 			return nil
@@ -6945,7 +8130,11 @@ func xalSpawnScanWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
 	if (n <= 0) {
 		return acc
 	} else {
-		return xalSpawnScanWorkers(parent, alWrap((n - 1)), alCons(spawn(xalScanWorkerLoop, []any{parent}), acc))
+		return xalSpawnScanWorkers(
+			parent,
+			alWrap((n - 1)),
+			alCons(spawn(xalScanWorkerLoop, []any{parent}), acc),
+		)
 	}
 }
 
@@ -7017,10 +8206,10 @@ func xalXao6Cmd(cmd XalStrList) XalStrList {
 		if alTruthy(x6) {
 			return alCons(alHead(cmd), alCons("--call", alCons(x6, alTail(alTail(alTail(cmd))))))
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
@@ -7083,7 +8272,13 @@ func xalCompileOneXaoNt(cmd XalStrList, outXao2 string, label string, cacheDir s
 			raw := readFile(tmpXao1)
 			if ((alLen(raw) >= 92) && alTruthy(stringEqAt(raw, 0, "XAO7"))) {
 				if (alTruthy(sysRename(tmpXao1, outXao2)) &&
-					alTruthy(xalAtomicWriteTs(hmacSha256(key, xalMacMsg(outXao2, raw)), xalMacPath(outXao2), 384, alCat(tag, "m"), ts))) {
+					alTruthy(xalAtomicWriteTs(
+						hmacSha256(key, xalMacMsg(outXao2, raw)),
+						xalMacPath(outXao2),
+						384,
+						alCat(tag, "m"),
+						ts,
+					))) {
 					return nil
 				} else {
 					sysUnlink(tmpXao1)
@@ -7314,17 +8509,25 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		} else {
 			bytesWriteFile(extB, extTmp, 420)
 			bytesWriteFile(source, srcTmp, 420)
-			err := xalCompileOneXaoNt([]any{
-				comp,
-				"--call",
-				callFn,
-				"--aln-file-arg",
-				srcTmp,
-				"--arg",
-				objId,
-				"--aln-file-arg",
-				extTmp,
-			}, outXao2, alCat(stem, " (", origPath, ")"), cdir, tag, alAt(job, 7), ts)
+			err := xalCompileOneXaoNt(
+				[]any{
+					comp,
+					"--call",
+					callFn,
+					"--aln-file-arg",
+					srcTmp,
+					"--arg",
+					objId,
+					"--aln-file-arg",
+					extTmp,
+				},
+				outXao2,
+				alCat(stem, " (", origPath, ")"),
+				cdir,
+				tag,
+				alAt(job, 7),
+				ts,
+			)
 			sysUnlink(extTmp)
 			sysUnlink(srcTmp)
 			return err
@@ -7426,6 +8629,7 @@ func xalCompWorkerLoop(parent AlPid) any {
 			return nil
 		}
 		job := __xar_msg
+		_ = job
 		ts := alStr(sysTimeNs())
 		tr := xaTry(
 			func() any {
@@ -7464,12 +8668,16 @@ func xalCompPoolLoop(remJobs XalVecList, pending int64, firstErr any) any {
 			__xar_msg := alRecv() // recv-match
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("err")) && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				err := alAt(__xar_msg, 2)
+				_ = err
 				return alCons(wpid, err)
 			}
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true) {
 				wpid := alAt(__xar_msg, 1)
+				_ = wpid
 				_ok := alAt(__xar_msg, 2)
+				_ = _ok
 				return alCons(wpid, nil)
 			}
 			return nil
@@ -7507,7 +8715,11 @@ func xalSpawnCompWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
 	if (n <= 0) {
 		return acc
 	} else {
-		return xalSpawnCompWorkers(parent, alWrap((n - 1)), alCons(spawn(xalCompWorkerLoop, []any{parent}), acc))
+		return xalSpawnCompWorkers(
+			parent,
+			alWrap((n - 1)),
+			alCons(spawn(xalCompWorkerLoop, []any{parent}), acc),
+		)
 	}
 }
 
@@ -7548,7 +8760,13 @@ func xalLoadXao2SeqMap(key string, paths XalStrList, verifiedRaws XalStrList, ra
 		if alTruthy(err) {
 			return nil, err
 		} else {
-			return xalLoadXao2SeqMap(key, alTail(paths), func() any { if alTruthy(verifiedRaws) { return alTail(verifiedRaws) }; return nil }(), rawsMap, alCons(obj, acc))
+			return xalLoadXao2SeqMap(
+				key,
+				alTail(paths),
+				func() any { if alTruthy(verifiedRaws) { return alTail(verifiedRaws) }; return nil }(),
+				rawsMap,
+				alCons(obj, acc),
+			)
 		}
 	}
 }
@@ -7809,9 +9027,25 @@ func xalPrepSources(origPaths XalStrList, fstats XalVecList, sigCache XalVecMap,
 			alEqual(alAt(ent, 0), sz) &&
 			alEqual(alAt(ent, 1), mt) &&
 			alEqual(alAt(ent, 2), sigH16)) {
-			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), alPut(hitsMap, idx, ent), missesRev)
+			return xalPrepSources(
+				alTail(origPaths),
+				alTail(fstats),
+				sigCache,
+				alCons(h16, hashesRev),
+				alCons(sz, sizesRev),
+				alPut(hitsMap, idx, ent),
+				missesRev,
+			)
 		} else {
-			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), hitsMap, alCons([]any{idx, readP, sz, mt, h16, origP}, missesRev))
+			return xalPrepSources(
+				alTail(origPaths),
+				alTail(fstats),
+				sigCache,
+				alCons(h16, hashesRev),
+				alCons(sz, sizesRev),
+				hitsMap,
+				alCons([]any{idx, readP, sz, mt, h16, origP}, missesRev),
+			)
 		}
 	}
 }
@@ -7832,7 +9066,15 @@ func xalMergeSummaries(paths XalStrList, idx int64, hitMap XalIdxVecMap, missMap
 		sum := func() any { if alTruthy(h) { return h }; return alGet(missMap, idx) }()
 		ncache := func() any { if alTruthy(h) { return sigCache }; return alPut(sigCache, p, sum) }()
 		nhstd := alOr(hasStd, func() any { return alAt(sum, 3) })
-		return xalMergeSummaries(alTail(paths), alWrap((idx + 1)), hitMap, missMap, ncache, alCons(sum, sumsRev), nhstd)
+		return xalMergeSummaries(
+			alTail(paths),
+			alWrap((idx + 1)),
+			hitMap,
+			missMap,
+			ncache,
+			alCons(sum, sumsRev),
+			nhstd,
+		)
 	}
 }
 
@@ -7888,7 +9130,14 @@ func xalMergeTopOrdBin(tbin string, pos int64, n int64, gmap XalIntMap, umap Xal
 	} else {
 		nm, p1 := xalReadStrAt(tbin, pos)
 		ar := xalU32ToI32(xalReadU32At(tbin, p1))
-		return xalMergeTopOrdBin(tbin, alWrap((p1 + 4)), n, alPut(gmap, nm, ar), func() any { if alHas(umap, nm) { return alDel(umap, nm) }; return umap }(), func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }())
+		return xalMergeTopOrdBin(
+			tbin,
+			alWrap((p1 + 4)),
+			n,
+			alPut(gmap, nm, ar),
+			func() any { if alHas(umap, nm) { return alDel(umap, nm) }; return umap }(),
+			func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }(),
+		)
 	}
 }
 
@@ -7948,7 +9197,15 @@ func xalCollectExternsBin(cbin string, pos int64, n int64, gmap XalIntMap, umap 
 		sym, npos := xalReadStrAt(cbin, pos)
 		v := alGet(gmap, sym)
 		if alTruthy(v) {
-			return xalCollectExternsBin(cbin, npos, n, gmap, umap, cmap, alCons(alCons(sym, xalExtSigVal(sym, v, umap, cmap)), acc))
+			return xalCollectExternsBin(
+				cbin,
+				npos,
+				n,
+				gmap,
+				umap,
+				cmap,
+				alCons(alCons(sym, xalExtSigVal(sym, v, umap, cmap)), acc),
+			)
 		} else {
 			return xalCollectExternsBin(cbin, npos, n, gmap, umap, cmap, acc)
 		}
@@ -8011,7 +9268,15 @@ func xalCollectExternsMap(cbin string, pos int64, n int64, gmap XalIntMap, umap 
 		sym, npos := xalReadStrAt(cbin, pos)
 		v := alGet(gmap, sym)
 		if alTruthy(v) {
-			return xalCollectExternsMap(cbin, npos, n, gmap, umap, cmap, alPut(acc, sym, xalExtSigVal(sym, v, umap, cmap)))
+			return xalCollectExternsMap(
+				cbin,
+				npos,
+				n,
+				gmap,
+				umap,
+				cmap,
+				alPut(acc, sym, xalExtSigVal(sym, v, umap, cmap)),
+			)
 		} else {
 			return xalCollectExternsMap(cbin, npos, n, gmap, umap, cmap, acc)
 		}
@@ -8125,7 +9390,13 @@ func xalXifUnescLineLoop(s string, i int64, b int64, start int64, acc XalStrList
 		if (rep == nil) {
 			return nil
 		} else {
-			return xalXifUnescLineLoop(s, alWrap((i + 2)), b, alWrap((i + 2)), alCons(rep, alCons(alSub(s, start, i), acc)))
+			return xalXifUnescLineLoop(
+				s,
+				alWrap((i + 2)),
+				b,
+				alWrap((i + 2)),
+				alCons(rep, alCons(alSub(s, start, i), acc)),
+			)
 		}
 	}
 }
@@ -8390,12 +9661,24 @@ func xalUnitMayHaveIfaceLoop(s string, i int64, n int64, depth int64, hst int64)
 			return true
 		} else if (c == 59) {
 			nl := bytesFindByte(s, alWrap((i + 1)), 10)
-			return xalUnitMayHaveIfaceLoop(s, func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(), n, depth, hst)
+			return xalUnitMayHaveIfaceLoop(
+				s,
+				func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(),
+				n,
+				depth,
+				hst,
+			)
 		} else if (c == 34) {
 			if ((hst >= 1) && (hst <= 4)) {
 				return true
 			} else {
-				return xalUnitMayHaveIfaceLoop(s, xalMacSkipStr(s, alWrap((i + 1)), n), n, depth, func() any { if (hst == 5) { return 0 }; return hst }())
+				return xalUnitMayHaveIfaceLoop(
+					s,
+					xalMacSkipStr(s, alWrap((i + 1)), n),
+					n,
+					depth,
+					func() any { if (hst == 5) { return 0 }; return hst }(),
+				)
 			}
 		} else if (c == 124) {
 			if ((hst >= 1) && (hst <= 5)) {
@@ -8524,7 +9807,16 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 			return nil, true
 		} else if (c == 59) {
 			nl := bytesFindByte(s, alWrap((i + 1)), 10)
-			return xalIfaceHdrLoop(s, func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(), n, depth, bdepth, mode, mayIf, acc)
+			return xalIfaceHdrLoop(
+				s,
+				func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(),
+				n,
+				depth,
+				bdepth,
+				mode,
+				mayIf,
+				acc,
+			)
 		} else if ((c == 124) || (c == 92)) {
 			return nil, true
 		} else if (c == 34) {
@@ -8575,17 +9867,62 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 			} else if ((mode == 1) || (mode == 3) || (mode == 4)) {
 				return nil, true
 			} else if (mode == 2) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 2, mayIf, xalXifPushTok(acc, "("))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					2,
+					mayIf,
+					xalXifPushTok(acc, "("),
+				)
 			} else if (mode == 5) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 6, mayIf, xalXifPushTok(acc, "("))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					6,
+					mayIf,
+					xalXifPushTok(acc, "("),
+				)
 			} else if (mode == 6) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 6, true, xalXifPushTok(acc, "("))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					6,
+					true,
+					xalXifPushTok(acc, "("),
+				)
 			} else if (mode == 7) {
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 0, mayIf, acc)
 			} else if (mode == 8) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 9, true, xalXifPushTok(acc, "("))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					9,
+					true,
+					xalXifPushTok(acc, "("),
+				)
 			} else if (mode == 9) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 9, true, xalXifPushTok(acc, "("))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					9,
+					true,
+					xalXifPushTok(acc, "("),
+				)
 			} else {
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 0, mayIf, acc)
 			}
@@ -8598,7 +9935,16 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 				return nil, true
 			} else if (mode == 2) {
 				nd := alWrap((depth - 1))
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, func() any { if (nd == bdepth) { return 0 }; return 2 }(), mayIf, xalXifPushTok(acc, ")"))
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					nd,
+					bdepth,
+					func() any { if (nd == bdepth) { return 0 }; return 2 }(),
+					mayIf,
+					xalXifPushTok(acc, ")"),
+				)
 			} else if (mode == 6) {
 				nd := alWrap((depth - 1))
 				if (nd == alWrap((bdepth + 1))) {
@@ -8650,11 +9996,29 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
 				}
 			} else if (mode == 2) {
-				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 2, mayIf, xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					2,
+					mayIf,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
 			} else if (mode == 3) {
 				return xalIfaceHdrLoop(s, e, n, depth, 1, 0, true, xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
 			} else if (mode == 4) {
-				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 5, mayIf, xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					5,
+					mayIf,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
 			} else if (mode == 5) {
 				tok := stringDowncase(alSub(s, i, e))
 				if alEqual(tok, "nil") {
@@ -8663,7 +10027,16 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					return nil, true
 				}
 			} else if (mode == 6) {
-				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 6, alOr(mayIf, func() any { return (c == 33) }), xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					6,
+					alOr(mayIf, func() any { return (c == 33) }),
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
 			} else if (mode == 7) {
 				if ((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) {
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 8, true, xalXifPushTok(acc, "->"))
@@ -8671,9 +10044,27 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
 				}
 			} else if (mode == 8) {
-				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, true, xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					0,
+					true,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
 			} else if (mode == 9) {
-				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 9, true, xalXifPushTok(acc, stringDowncase(alSub(s, i, e))))
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					9,
+					true,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
 			} else {
 				return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
 			}
@@ -8710,12 +10101,38 @@ func xalXifCollectLoopWith(origPaths any, paths any, hashes any, sizes any, idx 
 		src := func() any { if alTruthy(cachedSrc) { return cachedSrc }; return xalReadMatchingSource(p, h16) }()
 		xifKey, mayIf := xalIfaceHeaderKey(src, h16)
 		if ((!(src == nil)) && (!alTruthy(mayIf))) {
-			return xalXifCollectLoopWith(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, srcMap, jobsRev, alCons(nil, outRev))
+			return xalXifCollectLoopWith(
+				alTail(origPaths),
+				alTail(paths),
+				alTail(hashes),
+				alTail(sizes),
+				alWrap((idx + 1)),
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				srcMap,
+				jobsRev,
+				alCons(nil, outRev),
+			)
 		} else {
 			xp := xalXifPath(cacheDir, compKey, xifKey)
 			txt := xalReadAuthentic(secret, xp)
 			if alTruthy(txt) {
-				return xalXifCollectLoopWith(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, srcMap, jobsRev, alCons(alCons(alSym("hit"), txt), outRev))
+				return xalXifCollectLoopWith(
+					alTail(origPaths),
+					alTail(paths),
+					alTail(hashes),
+					alTail(sizes),
+					alWrap((idx + 1)),
+					compKey,
+					cacheDir,
+					compilerBin,
+					secret,
+					srcMap,
+					jobsRev,
+					alCons(alCons(alSym("hit"), txt), outRev),
+				)
 			} else {
 				job := []any{
 					alSym("iface"),
@@ -8727,7 +10144,20 @@ func xalXifCollectLoopWith(origPaths any, paths any, hashes any, sizes any, idx 
 					alHead(sizes),
 					secret,
 				}
-				return xalXifCollectLoopWith(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, srcMap, alCons(job, jobsRev), alCons(alCons(alSym("miss"), xp), outRev))
+				return xalXifCollectLoopWith(
+					alTail(origPaths),
+					alTail(paths),
+					alTail(hashes),
+					alTail(sizes),
+					alWrap((idx + 1)),
+					compKey,
+					cacheDir,
+					compilerBin,
+					secret,
+					srcMap,
+					alCons(job, jobsRev),
+					alCons(alCons(alSym("miss"), xp), outRev),
+				)
 			}
 		}
 	}
@@ -8736,7 +10166,20 @@ func xalXifCollectLoopWith(origPaths any, paths any, hashes any, sizes any, idx 
 // Probe HMAC-authenticated .xif interface files (skipping provably empty interfaces) and enqueue 'iface' jobs for misses.
 // !caps: (!fs-ro !try)
 func xalXifCollectLoop(origPaths any, paths any, hashes any, sizes any, idx any, compKey any, cacheDir any, compilerBin any, secret any, jobsRev any, outRev any) any {
-	return xalXifCollectLoopWith(origPaths, paths, hashes, sizes, idx, compKey, cacheDir, compilerBin, secret, nil, jobsRev, outRev)
+	return xalXifCollectLoopWith(
+		origPaths,
+		paths,
+		hashes,
+		sizes,
+		idx,
+		compKey,
+		cacheDir,
+		compilerBin,
+		secret,
+		nil,
+		jobsRev,
+		outRev,
+	)
 }
 
 // Authenticate and parse every unit's .xif interface file (reusing already-authenticated hit bytes) into an index->interface map.
@@ -8814,7 +10257,12 @@ func xalXifLastSlash(s string, i int64, n int64, last int64) int64 {
 	if (i >= n) {
 		return last
 	} else {
-		return xalXifLastSlash(s, alWrap((i + 1)), n, func() any { if (alAt(s, i) == 47) { return i }; return last }())
+		return xalXifLastSlash(
+			s,
+			alWrap((i + 1)),
+			n,
+			func() any { if (alAt(s, i) == 47) { return i }; return last }(),
+		)
 	}
 }
 
@@ -8866,7 +10314,7 @@ func xalXifOneFieldHitSib(nstr string, sigs XalVecList, tparams any, self int64,
 					},
 				)
 			} else {
-				return nil
+				panic("non-exhaustive")
 			}
 		}
 	}
@@ -8951,7 +10399,23 @@ func xalXifRefinePlan(idx any, imap any, ictx any, sums any, origPaths any, path
 		sum := alHead(sums)
 		items := func() any { if (alTruthy(rec) && alTruthy(xalXifSdNeedsRefineP(idx, rec, ictx))) { return xalXifMetaTextFor(idx, alAt(sum, 5), alAt(sum, 10), alAt(sum, 6), ictx) }; return "" }()
 		if (alLen(items) == 0) {
-			return xalXifRefinePlan(alWrap((idx + 1)), imap, ictx, alTail(sums), alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), compKey, cacheDir, compilerBin, secret, srcMap, jobs, plan)
+			return xalXifRefinePlan(
+				alWrap((idx + 1)),
+				imap,
+				ictx,
+				alTail(sums),
+				alTail(origPaths),
+				alTail(paths),
+				alTail(hashes),
+				alTail(sizes),
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				srcMap,
+				jobs,
+				plan,
+			)
 		} else {
 			p := alHead(paths)
 			h16 := alHead(hashes)
@@ -8961,18 +10425,50 @@ func xalXifRefinePlan(idx any, imap any, ictx any, sums any, origPaths any, path
 			xp := xalXifPath(cacheDir, compKey, xalHash16Multi([]any{"xifr1", hkey, items}))
 			txt := xalReadAuthentic(secret, xp)
 			if alTruthy(txt) {
-				return xalXifRefinePlan(alWrap((idx + 1)), imap, ictx, alTail(sums), alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), compKey, cacheDir, compilerBin, secret, srcMap, jobs, alCons(alCons(idx, alCons(alSym("hit"), txt)), plan))
-			} else {
-				return xalXifRefinePlan(alWrap((idx + 1)), imap, ictx, alTail(sums), alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), compKey, cacheDir, compilerBin, secret, srcMap, alCons([]any{
-					alSym("iface"),
+				return xalXifRefinePlan(
+					alWrap((idx + 1)),
+					imap,
+					ictx,
+					alTail(sums),
+					alTail(origPaths),
+					alTail(paths),
+					alTail(hashes),
+					alTail(sizes),
+					compKey,
+					cacheDir,
 					compilerBin,
-					p,
-					items,
-					[]any{cacheDir, idx, h16, alHead(origPaths)},
-					xp,
-					alHead(sizes),
 					secret,
-				}, jobs), alCons(alCons(idx, alCons(alSym("miss"), xp)), plan))
+					srcMap,
+					jobs,
+					alCons(alCons(idx, alCons(alSym("hit"), txt)), plan),
+				)
+			} else {
+				return xalXifRefinePlan(
+					alWrap((idx + 1)),
+					imap,
+					ictx,
+					alTail(sums),
+					alTail(origPaths),
+					alTail(paths),
+					alTail(hashes),
+					alTail(sizes),
+					compKey,
+					cacheDir,
+					compilerBin,
+					secret,
+					srcMap,
+					alCons([]any{
+						alSym("iface"),
+						compilerBin,
+						p,
+						items,
+						[]any{cacheDir, idx, h16, alHead(origPaths)},
+						xp,
+						alHead(sizes),
+						secret,
+					}, jobs),
+					alCons(alCons(idx, alCons(alSym("miss"), xp)), plan),
+				)
 			}
 		}
 	}
@@ -9005,7 +10501,23 @@ func xalXifRefineLoad(plan any, imap any, secret any) (any, any) {
 // the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
 // !caps: (!io !fs !exec !actors !try)
 func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, nw any) (any, any) {
-	jobs, plan := xalXifRefinePlan(0, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, nil, nil)
+	jobs, plan := xalXifRefinePlan(
+	0,
+	imap,
+	ictx,
+	sums,
+	origPaths,
+	paths,
+	hashes,
+	sizes,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	srcMap,
+	nil,
+	nil,
+)
 	if (plan == nil) {
 		return imap, nil
 	} else {
@@ -9021,7 +10533,19 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 // Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 // !caps: (!io !fs !exec !actors !try)
 func xalEnsureIfaces(origPaths XalStrList, paths XalStrList, hashes XalStrList, sizes XalIntList, compKey string, cacheDir string, compilerBin string, secret string, workers int64) (any, any) {
-	jobs, xps := xalXifCollectLoop(origPaths, paths, hashes, sizes, 0, compKey, cacheDir, compilerBin, secret, nil, nil)
+	jobs, xps := xalXifCollectLoop(
+	origPaths,
+	paths,
+	hashes,
+	sizes,
+	0,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	nil,
+	nil,
+)
 	jerr := xalRunCompileJobs(jobs, workers)
 	if alTruthy(jerr) {
 		return nil, jerr
@@ -9070,7 +10594,13 @@ func xalXifMetaNameLoop(m string, i int64, n int64, start int64, acc XalStrList)
 					return alSub(m, alWrap((i + 1)), alWrap((i + 2)))
 				}
 			}()
-			return xalXifMetaNameLoop(m, alWrap((i + 2)), n, alWrap((i + 2)), alCons(rep, alCons(alSub(m, start, i), acc)))
+			return xalXifMetaNameLoop(
+				m,
+				alWrap((i + 2)),
+				n,
+				alWrap((i + 2)),
+				alCons(rep, alCons(alSub(m, start, i), acc)),
+			)
 		}
 	} else {
 		return xalXifMetaNameLoop(m, alWrap((i + 1)), n, start, acc)
@@ -9125,7 +10655,11 @@ func xalXifIndexTrigs(trigs XalStrList, idx int64, tmap map[string]XalIntList) m
 	if (trigs == nil) {
 		return tmap
 	} else {
-		return xalXifIndexTrigs(alTail(trigs), idx, alPut(tmap, alHead(trigs), alCons(idx, alMapGetOr(tmap, alHead(trigs), nil))))
+		return xalXifIndexTrigs(
+			alTail(trigs),
+			idx,
+			alPut(tmap, alHead(trigs), alCons(idx, alMapGetOr(tmap, alHead(trigs), nil))),
+		)
 	}
 }
 
@@ -9178,7 +10712,13 @@ func xalStdlibOverridesBin(tbin string, pos int64, n int64, std XalIntMap, acc X
 	} else {
 		nm, p1 := xalReadStrAt(tbin, pos)
 		low := stringDowncase(nm)
-		return xalStdlibOverridesBin(tbin, alWrap((p1 + 4)), n, std, func() any { if alHas(std, low) { return alPut(acc, low, true) }; return acc }())
+		return xalStdlibOverridesBin(
+			tbin,
+			alWrap((p1 + 4)),
+			n,
+			std,
+			func() any { if alHas(std, low) { return alPut(acc, low, true) }; return acc }(),
+		)
 	}
 }
 
@@ -9188,7 +10728,11 @@ func xalXifSeedGmap(names XalStrList, smap XalVecMap, gmap XalIntMap) XalIntMap 
 		return gmap
 	} else {
 		nm := alHead(names)
-		return xalXifSeedGmap(alTail(names), smap, func() any { if alHas(gmap, nm) { return gmap }; return alPut(gmap, nm, alAt(alGet(smap, nm), 1)) }())
+		return xalXifSeedGmap(
+			alTail(names),
+			smap,
+			func() any { if alHas(gmap, nm) { return gmap }; return alPut(gmap, nm, alAt(alGet(smap, nm), 1)) }(),
+		)
 	}
 }
 
@@ -9206,7 +10750,11 @@ func xalXifAddIdxs(idxs XalIntList, self int64, mods XalIdxSet) XalIdxSet {
 	if (idxs == nil) {
 		return mods
 	} else {
-		return xalXifAddIdxs(alTail(idxs), self, func() any { if (alHead(idxs) == self) { return mods }; return alPut(mods, alHead(idxs), true) }())
+		return xalXifAddIdxs(
+			alTail(idxs),
+			self,
+			func() any { if (alHead(idxs) == self) { return mods }; return alPut(mods, alHead(idxs), true) }(),
+		)
 	}
 }
 
@@ -9245,7 +10793,15 @@ func xalXifScanCands(cbin string, pos int64, n int64, self int64, ictx []any, mo
 		return []any{mods, sigs}
 	} else {
 		tok, np := xalReadStrAt(cbin, pos)
-		return xalXifScanCands(cbin, np, n, self, ictx, xalXifAddIdxs(xalXifTrigIdxs(tok, alAt(ictx, 1)), self, mods), xalXifAddSig(tok, self, alAt(ictx, 2), sigs))
+		return xalXifScanCands(
+			cbin,
+			np,
+			n,
+			self,
+			ictx,
+			xalXifAddIdxs(xalXifTrigIdxs(tok, alAt(ictx, 1)), self, mods),
+			xalXifAddSig(tok, self, alAt(ictx, 2), sigs),
+		)
 	}
 }
 
@@ -9255,7 +10811,14 @@ func xalXifScanMetaTrigs(pbin string, pos int64, n int64, self int64, tmap map[s
 		return mods
 	} else {
 		tok, np := xalReadStrAt(pbin, pos)
-		return xalXifScanMetaTrigs(pbin, np, n, self, tmap, xalXifAddIdxs(xalXifTrigIdxs(tok, tmap), self, mods))
+		return xalXifScanMetaTrigs(
+			pbin,
+			np,
+			n,
+			self,
+			tmap,
+			xalXifAddIdxs(xalXifTrigIdxs(tok, tmap), self, mods),
+		)
 	}
 }
 
@@ -9265,7 +10828,15 @@ func xalXifScanImports(ibin string, pos int64, n int64, self int64, ictx []any, 
 		return []any{mods, sigs}
 	} else {
 		m, np := xalReadStrAt(ibin, pos)
-		return xalXifScanImports(ibin, np, n, self, ictx, xalXifAddIdxs(alMapGetOr(alAt(ictx, 1), alCat("mod:", m), nil), self, mods), xalXifAddSigNames(alMapGetOr(alAt(ictx, 3), m, nil), self, alAt(ictx, 2), sigs))
+		return xalXifScanImports(
+			ibin,
+			np,
+			n,
+			self,
+			ictx,
+			xalXifAddIdxs(alMapGetOr(alAt(ictx, 1), alCat("mod:", m), nil), self, mods),
+			xalXifAddSigNames(alMapGetOr(alAt(ictx, 3), m, nil), self, alAt(ictx, 2), sigs),
+		)
 	}
 }
 
@@ -9293,7 +10864,11 @@ func xalXifSigItems(names XalStrList, smap XalVecMap, acc XalStrList) XalStrList
 		return acc
 	} else {
 		r := alGet(smap, alHead(names))
-		return xalXifSigItems(alTail(names), smap, alCons(bytesConcat([]any{"(xif-sig ", formatSexp(alHead(names)), " ", alStr(alAt(r, 1)), " ", alAt(r, 2), ")\n"}), acc))
+		return xalXifSigItems(
+			alTail(names),
+			smap,
+			alCons(bytesConcat([]any{"(xif-sig ", formatSexp(alHead(names)), " ", alStr(alAt(r, 1)), " ", alAt(r, 2), ")\n"}), acc),
+		)
 	}
 }
 
@@ -9326,7 +10901,7 @@ func xalXifTextSyms(txt string) XalStrList {
 	if alEq(alAt(r, 0), alSym("ok")) {
 		return xalXifSymsLoop([]any{alAt(r, 1)}, nil)
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
@@ -9350,9 +10925,21 @@ func xalXifSymsLoop(stk any, acc XalStrList) XalStrList {
 // every sibling unit a direct trigger already pulled.
 func xalXifClosureSeed(snames XalStrList, smap XalVecMap, idxs XalIntList, imap XalIdxVecMap, acc XalStrList) XalStrList {
 	if (!(snames == nil)) {
-		return xalXifClosureSeed(alTail(snames), smap, idxs, imap, alCons(alAt(alGet(smap, alHead(snames)), 2), acc))
+		return xalXifClosureSeed(
+			alTail(snames),
+			smap,
+			idxs,
+			imap,
+			alCons(alAt(alGet(smap, alHead(snames)), 2), acc),
+		)
 	} else if (!(idxs == nil)) {
-		return xalXifClosureSeed(nil, smap, alTail(idxs), imap, append(alAt(alGet(imap, alHead(idxs)), 1), acc))
+		return xalXifClosureSeed(
+			nil,
+			smap,
+			alTail(idxs),
+			imap,
+			append(alAt(alGet(imap, alHead(idxs)), 1), acc),
+		)
 	} else {
 		return acc
 	}
@@ -9365,7 +10952,13 @@ func xalXifClosureIdxs(idxs XalIntList, self int64, imap XalIdxVecMap, mods XalI
 	} else if ((alHead(idxs) == self) || alHas(mods, alHead(idxs))) {
 		return xalXifClosureIdxs(alTail(idxs), self, imap, mods, texts)
 	} else {
-		return xalXifClosureIdxs(alTail(idxs), self, imap, alPut(mods, alHead(idxs), true), append(alAt(alGet(imap, alHead(idxs)), 1), texts))
+		return xalXifClosureIdxs(
+			alTail(idxs),
+			self,
+			imap,
+			alPut(mods, alHead(idxs), true),
+			append(alAt(alGet(imap, alHead(idxs)), 1), texts),
+		)
 	}
 }
 
@@ -9396,7 +10989,13 @@ func xalXifUstdScan(cbin string, pos int64, n int64, ovr XalStrSet, acc XalStrSe
 		return acc
 	} else {
 		tok, np := xalReadStrAt(cbin, pos)
-		return xalXifUstdScan(cbin, np, n, ovr, func() any { if alHas(ovr, stringDowncase(tok)) { return alPut(acc, tok, true) }; return acc }())
+		return xalXifUstdScan(
+			cbin,
+			np,
+			n,
+			ovr,
+			func() any { if alHas(ovr, stringDowncase(tok)) { return alPut(acc, tok, true) }; return acc }(),
+		)
 	}
 }
 
@@ -9405,7 +11004,10 @@ func xalXifUstdItems(names XalStrList, acc XalStrList) XalStrList {
 	if (names == nil) {
 		return acc
 	} else {
-		return xalXifUstdItems(alTail(names), alCons(bytesConcat([]any{"(xif-ustd ", formatSexp(alHead(names)), ")\n"}), acc))
+		return xalXifUstdItems(
+			alTail(names),
+			alCons(bytesConcat([]any{"(xif-ustd ", formatSexp(alHead(names)), ")\n"}), acc),
+		)
 	}
 }
 
@@ -9452,7 +11054,11 @@ func xalXifDropSelf[V any](exts []struct{ Head string; Tail V }, selfNames XalSt
 	if (exts == nil) {
 		return reverse(acc)
 	} else {
-		return xalXifDropSelf(alTail(exts), selfNames, func() any { if alHas(selfNames, alHead(alHead(exts))) { return acc }; return alCons(alHead(exts), acc) }())
+		return xalXifDropSelf(
+			alTail(exts),
+			selfNames,
+			func() any { if alHas(selfNames, alHead(alHead(exts))) { return acc }; return alCons(alHead(exts), acc) }(),
+		)
 	}
 }
 
@@ -9466,7 +11072,11 @@ func xalCollectGlobalDeclsH16(sums XalVecList, hasAny bool, acc XalStrList) stri
 		}
 	} else {
 		dbin := alAt(alHead(sums), 7)
-		return xalCollectGlobalDeclsH16(alTail(sums), alOr(hasAny, func() any { return (alLen(dbin) > 0) }), alCons(dbin, acc))
+		return xalCollectGlobalDeclsH16(
+			alTail(sums),
+			alOr(hasAny, func() any { return (alLen(dbin) > 0) }),
+			alCons(dbin, acc),
+		)
 	}
 }
 
@@ -9708,7 +11318,12 @@ func xalPackageUnitSrcsLoop(fstats XalVecList, acc XalStrList, shasRev XalStrLis
 		if (src == nil) {
 			return nil, nil, nil, alCat("Source changed during XAO build: ", p)
 		} else {
-			return xalPackageUnitSrcsLoop(alTail(fstats), alCons("\n", alCons(formatSexp(src), acc)), alCons(h16, shasRev), alCons(src, srcsRev))
+			return xalPackageUnitSrcsLoop(
+				alTail(fstats),
+				alCons("\n", alCons(formatSexp(src), acc)),
+				alCons(h16, shasRev),
+				alCons(src, srcsRev),
+			)
 		}
 	}
 }
@@ -9811,7 +11426,10 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 
 // Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
 func xalXmePath(cacheDir string, compKey string, idx int64, srcSha string, preSha string) string {
-	return xalPathJoin(cacheDir, alCat("xme_", xalSha256MultiHex([]any{compKey, "xme2", alStr(idx), srcSha, preSha}), ".xme"))
+	return xalPathJoin(
+		cacheDir,
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme2", alStr(idx), srcSha, preSha}), ".xme"),
+	)
 }
 
 // Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
@@ -9828,7 +11446,21 @@ func xalXmeCollectLoop(fstats XalVecList, srcShas XalStrList, srcs XalStrList, p
 		srcSha := alHead(srcShas)
 		src := alHead(srcs)
 		if (!(alTruthy(xalUnitNeedsMexpP(src, pmset)))) {
-			return xalXmeCollectLoop(alTail(fstats), alTail(srcShas), alTail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, alCons(alCons(nil, fs), entriesRev))
+			return xalXmeCollectLoop(
+				alTail(fstats),
+				alTail(srcShas),
+				alTail(srcs),
+				pmset,
+				prePath,
+				preSha,
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				queued,
+				jobsRev,
+				alCons(alCons(nil, fs), entriesRev),
+			)
 		} else {
 			xp := xalXmePath(cacheDir, compKey, idx, srcSha, preSha)
 			need := ((!(alHas(queued, xp))) && (!(alTruthy(xalAuthenticP(secret, xp)))))
@@ -9849,7 +11481,21 @@ func xalXmeCollectLoop(fstats XalVecList, srcShas XalStrList, srcs XalStrList, p
 					return jobsRev
 				}
 			}()
-			return xalXmeCollectLoop(alTail(fstats), alTail(srcShas), alTail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, alCons(alCons(true, xp), entriesRev))
+			return xalXmeCollectLoop(
+				alTail(fstats),
+				alTail(srcShas),
+				alTail(srcs),
+				pmset,
+				prePath,
+				preSha,
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				queued2,
+				jobs2,
+				alCons(alCons(true, xp), entriesRev),
+			)
 		}
 	}
 }
@@ -9863,14 +11509,26 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrLi
 		ent := alHead(entries)
 		if (alHead(ent) == nil) {
 			fs := alTail(ent)
-			return xalXmeLoadFstats(alTail(entries), secret, alWrap((idx + 1)), alCons(alAt(fs, 1), pathsRev), alCons(fs, fstatsRev))
+			return xalXmeLoadFstats(
+				alTail(entries),
+				secret,
+				alWrap((idx + 1)),
+				alCons(alAt(fs, 1), pathsRev),
+				alCons(fs, fstatsRev),
+			)
 		} else {
 			xp := alTail(ent)
 			txt := xalReadAuthentic(secret, xp)
 			if (txt == nil) {
 				return nil, nil, alCat("Cannot read cached macro expansion: ", xp)
 			} else {
-				return xalXmeLoadFstats(alTail(entries), secret, alWrap((idx + 1)), alCons(xp, pathsRev), alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev))
+				return xalXmeLoadFstats(
+					alTail(entries),
+					secret,
+					alWrap((idx + 1)),
+					alCons(xp, pathsRev),
+					alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev),
+				)
 			}
 		}
 	}
@@ -9988,7 +11646,21 @@ func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey stri
 									return alValues(nil, nil, alCat("Failed writing macro prelude cache: ", prePath))
 								} else {
 									pmset := xalPreludeMacroNames(preTxt)
-									jobs, entries := xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, map[any]any{}, nil, nil)
+									jobs, entries := xalXmeCollectLoop(
+	fstats,
+	srcShas,
+	srcs,
+	pmset,
+	prePath,
+	preSha,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	map[any]any{},
+	nil,
+	nil,
+)
 									jerr := xalRunCompileJobs(jobs, nw)
 									if alTruthy(jerr) {
 										return alValues(nil, nil, jerr)
@@ -10047,7 +11719,31 @@ func xalPlanUserObjs(origPaths any, paths any, hashes any, sizes any, sums any, 
 		x2path := xalPathJoin(cacheDir, alCat(stem, "_", key16, ".xao2"))
 		rawHit := xalReadAuthentic(secret, x2path)
 		if alTruthy(rawHit) {
-			return xalPlanUserObjs(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alTail(sums), alWrap((idx + 1)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, nused, alCons(x2path, x2pathsRev), jobsRev, alWrap((uhits + 1)), umisses, alPut(rawsMap, x2path, rawHit))
+			return xalPlanUserObjs(
+				alTail(origPaths),
+				alTail(paths),
+				alTail(hashes),
+				alTail(sizes),
+				alTail(sums),
+				alWrap((idx + 1)),
+				compilerBin,
+				compilerKey,
+				cacheDir,
+				secret,
+				gmap,
+				umap,
+				cmap,
+				modSigMap,
+				globalDeclsH16,
+				ictx,
+				tgtTag,
+				nused,
+				alCons(x2path, x2pathsRev),
+				jobsRev,
+				alWrap((uhits + 1)),
+				umisses,
+				alPut(rawsMap, x2path, rawHit),
+			)
 		} else {
 			job := []any{
 				alSym("user"),
@@ -10059,7 +11755,31 @@ func xalPlanUserObjs(origPaths any, paths any, hashes any, sizes any, sums any, 
 				srcSz,
 				secret,
 			}
-			return xalPlanUserObjs(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alTail(sums), alWrap((idx + 1)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, nused, alCons(x2path, x2pathsRev), alCons(job, jobsRev), uhits, alWrap((umisses + 1)), rawsMap)
+			return xalPlanUserObjs(
+				alTail(origPaths),
+				alTail(paths),
+				alTail(hashes),
+				alTail(sizes),
+				alTail(sums),
+				alWrap((idx + 1)),
+				compilerBin,
+				compilerKey,
+				cacheDir,
+				secret,
+				gmap,
+				umap,
+				cmap,
+				modSigMap,
+				globalDeclsH16,
+				ictx,
+				tgtTag,
+				nused,
+				alCons(x2path, x2pathsRev),
+				alCons(job, jobsRev),
+				uhits,
+				alWrap((umisses + 1)),
+				rawsMap,
+			)
 		}
 	}
 }
@@ -10073,7 +11793,31 @@ func xalPlanAllObjs(origPaths any, paths any, hashes any, sizes any, sums any, c
 	tgtTag := alVecGetOr(cfg, 8, nil)
 	modSigMap := xalBuildModSigMap(sums, gmap, umap, cmap)
 	gdecls := xalCollectGlobalDeclsH16(sums, nil, nil)
-	r := xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, 0, alAt(cfg, 0), alAt(cfg, 1), alAt(cfg, 2), alAt(cfg, 6), gmap, umap, cmap, modSigMap, gdecls, alAt(cfg, 7), tgtTag, map[any]any{}, nil, nil, 0, 0, rawsMap)
+	r := xalPlanUserObjs(
+		origPaths,
+		paths,
+		hashes,
+		sizes,
+		sums,
+		0,
+		alAt(cfg, 0),
+		alAt(cfg, 1),
+		alAt(cfg, 2),
+		alAt(cfg, 6),
+		gmap,
+		umap,
+		cmap,
+		modSigMap,
+		gdecls,
+		alAt(cfg, 7),
+		tgtTag,
+		map[any]any{},
+		nil,
+		nil,
+		0,
+		0,
+		rawsMap,
+	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)
 }
 
@@ -11172,7 +12916,13 @@ func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cache
 					} else if alEq(pstat, alSym("ok")) {
 						key := xalCompilerCacheKey(ntgt, bytes)
 						sdir := func() any { if (alTruthy(sinfo) && alEq(alAt(sinfo, 0), alSym("stage"))) { return alAt(sinfo, 1) }; return nil }()
-						return xalBuildManifestPrivate(manifestPath, outElf, []any{nil, key, compilerBin, sec, ntgt, kp, sdir, bytes, sinfo, upaths}, pdir, wbPair)
+						return xalBuildManifestPrivate(
+							manifestPath,
+							outElf,
+							[]any{nil, key, compilerBin, sec, ntgt, kp, sdir, bytes, sinfo, upaths},
+							pdir,
+							wbPair,
+						)
 					} else {
 						privateDir := xalPrepareCacheDir(cacheDir)
 						if (privateDir == nil) {
@@ -11183,7 +12933,13 @@ func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cache
 								return nil, serr
 							} else {
 								key := xalCompilerCacheKey(ntgt, bytes)
-								return xalBuildManifestPrivate(manifestPath, outElf, []any{nil, key, compilerBin, secret, ntgt, keyPath, nil, bytes, nil, upaths}, privateDir, wbPair)
+								return xalBuildManifestPrivate(
+									manifestPath,
+									outElf,
+									[]any{nil, key, compilerBin, secret, ntgt, keyPath, nil, bytes, nil, upaths},
+									privateDir,
+									wbPair,
+								)
 							}
 						}
 					}
@@ -11215,7 +12971,9 @@ func xalJoinRtActor(rtPid any) any {
 		__xar_msg := alRecv() // recv-match
 		if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("rt-done")) && true && true) {
 			pid := alAt(__xar_msg, 1)
+			_ = pid
 			err := alAt(__xar_msg, 2)
+			_ = err
 			if alEqual(pid, rtPid) {
 				return err
 			}
@@ -11259,7 +13017,20 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 			}()
 			bj0 := func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret}} }; return nil }()
 			baseJobs := func() any { if alTruthy(rtSeqJob) { return alCons(rtSeqJob, bj0) }; return bj0 }()
-			xifJobs, xifXps := xalXifCollectLoopWith(userPaths, effPaths, hashes, sizes, 0, compKey, cacheDir, compilerBin, secret, effSrcMap, nil, nil)
+			xifJobs, xifXps := xalXifCollectLoopWith(
+	userPaths,
+	effPaths,
+	hashes,
+	sizes,
+	0,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	effSrcMap,
+	nil,
+	nil,
+)
 			berr := xalRunCompileJobs(append(baseJobs, xifJobs), nw)
 			if alTruthy(berr) {
 				return []any{nil, nil, 0, 0, berr, nil}
@@ -11288,7 +13059,21 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 						if alTruthy(derr) {
 							return []any{nil, nil, 0, 0, derr, nil}
 						} else {
-							imap, rerr := xalXifRefine(imap0, xalXifContext(imap0, nUser, map[any]any{}), sums, userPaths, effPaths, hashes, sizes, compKey, cacheDir, compilerBin, secret, effSrcMap, nw)
+							imap, rerr := xalXifRefine(
+	imap0,
+	xalXifContext(imap0, nUser, map[any]any{}),
+	sums,
+	userPaths,
+	effPaths,
+	hashes,
+	sizes,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	effSrcMap,
+	nw,
+)
 							if alTruthy(rerr) {
 								return []any{nil, nil, 0, 0, rerr, nil}
 							} else {
@@ -11302,7 +13087,15 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 										return m0
 									}
 								}()
-								userX2s, compJobs, uhits, umisses, rawsMap := xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, []any{compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, target}, raws0)
+								userX2s, compJobs, uhits, umisses, rawsMap := xalPlanAllObjs(
+	userPaths,
+	effPaths,
+	hashes,
+	sizes,
+	sums,
+	[]any{compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, target},
+	raws0,
+)
 								uerr := xalRunCompileJobs(compJobs, nw)
 								if alTruthy(uerr) {
 									return []any{nil, nil, 0, 0, uerr, nil}
@@ -11358,7 +13151,27 @@ func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath a
 	rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
 	rtPid := func() any { if (alTruthy(rtJob) && (nw > 1)) { return spawn(xalRtCompileWorker, []any{self(), rtJob}) }; return nil }()
 	rtSeqJob := func() any { if (alTruthy(rtJob) && (nw <= 1)) { return rtJob }; return nil }()
-	pres := xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0)
+	pres := xalIncrPipeline(
+		userPaths,
+		fstats,
+		srcMap,
+		rtX2,
+		rtHit,
+		rtRaw,
+		rtSeqJob,
+		manifestPath,
+		outElf,
+		compilerBin,
+		compKey,
+		compilerLabel,
+		secret,
+		target,
+		isA64,
+		cacheDir,
+		nw,
+		bssSize,
+		tScan0,
+	)
 	rtErr := xalJoinRtActor(rtPid)
 	pipeErr := alAt(pres, 4)
 	if alTruthy(pipeErr) {
@@ -11410,14 +13223,54 @@ func xalEnsureCachedCompilerSnap(cacheDir any, compKey any, compBytes any) any {
 // !caps: (!io !fs !exec !actors !try)
 func xalRunMissWithCompiler(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compBytes any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any) any {
 	if (!(compilerBin == nil)) {
-		return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo)
+		return xalRunMissBuild(
+			userPaths,
+			fstats,
+			srcMap,
+			mkey,
+			planPath,
+			manifestPath,
+			outElf,
+			compilerBin,
+			compKey,
+			compilerLabel,
+			secret,
+			target,
+			isA64,
+			cacheDir,
+			nw,
+			bssSize,
+			tTot0,
+			tScan0,
+			stageInfo,
+		)
 	} else if (compBytes == nil) {
 		xalCleanupStageInfo(stageInfo)
 		return alValues(nil, "Cannot write the native compiler snapshot")
 	} else {
 		cachedSnap := xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes)
 		if alTruthy(cachedSnap) {
-			return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, cachedSnap, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo)
+			return xalRunMissBuild(
+				userPaths,
+				fstats,
+				srcMap,
+				mkey,
+				planPath,
+				manifestPath,
+				outElf,
+				cachedSnap,
+				compKey,
+				compilerLabel,
+				secret,
+				target,
+				isA64,
+				cacheDir,
+				nw,
+				bssSize,
+				tTot0,
+				tScan0,
+				stageInfo,
+			)
 		} else {
 			dir, err := xalOutputStaging(outElf)
 			if alTruthy(err) {
@@ -11431,7 +13284,27 @@ func xalRunMissWithCompiler(userPaths any, fstats any, srcMap any, mkey any, pla
 					},
 				)
 				if alEq(alAt(written, 0), alSym("ok")) {
-					stats, buildErr := xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo)
+					stats, buildErr := xalRunMissBuild(
+	userPaths,
+	fstats,
+	srcMap,
+	mkey,
+	planPath,
+	manifestPath,
+	outElf,
+	snapshot,
+	compKey,
+	compilerLabel,
+	secret,
+	target,
+	isA64,
+	cacheDir,
+	nw,
+	bssSize,
+	tTot0,
+	tScan0,
+	stageInfo,
+)
 					xalRmTempDir(dir)
 					return alValues(stats, buildErr)
 				} else {
@@ -11530,7 +13403,28 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 							xalCleanupStageInfo(stageInfo)
 							return alValues(nil, dupErr)
 						} else {
-							return xalRunMissWithCompiler(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo)
+							return xalRunMissWithCompiler(
+								userPaths,
+								fstats,
+								srcMap,
+								mkey,
+								planPath,
+								manifestPath,
+								outElf,
+								compilerBin,
+								compBytes,
+								compKey,
+								compilerLabel,
+								secret,
+								target,
+								isA64,
+								cacheDir,
+								nw,
+								bssSize,
+								tTot0,
+								tScan0,
+								stageInfo,
+							)
 						}
 					}
 				}
@@ -11565,84 +13459,123 @@ func xalSelfTestBuildObj2() []any {
 	c6, r6, l6 := xalEmitRip(c5, r3, fnOff, xalBytesOf([]any{72, 141, 53}), "obj2_glob_bounds")
 	c7, l7 := xalEmitRaw(c6, l6, xalBytesOf([]any{72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195}))
 	c8, r8, l8 := xalEmitRip(c7, r6, l7, xalBytesOf([]any{72, 141, 21}), "xg_const_val")
-	c9, l9 := xalEmitRaw(c8, l8, xalBytesOf([]any{
-	72,
-	59,
-	86,
-	8,
-	115,
-	6,
-	184,
-	92,
-	0,
-	0,
-	0,
-	195,
-	72,
-	59,
-	86,
-	16,
-	114,
-	6,
-	184,
-	92,
-	0,
-	0,
-	0,
-	195,
-}))
-	c10, l10 := xalEmitRaw(c9, l9, xalBytesOf([]any{72, 139, 70, 16, 72, 59, 70, 24, 116, 6, 184, 93, 0, 0, 0, 195}))
+	c9, l9 := xalEmitRaw(
+	c8,
+	l8,
+	xalBytesOf(
+		[]any{
+			72,
+			59,
+			86,
+			8,
+			115,
+			6,
+			184,
+			92,
+			0,
+			0,
+			0,
+			195,
+			72,
+			59,
+			86,
+			16,
+			114,
+			6,
+			184,
+			92,
+			0,
+			0,
+			0,
+			195,
+		},
+	),
+)
+	c10, l10 := xalEmitRaw(
+	c9,
+	l9,
+	xalBytesOf([]any{72, 139, 70, 16, 72, 59, 70, 24, 116, 6, 184, 93, 0, 0, 0, 195}),
+)
 	c11, r11, l11 := xalEmitRip(c10, r8, l10, xalBytesOf([]any{72, 141, 13}), "xm_mut_accum")
-	c12, l12 := xalEmitRaw(c11, l11, xalBytesOf([]any{
-	72,
-	59,
-	78,
-	24,
-	115,
-	6,
-	184,
-	94,
-	0,
-	0,
-	0,
-	195,
-	72,
-	59,
-	78,
-	32,
-	114,
-	6,
-	184,
-	94,
-	0,
-	0,
-	0,
-	195,
-}))
-	c13, l13 := xalEmitRaw(c12, l12, xalBytesOf([]any{72, 139, 70, 32, 72, 59, 70, 40, 116, 6, 184, 95, 0, 0, 0, 195}))
+	c12, l12 := xalEmitRaw(
+	c11,
+	l11,
+	xalBytesOf(
+		[]any{
+			72,
+			59,
+			78,
+			24,
+			115,
+			6,
+			184,
+			94,
+			0,
+			0,
+			0,
+			195,
+			72,
+			59,
+			78,
+			32,
+			114,
+			6,
+			184,
+			94,
+			0,
+			0,
+			0,
+			195,
+		},
+	),
+)
+	c13, l13 := xalEmitRaw(
+	c12,
+	l12,
+	xalBytesOf([]any{72, 139, 70, 32, 72, 59, 70, 40, 116, 6, 184, 95, 0, 0, 0, 195}),
+)
 	c14, r14, l14 := xalEmitRip(c13, r11, l13, xalBytesOf([]any{76, 139, 5}), "obj2_exports_ref")
 	c15, l15 := xalEmitRaw(c14, l14, xalBytesOf([]any{77, 139, 0}))
 	c16, r16, l16 := xalEmitRip(c15, r14, l15, xalBytesOf([]any{76, 141, 13}), "obj2_name_cstr")
-	c17, l17 := xalEmitRaw(c16, l16, xalBytesOf([]any{77, 57, 200, 116, 6, 184, 99, 0, 0, 0, 195, 72, 139, 2, 72, 3, 1}))
+	c17, l17 := xalEmitRaw(
+	c16,
+	l16,
+	xalBytesOf([]any{77, 57, 200, 116, 6, 184, 99, 0, 0, 0, 195, 72, 139, 2, 72, 3, 1}),
+)
 	c18, r18, l18 := xalEmitRip(c17, r16, l17, xalBytesOf([]any{76, 139, 5}), "rt_ptr_to_obj2")
 	c19, _l19 := xalEmitRaw(c18, l18, xalBytesOf([]any{73, 3, 0, 195}))
 	cdata := bytesConcat([]any{bytesU64(30), bytesU64(0), "mock-fn", bytesByte(0), bytesU64(0), xalZeros(48)})
-	return xalBuildObj("o_mock2_", "init_obj2", nil, bytesConcat(reverse(c19)), []any{alCons("init_obj2", 0), alCons("obj2_get_exit_code", fnOff)}, reverse(r18), bytesU64(0), []any{alCons("xg_const_val", 0)}, bytesU64(0), []any{alCons("xm_mut_accum", 0)}, cdata, []any{
-		alCons("obj2_cval", 0),
-		alCons("obj2_clo_ptr", 8),
-		alCons("obj2_name_cstr", 16),
-		alCons("obj2_exports_ref", 24),
-		alCons("obj2_glob_bounds", 32),
-	}, []any{
-		alCons(8, "obj2_get_exit_code"),
-		alCons(24, "xa_exports_table"),
-		alCons(32, "xa_user_globals_start"),
-		alCons(40, "xa_const_globals_start"),
-		alCons(48, "xa_const_globals_end"),
-		alCons(56, "xa_mut_globals_start"),
-		alCons(64, "xa_mut_globals_end"),
-		alCons(72, "xa_user_globals_end"),
-	}, []any{[]any{"mock-fn", "obj2_clo_ptr", "obj2_name_cstr", 0}})
+	return xalBuildObj(
+		"o_mock2_",
+		"init_obj2",
+		nil,
+		bytesConcat(reverse(c19)),
+		[]any{alCons("init_obj2", 0), alCons("obj2_get_exit_code", fnOff)},
+		reverse(r18),
+		bytesU64(0),
+		[]any{alCons("xg_const_val", 0)},
+		bytesU64(0),
+		[]any{alCons("xm_mut_accum", 0)},
+		cdata,
+		[]any{
+			alCons("obj2_cval", 0),
+			alCons("obj2_clo_ptr", 8),
+			alCons("obj2_name_cstr", 16),
+			alCons("obj2_exports_ref", 24),
+			alCons("obj2_glob_bounds", 32),
+		},
+		[]any{
+			alCons(8, "obj2_get_exit_code"),
+			alCons(24, "xa_exports_table"),
+			alCons(32, "xa_user_globals_start"),
+			alCons(40, "xa_const_globals_start"),
+			alCons(48, "xa_const_globals_end"),
+			alCons(56, "xa_mut_globals_start"),
+			alCons(64, "xa_mut_globals_end"),
+			alCons(72, "xa_user_globals_end"),
+		},
+		[]any{[]any{"mock-fn", "obj2_clo_ptr", "obj2_name_cstr", 0}},
+	)
 }
 
 // Self-test suite validating signature scanning, module exports, XSG8 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
@@ -11731,11 +13664,17 @@ func xalRunSelfTestSigs() any {
 			if alTruthy(okOv) {
 				return "Self-test failed: integer overflow was not rejected"
 			} else {
-				_o1, eW := xalParseCli([]any{"--workers", "65"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
+				_o1, eW := xalParseCli(
+	[]any{"--workers", "65"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
 				if (eW == nil) {
 					return "Self-test failed: --workers 65 was not rejected"
 				} else {
-					_o2, eB := xalParseCli([]any{"--bss-size", "268435457"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
+					_o2, eB := xalParseCli(
+	[]any{"--bss-size", "268435457"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
 					if (eB == nil) {
 						return "Self-test failed: --bss-size > 256MiB was not rejected"
 					} else {
@@ -11760,24 +13699,74 @@ func xalRunSelfTestSigs() any {
 							sD2 := alAt(xalScanSigs("(module foo (export a) (import b :only (x y) :as c) (def a () 1))\n"), 7)
 							sD3 := alAt(xalScanSigs("(module foo (export a) (import b :only (x) :as d) (def a () 1))\n"), 7)
 							sD4 := alAt(xalScanSigs("(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n"), 7)
-							cmap0 := alPut(map[any]any{}, "u.aln", xalScanSummary("(struct pt (x i64))\n(def f () 1)\n", 30, 7, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+							cmap0 := alPut(map[any]any{}, "u.aln", xalScanSummary(
+								"(struct pt (x i64))\n(def f () 1)\n",
+								30,
+								7,
+								"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+							))
 							blob := xalEncSigEntries([]any{"u.aln"}, cmap0, []any{bytesU32(1), "XSG8"})
 							cmap1 := xalDecSigEntries(blob, 8, alLen(blob), 1, map[any]any{})
-							sumU := xalScanSummary("(def mut ((v !vec)) -> !vec v)\n", 31, 1, "1111111111111111111111111111111111111111111111111111111111111111")
-							sumS := xalScanSummary("(def mut ((v vec)) -> vec v)\n", 30, 1, "2222222222222222222222222222222222222222222222222222222222222222")
+							sumU := xalScanSummary(
+								"(def mut ((v !vec)) -> !vec v)\n",
+								31,
+								1,
+								"1111111111111111111111111111111111111111111111111111111111111111",
+							)
+							sumS := xalScanSummary(
+								"(def mut ((v vec)) -> vec v)\n",
+								30,
+								1,
+								"2222222222222222222222222222222222222222222222222222222222222222",
+							)
 							umapU := xalUnpackU64Map(alAt(sumU, 8))
 							umapS := xalUnpackU64Map(alAt(sumS, 8))
 							extU := xalFormatExterns([]any{alCons("mut", xalExtSigVal("mut", 1, umapU, map[any]any{}))})
 							extS := xalFormatExterns([]any{alCons("mut", xalExtSigVal("mut", 1, umapS, map[any]any{}))})
-							sumM := xalScanSummary("(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n", 79, 1, "3333333333333333333333333333333333333333333333333333333333333333")
+							sumM := xalScanSummary(
+								"(def mfn ((a i64) (b !i64-vec) (c (vec i64)) (d !map (> (len d) 0))) -> i64 0)\n",
+								79,
+								1,
+								"3333333333333333333333333333333333333333333333333333333333333333",
+							)
 							umapM := xalUnpackU64Map(alAt(sumM, 8))
-							sumMod := xalScanSummary("(module um (export mu) (def mu ((v !vec)) -> !vec v) (def hu ((v !vec)) v))\n", 73, 1, "4444444444444444444444444444444444444444444444444444444444444444")
+							sumMod := xalScanSummary(
+								"(module um (export mu) (def mu ((v !vec)) -> !vec v) (def hu ((v !vec)) v))\n",
+								73,
+								1,
+								"4444444444444444444444444444444444444444444444444444444444444444",
+							)
 							umapMod := xalUnpackU64Map(alAt(sumMod, 8))
-							sumC0 := xalScanSummary("(def cfn (x) x)\n", 15, 1, "5555555555555555555555555555555555555555555555555555555555555555")
-							sumC1 := xalScanSummary("(def cfn (x) !io (print x))\n", 27, 1, "6666666666666666666666666666666666666666666666666666666666666666")
-							sumC2 := xalScanSummary("(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n", 50, 1, "7777777777777777777777777777777777777777777777777777777777777777")
-							sumC3 := xalScanSummary("(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n", 49, 1, "8888888888888888888888888888888888888888888888888888888888888888")
-							sumCm := xalScanSummary("(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n", 73, 1, "9999999999999999999999999999999999999999999999999999999999999999")
+							sumC0 := xalScanSummary(
+								"(def cfn (x) x)\n",
+								15,
+								1,
+								"5555555555555555555555555555555555555555555555555555555555555555",
+							)
+							sumC1 := xalScanSummary(
+								"(def cfn (x) !io (print x))\n",
+								27,
+								1,
+								"6666666666666666666666666666666666666666666666666666666666666666",
+							)
+							sumC2 := xalScanSummary(
+								"(def cret ((x i64)) -> (vec i64) (!fs-ro !dyn) x)\n",
+								50,
+								1,
+								"7777777777777777777777777777777777777777777777777777777777777777",
+							)
+							sumC3 := xalScanSummary(
+								"(def cnil nil -> (i64 (> result 0)) (!io !try) 1)\n",
+								49,
+								1,
+								"8888888888888888888888888888888888888888888888888888888888888888",
+							)
+							sumCm := xalScanSummary(
+								"(module cm (export cpub) (def cpub () !exec 1) (def chid () !net 2))\n",
+								73,
+								1,
+								"9999999999999999999999999999999999999999999999999999999999999999",
+							)
 							cpmC0 := xalUnpackU64Map(alAt(sumC0, 9))
 							cpmC1 := xalUnpackU64Map(alAt(sumC1, 9))
 							cpmC2 := xalUnpackU64Map(alAt(sumC2, 9))
@@ -11786,8 +13775,18 @@ func xalRunSelfTestSigs() any {
 							ccache0 := alPut(map[any]any{}, "c.aln", sumC1)
 							cblob := xalEncSigEntries([]any{"c.aln"}, ccache0, []any{bytesU32(1), "XSG8"})
 							ccache1 := xalDecSigEntries(cblob, 8, alLen(cblob), 1, map[any]any{})
-							sumMm := xalScanSummary("(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n", 72, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-							sumMmLoc := xalScanSummary("(module m (def helper () 99) (def f () (helper)))\n", 50, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+							sumMm := xalScanSummary(
+								"(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n",
+								72,
+								1,
+								"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							)
+							sumMmLoc := xalScanSummary(
+								"(module m (def helper () 99) (def f () (helper)))\n",
+								50,
+								1,
+								"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							)
 							hlpTok := alCat(bytesU32(6), "helper")
 							fTok := alCat(bytesU32(1), "f")
 							if ((stringFind(alAt(sumMm, 5), hlpTok, 0) < 0) ||
@@ -12031,7 +14030,12 @@ func xalStUniqLinkChecks() any {
 				} else {
 					sUq := xalScanSigs("(defun f ((v (!unique vec)) (w !map)) v)")
 					uMap := alAt(sUq, 8)
-					sMr := xalScanSummary("(module M (def helper () 2))\n(def main () (helper))\n", 52, 1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+					sMr := xalScanSummary(
+						"(module M (def helper () 2))\n(def main () (helper))\n",
+						52,
+						1,
+						"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					)
 					cbin := alAt(sMr, 5)
 					if (!(alGet(uMap, "f") == 3)) {
 						return alCat("Self-test failed: (!unique vec) + !map umask expected 3, got ", alStr(alGet(uMap, "f")))
@@ -12282,7 +14286,10 @@ func xalRcExpectedDefs(forms []any, acc XalIntMap) XalIntMap {
 			}
 		}()
 		if alTruthy(nm) {
-			return xalRcExpectedDefs(alTail(forms), alPut(acc, alStr(nm), alLen(alHead(alTail(alTail(alHead(forms)))))))
+			return xalRcExpectedDefs(
+				alTail(forms),
+				alPut(acc, alStr(nm), alLen(alHead(alTail(alTail(alHead(forms)))))),
+			)
 		} else {
 			return xalRcExpectedDefs(alTail(forms), acc)
 		}
@@ -12424,7 +14431,22 @@ func xalRunSelfTest() (any, any) {
 			} else {
 				rtText := xalBytesOf([]any{232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 72, 137, 199, 184, 60, 0, 0, 0, 15, 5})
 				rtCdata := bytesConcat([]any{bytesU64(10), bytesU64(0)})
-				mockRt := xalBuildObj("_runtime", nil, true, rtText, []any{alCons("_start", 0)}, []any{alCons(1, "xa_init_program"), alCons(6, "obj2_get_exit_code")}, "", nil, "", nil, rtCdata, []any{alCons("rt_magic", 0), alCons("rt_ptr_to_obj2", 8)}, []any{alCons(8, "obj2_cval")}, nil)
+				mockRt := xalBuildObj(
+					"_runtime",
+					nil,
+					true,
+					rtText,
+					[]any{alCons("_start", 0)},
+					[]any{alCons(1, "xa_init_program"), alCons(6, "obj2_get_exit_code")},
+					"",
+					nil,
+					"",
+					nil,
+					rtCdata,
+					[]any{alCons("rt_magic", 0), alCons("rt_ptr_to_obj2", 8)},
+					[]any{alCons(8, "obj2_cval")},
+					nil,
+				)
 				mockObj2 := xalSelfTestBuildObj2()
 				wireRt := xalSerializeXao1(mockRt)
 				wireObj2 := xalSerializeXao1(mockObj2)
@@ -12542,7 +14564,10 @@ func xalParseCli(args XalStrList, opts []any) (any, any) {
 			} else {
 				be := alHead(rem)
 				if (alEqual(be, "elf") || alEqual(be, "air-m4b")) {
-					return xalParseCli(alTail(rem), func() any { if (alLen(opts) > 9) { return alPut(opts, 9, be) }; return opts }())
+					return xalParseCli(
+						alTail(rem),
+						func() any { if (alLen(opts) > 9) { return alPut(opts, 9, be) }; return opts }(),
+					)
 				} else if alEqual(be, "air") {
 					return nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"
 				} else {
@@ -12599,7 +14624,7 @@ func xaljJsonEscChar(cc int64) string {
 	} else if (cc == 9) {
 		return "\\t"
 	} else {
-		return alCat("\\u00", xaljHexNibble(((cc >> 4) & 15)), xaljHexNibble((cc & 15)))
+		return alCat("\\u00", xaljHexNibble((alShr(cc, 4) & 15)), xaljHexNibble((cc & 15)))
 	}
 }
 
@@ -12899,9 +14924,17 @@ func xalStCacheChecks1() any {
 		alAt(sumCur, 9),
 		alAt(sumCur, 10),
 	}
-	bStale := xalEncSigEntries([]any{"m/a.aln"}, alPut(map[any]any{}, "m/a.aln", sumStale), []any{bytesU32(1), "XSG8"})
+	bStale := xalEncSigEntries(
+		[]any{"m/a.aln"},
+		alPut(map[any]any{}, "m/a.aln", sumStale),
+		[]any{bytesU32(1), "XSG8"},
+	)
 	mStale := xalDecSigEntries(bStale, 8, alLen(bStale), 1, map[any]any{})
-	bCur := xalEncSigEntries([]any{"m/a.aln"}, alPut(map[any]any{}, "m/a.aln", sumCur), []any{bytesU32(1), "XSG8"})
+	bCur := xalEncSigEntries(
+		[]any{"m/a.aln"},
+		alPut(map[any]any{}, "m/a.aln", sumCur),
+		[]any{bytesU32(1), "XSG8"},
+	)
 	mCur := xalDecSigEntries(bCur, 8, alLen(bCur), 1, map[any]any{})
 	pStale := xalPrepSources([]any{"m/a.aln"}, fa, mStale, nil, nil, map[any]any{}, nil)
 	pCur := xalPrepSources([]any{"m/a.aln"}, fa, mCur, nil, nil, map[any]any{}, nil)
@@ -13356,16 +15389,48 @@ func xalStCacheAliasChecks(td string) any {
 			xalStAliasExpectHit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory"),
 			func() any {
 				return alOr(
-					xalStAliasExpectHit("cache-dir-slash", alCat(cdir, "/"), cdir, kfile, plan, sdir, "cache directory"),
+					xalStAliasExpectHit(
+						"cache-dir-slash",
+						alCat(cdir, "/"),
+						cdir,
+						kfile,
+						plan,
+						sdir,
+						"cache directory",
+					),
 					func() any {
 						return alOr(
-							xalStAliasExpectHit("cache-dir-dot", xalPathJoin(cdir, "."), cdir, kfile, plan, sdir, "cache directory"),
+							xalStAliasExpectHit(
+								"cache-dir-dot",
+								xalPathJoin(cdir, "."),
+								cdir,
+								kfile,
+								plan,
+								sdir,
+								"cache directory",
+							),
 							func() any {
 								return alOr(
-									xalStAliasExpectHit("cache-dir-dotdot", xalPathJoin(cdir, ".."), cdir, kfile, plan, sdir, "cache directory"),
+									xalStAliasExpectHit(
+										"cache-dir-dotdot",
+										xalPathJoin(cdir, ".."),
+										cdir,
+										kfile,
+										plan,
+										sdir,
+										"cache directory",
+									),
 									func() any {
 										return alOr(
-											xalStAliasExpectHit("cache-dir-sub-dotdot2", xalPathJoin(cdir, "sub/../.."), cdir, kfile, plan, sdir, "cache directory"),
+											xalStAliasExpectHit(
+												"cache-dir-sub-dotdot2",
+												xalPathJoin(cdir, "sub/../.."),
+												cdir,
+												kfile,
+												plan,
+												sdir,
+												"cache directory",
+											),
 											func() any {
 												return alOr(
 													xalStAliasExpectHit("cache-dir-sym", symCdir, cdir, kfile, plan, sdir, "cache directory"),
@@ -13383,31 +15448,87 @@ func xalStCacheAliasChecks(td string) any {
 																					xalStAliasExpectHit("plan-dangling-sym", symPlan, cdir, kfile, plan, sdir, "plan file"),
 																					func() any {
 																						return alOr(
-																							xalStAliasExpectHit("cache-new-file", xalPathJoin(cdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"),
+																							xalStAliasExpectHit(
+																								"cache-new-file",
+																								xalPathJoin(cdir, "new.elf"),
+																								cdir,
+																								kfile,
+																								plan,
+																								sdir,
+																								"cache directory",
+																							),
 																							func() any {
 																								return alOr(
-																									xalStAliasExpectHit("cache-new-sub", xalPathJoin(cdir, "sub/new.elf"), cdir, kfile, plan, sdir, "cache directory"),
+																									xalStAliasExpectHit(
+																										"cache-new-sub",
+																										xalPathJoin(cdir, "sub/new.elf"),
+																										cdir,
+																										kfile,
+																										plan,
+																										sdir,
+																										"cache directory",
+																									),
 																									func() any {
 																										return alOr(
-																											xalStAliasExpectHit("cache-sym-new", xalPathJoin(symCdir, "new.elf"), cdir, kfile, plan, sdir, "cache directory"),
+																											xalStAliasExpectHit(
+																												"cache-sym-new",
+																												xalPathJoin(symCdir, "new.elf"),
+																												cdir,
+																												kfile,
+																												plan,
+																												sdir,
+																												"cache directory",
+																											),
 																											func() any {
 																												return alOr(
 																													xalStAliasExpectHit("cache-dangling-sym", symNew, cdir, kfile, plan, sdir, "cache directory"),
 																													func() any {
 																														return alOr(
-																															xalStAliasExpectHit("cache-sym-pointing-out", outInCache, cdirSym, kfile, "", sdir, "cache directory"),
+																															xalStAliasExpectHit(
+																																"cache-sym-pointing-out",
+																																outInCache,
+																																cdirSym,
+																																kfile,
+																																"",
+																																sdir,
+																																"cache directory",
+																															),
 																															func() any {
 																																return alOr(
-																																	xalStAliasExpectHit("cache-sym-pointing-out-slash", alCat(outInCache, "/"), cdirSym, kfile, "", sdir, "cache directory"),
+																																	xalStAliasExpectHit(
+																																		"cache-sym-pointing-out-slash",
+																																		alCat(outInCache, "/"),
+																																		cdirSym,
+																																		kfile,
+																																		"",
+																																		sdir,
+																																		"cache directory",
+																																	),
 																																	func() any {
 																																		return alOr(
 																																			xalStAliasExpectHit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory"),
 																																			func() any {
 																																				return alOr(
-																																					xalStAliasExpectHit("stage-file", xalPathJoin(sdir, "compiler"), cdir, kfile, plan, sdir, "staging directory"),
+																																					xalStAliasExpectHit(
+																																						"stage-file",
+																																						xalPathJoin(sdir, "compiler"),
+																																						cdir,
+																																						kfile,
+																																						plan,
+																																						sdir,
+																																						"staging directory",
+																																					),
 																																					func() any {
 																																						return alOr(
-																																							xalStAliasExpectHit("stage-new", xalPathJoin(sdir, "new.elf"), cdir, kfile, plan, sdir, "staging directory"),
+																																							xalStAliasExpectHit(
+																																								"stage-new",
+																																								xalPathJoin(sdir, "new.elf"),
+																																								cdir,
+																																								kfile,
+																																								plan,
+																																								sdir,
+																																								"staging directory",
+																																							),
 																																							func() any {
 																																								return alOr(
 																																									xalStAliasExpectOk("normal-new", xalPathJoin(td, "normal.elf"), cdir, kfile, plan, sdir),
@@ -13416,7 +15537,14 @@ func xalStCacheAliasChecks(td string) any {
 																																											xalStAliasExpectOk("sibling-prefix", xalPathJoin(cdir2, "sibling.elf"), cdir, kfile, plan, sdir),
 																																											func() any {
 																																												return alOr(
-																																													xalStAliasExpectOk("new-parent-dir", xalPathJoin(td, "fresh_out/normal.elf"), cdir, kfile, plan, sdir),
+																																													xalStAliasExpectOk(
+																																														"new-parent-dir",
+																																														xalPathJoin(td, "fresh_out/normal.elf"),
+																																														cdir,
+																																														kfile,
+																																														plan,
+																																														sdir,
+																																													),
 																																													func() any {
 																																														return alOr(
 																																															func() any {
@@ -13487,7 +15615,16 @@ func xalStCacheAliasChecks(td string) any {
 																																																															xalStCliAliasReject("cli-sym-new", exe, kfile, man, comp, cdir, symNew, "cache directory"),
 																																																															func() any {
 																																																																return alOr(
-																																																																	xalStCliAliasReject("cli-sub-in-cache", exe, kfile, man, comp, cdir, xalPathJoin(cdir, "sub/evil"), "cache directory"),
+																																																																	xalStCliAliasReject(
+																																																																		"cli-sub-in-cache",
+																																																																		exe,
+																																																																		kfile,
+																																																																		man,
+																																																																		comp,
+																																																																		cdir,
+																																																																		xalPathJoin(cdir, "sub/evil"),
+																																																																		"cache directory",
+																																																																	),
 																																																																	func() any {
 																																																																		return alOr(
 																																																																			func() any { if alTruthy(sysStat(xalPathJoin(cdir, "sub"))) { return "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" }; return nil }(),
@@ -13739,7 +15876,7 @@ func xalStA64LinkAndRelocs() any {
 				} else {
 					elf := readFile(elfPath)
 					xalRmTempDir(td)
-					emach := ((xalReadU32At(elf, 16) >> 16) & 65535)
+					emach := (alShr(xalReadU32At(elf, 16), 16) & 65535)
 					p1Align := xalReadU64At(elf, alWrap((64 + 48)))
 					p2Off := xalReadU64At(elf, alWrap((120 + 8)))
 					p2Va := xalReadU64At(elf, alWrap((120 + 16)))
@@ -13802,14 +15939,61 @@ func xalStA64LinkAndRelocs() any {
 // !caps: (!fs !exec !actors !try)
 func xalStA64VeneerAndGuards() any {
 	rtB := bytesConcat([]any{bytesU32(2483027968), bytesU32(335544320), bytesU32(2483027968), bytesU32(3596551104)})
-	qRt := xalBuildObjArch("_runtime", nil, true, rtB, []any{alCons("_start", 0)}, []any{
-		alCons(0, "target_far"),
-		alCons((alWrap((1 << 29)) | 4), "target_far"),
-		alCons(8, "target_near"),
-	}, "", nil, "", nil, "", nil, nil, nil, true)
+	qRt := xalBuildObjArch(
+		"_runtime",
+		nil,
+		true,
+		rtB,
+		[]any{alCons("_start", 0)},
+		[]any{
+			alCons(0, "target_far"),
+			alCons((alWrap(alShl(1, 29)) | 4), "target_far"),
+			alCons(8, "target_near"),
+		},
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
 	o2B := xalRepeatChunk(bytesU32(3596551104), 20, nil)
-	qO2 := xalBuildObjArch("o_ven_", nil, nil, o2B, []any{alCons("target_near", 0), alCons("target_far", 64)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
-	qX64 := xalBuildObj("_runtime", nil, true, xalBytesOf([]any{195}), []any{alCons("_start", 0)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	qO2 := xalBuildObjArch(
+		"o_ven_",
+		nil,
+		nil,
+		o2B,
+		[]any{alCons("target_near", 0), alCons("target_far", 64)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
+	qX64 := xalBuildObj(
+		"_runtime",
+		nil,
+		true,
+		xalBytesOf([]any{195}),
+		[]any{alCons("_start", 0)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+	)
 	_ms, merr := xalLinkXaoObjects([]any{qX64, qO2}, "/dev/null", 0, 1)
 	if (!(alEqual(merr, "Cannot link mixed x86-64 and aarch64 objects"))) {
 		return alCat("a64 mixed-arch guard mismatch: ", alOr(merr, func() any { return "nil" }))
@@ -13834,19 +16018,34 @@ func xalStA64VeneerAndGuards() any {
 				v1 := xalReadU32At(elf, 196)
 				v2 := xalReadU32At(elf, 200)
 				v3 := xalReadU32At(elf, 204)
-				expV0 := (3531603984 | alWrap(((tva & 65535) << 5)))
-				expV1 := (4070572048 | alWrap((((tva >> 16) & 65535) << 5)))
-				expV2 := (4072669200 | alWrap((((tva >> 32) & 65535) << 5)))
+				expV0 := (3531603984 | alWrap(alShl((tva & 65535), 5)))
+				expV1 := (4070572048 | alWrap(alShl((alShr(tva, 16) & 65535), 5)))
+				expV2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
 				expV3 := 3592356352
 				kX64 := xalCompilerCacheKey("x86_64-linux", "same")
 				kAir := xalCompilerCacheKey("x86_64-linux-air", "same")
 				kA64 := xalCompilerCacheKey("aarch64-linux", "same")
 				fakeFs := []any{[]any{0, "a.aln", 1, 0, xalHash16("x")}}
-				cliA64, cliErr1 := xalParseCli([]any{"--target", "arm64-linux"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
-				_cliBad, cliErr2 := xalParseCli([]any{"--target", "riscv64-linux"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
-				cliBe, cliErr3 := xalParseCli([]any{"--backend", "air-m4b"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
-				_cliBe2, cliErr4 := xalParseCli([]any{"--backend", "bogus"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
-				_cliBe3, cliErr5 := xalParseCli([]any{"--backend", "air"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
+				cliA64, cliErr1 := xalParseCli(
+	[]any{"--target", "arm64-linux"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
+				_cliBad, cliErr2 := xalParseCli(
+	[]any{"--target", "riscv64-linux"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
+				cliBe, cliErr3 := xalParseCli(
+	[]any{"--backend", "air-m4b"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
+				_cliBe2, cliErr4 := xalParseCli(
+	[]any{"--backend", "bogus"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
+				_cliBe3, cliErr5 := xalParseCli(
+	[]any{"--backend", "air"},
+	[]any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""},
+)
 				if (!(wFarBl == 2483027972)) {
 					return alCat("a64 veneer bl mismatch: ", alStr(wFarBl))
 				} else if (!(wFarB == 335544323)) {
@@ -13893,11 +16092,43 @@ func xalStA64VeneerAndGuards() any {
 func xalStA64FwdVeneerAndGuards() any {
 	thresh := 128
 	f0B := bytesConcat([]any{bytesU32(2483027968), bytesU32(3596551104), bytesU32(3573751839), bytesU32(3573751839)})
-	qF0 := xalBuildObjArch("_runtime", nil, true, f0B, []any{alCons("_start", 0)}, []any{alCons(0, "target_in_obj2")}, "", nil, "", nil, "", nil, nil, nil, true)
+	qF0 := xalBuildObjArch(
+		"_runtime",
+		nil,
+		true,
+		f0B,
+		[]any{alCons("_start", 0)},
+		[]any{alCons(0, "target_in_obj2")},
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
 	f1B := xalRepeatChunk(bytesU32(3596551104), 40, nil)
 	qF1 := xalBuildObjArch("o_mid_", nil, nil, f1B, nil, nil, "", nil, "", nil, "", nil, nil, nil, true)
 	f2B := xalRepeatChunk(bytesU32(3596551104), 4, nil)
-	qF2 := xalBuildObjArch("o_end_", nil, nil, f2B, []any{alCons("target_in_obj2", 0)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	qF2 := xalBuildObjArch(
+		"o_end_",
+		nil,
+		nil,
+		f2B,
+		[]any{alCons("target_in_obj2", 0)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
 	td, tdErr := xalMktempDir("xa_a64_fwdven")
 	if alTruthy(tdErr) {
 		return tdErr
@@ -13920,9 +16151,9 @@ func xalStA64FwdVeneerAndGuards() any {
 			v1 := xalReadU32At(elf, 196)
 			v2 := xalReadU32At(elf, 200)
 			v3 := xalReadU32At(elf, 204)
-			expV0 := (3531603984 | alWrap(((tva & 65535) << 5)))
-			expV1 := (4070572048 | alWrap((((tva >> 16) & 65535) << 5)))
-			expV2 := (4072669200 | alWrap((((tva >> 32) & 65535) << 5)))
+			expV0 := (3531603984 | alWrap(alShl((tva & 65535), 5)))
+			expV1 := (4070572048 | alWrap(alShl((alShr(tva, 16) & 65535), 5)))
+			expV2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
 			expV3 := 3592356352
 			badNopTxt := bytesConcat(
 				[]any{
@@ -13978,16 +16209,140 @@ func xalStA64FwdVeneerAndGuards() any {
 
 // Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
 func xalStInitFreezeTopOrder() any {
-	xRt := xalBuildObj("_runtime", nil, true, xalBytesOf([]any{195, 195}), []any{alCons("_start", 0), alCons("rt_freeze_const_globals", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
-	xU1 := xalBuildObj("u1", "xa_init_u1", nil, xalBytesOf([]any{195}), []any{alCons("xa_init_u1", 0)}, nil, "", nil, "", nil, "", nil, nil, nil)
-	xU2 := xalBuildObj("u2", "xa_init_u2", nil, xalBytesOf([]any{195, 195}), []any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
-	xU3 := xalBuildObj("u3", "xa_init_u3", nil, xalBytesOf([]any{195, 195}), []any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	xRt := xalBuildObj(
+		"_runtime",
+		nil,
+		true,
+		xalBytesOf([]any{195, 195}),
+		[]any{alCons("_start", 0), alCons("rt_freeze_const_globals", 1)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+	)
+	xU1 := xalBuildObj(
+		"u1",
+		"xa_init_u1",
+		nil,
+		xalBytesOf([]any{195}),
+		[]any{alCons("xa_init_u1", 0)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+	)
+	xU2 := xalBuildObj(
+		"u2",
+		"xa_init_u2",
+		nil,
+		xalBytesOf([]any{195, 195}),
+		[]any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 1)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+	)
+	xU3 := xalBuildObj(
+		"u3",
+		"xa_init_u3",
+		nil,
+		xalBytesOf([]any{195, 195}),
+		[]any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 1)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+	)
 	aRet := bytesU32(3596551104)
 	aRet2 := bytesConcat([]any{aRet, aRet})
-	aRt := xalBuildObjArch("_runtime", nil, true, aRet2, []any{alCons("_start", 0), alCons("rt_freeze_const_globals", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
-	aU1 := xalBuildObjArch("u1", "xa_init_u1", nil, aRet, []any{alCons("xa_init_u1", 0)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
-	aU2 := xalBuildObjArch("u2", "xa_init_u2", nil, aRet2, []any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
-	aU3 := xalBuildObjArch("u3", "xa_init_u3", nil, aRet2, []any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	aRt := xalBuildObjArch(
+		"_runtime",
+		nil,
+		true,
+		aRet2,
+		[]any{alCons("_start", 0), alCons("rt_freeze_const_globals", 4)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
+	aU1 := xalBuildObjArch(
+		"u1",
+		"xa_init_u1",
+		nil,
+		aRet,
+		[]any{alCons("xa_init_u1", 0)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
+	aU2 := xalBuildObjArch(
+		"u2",
+		"xa_init_u2",
+		nil,
+		aRet2,
+		[]any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 4)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
+	aU3 := xalBuildObjArch(
+		"u3",
+		"xa_init_u3",
+		nil,
+		aRet2,
+		[]any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 4)},
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+		nil,
+		nil,
+		true,
+	)
 	expFull := []any{
 		"xa_init_u1",
 		"xa_init_u2",
@@ -14096,7 +16451,25 @@ func xalStBtblShortCloGuards(rx1 []any) any {
 		)
 		badExpBin := bytesConcat([]any{bytesU32(1), "f", bytesU32(16), bytesU32(0), bytesU32(0)})
 		okBtBin := bytesConcat([]any{bytesU32(0), bytesU32(0)})
-		obBinBase := alPut(alPut(alPut(xalBuildObjFull("o_x_", nil, nil, xalBytesOf([]any{195}), nil, nil, "", nil, "", nil, xalZeros(24), nil, nil, nil, nil, nil, nil), 14, badExpBin), 23, okBtBin), 24, 1)
+		obBinBase := alPut(alPut(alPut(xalBuildObjFull(
+			"o_x_",
+			nil,
+			nil,
+			xalBytesOf([]any{195}),
+			nil,
+			nil,
+			"",
+			nil,
+			"",
+			nil,
+			xalZeros(24),
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+		), 14, badExpBin), 23, okBtBin), 24, 1)
 		binExpRes := xaTry(
 			func() any {
 				return xalLinkXaoObjects([]any{rx1, obBinBase}, "/dev/null", 65536, 1)
