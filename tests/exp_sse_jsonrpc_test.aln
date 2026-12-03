@@ -1,14 +1,14 @@
-;;; tests/exp_sse_jsonrpc_test.aln — Comprehensive test suite for exp.sse & exp.jsonrpc
+;;; tests/exp_sse_jsonrpc_test.aln - Comprehensive test suite for exp.sse & exp.jsonrpc
 ;;;
 ;;; Pure --caps none test suite covering:
 ;;;   1. exp.sse: WHATWG SSE line classification, CRLF/LF/CR/BOM, comments,
-;;;      multi-line data:, event:/id: persistence & NUL rejection, EOF flush,
+;;;      multi-line data:, event:/id:/retry: persistence & NUL rejection, WHATWG EOF discard,
 ;;;      UTF-8 emoji/CJK deltas, sparse tool-call indices, split function names,
 ;;;      empty continuation id/name, in-stream errors, malformed JSON, premature
 ;;;      EOF without [DONE], and incremental-vs-batch parity.
-;;;   2. exp.jsonrpc: JSON-RPC 2.0 error codes, strict valid-id-p, request /
-;;;      notification / result / error round-trips, single-line framing, and
-;;;      protocol errors (-32700 parse error, -32600 invalid request).
+;;;   2. exp.jsonrpc: JSON-RPC 2.0 error codes, valid-id-p (strings, ints, BigInts,
+;;;      finite floats, null), request / notification / result / error / batch round-trips,
+;;;      single-line framing, and protocol errors (-32700 parse error, -32600 invalid request).
 
 (import exp.json :as json)
 (import exp.sse :as sse)
@@ -59,10 +59,10 @@
 
   (assert-equal "event field" (cons 'event "delta") (sse/parse-chunk-line "event: delta\r\n"))
   (assert-equal "id field" (cons 'id "evt-42") (sse/parse-chunk-line "id: evt-42\n"))
-  (assert-equal "other retry" (cons 'other (cons "retry" "3000")) (sse/parse-chunk-line "retry: 3000\n"))
+  (assert-equal "retry field" (cons 'retry "3000") (sse/parse-chunk-line "retry: 3000\n"))
   (assert-equal "other bare" (cons 'other (cons "unknown" "")) (sse/parse-chunk-line "unknown")))
 
-;; Tests WHATWG SSE event parsing for CRLF, comments, multi-line data, event/id, BOM, and EOF flush.
+;; Tests WHATWG SSE event parsing for CRLF, comments, multi-line data, event/id, BOM, and EOF discard.
 (def test-sse-parse-events ()
   ;; Empty input yields nil
   (assert-equal "empty stream" nil (sse/parse-events ""))
@@ -70,7 +70,7 @@
   ;; Comments + blank lines only -> no events
   (assert-equal "comments only" nil (sse/parse-events ": ping\r\n: pong\n\n"))
 
-  ;; CRLF, comments, multi-line data:, event:, id:, id persistence, NUL id ignored, EOF flush
+  ;; CRLF, comments, multi-line data:, event:, id:, id persistence, NUL id ignored, trailing EOF discarded
   (let* ((bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
          (nul-id (cat "id: bad" (bytes-byte 0) "id\r\n"))
          (raw (cat bom
@@ -85,9 +85,12 @@
                    ;; Blank event with only event: line and no data: must NOT emit and resets event type
                    "event: ghost\n"
                    "\n"
-                   ;; Second event inherits id=101, ignores NUL id, flushes on EOF without trailing blank line
+                   ;; Second event inherits id=101, ignores NUL id, dispatches on blank line
                    nul-id
-                   "data: final payload"))
+                   "data: final payload\r\n"
+                   "\r\n"
+                   ;; Incomplete trailing event without blank line is discarded at EOF per WHATWG SSE
+                   "data: unterminated tail"))
          (evs (sse/parse-events raw)))
     (assert-equal "event count" 2 (len evs))
     (let ((e0 (at evs 0))
@@ -98,7 +101,11 @@
       ;; Ghost event did not leak "ghost" into e1; e1 defaults to "message"
       (assert-equal "e1 default event" "message" (get e1 "event"))
       (assert-equal "e1 persists id" "101" (get e1 "id"))
-      (assert-equal "e1 EOF flush data" "final payload" (get e1 "data"))))
+      (assert-equal "e1 terminated data" "final payload" (get e1 "data"))))
+
+  ;; Unterminated event at EOF is discarded without a blank line
+  (assert-equal "unterminated EOF discarded" nil (sse/parse-events "data:x"))
+  (assert-equal "single-LF EOF discarded" nil (sse/parse-events "data:x\n"))
 
   ;; Empty data: line still dispatches an event with empty string data
   (let ((evs (sse/parse-events "data:\n\n")))
@@ -270,12 +277,10 @@
       (assert-equal "content parity" batch-content inc-content)
       (assert-equal "tool calls parity" batch-tcs inc-tcs))))
 
-;; Feeds a list of SSE lines through sse-feed-line and flushes at EOF to test streaming parity.
+;; Feeds a list of SSE lines through sse-feed-line without EOF flush to test streaming parity.
 (def- feed-sse-lines-loop (lines st acc)
   (if (null lines)
-    (let* ((flushed (sse/sse-flush st))
-           (ev (cdr flushed)))
-      (reverse (if (null ev) acc (cons ev acc))))
+    (reverse acc)
     (let* ((step (sse/sse-feed-line st (car lines)))
            (next-st (car step))
            (ev (cdr step))
@@ -369,9 +374,9 @@
   (assert-equal "err-invalid-params" -32602 (rpc/err-invalid-params))
   (assert-equal "err-internal" -32603 (rpc/err-internal)))
 
-;; Tests strict valid-id-p predicate across allowed and forbidden Alien/JSON types.
+;; Tests valid-id-p predicate across allowed and forbidden Alien/JSON types.
 (def test-jsonrpc-valid-id-p ()
-  ;; Allowed: fixnum ints, strings, nil, 'json-null
+  ;; Allowed: fixnum ints, BigInts, finite floats, strings, nil, 'json-null
   (assert-true "id 0" (rpc/valid-id-p 0))
   (assert-true "id pos" (rpc/valid-id-p 42))
   (assert-true "id neg" (rpc/valid-id-p -7))
@@ -379,19 +384,22 @@
   (assert-true "id empty str" (rpc/valid-id-p ""))
   (assert-true "id nil" (rpc/valid-id-p nil))
   (assert-true "id json-null" (rpc/valid-id-p (json/json-null)))
+  (assert-true "id float 1.5" (rpc/valid-id-p 1.5))
+  (assert-true "id float 0.0" (rpc/valid-id-p 0.0))
+  (let ((big (cdr (json/parse "999999999999999999999999999999"))))
+    (assert-true "id bignum" (rpc/valid-id-p big)))
 
-  ;; Rejected: booleans, floats, arrays/vecs, lists, maps/objects, arbitrary symbols, bignums
+  ;; Rejected: non-finite floats, booleans, arrays/vecs, lists, maps/objects, arbitrary symbols
+  (assert-false "reject nan" (rpc/valid-id-p (f64 "nan")))
+  (assert-false "reject inf" (rpc/valid-id-p (f64 "inf")))
+  (assert-false "reject -inf" (rpc/valid-id-p (f64 "-inf")))
   (assert-false "reject t" (rpc/valid-id-p t))
   (assert-false "reject json-true" (rpc/valid-id-p (json/json-true)))
   (assert-false "reject json-false" (rpc/valid-id-p (json/json-false)))
-  (assert-false "reject float 1.5" (rpc/valid-id-p 1.5))
-  (assert-false "reject float 0.0" (rpc/valid-id-p 0.0))
   (assert-false "reject vec" (rpc/valid-id-p #(1 2)))
   (assert-false "reject list" (rpc/valid-id-p (list 1 2)))
   (assert-false "reject map" (rpc/valid-id-p (map "a" 1)))
-  (assert-false "reject symbol" (rpc/valid-id-p 'foo))
-  (let ((big (cdr (json/parse "999999999999999999999999999999"))))
-    (assert-false "reject bignum" (rpc/valid-id-p big))))
+  (assert-false "reject symbol" (rpc/valid-id-p 'foo)))
 
 ;; Checks that an encoded JSON-RPC frame contains zero unescaped LF or CR bytes.
 (def- assert-single-line (name frame)
@@ -509,12 +517,21 @@
     (assert-equal "malformed code" -32700 (get (cdr r) "code"))
     (assert-true "malformed id null" (json/json-null-p (get (cdr r) "id"))))
 
-  ;; Non-object JSON -> -32600, id = json-null
-  (let ((r1 (rpc/parse-frame "[1, 2]"))
+  ;; Empty batch or scalar JSON -> -32600, id = json-null; non-empty array -> batch with per-item errors
+  (let ((r0 (rpc/parse-frame "[]"))
+        (r1 (rpc/parse-frame "[1, 2]"))
         (r2 (rpc/parse-frame "\"hello\""))
         (r3 (rpc/parse-frame "42")))
-    (assert-false "array fail" (car r1))
-    (assert-equal "array code" -32600 (get (cdr r1) "code"))
+    (assert-false "empty batch fail" (car r0))
+    (assert-equal "empty batch code" -32600 (get (cdr r0) "code"))
+    (assert-true "batch of scalars parses as batch" (car r1))
+    (assert-equal "batch kind" 'batch (get (cdr r1) "kind"))
+    (let ((items (get (cdr r1) "items")))
+      (assert-equal "batch item count" 2 (len items))
+      (assert-false "batch item 0 invalid" (car (at items 0)))
+      (assert-equal "batch item 0 code" -32600 (get (cdr (at items 0)) "code"))
+      (assert-false "batch item 1 invalid" (car (at items 1)))
+      (assert-equal "batch item 1 code" -32600 (get (cdr (at items 1)) "code")))
     (assert-false "str fail" (car r2))
     (assert-equal "str code" -32600 (get (cdr r2) "code"))
     (assert-false "int fail" (car r3))
@@ -530,7 +547,7 @@
     (assert-equal "missing version code" -32600 (get (cdr r-no) "code"))
     (assert-equal "missing version preserves safe id" "k1" (get (cdr r-no) "id")))
 
-  ;; Missing, non-string, or empty method -> -32600
+  ;; Missing or non-string method -> -32600; empty method string "" is valid per JSON-RPC 2.0
   (let ((r-miss (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":3}"))
         (r-num (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":123}"))
         (r-empty (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"\"}")))
@@ -540,10 +557,11 @@
     (assert-false "non-string method fail" (car r-num))
     (assert-equal "non-string method code" -32600 (get (cdr r-num) "code"))
     (assert-equal "non-string method safe id" 4 (get (cdr r-num) "id"))
-    (assert-false "empty method fail" (car r-empty))
-    (assert-equal "empty method code" -32600 (get (cdr r-empty) "code")))
+    (assert-true "empty method ok" (car r-empty))
+    (assert-equal "empty method val" "" (get (cdr r-empty) "method"))
+    (assert-equal "empty method id" 5 (get (cdr r-empty) "id")))
 
-  ;; Invalid id types: bool true/false, array, object, float -> -32600 with safe id = json-null
+  ;; Invalid id types: bool true/false, array, object -> -32600 with safe id = json-null; float id accepted
   (let ((r-bool-t (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}"))
         (r-bool-f (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"ping\"}"))
         (r-arr (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}"))
@@ -558,8 +576,8 @@
     (assert-equal "id arr code" -32600 (get (cdr r-arr) "code"))
     (assert-false "id obj fail" (car r-obj))
     (assert-equal "id obj code" -32600 (get (cdr r-obj) "code"))
-    (assert-false "id float fail" (car r-flt))
-    (assert-equal "id float code" -32600 (get (cdr r-flt) "code")))
+    (assert-true "id float ok" (car r-flt))
+    (assert-equal "id float val" 1.5 (get (cdr r-flt) "id")))
 
   ;; Invalid params (primitive instead of object/array) -> -32600
   (let ((r-p (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\",\"params\":\"bad\"}")))

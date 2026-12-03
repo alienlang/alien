@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 554 fns, 0 structs | 151 effectful]
+// [Alien pure view (rust) | 556 fns, 0 structs | 151 effectful]
 // effects: sys-exec=23, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3669,12 +3669,30 @@ pub fn xal_detect_arch(objs: XalVecList) -> Val {
     xal_detect_arch_loop(objs, None, None)
 }
 
+/// Collect matching `xa_top_<suffix>` symbols present in `sym-va` for each `xa_init_<suffix>` entry in object order.
+pub fn xal_collect_top_syms(init_syms: Val, sym_va: Val, acc: Val) -> Val {
+    if init_syms.is_none() {
+        reverse(acc)
+    } else {
+        let isym = head(init_syms);
+        let n = isym.len();
+        if ((n >= 8) && al_truthy(string_eq_at(isym, 0, "xa_init_"))) {
+            let tsym = concat("xa_top_", (&isym[8..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            xal_collect_top_syms(tail(init_syms), sym_va, (if al_truthy(sym_va.get(tsym)) { cons(tsym, acc) } else { acc }))
+        } else {
+            xal_collect_top_syms(tail(init_syms), sym_va, acc)
+        }
+    }
+}
+
 /// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 pub fn xal_p1_text(iobjs: Vec<XalIdxObjPair>, cur_off: i64, sym_va: XalIntMap, toffs_map: XalIdxIntMap, init_syms_rev: XalStrList, rt_rev: Vec<XalIdxObjPair>, nonrt_rev: Vec<XalIdxObjPair>, is_a64: bool, ven_counts: Val) -> Vec<Val> {
     if iobjs.is_none() {
         let pad = xal_align_pad(cur_off, 16);
         let init_off = al_wrap((cur_off + pad));
-        let init_syms = reverse(init_syms_rev);
+        let base_init_syms = reverse(init_syms_rev);
+        let top_syms = xal_collect_top_syms(base_init_syms, sym_va, None);
+        let init_syms = (if top_syms.is_none() { base_init_syms } else { (if al_truthy(sym_va.get("rt_freeze_const_globals")) { append(base_init_syms, cons("rt_freeze_const_globals", top_syms)) } else { append(base_init_syms, top_syms) }) });
         let n_init = xal_list_len(init_syms);
         let sym_va2 = map_put(sym_va, "xa_init_program", al_wrap((4194304 + init_off)));
         let init_end = (if al_truthy(is_a64) { al_wrap((init_off + al_wrap((28 + al_wrap((n_init * 4)))))) } else { al_wrap((init_off + al_wrap((10 + al_wrap((n_init * 5)))))) });
@@ -10343,10 +10361,49 @@ pub fn xal_st_a64_fwd_veneer_and_guards() -> Val {
     }
 }
 
-/// Run all four AArch64 linker self-test suites in sequence.
+/// Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
+pub fn xal_st_init_freeze_top_order() -> Val {
+    let x_rt = xal_build_obj("_runtime", None, true, xal_bytes_of(vec![195, 195]), vec![cons("_start", 0), cons("rt_freeze_const_globals", 1)], None, "", None, "", None, "", None, None, None);
+    let x_u1 = xal_build_obj("u1", "xa_init_u1", None, xal_bytes_of(vec![195]), vec![cons("xa_init_u1", 0)], None, "", None, "", None, "", None, None, None);
+    let x_u2 = xal_build_obj("u2", "xa_init_u2", None, xal_bytes_of(vec![195, 195]), vec![cons("xa_init_u2", 0), cons("xa_top_u2", 1)], None, "", None, "", None, "", None, None, None);
+    let x_u3 = xal_build_obj("u3", "xa_init_u3", None, xal_bytes_of(vec![195, 195]), vec![cons("xa_init_u3", 0), cons("xa_top_u3", 1)], None, "", None, "", None, "", None, None, None);
+    let a_ret = bytes_u32(3596551104);
+    let a_ret2 = bytes_concat(vec![a_ret, a_ret]);
+    let a_rt = xal_build_obj_arch("_runtime", None, true, a_ret2, vec![cons("_start", 0), cons("rt_freeze_const_globals", 4)], None, "", None, "", None, "", None, None, None, true);
+    let a_u1 = xal_build_obj_arch("u1", "xa_init_u1", None, a_ret, vec![cons("xa_init_u1", 0)], None, "", None, "", None, "", None, None, None, true);
+    let a_u2 = xal_build_obj_arch("u2", "xa_init_u2", None, a_ret2, vec![cons("xa_init_u2", 0), cons("xa_top_u2", 4)], None, "", None, "", None, "", None, None, None, true);
+    let a_u3 = xal_build_obj_arch("u3", "xa_init_u3", None, a_ret2, vec![cons("xa_init_u3", 0), cons("xa_top_u3", 4)], None, "", None, "", None, "", None, None, None, true);
+    let exp_full = vec!["xa_init_u1", "xa_init_u2", "xa_init_u3", "rt_freeze_const_globals", "xa_top_u2", "xa_top_u3"];
+    let exp_notop = vec!["xa_init_u1"];
+    let exp_nofreeze = vec!["xa_init_u2", "xa_top_u2"];
+    let tx1 = xal_p1_layout_text(xal_idx_list(vec![x_rt, x_u1, x_u2, x_u3], 0, None), None, 134217728);
+    let tx2 = xal_p1_layout_text(xal_idx_list(vec![x_rt, x_u1], 0, None), None, 134217728);
+    let tx3 = xal_p1_layout_text(xal_idx_list(vec![x_u2], 0, None), None, 134217728);
+    let ta1 = xal_p1_layout_text(xal_idx_list(vec![a_rt, a_u1, a_u2, a_u3], 0, None), true, 134217728);
+    let ta2 = xal_p1_layout_text(xal_idx_list(vec![a_rt, a_u1], 0, None), true, 134217728);
+    let ta3 = xal_p1_layout_text(xal_idx_list(vec![a_u2], 0, None), true, 134217728);
+    if (al_truthy(al_at(tx1, 12)) || (!(al_at(tx1, 1) == exp_full))) {
+        "x64 init/freeze/top ordering mismatch"
+    } else if (al_truthy(al_at(tx2, 12)) || (!(al_at(tx2, 1) == exp_notop))) {
+        "x64 no-top init list mismatch"
+    } else if (al_truthy(al_at(tx3, 12)) || (!(al_at(tx3, 1) == exp_nofreeze))) {
+        "x64 no-freeze init/top list mismatch"
+    } else if (al_truthy(al_at(ta1, 12)) || (!(al_at(ta1, 1) == exp_full))) {
+        "a64 init/freeze/top ordering mismatch"
+    } else if (al_truthy(al_at(ta2, 12)) || (!(al_at(ta2, 1) == exp_notop))) {
+        "a64 no-top init list mismatch"
+    } else if (al_truthy(al_at(ta3, 12)) || (!(al_at(ta3, 1) == exp_nofreeze))) {
+        "a64 no-freeze init/top list mismatch"
+    } else {
+        None
+    }
+}
+
+/// Run all AArch64 and init-freeze-top linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 pub fn xal_st_a64_tests() -> Val {
-    let e1 = xal_st_a64_xao6_and_parse();
+    let e0 = xal_st_init_freeze_top_order();
+    let e1 = (if al_truthy(e0) { e0 } else { xal_st_a64_xao6_and_parse() });
     let e2 = (if al_truthy(e1) { e1 } else { xal_st_a64_link_and_relocs() });
     let e3 = (if al_truthy(e2) { e2 } else { xal_st_a64_veneer_and_guards() });
     if al_truthy(e3) {

@@ -1,13 +1,15 @@
-;;; lib/exp/jsonrpc.aln — Strict JSON-RPC 2.0 frame parser, validator & encoder
+;;; lib/exp/jsonrpc.aln -- Strict JSON-RPC 2.0 frame parser, validator, dispatcher & encoder
 ;;;
 ;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
 ;;; Reusable across MSP servers, MCP clients, and LSP servers.
 ;;;
 ;;; parse-frame return contract:
-;;;   Valid frame -> (cons t frame-map) where frame-map has "kind":
+;;;   Valid single frame -> (cons t frame-map) where frame-map has "kind":
 ;;;     'request      -> (map "kind" 'request "id" id "method" m "params" p "has-params" bool "raw" obj)
 ;;;     'notification -> (map "kind" 'notification "method" m "params" p "has-params" bool "raw" obj)
 ;;;     'response     -> (map "kind" 'response "id" id "is-error" bool "result" r "error" e "raw" obj)
+;;;   Valid batch -> (cons t (map "kind" 'batch "items" items-list "raw" arr))
+;;;     where each item in items-list is (cons t frame-map) or (cons nil err-map) in wire order.
 ;;;   Protocol error -> (cons nil (map "code" -32700|-32600 "message" str "id" safe-id))
 
 (module exp.jsonrpc
@@ -17,12 +19,23 @@
           err-invalid-params
           err-internal
           valid-id-p
+          valid-error-code-p
+          valid-params-p
+          parse-single-frame
           parse-frame
+          dispatch-frame
+          try-encode-request
+          try-encode-notification
+          try-encode-result
+          try-encode-error
+          try-encode-error-data
+          try-encode-batch
           encode-request
           encode-notification
           encode-result
           encode-error
-          encode-error-data)
+          encode-error-data
+          encode-batch)
   (import exp.json :as json)
 
   ;; ---------------------------------------------------------------------------
@@ -48,22 +61,32 @@
   ;; Validation helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks whether value is a 61-bit fixnum integer (rejecting f64 floats and out-of-range BigInts).
-  (def- fixnum-int-p (v) -> bool
-    (and (numberp v)
-         (not (f64p v))
-         (>= v -1152921504606846976)
-         (<= v 1152921504606846975)))
+  ;; Checks whether an f64 value is finite, rejecting NaN and positive or negative infinity.
+  (def- finite-f64-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
 
-  ;; Validates a JSON-RPC 2.0 id: accepts only fixnum integer, string, nil, or 'json-null.
-  ;; Rejects floats, booleans (t, 'json-true, 'json-false), lists, arrays, and objects.
+  ;; Validates a JSON-RPC 2.0 id: accepts nil, 'json-null, strings, exact integers (fixnum or BigInt), and finite f64.
+  ;; Rejects non-finite floats, booleans (t, 'json-true, 'json-false), lists, arrays, maps, and other symbols.
   (def valid-id-p (v) -> bool
     (or (null v)
         (json/json-null-p v)
         (stringp v)
-        (fixnum-int-p v)))
+        (and (numberp v) (not (f64p v)))
+        (and (f64p v) (finite-f64-p v))))
 
-  ;; Canonicalizes nil id values to 'json-null while preserving valid integer and string ids.
+  ;; Validates a JSON-RPC 2.0 error code: accepts any exact integer (fixnum or BigInt), rejecting floats and non-numbers.
+  (def valid-error-code-p (v) -> bool
+    (and (numberp v) (not (f64p v))))
+
+  ;; Validates JSON-RPC 2.0 params for encoding: accepts nil or 'json-null (omitted), map, or vec.
+  ;; Rejects scalars, booleans, lists, and other symbols.
+  (def valid-params-p (v) -> bool
+    (or (null v)
+        (json/json-null-p v)
+        (mapp v)
+        (vecp v)))
+
+  ;; Canonicalizes nil id values to 'json-null while preserving valid numeric and string ids.
   (def- normalize-id (v)
     (if (null v) 'json-null v))
 
@@ -78,13 +101,21 @@
   (def- proto-err ((code i64) (msg str) safe-id)
     (cons nil (map "code" code "message" msg "id" safe-id)))
 
-  ;; Validates a JSON-RPC 2.0 response error object requiring integer code and string message.
+  ;; Validates a JSON-RPC 2.0 response error object requiring an exact integer code and string message.
   (def- valid-error-obj-p (e) -> bool
     (and (mapp e)
          (has e "code")
-         (fixnum-int-p (get e "code"))
+         (valid-error-code-p (get e "code"))
          (has e "message")
          (stringp (get e "message"))))
+
+  ;; Checks whether xs is a proper list containing only string elements.
+  (def- string-list-p (xs) -> bool
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      ((not (stringp (car xs))) nil)
+      (t (string-list-p (cdr xs)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Frame parser & classifier
@@ -95,8 +126,8 @@
     (if (or (has obj "result") (has obj "error"))
       (proto-err (err-invalid-request) "frame cannot contain both method and result/error" safe-id)
       (let ((m (get obj "method")))
-        (if (or (not (stringp m)) (fx= (len m) 0))
-          (proto-err (err-invalid-request) "method must be a non-empty string" safe-id)
+        (if (not (stringp m))
+          (proto-err (err-invalid-request) "method must be a string" safe-id)
           (let ((has-params (has obj "params")))
             (if (and has-params
                      (let ((p (get obj "params")))
@@ -140,59 +171,233 @@
       (t
        (proto-err (err-invalid-request) "response error must be an object with integer code and string message" safe-id))))
 
-  ;; Parses and strictly validates one JSON-RPC 2.0 frame string into request, notification, response, or error.
+  ;; Validates one already-decoded JSON value as a single JSON-RPC 2.0 object frame.
+  (def- validate-object-frame (val)
+    (if (not (mapp val))
+      (proto-err (err-invalid-request) "JSON-RPC frame must be a JSON object" 'json-null)
+      (let ((has-id (has val "id"))
+            (safe-id (extract-safe-id val)))
+        (cond
+          ((or (not (has val "jsonrpc")) (not (equal (get val "jsonrpc") "2.0")))
+           (proto-err (err-invalid-request) "invalid or missing jsonrpc version (expected \"2.0\")" safe-id))
+          ((and has-id (not (valid-id-p (get val "id"))))
+           (proto-err (err-invalid-request) "invalid id type (expected number, string, or null)" 'json-null))
+          ((has val "method")
+           (parse-method-frame val has-id safe-id))
+          ((or (has val "result") (has val "error"))
+           (parse-response-frame val has-id safe-id))
+          (t
+           (proto-err (err-invalid-request) "frame must contain method, result, or error" safe-id))))))
+
+  ;; Validates every element of a decoded JSON batch array independently in wire order.
+  (def- parse-batch-items ((arr vec) (i i64) (n i64) (acc list)) -> list
+    (if (fx>= i n)
+      (reverse acc)
+      (parse-batch-items arr (fx+ i 1) n (cons (validate-object-frame (at arr i)) acc))))
+
+  ;; Parses and strictly validates one single-object JSON-RPC 2.0 frame, rejecting batch arrays.
+  ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
+  (def parse-single-frame ((line str))
+    (let ((pr (json/parse line)))
+      (if (null (car pr))
+        (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
+        (validate-object-frame (cdr pr)))))
+
+  ;; Parses and validates one JSON-RPC 2.0 frame string (single object or non-empty batch array).
   ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
   (def parse-frame ((line str))
     (let ((pr (json/parse line)))
       (if (null (car pr))
         (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
         (let ((val (cdr pr)))
-          (if (not (mapp val))
-            (proto-err (err-invalid-request) "JSON-RPC frame must be a JSON object" 'json-null)
-            (let ((has-id (has val "id"))
-                  (safe-id (extract-safe-id val)))
-              (cond
-                ((or (not (has val "jsonrpc")) (not (equal (get val "jsonrpc") "2.0")))
-                 (proto-err (err-invalid-request) "invalid or missing jsonrpc version (expected \"2.0\")" safe-id))
-                ((and has-id (not (valid-id-p (get val "id"))))
-                 (proto-err (err-invalid-request) "invalid id type (expected integer, string, or null)" 'json-null))
-                ((has val "method")
-                 (parse-method-frame val has-id safe-id))
-                ((or (has val "result") (has val "error"))
-                 (parse-response-frame val has-id safe-id))
-                (t
-                 (proto-err (err-invalid-request) "frame must contain method, result, or error" safe-id)))))))))
+          (cond
+            ((mapp val)
+             (validate-object-frame val))
+            ((vecp val)
+             (if (fx= (len val) 0)
+               (proto-err (err-invalid-request) "JSON-RPC batch must not be empty" 'json-null)
+               (cons t (map "kind" 'batch
+                            "items" (parse-batch-items val 0 (len val) nil)
+                            "raw" val))))
+            (t
+             (proto-err (err-invalid-request) "JSON-RPC frame must be a JSON object or non-empty batch array" 'json-null)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Single-line JSON-RPC 2.0 encoders
+  ;; Validating non-throwing JSON-RPC 2.0 encoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates and encodes a JSON-RPC 2.0 request frame as a single JSON line; omits "params" when nil or 'json-null.
+  ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on invalid id, method, or params.
+  (def try-encode-request (id method params)
+    (cond
+      ((not (valid-id-p id))
+       (cons nil "invalid JSON-RPC request id (expected number, string, or null)"))
+      ((not (stringp method))
+       (cons nil "JSON-RPC request method must be a string"))
+      ((not (valid-params-p params))
+       (cons nil "JSON-RPC request params must be nil, 'json-null, map, or vec"))
+      (t
+       (let ((id-json (json/stringify (normalize-id id))))
+         (if (or (null params) (json/json-null-p params))
+           (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"method\":" (json/quote-str method) "}"))
+           (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}")))))))
+
+  ;; Validates and encodes a JSON-RPC 2.0 notification frame (no id); omits "params" when nil or 'json-null.
+  ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on invalid method or params.
+  (def try-encode-notification (method params)
+    (cond
+      ((not (stringp method))
+       (cons nil "JSON-RPC notification method must be a string"))
+      ((not (valid-params-p params))
+       (cons nil "JSON-RPC notification params must be nil, 'json-null, map, or vec"))
+      (t
+       (if (or (null params) (json/json-null-p params))
+         (cons t (cat "{\"jsonrpc\":\"2.0\",\"method\":" (json/quote-str method) "}"))
+         (cons t (cat "{\"jsonrpc\":\"2.0\",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}"))))))
+
+  ;; Validates and encodes a JSON-RPC 2.0 success response frame as a single JSON line.
+  ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on invalid id.
+  (def try-encode-result (id result)
+    (if (not (valid-id-p id))
+      (cons nil "invalid JSON-RPC response id (expected number, string, or null)")
+      (let ((id-json (json/stringify (normalize-id id))))
+        (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"result\":" (json/stringify result) "}")))))
+
+  ;; Validates and encodes a JSON-RPC 2.0 error response frame, coercing invalid ids to null per section 5.
+  ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on non-integer code or non-string message.
+  (def try-encode-error (id code message)
+    (cond
+      ((not (valid-error-code-p code))
+       (cons nil "JSON-RPC error code must be an exact integer"))
+      ((not (stringp message))
+       (cons nil "JSON-RPC error message must be a string"))
+      (t
+       (let* ((safe-id (if (valid-id-p id) (normalize-id id) 'json-null))
+              (id-json (json/stringify safe-id)))
+         (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str message) "}}"))))))
+
+  ;; Validates and encodes a JSON-RPC 2.0 error response frame with "data", coercing invalid ids to null per section 5.
+  ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on non-integer code or non-string message.
+  (def try-encode-error-data (id code message data)
+    (cond
+      ((not (valid-error-code-p code))
+       (cons nil "JSON-RPC error code must be an exact integer"))
+      ((not (stringp message))
+       (cons nil "JSON-RPC error message must be a string"))
+      (t
+       (let* ((safe-id (if (valid-id-p id) (normalize-id id) 'json-null))
+              (id-json (json/stringify safe-id)))
+         (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str message) ",\"data\":" (json/stringify data) "}}"))))))
+
+  ;; Validates that a pre-encoded frame is a non-empty, single-line JSON-RPC 2.0 object frame string.
+  (def- valid-batch-item-str-p (s) -> bool
+    (and (stringp s)
+         (fx> (len s) 0)
+         (fx< (bytes-find-byte s 0 10) 0)
+         (fx< (bytes-find-byte s 0 13) 0)
+         (if (car (parse-single-frame s)) t nil)))
+
+  ;; Checks that every string element in a proper list satisfies valid-batch-item-str-p.
+  (def- valid-batch-items-p (xs) -> bool
+    (cond
+      ((null xs) t)
+      ((not (valid-batch-item-str-p (car xs))) nil)
+      (t (valid-batch-items-p (cdr xs)))))
+
+  ;; Validates and encodes a proper list of pre-encoded single-line JSON-RPC object frames into a JSON batch array.
+  ;; Returns (cons t nil) when empty (no wire response per section 6), (cons t "[...]") on success, or (cons nil err-msg).
+  (def try-encode-batch (frames)
+    (cond
+      ((null frames) (cons t nil))
+      ((not (string-list-p frames))
+       (cons nil "JSON-RPC batch frames must be a proper list of strings"))
+      ((not (valid-batch-items-p frames))
+       (cons nil "JSON-RPC batch element must be a valid single-line JSON-RPC object frame"))
+      (t
+       (cons t (cat "[" (string-join frames ",") "]")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-line JSON-RPC 2.0 encoders (raising on validation failure)
   ;; ---------------------------------------------------------------------------
 
   ;; Encodes a JSON-RPC 2.0 request frame as a single JSON line; omits "params" when nil or 'json-null.
-  (def encode-request (id (method str) params) -> str
-    (let ((id-json (json/stringify (normalize-id id))))
-      (if (or (null params) (json/json-null-p params))
-        (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"method\":" (json/quote-str method) "}")
-        (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}"))))
+  ;; Raises an error if id, method, or params fails validation.
+  (def encode-request (id method params) -> str
+    (let ((r (try-encode-request id method params)))
+      (if (car r) (cdr r) (error (cdr r)))))
 
   ;; Encodes a JSON-RPC 2.0 notification frame (no id) as a single JSON line; omits "params" when nil or 'json-null.
-  (def encode-notification ((method str) params) -> str
-    (if (or (null params) (json/json-null-p params))
-      (cat "{\"jsonrpc\":\"2.0\",\"method\":" (json/quote-str method) "}")
-      (cat "{\"jsonrpc\":\"2.0\",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}")))
+  ;; Raises an error if method or params fails validation.
+  (def encode-notification (method params) -> str
+    (let ((r (try-encode-notification method params)))
+      (if (car r) (cdr r) (error (cdr r)))))
 
   ;; Encodes a JSON-RPC 2.0 success response frame as a single JSON line with no unescaped newlines.
+  ;; Raises an error if id fails validation.
   (def encode-result (id result) -> str
-    (let ((id-json (json/stringify (normalize-id id))))
-      (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"result\":" (json/stringify result) "}")))
+    (let ((r (try-encode-result id result)))
+      (if (car r) (cdr r) (error (cdr r)))))
 
-  ;; Encodes a JSON-RPC 2.0 error response frame as a single JSON line, coercing invalid ids to null.
-  (def encode-error (id (code i64) (message str)) -> str
-    (let* ((safe-id (if (valid-id-p id) (normalize-id id) 'json-null))
-           (id-json (json/stringify safe-id)))
-      (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str message) "}}")))
+  ;; Encodes a JSON-RPC 2.0 error response frame, coercing invalid ids to null per section 5.
+  ;; Raises an error if code is not an exact integer or message is not a string.
+  (def encode-error (id code message) -> str
+    (let ((r (try-encode-error id code message)))
+      (if (car r) (cdr r) (error (cdr r)))))
 
-  ;; Encodes a JSON-RPC 2.0 error response frame with an additional structured "data" field.
-  (def encode-error-data (id (code i64) (message str) data) -> str
-    (let* ((safe-id (if (valid-id-p id) (normalize-id id) 'json-null))
-           (id-json (json/stringify safe-id)))
-      (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str message) ",\"data\":" (json/stringify data) "}}"))))
+  ;; Encodes a JSON-RPC 2.0 error response frame with structured "data", coercing invalid ids to null per section 5.
+  ;; Raises an error if code is not an exact integer or message is not a string.
+  (def encode-error-data (id code message data) -> str
+    (let ((r (try-encode-error-data id code message data)))
+      (if (car r) (cdr r) (error (cdr r)))))
+
+  ;; Encodes a proper list of pre-encoded single-line JSON-RPC object frames into a JSON batch array, returning nil if empty.
+  ;; Raises an error if frames is not a proper list of valid single-line JSON-RPC object frame strings.
+  (def encode-batch (frames)
+    (let ((r (try-encode-batch frames)))
+      (if (car r) (cdr r) (error (cdr r)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-level JSON-RPC 2.0 dispatcher (single and batch)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Processes validated JSON-RPC 2.0 batch items in wire order, encoding per-item errors and suppressing notifications.
+  (def- dispatch-batch-loop (items handler (acc list))
+    (if (null items)
+      (encode-batch (reverse acc))
+      (let ((item (car items)))
+        (if (null (car item))
+          (let* ((err (cdr item))
+                 (reply (encode-error (get err "id") (get err "code") (get err "message"))))
+            (dispatch-batch-loop (cdr items) handler (cons reply acc)))
+          (let ((frame (cdr item)))
+            (if (eq (get frame "kind") 'notification)
+              (progn
+                (funcall handler frame)
+                (dispatch-batch-loop (cdr items) handler acc))
+              (let ((reply (funcall handler frame)))
+                (if (null reply)
+                  (dispatch-batch-loop (cdr items) handler acc)
+                  (dispatch-batch-loop (cdr items) handler (cons reply acc))))))))))
+
+  ;; Parses and dispatches a raw JSON-RPC 2.0 wire frame (single object or batch) via handler.
+  ;; Returns an encoded response string, or nil when suppressed; raises if a non-nil reply is not a valid single-line JSON-RPC object frame.
+  (def dispatch-frame ((line str) handler)
+    (let ((parsed (parse-frame line)))
+      (if (null (car parsed))
+        (let ((err (cdr parsed)))
+          (encode-error (get err "id") (get err "code") (get err "message")))
+        (let* ((frame (cdr parsed))
+               (kind (get frame "kind")))
+          (cond
+            ((eq kind 'batch)
+             (dispatch-batch-loop (get frame "items") handler nil))
+            ((eq kind 'notification)
+             (progn
+               (funcall handler frame)
+               nil))
+            (t
+             (let ((reply (funcall handler frame)))
+               (cond
+                 ((null reply) nil)
+                 ((valid-batch-item-str-p reply) reply)
+                 (t (error "JSON-RPC handler reply must be nil or a valid single-line JSON-RPC object frame")))))))))))
