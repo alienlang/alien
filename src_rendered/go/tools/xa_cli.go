@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 439 fns, 0 structs | 172 effectful]
-// effects: sys-exec=60, io=3
+// [Alien pure view (go) | 442 fns, 0 structs | 174 effectful]
+// effects: sys-exec=62, io=3
 package alien
 
 // Alien semantics helpers used below
@@ -2090,11 +2090,15 @@ func xacCompilerFingerprint(compiler string) any {
 	}
 }
 
-// Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint.
+// Compare an identity RPC reply with the selected compiler fingerprint.
+func xacDaemonIdentityMatchesP(reply XacResult[string], fingerprint string) bool {
+	return alAnd(alHead(reply), func() any { return alEqual(alTail(reply), alCat("PONG ", fingerprint)) })
+}
+
+// Confirm the selected compiler fingerprint before sending a build request.
 // !caps: !exec
 func xacDaemonMatchesP(sock string, fingerprint string) bool {
-	r := xacUxRpcControl(sock, "(identity)")
-	return alAnd(alHead(r), func() any { return alEqual(alTail(r), alCat("PONG ", fingerprint)) })
+	return xacDaemonIdentityMatchesP(xacUxRpcControl(sock, "(identity)"), fingerprint)
 }
 
 // Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
@@ -2194,7 +2198,27 @@ func xacLaunchDaemon(ddir string, sock string, pidfile string, compiler string, 
 	}
 }
 
-// Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
+// The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
+// !caps: !exec
+func xacDaemonSocketId(sock string) any {
+	r := sysExec([]any{"/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock}, "")
+	if (alHead(r) == 0) {
+		return alHead(alTail(r))
+	} else {
+		return nil
+	}
+}
+
+// A failed unix-connect conflates several errors. Also require the trusted inode to have no
+// bound socket in the kernel table (including a daemon that has bound but not called listen).
+// !caps: !exec
+func xacReapStaleDaemonSock(sock string, socketId string) bool {
+	cmd := alCat("set -eu; PATH=/usr/bin:/bin; ", "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; ", "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; ", "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; ", "while IFS= read -r p; do case \"$p\" in ", "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; ", "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n", "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
+	ex := sysExec([]any{"/bin/sh", "-c", cmd, "_", sock, xacTrim(socketId)}, "")
+	return (alHead(ex) == 0)
+}
+
+// Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
 // !caps: (!fs !exec)
 func xacDaemonStartLocked(ddir string, sock string, pidfile string, compiler string, fingerprint string, entry string) XacResult[any] {
 	sockSt := xacCheckDaemonSock(ddir, sock)
@@ -2202,15 +2226,21 @@ func xacDaemonStartLocked(ddir string, sock string, pidfile string, compiler str
 		return alCons(nil, "untrusted daemon socket ownership or symlink")
 	} else if alEqual(sockSt, "missing") {
 		return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry)
-	} else if alTruthy(xacDaemonMatchesP(sock, fingerprint)) {
-		fl := xacDaemonFlavor(sock)
-		if alEqual(fl, xacEntryFlavor(entry)) {
-			return alCons(true, nil)
-		} else {
-			return alCons(nil, alCat("running daemon serves --backend ", fl, "; use --daemon-stop before starting a --backend ", xacEntryFlavor(entry), " daemon"))
-		}
 	} else {
-		return alCons(nil, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
+		socketId := xacDaemonSocketId(sock)
+		reply := xacUxRpcControl(sock, "(identity)")
+		if alTruthy(xacDaemonIdentityMatchesP(reply, fingerprint)) {
+			fl := xacDaemonFlavor(sock)
+			if alEqual(fl, xacEntryFlavor(entry)) {
+				return alCons(true, nil)
+			} else {
+				return alCons(nil, alCat("running daemon serves --backend ", fl, "; use --daemon-stop before starting a --backend ", xacEntryFlavor(entry), " daemon"))
+			}
+		} else if ((alHead(reply) == nil) && alEqual(alTail(reply), "daemon not running") && alTruthy(socketId) && alTruthy(xacReapStaleDaemonSock(sock, socketId))) {
+			return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry)
+		} else {
+			return alCons(nil, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
+		}
 	}
 }
 

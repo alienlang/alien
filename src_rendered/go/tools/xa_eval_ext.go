@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 774 fns, 0 structs | 138 effectful]
+// [Alien pure view (go) | 773 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -13757,61 +13757,63 @@ func xaeRunSelfTest() int64 {
 	return xaeRunAllSuites([]any{"vec", "mv", "fx", "case", "pmap", "bytes", "str", "vis", "jit", "actor", "dist", "sys", "v2", "sprint234", "parity"}, nil, nil)
 }
 
-// Parses alien-eval CLI flags (--self-test, --eval-file, --call, --args, --raw, --eval, --dist-node2, GC/contract flags) into a config vector.
-func xaeCliParse(argv XaeStrList, mode any, evalFile any, callFn any, argsStr any, rawFlag bool, evalExpr any, distArgs any) []any {
+// Parse flags once so a path or argument that spells --check-contracts stays data.
+func xaeCliParse(argv XaeStrList, mode any, evalFile any, callFn any, argsStr any, rawFlag bool, evalExpr any, distArgs any, contracts bool) []any {
 	if (argv == nil) {
-		return []any{mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs}
+		return []any{mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts}
 	} else {
 		a := alHead(argv)
 		rem := alTail(argv)
 		if alEqual(a, "--") {
-			return []any{mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs}
+			return []any{mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts}
 		} else if (alEqual(a, "--gc-size") || alEqual(a, "--gc-thresh")) {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs)
+				return xaeCliParse(alTail(rem), mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
 			} else {
-				return []any{alSym("err"), "Missing value for --gc-size", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), alCat("Missing value for ", a)}
 			}
-		} else if (alEqual(a, "--gc-stats") || alEqual(a, "--profile") || alEqual(a, "--check-contracts")) {
-			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs)
+		} else if (alEqual(a, "--gc-stats") || alEqual(a, "--profile")) {
+			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
+		} else if alEqual(a, "--check-contracts") {
+			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, true)
 		} else if (alEqual(a, "--help") || alEqual(a, "-h")) {
-			return []any{alSym("help"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs}
+			return []any{alSym("help")}
 		} else if alEqual(a, "--self-test") {
-			return xaeCliParse(rem, alSym("self-test"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs)
+			return xaeCliParse(rem, alSym("self-test"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
 		} else if alEqual(a, "--raw") {
-			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, true, evalExpr, distArgs)
+			return xaeCliParse(rem, mode, evalFile, callFn, argsStr, true, evalExpr, distArgs, contracts)
 		} else if alEqual(a, "--eval-file") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), alSym("eval-file"), alHead(rem), callFn, argsStr, rawFlag, evalExpr, distArgs)
+				return xaeCliParse(alTail(rem), alSym("eval-file"), alHead(rem), callFn, argsStr, rawFlag, evalExpr, distArgs, contracts)
 			} else {
-				return []any{alSym("err"), "Missing path for --eval-file", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), "Missing path for --eval-file"}
 			}
 		} else if alEqual(a, "--call") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, alHead(rem), argsStr, rawFlag, evalExpr, distArgs)
+				return xaeCliParse(alTail(rem), mode, evalFile, alHead(rem), argsStr, rawFlag, evalExpr, distArgs, contracts)
 			} else {
-				return []any{alSym("err"), "Missing fn for --call", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), "Missing fn for --call"}
 			}
 		} else if alEqual(a, "--args") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), mode, evalFile, callFn, alHead(rem), rawFlag, evalExpr, distArgs)
+				return xaeCliParse(alTail(rem), mode, evalFile, callFn, alHead(rem), rawFlag, evalExpr, distArgs, contracts)
 			} else {
-				return []any{alSym("err"), "Missing sexp for --args", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), "Missing sexp for --args"}
 			}
 		} else if alEqual(a, "--eval") {
 			if pairp(rem) {
-				return xaeCliParse(alTail(rem), alSym("eval-expr"), evalFile, callFn, argsStr, rawFlag, alHead(rem), distArgs)
+				return xaeCliParse(alTail(rem), alSym("eval-expr"), evalFile, callFn, argsStr, rawFlag, alHead(rem), distArgs, contracts)
 			} else {
-				return []any{alSym("err"), "Missing expr for --eval", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), "Missing expr for --eval"}
 			}
 		} else if alEqual(a, "--dist-node2") {
 			if (pairp(rem) && pairp(alTail(rem)) && pairp(alTail(alTail(rem)))) {
-				return xaeCliParse(alTail(alTail(alTail(rem))), alSym("dist-node2"), evalFile, callFn, argsStr, rawFlag, evalExpr, []any{alHead(rem), alHead(alTail(rem)), nth(2, rem)})
+				return xaeCliParse(alTail(alTail(alTail(rem))), alSym("dist-node2"), evalFile, callFn, argsStr, rawFlag, evalExpr, []any{alHead(rem), alHead(alTail(rem)), nth(2, rem)}, contracts)
 			} else {
-				return []any{alSym("err"), "Missing args for --dist-node2", nil, nil, nil, nil, nil}
+				return []any{alSym("err"), "Missing args for --dist-node2"}
 			}
 		} else {
-			return []any{alSym("err"), alCat("Unknown CLI option: ", a), nil, nil, nil, nil, nil}
+			return []any{alSym("err"), alCat("Unknown CLI option: ", a)}
 		}
 	}
 }
@@ -13826,22 +13828,15 @@ func xaePrintResult(val any, rawFlag any) any {
 	}
 }
 
-// Scans the CLI argument list for an exact flag token (e.g. --check-contracts).
-func xaeCliHasFlag(argv XaeStrList, flag string) bool {
-	return xaeListAnyP(func(a any) any {
-	return alEqual(a, flag)
-}, argv)
-}
-
 // Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any) any {
+func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any, contracts bool) any {
 	if (sysStat(path) == nil) {
 		print("Error: file not found:", path)
 		return 1
 	} else {
 		src := readFile(path)
-		env := func() any { if alTruthy(xaeCliHasFlag(alTail(sysArgv()), "--check-contracts")) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
+		env := func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
 		loadOk, loadVal, env1 := xaeTryRunEx(src, env)
 		if (!alTruthy(loadOk)) {
 			print("LispError:", loadVal)
@@ -13870,8 +13865,8 @@ func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any) any {
 
 // Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeCliEvalExpr(src any, rawFlag any) any {
-	env := func() any { if alTruthy(xaeCliHasFlag(alTail(sysArgv()), "--check-contracts")) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
+func xaeCliEvalExpr(src any, rawFlag any, contracts bool) any {
+	env := func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
 	r := xaeTryRun(src, env)
 	if alTruthy(alHead(r)) {
 		xaePrintResult(alTail(r), rawFlag)
@@ -13885,14 +13880,14 @@ func xaeCliEvalExpr(src any, rawFlag any) any {
 // Standalone CLI entry point for alien-eval dispatching self-test, file/expr evaluation, distributed test worker, and help.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaCliMain() any {
-	cfg := xaeCliParse(alTail(sysArgv()), nil, nil, nil, nil, nil, nil, nil)
+	cfg := xaeCliParse(alTail(sysArgv()), nil, nil, nil, nil, nil, nil, nil, nil)
 	mode := alAt(cfg, 0)
 	if alEq(mode, alSym("self-test")) {
 		return xaeRunSelfTest()
 	} else if alEq(mode, alSym("eval-file")) {
-		return xaeCliEvalFile(alAt(cfg, 1), alAt(cfg, 2), alAt(cfg, 3), alAt(cfg, 4))
+		return xaeCliEvalFile(alAt(cfg, 1), alAt(cfg, 2), alAt(cfg, 3), alAt(cfg, 4), alAt(cfg, 7))
 	} else if alEq(mode, alSym("eval-expr")) {
-		return xaeCliEvalExpr(alAt(cfg, 5), alAt(cfg, 4))
+		return xaeCliEvalExpr(alAt(cfg, 5), alAt(cfg, 4), alAt(cfg, 7))
 	} else if alEq(mode, alSym("dist-node2")) {
 		da := alAt(cfg, 6)
 		return xaeRunDistNode2(nth(0, da), nth(1, da), nth(2, da))

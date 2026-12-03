@@ -1031,8 +1031,15 @@
          (a25 (check-true "run-ab-bench rejects empty (car cap-argv)"
                           (and (null (at ab-bad-cap 0))
                                (fx>= (string-find (at ab-bad-cap 2) "cap-argv" 0) 0))
-                          a24)))
-    a25))
+                          a24))
+         (inf (f64 "inf"))
+         (a26 (check-eq "ratio-str indeterminate infinity ratio" (bench/ratio-str inf inf) "N/A" a25))
+         (a27 (check-eq "ratio-str infinite denominator" (bench/ratio-str 5 inf) "N/A" a26))
+         (a28 (check-eq "ratio threshold rejects indeterminate ratio" (bench/exceeds-limit-p inf inf 1.0) t a27))
+         (a29 (check-eq "ratio threshold rejects infinite limit" (bench/exceeds-limit-p 5 5 inf) t a28))
+         (a30 (check-eq "ratio formatting rejects quotient overflow" (bench/ratio-str 1.0e+308 0.5) "N/A" a29))
+         (a31 (check-eq "ratio threshold allows equality" (bench/exceeds-limit-p 5 4 1.25) nil a30)))
+    a31))
 
 ;; Exercise exp.testkit: check-assembled (fresh + stale + comments + unreadable), backend-entry, compile-aln, skip-*, expect-*.
 (def test-testkit (acc) (!io !fs !exec !try)
@@ -1114,15 +1121,35 @@
                         (list "[SKIP] elf_vs_gas cross-check: as not found")
                         a23))
          (a25 (check-eq "skip-tools on synthesized skip" tl2 "as" a24))
-         (a26 (check-eq "skip-tools empty" (tk/skip-tools nil) "" a25))
+         (a25b (check-eq "mixed skip log preserves independent GAS skip"
+                          (tk/skip-scan (cat log1 "elf_vs_gas=SKIPPED(objdump not found)\n"))
+                          (list "[SKIP] arm check: qemu-aarch64 not found"
+                                "[SKIP] check1: lean not found"
+                                "[SKIP] elf_vs_gas cross-check: objdump not found"
+                                "[SKIP] gas check: as not found")
+                          a25))
+         (a25c (check-eq "GAS summary does not double-count its detailed skip"
+                          (tk/skip-scan (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found\n"
+                                             "elf_vs_gas=SKIPPED(objdump not found)\n"))
+                          (list "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
+                          a25b))
+         (a26 (check-eq "skip-tools empty" (tk/skip-tools nil) "" a25c))
          (a27 (check-eq "expect-eq pass" (at (tk/expect-eq "eq-p" 1 1) 0) t a26))
          (a28 (check-eq "expect-eq fail" (at (tk/expect-eq "eq-f" 1 2) 0) nil a27))
          (a29 (check-eq "expect-contains pass" (at (tk/expect-contains "has-p" "abcdef" "cde") 0) t a28))
          (a30 (check-eq "expect-contains fail" (at (tk/expect-contains "has-f" "abcdef" "xyz") 0) nil a29))
          (a31 (check-eq "expect-rc vec pass" (at (tk/expect-rc "rc-v" (vec 0 "" "") 0) 0) t a30))
          (a32 (check-eq "expect-rc list pass" (at (tk/expect-rc "rc-l" (list 3 "" "e") 3) 0) t a31))
-         (a33 (check-eq "expect-rc int fail" (at (tk/expect-rc "rc-i" 1 0) 0) nil a32)))
-    a33))
+         (a33 (check-eq "expect-rc int fail" (at (tk/expect-rc "rc-i" 1 0) 0) nil a32))
+         (a34 (check-eq "expect-rc rejects a missing status even when expected matches"
+                        (at (tk/expect-rc "rc-missing" (vec) nil) 0) nil a33))
+         (a35 (check-eq "expect-rc rejects a text status even when expected matches"
+                        (at (tk/expect-rc "rc-text" (list "0" "" "") "0") 0) nil a34))
+         (a36 (check-eq "expect-rc rejects incomplete process results"
+                        (at (tk/expect-rc "rc-short" (list 0) 0) 0) nil a35))
+         (a37 (check-eq "expect-rc still accepts extended process result vectors"
+                        (at (tk/expect-rc "rc-extra" (vec 0 "out" "err" 1.0) 0) 0) t a36)))
+    a37))
 
 ;; Subprocess helper verifying exec-in-dir and exec-ulimit-v preserve inherited im/iv/d env vars (R1-F4).
 (def helper-probe-env-vars (dir) (!io !exec)

@@ -958,6 +958,40 @@
     (chk (and (s/contains (at rst 1) "\"running\":true") (s/contains (at rst 1) (cat "\"backend\":\"" flavor "\"")))
          (cat "--daemon-status reports the running " flavor " daemon (" tag ")") (both rst) f7)))
 
+;; Kill our own test daemon without giving it a chance to unlink the socket.
+(def- fast-force-stop (pid sock) !exec
+  (let ((script (cat "set -eu; PATH=/usr/bin:/bin; "
+                     "case \"$1\" in ''|*[!0-9]*|0|1) exit 1;; esac; "
+                     "DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} "
+                     "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") "
+                     "&& c==\"--arg\" && d==ENVIRON[\"DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\"; kill -KILL \"$1\"")))
+    (sh/exec-cmd (list "/bin/sh" "-c" script "_" pid sock) "")))
+
+;; Verify concurrent starts after an unclean exit report the same replacement daemon and serve a warm build.
+(def- fast-recovery-checks (ctx tag dd wd pid fail) (!io !fs-ro !exec !try)
+  (let* ((sock (sh/path-join dd "alien.sock"))
+         (rk (fast-force-stop pid sock))
+         (rst (alien-run ctx (list "--daemon-status" "--daemon-dir" dd "--json")))
+         (f1 (chk (and (fx= (at rk 0) 0) (sh/exists-p sock) (fx= (at rst 0) 0)
+                       (s/contains (at rst 1) "\"running\":false"))
+                  (cat "forced exit leaves a stopped " tag " socket") (cat (both rk) (both rst)) fail)))
+    (if (fx> f1 fail)
+      f1
+      (let* ((opts (append (flavor-flags (equal tag "portable")) (list "--daemon-start" "--daemon-dir" dd "--json")))
+             (script (cat "\"$@\" & a=$!; \"$@\" & b=$!; ra=0; rb=0; "
+                          "wait \"$a\" || ra=$?; wait \"$b\" || rb=$?; [ \"$ra:$rb\" = 0:0 ]"))
+             (rr (run (append (list "/bin/sh" "-c" script "_" (ctx-alien ctx) "--compiler" (ctx-comp ctx)) opts)))
+             (lines (s/split-lines (s/trim (at rr 1))))
+             (p1 (count-after (list-head-or lines "") "\"pid\":"))
+             (p2 (count-after (list-head-or (cdr lines) "") "\"pid\":"))
+             (f2 (chk (and (fx= (at rr 0) 0) (fx= (length lines) 2) (fx> (len p1) 0)
+                           (not (equal p1 "0")) (not (equal p1 pid)) (equal p1 p2))
+                      (cat "concurrent starts recover one " tag " daemon without an explicit stop") (both rr) f1))
+             (ok (and (fx= f1 f2)
+                      (fast-pair-ok-p ctx dd (flavor-flags (equal tag "portable")) (wpath ctx "fast_src.aln")
+                        (sh/path-join wd "recovered_fast") (sh/path-join wd "recovered_cold")))))
+        (chk ok (cat "recovered " tag " daemon serves --fast and matches cold output") "" f2)))))
+
 ;; Start one daemon flavour in a short private dir, check its process entry, run `fast-daemon-checks` under `xa-try`,
 ;; and always stop the daemon (verifying the process and socket are gone).
 (def- fast-daemon-run (ctx tag fail) (!io !fs !exec !try)
@@ -977,13 +1011,19 @@
          (f2 (if (equal (at cres 0) 'ok)
                (at cres 1)
                (chk nil (cat "daemon checks raised (" tag ")") (format-sexp (at cres 1)) f1)))
+         (f3 (if (fx= f2 fail)
+               (let ((r (xa-try (lambda () (fast-recovery-checks ctx tag dd wd pid f2)))))
+                 (if (eq (at r 0) 'ok)
+                   (at r 1)
+                   (chk nil (cat "daemon recovery checks raised (" tag ")") (format-sexp (at r 1)) f2)))
+               f2))
          (rsp (alien-run ctx (list "--daemon-stop" "--daemon-dir" dd "--json")))
          (cmd2 (if (fx> (len pid) 0) (sh/read-file-or (cat "/proc/" pid "/cmdline") "") ""))
-         (f3 (chk (and (fx= (at rsp 0) 0) (s/contains (at rsp 1) "\"ok\":true")
+         (f4 (chk (and (fx= (at rsp 0) 0) (s/contains (at rsp 1) "\"ok\":true")
                        (not (sh/exists-p (sh/path-join dd "alien.sock"))) (not (s/contains cmd2 "xa-unix-daemon-serve")))
-                  (cat "--daemon-stop stops the " tag " daemon and removes its socket") (both rsp) f2))
+                  (cat "--daemon-stop stops the " tag " daemon and removes its socket") (both rsp) f3))
          (_rm (sh/rm-rf wd)))
-    f3))
+    f4))
 
 ;; `--daemon-dir` symlink guards also cover the portable daemon: start is refused and `--fast` compiles cold.
 (def- fast-security (ctx fail) (!io !fs !exec !try)
@@ -1004,11 +1044,37 @@
          (_rm (sh/rm-rf wd)))
     f2))
 
-;; Run section 7: the portable (`--backend air-m4b --daemon-start`) and legacy daemons, then the daemon-dir guards.
+;; Require start, stop and status to leave untrusted entries at alien.sock untouched.
+(def- fast-sock-control-refused-p (ctx dd actions) !exec
+  (if (null actions)
+    t
+    (let ((r (alien-run ctx (list "--daemon-dir" dd (car actions) "--json"))))
+      (and (not (fx= (at r 0) 0)) (s/contains (both r) "untrusted daemon socket")
+           (fast-sock-control-refused-p ctx dd (cdr actions))))))
+
+;; Check plain files and symlinks at alien.sock are never treated as stale sockets.
+(def- fast-sock-security (ctx fail) (!io !fs !exec !try)
+  (let* ((wd (sh/mktemp-dir "afp"))
+         (sock (sh/path-join wd "alien.sock"))
+         (target (sh/path-join wd "target"))
+         (actions (list "--daemon-start" "--daemon-stop" "--daemon-status"))
+         (_w (write-file sock "keep"))
+         (f1 (chk (and (fast-sock-control-refused-p ctx wd actions) (equal (sh/read-file-or sock "") "keep"))
+                  "daemon controls refuse a regular alien.sock and leave it unchanged" "" fail))
+         (_rm-sock (sys-unlink sock))
+         (_target (write-file target "keep"))
+         (_link (sh/exec-cmd (list "/bin/ln" "-s" target sock) ""))
+         (f2 (chk (and (fast-sock-control-refused-p ctx wd actions) (sh/symlink-p sock)
+                       (equal (sh/read-file-or target "") "keep"))
+                  "daemon controls refuse a symlinked alien.sock without altering it or its target" "" f1))
+         (_rm (sh/rm-rf wd)))
+    f2))
+
+;; Run section 7: the portable and legacy daemons, then the daemon-dir and socket guards.
 (def- section-fast (ctx fail) (!io !fs !exec !try)
   (let* ((_s (write-file (wpath ctx "fast_src.aln") (fast-src)))
          (_t (write-file (wpath ctx "fast_ty.aln") (fast-tyerr-src))))
-    (fast-security ctx (fast-daemon-run ctx "legacy" (fast-daemon-run ctx "portable" fail)))))
+    (fast-sock-security ctx (fast-security ctx (fast-daemon-run ctx "legacy" (fast-daemon-run ctx "portable" fail))))))
 
 ;; ============================================================================
 ;; Entry point

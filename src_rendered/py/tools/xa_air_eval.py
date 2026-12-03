@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 385 fns, 0 structs | 17 effectful]
+# [Alien pure view (python) | 387 fns, 0 structs | 18 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3878,6 +3878,30 @@ def xaire_req_fixnum(v: Any, dgen: XaaeGenSet, opname: str):
     else:
         return (None, [sym("trap"), "type", (opname + ": index must be fixnum")])
 
+# Evaluate string-find with the same index boundaries as the native runtime.
+def xaire_rt_string_find(vals: XaaeAnyList, dgen: XaaeGenSet):
+    if (not al_num_eq(xaire_list_len(vals), 3)):
+        return (None, [sym("trap"), "arity", "rt_b_string_find expects 3 args"])
+    else:
+        okh, hay = xaire_deref(nth(0, vals), dgen)
+        if (okh is None):
+            return (None, hay)
+        else:
+            okn, needle = xaire_deref(nth(1, vals), dgen)
+            if (okn is None):
+                return (None, needle)
+            elif (not (stringp(hay) and stringp(needle))):
+                return (None, [sym("trap"), "type", "rt_b_string_find expects strings"])
+            else:
+                oki, start = xaire_req_fixnum(nth(2, vals), dgen, "rt_b_string_find")
+                if (oki is None):
+                    return (None, start)
+                elif (start > al_len(hay)):
+                    return (True, [-1])
+                else:
+                    from_ = (0 if (start < 0) else start)
+                    return (True, [string_find(hay, needle, from_)])
+
 # Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
 def xaire_clamp_str_idx(idx: int, slen: int) -> int:
     i1 = ((idx + slen) if (idx < 0) else idx)
@@ -4155,6 +4179,8 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
                 return (None, [sym("trap"), "type", "rt_b_string_length expects string"])
         else:
             return (None, [sym("trap"), "arity", "rt_b_string_length expects 1 arg"])
+    elif al_equal(rname, "rt_b_string_find"):
+        return xaire_rt_string_find(vals, dgen)
     elif al_equal(rname, "rt_b_char_code_at"):
         if al_num_eq(xaire_list_len(vals), 2):
             okd, dv = xaire_deref(nth(0, vals), dgen)
@@ -6196,6 +6222,8 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
         return xaire_call_rt("rt_b_vec_set", vals, st)
     elif al_equal(bname, "string-length"):
         return xaire_call_rt("rt_b_string_length", vals, st)
+    elif al_equal(bname, "string-find"):
+        return xaire_call_rt("rt_b_string_find", vals, st)
     elif al_equal(bname, "string-ref"):
         return xaire_call_rt("rt_b_string_ref", vals, st)
     elif al_equal(bname, "char-code"):
@@ -8561,9 +8589,17 @@ def xaire_usage_err(msg: str) -> int:
     print_err(("xa_air_eval: error: " + msg))
     return 2
 
-# Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
-# execution with `--expect-trap` exit-code matching.
-# !caps: (!io !fs-ro)
+# Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+# !caps: (!fs-ro !try)
+def xaire_read_cli_file(fp: str) -> XaaeParseRes:
+    r = xa_try((lambda : (lambda st: (xaire_err(("file not found: " + fp)) if (st is None) else (xaire_err(("not a regular file: " + fp)) if (not al_num_eq((nth(2, st) & 61440), 32768)) else xaire_ok(read_file(fp)))))(sys_stat(fp))))
+    if al_eq(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return xaire_err(("could not read file: " + fp + ": " + str(al_at(r, 1))))
+
+# Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+# !caps: (!io !fs-ro !try)
 def xa_cli_main() -> int:
     pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg())
     if (head(pres) is None):
@@ -8579,7 +8615,7 @@ def xa_cli_main() -> int:
         elif ((not (cfg.get("file") is None)) and (not (cfg.get("eval") is None))):
             return xaire_usage_err("cannot specify both --file and --eval")
         else:
-            src_res = (xaire_ok(cfg.get("eval")) if (not (cfg.get("eval") is None)) else (lambda fp: (xaire_err(("file not found: " + fp)) if (sys_stat(fp) is None) else xaire_ok(read_file(fp))))(cfg.get("file")))
+            src_res = (xaire_ok(cfg.get("eval")) if (not (cfg.get("eval") is None)) else xaire_read_cli_file(cfg.get("file")))
             if al_truthy(xaire_err_p(src_res)):
                 print_err(("xa_air_eval: error: " + tail(src_res)))
                 return 1

@@ -2586,7 +2586,7 @@ pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
     let st24 = xa_air_l_open_blk(head(br), None, None, st23);
     let c3 = xa_air_l_emit_int(3, st24);
     let rtr = xa_air_l_emit1("pvrt", "val", "h.vec.ref", vec![vec![sym("var"), v], vec![sym("var"), head(c3)]], tail(c3));
-    let rtnil = xa_air_l_emit1("pvrn", "b1", "h.is", vec![vec![sym("imm-kind"), "nil"], vec![sym("var"), head(rtr)]], tail(rtr));
+    let rtnil = xa_air_l_emit1("pvrn", "b1", "h.null?", vec![vec![sym("var"), head(rtr)]], tail(rtr));
     let st25 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtnil), head(bok), head(brv)), tail(rtnil));
     let st26 = xa_air_l_open_blk(head(brv), None, None, st25);
     let rtvec = xa_air_l_emit1("pvrv", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), head(rtr)]], st26);

@@ -2240,8 +2240,9 @@
                                                      (wait-entries (list
                                                                      (vec (list "suite:compiler_proofs" "ir_o1_prep")
                                                                           (vec "live_ir_o1" (list lean-bin "-j" mj ir-o1-lean) lp-ir nil step-timeout))
+                                                                     ;; O2's generated encoding proof exceeds Lean's default worker stack.
                                                                      (vec (list "suite:compiler_proofs" "ir_o2_prep")
-                                                                          (vec "live_ir_o2" (list lean-bin "-j" mj ir-o2-lean) lp-ir nil step-timeout))
+                                                                          (vec "live_ir_o2" (list lean-bin "-j" mj "--tstack=65536" ir-o2-lean) lp-ir nil step-timeout))
                                                                      (vec (list "extracted")
                                                                           (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap verify-dir step-timeout))
                                                                      (vec (list "suite:opt_rules" "oc_prep")
