@@ -9428,12 +9428,14 @@
     (list 'lbl "rt_cli_argv") (list 'u64 0)
     (list 'lbl "rt_cli_envp") (list 'u64 0)
     (list 'lbl "rt_main_stk_limit") (list 'u64 0)
+    (list 'lbl "rt_nur_rsv_base") (list 'u64 0)
+    (list 'lbl "rt_nur_rsv_end") (list 'u64 0)
     (list 'lbl "rt_const_frozen") (list 'u64 0)
     (list 'lbl "rt_perm_lock") (list 'u64 0)
     (list 'lbl "rt_perm_ptr") (list 'u64 0)
     (list 'lbl "rt_perm_end") (list 'u64 0)
     (list 'lbl "rt_sym_lock") (list 'u64 0)
-    (list 'lbl "rt_sym_buckets") (list 'zeros 32768)
+    (list 'lbl "rt_sym_buckets") (list 'u64 0)
     (list 'lbl "rt_semi_size") (list 'u64 33554432)
     (list 'lbl "rt_multicore_active") (list 'u64 0)
     (list 'lbl "rt_node_id") (list 'u64 0)
@@ -9770,15 +9772,9 @@
     (list 'add-i12 16 28 15)
     (list 'movz 17 7 0)
     (list 'str-x 17 16 4040)
-    ;; Allocate nursery of size x21 via mmap
-    (list 'movz 0 0 0)
-    (list 'mov-rr 1 21)
-    (list 'movz 2 3 0)
-    (list 'movz 3 34 0)
-    (list 'movn 4 0 0)
-    (list 'movz 5 0 0)
-    (list 'movz 8 222 0)
-    (list 'svc 0)
+    ;; Map the symbol table and the nursery of size x21 (rt_w1s_init_heap)
+    (list 'mov-rr 0 21)
+    (list 'bl "rt_w1s_init_heap")
     (list 'cmp-i 0 0)
     (list 'bcond "le" ".La_m4a_oom")
     (list 'add-r 1 0 21)
@@ -11704,7 +11700,7 @@
   (let* ((base-roots (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                            "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
                            "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
-                           "rt_sigaction_ign_pipe" "rt_init_main_stk"
+                           "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
                            "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                            "rt_write_cstr" "rt_b_string_to_number" "rt_w1s_str_from_cstr"
                            "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
@@ -12693,6 +12689,7 @@
            (list
              (list 'lbl "rt_sigaction_ign_pipe") (list 'ret)
              (list 'lbl "rt_init_main_stk") (list 'ret)
+             (list 'lbl "rt_w1s_init_heap") (list 'ret)
              (list 'lbl "rt_intern_buf") (list 'ret)
              (list 'lbl "xa_init_program") (list 'ret)
              (list 'lbl "rt_freeze_const_globals") (list 'ret)

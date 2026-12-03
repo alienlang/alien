@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/run_exp_fs_safe_test.aln -- Test runner for lib/exp/fs_safe.aln (-O1, -O2, GC64K)
+;;; tests/run_exp_fs_safe_test.aln -- Test runner for lib/exp/fs_safe.aln (-O1, -O2, GC64K, air-m4b)
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_fs_safe_test.aln
 
 (import exp.str :as s)
@@ -81,7 +81,7 @@
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
-;; Execute all 4 exp_fs_safe matrix checks (-O1, -O2, -O1 GC64K, -O2 GC64K).
+;; Execute all 5 exp_fs_safe matrix checks (-O1, -O2, -O1 GC64K, -O2 GC64K, air-m4b).
 (def run-suite (repo-dir alien) (!io !exec)
   (->> (cons 0 0)
     (run-one-test repo-dir
@@ -95,9 +95,12 @@
       (list alien "-O1" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main"))
     (run-one-test repo-dir
       "exp_fs_safe -O2 GC64K stress"
-      (list alien "-O2" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main"))))
+      (list alien "-O2" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main"))
+    (run-one-test repo-dir
+      "exp_fs_safe air-m4b"
+      (list alien "--backend" "air-m4b" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main"))))
 
-;; Entry point locating alien, executing the 4 exp_fs_safe matrix checks, and printing the summary.
+;; Entry point locating alien, executing the 5 exp_fs_safe matrix checks, and printing the summary.
 (def xa-cli-main () (!io !fs-ro !exec)
   (let ((repo-dir (resolve-repo-dir)))
     (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_fs_safe_test.aln"))))

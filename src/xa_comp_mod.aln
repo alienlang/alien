@@ -9706,7 +9706,9 @@
     (xa-rt-data-q "m4b_opt_gcstats" 0)
     (xa-rt-data-q "m4b_opt_raw" 0)
     (xa-rt-data-q "rt_has_avx2_fma" 0)
-    (xa-rt-data-q "rt_has_sha_ni" 0)))
+    (xa-rt-data-q "rt_has_sha_ni" 0)
+    (xa-rt-data-q "rt_nur_rsv_base" 0)
+    (xa-rt-data-q "rt_nur_rsv_end" 0)))
 
 ;; Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 (def xa-air-m4b-rt-data-cstrs (acc)
@@ -9816,7 +9818,7 @@
       (label "m4b_bench_ts1")
       (zero-bytes 16)
       (label "rt_sym_buckets")
-      (zero-bytes 32768)
+      (zero-bytes 8)
       (label "rt_actor_buckets")
       (zero-bytes 8192)
       (label "rt_pool_l0_inline_job")
@@ -9968,16 +9970,10 @@
     (mov-gsr 0 14)
     (mov-ri 11 7)
     (mov-gsr 65480 11)
-    ;; Alloc nursery of size rt_semi_size
+    ;; Map the symbol table and the nursery of size rt_semi_size (rt_w1s_init_heap)
     (mov-rrip 3 "rt_semi_size")
-    (mov-ri 7 0)
-    (mov-rr 6 3)
-    (mov-ri 2 3)
-    (mov-ri 10 34)
-    (mov-ri 8 -1)
-    (mov-ri 9 0)
-    (mov-ri 0 9)
-    (syscall)
+    (mov-rr 7 3)
+    (call "rt_w1s_init_heap")
     (cmp-ri 0 0)
     (jcc "le" ".Lm4b_oom")
     (mov-rr 2 0)
@@ -11561,6 +11557,7 @@
   (let* ((r0a (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                     "rt_err_type" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
                     "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
+                    "rt_w1s_init_heap"
                     "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                     "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
                     "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
