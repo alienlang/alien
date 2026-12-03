@@ -1522,7 +1522,7 @@ def xav_inst_rw_masks(ins):
         return (0, xav_bit(nth(1, ins)), 0, 0)
     elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28):
         return ((xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), 0, 0, 0)
-    elif al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 27):
+    elif al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 163):
         d = nth(1, ins)
         s = nth(2, ins)
         if al_num_eq(d, s):
@@ -1591,7 +1591,7 @@ def xav_inst_rw_masks(ins):
         return (2, 5, 0, 0)
     elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131):
         return (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
-    elif al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 125):
+    elif al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
         return (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
     elif al_equal(__xar_case_k, 112):
         return (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
@@ -1946,6 +1946,9 @@ def xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, 
             dk = xav_vk_get(vk, d)
             sk = xav_vk_get(vk, s)
             return (xav_vk_set(vk, d, (2 if (al_num_eq(dk, 2) or al_num_eq(sk, 2) or al_truthy(xav_nfx_p(nfx, d)) or al_truthy(xav_nfx_p(nfx, s))) else (1 if (al_num_eq(dk, 1) and al_num_eq(sk, 1)) else 3))), rslots, xav_nfx_clr(nfx, d))
+    elif al_equal(__xar_case_k, 163):
+        d = nth(1, ins)
+        return (xav_vk_set(vk, d, (1 if al_num_eq(d, nth(2, ins)) else 2)), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26):
         d = nth(1, ins)
         s = nth(2, ins)
@@ -2739,7 +2742,7 @@ def xav_cross_emit(op, tuples, acc):
 def xav_gen_cross(op, lists, acc):
     return xav_cross_emit(op, xav_cross_loop([None], lists), acc)
 
-# Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+# Sweep extended encodings over their register, displacement, and immediate boundaries.
 def xav_gen_r5_ops(ccs, a0):
     regs16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     dst = [0, 15]
@@ -2766,7 +2769,10 @@ def xav_gen_r5_ops(ccs, a0):
     __th_17 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_16)
     __th_18 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_17)
     __th_19 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_18)
-    return xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_19)
+    __th_20 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_19)
+    __th_21 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_20)
+    __th_22 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_21)
+    return xav_gen_cross(163, [regs16, regs16], __th_22)
 
 # Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 # plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -4194,15 +4200,15 @@ def xav_air_verify_mod(mod_form):
             else:
                 return xav_air_verify_fns_loop(fns, fn_eff_map, 0)
 
-# Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+# Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
 def xav_amir_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
     else:
         op = head(ins)
         alen = xav_list_len(ins)
-        if ((not numberp(op)) or (op < 0) or (op > 160) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..160: " + str(op))
+        if ((not numberp(op)) or (op < 0) or (op > 163) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..163: " + str(op))
         elif (al_num_eq(op, 40) or al_num_eq(op, 42) or al_num_eq(op, 44) or al_num_eq(op, 120)):
             if (not ((al_num_eq(alen, 4) or al_num_eq(alen, 5)) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins))) and al_truthy(xav_reg_ok_p(nth(3, ins))) and (al_num_eq(alen, 4) or al_truthy(xav_i32_ok_p(nth(4, ins)))))):
                 return (fn_name + "@" + str(idx) + ": invalid SIB load operand in op " + str(op))
@@ -4274,6 +4280,16 @@ def xav_amir_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries):
                 return None
             else:
                 return (fn_name + "@" + str(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + str(op))
+        elif (al_num_eq(op, 161) or al_num_eq(op, 162)):
+            if (al_num_eq(alen, 4) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins))) and al_truthy(xav_reg_ok_p(nth(3, ins)))):
+                return None
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid scalar FMA operands")
+        elif al_num_eq(op, 163):
+            if (al_num_eq(alen, 3) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins)))):
+                return None
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid xor-rr32 operands")
         else:
             return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
@@ -4363,7 +4379,7 @@ def xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, wmask):
     h0 = (aux & notw)
     fx0 = ((aux >> 16) & notw)
     h1 = ((h0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 2) and (al_num_eq(nth(3, ins), -5) or al_num_eq(nth(3, ins), -2) or al_num_eq(nth(3, ins), -1)) and (not al_num_eq(nth(2, ins), 4)) and (not al_num_eq(nth(2, ins), 5)) and (not al_num_eq(xav_vk_get(vk, nth(2, ins)), 2))) else ((h0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_hdr_has_p(aux, nth(2, ins)))) else h0))
-    fx1 = ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 34) and al_num_eq(nth(2, ins), 3)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 4) and al_equal((nth(2, ins) % 8), 0)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 31) and al_num_eq((nth(2, ins) & 7), 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 24) or al_num_eq(op, 27)) and al_num_eq(nth(1, ins), nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 77) and al_equal(nth(3, ins), 8)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 37) and (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and al_num_eq(nth(2, ins), 8) and (not (prev_ins is None)) and al_num_eq(head(prev_ins), 35) and al_num_eq(nth(1, prev_ins), nth(1, ins)) and al_num_eq(nth(2, prev_ins), 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and al_num_eq(nth(3, ins), -8) and (not (prev_ins is None)) and al_num_eq(head(prev_ins), 35) and al_num_eq(nth(1, prev_ins), nth(2, ins)) and al_num_eq(nth(2, prev_ins), 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))
+    fx1 = ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 34) and al_num_eq(nth(2, ins), 3)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 4) and al_equal((nth(2, ins) % 8), 0)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 31) and al_num_eq((nth(2, ins) & 7), 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and al_num_eq(nth(1, ins), nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 77) and al_equal(nth(3, ins), 8)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 37) and (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and al_num_eq(nth(2, ins), 8) and (not (prev_ins is None)) and al_num_eq(head(prev_ins), 35) and al_num_eq(nth(1, prev_ins), nth(1, ins)) and al_num_eq(nth(2, prev_ins), 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and al_num_eq(nth(3, ins), -8) and (not (prev_ins is None)) and al_num_eq(head(prev_ins), 35) and al_num_eq(nth(1, prev_ins), nth(2, ins)) and al_num_eq(nth(2, prev_ins), 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))
     return xav_amir_pack_aux(h1, fx1)
 
 # Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
@@ -5228,7 +5244,7 @@ def xav_print_help():
     print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)")
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
-    print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check")
+    print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --verbose, -v       Print per-target verification details")
