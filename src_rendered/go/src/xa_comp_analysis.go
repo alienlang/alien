@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1869 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1870 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -3793,15 +3793,40 @@ func xaMacStructRawftypes(fields any, acc any) any {
 	}
 }
 
+// Validates that every struct/variant field spec is either a bare symbol or a 2-element
+// proper list `(field type)` with a symbol name, rejecting malformed or duplicate fields.
+func xaMacValidateFields(fields any, pfx any, ctx any, seen any) any {
+	if (fields == nil) {
+		return true
+	} else if (!pairp(fields)) {
+		panic(alCat(pfx, alCat(": malformed field list in ", ctx)))
+	} else {
+		sp := alHead(fields)
+		if (!(symbolp(sp) ||
+			(pairp(sp) && symbolp(alHead(sp)) && pairp(alTail(sp)) && (alTail(alTail(sp)) == nil)))) {
+			panic(alCat(pfx, alCat(": invalid field specification in ", ctx)))
+		} else {
+			fnm := stringDowncase(alStr(func() any { if pairp(sp) { return alHead(sp) }; return sp }()))
+			if (!(xaSbHasP(fnm, seen) == nil)) {
+				panic(alCat(pfx, alCat(": duplicate field name ", alCat(fnm, alCat(" in ", ctx)))))
+			} else {
+				return xaMacValidateFields(alTail(fields), pfx, ctx, xaSbPut(fnm, true, seen))
+			}
+		}
+	}
+}
+
 // Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc any, stbl any, tpset any) any {
 	if (vars == nil) {
 		return alCons(reverse(acc), reverse(racc))
+	} else if (!pairp(vars)) {
+		panic(alCat("Data error: malformed data declaration in ", tname))
 	} else if (idx >= 64) {
 		panic(alCat("Data error: too many variants (max 64) in ", tname))
 	} else {
 		v := alHead(vars)
-		if (!(symbolp(v) || (pairp(v) && symbolp(alHead(v))))) {
+		if (!(symbolp(v) || (pairp(v) && alTruthy(xaProperListP(v)) && symbolp(alHead(v))))) {
 			panic(alCat("Data error: invalid variant spec in ", tname))
 		} else {
 			vname := func() any { if symbolp(v) { return stringDowncase(alStr(v)) }; return stringDowncase(alStr(alHead(v))) }()
@@ -3809,6 +3834,7 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 				panic(alCat("Data error: reserved variant name ", vname))
 			} else {
 				fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
+				_fchk := xaMacValidateFields(fspecs, "Data error", alCat(tname, alCat("/", vname)), nil)
 				fnames := xaMacStructFnames(fspecs, nil)
 				ftypes := xaMacStructFtypesIn(fspecs, stbl, tpset, nil)
 				rawftypes := xaMacStructRawftypes(fspecs, nil)
@@ -3928,11 +3954,13 @@ func xaMacCollectBodies(forms any, stbl any) any {
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := alStr(alHead(f))
 			if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
+				_pchk := func() any { if (alTruthy(xaProperListP(f)) && pairp(alTail(f))) { return true }; return func() any { panic("Struct error: malformed struct form") }() }()
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				nstr := nth(0, hinfo)
 				tparams := nth(2, hinfo)
 				tpset := xaStrListToAvl(tparams, nil)
 				fields := xaMacStructFieldsInWith(f, stbl, tpset)
+				_fchk := xaMacValidateFields(fields, "Struct error", nstr, nil)
 				_chk := xaMacStructFtypesIn(fields, stbl, tpset, nil)
 				tag := alSym(alCat("__struct_", nstr))
 				nf := xaListLen(fields)
@@ -15881,6 +15909,8 @@ func xaNvlHasVecList(xs any, rem any) any {
 func xaNvlHasVec(stk any) any {
 	if (stk == nil) {
 		return nil
+	} else if (!pairp(stk)) {
+		return (vecp(stk) || f64p(stk))
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)

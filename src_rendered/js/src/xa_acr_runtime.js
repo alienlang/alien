@@ -1785,6 +1785,21 @@ function xaAcrRtSchedRoutines() {
             ]
           ]
         ]
+      ],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym(">="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 8n], 0n],
+          [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192n], 2n]
+        ],
+        [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122880n]],
+          0n,
+          0n
+        ]
       ]
     ],
     [
@@ -2750,6 +2765,15 @@ function xaAcrRtSchedRoutines() {
               [sym("and"), [sym("!="), sym("rb"), 0n], [sym(">"), sym("rc"), 0n]],
               [sym("sys-void"), sym("munmap"), sym("rb"), [sym("shl"), sym("rc"), 3n]]
             ]
+          ],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("=="), sym("is_err"), 0n],
+              [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192n], 2n]
+            ],
+            [sym("set!"), sym("is_err"), 1n]
           ],
           [
             sym("store"),

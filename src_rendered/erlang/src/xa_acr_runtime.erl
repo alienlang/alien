@@ -1352,6 +1352,15 @@ xa_acr_rt_sched_routines() ->
                         ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc]
                     ]
                 ]
+            ],
+            [
+                'if',
+                [
+                    'and',
+                    ['>=', [load, i64, ['i64->ptr', act], 8], 0],
+                    ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2]
+                ],
+                [store, i64, ['i64->ptr', ['+', ['tc-load', base], 122880]], 0, 0]
             ]
         ],
         [
@@ -1938,6 +1947,11 @@ xa_acr_rt_sched_routines() ->
                             ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
                         ],
                         ['if', ['and', ['!=', rb, 0], ['>', rc, 0]], ['sys-void', munmap, rb, [shl, rc, 3]]]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', is_err, 0], ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2]],
+                        ['set!', is_err, 1]
                     ],
                     [store, i64, ['i64->ptr', ['+', tc1, 122928]], 0, ['if', ['==', is_err, 0], 3, 4]],
                     [
